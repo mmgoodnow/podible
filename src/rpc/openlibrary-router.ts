@@ -24,11 +24,12 @@ export const openLibraryRouter = defineRouter({
       limit: limitSchema.optional(),
     }),
     resultSchema: z.object({
-      results: z.array(openLibraryCandidateSchema),
+      results: z.array(openLibraryCandidateSchema.extend({ libraryBookId: positiveIntSchema.optional() })),
     }),
-    async handler(_ctx, params) {
+    async handler(ctx, params) {
       const results = await searchOpenLibrary(params.q.trim(), Math.min(params.limit ?? 50, 50));
-      return { results };
+      const local = ctx.repo.bookIdsByOpenLibraryKey(results.map(book => book.openLibraryKey));
+      return { results: results.map(book => ({ ...book, libraryBookId: local.get(book.openLibraryKey) })) };
     },
   }),
 

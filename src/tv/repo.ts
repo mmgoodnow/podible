@@ -570,12 +570,12 @@ export class TvRepo {
 
   requestCards(userId: number) {
     return this.db.query<{
-      entryId: number; requestId: number; key: string; title: string; year: number | null; posterUrl: string | null;
+      entryId: number; requestId: number; key: string; title: string; year: number | null; posterUrl: string | null; tmdbId: number | null;
       requestedEpisodes: number; availableEpisodes: number; futureEpisodes: number; evicted: 0 | 1; latestJobId: number | null;
       seasons: string;
     }, [number, number]>(`SELECT t.entry_id AS entryId,r.id AS requestId,e.catalog_key AS key,
       json_extract(e.metadata_json,'$.title') AS title,json_extract(e.metadata_json,'$.year') AS year,
-      json_extract(e.metadata_json,'$.posterUrl') AS posterUrl,
+      json_extract(e.metadata_json,'$.posterUrl') AS posterUrl,json_extract(e.metadata_json,'$.tmdbId') AS tmdbId,
       COUNT(m.episode_id) AS requestedEpisodes,COUNT(a.episode_id) AS availableEpisodes,
       SUM(CASE WHEN m.episode_id IS NOT NULL AND a.episode_id IS NULL
         AND COALESCE(unixepoch(json_extract(ep.metadata_json,'$.airDate')) > ?,1) THEN 1 ELSE 0 END) AS futureEpisodes,

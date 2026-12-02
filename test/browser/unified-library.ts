@@ -253,6 +253,9 @@ try {
   await context.route("**/*", async route => {
     const url = new URL(route.request().url());
     if (url.origin === origin) return route.continue();
+    if (url.hostname === "covers.openlibrary.org" && /^\/b\/(?:id\/(?:8100|8901)|olid\/OL902M)-M\.jpg$/.test(url.pathname)) {
+      return route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="450"><rect width="300" height="450" fill="#956145"/><rect x="28" y="28" width="244" height="394" fill="#b68a64" stroke="#e1cc9f" stroke-width="4"/><circle cx="150" cy="223" r="57" fill="#47322a"/></svg>' });
+    }
     if (url.hostname === "image.tmdb.org") return route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="450"><rect width="300" height="450" fill="#284e42"/><circle cx="170" cy="160" r="95" fill="#d7c5a0"/><path d="M0 260L140 150L300 340V450H0Z" fill="#577063"/></svg>' });
     return route.fulfill({ status: 404, body: "" });
   });
@@ -275,17 +278,50 @@ try {
   await page.locator(".book-card").nth(47).waitFor();
   await page.getByRole("button", { name: "All", exact: true }).click();
   assert.equal(await page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: /Discover|Movies|Requests/ }).count(), 0);
-  await page.getByRole("searchbox", { name: "Search library and catalogs" }).fill("Piranesi");
+  const search = page.getByRole("searchbox", { name: "Search library and catalogs" });
+  const results = page.getByRole("region", { name: "Search results" });
+  await search.fill("Piranesi");
   assert.equal(await page.locator(".home-rails").count(), 0, "Search must replace home rails immediately");
-  await page.getByRole("region", { name: "Your books" }).getByRole("link", { name: /Piranesi Susanna Clarke/ }).waitFor();
-  await page.getByRole("region", { name: "Movie catalog" }).getByRole("link", { name: /Piranesi on Screen/ }).waitFor();
-  await page.getByRole("region", { name: "TV catalog" }).getByRole("link", { name: /Piranesi Series/ }).waitFor();
-  await page.getByRole("region", { name: "Book catalog" }).getByRole("status").waitFor();
+  await results.getByRole("link", { name: /Piranesi Susanna Clarke/ }).waitFor();
+  await results.getByRole("link", { name: /Piranesi on Screen/ }).waitFor();
+  await results.getByRole("link", { name: /Piranesi Series/ }).waitFor();
+  await results.getByRole("status").filter({ hasText: "Checking book catalog" }).waitFor();
   assert.equal(await page.getByRole("heading", { name: "Piranesi Companion" }).count(), 0, "Slow book provider unexpectedly finished");
   releaseBooks();
   await page.getByRole("heading", { name: "Piranesi Companion" }).waitFor();
+  assert.equal(await results.getByRole("heading", { name: "Piranesi", exact: true }).count(), 1, "Local and catalog book cards must merge");
+  const cover = results.getByRole("link", { name: /Piranesi Susanna Clarke/ }).locator('img[src*="8100"]');
+  await cover.waitFor();
+  await page.waitForFunction("document.querySelector('img[src*=\"8100\"]')?.naturalWidth === 300");
+
+  await search.fill("friends");
+  await results.getByRole("status").filter({ hasText: /^4 matches$/ }).waitFor();
+  assert.equal(await results.getByRole("heading", { level: 3 }).first().textContent(), "Friends", "Exact TV title must win the mixed feed");
+  for (const image of await results.locator('img[src*="openlibrary.org"]').all()) {
+    await image.scrollIntoViewIfNeeded();
+  }
+  await page.waitForFunction("[...document.querySelectorAll('.library-search-list img')].filter(img => img.complete && img.naturalWidth === 300).length === 4");
+  assert.equal(await results.locator('img[src*="/olid/OL902M"]').count(), 1, "Broken work cover should fall back to the edition");
+  await page.evaluate("scrollTo(0, 0)");
   await page.screenshot({ path: path.join(os.tmpdir(), "podible-unified-desktop.png"), fullPage: true, animations: "disabled" });
-  await page.getByRole("region", { name: "TV catalog" }).getByRole("link", { name: /Piranesi Series/ }).click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.screenshot({ path: path.join(os.tmpdir(), "podible-unified-mobile.png"), fullPage: true, animations: "disabled" });
+  assert.equal(await page.evaluate("document.documentElement.scrollWidth > innerWidth"), false, "Mixed search overflows mobile");
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const filters = page.getByRole("group", { name: "Media type" });
+  await filters.getByRole("button", { name: "Books", exact: true }).click();
+  assert.deepEqual(await results.getByRole("heading", { level: 3 }).allTextContents(), ["How to Win Friends and Influence People", "Thomas and Friends"]);
+  await filters.getByRole("button", { name: "All", exact: true }).click();
+  await search.fill("friends failure");
+  await results.getByRole("link", { name: /Friends/ }).waitFor();
+  await results.getByText(/book catalog:.*HTTP 503/i).waitFor();
+  assert.equal(await results.getByRole("heading", { level: 3 }).first().textContent(), "Friends", "One provider failure must not hide TV");
+  await search.fill("not in any fixture catalog");
+  await results.getByRole("status").filter({ hasText: /^No matches found\.$/ }).waitFor();
+  await search.fill("");
+  await page.getByRole("region", { name: "Trending TV", exact: true }).waitFor();
+  await search.fill("Piranesi");
+  await results.getByRole("link", { name: /Piranesi Series/ }).click();
   await page.getByRole("heading", { name: "Choose seasons" }).waitFor();
   const checkboxes = page.getByRole("group", { name: "Seasons", exact: true }).getByRole("checkbox");
   assert.equal(await checkboxes.count(), 2);
@@ -309,9 +345,8 @@ try {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(origin);
   await page.getByRole("searchbox").waitFor();
-  await page.screenshot({ path: path.join(os.tmpdir(), "podible-unified-mobile.png"), fullPage: false, animations: "disabled" });
   assert.equal(await page.evaluate("document.documentElement.scrollWidth > innerWidth"), false);
   assert.deepEqual(errors, []);
   await checkPosterShelves(browser);
-  console.log("Unified Library Chrome acceptance passed: real RPC publications/private requests, poster images and 2:3 geometry, broken/missing artwork, request disclosure, actual detail navigation, TV progress, auth/privacy, two-column mobile/no overflow, independent delayed providers and durable season request/withdrawal.");
+  console.log("Unified Library Chrome acceptance passed: ranked mixed search, local-first deduplication, work and edition artwork, independent delayed and failing providers, type filters, desktop/mobile layout, real RPC publications/private requests and durable season request/withdrawal.");
 } finally { releaseBooks(); releaseDiscovery(); await browser?.close(); server.kill("SIGTERM"); await server.exited; }

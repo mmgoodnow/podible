@@ -17,8 +17,9 @@ export function bytes(value: number) {
     ? `${(value / 1_000_000_000).toFixed(1)} GB`
     : `${(value / 1_000_000).toFixed(1)} MB`;
 }
-type Candidate =
+export type BookCandidate =
   inferRouterOutputs<AppRouter>["openlibrary"]["search"]["results"][number];
+type Candidate = BookCandidate;
 
 export function Failure({
   error,
@@ -142,31 +143,48 @@ export function Library({ initialPage, query, embedded = false }: {
   );
 }
 
-export function AddCandidate({ candidate, compact = false }: { candidate: Candidate; compact?: boolean }) {
+export function useAddBook() {
   const trpc = useTRPC();
   const cache = useQueryClient();
-  const [failedCover, setFailedCover] = useState<number>();
-  const add = useMutation(
+  return useMutation(
     trpc.library.create.mutationOptions({
       onSuccess: (result) => {
         void cache.invalidateQueries({ queryKey: trpc.library.list.pathKey() });
+        void cache.invalidateQueries({ queryKey: trpc.openlibrary.search.pathKey() });
         if (result.book) navigate(`/book/${result.book.id}`);
       },
     }),
   );
+}
+
+export function bookCoverSources({ coverId, coverEditionKey }: Pick<Candidate, "coverId" | "coverEditionKey">) {
+  const base = "https://covers.openlibrary.org/b";
+  return [
+    ...(coverId ? [`${base}/id/${coverId}-M.jpg?default=false`] : []),
+    ...(coverEditionKey ? [`${base}/olid/${coverEditionKey}-M.jpg?default=false`] : []),
+  ];
+}
+
+export function ResultArtwork({ sources, fallback, className }: {
+  sources: readonly string[];
+  fallback: string;
+  className: string;
+}) {
+  const [failed, setFailed] = useState<ReadonlySet<string>>(() => new Set());
+  const url = sources.find(source => !failed.has(source));
+  const reject = (source: string) => setFailed(known => new Set([...known, source]));
+  return <div className={className} aria-hidden="true">
+    {url ? <img key={url} src={url} alt="" loading="lazy" decoding="async"
+      onError={() => reject(url)}
+      onLoad={event => { if (event.currentTarget.naturalWidth <= 1) reject(url); }} /> : <span>{fallback}</span>}
+  </div>;
+}
+
+export function AddCandidate({ candidate }: { candidate: Candidate }) {
+  const add = useAddBook();
   return (
-    <article className={`catalog-result${compact ? " compact" : ""}`}>
-      <div className="catalog-spine" aria-hidden="true">
-        {candidate.coverId && candidate.coverId !== failedCover ? (
-          <img
-            src={`https://covers.openlibrary.org/b/id/${candidate.coverId}-M.jpg?default=false`}
-            alt=""
-            loading="lazy"
-            decoding="async"
-            onError={() => setFailedCover(candidate.coverId)}
-          />
-        ) : candidate.title.slice(0, 1)}
-      </div>
+    <article className="catalog-result">
+      <ResultArtwork className="catalog-spine" sources={bookCoverSources(candidate)} fallback={candidate.title.slice(0, 1)} />
       <div>
         <span className="eyebrow">
           {candidate.publishedAt?.slice(0, 4) || "Open Library"}
@@ -191,7 +209,7 @@ export function AddCandidate({ candidate, compact = false }: { candidate: Candid
           </p>
         )}
       </div>
-      <button
+      {candidate.libraryBookId ? <Link className="button secondary" href={`/book/${candidate.libraryBookId}`}>Open book</Link> : <button
         disabled={add.isPending || add.isSuccess}
         onClick={() => add.mutate({ openLibraryKey: candidate.openLibraryKey })}
       >
@@ -200,7 +218,7 @@ export function AddCandidate({ candidate, compact = false }: { candidate: Candid
           : add.isSuccess
             ? "Added"
             : "Add to library"}
-      </button>
+      </button>}
     </article>
   );
 }

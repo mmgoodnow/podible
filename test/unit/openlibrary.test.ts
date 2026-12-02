@@ -8,6 +8,27 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
+test("gets work and fallback edition artwork without a per-book lookup", async () => {
+  const calls: URL[] = [];
+  globalThis.fetch = (async (input: unknown) => {
+    calls.push(new URL(String(input)));
+    return Response.json({ docs: [
+      { ...oneDay, cover_i: 321, cover_edition_key: "OL8M", editions: { docs: [{ cover_i: 987 }] } },
+      { ...oneDay, key: "/works/OL456W", cover_i: -1, cover_edition_key: "https://invalid.test", editions: {
+        docs: [{ key: "/books/OL9M", cover_i: 987, title: "One Day: A Novel", language: ["eng"] }],
+      } },
+    ] });
+  }) as typeof fetch;
+
+  const results = await searchOpenLibrary("one day", 20);
+  expect(results[0]).toMatchObject({ coverId: 321, coverEditionKey: "OL8M" });
+  expect(results[1]).toMatchObject({ coverId: 987, coverEditionKey: "OL9M", editionTitle: "One Day: A Novel" });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]?.searchParams.get("fields")?.split(",")).toEqual(expect.arrayContaining([
+    "cover_i", "cover_edition_key", "editions.key", "editions.cover_i", "editions.title",
+  ]));
+});
+
 test("retries an upstream search failure once with a smaller result count", async () => {
   const calls: URL[] = [];
   globalThis.fetch = (async (input: unknown, init?: RequestInit) => {

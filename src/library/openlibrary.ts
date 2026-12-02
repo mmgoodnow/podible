@@ -6,11 +6,15 @@ type OpenLibraryDoc = {
   first_publish_year?: number;
   key?: string;
   cover_i?: number;
+  cover_edition_key?: string;
   series_key?: string[];
   series_name?: string[];
   series_position?: Array<string | number>;
   editions?: {
     docs?: Array<{
+      key?: string;
+      title?: string;
+      cover_i?: number;
       language?: string[];
     }>;
   };
@@ -68,6 +72,8 @@ export type OpenLibraryCandidate = {
   publishedAt?: string;
   language?: string;
   coverId?: number;
+  coverEditionKey?: string;
+  editionTitle?: string;
   identifiers: Record<string, string>;
   series: BookSeriesMembership[];
 };
@@ -97,10 +103,14 @@ const SEARCH_FIELDS = [
   "author_name",
   "first_publish_year",
   "cover_i",
+  "cover_edition_key",
   "series_key",
   "series_name",
   "series_position",
   "editions",
+  "editions.key",
+  "editions.title",
+  "editions.cover_i",
   "editions.language",
 ].join(",");
 
@@ -477,7 +487,14 @@ function docToCandidate(doc: OpenLibraryDoc, fallbackTitle?: string, fallbackAut
 
   const publishedAt = doc.first_publish_year ? `${doc.first_publish_year}-01-01T00:00:00.000Z` : undefined;
   const language = languageFromMatchedEdition(doc);
-  const coverId = Number.isInteger(doc.cover_i) && Number(doc.cover_i) > 0 ? Number(doc.cover_i) : undefined;
+  const edition = doc.editions?.docs?.[0];
+  const coverId = [doc.cover_i, edition?.cover_i].find((value): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value > 0);
+  const coverEditionKey = [doc.cover_edition_key, edition?.key].flatMap(value => {
+    const id = typeof value === "string" ? /^(?:\/books\/)?(OL\d+M)$/i.exec(value)?.[1] : undefined;
+    return id ? [id.toUpperCase()] : [];
+  })[0];
+  const editionTitle = typeof edition?.title === "string" ? edition.title.trim() : undefined;
   const identifiers: Record<string, string> = {
     openlibrary: key,
   };
@@ -489,6 +506,8 @@ function docToCandidate(doc: OpenLibraryDoc, fallbackTitle?: string, fallbackAut
     publishedAt,
     language,
     coverId,
+    coverEditionKey,
+    editionTitle: editionTitle && editionTitle !== title ? editionTitle : undefined,
     identifiers,
     series: seriesFromDoc(doc),
   };

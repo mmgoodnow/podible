@@ -207,38 +207,9 @@ input {
   margin-block: 1.5rem 2rem;
   min-width: 0;
 }
-.media-section > h2, .remote-results > h2 {
+.media-section > h2 {
   font-size: 1.35rem;
   margin-block: 0 1rem;
-}
-.remote-results {
-  border-top: 1px solid var(--line);
-  padding-top: 1.5rem;
-}
-.remote-columns {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
-  gap: 1.5rem;
-}
-.remote-columns > .media-section {
-  margin-block: 0.5rem;
-}
-.catalog-result.compact {
-  grid-template-columns: 42px minmax(0, 1fr);
-  gap: 0.6rem 1rem;
-  padding-block: 0.8rem;
-}
-.catalog-result.compact .catalog-spine {
-  width: 42px;
-  min-height: 65px;
-  font-size: 1.5rem;
-}
-.catalog-result.compact h2 {
-  font-size: 1.1rem;
-}
-.catalog-result.compact > button {
-  grid-column: 2;
-  justify-self: start;
 }
 .catalog-grid {
   display: grid;
@@ -482,16 +453,6 @@ input {
 }
 .screen-card__progress::-moz-progress-bar {
   background: var(--ink);
-}
-.unified-catalogs {
-  display: block;
-}
-.unified-catalogs > .media-section {
-  margin-block: 1.5rem 2.5rem;
-}
-.unified-catalogs > .media-section > h3 {
-  font-size: 1.1rem;
-  margin: 0 0 1rem;
 }
 @media (max-width: 650px) {
   .screen-grid {

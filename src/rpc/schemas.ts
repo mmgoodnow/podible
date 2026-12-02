@@ -287,6 +287,8 @@ export const openLibraryCandidateSchema = z.object({
   publishedAt: z.string().optional(),
   language: z.string().optional(),
   coverId: z.number().int().positive().optional(),
+  coverEditionKey: z.string().regex(/^OL\d+M$/).optional(),
+  editionTitle: z.string().optional(),
   identifiers: stringRecordSchema,
   series: z.array(bookSeriesMembershipSchema),
 });

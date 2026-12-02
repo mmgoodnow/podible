@@ -983,6 +983,16 @@ export class BooksRepo {
     return rows.find((row) => parseIdentifiers(row.identifiers_json).openlibrary === key) ?? null;
   }
 
+  bookIdsByOpenLibraryKey(keys: readonly string[]): Map<string, number> {
+    if (!keys.length) return new Map();
+    const rows = this.db.query<{ key: string; id: number }, [string]>(`
+      SELECT json_extract(CASE WHEN json_valid(identifiers_json) THEN identifiers_json END, '$.openlibrary') AS key,
+        MAX(id) AS id
+      FROM books WHERE key IN (SELECT value FROM json_each(?)) GROUP BY key
+    `).all(JSON.stringify(keys));
+    return new Map(rows.map(({ key, id }) => [key, id]));
+  }
+
   updateBookMetadata(
     bookId: number,
     patch: Partial<{

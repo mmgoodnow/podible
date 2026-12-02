@@ -130,7 +130,7 @@ export function createTvRouter(services: { catalog?: TvCatalog } = {}) {
     handler: (ctx) => ({ requests: ctx.repo.tv.requests(ctx.session!.user_id).map((request) => requestView(ctx, request.id, true)) }) }),
   requestCards: defineMethod({ auth: "user", readOnly: true, summary: "Read compact TV cards without hydrating episodes or job histories.",
     paramsSchema: empty, resultSchema: z.object({ requests: z.array(z.object({
-      requestId: id, entryId: id, entry: tvCatalogEntrySchema.pick({ key: true, title: true, year: true, posterUrl: true }),
+      requestId: id, entryId: id, entry: tvCatalogEntrySchema.pick({ key: true, title: true, year: true, posterUrl: true, tmdbId: true }),
       requestedEpisodes: z.number(), availableEpisodes: z.number(), futureEpisodes: z.number(),
       intentionallyAbsent: z.boolean(), seasonNumbers: z.array(z.number()),
       acquisitions: z.array(z.object({ status: z.string() })),
@@ -140,7 +140,7 @@ export function createTvRouter(services: { catalog?: TvCatalog } = {}) {
       const jobs = ctx.repo.getJobStatuses(cards.flatMap(c => c.latestJobId === null ? [] : [c.latestJobId]));
       return { requests: cards.map(c => ({
         requestId: c.requestId, entryId: c.entryId,
-        entry: { key: c.key, title: c.title, year: c.year, posterUrl: c.posterUrl },
+        entry: { key: c.key, title: c.title, year: c.year, posterUrl: c.posterUrl, tmdbId: c.tmdbId },
         requestedEpisodes: c.requestedEpisodes, availableEpisodes: c.availableEpisodes, futureEpisodes: c.futureEpisodes,
         intentionallyAbsent: Boolean(c.evicted),
         seasonNumbers: (JSON.parse(c.seasons) as (number | null)[]).filter((n): n is number => n !== null).sort((a,b) => a-b),
