@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { readHomeRecent, type HomeRecentInput } from "./media/home-recent";
+import { readMigrationCoverage } from "./media/library-migration";
 import path from "node:path";
 import { MovieRepo } from "./movies/repo";
 import { ScreenIssuesRepo } from "./issues/repo";
@@ -300,6 +301,9 @@ export class BooksRepo {
   get tvRetention() { return new TvRetentionRepo(this.db, this.beforeWrite, (id) => this.getJob(id)); }
   readTorrentRetirementConsumers(binding: RetirementBinding) { return readConsumerCount(this.db, binding); }
   readHomeRecent(input: HomeRecentInput) { return readHomeRecent(this.db, input); }
+  readMigrationCoverage(source: Parameters<typeof readMigrationCoverage>[1], ids: readonly number[]) {
+    return readMigrationCoverage(this.db, source, ids);
+  }
   readStewardshipInventory(input: StewardshipInventoryInput) { return readStewardshipInventory(this.db, input); }
   readStewardshipTitles(input: StewardshipTitleInput) { return readStewardshipTitles(this.db, input); }
   setStewardshipBindingProof(clientId: string, hash: string, proof: { key: string; bindingDigest: string; contextJson: string }) {

@@ -2,7 +2,7 @@ import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { appSettingsSchema } from "../../src/rpc/schemas";
 import { rpc, useTRPC } from "./rpc";
-import { LibraryMigrationPreview } from "./library-migration";
+import { LibraryMigration } from "./library-migration";
 import { applySettingsDraft, changeSetting, conflictingSettings, rebaseSettingsDraft, type SettingsDraft } from "./settings-draft";
 import { AcquisitionSettings, AiSettings, BookSettings, IndexerSettings, NotificationSettings, PlexSettings, PlexPublishingSettings,
   QualitySettings, SeerrSettings, SettingsGroup, StorageSettings, VideoIntegrations, type SettingsForm } from "./settings-fields";
@@ -21,6 +21,7 @@ const sections = {
   quality: { title: "Release quality", description: "Choose which movie and TV releases are eligible and rank them for upgrades.", roots: ["movies.qualityPolicy"] },
   integrations: { title: "Integrations", description: "Connect Plex, Seerr, TMDB, Radarr and Sonarr.", roots: ["auth", "movies", "tv"] },
   storage: { title: "Storage", description: "Library location, Plex views and retention.", roots: ["storageRoot", "retention"] },
+  migration: { title: "Library migration", description: "Plan the move from Sonarr and Radarr before changing either library.", roots: [] },
   notifications: { title: "Notifications", description: "Configure movie and TV email and owner Pushover alerts.", roots: ["notifications"] },
 } satisfies Record<string, { title: string; description: string; roots: string[] }>;
 type Section = keyof typeof sections;
@@ -211,9 +212,10 @@ export default function Settings({ navigation }: { navigation: ReactNode }) {
               <PlexPublishingSettings form={form} />
               <SeerrSettings form={form} />
               <VideoIntegrations form={form} />
-              <LibraryMigrationPreview />
+              <button type="button" className="settings-text-button" onClick={() => openSection("migration")}>Plan a library migration</button>
             </>}
             {section === "storage" && <StorageSettings form={form} />}
+            {section === "migration" && <LibraryMigration openIntegrations={() => openSection("integrations")} />}
             {section === "notifications" && <NotificationSettings form={form} />}
           </div>}
         </section>

@@ -14,7 +14,8 @@ import { feedGapDiagnosticsSchema, readFeedGapDiagnostics } from "../media/feed-
 import { seerrInstance } from "../movies/seerr";
 import { tvSeerrMappingIssues } from "../tv/sync";
 import { describeReuseIncident } from "./activity-reuse-incident";
-import { migrationPreviewParams, migrationPreviewSchema, previewLibraryMigration } from "../media/library-migration";
+import { migrationPlanParams, migrationPlanSchema, planLibraryMigration,
+  migrationPreviewParams, migrationPreviewSchema, previewLibraryMigration } from "../media/library-migration";
 
 const empty = z.object({}).strict();
 const id = z.number().int().positive().safe();
@@ -406,6 +407,13 @@ export function createAdminWebRouter(deps: AdminWebDependencies = {}) {
   const now = deps.now ?? Date.now;
   const fetchServers = deps.fetchPlexServers ?? fetchPlexServerDevices;
   return defineRouter({
+    migrationPlan: defineMethod({ auth: "admin", readOnly: true, summary: "Compare existing libraries against saved Podible records. Does not change libraries, files or clients.",
+      paramsSchema: migrationPlanParams, resultSchema: migrationPlanSchema,
+      handler(ctx, params) {
+        const settings = settingsForRead(ctx.repo);
+        return planLibraryMigration(settings, params, (source, ids) => ctx.repo.readMigrationCoverage(source, ids),
+          { fetcher: deps.migrationFetcher, now, label: labelSanitizer(settings) });
+      } }),
     migrationPreview: defineMethod({ auth: "admin", readOnly: true, summary: "Preview existing Radarr or Sonarr inventory without importing, acquiring or claiming files.",
       paramsSchema: migrationPreviewParams, resultSchema: migrationPreviewSchema,
       handler(ctx, params) {

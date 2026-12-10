@@ -135,6 +135,7 @@ export const appRouter = t.router({
     diagnose: procedure.input(issuesRouter.routes.diagnose.paramsSchema).output(issuesRouter.routes.diagnose.resultSchema).mutation(({ ctx, input }) => executeMethod(issuesRouter.routes.diagnose, ctx, input)),
   }),
   adminWeb: t.router({
+    migrationPlan: procedure.input(adminWebRouter.routes.migrationPlan.paramsSchema).output(adminWebRouter.routes.migrationPlan.resultSchema).query(({ ctx, input }) => executeMethod(adminWebRouter.routes.migrationPlan, ctx, input)),
     migrationPreview: procedure.input(adminWebRouter.routes.migrationPreview.paramsSchema).output(adminWebRouter.routes.migrationPreview.resultSchema).query(({ ctx, input }) => executeMethod(adminWebRouter.routes.migrationPreview, ctx, input)),
     users: procedure.input(adminWebRouter.routes.users.paramsSchema).output(adminWebRouter.routes.users.resultSchema).query(({ ctx, input }) => executeMethod(adminWebRouter.routes.users, ctx, input)),
     plexServers: procedure.input(adminWebRouter.routes.plexServers.paramsSchema).output(adminWebRouter.routes.plexServers.resultSchema).query(({ ctx, input }) => executeMethod(adminWebRouter.routes.plexServers, ctx, input)),

@@ -211,7 +211,9 @@ make them free on disk. Preserve registrations with unique required episode
 coverage. Keep any object the pack, Plex, or another retained registration
 still references. Verify retirement separately from reclaiming bytes.
 
-Keep Radarr/Sonarr migration at preview while finishing this work. Native
+The [Radarr/Sonarr migration planner](library-migration.md) is read-only until
+file staging, preserved torrent registrations (including cross-seeds), and
+rollback can be verified. Native
 movie/TV issue reports should attach to the affected title or episodes and show
 what Podible found or fixed. Prefer built-in reporting and bounded remediation
 over a Seerr integration.

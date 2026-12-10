@@ -36,7 +36,7 @@ async function verify() {
   };
   const anonymous = await browser.newContext({ ignoreHTTPSErrors: true }), readerContext = await browser.newContext({ ignoreHTTPSErrors: true });
   await readerContext.addCookies([{ name: "podible_session", value: "admin-reader-fixture", url, httpOnly: true }]);
-  for (const method of ["settings.get", "settings.update", "settings.indexers", "adminWeb.migrationPreview", "adminWeb.users", "adminWeb.ops", "adminWeb.plexServers", "adminWeb.selectPlexServer", "adminWeb.refresh", "jobs.retry", "retention.preview", "retention.evict", "transferMetrics.status", "transferMetrics.library",
+  for (const method of ["settings.get", "settings.update", "settings.indexers", "adminWeb.migrationPreview", "adminWeb.migrationPlan", "adminWeb.users", "adminWeb.ops", "adminWeb.plexServers", "adminWeb.selectPlexServer", "adminWeb.refresh", "jobs.retry", "retention.preview", "retention.evict", "transferMetrics.status", "transferMetrics.library",
     "crossSeed.startBackfill", "crossSeed.backfillLatest", "crossSeed.backfillStatus", "crossSeed.cancelBackfill"]) {
     assert.equal((await rpc(method, {}, anonymous.request)).error?.code, -32001);
     assert.equal((await rpc(method, {}, readerContext.request)).error?.code, -32003);
@@ -61,7 +61,7 @@ async function verify() {
 
   const page = await context.newPage();
   const pageErrors: string[] = [], networkErrors: string[] = [];
-  let expectedSettingsError = false, expectedRetryRejection = false, settingsPosts = 0, diagnosticsRequests = 0;
+  let expectedSettingsError = false, expectedRetryRejection = false, settingsPosts = 0, diagnosticsRequests = 0, migrationRequests = 0;
   page.on("pageerror", (error) => pageErrors.push(error.message));
   page.on("requestfailed", (request) => networkErrors.push(`${request.url()}: ${request.failure()?.errorText}`));
   page.on("response", (response) => {
@@ -72,6 +72,7 @@ async function verify() {
   page.on("request", (request) => {
     const resource = new URL(request.url());
     if (resource.pathname.includes("settings.update") && request.method() === "POST") settingsPosts++;
+    if (resource.pathname.includes("adminWeb.migrationPlan")) migrationRequests++;
     if (resource.pathname.includes("adminWeb.ops")) {
       const inputs = JSON.parse(request.postData() || resource.searchParams.get("input") || "{}");
       if (Object.values(inputs).some((value: any) => (value?.json ?? value)?.includeJobs === true) || inputs.includeJobs === true) diagnosticsRequests++;
@@ -106,13 +107,30 @@ async function verify() {
   assert.equal(await page.getByLabel("Settings JSON", { exact: true }).count(), 0);
   assert.equal(await saveSettings.isDisabled(), true);
   await openSettings("Storage");
-  const migration = page.getByRole("region", { name: "Existing library preview" });
-  assert.equal(await migration.count(), 0);
   await openSettings("Integrations");
-  await migration.getByRole("button", { name: "Preview library", exact: true }).click();
-  await migration.getByText("A library worth keeping (2025)", { exact: true }).waitFor();
-  await migration.getByText(/1 titles need a catalog identity/).waitFor();
-  assert.equal(await migration.getByRole("button", { name: /Import|Adopt|Download/ }).count(), 0, "Preview must not expose a mutation");
+  await page.getByRole("button", { name: "Plan a library migration", exact: true }).click();
+  const migration = page.getByRole("region", { name: "Scan your libraries" });
+  await migration.getByRole("checkbox", { name: /Radarr/ }).waitFor();
+  assert.equal(migrationRequests, 0, "Opening settings must not scan either source");
+  await migration.getByRole("button", { name: "Scan and review", exact: true }).click();
+  const plan = page.getByRole("region", { name: "Review migration plan" });
+  await plan.getByRole("heading", { name: "2 titles found", exact: true }).waitFor();
+  await plan.getByText("Not connected", { exact: true }).waitFor();
+  const radarr = plan.getByRole("region", { name: "Radarr", exact: true });
+  await radarr.getByText("Review titles", { exact: true }).click();
+  await radarr.getByText("A library worth keeping (2025)", { exact: true }).waitFor();
+  await radarr.getByText("No catalog ID to match", { exact: true }).waitFor();
+  await page.evaluate("scrollTo(0, 0)");
+  await page.screenshot({ path: path.join(artifacts, "admin-library-migration-plan.png"), animations: "disabled" });
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.equal(await page.evaluate("document.documentElement.scrollWidth > innerWidth"), false, "Migration plan should fit on mobile");
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await plan.getByRole("button", { name: "Review cutover checklist" }).click();
+  const checklist = page.getByRole("region", { name: "Handoff requirements" });
+  await checklist.getByRole("heading", { name: "Not ready to switch" }).waitFor();
+  await checklist.getByText("Preserve torrents and cross-seeds.", { exact: true }).waitFor();
+  assert.equal(await checklist.getByRole("button", { name: /Import|Adopt|Download|Switch/ }).count(), 0, "Preview must not expose an apply action");
+  assert.equal(migrationRequests, 1, "Review steps must not re-fetch the scan");
   const adminNavigation = page.getByRole("navigation", { name: "Administrator pages", exact: true });
   assert.equal(await adminNavigation.getByRole("link").count(), 3);
   const initial = (await rpc("settings.get")).result;
