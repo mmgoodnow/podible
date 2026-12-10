@@ -61,15 +61,31 @@ function connection(settings: AppSettings, source: Source) {
 }
 
 async function readSource(settings: AppSettings, source: Source, options: ScanOptions): Promise<InventoryRow[]> {
+  const rows = await readMigrationInventory(settings, source, source === "radarr" ? "movie" : "series",
+    z.array(upstreamRow).max(25_000), options);
+  const label = options.label ?? ((value: string) => value.replace(/https?:\/\/\S+/gi, "[redacted URL]").slice(0, 300));
+  return rows.map((row): InventoryRow => ({
+    sourceId: row.id, title: label(row.title), year: row.year && row.year > 0 ? row.year : null,
+    catalogId: externalId.safeParse(source === "radarr" ? row.tmdbId : row.tvdbId).data ?? null,
+    catalog: source === "radarr" ? "tmdb" : "tvdb", monitored: row.monitored ?? null,
+    filesReported: source === "radarr" ? row.hasFile ?? null
+      : row.statistics?.episodeFileCount === undefined ? null : row.statistics.episodeFileCount > 0,
+    episodeFiles: source === "sonarr" ? row.statistics?.episodeFileCount ?? null : null,
+  })).sort((a, b) => a.title.localeCompare(b.title) || a.sourceId - b.sourceId);
+}
+
+export async function readMigrationInventory<T>(settings: AppSettings, source: Source, resource: string,
+  schema: z.ZodType<T>, options: ScanOptions = {}): Promise<T> {
+  if (!/^(?:movie|series)(?:\/[1-9]\d*)?$|^moviefile\?movieId=[1-9]\d*$|^(?:episode|episodefile)\?seriesId=[1-9]\d*$/.test(resource))
+    throw new Error("Unsupported migration inventory resource");
   const { url, key } = connection(settings, source);
   let endpoint: URL;
   try {
     const base = new URL(url);
     if (!key.trim() || !["https:", "http:"].includes(base.protocol) || base.username || base.password || base.hash || base.search) throw new Error();
     base.pathname = base.pathname.replace(/\/+$/, "") + "/";
-    endpoint = new URL(`api/v3/${source === "radarr" ? "movie" : "series"}`, base);
+    endpoint = new URL(`api/v3/${resource}`, base);
   } catch { throw new Error(`Configure ${source === "radarr" ? "movies.shadow.radarrUrl and radarrApiKey" : "tv.sonarrUrl and sonarrApiKey"} first.`); }
-  let rows: z.infer<typeof upstreamRow>[];
   try {
     const response = await (options.fetcher ?? fetch)(endpoint, {
       method: "GET", redirect: "manual", headers: { "X-Api-Key": key }, signal: AbortSignal.timeout(30_000),
@@ -93,20 +109,11 @@ async function readSource(settings: AppSettings, source: Source, options: ScanOp
     const bytes = new Uint8Array(size);
     let position = 0;
     for (const chunk of chunks) { bytes.set(chunk, position); position += chunk.byteLength; }
-    rows = z.array(upstreamRow).max(25_000).parse(JSON.parse(new TextDecoder().decode(bytes)));
+    return schema.parse(JSON.parse(new TextDecoder().decode(bytes)));
   } catch {
     // Never include upstream payloads, paths, URLs or credentials in the API error.
     throw new Error(`${source === "radarr" ? "Radarr" : "Sonarr"} inventory could not be read. Check its connection and API key, then try again. Nothing was changed.`);
   }
-  const label = options.label ?? ((value: string) => value.replace(/https?:\/\/\S+/gi, "[redacted URL]").slice(0, 300));
-  return rows.map((row): InventoryRow => ({
-    sourceId: row.id, title: label(row.title), year: row.year && row.year > 0 ? row.year : null,
-    catalogId: externalId.safeParse(source === "radarr" ? row.tmdbId : row.tvdbId).data ?? null,
-    catalog: source === "radarr" ? "tmdb" : "tvdb", monitored: row.monitored ?? null,
-    filesReported: source === "radarr" ? row.hasFile ?? null
-      : row.statistics?.episodeFileCount === undefined ? null : row.statistics.episodeFileCount > 0,
-    episodeFiles: source === "sonarr" ? row.statistics?.episodeFileCount ?? null : null,
-  })).sort((a, b) => a.title.localeCompare(b.title) || a.sourceId - b.sourceId);
 }
 
 const reviewReason = z.enum(["missing-identity", "ambiguous-identity", "unknown-source-status", "check-files", "carry-wanted", "unmonitored"]);
@@ -117,7 +124,7 @@ export const migrationPlanParams = z.object({
 const sourcePlan = z.discriminatedUnion("state", [
   z.object({ source: migrationSourceSchema, state: z.literal("scanned"), total: count, withFiles: count,
     withRecordedMedia: count, monitored: count, wantedWithoutFiles: count, identityReview: count, unknownStatus: count,
-    fileChecks: count, reviewCount: count, review: z.array(reviewItem) }),
+    fileChecks: count, reviewCount: count, review: z.array(reviewItem), stageCandidates: z.array(inventoryItem) }),
   z.object({ source: migrationSourceSchema, state: z.enum(["not-configured", "unavailable"]), message: z.string() }),
 ]);
 export const migrationPlanSchema = z.object({
@@ -177,6 +184,7 @@ export async function planLibraryMigration(settings: AppSettings, input: z.input
     const prioritized: Map<z.infer<typeof reviewReason>, z.infer<typeof reviewItem>[]> = new Map([
       ["missing-identity", []], ["ambiguous-identity", []], ["unknown-source-status", []], ["check-files", []], ["carry-wanted", []],
     ]);
+    const stageCandidates: InventoryRow[] = [];
     for (const item of items) {
       const recorded = item.catalogId === null ? undefined : local.get(item.catalogId);
       const ambiguous = item.catalogId !== null && ((candidates.get(item.catalogId) ?? 0) > 1 || (recorded?.candidates ?? 0) > 1);
@@ -191,10 +199,11 @@ export async function planLibraryMigration(settings: AppSettings, input: z.input
         : item.monitored ? "carry-wanted" : "unmonitored";
       if (reason === "missing-identity" || reason === "ambiguous-identity") counts.identityReview++;
       if (reason !== "unmonitored") counts.reviewCount++;
+      if (reason === "check-files" && stageCandidates.length < 12) stageCandidates.push(item);
       const group = prioritized.get(reason);
       if (group && group.length < 30) group.push({ ...item, reason, recordedFiles: ambiguous || item.catalogId === null ? null : recorded?.recordedFiles ?? 0 });
     }
-    return { source, state: "scanned", ...counts, review: [...prioritized.values()].flat().slice(0, 30) };
+    return { source, state: "scanned", ...counts, stageCandidates, review: [...prioritized.values()].flat().slice(0, 30) };
   })), destinationCapacity(settings.storageRoot ?? "", options.label ?? (value => value))]);
   return { mode: "preview-only", observedAt: new Date((options.now ?? Date.now)()).toISOString(), sources: results, destination };
 }

@@ -16,6 +16,8 @@ import { tvSeerrMappingIssues } from "../tv/sync";
 import { describeReuseIncident } from "./activity-reuse-incident";
 import { migrationPlanParams, migrationPlanSchema, planLibraryMigration,
   migrationPreviewParams, migrationPreviewSchema, previewLibraryMigration } from "../media/library-migration";
+import { advanceRehearsal, prepareRehearsal, rehearsalAdvanceInput, rehearsalInput, rehearsalStatus,
+  rehearsalStatusResult } from "../media/library-rehearsal";
 
 const empty = z.object({}).strict();
 const id = z.number().int().positive().safe();
@@ -420,6 +422,16 @@ export function createAdminWebRouter(deps: AdminWebDependencies = {}) {
         const settings = settingsForRead(ctx.repo);
         return previewLibraryMigration(settings, params, { fetcher: deps.migrationFetcher, now, label: labelSanitizer(settings) });
       } }),
+    migrationRehearsal: defineMethod({ auth: "admin", readOnly: true, summary: "Read the current isolated migration rehearsal.",
+      paramsSchema: empty, resultSchema: rehearsalStatusResult, handler: ctx => rehearsalStatus(ctx.repo) }),
+    prepareMigrationRehearsal: defineMethod({ auth: "admin", readOnly: false, summary: "Record a bounded, exact single-title staging manifest.",
+      paramsSchema: rehearsalInput, resultSchema: rehearsalStatusResult,
+      handler(ctx, input) {
+        const settings = settingsForRead(ctx.repo);
+        return prepareRehearsal(ctx.repo, settings, input, { fetcher: deps.migrationFetcher, label: labelSanitizer(settings) });
+      } }),
+    advanceMigrationRehearsal: defineMethod({ auth: "admin", readOnly: false, summary: "Stage or roll back a bounded batch of rehearsal links.",
+      paramsSchema: rehearsalAdvanceInput, resultSchema: rehearsalStatusResult, handler: (ctx, input) => advanceRehearsal(ctx.repo,input) }),
     users: defineMethod({ auth: "admin", readOnly: true, summary: "Read user account metadata, never sessions or credentials.", paramsSchema: empty, resultSchema: adminWebUsersSchema,
       handler(ctx) {
         const label = labelSanitizer(settingsForRead(ctx.repo));

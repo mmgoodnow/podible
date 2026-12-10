@@ -1,15 +1,15 @@
 import { useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { MigrationPlan } from "../../src/media/library-migration";
-import { useTRPC } from "./rpc";
+import { rpc, useTRPC } from "./rpc";
 import { metricBytes } from "./transfer-metrics-model";
 import "./library-migration.css";
 
 const names = { radarr: "Radarr", sonarr: "Sonarr" } as const;
 type Source = keyof typeof names;
 type Scanned = Extract<MigrationPlan["sources"][number], { state: "scanned" }>;
-type Step = "sources" | "review" | "handoff";
-const steps = { sources: "Sources", review: "Migration plan", handoff: "Cutover checklist" } satisfies Record<Step, string>;
+type Step = "sources" | "review" | "rehearsal" | "handoff";
+const steps = { sources: "Sources", review: "Migration plan", rehearsal: "Stage a title", handoff: "Cutover checklist" } satisfies Record<Step, string>;
 const number = (n: number) => n.toLocaleString();
 const reasons = {
   "missing-identity": "No catalog ID to match",
@@ -51,6 +51,75 @@ function SourceReport({ result }: { result: MigrationPlan["sources"][number] }) 
   </section>;
 }
 
+function Rehearsal({ scanned, scanAgain }: { scanned: Scanned[]; scanAgain: () => void }) {
+  const trpc = useTRPC(), cache = useQueryClient();
+  const statusOptions = trpc.adminWeb.migrationRehearsal.queryOptions({}, { refetchOnWindowFocus: true });
+  const status = useQuery(statusOptions);
+  const [picked, select] = useState(""), [sourceRoot, setSourceRoot] = useState("");
+  const candidates = scanned.flatMap(scan => scan.stageCandidates.flatMap(item => item.catalogId === null ? [] : [{
+    source: scan.source, sourceId: item.sourceId, catalogId: item.catalogId, title: item.title, key: `${scan.source}:${item.sourceId}`,
+  }]));
+  const plan = candidates.find(item => item.key === picked);
+  const prepare = useMutation(trpc.adminWeb.prepareMigrationRehearsal.mutationOptions({
+    onSuccess: value => { cache.setQueryData(statusOptions.queryKey, value); },
+  }));
+  const advance = useMutation({
+    async mutationFn(input: { id: string; action: "stage" | "roll-back" }) {
+      for (let batch = 0; batch < 32; batch++) {
+        const value = await rpc.adminWeb.advanceMigrationRehearsal.mutate(input);
+        cache.setQueryData(statusOptions.queryKey,value);
+        if (!value.rehearsal || value.rehearsal.issue || value.rehearsal.phase === "staged" || value.rehearsal.phase === "rolled-back") break;
+      }
+    },
+  });
+  const run = status.data?.rehearsal, active = run && run.phase !== "rolled-back";
+  const busy = status.isPending || prepare.isPending || advance.isPending;
+  return <section className="migration-section" aria-label="Stage a title">
+    <div className="migration-section-heading"><h3>Rehearse with one title</h3>
+      <p>Hardlink the exact movie or episode files into an isolated directory on the same filesystem. This does not publish media, change Plex, or touch any torrent or cross-seed registration.</p></div>
+    {status.isPending && <p role="status">Checking for a saved rehearsal...</p>}
+    {status.isError && <p role="alert">Could not load the rehearsal. <button type="button" className="settings-text-button" onClick={() => void status.refetch()}>Try again</button></p>}
+    {run && <div className="migration-note" data-attention={!!run.issue || undefined}>
+      <strong>{run.title} · {run.phase === "staged" ? "Staging verified" : run.phase === "rolled-back" ? "Rehearsal rolled back"
+        : run.phase === "planned" ? "File plan saved" : run.phase === "rolling-back" ? "Rollback in progress" : "Staging in progress"}</strong>
+      <p role="status">{number(run.processed)} of {number(run.total)} files checked · {metricBytes(run.bytes)} · {names[run.source]}</p>
+      {run.issue && <p role="alert">{run.issue}</p>}
+      {run.phase === "staged" && <p>The links are staged outside the live library. Nothing was moved, copied, or published.</p>}
+      {run.phase === "rolled-back" && <p>Staged links were removed from the rehearsal area. Retained links and original files were not deleted.</p>}
+    </div>}
+    {active ? <div className="migration-actions">
+      <button className="secondary" type="button" disabled={busy} onClick={() => advance.mutate({ id: run.id, action: "roll-back" })}>
+        {run.phase === "rolling-back" ? "Continue rollback" : "Roll back rehearsal"}</button>
+      {run.phase !== "staged" && run.phase !== "rolling-back" && <button type="button" disabled={busy}
+        onClick={() => advance.mutate({ id: run.id, action: "stage" })}>{run.phase === "planned" ? "Stage files" : "Continue staging"}</button>}
+    </div> : candidates.length > 0 ? <form className="migration-section" onSubmit={event => {
+      event.preventDefault();
+      if (plan && sourceRoot.trim() && !busy && !status.isError) {
+        advance.reset();
+        prepare.mutate({ source: plan.source, sourceId: plan.sourceId, catalogId: plan.catalogId, sourceRoot: sourceRoot.trim() });
+      }
+    }}>
+      <div className="migration-rehearsal-field"><label htmlFor="migration-rehearsal-title">Title</label>
+        <select id="migration-rehearsal-title" value={picked} onChange={event => select(event.target.value)} disabled={busy}>
+          <option value="">Choose from the scan</option>
+          {candidates.map(item => <option key={item.key} value={item.key}>{item.title} ({names[item.source]})</option>)}
+        </select>
+      </div>
+      <div className="migration-rehearsal-field"><label htmlFor="migration-rehearsal-source">Approved legacy media directory</label>
+        <input id="migration-rehearsal-source" value={sourceRoot} onChange={event => setSourceRoot(event.target.value)}
+          aria-describedby="migration-rehearsal-source-help" placeholder="/media/Movies" disabled={busy} maxLength={4096} />
+        <small id="migration-rehearsal-source-help">Use the exact directory Podible can see. The selected title must be inside it, and it must be separate from the Podible root.</small>
+      </div>
+      <div className="migration-actions"><button type="submit" disabled={!plan || !sourceRoot.trim() || busy || status.isError}>
+        {prepare.isPending ? "Checking exact files..." : "Prepare file plan"}</button></div>
+    </form> : <div className="migration-actions"><p>No eligible staging candidates are loaded.</p>
+      <button type="button" className="secondary" onClick={scanAgain}>Scan sources first</button></div>}
+    {advance.isPending && <p role="status">Checking and applying small batches. You can resume from the last saved batch.</p>}
+    {prepare.error && <p role="alert">{prepare.error.message}</p>}
+    {advance.error && <p role="alert">{advance.error.message}</p>}
+  </section>;
+}
+
 export function LibraryMigration({ openIntegrations }: { openIntegrations: () => void }) {
   const trpc = useTRPC();
   const [sources, setSources] = useState<Source[]>(["radarr", "sonarr"]);
@@ -61,6 +130,7 @@ export function LibraryMigration({ openIntegrations }: { openIntegrations: () =>
   }));
   const plan = !query.isError ? query.data : undefined;
   const scanned = plan?.sources.filter((result): result is Scanned => result.state === "scanned") ?? [];
+  const total = scanned.reduce((sum,result) => sum + result.total,0);
   function go(next: Step) {
     setStep(next);
     // The step heading is in the same place, even when reviewing a long list.
@@ -78,7 +148,7 @@ export function LibraryMigration({ openIntegrations }: { openIntegrations: () =>
   return <div className="migration-workspace">
     <nav ref={nav} aria-label="Migration steps" className="migration-steps">
       {(Object.keys(steps) as Step[]).map((key, index) => <button type="button" className="secondary" key={key}
-        aria-current={step === key ? "step" : undefined} disabled={query.isFetching || (key !== "sources" && !plan)} onClick={() => go(key)}>
+        aria-current={step === key ? "step" : undefined} disabled={query.isFetching || (key === "review" && !plan)} onClick={() => go(key)}>
         <span aria-hidden="true">{index + 1}</span>{steps[key]}
       </button>)}
     </nav>
@@ -99,7 +169,7 @@ export function LibraryMigration({ openIntegrations }: { openIntegrations: () =>
         </button></div>
     </section>}
     {step === "review" && plan && <section className="migration-section" aria-label="Review migration plan">
-      <div className="migration-section-heading"><h3>{scanned.length ? `${number(scanned.reduce((sum, result) => sum + result.total, 0))} titles found` : "No source could be scanned"}</h3>
+      <div className="migration-section-heading"><h3>{scanned.length ? `${number(total)} ${total === 1 ? "title" : "titles"} found` : "No source could be scanned"}</h3>
         <p>{scanned.length < sources.length ? "This plan is incomplete. Fix any connection errors before relying on the totals."
           : "Plan to bring over everything that can be verified. Matches use catalog IDs, not titles. Files still need checking."}</p></div>
       <div className="migration-destination"><div><p className="migration-label">Destination</p>
@@ -114,8 +184,9 @@ export function LibraryMigration({ openIntegrations }: { openIntegrations: () =>
         {query.isFetching ? "Rescanning..." : "Rescan sources"}</button>
         <button type="button" disabled={query.isFetching} onClick={() => go("handoff")}>Review cutover checklist</button></div>
     </section>}
+    {step === "rehearsal" && <Rehearsal scanned={scanned} scanAgain={() => go("sources")} />}
     {step === "handoff" && <section className="migration-section" aria-label="Handoff requirements">
-      <div className="migration-section-heading"><h3>Not ready to switch</h3><p>This version prepares a preview. It cannot stage or switch the library yet.</p></div>
+      <div className="migration-section-heading"><h3>Not ready to switch</h3><p>A single-title rehearsal does not adopt media or change the live library.</p></div>
       <ol className="migration-checklist">
         <li><strong>Stage and check files.</strong> Verify exact movie versions and episode coverage, then hardlink or copy into the managed library with room for rollback.</li>
         <li><strong>Carry over monitoring and quality rules.</strong> Preserve wanted titles without starting a library-wide search.</li>
@@ -123,8 +194,9 @@ export function LibraryMigration({ openIntegrations }: { openIntegrations: () =>
         <li><strong>Switch and verify.</strong> Save a final inventory, pause the old writers, verify playback in the existing Plex sections and check seeding. Keep original paths for rollback.</li>
       </ol>
       <aside className="migration-note" data-attention><strong>Do not stop Sonarr or Radarr based on this plan.</strong>
-        <p>No operations to stage, switch, or clean up are available here.</p></aside>
-      <div className="migration-actions"><button type="button" className="secondary" onClick={() => go("review")}>Back to the plan</button></div>
+        <p>Bulk adoption, client migration, and a verified production switch are not available here.</p></aside>
+      <div className="migration-actions"><button type="button" className="secondary" onClick={() => go(plan ? "review" : "sources")}>Back to the plan</button>
+        <button type="button" onClick={() => go("rehearsal")}>Stage a title for rehearsal</button></div>
     </section>}
     {query.isError && <p role="alert">Podible could not prepare the plan. No changes were made. <button type="button" className="settings-text-button"
       disabled={query.isFetching} onClick={() => void scan()}>Try again</button></p>}

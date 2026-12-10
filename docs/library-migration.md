@@ -18,10 +18,26 @@ Reads are bounded per source at 30 seconds, 16 MiB and 25,000 records. A failed
 source is reported separately, never as an empty successful library. Nothing is
 saved, adopted, requested, downloaded or deleted.
 
+## Stage one title
+
+Scan the sources, open **Stage a title**, then select a movie or series and
+confirm the legacy media directory Podible can see. **Prepare file plan** reads
+the exact Arr file records and matches the selected catalog ID. Sonarr files
+also need unambiguous episode coordinates. Paths outside the approved root,
+symlinks, unsupported files and copies across filesystems are rejected.
+
+**Stage files** makes bounded, resumable hardlinks in a private
+`.podible-migration` directory at the configured destination. It does not
+write to the source, queue downloads, add torrents, publish media, or change
+Plex. **Roll back rehearsal** removes the staged names only after retaining a
+verified private link, so a concurrently removed legacy path can't cause data
+loss. It does not reclaim storage. Only one rehearsal can be active at a time.
+
 ## Handoff remains blocked
 
-Before the switch, the planner needs a file-level staging and rollback executor.
-Adoption must preserve exact season/episode membership, monitored and wanted
+Before the switch, the full library needs durable adoption and a verified handoff
+and rollback across Plex, request routing, and torrent jobs. Adoption must
+preserve exact season/episode membership, monitored and wanted
 intent, quality mappings, and external-versus-managed ownership. Observing a
 Radarr/Sonarr path must never grant permission to modify or delete it.
 

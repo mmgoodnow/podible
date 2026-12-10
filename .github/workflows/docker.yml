@@ -84,7 +84,7 @@ jobs:
             suites: movies movie-shadow tv unified-library notifications screen-issues
             packages: ffmpeg unzip wamerican
           - group: admin
-            suites: admin auth recovery stewardship
+            suites: admin auth recovery stewardship migration-rehearsal
             packages: openssl
     steps:
       - uses: actions/checkout@v4

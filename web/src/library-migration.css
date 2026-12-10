@@ -123,6 +123,8 @@
 .migration-rows { list-style: none; padding: 0; }
 .migration-rows > li > small { text-align: end; flex-basis: 36%; }
 .migration-checklist { padding-inline-start: 1.4rem; display: grid; gap: .7rem; }
+.migration-rehearsal-field { display: grid; gap: .35rem; font-weight: 700; }
+.migration-rehearsal-field small { font-weight: normal; color: var(--settings-secondary); }
 @media (max-width: 550px) {
   .migration-sources, .migration-destination { grid-template-columns: minmax(0,1fr); }
   .migration-rows li { display: block; }
