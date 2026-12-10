@@ -49,13 +49,15 @@ try {
   await page.getByRole("button", { name: "Load more", exact: true }).click();
   await page.locator(".book-card").nth(51).waitFor();
   await page.getByRole("searchbox").fill("Piranesi");
-  await page.getByRole("link", { name: /Piranesi Susanna Clarke/ }).waitFor();
-  await page.waitForFunction("document.querySelectorAll('.book-card').length === 1");
+  const searchResults = page.getByRole("region", { name: "Search results" });
+  const libraryMatches = searchResults.locator('a[href^="/book/"]');
+  await searchResults.getByRole("link", { name: /Piranesi Susanna Clarke/ }).waitFor();
+  assert.equal(await libraryMatches.count(), 1);
   assert.equal(requests.some((path) => path.includes("library.list")), true, "Filtering and pagination must keep using their own query keys");
   requests.length = 0;
   await page.goto(new URL("/library?media=books&q=Piranesi", origin).href);
-  await page.getByRole("link", { name: /Piranesi Susanna Clarke/ }).waitFor();
-  assert.equal(await page.locator(".book-card").count(), 1, "Filtered bootstrap was seeded with the unfiltered page");
+  await searchResults.getByRole("link", { name: /Piranesi Susanna Clarke/ }).waitFor();
+  assert.equal(await libraryMatches.count(), 1, "Filtered bootstrap was seeded with the unfiltered page");
   assert.equal(requests.filter((path) => path.includes("library.bootstrap")).length, 1);
   assert.equal(requests.some((path) => /auth.me|library.list/.test(path)), false);
 

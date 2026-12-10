@@ -45,7 +45,7 @@ export function UnifiedLibrary({ initialPage }: {
         {m === "all" ? "All" : m === "tv" ? "TV" : m === "books" ? "Books" : "Movies"}
       </button>)}
     </div>
-    {query ? <LibrarySearch query={query} media={media} /> : <LibraryBrowse initialPage={initialPage} media={media} />}
+    {query ? <LibrarySearch query={query} media={media} initialPage={initialPage} /> : <LibraryBrowse initialPage={initialPage} media={media} />}
   </>;
 }
 

@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { inferRouterOutputs } from "@trpc/server";
+import type { AppRouter } from "../../src/trpc";
 import { bookCoverSources, Failure, ResultArtwork, useAddBook, type BookCandidate } from "./books";
 import { useAcquisitionEvents } from "./acquisition-events";
 import { Link } from "./router";
@@ -48,7 +50,10 @@ function CatalogBookResult({ result }: { result: Result & { candidate: BookCandi
   </article>;
 }
 
-export function LibrarySearch({ query, media }: { query: string; media: LibraryFilter }) {
+export function LibrarySearch({ query, media, initialPage }: {
+  query: string; media: LibraryFilter;
+  initialPage?: inferRouterOutputs<AppRouter>["library"]["bootstrap"];
+}) {
   const trpc = useTRPC();
   const cache = useQueryClient();
   const search = prepareSearch(query);
@@ -68,9 +73,15 @@ export function LibrarySearch({ query, media }: { query: string; media: LibraryF
   const catalogEligible = lookup.length >= 2 && Boolean(search.words);
   const catalogReady = catalogEligible && settled === lookup;
 
-  const books = useInfiniteQuery(trpc.library.list.infiniteQueryOptions({ q: lookup, limit: bookPageSize }, {
+  const listOptions = trpc.library.list.infiniteQueryOptions({ q: lookup, limit: bookPageSize }, {
     enabled: booksShown, getNextPageParam: page => page.nextCursor, trpc: { abortOnUnmount: true },
-  }));
+  });
+  const books = useInfiniteQuery({
+    ...listOptions,
+    initialData: initialPage?.q === lookup ? {
+      pages: [initialPage.library], pageParams: [listOptions.initialPageParam],
+    } : undefined,
+  });
   const movies = useQuery(trpc.requests.list.queryOptions({}, { enabled: moviesShown }));
   const tv = useQuery(trpc.tv.requestCards.queryOptions({}, { enabled: tvShown }));
   const published = useQuery(trpc.catalog.available.queryOptions({ query: lookup, limit: 50 },
