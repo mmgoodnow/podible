@@ -68,7 +68,7 @@ export function configuredMovieServices(
       token: settings.movies.plexToken,
       sectionId: settings.movies.plexSectionId,
     }),
-    fetchMetainfo: offer => cachedMovieMetainfo(repo, offer, "acquisition"),
+    fetchMetainfo: (offer, purpose = "acquisition") => cachedMovieMetainfo(repo, offer, purpose),
     probe: probeMovie,
   };
 }

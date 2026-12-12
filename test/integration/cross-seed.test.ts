@@ -8,7 +8,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { prepareMovieStorage } from "../../src/movies/storage";
-import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
+import { MetainfoHttpError } from "../../src/movies/offers";
+import { createFixtureMovieServices, fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 import { createJobExecutionRuntime } from "../../src/worker/execution";
 import { crossSeedCommandSchema, crossSeedCommandHash } from "../../src/media/cross-seed-state";
 import { crossSeedStateKey } from "../../src/media/cross-seed-state";
@@ -91,6 +92,32 @@ async function execute(f: Awaited<ReturnType<typeof fixture>>, receipt = queueCr
     return f.repo.crossSeed.receipt(f.command.operationId)!;
   } finally { await runtime.stop(); }
 }
+
+test.each([false, true])("a proxy 429 parks reuse before one new attempt; recovered=%s", async recovered => {
+  const f = await fixture("abcdefgh", "different");
+  try {
+    const calls: number[] = [];
+    delete f.adapters.fetchMetainfo;
+    f.ctx.movieServices = createFixtureMovieServices(f.root).services;
+    f.ctx.movieServices.fetchMetainfo = async (_offer, purpose) => {
+      expect(purpose).toBe("reuse");
+      calls.push(Date.now());
+      if (calls.length === 1 || (!recovered && calls.length === 2)) throw new MetainfoHttpError(429, 150);
+      return f.metainfo;
+    };
+    const result = await execute(f, undefined, ctx => ctx, !recovered);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]! - calls[0]!).toBeGreaterThanOrEqual(140);
+    if (recovered) expect(result.outcome?.kind).toBe("skipped");
+    else {
+      expect(f.repo.activityReuseFailure(result.jobId)).toEqual({ stage: "metainfo", httpStatus: 429 });
+      f.repo.retryJob(result.jobId);
+      expect((await execute(f, result)).outcome?.kind).toBe("skipped");
+      expect(calls).toHaveLength(3);
+    }
+    expect(f.counts().adds).toBe(0);
+  } finally { await f.cleanup(); }
+});
 
 test("optimistic seed-only symlinks avoid CoW and recover a lost layout checkpoint without hashing", async () => {
   const f = await fixture("abcdefgh", "abcdefgh", "");

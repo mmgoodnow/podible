@@ -69,7 +69,7 @@ export function jobJournalReader(filename: string): JobJournalReader {
       `).get(runId);
       if (!step) return null;
       if (/^reuse:inventory:(?:torrent|files):[a-f0-9]{64}$/.test(step.name)) return { stage: "inventory" };
-      if (step.name !== "reuse:metainfo") return null;
+      if (step.name !== "reuse:metainfo" && step.name !== "reuse:metainfo:retry") return null;
       const output: { code?: unknown } | null = JSON.parse(step.output ?? "null");
       const code = typeof output?.code === "string" ? /^podible:metainfo-http:([1-5][0-9]{2})$/.exec(output.code) : null;
       if (code) return { stage: "metainfo", httpStatus: Number(code[1]) };

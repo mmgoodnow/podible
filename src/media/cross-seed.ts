@@ -10,7 +10,7 @@ import { inspectMetainfo } from "./metainfo";
 import { managedTransmission, managedTvTransmission, managedBookTransmission } from "./managed-transmission";
 import { adoptBookContent } from "../library/book-storage";
 import { finalizedCanonicalObject } from "./canonical-download";
-import { cachedMovieMetainfo } from "../movies/offers";
+import { cachedMovieMetainfo, MetainfoHttpError } from "../movies/offers";
 import { torrentFileRole } from "./content-file-role";
 import { recordIndexerTraffic } from "./indexer-traffic";
 import { releaseOfferFromResult, type ReleaseOffer } from "./release-offer";
@@ -206,8 +206,24 @@ export async function processCrossSeed(ctx: WorkerContext, job: JobRow,
     recordIndexerTraffic(ctx.repo, "reuse", "metainfo_prefiltered");
     return finish({ kind: "unsupported", reason: "Client cannot safely add this paused derived v1 layout" });
   }
-  const encoded = await durableStep(ctx, "reuse:metainfo", async () => Buffer.from(await
-    (adapters.fetchMetainfo?.(offer) ?? services?.fetchMetainfo(offer) ?? cachedMovieMetainfo(ctx.repo, offer, "reuse"))).toString("base64"));
+  const fetchMetadata = async () => Buffer.from(await
+    (adapters.fetchMetainfo?.(offer) ?? services?.fetchMetainfo(offer, "reuse") ?? cachedMovieMetainfo(ctx.repo, offer, "reuse"))).toString("base64");
+  // Keep old successful string checkpoints replayable. A proxy 429 says nothing
+  // about the underlying cause. Park this candidate without holding its lane.
+  const first = await durableStep(ctx, "reuse:metainfo", async () => {
+    try { return await fetchMetadata(); }
+    catch (error) {
+      if (!(error instanceof MetainfoHttpError) || error.status !== 429) throw error;
+      return { delay: error.retryAfterMs };
+    }
+  });
+  let encoded: string;
+  if (typeof first === "string") encoded = first;
+  else {
+    await ctx.execution.sleep("reuse:metainfo:cooldown", first.delay);
+    active();
+    encoded = await ctx.execution.run("reuse:metainfo:retry", fetchMetadata, { retry: false });
+  }
   const bytes = Buffer.from(encoded, "base64"), metadata = inspectMetainfo(bytes);
   active();
   if (ctx.repo.releaseHealth.isOfferBlocked({ ...crossSeedOffer(ctx.repo, command), infoHash: metadata.infoHash }))

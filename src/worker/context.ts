@@ -33,7 +33,7 @@ export type WorkerContext = {
   activeLocks?: Set<string>;
   execution?: {
     key: string;
-    run<T>(name: string, handler: () => T | Promise<T>, options?: { timeoutMs?: number }): Promise<T>;
+    run<T>(name: string, handler: () => T | Promise<T>, options?: { timeoutMs?: number; retry?: false }): Promise<T>;
     sleep(name: string, milliseconds: number): Promise<void>;
     armCompletion?(slot: string, source: string): void;
     clearCompletion?(slot: string): void;

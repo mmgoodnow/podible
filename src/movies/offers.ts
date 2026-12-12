@@ -1,5 +1,6 @@
 import { ProwlarrDiscovery, type DiscoveredIndexer } from "../media/prowlarr";
 import { IndexerGateway, indexerGateway, type SearchOptions } from "../media/indexer-gateway";
+import { INDEXER_RETRY_MS, parseIndexerRetryAfter } from "../media/indexer-errors";
 import { inspectMetainfo } from "../media/metainfo";
 import type { BooksRepo } from "../repo";
 import { fetchAutobrrTorrentBytes, getOrFetchCachedTorrentBytes } from "../library/torrent-cache";
@@ -8,6 +9,7 @@ import type { TrafficPurpose } from "../media/indexer-traffic";
 import type { Movie } from "./types";
 import { releaseOfferFromResult as movieOfferFromResult, type ReleaseOffer as MovieOffer } from "../media/release-offer";
 export { movieOfferFromResult, type MovieOffer };
+export type MetainfoFetcher = (offer: MovieOffer, purpose?: Exclude<TrafficPurpose, "search">) => Promise<Uint8Array>;
 export type MovieSearch = {
   offers: MovieOffer[];
   warnings: string[];
@@ -22,26 +24,17 @@ export class MovieIndexerError extends Error {
     super(message);
   }
 }
-class MetainfoHttpError extends MovieIndexerError {
+export class MetainfoHttpError extends MovieIndexerError {
   readonly code: string;
-  constructor(status: number, retryAfterMs: number) {
+  constructor(readonly status: number, retryAfterMs: number) {
     super(`Metainfo retrieval returned HTTP ${status}`, retryAfterMs,
       status === 408 || status === 425 || status === 429 || status >= 500);
     this.code = `podible:metainfo-http:${status}`;
   }
 }
 function retryDelay(value: string | null): number {
-  if (!value) return 60_000;
-  const seconds = Number(value);
-  return Math.min(
-    60 * 60_000,
-    Math.max(
-      1000,
-      Number.isFinite(seconds)
-        ? seconds * 1000
-        : Date.parse(value) - Date.now() || 60_000,
-    ),
-  );
+  const delay = parseIndexerRetryAfter(value) ?? INDEXER_RETRY_MS;
+  return Math.min(24 * 60 * 60_000, Math.max(1000, Math.ceil(delay)));
 }
 /** Books, movies and RSS use the same transport, response bounds and provider cooldowns. */
 export class MovieIndexers {

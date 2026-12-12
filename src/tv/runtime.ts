@@ -3,7 +3,7 @@ import type { AppSettings } from "../app-types";
 import type { BooksRepo } from "../repo";
 import type { TorrentClient } from "../media/torrent-client";
 import { managedTvTransmission } from "../media/managed-transmission";
-import { cachedMovieMetainfo, type MovieOffer, type MovieSearch } from "../movies/offers";
+import { cachedMovieMetainfo, type MetainfoFetcher, type MovieSearch } from "../movies/offers";
 import { probeMovie } from "../movies/probe";
 import { createTvDecider, type TvDecider } from "./agents";
 import { searchTvReleases } from "./indexers";
@@ -17,7 +17,7 @@ export type TvServices = {
   decider(entry: TvEntry): TvDecider;
   client: TorrentClient;
   library: TvLibrary;
-  fetchMetainfo(offer: MovieOffer): Promise<Uint8Array>;
+  fetchMetainfo: MetainfoFetcher;
   probe: typeof probeMovie;
   seasonCatalog?: Pick<TvCatalog, "resolve">;
   timing?: { pollMs?: number; stallMs?: number; plexAttempts?: number; plexRetryMs?: number };
@@ -29,7 +29,7 @@ export function configuredTvServices(settings: AppSettings, modelProvider: Model
       offer => cachedMovieMetainfo(repo, offer, "inspection")),
     client: managedTvTransmission(settings.tv.managedRoot),
     library: new PlexTvLibrary({ url: settings.movies.plexUrl, token: settings.movies.plexToken, sectionId: settings.tv.plexSectionId }),
-    fetchMetainfo: offer => cachedMovieMetainfo(repo, offer, "acquisition"),
+    fetchMetainfo: (offer, purpose = "acquisition") => cachedMovieMetainfo(repo, offer, purpose),
     probe: probeMovie,
   };
 }

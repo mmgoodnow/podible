@@ -42,11 +42,16 @@ export function describeReuseIncident(repo: BooksRepo, settings: AppSettings, jo
     const clean = label(offer.provider).trim();
     const provider = /^[\p{L}\p{N}][\p{L}\p{N} _().&+'!-]{0,119}$/u.test(clean) ? clean : null;
     let viaProwlarr = false;
-    try { viaProwlarr = new URL(offer.url).origin === new URL(settings.prowlarr.url).origin; } catch { /* No known proxy. */ }
+    try {
+      const url = new URL(offer.url), base = new URL(settings.prowlarr.url);
+      viaProwlarr = url.origin === base.origin && url.pathname.startsWith(base.pathname.replace(/\/+$/, "") + "/");
+    } catch { /* No known proxy. */ }
     const status = failure.httpStatus;
     const source = provider ?? "the configured indexer";
     const check = viaProwlarr ? `Check ${source} in Prowlarr and run its Test action before retrying.`
       : `Check ${source}'s status and test its configured indexer connection before retrying.`;
+    if (viaProwlarr && status === 429) return { title, href, code: "provider-cooldown",
+      detail: `Prowlarr returned HTTP 429 while fetching torrent metadata for ${source}. This can mean an expired cookie or another connection problem, not necessarily a rate limit. Test ${source} in Prowlarr, then retry.` };
     const origin = status === 429 ? " The response does not identify whether the indexer or a proxy blocked the request." : "";
     const detail = status === null ? `Podible could not fetch torrent metadata from ${source}.`
       : `Fetching torrent metadata from ${source} returned HTTP ${status}.`;

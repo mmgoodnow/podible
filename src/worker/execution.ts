@@ -251,7 +251,7 @@ export async function createJobExecutionRuntime(
         const execution: NonNullable<WorkerContext["execution"]> = {
           key: runId,
           assertActive,
-          run: async <T>(name: string, handler: () => T | Promise<T>, stepOptions?: { timeoutMs?: number }): Promise<T> => {
+          run: async <T>(name: string, handler: () => T | Promise<T>, stepOptions?: { timeoutMs?: number; retry?: false }): Promise<T> => {
             assertWorkflowBoundary();
             assertNoMutexHeld();
             if (stepOptions?.timeoutMs !== undefined && (!Number.isSafeInteger(stepOptions.timeoutMs) || stepOptions.timeoutMs <= 0))
@@ -339,7 +339,7 @@ export async function createJobExecutionRuntime(
               wakeLanes(type === "tv_reconcile" ? ["*"] : keys);
             };
             try { return await step.run<unknown>(name, {
-              retry: executionRetryPolicy(ctx.repo.getJob(input.jobId)?.max_attempts ?? 5, options.retryDelayMs),
+              retry: executionRetryPolicy(stepOptions?.retry === false ? 1 : ctx.repo.getJob(input.jobId)?.max_attempts ?? 5, options.retryDelayMs),
               handler: async ({ signal }) => {
                 reservation.entered = true;
                 signals.add(signal);

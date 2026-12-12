@@ -51,9 +51,9 @@ test("Activity identifies a reuse metainfo failure without exposing or guessing 
     };
     const legacy = await read();
     expect(legacy).toMatchObject({ title: "Sense8: cross-seeding", code: "provider-cooldown", recovery: "manual-retry" });
-    expect(legacy.detail).toContain("Fetching torrent metadata from PrivateHD returned HTTP 429.");
-    expect(legacy.detail).toContain("does not identify whether the indexer or a proxy");
-    expect(legacy.detail).toContain("Check PrivateHD in Prowlarr and run its Test action before retrying.");
+    expect(legacy.detail).toContain("Prowlarr returned HTTP 429");
+    expect(legacy.detail).toContain("expired cookie");
+    expect(legacy.detail).toContain("Test PrivateHD in Prowlarr, then retry.");
 
     const raw = "Upstream mentioned HTTP 429 https://private.invalid/?apikey=error-secret";
     journal.query("UPDATE workflow_steps SET error=? WHERE id=?").run(raw, stepId);

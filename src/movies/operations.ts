@@ -1,7 +1,7 @@
 import type { MovieCatalog } from "./catalog";
 import type { MovieFacts, MovieQualityPolicy } from "./quality";
 import type { Movie } from "./types";
-import type { MovieOffer, MovieSearch } from "./offers";
+import type { MetainfoFetcher, MovieOffer, MovieSearch } from "./offers";
 import type { TorrentClient } from "../media/torrent-client";
 import type { MovieLibrary } from "./publication";
 import type { MovieProbe } from "./probe";
@@ -46,7 +46,7 @@ export type MovieServices = {
   decider: MovieDecider;
   client: TorrentClient;
   library: MovieLibrary;
-  fetchMetainfo(offer: MovieOffer): Promise<Uint8Array>;
+  fetchMetainfo: MetainfoFetcher;
   probe(file: string): Promise<MovieProbe>;
   timing?: {
     pollMs?: number;
