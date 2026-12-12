@@ -200,12 +200,14 @@ export async function createJobExecutionRuntime(
         const completedSteps = new Set(priorSteps.filter(row => row.status === "completed" && (!row.kind || row.kind === "step")).map(row => row.name));
         const priorLaneSleeps = new Map<string, Array<{ name: string; index: number }>>();
         const priorLaneEvents = new Map<string, Array<{ name: string; index: number }>>();
+        const pendingAdmissions = new Set<string>();
         for (const row of priorSteps) {
           const match = /^podible:(lane|admission):(.+):(0|[1-9][0-9]*)$/.exec(row.name);
           if (!match) continue;
           const index = Number(match[3]);
           if (!Number.isSafeInteger(index) || index >= 200_000) throw new Error("Invalid retained resource admission wait");
           const name = match[2]!;
+          if (match[1] === "admission" && row.status === "waiting") pendingAdmissions.add(row.name);
           const waits = match[1] === "admission" ? priorLaneEvents : priorLaneSleeps;
           const history = waits.get(name) ?? [];
           history.push({ name: row.name, index }); waits.set(name, history);
@@ -248,6 +250,18 @@ export async function createJobExecutionRuntime(
         const eventMode = signalsInbox && (type === "tv_acquire" || type === "movie_acquire") &&
           (priorSteps.some(row => row.name === "media:event-mode" || row.name.startsWith("podible:admission:")) ||
             priorSteps.every(row => row.name === "job-input"));
+        // Reflow queues events by (run, channel), not by step. Parallel probes
+        // share a single waiter, then each rechecks the lock before reserving.
+        const admissionWait = async (slot: string) => {
+          await step.waitForEvent(slot, { event: "podible-admission", timeout: 30_000 });
+          assertActive();
+          signalsInbox?.clear(runId, slot);
+        };
+        // A sibling can reach a fresh wait before the original waiter replays.
+        // Consume the retained wait(s) first, including old multi-wait journals.
+        let replayWake: Promise<void[]> | undefined;
+        const replayAdmissions = () => replayWake ??= Promise.all([...pendingAdmissions].map(admissionWait));
+        let laneWake: Promise<void> | undefined;
         const execution: NonNullable<WorkerContext["execution"]> = {
           key: runId,
           assertActive,
@@ -274,9 +288,8 @@ export async function createJobExecutionRuntime(
             for (const event of retainedEvents) {
               if (++replayedSteps % 16 === 0) await yieldToIo();
               assertActive();
-              await step.waitForEvent(event.name, { event: "podible-admission" });
-              assertActive();
-              signalsInbox?.clear(runId, event.name);
+              if (pendingAdmissions.has(event.name)) await replayAdmissions();
+              else await admissionWait(event.name);
             }
             if (completedSteps.has(name)) {
               // Cached results perform no effects and must not wait for their
@@ -297,16 +310,22 @@ export async function createJobExecutionRuntime(
               new Set([...activeLocks].filter(key => laneOwners.get(key)?.owner !== token)), keys
             ) || (current !== null && jobAdmissionBlocked(ctx.repo, current));
             const targetLane = eventMode ? keys.find(key => /^(?:tv|movie)-target:\d+$/.test(key)) : undefined;
+            if (targetLane && pendingAdmissions.size && blocked()) await replayAdmissions();
             for (let wait = ((targetLane ? retainedEvents : retainedSleeps).at(-1)?.index ?? -1) + 1; blocked(); wait++) {
               // Cached durable sleeps only yield microtasks in Reflow. Let
               // filesystem completions and timers run during a long replay.
-              if (wait > 0 && wait % 16 === 0) await yieldToIo();
+              if (wait > 0 && wait % 16 === 0) {
+                await yieldToIo();
+                if (!blocked()) break;
+              }
               assertActive();
               if (targetLane && signalsInbox) {
-                const slot = `podible:admission:${name}:${wait}`;
-                signalsInbox.arm(runId, slot, "lane:" + targetLane);
-                await step.waitForEvent(slot, { event: "podible-admission" });
-                signalsInbox.clear(runId, slot);
+                if (!laneWake) {
+                  const slot = `podible:admission:${name}:${wait}`;
+                  signalsInbox.arm(runId, slot, "lane:" + targetLane);
+                  laneWake = admissionWait(slot).finally(() => { laneWake = undefined; });
+                }
+                await laneWake;
               } else await step.sleep(`podible:lane:${name}:${wait}`, 1000);
             }
             assertActive();
@@ -426,8 +445,9 @@ export async function createJobExecutionRuntime(
       }
     }
   });
-  await engine.start(300);
+  await signalsInbox?.wakeLegacyAdmissions();
   await signalsInbox?.signal("lane:", true);
+  await engine.start(300);
   if (plexSignals) configurePlex();
   const stopTorrentSignals = options.torrentCompletionDirectory && signalsInbox
     ? watchTorrentCompletions(options.torrentCompletionDirectory, (source, prefix) => signalsInbox.signal(source, prefix),
@@ -465,7 +485,6 @@ export async function createJobExecutionRuntime(
       // Fail closed on broken linkage, including terminal jobs; never recreate
       // a lost journal from domain input and accidentally replay its effects.
       ctx.repo.assertJobExecutionLinks();
-      await signalsInbox?.recoverAdmissions();
       for (const command of ctx.repo.listJobCommands()) {
         const job = ctx.repo.getJob(command.job_id);
         if (!job) {

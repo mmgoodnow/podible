@@ -9,6 +9,7 @@ import { BooksRepo } from "../../src/repo";
 import { prepareMovieStorage } from "../../src/movies/storage";
 import { publishTvVersion, tvRoots } from "../../src/tv/publication";
 import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { CompletionSignals } from "../../src/runtime/completion-signals";
 import { jobAdmissionBlocked } from "../../src/worker/locks";
 import { reconcileTv } from "../../src/tv/maintenance";
 import { createFixtureMovieServices } from "../fixtures/movie-services";
@@ -17,6 +18,73 @@ async function until(check: () => boolean | Promise<boolean>) {
   const end = Date.now() + 4000;
   while (!await check()) { if (Date.now() > end) throw new Error("Publication admission timed out"); await Bun.sleep(10); }
 }
+
+test.each(["replay", "legacy restart", "restart"])("parallel TV probes share the last admission wake: %s", async mode => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "tv-probe-wake-"));
+  const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
+  const repo = new BooksRepo(db), settings = repo.ensureSettings();
+  const user = repo.upsertUser({ provider: "local", providerUserId: "probe", username: "probe", isAdmin: true });
+  const request = repo.tv.request(user.id, { key: "tvdb:703", tvdbId: 703, tmdbId: null, title: "Parallel", aliases: [],
+    year: 2020, anime: false, relations: [], episodes: [{ key: "tvdb:70301", title: "Pilot", airDate: "2020-01-01",
+      runtimeMinutes: 24, numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: 1 }] }]
+  }, settings.movies.qualityPolicy, ["tvdb:70301"]);
+  const jobId = repo.tv.startAcquisition(request.targetId, "initial", id => repo.createJob({
+    type: "tv_acquire", payload: { acquisitionId: id }, maxAttempts: 1
+  }).id, request.requestId, request.episodeIds).acquisition.job_id!;
+  const file = path.join(root, "execution.sqlite");
+  const lane = "tv-target:" + request.targetId;
+  const activeLocks = new Set<string>();
+  const finished: number[] = [];
+  let passes = 0;
+  const start = () => createJobExecutionRuntime({ repo, activeLocks, getSettings: () => settings, onLog() {} }, file, {
+    torrentCompletionDirectory: path.join(root, "events"),
+    processJob: async ctx => {
+      if (++passes === 1) activeLocks.add(lane);
+      await Promise.all([8, 9].map(async i => {
+        // Uneven histories let one sibling reach its next wait before the other replays.
+        if (passes > 1 && i === (mode === "restart" ? 8 : 9)) await Bun.sleep(5);
+        await ctx.execution!.run("probe:" + i, () => { finished.push(i); });
+      }));
+      return "done";
+    }
+  });
+  let runtime = await start();
+  try {
+    using journal = new Database(file);
+    const signals = new CompletionSignals(journal, (id, slot) => runtime.engine.sendEvent(id, "podible-admission", slot));
+    await runtime.reconcile();
+    const runId = repo.getJobExecution(jobId)!.run_id;
+    const parked = async () => (await runtime.engine.getRunStatus(runId))?.run.status === "waiting";
+    const subscriptions = () => journal.query("SELECT slot FROM podible_completion_waits WHERE run_id=? AND source=?")
+      .all(runId, "lane:" + lane);
+    await until(parked);
+    expect(subscriptions()).toHaveLength(1);
+    if (mode === "replay") await signals.signal("lane:" + lane);
+    else {
+      await runtime.stop();
+      if (mode === "legacy restart") {
+        // The old journal could hold multiple unbounded waits without subscriptions.
+        journal.query("DELETE FROM podible_completion_waits WHERE run_id=?").run(runId);
+        journal.query("UPDATE workflow_runs SET wake_at=NULL WHERE id=?").run(runId);
+        journal.query("UPDATE workflow_steps SET output='null' WHERE run_id=? AND kind='wait'").run(runId);
+        journal.query(`INSERT INTO workflow_steps(id,run_id,name,kind,status,output,attempts,created_at,updated_at)
+          VALUES(?,?,'podible:admission:probe:9:0','wait','waiting','null',0,?,?)`)
+          .run(randomUUID(), runId, Date.now(), Date.now());
+      }
+      runtime = await start();
+    }
+    await until(async () => passes >= 2 && await parked());
+    expect(finished).toEqual([]);
+    expect(subscriptions()).toHaveLength(1);
+    activeLocks.delete(lane);
+    await signals.signal("lane:" + lane);
+    await until(() => repo.getJobStatus(jobId) === "succeeded");
+    expect(finished.sort()).toEqual([8, 9]);
+    expect(subscriptions()).toHaveLength(0);
+    expect(journal.query("SELECT 1 FROM workflow_steps WHERE run_id=? AND status='waiting'").get(runId)).toBeNull();
+    expect(journal.query("SELECT 1 FROM workflow_events WHERE run_id=? AND event_name='podible-admission'").get(runId)).toBeNull();
+  } finally { await runtime.stop(); db.close(); await fs.rm(root, { recursive: true, force: true }); }
+}, 15000);
 
 test.each([[false, false, false], [true, false, false], [false, true, false], [true, false, true]])(
   "staged TV owner takes next admission; in-flight=%s selected=%s event-driven=%s", async (inFlight, selected, eventDriven) => {
@@ -80,12 +148,16 @@ test.each([[false, false, false], [true, false, false], [false, true, false], [t
       expect(published).toBe(false); expect(afterRead).toBe(0);
       expect(runtime.diagnostics().effects.some(effect => effect.jobId === first.job_id && effect.stepName === "long-read")).toBe(true);
       if (eventDriven) {
-        // Reproduce a parked run whose wake subscription was already consumed.
+        // Simulate a lost notification and advance the persisted deadline.
         using journal = new Database(path.join(root, "execution.sqlite"));
         const runId = repo.getJobExecution(second.job_id!)!.run_id;
+        const wakeAt = (await runtime.engine.getRunStatus(runId))!.run.wakeAt;
+        expect(wakeAt).toBeGreaterThan(Date.now());
         expect(journal.query("DELETE FROM podible_completion_waits WHERE run_id=? AND source LIKE 'lane:%'").run(runId).changes).toBe(1);
-        await runtime.reconcile();
-        // The recovery event only rechecks admission; the publisher still has priority.
+        const past = Date.now() - 1;
+        journal.query("UPDATE workflow_steps SET output=? WHERE run_id=? AND kind='wait' AND status='waiting'").run(String(past), runId);
+        journal.query("UPDATE workflow_runs SET wake_at=? WHERE id=?").run(past, runId);
+        // A timeout only rechecks admission; the publisher still has priority.
         await until(() => !!journal.query("SELECT 1 FROM podible_completion_waits WHERE run_id=? AND source LIKE 'lane:%'").get(runId));
         expect(afterRead).toBe(0);
       }
