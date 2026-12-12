@@ -88,6 +88,32 @@ test("collector persists all registered movie/book reuse telemetry, sanitizes tr
   } finally { await f.close(); }
 });
 
+test("only confirmed retirement of the exact daemon record stops live sampling without losing history", async () => {
+  const f = await fixture();
+  try {
+    const old = await f.add(1), pack = await f.add(2);
+    const metrics = f.repo.transferMetrics;
+    await collectTransferMetrics(f.repo, f.adapters);
+    f.rows.shift();
+    f.advance();
+    const key = "torrent-retirement:intent:v1:" + randomUUID();
+    const intent = { clientId: old.ref.clientId, infoHash: old.ref.nativeId, phase: "retired" };
+    f.repo.setJsonState(key, { ...intent, phase: "dispatched" });
+    await collectTransferMetrics(f.repo, f.adapters);
+    expect(metrics.status({}, f.now()).stale).toBe(true);
+    f.repo.setJsonState(key, { ...intent, clientId: "other" });
+    expect(metrics.inventoryCount()).toBe(2);
+    f.repo.setJsonState(key, intent);
+    expect(metrics.inventory().map(row => row.id)).toEqual([pack.record.id]);
+    f.advance();
+    await collectTransferMetrics(f.repo, f.adapters);
+    const status = metrics.status({}, f.now());
+    expect(status.stale).toBe(false);
+    expect(status.summary).toMatchObject({ seedingTorrents: 1, seedBytes: 100, uploadedBytes: 2000 });
+    expect(status.trackers[0]).toMatchObject({ seedingTorrents: 1, uploadBytesPerSecond: 20 });
+  } finally { await f.close(); }
+});
+
 test("ownership mismatches and selected-zero byte telemetry never produce seeding metrics; snapshots age without zeroing", async () => {
   const f = await fixture();
   try {

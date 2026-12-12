@@ -41,7 +41,11 @@ export function jobAdmissionBlocked(repo: BooksRepo, job: JobRow): boolean {
   return owner !== null && owner !== acquisition.id;
 }
 
-export function jobLockKeys(repo: BooksRepo, job: JobRow): string[] {
+export function jobLockKeys(repo: BooksRepo, job: JobRow, stepName?: string): string[] {
+  // Each optimistic check already holds the registration mutex for its hash.
+  // Serialize monitors without taking the global retirement/maintenance lock.
+  if (job.type === "torrent_stewardship_collect" && stepName?.startsWith("optimistic-monitor:"))
+    return ["optimistic-monitor"];
   if (job.type === "torrent_metrics_collect") return ["torrent-metrics"];
   if (job.type === "torrent_reuse") {
     const payload = parseJson<{ operationId?: string }>(job.payload_json);

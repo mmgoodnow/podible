@@ -79,6 +79,16 @@ test.each([[false, false, false], [true, false, false], [false, true, false], [t
       await until(async () => (await runtime.engine.getRunStatus(repo.getJobExecution(second.job_id!)!.run_id))?.run.status === (eventDriven ? "waiting" : "sleeping"));
       expect(published).toBe(false); expect(afterRead).toBe(0);
       expect(runtime.diagnostics().effects.some(effect => effect.jobId === first.job_id && effect.stepName === "long-read")).toBe(true);
+      if (eventDriven) {
+        // Reproduce a parked run whose wake subscription was already consumed.
+        using journal = new Database(path.join(root, "execution.sqlite"));
+        const runId = repo.getJobExecution(second.job_id!)!.run_id;
+        expect(journal.query("DELETE FROM podible_completion_waits WHERE run_id=? AND source LIKE 'lane:%'").run(runId).changes).toBe(1);
+        await runtime.reconcile();
+        // The recovery event only rechecks admission; the publisher still has priority.
+        await until(() => !!journal.query("SELECT 1 FROM podible_completion_waits WHERE run_id=? AND source LIKE 'lane:%'").get(runId));
+        expect(afterRead).toBe(0);
+      }
       release();
     }
     await until(() => repo.getJobStatus(ownerId) === "succeeded").catch(async error => {

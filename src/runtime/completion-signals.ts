@@ -20,6 +20,19 @@ export class CompletionSignals {
     if (slot === undefined) this.db.run("DELETE FROM podible_completion_waits WHERE run_id = ?", [runId]);
     else this.db.run("DELETE FROM podible_completion_waits WHERE run_id = ? AND slot = ?", [runId, slot]);
   }
+  // A wake can be consumed by an earlier wait on the same event channel.
+  // Only nudge parked admission checks, never synthesize a media completion.
+  async recoverAdmissions() {
+    const parked = this.db.query<{ run_id: string; slot: string }, []>(`
+      SELECT r.id AS run_id, s.name AS slot FROM workflow_runs r
+      JOIN workflow_steps s ON s.run_id=r.id
+      WHERE r.status='waiting' AND r.waiting_for='podible-admission'
+        AND s.kind='wait' AND s.status='waiting' AND s.name GLOB 'podible:admission:*'
+        AND NOT EXISTS (SELECT 1 FROM podible_completion_waits w WHERE w.run_id=r.id AND w.slot=s.name)
+        AND NOT EXISTS (SELECT 1 FROM workflow_events e WHERE e.run_id=r.id AND e.event_name='podible-admission')
+    `).all();
+    for (const row of parked) await this.send(row.run_id, row.slot);
+  }
   signal(source: string, prefix = false) {
     const dispatch = this.tail.then(async () => {
       const pending = this.db.query<{ run_id: string; slot: string }, [string]>(

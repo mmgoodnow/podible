@@ -34,6 +34,37 @@ async function until(check: () => boolean | Promise<boolean>, timeoutMs = 5000) 
   }
 }
 
+test("a slow optimistic monitor allows regular jobs but excludes global cleanup", async () => {
+  const f = await fixture();
+  const monitor = f.repo.createJob({ type: "torrent_stewardship_collect" });
+  let inspecting = false, cleanupStarted = false;
+  const gate = Promise.withResolvers<void>();
+  const runtime = await createJobExecutionRuntime(f.ctx, path.join(f.root, "execution.sqlite"), {
+    processJob: async (ctx, job) => {
+      if (job.id === monitor.id) await ctx.execution!.run("optimistic-monitor:fixture", async () => {
+        inspecting = true;
+        await gate.promise;
+      });
+      if (job.type === "retention_cleanup") cleanupStarted = true;
+      return "done";
+    }
+  });
+  try {
+    await runtime.reconcile();
+    await until(() => inspecting);
+    const cleanup = f.repo.createJob({ type: "retention_cleanup" });
+    const sync = f.repo.createJob({ type: "tv_sync" });
+    await runtime.reconcile();
+    await until(() => f.repo.getJobStatus(sync.id) === "succeeded");
+    expect(cleanupStarted).toBe(false);
+    gate.resolve();
+    await until(() => f.repo.getJobStatus(cleanup.id) === "succeeded");
+  } finally {
+    gate.resolve(); await runtime.stop(); f.db.close();
+    await rm(f.root, { recursive: true, force: true });
+  }
+}, 15000);
+
 test("two independent reuse targets run while same-target work parks and a third handler waits", async () => {
   const f = await fixture();
   const queue = (targetId: number) => {

@@ -26,6 +26,14 @@ export function advanceTransferCounter(previousRaw: number | null, previousTotal
 }
 const sum = (values: (number | null)[]) => values.some(n => n === null) ? null : values.reduce<number>((a, b) => a + b!, 0);
 const trackerCacheCursor = "transfer-metrics:tracker-cache-source-cursor";
+// Retirement keeps the binding and historical counters, but the daemon no longer
+// has a record to sample. Pending or ambiguous removals still require observation.
+const liveTorrent = `NOT EXISTS (
+  SELECT 1 FROM app_state a WHERE a.key GLOB 'torrent-retirement:intent:v1:*'
+    AND json_extract(a.value_json,'$.phase')='retired'
+    AND json_extract(a.value_json,'$.clientId')=t.client_id
+    AND json_extract(a.value_json,'$.infoHash')=t.native_id
+)`;
 function safeTrackerName(name: string) {
   return name.trim() && name.length <= 100 && !/[\x00-\x1f]|:\/\//.test(name);
 }
@@ -49,9 +57,9 @@ export class TransferMetricsRepo {
   inventory(after = 0, limit = 100): MetricInventory[] {
     return this.db.query(`SELECT t.id,t.client_id,t.native_id,t.location_json,t.ownership_tag,t.root_path,t.root_token,t.offer_key,
       b.book_id,b.release_id FROM media_torrents t LEFT JOIN book_torrent_bindings b ON b.torrent_id=t.id
-      WHERE t.id>? ORDER BY t.id LIMIT ?`).all(after, limit) as MetricInventory[];
+      WHERE t.id>? AND ${liveTorrent} ORDER BY t.id LIMIT ?`).all(after, limit) as MetricInventory[];
   }
-  inventoryCount() { return (this.db.query("SELECT COUNT(*) AS n FROM media_torrents").get() as { n: number }).n; }
+  inventoryCount() { return (this.db.query(`SELECT COUNT(*) AS n FROM media_torrents t WHERE ${liveTorrent}`).get() as { n: number }).n; }
   record(id: number): MetricRecord | null {
     const row = this.db.query("SELECT snapshot_json FROM transfer_metric_records WHERE torrent_id=?").get(id) as { snapshot_json: string } | null;
     return row ? JSON.parse(row.snapshot_json) : null;
@@ -204,7 +212,7 @@ export class TransferMetricsRepo {
     const saved = this.db.query("SELECT value_json FROM app_state WHERE key='transfer-metrics:collection'").get() as { value_json: string } | null;
     const collection = saved ? JSON.parse(saved.value_json) as { at: string; since: string; unavailableReason: string | null } : null;
     const all = (this.db.query(`SELECT r.snapshot_json,t.id AS live_id,r.binding_digest,t.client_id,t.native_id,t.location_json,t.ownership_tag,
-      t.root_path,t.root_token,t.offer_key,b.book_id,b.release_id FROM transfer_metric_records r LEFT JOIN media_torrents t ON t.id=r.torrent_id
+      t.root_path,t.root_token,t.offer_key,b.book_id,b.release_id FROM transfer_metric_records r LEFT JOIN media_torrents t ON t.id=r.torrent_id AND ${liveTorrent}
       LEFT JOIN book_torrent_bindings b ON b.torrent_id=t.id`).all() as (MetricInventory & { snapshot_json: string; live_id: number | null; binding_digest: string })[]);
     const current = all.filter(row => row.live_id !== null).map(row => ({ record: JSON.parse(row.snapshot_json) as MetricRecord,
       matches: row.binding_digest === metricDigest({ id: row.live_id, client_id: row.client_id, native_id: row.native_id,

@@ -290,7 +290,7 @@ export async function createJobExecutionRuntime(
               return cached as T;
             }
             const current = ctx.repo.getJob(input.jobId);
-            const keys = [...(current ? jobLockKeys(ctx.repo, current) : []), `execution:${token}`];
+            const keys = [...(current ? jobLockKeys(ctx.repo, current, name) : []), `execution:${token}`];
             // Wait outside the handler: a durable sleep releases Reflow's run slot.
             // Reserve synchronously before entering step.run so another callback cannot race admission.
             const blocked = () => lockSetsConflict(
@@ -465,6 +465,7 @@ export async function createJobExecutionRuntime(
       // Fail closed on broken linkage, including terminal jobs; never recreate
       // a lost journal from domain input and accidentally replay its effects.
       ctx.repo.assertJobExecutionLinks();
+      await signalsInbox?.recoverAdmissions();
       for (const command of ctx.repo.listJobCommands()) {
         const job = ctx.repo.getJob(command.job_id);
         if (!job) {
