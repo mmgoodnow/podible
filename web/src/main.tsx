@@ -53,10 +53,13 @@ function App() {
     if (retiredDiagnostic) location.replace("/ops");
   }, [retiredDiagnostic]);
   const libraryRoute = route === "/" || route === "/library";
+  // Only the first document load needs a filtered bootstrap. Subsequent filters
+  // use the library query cache without restarting the session on each keypress.
+  const [initialQuery] = useState(() => libraryRoute ? new URLSearchParams(location.search).get("q") ?? "" : "");
   const trpc = useTRPC();
   const identity = useQuery(trpc.auth.me.queryOptions({}, { enabled: !libraryRoute && !retiredDiagnostic }));
   const bootstrap = useQuery(trpc.library.bootstrap.queryOptions({
-    q: new URLSearchParams(currentLocation.split("?")[1] ?? "").get("q") ?? "", limit: 48,
+    q: initialQuery, limit: 48,
   }, { enabled: libraryRoute }));
   const session = libraryRoute ? bootstrap : identity;
   if (retiredDiagnostic) return <p role="status">Opening activity...</p>;
@@ -64,15 +67,18 @@ function App() {
     return <LoginScreen key={route} mode={route.endsWith("/loading") ? "loading" : route.endsWith("/result") ? "result" : "login"} />;
   return (
     <div className="shell">
-      <header>
-        <Link href="/" className="wordmark">
-          podible<span>THE LIBRARY</span>
+      <header className="masthead">
+        <Link href="/" className="wordmark" aria-label="Podible home">
+          <svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true">
+            <rect width="32" height="32" rx="8" fill="currentColor"/>
+            <path d="M5 8Q10 6 15 10V24Q10 21 5 23ZM27 8Q22 6 17 10V24Q22 21 27 23Z" fill="var(--paper)"/>
+          </svg>podible
         </Link>
         <nav aria-label="Main navigation">
           <Link
             href="/library"
             aria-current={
-              route === "/library" || route === "/" ? "page" : undefined
+              libraryRoute ? "page" : /^\/(add|movies|tv|requests|book|series|author)(\/|$)/.test(route) ? "location" : undefined
             }
           >
             Library
@@ -80,7 +86,9 @@ function App() {
           {session.data?.user.isAdmin && <Link href="/ops" aria-current={route === "/ops" ? "page" : route.startsWith("/ops/") ? "location" : undefined}>Activity</Link>}
           {session.data?.user.isAdmin && <Link href="/settings" aria-current={route === "/settings" ? "page" : undefined}>Settings</Link>}
         </nav>
-        {session.data && <form method="post" action="/logout"><button type="submit">Sign out</button></form>}
+        {session.data && <form method="post" action="/logout"><button type="submit">Sign out
+          <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true"><path d="M9 3H3v14h6m-1-7h10m-4-4 4 4-4 4"/></svg>
+        </button></form>}
       </header>
       <main
         className={

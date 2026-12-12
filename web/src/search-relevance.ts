@@ -57,6 +57,11 @@ export function matchesSearch(query: SearchQuery, hit: SearchTitle): boolean {
   return matchRank(query, hit) > 0;
 }
 
+export function isExactTitle(query: SearchQuery, hit: SearchTitle): boolean {
+  const title = words(hit.title);
+  return Boolean(title) && (title === query.full || (title === query.words && (!query.year || query.year === hit.year)));
+}
+
 /** Compare textual evidence, not incomparable upstream search scores. */
 export function rankSearchHits<T extends SearchHit>(query: SearchQuery, hits: readonly T[], merge?: (preferred: T, duplicate: T) => T): T[] {
   const byKey = new Map<string, T>();

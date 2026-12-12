@@ -7,7 +7,7 @@ import { useAcquisitionEvents } from "./acquisition-events";
 import { Link } from "./router";
 import { useTRPC } from "./rpc";
 import { movieBadge, tvBadge } from "./screen-status";
-import { matchesSearch, prepareSearch, rankSearchHits, type SearchHit, type SearchMedia } from "./search-relevance";
+import { isExactTitle, matchesSearch, prepareSearch, rankSearchHits, type SearchHit, type SearchMedia } from "./search-relevance";
 import "./library-search.css";
 
 export type LibraryFilter = "all" | "books" | "movies" | "tv";
@@ -178,6 +178,8 @@ export function LibrarySearch({ query, media, initialPage }: {
     }
   }
   const waiting = catalogEligible && !catalogReady;
+  const exact = results[0] && isExactTitle(search, results[0]) &&
+    !results.slice(1).some(hit => isExactTitle(search, hit)) ? results[0] : null;
   return <section className="library-search-results" aria-labelledby="library-search-title">
     <div className="library-search-heading">
       <h2 id="library-search-title">Search results</h2>
@@ -189,10 +191,18 @@ export function LibrarySearch({ query, media, initialPage }: {
       </p>
     </div>
     {notices}
+    {!results.length && !waiting && !pending.length && !notices.length && <p className="muted">
+      {media !== "all" ? "Try All to search across books, movies and TV." :
+        catalogEligible ? "Try a shorter title, an author, or a different spelling." : "Type at least two characters to search catalogs."}
+    </p>}
     {results.length > 0 && <ol className="library-search-list" role="list">
-      {results.slice(0, visible).map(result => <li key={result.key}>
+      {results.slice(0, visible).map(result => <li key={result.key} className={result === exact ? "exact-title" : undefined}>
         {result.href !== undefined ? <Link className="library-search-card library-search-link" href={result.href}>
           <ResultDetails result={result} />
+          <span className="result-open" aria-hidden="true">
+            {result === exact && <span>{result.media === "tv" && !result.local ? "Choose seasons" : "View details"}</span>}
+            <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.6"><path d="m6 3 6 6-6 6"/></svg>
+          </span>
         </Link> : <CatalogBookResult result={result} />}
       </li>)}
     </ol>}

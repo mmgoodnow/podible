@@ -9,6 +9,7 @@ import type { inferRouterOutputs } from "@trpc/server";
 import type { AppRouter } from "../../src/trpc";
 import { useTRPC } from "./rpc";
 import { Link, navigate, useLocation } from "./router";
+import { BookJacket } from "./content-rail";
 import "./book-catalog.css";
 
 export type Book = inferRouterOutputs<AppRouter>["library"]["get"]["book"];
@@ -44,11 +45,7 @@ export function BookCard({ book }: { book: Book }) {
   return (
     <Link className="book-card" href={`/book/${book.id}`}>
       <div className="jacket">
-        {book.coverUrl ? (
-          <img src={book.coverUrl} alt="" loading="lazy" />
-        ) : (
-          <span>{book.title}</span>
-        )}
+        <BookJacket title={book.title} author={book.author} url={book.coverUrl} />
       </div>
       <h2>{book.title}</h2>
       <p>{book.author}</p>

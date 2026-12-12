@@ -99,6 +99,9 @@ async function checkPosterShelves(browser: Awaited<ReturnType<typeof chromium.la
     await requestRail.getByRole("link", { name: /The Next Chapter/ }).waitFor();
     assert.equal((await movieRail.boundingBox())?.y, before?.y, "Late request cards must not move published rails");
     await page.getByRole("region", { name: "Recently aired episodes", exact: true }).locator(".screen-card").nth(2).waitFor();
+    assert.ok((await movieRail.boundingBox())!.y < 600, "A short book shelf should leave room for the movie shelf on desktop");
+    const previousMovies = movieRail.getByRole("button", { name: "Scroll Newly added movies left" });
+    assert.ok(await previousMovies.isDisabled());
     assert.equal(await page.getByText(/Private unreleased/).count(), 0);
     await page.screenshot({ path: path.join(os.tmpdir(), "podible-home-rails-desktop.png"), fullPage: true, animations: "disabled" });
     await page.setViewportSize({ width: 390, height: 844 });
@@ -109,6 +112,7 @@ async function checkPosterShelves(browser: Awaited<ReturnType<typeof chromium.la
     assert.ok(await track.evaluate(el => el.scrollLeft <= 3), "Home must return to the first card (allowing track focus padding)");
     await page.keyboard.press("End");
     assert.ok(await track.evaluate(el => el.scrollLeft > 0));
+    await movieRail.locator('button[aria-label$="right"]:disabled').waitFor();
     assert.equal(await page.evaluate("document.documentElement.scrollWidth > innerWidth"), false, "Home rails overflow the mobile page");
     await page.screenshot({ path: path.join(os.tmpdir(), "podible-home-rails-mobile.png"), fullPage: true, animations: "disabled" });
     await movieRail.getByRole("link", { name: /Night Orchard/ }).click();
@@ -296,6 +300,7 @@ try {
 
   await search.fill("friends");
   await results.getByRole("status").filter({ hasText: /^4 matches$/ }).waitFor();
+  assert.equal(await results.locator(".exact-title h3").textContent(), "Friends");
   assert.equal(await results.getByRole("heading", { level: 3 }).first().textContent(), "Friends", "Exact TV title must win the mixed feed");
   for (const image of await results.locator('img[src*="openlibrary.org"]').all()) {
     await image.scrollIntoViewIfNeeded();
@@ -310,6 +315,8 @@ try {
   await page.setViewportSize({ width: 1280, height: 900 });
   const filters = page.getByRole("group", { name: "Media type" });
   await filters.getByRole("button", { name: "Books", exact: true }).click();
+  assert.equal(new URL(page.url()).searchParams.get("media"), "books");
+  assert.equal(new URL(page.url()).searchParams.get("q"), "friends");
   assert.deepEqual(await results.getByRole("heading", { level: 3 }).allTextContents(), ["How to Win Friends and Influence People", "Thomas and Friends"]);
   await filters.getByRole("button", { name: "All", exact: true }).click();
   await search.fill("friends failure");
@@ -318,9 +325,19 @@ try {
   assert.equal(await results.getByRole("heading", { level: 3 }).first().textContent(), "Friends", "One provider failure must not hide TV");
   await search.fill("not in any fixture catalog");
   await results.getByRole("status").filter({ hasText: /^No matches found\.$/ }).waitFor();
-  await search.fill("");
+  await search.press("Escape");
+  assert.equal(await search.inputValue(), "");
+  assert.equal(new URL(page.url()).searchParams.has("q"), false);
   await page.getByRole("region", { name: "Trending TV", exact: true }).waitFor();
+  await search.blur();
+  await page.keyboard.press("/");
+  assert.ok(await search.evaluate(el => el === el.ownerDocument.activeElement));
   await search.fill("Piranesi");
+  await results.getByRole("link", { name: /Piranesi Series/ }).click();
+  await page.getByRole("heading", { name: "Choose seasons" }).waitFor();
+  await page.goBack();
+  await search.waitFor();
+  assert.equal(await search.inputValue(), "Piranesi");
   await results.getByRole("link", { name: /Piranesi Series/ }).click();
   await page.getByRole("heading", { name: "Choose seasons" }).waitFor();
   const checkboxes = page.getByRole("group", { name: "Seasons", exact: true }).getByRole("checkbox");

@@ -23,9 +23,9 @@ export function ScreenCard({ title, year, posterUrl, href, media, badge, detail,
           <span className="screen-poster__title" aria-hidden="true">{title}</span>
           <span className="screen-poster__year" aria-hidden="true">{year ?? kind}</span>
         </div>}
-      {badge && <span className={`screen-badge screen-badge--${badge.tone}`}><span aria-hidden="true" />{badge.label}</span>}
     </div>
     <div className="screen-card__caption">
+      {badge && <span className={`screen-badge screen-badge--${badge.tone}`}><span aria-hidden="true" />{badge.label}</span>}
       <h3 title={title}>{title}</h3>
       <p className="screen-card__meta">{year != null && <span>{year}</span>}{source && <span>{source}</span>}</p>
       {hasProgress && <progress className="screen-card__progress" max={progress.max} value={Math.min(progress.max, Math.max(0, progress.value))}

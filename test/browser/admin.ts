@@ -99,6 +99,14 @@ async function verify() {
     assert.equal(await page.locator(selector).evaluate(element => element.ownerDocument.defaultView!.getComputedStyle(element).backgroundImage), "none");
   }
   await page.screenshot({ path: path.join(artifacts, "admin-settings-desktop.png"), animations: "disabled" });
+  const finder = sectionNav.getByRole("searchbox");
+  await finder.fill("smtp");
+  assert.deepEqual(await sectionNav.getByRole("button").allTextContents(), ["Notifications"]);
+  await finder.press("Enter");
+  await page.getByLabel("SMTP host", { exact: true }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("section"), "notifications");
+  await page.goBack();
+  await title.waitFor();
   assert.equal(await openAi.count(), 0);
   await openSettings("AI");
   assert.equal(await openAi.getAttribute("type"), "password");
@@ -429,6 +437,7 @@ async function verify() {
   await waiting.getByText("Finding audiobook editions", { exact: true }).first().waitFor();
   await active.getByText("No downloads or imports in progress.", { exact: true }).waitFor();
   await attention.getByRole("link", { name: "Fixture Import Failure", exact: true }).waitFor();
+  assert.ok((await attention.boundingBox())!.y < (await published.boundingBox())!.y);
   assert.equal(await attention.getByText("Fixture Waiting For Offers", { exact: false }).count(), 0);
   assert.equal(await attention.getByText("Fixture Automatic Retry", { exact: true }).count(), 0, "Automatic recovery is not a human-action alert");
   await page.getByText("1 request is waiting for a release or an unaired episode.", { exact: false }).waitFor();
@@ -584,8 +593,8 @@ async function verify() {
   await groups.first().locator("summary").click();
   assert.deepEqual(await groups.first().locator("strong").allTextContents(), ["Newer skipped audiobook", "Older skipped audiobook"]);
   assert.equal(await groups.last().locator("ul").isVisible(), false);
-  // The footer disappears as soon as the scroll loads the last page.
-  await page.evaluate("document.querySelector('.release-feed-more').scrollIntoView({ block: 'end' })");
+  // Opening the group can already bring the footer into view and load the last page.
+  await page.evaluate("document.querySelector('.release-feed-more')?.scrollIntoView({ block: 'end' })");
   await timeline.getByText("Fixture TV release", { exact: true }).waitFor();
   await timeline.getByRole("button", { name: "Download option", exact: true }).waitFor();
   assert.equal(await timeline.getByText("Picked audiobook release", { exact: true }).count(), 1);

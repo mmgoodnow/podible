@@ -139,14 +139,21 @@ export function OpsPage() {
     <nav className="activity-jumps" aria-label="Activity sections">
       <Link href="/ops/releases">Release feed</Link>
       <a href="#activity-library">Library</a><a href="#activity-sharing">Sharing</a><a href="#activity-work">Current work</a><a href="#activity-system">System</a>
-      {attention.length > 0 ? <a className="activity-issues" href="#activity-attention">{attention.length}{incomplete ? "+" : ""} to review</a>
-        : incomplete && <a className="activity-issues" href="#activity-work">Status incomplete</a>}
+      {incomplete && <a className="activity-issues" href="#activity-work">Status incomplete</a>}
     </nav>
+    {retryNotice !== null && <p role="status">Retry requested for {retryNotice}. Its current progress appears below.</p>}
+    {attention.length > 0 && <section className="activity-section" id="activity-attention" aria-label="Needs attention">
+      <h2>Needs attention <small>{attention.length}{incomplete ? "+" : ""}</small></h2>
+      <div className="activity-items">{attention.slice(0, 2).map(incident => <ActivityProblem key={incident.key} incident={incident} onRetried={setRetryNotice} />)}</div>
+      {attention.length > 2 && <details className="activity-disclosure">
+        <summary>Show {attention.length - 2} more</summary>
+        <div className="activity-items">{attention.slice(2).map(incident => <ActivityProblem key={incident.key} incident={incident} onRetried={setRetryNotice} />)}</div>
+      </details>}
+    </section>}
     <LibraryOverview />
     <SharingOverview metrics={sharing} />
     <section className="activity-section activity-work" id="activity-work" aria-label="Current work">
       <div className="transfer-heading"><h2>Current work</h2>{ops.data && <span className="transfer-live">Checked {date(ops.data.observedAt)}</span>}</div>
-      {retryNotice !== null && <p role="status">Retry requested for {retryNotice}. Its current progress appears below.</p>}
       {!ops.data ? ops.isError ? <p role="alert">Could not load current work. <button className="secondary" onClick={() => ops.refetch()}>Try again</button></p>
         : <p role="status">Loading current work...</p> : <>
       {ops.isRefetchError && <p className="muted">Could not refresh current work. Showing the last response.</p>}
@@ -161,10 +168,6 @@ export function OpsPage() {
         <h3>Waiting</h3>
         <div className="activity-items">{waiting.map(item => <ActivityWork key={item.work.job.id} work={item.work} downloads={item.downloads} />)}</div>
         {ops.data.summary.waiting > 0 && <p className="activity-waiting">{ops.data.summary.waiting} {ops.data.summary.waiting === 1 ? "request is" : "requests are"} waiting for a release or an unaired episode. <Link href="/library">View library</Link></p>}
-      </section>}
-      {attention.length > 0 && <section className="activity-section" id="activity-attention" aria-label="Needs attention">
-        <h3>Needs attention <small>{attention.length}</small></h3>
-        <div className="activity-items">{attention.map(incident => <ActivityProblem key={incident.key} incident={incident} onRetried={setRetryNotice} />)}</div>
       </section>}
       {ops.data.diagnostics.truncated && <p className="muted">Some work is not shown in this overview.</p>}
       {ops.data.diagnostics.warnings.length > 0 && <details className="activity-status"><summary>Some activity status is unavailable</summary>

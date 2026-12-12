@@ -1,4 +1,13 @@
-.activity-page h1 { font-size: 2rem; margin: 0; }
+.activity-page { font: .92rem/1.45 var(--ui); }
+.activity-page :is(h1,h2,h3) { font-family: var(--serif); }
+.activity-page h1 { font-size: clamp(1.95rem, 3vw, 2.35rem); margin: 0; font-weight: bold; }
+.activity-page .activity-jumps a { padding: .4rem 0; font-weight: 600; }
+.activity-page .activity-jumps a:first-child { padding: .45rem .8rem; background: var(--tint); border-radius: .5rem; }
+#activity-attention { margin-top: 1.3rem; }
+#activity-attention h2 { display: flex; align-items: center; gap: .6rem; margin: 0 0 .7rem; }
+#activity-attention h2 small { color: var(--accent); font: 600 .92rem var(--ui); }
+#activity-attention article p { font-size: .875rem; color: var(--muted); margin: .45rem 0; }
+#activity-attention article h3 a { text-decoration: underline; text-decoration-color: #acbcb2; text-underline-offset: .2em; }
 .activity-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: .9rem; }
 .activity-heading .secondary { padding: .5rem .8rem; font-size: .9rem; }
 .activity-jumps { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1.1rem; padding: .65rem 0; border-bottom: 1px solid var(--line); }

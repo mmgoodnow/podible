@@ -1,11 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAcquisitionEvents } from "./acquisition-events";
 import type { inferRouterOutputs } from "@trpc/server";
 import type { AppRouter } from "../../src/trpc";
 import { useTRPC } from "./rpc";
 import { Failure, Library } from "./books";
-import { Link, useLocation } from "./router";
+import { Link, navigate, useLocation } from "./router";
 import { ScreenCard } from "./screen-card";
 import { movieBadge, movieDetail, tvBadge, tvDetail } from "./screen-status";
 import { ContentRail, RailBook } from "./content-rail";
@@ -22,28 +22,44 @@ export function UnifiedLibrary({ initialPage }: {
   const route = useLocation();
   const params = new URLSearchParams(route.split("?")[1]);
   const initialMedia = params.get("media") as Media;
-  const [q, setQ] = useState(params.get("q") ?? "");
-  const [media, setMedia] = useState<Media>(mediaTypes.includes(initialMedia) ? initialMedia : "all");
+  const q = params.get("q") ?? "";
+  const media = mediaTypes.includes(initialMedia) ? initialMedia : "all";
+  const field = useRef<HTMLInputElement>(null);
+  function change(key: "q" | "media", value: string) {
+    if (!value || (key === "media" && value === "all")) params.delete(key);
+    else params.set(key, value);
+    navigate(location.pathname + (params.size ? "?" + params : ""), { replace: true, scroll: false });
+  }
   useEffect(() => {
-    const p = new URLSearchParams(route.split("?")[1]);
-    setQ(p.get("q") ?? "");
-    const m = p.get("media") as Media;
-    setMedia(mediaTypes.includes(m) ? m : "all");
-  }, [route]);
+    function shortcut(event: KeyboardEvent) {
+      if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented ||
+          (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]"))) return;
+      event.preventDefault();
+      field.current?.focus();
+      field.current?.select();
+    }
+    document.addEventListener("keydown", shortcut);
+    return () => document.removeEventListener("keydown", shortcut);
+  }, []);
   const query = q.trim();
   return <>
-    <div className="library-toolbar">
+    <div className="shelf-tools">
       <h1>Library</h1>
-      <label className="search">Search library and catalogs
-        <input type="search" placeholder="Books, movies or TV" value={q} maxLength={200}
-          onChange={e => setQ(e.target.value)} />
-      </label>
-      {!query && <Link className="button secondary" href="/add">Find a book</Link>}
-    </div>
-    <div className="media-filters" role="group" aria-label="Media type">
-      {mediaTypes.map(m => <button className="secondary" key={m} aria-pressed={media === m} onClick={() => setMedia(m)}>
-        {m === "all" ? "All" : m === "tv" ? "TV" : m === "books" ? "Books" : "Movies"}
-      </button>)}
+      <div className="shelf-search">
+        <svg width="20" height="20" viewBox="0 0 20 20" stroke="currentColor" fill="none" strokeWidth="1.7" aria-hidden="true"><circle cx="8.5" cy="8.5" r="6"/><path d="m13 13 5 5"/></svg>
+        <input type="search" ref={field} aria-label="Search library and catalogs" aria-keyshortcuts="/"
+          placeholder={media === "all" ? "Search books, movies and TV" : media === "tv" ? "Search TV shows" : "Search " + media}
+          value={q} maxLength={200} onChange={e => change("q", e.target.value)}
+          onKeyDown={event => { if (event.key === "Escape" && q) { event.preventDefault(); change("q", ""); } }} />
+        {q ? <button type="button" aria-label="Clear search" onClick={() => { change("q", ""); field.current?.focus(); }}>&times;</button>
+          : <kbd aria-hidden="true">/</kbd>}
+      </div>
+      <div className="media-filters" role="group" aria-label="Media type">
+        {mediaTypes.map(m => <button className="secondary" key={m} aria-pressed={media === m} onClick={() => change("media", m)}>
+          {m === "all" ? "All" : m === "tv" ? "TV" : m === "books" ? "Books" : "Movies"}
+        </button>)}
+      </div>
+      {!query && <Link className="find-book" href="/add">Find a book</Link>}
     </div>
     {query ? <LibrarySearch query={query} media={media} initialPage={initialPage} /> : <LibraryBrowse initialPage={initialPage} media={media} />}
   </>;
@@ -86,8 +102,10 @@ function LibraryBrowse({ initialPage, media }: {
   const hasRequests = pendingMovies.length > 0 || outstandingTv.length > 0;
   const loadingRequests = !hasRequests && (movies.isPending || tv.isPending);
   const movieCard = (request: MovieRequest) => <ScreenCard key={`request:movie:${request.id}`} title={request.movie.title} year={request.movie.year}
-    posterUrl={request.movie.posterUrl} href={`/movies/${request.movie.tmdbId}`} media="movie" badge={movieBadge(request)} source="Your request"
-    detail={movieDetail(request)}
+    posterUrl={request.movie.posterUrl} href={`/movies/${request.movie.tmdbId}`} media="movie" badge={movieBadge(request)} source={homeRails ? "Movie" : "Your request"}
+    detail={homeRails && request.movie.releaseDate && request.movie.releaseDate > new Date().toISOString().slice(0, 10)
+      ? "Releases " + new Date(request.movie.releaseDate).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" })
+      : homeRails ? undefined : movieDetail(request)}
     progress={!request.available && request.state === "running" && request.stage === "downloading" && request.download?.bytesDone != null && request.download.sizeBytes != null ? {
       value: request.download.bytesDone, max: request.download.sizeBytes, label: `${request.movie.title} download progress`,
     } : undefined} />;
@@ -107,7 +125,20 @@ function LibraryBrowse({ initialPage, media }: {
       {tv.isError && <Failure error={tv.error} retry={() => void tv.refetch()} />}
       {recent.isPending && <p role="status">Loading library...</p>}
       {recent.isError && <Failure error={recent.error} retry={() => void recent.refetch()} />}
-      {!!recent.data?.upcoming.length && <ContentRail title="Coming up">
+      <div className="recent-shelves">
+        {!!recent.data?.books.length && <ContentRail title="Newly added books" more={{ href: "/library?media=books", label: "All books" }}>
+          {recent.data.books.map(book => <RailBook key={book.id} book={book} />)}
+        </ContentRail>}
+        {!!recent.data?.movies.length && <ContentRail title="Newly added movies" more={{ href: "/library?media=movies", label: "All movies" }}>
+          {recent.data.movies.map(movie => <ScreenCard key={movie.tmdbId} title={movie.title} year={movie.year} posterUrl={movie.posterUrl}
+            href={`/movies/${movie.tmdbId}`} media="movie" />)}
+        </ContentRail>}
+        {!!recent.data?.tv.length && <ContentRail title="Newly added TV" more={{ href: "/library?media=tv", label: "All TV" }}>
+          {recent.data.tv.map(entry => <ScreenCard key={entry.entryId} title={entry.title} year={entry.year} posterUrl={entry.posterUrl}
+            href={`/tv/library/${entry.entryId}`} media="tv" />)}
+        </ContentRail>}
+      </div>
+      {!!recent.data?.upcoming.length && <ContentRail title="Coming up" variant="upcoming">
         {recent.data.upcoming.map(item => {
           const date = new Date(`${item.date}T00:00:00Z`).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
           const tv = item.kind === "tv";
@@ -116,17 +147,6 @@ function LibraryBrowse({ initialPage, media }: {
             badge={{ label: tv ? "Upcoming episode" : "Upcoming movie", tone: "catalog" }}
             source={tv ? item.episodeTitle : undefined} detail={tv ? `Airs ${date}` : `Catalog release ${date}`} />;
         })}
-      </ContentRail>}
-      {!!recent.data?.books.length && <ContentRail title="Newly added books" more={{ href: "/library?media=books", label: "All books" }}>
-        {recent.data.books.map(book => <RailBook key={book.id} book={book} />)}
-      </ContentRail>}
-      {!!recent.data?.movies.length && <ContentRail title="Newly added movies" more={{ href: "/library?media=movies", label: "All movies" }}>
-        {recent.data.movies.map(movie => <ScreenCard key={movie.tmdbId} title={movie.title} year={movie.year} posterUrl={movie.posterUrl}
-          href={`/movies/${movie.tmdbId}`} media="movie" badge={{ label: "Available", tone: "available" }} detail="Ready in Plex" />)}
-      </ContentRail>}
-      {!!recent.data?.tv.length && <ContentRail title="Newly added TV" more={{ href: "/library?media=tv", label: "All TV" }}>
-        {recent.data.tv.map(entry => <ScreenCard key={entry.entryId} title={entry.title} year={entry.year} posterUrl={entry.posterUrl}
-          href={`/tv/library/${entry.entryId}`} media="tv" badge={{ label: "Available", tone: "available" }} detail="Episodes ready in Plex" />)}
       </ContentRail>}
       {!!recent.data?.episodes.length && <ContentRail title="Recently aired episodes" more={{ href: "/library?media=tv", label: "All TV" }}>
         {recent.data.episodes.map(ep => <ScreenCard key={`${ep.entryId}:${ep.episodeId}`} title={ep.title} posterUrl={ep.posterUrl}

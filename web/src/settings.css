@@ -1,15 +1,17 @@
 body:has(.settings-page) { background: var(--paper); }
 
 .settings-page {
-  --settings-surface: #fffcf5;
-  --settings-tint: #edf0e3;
-  --settings-rule: #d5d9ca;
+  --settings-surface: var(--surface);
+  --settings-tint: var(--tint);
+  --settings-rule: var(--line);
   --settings-secondary: #526257;
   --settings-warn: #8d412a;
   width: min(100%, 1120px);
   margin-inline: auto;
   color: var(--ink);
+  font: .92rem/1.45 var(--ui);
 }
+.settings-page :is(h1,h2,h3) { font-family: var(--serif); }
 .settings-page .settings-intro {
   display: flex;
   align-items: center;
@@ -19,7 +21,8 @@ body:has(.settings-page) { background: var(--paper); }
 }
 .settings-page .settings-intro h1 {
   margin: 0;
-  font-size: clamp(1.5rem, 3vw, 2rem);
+  font-weight: bold;
+  font-size: clamp(1.95rem, 3vw, 2.35rem);
 }
 .settings-page .settings-intro nav {
   flex: none;
@@ -31,7 +34,7 @@ body:has(.settings-page) { background: var(--paper); }
 .settings-page .settings-intro nav a { padding-block: 0.45rem; }
 .settings-page .settings-layout {
   display: grid;
-  grid-template-columns: minmax(160px, 200px) minmax(0, 1fr);
+  grid-template-columns: minmax(180px, 220px) minmax(0, 1fr);
   align-items: start;
   gap: clamp(1rem, 3vw, 2rem);
 }
@@ -43,17 +46,16 @@ body:has(.settings-page) { background: var(--paper); }
   width: auto;
   margin: 0;
   gap: 0.3rem;
-  padding: 0.5rem 0.65rem 0.65rem;
-  border: 1px solid var(--settings-rule);
-  border-radius: 8px;
-  background: #faf8f0;
+  padding: 0;
 }
+.settings-index :is(.settings-filter,p) { grid-column: 1 / -1; margin: 0 0 .5rem; }
 .settings-page .settings-index button {
   display: flex;
   align-items: center;
   gap: 0.6rem;
   min-height: 42px;
-  padding: 0.5rem;
+  padding: 0.6rem .8rem;
+  font-weight: 500;
   border: 1px solid transparent;
   background: transparent;
   color: var(--ink);
@@ -61,8 +63,8 @@ body:has(.settings-page) { background: var(--paper); }
 }
 .settings-page .settings-index button:hover { background: var(--settings-tint); }
 .settings-page .settings-index button[aria-current] {
-  border-color: #c8d0bd;
-  background: #e3e9d7;
+  background: var(--settings-tint);
+  box-shadow: inset 3px 0 var(--ink);
   font-weight: bold;
 }
 .settings-page .settings-index-dot {
@@ -95,7 +97,7 @@ body:has(.settings-page) { background: var(--paper); }
 .settings-page .settings-group, .settings-page .settings-advanced { padding-block: 1rem; }
 .settings-page .settings-group + .settings-group,
 .settings-page .settings-advanced { border-top: 1px solid var(--settings-rule); }
-.settings-page .settings-group h3 { margin: 0 0 0.35rem; font-size: 1.08rem; }
+.settings-page .settings-group h3 { margin: 0 0 0.35rem; font-size: 1.18rem; }
 .settings-page .settings-group h4 { margin: 1.4rem 0 0.3rem; font-size: 1.04rem; }
 .settings-page .settings-note, .settings-page .settings-empty { color: var(--settings-secondary); line-height: 1.45; }
 .settings-page .settings-note { margin: 0.35rem 0 1rem; }
@@ -110,8 +112,8 @@ body:has(.settings-page) { background: var(--paper); }
 }
 .settings-page .settings-field + .settings-field { border-top: 1px solid var(--settings-rule); }
 .settings-page :is(.settings-field-copy, .settings-field-control) { display: grid; gap: 0.2rem; min-width: 0; }
-.settings-page .settings-field label { font-weight: bold; }
-.settings-page .settings-field small { color: var(--settings-secondary); line-height: 1.4; }
+.settings-page .settings-field label { font-weight: 600; }
+.settings-page .settings-field small { color: var(--settings-secondary); line-height: 1.45; font-size: .84rem; }
 .settings-page .settings-field[data-kind="check"] { grid-template-columns: minmax(0, 1fr) auto; }
 .settings-page .settings-field input[type="checkbox"] { width: 1.1rem; height: 1.1rem; margin: 0; accent-color: var(--ink); }
 .settings-page input:not([type="checkbox"]), .settings-page select, .settings-page textarea {
@@ -121,7 +123,7 @@ body:has(.settings-page) { background: var(--paper); }
   min-height: 42px;
   padding: 0.55rem 0.65rem;
   border: 1px solid #bdc6b6;
-  border-radius: 4px;
+  border-radius: 7px;
   background: #fffefa;
   color: var(--ink);
 }

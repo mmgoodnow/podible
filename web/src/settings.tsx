@@ -2,6 +2,7 @@ import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { appSettingsSchema } from "../../src/rpc/schemas";
 import { rpc, useTRPC } from "./rpc";
+import { navigate, useLocation } from "./router";
 import { LibraryMigration } from "./library-migration";
 import { applySettingsDraft, changeSetting, conflictingSettings, rebaseSettingsDraft, type SettingsDraft } from "./settings-draft";
 import { AcquisitionSettings, AiSettings, BookSettings, IndexerSettings, NotificationSettings, PlexSettings, PlexPublishingSettings,
@@ -26,6 +27,17 @@ const sections = {
 } satisfies Record<string, { title: string; description: string; roots: string[] }>;
 type Section = keyof typeof sections;
 const sectionKeys = Object.keys(sections) as Section[];
+const keywords: Record<Section, string> = {
+  books: "author title edition preference audiobook ebook",
+  ai: "api key timeout",
+  indexers: "prowlarr torznab categories api key rss",
+  acquisition: "maximum release size gib",
+  quality: "tiers resolution hd sd 4k video preferences",
+  integrations: "access server sign in token redirect owner publishing api key",
+  storage: "minimum free space directory path root cleanup",
+  migration: "import scan rehearsal rollback",
+  notifications: "smtp sender recipients alerts delivery mode dry run",
+};
 const sectionFor = (path: string): Section | undefined => {
   if (path === "agents.editionPreference") return "books";
   return sectionKeys.find(key => sections[key].roots.some(root => path === root || path.startsWith(root + ".")));
@@ -113,7 +125,13 @@ export default function Settings({ navigation }: { navigation: ReactNode }) {
   }));
   // Query observer notifications are batched; controlled inputs need the draft immediately.
   const draft = useSyncExternalStore(draftStore.subscribe, draftStore.snapshot);
-  const [section, setSection] = useState<Section>("books");
+  const requested = new URLSearchParams(useLocation().split("?")[1]).get("section");
+  const section = sectionKeys.find(key => key === requested) ?? "books";
+  const [filter, setFilter] = useState("");
+  const matches = sectionKeys.filter(key => {
+    const text = [sections[key].title, sections[key].description, keywords[key]].join(" ").toLowerCase();
+    return filter.trim().toLowerCase().split(/\s+/).every(word => text.includes(word));
+  });
   const indexers = useQuery(trpc.settings.indexers.queryOptions({}, {
     enabled: section === "indexers" && !!settings.data?.prowlarr.url,
     staleTime: 60_000, retry: false,
@@ -160,7 +178,8 @@ export default function Settings({ navigation }: { navigation: ReactNode }) {
   }, [dirty]);
 
   function openSection(next: Section) {
-    setSection(next);
+    setFilter("");
+    if (next !== section) navigate("/settings?section=" + next, { scroll: false });
     const panel = document.getElementById("settings-panel");
     if (next !== section && panel && panel.getBoundingClientRect().top < 0) panel.scrollIntoView({ block: "start" });
   }
@@ -184,7 +203,16 @@ export default function Settings({ navigation }: { navigation: ReactNode }) {
     </div>
     <div className="settings-layout">
       <nav className="settings-index" aria-label="Settings sections">
-        {sectionKeys.map(key => {
+        <input className="settings-filter" type="search" aria-label="Find a settings section" placeholder="Find a section" value={filter}
+          onChange={event => setFilter(event.target.value)}
+          onKeyDown={event => {
+            if (event.key === "Enter" && matches.length === 1 && !event.nativeEvent.isComposing) {
+              openSection(matches[0]!);
+              document.getElementById("settings-section-title")?.focus();
+            }
+          }} />
+        {!matches.length && <p role="status">No matching sections.</p>}
+        {matches.map(key => {
           const edited = Object.keys(draft).some(path => sectionFor(path) === key);
           return <button key={key} type="button" aria-current={section === key ? "true" : undefined} aria-controls="settings-panel"
             aria-description={edited ? "Unsaved changes" : undefined} onClick={() => openSection(key)}>
@@ -196,7 +224,7 @@ export default function Settings({ navigation }: { navigation: ReactNode }) {
       <div className="settings-main">
         <section className="settings-panel" id="settings-panel" aria-labelledby="settings-section-title">
           <div className="settings-panel-heading">
-            <h2 id="settings-section-title">{sections[section].title}</h2>
+            <h2 id="settings-section-title" tabIndex={-1}>{sections[section].title}</h2>
             <p>{sections[section].description}</p>
           </div>
           {settings.isPending && <p className="settings-load" role="status">Loading settings...</p>}
