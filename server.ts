@@ -1,7 +1,8 @@
 import { ensureConfigDir, booksDbPath, port } from "./src/config";
 import { openDatabase } from "./src/db";
 import { createPodibleFetchHandler } from "./src/http";
-import { pingPlexOwnerToken } from "./src/plex";
+import { decodePlexTokenExpiry, pingPlexOwnerToken } from "./src/plex";
+import { renewPlexOwnerToken } from "./src/plex-owner";
 import { BooksRepo } from "./src/repo";
 import { BackgroundWorker } from "./src/runtime/background-worker";
 import { AcquisitionEvents, acquisitionEventsPath, acquisitionTransferPath } from "./src/runtime/acquisition-events";
@@ -15,7 +16,8 @@ export async function startServer(frontend?: HTMLBundle) {
   const db = openDatabase(booksDbPath);
   let server: ReturnType<typeof Bun.serve> | undefined;
   let stopping = false;
-  let plexPingTimer: ReturnType<typeof setInterval> | undefined;
+  let plexRenewalTimer: ReturnType<typeof setInterval> | undefined;
+  const plexLifetime = new AbortController();
   let autobrrTimer: ReturnType<typeof setTimeout> | undefined;
   const autobrrLifetime = new AbortController();
   const acquisitionEvents = new AcquisitionEvents();
@@ -26,7 +28,8 @@ export async function startServer(frontend?: HTMLBundle) {
   async function shutdown(exitCode = 0): Promise<void> {
     if (stopping) return;
     stopping = true;
-    clearInterval(plexPingTimer);
+    clearInterval(plexRenewalTimer);
+    plexLifetime.abort();
     clearTimeout(autobrrTimer);
     autobrrLifetime.abort();
     acquisitionEvents.close();
@@ -54,19 +57,29 @@ export async function startServer(frontend?: HTMLBundle) {
     repo.ensureSettings();
     const current = repo.getSettings();
 
-    // Keep the Plex owner token alive; this existing asynchronous request does not run jobs.
-    async function pingPlexAndLog(): Promise<void> {
-      const settings = repo.getSettings();
-      if (!settings.auth.plex.ownerToken) return;
-      const ok = await pingPlexOwnerToken(settings);
-      console.log(`[plex] owner token ping ${ok ? "ok" : "FAILED - admin must re-link Plex"}`);
+    let lastLegacyPing = 0;
+    async function maintainPlexOwnerToken(): Promise<void> {
+      const signal = AbortSignal.any([plexLifetime.signal, AbortSignal.timeout(15_000)]);
+      try {
+        const settings = repo.getSettings();
+        const token = settings.auth.plex.ownerToken;
+        if (!token) return;
+        if (decodePlexTokenExpiry(token).expSeconds === null) {
+          if (Date.now() - lastLegacyPing < 24 * 60 * 60_000) return;
+          lastLegacyPing = Date.now();
+          const ok = await pingPlexOwnerToken(settings, signal);
+          if (!ok && !plexLifetime.signal.aborted) console.warn("[plex] legacy owner token check failed");
+          return;
+        }
+        const result = await renewPlexOwnerToken(repo, signal);
+        if (result === "renewed") console.log("[plex] owner token renewed");
+        if (result === "relink-needed") console.warn("[plex] owner token has no renewal key; sign in again as the Plex owner");
+      } catch {
+        if (!plexLifetime.signal.aborted) console.warn("[plex] owner token renewal failed; will retry");
+      }
     }
-    void pingPlexAndLog();
-    const PLEX_PING_INTERVAL_MS = 24 * 60 * 60 * 1000;
-    plexPingTimer = setInterval(
-      () => void pingPlexAndLog(),
-      PLEX_PING_INTERVAL_MS,
-    );
+    void maintainPlexOwnerToken();
+    plexRenewalTimer = setInterval(() => void maintainPlexOwnerToken(), 60 * 60_000);
 
     let autobrr: AutobrrConfig | undefined;
     try {
@@ -143,7 +156,8 @@ export async function startServer(frontend?: HTMLBundle) {
     console.log(`Home: ${localBase}/`);
     return server;
   } catch (error) {
-    clearInterval(plexPingTimer);
+    clearInterval(plexRenewalTimer);
+    plexLifetime.abort();
     clearTimeout(autobrrTimer);
     autobrrLifetime.abort();
     process.off("SIGINT", onSignal);

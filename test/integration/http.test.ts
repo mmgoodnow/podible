@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { createPublicKey, verify } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -8,12 +9,14 @@ import type { AppRouter } from "../../src/trpc";
 import { FakeBookTorrentClient, bookTorrentMetainfo } from "../mocks/book-torrent";
 import { startMockTorznab } from "../mocks/torznab";
 import { infoHashFromTorrentBytes } from "../../src/library/torrent";
+import type { PlexJwk } from "../../src/app-types";
 
 const isolatedDataDir = await mkdtemp(path.join(os.tmpdir(), "podible-http-test-data-"));
 
 const { runMigrations } = await import("../../src/db");
 const { createPodibleFetchHandler } = await import("../../src/http");
 const { BooksRepo } = await import("../../src/repo");
+const { renewPlexOwnerToken } = await import("../../src/plex-owner");
 const { hashSessionToken } = await import("../../src/auth");
 
 const TINY_PNG_BASE64 =
@@ -1476,33 +1479,62 @@ describe("podible http", () => {
     }
   });
 
-  test("denies unknown user with re-link message when owner token is expired", async () => {
-    const expiredJwt = [
+  test("re-link and device renewal restore first-time Plex sign-ins without skipping the share check", async () => {
+    const jwt = (ttlSeconds: number) => [
       Buffer.from(JSON.stringify({ alg: "EdDSA", typ: "JWT" })).toString("base64url"),
-      Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) - 3600 })).toString("base64url"),
+      Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + ttlSeconds })).toString("base64url"),
       "fake-sig",
     ].join(".");
+    const expiredJwt = jwt(-3600), linkedJwt = jwt(3600), renewedJwt = jwt(6 * 24 * 3600);
+    let ownerSigningIn = false;
+    let linkedKey: PlexJwk | undefined;
+    let linkedClient: string | null = null;
+    let sharedServer = "family-server";
+    let exchangeToken = renewedJwt;
+    let beforeRenewalResponse = () => {};
 
     const originalFetch = globalThis.fetch;
     globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
       const url = new URL(String(input));
+      if (url.origin === "https://clients.plex.tv") {
+        const headers = new Headers(init?.headers);
+        expect(headers.get("X-Plex-Client-Identifier")).toBe(linkedClient);
+        expect(headers.get("X-Plex-Token")).toBeNull();
+        if (url.pathname === "/api/v2/auth/nonce") return Response.json({ nonce: "test-nonce" });
+        if (url.pathname === "/api/v2/auth/token" && init?.method === "POST") {
+          const [header, body, signature] = (JSON.parse(String(init.body)).jwt as string).split(".");
+          expect(JSON.parse(Buffer.from(header!, "base64url").toString())).toMatchObject({ kid: linkedKey!.kid, alg: "EdDSA" });
+          expect(JSON.parse(Buffer.from(body!, "base64url").toString())).toMatchObject({ nonce: "test-nonce", iss: linkedClient, aud: "plex.tv" });
+          expect(verify(null, Buffer.from(`${header}.${body}`), createPublicKey({ format: "jwk", key: linkedKey! }), Buffer.from(signature!, "base64url"))).toBe(true);
+          beforeRenewalResponse();
+          return Response.json({ auth_token: exchangeToken });
+        }
+      }
       if (url.origin === "https://plex.tv" && url.pathname === "/api/v2/pins" && init?.method === "POST") {
+        if (ownerSigningIn) {
+          linkedKey = JSON.parse(String(init.body)).jwk;
+          linkedClient = new Headers(init.headers).get("X-Plex-Client-Identifier");
+        }
         return new Response(JSON.stringify({ id: 123, code: "PINCODE123" }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });
       }
       if (url.origin === "https://plex.tv" && url.pathname === "/api/v2/pins/123") {
-        return new Response(JSON.stringify({ id: 123, code: "PINCODE123", authToken: "new-user-token" }), {
+        return new Response(JSON.stringify({ id: 123, code: "PINCODE123", authToken: ownerSigningIn ? linkedJwt : "new-user-token" }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });
       }
       if (url.origin === "https://plex.tv" && url.pathname === "/api/v2/user") {
         return new Response(
-          JSON.stringify({ id: "brand-new-user", username: "newbie", title: "Newbie" }),
+          JSON.stringify(ownerSigningIn ? { id: "owner-user", username: "owner" } : { id: "brand-new-user", username: "newbie" }),
           { status: 200, headers: { "Content-Type": "application/json" } }
         );
+      }
+      if (url.origin === "https://plex.tv" && url.pathname === "/api/users") {
+        expect(new Headers(init?.headers).get("X-Plex-Token")).toBe(renewedJwt);
+        return new Response(`<MediaContainer><User id="brand-new-user"><Server machineIdentifier="${sharedServer}"/></User></MediaContainer>`);
       }
       throw new Error(`Unexpected external fetch in test: ${url.toString()}`);
     }) as typeof fetch;
@@ -1523,10 +1555,14 @@ describe("podible http", () => {
       repo.upsertUser({ provider: "plex", providerUserId: "owner-user", username: "owner", displayName: "Owner", isAdmin: true });
 
       const fetchHandler = createPodibleFetchHandler(repo, Date.now());
-      const start = await fetchHandler(new Request("http://app.test/login/plex/start", { method: "POST" }));
-      expect(start.status).toBe(200);
-
-      const complete = await fetchHandler(new Request("http://app.test/login/plex/complete?pinId=123"));
+      const login = async () => {
+        const start = await fetchHandler(new Request("http://app.test/login/plex/start", { method: "POST" }));
+        expect(start.status).toBe(200);
+        return fetchHandler(new Request("http://app.test/login/plex/complete?pinId=123"));
+      };
+      const signal = AbortSignal.timeout(5_000);
+      expect(await renewPlexOwnerToken(repo, signal)).toBe("relink-needed");
+      const complete = await login();
       const resultLocation = await plexResultLocation(complete, false);
       expect(complete.headers.get("set-cookie")).toBeNull();
       expect(resultLocation.searchParams.get("error")).toContain("owner token has expired");
@@ -1534,6 +1570,42 @@ describe("podible http", () => {
       expect(resultLocation.href).not.toContain("new-user-token");
       expect(repo.listUsers("plex")).toHaveLength(1); // only admin, new user not added
       expect(repo.getPlexLoginAttempt(123)).toBeNull();
+
+      ownerSigningIn = true;
+      const relink = await login();
+      await plexResultLocation(relink, true);
+      expect(repo.getSettings().auth.plex.ownerToken).toBe(linkedJwt);
+      exchangeToken = expiredJwt;
+      await expect(renewPlexOwnerToken(repo, signal)).rejects.toThrow("fresh owner token");
+      expect(repo.getSettings().auth.plex.ownerToken).toBe(linkedJwt);
+      exchangeToken = renewedJwt;
+      beforeRenewalResponse = () => {
+        const current = repo.getSettings();
+        repo.updateSettings({ ...current, feed: { ...current.feed, title: "Edited during renewal" } });
+      };
+      expect(await renewPlexOwnerToken(repo, signal)).toBe("renewed");
+      expect(repo.getSettings().auth.plex.ownerToken).toBe(renewedJwt);
+      expect(repo.getSettings().feed.title).toBe("Edited during renewal");
+      expect(await renewPlexOwnerToken(repo, signal)).toBe("not-due");
+
+      ownerSigningIn = false;
+      sharedServer = "different-server";
+      await plexResultLocation(await login(), false);
+      expect(repo.listUsers("plex")).toHaveLength(1);
+      sharedServer = "family-server";
+      await plexResultLocation(await login(), true);
+      expect(repo.listUsers("plex")).toHaveLength(2);
+      expect(repo.getSettings().auth.plex.ownerToken).toBe(renewedJwt);
+
+      ownerSigningIn = true;
+      await plexResultLocation(await login(), true);
+      beforeRenewalResponse = () => {
+        const current = repo.getSettings();
+        repo.updateSettings({ ...current, auth: { ...current.auth, plex: { ...current.auth.plex, ownerToken: expiredJwt } } });
+      };
+      expect(await renewPlexOwnerToken(repo, signal)).toBe("superseded");
+      expect(repo.getSettings().auth.plex.ownerToken).toBe(expiredJwt);
+      expect(await renewPlexOwnerToken(repo, signal)).toBe("relink-needed");
 
       db.close();
     } finally {

@@ -264,6 +264,8 @@ function assertPositiveInt(value: number): void {
   }
 }
 
+export const PLEX_OWNER_DEVICE_STATE = "plex-owner-device";
+
 export class BooksRepo {
   get notifications() { return new NotificationsRepo(this.db, this.beforeWrite); }
   get trackerAnnounces() { return new TrackerAnnounceState(this.db, this.beforeWrite); }
@@ -553,6 +555,13 @@ export class BooksRepo {
   updateSettings(next: AppSettings): AppSettings {
     return this.transaction(() => {
       assertNoPendingTorrentRetirements(this);
+      const previous = this.getJsonState<{ clientIdentifier: string }>(PLEX_OWNER_DEVICE_STATE);
+      if (previous) {
+        const current = this.readSettings()?.auth.plex;
+        if (current?.ownerToken !== next.auth.plex.ownerToken || previous.clientIdentifier !== next.auth.plex.ownerClientIdentifier) {
+          this.db.query("DELETE FROM app_state WHERE key = ?").run(PLEX_OWNER_DEVICE_STATE);
+        }
+      }
       this.db
         .query(
           "INSERT INTO settings (id, value_json) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET value_json = excluded.value_json"

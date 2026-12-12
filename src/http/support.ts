@@ -8,6 +8,7 @@ import {
 
 import { BooksRepo } from "../repo";
 import type { AppSettings, PlexJwk } from "../app-types";
+import { capturePlexOwnerCredential } from "../plex-owner";
 
 import {
   addApiKey,
@@ -117,7 +118,6 @@ async function resolvePlexLoginStatus(
     console.log(`[plex] fetched user id=${plexUser.id} username=${plexUser.username}`);
     const existingPlexUsers = repo.listUsers("plex");
     const existingPlexUser = existingPlexUsers.find((user) => user.provider_user_id === plexUser.id) ?? null;
-    const existingUsers = repo.listUsers();
     const isBootstrap = existingPlexUsers.length === 0;
     let allowed = false;
     let denialReason = "This Plex user is not allowed on this Podible instance.";
@@ -160,25 +160,11 @@ async function resolvePlexLoginStatus(
       };
     }
 
-    const hasPlexAdminUser = existingPlexUsers.some((user) => user.is_admin === 1);
-    // Refresh the stored owner token on every admin login (or during bootstrap).
-    // Plex JWTs only last ~7 days, so without this an instance silently breaks
-    // shared-user lookups a week after setup. Logging out and back in as an
-    // admin is now the documented re-link path.
-    const isBecomingAdmin = !hasPlexAdminUser || existingPlexUser?.is_admin === 1;
-    if (isBecomingAdmin) {
+    const isAdmin = existingPlexUser ? existingPlexUser.is_admin === 1 : !existingPlexUsers.some((user) => user.is_admin === 1);
+    // Keep the device identity alongside the token so this sign-in can be renewed.
+    if (isAdmin) {
       const hadOwnerToken = Boolean(settings.auth.plex.ownerToken);
-      settings = repo.updateSettings({
-        ...settings,
-        auth: {
-          ...settings.auth,
-          plex: {
-            ...settings.auth.plex,
-            ownerToken: plexToken,
-            ownerClientIdentifier: attempt.client_identifier,
-          },
-        },
-      });
+      settings = capturePlexOwnerCredential(repo, plexToken, identity);
       console.log(`[plex] ${hadOwnerToken ? "refreshed" : "captured"} owner token from user id=${plexUser.id} clientId=${attempt.client_identifier}`);
     }
 
@@ -188,7 +174,7 @@ async function resolvePlexLoginStatus(
       username: plexUser.username,
       displayName: plexUser.displayName,
       thumbUrl: plexUser.thumbUrl,
-      isAdmin: existingPlexUser ? existingPlexUser.is_admin === 1 : !hasPlexAdminUser,
+      isAdmin,
     });
     const sessionToken = createSessionToken();
     const session = repo.createSession(user.id, hashSessionToken(sessionToken));

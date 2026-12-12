@@ -142,8 +142,10 @@ export async function createPlexPin(identity: PlexClientIdentity): Promise<PlexP
   return (await response.json()) as PlexPinResponse;
 }
 
-export function signPlexDeviceJwt(identity: PlexClientIdentity): string {
-  const kid = identity.publicJwk?.kid;
+export type PlexDeviceSigner = Pick<PlexClientIdentity, "productName" | "clientIdentifier" | "privateKeyPkcs8"> & { kid: string };
+
+export function signPlexDeviceJwt(identity: PlexDeviceSigner, challenge?: { nonce: string; scope: string }): string {
+  const { kid } = identity;
   if (!kid || !identity.privateKeyPkcs8 || !identity.clientIdentifier) {
     throw new Error("Plex auth is not configured");
   }
@@ -154,6 +156,7 @@ export function signPlexDeviceJwt(identity: PlexClientIdentity): string {
     kid,
   };
   const payload = {
+    ...challenge,
     aud: "plex.tv",
     iss: identity.clientIdentifier,
     iat: now,
@@ -166,7 +169,7 @@ export function signPlexDeviceJwt(identity: PlexClientIdentity): string {
 }
 
 export async function exchangePlexPinForToken(identity: PlexClientIdentity, pinId: number): Promise<string> {
-  const deviceJwt = signPlexDeviceJwt(identity);
+  const deviceJwt = signPlexDeviceJwt({ ...identity, kid: identity.publicJwk.kid });
   const url = new URL(`https://plex.tv/api/v2/pins/${pinId}`);
   url.searchParams.set("deviceJWT", deviceJwt);
   const response = await fetch(url, {
@@ -183,6 +186,21 @@ export async function exchangePlexPinForToken(identity: PlexClientIdentity, pinI
     throw new Error("Plex PIN has not been claimed yet");
   }
   return payload.authToken;
+}
+
+export async function refreshPlexDeviceToken(identity: PlexDeviceSigner, signal: AbortSignal): Promise<string> {
+  const headers = plexHeaders(identity.productName, identity.clientIdentifier, { "Content-Type": "application/json" });
+  const base = "https://clients.plex.tv/api/v2/auth";
+  const challenge = await fetch(`${base}/nonce`, { headers, signal, redirect: "error" });
+  if (!challenge.ok) throw new Error(`Plex renewal challenge failed with ${challenge.status}`);
+  const { nonce } = await challenge.json() as { nonce?: unknown };
+  if (typeof nonce !== "string" || !nonce || nonce.length > 256) throw new Error("Plex renewal challenge missing");
+  const jwt = signPlexDeviceJwt(identity, { nonce, scope: "username" });
+  const result = await fetch(`${base}/token`, { method: "POST", headers, signal, redirect: "error", body: JSON.stringify({ jwt }) });
+  if (!result.ok) throw new Error(`Plex renewal exchange failed with ${result.status}`);
+  const { auth_token } = await result.json() as { auth_token?: unknown };
+  if (typeof auth_token !== "string" || !/^[A-Za-z0-9._-]{1,8192}$/.test(auth_token)) throw new Error("Plex renewal token missing or invalid");
+  return auth_token;
 }
 
 export async function fetchPlexUser(
@@ -234,18 +252,14 @@ export async function fetchPlexServerDevices(settings: AppSettings, plexToken = 
     .filter((device) => device.machineId && device.provides.includes("server"));
 }
 
-// Plex.tv supports `GET /api/v2/ping` as a "keep this token alive" endpoint.
-// Hitting it with a still-valid token before it expires extends the token's
-// server-side validity (similar to a session-touch). Overseerr does this once
-// daily for every user — that's how it avoids the 7-day JWT expiry trap that
-// bit us. Returns true on a successful pong; false on any failure (including
-// 401, which means the token is already past saving and an admin must re-link).
-export async function pingPlexOwnerToken(settings: AppSettings): Promise<boolean> {
+// Legacy opaque tokens may be kept active with ping; signed JWTs need renewal.
+export async function pingPlexOwnerToken(settings: AppSettings, signal?: AbortSignal): Promise<boolean> {
   const ownerToken = settings.auth.plex.ownerToken;
   if (!ownerToken) return false;
   const clientId = settings.auth.plex.ownerClientIdentifier || settingsClientIdentifier(settings);
   try {
     const response = await fetch("https://plex.tv/api/v2/ping", {
+      signal,
       headers: plexHeaders(settings.auth.plex.productName, clientId, {
         "X-Plex-Token": ownerToken,
       }),
@@ -303,8 +317,8 @@ export async function checkPlexUserAccess(settings: AppSettings, userId: string)
     }),
   });
   if (!response.ok) {
-    if (response.status === 401) {
-      throw new Error("Plex owner token was rejected (401) — an admin needs to re-link Plex");
+    if (response.status === 401 || response.status === 498) {
+      throw new Error(`Plex owner token was rejected (${response.status}) — an admin needs to re-link Plex`);
     }
     throw new Error(`Plex shared-user lookup failed with ${response.status}`);
   }
