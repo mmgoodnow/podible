@@ -816,7 +816,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     const inspectFiles = async () => {
       const result = validateTvImportPlan(await services.decider(entry).inspect({ entry, episodes, policy, offer: releaseEvidence, files,
         allowDecisions: snapshot.sourceReuse && !promotion && !reusable && attempt === 0 && !incompleteProbe &&
-          source.manifest.files.filter(file => playableTvMember(file.path)).length === 1 }), files, episodes);
+          source.manifest.files.filter(file => playableTvMember(file.path)).length === 1 }), files, episodes, entry);
       active(); repo.decision(acquisition.id, { ...intake, releaseTitle: releaseEvidence.title, provider: releaseEvidence.provider, plan: result, attempt }); return result;
     };
     const plan = snapshot.sourceReuse ? await durableStep(ctx, `${prefix}:inspect`, inspectFiles) : await inspectFiles();

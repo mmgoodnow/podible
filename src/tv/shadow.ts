@@ -164,7 +164,7 @@ export async function evaluateTvShadow(ctx: Context, job: JobRow, services = ctx
         plan = validateTvImportPlan(await durableStep(ctx, "tv-shadow:inspect", () => services.inspect({
           entry: input.entry, episodes, policy: input.policy,
           offer: { key: "tv-shadow-candidate", title: input.observation.releaseTitle, provider: "Read-only TV evidence" }, files: candidates,
-        })), candidates, episodes);
+        })), candidates, episodes, input.entry);
       } catch {
         ctx.execution?.assertActive();
         throw new Error("TV audit inspection failed or returned an invalid episode mapping; no decision was recorded");

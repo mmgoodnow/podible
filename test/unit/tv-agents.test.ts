@@ -141,11 +141,31 @@ test("inline compaction does not change the overview and paging for large TV pac
 });
 
 test("TV import validation rejects invented files, ordinal IDs, and duplicate episode assignments", () => {
-  expect(validateTvImportPlan(plan, files, [episode])).toEqual(plan);
-  expect(() => validateTvImportPlan({ ...plan, files: [{ ...plan.files[0], fileIndex: 1 }] }, files, [episode])).toThrow("unknown");
-  expect(() => validateTvImportPlan({ ...plan, files: [{ ...plan.files[0], episodeIds: [1] }] }, files, [episode])).toThrow("unknown");
-  expect(() => validateTvImportPlan({ ...plan, files: [{ ...plan.files[0], episodeIds: [12, 12] }] }, files, [episode])).toThrow("duplicate");
-  expect(validateTvImportPlan({ files: [], reason: "No complete requested episode." }, files, [episode]).files).toEqual([]);
+  const validate = (raw: unknown) => validateTvImportPlan(raw, files, [episode], entry);
+  expect(validate(plan)).toEqual(plan);
+  expect(() => validate({ ...plan, files: [{ ...plan.files[0], fileIndex: 1 }] })).toThrow("unknown");
+  expect(() => validate({ ...plan, files: [{ ...plan.files[0], episodeIds: [1] }] })).toThrow("unknown");
+  expect(() => validate({ ...plan, files: [{ ...plan.files[0], episodeIds: [12, 12] }] })).toThrow("duplicate");
+  expect(validate({ files: [], reason: "No complete requested episode." }).files).toEqual([]);
+});
+
+test("TV import excludes another season's files without rejecting valid partial packs or alternative numbering", () => {
+  const aired = (season: number, number: number) => ({ scheme: "tvdb:aired", season, episode: number, absolute: null, source: "fixture" });
+  const earlier = { ...episode, id: 8, airDate: "2019-10-31", numbering: [aired(2, 1)] };
+  const first = { ...episode, airDate: "2026-10-20", numbering: [aired(3, 1)] };
+  const second = { ...first, id: 13, numbering: [aired(3, 2)] };
+  const show = { ...entry, year: 2016, anime: false, episodes: [earlier, first, second] };
+  const different = { ...files[0]!, name: "Show.S02/Show.S02E01 (2019).mkv" };
+  const current = { ...files[0]!, index: 1, name: "Show.S03E02 (2026).mkv" };
+  const mapping = { ...plan.files[0]!, fileIndex: 1, episodeIds: [second.id] };
+  const result = validateTvImportPlan({ ...plan, files: [...plan.files, mapping] }, [different, current], [first, second], show);
+  expect(result.files).toEqual([mapping]);
+  expect(result.reason).toContain("different season");
+  expect(validateTvImportPlan(plan, [different], [first], show).files).toEqual([]);
+  const alternate = { ...first, numbering: [...first.numbering, { ...aired(2, 1), scheme: "alternate" }] };
+  expect(validateTvImportPlan(plan, [different], [alternate], show)).toEqual(plan);
+  for (const name of ["Show.S02E01.mkv", "Show.S02E01 (2016).mkv", "Show.S02E05 (2019).mkv", "Show (2019)/Show.S03E01.mkv"])
+    expect(validateTvImportPlan(plan, [{ ...different, name }], [first], show)).toEqual(plan);
 });
 
 test("pack coverage only accepts requested episode IDs backed by known playable file indexes", async () => {

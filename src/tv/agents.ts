@@ -38,21 +38,42 @@ const episodeTool = (episodes: TvEpisode[]) => tool({ name: "getRequestedEpisode
   description: "Page through target episode identities, titles, runtimes and sourced alternative numbering. Only this task's requested batch is returned.",
   parameters: z.object(pageParams), execute: async ({ offset, limit }) => evidencePage(episodes,offset,limit,tvEpisodeEvidence) });
 
+// An ordinal alone is ambiguous across providers. Only veto a mapping when
+// both the file's coordinate and its year identify another season of this work.
+function contradictsSeason(name: string, assigned: TvEpisode[], entry: TvEntry): boolean {
+  const basename = name.split(/[\\/]/).at(-1)!;
+  const markers = [...basename.matchAll(/\bS(\d{1,3})E(\d{1,4})(?!\d)/gi)];
+  const years = new Set(basename.match(/\b(?:19|20)\d{2}\b/g));
+  if (markers.length !== 1 || years.size !== 1) return false;
+  const season = Number(markers[0]![1]), episode = Number(markers[0]![2]);
+  const year = [...years][0]!;
+  if (!season || !episode || Number(year) === entry.year) return false;
+  if (assigned.some(ep => !ep.airDate || ep.airDate.startsWith(year) ||
+      !ep.numbering.some(n => n.scheme === "tvdb:aired" && n.season !== null) ||
+      ep.numbering.some(n => n.season === season) || ep.correspondences?.some(n => n.season === season))) return false;
+  return entry.episodes.some(ep => ep.airDate?.startsWith(year) &&
+    ep.numbering.some(n => n.scheme === "tvdb:aired" && n.season === season && n.episode === episode));
+}
+
 /** Validate identities independently of the model, including multi-episode files and partial packs. */
-export function validateTvImportPlan(raw: unknown, files: TvFileCandidate[], episodes: TvEpisode[]): TvImportPlan {
+export function validateTvImportPlan(raw: unknown, files: TvFileCandidate[], episodes: TvEpisode[], entry: TvEntry): TvImportPlan {
   const plan = tvImportPlanSchema.parse(raw);
-  const wanted = new Set(episodes.map((episode) => episode.id));
+  const wanted = new Map(episodes.map(episode => [episode.id, episode]));
   const assigned = new Set<number>();
   const selectedFiles = new Set<number>();
-  for (const file of plan.files) {
-    if (!files.some((candidate) => candidate.index === file.fileIndex) || selectedFiles.has(file.fileIndex))
+  const accepted = plan.files.filter(file => {
+    const candidate = files.find(item => item.index === file.fileIndex);
+    if (!candidate || selectedFiles.has(file.fileIndex))
       throw new Error("TV import plan selected an unknown or duplicate file");
     selectedFiles.add(file.fileIndex);
     for (const episode of file.episodeIds) {
       if (!wanted.has(episode) || assigned.has(episode)) throw new Error("TV import plan selected an unknown or duplicate episode");
       assigned.add(episode);
     }
-  }
+    return !contradictsSeason(candidate.name, file.episodeIds.map(id => wanted.get(id)!), entry);
+  });
+  if (accepted.length !== plan.files.length)
+    return { files: accepted, reason: "Excluded files whose episode numbers and year match a different season." };
   return plan;
 }
 
@@ -189,7 +210,7 @@ Omit previously-attempted or release-size-limit copies; optional copies can't ju
         }, decisionsFetch);
         if (decision?.kind === "selected") {
           const reason = "Decisions confirmed the independently screened single-episode file";
-          return validateTvImportPlan({ files: [{ fileIndex: screened.file.index, episodeIds: [episode.id], facts: screened.claims, reason }], reason }, input.files, input.episodes);
+          return validateTvImportPlan({ files: [{ fileIndex: screened.file.index, episodeIds: [episode.id], facts: screened.claims, reason }], reason }, input.files, input.episodes, input.entry);
         }
       }
       const fileList = tool({ name: "listFiles", description: "Page through downloaded playable filenames and sizes. These are actual probed files, not release-title guesses.",
@@ -231,7 +252,7 @@ inlineEvidence includes every requested episode and candidate: don't refetch it;
             episodes: input.episodes.slice(0,4).map(tvEpisodeEvidence), files: evidencePage(input.files,0,10,tvFileEvidence),
           }) },
         [fileList, probe, probes, episodeTool(input.episodes), assess, assessments]);
-      return validateTvImportPlan(plan, input.files, input.episodes);
+      return validateTvImportPlan(plan, input.files, input.episodes, input.entry);
     },
   };
 }
