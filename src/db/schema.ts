@@ -115,23 +115,6 @@ export interface DB {
     "seeded_at": string;
   };
 
-  "device_login_grants": {
-    "id": string;
-    "verifier_hash": string;
-    "confirmation_code": string;
-    "expires_at": string;
-    "attempts": Generated<number>;
-    "user_id": number | null;
-    "approval_hash": string | null;
-  };
-
-  "device_login_plex_access": {
-    "grant_id": string;
-    "browser_session_id": number;
-    "machine_id": string;
-    "access_token": string;
-  };
-
   "indexer_feeds": {
     "id": string;
     "provider": string;
@@ -447,12 +430,6 @@ export interface DB {
     "description": string;
     "triage_finding": string;
     "created_at": string;
-  };
-
-  "session_plex_access": {
-    "session_id": Generated<number>;
-    "machine_id": string;
-    "access_token": string;
   };
 
   "sessions": {

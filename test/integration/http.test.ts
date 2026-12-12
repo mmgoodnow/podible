@@ -295,7 +295,16 @@ describe("podible http", () => {
       });
       expect(settingsRpc.result.auth.mode).toBe("plex");
 
+      for (const method of ["auth.beginDeviceLogin", "auth.exchangeDeviceLogin", "playback.prepare", "playback.showEpisodes", "playback.close"]) {
+        const response = await rpc(fetchHandler, method, {}, 10, { cookie: userCookie });
+        expect(response.error.code).toBe(-32601);
+      }
       const removed = [
+        new Request("http://localhost/auth/device"),
+        new Request("http://localhost/auth/device", { method: "POST" }),
+        new Request("http://localhost/api/trailers/movie/1"),
+        new Request("http://localhost/api/playback/file/movie.mp4"),
+        new Request("http://localhost/api/playback/hls/1/master.m3u8"),
         new Request("http://localhost/health", { method: "GET" }),
         new Request("http://localhost/server", { method: "GET" }),
         new Request("http://localhost/settings", { method: "PUT", body: "{}" }),

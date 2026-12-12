@@ -1272,6 +1272,13 @@ export function runMigrations(db: Database): void {
   });
   apply(67, () => db.exec("ALTER TABLE device_login_grants ADD COLUMN approval_hash TEXT"));
   apply(68, () => db.exec(RELEASE_FEED_HISTORY_SQL));
+  // Only paired TV sessions had viewer credentials. Other app sessions include Kindling.
+  apply(69, () => db.exec(`
+    DELETE FROM sessions WHERE kind='app' AND id IN (SELECT session_id FROM session_plex_access);
+    DROP TABLE session_plex_access;
+    DROP TABLE device_login_plex_access;
+    DROP TABLE device_login_grants;
+  `));
 }
 
 /** Only called after all old rows have a verified, durable journal copy. */
