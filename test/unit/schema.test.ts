@@ -61,6 +61,16 @@ describe("schema migrations", () => {
       CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
       CREATE TABLE settings (id INTEGER PRIMARY KEY, value_json TEXT NOT NULL);
       CREATE TABLE app_state (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE users (id INTEGER PRIMARY KEY);
+      CREATE TABLE sessions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('browser', 'app')) DEFAULT 'browser',
+        token_hash TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL
+      );
       CREATE TABLE manifestations (id INTEGER PRIMARY KEY);
       CREATE TABLE assets (id INTEGER PRIMARY KEY);
       CREATE TABLE asset_files (id INTEGER PRIMARY KEY);

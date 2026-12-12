@@ -107,7 +107,7 @@ try {
     assert.equal(layout.mainTop, 0);
     assert.equal(layout.mainMargin, "0px");
     assert.ok(layout.rootHeight >= layout.viewport);
-    assert.ok(layout.bodyBackground.includes("radial-gradient"), "Existing body atmosphere was removed");
+    assert.equal(layout.bodyBackground, "none", "Sign-in should use the flat page background");
     assert.equal(layout.rootBackground, "rgba(0, 0, 0, 0)");
     assert.equal(layout.overflow, false);
   };
