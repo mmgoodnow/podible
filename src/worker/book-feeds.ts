@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
-import { z } from "zod";
+import { feedBatch } from "../media/feed-identity";
+import { matchFeedTargets } from "./feed-matching";
 import type { JobRow, MediaType } from "../app-types";
 import type { BooksRepo } from "../repo";
 import {
+  bookIdentity,
   createBookFeedMatcher,
   type BookFeedMatcher,
   type BookFeedTarget,
@@ -10,12 +12,6 @@ import {
 import type { TorznabResult } from "../library/torznab";
 import { durableStep, type WorkerContext } from "./context";
 import { bookAutomaticUpgradeAllowed } from "../library/quality-state";
-
-const payloadSchema = z
-  .object({
-    releaseIds: z.array(z.number().int().positive()).min(1).max(100),
-  })
-  .strict();
 
 export type BookFeedContext = WorkerContext & {
   bookFeedMatcher?: BookFeedMatcher;
@@ -116,16 +112,17 @@ export async function matchBookFeed(
   ctx: BookFeedContext,
   job: JobRow,
 ): Promise<"done"> {
-  const { releaseIds } = payloadSchema.parse(
+  const { releaseIds, shareIdentity } = feedBatch.parse(
     JSON.parse(job.payload_json ?? "{}"),
   );
   const entries = ctx.repo.releaseInbox.entries(releaseIds);
   if (entries.length !== new Set(releaseIds).size)
     throw new Error("Book RSS inbox entries are missing");
-  if (entries.some((entry) => entry.result.mediaType === "movie"))
+  if (entries.some(({ result }) => result.mediaType !== "audio" && result.mediaType !== "ebook"))
     throw new Error("Not a book feed batch");
   const releases = entries.map((entry) => entry.result as TorznabResult);
   const media = new Set(releases.map((release) => release.mediaType));
+  if (shareIdentity && media.size !== 1) throw new Error("Mixed book identity batch");
   const targets = await durableStep(ctx, "book-rss:targets", () =>
     ctx.repo.listAllBooks().flatMap((book) =>
       [...media].flatMap((kind): BookFeedTarget[] =>
@@ -145,42 +142,13 @@ export async function matchBookFeed(
       ),
     ),
   );
-  if (!targets.length) return "done";
-  const matcher =
-    ctx.bookFeedMatcher ??
-    createBookFeedMatcher(ctx.getSettings(), ctx.modelProvider);
-  const matches = [] as Awaited<ReturnType<BookFeedMatcher>>;
-  for (let start = 0; start < targets.length; start += 100) {
-    matches.push(
-      ...(await durableStep(ctx, "book-rss:match:" + start, () =>
-        matcher({ targets: targets.slice(start, start + 100), releases }),
-      )),
-    );
-  }
+  const matches = await matchFeedTargets(ctx, {
+    jobId: job.id, shareIdentity, step: "book-rss:match:", entries, targets, adapter: bookIdentity,
+    match: batch => (ctx.bookFeedMatcher ?? createBookFeedMatcher(ctx.getSettings(), ctx.modelProvider))({
+      targets: batch, releases,
+    }),
+  });
   const key = (bookId: number, kind: MediaType) => bookId + ":" + kind;
-  const allowed = new Set(
-    targets.map((target) => key(target.bookId, target.media)),
-  );
-  for (const match of matches) {
-    if (
-      !allowed.has(key(match.bookId, match.media)) ||
-      !match.releaseIndexes.length ||
-      match.releaseIndexes.some(
-        (index) => !Number.isInteger(index) || !entries[index],
-      ) ||
-      typeof match.reason !== "string" ||
-      !match.reason.trim()
-    )
-      throw new Error(
-        "Book RSS matcher returned an unknown target/release or missing evidence",
-      );
-    if (
-      match.releaseIndexes.some(
-        (index) => releases[index].mediaType !== match.media,
-      )
-    )
-      throw new Error("Book RSS matcher crossed media types");
-  }
   let pending = [
     ...new Map(
       matches.map((match) => [key(match.bookId, match.media), match]),

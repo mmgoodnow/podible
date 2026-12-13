@@ -5,6 +5,7 @@ import type { AppSettings } from "../app-types";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import { meterAgentProvider } from "../agent-usage";
 import { feedEvidenceTable } from "../media/agent-tables";
+import type { IdentityAdapter } from "../media/feed-identity";
 import { inspectMetainfo, METAINFO_INSPECTION_FAILED } from "../media/metainfo";
 import { createCrossSeedabilityTool, matchingIndexesSchema, matchingSelectionOffers, releaseSelectionInstructions } from "../media/release-selection";
 import { movieFactsSchema, evaluateMovieQuality } from "./quality";
@@ -239,10 +240,24 @@ Identity must be supported by the release and file evidence. Do not claim certai
   };
 }
 
+type MovieFeedTarget = { targetId: number; movie: Movie };
+type MovieFeedMatch = { targetId: number; releaseIndexes: number[]; reason: string };
 export type MovieFeedMatcher = (input: {
-  targets: { targetId: number; movie: Movie }[];
+  targets: MovieFeedTarget[];
   offers: MovieOffer[];
-}) => Promise<{ targetId: number; releaseIndexes: number[]; reason: string }[]>;
+}) => Promise<MovieFeedMatch[]>;
+
+export const filmIdentity = {
+  reference: ({ targetId }) => ({ media: "movie", id: targetId }),
+  fields: ({ movie }) => ({
+    title: modelEvidenceText(movie.title),
+    originalTitle: modelEvidenceText(movie.originalTitle),
+    year: movie.year,
+    tmdbId: movie.tmdbId,
+    imdbId: movie.imdbId?.slice(0, 80) ?? null,
+  }),
+  restore: ({ targetId }, releaseIndexes) => ({ targetId, releaseIndexes, reason: "Shared film identity" }),
+} satisfies IdentityAdapter<MovieFeedTarget, MovieFeedMatch>;
 
 const MAX_FEED_INPUT_BYTES = 32 * 1024;
 
@@ -255,15 +270,9 @@ export function createMovieFeedMatcher(
   const run = movieAgentRunner(settings, modelProvider);
   const fallback: MovieFeedMatcher = async ({ targets, offers }) => {
     if (!targets.length || !offers.length) return [];
-    const projectedTargets = targets.map(({ targetId, movie }) => ({
-      targetId,
-      fields: {
-        title: modelEvidenceText(movie.title),
-        originalTitle: modelEvidenceText(movie.originalTitle),
-        year: movie.year,
-        tmdbId: movie.tmdbId,
-        imdbId: movie.imdbId?.slice(0, 80) ?? null,
-      },
+    const projectedTargets = targets.map(target => ({
+      targetId: target.targetId,
+      fields: filmIdentity.fields(target),
     }));
     const projectedOffers = offers.map((offer, originalIndex) => ({
       originalIndex,

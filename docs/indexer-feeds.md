@@ -160,6 +160,26 @@ Cancellation, lost execution ownership, changed indexer configuration, unexpecte
 programming errors, and storage/checkpoint failures still abort the operation;
 they are not converted into provider downtime or successful empty feeds.
 
+## Shared identity before dispatch
+
+New movie, audio and ebook batches carry `shareIdentity: 1`. The initial job
+matches wanted targets, then durably enqueues `torrent_reuse_feed` **before**
+dispatching acquisitions or waiting on active ones. The job ID deduplicates
+the handoff even if the worker dies between commit and checkpoint. A transient
+matcher failure sleeps and retries; a permanent identification failure needs
+the failed matching job retried. Neither failure is a negative result.
+
+The handoff contains an ordered batch fingerprint, hashed target identities
+and matched inbox IDs, not raw model output, URLs or reasons. An empty list means
+checked but not matched. Absent targets (including retained-only titles) still
+get matched. Changes to catalog identity invalidate that target; changed
+release evidence or matcher version invalidates the batch. The reuse worker
+checks file availability independently. This is not permission to seed.
+
+Old batches without the marker already have separate reuse jobs. Preserve their
+step names and do not emit another job. TV still routes separately because the
+two matchers receive different episode evidence. See [media core](media-core.md).
+
 ## Movie Consumption
 
 The feed matcher uses the existing agent credential/model to route batches to

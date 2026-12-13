@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { discoverCrossSeeds } from "../../src/media/cross-seed-feed";
+import { matchBookFeed } from "../../src/worker/book-feeds";
 import { createJobExecutionRuntime } from "../../src/worker/execution";
 import type { WorkerContext } from "../../src/worker/context";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
@@ -80,6 +81,45 @@ test("reuse matcher outages outlive the job retry budget, back off durably, and 
     expect(calls).toBe(9);
     expect(f.repo.crossSeed.receipts()).toHaveLength(1);
     expect(f.repo.crossSeed.receipts()[0]!.command.releaseId).toBe(f.releaseIds[0]);
+  } finally { await f.close(); }
+});
+
+for (const change of ["url", "release", "catalog"] as const) test(`shared negative survives replay and invalidates on identity changes: ${change}`, async () => {
+  const f = await fixture();
+  try {
+    const settings = f.repo.getSettings();
+    settings.agents.apiKey = "fixture";
+    f.repo.updateSettings(settings);
+    const job = f.repo.createJob({ type: "book_feed_match", payload: { releaseIds: f.releaseIds, shareIdentity: 1 } });
+    let attempts = 0;
+    const ctx = { ...f.ctx, execution: f.execution, bookFeedMatcher: async () => {
+      if (++attempts === 1) throw unavailable();
+      return [];
+    } };
+    await matchBookFeed(ctx, job);
+    expect(f.sleeps).toEqual([60_000]);
+    expect(f.checkpoints.get("book-rss:match:0")).toEqual({ retry: true });
+    f.checkpoints.delete("identity:reuse"); // Lost the checkpoint after the enqueue committed.
+    await matchBookFeed(ctx, job);
+    expect(attempts).toBe(2);
+    const jobs = f.repo.listJobsByType("torrent_reuse_feed").filter(j => j.id !== f.job.id);
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]!.payload_json).not.toContain("SECRET_PROVIDER_BODY");
+    expect(jobs[0]!.payload_json).not.toContain("fixture.invalid");
+    if (change === "catalog") f.repo.updateBookMetadata(f.book.id, { language: "de" });
+    else {
+      const entry = f.repo.releaseInbox.entries(f.releaseIds)[0]!;
+      const result = { ...entry.result, url: "https://fixture.invalid/rotated" };
+      if (change === "release") result.raw = { attr: [{ name: "isbn", value: "changed" }] };
+      expect(f.repo.releaseInbox.ingest(entry.feed_id, [result], new Date().toISOString())).toEqual([]);
+    }
+    let rematches = 0;
+    await discoverCrossSeeds({ ...f.ctx, bookFeedMatcher: input => {
+      rematches++;
+      return f.ctx.bookFeedMatcher!(input);
+    } }, jobs[0]!);
+    expect(rematches).toBe(change === "url" ? 0 : 1);
+    expect(f.repo.crossSeed.receipts()).toHaveLength(rematches);
   } finally { await f.close(); }
 });
 

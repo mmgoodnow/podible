@@ -5,6 +5,7 @@ import type { AppSettings, MediaType } from "../app-types";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import { meterAgentProvider } from "../agent-usage";
 import { feedEvidenceTable } from "../media/agent-tables";
+import type { IdentityAdapter } from "../media/feed-identity";
 import { modelEvidenceText, routeFeedWithDecisions, type DecisionsTransport } from "./decisions";
 import type { TorznabResult } from "./torznab";
 
@@ -25,6 +26,17 @@ export type BookFeedMatcher = (input: {
   targets: BookFeedTarget[];
   releases: TorznabResult[];
 }) => Promise<BookFeedMatch[]>;
+
+export const bookIdentity = {
+  reference: ({ bookId, media }) => ({ media, id: bookId }),
+  fields: target => ({
+    title: modelEvidenceText(target.title),
+    author: modelEvidenceText(target.author),
+    language: target.language ? modelEvidenceText(target.language, 80) : null,
+    media: target.media,
+  }),
+  restore: ({ bookId, media }, releaseIndexes) => ({ bookId, media, releaseIndexes, reason: "Shared book identity" }),
+} satisfies IdentityAdapter<BookFeedTarget, BookFeedMatch>;
 
 const MAX_INPUT_BYTES = 32 * 1024;
 const outputSchema = z.object({
@@ -62,12 +74,7 @@ export function createBookFeedMatcher(
       );
     const projectedTargets = targets.map((target) => ({
       target,
-      fields: {
-        title: modelEvidenceText(target.title),
-        author: modelEvidenceText(target.author),
-        language: target.language ? modelEvidenceText(target.language, 80) : null,
-        media: target.media,
-      },
+      fields: bookIdentity.fields(target),
     }));
     const projectedReleases = releases.map((release, originalIndex) => ({
       originalIndex,

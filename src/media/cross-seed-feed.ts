@@ -1,52 +1,24 @@
 import { createHash } from "node:crypto";
-import { z } from "zod";
-import { APIConnectionError, APIError, APIUserAbortError } from "openai";
-import { isRunControlError } from "reflow-ts";
+import { feedBatch, feedEvidence, identityReceipt, matchUnidentified, type IdentityReceipt } from "./feed-identity";
+import { matchWithRetry } from "../worker/feed-matching";
 import type { JobRow } from "../app-types";
 import { durableStep, type WorkerContext } from "../worker/context";
-import { createMovieFeedMatcher } from "../movies/agents";
+import { createMovieFeedMatcher, filmIdentity } from "../movies/agents";
 import { createTvFeedMatcher } from "../tv/feed-agent";
 import { releaseOfferFromResult } from "./release-offer";
 import { queueCrossSeed } from "./cross-seed";
 import type { CrossSeedScope } from "./cross-seed-state";
-import { createBookFeedMatcher } from "../library/feed-matcher";
+import { bookIdentity, createBookFeedMatcher } from "../library/feed-matcher";
 import type { TorznabResult } from "../library/torznab";
 import type { MediaType } from "../app-types";
 import { AUTOBRR_ID_PREFIX } from "./autobrr";
 
-const payload = z.object({ releaseIds: z.array(z.number().int().positive()).min(1).max(100) }).strict();
+const payload = feedBatch.pick({ releaseIds: true }).extend({ identity: identityReceipt.optional() });
 const feedOrigin = (feedId: string) => feedId.startsWith(AUTOBRR_ID_PREFIX) ? "autobrr" as const : "rss" as const;
 const operationId = (value: string) => {
   const hash = createHash("sha256").update(value).digest("hex");
   return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
 };
-
-function transientMatcherFailure(error: unknown): boolean {
-  return error instanceof APIConnectionError || error instanceof APIUserAbortError ||
-    error instanceof APIError && (error.status === 408 || error.status === 409 || error.status === 429 ||
-      error.status !== undefined && error.status >= 500) ||
-    error instanceof DOMException && (error.name === "AbortError" || error.name === "TimeoutError");
-}
-
-async function matchWithRetry<T>(ctx: WorkerContext, name: string, match: () => Promise<T[]>): Promise<T[]> {
-  for (let retry = 0; ; retry++) {
-    const result = await durableStep<T[] | { retry: true }>(ctx, retry ? `${name}:retry:${retry}` : name, async () => {
-      try {
-        return await match();
-      } catch (error) {
-        if (isRunControlError(error)) throw error;
-        ctx.execution?.assertActive();
-        if (!ctx.execution || !transientMatcherFailure(error)) throw error;
-        // A transient outage is not no-match. Persist only intent, never a provider error/body.
-        return { retry: true };
-      }
-    });
-    // Keep successful array checkpoints from before durable cooldowns replayable.
-    if (Array.isArray(result)) return result;
-    if (!ctx.execution) throw new Error("Reuse feed retry requires durable execution");
-    await ctx.execution.sleep(`${name}:retry-wait:${retry}`, Math.min(30 * 60_000, 60_000 * 2 ** Math.min(retry, 5)));
-  }
-}
 
 /** New feed events route to retained content too, independently of missing/upgrade requests. */
 export async function discoverCrossSeeds(ctx: WorkerContext, job: JobRow): Promise<"done"> {
@@ -54,9 +26,10 @@ export async function discoverCrossSeeds(ctx: WorkerContext, job: JobRow): Promi
   const entries = ctx.repo.releaseInbox.entries(input.releaseIds);
   if (entries.length !== new Set(input.releaseIds).size) throw new Error("Reuse feed batch is missing retained entries");
   const media = entries[0]!.result.mediaType;
+  const receipt = input.identity?.evidence === feedEvidence(entries) ? input.identity : undefined;
   if (media === "audio" || media === "ebook") {
     if (entries.some(entry => entry.result.mediaType !== media)) throw new Error("Mixed reuse feed media");
-    return discoverBookCrossSeeds(ctx, entries as { id: number; feed_id: string; result: TorznabResult }[], media);
+    return discoverBookCrossSeeds(ctx, entries as { id: number; feed_id: string; result: TorznabResult }[], media, receipt);
   }
   if ((media !== "movie" && media !== "tv") || entries.some(entry => entry.result.mediaType !== media)) throw new Error("Unsupported reuse feed media");
   const eligible = (scope: CrossSeedScope) => ctx.repo.crossSeed.hasFiles(scope) &&
@@ -69,11 +42,14 @@ export async function discoverCrossSeeds(ctx: WorkerContext, job: JobRow): Promi
     const batch = scopes.slice(offset, offset + 50);
     const matches = await matchWithRetry(ctx, `reuse-feed:match:${offset}`, async () => {
       if (media === "movie") {
-        const matcher = ctx.movieFeedMatcher ?? createMovieFeedMatcher(ctx.getSettings(), ctx.modelProvider);
-        return matcher({ targets: batch.map(scope => {
+        const targets = batch.map(scope => {
           const target = ctx.repo.movies.target(scope.targetId)!;
           return { targetId: target.id, movie: ctx.repo.movies.movie(target.movie_id)! };
-        }), offers });
+        });
+        return matchUnidentified(targets, filmIdentity, receipt, entries,
+          pending => (ctx.movieFeedMatcher ?? createMovieFeedMatcher(ctx.getSettings(), ctx.modelProvider))({
+            targets: pending, offers,
+          }));
       }
       const matcher = ctx.tvFeedMatcher ?? createTvFeedMatcher(ctx.getSettings(), ctx.modelProvider, "reuse");
       return matcher({ targets: batch.map(scope => {
@@ -100,7 +76,7 @@ export async function discoverCrossSeeds(ctx: WorkerContext, job: JobRow): Promi
 }
 
 /** Already-imported books still consume new releases, independently of missing-format acquisition. */
-async function discoverBookCrossSeeds(ctx: WorkerContext, entries: { id: number; feed_id: string; result: TorznabResult }[], media: MediaType): Promise<"done"> {
+async function discoverBookCrossSeeds(ctx: WorkerContext, entries: { id: number; feed_id: string; result: TorznabResult }[], media: MediaType, receipt?: IdentityReceipt): Promise<"done"> {
   const eligible = (bookId: number) => Boolean(ctx.repo.getBook(bookId)) &&
     ctx.repo.crossSeed.hasFiles({ media, targetId: bookId });
   const targets = await durableStep(ctx, "reuse-feed:scopes", () => ctx.repo.listAllBooks()
@@ -109,7 +85,10 @@ async function discoverBookCrossSeeds(ctx: WorkerContext, entries: { id: number;
   for (let offset = 0; offset < targets.length; offset += 50) {
     const batch = targets.slice(offset, offset + 50);
     const matches = await matchWithRetry(ctx, `reuse-feed:match:${offset}`, () =>
-      (ctx.bookFeedMatcher ?? createBookFeedMatcher(ctx.getSettings(), ctx.modelProvider))({ targets: batch, releases: entries.map(entry => entry.result) }));
+      matchUnidentified(batch, bookIdentity, receipt, entries,
+        pending => (ctx.bookFeedMatcher ?? createBookFeedMatcher(ctx.getSettings(), ctx.modelProvider))({
+          targets: pending, releases: entries.map(entry => entry.result),
+        })));
     for (const match of matches) {
       if (match.media !== media || !batch.some(target => target.bookId === match.bookId) || !match.releaseIndexes.length ||
         match.releaseIndexes.some(index => !Number.isInteger(index) || !entries[index]))

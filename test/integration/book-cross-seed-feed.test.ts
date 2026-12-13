@@ -3,6 +3,9 @@ import { expect, test } from "bun:test";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { discoverCrossSeeds } from "../../src/media/cross-seed-feed";
+import { enqueueReleaseMatches } from "../../src/media/enqueue-release-matches";
+import { matchBookFeed } from "../../src/worker/book-feeds";
+import { bookManualSelectionKey } from "../../src/library/quality-state";
 import { syncIndexerFeeds } from "../../src/worker/indexer-feeds";
 import { IndexerGateway } from "../../src/media/indexer-gateway";
 import type { MediaType } from "../../src/app-types";
@@ -42,10 +45,45 @@ test("fully imported books continue polling category feeds and dispatch reuse wi
     });
     await syncIndexerFeeds(f.ctx);
     expect(categories).toEqual(["3030", "7020"]);
-    expect(f.repo.listJobsByType("torrent_reuse_feed")).toHaveLength(2);
+    f.ctx.bookFeedMatcher = async ({ targets }) => targets.map(target => ({
+      bookId: target.bookId, media: target.media, releaseIndexes: [0], reason: "Retained title",
+    }));
+    for (const job of f.repo.listJobsByType("book_feed_match")) await matchBookFeed(f.ctx, job);
+    const reuse = f.repo.listJobsByType("torrent_reuse_feed");
+    expect(reuse).toHaveLength(2);
+    for (const job of reuse) await discoverCrossSeeds(f.ctx, job);
+    expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(2);
     expect(f.repo.listJobsByType("acquire")).toHaveLength(0);
     await syncIndexerFeeds(f.ctx);
     expect(f.repo.listJobsByType("torrent_reuse_feed")).toHaveLength(2);
+  } finally { f.db.close(); }
+});
+
+for (const media of ["audio", "ebook"] as const) test(`${media} shares identity, not acquisition authority, with reuse`, async () => {
+  const f = fixture();
+  try {
+    const settings = f.repo.getSettings();
+    settings.agents.apiKey = "fixture";
+    f.repo.updateSettings(settings);
+    const retained = f.repo.createBook({ title: "Retained only", author: "Another" });
+    const manifestation = f.repo.addManifestation({ bookId: retained.id, kind: media });
+    f.repo.addAsset({ bookId: retained.id, manifestationId: manifestation.id, kind: "single",
+      mime: media === "ebook" ? "application/epub+zip" : "audio/mp4", totalSize: 8,
+      files: [{ path: "/fixture/retained", size: 8, start: 0, end: 8, durationMs: 1000 }] });
+    f.repo.setJsonState(bookManualSelectionKey(retained.id, media), { selected: true });
+    const checked: number[][] = [];
+    f.ctx.bookFeedMatcher = async ({ targets }) => {
+      checked.push(targets.map(t => t.bookId));
+      return targets.map(t => ({ bookId: t.bookId, media, releaseIndexes: [0], reason: "Fixture" }));
+    };
+    const ids = f.ingest(media, AUTOBRR_ID_PREFIX);
+    enqueueReleaseMatches(f.repo, "test", media, ids);
+    await matchBookFeed(f.ctx, f.repo.listJobsByType("book_feed_match")[0]!);
+    await discoverCrossSeeds(f.ctx, f.repo.listJobsByType("torrent_reuse_feed")[0]!);
+    expect(checked).toEqual([[f.book.id], [retained.id]]);
+    expect(f.repo.listJobsByType("acquire").map(j => j.book_id)).toEqual([f.book.id]);
+    expect(f.repo.crossSeed.receipts().map(r => [r.command.scope.targetId, r.origin]).sort())
+      .toEqual([[f.book.id, "autobrr"], [retained.id, "autobrr"]]);
   } finally { f.db.close(); }
 });
 

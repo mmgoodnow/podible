@@ -1,15 +1,13 @@
 import { createHash } from "node:crypto";
-import { z } from "zod";
+import { feedBatch } from "../media/feed-identity";
+import { matchFeedTargets } from "../worker/feed-matching";
 import type { JobRow } from "../app-types";
 import { durableStep, type WorkerContext } from "../worker/context";
-import { createMovieFeedMatcher } from "./agents";
+import { createMovieFeedMatcher, filmIdentity } from "./agents";
 import { movieOfferFromResult } from "./offers";
 import { queueMovieAcquisition } from "./service";
 import type { SearchResult } from "../media/indexer-gateway";
 
-const payloadSchema = z
-  .object({ releaseIds: z.array(z.number().int().positive()).min(1).max(100) })
-  .strict();
 function revision(policy: string, version: number, nukedSourceId?: number) {
   return createHash("sha256").update(policy).digest("hex") + ":" + version +
     (nukedSourceId === undefined ? "" : `:nuke:${nukedSourceId}`);
@@ -20,7 +18,7 @@ export async function matchMovieFeed(
   ctx: WorkerContext,
   job: JobRow,
 ): Promise<"done"> {
-  const { releaseIds } = payloadSchema.parse(
+  const { releaseIds, shareIdentity } = feedBatch.parse(
     JSON.parse(job.payload_json ?? "{}"),
   );
   const entries = ctx.repo.releaseInbox.entries(releaseIds);
@@ -45,32 +43,11 @@ export async function matchMovieFeed(
         movie: ctx.repo.movies.movie(target.movie_id)!,
       })),
   );
-  const matcher =
-    ctx.movieFeedMatcher ??
-    createMovieFeedMatcher(ctx.getSettings(), ctx.modelProvider);
-  const matches: {
-    targetId: number;
-    releaseIndexes: number[];
-    reason: string;
-  }[] = [];
-  for (let start = 0; start < targets.length; start += 100) {
-    const batch = targets.slice(start, start + 100);
-    matches.push(
-      ...(await durableStep(ctx, "rss:match:" + start, () =>
-        matcher({ targets: batch, offers }),
-      )),
-    );
-  }
-  const allowed = new Set(targets.map((target) => target.targetId));
-  for (const match of matches)
-    if (
-      !allowed.has(match.targetId) ||
-      !match.releaseIndexes.length ||
-      match.releaseIndexes.some(
-        (index) => !Number.isInteger(index) || !entries[index],
-      )
-    )
-      throw new Error("RSS matcher returned an unknown target or release");
+  const matcher = ctx.movieFeedMatcher ?? createMovieFeedMatcher(ctx.getSettings(), ctx.modelProvider);
+  const matches = await matchFeedTargets(ctx, {
+    jobId: job.id, shareIdentity, step: "rss:match:", entries, targets, adapter: filmIdentity,
+    match: batch => matcher({ targets: batch, offers }),
+  });
   let pending = [...new Set(matches.map((match) => match.targetId))];
   for (let wave = 0; pending.length; wave++) {
     const busy: number[] = [];

@@ -512,13 +512,14 @@ for (const failureAt of ["second-fanout", "cursor"]) {
       s.db.exec("DROP TRIGGER reject_feed");
       await syncIndexerFeeds(s.context);
       expect(s.count("release_inbox")).toBe(201);
-      expect(s.count("jobs")).toBe(jobs + 4);
-      expect(s.count("job_commands")).toBe(commands + 4);
+      expect(s.count("jobs")).toBe(jobs + 2);
+      expect(s.count("job_commands")).toBe(commands + 2);
+      expect(s.repo.listJobsByType("torrent_reuse_feed")).toHaveLength(0);
       expect(s.repo.releaseInbox.feed(feedId)!.head_key).toBe(
         feedReleaseKey(result("new-0")),
       );
       await syncIndexerFeeds(s.context);
-      expect(s.count("jobs")).toBe(jobs + 4);
+      expect(s.count("jobs")).toBe(jobs + 2);
       expect(s.count("release_inbox")).toBe(201);
     } finally {
       await s.close();
@@ -1007,7 +1008,9 @@ test("a lost dispatch checkpoint replay after successful promotion uses the sour
       s.repo.listExecutionJobs().every((job) => job.status === "succeeded"),
     );
     expect(s.repo.getJobExecution(match.id)!.run_id).toBe(sourceRunId);
-    expect(matches).toBe(2); // Acquisition and retained-content reuse routing; neither replays.
+    expect(matches).toBe(1); // Both consumers use the same identity, even after replay.
+    expect(s.repo.listJobsByType("torrent_reuse_feed")).toHaveLength(1);
+    expect(s.repo.crossSeed.receipts().some(r => r.command.releaseId === releaseId && r.origin === "rss")).toBe(true);
     expect(s.repo.movies.acquisitions(request.targetId)).toHaveLength(2);
     expect(s.count("release_considerations")).toBe(1);
     expect(s.count("movie_versions")).toBe(2);

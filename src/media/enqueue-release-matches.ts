@@ -8,9 +8,11 @@ export function enqueueReleaseMatches(repo: BooksRepo, sourceId: string, media: 
     const key = sourceId + ":" + releaseIds.join(",");
     repo.createJob({
       type: media === "movie" ? "movie_feed_match" : media === "tv" ? "tv_feed_match" : "book_feed_match",
-      payload: { releaseIds }, idempotencyKey: "rss-match:" + key, maxAttempts: 3,
+      payload: media === "tv" ? { releaseIds } : { releaseIds, shareIdentity: 1 },
+      idempotencyKey: "rss-match:" + key, maxAttempts: 3,
     });
-    repo.createJob({
+    // TV still needs separate episode-coverage and series-only passes.
+    if (media === "tv") repo.createJob({
       type: "torrent_reuse_feed", payload: { releaseIds }, idempotencyKey: "rss-reuse:" + key, maxAttempts: 3,
     });
   }
