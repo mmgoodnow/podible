@@ -12,6 +12,7 @@ import {
 import { BooksRepo } from "../../src/repo";
 import { jobJournalReader } from "../../src/worker/job-journal";
 import { fixtureMovie } from "../fixtures/movie-services";
+import { machineReader } from "../fixtures/movie-machine/scheduler";
 import {
   checkpointFile,
   upgradeServerViewRoot,
@@ -32,7 +33,8 @@ async function waitFor<T>(
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-async function setup() {
+type Engine = "reflow" | "pilot";
+async function setup(engine: Engine, plexAttempts = 3) {
   const root = await fs.realpath(
     await fs.mkdtemp(path.join(os.tmpdir(), "movie-upgrade-acceptance-")),
   );
@@ -68,7 +70,7 @@ async function setup() {
   const launch = (previous?: string) => Bun.spawn(
     [
       process.execPath, "run",
-      path.resolve(previous ?? path.resolve(import.meta.dir, "../.."), "test/fixtures/movie-upgrade-process.ts"), root,
+      path.resolve(previous ?? path.resolve(import.meta.dir, "../.."), "test/fixtures/movie-upgrade-process.ts"), root, engine, String(plexAttempts),
     ],
     {
       cwd: path.resolve(import.meta.dir, "../.."),
@@ -106,7 +108,7 @@ async function setup() {
     });
     port = ready.port;
     repo.bindJobJournalReader(
-      jobJournalReader(path.join(root, "execution.sqlite")),
+      engine === "pilot" ? machineReader(db) : jobJournalReader(path.join(root, "execution.sqlite")),
     );
     return ready.pid;
   };
@@ -222,7 +224,7 @@ async function setup() {
   const count = (table: "movie_versions" | "managed_content_files") =>
     (db.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
   return {
-    root, repo, configure, start, crash, exchange, rpc, settled, paused, release,
+    root, db, repo, configure, start, crash, exchange, rpc, settled, paused, release,
     state, version, links, oldAvailable, retained, reconcile, count,
     close: async () => {
       try {
@@ -235,8 +237,9 @@ async function setup() {
   };
 }
 
-test("RPC/Reflow upgrade keeps the old movie through a stalled replacement, Plex rejection, and reconcile", async () => {
-  const s = await setup();
+const engines: Engine[] = process.env.PODIBLE_PREVIOUS_WORKER ? ["reflow"] : ["reflow","pilot"];
+test.each(engines)("%s RPC upgrade keeps the old movie through a stalled replacement, Plex rejection, and reconcile", async (engine) => {
+  const s = await setup(engine);
   try {
     await s.start();
     const request = await s.rpc("movies.request", { tmdbId: fixtureMovie.tmdbId });
@@ -305,8 +308,8 @@ test("RPC/Reflow upgrade keeps the old movie through a stalled replacement, Plex
 }, 40_000);
 
 for (const boundary of ["daemon-accepted", "movie:attempt:0:snatch", "movie:attempt:0:publish:0"]) {
-  test(`authenticated upgrade survives SIGKILL at ${boundary} and suppresses repeated/equal upgrades`, async () => {
-    const s = await setup();
+  test.each(engines)(`%s authenticated upgrade survives SIGKILL at ${boundary} and suppresses repeated/equal upgrades`, async (engine) => {
+    const s = await setup(engine);
     try {
       const firstPid = await s.start(process.env.PODIBLE_PREVIOUS_WORKER);
       const request = await s.rpc("movies.request", { tmdbId: fixtureMovie.tmdbId });
@@ -396,4 +399,117 @@ for (const boundary of ["daemon-accepted", "movie:attempt:0:snatch", "movie:atte
       await s.close();
     }
   }, 40_000);
+}
+
+for (const boundary of ["version-committed", "promoted-before-cleanup"]) {
+  test(`pilot finishes a partially published upgrade after SIGKILL at ${boundary}`, async () => {
+    const s = await setup("pilot");
+    try {
+      await s.start();
+      const request = await s.rpc("movies.request", { tmdbId: fixtureMovie.tmdbId });
+      await s.settled(request.id);
+      const old = await s.version(request.targetId);
+      await s.configure({ offers: ["better"], pauseAt: [boundary] });
+      await s.rpc("requests.checkUpgrade", { requestId: request.id });
+      await s.paused(boundary);
+      await s.crash();
+      const before = await s.state();
+      const promoted = boundary === "promoted-before-cleanup";
+      expect((await s.version(request.targetId)).id !== old.id).toBe(promoted);
+      expect(s.count("movie_versions")).toBe(2);
+      expect(s.db.query("SELECT stage FROM pilot_runs ORDER BY job DESC LIMIT 1").get()).toEqual({
+        stage: "publish",
+      });
+      await s.configure({ pauseAt: [] });
+      await s.start();
+      await s.settled(request.id);
+      const better = await s.version(request.targetId);
+      expect(better.id).not.toBe(old.id);
+      expect((await s.links()).map((link) => link.canonical)).toEqual([better.file]);
+      expect(s.repo.movies.publications()).toHaveLength(0);
+      expect(s.count("movie_versions")).toBe(2);
+      const after = await s.state();
+      expect(after.stats.searches).toBe(before.stats.searches);
+      expect(after.stats.probes).toBe(before.stats.probes);
+      expect(after.addCalls).toEqual(before.addCalls);
+      if (promoted) expect(after.verifications).toEqual(before.verifications);
+      await s.retained(request.targetId, ["original", "better"]);
+    } finally {
+      await s.close();
+    }
+  }, 20_000);
+}
+
+// Opt-in, paired, fresh databases. Count serialized continuation payloads, not
+// SQLite page allocation (which includes indexes, WAL and unrelated app data).
+const samples = Number(process.env.PODIBLE_MOVIE_SAMPLES ?? 0);
+if (samples > 0 && !process.env.PODIBLE_PREVIOUS_WORKER) {
+  test(
+    "paired movie benchmark",
+    async () => {
+      const checks = Number(process.env.PODIBLE_MOVIE_CHECKS ?? 1);
+      expect(Number.isInteger(checks) && checks >= 1 && checks < 120).toBe(true);
+      for (let i = 0; i < samples; i++) {
+        for (const engine of i % 2 ? [...engines].reverse() : engines) {
+          const s = await setup(engine, 120);
+          try {
+            await s.start();
+            const start = performance.now();
+            const request = await s.rpc("movies.request", { tmdbId: fixtureMovie.tmdbId });
+            await s.settled(request.id);
+            const initial = performance.now() - start;
+            const boundary = `movie:attempt:0:publish:${checks - 1}`;
+            await s.configure({ offers: ["better"], plexVerified: false, pauseAt: [boundary] });
+            const upgrade = await s.rpc("requests.checkUpgrade", { requestId: request.id });
+            await s.paused(boundary);
+            await s.crash();
+            const id = s.repo.getJobExecution(upgrade.job!.id)!.run_id;
+            const payload = () => {
+              type Size = { rows: number; bytes: number };
+              if (engine === "pilot")
+                return s.db
+                  .query<
+                    Size,
+                    [string]
+                  >("SELECT count(*) AS rows, sum(length(CAST(state AS BLOB))) AS bytes FROM pilot_runs WHERE id=?")
+                  .get(id)!;
+              using execution = new Database(path.join(s.root, "execution.sqlite"), { readonly: true });
+              return execution
+                .query<
+                  Size,
+                  [string]
+                >("SELECT count(*) AS rows, sum(length(CAST(output AS BLOB))) AS bytes FROM workflow_steps WHERE run_id=?")
+                .get(id)!;
+            };
+            const waiting = payload();
+            expect(waiting.bytes).toBeGreaterThan(0);
+            await s.configure({ plexVerified: true, pauseAt: [] });
+            const restart = performance.now();
+            await s.start();
+            await s.settled(request.id);
+            const recovery = performance.now() - restart;
+            const state = await s.state();
+            expect(state.stats).toMatchObject({ searches: 2, probes: 2, snatches: 2 });
+            expect(state.verifications.map((v) => v.accepted)).toEqual([true, ...Array(checks).fill(false), true]);
+            expect(state.searchToVerifyMs).toHaveLength(2);
+            expect((await s.version(request.targetId)).bytes.toString()).toBe("synthetic movie bytes better");
+            console.log(
+              JSON.stringify({
+                engine,
+                checks,
+                initial,
+                recovery,
+                searchToVerify: state.searchToVerifyMs[1],
+                waiting,
+                finished: payload(),
+              }),
+            );
+          } finally {
+            await s.close();
+          }
+        }
+      }
+    },
+    samples * 40000,
+  );
 }

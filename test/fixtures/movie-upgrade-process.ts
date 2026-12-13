@@ -17,6 +17,7 @@ export type UpgradeControl = {
 type Fixture = ReturnType<typeof createFixtureMovieServices>;
 type FixtureDownload = Fixture["downloads"] extends Map<string, infer T> ? T : never;
 export type UpgradeFixtureState = {
+  searchToVerifyMs: number[];
   stats: Fixture["stats"];
   downloads: [string, FixtureDownload][];
   addCalls: string[];
@@ -54,11 +55,14 @@ async function main(root: string) {
   const quiesced = prior?.quiesced ?? [];
   let equalProposals = prior?.equalProposals ?? 0;
   const verifications = prior?.verifications ?? [];
+  const searchToVerifyMs = prior?.searchToVerifyMs ?? [];
+  let searchStarted: number | undefined;
   const control = (): UpgradeControl =>
     JSON.parse(readFileSync(path.join(root, "control.json"), "utf8"));
   // This file models a torrent daemon that survives the application process.
   const save = () => {
     const state: UpgradeFixtureState = {
+      searchToVerifyMs,
       stats: fixture.stats,
       downloads: [...fixture.downloads],
       addCalls,
@@ -70,6 +74,7 @@ async function main(root: string) {
     renameSync(`${stateFile}.tmp`, stateFile);
   };
   fixture.services.search = async () => {
+    searchStarted = performance.now();
     fixture.stats.searches++;
     return {
       offers: offers.filter((offer) => control().offers.includes(offer.key)),
@@ -140,6 +145,10 @@ async function main(root: string) {
       await fs.readFile(path.join(root, "views", "plex", "movies", relative));
     }
     const accepted = control().plexVerified;
+    if (searchStarted !== undefined) {
+      searchToVerifyMs.push(performance.now() - searchStarted);
+      searchStarted = undefined;
+    }
     verifications.push({ accepted, paths });
     save();
     return accepted;
@@ -147,34 +156,46 @@ async function main(root: string) {
   fixture.services.timing = {
     pollMs: 1,
     stallMs: 1500,
-    plexAttempts: 3,
+    plexAttempts: Number(process.argv[4] ?? 3),
     plexRetryMs: 1,
   };
-  const runtime = await createJobExecutionRuntime(
-    {
-      repo,
-      getSettings: () => repo.getSettings(),
-      movieServices: fixture.services,
-      onLog() {},
-    },
-    path.join(root, "execution.sqlite"),
-    {
+  const onCheckpoint = async (jobId: number, name: string) => {
+    save();
+    const job = repo.getJob(jobId);
+    if (job?.type !== "movie_acquire" || !control().pauseAt.includes(name)) return;
+    const { acquisitionId } = JSON.parse(job.payload_json!);
+    if (repo.movies.acquisition(acquisitionId)?.reason !== "upgrade") return;
+    const marker = checkpointFile(root, name);
+    writeFileSync(`${marker}.tmp`, JSON.stringify({ jobId, name, pid: process.pid }));
+    renameSync(`${marker}.tmp`, marker);
+    while (!existsSync(`${marker}.continue`)) await Bun.sleep(10);
+  };
+  async function pilot() {
+    const { scheduler } = await import("./movie-machine/scheduler");
+    const { cursor, advanceMovie } = await import("./movie-machine/advance");
+    const machine = scheduler(db, repo, {
+      initial: cursor.parse({ stage: "start" }),
+      decode: (s) => cursor.parse(s),
       leaseMs: 300,
-      retryDelayMs: 1,
-      onCheckpoint: async (jobId, name) => {
-        save();
-        const job = repo.getJob(jobId);
-        if (job?.type !== "movie_acquire" || !control().pauseAt.includes(name))
-          return;
-        const { acquisitionId } = JSON.parse(job.payload_json!);
-        if (repo.movies.acquisition(acquisitionId)?.reason !== "upgrade") return;
-        const marker = checkpointFile(root, name);
-        writeFileSync(`${marker}.tmp`, JSON.stringify({ jobId, name, pid: process.pid }));
-        renameSync(`${marker}.tmp`, marker);
-        while (!existsSync(`${marker}.continue`)) await Bun.sleep(10);
+      advance: (job, state, scoped, guard) =>
+        advanceMovie(fixture.services, job, state, scoped, guard, onCheckpoint),
+      checkpoint: onCheckpoint,
+    });
+    return {
+      async reconcile() {
+        while (await machine.tick()) save();
       },
-    },
-  );
+      async stop() {},
+    };
+  }
+  const runtime =
+    process.argv[3] === "pilot"
+      ? await pilot()
+      : await createJobExecutionRuntime(
+          { repo, getSettings: () => repo.getSettings(), movieServices: fixture.services, onLog() {} },
+          path.join(root, "execution.sqlite"),
+          { leaseMs: 300, retryDelayMs: 1, onCheckpoint },
+        );
   const handler = createPodibleFetchHandler(repo, Date.now(), null, {
     movieServices: fixture.services,
   });
