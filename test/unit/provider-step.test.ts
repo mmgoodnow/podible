@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
-import { movieUpstreamStep } from "../../src/movies/upstream";
+import { providerStep } from "../../src/worker/provider-step";
 import { ReleaseIndexerError } from "../../src/media/offers";
+import { TvUpstreamError } from "../../src/tv/upstream";
 import type { WorkerContext } from "../../src/worker/context";
 
-test("movie upstream 429 waits are durable and retry only the rate-limited request", async () => {
+test.each([new ReleaseIndexerError("HTTP 429", 1_800_000), new TvUpstreamError("seerr", "busy", 429, true, 1_800_000)])(
+  "provider waits are durable and retry only the rate-limited request: %s", async error => {
   const saved = new Map<string, unknown>();
   const sleeps: number[] = [];
   let calls = 0;
@@ -23,12 +25,12 @@ test("movie upstream 429 waits are durable and retry only the rate-limited reque
   const ctx = { execution } as WorkerContext;
   const action = async () => {
     calls++;
-    if (calls === 1) throw new ReleaseIndexerError("HTTP 429", 1_800_000);
+    if (calls === 1) throw error;
     return "result";
   };
-  expect(await movieUpstreamStep(ctx, "search", action)).toBe("result");
+  expect(await providerStep(ctx, "search", action)).toBe("result");
   expect(sleeps).toEqual([1_800_000]);
-  expect(await movieUpstreamStep(ctx, "search", action)).toBe("result");
+  expect(await providerStep(ctx, "search", action)).toBe("result");
   expect(calls).toBe(2);
 });
 
@@ -44,7 +46,7 @@ test("durable upstream outages can retry beyond the source attempt budget withou
     },
   };
   const ctx = { execution } as WorkerContext;
-  const result = await movieUpstreamStep(ctx, "search", async () => {
+  const result = await providerStep(ctx, "search", async () => {
     calls++;
     if (calls <= 10)
       throw new ReleaseIndexerError("Temporarily unavailable", 60_000);

@@ -22,7 +22,7 @@ import { publishMovieVersion } from "./publication";
 import type { ReleaseOffer, ReleaseSearch } from "../media/offers";
 import type { MovieServices, MovieFileCandidate } from "./operations";
 import { readTransmissionIdentity } from "../media/managed-transmission";
-import { movieUpstreamStep } from "./upstream";
+import { providerStep } from "../worker/provider-step";
 import { refreshFeedOffer } from "../media/feed-offers";
 import { recoverMissingTorrentSource } from "../media/recovery-source";
 import { assessConfirmedNukeReplacement } from "../media/release-health";
@@ -210,7 +210,7 @@ export async function acquireMovie(
     const { offer, selection, selectedInfoHash } = await (async () => {
       for (let wave = 0; ; wave++) {
         const phase = wave ? `${prefix}:indexer-wave:${wave}` : prefix;
-        const search = await movieUpstreamStep<ReleaseSearch>(
+        const search = await providerStep<ReleaseSearch>(
           ctx,
           `${phase}:search`,
           async () =>
@@ -363,7 +363,7 @@ export async function acquireMovie(
 
   const attach = async (release: Evidence<typeof select>) => {
     const { attempt, prefix, offer } = release;
-    const encoded = await movieUpstreamStep(
+    const encoded = await providerStep(
       ctx,
       `${prefix}:metainfo`,
       async () =>

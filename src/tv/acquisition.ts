@@ -17,11 +17,10 @@ import { adoptContentFile } from "../media/content-store";
 import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage";
 import { factsFromVideoProbe } from "@podible/video/probe";
 import { evaluateVideoQuality, videoQualityPolicySchema } from "@podible/video/quality";
-import { ReleaseIndexerError } from "../media/offers";
+import { providerStep } from "../worker/provider-step";
 import { publishTvVersion, TvPromotionRejected, tvRoots, type TvPublicationGuard } from "./publication";
 import { rememberSelectedCopies } from "../media/selected-copies";
 import { dispatchVideoCopies } from "../media/reuse-dispatch";
-import { TvUpstreamError } from "./upstream";
 import { configuredTvServices, type TvServices } from "./runtime";
 import { tvImportPlanSchema, validateTvImportPlan, type TvDecider, type TvFileCandidate } from "./agents";
 import type { TvContentFile, TvEpisode } from "./types";
@@ -39,22 +38,6 @@ import { tvMetainfoBlockers } from "./metainfo";
 import { eligibleTvSeasonPlan, eligibleTvSeasonVersion, matchesTvSeasonRoster, playableTvMember,
   readTvSeasonPromotion, readTvSeasonSelection, tvSeasonPackHint, tvSeasonPromotionSchema, type TvSeasonSelection } from "./season-promotion";
 
-export async function tvUpstreamStep<T>(ctx: WorkerContext, name: string, action: () => Promise<T>): Promise<T> {
-  for (let attempt = 0; attempt < (ctx.execution ? Infinity : 3); attempt++) {
-    const result = await durableStep(ctx, `${name}:request:${attempt}`, async () => {
-      try { return { ok: true as const, value: await action() }; }
-      catch (error) {
-        if (!(error instanceof ReleaseIndexerError || error instanceof TvUpstreamError) || !error.retryable || (!ctx.execution && attempt === 2)) throw error;
-        return { ok: false as const, delay: Math.max(1000, Math.min(3_600_000, error.retryAfterMs)) };
-      }
-    });
-    ctx.execution?.assertActive();
-    if (result.ok) return result.value;
-    if (ctx.execution) await ctx.execution.sleep(`${name}:backoff:${attempt}`, result.delay);
-    else await Bun.sleep(result.delay);
-  }
-  throw new Error("TV upstream retry budget exhausted");
-}
 export function queueTvAcquisition(repo: BooksRepo, requestId: number, reason: "initial" | "recovery" | "upgrade" = "initial", batchEpisodeIds?: number[]) {
   const request = repo.tv.requestById(requestId);
   if (!request || request.withdrawn_at) throw new Error("Unknown active TV request");
@@ -418,7 +401,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     if (packProbes.length && !probe) return exhausted();
     const searchEpisodes = probe ? [probe] : episodes;
     emit(`${attempt}:searching`, "searching", `Searching releases for ${entry.title}`);
-    let search = await tvUpstreamStep(ctx, `${prefix}:search`, () => promotion || (attempt === 0 && intake.feedOffers?.length)
+    let search = await providerStep(ctx, `${prefix}:search`, () => promotion || (attempt === 0 && intake.feedOffers?.length)
       ? Promise.resolve({ offers: refreshFeedOffers(ctx.repo, "tv", intake.feedOffers!), warnings: [] })
       : sharedSearch(`${attempt}:initial`, attempt > 0, searchEpisodes));
     let selection: Awaited<ReturnType<TvDecider["select"]>>;
@@ -445,7 +428,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       const retryAt = Math.min(...deferred.map((provider) => Date.parse(provider.retryAt)).filter(Number.isFinite));
       if (!ctx.execution) throw new Error("Deferred TV indexers require durable execution");
       await ctx.execution.sleep(`${prefix}:indexer-wait:${wave}`, Math.max(1000, Math.min(3_600_000, retryAt - Date.now() || 60_000)));
-      search = await tvUpstreamStep(ctx, `${prefix}:search-wave:${wave}`, () => sharedSearch(`${attempt}:retry:${wave}`, attempt > 0, searchEpisodes));
+      search = await providerStep(ctx, `${prefix}:search-wave:${wave}`, () => sharedSearch(`${attempt}:retry:${wave}`, attempt > 0, searchEpisodes));
     }
     if (!selection.offer) {
       if (promotion) return stopPromotion("No complete non-regressing TV season pack found in this feed batch");
@@ -537,7 +520,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const attach = async (release: Evidence<typeof select>) => {
     if (release.kind === "reuse") return release;
     const { plan: { prefix, attempt }, offer } = release;
-    const encoded = await tvUpstreamStep(ctx, `${prefix}:metainfo`, async () => Buffer.from(await services.fetchMetainfo(refreshFeedOffer(ctx.repo, "tv", offer))).toString("base64"));
+    const encoded = await providerStep(ctx, `${prefix}:metainfo`, async () => Buffer.from(await services.fetchMetainfo(refreshFeedOffer(ctx.repo, "tv", offer))).toString("base64"));
     const metainfo = Buffer.from(encoded, "base64"), metadata = inspectMetainfo(metainfo);
     active();
     if (metadata.size > (settings.tv.maximumReleaseBytes ?? Infinity)) {

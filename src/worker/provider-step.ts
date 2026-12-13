@@ -1,9 +1,9 @@
-import { durableStep, type WorkerContext } from "../worker/context";
-import { ReleaseIndexerError } from "../media/offers";
+import { durableStep, type WorkerContext } from "./context";
+import { ProviderFailure } from "../media/provider-failure";
 
 /** Rate-limit waits survive restart rather than burning immediate step retries. */
-export async function movieUpstreamStep<T>(
-  ctx: WorkerContext,
+export async function providerStep<T>(
+  ctx: Pick<WorkerContext, "execution">,
   name: string,
   action: () => Promise<T>,
 ): Promise<T> {
@@ -17,7 +17,7 @@ export async function movieUpstreamStep<T>(
           return { ok: true as const, value: await action() };
         } catch (error) {
           if (
-            !(error instanceof ReleaseIndexerError) ||
+            !(error instanceof ProviderFailure) ||
             !error.retryable ||
             (!ctx.execution && attempt === 2)
           )
@@ -29,6 +29,7 @@ export async function movieUpstreamStep<T>(
         }
       },
     );
+    ctx.execution?.assertActive();
     if (result.ok) return result.value;
     if (ctx.execution)
       await ctx.execution.sleep(`${name}:backoff:${attempt}`, result.delay);

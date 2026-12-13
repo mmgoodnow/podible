@@ -1,7 +1,7 @@
 import { indexerSources } from "../media/indexer-discovery";
 import { indexerGateway } from "../media/indexer-gateway";
 import type { AppSettings } from "../app-types";
-import { releaseOfferFromResult, ReleaseIndexerError, type ReleaseOffer, type ReleaseSearch } from "../media/offers";
+import { videoSearchResult, ReleaseIndexerError, type ReleaseSearch } from "../media/offers";
 import type { TvEntry, TvEpisode } from "./types";
 import type { BooksRepo } from "../repo";
 import type { ModelProvider } from "@openai/agents-core";
@@ -18,18 +18,5 @@ export async function searchTvReleases(settings: AppSettings, entry: Pick<TvEntr
   const result = await indexerGateway.search(sources, plan.primaryQuery, "tv", { limit: 100, ...(query?.trim() ? {} : options),
     alternateQuery: plan.alternateQuery,
     onRequest: mode => { if (runtime.repo) recordIndexerTraffic(runtime.repo, "acquisition", mode === "id" ? "search_id" : "search_text"); } });
-  if (result.failures.length === sources.length) {
-    const retryAt = Math.min(...result.failures.flatMap((failure) => failure.retryAt === null ? [] : [failure.retryAt]));
-    throw new ReleaseIndexerError(result.failures.map((failure) => failure.message).join("; "),
-      Number.isFinite(retryAt) ? Math.max(1000, retryAt - Date.now()) : 60_000,
-      result.failures.some((failure) => failure.kind === "unavailable"));
-  }
-  const offers = new Map<string, ReleaseOffer>();
-  for (const release of result.results) {
-    // Offer identity is media-neutral; the receiving workflow owns episode semantics.
-    const offer = releaseOfferFromResult(release);
-    offers.set(offer.key, offer);
-  }
-  return { offers: [...offers.values()], warnings: result.failures.map((failure) => failure.message),
-    deferred: result.failures.flatMap((failure) => failure.retryAt === null ? [] : [{ provider: failure.provider, retryAt: new Date(failure.retryAt).toISOString() }]) };
+  return videoSearchResult(result, sources.length);
 }

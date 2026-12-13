@@ -222,8 +222,13 @@ export async function processCrossSeed(ctx: WorkerContext, job: JobRow,
     recordIndexerTraffic(ctx.repo, "reuse", "metainfo_prefiltered");
     return finish({ kind: "unsupported", reason: "Client cannot safely add this paused derived v1 layout" });
   }
-  const fetchMetadata = async () => Buffer.from(await
-    (adapters.fetchMetainfo?.(offer) ?? services?.fetchMetainfo(offer, "reuse") ?? cachedReleaseMetainfo(ctx.repo, offer, "reuse"))).toString("base64");
+  const fetchMetadata = async () => {
+    const current = crossSeedOffer(ctx.repo, command);
+    if (current.key !== offer.key) throw new Error("Reuse candidate changed identity");
+    const bytes = await (adapters.fetchMetainfo?.(current) ?? services?.fetchMetainfo(current, "reuse") ??
+      cachedReleaseMetainfo(ctx.repo, current, "reuse"));
+    return Buffer.from(bytes).toString("base64");
+  };
   // Keep old successful string checkpoints replayable. A proxy 429 says nothing
   // about the underlying cause. Park this candidate without holding its lane.
   const first = await durableStep(ctx, "reuse:metainfo", async () => {

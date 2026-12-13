@@ -1,5 +1,5 @@
 import type { MediaType } from "../app-types";
-import { IndexerSearchError, type IndexerFailure } from "../library/indexer-errors";
+import { IndexerSearchError, type IndexerFailure } from "../media/indexer-errors";
 import { runSearchBatch } from "../library/service";
 import type { TorznabResult } from "../library/torznab";
 import { durableStep, workerLog, type WorkerContext } from "./context";

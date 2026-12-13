@@ -14,6 +14,7 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 | 9, 11-16, 22, 33 | First workload | Migration 70: Kysely OperationStore and independent selected-copy dispatch for books, movies and TV. See operations.test.ts for lease expiry, retry, cancellation, wake races and rollback. Prune completed/cancelled operations after 30 days; keep failures. |
 | 6, 25, 28 | Partial | Private policy and video packages. No TV-to-movie or movie-to-TV imports. workspace-boundaries.test.ts checks direction and package imports. Other app cycles remain. |
 | 15, 31 | Existing worker | job-types.ts controls concurrency, resources, completion events, refresh, periodic coalescing, Activity grouping and default attempt budgets. dispatcher.ts binds handlers exhaustively. Explicit per-request retry budgets still win. |
+| 10, 19-21, 29 | Partial | One narrow providerStep, one video batch policy, explicit inbox refresh on reuse retry. Tests cover durable throttling, rotating URLs and cross-version crash recovery. |
 | 16-17 | Open | Acquisition, torrent registration, chapter analysis and other jobs still run on Reflow. The two execution pilots below are experiments, not migrated jobs. |
 
 ## Release gates

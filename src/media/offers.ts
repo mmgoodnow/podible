@@ -1,11 +1,13 @@
-import { fetchAutobrrTorrentBytes, fetchTorrentBytes } from "./metainfo-client";
+import type { SearchResult } from "./indexer-gateway";
+import type { IndexerFailure } from "./indexer-errors";
+import { ReleaseIndexerError, fetchAutobrrTorrentBytes, fetchTorrentBytes } from "./metainfo-client";
 export { MetainfoHttpError, ReleaseIndexerError } from "./metainfo-client";
 import { inspectMetainfo } from "./metainfo";
 import type { BooksRepo } from "../repo";
 import { getOrFetchCachedTorrentBytes } from "../library/torrent-cache";
 import { AUTOBRR_ID_PREFIX } from "./autobrr";
 import type { TrafficPurpose } from "./indexer-traffic";
-import type { ReleaseOffer } from "./release-offer";
+import { releaseOfferFromResult, type ReleaseOffer } from "./release-offer";
 export { releaseOfferFromResult, type ReleaseOffer } from "./release-offer";
 export type MetainfoFetcher = (offer: ReleaseOffer, purpose?: Exclude<TrafficPurpose, "search">) => Promise<Uint8Array>;
 export type ReleaseSearch = {
@@ -13,6 +15,34 @@ export type ReleaseSearch = {
   warnings: string[];
   deferred?: { provider: string; retryAt: string }[];
 };
+
+export function videoSearchResult(
+  batch: { results: SearchResult<"movie" | "tv">[]; failures: IndexerFailure[] },
+  sourceCount: number,
+): ReleaseSearch {
+  if (batch.failures.length === sourceCount ||
+      (!batch.results.length && batch.failures.some(f => f.kind === "configuration"))) {
+    const times = batch.failures.flatMap(f => f.retryAt === null ? [] : [f.retryAt]);
+    throw new ReleaseIndexerError(
+      batch.failures.map(f => f.message).join("; "),
+      times.length ? Math.max(1000, Math.min(...times) - Date.now()) : 60_000,
+      batch.failures.some(f => f.kind === "unavailable"),
+    );
+  }
+  const offers = [...new Map(batch.results.map(result => {
+    const offer = releaseOfferFromResult(result);
+    return [offer.key, offer] as const;
+  })).values()];
+  const deferred = batch.failures.flatMap(f => f.retryAt === null ? [] : [{
+    provider: f.provider, retryAt: new Date(f.retryAt).toISOString(),
+  }]);
+  return {
+    offers,
+    warnings: batch.failures.map(f => f.message),
+    ...(deferred.length ? { deferred } : {}),
+  };
+}
+
 function validateMetainfo(bytes: Uint8Array, advertisedHash: string | null) {
   const inspected = inspectMetainfo(bytes);
   if (advertisedHash && inspected.infoHash !== advertisedHash.toLowerCase())

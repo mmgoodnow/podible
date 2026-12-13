@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { LeaseExpiredError, RunCancelledError } from "reflow-ts";
-import { IndexerSearchError, parseIndexerRetryAfter } from "../../src/library/indexer-errors";
+import { IndexerSearchError, parseIndexerRetryAfter } from "../../src/media/indexer-errors";
 import { parseTorznabSearch, TorznabSearchClient } from "../../src/library/torznab";
 import { runSearch, runSearchBatch } from "../../src/library/service";
 import { defaultSettings } from "../../src/settings";

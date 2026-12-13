@@ -99,14 +99,22 @@ test.each([false, true])("a proxy 429 parks reuse before one new attempt; recove
     const calls: number[] = [];
     delete f.adapters.fetchMetainfo;
     f.ctx.movieServices = createFixtureMovieServices(f.root).services;
-    f.ctx.movieServices.fetchMetainfo = async (_offer, purpose) => {
+    const urls: string[] = [];
+    const rotated = "https://fixture.invalid/refreshed";
+    f.ctx.movieServices.fetchMetainfo = async (offer, purpose) => {
       expect(purpose).toBe("reuse");
+      urls.push(offer.url);
       calls.push(Date.now());
+      if (calls.length === 1) {
+        const original = f.repo.releaseInbox.entries([f.command.releaseId!])[0]!;
+        f.repo.releaseInbox.ingest("reuse-fixture", [{ ...original.result, url: rotated }], new Date().toISOString());
+      }
       if (calls.length === 1 || (!recovered && calls.length === 2)) throw new MetainfoHttpError(429, 150);
       return f.metainfo;
     };
     const result = await execute(f, undefined, ctx => ctx, !recovered);
     expect(calls).toHaveLength(2);
+    expect(urls).toEqual(["https://fixture.invalid/metainfo", rotated]);
     expect(calls[1]! - calls[0]!).toBeGreaterThanOrEqual(140);
     if (recovered) expect(result.outcome?.kind).toBe("skipped");
     else {

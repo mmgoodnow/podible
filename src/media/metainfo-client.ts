@@ -1,12 +1,9 @@
+import { ProviderFailure } from "./provider-failure";
 import { INDEXER_RETRY_MS, parseIndexerRetryAfter } from "./indexer-errors";
 
-export class ReleaseIndexerError extends Error {
-  constructor(
-    message: string,
-    readonly retryAfterMs: number = 60_000,
-    readonly retryable = true,
-  ) {
-    super(message);
+export class ReleaseIndexerError extends ProviderFailure {
+  constructor(message: string, retryAfterMs = 60_000, retryable = true) {
+    super(message, retryAfterMs, retryable);
   }
 }
 export class MetainfoHttpError extends ReleaseIndexerError {

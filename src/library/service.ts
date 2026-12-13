@@ -6,7 +6,7 @@ import { getOrFetchCachedTorrentBytes } from "./torrent-cache";
 import { infoHashFromTorrentBytes, normalizeInfoHash } from "./torrent";
 import { searchTorznabBatch } from "./torznab";
 import { bookIndexerSources } from "./indexer-discovery";
-import { IndexerError, IndexerSearchError } from "./indexer-errors";
+import { IndexerError, IndexerSearchError } from "../media/indexer-errors";
 import { inferLanguageFromReleaseTitles, normalizeLanguageCode } from "@podible/policy/language";
 import type { IndexerSearchBatch, TorznabResult } from "./torznab";
 import type { AppSettings, MediaType, ReleaseRow } from "../app-types";

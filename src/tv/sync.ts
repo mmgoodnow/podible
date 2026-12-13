@@ -4,7 +4,8 @@ import type { JobRow } from "../app-types";
 import { seerrInstance } from "../media/seerr";
 import { ensurePresentIntent } from "../media/retention-service";
 import { durableStep, workerLog, type WorkerContext } from "../worker/context";
-import { queueTvSeasons, tvUpstreamStep } from "./acquisition";
+import { providerStep } from "../worker/provider-step";
+import { queueTvSeasons } from "./acquisition";
 import { enrichAnimeEntry, type AnimeCatalogProjection } from "./anime";
 import { SonarrCatalog } from "./sonarr";
 import { approvedSeerrTv, selectedSeerrTvSeasons, SeerrTvClient, TvUpstreamError, type SeerrTvRequest, type SeerrTvSource, type SeerrTvSeason } from "./upstream";
@@ -119,7 +120,7 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
       throw new Error("TV request configuration changed; start a new sync");
   };
   const savedFeed = ctx.repo.getJsonState(tvSeerrFeedKey(instance));
-  const latest = savedFeed ? null : await tvUpstreamStep(ctx, "tv-seerr:latest", () => services.source.latest());
+  const latest = savedFeed ? null : await providerStep(ctx, "tv-seerr:latest", () => services.source.latest());
   const feed = await durableStep(ctx, "tv-seerr:activation", () => {
     const existing = ctx.repo.getJsonState(tvSeerrFeedKey(instance));
     if (existing) return feedSchema.parse(existing);
@@ -129,11 +130,11 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
     ctx.repo.setJsonState(tvSeerrFeedKey(instance), baseline);
     return baseline;
   });
-  const changed = input.backfillRequestIds ? null : await tvUpstreamStep(ctx, "tv-seerr:changes", () => services.source.changes(feed.cursor));
+  const changed = input.backfillRequestIds ? null : await providerStep(ctx, "tv-seerr:changes", () => services.source.changes(feed.cursor));
   const requests: SeerrTvRequest[] = [];
   if (input.backfillRequestIds) {
     for (const id of [...new Set(input.backfillRequestIds)]) {
-      const request = await tvUpstreamStep(ctx, `tv-seerr:request:${id}`, () => services.source.request(id));
+      const request = await providerStep(ctx, `tv-seerr:request:${id}`, () => services.source.request(id));
       if (request.id !== id || !approvedSeerrTv(request)) throw new Error(`Seerr request ${id} is not approved TV`);
       requests.push(request);
     }
@@ -147,7 +148,7 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
       .filter((origin) => legacyOriginSourceSchema.safeParse(origin.source).success).map((origin) => origin.externalRequestId))].sort((a, b) => a - b);
     for (const id of legacyIds) {
       if (seen.has(id)) continue;
-      const request = await tvUpstreamStep(ctx, `tv-seerr:request:${id}`, () => services.source.request(id));
+      const request = await providerStep(ctx, `tv-seerr:request:${id}`, () => services.source.request(id));
       if (request.id !== id) throw new Error(`Seerr request ${id} returned a different identity`);
       requests.push(request);
     }
@@ -187,7 +188,7 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
       });
       continue;
     }
-    let catalog = await tvUpstreamStep(ctx, `tv-seerr:catalog:${request.id}`, () => services.catalog.resolveSeerr(request));
+    let catalog = await providerStep(ctx, `tv-seerr:catalog:${request.id}`, () => services.catalog.resolveSeerr(request));
     const seasons = new Set(selectedSeerrTvSeasons(request));
     const catalogSeasons = [...new Set(catalog.episodes.flatMap(episode => episode.numbering
       .filter(number => number.scheme === "tvdb:aired" && number.season !== null).map(number => number.season!)))].sort((a, b) => a - b);
@@ -195,7 +196,7 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
     if (services.source.season) {
       try {
         const metadata: SeerrTvSeason[] = [];
-        for (const season of seasons) metadata.push(await tvUpstreamStep(ctx, `tv-seerr:season:${request.id}:${season}`,
+        for (const season of seasons) metadata.push(await providerStep(ctx, `tv-seerr:season:${request.id}:${season}`,
           () => services.source.season!(request.media.tmdbId, season)));
         const previous = [...new Map([...(ctx.repo.tv.entryByKey(catalog.key)?.episodes ?? []), ...ctx.repo.tv.origins(instance, request.id)
           .flatMap(origin => ctx.repo.tv.entry(origin.entryId)?.episodes ?? [])].map(ep => [ep.key, ep])).values()];

@@ -1,3 +1,4 @@
+import { ProviderFailure } from "../media/provider-failure";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
@@ -12,15 +13,15 @@ export type TvFetcher = (
 ) => ReturnType<typeof fetch>;
 
 /** Retry data is for the caller's durable Reflow wait, never a fetch retry loop. */
-export class TvUpstreamError extends Error {
+export class TvUpstreamError extends ProviderFailure {
   constructor(
     readonly provider: TvProvider,
     message: string,
     readonly status: number | null = null,
-    readonly retryable = false,
-    readonly retryAfterMs = 60_000,
+    retryable = false,
+    retryAfterMs = 60_000,
   ) {
-    super(`${provider === "sonarr" ? "Sonarr" : "Seerr"}: ${message}`);
+    super(`${provider === "sonarr" ? "Sonarr" : "Seerr"}: ${message}`, retryAfterMs, retryable);
     this.name = "TvUpstreamError";
   }
 }
