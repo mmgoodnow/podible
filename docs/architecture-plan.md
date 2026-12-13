@@ -15,7 +15,16 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 | 6, 25, 28 | Partial | Private policy and video packages. No TV-to-movie or movie-to-TV imports. workspace-boundaries.test.ts checks direction and package imports. Other app cycles remain. |
 | 15, 31 | Existing worker | job-types.ts controls concurrency, resources, completion events, refresh, periodic coalescing, Activity grouping and default attempt budgets. dispatcher.ts binds handlers exhaustively. Explicit per-request retry budgets still win. |
 | 10, 19-21, 29 | Partial | One narrow providerStep, one video batch policy, explicit inbox refresh on reuse retry. Tests cover durable throttling, rotating URLs and cross-version crash recovery. |
+| 36-37 | Offline tooling only | scripts/rehearse-architecture.ts and architecture-rehearsal.test.ts. No live measurements or cutover. |
 | 16-17 | Open | Acquisition, torrent registration, chapter analysis and other jobs still run on Reflow. The two execution pilots below are experiments, not migrated jobs. |
+
+## Offline rehearsal
+
+Run `bun run scripts/rehearse-architecture.ts APP_BACKUP EXECUTION_BACKUP` on a **matched pair of closed SQLite backups** taken with dispatch quiesced, never the live files. Allow space for two copies. The script refuses sidecars. It uses a temporary private directory, does not start workers and prints aggregates only.
+
+Current scope: finalized schema 69 or 70. Check integrity and foreign keys, identify orphaned jobs, inventory linked statuses and pending enqueue commands, migrate a copy twice, compare protected ownership records and activity totals, and restore the original pair into a fresh directory. This is a database rehearsal only. It does not exercise external systems, run old binaries, prove the two snapshots were taken at the same instant or convert Reflow histories. Waiting and sleeping jobs count as queued in this report.
+
+Record snapshot times separately. Compare differences between two snapshots, not lifetime totals: seconds per sample = change in complete_to_ready.sum / change in count. No new samples means unknown. Compare completed reuse decisions and actual seeding receipts, not candidates alone. Model USD is estimated; check missing and unpriced counts. Publication counts are not a success rate without acquisition denominators. Jobs can finish without a publication. Use the same acquisition cohort and account for work still in progress before judging outcomes.
 
 ## Release gates
 

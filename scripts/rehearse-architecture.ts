@@ -1,0 +1,149 @@
+import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, lstatSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { z } from "zod";
+import { runMigrations } from "../src/db";
+import { dbSql, typedGet } from "../src/db/typed";
+import { jobJournalReader } from "../src/worker/job-journal";
+import { jobPolicy } from "../src/job-types";
+
+// Accept only closed, standalone backups. Never open the originals with SQLite.
+function copySnapshot(source: string, destination: string) {
+  if (!lstatSync(source).isFile() || ["-wal", "-shm", "-journal"].some(s => existsSync(source + s)))
+    throw new Error("Expected a closed SQLite backup with no sidecars");
+  copyFileSync(source, destination);
+}
+
+function check(db: Database) {
+  if (db.query<{ integrity_check: string }, []>("PRAGMA integrity_check").get()?.integrity_check !== "ok" ||
+      db.query("PRAGMA foreign_key_check").get()) throw new Error("Database integrity check failed");
+}
+
+const protectedTables = [
+  "asset_files", "assets", "manifestations", "manifestation_transcripts", "releases",
+  "book_torrent_bindings", "media_torrents", "managed_content_files", "cross_seed_file_history",
+  "movie_acquisitions", "movie_version_files", "movie_targets", "movie_publications",
+  "tv_acquisitions", "tv_active_episodes", "tv_version_files", "tv_version_file_episodes", "tv_publications",
+  "jobs", "job_commands", "job_executions",
+] as const;
+
+function inventory(domain: string, execution: string) {
+  using app = new Database(domain, { readonly: true });
+  using journal = new Database(execution, { readonly: true });
+  check(app);
+  check(journal);
+  const schema = app.query<{ id: number }, []>("SELECT max(id) AS id FROM schema_migrations").get()?.id;
+  if (!schema || schema < 69 || schema > 70 || !app.query("SELECT 1 FROM schema_migrations WHERE id=34").get())
+    throw new Error("Unsupported baseline schema; expected a finalized journal and schema 69 or 70");
+
+  // Digest rows in deterministic primary key order. Never emit private row contents.
+  const digest = createHash("sha256");
+  const counts: Record<string, number> = {};
+  const tables = [...protectedTables, ...(schema === 70 ? ["operations"] : [])];
+  for (const table of tables) {
+    const columns = app.query<{ name: string }, [string]>(
+      "SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk").all(table);
+    if (!columns.length) throw new Error("Missing primary key in " + table);
+    const order = columns.map(({ name }) => '"' + name.replaceAll('"', '""') + '"').join(",");
+    if (table !== "operations") digest.update(table);
+    let n = 0;
+    for (const row of app.query(`SELECT * FROM "${table}" ORDER BY ${order}`).iterate()) {
+      digest.update(JSON.stringify(row) + "\n");
+      n++;
+    }
+    if (table !== "operations" || n) counts[table] = n;
+  }
+
+  const reader = jobJournalReader(execution);
+  reader.assertLinks!(domain);
+  const statuses: Record<string, Record<string, number>> = {};
+  const links = app.query<{ type: string; run_id: string | null; pending: number }, []>(`
+    SELECT j.type, e.run_id, EXISTS (SELECT 1 FROM job_commands c
+      WHERE c.job_id=j.id AND c.generation=j.execution_generation AND c.kind='enqueue') AS pending
+    FROM jobs j LEFT JOIN job_executions e ON j.id=e.job_id ORDER BY j.id`).all();
+  for (let start = 0; start < links.length; start += 1000) {
+    const rows = links.slice(start, start + 1000);
+    const runs = reader.readStatuses!(rows.flatMap(row => row.run_id ?? []));
+    for (const row of rows) {
+      const status = row.run_id ? runs.get(row.run_id) : row.pending ? "outbox" : null;
+      if (!status) throw new Error("Job has no readable execution or pending enqueue");
+      if (!Object.hasOwn(jobPolicy, row.type)) throw new Error("Unmapped job type");
+      const group = statuses[row.type] ??= {};
+      group[status] = (group[status] ?? 0) + 1;
+    }
+  }
+
+  function state(key: string): unknown {
+    const row = typedGet(app, dbSql.selectFrom("app_state").select("value_json").where("key", "=", key));
+    return JSON.parse(row?.value_json ?? "{}");
+  }
+  const histogram = z.object({ complete_to_ready: z.object({ sum: z.number(), count: z.number() }).optional() });
+  const latency = z.object({ tv: histogram.optional(), movie: histogram.optional() }).parse(state("acquisition-latency:v1"));
+  const cost = { calls: 0, estimatedUsd: 0, missing: 0, unpriced: 0 };
+  const usage = z.object({ calls: z.number(), usd: z.number(), missing: z.number(), unpriced: z.number() });
+  for (const row of Object.values(z.record(z.string(), usage).parse(state("agent-usage:v1")))) {
+    cost.calls += row.calls;
+    cost.estimatedUsd += row.usd;
+    cost.missing += row.missing;
+    cost.unpriced += row.unpriced;
+  }
+  const reuse = app.query(`SELECT count(*) AS candidates,
+    count(json_extract(value_json,'$.outcome.kind')) AS decided,
+    count(*) FILTER (WHERE json_extract(value_json,'$.outcome.kind')='seeding') AS seeded
+    FROM app_state WHERE key GLOB 'cross-seed:operation:*'`).get();
+  const published = app.query("SELECT media, count(*) AS n FROM acquisition_latency_receipts GROUP BY media ORDER BY media").all();
+  const operations = schema >= 70 ? app.query("SELECT status, count(*) AS n FROM operations GROUP BY status ORDER BY status").all() : [];
+  return {
+    schema, bytes: { domain: statSync(domain).size, execution: statSync(execution).size },
+    fingerprint: digest.digest("hex"),
+    totals: { counts, statuses, operations, published, reuse, cost, latency },
+  };
+}
+
+export function rehearse(domain: string, execution: string) {
+  const scratch = mkdtempSync(join(tmpdir(), "podible-restore-"));
+  try {
+    function restore(name: string) {
+      const app = join(scratch, name + ".sqlite");
+      const journal = join(scratch, name + "-execution.sqlite");
+      copySnapshot(domain, app);
+      copySnapshot(execution, journal);
+      return { app, journal };
+    }
+    const work = restore("work");
+    const before = inventory(work.app, work.journal);
+    {
+      using db = new Database(work.app);
+      db.exec("PRAGMA foreign_keys=ON");
+      runMigrations(db);
+      runMigrations(db);
+    }
+    const after = inventory(work.app, work.journal);
+    if (after.fingerprint !== before.fingerprint || JSON.stringify(after.totals) !== JSON.stringify(before.totals))
+      throw new Error("Ownership or work changed during migration");
+    const rollback = restore("rollback");
+    const restored = inventory(rollback.app, rollback.journal);
+    if (JSON.stringify(restored) !== JSON.stringify(before)) throw new Error("Restored state differs");
+    return { from: before.schema, to: after.schema, restored: restored.schema,
+      bytes: before.bytes, migratedBytes: after.bytes, ...before.totals };
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+if (import.meta.main) {
+  const [domain, execution] = Bun.argv.slice(2);
+  if (!domain || !execution) throw new Error("Specify standalone app and execution backups");
+  try {
+    console.log(JSON.stringify(rehearse(domain, execution), null, 2));
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : "";
+    const safe = ["Expected a closed SQLite backup with no sidecars", "Database integrity check failed",
+      "Job has no readable execution or pending enqueue", "Unmapped job type",
+      "Ownership or work changed during migration", "Restored state differs"];
+    console.error(safe.includes(reason) ? reason : "Rehearsal blocked: check schema, execution links and snapshot integrity.");
+    process.exitCode = 1;
+  }
+}

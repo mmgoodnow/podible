@@ -38,6 +38,20 @@ An item can outlive all its requests. An upgrade changes its version, not its
 identity. A version can require several files. A single file may serve several
 torrents. Cross-seeding is another use of those files, not a separate library.
 
+## Ownership map
+
+| Identity | Authority | Constraint |
+| --- | --- | --- |
+| Item and request | Format repositories, with shared identity in `src/media/library-item.ts` | Request ownership is not ownership of a transfer. |
+| Acquisition | `src/media/acquisition-engine.ts` and format adapters | One attempt may cover multiple items. TV intake excludes transient progress. |
+| Release | `src/media/release-offer.ts` and `feed-offers.ts` | A rotated URL is not a new release. A different content identity is. |
+| Transfer | `src/media/transfer-manager.ts` and `transfer-controls.ts` | Client plus native ID and checked location. Recheck demand before changing it. |
+| File | `src/media/file-inventory.ts` | Claims are made independently of a displayed path; a seed-only claim cannot authorize repair. |
+| Version and publication | Format repositories and `src/media/publication.ts` | Stage, verify external paths, then promote. Retain the old version on failure. |
+| Follow-up | `src/media/reuse-dispatch.ts` and `src/db/operations.ts` | Reuse enqueue and the dispatch completion commit together. A later import may reopen dispatch; copy receipts still deduplicate. |
+
+Quality comparison and language normalization live in `@podible/policy`. Only `@podible/video` knows the video-specific quality and probe rules. Neither workspace imports the application. See the [architecture plan](architecture-plan.md) for what remains to migrate.
+
 ## Who decides what?
 
 The shared engine owns decisions and side effects that need the same rules.
