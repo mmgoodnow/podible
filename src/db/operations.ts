@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Database } from "bun:sqlite";
 import type { Selectable } from "kysely";
 import type { DB } from "./schema";
-import { dbSql, typedGet, typedRun } from "./typed";
+import { dbSql, typedAll, typedGet, typedRun } from "./typed";
 import { immediateTransaction } from "../db-transaction";
 
 type Operation = Selectable<DB["operations"]>;
@@ -120,6 +120,20 @@ export class OperationStore {
         failure: step.to === "retry" ? step.reason : null, due_ms: due, updated_ms: now, lease: null,
       }).where("id", "=", claim.id).where("lease", "=", claim.lease).where("due_ms", ">", now));
       if (!changed.changes) throw new LostLease("Operation lease lost during commit");
+    });
+  }
+
+  failed(kind: string) {
+    return typedAll(this.db, dbSql.selectFrom("operations").select(["id", "input_json", "failure", "failures"])
+      .where("kind", "=", kind).where("status", "=", "failed").orderBy("updated_ms", "desc").limit(101));
+  }
+
+  retryFailed(kind: string, id: string) {
+    return immediateTransaction(this.db, this.guard, () => {
+      const now = this.clock();
+      return typedRun(this.db, dbSql.updateTable("operations").set({
+        status: "ready", due_ms: now, updated_ms: now, failures: 0, failure: null,
+      }).where("kind", "=", kind).where("id", "=", id).where("status", "=", "failed")).changes === 1;
     });
   }
 

@@ -36,7 +36,7 @@ async function verify() {
   };
   const anonymous = await browser.newContext({ ignoreHTTPSErrors: true }), readerContext = await browser.newContext({ ignoreHTTPSErrors: true });
   await readerContext.addCookies([{ name: "podible_session", value: "admin-reader-fixture", url, httpOnly: true }]);
-  for (const method of ["settings.get", "settings.update", "settings.indexers", "adminWeb.migrationPreview", "adminWeb.migrationPlan", "adminWeb.users", "adminWeb.ops", "adminWeb.plexServers", "adminWeb.selectPlexServer", "adminWeb.refresh", "jobs.retry", "retention.preview", "retention.evict", "transferMetrics.status", "transferMetrics.library",
+  for (const method of ["settings.get", "settings.update", "settings.indexers", "adminWeb.migrationPreview", "adminWeb.migrationPlan", "adminWeb.users", "adminWeb.ops", "adminWeb.plexServers", "adminWeb.selectPlexServer", "adminWeb.refresh", "adminWeb.retryCopyDispatch", "jobs.retry", "retention.preview", "retention.evict", "transferMetrics.status", "transferMetrics.library",
     "crossSeed.startBackfill", "crossSeed.backfillLatest", "crossSeed.backfillStatus", "crossSeed.cancelBackfill"]) {
     assert.equal((await rpc(method, {}, anonymous.request)).error?.code, -32001);
     assert.equal((await rpc(method, {}, readerContext.request)).error?.code, -32003);
@@ -421,6 +421,11 @@ async function verify() {
   const active = page.getByRole("region", { name: "Active work", exact: true });
   const waiting = page.getByRole("region", { name: "Waiting work", exact: true });
   const attention = page.getByRole("region", { name: "Needs attention", exact: true });
+  const retryCopies = attention.getByRole("button", { name: "Retry cross-seeding" });
+  const requested = page.waitForResponse(response => response.url().includes("adminWeb.retryCopyDispatch") && response.request().method() === "POST");
+  await retryCopies.click();
+  assert.equal((await requested).status(), 200);
+  await retryCopies.waitFor({ state: "detached" });
   const mapping = attention.getByRole("article", { name: "Tom and Jerry", exact: true });
   await mapping.getByText("Episode mapping needed", { exact: true }).waitFor();
   assert.ok((await mapping.innerText()).includes("1940, 1950, 1960"));
@@ -510,7 +515,7 @@ async function verify() {
   const retryResponse = page.waitForResponse((response) => response.url().includes("jobs.retry") && response.request().method() === "POST");
   await attention.getByRole("article", { name: "Fixture Import Failure", exact: true }).getByRole("button", { name: "Retry", exact: true }).click();
   assert.equal((await retryResponse).status(), 200);
-  await page.getByText("Retry requested for Fixture Import Failure. Its current progress appears below.", { exact: true }).waitFor();
+  await page.getByText("Retry requested for Fixture Import Failure. Activity will refresh automatically.", { exact: true }).waitFor();
   assert.equal(diagnosticsRequests, 0, "Retrying a specific problem must not require opening global execution history");
   assert.equal(await page.getByText("Execution details", { exact: true }).count(), 0);
   assert.equal(await page.locator("summary").filter({ hasText: /Job #/ }).count(), 0);

@@ -18,6 +18,7 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 | 36-37 | Offline tooling only | scripts/rehearse-architecture.ts and architecture-rehearsal.test.ts. No live measurements or cutover. |
 | 8-9 | Chapter storage | ChapterStore owns typed transcript and analysis writes. chapter-store.test.ts covers stale owner rejection and nested rollback. Reset clears operation retries. |
 | 19, 23 | Download recovery | One policy for exact editions, passive attachments and exclusive pause checks. Event, polling and initial pack snapshots reject storage errors. See download-lifecycle.test.ts and media-completion.test.ts. |
+| 22, 31-32 | Activity and retry | Failed copy dispatches link to the affected item when available. Admin-only retries reset just that failed operation. admin-web.test.ts and test/browser/admin.ts cover privacy, duplicate requests, authority and the button in Chrome. |
 | 16-17 | Open | Acquisition, torrent registration, chapter analysis and other jobs still run on Reflow. The two execution pilots below are experiments, not migrated jobs. |
 
 ## Offline rehearsal

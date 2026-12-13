@@ -1,10 +1,32 @@
 import { z } from "zod";
 import type { AppSettings, JobRow } from "../app-types";
 import { crossSeedOffer } from "../media/cross-seed";
-import { crossSeedCommandSchema } from "../media/cross-seed-state";
+import { crossSeedCommandSchema, type CrossSeedScope } from "../media/cross-seed-state";
 import type { BooksRepo } from "../repo";
 
 const payload = z.object({ operationId: z.uuid() }).strict();
+
+export function reuseItem(repo: BooksRepo, scope: CrossSeedScope, label: (value: string) => string) {
+  let work: string | undefined, href: string | null = null;
+  if (scope.media === "tv") {
+    const target = repo.tv.target(scope.targetId);
+    if (target) {
+      work = repo.activityReads.tvTitle(target.entry_id) ?? undefined;
+      if (repo.tv.availableEpisodeCount(target.entry_id) > 0) href = `/tv/library/${target.entry_id}`;
+    }
+  } else if (scope.media === "movie") {
+    const target = repo.movies.target(scope.targetId);
+    const movie = target ? repo.movies.movie(target.movie_id) : null;
+    work = movie?.title;
+    if (movie) href = `/movies/${movie.tmdbId}`;
+  } else {
+    const book = repo.getBook(scope.targetId);
+    work = book?.title;
+    if (book) href = `/book/${scope.targetId}`;
+  }
+  const title = work ? `${label(work)}: cross-seeding` : "Cross-seeding";
+  return { title, href };
+}
 
 export function describeReuseIncident(repo: BooksRepo, settings: AppSettings, job: JobRow, label: (value: string) => string) {
   if (job.type !== "torrent_reuse" || job.status !== "failed") return null;
@@ -14,24 +36,7 @@ export function describeReuseIncident(repo: BooksRepo, settings: AppSettings, jo
     if (!receipt || receipt.jobId !== job.id || receipt.command.operationId !== operationId) return null;
     const command = crossSeedCommandSchema.parse(receipt.command);
     const { scope } = command;
-    let work: string | undefined, href: string | null = null;
-    if (scope.media === "tv") {
-      const target = repo.tv.target(scope.targetId);
-      if (target) {
-        work = repo.activityReads.tvTitle(target.entry_id) ?? undefined;
-        if (repo.tv.availableEpisodeCount(target.entry_id) > 0) href = `/tv/library/${target.entry_id}`;
-      }
-    } else if (scope.media === "movie") {
-      const target = repo.movies.target(scope.targetId);
-      const movie = target ? repo.movies.movie(target.movie_id) : null;
-      work = movie?.title;
-      if (movie) href = `/movies/${movie.tmdbId}`;
-    } else {
-      const book = repo.getBook(scope.targetId);
-      work = book?.title;
-      if (book) href = `/book/${scope.targetId}`;
-    }
-    const title = work ? `${label(work)}: cross-seeding` : "Cross-seeding";
+    const { title, href } = reuseItem(repo, scope, label);
     let failure: ReturnType<BooksRepo["activityReuseFailure"]> = null;
     try { failure = repo.activityReuseFailure(job.id); } catch { /* Missing evidence cannot establish the failing step. */ }
     if (!failure) return { title, href, detail: null };

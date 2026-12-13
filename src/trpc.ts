@@ -144,6 +144,7 @@ export const appRouter = t.router({
     plexServers: procedure.input(adminWebRouter.routes.plexServers.paramsSchema).output(adminWebRouter.routes.plexServers.resultSchema).query(({ ctx, input }) => executeMethod(adminWebRouter.routes.plexServers, ctx, input)),
     selectPlexServer: procedure.input(adminWebRouter.routes.selectPlexServer.paramsSchema).output(adminWebRouter.routes.selectPlexServer.resultSchema).mutation(({ ctx, input }) => executeMethod(adminWebRouter.routes.selectPlexServer, ctx, input)),
     ops: procedure.input(adminWebRouter.routes.ops.paramsSchema).output(adminWebRouter.routes.ops.resultSchema).query(({ ctx, input }) => executeMethod(adminWebRouter.routes.ops, ctx, input)),
+    retryCopyDispatch: procedure.input(adminWebRouter.routes.retryCopyDispatch.paramsSchema).output(adminWebRouter.routes.retryCopyDispatch.resultSchema).mutation(({ ctx, input }) => executeMethod(adminWebRouter.routes.retryCopyDispatch, ctx, input)),
     refresh: procedure.input(adminWebRouter.routes.refresh.paramsSchema).output(adminWebRouter.routes.refresh.resultSchema).mutation(({ ctx, input }) => executeMethod(adminWebRouter.routes.refresh, ctx, input)),
   }),
   settings: t.router({

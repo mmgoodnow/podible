@@ -109,7 +109,7 @@ describe("admin web authorization and metadata", () => {
   test("only scoped methods exist; every method rejects missing/non-admin sessions before effects", async () => {
     await using f = await fixture();
     expect(Object.keys(f.router.routes)).toEqual(["migrationPlan", "migrationPreview", "migrationRehearsal", "prepareMigrationRehearsal",
-      "advanceMigrationRehearsal", "users", "plexServers", "selectPlexServer", "ops", "refresh"]);
+      "advanceMigrationRehearsal", "users", "plexServers", "selectPlexServer", "ops", "retryCopyDispatch", "refresh"]);
     for (const [name, method] of Object.entries(flattenRouter(f.router))) {
       const input = name === "selectPlexServer" ? { machineId: "server-a" } : {};
       await expect(executeMethod(method, { ...f.ctx, session: null }, input)).rejects.toMatchObject({ code: -32001 });
@@ -730,4 +730,33 @@ test("normalized errors never return raw messages or misclassify credential-bear
   for (const raw of [secretUrl, `Bearer ${ownerToken}`, `apiKey=${providerKey}`, "ENOSPC", "mount identity changed"])
     expect(JSON.stringify(normalizedAdminError(raw))).not.toContain(providerKey);
   expect(normalizedAdminError(null)).toBeNull();
+});
+
+test("Activity retries only the failed copy dispatch, never the original import or unrelated operations", async () => {
+  await using f = await fixture();
+  const book = f.repo.createBook({ title: "Example", author: "Writer" });
+  const store = f.repo.operations;
+  const kind = "dispatch-selected-copies", id = kind + ":" + "a".repeat(64);
+  const stop = (key: string, type: string) => {
+    store.enqueue(key, type, "enqueue", { scope: { media: "audio", targetId: book.id }, acquisitionId: 1, selectedKey: secretUrl });
+    const claim = store.claim(type, { leaseMs: 10000, concurrency: 1 })!;
+    store.advance(claim, () => ({ to: "retry", limit: 1, at: Date.now(), reason: providerKey }));
+  };
+  stop(id, kind);
+  const other = kind + ":" + "b".repeat(64);
+  stop(other, "other");
+  const read = async () => (await executeMethod(f.router.routes.ops, f.ctx, {})).incidents.filter(i => i.copyDispatchId);
+  const incidents = await read();
+  expect(incidents).toHaveLength(1);
+  expect(incidents[0]).toMatchObject({ title: "Example: cross-seeding", href: "/book/" + book.id,
+    copyDispatchId: id, jobId: null, recovery: "manual-retry" });
+  expect(JSON.stringify(incidents)).not.toContain(providerKey);
+  const retry = (id: string) => executeMethod(f.router.routes.retryCopyDispatch, f.ctx, { id });
+  await expect(retry(other)).rejects.toMatchObject({ code: -32602 });
+  expect(await retry(id)).toEqual({ queued: true });
+  await expect(retry(id)).rejects.toMatchObject({ code: -32602 });
+  expect(await read()).toEqual([]);
+  expect(store.get(id)).toMatchObject({ stage: "enqueue", status: "ready", failures: 0, failure: null });
+  expect(store.get(other)?.status).toBe("failed");
+  expect(f.repo.listJobCommands()).toEqual([]);
 });

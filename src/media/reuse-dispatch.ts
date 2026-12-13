@@ -15,6 +15,21 @@ const input = z.object({
 
 const dispatch = { kind: "dispatch-selected-copies", stage: "enqueue", concurrency: 1, leaseMs: 30_000, limit: 8 };
 
+export const copyDispatchId = z.string().regex(/^dispatch-selected-copies:[a-f0-9]{64}$/);
+
+export function failedCopyDispatches(repo: Pick<DispatchRepo, "operations">) {
+  return repo.operations.failed(dispatch.kind).map(row => {
+    let scope: CrossSeedScope | undefined;
+    try { scope = input.parse(JSON.parse(row.input_json)).scope; } catch { /* Do not expose malformed inputs. */ }
+    return { id: copyDispatchId.parse(row.id), scope, attempts: row.failures,
+      invalid: !scope || row.failure === "invalid-copy-evidence" };
+  });
+}
+
+export function retryCopyDispatch(repo: Pick<DispatchRepo, "operations">, id: string) {
+  return repo.operations.retryFailed(dispatch.kind, id);
+}
+
 function schedule(repo: DispatchRepo, scope: CrossSeedScope, acquisitionId: number, selectedKey?: string) {
   const payload = { scope, acquisitionId, selectedKey };
   const id = dispatch.kind + ":" + createHash("sha256").update(JSON.stringify(payload)).digest("hex");

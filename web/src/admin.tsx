@@ -68,10 +68,16 @@ function Recovery({ recovery, nextWakeAt }: Pick<Job, "recovery" | "nextWakeAt">
 }
 function ActivityProblem({ incident, onRetried }: { incident: Ops["incidents"][number]; onRetried: (title: string) => void }) {
   const trpc = useTRPC(), cache = useQueryClient();
-  const retry = useMutation(trpc.jobs.retry.mutationOptions({ onSuccess: async () => {
-    onRetried(incident.title);
-  }, onSettled: () => cache.invalidateQueries({ queryKey: trpc.adminWeb.ops.pathKey() }) }));
-  const retryable = incident.jobId !== null && ["manual-retry", "cancelled"].includes(incident.recovery);
+  const options = { onSuccess: () => onRetried(incident.title),
+    onSettled: () => cache.invalidateQueries({ queryKey: trpc.adminWeb.ops.pathKey() }) };
+  const job = useMutation(trpc.jobs.retry.mutationOptions(options));
+  const copies = useMutation(trpc.adminWeb.retryCopyDispatch.mutationOptions(options));
+  const retry = incident.copyDispatchId ? copies : job;
+  const requestRetry = () => {
+    if (incident.copyDispatchId) copies.mutate({ id: incident.copyDispatchId });
+    else if (incident.jobId !== null) job.mutate({ jobId: incident.jobId });
+  };
+  const retryable = (incident.jobId !== null || !!incident.copyDispatchId) && ["manual-retry", "cancelled"].includes(incident.recovery);
   const correction = problemAction(incident.code);
   const comparison = incident.code === "comparison-failed";
   const mapping = incident.code === "tv-season-mapping" && incident.jobId === null;
@@ -82,11 +88,11 @@ function ActivityProblem({ incident, onRetried }: { incident: Ops["incidents"][n
     <p>{mapping ? "Podible researches episode correspondences and retries automatically. There is no need to retry the download." : <Recovery recovery={incident.recovery} nextWakeAt={incident.nextWakeAt} />}</p>
     {correction && <div className="actions">{correction.href.startsWith("#") ? <a className="button" href={correction.href}>{correction.label}</a>
       : <Link className="button" href={correction.href}>{correction.label}</Link>}</div>}
-    {retryable && !correction && <div className="actions"><button disabled={retry.isPending} onClick={() => retry.mutate({ jobId: incident.jobId! })}>
-      {retry.isPending ? "Requesting retry..." : comparison ? "Retry comparison" : "Retry"}</button></div>}
+    {retryable && !correction && <div className="actions"><button disabled={retry.isPending} onClick={requestRetry}>
+      {retry.isPending ? "Requesting retry..." : comparison ? "Retry comparison" : incident.copyDispatchId ? "Retry cross-seeding" : "Retry"}</button></div>}
     {retry.error && <p role="alert">Could not confirm the retry: {retry.error.message}. Check the refreshed status before trying again.</p>}
     {!mapping && <details><summary>Technical details</summary><p>{incident.code}{incident.jobId ? ` / job #${incident.jobId}` : ""}</p>
-      {retryable && correction && <button disabled={retry.isPending} onClick={() => retry.mutate({ jobId: incident.jobId! })}>Retry after resolving the problem</button>}
+      {retryable && correction && <button disabled={retry.isPending} onClick={requestRetry}>Retry after resolving the problem</button>}
     </details>}
   </article>;
 }
@@ -141,7 +147,7 @@ export function OpsPage() {
       <a href="#activity-library">Library</a><a href="#activity-sharing">Sharing</a><a href="#activity-work">Current work</a><a href="#activity-system">System</a>
       {incomplete && <a className="activity-issues" href="#activity-work">Status incomplete</a>}
     </nav>
-    {retryNotice !== null && <p role="status">Retry requested for {retryNotice}. Its current progress appears below.</p>}
+    {retryNotice !== null && <p role="status">Retry requested for {retryNotice}. Activity will refresh automatically.</p>}
     {attention.length > 0 && <section className="activity-section" id="activity-attention" aria-label="Needs attention">
       <h2>Needs attention <small>{attention.length}{incomplete ? "+" : ""}</small></h2>
       <div className="activity-items">{attention.slice(0, 2).map(incident => <ActivityProblem key={incident.key} incident={incident} onRetried={setRetryNotice} />)}</div>

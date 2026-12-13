@@ -15,7 +15,8 @@ import { adminTorrentKey, readAdminTorrents, type AdminTorrentBinding, type Admi
 import { feedGapDiagnosticsSchema, readFeedGapDiagnostics } from "../media/feed-gap";
 import { seerrInstance } from "../media/seerr";
 import { tvSeerrMappingIssues } from "../tv/sync";
-import { describeReuseIncident } from "./activity-reuse-incident";
+import { copyDispatchId, failedCopyDispatches, retryCopyDispatch } from "../media/reuse-dispatch";
+import { reuseItem, describeReuseIncident } from "./activity-reuse-incident";
 import { migrationPlanParams, migrationPlanSchema, planLibraryMigration,
   migrationPreviewParams, migrationPreviewSchema, previewLibraryMigration } from "../media/library-migration";
 import { advanceRehearsal, prepareRehearsal, rehearsalAdvanceInput, rehearsalInput, rehearsalStatus,
@@ -50,6 +51,7 @@ const workSchema = z.object({
   waitingPack: waitingPackSchema.optional(),
 });
 const incidentSchema = z.object({
+  copyDispatchId: copyDispatchId.optional(),
   key: z.string(), title: z.string(), detail: z.string(), code: z.string(), jobId: id.nullable(), href: z.string().nullable(),
   recovery: adminWebJobSchema.shape.recovery, nextWakeAt: z.string().nullable(),
 });
@@ -220,6 +222,16 @@ async function operationalView(repo: BooksRepo, settings: AppSettings, includeJo
   const label = labelSanitizer(settings);
   const warnings: string[] = [];
   const incidents: AdminWebOps["incidents"] = [];
+  try {
+    for (const failure of failedCopyDispatches(repo)) {
+      const item = failure.scope ? reuseItem(repo, failure.scope, label) : { title: "Cross-seeding", href: null };
+      incidents.push({ ...item, key: failure.id, copyDispatchId: failure.id, jobId: null, nextWakeAt: null,
+        recovery: "manual-retry", code: failure.invalid ? "invalid-copy-evidence" : "reuse-enqueue-failed",
+        detail: (failure.invalid ? "Podible could not read the saved alternatives for this release."
+          : `Podible couldn't queue checks for additional trackers after ${failure.attempts} attempts.`)
+          + " Retrying checks the alternatives without downloading the original again." });
+    }
+  } catch { warnings.push("Some cross-seeding failures could not be read."); }
   let jobs: JobRow[] = [];
   try { jobs = repo.listActivityJobs(); }
   catch {
@@ -481,6 +493,12 @@ export function createAdminWebRouter(deps: AdminWebDependencies = {}) {
     ops: defineMethod({ auth: "admin", readOnly: true, summary: "Read active media work, genuine failures, provider cooldowns, and verified/unknown storage facts.",
       paramsSchema: z.object({ includeJobs: z.boolean().default(false) }).strict(), resultSchema: adminWebOpsSchema,
       handler: (ctx, params) => operationalView(ctx.repo, settingsForRead(ctx.repo), params.includeJobs, now(), ctx.session!.user_id, deps.transmission) }),
+    retryCopyDispatch: defineMethod({ auth: "admin", summary: "Retry only a stopped check for selected release alternatives.",
+      paramsSchema: z.object({ id: copyDispatchId }).strict(), resultSchema: z.object({ queued: z.literal(true) }),
+      handler(ctx, { id }) {
+        if (!retryCopyDispatch(ctx.repo, id)) throw new RpcError(-32602, "This check is no longer stopped. Refresh Activity.");
+        return { queued: true as const };
+      } }),
     refresh: defineMethod({ auth: "admin", summary: "Queue one bounded full-library refresh through the existing transactional outbox.", paramsSchema: empty,
       resultSchema: z.object({ jobId: id, shared: z.boolean() }),
       handler(ctx) {
