@@ -93,7 +93,7 @@ When pushes appear silent, check each stage independently:
 
 ### RSS polling and catch-up
 
-With Prowlarr or configured Torznab sources and library targets present, the worker
+With Prowlarr or configured Torznab sources and library items present, the worker
 polls applicable feeds every 15 minutes. It does not periodically search each title.
 Prowlarr discovery selects enabled torrent indexers with the requested category
 and RSS capability; search-only indexers are not silently treated as feed sources.
@@ -101,7 +101,7 @@ Initial requests, explicit retry/upgrade checks, and the existing failure-recove
 paths may still perform targeted searches. Hourly movie reconciliation only
 repairs managed views and pending publication.
 
-Migration 42 adds provider feed checkpoints, a release inbox, and per-target
+Migration 42 adds provider feed checkpoints, a release inbox, and per-item
 consideration receipts. A fresh feed consumes one current page. Subsequent polls
 page back to the previous head, at most 10 pages of 100 items per provider.
 The available provider history may be shorter. A missing boundary is recorded
@@ -128,7 +128,7 @@ retry times remain visible. Inspect `indexerFeeds.status` when investigating fee
 history; hiding a non-actionable warning never clears its persisted evidence.
 
 Activity > Release feed shows the retained inbox, newest receipt first. The
-media filter describes the feed that produced each row. Recorded target counts
+media filter describes the feed that produced each row. Recorded match counts
 show acquisition considerations, not downloads or successful imports. An empty
 count is not a rejection and does not rule out cross-seed activity. This view
 does not include unsupported categories or the full tracker firehose. It
@@ -163,19 +163,20 @@ they are not converted into provider downtime or successful empty feeds.
 ## Shared identity before dispatch
 
 New movie, audio and ebook batches carry `shareIdentity: 1`. The initial job
-matches wanted targets, then durably enqueues `torrent_reuse_feed` **before**
+matches wanted items, then durably enqueues `torrent_reuse_feed` **before**
 dispatching acquisitions or waiting on active ones. The job ID deduplicates
 the handoff even if the worker dies between commit and checkpoint. A transient
 matcher failure sleeps and retries; a permanent identification failure needs
 the failed matching job retried. Neither failure is a negative result.
 
-The handoff contains an ordered batch fingerprint, hashed target identities
+The handoff contains an ordered batch fingerprint, hashed item identities
 and matched inbox IDs, not raw model output, URLs or reasons. An empty list means
-checked but not matched. Absent targets (including retained-only titles) still
-get matched. Changes to catalog identity invalidate that target; changed
+checked but not matched. Absent items (including retained-only titles) still
+get matched. Changes to catalog identity invalidate that item; changed
 release evidence or matcher version invalidates the batch. The reuse worker
 checks file availability independently. This is not permission to seed.
 
+The saved field `byTarget` retains its original name for replay compatibility.
 Old batches without the marker already have separate reuse jobs. Preserve their
 step names and do not emit another job. TV still routes separately because the
 two matchers receive different episode evidence. See [media core](media-core.md).
@@ -194,9 +195,9 @@ download, probing, quality policy, and Plex verification. Ordinary RSS evaluatio
 does not launch per-title searches. An actual stalled or invalid download can
 trigger bounded replacement searches after its feed candidates are exhausted.
 Equal/worse releases keep the current movie without searching; eligible
-improvements follow the target's quality policy. Busy targets wait durably
+improvements follow the item's quality policy. Busy items wait durably
 rather than lose candidates.
-Receipts are scoped to release, target, policy and version revision, with a causal
+Receipts are scoped to release, item, policy and version revision, with a causal
 matching-job receipt to prevent replay from dispatching again after promotion.
 Queuing the acquisition and its receipts is atomic. Selection/import explanations remain on
 the acquisition, and routing explanations on the consideration association.
@@ -208,7 +209,7 @@ entries against books missing that media. It performs broad semantic matching,
 without a title-regex prefilter. Inputs contain bounded title/author/media and
 identity attributes, not download URLs, API keys or arbitrary descriptions.
 Oversized inputs split at 32 KiB of serialized UTF-8 JSON while preserving every
-target/release pair. Unknown indices, cross-media matches, and empty evidence
+item/release pair. Unknown indices, cross-media matches, and empty evidence
 are rejected before any acquisition is queued.
 
 Books have no automatic edition-upgrade policy. Existing playable/downloadable
@@ -316,7 +317,7 @@ Run `bun test`, `bun run check:db-types`, `bun run typecheck`, `bun run build`,
 RSS acceptance uses synthetic upstream/agent/torrent/Plex seams with actual
 SQLite, outbox, Reflow and filesystem logic. Book tests additionally cover
 category-scoped audio/ebook intake, missing-only dispatch, receipt rollback and
-replay, busy-target waits, URL rotation during selection, and a search-free ebook
+replay, busy-item waits, URL rotation during selection, and a search-free ebook
 snatch/import. This is not a claim of production
 RSS matching accuracy or a new live upgrade canary. See
 [upgrade acceptance boundaries](movie-upgrade-validation.md).

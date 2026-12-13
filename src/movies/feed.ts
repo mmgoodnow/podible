@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { feedBatch } from "../media/feed-identity";
-import { matchFeedTargets } from "../worker/feed-matching";
+import { matchFeedItems } from "../worker/feed-matching";
 import type { JobRow } from "../app-types";
 import { durableStep, type WorkerContext } from "../worker/context";
 import { createMovieFeedMatcher, filmIdentity } from "./agents";
@@ -44,8 +44,8 @@ export async function matchMovieFeed(
       })),
   );
   const matcher = ctx.movieFeedMatcher ?? createMovieFeedMatcher(ctx.getSettings(), ctx.modelProvider);
-  const matches = await matchFeedTargets(ctx, {
-    jobId: job.id, shareIdentity, step: "rss:match:", entries, targets, adapter: filmIdentity,
+  const matches = await matchFeedItems(ctx, {
+    jobId: job.id, shareIdentity, step: "rss:match:", entries, items: targets, adapter: filmIdentity,
     match: batch => matcher({ targets: batch, offers }),
   });
   let pending = [...new Set(matches.map((match) => match.targetId))];

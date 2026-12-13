@@ -2,7 +2,7 @@ import { APIConnectionError, APIError, APIUserAbortError } from "openai";
 import { isRunControlError } from "reflow-ts";
 import { durableStep, type WorkerContext } from "./context";
 import {
-  feedEvidence, identityByTarget, validateMatches,
+  feedEvidence, identityByItem, validateMatches,
   type FeedEntry, type FeedMatch, type IdentityAdapter,
 } from "../media/feed-identity";
 
@@ -34,23 +34,23 @@ export async function matchWithRetry<T>(ctx: WorkerContext, name: string, match:
 }
 
 /** Legacy jobs have a separately enqueued reuse sibling and must replay their original steps. */
-export async function matchFeedTargets<T, M extends FeedMatch>(
+export async function matchFeedItems<T, M extends FeedMatch>(
   ctx: WorkerContext,
   input: {
     jobId: number;
     shareIdentity?: 1;
     step: string;
     entries: FeedEntry[];
-    targets: T[];
+    items: T[];
     adapter: IdentityAdapter<T, M>;
     match: (batch: T[]) => Promise<M[]>;
   },
 ) {
-  const { targets, entries, shareIdentity } = input;
+  const { items, entries, shareIdentity } = input;
   const matches: M[] = [];
   const evidence = shareIdentity && await durableStep(ctx, "identity:evidence", () => feedEvidence(entries));
-  for (let start = 0; start < targets.length; start += 100) {
-    const batch = targets.slice(start, start + 100);
+  for (let start = 0; start < items.length; start += 100) {
+    const batch = items.slice(start, start + 100);
     const name = input.step + start;
     const result = shareIdentity
       ? await matchWithRetry(ctx, name, () => input.match(batch))
@@ -59,10 +59,10 @@ export async function matchFeedTargets<T, M extends FeedMatch>(
     matches.push(...result);
   }
   if (evidence) {
-    // Persist the independent consumer before waiting on busy acquisition targets.
+    // Persist the independent consumer before waiting on busy acquisition items.
     await durableStep(ctx, "identity:reuse", () => {
       ctx.execution?.assertActive();
-      const byTarget = identityByTarget(input.adapter, targets, entries, matches);
+      const byTarget = identityByItem(input.adapter, items, entries, matches);
       ctx.repo.createJob({
         type: "torrent_reuse_feed",
         idempotencyKey: "rss-identity-reuse:" + input.jobId,

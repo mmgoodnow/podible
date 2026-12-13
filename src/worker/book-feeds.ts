@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { feedBatch } from "../media/feed-identity";
-import { matchFeedTargets } from "./feed-matching";
+import { matchFeedItems } from "./feed-matching";
 import type { JobRow, MediaType } from "../app-types";
 import type { BooksRepo } from "../repo";
 import {
@@ -142,8 +142,8 @@ export async function matchBookFeed(
       ),
     ),
   );
-  const matches = await matchFeedTargets(ctx, {
-    jobId: job.id, shareIdentity, step: "book-rss:match:", entries, targets, adapter: bookIdentity,
+  const matches = await matchFeedItems(ctx, {
+    jobId: job.id, shareIdentity, step: "book-rss:match:", entries, items: targets, adapter: bookIdentity,
     match: batch => (ctx.bookFeedMatcher ?? createBookFeedMatcher(ctx.getSettings(), ctx.modelProvider))({
       targets: batch, releases,
     }),
