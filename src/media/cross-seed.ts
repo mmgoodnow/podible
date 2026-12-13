@@ -16,7 +16,9 @@ import { recordIndexerTraffic } from "./indexer-traffic";
 import { matchesTorrent } from "./download-lifecycle";
 import { releaseOfferFromResult, type ReleaseOffer } from "./release-offer";
 import { assertMovieStorage } from "../movies/storage";
-import { TorrentNotFoundError, type TorrentClient } from "./torrent-client";
+import { seedControls } from "./transfer-controls";
+import { validateSeedLayout } from "./cross-seed-monitor";
+import type { TorrentClient } from "./torrent-client";
 import { withTorrentRegistration } from "./torrent-use";
 import { registerTransfer } from "./transfer-manager";
 import { crossSeedCommandSchema, crossSeedCommandHash, crossSeedStateKey, isBookCrossSeedScope, optimisticRegistrationFits,
@@ -302,6 +304,8 @@ export async function processCrossSeed(ctx: WorkerContext, job: JobRow,
     if ("skipped" in ref) return finish({ kind: "skipped", reason: "Torrent identity already belongs to another registered operation", infoHash: metadata.infoHash });
     const torrent = ctx.repo.reuseTorrent(ref)!;
     ctx.repo.crossSeed.recordOptimistic(operationId, { planId: plan.id, ref, location, plan });
+    const registration = ctx.repo.crossSeed.optimisticRegistration(operationId)!;
+    const controls = seedControls(client, ctx.repo.crossSeed, registration, active);
     const check = async (requireSeedOnly = true) => {
       active();
       if (ctx.repo.crossSeed.registrationOwner(ref) !== operationId) throw new Error("Optimistic registration ownership changed");
@@ -317,21 +321,13 @@ export async function processCrossSeed(ctx: WorkerContext, job: JobRow,
         const observed = await check();
         if (observed.integrityError === "piece-mismatch") {
           await durableStep(ctx, "reuse:optimistic:incompatible", () => withTorrentRegistration(ctx.repo, { clientId: ref.clientId, infoHash: ref.nativeId }, async () => {
-            active();
-            if (ctx.repo.crossSeed.registrationOwner(ref) !== operationId) throw new Error("Optimistic registration ownership changed");
-            ctx.repo.crossSeed.markIncompatible(metadata.infoHash, plan.id, "Client reported a piece mismatch for this source layout");
-            await client.quiesce(ref); await client.removeRecord(ref);
-            try {
-              await client.inspect(ref);
-              throw new Error("Incompatible registration remains in the client after removal");
-            } catch (error) { if (!(error instanceof TorrentNotFoundError)) throw error; }
-            ctx.repo.crossSeed.completeOptimisticRemoval(operationId);
+            await controls.reconcileMismatch(() => validateSeedLayout(ctx, registration), observed);
           }));
           return finish({ kind: "incompatible", reason: "Client reported a piece mismatch; only the incompatible registration was removed",
             infoHash: metadata.infoHash, torrentId: torrent.id, planId: plan.id, verification: "assumed" });
         }
         if (observed.state === "checking") {
-          await client.quiesce(ref);
+          await controls.pause(observed);
           return finish({ kind: "stalled", reason: "Client attempted a bulk check instead of optimistic seeding; registration paused",
             infoHash: metadata.infoHash, torrentId: torrent.id, planId: plan.id, verification: "assumed" });
         }
@@ -342,19 +338,19 @@ export async function processCrossSeed(ctx: WorkerContext, job: JobRow,
             plan.files.flatMap(file => file.role === "content" && file.source ? [file.source.id] : []));
         if (observed.complete && observed.state === "inactive" && observed.errorKind !== "storage" && observed.errorKind !== "unknown") {
           await materializeOptimistic();
-          await check(); await client.resumeSeedOnly(ref);
+          await controls.startSeeding(await check());
         } else if (observed.errorKind === "storage" || observed.errorKind === "unknown") {
-          await client.quiesce(ref);
+          await controls.pause(observed);
           return finish({ kind: "stalled", reason: "Local engine error while admitting optimistic seed; registration paused",
             infoHash: metadata.infoHash, torrentId: torrent.id, planId: plan.id, verification: "assumed" });
         }
         await ctx.execution.sleep(`reuse:optimistic:wait:${poll}`, adapters.pollMs ?? 500);
       }
-      await client.quiesce(ref);
+      await controls.pause(await check());
       return finish({ kind: "stalled", reason: "Client did not admit the optimistic seed within its bounded window",
         infoHash: metadata.infoHash, torrentId: torrent.id, planId: plan.id, verification: "assumed" });
     } catch (error) {
-      try { await check(false); await client.quiesce(ref); } catch { /* Keep the original identity/cancellation failure. */ }
+      try { await controls.pause(await check(false)); } catch { /* Keep the original identity/cancellation failure. */ }
       throw error;
     }
   }

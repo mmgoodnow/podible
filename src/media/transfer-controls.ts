@@ -1,0 +1,159 @@
+import { matchesTorrent } from "./download-lifecycle";
+import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
+import type { CrossSeedRepo, OptimisticRegistration } from "./cross-seed-state";
+import { TorrentNotFoundError, type DownloadLocation, type TorrentClient, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
+import { withRegistrationLock } from "./torrent-use";
+
+type Binding = {
+  ref: TorrentRef;
+  location: DownloadLocation;
+  assertActive(): void;
+};
+
+function assertIdentity(client: Pick<TorrentClient, "id">, binding: Binding, snapshot: TorrentSnapshot) {
+  binding.assertActive();
+  if (client.id !== binding.ref.clientId || !matchesTorrent(snapshot, binding.ref, binding.location))
+    throw new Error("Torrent control refused a changed identity or layout");
+}
+
+type Managed = Binding & {
+  records: { torrent(clientId: string, hash: string): Pick<TorrentRecord, "id" | "ownership_tag" | "location_json"> | null };
+  downloadId: number;
+  owner: string;
+};
+
+export type DownloadClaim = Managed & {
+  acquisitionId: number;
+  records: { hasOtherUnfinishedDownload(id: number, acquisitionId: number): boolean };
+};
+type Withdrawal = Managed & { records: { activeTorrentDemand(id: number): number } };
+
+function exclusive(input: DownloadClaim | Withdrawal) {
+  const { ref, location, records, downloadId } = input;
+  input.assertActive();
+  const row = records.torrent(ref.clientId, ref.nativeId);
+  if (!row || row.id !== downloadId || row.ownership_tag !== input.owner) return false;
+  const current = torrentLocation(JSON.parse(row.location_json));
+  if (current.rootId !== location.rootId || current.relativePath !== location.relativePath) return false;
+  return "acquisitionId" in input
+    ? !input.records.hasOtherUnfinishedDownload(downloadId, input.acquisitionId)
+    : !input.records.activeTorrentDemand(downloadId);
+}
+
+type Pause = (DownloadClaim & { observed: TorrentSnapshot }) | Withdrawal;
+
+/** A saved stall or withdrawal is evidence, not continuing permission to pause. */
+export function pauseIfUnneeded(client: Pick<TorrentClient, "id" | "inspect" | "quiesce">, input: Pause) {
+  const { ref } = input;
+  return withRegistrationLock({ clientId: ref.clientId, infoHash: ref.nativeId }, async () => {
+    if (client.id !== ref.clientId || !exclusive(input)) return;
+    const fresh = await client.inspect(ref);
+    assertIdentity(client, input, fresh);
+    if (fresh.seedOnly || fresh.complete || fresh.state === "checking" || fresh.state === "seeding") return;
+    if ("observed" in input) {
+      assertIdentity(client, input, input.observed);
+      if (input.observed.seedOnly || fresh.bytesDone === null || fresh.bytesDone !== input.observed.bytesDone ||
+        (fresh.downloadBytesPerSecond ?? 0) > 0) return;
+    }
+    if (exclusive(input)) await client.quiesce(ref);
+  });
+}
+
+export async function resumeDownload(client: Pick<TorrentClient, "id" | "inspect" | "resume" | "resumeWhenStable">,
+  binding: Binding, observation?: TorrentSnapshot, mode: "start" | "recover" = "recover") {
+  binding.assertActive();
+  const seen = observation ?? await client.inspect(binding.ref);
+  assertIdentity(client, binding, seen);
+  if (seen.seedOnly || seen.integrityError || seen.errorKind === "storage" || seen.state === "seeding") return;
+  if (mode === "recover") {
+    if (seen.complete) return;
+    if (seen.state === "checking") return client.resumeWhenStable?.(binding.ref);
+    if (seen.state !== "inactive") return;
+  }
+  if (seen.state !== "checking") return client.resume(binding.ref);
+}
+
+/** Rechecking stops the torrent too. Never interrupt another acquisition to do it. */
+export function recheckDownload(client: Pick<TorrentClient, "id" | "inspect" | "recheck">, claim: DownloadClaim) {
+  const { ref } = claim;
+  return withRegistrationLock({ clientId: ref.clientId, infoHash: ref.nativeId }, async () => {
+    if (client.id !== ref.clientId || !exclusive(claim)) throw new Error("Recheck requires an exclusively owned download");
+    const fresh = await client.inspect(ref);
+    assertIdentity(client, claim, fresh);
+    if (fresh.seedOnly || !exclusive(claim)) throw new Error("Recheck requires an exclusively owned download");
+    if (fresh.state !== "checking") await client.recheck(ref);
+  });
+}
+
+/** Shared files must never take the writable download path, even during recovery. */
+export function seedControls(client: TorrentClient, records: Pick<CrossSeedRepo,
+  "ownsOptimisticRegistration" | "markIncompatible" | "isIncompatible" | "completeOptimisticRemoval">,
+  registration: OptimisticRegistration, assertActive: () => void) {
+  const { ref, location, operationId, planId, plan } = registration;
+  function owned() {
+    assertActive();
+    if (client.id !== ref.clientId || !records.ownsOptimisticRegistration(operationId))
+      throw new Error("Optimistic registration ownership changed");
+  }
+  function validate(seen: TorrentSnapshot, requireProtection = true) {
+    assertIdentity(client, { ref, location, assertActive }, seen);
+    if (seen.sizeBytes !== plan.summary.totalBytes || (requireProtection && !seen.seedOnly))
+      throw new Error("Optimistic daemon layout or protection changed");
+  }
+  async function inspect() {
+    owned();
+    const seen = await client.inspect(ref);
+    validate(seen);
+    return seen;
+  }
+  async function confirmAbsent() {
+    owned();
+    await client.forgetSeedOnlyIntent?.(ref, location);
+    owned();
+    records.completeOptimisticRemoval(operationId);
+  }
+  return {
+    async pause(seen: TorrentSnapshot) {
+      // A lost no-download flag is itself a reason to stop the exact owned record.
+      validate(seen, false);
+      owned();
+      await client.quiesce(ref);
+    },
+    async startSeeding(seen: TorrentSnapshot) {
+      validate(seen);
+      owned();
+      if (!client.resumeSeedOnly || !client.capabilities.readOnlySeeding)
+        throw new Error("Client lost seed-only support");
+      if (seen.state === "inactive" && seen.complete && !seen.integrityError &&
+        seen.errorKind !== "storage" && seen.errorKind !== "unknown") await client.resumeSeedOnly(ref);
+    },
+    /** Caller holds registration admission. Only a proven mismatch authorizes record-only removal. */
+    async reconcileMismatch(validateLayout: () => Promise<unknown>, mismatch?: TorrentSnapshot) {
+      const pending = registration.status === "removing" && records.isIncompatible(ref.nativeId, planId);
+      let seen;
+      try { seen = await inspect(); }
+      catch (error) {
+        if (!pending || !(error instanceof TorrentNotFoundError)) throw error;
+        return confirmAbsent();
+      }
+      if (mismatch) validate(mismatch);
+      if (!pending) {
+        if ((mismatch ?? seen).integrityError !== "piece-mismatch") return;
+        owned();
+        records.markIncompatible(ref.nativeId, planId, "Client reported a piece mismatch for this source layout");
+      }
+      owned();
+      await client.quiesce(ref);
+      await validateLayout();
+      await inspect();
+      owned();
+      await client.removeRecord(ref);
+      try { await inspect(); }
+      catch (error) {
+        if (!(error instanceof TorrentNotFoundError)) throw error;
+        return confirmAbsent();
+      }
+      throw new Error("Optimistic record removal is not yet confirmed");
+    },
+  };
+}

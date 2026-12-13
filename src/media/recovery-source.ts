@@ -2,15 +2,17 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { WorkerContext } from "../worker/context";
 import { durableStep } from "../worker/context";
-import type { TorrentClient, TorrentRef } from "./torrent-client";
+import type { TorrentClient } from "./torrent-client";
+import { recheckDownload, type DownloadClaim } from "./transfer-controls";
 import type { inspectMetainfo } from "./metainfo";
 
 /** Recheck only an explicitly retried successful source with genuinely absent bytes, never every existing torrent. */
 export async function recoverMissingTorrentSource(input: {
-  ctx: WorkerContext; client: TorrentClient; ref: TorrentRef; sourceRoot: string;
-  metadata: ReturnType<typeof inspectMetainfo>; prefix: string; active: () => void;
+  ctx: WorkerContext; client: TorrentClient; claim: DownloadClaim; sourceRoot: string;
+  metadata: ReturnType<typeof inspectMetainfo>; prefix: string;
 }) {
-  const { ctx, client, ref, metadata, sourceRoot, prefix, active } = input;
+  const { ctx, client, claim, metadata, sourceRoot, prefix } = input;
+  const { ref, assertActive: active } = claim;
   const missing = await durableStep(ctx, `${prefix}:recovery-source-presence`, async () => {
     active();
     if (await fs.realpath(sourceRoot) !== sourceRoot) throw new Error("Recovery source root is not canonical");
@@ -36,7 +38,7 @@ export async function recoverMissingTorrentSource(input: {
     return absent;
   });
   if (!missing) return;
-  await durableStep(ctx, `${prefix}:recovery-source-recheck`, () => { active(); return client.recheck(ref); });
+  await durableStep(ctx, `${prefix}:recovery-source-recheck`, () => recheckDownload(client, claim));
   // A verify RPC acknowledgement is not evidence that the daemon has stopped
   // serving its old completion state. Require a check/incomplete observation.
   for (let poll = 0; poll < 100; poll++) {

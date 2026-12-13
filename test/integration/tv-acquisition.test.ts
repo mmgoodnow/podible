@@ -1526,6 +1526,33 @@ test("native Reflow publishes anime partial packs by stable IDs, continues only 
   } finally { await runtime?.stop(); await s.close(); }
 }, 15_000);
 
+test("a second acquisition joining a stalled pack after registration prevents the original owner pausing it", async () => {
+  const s = await setup(["tvdb:201", "tvdb:202"]);
+  try {
+    const stalled = s.fixture.addRelease("stalled-pack", ["tvdb:201", "tvdb:202"], { stalled: true });
+    s.fixture.addRelease("replacement", ["tvdb:201", "tvdb:202"]);
+    const acquisition = s.enqueue();
+    const { client } = s.fixture.services;
+    const inspect = client.inspect.bind(client);
+    let joined = false;
+    client.inspect = async ref => {
+      const snapshot = await inspect(ref);
+      if (!joined && ref.nativeId === stalled.infoHash && snapshot.state === "downloading") {
+        const sibling = s.repo.tv.startAcquisition(s.request.targetId, "initial", id =>
+          s.repo.createJob({ type: "tv_acquire", payload: { acquisitionId: id } }).id).acquisition;
+        expect(sibling.id).not.toBe(acquisition.id);
+        s.repo.tv.bindDownload(sibling.id, ref, snapshot.location, stalled.key);
+        joined = true;
+      }
+      return snapshot;
+    };
+    await acquireTv(s.context, s.repo.getJob(acquisition.job_id!)!, s.fixture.services);
+    expect(joined).toBe(true);
+    expect(s.fixture.stats.quiesces).toBe(0);
+    expect(s.fixture.stats.removals).toBe(0);
+  } finally { await s.close(); }
+});
+
 test("invalid TV import and stalled source are retained while a different complete release is reacquired", async () => {
   const s = await setup(["tvdb:201", "tvdb:202"]);
   try {

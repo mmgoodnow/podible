@@ -67,7 +67,7 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow): Promi
   const hash = release.info_hash;
   const binding = ctx.repo.bookTorrents.get(hash);
   const stagnantSince = Date.parse(payload.telemetry?.stagnantSince ?? "");
-  const resume = () => client.resume(hash);
+  const resume = () => client.resumeDownload(hash, () => ctx.execution?.assertActive());
   const { complete, seen: state } = await waitForTorrentCompletion(ctx, "download", {
     ref: { clientId: binding?.client_id ?? "legacy-rtorrent", nativeId: binding?.info_hash ?? hash },
     location: { rootId: binding?.root_id ?? "legacy", relativePath: binding?.relative_path ?? hash },

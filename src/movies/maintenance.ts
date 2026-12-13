@@ -1,3 +1,5 @@
+import { pauseIfUnneeded } from "../media/transfer-controls";
+import { torrentLocation } from "../media/torrent-records-schema";
 import { durableStep, type WorkerContext } from "../worker/context";
 import { movieRoots } from "./acquisition";
 import { configuredMovieServices } from "./runtime";
@@ -29,18 +31,11 @@ export async function reconcileMovies(ctx: WorkerContext): Promise<"done"> {
       await durableStep(
         ctx,
         `movies:pause-unrequested:${torrent.id}`,
-        async () => {
-          active();
-          if (!ctx.repo.movies.activeTorrentDemand(torrent.id)) {
-            const ref = {
-              clientId: torrent.client_id,
-              nativeId: torrent.native_id,
-            };
-            // Withdrawal is not permission to stop seeding completed data.
-            if (!(await services.client.inspect(ref)).complete)
-              await services.client.quiesce(ref);
-          }
-        },
+        () => pauseIfUnneeded(services.client, {
+          ref: { clientId: torrent.client_id, nativeId: torrent.native_id },
+          location: torrentLocation(JSON.parse(torrent.location_json)), assertActive: active,
+          records: ctx.repo.movies, downloadId: torrent.id, owner: "Podible Movies",
+        }),
       );
     }
   }

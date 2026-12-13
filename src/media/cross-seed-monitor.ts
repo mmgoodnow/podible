@@ -3,7 +3,8 @@ import { constants, promises as fs } from "node:fs";
 import { z } from "zod";
 import { durableStep, workerLog, type WorkerContext } from "../worker/context";
 import { managedBookTransmission, managedTransmission, managedTvTransmission } from "./managed-transmission";
-import { TorrentNotFoundError, type TorrentClient } from "./torrent-client";
+import { seedControls } from "./transfer-controls";
+import type { TorrentClient } from "./torrent-client";
 import { isBookCrossSeedScope, type CrossSeedScope, type OptimisticRegistration } from "./cross-seed-state";
 import { captureReuseFile, captureReuseRoot, publishedReuseLayoutCapabilities } from "./reuse-layout";
 import { assertReusePath, reuseDigest } from "./reuse-plan";
@@ -92,7 +93,7 @@ export async function reconcileTvCrossSeedCoverage(ctx: WorkerContext) {
 }
 
 /** Opens only ownership metadata and stats. Never hashes or reads media payloads. */
-async function validateLayout(ctx: WorkerContext, registration: OptimisticRegistration) {
+export async function validateSeedLayout(ctx: WorkerContext, registration: OptimisticRegistration) {
   const receipt = ctx.repo.crossSeed.receipt(registration.operationId)!;
   const settings = ctx.getSettings(), scope = receipt.command.scope;
   const managed = await fs.realpath(isBookCrossSeedScope(scope) ? settings.libraryRoot
@@ -154,40 +155,13 @@ export async function processOptimisticCrossSeeds(ctx: WorkerContext, adapters: 
         if (!current || !receipt || ["queued", "running"].includes(ctx.repo.getJobStatus(receipt.jobId) ?? "") ||
           !ctx.repo.crossSeed.ownsOptimisticRegistration(registration.operationId)) return;
         try {
-          const downloads = await validateLayout(ctx, current), scope = receipt.command.scope, settings = ctx.getSettings();
+          const downloads = await validateSeedLayout(ctx, current), scope = receipt.command.scope, settings = ctx.getSettings();
           const client = await (adapters.client?.(scope) ?? (isBookCrossSeedScope(scope) ? managedBookTransmission(downloads)
             : scope.media === "tv" ? managedTvTransmission(settings.tv.managedRoot) : managedTransmission(settings.movies.managedRoot)));
           if (client.id !== current.ref.clientId || !client.capabilities.optimisticSeeding || !client.capabilities.readOnlySeeding)
             throw new Error("Optimistic engine identity or capability changed");
-          const owned = () => { active(); if (!ctx.repo.crossSeed.ownsOptimisticRegistration(current.operationId))
-            throw new Error("Optimistic registration ownership changed"); };
-          const inspect = async () => {
-            owned(); const observed = await client.inspect(current.ref);
-            if (observed.ref.clientId !== current.ref.clientId || observed.ref.nativeId !== current.ref.nativeId ||
-              reuseDigest(observed.location) !== reuseDigest(current.location) || observed.seedOnly !== true ||
-              observed.sizeBytes !== current.plan.summary.totalBytes) throw new Error("Optimistic daemon layout or protection changed");
-            return observed;
-          };
-          let observed;
-          try { observed = await inspect(); }
-          catch (error) {
-            if (!(error instanceof TorrentNotFoundError) || current.status !== "removing" ||
-              !ctx.repo.crossSeed.isIncompatible(current.ref.nativeId, current.planId)) throw error;
-            await client.forgetSeedOnlyIntent?.(current.ref, current.location);
-            owned(); ctx.repo.crossSeed.completeOptimisticRemoval(current.operationId); return;
-          }
-          if (observed.integrityError !== "piece-mismatch" && current.status !== "removing") return;
-          owned();
-          ctx.repo.crossSeed.markIncompatible(current.ref.nativeId, current.planId, "Candidate failed lazy piece verification; shared source files were not modified");
-          owned(); await client.quiesce(current.ref);
-          await validateLayout(ctx, current); await inspect(); owned();
-          await client.removeRecord(current.ref);
-          try { await inspect(); throw new Error("Optimistic record removal is not yet confirmed"); }
-          catch (error) {
-            if (!(error instanceof TorrentNotFoundError)) throw error;
-            await client.forgetSeedOnlyIntent?.(current.ref, current.location);
-            owned(); ctx.repo.crossSeed.completeOptimisticRemoval(current.operationId);
-          }
+          await seedControls(client, ctx.repo.crossSeed, current, active)
+            .reconcileMismatch(() => validateSeedLayout(ctx, current));
         } catch {
           active(); workerLog(ctx, `[cross-seed-monitor] operation=${registration.operationId} retained for ownership/layout/removal reconciliation`);
         }

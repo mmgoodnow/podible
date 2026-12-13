@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { pauseIfUnneeded, recheckDownload, resumeDownload } from "../media/transfer-controls";
 import { downloadDirectory, registerLibraryDownload } from "../media/transfer-manager";
 import { matchesTorrent, DOWNLOAD_STALL_MS } from "../media/download-lifecycle";
 import { waitForPlexPublication, waitForTorrentCompletion } from "../worker/media-completion";
@@ -635,6 +636,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       const location = "ref" in registered ? registered.location : intendedLocation;
       const sourceRoot = downloadDirectory(layout, location);
       const downloadId = repo.torrent(ref.clientId, ref.nativeId)!.id;
+      const control = { ref, location, assertActive: active, records: repo, owner: layout.owner, downloadId, acquisitionId: acquisition.id };
       const observeDownload = async () => {
         const seen = await services.client.inspect(ref);
         active();
@@ -645,14 +647,14 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       let verified = 0;
       const resume = async () => {
         active();
+        const seen = await observeDownload();
         if (promotion) {
-          const seen = await observeDownload();
           if (!verified || !hasVerifiedSeasonPackReuse(seen, metadata.size) || !promotionScope())
             throw new TvPromotionRejected("TV season pack can no longer resume safely with local reuse");
           // The daemon can accept the start before Reflow persists its acknowledgement.
           if (seen.state === "downloading" || seen.state === "seeding" || seen.complete) return;
         }
-        return services.client.resume(ref);
+        return resumeDownload(services.client, control, seen);
       };
       if (promotion) {
         const canonical = await readCanonicalDownload(roots.contentRoot, sourceRoot);
@@ -661,7 +663,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
         const initial = await durableStep(ctx, `${prefix}:prefill-initial`, observeDownload);
         if (initial.state === "inactive" && initial.downloadedEver === 0 && !hasVerifiedLocalSeasonPackPrefill(initial, metadata.size)) {
           await durableStep(ctx, `${prefix}:prefill-verify`, async () => {
-            if (promotionScope()) await services.client.recheck(ref);
+            if (promotionScope()) await recheckDownload(services.client, control);
           });
         }
         // The daemon reports verification separately from download completion. Wait only while it is checking.
@@ -706,7 +708,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
         }
       }
       if (snapshot.lossRecoveryHashes?.includes(metadata.infoHash))
-        await recoverMissingTorrentSource({ ctx, client: services.client, ref, sourceRoot, metadata, prefix, active });
+        await recoverMissingTorrentSource({ ctx, client: services.client, claim: control, sourceRoot, metadata, prefix });
       emit(`${attempt}:downloading`, "downloading", `Downloading ${offer.title}`);
       const { complete, seen } = await waitForTorrentCompletion(ctx, prefix, {
         ref, location, stallMs: stallDeadlineMs, pollMs: services.timing?.pollMs,
@@ -716,11 +718,10 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
           ctx.onAcquisitionChange?.();
         },
         resume: shared ? undefined : resume,
-        resumeWhenStable: !shared && !promotion && services.client.resumeWhenStable
-          ? () => { active(); return services.client.resumeWhenStable!(ref); } : undefined,
+        resumeWhenStable: !shared && !promotion && services.client.resumeWhenStable ? resume : undefined,
       });
       if (!complete) {
-        if (!shared && seen && !seen.seedOnly) await durableStep(ctx, `${prefix}:retain-stalled`, () => { active(); return services.client.quiesce(ref); });
+        if (!shared && seen && !seen.seedOnly) await durableStep(ctx, `${prefix}:retain-stalled`, () => pauseIfUnneeded(services.client, { ...control, observed: seen }));
         stalledPacks.push({ key: offer.key, hash: ref.nativeId });
         reject(offer.key, ref.nativeId); emit(`${attempt}:stalled`, "replacing", "Retained a stalled TV download and searching another release"); continue;
       }

@@ -1,4 +1,5 @@
 import path from "node:path";
+import { pauseIfUnneeded, resumeDownload } from "../media/transfer-controls";
 import { downloadDirectory, registerLibraryDownload } from "../media/transfer-manager";
 import { promises as fs } from "node:fs";
 import { randomUUID, createHash } from "node:crypto";
@@ -432,9 +433,11 @@ export async function acquireMovie(
     const location = "ref" in registered ? registered.location : binding.location;
     const sourceRoot = downloadDirectory(layout, location);
     const downloadId = repo.torrent(ref.clientId, ref.nativeId)!.id;
+    const control = { ref, location, assertActive: active, records: repo, owner: layout.owner, downloadId, acquisitionId: acquisition.id };
     if (initial.lossRecoveryKeys?.includes(offer.key))
-      await recoverMissingTorrentSource({ ctx, client: services.client, ref, sourceRoot, metadata, prefix, active });
+      await recoverMissingTorrentSource({ ctx, client: services.client, claim: control, sourceRoot, metadata, prefix });
     emit(`${attempt}:download`, "downloading", `Downloading ${offer.title}`);
+    const resume = () => resumeDownload(services.client, control);
     const { complete, seen } = await waitForTorrentCompletion(ctx, prefix, {
       ref, location, stallMs: services.timing?.stallMs,
       pollMs: services.timing?.pollMs ?? Math.max(5000, settings.polling.rtorrentMs),
@@ -444,15 +447,12 @@ export async function acquireMovie(
         repo.observeDownload(downloadId, observed);
         ctx.onAcquisitionChange?.();
       },
-      resume: () => { active(); return services.client.resume(ref); },
-      resumeWhenStable: services.client.resumeWhenStable && (() => { active(); return services.client.resumeWhenStable!(ref); }),
+      resume,
+      resumeWhenStable: services.client.resumeWhenStable && resume,
     });
     if (!complete) {
       feedDownloadFailed = Boolean(manual?.feedOffers);
-      if (seen && !seen.seedOnly) await durableStep(ctx, `${prefix}:stall`, async () => {
-        active();
-        await services.client.quiesce(ref);
-      });
+      if (seen && !seen.seedOnly) await durableStep(ctx, `${prefix}:stall`, () => pauseIfUnneeded(services.client, { ...control, observed: seen }));
       excluded.add(offer.key);
       emit(
         `${attempt}:replacing`,

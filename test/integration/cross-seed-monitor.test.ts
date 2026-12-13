@@ -178,6 +178,18 @@ test("cross-seed mutations use the execution repository beforeWrite guard", asyn
   } finally { await f.close(); }
 });
 
+test("a seed-only record that loses protection while stopping is retained for reconciliation", async () => {
+  const f = await fixture();
+  try {
+    const inspect = f.client.inspect.bind(f.client);
+    f.client.inspect = async ref => ({ ...await inspect(ref), seedOnly: f.counts().stops === 0 });
+    await f.collect();
+    expect(f.counts()).toEqual({ stops: 1, removals: 0 });
+    expect(f.repo.crossSeed.optimisticRegistration(f.command.operationId)?.status).toBe("removing");
+    expect(await fs.readFile(f.source)).toEqual(f.bytes);
+  } finally { await f.close(); }
+});
+
 test("restart reconciles a lost remove acknowledgement without another removal", async () => {
   const f = await fixture();
   try {

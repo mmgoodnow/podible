@@ -41,8 +41,8 @@ torrents. Cross-seeding is another use of those files, not a separate library.
 ## Who decides what?
 
 This is the design we're moving toward. So far, movies and books share feed
-matching, all formats share download observation, and every torrent add goes
-through one manager. The full request-to-library process still runs separately
+matching, and all formats share torrent retrieval, registration, observation
+and routine transfer controls. The full request-to-library process still runs separately
 for books, movies and TV.
 
 **Media types answer questions. The engine acts on the answers.** For a
@@ -121,7 +121,7 @@ past releases to check that we still find the downloads and cross-seeds we
 previously found. Before including TV, test shows with multiple names, remakes
 and conflicting season numbers. Identifying the show doesn't identify the episode.
 
-### 2. Give transfers one owner · In progress
+### 2. Give transfers one owner · Implemented for normal workflows
 
 **Moved:** Registration is the moment Podible asks the torrent client to
 add a release. Books, movies, TV, cross-seeding and the book migration tool
@@ -143,23 +143,32 @@ request must keep its own protection against deletion. The
 [book ownership tests](../test/unit/torrent-producer-admission.test.ts)
 show why those two paths aren't identical.
 
-**Next:** Move pause, resume and removal behind the same boundary. A request
-can release its interest in a transfer; only the manager should decide
-that nobody else needs it. Extend the automated check that currently
-catches code calling the torrent client's add method directly.
+**Who can stop a download?** Imagine a season pack stalls. A second request
+has joined since the first one started. Even if the first request switches to
+a different release, [the transfer controls](../src/media/transfer-controls.ts)
+keep the original pack running. They check who needs it before and after
+asking the client for its current state. New registrations wait until that
+decision finishes. A recheck needs the same protection because it stops the
+torrent, too. [The TV test](../test/integration/tv-acquisition.test.ts)
+adds that second request after the pack starts downloading.
 
-Podible waits up to 30 seconds for an indexer to send the torrent details
-for a movie. For a book, it can wait indefinitely. Give every format the
-same rules for how long to wait and when to retry.
+**What can be removed?** If a tracker copy fails a piece check, setup and
+scheduled monitoring now follow the same steps: prove exclusive ownership,
+pause, check the files and seed-only protection again, remove only the client
+entry and confirm it's gone. This isn't permission to retire a completed
+download. [Retirement](../src/media/torrent-retirement.ts) still requires
+separate evidence about file use and seeding commitments. The automated
+boundary test also keeps offline migration, repair and file sealing separate
+from ordinary requests.
 
-**See the difference:** Compare `fetchMetainfoResponse` in
-[movies](../src/movies/offers.ts) with `fetchTorrentBytes` in
-[books](../src/library/torrent-cache.ts). Both fetch a small file describing
-the torrent. Only the movie function sets a timer and limits the response size.
+**What if an indexer hangs?** [One client](../src/media/metainfo-client.ts)
+limits the small file describing a torrent to 30 seconds and 8 MiB for books,
+movies, TV and cross-seeding. It classifies HTTP failures and reads the
+provider's retry delay. The webhook path still refuses redirects. These
+limits don't apply to the media download itself.
 
-**How we'll know:** Simulate the same outage for every format. Podible should
-wait for connectivity to return, keep shared downloads running and never
-download missing pieces for a torrent it was only supposed to seed.
+**Next:** Test upgrades across worker versions before we change the order
+of the steps below. The transfer changes keep existing saved step names.
 
 ### 3. Make updates safe during a download · Planned
 

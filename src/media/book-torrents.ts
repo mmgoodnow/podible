@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import type { Database } from "bun:sqlite";
 import { dbSql, typedGet } from "../db/typed";
 import { initializeManagedContent } from "./library-view";
+import { resumeDownload } from "./transfer-controls";
 import { registerTransfer } from "./transfer-manager";
 import type { AppSettings } from "../app-types";
 import type { BooksRepo } from "../repo";
@@ -180,7 +181,7 @@ export class BookTorrentsRepo {
 
 export interface BookDownloadClient {
   inspect(infoHash: string): Promise<TorrentSnapshot>;
-  resume(infoHash: string): Promise<void>;
+  resumeDownload(infoHash: string, assertActive: () => void): Promise<void>;
   getImportSource(infoHash: string): Promise<RtorrentImportSource>;
 }
 
@@ -441,9 +442,7 @@ export async function ensureBookTorrentAdded(
   });
   const snapshot = await client.inspect(ref);
   validateSnapshot(binding, snapshot);
-  options.assertActive?.();
-  if (!snapshot.seedOnly && snapshot.state !== "checking" && snapshot.state !== "seeding")
-    await client.resume(ref);
+  await resumeDownload(client, { ref, location: locationFor(binding), assertActive: () => options.assertActive?.() }, snapshot, "start");
   return binding;
   });
 }
@@ -477,17 +476,12 @@ export function bookDownloadClient(
       validateSnapshot(binding, snapshot);
       return snapshot;
     },
-    async resume(hash) {
+    async resumeDownload(hash, assertActive) {
       const binding = bindingFor(hash);
       // Historical rTorrent records remain read-only; never adopt/control them.
       if (!binding) return;
       const client = clientFor(binding, override);
-      const snapshot = await client.inspect(refFor(binding));
-      validateSnapshot(binding, snapshot);
-      if (snapshot.seedOnly || snapshot.complete || snapshot.integrityError) return;
-      if (snapshot.state === "checking") return client.resumeWhenStable?.(refFor(binding));
-      if (snapshot.state !== "inactive") return;
-      await client.resume(refFor(binding));
+      await resumeDownload(client, { ref: refFor(binding), location: locationFor(binding), assertActive });
     },
     async getImportSource(hash) {
       const binding = bindingFor(hash);

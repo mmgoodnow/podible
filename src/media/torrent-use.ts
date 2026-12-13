@@ -45,8 +45,12 @@ export async function withTorrentUse<T>(repo: Parameters<typeof admitTorrentUse>
 /** Serialize prepare/add/bind, not the download itself. Retirement admission alone is not a mutex. */
 export async function withTorrentRegistration<T>(repo: Parameters<typeof admitTorrentUse>[0], ref: TorrentRecordRef,
   action: () => Promise<T>): Promise<T> {
+  return withRegistrationLock(ref, () => withTorrentUse(repo, ref, action));
+}
+
+export function withRegistrationLock<T>(ref: TorrentRecordRef, action: () => Promise<T>) {
   const key = JSON.stringify([ref.clientId, ref.infoHash]);
-  return withKeyedMutex({ kind: "registration", key }, () => withTorrentUse(repo, ref, action));
+  return withKeyedMutex({ kind: "registration", key }, action);
 }
 
 export function withDatabaseTorrentUse<T>(db: Database, beforeWrite: () => void, ref: TorrentRecordRef,

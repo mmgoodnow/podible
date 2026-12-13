@@ -21,7 +21,11 @@ test("source recovery rejects symlink/wrong-size ambiguity and waits past stale 
   const ctx = { repo, getSettings: () => repo.getSettings(), execution: {
     key: "test", assertActive() {}, async run<T>(_name: string, action: () => T | Promise<T>) { return action(); }, async sleep() {},
   } };
-  const input = { ctx, client: fixture.services.client, ref, metadata, sourceRoot, prefix: "recovery", active() {} };
+  const location = { rootId: "movies", relativePath: "recovery" };
+  const claim = { ref, location, owner: "Podible Movies", acquisitionId: 1, downloadId: 1, assertActive() {},
+    records: { torrent: () => ({ id: 1, ownership_tag: "Podible Movies", location_json: JSON.stringify(location) }),
+      hasOtherUnfinishedDownload: () => false } };
+  const input = { ctx, client: fixture.services.client, claim, metadata, sourceRoot, prefix: "recovery" };
   try {
     await fs.writeFile(full, "wrong size");
     await expect(recoverMissingTorrentSource(input)).rejects.toThrow("changed");
@@ -33,11 +37,11 @@ test("source recovery rejects symlink/wrong-size ambiguity and waits past stale 
     let observations = 0;
     const client = { ...fixture.services.client, async inspect() {
       observations++;
-      return { ref, location: { rootId: "movies", relativePath: "recovery" }, state: observations < 3 ? "seeding" as const : "checking" as const,
+      return { ref, location: { rootId: "movies", relativePath: "recovery" }, state: observations < 4 ? "seeding" as const : "checking" as const,
         complete: true, bytesDone: metadata.size, sizeBytes: metadata.size, downloadBytesPerSecond: 0, message: null, observedAt: new Date().toISOString() };
     } };
     await recoverMissingTorrentSource({ ...input, client });
-    expect(observations).toBe(3);
+    expect(observations).toBe(4); // One ownership check, then three observations after the RPC.
     expect(fixture.stats.rechecks).toBe(1);
   } finally { db.close(); await fs.rm(root, { recursive: true, force: true }); }
 });

@@ -262,6 +262,10 @@ export class MovieRepo {
   observeDownload(id: number, snapshot: TorrentSnapshot): void {
     new TorrentRecordsRepo(this.db, this.beforeWrite).observe(id, snapshot);
   }
+  hasOtherUnfinishedDownload(torrentId: number, acquisitionId: number): boolean {
+    return Boolean(this.db.query(`SELECT 1 FROM movie_acquisition_downloads d JOIN movie_acquisitions a ON a.id=d.acquisition_id
+      WHERE d.torrent_id=? AND a.id<>? AND a.finished_at IS NULL LIMIT 1`).get(torrentId, acquisitionId));
+  }
   activeTorrentDemand(id: number): number {
     return (
       this.db
