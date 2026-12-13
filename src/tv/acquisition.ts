@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { downloadCapacityProblem } from "../media/download-capacity";
-import { advanceDownloadProgress, downloadComplete, DOWNLOAD_STALL_MS } from "../media/download-lifecycle";
+import { matchesTorrent, DOWNLOAD_STALL_MS } from "../media/download-lifecycle";
 import { waitForPlexPublication, waitForTorrentCompletion } from "../worker/media-completion";
 import { effectPhaseReceipt } from "../runtime/execution-effects";
 import { recordPublicationLatency, recordViewLatency, savedCompletionTime } from "../media/acquisition-latency";
@@ -255,43 +255,27 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     active();
     try {
       const seen = await services.client.inspect(pack.ref);
-      return seen.ref.clientId === pack.ref.clientId && seen.ref.nativeId === pack.ref.nativeId &&
-        seen.location.rootId === pack.location.rootId && seen.location.relativePath === pack.location.relativePath &&
+      return matchesTorrent(seen, pack.ref, pack.location) &&
         seen.sizeBytes === pack.manifest.size && !seen.integrityError ? seen : null;
     } catch { return null; }
   };
-  const progressing = (seen: TorrentSnapshot | null, priorBytes?: number | null) =>
-    seen?.state === "downloading" && !seen.seedOnly && !seen.message && !seen.errorKind && seen.bytesDone !== null &&
-    ((seen.downloadBytesPerSecond ?? 0) > 0 || (priorBytes != null && seen.bytesDone > priorBytes));
+  const canWaitForPack = (seen: TorrentSnapshot) =>
+    (seen.state === "downloading" || seen.state === "checking") && !seen.seedOnly && seen.errorKind !== "storage";
   const stallDeadlineMs = services.timing?.stallMs ?? DOWNLOAD_STALL_MS;
   const waitForPack = async (name: string, source: TvSource, observation: TorrentSnapshot, coverage: number[], reason: string) => {
-    if (ctx.execution?.armCompletion && !completeTvSource(source, observation)) {
-      await durableStep(ctx, `${name}:wait-state`, () => {
-        active();
-        repo.decision(acquisition.id, { ...intake, selection: { title: source.title, reason },
-          waitingForSources: true, waitingPack: { title: source.title, episodeCount: coverage.length } });
-      });
-      return waitForTorrentCompletion(ctx, name, source.ref, stallDeadlineMs, () => observePack(source),
-        seen => completeTvSource(source, seen));
-    }
-    let seen: TorrentSnapshot | null = observation;
-    for (let poll = 0; poll < 20_000; poll++) {
-      if (seen && completeTvSource(source, seen)) return true;
-      if (!seen || !ctx.execution) break;
+    if (completeTvSource(source, observation)) return true;
+    if (!ctx.execution) return false;
+    await durableStep(ctx, `${name}:wait-state`, () => {
       active();
-      if (poll === 0) await durableStep(ctx, `${name}:wait-state`, () => {
-        active();
-        repo.decision(acquisition.id, { ...intake, selection: { title: source.title, reason },
-          waitingForSources: true, waitingPack: { title: source.title, episodeCount: coverage.length } });
-      });
-      await ctx.execution.sleep(`${name}:wait:${poll}`, services.timing?.pollMs ?? 5000);
-      const previousBytes: number | null = seen.bytesDone;
-      seen = await durableStep(ctx, `${name}:observe:${poll}`, async () => {
-        const observed = await observePack(source);
-        return observed && (completeTvSource(source, observed) || progressing(observed, previousBytes)) ? observed : null;
-      });
-    }
-    return false;
+      repo.decision(acquisition.id, { ...intake, selection: { title: source.title, reason },
+        waitingForSources: true, waitingPack: { title: source.title, episodeCount: coverage.length } });
+    });
+    const result = await waitForTorrentCompletion(ctx, name, {
+      ref: source.ref, location: source.location, initial: observation,
+      stallMs: stallDeadlineMs, pollMs: services.timing?.pollMs,
+      observe: () => observePack(source), isComplete: seen => completeTvSource(source, seen),
+    });
+    return result.complete;
   };
   if (snapshot.consumedSources) emit("sources-consumed", "retained", `Skipped ${snapshot.consumedSources} verified source(s): no unused playable members for missing requested episodes`);
   const publish = async (prefix: string, versionId: number, ref: TorrentRef) => {
@@ -519,7 +503,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
             if (source.ref.clientId !== services.client.id || triedSources.has(`${source.ref.clientId}:${source.ref.nativeId}`) ||
                 (scopedRecovery && excludedHashes.has(source.ref.nativeId))) continue;
             const seen = await observePack(source);
-            if (seen && (completeTvSource(source, seen) || progressing(seen))) viable.push({ id: row.torrent_id, source, observation: seen });
+            if (seen && (completeTvSource(source, seen) || canWaitForPack(seen))) viable.push({ id: row.torrent_id, source, observation: seen });
           }
           return viable;
         });
@@ -673,8 +657,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       const observeDownload = async () => {
         const seen = await services.client.inspect(ref);
         active();
-        if (seen.ref.clientId !== ref.clientId || seen.ref.nativeId !== ref.nativeId ||
-            seen.location.rootId !== location.rootId || seen.location.relativePath !== location.relativePath)
+        if (!matchesTorrent(seen, ref, location))
           throw new Error("TV torrent observation changed identity or layout");
         return seen;
       };
@@ -727,7 +710,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
         const pack = tvSourceSchema.parse({ ref, location, offerKey: offer.key, title: offer.title, provider: offer.provider, manifest: metadata });
         const observed = await durableStep(ctx, `${prefix}:shared-observation`, () => observePack(pack));
         let ready = observed !== null && completeTvSource(pack, observed);
-        if (!ready && observed && progressing(observed)) {
+        if (!ready && observed && canWaitForPack(observed)) {
           const coverage = await coverPack(`${prefix}:shared-coverage`, pack);
           if (coverage.length === episodes.length)
             ready = await waitForPack(`${prefix}:shared-pack`, pack, observed, coverage, selection.reason);
@@ -744,36 +727,19 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       if (snapshot.lossRecoveryHashes?.includes(metadata.infoHash))
         await recoverMissingTorrentSource({ ctx, client: services.client, ref, sourceRoot, metadata, prefix, active });
       emit(`${attempt}:downloading`, "downloading", `Downloading ${offer.title}`);
-      let complete = false, lastBytes = -1, progressedAt = 0, startedAt = 0;
-      if (ctx.execution?.armCompletion) {
-        complete = await waitForTorrentCompletion(ctx, prefix, ref, stallDeadlineMs, async () => {
-          const seen = await observeDownload();
-          repo.observeDownload(downloadId, seen);
+      const { complete, seen } = await waitForTorrentCompletion(ctx, prefix, {
+        ref, location, stallMs: stallDeadlineMs, pollMs: services.timing?.pollMs,
+        observe: observeDownload,
+        onObservation: observed => {
+          repo.observeDownload(downloadId, observed);
           ctx.onAcquisitionChange?.();
-          return seen;
-        }, downloadComplete, shared ? undefined : resume,
-        !shared && !promotion && services.client.resumeWhenStable
-          ? () => { active(); return services.client.resumeWhenStable!(ref); } : undefined);
-      } else for (let poll = 0; poll < 20_000; poll++) {
-        active();
-        const observation = await durableStep(ctx, `${prefix}:poll:${poll}`, async () => {
-          const observed = await services.client.inspect(ref); active(); repo.observeDownload(downloadId, observed); return observed;
-        });
-        const progress = advanceDownloadProgress(observation, { lastBytes, progressedAt, startedAt });
-        const now = progress.now;
-        if (observation.ref.clientId !== ref.clientId || observation.ref.nativeId !== ref.nativeId ||
-            observation.location.rootId !== location.rootId || observation.location.relativePath !== location.relativePath)
-          throw new Error("TV torrent observation changed identity or layout");
-        ({ lastBytes, progressedAt, startedAt } = progress);
-        if (downloadComplete(observation)) { complete = true; break; }
-        if (observation.seedOnly) break;
-        if (!shared && observation.state === "inactive") await durableStep(ctx, `${prefix}:resume:${poll}`, resume);
-        if ((stallDeadlineMs > 0 && now - progressedAt >= stallDeadlineMs) || now - startedAt > 86_400_000) break;
-        if (ctx.execution) await ctx.execution.sleep(`${prefix}:wait:${poll}`, services.timing?.pollMs ?? 5000);
-        else await Bun.sleep(services.timing?.pollMs ?? 5000);
-      }
+        },
+        resume: shared ? undefined : resume,
+        resumeWhenStable: !shared && !promotion && services.client.resumeWhenStable
+          ? () => { active(); return services.client.resumeWhenStable!(ref); } : undefined,
+      });
       if (!complete) {
-        if (!shared) await durableStep(ctx, `${prefix}:retain-stalled`, () => { active(); return services.client.quiesce(ref); });
+        if (!shared && seen && !seen.seedOnly) await durableStep(ctx, `${prefix}:retain-stalled`, () => { active(); return services.client.quiesce(ref); });
         stalledPacks.push({ key: offer.key, hash: ref.nativeId });
         reject(offer.key, ref.nativeId); emit(`${attempt}:stalled`, "replacing", "Retained a stalled TV download and searching another release"); continue;
       }

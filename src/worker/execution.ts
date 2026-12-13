@@ -247,7 +247,7 @@ export async function createJobExecutionRuntime(
           if (!status || status === "cancelled" || ctx.repo.isJobCancellationRequested(input.jobId))
             throw new RunCancelledError(runId);
         };
-        const eventMode = signalsInbox && (type === "tv_acquire" || type === "movie_acquire") &&
+        const eventMode = signalsInbox && (type === "tv_acquire" || type === "movie_acquire" || type === "download") &&
           (priorSteps.some(row => row.name === "media:event-mode" || row.name.startsWith("podible:admission:")) ||
             priorSteps.every(row => row.name === "job-input"));
         // Reflow queues events by (run, channel), not by step. Parallel probes

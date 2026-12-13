@@ -3,6 +3,7 @@ import { openDatabase } from "../db";
 import { BooksRepo } from "../repo";
 import { runWorker } from "../worker";
 import { createJobExecutionRuntime } from "../worker/execution";
+import { downloadNetworkProbe } from "../worker/download-network";
 import { queueStaleMetadataHydration } from "../worker/metadata-hydration";
 import { watermarkLegacyGeneratedCovers } from "../library/cover-generation";
 import { queuePendingCurationJobs } from "../library/chapter-analysis";
@@ -45,6 +46,7 @@ export async function bootBackgroundWorker(options: {
     const repo = new BooksRepo(db);
     repo.ensureSettings();
     const context = { repo, getSettings: () => repo.getSettings(), shouldStop: () => stopping,
+      downloadNetworkAvailable: downloadNetworkProbe(),
       onAcquisitionChange: () => {
         acquisitionUpdate ??= setTimeout(() => {
           acquisitionUpdate = undefined;

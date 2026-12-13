@@ -17,10 +17,10 @@ test("polling uses neutral byte/rate evidence and never infers missing telemetry
   expect(downloadPollDecision(snapshot({ bytesDone: 99 }), 5000).pollMs).toBe(500);
   expect(downloadPollDecision(snapshot({ downloadBytesPerSecond: null }), 5000).pollMs).toBe(5000);
 });
-test("shared screen progress clock protects rechecking and unknown telemetry from false stalls", () => {
+test("the progress clock protects active transfers, rechecking and unknown telemetry from false stalls", () => {
   const previous = { lastBytes: 10, startedAt: 1, progressedAt: 2 };
-  expect(advanceDownloadProgress(snapshot(), previous).progressedAt).toBe(2);
-  for (const patch of [{ bytesDone: null }, { bytesDone: 5 }, { state: "checking" }] as Partial<TorrentSnapshot>[])
+  expect(advanceDownloadProgress(snapshot({ downloadBytesPerSecond: 0 }), previous).progressedAt).toBe(2);
+  for (const patch of [{}, { bytesDone: null }, { bytesDone: 5 }, { state: "checking" }] as Partial<TorrentSnapshot>[])
     expect(advanceDownloadProgress(snapshot(patch), previous).progressedAt).toBe(Date.parse(snapshot().observedAt));
   expect(() => advanceDownloadProgress(snapshot({ observedAt: "invalid" }), previous)).toThrow("observation time");
 });

@@ -17,6 +17,7 @@ export type WorkerContext = {
   tvSyncServices?: import("../tv/sync").TvSyncServices;
   tvFeedMatcher?: import("../tv/feed").TvFeedMatcher;
   bookTorrentClient?: import("../media/torrent-client").TorrentClient;
+  downloadNetworkAvailable?: () => Promise<boolean>;
   retentionAdapters?: import("../media/retention-policy").RetentionAdapters;
   tvRetentionAdapters?: import("../media/tv-retention").TvRetentionAdapters & { observeDisk?: typeof import("../media/retention-filesystem").observeRetentionDisk };
   stewardshipAdapters?: import("../media/torrent-stewardship").StewardshipAdapters;

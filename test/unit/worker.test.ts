@@ -634,7 +634,7 @@ describe("worker import recovery", () => {
 });
 
 describe("worker stalled torrent recovery", () => {
-  test("queues forced agent reacquire when rTorrent reports a recoverable download error", async () => {
+  test("queues forced agent reacquire when rTorrent has stalled past the shared deadline", async () => {
     const db = new Database(":memory:");
     runMigrations(db);
     const repo = new BooksRepo(db);
@@ -668,7 +668,7 @@ describe("worker stalled torrent recovery", () => {
       type: "download",
       bookId: book.id,
       releaseId: release.id,
-      payload: { infoHash }
+      payload: { infoHash, telemetry: { stagnantSince: new Date(Date.now() - 660_000).toISOString(), lastBytesDone: 10 } }
     });
 
     const originalFetch = globalThis.fetch;
@@ -757,7 +757,7 @@ describe("worker stalled torrent recovery", () => {
     }
   });
 
-  test("reacquires instead of notifying when the tracker error message suggests manual action", async () => {
+  test("after the stall window a tracker warning still allows recovery instead of notifying", async () => {
     const db = new Database(":memory:");
     runMigrations(db);
     const repo = new BooksRepo(db);
@@ -791,7 +791,7 @@ describe("worker stalled torrent recovery", () => {
       type: "download",
       bookId: book.id,
       releaseId: release.id,
-      payload: { infoHash }
+      payload: { infoHash, telemetry: { stagnantSince: new Date(Date.now() - 660_000).toISOString(), lastBytesDone: 10 } }
     });
 
     const originalFetch = globalThis.fetch;

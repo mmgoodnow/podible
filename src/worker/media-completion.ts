@@ -1,42 +1,87 @@
-import type { TorrentRef, TorrentSnapshot } from "../media/torrent-client";
+import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
+import { advanceDownloadProgress, downloadComplete, downloadDeadline, DOWNLOAD_STALL_MS, matchesTorrent,
+  type DownloadProgress } from "../media/download-lifecycle";
 import { durableStep, type WorkerContext } from "./context";
 import { effectPhase, effectPhaseReceipt } from "../runtime/execution-effects";
 
-export async function waitForTorrentCompletion(ctx: Pick<WorkerContext, "execution">, name: string, ref: TorrentRef,
-  stallMs: number, observe: () => Promise<TorrentSnapshot | null>, isComplete: (seen: TorrentSnapshot) => boolean,
-  resume?: () => Promise<unknown>, resumeWhenStable?: () => Promise<unknown>) {
-  const execution = ctx.execution!;
-  let started = 0, initialBytes: number | null = null, checkedStall = false, deadline = 0;
-  for (let wake = 0; ; wake++) {
-    const slot = `${name}:completion:${wake}`;
-    const seen = await durableStep(ctx, `${slot}:inspect`, async () => {
-      execution.armCompletion!(slot, "torrent:" + ref.nativeId.toLowerCase());
-      return observe();
+type DownloadWatch = {
+  ref: TorrentRef;
+  location: DownloadLocation;
+  observe: () => Promise<TorrentSnapshot | null>;
+  onObservation?: (seen: TorrentSnapshot) => void;
+  isComplete?: (seen: TorrentSnapshot) => boolean;
+  resume?: () => Promise<unknown>;
+  resumeWhenStable?: () => Promise<unknown>;
+  stallMs?: number;
+  pollMs?: number | ((seen: TorrentSnapshot) => number);
+  // A sibling pack has an initial observation and historically polls after sleeping.
+  initial?: TorrentSnapshot;
+  initialProgress?: (seen: TorrentSnapshot) => DownloadProgress | undefined;
+  legacyPoll?: (value: unknown) => { seen: TorrentSnapshot; action: "continue" | "recover" } | undefined;
+};
+
+export async function waitForTorrentCompletion(ctx: Pick<WorkerContext, "execution" | "downloadNetworkAvailable">,
+  name: string, watch: DownloadWatch) {
+  const { execution } = ctx;
+  const events = execution?.armCompletion && watch.ref.clientId !== "legacy-rtorrent";
+  const stallMs = watch.stallMs ?? DOWNLOAD_STALL_MS;
+  let progress: DownloadProgress | undefined;
+  let offline = false;
+  for (let index = 0; ; index++) {
+    const slot = `${name}:completion:${index}`;
+    const poll = watch.initial ? `${name}:observe:${index - 1}` : `${name}:poll:${index}`;
+    const inspect = events ? `${slot}:inspect` : poll;
+    const raw = !events && index === 0 && watch.initial ? watch.initial : await durableStep(ctx, inspect, async () => {
+      execution?.assertActive();
+      if (events) execution.armCompletion!(slot, "torrent:" + watch.ref.nativeId.toLowerCase());
+      const snapshot = await watch.observe();
+      execution?.assertActive();
+      if (!snapshot) return null;
+      if (!matchesTorrent(snapshot, watch.ref, watch.location))
+        throw new Error("Torrent observation changed identity or layout");
+      // Fail the inspection itself so a retry reads the client again.
+      if (snapshot.errorKind === "storage" && !snapshot.integrityError)
+        throw new Error("Torrent client reported a storage error; download retained");
+      watch.onObservation?.(snapshot);
+      return snapshot;
     });
-    if (!seen || isComplete(seen) || seen.seedOnly || seen.integrityError) {
-      execution.clearCompletion!(slot);
-      return seen !== null && isComplete(seen);
+    const legacy = !events && raw ? watch.legacyPoll?.(raw) : undefined;
+    const seen = legacy?.seen ?? raw;
+    const clear = () => { if (events) execution.clearCompletion!(slot); };
+    if (!seen) { clear(); return { complete: false, seen }; }
+    if (!matchesTorrent(seen, watch.ref, watch.location)) {
+      clear();
+      throw new Error("Torrent observation changed identity or layout");
     }
-    const now = Date.parse(seen.observedAt);
-    if (!Number.isFinite(now)) throw new Error("Invalid client observation time");
-    if (wake === 0) {
-      started = now;
-      initialBytes = seen.bytesDone;
-      deadline = started + Math.min(stallMs > 0 ? stallMs : 86_400_000, 86_400_000);
+    const complete = downloadComplete(seen) && (!watch.isComplete || watch.isComplete(seen));
+    if (complete || seen.seedOnly || seen.integrityError || legacy?.action === "recover") {
+      clear();
+      return { complete, seen };
     }
-    if (now >= deadline) {
-      const advanced = seen.bytesDone !== null && initialBytes !== null && seen.bytesDone > initialBytes;
-      if (checkedStall || now >= started + 86_400_000 || (!advanced && !(seen.downloadBytesPerSecond && seen.downloadBytesPerSecond > 0))) {
-        execution.clearCompletion!(slot);
-        return false;
-      }
-      // One early stall check, then a hard deadline. Neither check rearms a polling loop.
-      checkedStall = true;
-      deadline = started + 86_400_000;
+    const next = advanceDownloadProgress(seen, progress ?? watch.initialProgress?.(seen));
+    progress = next;
+    let remaining = downloadDeadline(progress, stallMs) - next.now;
+    if (legacy?.action === "continue") remaining = Infinity;
+    if (offline || remaining <= 0) {
+      const online = !ctx.downloadNetworkAvailable ||
+        await durableStep(ctx, `${inspect}:online`, ctx.downloadNetworkAvailable);
+      if (online && !offline) { clear(); return { complete: false, seen }; }
+      // Outage time is not evidence against this release. Give peers a fresh
+      // window to reconnect before considering replacement.
+      offline = !online;
+      progress = advanceDownloadProgress(seen);
+      remaining = offline ? 60_000 : downloadDeadline(progress, stallMs) - next.now;
     }
-    const start = seen.state === "inactive" ? resume : seen.state === "checking" ? resumeWhenStable : undefined;
-    if (start) await durableStep(ctx, `${slot}:resume`, start);
-    await execution.waitForCompletion!(slot, Math.max(1, deadline - now));
+    const start = seen.state === "inactive" ? watch.resume : seen.state === "checking" ? watch.resumeWhenStable : undefined;
+    if (start && !offline) await durableStep(ctx, events ? `${slot}:resume` : `${name}:resume:${index}`, start);
+    if (events) {
+      await execution.waitForCompletion!(slot, Math.min(60_000, remaining));
+    } else {
+      const interval = typeof watch.pollMs === "function" ? watch.pollMs(seen) : watch.pollMs ?? 5000;
+      const delay = offline ? remaining : Math.min(interval, remaining);
+      if (execution) await execution.sleep(`${name}:wait:${index}`, delay);
+      else await Bun.sleep(delay);
+    }
   }
 }
 

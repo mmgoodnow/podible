@@ -13,6 +13,7 @@ import { finalizedCanonicalObject } from "./canonical-download";
 import { cachedMovieMetainfo, MetainfoHttpError } from "../movies/offers";
 import { torrentFileRole } from "./content-file-role";
 import { recordIndexerTraffic } from "./indexer-traffic";
+import { matchesTorrent } from "./download-lifecycle";
 import { releaseOfferFromResult, type ReleaseOffer } from "./release-offer";
 import { assertMovieStorage } from "../movies/storage";
 import { TorrentNotFoundError, type TorrentClient } from "./torrent-client";
@@ -305,9 +306,7 @@ export async function processCrossSeed(ctx: WorkerContext, job: JobRow,
       if (ctx.repo.crossSeed.registrationOwner(ref) !== operationId) throw new Error("Optimistic registration ownership changed");
       if (sourceBlocked() || ctx.repo.crossSeed.isIncompatible(metadata.infoHash, plan.id)) throw new Error("Optimistic registration is no longer eligible");
       const observation = await client.inspect(ref);
-      if (observation.ref.clientId !== ref.clientId || observation.ref.nativeId !== ref.nativeId ||
-        observation.location.rootId !== location.rootId || observation.location.relativePath !== location.relativePath ||
-        observation.sizeBytes !== metadata.size)
+      if (!matchesTorrent(observation, ref, location) || observation.sizeBytes !== metadata.size)
         throw new Error("Optimistic registration lost its identity or layout");
       if (requireSeedOnly && observation.seedOnly !== true) throw new Error("Shared torrent lost its no-download file selection");
       return observation;

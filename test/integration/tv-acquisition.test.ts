@@ -1045,6 +1045,7 @@ test.each(["unrelated", "stalled", "stops", "matching"] as const)("sibling pack 
       const seen = await inspect(current);
       if (current.nativeId !== ref.nativeId || (kind === "matching" && sleeps.length)) return seen;
       return { ...seen, complete: false, bytesDone: 0, state: "downloading",
+        observedAt: new Date(1_800_000_000_000 + sleeps.length * 1000).toISOString(),
         downloadBytesPerSecond: kind === "stalled" || (kind === "stops" && sleeps.length) ? 0 : 100 };
     };
     const fallback = s.fixture.addPack("scoped-alternative", [entry.episodes[1]!.key]);
@@ -1060,8 +1061,9 @@ test.each(["unrelated", "stalled", "stops", "matching"] as const)("sibling pack 
       } } }, s.repo.getJob(second!.acquisition.job_id!)!, s.fixture.services);
     expect(queries).toEqual(kind === "matching" ? [[]] : [[], [entry.episodes[1]!.key]]);
     expect(s.fixture.stats.snatches).toBe(kind === "matching" ? 1 : 2);
-    const waited = kind === "stops" || kind === "matching";
-    expect(sleeps.filter(name => name.includes("pack"))).toHaveLength(waited ? 1 : 0);
+    const waited = kind !== "unrelated";
+    // The fixture advances one second per observation. One idle sample isn't a 1.5s stall.
+    expect(sleeps.filter(name => name.includes("pack"))).toHaveLength(kind === "matching" ? 1 : waited ? 2 : 0);
     expect(pending).toEqual(waited ? { title: siblingOffer.title, episodeCount: 1 } : undefined);
     expect(s.repo.tv.activeEpisodes(s.request.targetId).map(episode => episode.episode_id)).toEqual([s.request.episodeIds[1]!]);
   } finally { await s.close(); }

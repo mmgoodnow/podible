@@ -1,6 +1,5 @@
 import path from "node:path";
 import { downloadCapacityProblem } from "../media/download-capacity";
-import { advanceDownloadProgress, downloadComplete, DOWNLOAD_STALL_MS } from "../media/download-lifecycle";
 import { promises as fs } from "node:fs";
 import { randomUUID, createHash } from "node:crypto";
 import { z } from "zod";
@@ -451,63 +450,21 @@ export async function acquireMovie(
     if (initial.lossRecoveryKeys?.includes(offer.key))
       await recoverMissingTorrentSource({ ctx, client: services.client, ref, sourceRoot, metadata, prefix, active });
     emit(`${attempt}:download`, "downloading", `Downloading ${offer.title}`);
-    let lastBytes = -1;
-    let progressedAt = 0;
-    let startedAt = 0;
-    let completed = false;
-    if (ctx.execution?.armCompletion) {
-      completed = await waitForTorrentCompletion(ctx, prefix, ref,
-        services.timing?.stallMs ?? DOWNLOAD_STALL_MS,
-        async () => {
-          const observed = await services.client.inspect(ref);
-          active();
-          if (observed.ref.clientId !== ref.clientId || observed.ref.nativeId !== ref.nativeId ||
-              observed.location.rootId !== binding.location.rootId || observed.location.relativePath !== binding.location.relativePath)
-            throw new Error("Movie torrent observation changed identity or layout");
-          repo.observeDownload(downloadId, observed);
-          ctx.onAcquisitionChange?.();
-          return observed;
-        }, downloadComplete, () => { active(); return services.client.resume(ref); },
-        services.client.resumeWhenStable && (() => { active(); return services.client.resumeWhenStable!(ref); }));
-    } else for (let poll = 0; poll < 20_000; poll++) {
-      active();
-      const snapshot = await durableStep(
-        ctx,
-        `${prefix}:poll:${poll}`,
-        async () => {
-          const observation = await services.client.inspect(ref);
-          active();
-          repo.observeDownload(downloadId, observation);
-          return observation;
-        },
-      );
-      const progress = advanceDownloadProgress(snapshot, { lastBytes, progressedAt, startedAt });
-      const observedAt = progress.now;
-      ({ lastBytes, progressedAt, startedAt } = progress);
-      if (downloadComplete(snapshot)) {
-        completed = true;
-        break;
-      }
-      if (snapshot.state === "inactive")
-        await durableStep(ctx, `${prefix}:resume:${poll}`, () => {
-          active();
-          return services.client.resume(ref);
-        });
-      const stallMs = services.timing?.stallMs ?? DOWNLOAD_STALL_MS;
-      if (
-        (stallMs > 0 && observedAt - progressedAt >= stallMs) ||
-        observedAt - startedAt > 24 * 60 * 60_000
-      )
-        break;
-      const interval =
-        services.timing?.pollMs ?? Math.max(5000, settings.polling.rtorrentMs);
-      if (ctx.execution)
-        await ctx.execution.sleep(`${prefix}:wait:${poll}`, interval);
-      else await Bun.sleep(interval);
-    }
-    if (!completed) {
+    const { complete, seen } = await waitForTorrentCompletion(ctx, prefix, {
+      ref, location: binding.location, stallMs: services.timing?.stallMs,
+      pollMs: services.timing?.pollMs ?? Math.max(5000, settings.polling.rtorrentMs),
+      observe: () => { active(); return services.client.inspect(ref); },
+      onObservation: observed => {
+        active();
+        repo.observeDownload(downloadId, observed);
+        ctx.onAcquisitionChange?.();
+      },
+      resume: () => { active(); return services.client.resume(ref); },
+      resumeWhenStable: services.client.resumeWhenStable && (() => { active(); return services.client.resumeWhenStable!(ref); }),
+    });
+    if (!complete) {
       feedDownloadFailed = Boolean(manual?.feedOffers);
-      await durableStep(ctx, `${prefix}:stall`, async () => {
+      if (seen && !seen.seedOnly) await durableStep(ctx, `${prefix}:stall`, async () => {
         active();
         await services.client.quiesce(ref);
       });

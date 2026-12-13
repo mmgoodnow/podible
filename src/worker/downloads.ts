@@ -1,6 +1,6 @@
-import { nowIso } from "../db";
 import { bookDownloadClient, legacyBookSnapshot } from "../media/book-torrents";
-import { downloadComplete, downloadRemainingBytes, downloadPollDecision, DOWNLOAD_STALL_MS } from "../media/download-lifecycle";
+import { downloadRemainingBytes, downloadPollDecision } from "../media/download-lifecycle";
+import { waitForTorrentCompletion } from "./media-completion";
 import type { TorrentSnapshot } from "../media/torrent-client";
 import type { JobRow, MediaType } from "../app-types";
 import { durableStep, type WorkerContext } from "./context";
@@ -22,18 +22,6 @@ type DownloadJobPayload = {
   };
 };
 
-
-type DownloadIssueDecision =
-  | {
-      action: "continue";
-      nextPayload: DownloadJobPayload;
-    }
-  | {
-      action: "recover";
-      nextPayload: DownloadJobPayload;
-      error: string;
-    };
-
 function logMessage(ctx: WorkerContext, message: string): void {
   if (ctx.onLog) {
     ctx.onLog(message);
@@ -42,91 +30,17 @@ function logMessage(ctx: WorkerContext, message: string): void {
   console.log(message);
 }
 
-const derivedLeftBytes = downloadRemainingBytes;
-
-function trimMessage(value: string | null | undefined): string | null {
-  if (typeof value !== "string") return null;
-  const normalized = value.trim();
-  return normalized.length > 0 ? normalized : null;
+// Old download:poll checkpoints wrapped the snapshot and sometimes predate Transmission.
+function decodeBookPoll(value: unknown, hash: string) {
+  if (!value || typeof value !== "object" || !("issue" in value)) return;
+  const receipt = value as { state: TorrentSnapshot | Parameters<typeof legacyBookSnapshot>[0];
+    issue: { action: "continue" | "recover" } };
+  const seen = "observedAt" in receipt.state ? receipt.state : legacyBookSnapshot(receipt.state, hash);
+  return { seen, action: receipt.issue.action };
 }
-
-function describeDownloadIssue(prefix: string, state: TorrentSnapshot, detail?: string | null): string {
-  const leftBytes = derivedLeftBytes(state);
-  const parts = [
-    prefix,
-    `state=${state.state}`,
-    `leftBytes=${leftBytes ?? "null"}`,
-    `downRate=${state.downloadBytesPerSecond ?? "null"}`
-  ];
-  const message = trimMessage(detail ?? state.message);
-  if (message) {
-    parts.push(`message=${JSON.stringify(message)}`);
-  }
-  return parts.join("; ");
-}
-
-function analyzeDownloadIssue(
-  state: TorrentSnapshot,
-  payload: DownloadJobPayload,
-): DownloadIssueDecision {
-  const nextPayload: DownloadJobPayload = { ...payload };
-  const leftBytes = derivedLeftBytes(state);
-  const lastBytesDone = payload.telemetry?.lastBytesDone ?? null;
-  const currentBytesDone = state.bytesDone ?? null;
-  const progressed =
-    typeof currentBytesDone === "number" && typeof lastBytesDone === "number"
-      ? currentBytesDone > lastBytesDone
-      : false;
-  const activeTransfer = (state.downloadBytesPerSecond ?? 0) > 0 || progressed || state.state === "checking";
-  const incomplete = leftBytes === null || leftBytes > 0;
-  let stagnantSince = payload.telemetry?.stagnantSince ?? null;
-
-  if (!incomplete || activeTransfer) {
-    stagnantSince = null;
-  } else if (!stagnantSince) {
-    stagnantSince = nowIso();
-  }
-
-  nextPayload.telemetry = {
-    lastBytesDone: currentBytesDone,
-    stagnantSince
-  };
-
-  const message = trimMessage(state.message);
-  if (message && !activeTransfer && !downloadComplete(state)) {
-    return {
-      action: "recover",
-      nextPayload,
-      error: describeDownloadIssue("Torrent engine reported an error; queuing forced reacquire", state, message)
-    };
-  }
-
-  if (!stagnantSince || !incomplete) {
-    return {
-      action: "continue",
-      nextPayload
-    };
-  }
-
-  const stagnantForMs = Date.now() - Date.parse(stagnantSince);
-  if (Number.isFinite(stagnantForMs) && stagnantForMs >= DOWNLOAD_STALL_MS) {
-    return {
-      action: "recover",
-      nextPayload,
-      error: describeDownloadIssue("Torrent stalled past recovery threshold; queuing forced reacquire", state)
-    };
-  }
-
-  return {
-    action: "continue",
-    nextPayload
-  };
-}
-
-const selectDownloadPollDecision = downloadPollDecision;
 
 export function selectDownloadPollMs(state: TorrentSnapshot, configuredPollMs: number): number {
-  return selectDownloadPollDecision(state, configuredPollMs).pollMs;
+  return downloadPollDecision(state, configuredPollMs).pollMs;
 }
 
 export function pollMsForMedia(mediaType: MediaType, configuredPollMs: number): number {
@@ -147,109 +61,99 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow): Promi
   }
 
   const settings = ctx.getSettings();
-  let payload = job.payload_json ? (JSON.parse(job.payload_json) as DownloadJobPayload) : {};
+  const payload = job.payload_json ? (JSON.parse(job.payload_json) as DownloadJobPayload) : {};
   const client = bookDownloadClient(ctx.repo, settings, ctx.bookTorrentClient);
 
-  for (let poll = 0; ; poll++) {
-    const polled = await durableStep(ctx, `download:poll:${poll}`, async () => {
-      ctx.execution?.assertActive();
-      const state = await client.inspect(release.info_hash);
-      ctx.execution?.assertActive();
-      const issue = analyzeDownloadIssue(state, payload);
-      const decision = selectDownloadPollDecision(
-        state,
-        pollMsForMedia(release.media_type, settings.polling.rtorrentMs || 5000)
-      );
-      return { state, issue, decision };
-    });
-    // Pre-consolidation successful checkpoints remain replayable without another RPC.
-    const state = "observedAt" in polled.state ? polled.state :
-      legacyBookSnapshot(polled.state as unknown as Parameters<typeof legacyBookSnapshot>[0], release.info_hash);
-    const { issue, decision } = polled;
-    if (!downloadComplete(state)) {
-      if (issue.action === "recover") {
-        await durableStep(ctx, "download:recover", () =>
-          ctx.repo.transaction(() => {
-            ctx.repo.setReleaseStatus(release.id, "failed", issue.error);
-            if (payload.audioEditionRequestId !== undefined) {
-              // A generic recovery search could fetch a different performance or replace current audio.
-              ctx.repo.markJobCancelled(job.id, "Requested audiobook edition download failed");
-              return;
-            }
-            const acquireJob = ctx.repo.createJob({
-              type: "acquire",
-              bookId: release.book_id,
-              idempotencyKey: `download:${job.id}:recover`,
-              payload: {
-                bookId: release.book_id,
-                media: [release.media_type],
-                forceAgent: true,
-                priorFailure: true,
-                repairReviewJobId: payload.repairReviewJobId,
-                requireResult: true,
-                notifyOnFailure: true,
-                failureContext: `Auto-reacquire after stalled torrent for release ${release.id}`,
-                rejectedUrls: [release.url],
-                rejectedGuids: release.provider_guid ? [release.provider_guid] : [],
-                rejectedInfoHashes: release.info_hash ? [release.info_hash] : []
-              }
-            });
-            const acquireJobId = acquireJob.id;
-            ctx.repo.markJobCancelled(job.id, `${issue.error}; recoveryAcquireJob=${acquireJobId}`);
-            logMessage(
-              ctx,
-              `[download] job=${job.id} release=${release.id} action=recover acquire_job=${acquireJobId}`
-            );
-          })
-        );
-        return "done";
-      }
-      ctx.repo.setReleaseStatus(release.id, "downloading", null);
-      const etaText = decision.etaSeconds === null ? "null" : (Math.round(decision.etaSeconds * 100) / 100).toFixed(2);
-      logMessage(
-        ctx,
-        `[download] job=${job.id} release=${release.id} media=${release.media_type} hash=${release.info_hash} complete=0 left_bytes=${decision.leftBytes ?? "null"} down_rate=${decision.downRate ?? "null"} eta_s=${etaText} poll_ms=${decision.pollMs} reason=${decision.reason}`
-      );
-      const pollMs = decision.pollMs;
-      if (!ctx.execution) throw new Error("Download polling requires durable execution");
-      if (state.state === "inactive") await durableStep(ctx, `download:resume:${poll}`, () => {
-        ctx.execution?.assertActive();
-        return client.resume(release.info_hash);
-      });
-      payload = issue.nextPayload;
-      await ctx.execution.sleep(`download:wait:${poll}`, pollMs);
-      continue;
-    }
-
-    const importSource = await durableStep(ctx, "download:source", () => client.getImportSource(release.info_hash));
-    logMessage(
-      ctx,
-      `[download] job=${job.id} release=${release.id} hash=${release.info_hash} complete=1 bytes_done=${state.bytesDone ?? "null"} size_bytes=${state.sizeBytes ?? "null"} base_path=${JSON.stringify(importSource.basePath)} selected_paths=${importSource.selectedPaths.length}`
-    );
-    await durableStep(ctx, "download:handoff", () =>
+  const hash = release.info_hash;
+  const binding = ctx.repo.bookTorrents.get(hash);
+  const stagnantSince = Date.parse(payload.telemetry?.stagnantSince ?? "");
+  const resume = () => client.resume(hash);
+  const { complete, seen: state } = await waitForTorrentCompletion(ctx, "download", {
+    ref: { clientId: binding?.client_id ?? "legacy-rtorrent", nativeId: binding?.info_hash ?? hash },
+    location: { rootId: binding?.root_id ?? "legacy", relativePath: binding?.relative_path ?? hash },
+    observe: () => client.inspect(hash),
+    onObservation: seen => {
+      if (!seen.complete) ctx.repo.setReleaseStatus(release.id, "downloading", null);
+      ctx.onAcquisitionChange?.();
+    },
+    resume,
+    resumeWhenStable: binding ? resume : undefined,
+    initialProgress: seen => Number.isFinite(stagnantSince) ? {
+      lastBytes: payload.telemetry?.lastBytesDone ?? seen.bytesDone ?? -1,
+      progressedAt: stagnantSince, startedAt: stagnantSince,
+    } : undefined,
+    legacyPoll: value => decodeBookPoll(value, hash),
+    pollMs: seen => selectDownloadPollMs(seen, pollMsForMedia(release.media_type, settings.polling.rtorrentMs)),
+  });
+  if (!state) throw new Error("Missing book download observation");
+  if (!complete) {
+    const action = payload.audioEditionRequestId === undefined ? "queuing forced reacquire" : "requested edition retained";
+    const error = `Torrent stopped making progress; ${action}; state=${state.state}; leftBytes=${downloadRemainingBytes(state)}`;
+    await durableStep(ctx, "download:recover", () =>
       ctx.repo.transaction(() => {
-        ctx.repo.setReleaseStatus(release.id, "downloaded", null);
-        const importJob = ctx.repo.createJob({
-          type: "import",
-          releaseId: release.id,
+        ctx.repo.setReleaseStatus(release.id, "failed", error);
+        if (payload.audioEditionRequestId !== undefined) {
+          // A generic recovery search could fetch a different performance or replace current audio.
+          ctx.repo.markJobCancelled(job.id, "Requested audiobook edition download failed");
+          return;
+        }
+        const acquireJob = ctx.repo.createJob({
+          type: "acquire",
           bookId: release.book_id,
-          idempotencyKey: `download:${job.id}:import`,
+          idempotencyKey: `download:${job.id}:recover`,
           payload: {
-            basePath: importSource.basePath,
-            selectedPaths: importSource.selectedPaths,
-            infoHash: release.info_hash,
-            preferAgentFirst: payload.preferAgentImport === true,
-            manifestationId: payload.manifestationId ?? null,
-            sequenceInManifestation: payload.sequenceInManifestation ?? null,
+            bookId: release.book_id,
+            media: [release.media_type],
+            forceAgent: true,
+            priorFailure: true,
             repairReviewJobId: payload.repairReviewJobId,
-            audioEditionRequestId: payload.audioEditionRequestId,
+            requireResult: true,
+            notifyOnFailure: true,
+            failureContext: `Auto-reacquire after stalled torrent for release ${release.id}`,
+            rejectedUrls: [release.url],
+            rejectedGuids: release.provider_guid ? [release.provider_guid] : [],
+            rejectedInfoHashes: release.info_hash ? [release.info_hash] : []
           }
         });
-        if (payload.audioEditionRequestId !== undefined)
-          recordAudioEditionPart(ctx.repo, payload.audioEditionRequestId, payload.manifestationId ?? null,
-            payload.sequenceInManifestation ?? null, { releaseId: release.id, downloadJobId: job.id, importJobId: importJob.id });
+        const acquireJobId = acquireJob.id;
+        ctx.repo.markJobCancelled(job.id, `${error}; recoveryAcquireJob=${acquireJobId}`);
+        logMessage(
+          ctx,
+          `[download] job=${job.id} release=${release.id} action=recover acquire_job=${acquireJobId}`
+        );
       })
     );
     return "done";
   }
+
+  const importSource = await durableStep(ctx, "download:source", () => client.getImportSource(release.info_hash));
+  logMessage(
+    ctx,
+    `[download] job=${job.id} release=${release.id} hash=${release.info_hash} complete=1 bytes_done=${state.bytesDone ?? "null"} size_bytes=${state.sizeBytes ?? "null"} base_path=${JSON.stringify(importSource.basePath)} selected_paths=${importSource.selectedPaths.length}`
+  );
+  await durableStep(ctx, "download:handoff", () =>
+    ctx.repo.transaction(() => {
+      ctx.repo.setReleaseStatus(release.id, "downloaded", null);
+      const importJob = ctx.repo.createJob({
+        type: "import",
+        releaseId: release.id,
+        bookId: release.book_id,
+        idempotencyKey: `download:${job.id}:import`,
+        payload: {
+          basePath: importSource.basePath,
+          selectedPaths: importSource.selectedPaths,
+          infoHash: release.info_hash,
+          preferAgentFirst: payload.preferAgentImport === true,
+          manifestationId: payload.manifestationId ?? null,
+          sequenceInManifestation: payload.sequenceInManifestation ?? null,
+          repairReviewJobId: payload.repairReviewJobId,
+          audioEditionRequestId: payload.audioEditionRequestId,
+        }
+      });
+      if (payload.audioEditionRequestId !== undefined)
+        recordAudioEditionPart(ctx.repo, payload.audioEditionRequestId, payload.manifestationId ?? null,
+          payload.sequenceInManifestation ?? null, { releaseId: release.id, downloadJobId: job.id, importJobId: importJob.id });
+    })
+  );
+  return "done";
 }

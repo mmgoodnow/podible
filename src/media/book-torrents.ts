@@ -16,6 +16,7 @@ import { bookContentRoot, prepareBookStorage } from "../library/book-storage";
 import { prepareCanonicalDownload, resolveDownloadFile, sealCanonicalDownload, finalizeCanonicalDownloadFile, readCanonicalDownload } from "./canonical-download";
 import { assertTorrentUseWritable, withDatabaseTorrentUse } from "./torrent-use";
 import { TorrentRecordsRepo } from "./torrent-records";
+import { matchesTorrent } from "./download-lifecycle";
 import type {
   DownloadLocation,
   TorrentClient,
@@ -366,12 +367,7 @@ function validateSnapshot(
   binding: BookTorrentBinding,
   snapshot: TorrentSnapshot,
 ) {
-  if (
-    snapshot.ref.clientId !== binding.client_id ||
-    snapshot.ref.nativeId !== binding.info_hash ||
-    snapshot.location.rootId !== binding.root_id ||
-    snapshot.location.relativePath !== binding.relative_path
-  )
+  if (!matchesTorrent(snapshot, refFor(binding), locationFor(binding)))
     throw new Error("Book torrent identity or location changed");
 }
 
@@ -446,7 +442,7 @@ export async function ensureBookTorrentAdded(
   const snapshot = await client.inspect(ref);
   validateSnapshot(binding, snapshot);
   options.assertActive?.();
-  if (snapshot.state !== "checking" && snapshot.state !== "seeding")
+  if (!snapshot.seedOnly && snapshot.state !== "checking" && snapshot.state !== "seeding")
     await client.resume(ref);
   return binding;
   });
@@ -486,7 +482,11 @@ export function bookDownloadClient(
       // Historical rTorrent records remain read-only; never adopt/control them.
       if (!binding) return;
       const client = clientFor(binding, override);
-      validateSnapshot(binding, await client.inspect(refFor(binding)));
+      const snapshot = await client.inspect(refFor(binding));
+      validateSnapshot(binding, snapshot);
+      if (snapshot.seedOnly || snapshot.complete || snapshot.integrityError) return;
+      if (snapshot.state === "checking") return client.resumeWhenStable?.(refFor(binding));
+      if (snapshot.state !== "inactive") return;
       await client.resume(refFor(binding));
     },
     async getImportSource(hash) {

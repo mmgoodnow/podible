@@ -19,6 +19,7 @@ import {
 } from "../../src/media/managed-transmission";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { processDownloadJob } from "../../src/worker/downloads";
+import { createJobExecutionRuntime } from "../../src/worker/execution";
 import { processImportJob } from "../../src/worker/imports";
 import { bookContentRoot } from "../../src/library/book-storage";
 import { readCanonicalDownload } from "../../src/media/canonical-download";
@@ -545,6 +546,74 @@ test("managed progress reaches both download and library views", async () => {
   } finally {
     await f.close();
   }
+});
+
+test("managed books subscribe before inspecting and confirm completion before one import", async () => {
+  const f = await fixture();
+  const file = path.join(f.root, "execution.sqlite"), events = path.join(f.root, "events");
+  const { release, record } = await f.attach();
+  record.snapshot.message = "Tracker temporarily unavailable";
+  const runtime = await createJobExecutionRuntime({
+    repo: f.repo, getSettings: () => f.settings, bookTorrentClient: f.client, onLog() {},
+  }, file, { torrentCompletionDirectory: events });
+  try {
+    using journal = new Database(file);
+    const job = f.repo.createJob({ type: "download", bookId: f.book.id, releaseId: release.id });
+    const inspect = f.client.inspect.bind(f.client);
+    let subscribed = false;
+    f.client.inspect = async ref => {
+      if (!record.snapshot.complete) subscribed = !!journal.query(
+        "SELECT 1 FROM podible_completion_waits WHERE source=?").get("torrent:" + ref.nativeId);
+      return inspect(ref);
+    };
+    await runtime.reconcile();
+    const runId = f.repo.getJobExecution(job.id)!.run_id;
+    const until = async (ready: () => boolean) => {
+      const deadline = Date.now() + 4000;
+      while (!ready()) {
+        if (Date.now() > deadline) throw new Error("Book completion timed out");
+        await Bun.sleep(10);
+      }
+    };
+    const waiting = (slot: number) => !!journal.query(
+      "SELECT 1 FROM podible_completion_waits WHERE run_id=? AND slot=?").get(runId, `download:completion:${slot}`);
+    await until(() => waiting(0));
+    expect(subscribed).toBe(true);
+    await fs.writeFile(path.join(events, release.info_hash + ".early.done"), "");
+    await until(() => waiting(1));
+    expect(f.repo.listJobsByType("acquire")).toHaveLength(0);
+    expect(f.repo.listJobsByType("import")).toHaveLength(0);
+    await fs.writeFile(record.files[0]!.path, "0123456789");
+    Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: 10 });
+    await fs.writeFile(path.join(events, release.info_hash + ".final.done"), "");
+    await until(() => f.repo.getJobStatus(job.id) === "succeeded");
+    expect(f.repo.listJobsByType("import")).toHaveLength(1);
+    expect(waiting(1)).toBe(false);
+  } finally { await runtime.stop(); await f.close(); }
+}, 15_000);
+
+test.each([false, true])("old book recovery checkpoints replay without changing the requested performance: explicit=%s", async explicit => {
+  const f = await fixture();
+  try {
+    const { release, record } = await f.attach();
+    const job = f.repo.createJob({ type: "download", releaseId: release.id, bookId: f.book.id,
+      payload: explicit ? { audioEditionRequestId: 42 } : {} });
+    const inspect = spyOn(f.client, "inspect");
+    await processDownloadJob({
+      repo: f.repo, bookTorrentClient: f.client, getSettings: () => f.settings, onLog() {},
+      execution: {
+        key: "replay", assertActive() {},
+        async sleep() { throw new Error("Recovery was already decided"); },
+        async run<T>(name: string, effect: () => T | Promise<T>) {
+          if (name === "download:poll:0") return { state: record.snapshot, issue: { action: "recover" } } as T;
+          return effect();
+        },
+      },
+    }, job);
+    expect(inspect).not.toHaveBeenCalled();
+    expect(f.repo.listJobsByType("acquire")).toHaveLength(explicit ? 0 : 1);
+    expect(f.client.controls).toHaveLength(0);
+  } finally { await f.close(); }
 });
 
 test("stalled private downloads queue recovery without stopping or deleting the original torrent", async () => {
