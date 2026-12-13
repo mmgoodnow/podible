@@ -1,3 +1,4 @@
+import { libraryFormats } from "./formats";
 import { createHash } from "node:crypto";
 import { isRunControlError } from "reflow-ts";
 import type { AppSettings } from "../app-types";
@@ -18,13 +19,12 @@ function endpointIdentity(value: string): string | null {
 }
 
 export async function indexerDiscoveryStatus(settings: AppSettings, sourcesFor = prowlarrSources) {
-  const mediaTypes = ["movie", "tv", "audio", "ebook"] as const;
   const modes = ["search", "rss"] as const;
   type Row = { id: number; name: string; search: IndexerMedia[]; feeds: IndexerMedia[]; retryAt: number | null };
   if (!settings.prowlarr.url.trim())
     return { state: "not-configured" as const, indexers: [], duplicates: [] };
   try {
-    const groups = await Promise.all(modes.flatMap(mode => mediaTypes.map(async media =>
+    const groups = await Promise.all(modes.flatMap(mode => libraryFormats.map(async media =>
       ({ mode, media, sources: await sourcesFor(settings, media, mode) }))));
     const rows = new Map<string, Row>();
     for (const { mode, media, sources } of groups) for (const source of sources) {

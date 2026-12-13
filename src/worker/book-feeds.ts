@@ -1,3 +1,4 @@
+import { bookJobs, bookFormats } from "../media/formats";
 import { createHash } from "node:crypto";
 import { feedBatch } from "../media/feed-identity";
 import { matchFeedItems } from "./feed-matching";
@@ -24,7 +25,7 @@ export function hasWantedBookMedia(repo: BooksRepo): boolean {
     .listAllBooks()
     .some(
       (book) =>
-        (["audio", "ebook"] as const).some(media => bookDemand(repo, book, media, canReview)),
+        bookFormats.some(media => bookDemand(repo, book, media, canReview)),
     );
 }
 
@@ -215,7 +216,7 @@ export async function matchBookFeed(
                   release.status === "failed",
               );
             const acquire = ctx.repo.createJob({
-              type: "acquire",
+              type: bookJobs.acquire,
               bookId: target.bookId,
               payload: {
                 bookId: target.bookId,

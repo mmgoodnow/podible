@@ -1,3 +1,4 @@
+import { bookJobs, bookFormats } from "../media/formats";
 import { BooksRepo } from "../repo";
 import { ensureBookTorrentAdded } from "../media/book-torrents";
 import type { TorrentClient } from "../media/torrent-client";
@@ -97,13 +98,13 @@ type SnatchRuntimeOptions = {
 
 const bookSelectionKey = (releaseId: number) => `book-release-selection:${releaseId}`;
 const selectionResultSchema = z.object({
-  title: z.string(), provider: z.string(), mediaType: z.enum(["audio", "ebook"]),
+  title: z.string(), provider: z.string(), mediaType: z.enum(bookFormats),
   sizeBytes: z.number().int().nullable(), url: z.url(), guid: z.string().nullable(),
   infoHash: z.string().nullable(), seeders: z.number().int().nullable(), leechers: z.number().int().nullable(),
   raw: z.record(z.string(), z.unknown()),
 });
 const selectionIntentSchema = z.object({
-  version: z.literal(1), bookId: z.number().int().positive(), media: z.enum(["audio", "ebook"]),
+  version: z.literal(1), bookId: z.number().int().positive(), media: z.enum(bookFormats),
   infoHash: z.string().regex(/^[a-f0-9]{40}$/), selectedOfferKey: z.string().regex(/^[a-f0-9]{64}$/),
   selected: selectionResultSchema, alternatives: z.array(selectionResultSchema).min(1).max(2000),
 }).strict();
@@ -428,7 +429,7 @@ export async function runSnatch(
     for (const evidence of retainedEvidence) retainBookSelectedCopies(repo, release, evidence);
 
     const job = repo.createJob({
-      type: "download",
+      type: bookJobs.download,
       releaseId: release.id,
       bookId: release.book_id,
       payload: {
@@ -548,12 +549,12 @@ export async function runSnatchGroup(
 export async function triggerAutoAcquire(
   repo: BooksRepo,
   bookId: number,
-  media: MediaType[] = ["audio", "ebook"],
+  media: MediaType[] = [...bookFormats],
   options: AutoAcquireOptions = {}
 ): Promise<number> {
-  const mediaList = media.length > 0 ? Array.from(new Set(media)) : ["audio", "ebook"];
+  const mediaList = media.length > 0 ? Array.from(new Set(media)) : [...bookFormats];
   const acquireJob = repo.createJob({
-    type: "acquire",
+    type: bookJobs.acquire,
     bookId,
     payload: {
       bookId,

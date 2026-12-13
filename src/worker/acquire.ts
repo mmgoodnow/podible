@@ -1,3 +1,5 @@
+import { bookFormats } from "../media/formats";
+import { acquire, type Evidence } from "../media/acquisition-engine";
 import { bookDemand } from "./book-demand";
 import { acceptCandidate } from "../media/acquisition";
 import { selectSearchCandidates } from "../library/agents";
@@ -68,7 +70,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow): Promis
   }
   if (payload.feedCandidateIds !== undefined) {
     feedCandidateSchema.parse(payload.feedCandidateIds);
-    if (payload.media?.length !== 1 || !["audio", "ebook"].includes(payload.media[0]))
+    if (payload.media?.length !== 1 || !bookFormats.includes(payload.media[0]))
       throw new Error("Book RSS acquisition requires exactly one media type");
   }
   if (!payload.bookId) {
@@ -78,7 +80,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow): Promis
   if (!book) {
     return "done";
   }
-  const mediaList: MediaType[] = payload.media && payload.media.length > 0 ? payload.media : ["audio", "ebook"];
+  const mediaList: MediaType[] = payload.media && payload.media.length > 0 ? payload.media : [...bookFormats];
   const mediaResults = await Promise.all(
     mediaList.map(async (media) => {
       const result: {
@@ -158,11 +160,12 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow): Promis
         return result;
       }
       try {
-        for (const [selectionIndex, selection] of decision.selections.entries()) {
+        const selectGroup = async (selectionIndex: number) => {
+          const selection = decision.selections[selectionIndex]!;
           const groupEligible = payload.feedCandidateIds
             ? await durableStep(ctx, `${media}:feed-group:${selectionIndex}:eligibility`, () => feedNeedsBook(ctx, book.id, media, payload.considerUpgrade))
             : true;
-          if (!groupEligible) return result;
+          if (!groupEligible) return "done" as const;
           // Resolve server-owned IDs again after agent work/replay: feed polling may
           // have refreshed expiring URLs while this acquisition was pending.
           const parts = feedSelection
@@ -182,7 +185,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow): Promis
               .flatMap(asset => asset.source_release_id === null ? [] : [ctx.repo.getRelease(asset.source_release_id)])
               .filter(release => release !== null);
             if (parts.some(part => currentReleases.some(release =>
-              (part.infoHash && part.infoHash.toLowerCase() === release.info_hash.toLowerCase()) || part.url === release.url))) continue;
+              (part.infoHash && part.infoHash.toLowerCase() === release.info_hash.toLowerCase()) || part.url === release.url))) return "retry" as const;
             const assessment = await durableStep(ctx, `${media}:selection:${selectionIndex}:quality`, () => assessBookUpgrade(settings, {
               title: book.title, author: book.author, description: book.description?.slice(0, 8000) ?? null,
               media, editionPreference: settings.agents.editionPreference, phase: "release", current: baseline.facts,
@@ -192,10 +195,14 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow): Promis
             }, ctx.modelProvider));
             if (!assessment || !acceptCandidate("release", { eligibility: "eligible", improvesOrRepairs: () => assessBookQuality(assessment).upgrade })) {
               result.noResultReason = assessment?.reason ?? "No book quality reviewer configured";
-              continue;
+              return "retry" as const;
             }
             bookUpgrade = { baseline, preflight: assessment };
           }
+          return { selectionIndex, selection, parts, bookUpgrade };
+        };
+        const enqueueDownloads = async (release: Evidence<typeof selectGroup>) => {
+          const { selectionIndex, selection, parts, bookUpgrade } = release;
           const group = await runSnatchGroup(
             ctx.repo,
             settings,
@@ -243,8 +250,14 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow): Promis
               `[acquire] job=${job.id} book=${book.id} media=${media} selection=${selectionIndex} part=${partIndex} manifestation=${group.manifestationId ?? "auto"} snatch_release=${snatch.release.id} download_job=${snatch.jobId} idempotent=${snatch.idempotent}`
             );
           }
-        }
-        result.snatchSucceeded = true;
+          result.snatchSucceeded = true;
+          return "queued" as const;
+        };
+        await acquire({
+          items: [{ media, id: book.id }], assertActive: () => ctx.execution?.assertActive(),
+          attempts: decision.selections.map((_, index) => index),
+          select: selectGroup, enqueueDownloads, exhausted: async () => "done" as const,
+        });
       } catch (error) {
         if (isRunControlError(error)) throw error;
         const message = (error as Error).message;

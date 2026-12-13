@@ -1,3 +1,4 @@
+import { bookFormats, libraryFormats } from "../media/formats";
 import { createHash } from "node:crypto";
 import { isRunControlError } from "reflow-ts";
 import { indexerSources } from "../media/indexer-discovery";
@@ -52,14 +53,14 @@ export async function syncIndexerFeeds(
   // Preserve the legacy no-argument injection as movie-only. Typed injection
   // owns all media and avoids accidental real-network calls in movie fixtures.
   const media: IndexerMedia[] = ctx.indexerFeedMediaSources
-    ? ["movie", "tv", "audio", "ebook"]
+    ? [...libraryFormats]
     : ctx.indexerFeedSources
       ? ["movie"]
       : [
           ...(ctx.repo.movies.hasTargets() ? ["movie" as const] : []),
           ...(ctx.repo.tv.hasTargets() ? ["tv" as const] : []),
           ...(ctx.repo.hasBooks()
-            ? ["audio" as const, "ebook" as const]
+            ? bookFormats
             : []),
         ];
   const inventory: { source: DiscoveredIndexer; media: IndexerMedia }[] = [];

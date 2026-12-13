@@ -1,6 +1,7 @@
 import { fileClaims, acceptCandidate } from "../media/acquisition";
 import path from "node:path";
-import { downloadDirectory, registerLibraryDownload } from "../media/transfer-manager";
+import { attachDownload } from "../worker/attach-download";
+import { acquire, type Evidence } from "../media/acquisition-engine";
 import { promises as fs } from "node:fs";
 import { randomUUID, createHash } from "node:crypto";
 import { z } from "zod";
@@ -11,7 +12,6 @@ import { recordPublicationLatency, recordViewLatency, savedCompletionTime } from
 import { assertMovieStorage, prepareMovieStorage } from "./storage";
 import { adoptContentFile } from "../media/content-store";
 import { inspectMetainfo } from "../media/metainfo";
-import type { DownloadLocation, TorrentRef } from "../media/torrent-client";
 import {
   assessMovieUpgrade,
   evaluateMovieQuality,
@@ -188,8 +188,8 @@ export async function acquireMovie(
   const excluded = new Set<string>();
   let capacityProblem: string | undefined;
   let feedDownloadFailed = false;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    active();
+
+  const select = async (attempt: number) => {
     const prefix = `movie:attempt:${attempt}`;
     const useFeed = Boolean(
       manual?.feedOffers &&
@@ -331,7 +331,7 @@ export async function acquireMovie(
     if (selection.offerKey && ctx.repo.releaseHealth.isOfferBlocked({ key: selection.offerKey, infoHash: selectedInfoHash })) {
       excluded.add(selection.offerKey);
       emit(`${attempt}:nuked-selection`, "replacing", "Confirmed defective release excluded; looking for another source");
-      continue;
+      return "retry" as const;
     }
     if (!offer) {
       emit(
@@ -342,7 +342,7 @@ export async function acquireMovie(
       await durableStep(ctx, "movie:finish-no-candidate", () =>
         repo.finishAcquisition(acquisition.id),
       );
-      return "done";
+      return "done" as const;
     }
     const provisional = evaluateMovieQuality(policy, selection.facts);
     if (!acceptCandidate("release", {
@@ -356,8 +356,13 @@ export async function acquireMovie(
         provisional.reasons.join("; ") ||
           "Release does not improve the current version",
       );
-      continue;
+      return "retry" as const;
     }
+    return { attempt, prefix, offer, selection };
+  };
+
+  const attach = async (release: Evidence<typeof select>) => {
+    const { attempt, prefix, offer } = release;
     const encoded = await movieUpstreamStep(
       ctx,
       `${prefix}:metainfo`,
@@ -372,56 +377,40 @@ export async function acquireMovie(
     if (ctx.repo.releaseHealth.isOfferBlocked({ key: offer.key, infoHash: metadata.infoHash })) {
       excluded.add(offer.key);
       emit(`${attempt}:nuked-metainfo`, "replacing", "Torrent identity belongs to a confirmed defective release; trying another source");
-      continue;
+      return "retry" as const;
     }
     if (metadata.size > (settings.movies.maximumReleaseBytes ?? Infinity)) {
       excluded.add(offer.key);
       emit(`${attempt}:oversize`, "replacing", "Release exceeds the configured size limit; trying another release");
-      continue;
+      return "retry" as const;
     }
-    const binding = await durableStep(ctx, `${prefix}:download-intent`, () => {
-      const prior = repo.torrent(services.client.id, metadata.infoHash);
-      const location: DownloadLocation = prior
-        ? JSON.parse(prior.location_json)
-        : {
-            rootId: "movies",
-            relativePath: `acquisition-${acquisition.id}-${attempt}`,
-          };
-      return { location, canonicalDownload: !prior && Boolean(services.client.capabilities.canonicalDownloads) };
-    });
     const layout = { rootId: "movies", owner: "Podible Movies", contentRoot: roots.contentRoot,
       downloadRoot: path.join(settings.movies.managedRoot, "downloads") };
-    const registered = await durableStep<TorrentRef | { ref: TorrentRef; location: DownloadLocation } | { noSpace: string }>(
-      ctx, `${prefix}:snatch`, async () => {
-        const result = await registerLibraryDownload(ctx.repo, {
-          client: services.client, records: repo, layout, intent: binding,
-          acquisitionId: acquisition.id, offerKey: offer.key, metainfo, metadata, assertActive: active,
-          checkStorage: () => assertMovieStorage(ctx.repo, roots.contentRoot),
-          currentMetainfo: () => ctx.repo.trackerAnnounces.currentMetainfo(offer.provider, metainfo),
-          recordPick: () => ctx.repo.releaseInbox.recordPick(offer.inboxId, "movie", target.id, acquisition.reason),
-        });
-        if ("noSpace" in result) return result;
-        if ("skipped" in result) throw new Error("Unexpected reuse requirement for a movie download");
-        return { ref: result.ref, location: result.location };
-      });
+    const registered = await attachDownload(ctx, {
+      prefix, attempt, client: services.client, records: repo, layout,
+      acquisitionId: acquisition.id, offerKey: offer.key, metainfo, metadata, assertActive: active,
+      checkStorage: () => assertMovieStorage(ctx.repo, roots.contentRoot),
+      currentMetainfo: () => ctx.repo.trackerAnnounces.currentMetainfo(offer.provider, metainfo),
+      recordPick: () => ctx.repo.releaseInbox.recordPick(offer.inboxId, "movie", target.id, acquisition.reason),
+    });
+    if ("promotionSkipped" in registered) throw new Error("Unexpected reuse requirement for a movie download");
     if ("noSpace" in registered) {
       capacityProblem = registered.noSpace;
       excluded.add(offer.key);
       emit(`${attempt}:disk-space`, "replacing", registered.noSpace);
-      continue;
+      return "retry" as const;
     }
-    // Existing checkpoints stored just the client reference.
-    const ref = "ref" in registered ? registered.ref : registered;
-    const location = "ref" in registered ? registered.location : binding.location;
-    const sourceRoot = downloadDirectory(layout, location);
-    const downloadId = repo.torrent(ref.clientId, ref.nativeId)!.id;
-    const control = { ref, location, assertActive: active, records: repo, owner: layout.owner, downloadId, acquisitionId: acquisition.id };
+    return { ...release, ...registered, metadata };
+  };
+
+  const download = async (attachment: Evidence<typeof attach>) => {
+    const { offer, attempt, prefix, sourceRoot, control, metadata } = attachment;
     if (initial.lossRecoveryKeys?.includes(offer.key))
       await recoverMissingTorrentSource({ ctx, client: services.client, claim: control, sourceRoot, metadata, prefix });
     emit(`${attempt}:download`, "downloading", `Downloading ${offer.title}`);
     const complete = await finishAttachedDownload(ctx, prefix, {
       client: services.client, claim: control, contentRoot: roots.contentRoot, sourceRoot,
-      stallStep: "stall", stallMs: services.timing?.stallMs,
+      shared: attachment.shared, stallStep: "stall", stallMs: services.timing?.stallMs,
       pollMs: services.timing?.pollMs ?? Math.max(5000, settings.polling.rtorrentMs),
     });
     if (!complete) {
@@ -432,8 +421,13 @@ export async function acquireMovie(
         "replacing",
         "Download stopped making progress; retained its data and looking for a different release",
       );
-      continue;
+      return "retry" as const;
     }
+    return attachment;
+  };
+
+  const inspect = async (source: Evidence<typeof download>) => {
+    const { attempt, prefix, ref, sourceRoot, metadata, offer, selection } = source;
     emit(
       `${attempt}:verify`,
       "verifying",
@@ -499,7 +493,7 @@ export async function acquireMovie(
         "replacing",
         inspected.reason || "No verified main movie in this release",
       );
-      continue;
+      return "retry" as const;
     }
     const item = { media: "movie", id: movie.id };
     const chosen = fileClaims([item], files, file => file.index)(inspected.fileIndex!, [item]);
@@ -518,8 +512,13 @@ export async function acquireMovie(
         assessed.reasons.join("; ") ||
           "Probed release is not an improvement; kept the current movie",
       );
-      continue;
+      return "retry" as const;
     }
+    return { prefix, attempt, ref, sourceRoot, chosen, facts, offer, downloadId: source.control.downloadId };
+  };
+
+  const claim = async (inspection: Evidence<typeof inspect>) => {
+    const { prefix, attempt, ref, sourceRoot, chosen, facts, offer, downloadId } = inspection;
     const fileIdentity = await durableStep(ctx, `${prefix}:file-identity`, () =>
       randomUUID(),
     );
@@ -551,30 +550,40 @@ export async function acquireMovie(
         return versionId;
       });
     });
-    await durableStep(ctx, `${prefix}:cross-seed-copies`, () => {
-      active();
-      return queueSelectedCrossSeeds(ctx.repo, { media: "movie", targetId: target.id }, acquisition.id, offer.key);
-    });
-    emit(
-      `${attempt}:publish`,
-      "publishing",
-      "Publishing to Plex; the previous version stays available until verification",
-    );
-    await publish(versionId, prefix, `${attempt}:publish`, savedCompletionTime(repo.torrent(ref.clientId, ref.nativeId)?.observation_json));
-    await durableStep(ctx, "movie:finish", () => {
-      active();
-      repo.finishAcquisition(acquisition.id);
-    });
-    ctx.onAcquisitionChange?.();
-    return "done";
-  }
-  emit(
-    "blocked",
-    current ? "retained" : "blocked",
-    capacityProblem ?? "Acquisition attempts exhausted; inspect releases or retry to search again",
-  );
-  await durableStep(ctx, "movie:finish-exhausted", () =>
-    repo.finishAcquisition(acquisition.id),
-  );
-  return "done";
+    return { prefix, attempt, ref, versionId, offer };
+  };
+
+  return acquire({
+    items: [{ media: "movie", id: movie.id }], assertActive: active,
+    attempts: [0, 1, 2], select, attach, download, inspect, claim,
+    async publish({ prefix, attempt, ref, versionId, offer }) {
+      await durableStep(ctx, `${prefix}:cross-seed-copies`, () => {
+        active();
+        return queueSelectedCrossSeeds(ctx.repo, { media: "movie", targetId: target.id }, acquisition.id, offer.key);
+      });
+      emit(
+        `${attempt}:publish`,
+        "publishing",
+        "Publishing to Plex; the previous version stays available until verification",
+      );
+      await publish(versionId, prefix, `${attempt}:publish`, savedCompletionTime(repo.torrent(ref.clientId, ref.nativeId)?.observation_json));
+      await durableStep(ctx, "movie:finish", () => {
+        active();
+        repo.finishAcquisition(acquisition.id);
+      });
+      ctx.onAcquisitionChange?.();
+      return "done";
+    },
+    async exhausted() {
+      emit(
+        "blocked",
+        current ? "retained" : "blocked",
+        capacityProblem ?? "Acquisition attempts exhausted; inspect releases or retry to search again",
+      );
+      await durableStep(ctx, "movie:finish-exhausted", () =>
+        repo.finishAcquisition(acquisition.id),
+      );
+      return "done";
+    },
+  });
 }

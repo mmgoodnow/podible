@@ -1,3 +1,4 @@
+import { formatJobs } from "../media/formats";
 import type { BooksRepo } from "../repo";
 import type { MovieAcquisition } from "./repo";
 import type { MovieOffer } from "./offers";
@@ -19,7 +20,7 @@ export function queueMovieAcquisition(
       reason,
       (id) =>
         repo.createJob({
-          type: "movie_acquire",
+          type: formatJobs.movie.acquire,
           payload: { acquisitionId: id },
           maxAttempts: 3,
           idempotencyKey: `movie-acquisition:${id}`,

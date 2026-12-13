@@ -1,4 +1,4 @@
-export type MediaType = "audio" | "ebook";
+export type MediaType = import("./media/formats").BookFormat;
 
 export type ReleaseStatus = "snatched" | "downloading" | "downloaded" | "imported" | "failed";
 

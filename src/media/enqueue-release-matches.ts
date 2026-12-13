@@ -1,3 +1,4 @@
+import { formatJobs } from "./formats";
 import type { BooksRepo } from "../repo";
 import type { IndexerMedia } from "./indexer-gateway";
 
@@ -7,7 +8,7 @@ export function enqueueReleaseMatches(repo: Pick<BooksRepo, "createJob">, source
     const releaseIds = ids.slice(start, start + 100);
     const key = sourceId + ":" + releaseIds.join(",");
     repo.createJob({
-      type: media === "movie" ? "movie_feed_match" : media === "tv" ? "tv_feed_match" : "book_feed_match",
+      type: formatJobs[media].feed,
       payload: { releaseIds, shareIdentity: 1 },
       idempotencyKey: "rss-match:" + key, maxAttempts: 3,
     });

@@ -1,10 +1,12 @@
+import { bookJobs } from "../media/formats";
+import { importVersion, type Evidence } from "../media/acquisition-engine";
 import { selectManualImportPaths } from "../library/agents";
 import { importReleaseFromPath, inspectImportPath, type ImportInspectionFile } from "../library/importer";
 import { bookDownloadClient } from "../media/book-torrents";
 import { isRunControlError } from "reflow-ts";
 import { finalizeBookUpgrade, stageBookRepair } from "../library/quality-state";
 import { audioEditionPart, finalizeAudioEdition } from "../library/audio-editions";
-import type { JobRow } from "../app-types";
+import type { JobRow, ReleaseRow } from "../app-types";
 import { durableStep, workerLog, type WorkerContext } from "./context";
 
 type ImportJobPayload = {
@@ -41,16 +43,7 @@ function importNote(
   return `${context}: ${mode}${trigger}${confidence}: ${detail.reason}${selectedText}`;
 }
 
-async function importJobBody(ctx: WorkerContext, job: JobRow, payload: ImportJobPayload): Promise<"done"> {
-  if (!job.release_id) {
-    throw new Error("Import job missing release_id");
-  }
-
-  const release = ctx.repo.getRelease(job.release_id);
-  if (!release) {
-    throw new Error(`Release ${job.release_id} not found`);
-  }
-
+async function inspectBookSource(ctx: WorkerContext, job: JobRow, payload: ImportJobPayload, release: ReleaseRow) {
   const settings = ctx.getSettings();
   if (payload.audioEditionRequestId !== undefined) {
     const { part } = audioEditionPart(ctx.repo, payload.audioEditionRequestId,
@@ -82,7 +75,11 @@ async function importJobBody(ctx: WorkerContext, job: JobRow, payload: ImportJob
     ctx,
     `[import] job=${job.id} release=${release.id} start base_path=${JSON.stringify(basePath)} prefer_agent_first=${payload.preferAgentFirst === true} user_reported_issue=${payload.userReportedIssue === true}`
   );
+  return { release, payload, settings, importSource, basePath };
+}
 
+async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<typeof inspectBookSource>): Promise<"done"> {
+  const { release, payload, settings, importSource, basePath } = inspection;
   if (payload.userReportedIssue === true) {
     let agentDecisionReason = "not_attempted";
     let agentDecisionError: string | null = null;
@@ -159,7 +156,7 @@ async function importJobBody(ctx: WorkerContext, job: JobRow, payload: ImportJob
       ctx.repo.transaction(() => {
         ctx.repo.setReleaseStatus(release.id, "failed", terminalError);
         ctx.repo.createJob({
-          type: "acquire",
+          type: bookJobs.acquire,
           bookId: release.book_id,
           idempotencyKey: `import:${job.id}:recover`,
           payload: {
@@ -301,7 +298,7 @@ async function importJobBody(ctx: WorkerContext, job: JobRow, payload: ImportJob
       ctx.repo.transaction(() => {
         ctx.repo.setReleaseStatus(release.id, "failed", terminalError);
         ctx.repo.createJob({
-          type: "acquire",
+          type: bookJobs.acquire,
           bookId: release.book_id,
           idempotencyKey: `import:${job.id}:recover`,
           payload: {
@@ -325,18 +322,34 @@ async function importJobBody(ctx: WorkerContext, job: JobRow, payload: ImportJob
 
 export async function processImportJob(ctx: WorkerContext, job: JobRow): Promise<"done"> {
   const payload = job.payload_json ? (JSON.parse(job.payload_json) as ImportJobPayload) : {};
-  const result = await importJobBody(ctx, job, payload);
-  const release = job.release_id === null ? null : ctx.repo.getRelease(job.release_id);
-  if (release?.status === "imported") {
-    const asset = ctx.repo.findAssetByImportKey(`import:${job.id}`);
-    if (asset?.manifestation_id) {
+  if (!job.release_id) {
+    throw new Error("Import job missing release_id");
+  }
+
+  const release = ctx.repo.getRelease(job.release_id);
+  if (!release) {
+    throw new Error(`Release ${job.release_id} not found`);
+  }
+  const outcome = await importVersion({
+    items: [{ media: release.media_type, id: release.book_id }],
+    assertActive: () => ctx.execution?.assertActive(),
+    inspect: source => inspectBookSource(ctx, job, payload, source),
+    async claim(inspection) {
+      await importBook(ctx, job, inspection);
+      if (ctx.repo.getRelease(release.id)?.status !== "imported") return "done" as const;
+      const asset = ctx.repo.findAssetByImportKey(`import:${job.id}`);
+      return asset?.manifestation_id ? { manifestationId: asset.manifestation_id } : "done" as const;
+    },
+    async publish({ manifestationId }) {
       if (payload.audioEditionRequestId !== undefined) {
         const requestId = payload.audioEditionRequestId;
-        await durableStep(ctx, "import:audio-edition:publish", () => finalizeAudioEdition(ctx.repo, requestId, asset.manifestation_id!));
+        await durableStep(ctx, "import:audio-edition:publish", () => finalizeAudioEdition(ctx.repo, requestId, manifestationId));
       } else await durableStep(ctx, "import:quality:review", () =>
-        finalizeBookUpgrade(ctx.repo, ctx.getSettings(), asset.manifestation_id!, ctx.modelProvider,
+        finalizeBookUpgrade(ctx.repo, ctx.getSettings(), manifestationId, ctx.modelProvider,
           () => ctx.execution?.assertActive()));
-    }
-  }
-  return result;
+      return "done";
+    },
+  }, release);
+  if (outcome === "retry") throw new Error("Import recovery must enqueue its own acquisition");
+  return outcome;
 }

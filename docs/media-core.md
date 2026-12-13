@@ -1,8 +1,8 @@
 # One media engine for books, movies and TV
 
 **A fix for a stalled download should work for everything Podible downloads.**
-Today, finding a bug in movies can mean looking for the same bug in books,
-TV and cross-seeding, then fixing each one separately.
+The aim is to fix it once, without teaching the torrent client what a
+narrator is or teaching the book importer how to publish a TV season.
 
 For example, a tracker warning used to make Podible give up on an audiobook
 even if it could still finish. A TV download that made some early progress
@@ -71,10 +71,40 @@ can share a book ID without being the same item. Existing database names and
 saved jobs stay readable. In particular, a TV series ID isn't an episode ID;
 we can't get this model by renaming every old field.
 
-## How we get there
+## Where to follow a request
 
-Give each operation one owner, move callers over and prohibit the old path.
-We'll keep one app and one library, without asking anyone to reimport files.
+Start with [formats](../src/media/formats.ts). It connects each format to
+the job names saved in the database. [Worker adapters](../src/worker/media-adapters.ts)
+connect those names to code. For example, a TV release goes to `tv_feed_match`;
+if the show needs it, `tv_acquire` handles the acquisition.
+
+The [acquisition engine](../src/media/acquisition-engine.ts) runs the same
+sequence for new downloads:
+
+```text
+select a release -> attach the transfer -> wait for completion
+    -> inspect the source -> claim a version -> publish
+```
+
+The engine owns the order, checks that work is still authorized between
+phases and advances to the next attempt only on an explicit retry. A worker
+restart or an error from Plex isn't a reason to try another release. The
+format provides the checks and the work for each phase.
+
+| Adapter | What differs |
+| --- | --- |
+| [Movies](../src/movies/acquisition.ts) | Choose the main feature and compare its measured quality with the current copy. A verified existing version can go straight to publication. |
+| [TV](../src/tv/acquisition.ts) | Try an existing pack before a fresh search. Match files to requested episodes. A recorded version can resume publication after source checks. |
+| [Books](../src/worker/acquire.ts) | One selection can queue several parts. Each [download](../src/worker/downloads.ts) resumes at `receiveDownload`, and each [import](../src/worker/imports.ts) resumes at `importVersion`. A requested performance and the order of its parts must survive retries. |
+
+The arrows aren't extra database writes. The workers keep the original job
+payloads, step names and saved receipts. [Download attachment](../src/worker/attach-download.ts)
+handles both old and new movie and TV receipts in one place. Cross-seeding
+shares identity, storage and transfer controls, **not** the permission to
+download missing pieces. See the [workflow tests](../test/unit/acquisition-engine.test.ts)
+for retry, interruption and multipart handoff examples.
+
+## Implementation and evidence
 
 ### 1. Recognize a release once · Implemented for feed batches
 
@@ -264,9 +294,9 @@ as a win if Podible misses more requests or takes longer to make them playable.
 | A file is available for reuse | File inventory and current ownership | A matching title proves a byte match |
 | A version is playable | Publication adapter and version receipt | Its predecessor is safe to delete |
 
-Core logic takes typed facts and returns decisions. Format modules supply
-evidence and policy. Workers own durable sequencing and inject storage and
-external clients. Keep application writes and their enqueue commands in one
+The engine orders phases and makes decisions from typed facts. Format modules
+supply evidence and policy. Workers keep durable checkpoints and inject
+storage and external clients. Keep application writes and their enqueue commands in one
 SQLite transaction. Use stable operation IDs and reconcile after external
 effects; a completed step alone cannot prove that the effect still exists.
 

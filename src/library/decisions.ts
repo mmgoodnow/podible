@@ -1,3 +1,4 @@
+import { libraryFormats } from "../media/formats";
 import { z } from "zod";
 import type { AppSettings } from "../app-types";
 import { recordAcquisitionDecision, recordAgentUsage, recordFeedDecisions, type FeedDecisionReason } from "../agent-usage";
@@ -36,7 +37,7 @@ const evidenceSchema = z.object({
 
 export type BookDecisionEvidence = z.input<typeof evidenceSchema>;
 const acquisitionEvidenceSchema = z.object({
-  target: z.object({ title: displayText, media: z.enum(["audio", "ebook", "movie", "tv"]), author: displayText.optional(),
+  target: z.object({ title: displayText, media: z.enum(libraryFormats), author: displayText.optional(),
     year: z.number().int().min(1800).max(2200).optional(), episode: displayText.optional() }),
   candidates: z.array(z.object({ title: displayText, preferred: z.boolean().optional() })).max(DECISION_MAX_CANDIDATES),
 });

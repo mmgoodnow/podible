@@ -1,3 +1,4 @@
+import { libraryFormats } from "../media/formats";
 import path from "node:path";
 import { z } from "zod";
 import { resolveLibraryStorage } from "../settings";
@@ -25,8 +26,8 @@ export const settingsRouter = defineRouter({
       state: z.enum(["not-configured", "available", "unavailable"]),
       indexers: z.array(z.object({
         id: z.number(), name: z.string(),
-        search: z.array(z.enum(["audio", "ebook", "movie", "tv"])),
-        feeds: z.array(z.enum(["audio", "ebook", "movie", "tv"])),
+        search: z.array(z.enum(libraryFormats)),
+        feeds: z.array(z.enum(libraryFormats)),
         retryAt: z.number().nullable(),
       })),
       duplicates: z.array(z.object({ index: z.number(), name: z.string() })),

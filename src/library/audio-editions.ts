@@ -1,3 +1,4 @@
+import { bookJobs } from "../media/formats";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import { selectPreferredAudioManifestation } from "./asset-selection";
@@ -58,7 +59,7 @@ export function queueAudioEditionRequest(repo: BooksRepo, bookId: number, editio
   return repo.transaction(() => {
     const existing = readAudioEditionStatus(repo, bookId, edition);
     if (existing.status !== "idle" && existing.status !== "failed" && existing.status !== "no_match") return existing;
-    const job = repo.createJob({ type: "acquire", bookId, payload: { bookId, media: ["audio"], audioEdition: edition } });
+    const job = repo.createJob({ type: bookJobs.acquire, bookId, payload: { bookId, media: ["audio"], audioEdition: edition } });
     repo.setJsonState(requestKey(job.id), { bookId, edition } satisfies EditionRequest);
     repo.setJsonState(latestKey(bookId, edition), job.id);
     return { edition, status: "queued", jobId: job.id, manifestationId: null };

@@ -1,3 +1,4 @@
+import { libraryFormats } from "./formats";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import type { Database } from "bun:sqlite";
@@ -5,7 +6,7 @@ import { z } from "zod";
 
 // Existing database scopes group versions; they are not individual episodes.
 export const inventoryScopeSchema = z.object({
-  media: z.enum(["movie", "tv", "audio", "ebook"]), targetId: z.number().int().positive().safe(),
+  media: z.enum(libraryFormats), targetId: z.number().int().positive().safe(),
 }).strict();
 type InventoryScope = z.infer<typeof inventoryScopeSchema>;
 const isBookInventoryScope = (scope: InventoryScope) => scope.media === "audio" || scope.media === "ebook";

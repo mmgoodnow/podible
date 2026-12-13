@@ -1,3 +1,4 @@
+import { libraryFormats } from "./formats";
 import { createHash } from "node:crypto";
 import type { Database } from "bun:sqlite";
 import { sql } from "kysely";
@@ -13,7 +14,7 @@ import { feedGapDiagnosticsSchema, type FeedGapDiagnostics } from "./feed-gap";
 import { AUTOBRR_ID_PREFIX } from "./autobrr";
 import { crossSeedFeedReleaseId, releaseActions, type ReleasePurpose } from "./release-feed-history";
 
-export const releaseFeedMedia = ["movie", "tv", "audio", "ebook"] as const;
+export const releaseFeedMedia = libraryFormats;
 
 function releaseDisplayText(text: string, maxLength: number) {
   return text
@@ -236,7 +237,7 @@ export class ReleaseInboxRepo {
     };
   }
   retainedPage(media: IndexerMedia, afterId: number, throughId: number, limit = 100) {
-    z.enum(["audio", "ebook", "movie", "tv"]).parse(media);
+    z.enum(libraryFormats).parse(media);
     for (const value of [afterId, throughId]) z.number().int().nonnegative().safe().parse(value);
     z.number().int().min(1).max(1000).parse(limit);
     const rows = typedAll(this.db, dbSql.selectFrom("release_inbox")

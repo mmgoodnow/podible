@@ -13,7 +13,7 @@ test("only the journal adapter knows Reflow storage tables", async () => {
 });
 
 test("engine decisions do not import format workflows or application storage", async () => {
-  for (const unit of ["acquisition", "library-item", "feed-identity", "download-lifecycle",
+  for (const unit of ["acquisition", "acquisition-engine", "formats", "library-item", "feed-identity", "download-lifecycle",
     "transfer-controls", "transfer-manager", "file-inventory", "publication", "quality-decision"]) {
     const file = "media/" + unit + ".ts";
     const source = await Bun.file(path.join(src, file)).text();
@@ -37,4 +37,15 @@ test("only inventory writes claims and only verified publication adapters can pr
   for (const file of promotions) expect(await Bun.file(path.join(src, file)).text()).toContain("publishToPlex(");
   for (const file of ["library/importer.ts", "library/quality-state.ts"])
     expect(await Bun.file(path.join(src, file)).text()).toContain("activateVerified(");
+});
+
+test("media workflows share the attempt loop and screen registration checkpoints", async () => {
+  for (const file of ["movies/acquisition.ts", "tv/acquisition.ts", "worker/acquire.ts"]) {
+    const source = await Bun.file(path.join(src, file)).text();
+    expect(source).toContain("acquire({");
+    expect(source).not.toContain("registerLibraryDownload(");
+    if (file !== "worker/acquire.ts") expect(source).toContain("attachDownload(ctx,");
+  }
+  expect(await Bun.file(path.join(src, "worker/downloads.ts")).text()).toContain("receiveDownload({");
+  expect(await Bun.file(path.join(src, "worker/imports.ts")).text()).toContain("importVersion({");
 });
