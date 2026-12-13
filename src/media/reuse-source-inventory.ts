@@ -25,7 +25,7 @@ const safeRelative = (value: string) => !path.isAbsolute(value) && !/[\\\x00-\x1
 
 /** Only exact registered layouts are opened. No directory enumeration or legacy adoption. */
 export async function completedCanonicalReuseSources(input: {
-  repo: Pick<BooksRepo, "executionDatabasePath" | "getJobExecution"> & {
+  repo: Pick<BooksRepo, "executionDatabasePath" | "getJobExecution" | "jobExecutionGeneration"> & {
     crossSeed: Pick<BooksRepo["crossSeed"], "sourceDownloadPages" | "sourceProofs">;
     releaseHealth: Pick<BooksRepo["releaseHealth"], "isOfferBlocked" | "isContentFileBlocked">;
   }; scope: CrossSeedScope; root: ReuseRootSnapshot; downloadRoot: string; sizes: number[];
@@ -77,7 +77,8 @@ export async function completedCanonicalReuseSources(input: {
         const identityKey = (value: NonNullable<SourceProof["manifest"]["files"][number]["identity"]>) =>
           JSON.stringify([value.device, value.inode, value.mtimeMs, value.ctimeMs]);
         for (const row of repo.crossSeed.sourceProofs(scope, record.id)) {
-          const values = row.source_json ? [JSON.parse(row.source_json)] : row.job_id ? journal.read(repo.getJobExecution(row.job_id)?.run_id, row.job_id, scope.media) : [];
+          const values = row.source_json ? [JSON.parse(row.source_json)] : row.job_id ? journal.read(
+            repo.getJobExecution(row.job_id)?.run_id, row.job_id, repo.jobExecutionGeneration(row.job_id), scope.media) : [];
           for (const value of values) {
             effectCheckpoint();
             const parsed = sourceProofSchema.safeParse(value);

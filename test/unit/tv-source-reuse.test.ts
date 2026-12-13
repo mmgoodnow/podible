@@ -118,6 +118,11 @@ test("legacy pack provenance joins only the matching successful version attempt'
     await save("tv:attempt:1:adopt:0", { id: "verified-0", relativePath: "files/0.mkv", sizeBytes: 1, sha256 });
     expect((await recordedLegacyTvSource(f.repo, f.request.targetId, f.acquisition.id))?.adoptions)
       .toEqual([{ fileId: "verified-0", fileIndex: 0, sha256 }]);
+    const generation = f.db.query("UPDATE jobs SET execution_generation=? WHERE id=?");
+    generation.run(1, f.acquisition.job_id!);
+    expect(await recordedLegacyTvSource(f.repo, f.request.targetId, f.acquisition.id)).toBeNull();
+    expect(await reusableTvSources(f.repo, f.request.targetId, 999, f.request.episodeIds)).toEqual({ sources: [], consumed: 0 });
+    generation.run(0, f.acquisition.job_id!);
     await save("tv:attempt:2:version", versionId);
     expect(await reusableTvSources(f.repo, f.request.targetId, 999, f.request.episodeIds)).toEqual({ sources: [], consumed: 0 });
   } finally { await storage.close(); await f.close(); }

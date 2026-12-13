@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import bencode from "bencode";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import type { SQLiteStorage } from "reflow-ts/sqlite-bun";
+import { completedTvReceipts, type EvidenceJournal } from "../worker/job-journal";
 import { inspectMetainfo } from "./metainfo";
 import type { TorrentClient } from "./torrent-client";
 import type { TransmissionRpc } from "./transmission-client";
@@ -18,7 +18,7 @@ export const onePieceResumeScope = {
 } as const;
 type Scope = { [K in keyof typeof onePieceResumeScope]: typeof onePieceResumeScope[K] extends number ? number : string };
 type Input = {
-  scope: Scope; repo: BooksRepo; journal: Pick<SQLiteStorage, "getRun" | "getStepResults">;
+  scope: Scope; repo: BooksRepo; journal: EvidenceJournal;
   client: TorrentClient; rpc: Pick<TransmissionRpc, "call">;
   engineDirectory: string; defaultDirectory: string; reportPath: string;
   build: string; requiredBuild?: string; retryOriginalJob: () => Promise<void>;
@@ -64,9 +64,8 @@ export async function repairTorrentResume(input: Input, apply = false) {
   if (!record || record.native_id !== scope.hash || record.client_id !== client.id || record.ownership_tag !== "Podible TV" ||
       !isDeepStrictEqual(JSON.parse(record.location_json), location)) fail("registry ownership changed");
   const ref = { clientId: client.id, nativeId: scope.hash }, link = repo.getJobExecution(scope.jobId);
-  const run = link && await input.journal.getRun(link.run_id);
-  if (!run || run.workflow !== "media-tv_acquire-v1" || (run.input as { jobId?: number }).jobId !== scope.jobId) fail("execution identity changed");
-  const steps = (await input.journal.getStepResults(link!.run_id)).filter(s => s.status === "completed");
+  const steps = link && await completedTvReceipts(input.journal, link.run_id, scope.jobId, repo.jobExecutionGeneration(scope.jobId));
+  if (!steps) return fail("execution identity changed");
   const output = (name: string) => { const rows = steps.filter(s => s.name === name); if (rows.length !== 1) fail("missing exact execution receipt"); return rows[0]!.output; };
   if (!isDeepStrictEqual(output("tv:attempt:0:snatch"), ref) ||
       !isDeepStrictEqual(output("tv:attempt:0:download-intent"), location)) fail("snatch/location receipt mismatch");

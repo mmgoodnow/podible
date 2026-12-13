@@ -1,7 +1,7 @@
 import { playableVideoMember } from "@podible/video/containers";
 import path from "node:path";
 import { z } from "zod";
-import { SQLiteStorage } from "reflow-ts/sqlite-bun";
+import { completedTvReceipts, openEvidenceJournal, type EvidenceJournal } from "../worker/job-journal";
 import type { BooksRepo } from "../repo";
 import type { TorrentClient, TorrentSnapshot } from "../media/torrent-client";
 import { downloadComplete, matchesTorrent } from "../media/download-lifecycle";
@@ -33,14 +33,15 @@ function bound(source: TvSource, downloads: ReturnType<BooksRepo["tv"]["download
 }
 
 type VersionSource = ReturnType<BooksRepo["tv"]["versionSources"]>[number];
-async function legacyVersionSource(repo: BooksRepo, row: VersionSource, journal: SQLiteStorage) {
+async function legacyVersionSource(repo: BooksRepo, row: VersionSource, journal: EvidenceJournal) {
   const { acquisition, version, downloads } = row;
   if (acquisition.job_id === null) return null;
   const link = repo.getJobExecution(acquisition.job_id);
   if (!link) return null;
-  const run = await journal.getRun(link.run_id);
-  if (run?.workflow !== "media-tv_acquire-v1" || !z.object({ jobId: z.literal(acquisition.job_id) }).safeParse(run.input).success) return null;
-  const steps = (await journal.getStepResults(link.run_id)).filter((step) => step.status === "completed");
+  const generation = repo.jobExecutionGeneration(acquisition.job_id);
+  const steps = await completedTvReceipts(journal, link.run_id, acquisition.job_id, generation);
+  if (!steps || repo.getJobExecution(acquisition.job_id)?.run_id !== link.run_id ||
+    repo.jobExecutionGeneration(acquisition.job_id) !== generation) return null;
   const versions = steps.filter((step) => /^tv:attempt:\d+:version$/.test(step.name) && step.output === version.id);
   if (versions.length !== 1) return null;
   const prefix = versions[0]!.name.slice(0, -":version".length);
@@ -57,25 +58,24 @@ async function legacyVersionSource(repo: BooksRepo, row: VersionSource, journal:
   const binding = downloads.find((download) => download.client_id === ref.clientId && download.native_id === ref.nativeId);
   if (!binding) return null;
   const prior = labels.parse(version.facts);
-  const intentOutput = intent.output as { location?: unknown } | null;
+  const intentOutput = z.object({ location: z.unknown() }).safeParse(intent.output).data;
   const source = tvSourceSchema.parse({ ref, location: "ref" in receipt ? receipt.location : intentOutput?.location ?? intent.output,
     manifest, offerKey: binding.offer_key, title: prior.releaseTitle, provider: prior.provider });
-  return bound(source, downloads) ? { source, prefix, version } : null;
+  return bound(source, downloads) ? { source, prefix, version, steps } : null;
 }
 
 export async function recordedLegacyTvSource(repo: BooksRepo, targetId: number, acquisitionId: number) {
   const row = repo.tv.versionSources(targetId).find((row) => row.acquisition.id === acquisitionId);
   if (!row || repo.executionDatabasePath() === ":memory:") return null;
-  let journal: SQLiteStorage | undefined;
+  let journal: ReturnType<typeof openEvidenceJournal> | undefined;
   try {
-    journal = new SQLiteStorage(repo.executionDatabasePath(), { readOnly: true });
+    journal = openEvidenceJournal(repo.executionDatabasePath());
     const proof = await legacyVersionSource(repo, row, journal);
-    const link = row.acquisition.job_id === null ? null : repo.getJobExecution(row.acquisition.job_id);
-    if (!proof || !link) return null;
+    if (!proof) return null;
     const plan = z.object({ plan: z.object({ files: z.array(z.object({
       fileIndex: count, episodeIds: z.array(z.number().int().positive()),
     })) }) }).parse(proof.version.facts);
-    const steps = (await journal.getStepResults(link.run_id)).filter((step) => step.status === "completed");
+    const { steps } = proof;
     const adoptions = proof.version.files.map((file) => {
       const mappings = plan.plan.files.filter((mapping) => mapping.episodeIds.length === file.episodeIds.length &&
         mapping.episodeIds.every((id) => file.episodeIds.includes(id)));
@@ -89,7 +89,7 @@ export async function recordedLegacyTvSource(repo: BooksRepo, targetId: number, 
         throw new Error("Legacy adoption proof belongs to another file");
       return { fileId: file.id, fileIndex, sha256: receipt.sha256 };
     });
-    return { ...proof, adoptions };
+    return { source: proof.source, version: proof.version, prefix: proof.prefix, adoptions };
   } catch { return null; }
   finally { await journal?.close(); }
 }
@@ -97,7 +97,7 @@ export async function recordedLegacyTvSource(repo: BooksRepo, targetId: number, 
 /** Recover old provenance from one exact successful attempt; never infer it from sibling downloads. */
 export async function reusableTvSources(repo: BooksRepo, targetId: number, acquisitionId: number, missingEpisodeIds: number[]) {
   const sources = new Map<string, { source: TvSource; accounted: Map<number, Set<number>> }>();
-  let journal: SQLiteStorage | undefined;
+  let journal: ReturnType<typeof openEvidenceJournal> | undefined;
   try {
     for (const row of repo.tv.versionSources(targetId)) {
       const { version, acquisition, downloads } = row;
@@ -107,7 +107,7 @@ export async function reusableTvSources(repo: BooksRepo, targetId: number, acqui
       if (!source && labels.safeParse(version.facts).success && acquisition.job_id !== null) {
         try {
           if (repo.executionDatabasePath() === ":memory:") continue;
-          journal ??= new SQLiteStorage(repo.executionDatabasePath(), { readOnly: true });
+          journal ??= openEvidenceJournal(repo.executionDatabasePath());
           source = (await legacyVersionSource(repo, row, journal))?.source ?? null;
         } catch { continue; }
       }

@@ -22,6 +22,7 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 | 24-25, 27, 35 | Video inspection | Both imports require a full, unique client file mapping against the saved manifest. Shared video container rules cover discovery, publication and retirement. movie-acquisition.test.ts rejects missing and repeated indices before probing. |
 | 12, 22, 33 | Independent retries | After startup, the SQLite worker drains bounded batches even when Reflow reconciliation fails. operation-scheduling.test.ts exercises the failure and shutdown. Reuse jobs themselves still need Reflow. |
 | 6-7, 18, 26, 28 | Engine boundary | Dependency-free @podible/engine owns item identity, acquisition sequencing, admission, claim validation and the verification gate. Duplicate item or file identities are rejected at the boundary. No new scheduler for acquisitions yet. |
+| 5, 8, 17 | Evidence safety | Journal adapter validates workflow, job ID and execution generation for older TV and reuse evidence. Keep the fallback until a real snapshot shows which files still require it. |
 | 16-17 | Open | Acquisition, torrent registration, chapter analysis and other jobs still run on Reflow. The two execution pilots below are experiments, not migrated jobs. |
 
 ## Offline rehearsal

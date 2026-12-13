@@ -2,7 +2,8 @@ import { Database, constants } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import type { JobRow, JobStatus } from "../app-types";
-import type { SQLiteStorage } from "reflow-ts/sqlite-bun";
+import { z } from "zod";
+import { SQLiteStorage } from "reflow-ts/sqlite-bun";
 import { existsSync } from "node:fs";
 
 /** Filter terminal history before fetching payloads or aggregating Reflow steps. */
@@ -31,14 +32,35 @@ export function legacyAdmissions(db: Database) {
     `).all();
 }
 
+export type EvidenceJournal = Pick<SQLiteStorage, "getRun" | "getStepResults">;
+
+const executionIdentity = z.object({ jobId: z.number().int().positive(), generation: z.number().int().nonnegative().default(0) });
+function ownsEvidence(run: { workflow: string; input: unknown } | null, jobId: number, generation: number | null, media: string) {
+  if (!run || run.workflow !== `media-${media}_acquire-v1`) return false;
+  const identity = executionIdentity.safeParse(run.input);
+  return identity.success && identity.data.jobId === jobId && identity.data.generation === generation;
+}
+
+/** Older attempts have no application-owned source record. Validate the
+ * execution once before admitting receipts, and never mix two generations. */
+export async function completedTvReceipts(journal: EvidenceJournal, runId: string, jobId: number, generation: number | null) {
+  if (!ownsEvidence(await journal.getRun(runId), jobId, generation, "tv")) return null;
+  return (await journal.getStepResults(runId)).filter(step => step.status === "completed")
+    .map(({ name, output }) => ({ name, output }));
+}
+
+export function openEvidenceJournal(filename: string) {
+  return new SQLiteStorage(filename, { readOnly: true });
+}
+
 export function sourceEvidenceReader(filename: string) {
   let journal: Database | undefined;
-  function* read(runId: string | undefined, jobId: number, media: string): Generator<unknown> {
+  function* read(runId: string | undefined, jobId: number, generation: number | null, media: string): Generator<unknown> {
     if (!runId || filename === ":memory:" || !existsSync(filename)) return;
     journal ??= new Database(filename, { readonly: true });
     journal.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=2000");
     const run = journal.query("SELECT workflow,input FROM workflow_runs WHERE id=?").get(runId) as { workflow: string; input: string } | null;
-    if (!run || run.workflow !== `media-${media}_acquire-v1` || JSON.parse(run.input).jobId !== jobId) return;
+    if (!run || !ownsEvidence({ workflow: run.workflow, input: JSON.parse(run.input) }, jobId, generation, media)) return;
     const query = journal.query<{ output: string }, [string, number]>(`SELECT output FROM workflow_steps WHERE run_id=? AND status='completed'
       AND name LIKE 'tv:%:source-evidence' ORDER BY name LIMIT 32 OFFSET ?`);
     for (let offset = 0; ; offset += 32) {
