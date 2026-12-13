@@ -7,7 +7,7 @@ import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
-import { prepareMovieStorage } from "../../src/movies/storage";
+import { prepareVideoStorage } from "../../src/media/video-storage";
 import { movieViewEntries, reconcileMovieView } from "../../src/movies/publication";
 import { fixtureFacts, fixtureMovie } from "./movie-services";
 import { fixtureTvEntry } from "./tv-catalog";
@@ -26,7 +26,7 @@ const member = repo.upsertUser({ provider: "local", providerUserId: "recovery-re
 repo.createSession(admin.id, hashSessionToken("recovery-admin"), null, "browser");
 repo.createSession(member.id, hashSessionToken("recovery-reader"), null, "browser");
 const contentRoot = path.join(settings.movies.managedRoot, "objects");
-await prepareMovieStorage(repo, contentRoot);
+await prepareVideoStorage(repo, contentRoot);
 const roots = { contentRoot, viewRoot: path.join(settings.movies.managedRoot, "views", "plex", "movies"), serverViewRoot: settings.movies.plexViewPath };
 const requested = repo.movies.request(member.id, { ...fixtureMovie, title: "Repairable movie" }, settings.movies.qualityPolicy);
 const acquisition = repo.movies.startAcquisition(requested.targetId, "initial", () => repo.createJob({ type: "metadata_hydration", status: "succeeded" }).id).acquisition;

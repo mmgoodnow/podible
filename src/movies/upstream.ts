@@ -1,5 +1,5 @@
 import { durableStep, type WorkerContext } from "../worker/context";
-import { MovieIndexerError } from "./offers";
+import { ReleaseIndexerError } from "../media/offers";
 
 /** Rate-limit waits survive restart rather than burning immediate step retries. */
 export async function movieUpstreamStep<T>(
@@ -17,7 +17,7 @@ export async function movieUpstreamStep<T>(
           return { ok: true as const, value: await action() };
         } catch (error) {
           if (
-            !(error instanceof MovieIndexerError) ||
+            !(error instanceof ReleaseIndexerError) ||
             !error.retryable ||
             (!ctx.execution && attempt === 2)
           )

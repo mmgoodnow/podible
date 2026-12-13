@@ -6,8 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
-import { prepareMovieStorage } from "../../src/movies/storage";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
+import { prepareVideoStorage } from "../../src/media/video-storage";
 import { reconcileTvView, tvRoots, tvViewEntries } from "../../src/tv/publication";
 import { TvRetentionService, type TvRetentionAdapters } from "../../src/media/tv-retention";
 import { tvRetentionAuditSchema } from "../../src/media/tv-retention-types";
@@ -34,9 +34,9 @@ async function fixture(options: { identicalMembers?: boolean } = {}) {
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.tv.managedRoot = path.join(root, "tv"); settings.tv.plexViewPath = "/server/tv"; settings.tv.plexSectionId = "3";
   settings.movies.plexUrl = "http://plex.fixture.invalid"; settings.movies.plexToken = "private-plex-token"; repo.updateSettings(settings);
-  const roots = tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath); await prepareMovieStorage(repo, roots.contentRoot);
+  const roots = tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath); await prepareVideoStorage(repo, roots.contentRoot);
   const user = repo.upsertUser({ provider: "local", providerUserId: "tv-retention", username: "admin", isAdmin: true });
-  const request = repo.tv.request(user.id, catalog, defaultMovieQualityPolicy, catalog.episodes.slice(0, 3).map((episode) => episode.key));
+  const request = repo.tv.request(user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.slice(0, 3).map((episode) => episode.key));
   const key = { namespace: "tv-target", id: String(request.targetId) };
   repo.retention.request(key, { expectedRevision: 0, reason: "Explicit complete season request" });
   const acquisition = repo.tv.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "metadata_hydration", status: "succeeded" }).id, request.requestId).acquisition;
@@ -157,7 +157,7 @@ for (const mode of ["watched-subset", "wrong-episode-ids", "playback", "bad-seed
       .run(f.files[0]!.id, f.scope.targetId, randomUUID(), new Date().toISOString());
     if (mode === "missing-mount") await fs.unlink(path.join(f.roots.contentRoot, ".podible-content.json"));
     if (mode === "partial-request") f.db.query("DELETE FROM tv_request_episodes WHERE request_id=? AND episode_id=?").run(f.request.requestId, f.request.episodeIds[2]!);
-    if (mode === "multi-season") f.repo.tv.request(f.user.id, catalog, defaultMovieQualityPolicy, [catalog.episodes[3]!.key]);
+    if (mode === "multi-season") f.repo.tv.request(f.user.id, catalog, defaultVideoQualityPolicy, [catalog.episodes[3]!.key]);
     const selected = f.repo.tv.activeEpisodes(f.scope.targetId), before = f.repo.retention.get(f.key), result = await f.service().audit(f.scope);
     expect(result.eligible).toBe(false);
     const evicted = await f.service().evict({ ...f.scope, operationId: randomUUID(), expectedRevision: result.revision, reason: "Must be blocked" });
@@ -196,7 +196,7 @@ for (const checkpoint of ["audit-complete", "queue-file-inspected"] as const) {
         changed = true;
         if (change === "re-request") desiredRevision = f.repo.retention.request(f.key, {
           expectedRevision: desiredRevision, reason: "Explicit re-request while eviction was preparing" }).revision;
-        else f.repo.tv.request(f.user.id, catalog, defaultMovieQualityPolicy, [catalog.episodes[3]!.key]);
+        else f.repo.tv.request(f.user.id, catalog, defaultVideoQualityPolicy, [catalog.episodes[3]!.key]);
       };
       const result = await f.service().evict({ ...f.scope, expectedRevision: preview.revision, operationId: randomUUID(), reason: "Stale audit must not retire new demand" });
       expect(changed).toBe(true); expect(result.status).toBe("blocked"); expect(result.blockers.map((blocker) => blocker.code)).toContain("stale-revision");

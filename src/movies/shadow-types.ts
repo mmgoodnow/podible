@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { catalogMovieSchema } from "./types";
-import { movieQualityPolicySchema, movieFactsSchema } from "./quality";
-import { movieProbeSchema } from "./probe";
+import { videoQualityPolicySchema, videoFactsSchema } from "@podible/video/quality";
+import { videoProbeSchema } from "@podible/video/probe";
 
 export const shadowObservationSchema = z.object({
   key: z.string(),
@@ -18,7 +18,7 @@ export const shadowObservationSchema = z.object({
 export type ShadowObservation = z.infer<typeof shadowObservationSchema>;
 export const shadowInputSchema = z.object({
   observation: shadowObservationSchema,
-  policy: movieQualityPolicySchema,
+  policy: videoQualityPolicySchema,
   files: z.array(
     z.object({
       path: z.string(),
@@ -35,12 +35,12 @@ export const shadowResultSchema = z.object({
   decision: z.enum(["import", "reject", "needs-verification", "unobservable"]),
   selectedFile: z.string().nullable(),
   reason: z.string(),
-  facts: movieFactsSchema.nullable(),
+  facts: videoFactsSchema.nullable(),
   quality: z
     .object({ eligibility: z.string(), reasons: z.array(z.string()) })
     .nullable(),
   probes: z.array(
-    z.object({ index: z.number(), name: z.string(), probe: movieProbeSchema }),
+    z.object({ index: z.number(), name: z.string(), probe: videoProbeSchema }),
   ),
   probeErrors: z.array(z.object({ name: z.string(), message: z.string() })),
   model: z.string(),

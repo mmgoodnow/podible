@@ -5,8 +5,8 @@ import { TEXT_AGENT_MODEL } from "../ai-models";
 import { durableStep, type WorkerContext } from "../worker/context";
 import { createMovieDecider } from "./agents";
 import type { MovieDecider } from "./operations";
-import { factsFromMovieProbe, probeMovie } from "./probe";
-import { evaluateMovieQuality, movieFactsSchema } from "./quality";
+import { factsFromVideoProbe, probeVideo } from "@podible/video/probe";
+import { evaluateVideoQuality, videoFactsSchema } from "@podible/video/quality";
 import { RadarrObserver } from "./shadow-radarr";
 import {
   shadowInputSchema,
@@ -18,7 +18,7 @@ import {
 export type MovieShadowServices = {
   observe(): Promise<ShadowObservation[]>;
   inspect: MovieDecider["inspect"];
-  probe: typeof probeMovie;
+  probe: typeof probeVideo;
 };
 export function configuredShadowServices(
   ctx: WorkerContext,
@@ -28,7 +28,7 @@ export function configuredShadowServices(
   return {
     observe: () => observer.observe(),
     inspect: createMovieDecider(settings, ctx.modelProvider).inspect,
-    probe: probeMovie,
+    probe: probeVideo,
   };
 }
 export async function shadowInventory(
@@ -137,7 +137,7 @@ export async function evaluateMovieShadow(
         seeders: null,
         attributes: {},
       };
-      const claims = movieFactsSchema.parse({
+      const claims = videoFactsSchema.parse({
         identityVerified: false,
         cut: null,
         source: null,
@@ -172,8 +172,8 @@ export async function evaluateMovieShadow(
         if (!file)
           throw new Error("Shadow agent selected an unknown file index");
         result.selectedFile = file.name;
-        result.facts = factsFromMovieProbe(file.probe, decision.facts);
-        result.quality = evaluateMovieQuality(input.policy, result.facts);
+        result.facts = factsFromVideoProbe(file.probe, decision.facts);
+        result.quality = evaluateVideoQuality(input.policy, result.facts);
         result.decision =
           result.quality.eligibility === "eligible"
             ? "import"

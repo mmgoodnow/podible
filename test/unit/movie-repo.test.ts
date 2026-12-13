@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { runMigrations, finalizeJobJournalMigration } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { defaultMovieQualityPolicy as policy } from "../../src/movies/quality";
+import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 
 const movie = {
   tmdbId: 42,

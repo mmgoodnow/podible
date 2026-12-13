@@ -9,7 +9,7 @@ import { BooksRepo } from "../../src/repo";
 import { crossSeedCommandSchema, crossSeedCommandHash, crossSeedRegistrationKey, crossSeedStateKey } from "../../src/media/cross-seed-state";
 import { planContentReuse, reuseDigest } from "../../src/media/reuse-plan";
 import { captureReuseFile, captureReuseRoot, materializeReuseLayout, prepareReuseLayoutRoot } from "../../src/media/reuse-layout";
-import { prepareMovieStorage } from "../../src/movies/storage";
+import { prepareVideoStorage } from "../../src/media/video-storage";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { TorrentNotFoundError, type TorrentClient } from "../../src/media/torrent-client";
 import { processStewardshipCollection } from "../../src/media/torrent-stewardship-worker";
@@ -22,7 +22,7 @@ async function fixture(mode: "optimistic" | "verified" | "clone" = "optimistic")
   const settings = repo.ensureSettings(); settings.movies.managedRoot = root; repo.updateSettings(settings);
   const user = repo.upsertUser({ provider: "local", providerUserId: "monitor", username: "monitor", isAdmin: true });
   const request = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
-  await prepareMovieStorage(repo, path.join(root, "objects"));
+  await prepareVideoStorage(repo, path.join(root, "objects"));
   const source = path.join(root, "objects", "source.mkv"), bytes = Buffer.from("synthetic media");
   await fs.writeFile(source, bytes, { mode: 0o444 });
   const owned = await captureReuseRoot({ rootPath: path.join(root, "objects"), markerName: ".podible-content.json" });

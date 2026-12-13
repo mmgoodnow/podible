@@ -6,7 +6,7 @@ import { runMigrations } from "../../src/db";
 import { selectManualImportPaths, selectSearchCandidates } from "../../src/library/agents";
 import type { DecisionsTransport } from "../../src/library/decisions";
 import { createMovieDecider } from "../../src/movies/agents";
-import { defaultMovieQualityPolicy as policy } from "../../src/movies/quality";
+import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { createTvDecider } from "../../src/tv/agents";

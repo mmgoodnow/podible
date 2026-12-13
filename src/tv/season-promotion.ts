@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import { factsFromMovieProbe, movieProbeSchema } from "../movies/probe";
-import { evaluateMovieQuality, movieQualityPolicySchema, type MovieQualityPolicy } from "../movies/quality";
+import { factsFromVideoProbe, videoProbeSchema } from "@podible/video/probe";
+import { evaluateVideoQuality, videoQualityPolicySchema, type VideoQualityPolicy } from "@podible/video/quality";
 import { tvImportPlanSchema, type TvFileCandidate, type TvImportPlan } from "./agents";
 import { canonicalTvSeasons, type TvCatalog } from "./catalog";
 import type { TvActiveEpisode, TvEntry, TvEpisode, TvTarget, TvVersion } from "./types";
@@ -23,7 +23,7 @@ type TvSeasonScope = {
   entry: TvEntry; episodes: TvEpisode[]; intent: TvSeasonPromotion; requestId: number;
   policyJson: string; selections: TvActiveEpisode[];
 };
-export type TvSeasonSelection = TvSeasonScope & { policy: MovieQualityPolicy; qualities: Map<number, Quality> };
+export type TvSeasonSelection = TvSeasonScope & { policy: VideoQualityPolicy; qualities: Map<number, Quality> };
 
 const sorted = (ids: readonly number[]) => [...ids].sort((a, b) => a - b);
 const exact = (a: readonly number[], b: readonly number[]) => JSON.stringify(sorted(a)) === JSON.stringify(sorted(b));
@@ -41,14 +41,14 @@ export function tvSeasonPackHint(title: string): number | null {
   return Number(seasons[0]![1]) || null;
 }
 
-function quality(policy: MovieQualityPolicy, rawProbe: unknown, claims: TvImportPlan["files"][number]["facts"]): Quality | null {
-  const probe = movieProbeSchema.safeParse(rawProbe);
+function quality(policy: VideoQualityPolicy, rawProbe: unknown, claims: TvImportPlan["files"][number]["facts"]): Quality | null {
+  const probe = videoProbeSchema.safeParse(rawProbe);
   if (!probe.success || !probe.data.streams.some(stream => stream.codec_type === "audio")) return null;
-  const result = evaluateMovieQuality(policy, factsFromMovieProbe(probe.data, claims));
+  const result = evaluateVideoQuality(policy, factsFromVideoProbe(probe.data, claims));
   return result.eligibility === "eligible" && result.tier !== null ? { tier: result.tier, preference: result.preferenceScore } : null;
 }
 
-function versionQuality(version: TvVersion, episodeId: number, policy: MovieQualityPolicy): Quality | null {
+function versionQuality(version: TvVersion, episodeId: number, policy: VideoQualityPolicy): Quality | null {
   const files = version.files.filter(file => file.episodeIds.includes(episodeId));
   const facts = version.facts as { plan?: unknown; identityVerified?: unknown } | null;
   const plan = tvImportPlanSchema.safeParse(facts?.plan);
@@ -91,7 +91,7 @@ export function readTvSeasonPromotion(repo: BooksRepo, targetId: number, request
 
 /** Probe/plan reads belong to the acquisition, not to scanning every target in an RSS batch. */
 export function readTvSeasonSelection(repo: BooksRepo, targetId: number, scope: TvSeasonScope): TvSeasonSelection | null {
-  const parsedPolicy = movieQualityPolicySchema.safeParse(JSON.parse(scope.policyJson));
+  const parsedPolicy = videoQualityPolicySchema.safeParse(JSON.parse(scope.policyJson));
   if (!parsedPolicy.success) return null;
   const policy = parsedPolicy.data;
   const seasonIds = new Set(scope.intent.episodeIds);

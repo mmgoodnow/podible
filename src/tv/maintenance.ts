@@ -1,5 +1,5 @@
 import { durableStep, type WorkerContext } from "../worker/context";
-import { prepareMovieStorage, assertMovieStorage } from "../movies/storage";
+import { prepareVideoStorage, assertVideoStorage } from "../media/video-storage";
 import { tvRoots, reconcileTvView, publishTvVersion } from "./publication";
 import { configuredTvServices } from "./runtime";
 
@@ -10,8 +10,8 @@ export async function reconcileTv(ctx: WorkerContext): Promise<"done"> {
   const roots = tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath);
   const services = ctx.tvServices ?? configuredTvServices(settings, ctx.modelProvider, ctx.repo);
   const active = () => ctx.execution?.assertActive();
-  await durableStep(ctx, "tv-maintenance:storage", () => prepareMovieStorage(ctx.repo, roots.contentRoot));
-  await assertMovieStorage(ctx.repo, roots.contentRoot);
+  await durableStep(ctx, "tv-maintenance:storage", () => prepareVideoStorage(ctx.repo, roots.contentRoot));
+  await assertVideoStorage(ctx.repo, roots.contentRoot);
   for (const publication of repo.publications()) {
     const ownerId = repo.version(publication.version_id)?.acquisitionId;
     const owned = repo.acquisitions(publication.target_id).some((acquisition) => acquisition.id === ownerId && !acquisition.finished_at && acquisition.job_id &&
@@ -25,7 +25,7 @@ export async function reconcileTv(ctx: WorkerContext): Promise<"done"> {
     });
   }
   await durableStep(ctx, "tv-maintenance:views", async () => {
-    active(); await assertMovieStorage(ctx.repo, roots.contentRoot);
+    active(); await assertVideoStorage(ctx.repo, roots.contentRoot);
     await reconcileTvView(repo, roots, active); await services.library.scan();
   });
   return "done";

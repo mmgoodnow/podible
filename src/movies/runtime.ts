@@ -8,13 +8,10 @@ import { TmdbCatalog } from "./catalog";
 import type { MovieCatalog } from "./catalog";
 import { SeerrClient } from "./seerr";
 import { createMovieDecider } from "./agents";
-import {
-  MovieIndexers,
-  DiscoveredMovieIndexers,
-  cachedMovieMetainfo,
-} from "./offers";
+import { MovieIndexers, DiscoveredMovieIndexers } from "./indexers";
+import { cachedReleaseMetainfo } from "../media/offers";
 import { indexerSources } from "../media/indexer-discovery";
-import { probeMovie } from "./probe";
+import { probeVideo } from "@podible/video/probe";
 import type { MovieServices } from "./operations";
 import { movieRoots } from "./acquisition";
 import type { Movie } from "./types";
@@ -61,15 +58,15 @@ export function configuredMovieServices(
   return {
     catalog: movieCatalog(settings),
     search: (movie, query) => searchMovieReleases(repo, settings, movie, query, modelProvider),
-    decider: createMovieDecider(settings, modelProvider, offer => cachedMovieMetainfo(repo, offer, "inspection")),
+    decider: createMovieDecider(settings, modelProvider, offer => cachedReleaseMetainfo(repo, offer, "inspection")),
     client: managedTransmission(settings.movies.managedRoot),
     library: new PlexMovieLibrary({
       url: settings.movies.plexUrl,
       token: settings.movies.plexToken,
       sectionId: settings.movies.plexSectionId,
     }),
-    fetchMetainfo: (offer, purpose = "acquisition") => cachedMovieMetainfo(repo, offer, purpose),
-    probe: probeMovie,
+    fetchMetainfo: (offer, purpose = "acquisition") => cachedReleaseMetainfo(repo, offer, purpose),
+    probe: probeVideo,
   };
 }
 

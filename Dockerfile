@@ -3,6 +3,7 @@ FROM oven/bun:1.4.4 AS frontend
 WORKDIR /app
 COPY package.json bun.lock ./
 COPY patches ./patches
+COPY packages ./packages
 RUN bun install --frozen-lockfile
 COPY web ./web
 COPY src ./src
@@ -53,6 +54,7 @@ RUN transmission-daemon --version
 
 COPY package.json bun.lock ./
 COPY patches ./patches
+COPY packages ./packages
 RUN bun install --frozen-lockfile --production
 
 ARG GIT_SHA

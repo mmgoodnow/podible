@@ -10,14 +10,14 @@ import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { acquireMovie } from "../../src/movies/acquisition";
 import { matchMovieFeed } from "../../src/movies/feed";
-import type { MovieOffer } from "../../src/movies/offers";
-import { defaultMovieQualityPolicy, type MovieQualityPolicy } from "../../src/movies/quality";
+import type { ReleaseOffer } from "../../src/media/offers";
+import { defaultVideoQualityPolicy, type VideoQualityPolicy } from "@podible/video/quality";
 import {
   assessConfirmedNukeReplacement, canReplaceConfirmedNuke, reportConfirmedReleaseNuke,
 } from "../../src/media/release-health";
 import { createFixtureMovieServices, fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 
-async function setup(policy: MovieQualityPolicy = defaultMovieQualityPolicy) {
+async function setup(policy: VideoQualityPolicy = defaultVideoQualityPolicy) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), "release-health-")));
   const db = new Database(path.join(root, "app.sqlite"));
   runMigrations(db);
@@ -58,7 +58,7 @@ async function setup(policy: MovieQualityPolicy = defaultMovieQualityPolicy) {
 
 async function publishUnrelated(s: Awaited<ReturnType<typeof setup>>) {
   const request = s.repo.movies.request(s.user.id,
-    { ...fixtureMovie, tmdbId: fixtureMovie.tmdbId + 1, title: "Unrelated Healthy Film" }, defaultMovieQualityPolicy);
+    { ...fixtureMovie, tmdbId: fixtureMovie.tmdbId + 1, title: "Unrelated Healthy Film" }, defaultVideoQualityPolicy);
   s.fixture.clearOffers();
   s.fixture.addOffer("unrelated-healthy", 1920);
   const acquisition = s.repo.movies.startAcquisition(request.targetId, "initial", (id) =>
@@ -69,7 +69,7 @@ async function publishUnrelated(s: Awaited<ReturnType<typeof setup>>) {
   return { request, versionId, file };
 }
 
-function ingestRepairOffer(s: Awaited<ReturnType<typeof setup>>, offer: MovieOffer) {
+function ingestRepairOffer(s: Awaited<ReturnType<typeof setup>>, offer: ReleaseOffer) {
   const now = new Date().toISOString();
   s.repo.releaseInbox.ensureFeed("nuke-repair-rss", "Fixture", "movie", now);
   return s.repo.releaseInbox.ingest("nuke-repair-rss", [{
@@ -403,7 +403,7 @@ test("confirmed nuke recovery does not download a lower-tier candidate", async (
 
 for (const failure of ["identity", "cut", "language"] as const) {
   test(`nuke replacement still enforces actual ${failure} requirements`, async () => {
-    const s = await setup({ ...defaultMovieQualityPolicy, cut: "theatrical", audioLanguages: ["en"] });
+    const s = await setup({ ...defaultVideoQualityPolicy, cut: "theatrical", audioLanguages: ["en"] });
     try {
       const old = await s.initial();
       s.fixture.addOffer("replacement", 1920);
@@ -521,7 +521,7 @@ test("enqueue failure rolls back trusted evidence and report receipt rather than
 });
 
 test("replacement policy does not use nuke evidence to waive quality or identity constraints", () => {
-  const policy = { ...defaultMovieQualityPolicy, cut: "theatrical", audioLanguages: ["en"] };
+  const policy = { ...defaultVideoQualityPolicy, cut: "theatrical", audioLanguages: ["en"] };
   const current = fixtureFacts(1920);
   expect(assessConfirmedNukeReplacement(policy, current, fixtureFacts(1920)).allowed).toBe(true);
   expect(assessConfirmedNukeReplacement(policy, current, fixtureFacts(1280)).allowed).toBe(false);

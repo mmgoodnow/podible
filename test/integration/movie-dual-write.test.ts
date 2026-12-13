@@ -6,8 +6,8 @@ import path from "node:path";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { syncSeerrRequests } from "../../src/movies/dual-write";
-import { seerrInstance } from "../../src/movies/seerr";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
+import { seerrInstance } from "../../src/media/seerr";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { createJobExecutionRuntime } from "../../src/worker/execution";
 import { createPodibleFetchHandler } from "../../src/http";
 import { hashSessionToken } from "../../src/auth";
@@ -150,7 +150,7 @@ test("4K Seerr intent creates a 2160-only target without dropping explicit cut/l
   try {
     const settings = s.repo.getSettings();
     settings.movies.qualityPolicy = {
-      ...defaultMovieQualityPolicy,
+      ...defaultVideoQualityPolicy,
       cut: "extended",
       audioLanguages: ["es"],
       allowHdr: false,

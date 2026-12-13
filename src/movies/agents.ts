@@ -8,12 +8,12 @@ import { feedEvidenceTable } from "../media/agent-tables";
 import type { IdentityAdapter } from "../media/feed-identity";
 import { inspectMetainfo, METAINFO_INSPECTION_FAILED } from "../media/metainfo";
 import { createCrossSeedabilityTool, matchingIndexesSchema, matchingSelectionOffers, releaseSelectionInstructions } from "../media/release-selection";
-import { movieFactsSchema, evaluateMovieQuality } from "./quality";
-import { factsFromMovieProbe } from "./probe";
-import { fetchMovieMetainfo } from "./offers";
+import { videoFactsSchema, evaluateVideoQuality } from "@podible/video/quality";
+import { factsFromVideoProbe } from "@podible/video/probe";
+import { fetchReleaseMetainfo } from "../media/offers";
 import type { MovieDecider } from "./operations";
 import type { Movie } from "./types";
-import type { MovieOffer } from "./offers";
+import type { ReleaseOffer } from "../media/offers";
 import { modelEvidencePage, modelEvidenceText, routeFeedWithDecisions, tryAcquisitionDecision, type DecisionsTransport } from "../library/decisions";
 import { movieDecisionIdentity, screenedVideoFile, screenedVideoOffers, videoFactsEvidence, videoPolicyEvidence, videoProbeEvidence } from "../media/video-decisions";
 
@@ -26,12 +26,12 @@ const fileEvidence = ({ index, name, sizeBytes }: { index: number; name: string;
 const selectionSchema = z.object({
   index: z.number().int().nonnegative().nullable(),
   matchingIndexes: matchingIndexesSchema,
-  facts: movieFactsSchema,
+  facts: videoFactsSchema,
   reason: z.string().min(1).max(2000),
 });
 const importSchema = z.object({
   fileIndex: z.number().int().nonnegative().nullable(),
-  facts: movieFactsSchema.pick({
+  facts: videoFactsSchema.pick({
     identityVerified: true,
     source: true,
     cut: true,
@@ -96,7 +96,7 @@ function movieAgentRunner(
 export function createMovieDecider(
   settings: AppSettings,
   modelProvider?: ModelProvider,
-  fetchMetainfo = fetchMovieMetainfo,
+  fetchMetainfo = fetchReleaseMetainfo,
   decisionsFetch: DecisionsTransport | undefined = modelProvider ? undefined : fetch,
 ): MovieDecider {
   const run = movieAgentRunner(settings, modelProvider);
@@ -188,9 +188,9 @@ ${releaseSelectionInstructions}`,
         async execute({ fileIndex, facts }) {
           const file = input.files.find((f) => f.index === fileIndex);
           if (!file) return { error: "Unknown file index" };
-          const quality = evaluateMovieQuality(
+          const quality = evaluateVideoQuality(
             input.policy,
-            factsFromMovieProbe(file.probe, facts),
+            factsFromVideoProbe(file.probe, facts),
           );
           return {
             ...quality,
@@ -244,7 +244,7 @@ type MovieFeedTarget = { targetId: number; movie: Movie };
 type MovieFeedMatch = { targetId: number; releaseIndexes: number[]; reason: string };
 export type MovieFeedMatcher = (input: {
   targets: MovieFeedTarget[];
-  offers: MovieOffer[];
+  offers: ReleaseOffer[];
 }) => Promise<MovieFeedMatch[]>;
 
 export const filmIdentity = {

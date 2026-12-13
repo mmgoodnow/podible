@@ -3,7 +3,7 @@ import { torrentLocation } from "../media/torrent-records-schema";
 import { durableStep, type WorkerContext } from "../worker/context";
 import { movieRoots } from "./acquisition";
 import { configuredMovieServices } from "./runtime";
-import { prepareMovieStorage, assertMovieStorage } from "./storage";
+import { prepareVideoStorage, assertVideoStorage } from "../media/video-storage";
 import { publishMovieVersion, reconcileMovieView } from "./publication";
 
 export async function reconcileMovies(ctx: WorkerContext): Promise<"done"> {
@@ -15,9 +15,9 @@ export async function reconcileMovies(ctx: WorkerContext): Promise<"done"> {
   );
   const active = () => ctx.execution?.assertActive();
   await durableStep(ctx, "movies:storage", () =>
-    prepareMovieStorage(ctx.repo, roots.contentRoot),
+    prepareVideoStorage(ctx.repo, roots.contentRoot),
   );
-  await assertMovieStorage(ctx.repo, roots.contentRoot);
+  await assertVideoStorage(ctx.repo, roots.contentRoot);
   const services =
     ctx.movieServices ?? configuredMovieServices(settings, ctx.modelProvider, ctx.repo);
   for (const target of ctx.repo.movies.targets()) {
@@ -79,7 +79,7 @@ export async function reconcileMovies(ctx: WorkerContext): Promise<"done"> {
   }
   await durableStep(ctx, "movies:views", async () => {
     active();
-    await assertMovieStorage(ctx.repo, roots.contentRoot);
+    await assertVideoStorage(ctx.repo, roots.contentRoot);
     await reconcileMovieView(ctx.repo.movies, roots, active);
     await services.library.scan();
   });

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { movieQualityPolicySchema, type MovieQualityPolicy } from "./quality";
+import { videoQualityPolicySchema, type VideoQualityPolicy } from "@podible/video/quality";
 
 const languageNames = new Intl.DisplayNames(["en"], { type: "language", fallback: "none" });
 const language = z.string().trim().min(2).max(35).transform((value, ctx) => {
@@ -17,9 +17,9 @@ export const movieVersionSpecSchema = z.object({
 }).strict().refine(value => Object.values(value).some(value => value !== undefined), "Choose at least one version requirement.");
 
 /** A separate desired target, not a request to replace another target's active version. */
-export function policyForMovieVersion(base: MovieQualityPolicy, spec: z.infer<typeof movieVersionSpecSchema>): MovieQualityPolicy {
-  const policy = movieQualityPolicySchema.parse(base);
-  return movieQualityPolicySchema.parse({ ...policy,
+export function policyForMovieVersion(base: VideoQualityPolicy, spec: z.infer<typeof movieVersionSpecSchema>): VideoQualityPolicy {
+  const policy = videoQualityPolicySchema.parse(base);
+  return videoQualityPolicySchema.parse({ ...policy,
     tiers: spec.resolution === undefined ? policy.tiers : [...new Set(policy.tiers.map(tier => tier.source))]
       .map(source => ({ source, resolution: spec.resolution! })),
     cut: spec.cut ?? policy.cut,
@@ -28,7 +28,7 @@ export function policyForMovieVersion(base: MovieQualityPolicy, spec: z.infer<ty
   });
 }
 
-export function movieVersionLabel(policy: MovieQualityPolicy): string {
+export function movieVersionLabel(policy: VideoQualityPolicy): string {
   const resolutions = [...new Set(policy.tiers.map(tier => tier.resolution))].sort((a, b) => a - b);
   return [resolutions.map(value => value === 2160 ? "4K" : `${value}p`).join(" / "),
     policy.cut, policy.audioLanguages.map(code => languageNames.of(code) ?? code).join(" or "),

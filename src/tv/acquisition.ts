@@ -14,10 +14,10 @@ import type { BooksRepo } from "../repo";
 import { durableStep, type WorkerContext } from "../worker/context";
 import { inspectMetainfo } from "../media/metainfo";
 import { adoptContentFile } from "../media/content-store";
-import { assertMovieStorage, prepareMovieStorage } from "../movies/storage";
-import { factsFromMovieProbe } from "../movies/probe";
-import { evaluateMovieQuality, movieQualityPolicySchema } from "../movies/quality";
-import { MovieIndexerError } from "../movies/offers";
+import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage";
+import { factsFromVideoProbe } from "@podible/video/probe";
+import { evaluateVideoQuality, videoQualityPolicySchema } from "@podible/video/quality";
+import { ReleaseIndexerError } from "../media/offers";
 import { publishTvVersion, TvPromotionRejected, tvRoots, type TvPublicationGuard } from "./publication";
 import { rememberSelectedCopies } from "../media/selected-copies";
 import { dispatchVideoCopies } from "../media/reuse-dispatch";
@@ -25,7 +25,7 @@ import { TvUpstreamError } from "./upstream";
 import { configuredTvServices, type TvServices } from "./runtime";
 import { tvImportPlanSchema, validateTvImportPlan, type TvDecider, type TvFileCandidate } from "./agents";
 import type { TvContentFile, TvEpisode } from "./types";
-import type { MovieOffer } from "../movies/offers";
+import type { ReleaseOffer } from "../media/offers";
 import { refreshFeedOffer, refreshFeedOffers } from "../media/feed-offers";
 import { tvIntakeSchema } from "./decision";
 import { completeTvSource, recordedLegacyTvSource, reusableTvSources, tvSourceFiles, tvSourceSchema, type TvSource } from "./source-reuse";
@@ -44,7 +44,7 @@ export async function tvUpstreamStep<T>(ctx: WorkerContext, name: string, action
     const result = await durableStep(ctx, `${name}:request:${attempt}`, async () => {
       try { return { ok: true as const, value: await action() }; }
       catch (error) {
-        if (!(error instanceof MovieIndexerError || error instanceof TvUpstreamError) || !error.retryable || (!ctx.execution && attempt === 2)) throw error;
+        if (!(error instanceof ReleaseIndexerError || error instanceof TvUpstreamError) || !error.retryable || (!ctx.execution && attempt === 2)) throw error;
         return { ok: false as const, delay: Math.max(1000, Math.min(3_600_000, error.retryAfterMs)) };
       }
     });
@@ -199,13 +199,13 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const packProbes = intake.stalledPacks
     ? [...new Set([episodes[0], episodes.at(-1), episodes[Math.floor(episodes.length / 2)]].filter(ep => ep !== undefined))]
     : [];
-  const policy = movieQualityPolicySchema.parse(snapshot.policy);
+  const policy = videoQualityPolicySchema.parse(snapshot.policy);
   if (!episodes.length && !promotion) {
     emit("waiting", "retained", repo.missingEpisodes(requestId).length ? "Waiting for requested episodes to air and arrive in indexer feeds" : "All requested episodes are already available");
     repo.finishAcquisition(acquisition.id); return "done";
   }
-  await durableStep(ctx, "tv:storage", () => { active(); return prepareMovieStorage(ctx.repo, roots.contentRoot); });
-  await assertMovieStorage(ctx.repo, roots.contentRoot);
+  await durableStep(ctx, "tv:storage", () => { active(); return prepareVideoStorage(ctx.repo, roots.contentRoot); });
+  await assertVideoStorage(ctx.repo, roots.contentRoot);
   const excluded = new Set(snapshot.priorKeys);
   let capacityProblem: string | undefined;
   const excludedHashes = new Set(snapshot.priorHashes ?? []);
@@ -576,7 +576,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       prefix, attempt,
       client: services.client, records: repo, layout,
       acquisitionId: acquisition.id, offerKey: offer.key, metainfo, metadata, assertActive: active,
-      checkStorage: () => assertMovieStorage(ctx.repo, roots.contentRoot),
+      checkStorage: () => assertVideoStorage(ctx.repo, roots.contentRoot),
       currentMetainfo: () => ctx.repo.trackerAnnounces.currentMetainfo(offer.provider, metainfo),
       requireReuse: promotion ? {
         eligible: () => Boolean(promotionScope()),
@@ -609,7 +609,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
 
   const download = async (attachment: Evidence<typeof attach>) => {
     const { plan: { attempt, prefix, skipFileIndexes } } = attachment;
-    let releaseEvidence: Pick<MovieOffer, "key" | "title" | "provider">;
+    let releaseEvidence: Pick<ReleaseOffer, "key" | "title" | "provider">;
     let prepared: Awaited<ReturnType<typeof tvSourceFiles>>;
     if (attachment.kind === "reuse") {
       const { reusable } = attachment;
@@ -769,7 +769,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     const eligible = plan.files.filter((mapping) => {
       const file = files.find((candidate) => candidate.index === mapping.fileIndex);
       return file && acceptCandidate("imported", {
-        eligibility: evaluateMovieQuality(policy, factsFromMovieProbe(file.probe, mapping.facts)).eligibility,
+        eligibility: evaluateVideoQuality(policy, factsFromVideoProbe(file.probe, mapping.facts)).eligibility,
         // Ordinary batches fill gaps; a season replacement must pass eligibleTvSeasonPlan above.
         improvesOrRepairs: () => true,
       });
@@ -809,7 +809,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       const size = 4;
       for (let offset = 0; offset < eligible.length; offset += size) {
         const results = await durableStep(ctx, `${prefix}:adopt-group:${offset}`, async () => {
-          active(); await assertMovieStorage(ctx.repo, roots.contentRoot);
+          active(); await assertVideoStorage(ctx.repo, roots.contentRoot);
           // Siblings only finalize distinct reserved files. Drain writes before this effect exits, including on failure.
           const settled = await Promise.allSettled(eligible.slice(offset, offset + size).map(async mapping => {
             active();
@@ -827,7 +827,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       const candidate = files.find((file) => file.index === mapping.fileIndex)!;
       const id = await durableStep(ctx, `${prefix}:file-id:${mapping.fileIndex}`, randomUUID);
       const stored = await durableStep(ctx, `${prefix}:adopt:${mapping.fileIndex}`, async () => {
-        active(); await assertMovieStorage(ctx.repo, roots.contentRoot);
+        active(); await assertVideoStorage(ctx.repo, roots.contentRoot);
         return adoptContentFile({ contentRoot: roots.contentRoot, sourceRoot, sourcePath: await verifiedPath(mapping.fileIndex),
           fileId: id, expectedSize: candidate.sizeBytes, assertActive: active });
       });

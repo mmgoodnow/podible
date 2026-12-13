@@ -8,7 +8,7 @@ import { meterAgentProvider } from "../agent-usage";
 import type { ImportInspectionFile } from "./importer";
 import type { BooksRepo } from "../repo";
 import { rankSearchResults } from "./service";
-import { inferLanguageFromReleaseTitles, normalizeManifestationLanguageCode } from "./language";
+import { inferLanguageFromReleaseTitles, normalizeLanguageCode } from "@podible/policy/language";
 import type { TorznabResult } from "./torznab";
 import { getOrFetchCachedTorrentBytes, inspectTorrentFiles } from "./torrent-cache";
 import { normalizeInfoHash } from "./torrent";
@@ -315,7 +315,7 @@ function parseSearchAgentSelections(output: SearchAgentOutput, ranked: ReturnTyp
     const rawEditionNote = manifestation?.editionNote ?? manifestation?.edition_note;
     const editionNote = typeof rawEditionNote === "string" && rawEditionNote.trim() ? rawEditionNote.trim() : null;
     const language =
-      normalizeManifestationLanguageCode(manifestation?.language) ??
+      normalizeLanguageCode(manifestation?.language) ??
       inferLanguageFromReleaseTitles(selectedParts.map((part) => part.title));
     selections.push({
       manifestation: { label, editionNote, language },

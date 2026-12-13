@@ -71,7 +71,7 @@ interface CatalogMovie {
 }
 interface Movie extends CatalogMovie { id: MovieId }
 
-interface MovieQualityPolicy {
+interface VideoQualityPolicy {
   tiers: Array<{ source: Source; resolution: 480 | 720 | 1080 | 2160 }>;
   cut: string;
   audioLanguages: string[];
@@ -81,7 +81,7 @@ interface MovieQualityPolicy {
   minimumPreferenceGain: number;
   preferProper: boolean;
 }
-interface MovieFacts {
+interface VideoFacts {
   identityVerified: boolean; // Semantic evidence claim, not cryptographic proof
   cut: string | null;
   source: Source | null;
@@ -207,7 +207,7 @@ interface MovieSettings {
   plexSectionId: string;
   plexViewPath: string;
   maximumReleaseBytes: number;
-  qualityPolicy: MovieQualityPolicy;
+  qualityPolicy: VideoQualityPolicy;
 }
 // AppSettings also contains the preexisting book/indexer/agent/auth settings.
 interface AdminSettingsRpc {
@@ -219,10 +219,10 @@ interface AdminSettingsRpc {
 ## 4. Worker to Catalog, Indexers and Agents (Implemented)
 
 Sources: `src/movies/catalog.ts`, `offers.ts`, `operations.ts`, `agents.ts`.
-These are server-only ports. `MovieOffer` must not be used as a public DTO.
+These are server-only ports. `ReleaseOffer` must not be used as a public DTO.
 
 ```ts
-interface MovieOffer {
+interface ReleaseOffer {
   key: string;
   title: string;
   provider: string;
@@ -232,7 +232,7 @@ interface MovieOffer {
   infoHash: string | null;
   attributes: Record<string, unknown>;
 }
-interface MovieSearch { offers: MovieOffer[]; warnings: string[] }
+interface MovieSearch { offers: ReleaseOffer[]; warnings: string[] }
 interface MovieCatalog {
   search(query: string): Promise<CatalogMovie[]>;
   get(tmdbId: TmdbId): Promise<CatalogMovie>;
@@ -242,31 +242,31 @@ interface MovieIndexersPort {
 }
 interface MovieSelection {
   offerKey: string | null;
-  facts: MovieFacts; // Provisional; probe facts override technical claims
+  facts: VideoFacts; // Provisional; probe facts override technical claims
   reason: string;   // Concise evidence summary, not private chain-of-thought
 }
 interface MovieFileCandidate {
   index: number; // Torrent/metainfo file index
   name: string;
   sizeBytes: number;
-  probe: MovieProbe;
+  probe: VideoProbe;
 }
 interface ImportDecision {
   fileIndex: number | null; // Null means no acceptable main feature
-  facts: Pick<MovieFacts, "identityVerified" | "source" | "cut" | "proper">;
+  facts: Pick<VideoFacts, "identityVerified" | "source" | "cut" | "proper">;
   reason: string;
 }
 interface MovieDecider {
   select(input: {
     movie: Movie;
-    policy: MovieQualityPolicy;
-    offers: MovieOffer[];
-    current: MovieFacts | null;
+    policy: VideoQualityPolicy;
+    offers: ReleaseOffer[];
+    current: VideoFacts | null;
   }): Promise<MovieSelection>;
   inspect(input: {
     movie: Movie;
-    policy: MovieQualityPolicy;
-    offer: MovieOffer;
+    policy: VideoQualityPolicy;
+    offer: ReleaseOffer;
     files: MovieFileCandidate[];
     selection: MovieSelection;
   }): Promise<ImportDecision>;
@@ -288,11 +288,11 @@ explanations are persisted on the acquisition.
 
 ## 5. Technical Evidence and Policy (Implemented)
 
-Sources: `src/movies/probe.ts`, `quality.ts`, `src/media/metainfo.ts`.
+Sources: `packages/video/probe.ts`, `quality.ts`, `src/media/metainfo.ts`.
 These interfaces group actual free functions, not additional HTTP endpoints.
 
 ```ts
-interface MovieProbe {
+interface VideoProbe {
   streams: Array<{
     codec_type: string;
     codec_name?: string;
@@ -305,20 +305,20 @@ interface MovieProbe {
   format?: { duration?: string };
 }
 interface EvidenceFunctions {
-  fetchMovieMetainfo(offer: MovieOffer): Promise<Uint8Array>;
+  fetchReleaseMetainfo(offer: ReleaseOffer): Promise<Uint8Array>;
   inspectMetainfo(bytes: Uint8Array): {
     infoHash: string;
     name: string;
     files: Array<{ path: string; size: number }>;
     size: number;
   };
-  probeMovie(absoluteFilePath: string): Promise<MovieProbe>; // ffprobe subprocess
-  factsFromMovieProbe(
-    probe: MovieProbe,
+  probeVideo(absoluteFilePath: string): Promise<VideoProbe>; // ffprobe subprocess
+  factsFromVideoProbe(
+    probe: VideoProbe,
     semanticClaims: ImportDecision["facts"],
-  ): MovieFacts;
-  evaluateMovieQuality(policy: MovieQualityPolicy, facts: MovieFacts): QualityEvaluation;
-  assessMovieUpgrade(policy: MovieQualityPolicy, current: MovieFacts, candidate: MovieFacts): {
+  ): VideoFacts;
+  evaluateVideoQuality(policy: VideoQualityPolicy, facts: VideoFacts): QualityEvaluation;
+  assessVideoUpgrade(policy: VideoQualityPolicy, current: VideoFacts, candidate: VideoFacts): {
     upgrade: boolean;
     reason: string;
     from: QualityEvaluation;
@@ -444,21 +444,21 @@ types (`MovieAcquisition`, `JobRow`, etc.) are referenced instead of repeated.
 ```ts
 interface MovieRepo {
   transaction<T>(fn: () => T): T;
-  request(userId: number, movie: CatalogMovie, policy: MovieQualityPolicy): {
+  request(userId: number, movie: CatalogMovie, policy: VideoQualityPolicy): {
     requestId: RequestId; targetId: TargetId; movieId: MovieId;
   };
   startAcquisition(targetId: TargetId, reason: "initial" | "upgrade" | "recovery",
     enqueue: (acquisitionId: AcquisitionId) => JobId,
   ): { acquisition: MovieAcquisition; shared: boolean };
-  saveReleaseSearch(userId: number, targetId: TargetId, offers: MovieOffer[]): UUID;
-  searchedOffer(userId: number, targetId: TargetId, searchId: UUID, index: number): MovieOffer | null;
+  saveReleaseSearch(userId: number, targetId: TargetId, offers: ReleaseOffer[]): UUID;
+  searchedOffer(userId: number, targetId: TargetId, searchId: UUID, index: number): ReleaseOffer | null;
   bindDownload(acquisitionId: AcquisitionId, ref: TorrentRef,
     location: DownloadLocation, offerKey: string): number;
   observeDownload(torrentId: number, snapshot: TorrentSnapshot): void;
   decision(acquisitionId: AcquisitionId, value: unknown): void;
   event(targetId: TargetId, acquisitionId: AcquisitionId | null,
     key: string, stage: MovieStage, message: string): void;
-  recordVersion(acquisitionId: AcquisitionId, facts: MovieFacts,
+  recordVersion(acquisitionId: AcquisitionId, facts: VideoFacts,
     files: Array<{ id: UUID; relativePath: string; sizeBytes: number; probe: unknown }>): VersionId;
   stagePublication(targetId: TargetId, versionId: VersionId): void;
   selectVersion(targetId: TargetId, versionId: VersionId, expectedRevision: number): void;
@@ -480,7 +480,7 @@ interface JobExecutionRuntime {
 }
 interface MovieApplicationFunctions {
   queueMovieAcquisition(repo: BooksRepo, targetId: TargetId,
-    reason: "initial" | "upgrade" | "recovery", manualOffer?: MovieOffer,
+    reason: "initial" | "upgrade" | "recovery", manualOffer?: ReleaseOffer,
   ): { acquisition: MovieAcquisition; shared: boolean };
   movieRequestView(repo: BooksRepo, requestId: RequestId): MovieRequestView;
   acquireMovie(ctx: WorkerContext, job: JobRow, services: MovieServices): Promise<"done">;
@@ -492,8 +492,8 @@ interface MovieServices {
   decider: MovieDecider;
   client: TorrentClient;
   library: MovieLibrary;
-  fetchMetainfo(offer: MovieOffer): Promise<Uint8Array>;
-  probe(file: string): Promise<MovieProbe>;
+  fetchMetainfo(offer: ReleaseOffer): Promise<Uint8Array>;
+  probe(file: string): Promise<VideoProbe>;
   timing?: { pollMs?: number; stallMs?: number; plexAttempts?: number; plexRetryMs?: number };
 }
 ```

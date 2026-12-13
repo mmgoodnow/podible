@@ -4,7 +4,7 @@ import {
   seerrInstance,
   seerrRequestSchema,
   seerrSettingsSchema,
-} from "../movies/seerr";
+} from "../media/seerr";
 
 export type TvProvider = "sonarr" | "seerr";
 export type TvFetcher = (

@@ -9,12 +9,13 @@ import { createPodibleFetchHandler } from "../../src/http";
 import { createJobExecutionRuntime } from "../../src/worker/execution";
 import { RtorrentAdapter } from "../../src/media/rtorrent-client";
 import { hashSessionToken } from "../../src/auth";
-import { MovieIndexers, fetchMovieMetainfo } from "../../src/movies/offers";
-import { probeMovie } from "../../src/movies/probe";
+import { MovieIndexers } from "../../src/movies/indexers";
+import { fetchReleaseMetainfo } from "../../src/media/offers";
+import { probeVideo } from "@podible/video/probe";
 import {
-  assessMovieUpgrade,
-  evaluateMovieQuality,
-} from "../../src/movies/quality";
+  assessVideoUpgrade,
+  evaluateVideoQuality,
+} from "@podible/video/quality";
 import type { MovieServices } from "../../src/movies/operations";
 import type { Movie } from "../../src/movies/types";
 import { inspectMetainfo } from "../../src/media/metainfo";
@@ -239,13 +240,13 @@ const services: MovieServices = {
         })
         .filter(
           (r) =>
-            evaluateMovieQuality(policy, r.facts).eligibility === "eligible" &&
-            (!current || assessMovieUpgrade(policy, current, r.facts).upgrade),
+            evaluateVideoQuality(policy, r.facts).eligibility === "eligible" &&
+            (!current || assessVideoUpgrade(policy, current, r.facts).upgrade),
         );
       ranked.sort(
         (a, b) =>
-          evaluateMovieQuality(policy, b.facts).tier! -
-          evaluateMovieQuality(policy, a.facts).tier!,
+          evaluateVideoQuality(policy, b.facts).tier! -
+          evaluateVideoQuality(policy, a.facts).tier!,
       );
       return {
         offerKey: ranked[0]?.offer.key ?? null,
@@ -317,8 +318,8 @@ const services: MovieServices = {
       return expected.length > 0;
     },
   },
-  fetchMetainfo: fetchMovieMetainfo,
-  probe: probeMovie,
+  fetchMetainfo: fetchReleaseMetainfo,
+  probe: probeVideo,
   timing: { pollMs: 250, stallMs: 2000, plexRetryMs: 1000, plexAttempts: 300 },
 };
 const pendingModels = new Map<

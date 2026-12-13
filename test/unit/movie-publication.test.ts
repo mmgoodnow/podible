@@ -19,8 +19,8 @@ import {
   publishMovieVersion,
   reconcileMovieView,
 } from "../../src/movies/publication";
-import { defaultMovieQualityPolicy as policy } from "../../src/movies/quality";
-import { factsFromMovieProbe } from "../../src/movies/probe";
+import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
+import { factsFromVideoProbe } from "@podible/video/probe";
 
 test("movie upgrade keeps the old playable view until verified and recovers a crash after promotion", async () => {
   const root = await realpath(
@@ -181,7 +181,7 @@ test("movie probe keeps unknown language/HDR unknown and ignores cover-art video
     cut: "theatrical",
     proper: false,
   };
-  const facts = factsFromMovieProbe(
+  const facts = factsFromVideoProbe(
     {
       streams: [
         {
@@ -201,7 +201,7 @@ test("movie probe keeps unknown language/HDR unknown and ignores cover-art video
   expect(facts.audioLanguages).toEqual(["und"]);
   expect(facts.dynamicRange).toBeNull();
   expect(
-    factsFromMovieProbe(
+    factsFromVideoProbe(
       { streams: [{ codec_type: "video", color_transfer: "smpte2084" }] },
       claims,
     ).dynamicRange,

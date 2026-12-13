@@ -2,7 +2,7 @@ import { claimManagedFile } from "../media/file-inventory";
 import type { Database } from "bun:sqlite";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 import { createHash, randomUUID } from "node:crypto";
-import type { MovieOffer } from "./offers";
+import type { ReleaseOffer } from "../media/offers";
 import type {
   DownloadLocation,
   TorrentRef,
@@ -16,12 +16,12 @@ import {
   type MovieStage,
 } from "./types";
 import {
-  movieFactsSchema,
-  movieQualityPolicySchema,
-  type MovieFacts,
-  type MovieQualityPolicy,
-} from "./quality";
-import { assessMovieUpgrade, evaluateMovieQuality } from "./quality";
+  videoFactsSchema,
+  videoQualityPolicySchema,
+  type VideoFacts,
+  type VideoQualityPolicy,
+} from "@podible/video/quality";
+import { assessVideoUpgrade, evaluateVideoQuality } from "@podible/video/quality";
 import { RetentionRepo } from "../media/retention-repo";
 import { assertVersionContentAvailable } from "../media/content-loss";
 import { TorrentRecordsRepo, type TorrentRecord } from "../media/torrent-records";
@@ -111,16 +111,16 @@ export class MovieRepo {
   hasTargets(): boolean {
     return Boolean(this.db.query("SELECT 1 FROM movie_targets LIMIT 1").get());
   }
-  publishedVersionsForMovie(movieId: number): { id: number; facts: MovieFacts }[] {
+  publishedVersionsForMovie(movieId: number): { id: number; facts: VideoFacts }[] {
     return (this.db.query(`SELECT v.id,v.facts_json FROM movie_versions v WHERE v.movie_id=?
       AND EXISTS(SELECT 1 FROM movie_targets t WHERE t.active_version_id=v.id)
       AND EXISTS(SELECT 1 FROM movie_version_files f WHERE f.version_id=v.id)
       AND NOT EXISTS(SELECT 1 FROM movie_version_files f JOIN media_content_losses l ON l.file_id=f.file_id WHERE f.version_id=v.id)
       ORDER BY v.id`).all(movieId) as { id: number; facts_json: string }[])
-      .map(row => ({ id: row.id, facts: movieFactsSchema.parse(JSON.parse(row.facts_json)) }));
+      .map(row => ({ id: row.id, facts: videoFactsSchema.parse(JSON.parse(row.facts_json)) }));
   }
-  request(userId: number, movie: CatalogMovie, rawPolicy: MovieQualityPolicy) {
-    const policy = movieQualityPolicySchema.parse(rawPolicy);
+  request(userId: number, movie: CatalogMovie, rawPolicy: VideoQualityPolicy) {
+    const policy = videoQualityPolicySchema.parse(rawPolicy);
     const policyJson = JSON.stringify(policy);
     const key = createHash("sha256").update(policyJson).digest("hex");
     return this.transaction(() => {
@@ -208,7 +208,7 @@ export class MovieRepo {
   saveReleaseSearch(
     userId: number,
     targetId: number,
-    offers: MovieOffer[],
+    offers: ReleaseOffer[],
   ): string {
     return this.transaction(() => {
       const now = new Date();
@@ -233,7 +233,7 @@ export class MovieRepo {
     targetId: number,
     searchId: string,
     index: number,
-  ): MovieOffer | null {
+  ): ReleaseOffer | null {
     const search = this.db
       .query(
         "SELECT offers_json FROM movie_release_searches WHERE id=? AND user_id=? AND target_id=? AND expires_at>?",
@@ -242,7 +242,7 @@ export class MovieRepo {
       offers_json: string;
     } | null;
     return search
-      ? ((JSON.parse(search.offers_json) as MovieOffer[])[index] ?? null)
+      ? ((JSON.parse(search.offers_json) as ReleaseOffer[])[index] ?? null)
       : null;
   }
   bindDownload(
@@ -396,7 +396,7 @@ export class MovieRepo {
   }
   version(id: number): {
     id: number;
-    facts: MovieFacts;
+    facts: VideoFacts;
     files: {
       id: string;
       relativePath: string;
@@ -421,7 +421,7 @@ export class MovieRepo {
     }[];
     return {
       id: row.id,
-      facts: movieFactsSchema.parse(JSON.parse(row.facts_json)),
+      facts: videoFactsSchema.parse(JSON.parse(row.facts_json)),
       files: files.map((f) => ({
         id: f.id,
         relativePath: f.relative_path,
@@ -432,7 +432,7 @@ export class MovieRepo {
   }
   recordVersion(
     acquisitionId: number,
-    rawFacts: MovieFacts,
+    rawFacts: VideoFacts,
     files: {
       id: string;
       relativePath: string;
@@ -440,7 +440,7 @@ export class MovieRepo {
       probe: unknown;
     }[],
   ): number {
-    const facts = movieFactsSchema.parse(rawFacts);
+    const facts = videoFactsSchema.parse(rawFacts);
     if (!files.length) throw new Error("A movie version needs content files");
     return this.transaction(() => {
       const acquisition = this.acquisition(acquisitionId);
@@ -522,17 +522,17 @@ export class MovieRepo {
         .get(versionId) as { movie_id: number } | null;
       if (!target || !version || owner?.movie_id !== target.movie_id)
         throw new Error("Invalid movie publication identity");
-      const policy = movieQualityPolicySchema.parse(
+      const policy = videoQualityPolicySchema.parse(
         JSON.parse(target.policy_json),
       );
       if (
-        evaluateMovieQuality(policy, version.facts).eligibility !== "eligible"
+        evaluateVideoQuality(policy, version.facts).eligibility !== "eligible"
       )
         throw new Error("Version does not satisfy quality policy");
       const nukeReplacement = canReplaceConfirmedNuke(this.db, targetId, versionId);
       if (target.active_version_id && target.active_version_id !== versionId) {
         const current = this.version(target.active_version_id)!;
-        if (!assessMovieUpgrade(policy, current.facts, version.facts).upgrade && !nukeReplacement)
+        if (!assessVideoUpgrade(policy, current.facts, version.facts).upgrade && !nukeReplacement)
           throw new Error("Replacement is not an upgrade");
       }
       const prior = this.publications().find(

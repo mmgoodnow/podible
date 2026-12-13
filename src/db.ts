@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { defaultMovieQualityPolicy } from "./movies/quality";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
 
 import { Database } from "bun:sqlite";
 import { MOVIES_SCHEMA_SQL } from "./movies/schema";
@@ -1158,10 +1158,10 @@ export function runMigrations(db: Database): void {
     const row = db.query("SELECT value_json FROM settings WHERE id=1").get() as { value_json: string } | null;
     if (!row) return;
     const settings = JSON.parse(row.value_json);
-    const legacyDefault = { ...defaultMovieQualityPolicy, cut: "theatrical", audioLanguages: ["en"], allowHdr: false };
+    const legacyDefault = { ...defaultVideoQualityPolicy, cut: "theatrical", audioLanguages: ["en"], allowHdr: false };
     // Only replace our own untouched stock policy, never a customized preference.
     if (isDeepStrictEqual(settings.movies?.qualityPolicy, legacyDefault)) {
-      settings.movies.qualityPolicy = defaultMovieQualityPolicy;
+      settings.movies.qualityPolicy = defaultVideoQualityPolicy;
       db.query("UPDATE settings SET value_json=? WHERE id=1").run(JSON.stringify(settings));
     }
   });

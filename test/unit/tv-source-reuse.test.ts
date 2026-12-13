@@ -11,7 +11,7 @@ import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import type { TorrentClient, TorrentSnapshot } from "../../src/media/torrent-client";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { completeTvSource, recordedLegacyTvSource, reusableTvSources, tvSourceFiles, tvSourceSchema } from "../../src/tv/source-reuse";
 
 async function fixture() {
@@ -24,7 +24,7 @@ async function fixture() {
     key: "tvdb:1", title: "Fixture season", tvdbId: 1, tmdbId: null, year: 2020, aliases: [], anime: false, relations: [],
     episodes: [1, 2].map((episode) => ({ key: `tvdb:${episode}`, title: `Episode ${episode}`, airDate: "2020-01-01", runtimeMinutes: 24,
       numbering: [{ scheme: "tvdb:aired", season: 1, episode, absolute: episode }] })),
-  }, defaultMovieQualityPolicy, ["tvdb:1", "tvdb:2"]);
+  }, defaultVideoQualityPolicy, ["tvdb:1", "tvdb:2"]);
   const acquisition = repo.tv.startAcquisition(request.targetId, "initial", (id) => repo.createJob({
     type: "tv_acquire", payload: { acquisitionId: id }, maxAttempts: 1,
   }).id, request.requestId).acquisition;

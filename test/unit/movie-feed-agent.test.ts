@@ -6,7 +6,7 @@ import { createMovieFeedMatcher } from "../../src/movies/agents";
 import { defaultSettings } from "../../src/settings";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { TEXT_AGENT_MODEL } from "../../src/ai-models";
-import type { MovieOffer } from "../../src/movies/offers";
+import type { ReleaseOffer } from "../../src/media/offers";
 
 type Projection = {
   targets: {
@@ -76,7 +76,7 @@ function captureMatcher(reply: (input: Projection) => unknown) {
   };
 }
 
-function offer(title = "An ambiguous edition"): MovieOffer {
+function offer(title = "An ambiguous edition"): ReleaseOffer {
   return {
     key: "opaque",
     provider: "Fixture",

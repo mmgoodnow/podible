@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { runMigrations } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { BooksRepo } from "../../src/repo";
 import { readTransfer, transferSamples } from "../../src/runtime/acquisition-transfer";
@@ -27,7 +27,7 @@ test("movie transfer samples stay scoped to an owned active download, dedupe sub
     const settings = repo.ensureSettings();
     settings.movies.managedRoot = root;
     repo.updateSettings(settings);
-    const request = repo.movies.request(owner.id, fixtureMovie, defaultMovieQualityPolicy);
+    const request = repo.movies.request(owner.id, fixtureMovie, defaultVideoQualityPolicy);
     const batch = queueMovieAcquisition(repo, request.targetId, "initial").acquisition;
     const clientId = "transmission:11111111-1111-4111-8111-111111111111", hash = "a".repeat(40);
     const directory = join(root, "downloads", "actual");

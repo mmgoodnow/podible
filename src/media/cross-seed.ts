@@ -10,12 +10,12 @@ import { inspectMetainfo } from "./metainfo";
 import { managedTransmission, managedTvTransmission, managedBookTransmission } from "./managed-transmission";
 import { adoptBookContent } from "../library/book-storage";
 import { finalizedCanonicalObject } from "./canonical-download";
-import { cachedMovieMetainfo, MetainfoHttpError } from "../movies/offers";
+import { cachedReleaseMetainfo, MetainfoHttpError } from "../media/offers";
 import { torrentFileRole } from "./content-file-role";
 import { recordIndexerTraffic } from "./indexer-traffic";
 import { matchesTorrent } from "./download-lifecycle";
 import { releaseOfferFromResult, type ReleaseOffer } from "./release-offer";
-import { assertMovieStorage } from "../movies/storage";
+import { assertVideoStorage } from "../media/video-storage";
 import { seedControls } from "./transfer-controls";
 import { validateSeedLayout } from "./cross-seed-monitor";
 import type { TorrentClient } from "./torrent-client";
@@ -141,7 +141,7 @@ export async function crossSeedPlan(repo: BooksRepo, settings: AppSettings, comm
   assertCrossSeedDemand(repo, command.scope);
   const candidate = reuseCandidate(bytes);
   const { contentRoot } = await storageRoots(settings, command.scope);
-  if (!isBookCrossSeedScope(command.scope)) await assertMovieStorage(repo, contentRoot);
+  if (!isBookCrossSeedScope(command.scope)) await assertVideoStorage(repo, contentRoot);
   const ownedRoot = await captureReuseRoot({ rootPath: contentRoot, markerName: ".podible-content.json" });
   const sizes = [...new Set(candidate.files.map(file => file.size))];
   const sources: ReuseSourceFile[] = [];
@@ -223,7 +223,7 @@ export async function processCrossSeed(ctx: WorkerContext, job: JobRow,
     return finish({ kind: "unsupported", reason: "Client cannot safely add this paused derived v1 layout" });
   }
   const fetchMetadata = async () => Buffer.from(await
-    (adapters.fetchMetainfo?.(offer) ?? services?.fetchMetainfo(offer, "reuse") ?? cachedMovieMetainfo(ctx.repo, offer, "reuse"))).toString("base64");
+    (adapters.fetchMetainfo?.(offer) ?? services?.fetchMetainfo(offer, "reuse") ?? cachedReleaseMetainfo(ctx.repo, offer, "reuse"))).toString("base64");
   // Keep old successful string checkpoints replayable. A proxy 429 says nothing
   // about the underlying cause. Park this candidate without holding its lane.
   const first = await durableStep(ctx, "reuse:metainfo", async () => {
@@ -261,7 +261,7 @@ export async function processCrossSeed(ctx: WorkerContext, job: JobRow,
     active();
     if (isBookCrossSeedScope(command.scope)) {
       await captureReuseRoot({ rootPath: contentRoot, markerName: ".podible-content.json" });
-    } else await assertMovieStorage(ctx.repo, contentRoot);
+    } else await assertVideoStorage(ctx.repo, contentRoot);
     await fs.mkdir(downloadRoot, { recursive: true });
     if (await fs.realpath(downloadRoot) !== downloadRoot) throw new Error("Reuse download root traverses a symlink");
     return prepareReuseLayoutRoot({ rootPath: destination, ownerId: client.id });

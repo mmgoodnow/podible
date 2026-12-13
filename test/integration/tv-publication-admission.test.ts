@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { prepareMovieStorage } from "../../src/movies/storage";
+import { prepareVideoStorage } from "../../src/media/video-storage";
 import { publishTvVersion, tvRoots } from "../../src/tv/publication";
 import { createJobExecutionRuntime } from "../../src/worker/execution";
 import { CompletionSignals } from "../../src/runtime/completion-signals";
@@ -92,7 +92,7 @@ test.each([[false, false, false], [true, false, false], [false, true, false], [t
   const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.tv.managedRoot = root; settings.tv.plexViewPath = "/server/tv"; repo.updateSettings(settings);
-  const roots = tvRoots(root, settings.tv.plexViewPath); await prepareMovieStorage(repo, roots.contentRoot);
+  const roots = tvRoots(root, settings.tv.plexViewPath); await prepareVideoStorage(repo, roots.contentRoot);
   const user = repo.upsertUser({ provider: "local", providerUserId: "admission", username: "admission", isAdmin: true });
   const catalog = { key: "tvdb:701", tvdbId: 701, tmdbId: null, title: "Admission fixture", aliases: [], year: 2020,
     anime: false, relations: [], episodes: [1, 2, 3].map(id => ({ key: `tvdb:${70100 + id}`, title: `Episode ${id}`,
@@ -184,7 +184,7 @@ test.each([false, true])("unfenced reconciliation clears an abandoned publicatio
   const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.tv.managedRoot = root; settings.tv.plexViewPath = "/server/tv"; repo.updateSettings(settings);
-  const roots = tvRoots(root, settings.tv.plexViewPath); await prepareMovieStorage(repo, roots.contentRoot);
+  const roots = tvRoots(root, settings.tv.plexViewPath); await prepareVideoStorage(repo, roots.contentRoot);
   const user = repo.upsertUser({ provider: "local", providerUserId: "abandoned", username: "abandoned", isAdmin: true });
   const catalog = { key: "tvdb:702", tvdbId: 702, tmdbId: null, title: "Abandoned fixture", aliases: [], year: 2020,
     anime: false, relations: [], episodes: [1, 2].map(id => ({ key: `tvdb:${70200 + id}`, title: `Episode ${id}`,

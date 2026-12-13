@@ -5,7 +5,7 @@ import { matchFeedItems } from "../worker/feed-matching";
 import type { JobRow } from "../app-types";
 import { durableStep, type WorkerContext } from "../worker/context";
 import { createMovieFeedMatcher, filmIdentity } from "./agents";
-import { movieOfferFromResult } from "./offers";
+import { releaseOfferFromResult } from "../media/offers";
 import { queueMovieAcquisition } from "./service";
 import type { SearchResult } from "../media/indexer-gateway";
 
@@ -28,7 +28,7 @@ export async function matchMovieFeed(
   if (entries.some((entry) => entry.result.mediaType !== "movie"))
     throw new Error("Not a movie feed batch");
   const offers = entries.map((entry) => ({
-    ...movieOfferFromResult(entry.result as SearchResult<"movie">),
+    ...releaseOfferFromResult(entry.result as SearchResult<"movie">),
     inboxId: entry.id,
   }));
   const demand = (row: { id: number; movie_id: number; active_version_id: number | null }) =>

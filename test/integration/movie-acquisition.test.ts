@@ -6,7 +6,7 @@ import path from "node:path";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
-import { defaultMovieQualityPolicy as policy } from "../../src/movies/quality";
+import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { acquireMovie } from "../../src/movies/acquisition";
 import { createJobExecutionRuntime } from "../../src/worker/execution";
 import { crossSeedOffer, queueSelectedCrossSeeds } from "../../src/media/cross-seed";

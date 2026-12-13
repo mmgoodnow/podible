@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { movieOfferFromResult } from "../../src/movies/offers";
+import { releaseOfferFromResult } from "../../src/media/offers";
 import { refreshFeedOffer } from "../../src/media/feed-offers";
 import type { SearchResult } from "../../src/media/indexer-gateway";
 
@@ -19,15 +19,15 @@ const result: SearchResult<"movie"> = {
   raw: {},
 };
 test("changed torrent contents under the same GUID receive distinct acquisition identities", () => {
-  const first = movieOfferFromResult(result);
+  const first = releaseOfferFromResult(result);
   expect(
-    movieOfferFromResult({ ...result, infoHash: "b".repeat(40) }).key,
+    releaseOfferFromResult({ ...result, infoHash: "b".repeat(40) }).key,
   ).not.toBe(first.key);
   expect(
-    movieOfferFromResult({ ...result, infoHash: null, sizeBytes: 200 }).key,
+    releaseOfferFromResult({ ...result, infoHash: null, sizeBytes: 200 }).key,
   ).not.toBe(first.key);
   expect(
-    movieOfferFromResult({
+    releaseOfferFromResult({
       ...result,
       url: "https://download.invalid/new-token",
       seeders: 100,
@@ -41,7 +41,7 @@ test("inbox replay refreshes an expiring URL without fanout and queued acquisiti
   const now = new Date().toISOString();
   repo.releaseInbox.ensureFeed("fixture", "Fixture", "movie", now);
   const [id] = repo.releaseInbox.ingest("fixture", [result], now);
-  const queued = { ...movieOfferFromResult(result), inboxId: id };
+  const queued = { ...releaseOfferFromResult(result), inboxId: id };
   const rotated = {
     ...result,
     url: "https://download.invalid/new-token",

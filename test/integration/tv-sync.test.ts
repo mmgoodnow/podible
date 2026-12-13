@@ -6,7 +6,7 @@ import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
-import { seerrInstance } from "../../src/movies/seerr";
+import { seerrInstance } from "../../src/media/seerr";
 import { BooksRepo } from "../../src/repo";
 import { hydrateMissingTvArtwork, syncTvRequests, tvSeerrFeedKey, tvSeerrMappingIssues, tvSeerrMappingKey, tvSyncPayloadSchema, type TvSyncServices } from "../../src/tv/sync";
 import { SonarrCatalog } from "../../src/tv/sonarr";

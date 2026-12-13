@@ -10,7 +10,7 @@ import { moviesRouter } from "../../src/rpc/movies-router";
 import type { RpcContext } from "../../src/rpc/shared";
 import { acquireMovie, movieRoots } from "../../src/movies/acquisition";
 import { movieViewEntries } from "../../src/movies/publication";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { movieVersionSpecSchema, policyForMovieVersion } from "../../src/movies/version-target";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 
@@ -80,9 +80,9 @@ test("version specs preserve unrelated policy and reject missing or unrecognized
   for (const input of [{}, { resolution: 1440 }, { audioLanguage: "not-a-language" }, { cut: " " }, { sdrOnly: false }])
     expect(movieVersionSpecSchema.safeParse(input).success).toBe(false);
   const spec = movieVersionSpecSchema.parse({ resolution: 2160, cut: " Extended ", audioLanguage: "ja-JP", sdrOnly: true });
-  const policy = policyForMovieVersion(defaultMovieQualityPolicy, spec);
+  const policy = policyForMovieVersion(defaultVideoQualityPolicy, spec);
   expect(policy.tiers.every(tier => tier.resolution === 2160)).toBe(true);
   expect(policy).toMatchObject({ cut: "extended", audioLanguages: ["ja"], allowHdr: false,
-    allowedCodecs: defaultMovieQualityPolicy.allowedCodecs, minimumPreferenceGain: defaultMovieQualityPolicy.minimumPreferenceGain });
-  expect(defaultMovieQualityPolicy.cut).toBeNull();
+    allowedCodecs: defaultVideoQualityPolicy.allowedCodecs, minimumPreferenceGain: defaultVideoQualityPolicy.minimumPreferenceGain });
+  expect(defaultVideoQualityPolicy.cut).toBeNull();
 });

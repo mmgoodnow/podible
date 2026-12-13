@@ -8,8 +8,8 @@ import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { adoptContentFile } from "../../src/media/content-store";
 import { reuseDigest } from "../../src/media/reuse-plan";
-import { prepareMovieStorage } from "../../src/movies/storage";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
+import { prepareVideoStorage } from "../../src/media/video-storage";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { tvPackRetirementNominationKey } from "../../src/tv/pack-retirement-nominations";
 import { publishTvVersion, tvRoots, type TvPublicationGuard } from "../../src/tv/publication";
 import type { TvSource } from "../../src/tv/source-reuse";
@@ -34,10 +34,10 @@ async function fixture() {
   runMigrations(db);
   const repo = new BooksRepo(db);
   const user = repo.upsertUser({ provider: "local", providerUserId: "tv-pack-nomination", username: "viewer", isAdmin: false });
-  const request = repo.tv.request(user.id, catalog, defaultMovieQualityPolicy, catalog.episodes.map(ep => ep.key));
+  const request = repo.tv.request(user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.map(ep => ep.key));
   const { targetId, requestId, episodeIds } = request;
   const roots = tvRoots(root, "/data/views/plex/tv");
-  await prepareMovieStorage(repo, roots.contentRoot);
+  await prepareVideoStorage(repo, roots.contentRoot);
 
   async function makeVersion(coverage: number[][], options: { pack?: true; fault?: SourceFault } = {}) {
     const sourceRoot = path.join(root, randomUUID());

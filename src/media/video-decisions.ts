@@ -1,16 +1,16 @@
 import path from "node:path";
 import { DECISION_MAX_CANDIDATES, modelEvidenceText } from "../library/decisions";
-import type { MovieOffer } from "../movies/offers";
+import type { ReleaseOffer } from "../media/offers";
 import type { MovieFileCandidate } from "../movies/operations";
-import { factsFromMovieProbe } from "../movies/probe";
-import { evaluateMovieQuality, type MovieFacts, type MovieQualityPolicy } from "../movies/quality";
+import { factsFromVideoProbe } from "@podible/video/probe";
+import { evaluateVideoQuality, type VideoFacts, type VideoQualityPolicy } from "@podible/video/quality";
 import type { TvEntry, TvEpisode } from "../tv/types";
 
 const words = (text: string) => text.normalize("NFC").toLowerCase().replace(/[ ._()[\]-]+/g, " ").trim();
 type Identity = { titles: string[]; marker: string; year?: number };
-type Claims = Pick<MovieFacts, "identityVerified" | "cut" | "source" | "proper">;
+type Claims = Pick<VideoFacts, "identityVerified" | "cut" | "source" | "proper">;
 
-export function videoPolicyEvidence(policy: MovieQualityPolicy) {
+export function videoPolicyEvidence(policy: VideoQualityPolicy) {
   const label = (value: string) => modelEvidenceText(value, 80);
   return { tiers: policy.tiers.slice(0, 40).map(({ source, resolution }) => ({ source, resolution })),
     cut: policy.cut === null ? null : label(policy.cut), audioLanguages: policy.audioLanguages.slice(0, 30).map(label),
@@ -29,7 +29,7 @@ export function videoProbeEvidence(file: MovieFileCandidate, offset = 0, limit =
       disposition: { attached_pic: stream.disposition?.attached_pic }, tags: { language: safe(stream.tags?.language) } })) };
 }
 
-export function videoFactsEvidence(facts: MovieFacts) {
+export function videoFactsEvidence(facts: VideoFacts) {
   return { identityVerified: facts.identityVerified, cut: facts.cut === null ? null : modelEvidenceText(facts.cut, 80),
     source: facts.source, width: facts.width, height: facts.height,
     videoCodec: facts.videoCodec === null ? null : modelEvidenceText(facts.videoCodec, 32), dynamicRange: facts.dynamicRange,
@@ -52,7 +52,7 @@ export function tvDecisionIdentity(entry: TvEntry, episodes: TvEpisode[]): Ident
 }
 
 /** An intentionally narrow grammar. Unknown labels, editions and multi-episode names require tool review. */
-function advertised(identity: Identity, title: string): MovieFacts | null {
+function advertised(identity: Identity, title: string): VideoFacts | null {
   if (modelEvidenceText(title) !== title) return null;
   const normalized = words(title);
   for (const name of identity.titles) {
@@ -70,15 +70,15 @@ function advertised(identity: Identity, title: string): MovieFacts | null {
   return null;
 }
 
-export function screenedVideoOffers(identity: Identity, offers: MovieOffer[], policy: MovieQualityPolicy, maximumBytes = Infinity) {
+export function screenedVideoOffers(identity: Identity, offers: ReleaseOffer[], policy: VideoQualityPolicy, maximumBytes = Infinity) {
   if (!offers.length || offers.length > DECISION_MAX_CANDIDATES || new Set(offers.map(offer => offer.key)).size !== offers.length) return null;
-  const screened: { offer: MovieOffer; facts: MovieFacts; tier: number; preference: number }[] = [];
+  const screened: { offer: ReleaseOffer; facts: VideoFacts; tier: number; preference: number }[] = [];
   for (const offer of offers) {
     if (!Number.isSafeInteger(offer.sizeBytes) || offer.sizeBytes! <= 0 || offer.sizeBytes! > maximumBytes ||
         !Number.isFinite(offer.seeders) || offer.seeders! <= 0) return null;
     const facts = advertised(identity, offer.title);
     if (!facts) return null;
-    const quality = evaluateMovieQuality(policy, facts);
+    const quality = evaluateVideoQuality(policy, facts);
     if (quality.eligibility !== "eligible" || quality.tier === null) return null;
     screened.push({ offer, facts, tier: quality.tier, preference: quality.preferenceScore });
   }
@@ -91,7 +91,7 @@ export function screenedVideoOffers(identity: Identity, offers: MovieOffer[], po
     candidates: screened.map(({ offer }, index) => ({ title: offer.title, ...(screened.length > 1 ? { preferred: index === preferredIndex } : {}) })) };
 }
 
-export function screenedVideoFile(identity: Identity, releaseTitle: string, files: MovieFileCandidate[], policy: MovieQualityPolicy,
+export function screenedVideoFile(identity: Identity, releaseTitle: string, files: MovieFileCandidate[], policy: VideoQualityPolicy,
   runtimeMinutes: number | null | undefined): { file: MovieFileCandidate; title: string; claims: Claims } | null {
   const [file] = files;
   if (files.length !== 1 || !file || !Number.isSafeInteger(file.sizeBytes) || file.sizeBytes <= 0 || !runtimeMinutes || !Number.isFinite(runtimeMinutes) || runtimeMinutes <= 0 ||
@@ -105,7 +105,7 @@ export function screenedVideoFile(identity: Identity, releaseTitle: string, file
   if (!Number.isFinite(ratio) || ratio < 0.94 || ratio > 1.1 || !file.probe.streams.some(stream => stream.codec_type === "audio")) return null;
   const { identityVerified, cut, source, proper } = named;
   const claims = { identityVerified, cut, source, proper };
-  const facts = factsFromMovieProbe(file.probe, claims), assessed = evaluateMovieQuality(policy, facts);
+  const facts = factsFromVideoProbe(file.probe, claims), assessed = evaluateVideoQuality(policy, facts);
   const advertisedTier = policy.tiers.findIndex(tier => tier.source === named.source && tier.resolution === named.height);
   return assessed.eligibility === "eligible" && assessed.tier === advertisedTier && facts.videoCodec === named.videoCodec
     ? { file, title, claims } : null;

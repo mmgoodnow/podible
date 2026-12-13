@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { defineMethod, defineRouter } from "./framework";
 import { RpcError, type RpcContext } from "./shared";
-import { seerrInstance } from "../movies/seerr";
+import { seerrInstance } from "../media/seerr";
 import { tvCatalogEntrySchema } from "../tv/types";
 import { tvSeerrFeedKey } from "../tv/sync";
 import { queueTvSeasons } from "../tv/acquisition";

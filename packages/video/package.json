@@ -1,0 +1,13 @@
+{
+  "name": "@podible/video",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./probe": "./probe.ts",
+    "./quality": "./quality.ts"
+  },
+  "dependencies": {
+    "@podible/policy": "workspace:*",
+    "zod": "^4.3.6"
+  }
+}

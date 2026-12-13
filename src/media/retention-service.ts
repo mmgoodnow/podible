@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import { assertMovieStorage } from "../movies/storage";
+import { assertVideoStorage } from "../media/video-storage";
 import { defaultMovieSettings } from "../movies/settings";
 import { readTransmissionIdentity } from "./managed-transmission";
 import { TransmissionRpc } from "./transmission-client";
@@ -252,7 +252,7 @@ export class RetentionService {
     try {
       if (!path.isAbsolute(settings.managedRoot) || (await fs.realpath(settings.managedRoot)) !== settings.managedRoot)
         throw new Error("Managed root is not canonical");
-      await assertMovieStorage(this.repo, contentRoot);
+      await assertVideoStorage(this.repo, contentRoot);
       mountVerified = true;
       const marker = z.object({ id: z.string().uuid() }).parse(JSON.parse(await fs.readFile(path.join(contentRoot, ".podible-content.json"), "utf8")));
       contentId = marker.id;
@@ -370,7 +370,7 @@ export class RetentionService {
     let active = tables ? activeAcquisitions(this.repo, tables, options.wholeResource ? targetId : undefined) : null;
     try {
       if (!mountVerified) throw new Error("Unverified mount");
-      await assertMovieStorage(this.repo, contentRoot);
+      await assertVideoStorage(this.repo, contentRoot);
       for (const file of files) {
         if (file.ownership !== "verified-owned") continue;
         const current = await physicalFile(contentRoot, file.relativePath);
@@ -383,7 +383,7 @@ export class RetentionService {
       }
       if (views !== null && JSON.stringify([...await viewReferences(path.join(settings.managedRoot, "views", "plex", "movies"), contentId!)].sort()) !==
           JSON.stringify([...views].sort())) throw new Error("Published view references changed");
-      await assertMovieStorage(this.repo, contentRoot);
+      await assertVideoStorage(this.repo, contentRoot);
       if (JSON.stringify(movieSettings(this.repo)) !== JSON.stringify(settings) ||
           JSON.stringify(this.repo.retention.get(key)) !== JSON.stringify(stored) ||
           !tables || fingerprint(inventory(this.repo)) !== fingerprint(tables)) throw new Error("Inventory changed");

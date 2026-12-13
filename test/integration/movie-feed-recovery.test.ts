@@ -9,7 +9,7 @@ import {
   queueMovieAcquisition,
   movieRequestView,
 } from "../../src/movies/service";
-import { movieOfferFromResult, type MovieOffer } from "../../src/movies/offers";
+import { releaseOfferFromResult, type ReleaseOffer } from "../../src/media/offers";
 import { acquireMovie } from "../../src/movies/acquisition";
 import {
   createFixtureMovieServices,
@@ -41,8 +41,8 @@ test("an actual failed RSS download can trigger bounded recovery search, never a
     settings.movies.qualityPolicy,
   );
   const fixture = createFixtureMovieServices(root);
-  const normalize = (offer: MovieOffer) =>
-    movieOfferFromResult({
+  const normalize = (offer: ReleaseOffer) =>
+    releaseOfferFromResult({
       title: offer.title,
       provider: offer.provider,
       mediaType: "movie",

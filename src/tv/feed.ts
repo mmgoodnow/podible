@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
-import { releaseOfferFromResult, type ReleaseOffer as MovieOffer } from "../media/release-offer";
+import { releaseOfferFromResult, type ReleaseOffer } from "../media/release-offer";
 import { refreshFeedOffers } from "../media/feed-offers";
 import { durableStep, type WorkerContext } from "../worker/context";
 import { queueTvAcquisition, tvAcquisitionBatch } from "./acquisition";
@@ -14,7 +14,7 @@ import { matchFeedItems } from "../worker/feed-matching";
 import { captureTvSeasonScope, eligibleFeedSeason, tvSeasonPackHint, type TvFeedDemand, type TvSeasonPromotion } from "./season-promotion";
 import { tvSeasonPackPromotionTargets } from "./season-promotion-pilot";
 
-export type TvFeedOffer = Pick<MovieOffer, "title" | "provider" | "sizeBytes" | "seeders"> & {
+export type TvFeedOffer = Pick<ReleaseOffer, "title" | "provider" | "sizeBytes" | "seeders"> & {
   attributes: { name: string; value: string }[];
 };
 export interface TvFeedTarget {
@@ -48,7 +48,7 @@ const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(valu
 const isAired = (episode: TvEpisode) => Boolean(episode.airDate &&
   Number.isFinite(Date.parse(episode.airDate)) && Date.parse(episode.airDate) <= Date.now());
 
-function publicOffer(offer: MovieOffer): TvFeedOffer {
+function publicOffer(offer: ReleaseOffer): TvFeedOffer {
   const attributes = Array.isArray(offer.attributes.attr) ? offer.attributes.attr
     : offer.attributes.attr ? [offer.attributes.attr] : [];
   return { title: offer.title.slice(0, 512), provider: offer.provider.slice(0, 120),

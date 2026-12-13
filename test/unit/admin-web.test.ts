@@ -12,13 +12,13 @@ import { executeMethod, flattenRouter } from "../../src/rpc/framework";
 import type { RpcContext } from "../../src/rpc/shared";
 import type { JobLifecycle } from "../../src/worker/job-journal";
 import type { PlexServerDevice } from "../../src/plex";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
-import { prepareMovieStorage } from "../../src/movies/storage";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
+import { prepareVideoStorage } from "../../src/media/video-storage";
 import { tvRouter } from "../../src/rpc/tv-router";
 import { catalogRouter } from "../../src/rpc/catalog-router";
 import { fixtureTvEntry } from "../fixtures/tv-catalog";
 import { tvSeerrMappingKey } from "../../src/tv/sync";
-import { seerrInstance } from "../../src/movies/seerr";
+import { seerrInstance } from "../../src/media/seerr";
 
 const NOW = Date.parse("2026-11-04T12:00:00.000Z");
 const ownerToken = "private-owner-credential";
@@ -47,7 +47,7 @@ async function fixture() {
   settings.tv.managedRoot = path.join(root, "missing-tv-mount");
   await fs.mkdir(settings.libraryRoot);
   repo.updateSettings(settings);
-  await prepareMovieStorage(repo, path.join(settings.movies.managedRoot, "objects"));
+  await prepareVideoStorage(repo, path.join(settings.movies.managedRoot, "objects"));
   const ctx: RpcContext = { repo, startTime: NOW, request: new Request("https://podible.invalid/rpc"),
     session: { user_id: user.id, is_admin: 1 } as RpcContext["session"] };
   let now = NOW;
@@ -74,7 +74,7 @@ async function fixture() {
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 function movieAcquisition(f: Fixture, n: number, status: JobLifecycle["status"] = "running") {
   const requested = f.repo.movies.request(f.user.id, { tmdbId: n, title: `Movie ${n}`, originalTitle: `Movie ${n}`, year: 2024,
-    overview: "", originalLanguage: "en", imdbId: null, posterUrl: null }, defaultMovieQualityPolicy);
+    overview: "", originalLanguage: "en", imdbId: null, posterUrl: null }, defaultVideoQualityPolicy);
   const acquisition = f.repo.movies.startAcquisition(requested.targetId, "initial", () => f.job({ type: "movie_acquire" }, { status }).id).acquisition;
   return { ...requested, acquisition };
 }
@@ -639,7 +639,7 @@ describe("operational facts from the execution authority", () => {
       key: "fixture:daily-show", entry, episodeKeys: [entry.episodes[0]!.key],
       releaseTitle: "Private source title", sourcePaths: [], libraryPath: null,
       observedAt: new Date(NOW).toISOString(), sonarr: { outcome: "imported", messages: [] },
-    }, episodeIds: [entry.episodes[0]!.id], policy: defaultMovieQualityPolicy,
+    }, episodeIds: [entry.episodes[0]!.id], policy: defaultVideoQualityPolicy,
       source: "unavailable", files: [], warnings: [] });
     const job = f.job({ type: "tv_shadow_evaluate", payload: { caseId } }, { status: "failed", error: `Invalid mapping ${secretUrl}` });
     f.repo.tvShadow.attachJob(caseId, job.id);

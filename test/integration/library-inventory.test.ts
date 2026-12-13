@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { BooksRepo } from "../../src/repo";
 import { runMigrations } from "../../src/db";
 import { libraryInventorySchema, readLibraryInventory } from "../../src/media/library-inventory";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
 import type { TvCatalogEntry } from "../../src/tv/types";
 import { createPodibleFetchHandler } from "../../src/http";
@@ -37,7 +37,7 @@ async function fixture() {
     return { id, manifestation, asset };
   };
   const movie = (files: Awaited<ReturnType<typeof file>>[], active = true) => {
-    const request = repo.movies.request(user.id, { ...fixtureMovie, tmdbId: Math.floor(Math.random() * 1_000_000) + 1 }, defaultMovieQualityPolicy);
+    const request = repo.movies.request(user.id, { ...fixtureMovie, tmdbId: Math.floor(Math.random() * 1_000_000) + 1 }, defaultVideoQualityPolicy);
     const acquisition = repo.movies.startAcquisition(request.targetId, "initial", id => repo.createJob({ type: "movie_acquire", payload: { acquisitionId: id } }).id).acquisition;
     const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), files.map(f => ({ id: randomUUID(), relativePath: f.relativePath, sizeBytes: f.size, probe: {} })));
     if (active) repo.movies.selectVersion(request.targetId, version, 0);
@@ -64,7 +64,7 @@ test("library inventory counts only available publications, rolls up formats, an
     const catalog: TvCatalogEntry = { key: "tvdb:77", tvdbId: 77, tmdbId: 77, title: "Inventory show", aliases: [], year: 2020,
       anime: false, source: "fixture", relations: [], episodes: [1, 2, 3].map(n => ({ key: `tvdb:${770 + n}`, title: `Episode ${n}`,
         airDate: "2020-01-01", runtimeMinutes: 20, numbering: [{ scheme: "tvdb:aired", season: n === 3 ? 2 : 1, episode: n, absolute: n, source: "fixture" }] })) };
-    const request = f.repo.tv.request(f.user.id, catalog, defaultMovieQualityPolicy, catalog.episodes.map(ep => ep.key));
+    const request = f.repo.tv.request(f.user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.map(ep => ep.key));
     const acquisition = f.repo.tv.startAcquisition(request.targetId, "initial", id => f.repo.createJob({ type: "tv_acquire", payload: { acquisitionId: id } }).id, request.requestId).acquisition;
     const version = f.repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ id: randomUUID(), relativePath: tv.relativePath, sizeBytes: tv.size, probe: {}, episodeIds: request.episodeIds.slice(0, 2) }]);
     f.repo.tv.stagePublication(request.targetId, version);

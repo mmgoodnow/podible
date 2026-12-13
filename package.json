@@ -3,6 +3,7 @@
   "version": "0.0.0",
   "type": "module",
   "private": true,
+  "workspaces": ["packages/*"],
   "packageManager": "bun@1.4.4",
   "scripts": {
     "start": "bun run server.ts",
@@ -24,9 +25,13 @@
     "typecheck": "bun check && bun check -p web"
   },
   "dependencies": {
+    "@podible/policy": "workspace:*",
+    "@podible/video": "workspace:*",
     "@leeoniya/ufuzzy": "^1.0.19",
     "@lingo-reader/epub-parser": "^0.4.5",
     "@openai/agents": "^0.11.4",
+    "@openai/agents-core": "0.11.4",
+    "@openai/agents-openai": "0.11.4",
     "@tanstack/react-query": "^5.105.2",
     "@trpc/client": "^11.23.0",
     "@trpc/server": "^11.23.0",

@@ -4,12 +4,12 @@ import { createHash } from "node:crypto";
 import bencode from "bencode";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import type { MovieServices } from "../../src/movies/operations";
-import type { MovieOffer } from "../../src/movies/offers";
-import type { MovieFacts } from "../../src/movies/quality";
+import type { ReleaseOffer } from "../../src/media/offers";
+import type { VideoFacts } from "@podible/video/quality";
 import {
-  assessMovieUpgrade,
-  evaluateMovieQuality,
-} from "../../src/movies/quality";
+  assessVideoUpgrade,
+  evaluateVideoQuality,
+} from "@podible/video/quality";
 import type { Movie } from "../../src/movies/types";
 import type {
   DownloadLocation,
@@ -28,7 +28,7 @@ export const fixtureMovie: Movie = {
   posterUrl: null,
   imdbId: null,
 };
-export function fixtureFacts(width = 1280): MovieFacts {
+export function fixtureFacts(width = 1280): VideoFacts {
   return {
     identityVerified: true,
     cut: "theatrical",
@@ -64,7 +64,7 @@ export function createFixtureMovieServices(root: string) {
       polls: number;
     }
   >();
-  let offers: MovieOffer[] = [];
+  let offers: ReleaseOffer[] = [];
   let verify = true;
   function addOffer(key: string, width: number, stalled = false) {
     const bytes = Buffer.from(`synthetic movie bytes ${key}`);
@@ -80,7 +80,7 @@ export function createFixtureMovieServices(root: string) {
     );
     const hash = inspectMetainfo(metainfo).infoHash;
     payloads.set(hash, { bytes, metainfo, width, stalled });
-    const offer: MovieOffer = {
+    const offer: ReleaseOffer = {
       key,
       title: `A Fixture Film ${key}`,
       provider: "Fixture",
@@ -123,13 +123,13 @@ export function createFixtureMovieServices(root: string) {
           }))
           .filter(
             ({ facts }) =>
-              evaluateMovieQuality(policy, facts).eligibility === "eligible" &&
-              (!current || assessMovieUpgrade(policy, current, facts).upgrade),
+              evaluateVideoQuality(policy, facts).eligibility === "eligible" &&
+              (!current || assessVideoUpgrade(policy, current, facts).upgrade),
           );
         suitable.sort(
           (a, b) =>
-            evaluateMovieQuality(policy, b.facts).tier! -
-            evaluateMovieQuality(policy, a.facts).tier!,
+            evaluateVideoQuality(policy, b.facts).tier! -
+            evaluateVideoQuality(policy, a.facts).tier!,
         );
         return {
           offerKey: suitable[0]?.offer.key ?? null,

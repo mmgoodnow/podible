@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { assessReleaseCrossSeedability, matchingSelectionOffers, releaseDownloadVolumeFactor } from "../../src/media/release-selection";
-import type { MovieOffer } from "../../src/movies/offers";
+import type { ReleaseOffer } from "../../src/media/offers";
 
-const offer: MovieOffer = { key: "first", title: "A semantic release", provider: " Tracker A ", sizeBytes: 1000,
+const offer: ReleaseOffer = { key: "first", title: "A semantic release", provider: " Tracker A ", sizeBytes: 1000,
   seeders: 3, url: "https://private.invalid/?passkey=hidden", infoHash: "a".repeat(40), attributes: {} };
 
 test("cross-seed estimates count normalized tracker names, not duplicate search results or hashes", () => {

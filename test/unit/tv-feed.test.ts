@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { MovieIndexerError, type MovieOffer } from "../../src/movies/offers";
+import { ReleaseIndexerError, type ReleaseOffer } from "../../src/media/offers";
 import { refreshFeedOffer } from "../../src/media/feed-offers";
 import { matchTvFeed, type TvFeedContext, type TvFeedMatcher } from "../../src/tv/feed";
 import { queueTvAcquisition, queueTvSeasons } from "../../src/tv/acquisition";
@@ -56,7 +56,7 @@ function setup() {
     target_kind: string; target_id: number; target_revision: string; source_job_id: number; job_id: number; decision_note: string;
   }[];
   const decision = (index = 0) => JSON.parse(acquisitions()[index]!.decision_json!) as {
-    feedOffers: MovieOffer[]; feedEvidence: { source: string; sourceJobId: number; requestId: number;
+    feedOffers: ReleaseOffer[]; feedEvidence: { source: string; sourceJobId: number; requestId: number;
       entryKey: string; requestedEpisodeIds: number[]; releases: { inboxId: number; feedId: string }[];
       episodes: { id: number; key: string; numbering: unknown[] }[] };
   };
@@ -294,7 +294,7 @@ test("source-job receipts survive revision changes and prevent replay into a lat
 }));
 
 test("provider/matcher failure propagates with retry metadata, not a negative receipt", () => fixture(async f => {
-  const failure = new MovieIndexerError("Provider temporarily unavailable", 90_000, true);
+  const failure = new ReleaseIndexerError("Provider temporarily unavailable", 90_000, true);
   const job = f.job();
   try { await matchTvFeed(f.ctx, job, async () => { throw failure; }); throw new Error("expected upstream failure"); }
   catch (error) { expect(error).toBe(failure); }
@@ -407,7 +407,7 @@ test("all bounded target batches must succeed before any dispatch; successful du
   const matcher: TvFeedMatcher = async input => {
     calls++;
     expect(input.targets.length).toBeLessThanOrEqual(100);
-    if (input.targets.length === 1 && fail) throw new MovieIndexerError("retryable semantic/provider failure", 10_000);
+    if (input.targets.length === 1 && fail) throw new ReleaseIndexerError("retryable semantic/provider failure", 10_000);
     return f.matches(input);
   };
   await expect(matchTvFeed(f.ctx, job, matcher)).rejects.toThrow("retryable");

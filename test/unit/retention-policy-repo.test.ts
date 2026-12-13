@@ -6,8 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
-import { prepareMovieStorage } from "../../src/movies/storage";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
+import { prepareVideoStorage } from "../../src/media/video-storage";
 import { retentionEvictionPlanSchema } from "../../src/media/retention-policy-types";
 
 async function fixture() {
@@ -16,11 +16,11 @@ async function fixture() {
   db.exec("PRAGMA journal_mode=WAL"); runMigrations(db);
   const repo = new BooksRepo(db), settings = repo.getSettings();
   settings.movies.managedRoot = root; settings.movies.plexViewPath = "/fixture/movies"; repo.updateSettings(settings);
-  const contentRoot = path.join(root, "objects"); await prepareMovieStorage(repo, contentRoot);
+  const contentRoot = path.join(root, "objects"); await prepareVideoStorage(repo, contentRoot);
   const user = repo.upsertUser({ provider: "local", providerUserId: "fence", username: "viewer", isAdmin: true });
   const movie = { tmdbId: 1, title: "Owned movie", originalTitle: "Owned movie", year: 2020, overview: "Fixture",
     originalLanguage: "en", posterUrl: null, imdbId: null };
-  const request = repo.movies.request(user.id, movie, defaultMovieQualityPolicy);
+  const request = repo.movies.request(user.id, movie, defaultVideoQualityPolicy);
   const acquisition = repo.movies.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "metadata_hydration" }).id).acquisition;
   const fileId = randomUUID(), relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`, canonical = path.join(contentRoot, relativePath);
   await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, Buffer.alloc(5000, 65));
@@ -61,7 +61,7 @@ test("eviction fence rejects async and thenable effects and does not run after a
   expect(() => f.repo.retention.withEvictionFence(f.eviction.id, async () => { called = true; })).toThrow("synchronous");
   expect(called).toBe(false);
   expect(() => f.repo.retention.withEvictionFence(f.eviction.id, () => ({ then() {} }))).toThrow("thenable");
-  f.repo.movies.request(f.user.id, f.movie, defaultMovieQualityPolicy);
+  f.repo.movies.request(f.user.id, f.movie, defaultVideoQualityPolicy);
   expect(() => f.repo.retention.withEvictionFence(f.eviction.id, () => { called = true; })).toThrow("superseded");
   expect(called).toBe(false);
   expect((await fs.stat(f.canonical)).size).toBe(5000);
@@ -69,7 +69,7 @@ test("eviction fence rejects async and thenable effects and does not run after a
 
 test("superseded eviction restores a proven complete selection without retiring restored canonical identities", async () => {
   await using f = await fixture();
-  f.repo.movies.request(f.user.id, f.movie, defaultMovieQualityPolicy);
+  f.repo.movies.request(f.user.id, f.movie, defaultVideoQualityPolicy);
   const completed = f.repo.retention.supersedeEviction(f.eviction.id, { verifiedPresentObjectIds: [f.fileId], verifiedAbsentObjectIds: [] });
   expect(completed.finishedAt).not.toBeNull(); expect(completed.result).toMatchObject({ outcome: "superseded", selectionRestored: true });
   expect(f.repo.retention.get({ namespace: "movie-target", id: String(f.request.targetId) })).toMatchObject({ desiredPresence: "present", actualPresence: "present" });
@@ -82,7 +82,7 @@ test("superseded eviction restores a proven complete selection without retiring 
 
 test("supersession retains only verified absence tombstones and never overwrites a newer selected version", async () => {
   await using f = await fixture();
-  f.repo.movies.request(f.user.id, f.movie, defaultMovieQualityPolicy);
+  f.repo.movies.request(f.user.id, f.movie, defaultVideoQualityPolicy);
   const acquisition = f.repo.movies.startAcquisition(f.request.targetId, "recovery", () => f.repo.createJob({ type: "metadata_hydration" }).id).acquisition;
   const id = randomUUID();
   const newer = f.repo.movies.recordVersion(acquisition.id, f.facts, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 5000, probe: {} }]);
@@ -95,7 +95,7 @@ test("supersession retains only verified absence tombstones and never overwrites
 });
 
 test("supersession cannot bless absent identities outside the immutable plan", async () => {
-  await using f = await fixture(); f.repo.movies.request(f.user.id, f.movie, defaultMovieQualityPolicy);
+  await using f = await fixture(); f.repo.movies.request(f.user.id, f.movie, defaultVideoQualityPolicy);
   expect(() => f.repo.retention.supersedeEviction(f.eviction.id, { verifiedPresentObjectIds: [], verifiedAbsentObjectIds: [randomUUID()] })).toThrow("partition");
   expect(f.repo.retention.eviction(f.eviction.id)!.finishedAt).toBeNull();
 });
@@ -104,7 +104,7 @@ test("seed bindings are scoped to exact removal-file acquisitions, retaining all
   await using f = await fixture();
   const first = f.repo.movies.acquisitions(f.request.targetId)[0]!;
   f.repo.movies.bindDownload(first.id, { clientId: "fixture-client", nativeId: "a".repeat(40) }, { rootId: "movies", relativePath: "old-seed" }, "old-release");
-  f.repo.movies.request(f.user.id, f.movie, defaultMovieQualityPolicy);
+  f.repo.movies.request(f.user.id, f.movie, defaultVideoQualityPolicy);
   const next = f.repo.movies.startAcquisition(f.request.targetId, "recovery", () => f.repo.createJob({ type: "metadata_hydration" }).id).acquisition;
   const id = randomUUID();
   f.repo.movies.recordVersion(next.id, f.facts, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 5000, probe: {} }]);

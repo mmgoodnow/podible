@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { assessCompatibleUpgrade } from "../media/quality-decision";
+import { assessCompatibleUpgrade } from "@podible/policy/quality";
 
 const compatibility = z.enum(["compatible", "incompatible", "unknown", "not-applicable"]);
 export const bookQualityAssessmentSchema = z.object({

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { MovieIndexers } from "../../src/movies/offers";
+import { MovieIndexers } from "../../src/movies/indexers";
 import { fixtureMovie } from "../fixtures/movie-services";
 test("movie searches coalesce, retain unknown release titles, and never treat upstream errors as empty results", async () => {
   let calls = 0;

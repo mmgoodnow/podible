@@ -4,7 +4,7 @@ import path from "node:path";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
 import { durableStep, type WorkerContext } from "../worker/context";
-import { assertMovieStorage } from "../movies/storage";
+import { assertVideoStorage } from "../media/video-storage";
 import { reconcileMovieView } from "../movies/publication";
 import { createPlexWatchHistoryReader } from "./plex-watch-history";
 import { RetentionService } from "./retention-service";
@@ -58,7 +58,7 @@ const stagedPath = (eviction: RetentionEviction, file: RetentionEviction["plan"]
 
 async function verifyMount(ctx: WorkerContext, eviction: RetentionEviction, root: string) {
   ctx.execution!.assertActive();
-  await assertMovieStorage(ctx.repo, root);
+  await assertVideoStorage(ctx.repo, root);
   if (JSON.parse(await fs.readFile(path.join(root, ".podible-content.json"), "utf8")).id !== eviction.plan.contentId ||
       String((await fs.lstat(root, { bigint: true })).dev) !== eviction.plan.device) throw new Error("Retention mount changed");
 }

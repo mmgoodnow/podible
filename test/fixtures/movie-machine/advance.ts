@@ -22,15 +22,15 @@ import {
 } from "../../../src/movies/acquisition";
 import { reconcileMovies } from "../../../src/movies/maintenance";
 import type { MovieServices } from "../../../src/movies/operations";
-import { factsFromMovieProbe, movieProbeSchema } from "../../../src/movies/probe";
+import { factsFromVideoProbe, videoProbeSchema } from "@podible/video/probe";
 import { publishMovieVersion, reconcileMovieView } from "../../../src/movies/publication";
 import {
-  assessMovieUpgrade,
-  evaluateMovieQuality,
-  movieFactsSchema,
-  movieQualityPolicySchema,
-} from "../../../src/movies/quality";
-import { assertMovieStorage, prepareMovieStorage } from "../../../src/movies/storage";
+  assessVideoUpgrade,
+  evaluateVideoQuality,
+  videoFactsSchema,
+  videoQualityPolicySchema,
+} from "@podible/video/quality";
+import { assertVideoStorage, prepareVideoStorage } from "../../../src/media/video-storage";
 import type { Transition } from "./scheduler";
 
 // Only the data needed by the next handler survives. In particular neither the
@@ -49,13 +49,13 @@ const offer = z.object({
 const attempt = z.object({
   configuration: z.string(),
   previous: z.number().nullable(),
-  policy: movieQualityPolicySchema,
+  policy: videoQualityPolicySchema,
   index: z.int().nonnegative(),
   excluded: z.array(z.string()),
 });
 const selected = attempt.extend({
   offer,
-  selection: z.object({ offerKey: z.string(), facts: movieFactsSchema, reason: z.string() }),
+  selection: z.object({ offerKey: z.string(), facts: videoFactsSchema, reason: z.string() }),
 });
 const transfer = selected.extend({
   downloadId: z.number(),
@@ -67,7 +67,7 @@ const candidate = z.object({
   index: z.number(),
   name: z.string(),
   sizeBytes: z.number(),
-  probe: movieProbeSchema,
+  probe: videoProbeSchema,
 });
 export const cursor = z.discriminatedUnion("stage", [
   z.object({ stage: z.literal("start") }),
@@ -81,7 +81,7 @@ export const cursor = z.discriminatedUnion("stage", [
     progress: z.object({ lastBytes: z.number(), progressedAt: z.number(), startedAt: z.number() }).optional(),
   }),
   transfer.extend({ stage: z.literal("inspect") }),
-  transfer.extend({ stage: z.literal("import"), chosen: candidate, facts: movieFactsSchema, fileId: z.string() }),
+  transfer.extend({ stage: z.literal("import"), chosen: candidate, facts: videoFactsSchema, fileId: z.string() }),
   attempt.extend({ stage: z.literal("publish"), versionId: z.number(), checks: z.number() }),
   z.object({ stage: z.literal("done") }),
 ]);
@@ -145,17 +145,17 @@ export async function advanceMovie(
   active();
   if (state.stage === "start") {
     if (acquisition.decision_json) throw new Error("Pilot supports automatic search only");
-    await prepareMovieStorage(repo, roots.contentRoot);
+    await prepareVideoStorage(repo, roots.contentRoot);
     return next({
       stage: "search",
       index: 0,
       configuration,
       previous: target.active_version_id,
-      policy: movieQualityPolicySchema.parse(JSON.parse(target.policy_json)),
+      policy: videoQualityPolicySchema.parse(JSON.parse(target.policy_json)),
       excluded: records.downloads(target.id).map((d) => d.offer_key),
     });
   }
-  await assertMovieStorage(repo, roots.contentRoot);
+  await assertVideoStorage(repo, roots.contentRoot);
   active();
   const { policy, index } = state;
   const current = state.previous === null ? null : records.version(state.previous)!.facts;
@@ -175,9 +175,9 @@ export async function advanceMovie(
       return { ...state, stage: "search", index: index + 1, excluded: [...state.excluded, key] };
     },
   });
-  const eligible = (facts: z.infer<typeof movieFactsSchema>) =>
-    evaluateMovieQuality(policy, facts).eligibility === "eligible" &&
-    (!current || assessMovieUpgrade(policy, current, facts).upgrade);
+  const eligible = (facts: z.infer<typeof videoFactsSchema>) =>
+    evaluateVideoQuality(policy, facts).eligibility === "eligible" &&
+    (!current || assessVideoUpgrade(policy, current, facts).upgrade);
   const { client } = services;
 
   switch (state.stage) {
@@ -242,7 +242,7 @@ export async function advanceMovie(
         assertActive: active,
         intent: { location: { rootId: layout.rootId, relativePath: `acquisition-${acquisitionId}-${index}` } },
         currentMetainfo: () => repo.trackerAnnounces.currentMetainfo(state.offer.provider, metainfo),
-        checkStorage: () => assertMovieStorage(repo, roots.contentRoot),
+        checkStorage: () => assertVideoStorage(repo, roots.contentRoot),
         recordPick: () =>
           repo.releaseInbox.recordPick(state.offer.inboxId, "movie", target.id, acquisition.reason),
       });
@@ -366,7 +366,7 @@ export async function advanceMovie(
     });
     const chosen = files.find((f) => f.index === inspection.fileIndex);
     if (!chosen) return reject(release.key, inspection.reason, true);
-    const facts = factsFromMovieProbe(chosen.probe, inspection.facts);
+    const facts = factsFromVideoProbe(chosen.probe, inspection.facts);
     if (!eligible(facts)) return reject(release.key, "Probed release is not an improvement");
     return {
       commit() {

@@ -11,9 +11,10 @@ import type { moviesRouter, movieRequestsRouter } from "../src/rpc/movies-router
 import type { settingsRouter } from "../src/rpc/settings-router";
 import type { Movie, CatalogMovie } from "../src/movies/types";
 import type { MovieRequestView } from "../src/movies/contracts";
-import type { MovieQualityPolicy, MovieFacts, QualityEvaluation } from "../src/movies/quality";
+import type { VideoQualityPolicy, VideoFacts, QualityEvaluation } from "@podible/video/quality";
 import type { MovieCatalog } from "../src/movies/catalog";
-import type { MovieIndexers, MovieOffer, fetchMovieMetainfo } from "../src/movies/offers";
+import type { MovieIndexers } from "../src/movies/indexers";
+import type { ReleaseOffer, fetchReleaseMetainfo } from "../src/media/offers";
 import type { MovieDecider, MovieServices, MovieSelection, MovieFileCandidate } from "../src/movies/operations";
 import type { MovieRepo } from "../src/movies/repo";
 import type { MovieLibrary, publishMovieVersion, movieViewEntries, reconcileMovieView } from "../src/movies/publication";
@@ -21,8 +22,8 @@ import type { TorrentClient } from "../src/media/torrent-client";
 import type { adoptContentFile } from "../src/media/content-store";
 import type { initializeManagedContent, reconcileLibraryView } from "../src/media/library-view";
 import type { inspectMetainfo } from "../src/media/metainfo";
-import type { probeMovie, factsFromMovieProbe } from "../src/movies/probe";
-import type { evaluateMovieQuality, assessMovieUpgrade } from "../src/movies/quality";
+import type { probeVideo, factsFromVideoProbe } from "@podible/video/probe";
+import type { evaluateVideoQuality, assessVideoUpgrade } from "@podible/video/quality";
 import type { queueMovieAcquisition, movieRequestView } from "../src/movies/service";
 import type { acquireMovie } from "../src/movies/acquisition";
 import type { reconcileMovies } from "../src/movies/maintenance";
@@ -31,11 +32,11 @@ import type { createJobExecutionRuntime } from "../src/worker/execution";
 
 // These are the actual implementation types, not copied approximations.
 export type {
-  Movie, CatalogMovie, MovieRequestView, MovieQualityPolicy, MovieFacts,
+  Movie, CatalogMovie, MovieRequestView, VideoQualityPolicy, VideoFacts,
   QualityEvaluation, MovieCatalog, MovieDecider, MovieServices, MovieSelection,
-  MovieFileCandidate, MovieOffer, MovieRepo, MovieLibrary, TorrentClient,
+  MovieFileCandidate, ReleaseOffer, MovieRepo, MovieLibrary, TorrentClient,
 };
-export type { MovieProbe } from "../src/movies/probe";
+export type { VideoProbe } from "@podible/video/probe";
 export type { TorrentRef, DownloadLocation, TorrentSnapshot } from "../src/media/torrent-client";
 export type { MovieSettings } from "../src/movies/settings";
 export type CanonicalFile = Awaited<ReturnType<typeof adoptContentFile>>;
@@ -87,12 +88,12 @@ export interface PrivateMovieApi {
   services: MovieServices;
   repository: MovieRepo;
   evidence: {
-    fetchMovieMetainfo: typeof fetchMovieMetainfo;
+    fetchReleaseMetainfo: typeof fetchReleaseMetainfo;
     inspectMetainfo: typeof inspectMetainfo;
-    probeMovie: typeof probeMovie;
-    factsFromMovieProbe: typeof factsFromMovieProbe;
-    evaluateMovieQuality: typeof evaluateMovieQuality;
-    assessMovieUpgrade: typeof assessMovieUpgrade;
+    probeVideo: typeof probeVideo;
+    factsFromVideoProbe: typeof factsFromVideoProbe;
+    evaluateVideoQuality: typeof evaluateVideoQuality;
+    assessVideoUpgrade: typeof assessVideoUpgrade;
   };
   content: {
     initializeManagedContent: typeof initializeManagedContent;

@@ -7,7 +7,7 @@ import { infoHashFromTorrentBytes, normalizeInfoHash } from "./torrent";
 import { searchTorznabBatch } from "./torznab";
 import { bookIndexerSources } from "./indexer-discovery";
 import { IndexerError, IndexerSearchError } from "./indexer-errors";
-import { inferLanguageFromReleaseTitles, normalizeManifestationLanguageCode } from "./language";
+import { inferLanguageFromReleaseTitles, normalizeLanguageCode } from "@podible/policy/language";
 import type { IndexerSearchBatch, TorznabResult } from "./torznab";
 import type { AppSettings, MediaType, ReleaseRow } from "../app-types";
 import type { WorkerContext } from "../worker/context";
@@ -396,7 +396,7 @@ export async function runSnatch(
         kind: request.mediaType === "ebook" ? "ebook" : "audio",
         selectionNote: request.selectionNote ?? null,
         language:
-          normalizeManifestationLanguageCode(request.manifestationLanguage) ??
+          normalizeLanguageCode(request.manifestationLanguage) ??
           inferLanguageFromReleaseTitles([request.title])
       }).id;
       sequenceInManifestation ??= 0;
@@ -463,7 +463,7 @@ export async function runSnatchGroup(
     request.manifestation.editionNote !== null ||
     request.manifestation.selectionNote != null;
   const language =
-    normalizeManifestationLanguageCode(request.manifestation.language) ??
+    normalizeLanguageCode(request.manifestation.language) ??
     inferLanguageFromReleaseTitles(request.parts.map((part) => part.title));
   const createManifestation = () => repo.transaction(() => {
     const input = {

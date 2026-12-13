@@ -10,7 +10,7 @@ import {
   type SearchResult,
 } from "../../src/media/indexer-gateway";
 import { boundedFeedBoundary, feedIdentity, feedReleaseKey } from "../../src/media/release-inbox";
-import { movieOfferFromResult, type MovieOffer } from "../../src/movies/offers";
+import { releaseOfferFromResult, type ReleaseOffer } from "../../src/media/offers";
 import {
   movieRequestView,
   queueMovieAcquisition,
@@ -47,7 +47,7 @@ function result(key: string): SearchResult<"movie"> {
     raw: {},
   };
 }
-function fromOffer(offer: MovieOffer): SearchResult<"movie"> {
+function fromOffer(offer: ReleaseOffer): SearchResult<"movie"> {
   return {
     ...result(offer.key),
     ...offer,
@@ -1078,7 +1078,7 @@ test("RSS routes an upgrade through Reflow without searches, keeps old content u
     expect(s.repo.movies.acquisitions(request.targetId)).toHaveLength(2);
     const upgrade = s.repo.movies.acquisitions(request.targetId)[0]!;
     expect(upgrade.reason).toBe("upgrade");
-    const normalized = movieOfferFromResult({
+    const normalized = releaseOfferFromResult({
       ...fromOffer(better),
       provider: source.name,
     });

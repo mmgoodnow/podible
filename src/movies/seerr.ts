@@ -1,61 +1,9 @@
 import { z } from "zod";
 import { tmdbImageUrl } from "../media/tmdb-artwork";
-import { createHash } from "node:crypto";
+import { seerrBaseUrl, seerrRequestSchema, seerrSettingsSchema, seerrTimestamp, type SeerrRequest } from "../media/seerr";
+export { seerrInstance, seerrRequestSchema, seerrSettingsSchema, type SeerrRequest } from "../media/seerr";
 import type { MovieCatalog } from "./catalog";
 import type { CatalogMovie } from "./types";
-function baseUrl(url: string): URL {
-  try {
-    const base = new URL(url.replace(/\/+$/, "") + "/");
-    if (
-      !["http:", "https:"].includes(base.protocol) ||
-      base.username ||
-      base.password ||
-      base.search ||
-      base.hash
-    )
-      throw new Error();
-    return base;
-  } catch {
-    throw new Error(
-      "Configure a valid Seerr URL without embedded credentials or query parameters",
-    );
-  }
-}
-export const seerrSettingsSchema = z
-  .object({
-    url: z
-      .string()
-      .refine((value) => {
-        if (!value) return true;
-        try {
-          baseUrl(value);
-          return true;
-        } catch {
-          return false;
-        }
-      }, "Invalid Seerr URL")
-      .default(""),
-    apiKey: z.string().default(""),
-    pollIntervalMinutes: z.number().int().min(1).max(60).default(1),
-  })
-  .strict();
-const timestamp = z.string().datetime({ offset: true });
-export const seerrRequestSchema = z.object({
-  id: z.number().int().positive(),
-  status: z.number().int().min(1).max(5),
-  type: z.enum(["movie", "tv"]),
-  is4k: z.boolean(),
-  createdAt: timestamp,
-  updatedAt: timestamp,
-  media: z.object({ tmdbId: z.number().int().positive() }),
-  requestedBy: z.object({
-    id: z.number().int().positive(),
-    plexId: z.number().int().nonnegative().nullable().optional(),
-    displayName: z.string().nullable().optional(),
-    username: z.string().nullable().optional(),
-  }),
-});
-export type SeerrRequest = z.infer<typeof seerrRequestSchema>;
 export interface SeerrSource {
   latest(): Promise<SeerrRequest | null>;
   changes(
@@ -63,12 +11,6 @@ export interface SeerrSource {
   ): Promise<{ requests: SeerrRequest[]; through: string }>;
   request(id: number): Promise<SeerrRequest>;
   movie(id: number): Promise<CatalogMovie>;
-}
-export function seerrInstance(url: string) {
-  return createHash("sha256")
-    .update(baseUrl(url).href)
-    .digest("hex")
-    .slice(0, 20);
 }
 export function approvedSeerrMovie(request: SeerrRequest): boolean {
   // Seerr request statuses: pending=1, approved=2, declined=3, failed=4, completed=5.
@@ -116,7 +58,7 @@ export class SeerrClient implements SeerrSource, MovieCatalog {
     ) => ReturnType<typeof fetch> = fetch,
   ) {}
   private async getJson(resource: string) {
-    const base = baseUrl(this.settings.url);
+    const base = seerrBaseUrl(this.settings.url);
     if (!this.settings.apiKey) throw new Error("Configure the Seerr API key");
     let response: Response;
     try {
@@ -155,7 +97,7 @@ export class SeerrClient implements SeerrSource, MovieCatalog {
     return (await this.page("added", 0, 1)).results[0] ?? null;
   }
   async changes(since: string) {
-    const cursor = new Date(timestamp.parse(since)).toISOString();
+    const cursor = new Date(seerrTimestamp.parse(since)).toISOString();
     const requests = new Map<number, SeerrRequest>();
     let through = cursor;
     const cutoff = Date.parse(cursor) - 120_000;

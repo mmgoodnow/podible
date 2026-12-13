@@ -8,7 +8,7 @@ import { createTvDecider, validateTvImportPlan } from "../../src/tv/agents";
 import { defaultSettings } from "../../src/settings";
 import { TEXT_AGENT_MODEL } from "../../src/ai-models";
 import { createTvFeedMatcher } from "../../src/tv/feed-agent";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import type { TvEntry, TvEpisode } from "../../src/tv/types";
 import bencode from "bencode";
 import { createHash } from "node:crypto";
@@ -47,7 +47,7 @@ test("TV selector researches an empty initial search without leaking server-owne
   const searches: string[] = [];
   const result = await createTvDecider(defaultSettings(), fake.model, async (query) => {
     searches.push(query); return { offers: [offer], warnings: [] };
-  }).select({ entry, episodes: [episode], policy: defaultMovieQualityPolicy, offers: [] });
+  }).select({ entry, episodes: [episode], policy: defaultVideoQualityPolicy, offers: [] });
   expect(searches).toEqual(["An Aggregate Series S02"]);
   expect(result.offer?.key).toBe(offer.key);
   expect(result.matchingOffers).toEqual([]);
@@ -63,7 +63,7 @@ test("TV inspection failures never send credential-bearing errors to the model",
   const decider = createTvDecider(defaultSettings(), fake.model, undefined, async () => {
     throw new Error("Network failure for https://tracker.invalid/fixture-tv-secret/announce");
   });
-  const result = await decider.select({ entry, episodes: [episode], policy: defaultMovieQualityPolicy, offers: [offer] });
+  const result = await decider.select({ entry, episodes: [episode], policy: defaultVideoQualityPolicy, offers: [offer] });
   expect(result.offer).toBeNull();
   expect(fake.calls).toHaveLength(2);
   expect(JSON.stringify(fake.calls[1]?.input)).toContain("Could not inspect this release's torrent file.");
@@ -72,7 +72,7 @@ test("TV inspection failures never send credential-bearing errors to the model",
 
 test("TV verifier uses probe policy evidence and preserves episode IDs across numbering schemes", async () => {
   const fake = provider([[{ type: "function_call", name: "assessCandidate", callId: "assess", arguments: JSON.stringify({ fileIndex: 0, facts: claims }), status: "completed" }], plan]);
-  const result = await createTvDecider(defaultSettings(), fake.model).inspect({ entry, episodes: [episode], policy: defaultMovieQualityPolicy, offer, files });
+  const result = await createTvDecider(defaultSettings(), fake.model).inspect({ entry, episodes: [episode], policy: defaultVideoQualityPolicy, offer, files });
   expect(result.files[0]?.episodeIds).toEqual([12]);
   expect(JSON.stringify(fake.calls[1]?.input)).toContain("eligible");
   expect(JSON.stringify(fake.calls)).not.toContain("hidden");
@@ -85,7 +85,7 @@ test("a small TV pack has all requested episodes and sanitized stream evidence i
   }));
   const expected = { ...plan, files: episodes.map(({ id }, i) => ({ ...plan.files[0]!, fileIndex: i, episodeIds: [id] })) };
   const fake = provider([expected]);
-  expect(await createTvDecider(defaultSettings(), fake.model).inspect({ entry, episodes, policy: defaultMovieQualityPolicy,
+  expect(await createTvDecider(defaultSettings(), fake.model).inspect({ entry, episodes, policy: defaultVideoQualityPolicy,
     offer, files: candidates })).toEqual(expected);
   expect(fake.calls).toHaveLength(1);
   const first = JSON.stringify(fake.calls[0]!.input);
@@ -139,7 +139,7 @@ test("compact TV evidence round trips exactly, preserving stream order, paging a
 test("inline compaction does not change the overview and paging for large TV packs", async () => {
   const fake = provider([plan]);
   const candidates = Array.from({ length: 17 }, (_, index) => ({ ...files[0]!, index }));
-  await createTvDecider(defaultSettings(), fake.model).inspect({ entry, episodes: [episode], policy: defaultMovieQualityPolicy, offer, files: candidates });
+  await createTvDecider(defaultSettings(), fake.model).inspect({ entry, episodes: [episode], policy: defaultVideoQualityPolicy, offer, files: candidates });
   expect(JSON.stringify(fake.calls[0]?.input)).not.toContain("inlineEvidence");
   expect(fake.calls[0]!.tools.map(tool => tool.name)).toContain("listFiles");
 });
@@ -282,7 +282,7 @@ test("TV selector research cannot reintroduce excluded or oversized releases", a
   const result = await createTvDecider(defaultSettings(), fake.model, async () => ({
     offers: [offer, { ...offer, key: "oversized", sizeBytes: 999_999 }], warnings: [],
     deferred: [{ provider: "Offline", retryAt: "2030-01-01T00:00:00.000Z" }],
-  })).select({ entry, episodes: [episode], policy: defaultMovieQualityPolicy, offers: [], excludedOfferKeys: [offer.key], maximumReleaseBytes: 2000 });
+  })).select({ entry, episodes: [episode], policy: defaultVideoQualityPolicy, offers: [], excludedOfferKeys: [offer.key], maximumReleaseBytes: 2000 });
   expect(result.offer).toBeNull();
   expect(result.deferred?.[0]?.provider).toBe("Offline");
   expect(JSON.stringify(fake.calls[1]?.input)).toContain("previously-attempted");
@@ -294,9 +294,9 @@ test("TV agents receive the current episode scope once, not a duplicated whole-s
     ...episode, id: 1000 + index, title: `Unrequested catalog member ${index}`,
   })) };
   const selector = provider([{ index: 0, reason: "The requested episode is present." }]);
-  await createTvDecider(defaultSettings(), selector.model).select({ entry: full, episodes: [episode], policy: defaultMovieQualityPolicy, offers: [offer] });
+  await createTvDecider(defaultSettings(), selector.model).select({ entry: full, episodes: [episode], policy: defaultVideoQualityPolicy, offers: [offer] });
   const verifier = provider([plan]);
-  await createTvDecider(defaultSettings(), verifier.model).inspect({ entry: full, episodes: [episode], policy: defaultMovieQualityPolicy, offer, files });
+  await createTvDecider(defaultSettings(), verifier.model).inspect({ entry: full, episodes: [episode], policy: defaultVideoQualityPolicy, offer, files });
   for (const fake of [selector, verifier]) {
     const text = JSON.stringify(fake.calls[0]?.input);
     expect(text).not.toContain("Unrequested catalog member");
@@ -339,7 +339,7 @@ test("TV expanded research candidates participate in the shared evidence tool an
   const queries: string[] = [];
   const result = await createTvDecider(defaultSettings(), fake.model, async query => {
     queries.push(query); return { offers: [offers[0]!, expanded], warnings: [] };
-  }).select({ entry, episodes: [episode], policy: defaultMovieQualityPolicy, offers });
+  }).select({ entry, episodes: [episode], policy: defaultVideoQualityPolicy, offers });
   expect(queries).toEqual(["A Sequel S02"]);
   expect(result.offer).toBe(expanded);
   expect(result.matchingOffers).toEqual(offers);
@@ -361,7 +361,7 @@ test("ineligible optional copies cannot poison a valid TV primary selection", as
     { ...offer, key: "eligible", provider: "Other" }];
   const fake = provider([{ index: 0, matchingIndexes: [0, 0, 1, 2, 3, 3, 999], reason: "Copies of the same episode release." }]);
   const result = await createTvDecider(defaultSettings(), fake.model).select({ entry, episodes: [episode],
-    policy: defaultMovieQualityPolicy, offers: [offer, ...copies], excludedOfferKeys: ["excluded"], maximumReleaseBytes: 2000 });
+    policy: defaultVideoQualityPolicy, offers: [offer, ...copies], excludedOfferKeys: ["excluded"], maximumReleaseBytes: 2000 });
   expect(result.offer).toBe(offer);
   expect(result.matchingOffers).toEqual([copies[2]!]);
   expect(fake.calls).toHaveLength(1);
@@ -378,7 +378,7 @@ test("TV primary rejection returns feedback and preserves tool research for corr
   const alternate = { ...offer, key: "alternate" };
   const result = await createTvDecider(defaultSettings(), fake.model, async () => {
     searches++; return { offers: [alternate], warnings: [] };
-  }).select({ entry, episodes: [episode], policy: defaultMovieQualityPolicy, offers: [offer], excludedOfferKeys: [offer.key] });
+  }).select({ entry, episodes: [episode], policy: defaultVideoQualityPolicy, offers: [offer], excludedOfferKeys: [offer.key] });
   expect(result.offer).toEqual(alternate);
   expect(result.matchingOffers).toEqual([]);
   expect(searches).toBe(1);
@@ -392,7 +392,7 @@ test("TV primary rejection returns feedback and preserves tool research for corr
 test("TV invalid primary correction is bounded and cannot bypass policy", async () => {
   const fake = provider(Array.from({ length: 3 }, () => ({ index: 0, reason: "Still blocked." })));
   await expect(createTvDecider(defaultSettings(), fake.model).select({ entry, episodes: [episode],
-    policy: defaultMovieQualityPolicy, offers: [offer], maximumReleaseBytes: 100 })).rejects.toThrow("policy-blocked");
+    policy: defaultVideoQualityPolicy, offers: [offer], maximumReleaseBytes: 100 })).rejects.toThrow("policy-blocked");
   expect(fake.calls).toHaveLength(3);
 });
 
@@ -410,7 +410,7 @@ test("TV selector exposes archive-only metainfo and corrects blocked primary and
   let requests = 0;
   const result = await createTvDecider(defaultSettings(), fake.model, undefined, async () => {
     requests++; return metainfo;
-  }).select({ entry, episodes: [episode], policy: defaultMovieQualityPolicy, offers: [offer, alternate] });
+  }).select({ entry, episodes: [episode], policy: defaultVideoQualityPolicy, offers: [offer, alternate] });
   expect(result.offer).toEqual(alternate);
   expect(result.matchingOffers).toEqual([]);
   expect(requests).toBe(1);
@@ -430,7 +430,7 @@ test("TV selector keeps mixed playable packs eligible despite archive sidecars",
     { index: 0, reason: "The actual episode is a directly playable file." },
   ]);
   const result = await createTvDecider(defaultSettings(), fake.model, undefined, async () => metainfo)
-    .select({ entry, episodes: [episode], policy: defaultMovieQualityPolicy, offers: [offer] });
+    .select({ entry, episodes: [episode], policy: defaultVideoQualityPolicy, offers: [offer] });
   expect(result.offer).toEqual(offer);
   expect(JSON.stringify(fake.calls[1]!.input)).not.toContain("no-playable-video");
 });
@@ -438,7 +438,7 @@ test("TV selector keeps mixed playable packs eligible despite archive sidecars",
 test("TV no-match selection ignores optional copies rather than failing the search", async () => {
   const fake = provider([{ index: null, matchingIndexes: [0, 999], reason: "No suitable primary." }]);
   const result = await createTvDecider(defaultSettings(), fake.model).select({ entry, episodes: [episode],
-    policy: defaultMovieQualityPolicy, offers: [offer] });
+    policy: defaultVideoQualityPolicy, offers: [offer] });
   expect(result.offer).toBeNull();
   expect(result.matchingOffers).toEqual([]);
 });
@@ -461,7 +461,7 @@ test("selector retrieves late candidates and episode evidence in pages and cache
   ]);
   const result=await createTvDecider(defaultSettings(),fake.model,undefined,async (selected) => {
     expect(selected).toBe(candidates[15]); requests++; return metainfo;
-  }).select({entry:{...entry,episodes},episodes,policy:defaultMovieQualityPolicy,
+  }).select({entry:{...entry,episodes},episodes,policy:defaultVideoQualityPolicy,
     offers:candidates,maximumReleaseBytes:2000,excludedOfferKeys:[candidates[2]!.key]});
   expect(result.offer?.key).toBe("candidate-15"); expect(requests).toBe(1);
   const initial=JSON.stringify(fake.calls[0]!.input);
@@ -487,7 +487,7 @@ test("import verifier retrieves file/probe evidence without receiving a whole ma
     [{type:"function_call",name:"assessCandidate",callId:"quality",arguments:JSON.stringify({fileIndex:15,facts:claims}),status:"completed"}],
     {...plan,files:[{...plan.files[0]!,fileIndex:15}]},
   ]);
-  await createTvDecider(defaultSettings(),fake.model).inspect({entry,episodes:[episode],policy:defaultMovieQualityPolicy,offer,files:candidates});
+  await createTvDecider(defaultSettings(),fake.model).inspect({entry,episodes:[episode],policy:defaultVideoQualityPolicy,offer,files:candidates});
   expect(JSON.stringify(fake.calls[0]!.input)).not.toContain("Playable file 15");
   expect(JSON.stringify(fake.calls[1]!.input)).toContain("Playable file 15");
   const history=fake.calls[2]!.input;
@@ -500,7 +500,7 @@ test("import verifier retrieves file/probe evidence without receiving a whole ma
 
 test("size exclusions are visible but neither selected nor retained as usable copies",async()=>{
   const fake=provider(Array.from({length:3},()=>({index:0,reason:"Attempt to ignore configured admission limit"})));
-  await expect(createTvDecider(defaultSettings(),fake.model).select({entry,episodes:[episode],policy:defaultMovieQualityPolicy,
+  await expect(createTvDecider(defaultSettings(),fake.model).select({entry,episodes:[episode],policy:defaultVideoQualityPolicy,
     offers:[offer],maximumReleaseBytes:1000})).rejects.toThrow("policy-blocked");
   expect(JSON.stringify(fake.calls[0]!.input)).toContain("release-size-limit");
 });

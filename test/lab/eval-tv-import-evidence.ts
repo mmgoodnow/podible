@@ -1,8 +1,8 @@
 import { Database } from "bun:sqlite";
 import { agentUsagePrometheus, withAgentUsageAccounting } from "../../src/agent-usage";
 import { runMigrations } from "../../src/db";
-import { factsFromMovieProbe } from "../../src/movies/probe";
-import { defaultMovieQualityPolicy, evaluateMovieQuality } from "../../src/movies/quality";
+import { factsFromVideoProbe } from "@podible/video/probe";
+import { defaultVideoQualityPolicy, evaluateVideoQuality } from "@podible/video/quality";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { createTvDecider, type TvDecider, type TvFileCandidate } from "../../src/tv/agents";
@@ -33,7 +33,7 @@ function fixture(id: string, episodes: TvEpisode[], members: Member[], overrides
   }));
   return { id, expected: members.flatMap(({ ids }, i) => ids.map(episode => [files[i]!.index, episode])),
     input: { entry, episodes, files, offer: { title: `${title} 1080p WEB-DL H264`, key: "fixture", provider: "fixture" },
-      policy: defaultMovieQualityPolicy, allowDecisions: false } };
+      policy: defaultVideoQualityPolicy, allowDecisions: false } };
 }
 const ordinary = Array.from({ length: 8 }, (_, i) => ep(i + 1));
 const numbered = (n: number) => `${show}.S01E${String(n).padStart(2, "0")}`;
@@ -80,7 +80,7 @@ async function replay(fixture: Fixture, format: "compact" | "objects", apiKey: s
     .reduce((sum, line) => sum + Number(line.split(" ").at(-1)), 0);
   const actual = plan.files.flatMap(file => {
     const probe = fixture.input.files.find(candidate => candidate.index === file.fileIndex)!.probe;
-    if (evaluateMovieQuality(fixture.input.policy, factsFromMovieProbe(probe, file.facts)).eligibility !== "eligible") return [];
+    if (evaluateVideoQuality(fixture.input.policy, factsFromVideoProbe(probe, file.facts)).eligibility !== "eligible") return [];
     return file.episodeIds.map(id => `${file.fileIndex}:${id}`);
   });
   const expected = fixture.expected.map(([file, episode]) => `${file}:${episode}`);

@@ -9,17 +9,17 @@ import type { JobRow } from "../app-types";
 import { durableStep, type WorkerContext } from "../worker/context";
 import { publishWhenVerified, finishAttachedDownload } from "../worker/media-completion";
 import { recordPublicationLatency, recordViewLatency, savedCompletionTime } from "../media/acquisition-latency";
-import { assertMovieStorage, prepareMovieStorage } from "./storage";
+import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage";
 import { adoptContentFile } from "../media/content-store";
 import { inspectMetainfo } from "../media/metainfo";
 import {
-  assessMovieUpgrade,
-  evaluateMovieQuality,
-  movieQualityPolicySchema,
-} from "./quality";
-import { factsFromMovieProbe } from "./probe";
+  assessVideoUpgrade,
+  evaluateVideoQuality,
+  videoQualityPolicySchema,
+} from "@podible/video/quality";
+import { factsFromVideoProbe } from "@podible/video/probe";
 import { publishMovieVersion } from "./publication";
-import type { MovieOffer, MovieSearch } from "./offers";
+import type { ReleaseOffer, ReleaseSearch } from "../media/offers";
 import type { MovieServices, MovieFileCandidate } from "./operations";
 import { readTransmissionIdentity } from "../media/managed-transmission";
 import { movieUpstreamStep } from "./upstream";
@@ -103,26 +103,26 @@ export async function acquireMovie(
     priorKeys: repo.downloads(target.id).map((download) => download.offer_key).filter(key => !retry.has(key)),
     lossRecoveryKeys: [...retry],
   }; });
-  const policy = movieQualityPolicySchema.parse(initial.policy);
+  const policy = videoQualityPolicySchema.parse(initial.policy);
   const current = initial.current;
   const replacingNukedCurrent = () => Boolean(current &&
     ctx.repo.releaseHealth.currentMovieNuke(target.id)?.versionId ===
       (initial.currentVersionId ?? target.active_version_id));
-  const improvesOrRepairs = (facts: Parameters<typeof evaluateMovieQuality>[1]) => !current ||
+  const improvesOrRepairs = (facts: Parameters<typeof evaluateVideoQuality>[1]) => !current ||
     (replacingNukedCurrent()
       ? assessConfirmedNukeReplacement(policy, current, facts).allowed
-      : assessMovieUpgrade(policy, current, facts).upgrade);
+      : assessVideoUpgrade(policy, current, facts).upgrade);
   const manual = acquisition.decision_json
     ? (JSON.parse(acquisition.decision_json) as {
-        manualOffer?: MovieOffer;
-        feedOffers?: MovieOffer[];
+        manualOffer?: ReleaseOffer;
+        feedOffers?: ReleaseOffer[];
       })
     : null;
   await durableStep(ctx, "movie:storage", async () => {
     active();
-    await prepareMovieStorage(ctx.repo, roots.contentRoot);
+    await prepareVideoStorage(ctx.repo, roots.contentRoot);
   });
-  await assertMovieStorage(ctx.repo, roots.contentRoot);
+  await assertVideoStorage(ctx.repo, roots.contentRoot);
   const emit = (
     key: string,
     stage: Parameters<typeof repo.event>[3],
@@ -145,7 +145,7 @@ export async function acquireMovie(
       isStaged: () => repo.publications().some(entry => entry.target_id === target.id && entry.version_id === versionId),
       failure: "Plex did not verify the published movie; previous version retained",
       async attempt(scan, pendingIsExpected) {
-        await assertMovieStorage(ctx.repo, roots.contentRoot);
+        await assertVideoStorage(ctx.repo, roots.contentRoot);
         return publishMovieVersion({ repo, roots, library: services.library, targetId: target.id, versionId,
           assertActive: active, scan, pendingIsExpected, onReconcile });
       },
@@ -157,7 +157,7 @@ export async function acquireMovie(
   const reusable = await durableStep(ctx, "movie:existing-version", () => {
     if (current || manual?.manualOffer || manual?.feedOffers) return null;
     const candidates = repo.publishedVersionsForMovie(movie.id).map(version => ({
-      id: version.id, quality: evaluateMovieQuality(policy, version.facts),
+      id: version.id, quality: evaluateVideoQuality(policy, version.facts),
     })).filter(candidate => candidate.quality.eligibility === "eligible");
     candidates.sort((a, b) => (b.quality.tier! - a.quality.tier!) ||
       b.quality.preferenceScore - a.quality.preferenceScore || a.id - b.id);
@@ -210,7 +210,7 @@ export async function acquireMovie(
     const { offer, selection, selectedInfoHash } = await (async () => {
       for (let wave = 0; ; wave++) {
         const phase = wave ? `${prefix}:indexer-wave:${wave}` : prefix;
-        const search = await movieUpstreamStep<MovieSearch>(
+        const search = await movieUpstreamStep<ReleaseSearch>(
           ctx,
           `${phase}:search`,
           async () =>
@@ -344,7 +344,7 @@ export async function acquireMovie(
       );
       return "done" as const;
     }
-    const provisional = evaluateMovieQuality(policy, selection.facts);
+    const provisional = evaluateVideoQuality(policy, selection.facts);
     if (!acceptCandidate("release", {
       eligibility: provisional.eligibility,
       improvesOrRepairs: () => improvesOrRepairs(selection.facts),
@@ -389,7 +389,7 @@ export async function acquireMovie(
     const registered = await attachDownload(ctx, {
       prefix, attempt, client: services.client, records: repo, layout,
       acquisitionId: acquisition.id, offerKey: offer.key, metainfo, metadata, assertActive: active,
-      checkStorage: () => assertMovieStorage(ctx.repo, roots.contentRoot),
+      checkStorage: () => assertVideoStorage(ctx.repo, roots.contentRoot),
       currentMetainfo: () => ctx.repo.trackerAnnounces.currentMetainfo(offer.provider, metainfo),
       recordPick: () => ctx.repo.releaseInbox.recordPick(offer.inboxId, "movie", target.id, acquisition.reason),
     });
@@ -497,8 +497,8 @@ export async function acquireMovie(
     }
     const item = { media: "movie", id: movie.id };
     const chosen = fileClaims([item], files, file => file.index)(inspected.fileIndex!, [item]);
-    const facts = factsFromMovieProbe(chosen.probe, inspected.facts);
-    const assessed = evaluateMovieQuality(policy, facts);
+    const facts = factsFromVideoProbe(chosen.probe, inspected.facts);
+    const assessed = evaluateVideoQuality(policy, facts);
     if (!acceptCandidate("imported", {
       eligibility: assessed.eligibility, improvesOrRepairs: () => improvesOrRepairs(facts),
       blocked: ctx.repo.releaseHealth.isOfferBlocked({ key: offer.key, infoHash: metadata.infoHash }),
@@ -524,7 +524,7 @@ export async function acquireMovie(
     );
     const content = await durableStep(ctx, `${prefix}:adopt`, async () => {
       active();
-      await assertMovieStorage(ctx.repo, roots.contentRoot);
+      await assertVideoStorage(ctx.repo, roots.contentRoot);
       const file = (await services.client.files(ref)).find(
         (entry) => entry.index === chosen.index,
       );

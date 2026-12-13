@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import type { JobRow } from "../app-types";
-import { seerrInstance } from "../movies/seerr";
+import { seerrInstance } from "../media/seerr";
 import { ensurePresentIntent } from "../media/retention-service";
 import { durableStep, workerLog, type WorkerContext } from "../worker/context";
 import { queueTvSeasons, tvUpstreamStep } from "./acquisition";

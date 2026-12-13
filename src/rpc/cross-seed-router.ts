@@ -3,7 +3,7 @@ import { defineMethod, defineRouter } from "./framework";
 import { crossSeedCommandSchema, crossSeedOriginSchema } from "../media/cross-seed-state";
 import { confirmedReleaseNukeSchema, reportConfirmedReleaseNuke } from "../media/release-health";
 import { crossSeedPlan, queueCrossSeed, crossSeedOffer } from "../media/cross-seed";
-import { cachedMovieMetainfo } from "../movies/offers";
+import { cachedReleaseMetainfo } from "../media/offers";
 import { startCrossSeedBackfill, crossSeedBackfillStatus, backfillStartSchema, backfillSummarySchema,
   backfillStatusParamsSchema, backfillStatusSchema, latestCrossSeedBackfill, cancelCrossSeedBackfill } from "../media/cross-seed-backfill";
 
@@ -39,7 +39,7 @@ export const crossSeedRouter = defineRouter({
       likelyReuseBytes: z.number(), totalBytes: z.number(), reasons: z.array(z.string()), verification: z.string() }),
     handler: async (ctx, command) => {
       const offer = crossSeedOffer(ctx.repo, command);
-      const bytes = await (ctx.movieServices?.fetchMetainfo(offer, "preview") ?? cachedMovieMetainfo(ctx.repo, offer, "preview"));
+      const bytes = await (ctx.movieServices?.fetchMetainfo(offer, "preview") ?? cachedReleaseMetainfo(ctx.repo, offer, "preview"));
       const plan = await crossSeedPlan(ctx.repo, ctx.repo.getSettings(), command, bytes);
       return { candidateHash: plan.candidate.identity.v1, status: plan.status, ...plan.summary, reasons: plan.reasons, verification: plan.verification };
     },

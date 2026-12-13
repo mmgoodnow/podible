@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { getDurationSeconds } from "../media/probe-cache";
 import { normalizeAudioExt } from "../media/metadata";
 import { computeEpubWordCount } from "./chapter-analysis";
-import { inferLanguageFromReleaseTitles } from "./language";
+import { inferLanguageFromReleaseTitles } from "@podible/policy/language";
 import { type BookStorageRepo, adoptBookContent, bookViewDirectory, reconcileBookView, prepareBookStorage } from "./book-storage";
 import { readCanonicalDownload, resolveDownloadFile } from "../media/canonical-download";
 import { runCopyDispatch, scheduleBookCopies } from "../media/reuse-dispatch";

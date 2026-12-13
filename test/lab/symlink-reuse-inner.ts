@@ -8,7 +8,7 @@ import { createHash, randomUUID } from "node:crypto";
 import bencode from "bencode";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { prepareMovieStorage } from "../../src/movies/storage";
+import { prepareVideoStorage } from "../../src/media/video-storage";
 import { prepareTransmission, managedTransmission, managedBookTransmission } from "../../src/media/managed-transmission";
 import { adoptBookContent, reconcileBookView } from "../../src/library/book-storage";
 import type { CrossSeedScope } from "../../src/media/cross-seed-state";
@@ -77,7 +77,7 @@ try {
     scope = { media: bookMedia, targetId: book.id }; associationId = release.id;
     assertSelection = () => assert.equal(JSON.stringify(repo.listManifestationsByBook(book.id)), before);
   } else {
-    await prepareMovieStorage(repo, path.join(root, "objects"));
+    await prepareVideoStorage(repo, path.join(root, "objects"));
     const user = repo.upsertUser({ provider: "local", providerUserId: "symlink", username: "symlink", isAdmin: true });
     const request = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
     const acquisition = repo.movies.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "movie_acquire" }).id).acquisition;

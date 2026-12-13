@@ -3,8 +3,8 @@ import type { BooksRepo } from "../repo";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import { observedFiles } from "../media/observed-files";
 import { durableStep, type WorkerContext } from "../worker/context";
-import { factsFromMovieProbe, movieProbeSchema, probeMovie } from "../movies/probe";
-import { evaluateMovieQuality } from "../movies/quality";
+import { factsFromVideoProbe, videoProbeSchema, probeVideo } from "@podible/video/probe";
+import { evaluateVideoQuality } from "@podible/video/quality";
 import { createTvDecider, validateTvImportPlan, type TvDecider } from "./agents";
 import { SonarrObserver, type SonarrObservation } from "./sonarr";
 import { ANILIST_URL, ANIME_LINKS_URL, ANIME_MAPPING_URL, enrichAnimeEntry, type AnimeCatalogProjection } from "./anime";
@@ -18,7 +18,7 @@ export type TvShadowObservation = SonarrObservation & { sourceKey?: string; warn
 export type TVShadowServices = {
   observe(): Promise<TvShadowObservation[]>;
   inspect: TvDecider["inspect"];
-  probe: typeof probeMovie;
+  probe: typeof probeVideo;
 };
 export type TvShadowServices = TVShadowServices;
 type Context = WorkerContext & { tvShadowServices?: TVShadowServices };
@@ -30,7 +30,7 @@ export function configuredTvShadowServices(ctx: WorkerContext): TVShadowServices
     const observations: TvShadowObservation[] = [];
     for (const observation of await observer.observe()) observations.push(...await projectTvShadowObservation(observation));
     return observations;
-  }, inspect: createTvDecider(settings, ctx.modelProvider).inspect, probe: probeMovie };
+  }, inspect: createTvDecider(settings, ctx.modelProvider).inspect, probe: probeVideo };
 }
 
 /** A projected work may narrow an observation's membership, never invent coverage. */
@@ -144,7 +144,7 @@ export async function evaluateTvShadow(ctx: Context, job: JobRow, services = ctx
       if (!await unchanged(input, settings)) { result.reason = changedReason; break; }
       try {
         const raw = await durableStep(ctx, `tv-shadow:probe:${index}`, () => services.probe(file.path));
-        const probe = movieProbeSchema.parse(raw);
+        const probe = videoProbeSchema.parse(raw);
         const duration = Number(probe.format?.duration);
         if (!probe.streams.some((s) => s.codec_type === "video" && !s.disposition?.attached_pic) ||
             !probe.streams.some((s) => s.codec_type === "audio") || !Number.isFinite(duration) || duration <= 0)
@@ -172,9 +172,9 @@ export async function evaluateTvShadow(ctx: Context, job: JobRow, services = ctx
       result.reason = plan.reason;
       for (const selected of plan.files) {
         const probe = result.probes.find((candidate) => candidate.index === selected.fileIndex)!;
-        const facts = factsFromMovieProbe(probe.probe, selected.facts);
+        const facts = factsFromVideoProbe(probe.probe, selected.facts);
         result.files.push({ index: probe.index, name: probe.name, episodeIds: selected.episodeIds, reason: selected.reason,
-          facts, quality: evaluateMovieQuality(input.policy, facts) });
+          facts, quality: evaluateVideoQuality(input.policy, facts) });
       }
       const mapped = new Set(result.files.flatMap((file) => file.episodeIds));
       result.unmappedEpisodeIds = input.episodeIds.filter((id) => !mapped.has(id));

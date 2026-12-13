@@ -16,8 +16,8 @@ import { privateRetirementDaemon, type RetirementDaemonSnapshot } from "../../sr
 import { TorrentRetirement, type TorrentRetirementAdapters } from "../../src/media/torrent-retirement";
 import { MINIMUM_SEED_SECONDS } from "../../src/media/torrent-stewardship-types";
 import type { TorrentClient } from "../../src/media/torrent-client";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
-import { prepareMovieStorage } from "../../src/movies/storage";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
+import { prepareVideoStorage } from "../../src/media/video-storage";
 import { publishTvVersion, tvRoots } from "../../src/tv/publication";
 import { tvSourceFiles } from "../../src/tv/source-reuse";
 import { processJob } from "../../src/worker/dispatcher";
@@ -33,12 +33,12 @@ async function fixture() {
   settings.tv.managedRoot = root; settings.tv.plexViewPath = "/plex/tv";
   repo.updateSettings(settings);
   const roots = tvRoots(root, settings.tv.plexViewPath);
-  await prepareMovieStorage(repo, roots.contentRoot);
+  await prepareVideoStorage(repo, roots.contentRoot);
   const user = repo.upsertUser({ provider: "local", providerUserId: "pack-retirement", username: "viewer", isAdmin: false });
   const entry = { key: "tvdb:100", tvdbId: 100, tmdbId: 200, title: "Fixture", aliases: [], year: 2020, anime: false, relations: [],
     episodes: [301, 302].map((id, index) => ({ key: `tvdb:${id}`, title: `Episode ${index + 1}`, airDate: "2020-01-01", runtimeMinutes: 42,
       numbering: [{ scheme: "tvdb:aired", season: 1, episode: index + 1, absolute: index + 1 }] })) };
-  const { targetId, requestId, episodeIds } = repo.tv.request(user.id, entry, defaultMovieQualityPolicy, entry.episodes.map(ep => ep.key));
+  const { targetId, requestId, episodeIds } = repo.tv.request(user.id, entry, defaultVideoQualityPolicy, entry.episodes.map(ep => ep.key));
   const identity = { id: randomUUID(), username: "fixture", password: "fixture" }, clientId = `transmission:${identity.id}`;
   const records = new Map<string, NonNullable<RetirementDaemonSnapshot["record"]>>();
   const revision = () => repo.tv.target(targetId)!.revision;

@@ -10,8 +10,8 @@ import { RecoveryService } from "../../src/media/recovery";
 import { recoveryDigest } from "../../src/media/recovery-filesystem";
 import { RECOVERY_OPERATION_LIMIT, recoveryPreviewSchema, type RecoveryKey } from "../../src/media/recovery-types";
 import { BooksRepo } from "../../src/repo";
-import { prepareMovieStorage } from "../../src/movies/storage";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
+import { prepareVideoStorage } from "../../src/media/video-storage";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { movieViewEntries, reconcileMovieView } from "../../src/movies/publication";
 import { MovieRepo } from "../../src/movies/repo";
 import { reconcileTvView, tvRoots, tvViewEntries } from "../../src/tv/publication";
@@ -42,10 +42,10 @@ async function fixture() {
   settings.tv.managedRoot = path.join(root, "tv"); settings.tv.plexViewPath = "/server/tv";
   settings.movies.plexToken = "private-plex-key";
   repo.updateSettings(settings);
-  for (const kind of ["movies", "tv"] as const) await prepareMovieStorage(repo, path.join(settings[kind].managedRoot, "objects"));
+  for (const kind of ["movies", "tv"] as const) await prepareVideoStorage(repo, path.join(settings[kind].managedRoot, "objects"));
   const user = repo.upsertUser({ provider: "local", providerUserId: "recovery", username: "recovery", isAdmin: true });
-  const requestedMovie = repo.movies.request(user.id, movie, defaultMovieQualityPolicy);
-  const requestedTv = repo.tv.request(user.id, tv, defaultMovieQualityPolicy, tv.episodes.map((episode) => episode.key));
+  const requestedMovie = repo.movies.request(user.id, movie, defaultVideoQualityPolicy);
+  const requestedTv = repo.tv.request(user.id, tv, defaultVideoQualityPolicy, tv.episodes.map((episode) => episode.key));
   const keys: RecoveryKey[] = [
     { namespace: "movie-target", id: String(requestedMovie.targetId) }, { namespace: "tv-target", id: String(requestedTv.targetId) },
   ];
@@ -330,7 +330,7 @@ test("a missing file restored before command is not invalidated or reacquired", 
 test("loss shared by another selected target blocks single-target invalidation", async () => {
   await using f = await fixture();
   const version = await f.addVersion("movies"), key = f.keys[0]!;
-  const other = f.repo.movies.request(f.user.id, movie, { ...defaultMovieQualityPolicy, cut: "alternate" });
+  const other = f.repo.movies.request(f.user.id, movie, { ...defaultVideoQualityPolicy, cut: "alternate" });
   f.repo.movies.selectVersion(other.targetId, version.versionId, f.repo.movies.target(other.targetId)!.revision);
   await fs.unlink(version.canonical);
   expect(codes(f.preview(key))).toContain("loss-invalidation-blocked");

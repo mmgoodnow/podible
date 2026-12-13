@@ -7,12 +7,12 @@ import type { AppSettings, JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
 import { fetchPlexServerDevices, decodePlexTokenExpiry, type PlexServerDevice } from "../plex";
 import { defaultSettings, parseSettings } from "../settings";
-import { assertMovieStorage } from "../movies/storage";
+import { assertVideoStorage } from "../media/video-storage";
 import { defineMethod, defineRouter } from "./framework";
 import { RpcError } from "./shared";
 import { adminTorrentKey, readAdminTorrents, type AdminTorrentBinding, type AdminTorrentSource, type AdminTransmissionReader } from "./admin-torrents";
 import { feedGapDiagnosticsSchema, readFeedGapDiagnostics } from "../media/feed-gap";
-import { seerrInstance } from "../movies/seerr";
+import { seerrInstance } from "../media/seerr";
 import { tvSeerrMappingIssues } from "../tv/sync";
 import { describeReuseIncident } from "./activity-reuse-incident";
 import { migrationPlanParams, migrationPlanSchema, planLibraryMigration,
@@ -194,7 +194,7 @@ async function storageView(repo: BooksRepo, settings: AppSettings): Promise<Admi
         row.reason = "Capacity observed; no durable book-content mount pin is exposed for identity verification. Marker existence alone is not success.";
       } else {
         const contentRoot = path.join(root, "objects");
-        try { await assertMovieStorage(repo, contentRoot); row.identityState = "verified"; row.reason = "Capacity observed and the pinned canonical content mount identity verified."; }
+        try { await assertVideoStorage(repo, contentRoot); row.identityState = "verified"; row.reason = "Capacity observed and the pinned canonical content mount identity verified."; }
         catch {
           row.reason = "Capacity observed, but the canonical content mount identity is unknown or unavailable.";
           const key = "movie-content-mount:" + createHash("sha256").update(path.resolve(contentRoot)).digest("hex");

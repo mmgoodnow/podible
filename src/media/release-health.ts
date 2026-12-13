@@ -2,10 +2,10 @@ import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import type { MovieOffer } from "../movies/offers";
+import type { ReleaseOffer } from "../media/offers";
 import { queueMovieAcquisition } from "../movies/service";
-import { evaluateMovieQuality, movieFactsSchema, movieQualityPolicySchema,
-  type MovieFacts, type MovieQualityPolicy } from "../movies/quality";
+import { evaluateVideoQuality, videoFactsSchema, videoQualityPolicySchema,
+  type VideoFacts, type VideoQualityPolicy } from "@podible/video/quality";
 
 const id = z.number().int().positive().safe();
 const sourceSchema = z.object({ id, clientId: z.string().min(1), nativeId: z.string().min(1), offerKey: z.string() }).strict();
@@ -52,7 +52,7 @@ export class ReleaseHealthRepo {
     return evidence;
   }
 
-  isOfferBlocked(offer: Pick<MovieOffer, "key" | "infoHash">): boolean {
+  isOfferBlocked(offer: Pick<ReleaseOffer, "key" | "infoHash">): boolean {
     const hash = offer.infoHash?.toLowerCase() ?? "";
     const rows = this.db.query(`SELECT value_json FROM app_state WHERE key>=? AND key<? AND
       (json_extract(value_json,'$.source.offerKey')=? OR (?<>'' AND lower(json_extract(value_json,'$.source.nativeId'))=?))`)
@@ -180,8 +180,8 @@ export function reportConfirmedReleaseNuke(repo: BooksRepo, raw: ConfirmedReleas
   });
 }
 
-export function assessConfirmedNukeReplacement(policy: MovieQualityPolicy, current: MovieFacts, candidate: MovieFacts) {
-  const from = evaluateMovieQuality(policy, current), to = evaluateMovieQuality(policy, candidate);
+export function assessConfirmedNukeReplacement(policy: VideoQualityPolicy, current: VideoFacts, candidate: VideoFacts) {
+  const from = evaluateVideoQuality(policy, current), to = evaluateVideoQuality(policy, candidate);
   if (to.eligibility !== "eligible") return { allowed: false, reason: "Replacement does not satisfy identity/cut/language/quality policy" };
   if (from.tier === null || to.tier === null || to.tier < from.tier)
     return { allowed: false, reason: "Replacement would downgrade the current quality tier or its tier is unknown" };
@@ -198,8 +198,8 @@ export function canReplaceConfirmedNuke(db: Database, targetId: number, versionI
   const current = health.currentMovieNuke(targetId);
   if (!current || current.versionId === versionId) return false;
   const target = db.query("SELECT policy_json FROM movie_targets WHERE id=?").get(targetId) as { policy_json: string };
-  const facts = (id: number) => movieFactsSchema.parse(JSON.parse((db.query("SELECT facts_json FROM movie_versions WHERE id=?").get(id) as { facts_json: string }).facts_json));
-  const assessment = assessConfirmedNukeReplacement(movieQualityPolicySchema.parse(JSON.parse(target.policy_json)), facts(current.versionId), facts(versionId));
+  const facts = (id: number) => videoFactsSchema.parse(JSON.parse((db.query("SELECT facts_json FROM movie_versions WHERE id=?").get(id) as { facts_json: string }).facts_json));
+  const assessment = assessConfirmedNukeReplacement(videoQualityPolicySchema.parse(JSON.parse(target.policy_json)), facts(current.versionId), facts(versionId));
   if (!assessment.allowed) throw new Error(assessment.reason);
   return true;
 }

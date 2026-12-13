@@ -12,6 +12,7 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 | 2-4 | Fixed locally | TV acquisition restart and URL rotation scenarios; Compose supervisor packaging test. |
 | 8, 20, 31 | Partial | Shared release schema and identity-checked inbox refresh; TV Activity and library read the same decision status. |
 | 9, 11-16, 22, 33 | First workload | Migration 70: Kysely OperationStore and independent selected-copy dispatch for books, movies and TV. See operations.test.ts for lease expiry, retry, cancellation, wake races and rollback. Prune completed/cancelled operations after 30 days; keep failures. |
+| 6, 25, 28 | Partial | Private policy and video packages. No TV-to-movie or movie-to-TV imports. workspace-boundaries.test.ts checks direction and package imports. Other app cycles remain. |
 | 16-17 | Open | Acquisition, torrent registration, chapter analysis and other jobs still run on Reflow. The two execution pilots below are experiments, not migrated jobs. |
 
 ## Release gates

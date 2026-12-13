@@ -7,8 +7,8 @@ import path from "node:path";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { adoptContentFile } from "../../src/media/content-store";
-import { prepareMovieStorage } from "../../src/movies/storage";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
+import { prepareVideoStorage } from "../../src/media/video-storage";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { PlexTvLibrary } from "../../src/tv/plex";
 import { publishTvVersion, reconcileTvView, tvRoots, tvViewEntries, type TvPublishedFile } from "../../src/tv/publication";
 import type { TvCatalogEntry } from "../../src/tv/types";
@@ -32,9 +32,9 @@ async function setup() {
   runMigrations(db);
   const repo = new BooksRepo(db);
   const user = repo.upsertUser({ provider: "local", providerUserId: "tv-publication", username: "viewer", isAdmin: false });
-  const request = repo.tv.request(user.id, catalog, defaultMovieQualityPolicy, catalog.episodes.map((ep) => ep.key));
+  const request = repo.tv.request(user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.map((ep) => ep.key));
   const roots = tvRoots(root, "/data/views/plex/tv");
-  await prepareMovieStorage(repo, roots.contentRoot);
+  await prepareVideoStorage(repo, roots.contentRoot);
   const sourceRoot = path.join(root, "downloads");
   await fs.mkdir(sourceRoot);
   const makeVersion = async (coverage: number[][]) => {

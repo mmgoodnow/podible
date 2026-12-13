@@ -3,10 +3,10 @@ import type { ModelProvider, ModelRequest } from "@openai/agents-core";
 import { Usage } from "@openai/agents-core";
 import { createMovieDecider } from "../../src/movies/agents";
 import { defaultSettings } from "../../src/settings";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
 import { TEXT_AGENT_MODEL } from "../../src/ai-models";
-import type { MovieOffer } from "../../src/movies/offers";
+import type { ReleaseOffer } from "../../src/media/offers";
 
 test("movie agent uses the shared model, bounded structured selection and no provider URLs in prompts", async () => {
   const requests: ModelRequest[] = [];
@@ -47,7 +47,7 @@ test("movie agent uses the shared model, bounded structured selection and no pro
   const decider = createMovieDecider(defaultSettings(), provider);
   const result = await decider.select({
     movie: fixtureMovie,
-    policy: defaultMovieQualityPolicy,
+    policy: defaultVideoQualityPolicy,
     current: null,
     offers: [
       {
@@ -81,7 +81,7 @@ function selectionProvider(outputs: unknown[]) {
   }) };
   return { requests, model };
 }
-const selectionOffer: MovieOffer = { key: "base", title: "Film 1080p WEB encode A", provider: "Tracker A", sizeBytes: 1000,
+const selectionOffer: ReleaseOffer = { key: "base", title: "Film 1080p WEB encode A", provider: "Tracker A", sizeBytes: 1000,
   seeders: 3, url: "https://secret.invalid/?passkey=hidden", infoHash: "a".repeat(40),
   attributes: { attr: [{ name: "downloadvolumefactor", value: "1" }, { name: "private", value: "hidden" }], description: "hidden" } };
 function assessment(indexes: number[]) {
@@ -96,7 +96,7 @@ test("movie inspection failures never send credential-bearing errors to the mode
   const decider = createMovieDecider(defaultSettings(), fake.model, async () => {
     throw new Error("Network failure for https://tracker.invalid/fixture-movie-secret/announce");
   });
-  const result = await decider.select({ movie: fixtureMovie, policy: defaultMovieQualityPolicy, current: null, offers: [selectionOffer] });
+  const result = await decider.select({ movie: fixtureMovie, policy: defaultVideoQualityPolicy, current: null, offers: [selectionOffer] });
   expect(result.offerKey).toBeNull();
   expect(fake.requests).toHaveLength(2);
   expect(JSON.stringify(fake.requests[1]?.input)).toContain("Could not inspect this release's torrent file.");
@@ -117,7 +117,7 @@ test("movie selector executes distinct-tracker evidence tool and retains all sem
     index: 2, matchingIndexes: [0, 1, 2], facts: fixtureFacts(), reason: "Equal quality/coverage; two trackers and a viable freeleech source.",
   }]);
   const result = await createMovieDecider(defaultSettings(), fake.model).select({ movie: fixtureMovie,
-    policy: defaultMovieQualityPolicy, current: null, offers });
+    policy: defaultVideoQualityPolicy, current: null, offers });
   expect(result.offerKey).toBe("free-copy");
   expect(result.matchingOffers).toEqual([offers[0]!, offers[1]!]);
   expect(result.matchingOffers?.[0]).toBe(offers[0]!);
@@ -136,12 +136,12 @@ test("movie selector executes distinct-tracker evidence tool and retains all sem
 test("bad grouping tool indexes return feedback, while invalid final alternatives are rejected", async () => {
   const fake = selectionProvider([assessment([0, 0]), { index: 0, matchingIndexes: [], facts: fixtureFacts(), reason: "No proven alternatives." }]);
   await createMovieDecider(defaultSettings(), fake.model).select({ movie: fixtureMovie,
-    policy: defaultMovieQualityPolicy, current: null, offers: [selectionOffer] });
+    policy: defaultVideoQualityPolicy, current: null, offers: [selectionOffer] });
   expect(assessmentOutputs(fake.requests[1]!)[0].error).toContain("unique known");
   for (const [index, matchingIndexes] of [[0, [1]], [0, [0, 0]], [null, [0]]] as const) {
     const bad = selectionProvider([{ index, matchingIndexes, facts: fixtureFacts(), reason: "Invalid output." }]);
     await expect(createMovieDecider(defaultSettings(), bad.model).select({ movie: fixtureMovie,
-      policy: defaultMovieQualityPolicy, current: null, offers: [selectionOffer] })).rejects.toThrow();
+      policy: defaultVideoQualityPolicy, current: null, offers: [selectionOffer] })).rejects.toThrow();
   }
 });
 
@@ -192,7 +192,7 @@ test("import agent checks real policy in its tool loop without escalating irrele
   };
   const result = await createMovieDecider(defaultSettings(), provider).inspect({
     movie: fixtureMovie,
-    policy: defaultMovieQualityPolicy,
+    policy: defaultVideoQualityPolicy,
     offer: {
       key: "test",
       title: "A Fixture Film",
@@ -237,7 +237,7 @@ test("movie import supplies the sole complete probe up front without requiring a
       { codec_type: "subtitle" }, { codec_type: "subtitle" }, { codec_type: "audio", tags: { language: "jpn" } }],
   } };
   const inspect = (provider: ModelProvider, files: typeof file[]) => createMovieDecider(defaultSettings(), provider).inspect({
-    movie: fixtureMovie, policy: defaultMovieQualityPolicy, offer: selectionOffer,
+    movie: fixtureMovie, policy: defaultVideoQualityPolicy, offer: selectionOffer,
     selection: { offerKey: selectionOffer.key, facts: fixtureFacts(), reason: "Selected" }, files,
   });
   expect(await inspect(fake.model, [file])).toEqual(result);

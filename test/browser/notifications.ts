@@ -9,7 +9,7 @@ import { runMigrations } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { initializeManagedContent } from "../../src/media/library-view";
 import { publishMovieVersion } from "../../src/movies/publication";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { BooksRepo } from "../../src/repo";
 import { AcquisitionEvents, acquisitionEventsPath } from "../../src/runtime/acquisition-events";
 
@@ -24,7 +24,7 @@ try {
     const user = repo.upsertUser({ provider: "local", providerUserId: name, username: name, isAdmin: false });
     repo.createSession(user.id, hashSessionToken(`browser-notifications-${name}`), null, "browser");
     if (name === "requester") repo.movies.request(user.id, { tmdbId: 902, title: "Availability Fixture", originalTitle: "Availability Fixture",
-      year: 2025, overview: "", originalLanguage: "en", posterUrl: null, imdbId: null }, defaultMovieQualityPolicy);
+      year: 2025, overview: "", originalLanguage: "en", posterUrl: null, imdbId: null }, defaultVideoQualityPolicy);
   }
   const targetId = repo.movies.targets()[0]!.id;
   const roots = { contentRoot: path.join(root, "objects"), viewRoot: path.join(root, "view"), serverViewRoot: "/plex/movies" };

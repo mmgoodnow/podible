@@ -10,7 +10,7 @@ import { BooksRepo } from "../../src/repo";
 import { prepareTransmission } from "../../src/media/managed-transmission";
 import { TransmissionAdapter, TransmissionRpc } from "../../src/media/transmission-client";
 import { inspectMetainfo } from "../../src/media/metainfo";
-import { prepareMovieStorage } from "../../src/movies/storage";
+import { prepareVideoStorage } from "../../src/media/video-storage";
 import { createJobExecutionRuntime } from "../../src/worker/execution";
 import { processCrossSeed, queueCrossSeed, queueSelectedCrossSeeds } from "../../src/media/cross-seed";
 import { rememberSelectedCopies } from "../../src/media/selected-copies";
@@ -69,7 +69,7 @@ try {
     catch { if (attempt >= 100) throw new Error("Local daemon was not ready"); await Bun.sleep(100); }
   }
   const client = new TransmissionAdapter({ clientId: `transmission:${identity.id}`, roots: { movies: path.join(root, "downloads") }, ownershipTag: "Podible Movies", rpc });
-  await prepareMovieStorage(repo, path.join(root, "objects"));
+  await prepareVideoStorage(repo, path.join(root, "objects"));
   const user = repo.upsertUser({ provider: "local", providerUserId: "lab", username: "lab", isAdmin: true });
   const request = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
   const acquisition = repo.movies.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "movie_acquire" }).id).acquisition;

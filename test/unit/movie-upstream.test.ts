@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { movieUpstreamStep } from "../../src/movies/upstream";
-import { MovieIndexerError } from "../../src/movies/offers";
+import { ReleaseIndexerError } from "../../src/media/offers";
 import type { WorkerContext } from "../../src/worker/context";
 
 test("movie upstream 429 waits are durable and retry only the rate-limited request", async () => {
@@ -23,7 +23,7 @@ test("movie upstream 429 waits are durable and retry only the rate-limited reque
   const ctx = { execution } as WorkerContext;
   const action = async () => {
     calls++;
-    if (calls === 1) throw new MovieIndexerError("HTTP 429", 1_800_000);
+    if (calls === 1) throw new ReleaseIndexerError("HTTP 429", 1_800_000);
     return "result";
   };
   expect(await movieUpstreamStep(ctx, "search", action)).toBe("result");
@@ -47,7 +47,7 @@ test("durable upstream outages can retry beyond the source attempt budget withou
   const result = await movieUpstreamStep(ctx, "search", async () => {
     calls++;
     if (calls <= 10)
-      throw new MovieIndexerError("Temporarily unavailable", 60_000);
+      throw new ReleaseIndexerError("Temporarily unavailable", 60_000);
     return "recovered";
   });
   expect(result).toBe("recovered");

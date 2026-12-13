@@ -9,7 +9,7 @@ import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { inspectMetainfo } from "../../src/media/metainfo";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { acquireTv, tvAcquisitionBatch, queueTvAcquisition, queueTvSeasons } from "../../src/tv/acquisition";
 import { PlexTvLibrary } from "../../src/tv/plex";
 import { tvRoots, tvViewEntries, type TvPublishedFile } from "../../src/tv/publication";
@@ -24,9 +24,9 @@ import { RecoveryService } from "../../src/media/recovery";
 import { randomUUID } from "node:crypto";
 import { crossSeedOffer } from "../../src/media/cross-seed";
 import { readCanonicalDownload } from "../../src/media/canonical-download";
-import { prepareMovieStorage } from "../../src/movies/storage";
+import { prepareVideoStorage } from "../../src/media/video-storage";
 import { acquisitionLatencyPrometheus } from "../../src/media/acquisition-latency";
-import { movieOfferFromResult } from "../../src/movies/offers";
+import { releaseOfferFromResult } from "../../src/media/offers";
 import { TV_SEASON_PACK_PROMOTION_PILOT } from "../../src/tv/season-promotion-pilot";
 
 function catalog(): TvCatalogEntry {
@@ -292,8 +292,8 @@ async function setup(keys = ["tvdb:201", "tvdb:202", "tvdb:203", "tvdb:204"], in
   settings.tv = { ...settings.tv, managedRoot: root, plexViewPath: "/data/views/plex/tv" };
   repo.updateSettings(settings);
   const user = repo.upsertUser({ provider: "local", providerUserId: "tv-acquisition", username: "viewer", isAdmin: false });
-  const request = nativeSeason === undefined ? repo.tv.request(user.id, input, defaultMovieQualityPolicy, keys) :
-    repo.tv.requestSeasons(user.id, input, defaultMovieQualityPolicy, [nativeSeason]);
+  const request = nativeSeason === undefined ? repo.tv.request(user.id, input, defaultVideoQualityPolicy, keys) :
+    repo.tv.requestSeasons(user.id, input, defaultVideoQualityPolicy, [nativeSeason]);
   const fixture = fixtureServices(root);
   const context: WorkerContext = { get repo() { return repo; }, getSettings: () => repo.getSettings(), onLog() {}, tvServices: fixture.services };
   const enqueue = (reason: "initial" | "recovery" = "initial") => repo.tv.startAcquisition(request.targetId, reason, (id) =>
@@ -334,7 +334,7 @@ test("TV fetch resolves the current inbox URL even when it rotates after selecti
       url: "https://fixture.invalid/old", infoHash: null, sizeBytes: 128, seeders: 1, leechers: 0, raw: {} };
     s.repo.releaseInbox.ensureFeed("rotate", result.provider, "tv", now);
     const [inboxId] = s.repo.releaseInbox.ingest("rotate", [result], now);
-    const offer = { ...movieOfferFromResult(result), inboxId };
+    const offer = { ...releaseOfferFromResult(result), inboxId };
     const a = s.enqueue();
     s.repo.tv.decision(a.id, { feedOffers: [offer] });
     const services = s.fixture.services;
@@ -535,7 +535,7 @@ for (const restart of [false, true]) {
 function extendRequest(s: Awaited<ReturnType<typeof setup>>, keys: string[]) {
   const request = s.repo.tv.requestById(s.request.requestId)!;
   const episodes = s.repo.tv.entry(s.request.entryId)!.episodes;
-  return s.repo.tv.requestEpisodes(request.user_id, s.request.entryId, defaultMovieQualityPolicy,
+  return s.repo.tv.requestEpisodes(request.user_id, s.request.entryId, defaultVideoQualityPolicy,
     episodes.filter((episode) => keys.includes(episode.key)).map((episode) => episode.id));
 }
 
@@ -730,7 +730,7 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
       const result = { mediaType: "tv" as const, provider: pack.provider, guid: "promotion-fixture",
         title: "Anime Work Two S02 WEB", url: pack.url, infoHash: pack.infoHash, sizeBytes: pack.sizeBytes,
         seeders: 3, leechers: null, raw: {} };
-      Object.assign(pack, movieOfferFromResult(result)); // The synthetic verifier uses the immutable inbox offer key.
+      Object.assign(pack, releaseOfferFromResult(result)); // The synthetic verifier uses the immutable inbox offer key.
       if (variant === "previously-downloaded") {
         const inspect = s.fixture.services.client.inspect;
         s.fixture.services.client.inspect = async ref => {
@@ -788,7 +788,7 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
             if (variant === "revoked-during-plex") optIn(writer, []);
             else {
               const expanded = { ...entry, episodes: seasonCatalog(3).episodes };
-              writer.tv.requestSeasons(ownerId, expanded, defaultMovieQualityPolicy, [2]);
+              writer.tv.requestSeasons(ownerId, expanded, defaultVideoQualityPolicy, [2]);
             }
             expect(s.repo.tv.target(s.request.targetId)!.revision).toBe(oldRevision);
           }
@@ -1022,7 +1022,7 @@ test("simultaneous TV batches with stale directory intents register one canonica
   entry.episodes.forEach((ep, i) => { ep.numbering[0]!.season = i + 1; ep.numbering[0]!.episode = 1; });
   const s = await setup(entry.episodes.map(ep => ep.key), entry);
   try {
-    await prepareMovieStorage(s.repo, s.roots.contentRoot);
+    await prepareVideoStorage(s.repo, s.roots.contentRoot);
     s.fixture.services.client.capabilities.canonicalDownloads = true;
     const offer = s.fixture.addPack("shared-racing-pack", entry.episodes.map(ep => ep.key));
     let selections = 0;
@@ -1414,7 +1414,7 @@ test.each(["before-adopt", "after-adopt"])("legacy cached verification cannot au
   try {
     const offer = s.fixture.addRelease(`legacy-${checkpoint}`, ["tvdb:201"]);
     const acquisition = s.enqueue(), job = s.repo.getJob(acquisition.job_id!)!;
-    const saved = new Map<string, unknown>([["tv:target-snapshot", { episodeIds: s.request.episodeIds, priorKeys: [], policy: defaultMovieQualityPolicy }]]);
+    const saved = new Map<string, unknown>([["tv:target-snapshot", { episodeIds: s.request.episodeIds, priorKeys: [], policy: defaultVideoQualityPolicy }]]);
     let crash = true, probes = 0;
     const probe = s.fixture.services.probe;
     s.fixture.services.probe = async (file) => {

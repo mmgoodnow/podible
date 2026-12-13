@@ -6,9 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { prepareMovieStorage } from "../../src/movies/storage";
+import { prepareVideoStorage } from "../../src/media/video-storage";
 import { reconcileMovieView } from "../../src/movies/publication";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { createJobExecutionRuntime } from "../../src/worker/execution";
 import type { WorkerContext } from "../../src/worker/context";
 import { DEFAULT_RETENTION_POLICY, retentionPreviewSchema } from "../../src/media/retention-policy-types";
@@ -38,7 +38,7 @@ async function fixture() {
   settings.movies.plexSectionId = "4";
   repo.updateSettings(settings);
   const contentRoot = path.join(settings.movies.managedRoot, "objects");
-  await prepareMovieStorage(repo, contentRoot);
+  await prepareVideoStorage(repo, contentRoot);
   const roots = { contentRoot, viewRoot: path.join(settings.movies.managedRoot, "views", "plex", "movies"), serverViewRoot: settings.movies.plexViewPath };
   const user = repo.upsertUser({ provider: "local", providerUserId: "retention-test", username: "viewer", isAdmin: true });
   const watches = new Map<number, { state: "watched" | "unwatched" | "unknown"; coverage: "global-all-users" | "unknown";
@@ -65,7 +65,7 @@ async function fixture() {
   const add = async (number: number, playCount = 1, viewedDaysAgo = 180, parts = 1) => {
     const movie = { tmdbId: number, title: `Owned movie ${number}`, originalTitle: `Owned movie ${number}`, year: 2020,
       overview: "Fixture", originalLanguage: "en", posterUrl: null, imdbId: null };
-    const requested = repo.movies.request(user.id, movie, defaultMovieQualityPolicy);
+    const requested = repo.movies.request(user.id, movie, defaultVideoQualityPolicy);
     const acquisition = repo.movies.startAcquisition(requested.targetId, "initial", () => repo.createJob({ type: "metadata_hydration" }).id).acquisition;
     const files = [];
     for (let index = 0; index < parts; index++) {
@@ -183,7 +183,7 @@ test.each(["re-request", "replacement", "sharing", "playback"])("fresh %s after 
   expect(f.repo.retention.get(movie.key)).toMatchObject({ desiredPresence: "evicted", actualPresence: "unknown" });
   f.adapters.afterCheckpoint = async (name) => {
     if (name !== "view-retired") return;
-    if (kind === "re-request") f.repo.movies.request(f.user.id, movie.movie, defaultMovieQualityPolicy);
+    if (kind === "re-request") f.repo.movies.request(f.user.id, movie.movie, defaultVideoQualityPolicy);
     if (kind === "replacement") { await fs.unlink(movie.canonical); await fs.writeFile(movie.canonical, Buffer.alloc(5000, 99)); }
     if (kind === "sharing") await fs.link(movie.canonical, path.join(f.root, "new-shared-link.mkv"));
     if (kind === "playback") f.watches.get(1)!.activePlayback = "active";
@@ -249,7 +249,7 @@ test.each(["file-staged", "file-unlinked"])("new demand at %s restores proven by
   await using f = await fixture(); const movie = await f.add(1);
   const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Demand race" }, f.adapters);
   f.adapters.afterCheckpoint = async (name) => {
-    if (name === checkpoint) f.repo.movies.request(f.user.id, movie.movie, defaultMovieQualityPolicy);
+    if (name === checkpoint) f.repo.movies.request(f.user.id, movie.movie, defaultVideoQualityPolicy);
   };
   await expect(runRetentionCleanup({ ...f.context, execution: f.execution }, f.repo.getJob(queued.jobId)!, f.adapters)).resolves.toBe("done");
   const restored = checkpoint === "file-staged", result = f.repo.retention.eviction(queued.evictionId)!;
@@ -267,11 +267,11 @@ test.each(["file-staged", "file-unlinked"])("new demand at %s restores proven by
 test.each(["before-start", "between-proofs"])("new demand %s restores selection without deleting still-canonical members", async (boundary) => {
   await using f = await fixture(); const movie = await f.add(1, 1, 180, 2);
   const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Proof demand race" }, f.adapters);
-  if (boundary === "before-start") f.repo.movies.request(f.user.id, movie.movie, defaultMovieQualityPolicy);
+  if (boundary === "before-start") f.repo.movies.request(f.user.id, movie.movie, defaultVideoQualityPolicy);
   const execution: NonNullable<WorkerContext["execution"]> = { ...f.execution, run: async <T>(name: string, action: () => T | Promise<T>) => {
     const result = await f.execution.run(name, action);
     if (boundary === "between-proofs" && name === `retention:${queued.evictionId}:proof:${movie.files[0]!.fileId}`)
-      f.repo.movies.request(f.user.id, movie.movie, defaultMovieQualityPolicy);
+      f.repo.movies.request(f.user.id, movie.movie, defaultVideoQualityPolicy);
     return result;
   } };
   await expect(runRetentionCleanup({ ...f.context, execution }, f.repo.getJob(queued.jobId)!, f.adapters)).resolves.toBe("done");
@@ -297,7 +297,7 @@ test.each(["file-staged", "file-unlinked", "file-restored-linked", "demand-super
   let interrupted = false;
   f.adapters.afterCheckpoint = async (name) => {
     if (checkpoint === "file-restored-linked" || checkpoint === "demand-superseded") {
-      if (name === "file-staged") f.repo.movies.request(f.user.id, movie.movie, defaultMovieQualityPolicy);
+      if (name === "file-staged") f.repo.movies.request(f.user.id, movie.movie, defaultVideoQualityPolicy);
     }
     if (!interrupted && name === checkpoint) { interrupted = true; throw new Error("demand restart interrupted"); }
   };
@@ -314,7 +314,7 @@ test.each(["file-staged", "file-unlinked", "file-restored-linked", "demand-super
     await until("failed");
     expect(f.repo.getJob(queued.jobId)!.error).toContain("demand restart interrupted");
     await runtime.stop(); await f.reopen();
-    f.repo.movies.request(f.user.id, movie.movie, defaultMovieQualityPolicy);
+    f.repo.movies.request(f.user.id, movie.movie, defaultVideoQualityPolicy);
     f.repo.retryJob(queued.jobId); runtime = await start(); await until("succeeded");
     const present = checkpoint !== "file-unlinked";
     expect(f.repo.retention.eviction(queued.evictionId)!.result).toMatchObject({ outcome: "superseded" });
@@ -336,7 +336,7 @@ test.each(["file-staged", "file-unlinked", "demand-superseded"])("pressure job r
   let interrupted = false;
   f.adapters.afterCheckpoint = async (name) => {
     if (name !== "intent-committed") expect(f.context.activeLocks?.has("*")).toBe(true);
-    if (checkpoint === "demand-superseded" && name === "file-staged") f.repo.movies.request(f.user.id, movie.movie, defaultMovieQualityPolicy);
+    if (checkpoint === "demand-superseded" && name === "file-staged") f.repo.movies.request(f.user.id, movie.movie, defaultVideoQualityPolicy);
     if (!interrupted && name === checkpoint) { interrupted = true; throw new Error("pressure restart interrupted"); }
   };
   const start = () => createJobExecutionRuntime(f.context, path.join(f.root, "execution.sqlite"), {
@@ -399,7 +399,7 @@ test("supersession never overwrites a new canonical file or restores corrupted s
     f.adapters.afterCheckpoint = async (name) => {
       if (name !== "file-staged") return;
       await fs.writeFile(kind === "canonical" ? movie.canonical : staged, Buffer.alloc(5000, 99));
-      f.repo.movies.request(f.user.id, movie.movie, defaultMovieQualityPolicy);
+      f.repo.movies.request(f.user.id, movie.movie, defaultVideoQualityPolicy);
     };
     await expect(runRetentionCleanup({ ...f.context, execution: f.execution }, f.repo.getJob(queued.jobId)!, f.adapters)).rejects.toThrow();
     expect((await fs.readFile(kind === "canonical" ? movie.canonical : staged))[0]).toBe(99);
@@ -430,7 +430,7 @@ test.each([1, 2])("request immediately before filesystem fence %d prevents stale
   const original = RetentionRepo.prototype.withEvictionFence;
   let calls = 0;
   const fence = spyOn(RetentionRepo.prototype, "withEvictionFence").mockImplementation(function <T>(this: RetentionRepo, id: string, effect: () => T): T {
-    if (++calls === boundary) f.repo.movies.request(f.user.id, movie.movie, defaultMovieQualityPolicy);
+    if (++calls === boundary) f.repo.movies.request(f.user.id, movie.movie, defaultVideoQualityPolicy);
     return original.call(this, id, effect) as T;
   });
   try {

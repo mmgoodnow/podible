@@ -16,7 +16,7 @@ than translating private Transmission telemetry into rTorrent-shaped state.
 - Existing durable step names and historical rTorrent checkpoint replay remain
   supported. No deployment-wide rechecks, torrent moves or transcript cache
   invalidation are involved.
-- `src/media/quality-decision.ts` applies the same basic upgrade rule for books
+- `packages/policy/quality.ts` applies the same basic upgrade rule for books
   and screen media: satisfy identity/compatibility requirements, verify the
   candidate, and require an actual improvement. Equal quality does not churn.
 

@@ -10,7 +10,7 @@ import type { PersistedValue } from "reflow-ts";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { TransmissionAdapter, type TransmissionRpc } from "../../src/media/transmission-client";
 import { repairTorrentResume } from "../../src/media/torrent-resume-repair";
@@ -24,7 +24,7 @@ async function fixture() {
   const request = repo.tv.request(user.id, { key: "tvdb:81797", tvdbId: 81797, tmdbId: 37854,
     title: "One Piece fixture", aliases: [], anime: true, year: 1999, relations: [], episodes: [{ key: "tvdb:1", title: "Fixture",
       airDate: "2000-01-01", runtimeMinutes: 25, numbering: [{ scheme: "tvdb:aired", season: 2, episode: 1, absolute: 9 }] }] },
-    defaultMovieQualityPolicy, ["tvdb:1"]);
+    defaultVideoQualityPolicy, ["tvdb:1"]);
   repo.retention.request({ namespace: "tv-target", id: String(request.targetId) }, { expectedRevision: 0, reason: "Explicit canary" });
   const acquisition = repo.tv.startAcquisition(request.targetId, "initial", id => repo.createJob({ type: "tv_acquire",
     payload: { acquisitionId: id } }).id, request.requestId).acquisition;

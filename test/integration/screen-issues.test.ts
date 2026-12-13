@@ -7,7 +7,7 @@ import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { MAX_SCREEN_ISSUE_DESCRIPTION, screenIssueInboxPageSchema, screenIssuePageSchema, screenIssueSchema } from "../../src/issues/contracts";
 import { diagnoseScreenIssue } from "../../src/issues/diagnosis";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import type { TvCatalogEntry } from "../../src/tv/types";
@@ -75,7 +75,7 @@ function showCatalog(id: number): TvCatalogEntry {
 test("authenticated transport, ownership, bounded text and safe durable readback", async () => {
   const s = await setup();
   try {
-    s.repo.movies.request(s.one, fixtureMovie, defaultMovieQualityPolicy);
+    s.repo.movies.request(s.one, fixtureMovie, defaultVideoQualityPolicy);
     expect((await s.trpc("create", report(), null, true)).status).toBe(401);
     expect((await s.trpc("listMine", {}, null)).status).toBe(401);
     expect((await s.trpc("inbox", {}, "two")).status).toBe(403);
@@ -122,7 +122,7 @@ test("authenticated transport, ownership, bounded text and safe durable readback
 test("admin diagnosis requests return the existing job without running a model or duplicating the job", async () => {
   const s = await setup();
   try {
-    s.repo.movies.request(s.one, fixtureMovie, defaultMovieQualityPolicy);
+    s.repo.movies.request(s.one, fixtureMovie, defaultVideoQualityPolicy);
     const saved = screenIssueSchema.parse((await s.rpc("create", report())).result);
     const params = { reportId: saved.id };
     expect((await s.trpc("diagnose", params, null, true)).status).toBe(401);
@@ -151,7 +151,7 @@ test("report, job and enqueue command commit atomically; a missing agent does no
     runtime = await startRuntime(s.repo);
     await runtime.stop();
     runtime = undefined;
-    s.repo.movies.request(s.one, fixtureMovie, defaultMovieQualityPolicy);
+    s.repo.movies.request(s.one, fixtureMovie, defaultVideoQualityPolicy);
     s.db.exec(`CREATE TEMP TRIGGER reject_issue_enqueue BEFORE INSERT ON job_commands
       WHEN NEW.kind='enqueue' AND (SELECT type FROM jobs WHERE id=NEW.job_id)='screen_issue_diagnosis'
       BEGIN SELECT RAISE(ABORT, 'fixture rejected issue enqueue'); END`);
@@ -277,7 +277,7 @@ test("the real worker picks up filed TV reports after reopen, validates evidence
 test("untrusted agent output and provider errors leave the movie report intact and retryable", async () => {
   const s = await setup();
   try {
-    s.repo.movies.request(s.one, fixtureMovie, defaultMovieQualityPolicy);
+    s.repo.movies.request(s.one, fixtureMovie, defaultVideoQualityPolicy);
     const saved = screenIssueSchema.parse((await s.rpc("create", report())).result);
     for (const candidate of [{ focus: "delete-files" }, { focus: "playback-unverified" },
       { focus: "publication-gap", command: "recovery.recover" }]) {

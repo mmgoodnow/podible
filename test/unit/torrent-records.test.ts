@@ -9,7 +9,7 @@ import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import { stewardshipBinding } from "../../src/media/torrent-stewardship";
 import { admitTorrentUse } from "../../src/media/torrent-retirement-admission";
 import type { TorrentSnapshot } from "../../src/media/torrent-client";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
 
 const clientId = "transmission:11111111-1111-4111-8111-111111111111";
 const hash = "a".repeat(40);
@@ -51,7 +51,7 @@ function fixture(legacy = false) {
 function screenAcquisitions(repo: BooksRepo) {
   const user = repo.upsertUser({ provider: "local", providerUserId: "torrent-fixture", username: "fixture", isAdmin: false });
   const movie = repo.movies.request(user.id, { tmdbId: 1, title: "Movie", originalTitle: "Movie", year: 2026,
-    overview: "", originalLanguage: "en", posterUrl: null, imdbId: null }, defaultMovieQualityPolicy);
+    overview: "", originalLanguage: "en", posterUrl: null, imdbId: null }, defaultVideoQualityPolicy);
   const tv = repo.tv.request(user.id, { key: "tvdb:1", tvdbId: 1, tmdbId: null, title: "TV", aliases: [], year: 2026,
     anime: false, source: "fixture", relations: [], episodes: [{ key: "tvdb:10", title: "Episode", airDate: null,
       runtimeMinutes: null, numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: null, source: "fixture" }] }] }, {}, ["tvdb:10"]);

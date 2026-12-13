@@ -1,13 +1,13 @@
 import { describe, expect, test } from "bun:test";
 
-import { inferLanguageFromReleaseTitles, normalizeManifestationLanguageCode } from "../../src/library/language";
+import { inferLanguageFromReleaseTitles, normalizeLanguageCode } from "@podible/policy/language";
 
 describe("manifestation language inference", () => {
   test("normalizes common release language tags", () => {
-    expect(normalizeManifestationLanguageCode("ENG")).toBe("en");
-    expect(normalizeManifestationLanguageCode("spa")).toBe("es");
-    expect(normalizeManifestationLanguageCode("pt-BR")).toBe("pt");
-    expect(normalizeManifestationLanguageCode("unknown")).toBe(null);
+    expect(normalizeLanguageCode("ENG")).toBe("en");
+    expect(normalizeLanguageCode("spa")).toBe("es");
+    expect(normalizeLanguageCode("pt-BR")).toBe("pt");
+    expect(normalizeLanguageCode("unknown")).toBe(null);
   });
 
   test("infers unambiguous language from bracketed release metadata", () => {

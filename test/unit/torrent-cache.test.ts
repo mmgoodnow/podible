@@ -5,7 +5,7 @@ import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { getOrFetchCachedTorrentBytes, torrentCacheKeyFor } from "../../src/library/torrent-cache";
 import { infoHashFromTorrentBytes } from "../../src/library/torrent";
-import { cachedMovieMetainfo, MetainfoHttpError } from "../../src/movies/offers";
+import { cachedReleaseMetainfo, MetainfoHttpError } from "../../src/media/offers";
 import { indexerTrafficPrometheus } from "../../src/media/indexer-traffic";
 
 const torrent = (name: string) => bencode.encode({ info: {
@@ -31,7 +31,7 @@ test("book, screen and reuse fetches share timeouts, HTTP classification and str
   const offer = { ...identity, key: "fixture", title: "Fixture", sizeBytes: 10, seeders: 1,
     infoHash: null, attributes: { guid: identity.providerGuid } };
   for (const read of [() => getOrFetchCachedTorrentBytes(repo, identity),
-    () => cachedMovieMetainfo(repo, offer, "acquisition"), () => cachedMovieMetainfo(repo, offer, "reuse")]) {
+    () => cachedReleaseMetainfo(repo, offer, "acquisition"), () => cachedReleaseMetainfo(repo, offer, "reuse")]) {
     for (const status of [403, 429, 503]) {
       globalThis.fetch = (async (_url: string, init: RequestInit) => {
         expect(init.signal).toBeInstanceOf(AbortSignal);
@@ -120,10 +120,10 @@ test("corrupt legacy metainfo is refetched rather than treated as a cache hit", 
 test("video inspection and acquisition share one fetch, then reuse the persisted bytes", async () => fixture(async (repo, calls) => {
   const offer = { ...identity, key: "fixture", title: "Fixture", sizeBytes: 10, seeders: 1,
     infoHash: infoHashFromTorrentBytes(torrent("current.mp3")), attributes: { guid: identity.providerGuid } };
-  const first = cachedMovieMetainfo(repo, offer, "inspection");
-  const second = cachedMovieMetainfo(repo, offer, "acquisition");
+  const first = cachedReleaseMetainfo(repo, offer, "inspection");
+  const second = cachedReleaseMetainfo(repo, offer, "acquisition");
   expect(await first).toEqual(await second);
-  expect(await cachedMovieMetainfo(repo, offer, "reuse")).toEqual(torrent("current.mp3"));
+  expect(await cachedReleaseMetainfo(repo, offer, "reuse")).toEqual(torrent("current.mp3"));
   expect(calls).toHaveLength(1);
   const metrics = indexerTrafficPrometheus(repo);
   expect(metrics).toContain('purpose="inspection",event="metainfo_fetch"} 1');

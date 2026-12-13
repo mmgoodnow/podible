@@ -4,7 +4,7 @@ import { defineMethod, defineRouter } from "./framework";
 import { emptyParamsSchema } from "./schemas";
 import { movieRequestViewSchema } from "../movies/contracts";
 import { movieRequestView } from "../movies/service";
-import { seerrInstance } from "../movies/seerr";
+import { seerrInstance } from "../media/seerr";
 import { dualWritePayloadSchema } from "../movies/dual-write";
 import { RpcError, type RpcContext } from "./shared";
 function queue(ctx: RpcContext, payload = {}) {

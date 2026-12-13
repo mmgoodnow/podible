@@ -9,7 +9,7 @@ import { completeDaemonRecord, type RetirementDaemon, type RetirementDaemonSnaps
 import type { PackRetirementLocator, RetirementBinding } from "../media/torrent-retirement-types";
 import { boundedStewardshipFetch, stewardshipBinding, verifyStewardshipDirectory } from "../media/torrent-stewardship";
 import { MINIMUM_SEED_SECONDS } from "../media/torrent-stewardship-types";
-import { assertMovieStorage } from "../movies/storage";
+import { assertVideoStorage } from "../media/video-storage";
 import { currentEffects } from "../runtime/execution-effects";
 import { tvPackRetirementSource, type TvPackRetirementNomination } from "./pack-retirement-nominations";
 import { PlexTvLibrary } from "./plex";
@@ -145,7 +145,7 @@ export async function verifyTvPackRetirement(repo: BooksRepo, pack: Pack, candid
   active();
   if (!await plex.verify(pack.entry, pack.files)) throw new Error("Plex no longer verifies every exact selected episode and path");
   active();
-  await assertMovieStorage(repo, pack.roots.contentRoot);
+  await assertVideoStorage(repo, pack.roots.contentRoot);
   await verifyLayout(repo, pack.displaced, pack.roots.contentRoot);
   await verifyLayout(repo, pack.replacement, pack.roots.contentRoot);
   for (const file of pack.files) {

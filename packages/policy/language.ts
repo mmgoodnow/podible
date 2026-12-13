@@ -34,7 +34,7 @@ const LANGUAGE_ALIASES = new Map<string, string>([
   ["portuguese", "pt"],
 ]);
 
-export function normalizeManifestationLanguageCode(value: string | null | undefined): string | null {
+export function normalizeLanguageCode(value: string | null | undefined): string | null {
   const normalized = value?.trim().toLowerCase().replace(/_/g, "-") ?? "";
   if (!normalized) return null;
   if (/^[a-z]{2}$/u.test(normalized)) return normalized;
@@ -51,12 +51,12 @@ export function inferLanguageFromReleaseTitles(titles: string[]): string | null 
       (match) => match[1]?.split(/[^a-z0-9-]+/u) ?? []
     );
     for (const token of bracketedTokens.filter(Boolean)) {
-      const language = normalizeManifestationLanguageCode(token);
+      const language = normalizeLanguageCode(token);
       if (language) candidates.add(language);
     }
     for (const token of lower.split(/[^a-z0-9-]+/u).filter(Boolean)) {
       if (/^[a-z]{2}$/u.test(token)) continue;
-      const language = normalizeManifestationLanguageCode(token);
+      const language = normalizeLanguageCode(token);
       if (language) candidates.add(language);
     }
   }

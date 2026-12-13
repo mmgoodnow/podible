@@ -1,0 +1,9 @@
+{
+  "name": "@podible/policy",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./language": "./language.ts",
+    "./quality": "./quality.ts"
+  }
+}

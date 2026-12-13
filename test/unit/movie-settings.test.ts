@@ -5,7 +5,7 @@ import { BooksRepo } from "../../src/repo";
 import { defaultSettings, parseSettings } from "../../src/settings";
 import { movieSettingsSchema } from "../../src/movies/settings";
 import { reconcileMovies } from "../../src/movies/maintenance";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
 
 test("stored movie settings drop retired controls without resetting the quality policy", () => {
   const settings = defaultSettings();
@@ -67,7 +67,7 @@ test("policy migration corrects untouched stock defaults but preserves customize
     const repo = new BooksRepo(db),
       settings = repo.ensureSettings();
     settings.movies.qualityPolicy = {
-      ...defaultMovieQualityPolicy,
+      ...defaultVideoQualityPolicy,
       cut: "theatrical",
       audioLanguages: ["en"],
       allowHdr: false,

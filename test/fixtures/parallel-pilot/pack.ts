@@ -9,13 +9,13 @@ import type { BooksRepo } from "../../../src/repo";
 import { inspectMetainfo } from "../../../src/media/metainfo";
 import { finalizeCanonicalDownloadFile, sealCanonicalDownload } from "../../../src/media/canonical-download";
 import { torrentLocation } from "../../../src/media/torrent-records-schema";
-import { movieProbeSchema, factsFromMovieProbe } from "../../../src/movies/probe";
+import { videoProbeSchema, factsFromVideoProbe } from "@podible/video/probe";
 import {
-  defaultMovieQualityPolicy,
-  evaluateMovieQuality,
-  movieQualityPolicySchema,
-} from "../../../src/movies/quality";
-import { assertMovieStorage, prepareMovieStorage } from "../../../src/movies/storage";
+  defaultVideoQualityPolicy,
+  evaluateVideoQuality,
+  videoQualityPolicySchema,
+} from "@podible/video/quality";
+import { assertVideoStorage, prepareVideoStorage } from "../../../src/media/video-storage";
 import { tvImportPlanSchema, validateTvImportPlan } from "../../../src/tv/agents";
 import { publishTvVersion, tvRoots } from "../../../src/tv/publication";
 import { completeTvSource, tvSourceFiles, tvSourceSchema } from "../../../src/tv/source-reuse";
@@ -49,7 +49,7 @@ export function createPackJob(repo: BooksRepo) {
   const request = repo.tv.request(
     user.id,
     entry,
-    defaultMovieQualityPolicy,
+    defaultVideoQualityPolicy,
     entry.episodes.slice(0, 8).map((e) => e.key),
   );
   const { acquisition } = repo.tv.startAcquisition(
@@ -196,7 +196,7 @@ const candidate = z.object({
   index: z.number(),
   name: z.string(),
   sizeBytes: z.number(),
-  probe: movieProbeSchema,
+  probe: videoProbeSchema,
 });
 export const packState = z.discriminatedUnion("stage", [
   z.object({ stage: z.literal("start") }),
@@ -231,10 +231,10 @@ export async function advancePack(
       throw new Error("Demand withdrawn");
   };
   active();
-  const policy = movieQualityPolicySchema.parse(JSON.parse(target.policy_json));
+  const policy = videoQualityPolicySchema.parse(JSON.parse(target.policy_json));
   const { client } = services;
   if (state.stage === "start") {
-    await prepareMovieStorage(repo, roots.contentRoot);
+    await prepareVideoStorage(repo, roots.contentRoot);
     const episodes = tv.missingEpisodes(requestId);
     const { offers } = await services.search(work);
     const { offer } = await services.decider(work).select({ entry: work, episodes, policy, offers });
@@ -244,7 +244,7 @@ export async function advancePack(
       commit: () => ({ stage: "attach", ids: episodes.map((e) => e.id), revision: target.revision, encoded }),
     };
   }
-  await assertMovieStorage(repo, roots.contentRoot);
+  await assertVideoStorage(repo, roots.contentRoot);
   const { ids, revision } = state;
   const episodes = ids.map((id) => tv.episode(id, work.id)!);
   if (state.stage === "publish") {
@@ -286,7 +286,7 @@ export async function advancePack(
         offerKey: "season",
         metadata,
         metainfo,
-        checkStorage: () => assertMovieStorage(repo, roots.contentRoot),
+        checkStorage: () => assertVideoStorage(repo, roots.contentRoot),
         currentMetainfo: () => metainfo,
         recordPick: () => {},
         assertActive: active,
@@ -363,7 +363,7 @@ export async function advancePack(
     tvContentFileSchema,
     async (mapping) => {
       const file = files.find((f) => f.index === mapping.fileIndex)!;
-      if (evaluateMovieQuality(policy, factsFromMovieProbe(file.probe, mapping.facts)).eligibility !== "eligible")
+      if (evaluateVideoQuality(policy, factsFromVideoProbe(file.probe, mapping.facts)).eligibility !== "eligible")
         throw new Error("Rejected episode quality");
       const selected = prepared.files.find((f) => f.index === file.index)!;
       const result = await finalizeCanonicalDownloadFile(

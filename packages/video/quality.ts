@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { assessCompatibleUpgrade } from "../media/quality-decision";
-import { normalizeManifestationLanguageCode } from "../library/language";
+import { assessCompatibleUpgrade } from "@podible/policy/quality";
+import { normalizeLanguageCode } from "@podible/policy/language";
 
 const sourceSchema = z.enum(["web", "bluray", "hdtv", "dvd", "cam"]);
 const languageNames = new Intl.DisplayNames(["en"], {
@@ -10,7 +10,7 @@ const languageNames = new Intl.DisplayNames(["en"], {
 function languageCode(value: string): string | null {
   try {
     const code = new Intl.Locale(
-      normalizeManifestationLanguageCode(value) ?? value,
+      normalizeLanguageCode(value) ?? value,
     ).language;
     return ["und", "mul", "zxx"].includes(code) || !languageNames.of(code)
       ? null
@@ -19,7 +19,7 @@ function languageCode(value: string): string | null {
     return null;
   }
 }
-export const movieQualityPolicySchema = z
+export const videoQualityPolicySchema = z
   .object({
     tiers: z
       .array(
@@ -44,8 +44,8 @@ export const movieQualityPolicySchema = z
     preferProper: z.boolean().default(true),
   })
   .strict();
-export type MovieQualityPolicy = z.infer<typeof movieQualityPolicySchema>;
-export const defaultMovieQualityPolicy: MovieQualityPolicy = {
+export type VideoQualityPolicy = z.infer<typeof videoQualityPolicySchema>;
+export const defaultVideoQualityPolicy: VideoQualityPolicy = {
   tiers: [
     { source: "hdtv", resolution: 720 },
     { source: "web", resolution: 720 },
@@ -61,7 +61,7 @@ export const defaultMovieQualityPolicy: MovieQualityPolicy = {
   minimumPreferenceGain: 10,
   preferProper: true,
 };
-export const movieFactsSchema = z
+export const videoFactsSchema = z
   .object({
     identityVerified: z.boolean(),
     cut: z.string().nullable(),
@@ -74,7 +74,7 @@ export const movieFactsSchema = z
     proper: z.boolean().nullable(),
   })
   .strict();
-export type MovieFacts = z.infer<typeof movieFactsSchema>;
+export type VideoFacts = z.infer<typeof videoFactsSchema>;
 export type QualityEvaluation = {
   eligibility: "eligible" | "ineligible" | "needs-verification";
   tier: number | null;
@@ -84,12 +84,12 @@ export type QualityEvaluation = {
 };
 
 /** Ordered tiers are policy, not a weighted sum that could override a hard constraint. */
-export function evaluateMovieQuality(
-  rawPolicy: MovieQualityPolicy,
-  rawFacts: MovieFacts,
+export function evaluateVideoQuality(
+  rawPolicy: VideoQualityPolicy,
+  rawFacts: VideoFacts,
 ): QualityEvaluation {
-  const policy = movieQualityPolicySchema.parse(rawPolicy);
-  const facts = movieFactsSchema.parse(rawFacts);
+  const policy = videoQualityPolicySchema.parse(rawPolicy);
+  const facts = videoFactsSchema.parse(rawFacts);
   const rejected: string[] = [];
   const missing: string[] = [];
   if (!facts.identityVerified) missing.push("movie identity is not verified");
@@ -173,13 +173,13 @@ export function evaluateMovieQuality(
   };
 }
 
-export function assessMovieUpgrade(
-  policy: MovieQualityPolicy,
-  current: MovieFacts,
-  candidate: MovieFacts,
+export function assessVideoUpgrade(
+  policy: VideoQualityPolicy,
+  current: VideoFacts,
+  candidate: VideoFacts,
 ) {
-  const from = evaluateMovieQuality(policy, current);
-  const to = evaluateMovieQuality(policy, candidate);
+  const from = evaluateVideoQuality(policy, current);
+  const to = evaluateVideoQuality(policy, candidate);
   const tierGain = to.tier !== null && from.tier !== null ? to.tier - from.tier : 0;
   const preferenceGain = to.preferenceScore - from.preferenceScore;
   const { upgrade } = assessCompatibleUpgrade({

@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { movieFactsSchema, movieQualityPolicySchema } from "../movies/quality";
-import { movieProbeSchema } from "../movies/probe";
+import { videoFactsSchema, videoQualityPolicySchema } from "@podible/video/quality";
+import { videoProbeSchema } from "@podible/video/probe";
 import { tvCatalogEntrySchema, tvCatalogEpisodeSchema, tvNumberingSchema } from "./types";
 
 const id = z.number().int().positive();
@@ -25,7 +25,7 @@ export const tvShadowInputSchema = z.object({
   observation: tvShadowObservationSchema,
   entry: tvCatalogEntrySchema.extend({ id, episodes: z.array(episodeSchema) }),
   episodeIds: z.array(id).min(1),
-  policy: movieQualityPolicySchema,
+  policy: videoQualityPolicySchema,
   files: z.array(z.object({
     path: z.string(), name: z.string(), sizeBytes: z.number().int().nonnegative(),
     mtimeMs: z.number(), ctimeMs: z.number(), device: z.number(), inode: z.number(),
@@ -52,10 +52,10 @@ export const tvShadowResultSchema = z.object({
   reason: z.string().max(4000),
   files: z.array(z.object({
     index: z.number().int().nonnegative(), name: z.string(), episodeIds: z.array(id).min(1),
-    reason: z.string(), facts: movieFactsSchema, quality: tvShadowQualitySchema,
+    reason: z.string(), facts: videoFactsSchema, quality: tvShadowQualitySchema,
   })),
   unmappedEpisodeIds: z.array(id),
-  probes: z.array(z.object({ index: z.number().int().nonnegative(), name: z.string(), probe: movieProbeSchema })),
+  probes: z.array(z.object({ index: z.number().int().nonnegative(), name: z.string(), probe: videoProbeSchema })),
   probeErrors: z.array(z.object({ name: z.string(), message: z.string() })),
   model: z.string(),
   evaluatedAt: z.string().datetime({ offset: true }),

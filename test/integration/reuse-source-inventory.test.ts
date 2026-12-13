@@ -8,7 +8,7 @@ import bencode from "bencode";
 import { SQLiteStorage } from "reflow-ts/sqlite-bun";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { prepareMovieStorage } from "../../src/movies/storage";
+import { prepareVideoStorage } from "../../src/media/video-storage";
 import { crossSeedPlan } from "../../src/media/cross-seed";
 import { crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 import { prepareCanonicalDownload, sealCanonicalDownload, finalizeCanonicalDownloadFile } from "../../src/media/canonical-download";
@@ -32,7 +32,7 @@ async function fixture(options: { sealed?: boolean; published?: boolean; journal
   const requested = repo.tv.request(user.id, entry, settings.movies.qualityPolicy, entry.episodes.map(ep => ep.key));
   const acquisition = repo.tv.startAcquisition(requested.targetId, "initial", () => repo.createJob({ type: "tv_acquire" }).id, requested.requestId).acquisition;
   const contentRoot = path.join(root, "objects"), downloadRoot = path.join(root, "downloads"), sourceRoot = path.join(downloadRoot, "pack");
-  await prepareMovieStorage(repo, contentRoot); await fs.mkdir(sourceRoot, { recursive: true });
+  await prepareVideoStorage(repo, contentRoot); await fs.mkdir(sourceRoot, { recursive: true });
   const payloads = [Buffer.from("AAAA"), Buffer.from("BBBBB"), Buffer.from("CCCCCC")];
   const data = Buffer.concat(payloads), pieces: Buffer[] = [];
   for (let i = 0; i < data.length; i += 4) pieces.push(createHash("sha1").update(data.subarray(i, i + 4)).digest());

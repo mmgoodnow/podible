@@ -1,10 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { ProwlarrDiscovery } from "../../src/media/prowlarr";
-import {
-  DiscoveredMovieIndexers,
-  MovieIndexerError,
-  MovieIndexers,
-} from "../../src/movies/offers";
+import { DiscoveredMovieIndexers, MovieIndexers } from "../../src/movies/indexers";
+import { ReleaseIndexerError } from "../../src/media/offers";
 import { fixtureMovie } from "../fixtures/movie-services";
 
 const settings = {
@@ -156,7 +153,7 @@ test("all deferred providers, discovery outages and discovery health failures ar
     },
   );
   await expect(movies.search(fixtureMovie)).rejects.toBeInstanceOf(
-    MovieIndexerError,
+    ReleaseIndexerError,
   );
   expect(searches).toBe(0);
   for (const endpoint of ["indexer", "indexerstatus"]) {

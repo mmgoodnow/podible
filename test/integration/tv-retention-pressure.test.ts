@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { prepareMovieStorage } from "../../src/movies/storage";
+import { prepareVideoStorage } from "../../src/media/video-storage";
 import { TvRetentionService } from "../../src/media/tv-retention";
 import { runTvRetentionPressure } from "../../src/media/tv-retention-pressure";
 import type { TvRetentionAudit } from "../../src/media/tv-retention-types";
@@ -17,7 +17,7 @@ async function fixture() {
   const db = new Database(":memory:"); runMigrations(db);
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.tv.managedRoot = root; settings.tv.plexViewPath = "/fixture/tv"; settings.tv.plexSectionId = "3";
-  repo.updateSettings(settings); await prepareMovieStorage(repo, path.join(root, "objects"));
+  repo.updateSettings(settings); await prepareVideoStorage(repo, path.join(root, "objects"));
   const user = repo.upsertUser({ provider: "local", providerUserId: "pressure", username: "pressure", isAdmin: true });
   for (let number = 1; number <= 4; number++) {
     const requested = repo.tv.request(user.id, { key: `tvdb:${number}`, title: `Season ${number}`, tvdbId: number, tmdbId: number,

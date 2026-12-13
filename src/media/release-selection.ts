@@ -1,7 +1,7 @@
 import { resolveReleaseIndexes } from "./acquisition";
 import { tool } from "@openai/agents";
 import { z } from "zod";
-import type { MovieOffer } from "../movies/offers";
+import type { ReleaseOffer } from "../media/offers";
 import { modelEvidenceText } from "../library/decisions";
 
 const indexesSchema = z.array(z.number().int().nonnegative().safe()).max(2000);
@@ -12,13 +12,13 @@ Before using tracker coverage, call assessCrossSeedability with all known group 
 Use tracker coverage only to break ties among viable releases with equal quality and episode coverage, never to justify an equal-quality upgrade. Prefer proper/repack among otherwise comparable releases. Within a group, prefer a lower known downloadVolumeFactor (0 = freeleech) at equal viability; unknown isn't freeleech and a dead source doesn't win.
 Set matchingIndexes to all other known copies in the chosen group, including distinct ones on the same tracker, or [] for no group/index:null. Don't search just to boost tracker count.`;
 
-function knownIndexes(offers: readonly MovieOffer[], indexes: readonly number[]) {
+function knownIndexes(offers: readonly ReleaseOffer[], indexes: readonly number[]) {
   const parsed = indexesSchema.parse(indexes);
   return resolveReleaseIndexes(offers, parsed);
 }
 
-export function matchingSelectionOffers(offers: readonly MovieOffer[], selectedIndex: number | null,
-  matchingIndexes: readonly number[]): MovieOffer[] {
+export function matchingSelectionOffers(offers: readonly ReleaseOffer[], selectedIndex: number | null,
+  matchingIndexes: readonly number[]): ReleaseOffer[] {
   const indexes = knownIndexes(offers, matchingIndexes);
   if (selectedIndex === null) {
     if (indexes.length) throw new Error("Matching releases require a selected release");
@@ -38,7 +38,7 @@ export function normalizedProviderName(provider: string): string {
 }
 
 /** Only recognized scalar Torznab attributes enter model evidence; never spread raw metadata. */
-export function releaseDownloadVolumeFactor(offer: MovieOffer): number | null {
+export function releaseDownloadVolumeFactor(offer: ReleaseOffer): number | null {
   const raw = offer.attributes.attr;
   const attributes = Array.isArray(raw) ? raw : raw ? [raw] : [];
   const factors: number[] = [];
@@ -61,7 +61,7 @@ export function releaseDownloadVolumeFactor(offer: MovieOffer): number | null {
   return factors.length && factors.every(factor => factor === factors[0]) ? factors[0]! : null;
 }
 
-export function assessReleaseCrossSeedability(offers: readonly MovieOffer[], indexes: readonly number[]) {
+export function assessReleaseCrossSeedability(offers: readonly ReleaseOffer[], indexes: readonly number[]) {
   const group = knownIndexes(offers, indexes).map((offer, i) => ({ index: indexes[i]!, offer }));
   const providers = group.map(({ offer }) => normalizedProviderName(offer.provider)).filter(Boolean);
   const sizes = group.flatMap(({ offer }) => Number.isSafeInteger(offer.sizeBytes) && offer.sizeBytes! >= 0 ? [offer.sizeBytes!] : []);
@@ -78,7 +78,7 @@ export function assessReleaseCrossSeedability(offers: readonly MovieOffer[], ind
   };
 }
 
-export function createCrossSeedabilityTool(offers: () => readonly MovieOffer[], maximumIndexes = 2000) {
+export function createCrossSeedabilityTool(offers: () => readonly ReleaseOffer[], maximumIndexes = 2000) {
   return tool({
     name: "assessCrossSeedability",
     description: "Assess a proposed semantic same-release group using distinct tracker names and safe size/hash/download-volume diagnostics. No network requests or downloads.",

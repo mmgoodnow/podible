@@ -9,7 +9,7 @@ import { runMigrations } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { initializeManagedContent } from "../../src/media/library-view";
 import { publishMovieVersion } from "../../src/movies/publication";
-import { defaultMovieQualityPolicy as policy } from "../../src/movies/quality";
+import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { BooksRepo } from "../../src/repo";
 import { deliverNextNotification } from "../../src/notifications/delivery";
 import type { NotificationFetch } from "../../src/notify";

@@ -11,11 +11,11 @@ import os from "node:os";
 import { createFixtureMovieServices } from "./movie-services";
 import { createJobExecutionRuntime } from "../../src/worker/execution";
 import { fixtureMovie } from "./movie-services";
-import { seerrInstance } from "../../src/movies/seerr";
+import { seerrInstance } from "../../src/media/seerr";
 import { tvSeerrFeedKey, tvSeerrMappingKey } from "../../src/tv/sync";
 import { observedFiles } from "../../src/media/observed-files";
-import { factsFromMovieProbe } from "../../src/movies/probe";
-import { evaluateMovieQuality } from "../../src/movies/quality";
+import { factsFromVideoProbe } from "@podible/video/probe";
+import { evaluateVideoQuality } from "@podible/video/quality";
 import type { TvCatalogEntry } from "../../src/tv/types";
 import { queueTvAcquisition } from "../../src/tv/acquisition";
 import { tvShadowInputSchema } from "../../src/tv/shadow-types";
@@ -194,7 +194,7 @@ if (process.env.TV_FIXTURE) {
     { codec_type: "video", codec_name: "h264", width: 1920, height: 1080, color_transfer: "bt709" },
     { codec_type: "audio", tags: { language: "jpn" } },
   ] };
-  const facts = factsFromMovieProbe(probe, { identityVerified: true, source: "web", cut: null, proper: null });
+  const facts = factsFromVideoProbe(probe, { identityVerified: true, source: "web", cut: null, proper: null });
   const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{
     id: "tv-browser-content", relativePath: "files/tv-browser-native.mkv", sizeBytes: 10, probe, episodeIds: [native.episodeIds[0]!],
   }]);
@@ -217,7 +217,7 @@ if (process.env.TV_FIXTURE) {
   repo.tvShadow.attachJob(captured.caseId, auditJob.id);
   repo.tvShadow.finish(captured.caseId, auditJob.id, { decision: "import", reason: "Fixture independent episode and probe evidence agrees",
     files: [{ index: 0, name: "tv-audit.mkv", episodeIds: [native.episodeIds[1]!], facts,
-      quality: evaluateMovieQuality(settings.movies.qualityPolicy, facts), reason: "Exact provider episode maps to the observed file" }],
+      quality: evaluateVideoQuality(settings.movies.qualityPolicy, facts), reason: "Exact provider episode maps to the observed file" }],
     unmappedEpisodeIds: [], probes: [{ index: 0, name: "tv-audit.mkv", probe }], probeErrors: [], model: "fixture", evaluatedAt: now });
 }
 const fixture = createFixtureMovieServices(root);

@@ -6,8 +6,8 @@ import path from "node:path";
 import os from "node:os";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { defaultMovieQualityPolicy } from "../../src/movies/quality";
-import { prepareMovieStorage } from "../../src/movies/storage";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
+import { prepareVideoStorage } from "../../src/media/video-storage";
 import { reconcileMovieView } from "../../src/movies/publication";
 import {
   RetentionService, allowRecovery, ensurePresentIntent,
@@ -38,8 +38,8 @@ async function fixture({ untracked = false }: { untracked?: boolean } = {}) {
   settings.movies.plexViewPath = "/server/movies";
   repo.updateSettings(settings);
   const contentRoot = path.join(settings.movies.managedRoot, "objects");
-  await prepareMovieStorage(repo, contentRoot);
-  const requested = repo.movies.request(user.id, movie, defaultMovieQualityPolicy);
+  await prepareVideoStorage(repo, contentRoot);
+  const requested = repo.movies.request(user.id, movie, defaultVideoQualityPolicy);
   if (untracked) {
     // Simulate pre-retention data only in legacy fixtures, never in application behavior.
     db.query("DELETE FROM retention_events WHERE namespace='movie-target' AND resource_id=?").run(String(requested.targetId));
@@ -121,13 +121,13 @@ describe("retention service owned presence and intent", () => {
     expect(absent.desiredRecovery.action).toBe("none");
     expect(f.repo.retention.get(f.key)).toMatchObject({ desiredPresence: "evicted", actualPresence: "unknown", revision: 2 });
     // Only the explicit native request restores intent; earlier audit reads do not replay it.
-    f.repo.movies.request(f.user.id, movie, defaultMovieQualityPolicy);
+    f.repo.movies.request(f.user.id, movie, defaultVideoQualityPolicy);
     const requested = await f.service().audit(f.key);
     expect(requested.displayState).toBe("missing");
     expect(requested.desiredRecovery.action).toBe("recover");
     expect(allowRecovery(f.repo, f.key)).toBe(true);
     expect(f.repo.retention.events(f.key).map((event) => event.action)).toEqual(["requested", "evicted", "requested"]);
-    f.repo.movies.request(f.user.id, movie, defaultMovieQualityPolicy);
+    f.repo.movies.request(f.user.id, movie, defaultVideoQualityPolicy);
     expect(f.repo.retention.get(f.key)!.revision).toBe(3);
   });
 
@@ -241,7 +241,7 @@ describe("retention service conservative storage evidence", () => {
 
   test("another target and a real published view remain references even with one inode link", async () => {
     await using f = await fixture();
-    const second = f.repo.movies.request(f.user.id, movie, { ...defaultMovieQualityPolicy, cut: "extended" });
+    const second = f.repo.movies.request(f.user.id, movie, { ...defaultVideoQualityPolicy, cut: "extended" });
     f.repo.movies.selectVersion(second.targetId, f.versionId, 0);
     expect((await f.service().audit(f.key)).files[0]).toMatchObject({ references: "shared", verifiedReclaimableBytes: null });
     f.db.query("UPDATE movie_targets SET active_version_id=NULL WHERE id=?").run(second.targetId);
@@ -454,7 +454,7 @@ describe("retention administrator router", () => {
 
   test("reading with absent settings never creates defaults, and pagination is bounded", async () => {
     await using f = await fixture();
-    f.repo.movies.request(f.user.id, { ...movie, tmdbId: 43, title: "Other Movie" }, defaultMovieQualityPolicy);
+    f.repo.movies.request(f.user.id, { ...movie, tmdbId: 43, title: "Other Movie" }, defaultVideoQualityPolicy);
     const first = await f.service().status({ limit: 1 });
     expect(first.nextAfterTargetId).toBe(f.requested.targetId);
     const second = await f.service().status({ limit: 1, afterTargetId: first.nextAfterTargetId! });

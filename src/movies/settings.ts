@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { defaultMovieQualityPolicy, movieQualityPolicySchema } from "./quality";
+import { defaultVideoQualityPolicy, videoQualityPolicySchema } from "@podible/video/quality";
 import { seerrSettingsSchema } from "./seerr";
 
 export const movieShadowSettingsSchema = z
@@ -40,7 +40,7 @@ export const movieSettingsSchema = z
       .safe()
       .nullable()
       .default(null),
-    qualityPolicy: movieQualityPolicySchema.default(defaultMovieQualityPolicy),
+    qualityPolicy: videoQualityPolicySchema.default(defaultVideoQualityPolicy),
   })
   .strict();
 export type MovieSettings = z.infer<typeof movieSettingsSchema>;
