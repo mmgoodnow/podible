@@ -155,7 +155,7 @@ export const bookWebRouter = defineRouter({
           durationMs: edition.duration_ms,
           sizeBytes: edition.total_size,
           preferredScore: edition.preferred_score,
-          analysis: analysisSummary(ctx.repo.getChapterAnalysis(edition.id)),
+          analysis: analysisSummary(ctx.repo.chapters.analysis(edition.id)),
           containers: ctx.repo.listAssetsByManifestation(edition.id).map((asset) => {
             const release = asset.source_release_id ? ctx.repo.getRelease(asset.source_release_id) : null;
             return {

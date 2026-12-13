@@ -1225,7 +1225,7 @@ async function persistTranscriptArtifact(manifestationId: number, fingerprint: s
 }
 
 export function hasStoredManifestationTranscriptPayload(repo: BooksRepo, manifestationId: number): boolean {
-  const row = repo.getManifestationTranscript(manifestationId);
+  const row = repo.chapters.transcript(manifestationId);
   return Boolean(row && row.status === "succeeded" && row.transcript_path);
 }
 
@@ -1233,7 +1233,7 @@ export async function loadStoredManifestationTranscriptPayload(
   repo: BooksRepo,
   manifestationId: number
 ): Promise<StoredTranscriptPayload | null> {
-  const row = repo.getManifestationTranscript(manifestationId);
+  const row = repo.chapters.transcript(manifestationId);
   if (!row || row.status !== "succeeded" || !row.transcript_path) return null;
   const file = Bun.file(row.transcript_path);
   if (!(await file.exists())) return null;
@@ -1498,7 +1498,7 @@ async function queueChapterAnalysisForManifestationRow(repo: BooksRepo, bookId: 
  * without manual intervention.
  */
 export async function queuePendingCurationJobs(repo: BooksRepo): Promise<number> {
-  const bookIds = repo.listBookIdsNeedingCuration();
+  const bookIds = repo.chapters.booksNeedingCuration();
   for (const bookId of bookIds) {
     await queueChapterAnalysisForBook(repo, bookId);
   }
@@ -1546,7 +1546,7 @@ async function buildTranscriptStatus(
 
   const manifestationId = audioAssets[0]!.manifestation_id!;
   const existingJob = repo.findQueuedOrRunningJobByManifestation("chapter_analysis", manifestationId);
-  const analysisRow = repo.getChapterAnalysis(manifestationId);
+  const analysisRow = repo.chapters.analysis(manifestationId);
 
   // Compute the live combined fingerprint (one stat() per file, all containers in parallel).
   const containers = audioAssets.map((asset) => ({ asset, files: repo.getAssetFiles(asset.id) }));
@@ -1581,7 +1581,7 @@ async function buildTranscriptStatus(
   // Surface any error message for display (only needed when failed).
   const error =
     status === "failed"
-      ? (analysisRow?.error ?? repo.getManifestationTranscript(manifestationId)?.error ?? null)
+      ? (analysisRow?.error ?? repo.chapters.transcript(manifestationId)?.error ?? null)
       : null;
 
   return {
@@ -1819,7 +1819,7 @@ export async function processChapterAnalysisJob(
   // Compute the combined manifestation fingerprint.
   const initial = await durableStep(ctx, "chapter:input", async () => {
     const fingerprint = await computeManifestationFingerprint(audioContainers);
-    const row = ctx.repo.getManifestationTranscript(manifestationId);
+    const row = ctx.repo.chapters.transcript(manifestationId);
     const cached = row?.status === "succeeded" && row.fingerprint === fingerprint && row.transcript_path
       ? await loadStoredManifestationTranscriptPayload(ctx.repo, manifestationId) : null;
     return { fingerprint, cachedPath: cached ? row!.transcript_path : null };
@@ -1838,9 +1838,9 @@ export async function processChapterAnalysisJob(
     return "done";
   }
 
-  const existingAnalysisRow = ctx.repo.getChapterAnalysis(manifestationId);
+  const existingAnalysisRow = ctx.repo.chapters.analysis(manifestationId);
   if (!existingAnalysisRow) {
-    ctx.repo.upsertChapterAnalysis({
+    ctx.repo.chapters.saveAnalysis({
       manifestationId,
       status: "pending",
       source: CHAPTER_ANALYSIS_SOURCE,
@@ -1873,8 +1873,8 @@ export async function processChapterAnalysisJob(
       // Transcribe each container sequentially, collect per-asset payloads,
       // then combine and persist a single manifestation-level transcript.
       await durableStep(ctx, "chapter:transcript-pending", () => {
-        if (ctx.repo.getManifestationTranscript(manifestationId)?.status === "succeeded") return;
-        ctx.repo.upsertManifestationTranscript({
+        if (ctx.repo.chapters.transcript(manifestationId)?.status === "succeeded") return;
+        ctx.repo.chapters.saveTranscript({
           manifestationId,
           status: "pending",
           source: CHAPTER_ANALYSIS_SOURCE,
@@ -1913,7 +1913,7 @@ export async function processChapterAnalysisJob(
         ctx.execution?.assertActive();
         const newTranscriptPath = await persistTranscriptArtifact(manifestationId, combinedFingerprint, transcriptJson);
         ctx.execution?.assertActive();
-        ctx.repo.upsertManifestationTranscript({
+        ctx.repo.chapters.saveTranscript({
           manifestationId,
           status: "succeeded",
           source: CHAPTER_ANALYSIS_SOURCE,
@@ -1942,7 +1942,7 @@ export async function processChapterAnalysisJob(
 
     await durableStep(ctx, "chapter:publish-analysis", () => {
       ctx.execution?.assertActive();
-      ctx.repo.upsertChapterAnalysis({
+      ctx.repo.chapters.saveAnalysis({
         manifestationId,
         status: "succeeded",
         source: CHAPTER_ANALYSIS_SOURCE,
@@ -1972,9 +1972,9 @@ export async function processChapterAnalysisJob(
     rethrowChapterExecutionError(ctx, error);
     const message = (error as Error).message;
     // Mark the manifestation transcript as failed if it was in progress.
-    const currentTranscript = ctx.repo.getManifestationTranscript(manifestationId);
+    const currentTranscript = ctx.repo.chapters.transcript(manifestationId);
     if (!currentTranscript || currentTranscript.status !== "succeeded") {
-      ctx.repo.upsertManifestationTranscript({
+      ctx.repo.chapters.saveTranscript({
         manifestationId,
         status: "failed",
         source: CHAPTER_ANALYSIS_SOURCE,
@@ -1984,9 +1984,9 @@ export async function processChapterAnalysisJob(
         error: message,
       });
     }
-    const currentAnalysis = ctx.repo.getChapterAnalysis(manifestationId);
+    const currentAnalysis = ctx.repo.chapters.analysis(manifestationId);
     if (!currentAnalysis || currentAnalysis.status !== "succeeded") {
-      ctx.repo.upsertChapterAnalysis({
+      ctx.repo.chapters.saveAnalysis({
         manifestationId,
         status: "failed",
         source: CHAPTER_ANALYSIS_SOURCE,

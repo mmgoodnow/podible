@@ -346,7 +346,7 @@ test("manifestation diagnostics preserve the admin tree and bound curation debug
     };
     const client = appRouter.createCaller(context);
     const manifestation = data.manifestations[1]!;
-    data.repo.upsertChapterAnalysis({
+    data.repo.chapters.saveAnalysis({
       manifestationId: manifestation.id, status: "succeeded", source: "fixture", algorithmVersion: "fixture",
       fingerprint: "fixture", resolvedBoundaryCount: 2, totalBoundaryCount: 3,
       debugJson: JSON.stringify({

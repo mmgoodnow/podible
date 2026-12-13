@@ -99,7 +99,7 @@ test("real Reflow resumes parallel chapter chunks across file-backed runtime res
     expect(calls.filter((index) => index === 0)).toHaveLength(1);
     expect(calls.filter((index) => index === 1)).toHaveLength(2);
     expect(checkpoints.filter((name) => name.includes(`chapter:asset:${asset.id}:chunk:0`))).toHaveLength(1);
-    expect(repo.getChapterAnalysis(manifestation.id)?.status).toBe("succeeded");
+    expect(repo.chapters.analysis(manifestation.id)?.status).toBe("succeeded");
     const transcript = await loadStoredManifestationTranscriptPayload(repo, manifestation.id);
     expect(transcript?.text).toContain("chunk-0");
     expect(transcript?.text).toContain("chunk-1");

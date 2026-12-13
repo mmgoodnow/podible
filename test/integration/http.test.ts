@@ -391,7 +391,7 @@ describe("podible http", () => {
     });
     const transcriptPath = path.join(isolatedDataDir, "dune-transcript.json");
     await writeFile(transcriptPath, JSON.stringify({ text: "Fear is the mind-killer", words: [] }));
-    repo.upsertManifestationTranscript({
+    repo.chapters.saveTranscript({
       manifestationId: standardManifestation.id,
       status: "succeeded",
       source: "whisper_transcript",
@@ -2232,7 +2232,7 @@ describe("podible http", () => {
         ],
       })
     );
-    repo.upsertManifestationTranscript({
+    repo.chapters.saveTranscript({
       manifestationId: manifestation.id,
       status: "succeeded",
       source: "full_transcript_epub",
@@ -2331,7 +2331,7 @@ describe("podible http", () => {
         ],
       })
     );
-    repo.upsertManifestationTranscript({
+    repo.chapters.saveTranscript({
       manifestationId: manifestation.id,
       status: "succeeded",
       source: "whisper_transcript",
@@ -2408,7 +2408,7 @@ describe("podible http", () => {
         ],
       })
     );
-    repo.upsertManifestationTranscript({
+    repo.chapters.saveTranscript({
       manifestationId: manifestation.id,
       status: "succeeded",
       source: "full_transcript_epub",
@@ -2428,7 +2428,7 @@ describe("podible http", () => {
     expect(response.headers.get("content-encoding")).toBeNull();
     const payload = (await response.json()) as any;
     expect(payload.text).toBe("fear is the mind killer");
-    expect(repo.getManifestationTranscript(manifestation.id)?.transcript_path).toBeTruthy();
+    expect(repo.chapters.transcript(manifestation.id)?.transcript_path).toBeTruthy();
 
     db.close();
   });

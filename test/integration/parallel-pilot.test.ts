@@ -117,9 +117,9 @@ async function run(engine: Engine, fault: Fault, changeMember = false) {
         return;
       }
     } else {
-      expect(repo.getChapterAnalysis(manifestationId)?.status).not.toBe("succeeded");
+      expect(repo.chapters.analysis(manifestationId)?.status).not.toBe("succeeded");
       expect(before.filter((e) => e.startsWith("judge:"))).toHaveLength(fault === "curation" ? 2 : 0);
-      expect(repo.getManifestationTranscript(manifestationId)?.status === "succeeded").toBe(fault === "curation");
+      expect(repo.chapters.transcript(manifestationId)?.status === "succeeded").toBe(fault === "curation");
     }
     // Exclude downtime from the measurement. Waiting longer than the 450 ms
     // lease separates restart work from waiting for a dead worker's claim.
@@ -152,7 +152,7 @@ async function run(engine: Engine, fault: Fault, changeMember = false) {
     } else {
       const transcript = await loadStoredManifestationTranscriptPayload(repo, manifestationId);
       expect(transcript?.words.map((word) => word.token)).toEqual(Array.from({ length: 6 }, (_, i) => "word" + i));
-      const analysis = repo.getChapterAnalysis(manifestationId)!;
+      const analysis = repo.chapters.analysis(manifestationId)!;
       expect(analysis.status).toBe("succeeded");
       expect(JSON.parse(analysis.chapters_json!)).toEqual(
         Array.from({ length: 4 }, (_, i) => ({ title: "Chapter " + (i + 1), startTime: i * 900 })),

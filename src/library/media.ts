@@ -280,7 +280,7 @@ async function buildTranscriptProposedChapterTimings(
     manifestation.duration_ms ??
     audioContainers.reduce((sum, container) => sum + containerDurationMs(container.asset, container.files), 0);
 
-  const analysis = repo.getChapterAnalysis(manifestation.id);
+  const analysis = repo.chapters.analysis(manifestation.id);
   if (!analysis?.chapters_json) return null;
   const allChapters = JSON.parse(analysis.chapters_json) as StoredCuratedChapter[];
   if (!Array.isArray(allChapters) || allChapters.length === 0) return null;

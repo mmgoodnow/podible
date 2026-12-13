@@ -152,7 +152,9 @@ test("wipe preserves job ID high-water and never reuses a surviving journal run"
     expect(f.effects).toEqual(["before-wipe"]);
 
     await f.stop();
+    f.repo.operations.enqueue("before-wipe", "dispatch-selected-copies", "enqueue", {});
     f.repo.wipeDatabase();
+    expect(f.repo.operations.get("before-wipe")).toBeNull();
     expect(f.repo.getJob(oldJob.id)).toBeNull();
     f.reopen();
     runtime = await f.start();

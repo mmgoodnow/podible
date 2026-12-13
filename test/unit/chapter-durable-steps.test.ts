@@ -92,8 +92,8 @@ describe("durable chapter pipeline", () => {
         expect(curated).toBe(1);
         const transcript = await loadStoredManifestationTranscriptPayload(repo, f.manifestation.id);
         expect(transcript?.words.map((w) => w.startMs)).toEqual([1000, 61_000]);
-        expect(repo.getManifestationTranscript(f.manifestation.id)?.status).toBe("succeeded");
-        expect(repo.getChapterAnalysis(f.manifestation.id)?.status).toBe("succeeded");
+        expect(repo.chapters.transcript(f.manifestation.id)?.status).toBe("succeeded");
+        expect(repo.chapters.analysis(f.manifestation.id)?.status).toBe("succeeded");
         const steps = reopened.query("SELECT value FROM chapter_test_steps").all() as { value: string }[];
         expect(steps.every((s) => !s.value.includes('"words":'))).toBe(true);
       } finally { reopened.close(); }
@@ -116,9 +116,9 @@ describe("durable chapter pipeline", () => {
           return { result: null, finalOutput: null, newItems: [], rawResponses: [] };
         },
       })).rejects.toThrow("stale chapter owner");
-      expect(f.repo.getChapterAnalysis(f.manifestation.id)?.status).not.toBe("succeeded");
-      expect(f.repo.getChapterAnalysis(f.manifestation.id)?.status).not.toBe("failed");
-      if (stage === "transcription") expect(f.repo.getManifestationTranscript(f.manifestation.id)?.status).not.toBe("succeeded");
+      expect(f.repo.chapters.analysis(f.manifestation.id)?.status).not.toBe("succeeded");
+      expect(f.repo.chapters.analysis(f.manifestation.id)?.status).not.toBe("failed");
+      if (stage === "transcription") expect(f.repo.chapters.transcript(f.manifestation.id)?.status).not.toBe("succeeded");
     } finally { f.db.close(); await rm(f.root, { recursive: true, force: true }); }
   });
 
@@ -147,7 +147,7 @@ describe("durable chapter pipeline", () => {
       expect(calls).toEqual([1]);
       await processChapterAnalysisJob({ ...f.ctx, execution: journal(f.db).execution }, f.job, deps);
       expect(calls).toEqual([1, 2]);
-      expect(f.repo.getChapterAnalysis(f.manifestation.id)?.status).toBe("succeeded");
+      expect(f.repo.chapters.analysis(f.manifestation.id)?.status).toBe("succeeded");
     } finally { f.db.close(); await rm(f.root, { recursive: true, force: true }); }
   });
 
@@ -158,9 +158,9 @@ describe("durable chapter pipeline", () => {
       const transcriptPath = path.join(f.root, "successful-transcript.json");
       const content = JSON.stringify({ version: 1, text: "previous success", words: [{ text: "previous", token: "previous", startMs: 100, endMs: 200 }] });
       await writeFile(transcriptPath, content);
-      f.repo.upsertManifestationTranscript({ manifestationId: f.manifestation.id, status: "succeeded", source: "whisper_transcript",
+      f.repo.chapters.saveTranscript({ manifestationId: f.manifestation.id, status: "succeeded", source: "whisper_transcript",
         algorithmVersion: "existing", fingerprint: "older-audio-fingerprint", transcriptPath, error: null });
-      const before = f.repo.getManifestationTranscript(f.manifestation.id);
+      const before = f.repo.chapters.transcript(f.manifestation.id);
       await expect(processChapterAnalysisJob({ ...f.ctx, execution: owner.execution }, f.job, {
         loadEpubEntries: async () => [],
         extractChunkClip: async () => path.join(f.root, "clip.mp3"),
@@ -169,7 +169,7 @@ describe("durable chapter pipeline", () => {
           throw new Error("replacement failed");
         },
       })).rejects.toThrow(outcome === "cancelled" ? "stale chapter owner" : "replacement failed");
-      expect(f.repo.getManifestationTranscript(f.manifestation.id)).toEqual(before);
+      expect(f.repo.chapters.transcript(f.manifestation.id)).toEqual(before);
       expect(await Bun.file(transcriptPath).text()).toBe(content);
     } finally { f.db.close(); await rm(f.root, { recursive: true, force: true }); }
   });

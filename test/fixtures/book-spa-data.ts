@@ -105,7 +105,7 @@ export async function createBookSpaData() {
         },
       ],
     });
-    repo.upsertChapterAnalysis({
+    repo.chapters.saveAnalysis({
       manifestationId: manifestation.id,
       status: "succeeded",
       source: "fixture",

@@ -16,6 +16,7 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 | 15, 31 | Existing worker | job-types.ts controls concurrency, resources, completion events, refresh, periodic coalescing, Activity grouping and default attempt budgets. dispatcher.ts binds handlers exhaustively. Explicit per-request retry budgets still win. |
 | 10, 19-21, 29 | Partial | One narrow providerStep, one video batch policy, explicit inbox refresh on reuse retry. Tests cover durable throttling, rotating URLs and cross-version crash recovery. |
 | 36-37 | Offline tooling only | scripts/rehearse-architecture.ts and architecture-rehearsal.test.ts. No live measurements or cutover. |
+| 8-9 | Chapter storage | ChapterStore owns typed transcript and analysis writes. chapter-store.test.ts covers stale owner rejection and nested rollback. Reset clears operation retries. |
 | 16-17 | Open | Acquisition, torrent registration, chapter analysis and other jobs still run on Reflow. The two execution pilots below are experiments, not migrated jobs. |
 
 ## Offline rehearsal

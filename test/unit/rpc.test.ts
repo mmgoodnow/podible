@@ -487,7 +487,7 @@ describe("json-rpc handler", () => {
         },
       ],
     });
-    repo.upsertChapterAnalysis({
+    repo.chapters.saveAnalysis({
       manifestationId: audioManifestation.id,
       status: "succeeded",
       source: "epub_ai",
@@ -500,7 +500,7 @@ describe("json-rpc handler", () => {
       resolvedBoundaryCount: 1,
       totalBoundaryCount: 1,
     });
-    repo.upsertManifestationTranscript({
+    repo.chapters.saveTranscript({
       manifestationId: audioManifestation.id,
       status: "succeeded",
       source: "whisper",
@@ -1048,7 +1048,7 @@ describe("json-rpc handler", () => {
       const currentFingerprint = initialStatus.result.currentFingerprint;
       expect(typeof currentFingerprint).toBe("string");
 
-      repo.upsertChapterAnalysis({
+      repo.chapters.saveAnalysis({
         manifestationId: manifestation.id,
         status: "succeeded",
         source: "whisper_transcript",

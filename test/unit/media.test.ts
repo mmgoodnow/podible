@@ -391,7 +391,7 @@ describe("manifestation media", () => {
           { path: "/tmp/audio-2.mp3", size: 10, start: 20, end: 29, durationMs: 1_000_000, title: "003" },
         ],
       });
-      repo.upsertChapterAnalysis({
+      repo.chapters.saveAnalysis({
         manifestationId: audioManifestation.id,
         status: "succeeded",
         source: "test",

@@ -32,9 +32,9 @@ test("legacy books become rebuildable views without changing IDs, bytes, or paid
     const options = { apiKeyConfigured: true, manifestationId: manifestation.id };
     const before = await getBookTranscriptStatus(repo, book.id, options);
     const fingerprint = before.currentFingerprint!;
-    repo.upsertChapterAnalysis({ manifestationId: manifestation.id, status: "succeeded", source: "agent",
+    repo.chapters.saveAnalysis({ manifestationId: manifestation.id, status: "succeeded", source: "agent",
       algorithmVersion: "fixture", fingerprint, chaptersJson: JSON.stringify([{ startTime: 0, title: "Chapter 1" }]) });
-    repo.upsertManifestationTranscript({ manifestationId: manifestation.id, status: "succeeded", source: "openai",
+    repo.chapters.saveTranscript({ manifestationId: manifestation.id, status: "succeeded", source: "openai",
       algorithmVersion: "fixture", fingerprint, transcriptPath: "/existing-paid-transcript.json" });
 
     const result = await reconcileBookStorage(repo, library);
@@ -48,7 +48,7 @@ test("legacy books become rebuildable views without changing IDs, bytes, or paid
     expect(await fs.stat(file.path).then((stat) => stat.ino)).toBe(originalStat.ino);
     expect((await fs.lstat(file.path)).isSymbolicLink()).toBe(false);
     expect((await getBookTranscriptStatus(repo, book.id, options)).status).toBe("current");
-    expect(repo.getManifestationTranscript(manifestation.id)?.fingerprint).toBe(fingerprint);
+    expect(repo.chapters.transcript(manifestation.id)?.fingerprint).toBe(fingerprint);
     const firstView = bookViewEntries(repo, library)[0]!;
     expect((await fs.lstat(path.join(library, firstView.relativePath))).isSymbolicLink()).toBe(true);
 

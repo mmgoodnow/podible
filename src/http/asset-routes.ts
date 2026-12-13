@@ -76,7 +76,7 @@ export function createTranscriptsRoutes(repo: BooksRepo): Hono<HttpEnv> {
     if (!repo.getManifestationWithContainers(manifestationId)) {
       return c.json({ error: "not_found" }, 404);
     }
-    const row = repo.getManifestationTranscript(manifestationId);
+    const row = repo.chapters.transcript(manifestationId);
     if (!row || row.status !== "succeeded" || !row.transcript_path) {
       return c.json({ error: "not_found" }, 404);
     }

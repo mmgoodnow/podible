@@ -1,3 +1,4 @@
+import { ChapterStore } from "./library/chapter-store";
 import { jobPolicy } from "./job-types";
 import { OperationStore } from "./db/operations";
 import { claimAssetFiles, type AssetFileClaim } from "./media/file-inventory";
@@ -46,15 +47,11 @@ import type {
   AuthProvider,
   AuthCodeRow,
   AssetFileRow,
-  ManifestationTranscriptRow,
-  AssetTranscriptStatus,
   AssetRow,
   BookRow,
   BookSeriesMembership,
   ManifestationKind,
   ManifestationRow,
-  ChapterAnalysisRow,
-  ChapterAnalysisStatus,
   DownloadView,
   JobRow,
   JobStatus,
@@ -107,29 +104,6 @@ type CreateJobInput = {
   maxAttempts?: number;
   nextRunAt?: string | null;
   idempotencyKey?: string;
-};
-
-type UpsertChapterAnalysisInput = {
-  manifestationId: number;
-  status: ChapterAnalysisStatus;
-  source: string;
-  algorithmVersion: string;
-  fingerprint: string;
-  chaptersJson?: string | null;
-  debugJson?: string | null;
-  resolvedBoundaryCount?: number;
-  totalBoundaryCount?: number;
-  error?: string | null;
-};
-
-type UpsertManifestationTranscriptInput = {
-  manifestationId: number;
-  status: AssetTranscriptStatus;
-  source: string;
-  algorithmVersion: string;
-  fingerprint: string;
-  transcriptPath?: string | null;
-  error?: string | null;
 };
 
 type AddAssetInput = {
@@ -284,6 +258,7 @@ export class BooksRepo {
   get screenIssues() { return new ScreenIssuesRepo(this.db, this.beforeWrite); }
   get releaseInbox() { return new ReleaseInboxRepo(this.db, this.beforeWrite); }
   get bookTorrents() { return new BookTorrentsRepo(this.db, this.beforeWrite); }
+  get chapters() { return new ChapterStore(this.db, this.beforeWrite); }
   get operations() { return new OperationStore(this.db, this.beforeWrite); }
   get movieShadow() {
     return new MovieShadowRepo(this.db, this.beforeWrite, (id) => this.getJob(id));
@@ -1223,6 +1198,7 @@ export class BooksRepo {
       this.db.query("DELETE FROM manifestation_transcripts").run();
       this.db.query("DELETE FROM chapter_analysis").run();
       this.db.query("DELETE FROM torrent_cache").run();
+      this.db.query("DELETE FROM operations").run();
       this.db.query("DELETE FROM jobs").run();
       this.db.query("DELETE FROM asset_files").run();
       this.db.query("DELETE FROM assets").run();
@@ -1890,115 +1866,6 @@ export class BooksRepo {
       Record<string, unknown>
     >;
     return { columns, rows, total };
-  }
-
-  getChapterAnalysis(manifestationId: number): ChapterAnalysisRow | null {
-    assertPositiveInt(manifestationId);
-    return (
-      (this.db
-        .query("SELECT * FROM chapter_analysis WHERE manifestation_id = ?")
-        .get(manifestationId) as ChapterAnalysisRow | null) ?? null
-    );
-  }
-
-  /** Book IDs where the manifestation transcript succeeded but no chapters_json exists yet, and an epub sibling is present. */
-  listBookIdsNeedingCuration(): number[] {
-    const rows = this.db
-      .query<{ book_id: number }, []>(
-        `SELECT DISTINCT m.book_id
-         FROM manifestations m
-         LEFT JOIN chapter_analysis ca ON ca.manifestation_id = m.id
-         WHERE ca.status = 'succeeded'
-           AND ca.chapters_json IS NULL
-           AND EXISTS (
-             SELECT 1 FROM manifestations em
-             JOIN assets epub ON epub.manifestation_id = em.id
-             WHERE em.book_id = m.book_id
-               AND em.kind = 'ebook'
-               AND epub.mime = 'application/epub+zip'
-           )`
-      )
-      .all();
-    return rows.map((r) => r.book_id);
-  }
-
-  getManifestationTranscript(manifestationId: number): ManifestationTranscriptRow | null {
-    assertPositiveInt(manifestationId);
-    return (
-      (this.db
-        .query("SELECT * FROM manifestation_transcripts WHERE manifestation_id = ?")
-        .get(manifestationId) as ManifestationTranscriptRow | null) ?? null
-    );
-  }
-
-  upsertManifestationTranscript(input: UpsertManifestationTranscriptInput): ManifestationTranscriptRow {
-    assertPositiveInt(input.manifestationId);
-    const now = nowIso();
-    return this.db
-      .query(
-        `INSERT INTO manifestation_transcripts (
-           manifestation_id, status, source, algorithm_version, fingerprint,
-           transcript_path, error, updated_at
-         )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(manifestation_id) DO UPDATE SET
-           status = excluded.status,
-           source = excluded.source,
-           algorithm_version = excluded.algorithm_version,
-           fingerprint = excluded.fingerprint,
-           transcript_path = excluded.transcript_path,
-           error = excluded.error,
-           updated_at = excluded.updated_at
-         RETURNING *`
-      )
-      .get(
-        input.manifestationId,
-        input.status,
-        input.source,
-        input.algorithmVersion,
-        input.fingerprint,
-        input.transcriptPath ?? null,
-        input.error ?? null,
-        now
-      ) as ManifestationTranscriptRow;
-  }
-
-  upsertChapterAnalysis(input: UpsertChapterAnalysisInput): ChapterAnalysisRow {
-    assertPositiveInt(input.manifestationId);
-    const now = nowIso();
-    return this.db
-      .query(
-        `INSERT INTO chapter_analysis (
-           manifestation_id, status, source, algorithm_version, fingerprint,
-           chapters_json, debug_json, resolved_boundary_count, total_boundary_count, error, updated_at
-         )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(manifestation_id) DO UPDATE SET
-           status = excluded.status,
-           source = excluded.source,
-           algorithm_version = excluded.algorithm_version,
-           fingerprint = excluded.fingerprint,
-           chapters_json = excluded.chapters_json,
-           debug_json = excluded.debug_json,
-           resolved_boundary_count = excluded.resolved_boundary_count,
-           total_boundary_count = excluded.total_boundary_count,
-           error = excluded.error,
-           updated_at = excluded.updated_at
-         RETURNING *`
-      )
-      .get(
-        input.manifestationId,
-        input.status,
-        input.source,
-        input.algorithmVersion,
-        input.fingerprint,
-        input.chaptersJson ?? null,
-        input.debugJson ?? null,
-        input.resolvedBoundaryCount ?? 0,
-        input.totalBoundaryCount ?? 0,
-        input.error ?? null,
-        now
-      ) as ChapterAnalysisRow;
   }
 
   private toLibraryBook(row: BookRow): LibraryBook {

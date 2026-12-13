@@ -136,7 +136,7 @@ export async function advanceChapters(
     const transcriptPath = await persistTranscriptArtifact(manifestationId, fingerprint, JSON.stringify(payload));
     return {
       commit() {
-        ctx.repo.upsertManifestationTranscript({
+        ctx.repo.chapters.saveTranscript({
           manifestationId,
           status: "succeeded",
           source: "whisper_transcript",
@@ -159,7 +159,7 @@ export async function advanceChapters(
   });
   return {
     commit() {
-      const analysis = ctx.repo.getChapterAnalysis(manifestationId);
+      const analysis = ctx.repo.chapters.analysis(manifestationId);
       if (!analysis?.chapters_json || analysis.fingerprint !== fingerprint)
         throw new Error("Missing pilot chapter decisions");
       parts.clear("boundary");

@@ -374,7 +374,7 @@ describe("chapter analysis", () => {
         { startMs: 0, endMs: 1200, text: "The spice" },
       ]);
       expect(transcript?.chunks?.length).toBe(1);
-      expect(repo.getChapterAnalysis(manifestation.id)?.chapters_json).toBeNull();
+      expect(repo.chapters.analysis(manifestation.id)?.chapters_json).toBeNull();
       expect(await buildChapters(repo, asset, repo.getAssetFiles(asset.id))).toBeNull();
     } finally {
       db.close();
@@ -456,7 +456,7 @@ describe("chapter analysis", () => {
       expect(transcript?.chunks?.length).toBe(2);
       expect(transcript?.text).toContain("chunk-0");
       expect(transcript?.text).toContain("chunk-1");
-      expect(repo.getChapterAnalysis(manifestation.id)?.status).toBe("succeeded");
+      expect(repo.chapters.analysis(manifestation.id)?.status).toBe("succeeded");
       expect(asset.id).toBeGreaterThan(0);
     } finally {
       db.close();
@@ -484,7 +484,7 @@ describe("chapter analysis", () => {
       });
       const fingerprint = "test-fingerprint";
       const chaptersJson = JSON.stringify([{ title: "Chapter 1", startTime: 0 }]);
-      repo.upsertChapterAnalysis({
+      repo.chapters.saveAnalysis({
         manifestationId: manifestation.id,
         status: "succeeded",
         source: "whisper_transcript",
@@ -496,7 +496,7 @@ describe("chapter analysis", () => {
         totalBoundaryCount: 1,
         error: null,
       });
-      repo.upsertManifestationTranscript({
+      repo.chapters.saveTranscript({
         manifestationId: manifestation.id,
         status: "failed",
         source: "whisper_transcript",
@@ -527,12 +527,12 @@ describe("chapter analysis", () => {
         )
       ).rejects.toThrow("rerun failed");
 
-      const analysis = repo.getChapterAnalysis(manifestation.id);
+      const analysis = repo.chapters.analysis(manifestation.id);
       expect(analysis?.status).toBe("succeeded");
       expect(analysis?.chapters_json).toBe(chaptersJson);
       expect(analysis?.resolved_boundary_count).toBe(1);
-      expect(repo.getManifestationTranscript(manifestation.id)?.status).toBe("failed");
-      expect(repo.getManifestationTranscript(manifestation.id)?.error).toBe("rerun failed");
+      expect(repo.chapters.transcript(manifestation.id)?.status).toBe("failed");
+      expect(repo.chapters.transcript(manifestation.id)?.error).toBe("rerun failed");
       expect(asset.id).toBeGreaterThan(0);
     } finally {
       db.close();
@@ -654,7 +654,7 @@ describe("chapter analysis", () => {
         }
       );
 
-      const analysis = repo.getChapterAnalysis(audioManifestation.id);
+      const analysis = repo.chapters.analysis(audioManifestation.id);
       expect(analysis?.status).toBe("succeeded");
       expect(analysis?.chapters_json).not.toBeNull();
       const stored = JSON.parse(analysis!.chapters_json!);
@@ -771,7 +771,7 @@ describe("chapter analysis", () => {
         }
       );
 
-      const analysis = repo.getChapterAnalysis(audioManifestation.id);
+      const analysis = repo.chapters.analysis(audioManifestation.id);
       expect(analysis?.status).toBe("succeeded");
       expect(analysis?.chapters_json).toBeNull();
       const debug = JSON.parse(analysis!.debug_json!);
@@ -831,7 +831,7 @@ describe("chapter analysis", () => {
       );
 
       expect(curationCalled).toBe(false);
-      expect(repo.getChapterAnalysis(manifestation.id)?.chapters_json).toBeNull();
+      expect(repo.chapters.analysis(manifestation.id)?.chapters_json).toBeNull();
     } finally {
       db.close();
       await rm(root, { recursive: true, force: true });

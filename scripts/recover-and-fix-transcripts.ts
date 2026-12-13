@@ -125,7 +125,7 @@ for (const { manifestation_id } of targets) {
   `).run(manifestation_id, algorithmVersion, correctFp, newPath, now);
 
   // Align chapter_analysis fingerprint; keep status succeeded+null-chapters so
-  // listBookIdsNeedingCuration re-queues curation at startup.
+  // chapters.booksNeedingCuration re-queues curation at startup.
   db.query("UPDATE chapter_analysis SET fingerprint = ? WHERE manifestation_id = ?")
     .run(correctFp, manifestation_id);
 
