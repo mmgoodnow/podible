@@ -1,3 +1,4 @@
+import { tvDecisionProgress } from "./decision";
 import { z } from "zod";
 import type { JobStatus } from "../app-types";
 import type { TvRepo } from "./repo";
@@ -61,16 +62,14 @@ function prepareWork({ episodes, available, events, acquisitions, jobStatuses }:
   const legacyScope = tvAcquisitionBatch(missing).map(ep => ep.id);
   const work = acquisitions.map(a => {
     const status = a.job_id ? jobStatuses.get(a.job_id) : undefined;
-    const scoped = z.object({ batchEpisodeIds: z.array(z.number().int().positive()).optional(),waitingForSources:z.boolean().optional(),
-      blockedCode: z.enum(["no-match", "stopped"]).optional() })
-      .safeParse(a.decision_json ? JSON.parse(a.decision_json) : {});
-    const ids = scoped.success ? scoped.data.batchEpisodeIds ?? legacyScope : legacyScope;
-    const current = !a.finished_at && (status === "queued" || status === "running");
     const last = latestEvents.get(a.id);
-    const runningStage = scoped.success && scoped.data.waitingForSources ? "pack-pending" : last?.stage === "downloading" || last?.stage === "verifying" || last?.stage === "publishing"
+    const scoped = tvDecisionProgress(a.decision_json, last?.stage);
+    const ids = scoped.batchEpisodeIds ?? legacyScope;
+    const current = !a.finished_at && (status === "queued" || status === "running");
+    const runningStage = scoped.waitingForSources ? "pack-pending" : last?.stage === "downloading" || last?.stage === "verifying" || last?.stage === "publishing"
       ? last.stage : last?.stage === "searching" || last?.stage === "selecting" || last?.stage === "replacing" ? "searching" : "queued";
-    return { id: a.id, ids: new Set(ids), current, last, unscoped: !scoped.success || !scoped.data.batchEpisodeIds,
-      finishedAt: a.finished_at, failed: status === "failed", blockedCode: scoped.success ? scoped.data.blockedCode : undefined,
+    return { id: a.id, ids: new Set(ids), current, last, unscoped: !scoped.batchEpisodeIds,
+      finishedAt: a.finished_at, failed: status === "failed", blockedCode: scoped.blockedCode,
       stage: current ? runningStage : status === "failed" ? "failed" : "waiting" } as const;
   });
   const activeWork = work.filter(w => w.current);

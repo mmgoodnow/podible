@@ -1,3 +1,4 @@
+import { tvDecisionProgress, waitingPackSchema } from "../tv/decision";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -45,7 +46,7 @@ const workSchema = z.object({
   key: z.string(), title: z.string(), media: z.enum(["book", "movie", "tv", "system"]),
   targetId: id.nullable(), href: z.string().nullable(), stage: z.string().nullable(), job: adminWebJobSchema,
   scope: z.string().nullable().optional(),
-  waitingPack: z.object({ title: z.string(), episodeCount: id }).optional(),
+  waitingPack: waitingPackSchema.optional(),
 });
 const incidentSchema = z.object({
   key: z.string(), title: z.string(), detail: z.string(), code: z.string(), jobId: id.nullable(), href: z.string().nullable(),
@@ -246,26 +247,22 @@ async function operationalView(repo: BooksRepo, settings: AppSettings, includeJo
         href: row.tmdb_id ? `/movies/${row.tmdb_id}` : null, stage: row.stage, suppressIncident: Boolean(suppressed),
       });
     }
-    const decisionSchema = z.object({ batchEpisodeIds: z.array(id).optional(), waitingForSources: z.boolean().optional(),
-      waitingPack: workSchema.shape.waitingPack });
     for (const row of reads.tvAcquisitions(relevantIds)) {
       const pending = JSON.parse(row.missing_dates) as (string | null)[];
       const nothingAiredMissing = pending.every(airDate => !airDate || Date.parse(airDate) > now);
-      let decision: unknown = {};
-      try { decision = JSON.parse(row.decision_json ?? "{}"); } catch { /* Invalid evidence cannot establish waiting or scope. */ }
-      const noOffer = (decision as { selection?: { title?: unknown } } | null)?.selection?.title === null;
+      const decision = tvDecisionProgress(row.decision_json, row.stage);
+      const noOffer = decision.selection?.title === null;
       if (row.latest && row.finished_at && !row.evicted && pending.length && (nothingAiredMissing || noOffer)) waitIds.add(row.job_id);
       if (!byId.has(row.job_id)) continue;
-      const parsed = decisionSchema.safeParse(decision);
-      if (parsed.success && parsed.data.batchEpisodeIds?.length)
-        batches.push({ jobId: row.job_id, entryId: row.entry_id, episodeIds: parsed.data.batchEpisodeIds });
+      if (decision.batchEpisodeIds?.length)
+        batches.push({ jobId: row.job_id, entryId: row.entry_id, episodeIds: decision.batchEpisodeIds });
       const stage = row.stage === "publishing" && row.publishing_acquisition !== row.id ? "publication-queued" : row.stage;
       contexts.set(row.job_id, {
         key: `tv:${row.id}`, title: label(row.title ?? `TV target ${row.target_id}`), media: "tv", targetId: row.target_id,
         href: row.title !== null && (row.request_user_id === actorUserId || row.available) ? `/tv/library/${row.entry_id}` : null,
-        stage: parsed.success && parsed.data.waitingForSources ? "pack-pending" : stage,
-        ...(parsed.success && parsed.data.waitingForSources && parsed.data.waitingPack
-          ? { waitingPack: { ...parsed.data.waitingPack, title: label(parsed.data.waitingPack.title) } } : {}),
+        stage: decision.waitingForSources ? "pack-pending" : stage,
+        ...(decision.waitingForSources && decision.waitingPack
+          ? { waitingPack: { ...decision.waitingPack, title: label(decision.waitingPack.title) } } : {}),
         suppressIncident: !row.latest || !row.active_request || nothingAiredMissing || Boolean(row.evicted),
       });
     }

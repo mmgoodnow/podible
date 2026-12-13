@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { movieOfferFromResult } from "../../src/movies/offers";
-import { refreshMovieFeedOffer } from "../../src/movies/feed-offers";
+import { refreshFeedOffer } from "../../src/media/feed-offers";
 import type { SearchResult } from "../../src/media/indexer-gateway";
 
 const result: SearchResult<"movie"> = {
@@ -48,16 +48,16 @@ test("inbox replay refreshes an expiring URL without fanout and queued acquisiti
     seeders: 100,
   };
   expect(repo.releaseInbox.ingest("fixture", [rotated], now)).toEqual([]);
-  expect(refreshMovieFeedOffer(repo, queued)).toMatchObject({
+  expect(refreshFeedOffer(repo, "movie", queued)).toMatchObject({
     key: queued.key,
     inboxId: id,
     url: rotated.url,
     seeders: 100,
   });
   expect(
-    refreshMovieFeedOffer(repo, { ...queued, inboxId: undefined }),
+    refreshFeedOffer(repo, "movie", { ...queued, inboxId: undefined }),
   ).toMatchObject({ url: result.url });
   expect(() =>
-    refreshMovieFeedOffer(repo, { ...queued, inboxId: 999 }),
+    refreshFeedOffer(repo, "movie", { ...queued, inboxId: 999 }),
   ).toThrow("missing from the inbox");
 });

@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
-import { movieOfferFromResult, type MovieOffer } from "../movies/offers";
+import { releaseOfferFromResult, type ReleaseOffer as MovieOffer } from "../media/release-offer";
+import { refreshFeedOffers } from "../media/feed-offers";
 import { durableStep, type WorkerContext } from "../worker/context";
 import { queueTvAcquisition, tvAcquisitionBatch } from "./acquisition";
 import type { TvEntry, TvEpisode, TvTarget } from "./types";
@@ -56,23 +57,6 @@ function publicOffer(offer: MovieOffer): TvFeedOffer {
       .filter(a => ["tvdb", "tvdbid", "tmdb", "tmdbid", "anidb", "anidbid", "anilist", "anilistid", "year", "category"]
         .includes(String(a.name).toLowerCase()))
       .slice(0, 20).map(a => ({ name: String(a.name).slice(0, 80), value: String(a.value).slice(0, 120) })) };
-}
-
-/** Refresh expiring URLs, never the immutable inbox/content identity or the server's offer key. */
-export function refreshTvFeedOffer(repo: BooksRepo, offer: MovieOffer): MovieOffer {
-  return refreshTvFeedOffers(repo, [offer])[0]!;
-}
-
-export function refreshTvFeedOffers(repo: BooksRepo, offers: MovieOffer[]): MovieOffer[] {
-  const inbox = new Map(repo.releaseInbox.entries(offers.flatMap(offer => offer.inboxId ?? [])).map(entry => [entry.id, entry]));
-  return offers.map(offer => {
-    if (offer.inboxId === undefined) return structuredClone(offer);
-    const entry = inbox.get(offer.inboxId);
-    if (!entry || entry.result.mediaType !== "tv") throw new Error("TV RSS candidate is missing from the inbox");
-    const fresh = movieOfferFromResult({ ...entry.result, mediaType: "movie" });
-    if (fresh.key !== offer.key) throw new Error("TV RSS candidate changed its immutable identity");
-    return { ...fresh, inboxId: entry.id };
-  });
 }
 
 type Scope = TvFeedTarget & {
@@ -141,7 +125,7 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
   const wanted = new Set(releaseIds);
   if (entries.length !== wanted.size || entries.some(e => !wanted.has(e.id))) throw new Error("TV RSS inbox entries are missing");
   if (entries.some(e => e.result.mediaType !== "tv")) throw new Error("Not a TV feed batch");
-  const offers = entries.map(e => ({ ...movieOfferFromResult({ ...e.result, mediaType: "movie" }), inboxId: e.id }));
+  const offers = entries.map(e => ({ ...releaseOfferFromResult(e.result), inboxId: e.id }));
   const seasonHints = offers.map(offer => tvSeasonPackHint(offer.title));
   const packSeasons = [...new Set(seasonHints.filter(season => season !== null))].sort((a, b) => a - b);
   const currentScope = (targetId: number) => {
@@ -238,7 +222,7 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
         for (const batch of batches) {
           const matchingOffers = stillUnseen.filter(index => !batch.promotion || seasonHints[index] === batch.promotion.season);
           if (!matchingOffers.length) continue;
-          const feedOffers = refreshTvFeedOffers(ctx.repo, matchingOffers.map(i => offers[i]!));
+          const feedOffers = refreshFeedOffers(ctx.repo, "tv", matchingOffers.map(i => offers[i]!));
           const sources = matchingOffers.map(i => ({ inboxId: entries[i]!.id, feedId: entries[i]!.feed_id,
             releaseKey: entries[i]!.release_key, contentKey: entries[i]!.content_key, firstSeenAt: entries[i]!.first_seen_at }));
           const queued = queueTvAcquisition(ctx.repo, batch.requestId, batch.promotion ? "upgrade" : "recovery", batch.ids);

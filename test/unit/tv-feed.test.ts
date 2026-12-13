@@ -5,7 +5,8 @@ import { Database } from "bun:sqlite";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { MovieIndexerError, type MovieOffer } from "../../src/movies/offers";
-import { matchTvFeed, refreshTvFeedOffer, type TvFeedContext, type TvFeedMatcher } from "../../src/tv/feed";
+import { refreshFeedOffer } from "../../src/media/feed-offers";
+import { matchTvFeed, type TvFeedContext, type TvFeedMatcher } from "../../src/tv/feed";
 import { queueTvAcquisition, queueTvSeasons } from "../../src/tv/acquisition";
 import type { TvCatalogEntry } from "../../src/tv/types";
 import type { IndexerMedia, SearchResult } from "../../src/media/indexer-gateway";
@@ -423,15 +424,15 @@ test("TV feed refresh uses current provider URL but rejects identity drift or cr
   const original = f.decision().feedOffers[0]!;
   const changedUrl = { ...release("one"), url: "https://private.invalid/renewed?apikey=new-secret" };
   expect(f.ingest(changedUrl)).toEqual([]);
-  const fresh = refreshTvFeedOffer(f.repo, original);
+  const fresh = refreshFeedOffer(f.repo, "tv", original);
   expect(fresh.key).toBe(original.key);
   expect(fresh.url).toBe(changedUrl.url);
   expect(f.decision().feedOffers[0]!.url).toBe(original.url);
   f.db.query("UPDATE release_inbox SET payload_json=? WHERE id=?").run(JSON.stringify({ ...changedUrl, title: "Different release identity" }), original.inboxId!);
-  expect(() => refreshTvFeedOffer(f.repo, original)).toThrow("immutable identity");
+  expect(() => refreshFeedOffer(f.repo, "tv", original)).toThrow("immutable identity");
   f.db.query("UPDATE release_inbox SET payload_json=? WHERE id=?").run(JSON.stringify(release("one", "movie")), original.inboxId!);
-  expect(() => refreshTvFeedOffer(f.repo, original)).toThrow("missing from the inbox");
-  expect(() => refreshTvFeedOffer(f.repo, { ...original, inboxId: 999999 })).toThrow("missing");
+  expect(() => refreshFeedOffer(f.repo, "tv", original)).toThrow("missing from the inbox");
+  expect(() => refreshFeedOffer(f.repo, "tv", { ...original, inboxId: 999999 })).toThrow("missing");
 }));
 
 test("invalid/cross-domain inbox batches fail before semantic routing", () => fixture(async f => {

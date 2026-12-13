@@ -312,6 +312,45 @@ type Runtime = Awaited<ReturnType<typeof createJobExecutionRuntime>>;
 const publicationWaitMs = 25_000;
 const publicationTestTimeoutMs = 40_000;
 
+test("resuming a waiting TV batch clears temporary pack status on publication", async () => {
+  const s = await setup(["tvdb:201"]);
+  try {
+    s.fixture.addRelease("available", ["tvdb:201"]);
+    const a = s.enqueue();
+    s.repo.tv.decision(a.id, { waitingForSources: true, waitingPack: { title: "Unavailable", episodeCount: 1 } });
+    await acquireTv(s.context, s.repo.getJob(a.job_id!)!, s.fixture.services);
+    const decision = JSON.parse(s.repo.tv.acquisition(a.id)!.decision_json!);
+    expect(decision.plan).toBeDefined();
+    expect(decision.waitingForSources).toBeUndefined();
+    expect(decision.waitingPack).toBeUndefined();
+  } finally { await s.close(); }
+});
+
+test("TV fetch resolves the current inbox URL even when it rotates after selection", async () => {
+  const s = await setup(["tvdb:201"]);
+  try {
+    const now = new Date().toISOString();
+    const result = { mediaType: "tv" as const, title: "Episode", provider: "Fixture", guid: "persistent",
+      url: "https://fixture.invalid/old", infoHash: null, sizeBytes: 128, seeders: 1, leechers: 0, raw: {} };
+    s.repo.releaseInbox.ensureFeed("rotate", result.provider, "tv", now);
+    const [inboxId] = s.repo.releaseInbox.ingest("rotate", [result], now);
+    const offer = { ...movieOfferFromResult(result), inboxId };
+    const a = s.enqueue();
+    s.repo.tv.decision(a.id, { feedOffers: [offer] });
+    const services = s.fixture.services;
+    const decider = services.decider;
+    const url = "https://fixture.invalid/new";
+    services.decider = (...args) => ({ ...decider(...args), select: async () => {
+      s.repo.releaseInbox.ingest("rotate", [{ ...result, url }], now);
+      return { offer, reason: "Fixture" };
+    } });
+    let fetched;
+    services.fetchMetainfo = async current => { fetched = current; throw new Error("stop at fetch"); };
+    await expect(acquireTv(s.context, s.repo.getJob(a.job_id!)!, services)).rejects.toThrow("stop at fetch");
+    expect(fetched).toMatchObject({ key: offer.key, inboxId, url });
+  } finally { await s.close(); }
+});
+
 test("new TV packs reserve one canonical object per member and publish without a payload copy", async () => {
   const s = await setup(["tvdb:201", "tvdb:202"]);
   try {

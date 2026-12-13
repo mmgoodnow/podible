@@ -26,7 +26,8 @@ import { configuredTvServices, type TvServices } from "./runtime";
 import { tvImportPlanSchema, validateTvImportPlan, type TvDecider, type TvFileCandidate } from "./agents";
 import type { TvContentFile, TvEpisode } from "./types";
 import type { MovieOffer } from "../movies/offers";
-import { refreshTvFeedOffers } from "./feed";
+import { refreshFeedOffer, refreshFeedOffers } from "../media/feed-offers";
+import { tvIntakeSchema } from "./decision";
 import { completeTvSource, recordedLegacyTvSource, reusableTvSources, tvSourceFiles, tvSourceSchema, type TvSource } from "./source-reuse";
 import { recoverMissingTorrentSource } from "../media/recovery-source";
 import type { TorrentRef, TorrentSnapshot } from "../media/torrent-client";
@@ -111,7 +112,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const target = repo.target(acquisition.target_id)!;
   const entry = repo.entry(target.entry_id)!;
   const requestId = acquisition.request_id;
-  const intake = acquisition.decision_json ? JSON.parse(acquisition.decision_json) as { batchEpisodeIds?: number[]; searchGroup?: string; feedOffers?: MovieOffer[]; feedEvidence?: unknown; stalledPacks?: StalledPack[]; splitStalledPack?: boolean; seasonPromotion?: unknown } : {};
+  const intake = tvIntakeSchema.parse(JSON.parse(acquisition.decision_json ?? "{}"));
   const promotion = intake.seasonPromotion === undefined ? null : tvSeasonPromotionSchema.parse(intake.seasonPromotion);
   if (promotion && (acquisition.reason !== "upgrade" || !intake.feedOffers?.length ||
       intake.feedOffers.some(offer => !offer.inboxId || tvSeasonPackHint(offer.title) !== promotion.season) ||
@@ -418,7 +419,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     const searchEpisodes = probe ? [probe] : episodes;
     emit(`${attempt}:searching`, "searching", `Searching releases for ${entry.title}`);
     let search = await tvUpstreamStep(ctx, `${prefix}:search`, () => promotion || (attempt === 0 && intake.feedOffers?.length)
-      ? Promise.resolve({ offers: refreshTvFeedOffers(ctx.repo, intake.feedOffers!), warnings: [] })
+      ? Promise.resolve({ offers: refreshFeedOffers(ctx.repo, "tv", intake.feedOffers!), warnings: [] })
       : sharedSearch(`${attempt}:initial`, attempt > 0, searchEpisodes));
     let selection: Awaited<ReturnType<TvDecider["select"]>>;
     for (let wave = 0; ; wave++) {
@@ -536,7 +537,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const attach = async (release: Evidence<typeof select>) => {
     if (release.kind === "reuse") return release;
     const { plan: { prefix, attempt }, offer } = release;
-    const encoded = await tvUpstreamStep(ctx, `${prefix}:metainfo`, async () => Buffer.from(await services.fetchMetainfo(offer)).toString("base64"));
+    const encoded = await tvUpstreamStep(ctx, `${prefix}:metainfo`, async () => Buffer.from(await services.fetchMetainfo(refreshFeedOffer(ctx.repo, "tv", offer))).toString("base64"));
     const metainfo = Buffer.from(encoded, "base64"), metadata = inspectMetainfo(metainfo);
     active();
     if (metadata.size > (settings.tv.maximumReleaseBytes ?? Infinity)) {

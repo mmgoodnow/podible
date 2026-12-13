@@ -1,5 +1,12 @@
 import { expect, test } from "bun:test";
 
+test("Compose inherits the supervised container entry point", async () => {
+  const compose = Bun.YAML.parse(await Bun.file(new URL("../../docker-compose.yml", import.meta.url)).text());
+  expect(compose).toMatchObject({ services: { podible: { build: { context: "." } } } });
+  expect(compose).not.toHaveProperty("services.podible.command");
+  expect(compose).not.toHaveProperty("services.podible.entrypoint");
+});
+
 test("container builds the checksum-pinned official stable daemon on the same Bun/Debian ABI", async () => {
   const dockerfile = await Bun.file(new URL("../../Dockerfile", import.meta.url)).text();
   expect(dockerfile).toContain("FROM oven/bun:1.4.4 AS transmission");

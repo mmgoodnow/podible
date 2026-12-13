@@ -1,18 +1,16 @@
+import { z } from "zod";
 import { createHash } from "node:crypto";
 import { releaseIdentity, type SearchResult } from "./indexer-gateway";
 import { AUTOBRR_ID_PREFIX } from "./autobrr";
 
-export type ReleaseOffer = {
-  inboxId?: number;
-  key: string;
-  title: string;
-  provider: string;
-  sizeBytes: number | null;
-  seeders: number | null;
-  url: string;
-  infoHash: string | null;
-  attributes: Record<string, unknown>;
-};
+export const releaseOfferSchema = z.object({
+  key: z.string().min(1), title: z.string().min(1), provider: z.string(),
+  sizeBytes: z.number().nonnegative().nullable(), seeders: z.number().nullable(),
+  url: z.url().refine(value => ["http:", "https:"].includes(new URL(value).protocol)),
+  infoHash: z.string().nullable(), attributes: z.record(z.string(), z.unknown()),
+  inboxId: z.number().int().positive().optional(),
+});
+export type ReleaseOffer = z.infer<typeof releaseOfferSchema>;
 
 /** Stable server-owned offer identity, independent of the acquisition's media type. */
 export function releaseOfferFromResult(result: SearchResult<string>): ReleaseOffer {

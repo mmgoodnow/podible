@@ -1,0 +1,181 @@
+# Podible architecture plan
+
+Make the shared media engine responsible for shared behavior. Keep one self-hosted service. Replace replay with small, explicit operations in the application database, without sacrificing crash recovery or seeding obligations.
+
+## Implementation ledger
+
+Only mark work complete with a test or other reproducible evidence. A pilot is not a cutover. Items not listed here are open.
+
+| Items | Status | Evidence |
+|---|---|---|
+| 2-4 | Fixed locally | TV acquisition restart and URL rotation scenarios; Compose supervisor packaging test. |
+| 8, 20, 31 | Partial | Shared release schema and identity-checked inbox refresh; TV Activity and library read the same decision status. |
+| 12-17 | Experiment only | See the two execution pilots below. The deployed worker still uses Reflow. |
+
+## Release gates
+
+- Before changing execution, record equal-window success counts and denominators, elapsed download-to-Plex times by media, model calls and costs, reuse yield, database sizes, and stuck or recovered jobs. Keep private data out of the repo.
+- Run each flow with interruptions around external effects, duplicate delivery, stale leases and cancellation. Reconcile by stable identity before repeating an effect. Never use an experiment as a second writer.
+- Test fresh install and restore a consistent copy of both Cyprus databases offline. Inventory queued, running and waiting work by operation; block on unmapped jobs. Check integrity, ownership counts and pending obligations before and after migration. Rehearse restoring the old build and both databases before any live switch.
+- Ship through CD. Quiesce dispatch and drain leases before taking the final backup. Verify counts and resume exactly one scheduler. Stop on missing work or ownership discrepancies. After new external effects, reconcile them before restoring old state.
+- Compare the same measurements after rollout and confirm actual completions for each workload before removing the old path.
+
+## P0. Fix known incorrect behavior
+
+These are demonstrated bugs. We shouldn't wait for the architectural work to fix them.
+
+| # | Problem | Resolution |
+|---|---|---|
+| 1 | **Successful book imports can trigger replacement downloads** | A cross-seeding failure must never invalidate a successful import. |
+| 2 | **TV progress becomes inconsistent after restart** | Stop carrying temporary waiting flags into subsequent acquisition decisions. |
+| 3 | **Expired indexer URLs are handled inconsistently** | TV should refresh expired release information just as movies do. |
+| 4 | **Docker Compose bypasses the torrent supervisor** | Make the supplied deployment configuration use the intended startup path. |
+
+Each gets a regression test reproducing the original failure before the fix.
+
+## P1. Establish the architectural foundations
+
+These are the decisions I want subsequent work to build upon.
+
+| # | Improvement | Resolution |
+|---|---|---|
+| 5 | **Aggressive compatibility cleanup** | Support fresh installations and migration from Cyprus. Remove obsolete compatibility paths rather than indefinitely accommodating historical versions. |
+| 6 | **Real module boundaries** | Introduce private Bun workspace packages, explicit exports and an enforced dependency graph. |
+| 7 | **Authoritative domain model** | Clearly distinguish items, requests, acquisitions, releases, transfers, files, versions and publications. Establish who owns each. |
+| 8 | **Typed persistence contracts** | Make Kysely the default for database access. Use Zod for structured data. Promote frequently queried state into actual columns. |
+| 9 | **Break apart `BooksRepo`** | Introduce focused repositories with explicit transaction boundaries. Stop using a book-oriented repository as the gateway to the entire application. |
+| 10 | **Shared failure taxonomy** | Distinguish bad releases, connectivity problems, storage errors, unavailable providers, cancellation and internal failures. |
+| 11 | **Shared scenario-testing infrastructure** | Make restart, cancellation, concurrent demand and partial-failure testing routine across every media type. |
+
+## P2. Replace Reflow
+
+This has moved considerably higher on the list following our experiments.
+
+| # | Improvement | Resolution |
+|---|---|---|
+| 12 | **Production SQLite scheduler** | Scheduling, leases, cancellation, retries, deadlines, event wake-ups and bounded parallelism. |
+| 13 | **Explicit persisted state machines** | Replace durable function replay with operations that know their current stage and how to advance. |
+| 14 | **Atomic state transitions** | Commit domain changes, execution progress and relevant history in the same database transaction. |
+| 15 | **Declarative job definitions** | Define each operation's handler, concurrency limits, resource requirements, retry policy and visibility together. |
+| 16 | **Migrate all workloads** | Movies first, then TV, books, chapter analysis, cross-seeding and maintenance operations. |
+| 17 | **Retire Reflow** | Migrate necessary history and active work, then remove the second database, bridge, patches, replay compatibility and recovery workarounds. |
+
+**What we've established:** movie acquisition, TV season packs and parallel chapter analysis can all recover from crashes without general-purpose function replay.
+
+**What remains unproven:** production-scale concurrency, conflicting operations, migration of existing jobs and complete feature parity.
+
+[Movie experiment](movie-execution-pilot.md) · [TV and chapter experiments](parallel-execution-pilot.md)
+
+## P3. Make the media engine authoritative
+
+| # | Improvement | Resolution |
+|---|---|---|
+| 18 | **Shared acquisition lifecycle** | One implementation of searching, selecting, attaching, downloading, inspecting, importing and publishing. |
+| 19 | **Shared recovery decisions** | The engine decides whether to wait, retry, replace, retain or escalate. Media types supply relevant constraints. |
+| 20 | **Shared release retrieval** | One implementation of URL refresh, metainfo caching, rate limiting, backoff and identity validation. |
+| 21 | **Shared release matching** | Search, RSS, cross-seeding and backfill reuse identification and matching decisions wherever applicable. |
+| 22 | **Independent post-import operations** | Cross-seeding, enrichment, chapter analysis and other secondary work have independent failure and retry boundaries. |
+| 23 | **Unified transfer management** | Finish consolidating ownership, shared demand, stall detection, connectivity and recovery across media types. |
+| 24 | **Unified retention and retirement** | Shared file ownership, seeding obligations and retirement mechanics, with media-specific retention policies. |
+
+Acquisition and cross-seeding should share almost all of their underlying machinery. They should **not** have the same authority. A seed-only registration must never silently become a normal download.
+
+## P4. Clean up the domain boundaries
+
+| # | Improvement | Resolution |
+|---|---|---|
+| 25 | **Extract the video domain** | Move quality, codecs, HDR, probing, storage and common Plex behavior out of movies. |
+| 26 | **Complete the media adapter abstraction** | Media types provide capabilities and domain-specific decisions. The engine doesn't repeatedly branch on media type. |
+| 27 | **Break apart enormous acquisition functions** | Extract independently testable decisions about eligibility, coverage, reuse and publication. |
+| 28 | **Eliminate circular dependencies** | Enforce one-directional dependencies through package structure and CI. |
+| 29 | **Narrow `WorkerContext`** | Give operations only the dependencies they need instead of access to the entire application. |
+| 30 | **Separate integrations from business logic** | Plex, Transmission, indexers and AI providers implement interfaces owned by the application, not the other way around. |
+
+The resulting architecture should look approximately like this:
+
+```text
+                         Podible
+                    Application assembly
+                            │
+            ┌───────────────┴───────────────┐
+            │                               │
+          Books                           Video
+       ┌────┴────┐                    ┌─────┴─────┐
+    Audio       Ebook              Movies         TV
+       └────┬────┘                    └─────┬─────┘
+            └───────────────┬───────────────┘
+                            │
+                       Media engine
+             ┌──────────────┼──────────────┐
+        Acquisition    Cross-seeding   Retention
+             └──────────────┼──────────────┘
+                            │
+                  Shared infrastructure
+             ┌──────────────┼──────────────┐
+         Scheduler       Storage      Integrations
+                            │
+                         SQLite
+```
+
+One application. One deployment. One database. Multiple independently understandable packages.
+
+## P5. Make the system understandable
+
+| # | Improvement | Resolution |
+|---|---|---|
+| 31 | **Authoritative progress and status** | Library, Activity, notifications and live trackers consume the same interpretation of operation state. |
+| 32 | **Explain individual outcomes** | Make it straightforward to understand why a release was selected, rejected, upgraded, replaced or retained. |
+| 33 | **Bounded operational history** | Preserve meaningful decisions and failures without recording every observation, sleep and scheduling detail forever. |
+| 34 | **Architectural documentation** | Maintain a concise map of responsibilities, invariants and representative implementations. |
+| 35 | **Delete superseded implementations** | Remove duplicate helpers, transitional adapters, dead concepts and stale terminology as their replacements land. |
+
+## P6. Production cutover and validation
+
+| # | Improvement | Resolution |
+|---|---|---|
+| 36 | **Production baseline** | Capture acquisition success, latency, AI costs, cross-seeding yield, database growth and recovery behavior before changing the implementation. |
+| 37 | **Migration rehearsal** | Exercise database migration, active work recovery, integrity checks and rollback against a copy of Cyprus's state. |
+| 38 | **Controlled cutover** | Quiesce the old worker, migrate, verify and resume. A brief outage is preferable to maintaining two execution systems indefinitely. |
+| 39 | **Production soak** | Verify all major workflows, investigate regressions and establish confidence before public release. |
+
+Baseline measurement should begin at the start of the initiative, not at the end.
+
+## Delivery sequence
+
+Migrate each acquisition function as it is simplified, rather than porting and rewriting it twice.
+
+| Milestone | Outcome |
+|---|---|
+| **1. Stabilize** | Fix the four known bugs, establish regression coverage and capture baselines. |
+| **2. Foundations** | Workspace packages, domain contracts, Kysely, focused repositories and scheduler infrastructure. |
+| **3. Movies** | First production-quality implementation of the new media engine and execution model. |
+| **4. TV** | Extract shared video behavior, migrate season packs and prove shared transfer handling. |
+| **5. Books** | Migrate acquisition, import, transcription and chapter analysis. Eliminate book-specific infrastructure duplication. |
+| **6. Cross-seeding and lifecycle** | Consolidate discovery, matching, reuse, retention and retirement. |
+| **7. Finish migration** | Remaining jobs, unified status, operational history, database migration and Reflow removal. |
+| **8. Validate** | Production soak, cleanup, documentation and fresh independent architecture assessment. |
+
+## Target report card
+
+| Area | Starting assessment | Goal |
+|---|:---:|:---:|
+| Deployment architecture | B | A |
+| Data integrity | A- | A |
+| Durability | A | A |
+| Domain modeling | A- | A |
+| Code sharing | B | A- |
+| Modularity | C+ | A- |
+| Observability | A- | A |
+| Maintainability | B- | A- |
+| **Overall** | **B+** | **A-** |
+
+These are subjective grades. The concrete acceptance criteria matter more:
+
+- Zero direct dependencies from TV into movies.
+- One implementation of each shared recovery policy.
+- One authoritative database for application and execution state.
+- No secondary operation can invalidate a successful acquisition.
+- Interrupted workflows produce the same observable outcomes as uninterrupted ones.
+- Adding a media type doesn't require modifying existing media implementations.
+- Adding a background operation requires declaring its execution requirements in one place.
+- No regression in acquisition success, cross-seeding safety, AI costs or publication latency.

@@ -1,16 +1,9 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import type { ReleaseOffer } from "./release-offer";
+import { releaseOfferSchema as offerSchema, type ReleaseOffer } from "./release-offer";
 import { crossSeedScopeSchema, isBookCrossSeedScope, type CrossSeedScope } from "./cross-seed-state";
 
-const offerSchema = z.object({
-  key: z.string().min(1), title: z.string().min(1), provider: z.string(),
-  sizeBytes: z.number().nonnegative().nullable(), seeders: z.number().nullable(),
-  url: z.url().refine(value => ["http:", "https:"].includes(new URL(value).protocol)),
-  infoHash: z.string().nullable(), attributes: z.record(z.string(), z.unknown()),
-  inboxId: z.number().int().positive().optional(),
-});
 const copySchema = z.object({
   scope: crossSeedScopeSchema, acquisitionId: z.number().int().positive(),
   selectedOfferKey: z.string(), offer: offerSchema,

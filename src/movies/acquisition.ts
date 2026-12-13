@@ -23,7 +23,7 @@ import type { MovieOffer, MovieSearch } from "./offers";
 import type { MovieServices, MovieFileCandidate } from "./operations";
 import { readTransmissionIdentity } from "../media/managed-transmission";
 import { movieUpstreamStep } from "./upstream";
-import { refreshMovieFeedOffer } from "./feed-offers";
+import { refreshFeedOffer } from "../media/feed-offers";
 import { recoverMissingTorrentSource } from "../media/recovery-source";
 import { assessConfirmedNukeReplacement } from "../media/release-health";
 import { rememberSelectedCopies } from "../media/selected-copies";
@@ -221,7 +221,7 @@ export async function acquireMovie(
                 : services.search(movie),
         );
         const candidates = search.offers
-          .map((offer) => refreshMovieFeedOffer(ctx.repo, offer))
+          .map((offer) => refreshFeedOffer(ctx.repo, "movie", offer))
           .filter(
             (offer) =>
               !excluded.has(offer.key) &&
@@ -256,7 +256,7 @@ export async function acquireMovie(
               movie,
               policy,
               offers: candidates.map((offer) =>
-                refreshMovieFeedOffer(ctx.repo, offer),
+                refreshFeedOffer(ctx.repo, "movie", offer),
               ),
               // Equal quality may repair a trusted nuke; local gates still prohibit downgrades.
               current: repairVersion === null ? current : null,
@@ -368,7 +368,7 @@ export async function acquireMovie(
       `${prefix}:metainfo`,
       async () =>
         Buffer.from(
-          await services.fetchMetainfo(refreshMovieFeedOffer(ctx.repo, offer)),
+          await services.fetchMetainfo(refreshFeedOffer(ctx.repo, "movie", offer)),
         ).toString("base64"),
     );
     const metainfo = Buffer.from(encoded, "base64");
