@@ -33,6 +33,36 @@ Movies, audiobooks and ebooks now share that answer within each feed batch.
 In a simulated catalog, we got the same 250 matches with 40% fewer comparisons.
 We haven't measured production savings yet.
 
+#### A short walk through the code
+
+Suppose you have *Dune* (2021) in 1080p and a tracker lists a 4K release.
+Podible first needs to distinguish it from *Dune* (1984). Then it has two
+different questions: would the 4K copy be an upgrade, and can we seed it
+using files we already have? The answer could be yes to the first and no
+to the second.
+
+Start in [the movie feed](../src/movies/feed.ts). It calls
+[`matchFeedTargets`](../src/worker/feed-matching.ts) with `filmIdentity`,
+which tells the shared code which details distinguish films, like year and
+catalog ID. [The book feed](../src/worker/book-feeds.ts) calls the same
+function with `bookIdentity`, which uses details like author and language.
+
+The shared function saves which releases matched each title and queues
+[the cross-seeding check](../src/media/cross-seed-feed.ts) before the
+download decision. Here are two lines from the
+[shared matching code](../src/media/feed-identity.ts) that the check uses:
+
+```ts
+if (!pending.length) return known;
+const fresh = await match(pending);
+```
+
+`pending` means titles we still need to identify, not pending downloads.
+If the list is empty, return what we already know without another AI call.
+Otherwise, ask only about the remaining titles. That's important for a
+movie you kept but no longer want to upgrade: the download side might
+never have checked it, but it can still be a cross-seeding opportunity.
+
 **How we'll know:** Compare AI calls and cost per 1,000 releases, then replay
 past releases to check that we still find the downloads and cross-seeds we
 previously found. Before including TV, test shows with multiple names, remakes
@@ -44,6 +74,11 @@ Podible waits up to 30 seconds for an indexer to send the torrent details
 for a movie. For a book, it can wait indefinitely. Give every format the
 same rules for how long to wait and when to retry.
 
+**See the difference:** Compare `fetchMetainfoResponse` in
+[movies](../src/movies/offers.ts) with `fetchTorrentBytes` in
+[books](../src/library/torrent-cache.ts). Both fetch a small file describing
+the torrent. Only the movie function sets a timer and limits the response size.
+
 **How we'll know:** Simulate the same outage for every format. Podible should
 wait for connectivity to return, keep shared downloads running and never
 download missing pieces for a torrent it was only supposed to seed.
@@ -53,6 +88,11 @@ download missing pieces for a torrent it was only supposed to seed.
 Suppose the torrent client accepts a download and Podible restarts before
 it records the answer. Podible should check what actually happened before
 trying again. We'll test this before changing the order of the download steps.
+
+**Where to look:** Reflow is the library that remembers how far a job got.
+In [`JournalCommands`](../src/worker/job-journal.ts), Podible edits Reflow's
+records directly to retry or cancel jobs. That makes a change to how Reflow
+stores progress a potential breaking change for Podible.
 
 **How we'll know:** Interrupt the old version at that exact moment, start the
 new version and see one download that finishes without manual intervention.
@@ -64,6 +104,12 @@ First downloads, upgrades and repairs should use the same checks for which
 files arrived and when they're ready to use. Books still need the right
 edition, TV needs the right episodes and Plex needs to see the right files.
 
+**Where to look:** In [TV publishing](../src/tv/publication.ts), follow
+`stagePublication`, `library.verify` and `promote`. In plain English: prepare
+the replacement, check that Plex sees it, then make it the active copy.
+That's the sequence we want to share. What counts as a successful check
+still depends on the format.
+
 **How we'll know:** Force a replacement to fail its final check. The old copy
 should still play and seed. A successful replacement still has to respect the
 old torrent's seeding commitments.
@@ -72,6 +118,11 @@ old torrent's seeding commitments.
 
 Add automated checks that catch a format bypassing the shared rules. Give
 each part of Podible access only to the data it needs to change.
+
+**Where to look:** [`BooksRepo`](../src/repo.ts) started as the place to
+read and write book data. It now also handles movies, TV and torrents.
+Renaming it wouldn't change what it can do. A feed matcher should be able
+to look up titles without also getting the power to change the library.
 
 **How we'll know:** The next time we change what counts as a stall, we change
 one rule and test it across every format. If we added music, we'd need to
