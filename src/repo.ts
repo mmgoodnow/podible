@@ -1,3 +1,4 @@
+import { claimAssetFiles, type AssetFileClaim } from "./media/file-inventory";
 import { Database } from "bun:sqlite";
 import { readHomeRecent, type HomeRecentInput } from "./media/home-recent";
 import { readMigrationCoverage } from "./media/library-migration";
@@ -143,16 +144,7 @@ type AddAssetInput = {
   sequenceInManifestation?: number;
   importNote?: string | null;
   importKey?: string;
-  files: Array<{
-    path: string;
-    sourcePath?: string | null;
-    identityPath?: string | null;
-    size: number;
-    start: number;
-    end: number;
-    durationMs: number;
-    title?: string | null;
-  }>;
+  files: AssetFileClaim[];
 };
 
 type AddManifestationInput = {
@@ -1373,24 +1365,7 @@ export class BooksRepo {
           input.importKey ?? null
         ) as AssetRow;
 
-      const insertFile = this.db.query(
-        `INSERT INTO asset_files (asset_id, path, source_path, identity_path, size, start, end, duration_ms, title, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-      for (const file of input.files) {
-        insertFile.run(
-          asset.id,
-          file.path,
-          file.sourcePath ?? null,
-          file.identityPath ?? null,
-          file.size,
-          file.start,
-          file.end,
-          file.durationMs,
-          file.title ?? null,
-          now
-        );
-      }
+      claimAssetFiles(this.db, asset.id, input.files, now);
 
       this.db
         .query("UPDATE books SET updated_at = ?, duration_ms = COALESCE(?, duration_ms) WHERE id = ?")

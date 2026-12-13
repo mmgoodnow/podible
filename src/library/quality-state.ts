@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { promises as fs } from "node:fs";
+import { activateVerified } from "../media/publication";
+import { physicalFileProof } from "../media/file-inventory";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import type { AppSettings, MediaType, ManifestationRow } from "../app-types";
@@ -8,6 +9,11 @@ import type { ModelProvider } from "@openai/agents-core";
 import { selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset } from "./asset-selection";
 import { assessBookQuality, bookQualityAssessmentSchema, type BookQualityAssessment } from "./quality";
 import { assessBookUpgrade } from "./quality-agent";
+
+type BookQualityStore = Pick<BooksRepo,
+  "getJob" | "getRelease" | "transaction" | "getJsonState" |
+  "getManifestation" | "setManifestationPreference" | "setJsonState" | "listAssetsByManifestation" |
+  "getAssetFiles" | "listManifestationsByBook" | "listAssetsByBook" | "getBookRow">;
 
 export const bookManualSelectionKey = (bookId: number, media: MediaType) => `book-quality-manual:${bookId}:${media}`;
 export const bookUpgradeKey = (id: number) => `book-quality-upgrade:${id}`;
@@ -20,7 +26,7 @@ const repairSchema = z.object({
 });
 
 /** A server-created user report, not priorFailure or an upgrade retry, grants repair authority. */
-export function validateBookRepair(repo: BooksRepo, bookId: number, media: MediaType, reviewJobId: number) {
+export function validateBookRepair(repo: BookQualityStore, bookId: number, media: MediaType, reviewJobId: number) {
   const job = repo.getJob(reviewJobId);
   const payload = job?.payload_json ? JSON.parse(job.payload_json) : null;
   const release = job?.release_id ? repo.getRelease(job.release_id) : null;
@@ -30,7 +36,7 @@ export function validateBookRepair(repo: BooksRepo, bookId: number, media: Media
   return release;
 }
 
-export function stageBookRepair(repo: BooksRepo, input: {
+export function stageBookRepair(repo: BookQualityStore, input: {
   bookId: number; media: MediaType; candidateId: number; parts: number; reviewJobId: number;
 }) {
   repo.transaction(() => {
@@ -60,14 +66,14 @@ const intentSchema = z.object({
 });
 export type BookUpgradeBaseline = z.infer<typeof baselineSchema>;
 
-function assetsFor(repo: BooksRepo, manifestation: ManifestationRow) {
+function assetsFor(repo: BookQualityStore, manifestation: ManifestationRow) {
   return repo.listAssetsByManifestation(manifestation.id).map(asset => ({
     ...asset, files: repo.getAssetFiles(asset.id),
     release: asset.source_release_id === null ? null : repo.getRelease(asset.source_release_id),
   }));
 }
 
-function factsFor(repo: BooksRepo, manifestation: ManifestationRow) {
+function factsFor(repo: BookQualityStore, manifestation: ManifestationRow) {
   const assets = assetsFor(repo, manifestation);
   return {
     label: manifestation.label, editionNote: manifestation.edition_note,
@@ -80,7 +86,7 @@ function factsFor(repo: BooksRepo, manifestation: ManifestationRow) {
   };
 }
 
-function fingerprint(repo: BooksRepo, manifestation: ManifestationRow) {
+function fingerprint(repo: BookQualityStore, manifestation: ManifestationRow) {
   return createHash("sha256").update(JSON.stringify({
     id: manifestation.id, preference: manifestation.preferred_score,
     facts: factsFor(repo, manifestation),
@@ -88,7 +94,7 @@ function fingerprint(repo: BooksRepo, manifestation: ManifestationRow) {
   })).digest("hex");
 }
 
-export function currentBookQualityBaseline(repo: BooksRepo, bookId: number, media: MediaType): BookUpgradeBaseline | null {
+export function currentBookQualityBaseline(repo: BookQualityStore, bookId: number, media: MediaType): BookUpgradeBaseline | null {
   const manifestations = repo.listManifestationsByBook(bookId).filter(row => row.kind === media &&
     assetsFor(repo, row).some(asset => !asset.release || asset.release.status !== "failed"));
   const eligible = new Set(manifestations.map(row => row.id));
@@ -100,11 +106,11 @@ export function currentBookQualityBaseline(repo: BooksRepo, bookId: number, medi
   return manifestation ? { id: manifestation.id, fingerprint: fingerprint(repo, manifestation), facts: factsFor(repo, manifestation) } : null;
 }
 
-export function bookAutomaticUpgradeAllowed(repo: BooksRepo, bookId: number, media: MediaType): boolean {
+export function bookAutomaticUpgradeAllowed(repo: BookQualityStore, bookId: number, media: MediaType): boolean {
   return repo.getJsonState(bookManualSelectionKey(bookId, media)) === null;
 }
 
-export function stageBookUpgrade(repo: BooksRepo, input: {
+export function stageBookUpgrade(repo: BookQualityStore, input: {
   bookId: number; media: MediaType; candidateId: number; baseline: BookUpgradeBaseline;
   parts: number; preflight: BookQualityAssessment;
 }) {
@@ -128,8 +134,14 @@ export function stageBookUpgrade(repo: BooksRepo, input: {
   });
 }
 
+function orderedParts(assets: ReturnType<typeof assetsFor>, intent: { parts: number; bookId: number; media: MediaType }) {
+  return assets.length === intent.parts && assets.every((asset, index) =>
+    asset.sequence_in_manifestation === index && asset.files.length > 0 && asset.release &&
+    asset.release.book_id === intent.bookId && asset.release.media_type === intent.media && asset.release.status !== "failed");
+}
+
 /** Import success is not promotion: wait for every ordered part and recheck actual files. */
-export async function finalizeBookUpgrade(repo: BooksRepo, settings: AppSettings, manifestationId: number,
+export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppSettings, manifestationId: number,
   modelProvider?: ModelProvider, assertActive = () => {}) {
   const repair = repo.getJsonState(bookRepairKey(manifestationId));
   if (repair) return finalizeBookRepair(repo, repairSchema.parse(repair), assertActive);
@@ -150,25 +162,8 @@ export async function finalizeBookUpgrade(repo: BooksRepo, settings: AppSettings
   const baseline = currentBookQualityBaseline(repo, intent.bookId, intent.media);
   if (!baseline || baseline.fingerprint !== intent.baseline.fingerprint ||
     !bookAutomaticUpgradeAllowed(repo, intent.bookId, intent.media)) return retain("Existing or manual selection changed");
-  if (assets.length !== intent.parts || assets.some((asset, i) => asset.sequence_in_manifestation !== i ||
-    !asset.files.length || !asset.release || asset.release.book_id !== intent.bookId ||
-    asset.release.media_type !== intent.media || asset.release.status === "failed")) return retain("Incomplete or changed ordered parts");
-  const physicalProof = async () => {
-    const proof = [];
-    try {
-      for (const asset of assets) for (const file of asset.files) {
-        const stat = await fs.lstat(file.path);
-        if (!stat.isFile() || stat.size <= 0 || stat.size !== file.size || await fs.realpath(file.path) !== file.path)
-          return null;
-        await fs.access(file.path, fs.constants.R_OK);
-        proof.push([stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
-      }
-    } catch (error) {
-      if (["ENOENT", "ENOTDIR", "EACCES", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? "")) return null;
-      throw error;
-    }
-    return JSON.stringify(proof);
-  };
+  if (!orderedParts(assets, intent)) return retain("Incomplete or changed ordered parts");
+  const physicalProof = () => physicalFileProof(assets.flatMap(asset => asset.files));
   const proof = await physicalProof();
   if (proof === null) return retain("Imported file identity or size is not verified");
   const book = repo.getBookRow(intent.bookId);
@@ -180,22 +175,26 @@ export async function finalizeBookUpgrade(repo: BooksRepo, settings: AppSettings
     current: baseline.facts, candidate: factsFor(repo, candidate),
   }, modelProvider);
   if (!assessment || !assessBookQuality(assessment).upgrade) return retain(assessment?.reason ?? "No quality reviewer available", assessment);
-  if (await physicalProof() !== proof) return retain("Imported bytes changed while reviewing upgrade", assessment);
-  return repo.transaction(() => {
-    assertActive();
-    const latest = currentBookQualityBaseline(repo, intent.bookId, intent.media);
-    const staged = repo.getManifestation(candidate.id);
-    if (!latest || latest.fingerprint !== intent.baseline.fingerprint || !staged ||
-      fingerprint(repo, staged) !== candidateFingerprint || !bookAutomaticUpgradeAllowed(repo, intent.bookId, intent.media))
-      return retain("Selection changed while reviewing imported upgrade", assessment);
-    const score = Math.max(0, ...repo.listManifestationsByBook(intent.bookId).filter(row => row.kind === intent.media).map(row => row.preferred_score)) + 1;
-    repo.setManifestationPreference(candidate.id, score);
-    repo.setJsonState(bookUpgradeKey(candidate.id), { ...intent, status: "active", reason: assessment.reason, assessment });
-    return "active";
+  return activateVerified({
+    assertActive,
+    verify: async () => await physicalProof() === proof,
+    unverified: () => retain("Imported bytes changed while reviewing upgrade", assessment),
+    promote: () => repo.transaction(() => {
+      assertActive();
+      const latest = currentBookQualityBaseline(repo, intent.bookId, intent.media);
+      const staged = repo.getManifestation(candidate.id);
+      if (!latest || latest.fingerprint !== intent.baseline.fingerprint || !staged ||
+        fingerprint(repo, staged) !== candidateFingerprint || !bookAutomaticUpgradeAllowed(repo, intent.bookId, intent.media))
+        return retain("Selection changed while reviewing imported upgrade", assessment);
+      const score = Math.max(0, ...repo.listManifestationsByBook(intent.bookId).filter(row => row.kind === intent.media).map(row => row.preferred_score)) + 1;
+      repo.setManifestationPreference(candidate.id, score);
+      repo.setJsonState(bookUpgradeKey(candidate.id), { ...intent, status: "active", reason: assessment.reason, assessment });
+      return "active";
+    }),
   });
 }
 
-async function finalizeBookRepair(repo: BooksRepo, intent: z.infer<typeof repairSchema>, assertActive: () => void) {
+async function finalizeBookRepair(repo: BookQualityStore, intent: z.infer<typeof repairSchema>, assertActive: () => void) {
   if (intent.status !== "staged") return intent.status;
   validateBookRepair(repo, intent.bookId, intent.media, intent.reviewJobId);
   const candidate = repo.getManifestation(intent.candidateId);
@@ -203,29 +202,24 @@ async function finalizeBookRepair(repo: BooksRepo, intent: z.infer<typeof repair
     throw new Error("Book repair candidate changed identity");
   const assets = assetsFor(repo, candidate);
   if (assets.length < intent.parts) return "waiting";
-  let valid = assets.length === intent.parts && assets.every((asset, index) =>
-    asset.sequence_in_manifestation === index && asset.files.length > 0 && asset.release &&
-    asset.release.book_id === intent.bookId && asset.release.media_type === intent.media && asset.release.status !== "failed");
-  try {
-    for (const asset of assets) for (const file of asset.files) {
-      const stat = await fs.lstat(file.path);
-      valid &&= stat.isFile() && stat.size === file.size && stat.size > 0 && await fs.realpath(file.path) === file.path;
-      await fs.access(file.path, fs.constants.R_OK);
-    }
-  } catch (error) {
-    if (!["ENOENT", "ENOTDIR", "EACCES", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-    valid = false;
-  }
-  return repo.transaction(() => {
-    assertActive();
-    valid &&= intent.manualStamp === JSON.stringify(repo.getJsonState(bookManualSelectionKey(intent.bookId, intent.media)));
-    if (!valid) {
-      repo.setJsonState(bookRepairKey(intent.candidateId), { ...intent, status: "retained", reason: "Files, ordered parts or manual choice changed" });
-      return "retained";
-    }
-    const score = Math.max(0, ...repo.listManifestationsByBook(intent.bookId).filter(row => row.kind === intent.media).map(row => row.preferred_score)) + 1;
-    repo.setManifestationPreference(candidate.id, score);
-    repo.setJsonState(bookRepairKey(intent.candidateId), { ...intent, status: "active", reason: "Verified replacement of a user-reported invalid edition; original bytes retained" });
-    return "active";
+  const original = fingerprint(repo, candidate);
+  const retain = () => {
+    repo.setJsonState(bookRepairKey(intent.candidateId), { ...intent, status: "retained", reason: "Files, ordered parts or manual choice changed" });
+    return "retained";
+  };
+  return activateVerified({
+    assertActive,
+    verify: async () => orderedParts(assets, intent) && await physicalFileProof(assets.flatMap(asset => asset.files)) !== null,
+    unverified: () => repo.transaction(retain),
+    promote: () => repo.transaction(() => {
+      assertActive();
+      const staged = repo.getManifestation(candidate.id);
+      if (!staged || fingerprint(repo, staged) !== original || !orderedParts(assetsFor(repo, staged), intent) ||
+        intent.manualStamp !== JSON.stringify(repo.getJsonState(bookManualSelectionKey(intent.bookId, intent.media)))) return retain();
+      const score = Math.max(0, ...repo.listManifestationsByBook(intent.bookId).filter(row => row.kind === intent.media).map(row => row.preferred_score)) + 1;
+      repo.setManifestationPreference(candidate.id, score);
+      repo.setJsonState(bookRepairKey(intent.candidateId), { ...intent, status: "active", reason: "Verified replacement of a user-reported invalid edition; original bytes retained" });
+      return "active";
+    }),
   });
 }

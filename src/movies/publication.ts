@@ -1,9 +1,8 @@
 import path from "node:path";
-import { measurePublicationPhase, measureView, recordPublicationPhase } from "../media/acquisition-latency";
+import { measureView } from "../media/acquisition-latency";
 import type { MovieRepo } from "./repo";
 import type { Movie } from "./types";
-import { withKeyedMutex } from "../runtime/keyed-mutex";
-import { effectPhase } from "../runtime/execution-effects";
+import { publishToPlex, withPublicationLock } from "../media/publication";
 import {
   reconcileLibraryView,
   type LibraryViewEntry,
@@ -19,12 +18,6 @@ export type MovieViewRoots = {
   serverViewRoot: string;
 };
 
-async function serialized<T>(
-  key: string,
-  action: () => Promise<T>,
-): Promise<T> {
-  return withKeyedMutex({ kind: "publication", key }, action);
-}
 function safeTitle(value: string) {
   return (
     value
@@ -79,7 +72,7 @@ export async function reconcileMovieView(
   roots: MovieViewRoots,
   assertActive: () => void = () => {},
 ) {
-  return serialized(path.resolve(roots.viewRoot), async () => {
+  return withPublicationLock(path.resolve(roots.viewRoot), async () => {
     assertActive();
     return reconcileLibraryView({
       ...roots,
@@ -105,67 +98,34 @@ export async function publishMovieVersion(input: {
 }) {
   const { repo, roots, library, targetId, versionId } = input;
   const active = input.assertActive ?? (() => {});
-  effectPhase("publication:mutex-wait");
-  const queued = performance.now();
-  return serialized(path.resolve(roots.viewRoot), async () => {
-    recordPublicationPhase("movie", "lock_wait", performance.now() - queued);
-    effectPhase("publication:stage");
-    active();
-    repo.stagePublication(targetId, versionId);
-    const pending = repo
-      .publications()
-      .find((entry) => entry.target_id === targetId)!;
-    effectPhase("publication:reconcile");
-    await measureView(() => reconcileLibraryView({
-      ...roots,
-      entries: movieViewEntries(repo, roots),
-      assertActive: active,
-      onLinkApplied: active,
-    }), input.onReconcile);
-    active();
-    const target = repo.target(targetId)!;
-    const movie = repo.movie(target.movie_id)!;
-    const content = new Set(
-      repo
-        .version(versionId)!
-        .files.map((file) =>
-          path.resolve(roots.contentRoot, file.relativePath),
-        ),
-    );
-    const paths = movieViewEntries(repo, roots)
-      .filter((entry) => content.has(entry.contentPath))
-      .map((entry) =>
-        path.posix.join(roots.serverViewRoot, entry.relativePath),
-      );
-    effectPhase("publication:scan");
-    if (input.scan !== false) await measurePublicationPhase("movie", "scan_request", () => library.scan(paths));
-    effectPhase("publication:verify");
-    if (!(await measurePublicationPhase("movie", "verify_catalog", () => library.verify(movie, paths)))) {
-      if (input.pendingIsExpected) return false;
-      throw new Error(
-        "Plex has not verified the expected movie and content paths; previous version remains active",
-      );
-    }
-    effectPhase("publication:promote");
-    active();
-    repo.selectVersion(targetId, versionId, pending.expected_revision, { plexVerified: true });
-    await input.afterPromotion?.();
-    active();
-    repo.clearPublication(targetId, versionId);
-    effectPhase("publication:cleanup");
-    await measureView(() => reconcileLibraryView({
-      ...roots,
-      entries: movieViewEntries(repo, roots),
-      assertActive: active,
-      onLinkApplied: active,
-    }), input.onReconcile);
-    repo.event(
-      targetId,
-      null,
-      `published:${targetId}:${versionId}`,
-      "available",
-      "Verified in Plex and ready to watch",
-    );
-    return true;
+  return publishToPlex({
+    media: "movie", viewRoot: roots.viewRoot, assertActive: active,
+    stage() {
+      active();
+      repo.stagePublication(targetId, versionId);
+      return repo.publications().find(entry => entry.target_id === targetId)!.expected_revision;
+    },
+    reconcile: () => measureView(() => reconcileLibraryView({
+      ...roots, entries: movieViewEntries(repo, roots), assertActive: active, onLinkApplied: active,
+    }), input.onReconcile),
+    evidence() {
+      const movie = repo.movie(repo.target(targetId)!.movie_id)!;
+      const content = new Set(repo.version(versionId)!.files.map(file => path.resolve(roots.contentRoot, file.relativePath)));
+      const paths = movieViewEntries(repo, roots)
+        .filter(entry => content.has(entry.contentPath))
+        .map(entry => path.posix.join(roots.serverViewRoot, entry.relativePath));
+      return { movie, paths };
+    },
+    scan: input.scan === false ? undefined : ({ paths }) => library.scan(paths),
+    verify: ({ movie, paths }) => library.verify(movie, paths),
+    pendingIsExpected: input.pendingIsExpected,
+    failure: "Plex has not verified the expected movie and content paths; previous version remains active",
+    async promote(revision) {
+      repo.selectVersion(targetId, versionId, revision, { plexVerified: true });
+      await input.afterPromotion?.();
+      active();
+      repo.clearPublication(targetId, versionId);
+    },
+    complete: () => repo.event(targetId, null, `published:${targetId}:${versionId}`, "available", "Verified in Plex and ready to watch"),
   });
 }

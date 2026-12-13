@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { TorrentSnapshot } from "../../src/media/torrent-client";
-import { waitForTorrentCompletion } from "../../src/worker/media-completion";
+import { publishWhenVerified, waitForTorrentCompletion } from "../../src/worker/media-completion";
 import type { WorkerContext } from "../../src/worker/context";
 import { downloadNetworkProbe } from "../../src/worker/download-network";
 
@@ -125,4 +125,26 @@ test("concurrent recovery checks share anonymous requests; either host respondin
   expect(await Promise.all([available(), available()])).toEqual([true, true]);
   expect(calls).toBe(2);
   expect(await available()).toBe(false);
+});
+
+for (const legacy of [true, false]) test("retry observes Plex after the final scan, saved negative: " + legacy, async () => {
+  const steps = new Map<string, unknown>();
+  if (legacy) steps.set("movie:publish:0", false);
+  const ctx: Pick<WorkerContext, "execution"> = { execution: {
+    key: "test", assertActive() {}, async sleep() { throw new Error("unexpected wait"); },
+    async run<T>(name: string, effect: () => T | Promise<T>): Promise<T> {
+      if (!steps.has(name)) steps.set(name, await effect());
+      return steps.get(name) as T;
+    },
+  } };
+  let scans = 0;
+  const retry = () => publishWhenVerified(ctx, "movie", {
+    section: "1", timing: { plexAttempts: 1 }, failure: "not yet",
+    assertActive() {}, isStaged: () => true,
+    async attempt() { return ++scans === 2; },
+  });
+  await expect(retry()).rejects.toThrow("not yet");
+  await retry();
+  await retry();
+  expect(scans).toBe(2);
 });

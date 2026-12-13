@@ -1,3 +1,4 @@
+import { bookFilesUnder } from "./file-inventory";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import type { RetirementBinding } from "./torrent-retirement-types";
 
@@ -11,10 +12,7 @@ export function readConsumerCount(db: Database, binding: RetirementBinding): Tor
   const number = (sql: string, ...params: SQLQueryBindings[]) => Number(get(sql, ...params)?.n ?? 0);
   try {
     let count = 0, jobIds: number[] = [], activePublications = 0;
-    const directory = binding.directory, prefix = directory + "/", upper = directory + "0";
-    count += number(`SELECT COUNT(*) AS n FROM asset_files WHERE
-      path=? OR (path>=? AND path<?) OR source_path=? OR (source_path>=? AND source_path<?)
-      OR identity_path=? OR (identity_path>=? AND identity_path<?)`, directory, prefix, upper, directory, prefix, upper, directory, prefix, upper);
+    count += bookFilesUnder(db, binding.directory);
     if (binding.media === "books") {
       const common = !!get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='book_torrent_bindings'");
       const row = get(common ? `SELECT b.book_id,b.release_id FROM book_torrent_bindings b

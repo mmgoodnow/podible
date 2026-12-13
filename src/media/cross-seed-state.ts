@@ -1,3 +1,4 @@
+import { FileInventory, inventoryScopeSchema } from "./file-inventory";
 import { createHash } from "node:crypto";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
@@ -8,7 +9,7 @@ import { immediateTransaction } from "../db-transaction";
 import { reuseDigest, type ReusePlan } from "./reuse-plan";
 
 const id = z.number().int().positive().safe();
-export const crossSeedScopeSchema = z.object({ media: z.enum(["movie", "tv", "audio", "ebook"]), targetId: id }).strict();
+export const crossSeedScopeSchema = inventoryScopeSchema;
 export type CrossSeedScope = z.infer<typeof crossSeedScopeSchema>;
 export const isBookCrossSeedScope = (scope: CrossSeedScope): scope is CrossSeedScope & { media: "audio" | "ebook" } =>
   scope.media === "audio" || scope.media === "ebook";
@@ -299,60 +300,17 @@ export class CrossSeedRepo {
       WHERE a.target_id=? AND t.client_id=? AND t.native_id=? LIMIT 1`)
       .get(scope.targetId, clientId, nativeId);
   }
-  hasFiles(scope: CrossSeedScope): boolean {
-    crossSeedScopeSchema.parse(scope);
-    if (isBookCrossSeedScope(scope)) return !!this.db.query(`SELECT 1 FROM asset_files f
-      JOIN assets a ON a.id=f.asset_id JOIN manifestations m ON m.id=a.manifestation_id AND m.book_id=a.book_id
-      WHERE a.book_id=? AND m.kind=? LIMIT 1`).get(scope.targetId, scope.media);
-    return !!this.db.query(`SELECT 1 FROM ${scope.media}_versions v JOIN ${scope.media}_version_files f ON f.version_id=v.id
-      JOIN ${scope.media}_acquisitions a ON a.id=v.acquisition_id
-      WHERE a.target_id=? AND NOT EXISTS(SELECT 1 FROM media_content_losses l WHERE l.file_id=f.file_id) LIMIT 1`).get(scope.targetId);
+  hasFiles(scope: CrossSeedScope) {
+    return new FileInventory(this.db).hasFiles(scope);
   }
-  contentRevision(scope: CrossSeedScope): string {
-    crossSeedScopeSchema.parse(scope);
-    if (isBookCrossSeedScope(scope)) {
-      const rows = this.db.query(`SELECT f.id,f.path,f.size,f.updated_at FROM asset_files f
-        JOIN assets a ON a.id=f.asset_id JOIN manifestations m ON m.id=a.manifestation_id AND m.book_id=a.book_id
-        WHERE a.book_id=? AND m.kind=? ORDER BY f.id`).all(scope.targetId, scope.media);
-      return createHash("sha256").update(JSON.stringify(rows)).digest("hex");
-    }
-    const row = this.db.query(`SELECT COALESCE(MAX(v.id),0) AS newest, COUNT(DISTINCT f.file_id) AS files
-      FROM ${scope.media}_versions v JOIN ${scope.media}_version_files f ON f.version_id=v.id
-      JOIN ${scope.media}_acquisitions a ON a.id=v.acquisition_id
-      WHERE a.target_id=? AND NOT EXISTS(SELECT 1 FROM media_content_losses l WHERE l.file_id=f.file_id)`)
-      .get(scope.targetId) as { newest: number; files: number };
-    return `${row.newest}:${row.files}`;
+  contentRevision(scope: CrossSeedScope) {
+    return new FileInventory(this.db).contentRevision(scope);
   }
   files(scope: CrossSeedScope, sizes: number[]) {
-    return [...this.filePages(scope, sizes)].flat();
+    return new FileInventory(this.db).files(scope, sizes);
   }
-  *filePages(scope: CrossSeedScope, sizes: number[]) {
-    crossSeedScopeSchema.parse(scope);
-    const unique = [...new Set(z.array(z.number().int().nonnegative().safe()).parse(sizes))];
-    for (let start = 0; start < unique.length; start += 250) {
-      const batch = unique.slice(start, start + 250), params = batch.map(() => "?").join(",");
-      type File = { id: string; relative_path: string; size_bytes: number };
-      const book = isBookCrossSeedScope(scope);
-      const query = this.db.query<File, (number | string)[]>(book ? `SELECT 'book-file:' || f.id AS id,
-      f.path AS relative_path,f.size AS size_bytes FROM asset_files f
-      JOIN assets a ON a.id=f.asset_id JOIN manifestations m ON m.id=a.manifestation_id AND m.book_id=a.book_id
-      WHERE a.book_id=? AND m.kind=? AND f.size IN (${params}) AND f.id>?
-      ORDER BY f.id LIMIT 250` : `SELECT DISTINCT f.id,f.relative_path,f.size_bytes FROM managed_content_files f
-      JOIN ${scope.media}_version_files vf ON vf.file_id=f.id
-      JOIN ${scope.media}_versions v ON v.id=vf.version_id
-      JOIN ${scope.media}_acquisitions a ON a.id=v.acquisition_id
-      WHERE a.target_id=? AND f.size_bytes IN (${params}) AND f.id>?
-      AND NOT EXISTS(SELECT 1 FROM media_content_losses l WHERE l.file_id=f.id)
-      ORDER BY f.id LIMIT 250`);
-      let cursor: string | number = book ? 0 : "";
-      for (;;) {
-        const rows = book ? query.all(scope.targetId, scope.media, ...batch, cursor) : query.all(scope.targetId, ...batch, cursor);
-        if (!rows.length) break;
-        yield rows;
-        if (rows.length < 250) break;
-        cursor = book ? Number(rows.at(-1)!.id.slice("book-file:".length)) : rows.at(-1)!.id;
-      }
-    }
+  filePages(scope: CrossSeedScope, sizes: number[]) {
+    return new FileInventory(this.db).filePages(scope, sizes);
   }
   sourceDownloads(scope: CrossSeedScope): TorrentRecord[] {
     return [...this.sourceDownloadPages(scope)].flat();

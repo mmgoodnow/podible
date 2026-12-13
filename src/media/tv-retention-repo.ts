@@ -1,3 +1,4 @@
+import { managedFile, bookUsesPath } from "./file-inventory";
 import type { Database } from "bun:sqlite";
 import type { JobRow } from "../app-types";
 import { createHash } from "node:crypto";
@@ -83,7 +84,7 @@ export class TvRetentionRepo {
         throw new Error("TV object has another domain reference");
     }
     for (const file of plan.files) {
-      const object = this.db.query("SELECT relative_path,size_bytes FROM managed_content_files WHERE id=?").get(file.id) as { relative_path: string; size_bytes: number } | null;
+      const object = managedFile(this.db, file.id);
       if (object?.relative_path !== file.relativePath || object.size_bytes !== file.sizeBytes ||
           this.db.query("SELECT 1 FROM media_content_losses WHERE file_id=?").get(file.id)) throw new Error("TV retained canonical identity changed or was lost");
       if (this.db.query(`SELECT 1 FROM tv_version_files f JOIN tv_versions v ON v.id=f.version_id WHERE f.file_id=? AND v.target_id<>? LIMIT 1`)
@@ -93,7 +94,7 @@ export class TvRetentionRepo {
       if (!coverage.length || coverage.length > 50 || coverage.some((row) => !plan.episodes.some((episode) => episode.id === row.episode_id)))
         throw new Error("TV file crosses the whole-season boundary");
       const canonical = `${root}/objects/${file.relativePath}`;
-      if (this.db.query("SELECT 1 FROM asset_files WHERE path=? OR identity_path=? OR source_path=? LIMIT 1").get(canonical, canonical, canonical))
+      if (bookUsesPath(this.db, canonical))
         throw new Error("TV object has a book reference");
     }
   }

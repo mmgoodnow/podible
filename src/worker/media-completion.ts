@@ -85,7 +85,44 @@ export async function waitForTorrentCompletion(ctx: Pick<WorkerContext, "executi
   }
 }
 
-export async function waitForPlexPublication(ctx: WorkerContext, prefix: string, section: string,
+export async function publishWhenVerified(ctx: Pick<WorkerContext, "execution">, prefix: string, input: {
+  section: string; timing?: { plexAttempts?: number; plexRetryMs?: number };
+  attempt(scan: boolean, pendingIsExpected: boolean): Promise<boolean>;
+  assertActive(): void;
+  isStaged(): boolean;
+  failure: string;
+}) {
+  if (ctx.execution?.armCompletion)
+    return waitForPlexPublication(ctx, prefix, input.section, scan => input.attempt(scan, true));
+  for (let scan = 0; ; scan++) {
+    const published = await durableStep(ctx, `${prefix}:publish:${scan}`, async () => {
+      try {
+        if (await input.attempt(true, false)) return true;
+      } catch (error) {
+        input.assertActive();
+        if (!input.isStaged()) throw error;
+      }
+      // A false checkpoint on the final attempt would replay forever, even
+      // when a retry comes after Plex has caught up.
+      if (scan + 1 >= (input.timing?.plexAttempts ?? 120)) throw new Error(input.failure);
+      return false;
+    });
+    if (published) return;
+    // Old movie runs may already have checkpointed false on their last scan.
+    if (scan + 1 >= (input.timing?.plexAttempts ?? 120)) {
+      await durableStep(ctx, `${prefix}:publish:recheck`, async () => {
+        if (!await input.attempt(true, false)) throw new Error(input.failure);
+        return true;
+      });
+      return;
+    }
+    const delay = input.timing?.plexRetryMs ?? 5000;
+    if (ctx.execution) await ctx.execution.sleep(`${prefix}:plex-wait:${scan}`, delay);
+    else await Bun.sleep(delay);
+  }
+}
+
+export async function waitForPlexPublication(ctx: Pick<WorkerContext, "execution">, prefix: string, section: string,
   publish: (scan: boolean) => Promise<boolean>) {
   const execution = ctx.execution!;
   const deadline = await durableStep(ctx, `${prefix}:plex-deadline`, () => Date.now() + 10 * 60_000);

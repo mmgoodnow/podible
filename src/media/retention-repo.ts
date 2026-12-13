@@ -1,3 +1,4 @@
+import { managedFile, bookUsesPath } from "./file-inventory";
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import path from "node:path";
@@ -282,7 +283,7 @@ export class RetentionRepo implements TransactionalRepository {
     const fileTables = tables.filter(({ name }) => name !== "movie_version_files" && /^[a-z_]+$/.test(name) &&
       (this.db.query(`PRAGMA table_info("${name}")`).all() as { name: string }[]).some((column) => column.name === "file_id"));
     for (const file of plan.files) {
-      const row = this.db.query("SELECT relative_path,size_bytes FROM managed_content_files WHERE id=?").get(file.id) as { relative_path: string; size_bytes: number } | null;
+      const row = managedFile(this.db, file.id);
       if (row?.relative_path !== file.relativePath || row.size_bytes !== file.sizeBytes) throw new Error("Canonical movie identity changed");
       const links = this.db.query("SELECT version_id FROM movie_version_files WHERE file_id=?").all(file.id) as { version_id: number }[];
       if (links.some((link) => !versions.includes(link.version_id))) throw new Error("Movie object is shared outside the eviction set");
@@ -291,7 +292,7 @@ export class RetentionRepo implements TransactionalRepository {
           throw new Error("Movie object is referenced by another media domain");
       }
       const canonical = path.join(settings.movies.managedRoot, "objects", file.relativePath);
-      if (this.db.query("SELECT 1 FROM asset_files WHERE path=? OR identity_path=? OR source_path=? LIMIT 1").get(canonical, canonical, canonical))
+      if (bookUsesPath(this.db, canonical))
         throw new Error("Movie object is referenced by book content");
     }
     for (const version of versions) if (this.db.query("SELECT 1 FROM movie_targets WHERE id<>? AND active_version_id=? LIMIT 1").get(plan.targetId, version) ||

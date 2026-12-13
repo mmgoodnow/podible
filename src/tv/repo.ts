@@ -1,3 +1,4 @@
+import { claimManagedFile } from "../media/file-inventory";
 import type { Database } from "bun:sqlite";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 import { createHash } from "node:crypto";
@@ -695,18 +696,12 @@ export class TvRepo {
           .all(file.id) as { episode_id: number }[]).map((r) => r.episode_id));
         if (previousCoverage.length && json(previousCoverage) !== json(file.episodeIds))
           throw new Error("Content file already has different episode coverage");
-        const stored = this.db.query("SELECT relative_path,size_bytes,probe_json FROM managed_content_files WHERE id=?").get(file.id) as {
-          relative_path: string; size_bytes: number; probe_json: string;
-        } | null;
-        if (stored && (stored.relative_path !== file.relativePath || stored.size_bytes !== file.sizeBytes || json(JSON.parse(stored.probe_json)) !== json(file.probe)))
-          throw new Error("Managed content identity is already occupied by different content");
       }
       const now = new Date().toISOString();
       const row = this.db.query("INSERT INTO tv_versions(entry_id,target_id,acquisition_id,facts_json,created_at) VALUES(?,?,?,?,?) RETURNING id")
         .get(target.entry_id, target.id, acquisitionId, json(facts), now) as { id: number };
       for (const [sequence, file] of files.entries()) {
-        this.db.query(`INSERT INTO managed_content_files(id,relative_path,size_bytes,probe_json,created_at) VALUES(?,?,?,?,?)
-          ON CONFLICT(id) DO NOTHING`).run(file.id, file.relativePath, file.sizeBytes, json(file.probe), now);
+        claimManagedFile(this.db, file, now, json);
         this.db.query("INSERT INTO tv_version_files(version_id,entry_id,file_id,sequence) VALUES(?,?,?,?)").run(row.id, target.entry_id, file.id, sequence);
         for (const ep of file.episodeIds)
           this.db.query("INSERT INTO tv_version_file_episodes(version_id,file_id,entry_id,episode_id) VALUES(?,?,?,?)")

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { pauseIfUnneeded, recheckDownload, resumeDownload } from "../media/transfer-controls";
 import { downloadDirectory, registerLibraryDownload } from "../media/transfer-manager";
 import { matchesTorrent, DOWNLOAD_STALL_MS } from "../media/download-lifecycle";
-import { waitForPlexPublication, waitForTorrentCompletion } from "../worker/media-completion";
+import { publishWhenVerified, waitForTorrentCompletion } from "../worker/media-completion";
 import { effectPhaseReceipt } from "../runtime/execution-effects";
 import { recordPublicationLatency, recordViewLatency, savedCompletionTime } from "../media/acquisition-latency";
 import { promises as fs } from "node:fs";
@@ -321,31 +321,16 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
         return true;
       }
     };
-    if (ctx.execution?.armCompletion) {
-      await waitForPlexPublication(ctx, prefix, settings.tv.plexSectionId, async scan => {
+    await publishWhenVerified(ctx, prefix, {
+      section: settings.tv.plexSectionId, timing: services.timing, assertActive: active,
+      isStaged: () => repo.publications().some(entry => entry.target_id === target.id && entry.version_id === versionId),
+      failure: "Plex did not verify the TV episodes; existing episodes remain selected",
+      async attempt(scan, pendingIsExpected) {
         if (repo.publications().some(item => item.target_id === target.id && item.version_id !== versionId)) return false;
         active();
-        return publishAttempt(scan, true);
-      });
-    } else for (let scan = 0; ; scan++) {
-      const published = await durableStep(ctx, `${prefix}:publish:${scan}`, async () => {
-        if (repo.publications().some(item => item.target_id === target.id && item.version_id !== versionId)) return false;
-        try { active(); return await publishAttempt(); }
-        catch (error) {
-          active();
-          if (repo.publications().some((item) => item.target_id === target.id && item.version_id === versionId)) {
-            if (scan + 1 >= (services.timing?.plexAttempts ?? 120))
-              throw new Error("Plex did not verify the TV episodes; existing episodes remain selected");
-            return false;
-          }
-          throw error;
-        }
-      });
-      if (published) break;
-      if (scan + 1 >= (services.timing?.plexAttempts ?? 120)) throw new Error("Plex did not verify the TV episodes; existing episodes remain selected");
-      if (ctx.execution) await ctx.execution.sleep(`${prefix}:plex-wait:${scan}`, services.timing?.plexRetryMs ?? 5000);
-      else await Bun.sleep(services.timing?.plexRetryMs ?? 5000);
-    }
+        return publishAttempt(scan, pendingIsExpected);
+      },
+    });
     if (promotion && repo.acquisition(acquisition.id)?.finished_at) return "done" as const;
     recordPublicationLatency(ctx.repo, { media: "tv", acquisitionId: acquisition.id, queuedAt: acquisition.created_at,
       completeAt, publishingEvent: `tv-acquisition:${acquisition.id}:${eventKey}:publishing`,

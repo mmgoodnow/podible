@@ -1,6 +1,6 @@
 import path from "node:path";
-import { measurePublicationPhase, measureView, recordPublicationPhase } from "../media/acquisition-latency";
-import { withKeyedMutex } from "../runtime/keyed-mutex";
+import { measurePublicationPhase, measureView } from "../media/acquisition-latency";
+import { publishToPlex, withPublicationLock } from "../media/publication";
 import { effectPhase } from "../runtime/execution-effects";
 import { reconcileLibraryView, type LibraryViewEntry } from "../media/library-view";
 import type { TvRepo } from "./repo";
@@ -15,9 +15,6 @@ export interface TvLibrary {
 export function tvRoots(root: string, serverViewRoot: string): TvRoots {
   if (!path.isAbsolute(root) || !path.isAbsolute(serverViewRoot)) throw new Error("TV roots must be absolute");
   return { contentRoot: path.join(root, "objects"), viewRoot: path.join(root, "views", "plex", "tv"), serverViewRoot };
-}
-async function serialized<T>(root: string, action: () => Promise<T>): Promise<T> {
-  return withKeyedMutex({ kind: "publication", key: path.resolve(root) }, action);
 }
 function safe(value: string) {
   return value.normalize("NFC").replace(/[<>:"/\\|?*\x00-\x1f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 90) || "Series";
@@ -76,7 +73,7 @@ export function tvViewEntries(repo: TvRepo, roots: TvRoots, scope?: { targetId: 
   return entries;
 }
 export function reconcileTvView(repo: TvRepo, roots: TvRoots, assertActive: () => void = () => {}) {
-  return serialized(roots.viewRoot, () => reconcileLibraryView({ ...roots, entries: tvViewEntries(repo, roots), assertActive }));
+  return withPublicationLock(roots.viewRoot, () => reconcileLibraryView({ ...roots, entries: tvViewEntries(repo, roots), assertActive }));
 }
 export class TvPromotionRejected extends Error {}
 export type TvPublicationGuard = { expectedRevision: number; validate(): void; verifyRoster(): Promise<boolean> };
@@ -84,31 +81,28 @@ export type TvPublicationGuard = { expectedRevision: number; validate(): void; v
 export async function publishTvVersion(input: { repo: TvRepo; roots: TvRoots; library: TvLibrary; targetId: number; versionId: number; assertActive?: () => void; scan?: boolean; pendingIsExpected?: boolean; onReconcile?: (ms: number) => void; guard?: TvPublicationGuard }) {
   const { repo, roots, targetId, versionId, library, guard } = input;
   const active = input.assertActive ?? (() => {});
-  effectPhase("publication:mutex-wait");
-  const queued = performance.now();
-  return serialized(roots.viewRoot, async () => {
-    recordPublicationPhase("tv", "lock_wait", performance.now() - queued);
-    let recheckUnchangedPaths: ReadonlySet<string> | undefined;
-    const reconcile = () => measureView(() =>
-      reconcileLibraryView({ ...roots, entries: tvViewEntries(repo, roots), assertActive: active, recheckUnchangedPaths }), input.onReconcile);
-    const readVersionPaths = () => {
-      const entry = repo.entry(repo.target(targetId)!.entry_id)!;
-      return { entry, files: versionEntries(entry, roots, targetId, repo.version(versionId)!) };
-    };
-    const pending = () => repo.publications().find(item => item.target_id === targetId);
-    const selected = () => repo.activeEpisodes(targetId).some(row => row.version_id === versionId);
-    const promote = (expectedRevision: number, verifiedSeasonPack?: true) => {
-      active(); repo.promotePublication(targetId, versionId, expectedRevision, { plexVerified: true, verifiedSeasonPack });
-      active(); repo.clearPublication(targetId, versionId);
-    };
-    let fenceFailed = false;
-    const guarded = (action: () => void) => {
-      try { repo.transaction(() => { active(); action(); }); }
-      catch (error) { fenceFailed = true; throw error; }
-    };
-    let alreadyPromoted = false;
-    try {
-      effectPhase("publication:stage");
+  let recheckUnchangedPaths: ReadonlySet<string> | undefined;
+  const reconcile = () => measureView(() =>
+    reconcileLibraryView({ ...roots, entries: tvViewEntries(repo, roots), assertActive: active, recheckUnchangedPaths }), input.onReconcile);
+  const readVersionPaths = () => {
+    const entry = repo.entry(repo.target(targetId)!.entry_id)!;
+    return { entry, files: versionEntries(entry, roots, targetId, repo.version(versionId)!) };
+  };
+  const pending = () => repo.publications().find(item => item.target_id === targetId);
+  const selected = () => repo.activeEpisodes(targetId).some(row => row.version_id === versionId);
+  const promote = (expectedRevision: number, verifiedSeasonPack?: true) => {
+    active(); repo.promotePublication(targetId, versionId, expectedRevision, { plexVerified: true, verifiedSeasonPack });
+    active(); repo.clearPublication(targetId, versionId);
+  };
+  let fenceFailed = false;
+  const guarded = (action: () => void) => {
+    try { repo.transaction(() => { active(); action(); }); }
+    catch (error) { fenceFailed = true; throw error; }
+  };
+  return publishToPlex({
+    media: "tv", viewRoot: roots.viewRoot, assertActive: active, reconcile,
+    stage() {
+      let alreadyPromoted = false;
       if (guard) guarded(() => {
         const version = repo.version(versionId);
         const activeRows = repo.activeEpisodes(targetId);
@@ -121,36 +115,32 @@ export async function publishTvVersion(input: { repo: TvRepo; roots: TvRoots; li
       });
       else { active(); repo.stagePublication(targetId, versionId); }
       recheckUnchangedPaths = new Set(readVersionPaths().files.map(file => file.relativePath));
-      if (!alreadyPromoted) {
-        const expectedRevision = pending()!.expected_revision;
-        effectPhase("publication:reconcile");
-        await reconcile();
-        active();
-        const { entry, files: versionPaths } = readVersionPaths();
-        const files = versionPaths.map(file => ({
-          serverPath: path.posix.join(roots.serverViewRoot, file.relativePath), episodes: file.episodes,
-        }));
-        effectPhase("publication:scan");
-        if (input.scan !== false) await measurePublicationPhase("tv", "scan_request", () => library.scan());
-        effectPhase("publication:verify");
-        if (!await measurePublicationPhase("tv", "verify_catalog", () => library.verify(entry, files))) {
-          if (input.pendingIsExpected) return false;
-          throw new Error("Plex has not verified the exact TV episodes and paths; existing episodes remain selected");
-        }
-        effectPhase("publication:promote");
-        if (guard) {
-          try {
-            if (!await measurePublicationPhase("tv", "verify_roster", () => guard.verifyRoster()))
-              throw new TvPromotionRejected("Authoritative TV season roster changed before promotion");
-          } catch (error) { fenceFailed = true; throw error; }
-          // Request/numbering changes need not bump the target revision. Read them under the same write lock.
-          guarded(() => {
-            guard.validate();
-            promote(guard.expectedRevision, true);
-          });
-        } else promote(expectedRevision);
-      }
-    } catch (error) {
+      return alreadyPromoted ? "already-promoted" as const : pending()!.expected_revision;
+    },
+    evidence() {
+      const { entry, files } = readVersionPaths();
+      return { entry, files: files.map(file => ({
+        serverPath: path.posix.join(roots.serverViewRoot, file.relativePath), episodes: file.episodes,
+      })) };
+    },
+    scan: input.scan === false ? undefined : () => library.scan(),
+    verify: ({ entry, files }) => library.verify(entry, files),
+    pendingIsExpected: input.pendingIsExpected,
+    failure: "Plex has not verified the exact TV episodes and paths; existing episodes remain selected",
+    async promote(expectedRevision) {
+      if (guard) {
+        try {
+          if (!await measurePublicationPhase("tv", "verify_roster", () => guard.verifyRoster()))
+            throw new TvPromotionRejected("Authoritative TV season roster changed before promotion");
+        } catch (error) { fenceFailed = true; throw error; }
+        // Request/numbering changes need not bump the target revision. Read them under the same write lock.
+        guarded(() => {
+          guard.validate();
+          promote(guard.expectedRevision, true);
+        });
+      } else promote(expectedRevision);
+    },
+    async rollback() {
       if (guard && fenceFailed) {
         recheckUnchangedPaths = undefined;
         effectPhase("publication:rollback");
@@ -161,12 +151,7 @@ export async function publishTvVersion(input: { repo: TvRepo; roots: TvRoots; li
         await reconcile();
         await library.scan();
       }
-      throw error;
-    }
-    effectPhase("publication:cleanup");
-    await reconcile();
-    repo.event(targetId, null, `tv-published:${targetId}:${versionId}`, "available", "Episode identity and file paths verified in Plex");
-    effectPhase("publication:complete");
-    return true;
+    },
+    complete: () => repo.event(targetId, null, `tv-published:${targetId}:${versionId}`, "available", "Episode identity and file paths verified in Plex"),
   });
 }

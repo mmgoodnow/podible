@@ -1,3 +1,4 @@
+import { bookUsesPath } from "./file-inventory";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -65,7 +66,7 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
     if (typeof root !== "string" || !path.isAbsolute(root)) referencesKnown = false;
     else for (const file of files) {
       const canonical = path.resolve(root, "objects", String(file.relative_path));
-      if (all("SELECT 1 FROM asset_files WHERE path=? OR identity_path=? OR source_path=? LIMIT 1", canonical, canonical, canonical).length)
+      if (bookUsesPath(db, canonical))
         shared.add(String(file.id));
     }
     const grouped = new Map<number, TvRetentionInventory["downloads"][number]>();

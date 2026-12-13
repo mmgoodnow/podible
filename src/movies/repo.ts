@@ -1,3 +1,4 @@
+import { claimManagedFile } from "../media/file-inventory";
 import type { Database } from "bun:sqlite";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 import { createHash, randomUUID } from "node:crypto";
@@ -458,17 +459,7 @@ export class MovieRepo {
         id: number;
       };
       for (const [index, file] of files.entries()) {
-        this.db
-          .query(
-            "INSERT INTO managed_content_files(id,relative_path,size_bytes,probe_json,created_at) VALUES(?,?,?,?,?)",
-          )
-          .run(
-            file.id,
-            file.relativePath,
-            file.sizeBytes,
-            JSON.stringify(file.probe),
-            now,
-          );
+        claimManagedFile(this.db, file, now);
         this.db
           .query("INSERT INTO movie_version_files VALUES(?,?,?)")
           .run(version.id, file.id, index);

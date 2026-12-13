@@ -6,7 +6,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
 import { durableStep, type WorkerContext } from "../worker/context";
-import { waitForPlexPublication, waitForTorrentCompletion } from "../worker/media-completion";
+import { publishWhenVerified, waitForTorrentCompletion } from "../worker/media-completion";
 import { effectPhaseReceipt } from "../runtime/execution-effects";
 import { recordPublicationLatency, recordViewLatency, savedCompletionTime } from "../media/acquisition-latency";
 import { assertMovieStorage, prepareMovieStorage } from "./storage";
@@ -141,31 +141,16 @@ export async function acquireMovie(
   };
   const publish = async (versionId: number, prefix: string, eventKey: string, completeAt?: string | null) => {
     const onReconcile = (ms: number) => recordViewLatency(ctx.repo, "movie", ms);
-    if (ctx.execution?.armCompletion) {
-      await waitForPlexPublication(ctx, prefix, settings.movies.plexSectionId, async scan => {
+    await publishWhenVerified(ctx, prefix, {
+      section: settings.movies.plexSectionId, timing: services.timing, assertActive: active,
+      isStaged: () => repo.publications().some(entry => entry.target_id === target.id && entry.version_id === versionId),
+      failure: "Plex did not verify the published movie; previous version retained",
+      async attempt(scan, pendingIsExpected) {
         await assertMovieStorage(ctx.repo, roots.contentRoot);
         return publishMovieVersion({ repo, roots, library: services.library, targetId: target.id, versionId,
-          assertActive: active, scan, pendingIsExpected: true, onReconcile });
-      });
-    } else for (let scan = 0; ; scan++) {
-      const published = await durableStep(ctx, `${prefix}:publish:${scan}`, async () => {
-        try {
-          await assertMovieStorage(ctx.repo, roots.contentRoot);
-          await publishMovieVersion({ repo, roots, library: services.library, targetId: target.id, versionId, assertActive: active, onReconcile });
-          return true;
-        } catch (error) {
-          active();
-          if (repo.publications().some(entry => entry.target_id === target.id && entry.version_id === versionId)) return false;
-          throw error;
-        }
-      });
-      if (published) break;
-      if (scan + 1 >= (services.timing?.plexAttempts ?? 120))
-        throw new Error("Plex did not verify the published movie; previous version retained");
-      const delay = services.timing?.plexRetryMs ?? 5000;
-      if (ctx.execution) await ctx.execution.sleep(`${prefix}:plex-wait:${scan}`, delay);
-      else await Bun.sleep(delay);
-    }
+          assertActive: active, scan, pendingIsExpected, onReconcile });
+      },
+    });
     recordPublicationLatency(ctx.repo, { media: "movie", acquisitionId: acquisition.id, queuedAt: acquisition.created_at,
       completeAt, publishingEvent: `acquisition:${acquisition.id}:${eventKey}`,
       publicationEvent: `published:${target.id}:${versionId}` });

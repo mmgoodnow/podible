@@ -25,7 +25,10 @@ const safeRelative = (value: string) => !path.isAbsolute(value) && !/[\\\x00-\x1
 
 /** Only exact registered layouts are opened. No directory enumeration or legacy adoption. */
 export async function completedCanonicalReuseSources(input: {
-  repo: BooksRepo; scope: CrossSeedScope; root: ReuseRootSnapshot; downloadRoot: string; sizes: number[];
+  repo: Pick<BooksRepo, "executionDatabasePath" | "getJobExecution"> & {
+    crossSeed: Pick<BooksRepo["crossSeed"], "sourceDownloadPages" | "sourceProofs">;
+    releaseHealth: Pick<BooksRepo["releaseHealth"], "isOfferBlocked" | "isContentFileBlocked">;
+  }; scope: CrossSeedScope; root: ReuseRootSnapshot; downloadRoot: string; sizes: number[];
   run?: <T>(name: string, work: () => Promise<T>) => Promise<T>;
 }): Promise<ReuseSourceFile[]> {
   const { repo, scope, root, downloadRoot } = input;

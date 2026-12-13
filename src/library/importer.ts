@@ -1,3 +1,5 @@
+import { activateVerified } from "../media/publication";
+import { physicalFileProof } from "../media/file-inventory";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -276,34 +278,38 @@ export async function importReleaseFromPath(
       : null;
   // Publish the container, files, and derived book metadata together. The
   // import identity reconciles a crash after commit but before step checkpoint.
-  const asset = repo.transaction(() => {
-    const published = options.importKey ? repo.findAssetByImportKey(options.importKey) : null;
-    if (published) return published;
-    const manifestationId =
-      options.manifestationId ??
-      repo.addManifestation({
+  const asset = await activateVerified({
+    verify: async () => await physicalFileProof(assetFiles) !== null,
+    unverified() { throw new Error("Book files changed before import"); },
+    promote: () => repo.transaction(() => {
+      const published = options.importKey ? repo.findAssetByImportKey(options.importKey) : null;
+      if (published) return published;
+      const manifestationId =
+        options.manifestationId ??
+        repo.addManifestation({
+          bookId: book.id,
+          kind: release.media_type === "ebook" ? "ebook" : "audio",
+          language: inferLanguageFromReleaseTitles([release.title])
+        }).id;
+      const asset = repo.addAsset({
         bookId: book.id,
-        kind: release.media_type === "ebook" ? "ebook" : "audio",
-        language: inferLanguageFromReleaseTitles([release.title])
-      }).id;
-    const asset = repo.addAsset({
-      bookId: book.id,
-      kind: selected.kind,
-      mime: selected.mime,
-      totalSize,
-      durationMs: release.media_type === "audio" ? durationMsTotal : null,
-      sourceReleaseId: release.id,
-      manifestationId,
-      sequenceInManifestation: options.sequenceInManifestation ?? undefined,
-      importNote: options.importNote ?? null,
-      importKey: options.importKey,
-      files: assetFiles
-    });
-    if (existingCover) repo.updateBookMetadata(book.id, { coverPath: path.join(coverRoot, existingCover.name) });
-    if (wordCount !== null) {
-      repo.updateBookMetadata(book.id, { wordCount });
-    }
-    return asset;
+        kind: selected.kind,
+        mime: selected.mime,
+        totalSize,
+        durationMs: release.media_type === "audio" ? durationMsTotal : null,
+        sourceReleaseId: release.id,
+        manifestationId,
+        sequenceInManifestation: options.sequenceInManifestation ?? undefined,
+        importNote: options.importNote ?? null,
+        importKey: options.importKey,
+        files: assetFiles
+      });
+      if (existingCover) repo.updateBookMetadata(book.id, { coverPath: path.join(coverRoot, existingCover.name) });
+      if (wordCount !== null) {
+        repo.updateBookMetadata(book.id, { wordCount });
+      }
+      return asset;
+    }),
   });
 
   await reconcileBookView(repo, libraryRoot);
