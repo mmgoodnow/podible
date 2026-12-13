@@ -6,7 +6,9 @@ import { movieOfferFromResult, type MovieOffer } from "../movies/offers";
 import { durableStep, type WorkerContext } from "../worker/context";
 import { queueTvAcquisition, tvAcquisitionBatch } from "./acquisition";
 import type { TvEntry, TvEpisode, TvTarget } from "./types";
-import { createTvFeedMatcher } from "./feed-agent";
+import { createTvFeedMatcher, seriesIdentity } from "./feed-agent";
+import { feedBatch } from "../media/feed-identity";
+import { matchFeedItems } from "../worker/feed-matching";
 import { captureTvSeasonScope, tvSeasonPackHint, type TvFeedDemand, type TvSeasonPromotion } from "./season-promotion";
 import { tvSeasonPackPromotionTargets } from "./season-promotion-pilot";
 
@@ -22,6 +24,7 @@ export interface TvFeedTarget {
 export interface TvFeedMatch {
   targetId: number;
   releaseIndexes: number[];
+  reuseOnly?: boolean;
   reason: string;
 }
 /** Broad semantic routing, not quality selection or authority to assert episode coverage.
@@ -34,9 +37,6 @@ export type TvFeedMatcher = (input: {
 }) => Promise<TvFeedMatch[]>;
 export type TvFeedContext = WorkerContext & { tvFeedMatcher?: TvFeedMatcher };
 
-const payloadSchema = z.object({
-  releaseIds: z.array(z.number().int().positive()).min(1).max(100),
-}).strict();
 const matchesSchema = z.array(z.object({
   targetId: z.number().int().positive(),
   releaseIndexes: z.array(z.number().int().nonnegative()).min(1).max(100),
@@ -130,7 +130,7 @@ function validateMatches(raw: unknown, targets: TvFeedTarget[], releaseCount: nu
 
 /** Shared feed intake only. No per-title search, quality decision, or publication occurs here. */
 export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatcher?: TvFeedMatcher): Promise<"done"> {
-  const { releaseIds } = payloadSchema.parse(JSON.parse(job.payload_json ?? "{}"));
+  const { releaseIds, shareIdentity } = feedBatch.parse(JSON.parse(job.payload_json ?? "{}"));
   const entries = ctx.repo.releaseInbox.entries(releaseIds);
   const wanted = new Set(releaseIds);
   if (entries.length !== wanted.size || entries.some(e => !wanted.has(e.id))) throw new Error("TV RSS inbox entries are missing");
@@ -157,7 +157,7 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
   const allowedAtMatch = candidateTargets.some(target => target.promotionSeasons) ?
     tvSeasonPackPromotionTargets(ctx.repo) : new Set<number>();
   const targets = candidateTargets.filter(target => !target.promotionSeasons || allowedAtMatch.has(target.targetId));
-  if (!targets.length) return "done";
+  if (!targets.length && !shareIdentity) return "done";
   const matcher = injectedMatcher ?? ctx.tvFeedMatcher ?? createTvFeedMatcher(ctx.getSettings(), ctx.modelProvider);
   const runMatcher = async (batch: Scope[], name: string) => {
     const matches = await durableStep(ctx, name, () => matcher({
@@ -170,8 +170,25 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
   };
   // Complete and validate all semantic calls before dispatching anything; provider failure is not no-match.
   const matches: TvFeedMatch[] = [];
-  for (let start = 0; start < targets.length; start += 100)
-    matches.push(...await runMatcher(targets.slice(start, start + 100), `tv-rss:match:${releaseRevision}:${start}`));
+  if (shareIdentity) {
+    const joint = injectedMatcher ?? ctx.tvFeedMatcher ?? createTvFeedMatcher(ctx.getSettings(), ctx.modelProvider, "joint");
+    const routes = await matchFeedItems(ctx, {
+      jobId: job.id, shareIdentity, step: `tv-rss:joint:${releaseRevision}:`, entries, items: targets,
+      adapter: seriesIdentity,
+      match: async batch => {
+        const rows = await joint({
+          targets: structuredClone(batch.map(({ targetId, entry, episodes, promotionSeasons }) =>
+            ({ targetId, entry, episodes, ...(promotionSeasons ? { promotionSeasons } : {}) }))),
+          offers: structuredClone(projectedOffers),
+        });
+        return z.array(matchesSchema.element.extend({ reuseOnly: z.boolean().optional() })).max(1000).parse(rows);
+      },
+    });
+    matches.push(...routes.filter(row => !row.reuseOnly));
+  } else {
+    for (let start = 0; start < targets.length; start += 100)
+      matches.push(...await runMatcher(targets.slice(start, start + 100), `tv-rss:match:${releaseRevision}:${start}`));
+  }
   let pending = targets.map(t => t.targetId);
   for (let wave = 0; pending.length; wave++) {
     const busy: number[] = [];

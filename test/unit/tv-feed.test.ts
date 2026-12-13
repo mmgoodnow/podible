@@ -1,3 +1,5 @@
+import { discoverCrossSeeds } from "../../src/media/cross-seed-feed";
+import { enqueueReleaseMatches } from "../../src/media/enqueue-release-matches";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { runMigrations } from "../../src/db";
@@ -86,6 +88,44 @@ function publish(f: Fixture, episodeIds: number[]) {
   f.repo.tv.finishAcquisition(a.id);
   return a.id;
 }
+
+test("joint TV routing shares series evidence, never episode coverage, and survives replay", () => fixture(async f => {
+  const { steps } = execution(f);
+  const id = f.requested.targetId;
+  const entry = f.repo.tv.entry(f.repo.tv.target(id)!.entry_id!)!;
+  publish(f, [entry.episodes[1]!.id]);
+  enqueueReleaseMatches(f.repo, f.feedId, "tv", f.ids);
+  const job = f.repo.listJobsByType("tv_feed_match")[0]!;
+  let calls = 0;
+  f.ctx.tvFeedMatcher = async () => {
+    calls++;
+    return [
+      { targetId: id, releaseIndexes: [0], reason: "Alias and wanted episode", reuseOnly: false },
+      { targetId: id, releaseIndexes: [1], reason: "Already owned episode", reuseOnly: true },
+    ];
+  };
+  await matchTvFeed(f.ctx, job);
+  steps.delete("identity:reuse");
+  await matchTvFeed(f.ctx, job);
+  expect(f.decision().feedOffers.map(row => row.inboxId)).toEqual([f.ids[0]]);
+  const jobs = f.repo.listJobsByType("torrent_reuse_feed");
+  expect(jobs).toHaveLength(1);
+  await discoverCrossSeeds(f.ctx, jobs[0]!);
+  expect(calls).toBe(1);
+  expect(f.repo.crossSeed.receipts().map(row => row.command.releaseId).sort()).toEqual([...f.ids].sort());
+}));
+
+test("joint TV routing still checks retained shows with no wanted episodes", () => fixture(async f => {
+  publish(f, [f.requested.episodeIds[0]!]);
+  enqueueReleaseMatches(f.repo, f.feedId, "tv", f.ids);
+  f.ctx.tvFeedMatcher = async ({ targets }) => {
+    expect(targets[0]!.episodes).toEqual([]);
+    return [{ targetId: f.requested.targetId, releaseIndexes: [1], reason: "Retained show" }];
+  };
+  await matchTvFeed(f.ctx, f.repo.listJobsByType("tv_feed_match")[0]!);
+  await discoverCrossSeeds(f.ctx, f.repo.listJobsByType("torrent_reuse_feed")[0]!);
+  expect(f.repo.crossSeed.receipts().map(row => row.command.releaseId)).toEqual([f.ids[1]]);
+}));
 
 test("TV feed routes only aired requested missing episodes, persists exact offers/evidence, never starts a search", () => fixture(async f => {
   let calls = 0;

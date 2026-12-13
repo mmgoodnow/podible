@@ -1,3 +1,7 @@
+import { tvFeedCases, sparseTvFeedCases } from "../fixtures/tv-feed-eval";
+import { identityByItem, matchUnidentified } from "../../src/media/feed-identity";
+import { seriesIdentity } from "../../src/tv/feed-agent";
+import { DECISION_MAX_CANDIDATES } from "../../src/library/decisions";
 import { expect, test } from "bun:test";
 import { Usage, type ModelProvider, type ModelRequest } from "@openai/agents-core";
 import { createTvDecider, validateTvImportPlan } from "../../src/tv/agents";
@@ -485,4 +489,37 @@ test("evidence pages honor a character budget without silently dropping records"
   const first=evidencePage(values,0,10,value=>value);
   expect(first.items).toHaveLength(2);expect(first.total).toBe(10);expect(first.nextOffset).toBe(2);
   expect(evidencePage(values,first.nextOffset!,10,value=>value).items[0]).toEqual(values[2]);
+});
+
+test("joint TV routing preserves labeled series and episode sets across pages without another reuse call", async () => {
+  for (const { input, expected, mode } of [...tvFeedCases, ...sparseTvFeedCases]) {
+    const pages = [];
+    for (let start = 0; start < input.targets.length; start += DECISION_MAX_CANDIDATES) {
+      const cohort = input.targets.slice(start, start + DECISION_MAX_CANDIDATES);
+      for (let i = 0; i < expected.length; i += 50) {
+        const matches = expected.slice(i, i + 50).flatMap((ids, index) => ids
+          .filter(id => cohort.some(t => t.targetId === id))
+          .map(targetId => ({ targetId, releaseIndexes: [index], reuseOnly: mode === "reuse", reason: "Fixture" })));
+        pages.push({ matches });
+      }
+    }
+    const fake = provider(pages);
+    const matches = await createTvFeedMatcher(defaultSettings(), fake.model, "joint")(input);
+    const entries = input.offers.map((o, i) => ({ id: i + 1, result: { ...o, mediaType: "tv", raw: {} } }));
+    const byTarget = identityByItem(seriesIdentity, input.targets, entries, matches);
+    const retained = input.targets.map(t => ({ ...t, episodes: [], entry: { ...t.entry, episodes: [] } }));
+    const reused = await matchUnidentified(retained, seriesIdentity, { evidence: "fixture", byTarget }, entries,
+      async () => { throw new Error("Duplicate series match"); });
+    expect(fake.calls).toHaveLength(pages.length);
+    for (const [i, ids] of expected.entries()) {
+      expect(reused.filter(m => m.releaseIndexes.includes(i)).map(m => m.targetId)).toEqual(ids);
+      expect(matches.filter(m => !m.reuseOnly && m.releaseIndexes.includes(i)).map(m => m.targetId))
+        .toEqual(mode === "reuse" ? [] : ids);
+    }
+    const changed = { ...retained[0]!, entry: { ...retained[0]!.entry, year: 1800 } };
+    let checked = 0;
+    await matchUnidentified([changed], seriesIdentity, { evidence: "fixture", byTarget }, entries,
+      async pending => { checked += pending.length; return []; });
+    expect(checked).toBe(1);
+  }
 });

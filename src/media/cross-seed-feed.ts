@@ -4,7 +4,7 @@ import { matchWithRetry } from "../worker/feed-matching";
 import type { JobRow } from "../app-types";
 import { durableStep, type WorkerContext } from "../worker/context";
 import { createMovieFeedMatcher, filmIdentity } from "../movies/agents";
-import { createTvFeedMatcher } from "../tv/feed-agent";
+import { createTvFeedMatcher, seriesIdentity } from "../tv/feed-agent";
 import { releaseOfferFromResult } from "./release-offer";
 import { queueCrossSeed } from "./cross-seed";
 import type { CrossSeedScope } from "./cross-seed-state";
@@ -52,10 +52,13 @@ export async function discoverCrossSeeds(ctx: WorkerContext, job: JobRow): Promi
           }));
       }
       const matcher = ctx.tvFeedMatcher ?? createTvFeedMatcher(ctx.getSettings(), ctx.modelProvider, "reuse");
-      return matcher({ targets: batch.map(scope => {
+      const targets = batch.map(scope => {
         const target = ctx.repo.tv.target(scope.targetId)!, entry = ctx.repo.tv.entry(target.entry_id)!;
         return { targetId: target.id, entry: { ...entry, episodes: [] }, episodes: [] };
-      }), offers: offers.map(offer => ({ title: offer.title, provider: offer.provider, sizeBytes: offer.sizeBytes, seeders: offer.seeders, attributes: [] })) });
+      });
+      return matchUnidentified(targets, seriesIdentity, receipt, entries, pending => matcher({
+        targets: pending, offers: offers.map(offer => ({ title: offer.title, provider: offer.provider, sizeBytes: offer.sizeBytes, seeders: offer.seeders, attributes: [] })),
+      }));
     });
     for (const match of matches) {
       if (!batch.some(scope => scope.targetId === match.targetId) || match.releaseIndexes.some(index => !Number.isInteger(index) || !entries[index]))

@@ -162,7 +162,7 @@ they are not converted into provider downtime or successful empty feeds.
 
 ## Shared identity before dispatch
 
-New movie, audio and ebook batches carry `shareIdentity: 1`. The initial job
+New movie, TV, audio and ebook batches carry `shareIdentity: 1`. The initial job
 matches wanted items, then durably enqueues `torrent_reuse_feed` **before**
 dispatching acquisitions or waiting on active ones. The job ID deduplicates
 the handoff even if the worker dies between commit and checkpoint. A transient
@@ -178,8 +178,11 @@ checks file availability independently. This is not permission to seed.
 
 The saved field `byTarget` retains its original name for replay compatibility.
 Old batches without the marker already have separate reuse jobs. Preserve their
-step names and do not emit another job. TV still routes separately because the
-two matchers receive different episode evidence. See [media core](media-core.md).
+step names and do not emit another job. New TV batches route series and
+wanted episodes together. A reuse-only match never triggers acquisition.
+The receipt covers series identity only, not episode coverage. Changed
+requests still require an episode rematch; retained-only shows get a separate
+series lookup. See [media core](media-core.md).
 
 ## Movie Consumption
 

@@ -82,8 +82,9 @@ test("release webhook authenticates, deduplicates deliveries and schedules both 
   expect((await deliver(event)).status).toBe(204);
   expect((await deliver({ ...event, id: "retry", data: { ...event.data, release: { ...release, seeders: 14 } } })).status).toBe(204);
   const jobs = repo.listRecentJobs();
-  expect(jobs.map(j => j.type).sort()).toEqual(["torrent_reuse_feed", "tv_feed_match"]);
-  const { releaseIds } = JSON.parse(jobs[0]!.payload_json!);
+  expect(jobs.map(j => j.type).sort()).toEqual(["tv_feed_match"]);
+  const { releaseIds, shareIdentity } = JSON.parse(jobs[0]!.payload_json!);
+  expect(shareIdentity).toBe(1);
   const [entry] = repo.releaseInbox.entries(releaseIds);
   expect(entry?.result).toMatchObject({
     mediaType: "tv", provider: "Fixture Indexer", seeders: 14,
@@ -113,7 +114,7 @@ test("a Prowlarr canary does not authorize direct IRC downloads from the same in
   const parsedCanary = parseAutobrrRelease(canaryConfig, canaryEvent)!;
   expect((await deliver(canaryConfig, canaryEvent)).status).toBe(204);
   const canaryJobs = repo.listRecentJobs();
-  expect(canaryJobs).toHaveLength(2);
+  expect(canaryJobs.map(job => job.type)).toEqual(["tv_feed_match"]);
 
   expect(parseAutobrrRelease(canaryConfig, event)).toBeNull();
   expect((await deliver(canaryConfig, event)).status).toBe(204);
@@ -123,7 +124,7 @@ test("a Prowlarr canary does not authorize direct IRC downloads from the same in
   const directEvent = { ...event, data: { ...event.data, release: { ...release, external_id: "43" } } };
   expect(parseAutobrrRelease(directConfig, directEvent)?.result.mediaType).toBe("tv");
   expect((await deliver(directConfig, directEvent)).status).toBe(204);
-  expect(repo.listRecentJobs()).toHaveLength(4);
+  expect(repo.listRecentJobs()).toHaveLength(2);
   expect(parseAutobrrRelease(directConfig, {
     ...event, data: { ...event.data, release: { ...release, download_url: "https://other.invalid/download" } },
   })).toBeNull();
@@ -164,7 +165,7 @@ test("real webhook ingress accepts FileList's authenticated Prowlarr origin only
   expect(calls).toBe(2);
   expect((await deliver("FileList", "https://filelist.io/download?id=42")).status).toBe(204);
   expect(receipts()).toBe(1);
-  expect(repo.listRecentJobs()).toHaveLength(2);
+  expect(repo.listRecentJobs().map(job => job.type)).toEqual(["tv_feed_match"]);
   for (const [provider, url] of [
     ["FileList", "https://unrelated.invalid/download"],
     ["FileList", "https://filelist.io.unrelated.invalid/download"],
