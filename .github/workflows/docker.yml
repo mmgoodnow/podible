@@ -32,7 +32,14 @@ jobs:
         with:
           path: ~/.bun/install/cache
           key: ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
-      - run: sudo apt-get update && sudo apt-get install -y ffmpeg unzip wamerican
+      # Playwright also runs apt internally. Do not depend on unrelated runner vendor feeds.
+      - &ubuntu-packages
+        name: Use Ubuntu sources for fixture dependencies
+        run: |
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          sudo install -m 0644 .github/ubuntu-fixtures.conf /etc/apt/apt.conf.d/99podible-fixtures
+          sudo apt-get update
+      - run: sudo apt-get install -y ffmpeg unzip wamerican
       - run: bun install --frozen-lockfile
       # HTTP integration tests exercise real SPA shells, including login and TV deep links.
       - run: bun run build
@@ -103,12 +110,12 @@ jobs:
         with:
           name: frontend-dist
           path: web/dist
+      - *ubuntu-packages
       - name: Install browser fixture prerequisites
         env:
           FIXTURE_PACKAGES: ${{ matrix.packages }}
         run: |
           read -r -a packages <<< "$FIXTURE_PACKAGES"
-          sudo apt-get update
           sudo apt-get install -y --no-install-recommends "${packages[@]}"
       - run: bunx playwright install --with-deps chromium
       - name: Run browser suites sequentially within this isolated group

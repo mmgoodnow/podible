@@ -42,3 +42,14 @@ test("runtime, CI and package manager use the same Bun release with native check
   expect(Array.isArray(needs) ? needs : [needs]).toEqual(["verify"]);
   expect(pkg.scripts.typecheck).toBe("bun check && bun check -p web");
 });
+
+test("test runners select the Ubuntu sources before installing any fixture dependencies", async () => {
+  const workflow = Bun.YAML.parse(await Bun.file(new URL("../../.github/workflows/docker.yml", import.meta.url)).text()) as Workflow;
+  for (const name of ["unit", "browser"]) {
+    const steps = workflow.jobs[name]!.steps!.map(step => "run" in step ? String(step.run) : "");
+    const setup = steps.findIndex(script => script.includes(".github/ubuntu-fixtures.conf"));
+    expect(setup).toBeGreaterThanOrEqual(0);
+    expect(steps[setup]).toContain("apt-get update");
+    expect(steps.findIndex(script => script.includes("apt-get install"))).toBeGreaterThan(setup);
+  }
+});
