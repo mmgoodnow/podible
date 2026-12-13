@@ -1,5 +1,5 @@
-import { Database } from "bun:sqlite";
-import { constants, existsSync, promises as fs } from "node:fs";
+import { sourceEvidenceReader } from "../worker/job-journal";
+import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
@@ -35,23 +35,7 @@ export async function completedCanonicalReuseSources(input: {
   if (path.resolve(downloadRoot) !== downloadRoot || await fs.realpath(downloadRoot) !== downloadRoot)
     throw new Error("Reuse download root is not canonical");
   const wanted = new Set(input.sizes), sources = new Map<string, ReuseSourceFile>();
-  let journal: Database | undefined;
-  function* journalProofs(jobId: number): Generator<unknown> {
-    if (repo.executionDatabasePath() === ":memory:" || !existsSync(repo.executionDatabasePath())) return;
-    const link = repo.getJobExecution(jobId);
-    if (!link) return;
-    journal ??= new Database(repo.executionDatabasePath(), { readonly: true });
-    journal.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=2000");
-    const run = journal.query("SELECT workflow,input FROM workflow_runs WHERE id=?").get(link.run_id) as { workflow: string; input: string } | null;
-    if (!run || run.workflow !== `media-${scope.media}_acquire-v1` || JSON.parse(run.input).jobId !== jobId) return;
-    const query = journal.query<{ output: string }, [string, number]>(`SELECT output FROM workflow_steps WHERE run_id=? AND status='completed'
-      AND name LIKE 'tv:%:source-evidence' ORDER BY name LIMIT 32 OFFSET ?`);
-    for (let offset = 0; ; offset += 32) {
-      let count = 0;
-      for (const row of query.iterate(link.run_id, offset)) { count++; yield JSON.parse(row.output); }
-      if (count < 32) return;
-    }
-  }
+  const journal = sourceEvidenceReader(repo.executionDatabasePath());
   try {
     for (; !page.done; page = records.next()) for (const record of page.value) {
       const book = isBookCrossSeedScope(scope), rootId = book ? "books" : scope.media === "tv" ? "tv" : "movies";
@@ -90,7 +74,7 @@ export async function completedCanonicalReuseSources(input: {
         const identityKey = (value: NonNullable<SourceProof["manifest"]["files"][number]["identity"]>) =>
           JSON.stringify([value.device, value.inode, value.mtimeMs, value.ctimeMs]);
         for (const row of repo.crossSeed.sourceProofs(scope, record.id)) {
-          const values = row.source_json ? [JSON.parse(row.source_json)] : row.job_id ? journalProofs(row.job_id) : [];
+          const values = row.source_json ? [JSON.parse(row.source_json)] : row.job_id ? journal.read(repo.getJobExecution(row.job_id)?.run_id, row.job_id, scope.media) : [];
           for (const value of values) {
             effectCheckpoint();
             const parsed = sourceProofSchema.safeParse(value);
@@ -144,5 +128,5 @@ export async function completedCanonicalReuseSources(input: {
       for (const member of members) sources.set(member.id, member);
     }
     return [...sources.values()];
-  } finally { journal?.close(); }
+  } finally { journal.close(); }
 }

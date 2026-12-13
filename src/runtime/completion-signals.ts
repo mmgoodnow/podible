@@ -1,3 +1,4 @@
+import { legacyAdmissions } from "../worker/job-journal";
 import { mkdirSync, readdirSync, unlinkSync, watch, type FSWatcher } from "node:fs";
 import type { Database } from "bun:sqlite";
 
@@ -23,13 +24,7 @@ export class CompletionSignals {
   // Before shared, timed admission waits, siblings could consume each other's
   // wakes. Drain those unbounded waits once, before the engine starts claiming.
   async wakeLegacyAdmissions() {
-    const parked = this.db.query<{ run_id: string; slot: string }, []>(`
-      SELECT r.id AS run_id, s.name AS slot FROM workflow_runs r
-      JOIN workflow_steps s ON s.run_id=r.id
-      WHERE r.status='waiting' AND r.waiting_for='podible-admission' AND r.wake_at IS NULL
-        AND s.kind='wait' AND s.status='waiting' AND s.name GLOB 'podible:admission:*'
-        AND NOT EXISTS (SELECT 1 FROM podible_completion_waits w WHERE w.run_id=r.id AND w.slot=s.name)
-    `).all();
+    const parked = legacyAdmissions(this.db);
     for (const row of parked) await this.send(row.run_id, row.slot);
   }
   signal(source: string, prefix = false) {

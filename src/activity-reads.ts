@@ -1,5 +1,4 @@
-import { Database, constants } from "bun:sqlite";
-import { pathToFileURL } from "node:url";
+import type { Database } from "bun:sqlite";
 
 type AcquisitionRow = {
   id: number; job_id: number; target_id: number; title: string | null;
@@ -11,22 +10,6 @@ type TvActivity = AcquisitionRow & {
   entry_id: number; request_user_id: number | null; request_id: number | null; available: number;
   missing_dates: string; publishing_acquisition: number | null;
 };
-
-/** Filter terminal history before fetching payloads or aggregating Reflow steps. */
-export function activityJobIds(domainPath: string, executionPath: string): number[] {
-  using db = new Database(domainPath, constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI);
-  db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=5000");
-  const uri = pathToFileURL(executionPath);
-  uri.searchParams.set("mode", "ro");
-  db.query("ATTACH DATABASE ? AS activity_execution").run(uri.toString());
-  // Keep unlinked outbox jobs, as well as missing/invalid linked runs so the
-  // normal journal hydration still reports integrity errors rather than hiding them.
-  return db.query<{ id: number }, []>(`SELECT j.id FROM jobs j
-    LEFT JOIN job_executions e ON e.job_id=j.id
-    LEFT JOIN activity_execution.workflow_runs r ON r.id=e.run_id
-    WHERE r.status IS NULL OR r.status NOT IN ('completed', 'cancelled')
-    ORDER BY j.id`).all().map(row => row.id);
-}
 
 export class ActivityReads {
   constructor(private readonly db: Database) {}

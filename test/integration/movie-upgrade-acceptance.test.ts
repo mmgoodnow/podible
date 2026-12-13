@@ -65,10 +65,10 @@ async function setup() {
     );
   };
   await configure({});
-  const launch = () => Bun.spawn(
+  const launch = (previous?: string) => Bun.spawn(
     [
       process.execPath, "run",
-      path.resolve(import.meta.dir, "../fixtures/movie-upgrade-process.ts"), root,
+      path.resolve(previous ?? path.resolve(import.meta.dir, "../.."), "test/fixtures/movie-upgrade-process.ts"), root,
     ],
     {
       cwd: path.resolve(import.meta.dir, "../.."),
@@ -83,14 +83,14 @@ async function setup() {
     if (!worker) return;
     worker.child.kill("SIGKILL");
     await worker.child.exited;
-    expect(worker.child.signalCode).toBe("SIGKILL");
     const stderr = await worker.stderr;
+    expect(worker.child.signalCode, stderr).toBe("SIGKILL");
     worker = undefined;
     expect(stderr).toBe("");
   };
-  const start = async () => {
+  const start = async (previous?: string) => {
     await fs.rm(path.join(root, "ready.json"), { force: true });
-    const child = launch();
+    const child = launch(previous);
     worker = { child, stderr: new Response(child.stderr).text() };
     const ready = await waitFor("child HTTP/RPC listener", async () => {
       if (child.exitCode !== null)
@@ -304,11 +304,11 @@ test("RPC/Reflow upgrade keeps the old movie through a stalled replacement, Plex
   }
 }, 40_000);
 
-for (const boundary of ["movie:attempt:0:snatch", "movie:attempt:0:publish:0"]) {
+for (const boundary of ["daemon-accepted", "movie:attempt:0:snatch", "movie:attempt:0:publish:0"]) {
   test(`authenticated upgrade survives SIGKILL at ${boundary} and suppresses repeated/equal upgrades`, async () => {
     const s = await setup();
     try {
-      const firstPid = await s.start();
+      const firstPid = await s.start(process.env.PODIBLE_PREVIOUS_WORKER);
       const request = await s.rpc("movies.request", { tmdbId: fixtureMovie.tmdbId });
       await s.settled(request.id);
       const old = await s.version(request.targetId);
@@ -340,7 +340,9 @@ for (const boundary of ["movie:attempt:0:snatch", "movie:attempt:0:publish:0"]) 
       expect(s.repo.getJobExecution(upgrade.job!.id)!.run_id).toBe(execution.run_id);
       expect(s.repo.jobExecutionGeneration(upgrade.job!.id)).toBe(generation);
       expect(s.repo.movies.acquisitions(request.targetId)[0]!.id).toBe(acquisition.id);
-      expect((await s.state()).addCalls).toHaveLength(2);
+      const calls = (await s.state()).addCalls;
+      expect(calls).toHaveLength(boundary === "daemon-accepted" ? 3 : 2);
+      expect(new Set(calls).size).toBe(2);
       expect(s.count("movie_versions")).toBe(2);
       expect(s.count("managed_content_files")).toBe(2);
       await s.configure({ plexVerified: true });

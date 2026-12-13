@@ -3,7 +3,52 @@ import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import type { JobRow, JobStatus } from "../app-types";
 import type { SQLiteStorage } from "reflow-ts/sqlite-bun";
-import { activityJobIds } from "../activity-reads";
+import { existsSync } from "node:fs";
+
+/** Filter terminal history before fetching payloads or aggregating Reflow steps. */
+function activityJobIds(domainPath: string, executionPath: string): number[] {
+  using db = new Database(domainPath, constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI);
+  db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=5000");
+  const uri = pathToFileURL(executionPath);
+  uri.searchParams.set("mode", "ro");
+  db.query("ATTACH DATABASE ? AS activity_execution").run(uri.toString());
+  // Keep unlinked outbox jobs, as well as missing/invalid linked runs so the
+  // normal journal hydration still reports integrity errors rather than hiding them.
+  return db.query<{ id: number }, []>(`SELECT j.id FROM jobs j
+    LEFT JOIN job_executions e ON e.job_id=j.id
+    LEFT JOIN activity_execution.workflow_runs r ON r.id=e.run_id
+    WHERE r.status IS NULL OR r.status NOT IN ('completed', 'cancelled')
+    ORDER BY j.id`).all().map(row => row.id);
+}
+
+export function legacyAdmissions(db: Database) {
+  return db.query<{ run_id: string; slot: string }, []>(`
+      SELECT r.id AS run_id, s.name AS slot FROM workflow_runs r
+      JOIN workflow_steps s ON s.run_id=r.id
+      WHERE r.status='waiting' AND r.waiting_for='podible-admission' AND r.wake_at IS NULL
+        AND s.kind='wait' AND s.status='waiting' AND s.name GLOB 'podible:admission:*'
+        AND NOT EXISTS (SELECT 1 FROM podible_completion_waits w WHERE w.run_id=r.id AND w.slot=s.name)
+    `).all();
+}
+
+export function sourceEvidenceReader(filename: string) {
+  let journal: Database | undefined;
+  function* read(runId: string | undefined, jobId: number, media: string): Generator<unknown> {
+    if (!runId || filename === ":memory:" || !existsSync(filename)) return;
+    journal ??= new Database(filename, { readonly: true });
+    journal.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=2000");
+    const run = journal.query("SELECT workflow,input FROM workflow_runs WHERE id=?").get(runId) as { workflow: string; input: string } | null;
+    if (!run || run.workflow !== `media-${media}_acquire-v1` || JSON.parse(run.input).jobId !== jobId) return;
+    const query = journal.query<{ output: string }, [string, number]>(`SELECT output FROM workflow_steps WHERE run_id=? AND status='completed'
+      AND name LIKE 'tv:%:source-evidence' ORDER BY name LIMIT 32 OFFSET ?`);
+    for (let offset = 0; ; offset += 32) {
+      let count = 0;
+      for (const row of query.iterate(runId, offset)) { count++; yield JSON.parse(row.output); }
+      if (count < 32) return;
+    }
+  }
+  return { read, close: () => journal?.close() };
+}
 
 export type JobLifecycle = Pick<JobRow, "status" | "error" | "attempt_count" | "next_run_at" | "updated_at">;
 export type JobWait = { reason: "provider-search"; media: "audio" | "ebook" };

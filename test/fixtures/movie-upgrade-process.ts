@@ -95,6 +95,14 @@ async function main(root: string) {
     const ref = await ensureAdded(input);
     addCalls.push(ref.nativeId);
     save();
+    // Kill after the external effect, before either the binding or the step receipt.
+    const name = "daemon-accepted";
+    if (control().pauseAt.includes(name)) {
+      const marker = checkpointFile(root, name);
+      writeFileSync(marker + ".tmp", JSON.stringify({ name, pid: process.pid }));
+      renameSync(marker + ".tmp", marker);
+      while (!existsSync(marker + ".continue")) await Bun.sleep(10);
+    }
     return ref;
   };
   const inspect = client.inspect.bind(client);

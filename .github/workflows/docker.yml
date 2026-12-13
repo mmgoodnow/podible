@@ -37,6 +37,10 @@ jobs:
       # HTTP integration tests exercise real SPA shells, including login and TV deep links.
       - run: bun run build
       - run: bun test
+      - name: Resume interrupted pre-refactor jobs with this worker
+        run: |
+          git fetch --no-tags --depth=1 origin bbd1eaef64e3a1275664ae0ad16ab0123423195e
+          bun run scripts/check-worker-upgrade.ts
 
   build:
     name: Types and Frontend Build
