@@ -1,11 +1,92 @@
-# One media manager
+# One Podible for books, movies and TV
 
-Keep one service, one application database and a durable worker. Move behavior
-in small, reversible slices, not by replacing the working flows with a generic
-workflow. A new format should supply identity, coverage, quality, import and
-publication rules, not a download monitor or a second torrent lifecycle.
+**A fix for a stalled download should work for everything Podible downloads.**
+Today, finding a bug in movies can mean looking for the same bug in books,
+TV and cross-seeding, then fixing each one separately.
 
-## Ownership
+For example, a tracker warning used to make Podible give up on an audiobook
+even if it could still finish. A TV download that made some early progress
+could then sit idle for nearly a day. Both were trying to answer the same
+question: *is this download stuck?* They now use the same progress and
+connectivity checks.
+
+What happens **next** can legitimately differ. If you requested a particular
+narrator, Podible shouldn't silently substitute another recording. If you
+cancel one episode, it shouldn't stop a season download other people need.
+
+That's the design rule for this project: **share the behavior unless there's
+a reason the user would want it to differ.**
+
+## What changes, in order
+
+We'll improve the running app one behavior at a time. No rewrite, new service
+to run or library migration.
+
+### 1. Recognize a release once · In progress
+
+Podible used to ask what a release was twice: once to decide whether to
+download it, and again to see whether it could seed files we already have
+on another tracker. That's cross-seeding. We can share the answer without
+confusing "same movie" with "same files."
+
+Movies, audiobooks and ebooks now share that answer within each feed batch.
+In a simulated catalog, we got the same 250 matches with 40% fewer comparisons.
+We haven't measured production savings yet.
+
+**How we'll know:** Compare AI calls and cost per 1,000 releases, then replay
+past releases to check that we still find the downloads and cross-seeds we
+previously found. Before including TV, test shows with multiple names, remakes
+and conflicting season numbers. Identifying the show doesn't identify the episode.
+
+### 2. Handle download problems consistently · Next
+
+Podible waits up to 30 seconds for an indexer to send the torrent details
+for a movie. For a book, it can wait indefinitely. Give every format the
+same rules for how long to wait and when to retry.
+
+**How we'll know:** Simulate the same outage for every format. Podible should
+wait for connectivity to return, keep shared downloads running and never
+download missing pieces for a torrent it was only supposed to seed.
+
+### 3. Make updates safe during a download · Planned
+
+Suppose the torrent client accepts a download and Podible restarts before
+it records the answer. Podible should check what actually happened before
+trying again. We'll test this before changing the order of the download steps.
+
+**How we'll know:** Interrupt the old version at that exact moment, start the
+new version and see one download that finishes without manual intervention.
+Repeat while a replacement is being added to Plex.
+
+### 4. Make upgrades as dependable as first downloads · Planned
+
+First downloads, upgrades and repairs should use the same checks for which
+files arrived and when they're ready to use. Books still need the right
+edition, TV needs the right episodes and Plex needs to see the right files.
+
+**How we'll know:** Force a replacement to fail its final check. The old copy
+should still play and seed. A successful replacement still has to respect the
+old torrent's seeding commitments.
+
+### 5. Keep the fix in one place · Throughout the project
+
+Add automated checks that catch a format bypassing the shared rules. Give
+each part of Podible access only to the data it needs to change.
+
+**How we'll know:** The next time we change what counts as a stall, we change
+one rule and test it across every format. If we added music, we'd need to
+teach Podible about albums and tracks, not how to download a torrent again.
+
+## How we'll judge the project
+
+Track missed matches, duplicate downloads, stuck requests and the time from
+download completion to playback alongside AI spending. Lower costs don't count
+as a win if Podible misses more requests or takes longer to make them playable.
+
+<details>
+<summary>Engineering reference: ownership, compatibility and rollout</summary>
+
+### Ownership
 
 | Fact | Authority | Does not imply |
 | --- | --- | --- |
@@ -22,7 +103,7 @@ external clients. Keep application writes and their enqueue commands in one
 SQLite transaction. Use stable operation IDs and reconcile after external
 effects; a completed step alone cannot prove that the effect still exists.
 
-## Sequence and exit tests
+### Implementation and exit tests
 
 First increment: [feed identity handoff](indexer-feeds.md#shared-identity-before-dispatch).
 This shares work inside one intake batch, not a permanent cache across searches.
@@ -61,10 +142,12 @@ acquisitions and successful registrations against replay before widening scope.
    exceptions. No second database or distributed transaction. Verify atomic
    request/enqueue and receipt/dispatch rollback with injected write failures.
 
-## Rollout
+### Rollout
 
 Ship through normal CD. Version new job payloads; preserve old step names and
 results for queued, sleeping and retryable jobs. Stop emitting a new payload
 before retiring its reader. Never roll a worker back across unreadable queued
 payloads. Track duplicate effects, missed matches, stalled jobs and time to
 playability separately from model cost. A lower call count alone is not success.
+
+</details>
