@@ -2,7 +2,8 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { JOB_TYPES } from "../../src/job-types";
+import { handlers } from "../../src/worker/dispatcher";
+import { JOB_TYPES, jobPolicy } from "../../src/job-types";
 import { jobTypeSchema } from "../../src/rpc/schemas";
 import { jobsRouter } from "../../src/rpc/jobs-router";
 import { executeMethod } from "../../src/rpc/framework";
@@ -25,4 +26,20 @@ test("every execution job type is accepted and visible through the admin jobs AP
     expect(result.jobs).toHaveLength(1);
     expect(result.jobs[0]!.type).toBe(type);
   }
+});
+
+test("job definitions have handlers, real limits and unambiguous periodic keys", () => {
+  expect(Object.keys(handlers).sort()).toEqual([...JOB_TYPES].sort());
+  const periodic = new Set<string>();
+  for (const type of JOB_TYPES) {
+    expect(typeof handlers[type]).toBe("function");
+    const policy = jobPolicy[type];
+    expect(policy.concurrency).toBeGreaterThan(0);
+    expect(policy.attempts).toBeGreaterThan(0);
+    for (const key of policy.periodic ?? []) {
+      expect(periodic.has(key)).toBe(false);
+      periodic.add(key);
+    }
+  }
+  expect(JOB_TYPES.filter(type => jobPolicy[type].completionEvents).sort()).toEqual(["download", "movie_acquire", "tv_acquire"]);
 });

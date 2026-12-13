@@ -13,7 +13,7 @@ import path from "node:path";
 import { archiveLegacyJob, importLegacyJob, jobJournalReader, JournalCommands } from "./job-journal";
 import { workerLog, type WorkerContext } from "./context";
 import { jobAdmissionBlocked, jobLockKeys, lockSetsConflict } from "./locks";
-import { JOB_TYPES } from "../job-types";
+import { JOB_TYPES, jobPolicy } from "../job-types";
 import { periodicPrefix } from "./periodic";
 import { assertWorkflowBoundary, effectCheckpoint, executionDiagnostics, withExecutionEffects } from "../runtime/execution-effects";
 import { assertNoMutexHeld, mutexDiagnostics } from "../runtime/keyed-mutex";
@@ -177,12 +177,12 @@ export async function createJobExecutionRuntime(
     if (keys.includes("*")) deliver("lane:", true);
     else for (const key of keys) if (/^(?:tv|movie)-target:\d+$/.test(key)) deliver("lane:" + key);
   };
+  const refreshWorkflows = new Set(EXECUTION_JOB_TYPES.filter(type => jobPolicy[type].refreshLibrary).map(type => `media-${type}-v1`));
   const workflows = EXECUTION_JOB_TYPES.map((type) =>
     createWorkflow(
       {
         name: `media-${type}-v1` as const,
-        concurrency: ["screen_issue_diagnosis", "torrent_reuse_backfill", "torrent_reuse_feed", "torrent_metrics_collect", "torrent_stewardship_collect", "indexer_feed_sync", "movie_feed_match", "book_feed_match", "acquire", "movie_reconcile", "movie_shadow_sync", "movie_dual_write_sync", "tv_sync", "tv_reconcile", "tv_shadow_sync", "tv_feed_match"].includes(type)
-          ? 1 : ["torrent_reuse", "import", "chapter_analysis", "movie_acquire", "movie_shadow_evaluate", "tv_acquire", "tv_shadow_evaluate"].includes(type) ? 2 : 16,
+        concurrency: jobPolicy[type].concurrency,
         input: z.object({ jobId: z.number().int().positive(), generation: z.number().int().nonnegative().default(0) }),
         events: { [completionEvent]: z.string(), "podible-admission": z.string() },
         maxOperations: 200_000
@@ -247,7 +247,7 @@ export async function createJobExecutionRuntime(
           if (!status || status === "cancelled" || ctx.repo.isJobCancellationRequested(input.jobId))
             throw new RunCancelledError(runId);
         };
-        const eventMode = signalsInbox && (type === "tv_acquire" || type === "movie_acquire" || type === "download") &&
+        const eventMode = signalsInbox && jobPolicy[type].completionEvents &&
           (priorSteps.some(row => row.name === "media:event-mode" || row.name.startsWith("podible:admission:")) ||
             priorSteps.every(row => row.name === "job-input"));
         // Reflow queues events by (run, channel), not by step. Parallel probes
@@ -358,7 +358,7 @@ export async function createJobExecutionRuntime(
               wakeLanes(type === "tv_reconcile" ? ["*"] : keys);
             };
             try { return await step.run<unknown>(name, {
-              retry: executionRetryPolicy(stepOptions?.retry === false ? 1 : ctx.repo.getJob(input.jobId)?.max_attempts ?? 5, options.retryDelayMs),
+              retry: executionRetryPolicy(stepOptions?.retry === false ? 1 : ctx.repo.getJob(input.jobId)?.max_attempts ?? jobPolicy[type].attempts, options.retryDelayMs),
               handler: async ({ signal }) => {
                 reservation.entered = true;
                 signals.add(signal);
@@ -424,7 +424,7 @@ export async function createJobExecutionRuntime(
     heartbeatIntervalMs: Math.max(20, Math.floor(leaseMs / 3)),
     hooks: {
       onRunComplete: ({ workflow }) => {
-        if (["media-tv_acquire-v1", "media-movie_acquire-v1", "media-torrent_reuse-v1"].includes(workflow))
+        if (refreshWorkflows.has(workflow))
           ctx.onAcquisitionChange?.();
       },
       onRunFailed: async ({ runId, error }) => {

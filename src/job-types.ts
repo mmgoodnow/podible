@@ -1,10 +1,53 @@
-/** Shared execution/API inventory. The dispatcher must exhaust this list. */
-export const JOB_TYPES = [
-  "tv_acquire", "tv_sync", "tv_reconcile", "tv_shadow_sync", "tv_shadow_evaluate", "tv_feed_match",
-  "indexer_feed_sync", "movie_feed_match", "book_feed_match",
-  "movie_acquire", "movie_reconcile", "movie_shadow_sync", "movie_shadow_evaluate", "movie_dual_write_sync",
-  "acquire", "download", "import", "reconcile", "full_library_refresh",
-  "chapter_analysis", "cover_generation", "metadata_hydration", "screen_issue_diagnosis",
-  "retention_cleanup", "tv_retention_cleanup", "tv_retention_pressure", "torrent_stewardship_collect",
-  "torrent_reuse", "torrent_reuse_feed", "torrent_reuse_backfill", "torrent_metrics_collect",
-] as const;
+type Resource = "none" | "exclusive" | "stewardship" | "metrics" | "reuse" | "tv" | "movie" | "book" | "release" | "chapters";
+type Options = {
+  periodic?: readonly string[];
+  activity?: "acquisition" | "download";
+  completionEvents?: boolean;
+  refreshLibrary?: boolean;
+  attempts?: number;
+};
+
+function job(concurrency: number, resource: Resource, options: Options = {}) {
+  return { concurrency, resource, ...options, attempts: options.attempts ?? 5 };
+}
+
+const video = { activity: "acquisition", completionEvents: true, refreshLibrary: true } as const;
+
+// Data only: importing the API inventory must not load worker integrations.
+// The dispatcher supplies exactly one handler for every key.
+export const jobPolicy = {
+  tv_acquire: job(2, "tv", video),
+  tv_sync: job(1, "none", { periodic: ["tv-seerr:", "tv-native:"] }),
+  tv_reconcile: job(1, "none", { periodic: ["tv-maintenance:"] }),
+  tv_shadow_sync: job(1, "none", { periodic: ["tv-shadow:"] }),
+  tv_shadow_evaluate: job(2, "none"),
+  tv_feed_match: job(1, "none"),
+  indexer_feed_sync: job(1, "none", { periodic: ["indexer-feeds:"] }),
+  movie_feed_match: job(1, "none"),
+  book_feed_match: job(1, "none"),
+  movie_acquire: job(2, "movie", video),
+  movie_reconcile: job(1, "none", { periodic: ["movie-maintenance:"] }),
+  movie_shadow_sync: job(1, "none", { periodic: ["movie-shadow-sync:"] }),
+  movie_shadow_evaluate: job(2, "none"),
+  movie_dual_write_sync: job(1, "none", { periodic: ["movie-seerr:"] }),
+  acquire: job(1, "book", { activity: "acquisition" }),
+  download: job(16, "release", { activity: "download", completionEvents: true }),
+  import: job(2, "release", { activity: "acquisition" }),
+  reconcile: job(16, "exclusive", { periodic: ["book-maintenance:"] }),
+  full_library_refresh: job(16, "exclusive"),
+  chapter_analysis: job(2, "chapters"),
+  cover_generation: job(16, "none"),
+  metadata_hydration: job(16, "none"),
+  screen_issue_diagnosis: job(1, "none"),
+  retention_cleanup: job(16, "exclusive", { periodic: ["retention-pressure:"] }),
+  tv_retention_cleanup: job(16, "exclusive"),
+  tv_retention_pressure: job(16, "exclusive", { periodic: ["tv-retention-pressure:"] }),
+  torrent_stewardship_collect: job(1, "stewardship", { periodic: ["torrent-stewardship:"] }),
+  torrent_reuse: job(2, "reuse", { refreshLibrary: true }),
+  torrent_reuse_feed: job(1, "none"),
+  torrent_reuse_backfill: job(1, "none"),
+  torrent_metrics_collect: job(1, "metrics", { periodic: ["torrent-metrics:"] }),
+};
+
+export type JobName = keyof typeof jobPolicy;
+export const JOB_TYPES = Object.freeze(Object.keys(jobPolicy) as JobName[]);

@@ -1,3 +1,4 @@
+import { jobPolicy } from "../job-types";
 import type { JobRow, MediaType } from "../app-types";
 import type { BooksRepo } from "../repo";
 
@@ -32,7 +33,7 @@ function releaseLockKeys(repo: BooksRepo, releaseId: number | null | undefined):
 
 /** A staged publisher gets the next target admission, not an interrupt of active effects. */
 export function jobAdmissionBlocked(repo: BooksRepo, job: JobRow): boolean {
-  if (job.type !== "tv_acquire") return false;
+  if (jobPolicy[job.type]?.resource !== "tv") return false;
   const payload = parseJson<{ acquisitionId?: number }>(job.payload_json);
   const acquisition = payload?.acquisitionId ? repo.tv.acquisition(payload.acquisitionId) : null;
   if (!acquisition) return false;
@@ -42,12 +43,13 @@ export function jobAdmissionBlocked(repo: BooksRepo, job: JobRow): boolean {
 }
 
 export function jobLockKeys(repo: BooksRepo, job: JobRow, stepName?: string): string[] {
+  const resource = jobPolicy[job.type]?.resource;
   // Each optimistic check already holds the registration mutex for its hash.
   // Serialize monitors without taking the global retirement/maintenance lock.
-  if (job.type === "torrent_stewardship_collect" && stepName?.startsWith("optimistic-monitor:"))
+  if (resource === "stewardship" && stepName?.startsWith("optimistic-monitor:"))
     return ["optimistic-monitor"];
-  if (job.type === "torrent_metrics_collect") return ["torrent-metrics"];
-  if (job.type === "torrent_reuse") {
+  if (resource === "metrics") return ["torrent-metrics"];
+  if (resource === "reuse") {
     const payload = parseJson<{ operationId?: string }>(job.payload_json);
     const scope = payload?.operationId ? repo.crossSeed.receipt(payload.operationId)?.command.scope : null;
     // TV add/bind uses the per-infohash registration mutex. Its read-only
@@ -58,32 +60,32 @@ export function jobLockKeys(repo: BooksRepo, job: JobRow, stepName?: string): st
     return scope ? [scope.media === "audio" || scope.media === "ebook"
       ? mediaLaneKey(scope.targetId, scope.media)! : `${scope.media}-target:${scope.targetId}`] : [GLOBAL_LOCK_KEY];
   }
-  if (job.type === "tv_acquire") {
+  if (resource === "tv") {
     const payload = parseJson<{ acquisitionId?: number }>(job.payload_json);
     const acquisition = payload?.acquisitionId ? repo.tv.acquisition(payload.acquisitionId) : null;
     return acquisition ? [`tv-target:${acquisition.target_id}`] : [];
   }
-  if (job.type === "movie_acquire") {
+  if (resource === "movie") {
     const payload = parseJson<{ acquisitionId?: number }>(job.payload_json);
     const acquisition = payload?.acquisitionId ? repo.movies.acquisition(payload.acquisitionId) : null;
     return acquisition ? [`movie-target:${acquisition.target_id}`] : [];
   }
-  if (job.type === "full_library_refresh" || job.type === "reconcile" || job.type === "retention_cleanup" || job.type === "tv_retention_cleanup" || job.type === "tv_retention_pressure" || job.type === "torrent_stewardship_collect") {
+  if (resource === "exclusive" || resource === "stewardship") {
     return [GLOBAL_LOCK_KEY];
   }
 
-  if (job.type === "acquire") {
+  if (resource === "book") {
     const payload = parseJson<AcquirePayload>(job.payload_json) ?? {};
     const bookId = payload.bookId ?? job.book_id ?? null;
     const mediaList: MediaType[] = payload.media && payload.media.length > 0 ? payload.media : ["audio", "ebook"];
     return unique(mediaList.map((media) => mediaLaneKey(bookId, media)));
   }
 
-  if (job.type === "download" || job.type === "import") {
+  if (resource === "release") {
     return releaseLockKeys(repo, job.release_id);
   }
 
-  if (job.type === "chapter_analysis") {
+  if (resource === "chapters") {
     const payload = parseJson<{ manifestationId?: number }>(job.payload_json) ?? {};
     const manifestationId = payload.manifestationId ?? null;
     if (!manifestationId) return [];

@@ -1,3 +1,4 @@
+import { jobPolicy } from "../job-types";
 import { tvDecisionProgress, waitingPackSchema } from "../tv/decision";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -337,8 +338,8 @@ async function operationalView(repo: BooksRepo, settings: AppSettings, includeJo
     try { context = contextFor(job); } catch { warnings.push("An operation's domain metadata is unavailable."); continue; }
     const { suppressIncident, ...work } = context;
     const view = publicJob(job, now, retryPending.has(job.id));
-    if (active(job) && ["acquire", "import", "movie_acquire", "tv_acquire"].includes(job.type)) acquisitions.push({ ...work, job: view });
-    if (active(job) && job.type === "download") downloads.push({ ...work, job: view, bytesDone: null, sizeBytes: null,
+    if (active(job) && jobPolicy[job.type]?.activity === "acquisition") acquisitions.push({ ...work, job: view });
+    if (active(job) && jobPolicy[job.type]?.activity === "download") downloads.push({ ...work, job: view, bytesDone: null, sizeBytes: null,
       bytesPerSecond: null, observedAt: null, telemetry: "unknown", problem: null });
     if (active(job)) for (const torrent of torrents.get(job.id) ?? []) {
       if (work.media !== "movie" && work.media !== "tv") continue;

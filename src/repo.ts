@@ -1,3 +1,4 @@
+import { jobPolicy } from "./job-types";
 import { OperationStore } from "./db/operations";
 import { claimAssetFiles, type AssetFileClaim } from "./media/file-inventory";
 import { Database } from "bun:sqlite";
@@ -1588,7 +1589,7 @@ export class BooksRepo {
               input.bookId ?? null,
               input.releaseId ?? null,
               input.payload === undefined ? null : JSON.stringify(input.payload),
-              input.maxAttempts ?? 5,
+              input.maxAttempts ?? jobPolicy[input.type]?.attempts ?? 5,
               input.nextRunAt ?? null,
               now,
               now,
@@ -1604,7 +1605,7 @@ export class BooksRepo {
               input.bookId ?? null,
               input.releaseId ?? null,
               input.payload === undefined ? null : JSON.stringify(input.payload),
-              input.maxAttempts ?? 5,
+              input.maxAttempts ?? jobPolicy[input.type]?.attempts ?? 5,
               now,
               input.idempotencyKey ?? null
             ) as JobRow);

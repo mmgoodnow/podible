@@ -1,8 +1,8 @@
-import { isMediaJob, mediaJobs } from "./media-adapters";
+import { mediaJobs } from "./media-adapters";
 import { processChapterAnalysisJob } from "../library/chapter-analysis";
 import { processCoverGenerationJob } from "../library/cover-generation";
 import { processScreenIssueDiagnosisJob } from "../issues/diagnosis-job";
-import type { JobRow } from "../app-types";
+import type { JobRow, JobType } from "../app-types";
 
 import type { WorkerContext } from "./context";
 import { processFullLibraryRefreshJob, processReconcileJob } from "./maintenance";
@@ -25,42 +25,35 @@ import { processTransferMetrics } from "../media/transfer-metrics-collect";
 
 export type JobProcessResult = "done";
 
-/** Domain handlers are code, not a database execution-type enum. */
+type Handler = (ctx: WorkerContext, job: JobRow) => Promise<JobProcessResult>;
+export const handlers: Record<JobType, Handler> = {
+  ...mediaJobs,
+  screen_issue_diagnosis: processScreenIssueDiagnosisJob,
+  torrent_metrics_collect: processTransferMetrics,
+  torrent_reuse: processCrossSeed,
+  torrent_reuse_feed: discoverCrossSeeds,
+  torrent_reuse_backfill: processCrossSeedBackfill,
+  tv_retention_cleanup: (ctx, job) => runTvRetentionCleanup(ctx, job, ctx.tvRetentionAdapters),
+  tv_retention_pressure: (ctx, job) => runTvRetentionPressure(ctx, job, ctx.tvRetentionAdapters),
+  torrent_stewardship_collect: (ctx, job) => processStewardshipCollection(ctx, job, ctx.stewardshipAdapters),
+  retention_cleanup: (ctx, job) => runRetentionCleanup(ctx, job, ctx.retentionAdapters),
+  tv_sync: syncTvRequests,
+  tv_reconcile: ctx => reconcileTv(ctx),
+  tv_shadow_sync: ctx => syncTvShadow(ctx),
+  tv_shadow_evaluate: evaluateTvShadow,
+  indexer_feed_sync: ctx => syncIndexerFeeds(ctx),
+  movie_dual_write_sync: syncSeerrRequests,
+  movie_shadow_sync: ctx => syncMovieShadow(ctx),
+  movie_shadow_evaluate: evaluateMovieShadow,
+  movie_reconcile: ctx => reconcileMovies(ctx),
+  reconcile: processReconcileJob,
+  full_library_refresh: processFullLibraryRefreshJob,
+  chapter_analysis: processChapterAnalysisJob,
+  cover_generation: processCoverGenerationJob,
+  metadata_hydration: processMetadataHydrationJob,
+};
+
 export async function processJob(ctx: WorkerContext, job: JobRow): Promise<JobProcessResult> {
-  if (isMediaJob(job.type)) return mediaJobs[job.type](ctx, job);
-  if (job.type === "screen_issue_diagnosis") return processScreenIssueDiagnosisJob(ctx, job);
-  if (job.type === "torrent_metrics_collect") return processTransferMetrics(ctx, job);
-  if (job.type === "torrent_reuse") return processCrossSeed(ctx, job);
-  if (job.type === "torrent_reuse_feed") return discoverCrossSeeds(ctx, job);
-  if (job.type === "torrent_reuse_backfill") return processCrossSeedBackfill(ctx, job);
-  if (job.type === "tv_retention_cleanup") return runTvRetentionCleanup(ctx, job, ctx.tvRetentionAdapters);
-  if (job.type === "tv_retention_pressure") return runTvRetentionPressure(ctx, job, ctx.tvRetentionAdapters);
-  if (job.type === "torrent_stewardship_collect") return processStewardshipCollection(ctx, job, ctx.stewardshipAdapters);
-  if (job.type === "retention_cleanup") return runRetentionCleanup(ctx, job, ctx.retentionAdapters);
-  if (job.type === "tv_sync") return syncTvRequests(ctx, job);
-  if (job.type === "tv_reconcile") return reconcileTv(ctx);
-  if (job.type === "tv_shadow_sync") return syncTvShadow(ctx);
-  if (job.type === "tv_shadow_evaluate") return evaluateTvShadow(ctx, job);
-  if (job.type === "indexer_feed_sync") return syncIndexerFeeds(ctx);
-  if (job.type === "movie_dual_write_sync") return syncSeerrRequests(ctx, job);
-  if (job.type === "movie_shadow_sync") return syncMovieShadow(ctx);
-  if (job.type === "movie_shadow_evaluate") return evaluateMovieShadow(ctx, job);
-  if (job.type === "movie_reconcile") return reconcileMovies(ctx);
-  if (job.type === "reconcile") {
-    return processReconcileJob(ctx, job);
-  }
-  if (job.type === "full_library_refresh") {
-    return processFullLibraryRefreshJob(ctx, job);
-  }
-  if (job.type === "chapter_analysis") {
-    return processChapterAnalysisJob(ctx, job);
-  }
-  if (job.type === "cover_generation") {
-    return processCoverGenerationJob(ctx, job);
-  }
-  if (job.type === "metadata_hydration") {
-    return processMetadataHydrationJob(ctx, job);
-  }
-  const unhandled: never = job.type;
-  throw new Error(`Unsupported job type: ${unhandled}`);
+  if (!Object.hasOwn(handlers, job.type)) throw new Error(`Unsupported job type: ${job.type}`);
+  return handlers[job.type](ctx, job);
 }

@@ -1,17 +1,9 @@
-import type { JobRow, JobType } from "../app-types";
+import { jobPolicy } from "../job-types";
+import type { JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
 
-const prefixes: Partial<Record<JobType, string | string[]>> = {
-  torrent_metrics_collect: "torrent-metrics:", torrent_stewardship_collect: "torrent-stewardship:",
-  reconcile: "book-maintenance:", indexer_feed_sync: "indexer-feeds:",
-  movie_dual_write_sync: "movie-seerr:", tv_shadow_sync: "tv-shadow:", tv_sync: ["tv-seerr:", "tv-native:"],
-  tv_reconcile: "tv-maintenance:", movie_shadow_sync: "movie-shadow-sync:", movie_reconcile: "movie-maintenance:",
-  tv_retention_pressure: "tv-retention-pressure:", retention_cleanup: "retention-pressure:",
-};
 export function periodicPrefix(job: Pick<JobRow, "type" | "payload_json" | "book_id" | "release_id"> & { dedupe_key?: string | null }): string | null {
-  const candidates = prefixes[job.type];
-  const prefix = (Array.isArray(candidates) ? candidates : candidates ? [candidates] : [])
-    .find(value => job.dedupe_key?.startsWith(value));
+  const prefix = jobPolicy[job.type]?.periodic?.find(value => job.dedupe_key?.startsWith(value));
   return prefix && !job.book_id && !job.release_id &&
     (job.payload_json === null || job.payload_json === "{}") ? prefix : null;
 }
