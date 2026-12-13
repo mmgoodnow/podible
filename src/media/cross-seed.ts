@@ -18,6 +18,7 @@ import { releaseOfferFromResult, type ReleaseOffer } from "./release-offer";
 import { assertMovieStorage } from "../movies/storage";
 import { TorrentNotFoundError, type TorrentClient } from "./torrent-client";
 import { withTorrentRegistration } from "./torrent-use";
+import { registerTransfer } from "./transfer-manager";
 import { crossSeedCommandSchema, crossSeedCommandHash, crossSeedStateKey, isBookCrossSeedScope, optimisticRegistrationFits,
   type CrossSeedCommand, type CrossSeedReceipt, type CrossSeedScope, type CrossSeedOutcome, type CrossSeedOrigin } from "./cross-seed-state";
 import { planContentReuse, reuseDigest, type ReuseCandidateManifest, type ReusePlan, type ReuseSourceFile } from "./reuse-plan";
@@ -290,11 +291,11 @@ export async function processCrossSeed(ctx: WorkerContext, job: JobRow,
       if (ctx.repo.crossSeed.isIncompatible(metadata.infoHash, plan.id) || sourceBlocked()) throw new Error("Optimistic reuse source is no longer eligible");
       const owner = ctx.repo.crossSeed.registrationOwner(identity);
       if (ctx.repo.reuseTorrent(identity) && owner !== operationId) return { skipped: true as const };
-      const result = await client.ensureAdded({
+      const result = await registerTransfer(client, {
+        mode: "seed-only", infoHash: metadata.infoHash,
         metainfo: ctx.repo.trackerAnnounces.currentMetainfo(crossSeedOffer(ctx.repo, command).provider, bytes),
-        location, seedOnly: true,
+        location,
       });
-      if (result.clientId !== client.id || result.nativeId !== metadata.infoHash) throw new Error("Optimistic client returned another identity");
       ctx.repo.reserveReuseTorrent(result, location, crossSeedOffer(ctx.repo, command).key, command.scope, operationId);
       return result;
     }));

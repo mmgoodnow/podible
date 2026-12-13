@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import type { Database } from "bun:sqlite";
 import { dbSql, typedGet } from "../db/typed";
 import { initializeManagedContent } from "./library-view";
+import { registerTransfer } from "./transfer-manager";
 import type { AppSettings } from "../app-types";
 import type { BooksRepo } from "../repo";
 import {
@@ -433,12 +434,11 @@ export async function ensureBookTorrentAdded(
     options.assertActive?.();
     binding = repo.bookTorrents.reclaimOrphan(binding, bookId);
   }
-  const ref = await client.ensureAdded({
+  const ref = await registerTransfer(client, {
+    mode: "download", infoHash: binding.info_hash,
     metainfo: options.currentMetainfo?.() ?? metainfo,
     location: locationFor(binding),
   });
-  if (ref.clientId !== binding.client_id || ref.nativeId !== binding.info_hash)
-    throw new Error("Torrent engine returned another book torrent identity");
   const snapshot = await client.inspect(ref);
   validateSnapshot(binding, snapshot);
   options.assertActive?.();

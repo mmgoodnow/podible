@@ -1,5 +1,5 @@
 import path from "node:path";
-import { downloadCapacityProblem } from "../media/download-capacity";
+import { downloadDirectory, registerLibraryDownload } from "../media/transfer-manager";
 import { promises as fs } from "node:fs";
 import { randomUUID, createHash } from "node:crypto";
 import { z } from "zod";
@@ -25,11 +25,10 @@ import { readTransmissionIdentity } from "../media/managed-transmission";
 import { movieUpstreamStep } from "./upstream";
 import { refreshMovieFeedOffer } from "./feed-offers";
 import { recoverMissingTorrentSource } from "../media/recovery-source";
-import { withTorrentUse } from "../media/torrent-use";
 import { assessConfirmedNukeReplacement } from "../media/release-health";
 import { rememberSelectedCopies } from "../media/selected-copies";
 import { queueSelectedCrossSeeds } from "../media/cross-seed";
-import { prepareCanonicalDownload, resolveDownloadFile, sealCanonicalDownload } from "../media/canonical-download";
+import { resolveDownloadFile, sealCanonicalDownload } from "../media/canonical-download";
 
 export const movieAcquisitionPayloadSchema = z.object({
   acquisitionId: z.number().int().positive(),
@@ -407,51 +406,37 @@ export async function acquireMovie(
           };
       return { location, canonicalDownload: !prior && Boolean(services.client.capabilities.canonicalDownloads) };
     });
-    const downloadRoot = path.join(settings.movies.managedRoot, "downloads");
-    const sourceRoot = path.resolve(
-      downloadRoot,
-      binding.location.relativePath,
-    );
-    if (!sourceRoot.startsWith(`${path.resolve(downloadRoot)}${path.sep}`))
-      throw new Error("Download escaped its managed root");
-    const ref = await durableStep(ctx, `${prefix}:snatch`, async () => {
-      active();
-      await assertMovieStorage(ctx.repo, roots.contentRoot);
-      await fs.mkdir(sourceRoot, { recursive: true });
-      if ((await fs.realpath(sourceRoot)) !== sourceRoot)
-        throw new Error("Download layout traverses a symlink");
-      return withTorrentUse(ctx.repo, { clientId: services.client.id, infoHash: metadata.infoHash }, async () => {
-        if (!repo.torrent(services.client.id, metadata.infoHash)) {
-          const noSpace = await downloadCapacityProblem({ contentRoot: roots.contentRoot, sourceRoot,
-            canonical: binding.canonicalDownload ?? false, files: metadata.files });
-          if (noSpace) return { noSpace };
-        }
-        await prepareCanonicalDownload({ contentRoot: roots.contentRoot, sourceRoot, clientId: services.client.id,
-          metainfo, allowCreate: binding.canonicalDownload ?? false, assertActive: active });
-        const added = await services.client.ensureAdded({
-          metainfo: ctx.repo.trackerAnnounces.currentMetainfo(offer.provider, metainfo),
-          location: binding.location,
+    const layout = { rootId: "movies", owner: "Podible Movies", contentRoot: roots.contentRoot,
+      downloadRoot: path.join(settings.movies.managedRoot, "downloads") };
+    const registered = await durableStep<TorrentRef | { ref: TorrentRef; location: DownloadLocation } | { noSpace: string }>(
+      ctx, `${prefix}:snatch`, async () => {
+        const result = await registerLibraryDownload(ctx.repo, {
+          client: services.client, records: repo, layout, intent: binding,
+          acquisitionId: acquisition.id, offerKey: offer.key, metainfo, metadata, assertActive: active,
+          checkStorage: () => assertMovieStorage(ctx.repo, roots.contentRoot),
+          currentMetainfo: () => ctx.repo.trackerAnnounces.currentMetainfo(offer.provider, metainfo),
+          recordPick: () => ctx.repo.releaseInbox.recordPick(offer.inboxId, "movie", target.id, acquisition.reason),
         });
-        active();
-        repo.transaction(() => {
-          repo.bindDownload(acquisition.id, added, binding.location, offer.key);
-          ctx.repo.releaseInbox.recordPick(offer.inboxId, "movie", target.id, acquisition.reason);
-        });
-        return added;
+        if ("noSpace" in result) return result;
+        if ("skipped" in result) throw new Error("Unexpected reuse requirement for a movie download");
+        return { ref: result.ref, location: result.location };
       });
-    });
-    if ("noSpace" in ref) {
-      capacityProblem = ref.noSpace;
+    if ("noSpace" in registered) {
+      capacityProblem = registered.noSpace;
       excluded.add(offer.key);
-      emit(`${attempt}:disk-space`, "replacing", ref.noSpace);
+      emit(`${attempt}:disk-space`, "replacing", registered.noSpace);
       continue;
     }
+    // Existing checkpoints stored just the client reference.
+    const ref = "ref" in registered ? registered.ref : registered;
+    const location = "ref" in registered ? registered.location : binding.location;
+    const sourceRoot = downloadDirectory(layout, location);
     const downloadId = repo.torrent(ref.clientId, ref.nativeId)!.id;
     if (initial.lossRecoveryKeys?.includes(offer.key))
       await recoverMissingTorrentSource({ ctx, client: services.client, ref, sourceRoot, metadata, prefix, active });
     emit(`${attempt}:download`, "downloading", `Downloading ${offer.title}`);
     const { complete, seen } = await waitForTorrentCompletion(ctx, prefix, {
-      ref, location: binding.location, stallMs: services.timing?.stallMs,
+      ref, location, stallMs: services.timing?.stallMs,
       pollMs: services.timing?.pollMs ?? Math.max(5000, settings.polling.rtorrentMs),
       observe: () => { active(); return services.client.inspect(ref); },
       onObservation: observed => {

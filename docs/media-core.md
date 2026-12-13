@@ -1,4 +1,4 @@
-# One Podible for books, movies and TV
+# One media engine for books, movies and TV
 
 **A fix for a stalled download should work for everything Podible downloads.**
 Today, finding a bug in movies can mean looking for the same bug in books,
@@ -17,10 +17,63 @@ cancel one episode, it shouldn't stop a season download other people need.
 That's the design rule for this project: **share the behavior unless there's
 a reason the user would want it to differ.**
 
-## What changes, in order
+## What the engine manages
 
-We'll improve the running app one behavior at a time. No rewrite, new service
-to run or library migration.
+Imagine three people request the same episode. Podible should remember three
+requests, manage one library item and perhaps download a season pack that
+also fills nine other items. Cancelling one request changes who wants the
+episode. It doesn't tell us whether we can stop the download.
+
+| Concept | What it means | Example |
+| --- | --- | --- |
+| Work | What someone looks up | A series, movie or book |
+| Item | What we can fulfill independently | An episode, a movie, the ebook or the audiobook |
+| Request | Who wants which items | One person's request for season two |
+| Release | What an indexer offers | A season pack |
+| Transfer | One torrent on one client | The pack downloading in Transmission |
+| Version | A particular copy of an item | The 1080p copy of episode three |
+| File | Bytes we manage | An MKV in the library, also used for seeding |
+
+An item can outlive all its requests. An upgrade changes its version, not its
+identity. A version can require several files. A single file may serve several
+torrents. Cross-seeding is another use of those files, not a separate library.
+
+## Who decides what?
+
+This is the design we're moving toward. So far, movies and books share feed
+matching, all formats share download observation, and every torrent add goes
+through one manager. The full request-to-library process still runs separately
+for books, movies and TV.
+
+**Media types answer questions. The engine acts on the answers.** For a
+season pack, TV describes which episodes it covers and maps files to episodes.
+The engine decides whether to start or join a transfer, which files to keep
+and when to make a replacement active. A Plex adapter knows how to check
+that Plex sees the new paths. TV shouldn't need to know how to call Transmission,
+and the engine shouldn't need to understand episode numbering.
+
+| Question for a media type | Answer the engine needs |
+| --- | --- |
+| What was requested? | Work and item references, including constraints such as a narrator |
+| How do we find it? | Search terms, identifiers and plausible matches |
+| Is this release useful? | Expected coverage, quality and reasons to prefer or reject it |
+| What actually arrived? | File-to-item mappings and measured quality |
+| How should it appear? | A proposed layout and the checks needed before activation |
+
+A rule or an AI model can supply an answer. Neither gets permission to start
+a download, move a file or delete a copy. The engine checks current requests,
+ownership and policy before acting.
+
+**How to read the code:** [LibraryItemRef](../src/media/library-item.ts)
+identifies an item by format and a stable local ID. An ebook and an audiobook
+can share a book ID without being the same item. Existing database names and
+saved jobs stay readable. In particular, a TV series ID isn't an episode ID;
+we can't get this model by renaming every old field.
+
+## How we get there
+
+Give each operation one owner, move callers over and prohibit the old path.
+We'll keep one app and one library, without asking anyone to reimport files.
 
 ### 1. Recognize a release once · In progress
 
@@ -42,7 +95,7 @@ using files we already have? The answer could be yes to the first and no
 to the second.
 
 Start in [the movie feed](../src/movies/feed.ts). It calls
-[`matchFeedTargets`](../src/worker/feed-matching.ts) with `filmIdentity`,
+[`matchFeedItems`](../src/worker/feed-matching.ts) with `filmIdentity`,
 which tells the shared code which details distinguish films, like year and
 catalog ID. [The book feed](../src/worker/book-feeds.ts) calls the same
 function with `bookIdentity`, which uses details like author and language.
@@ -68,7 +121,32 @@ past releases to check that we still find the downloads and cross-seeds we
 previously found. Before including TV, test shows with multiple names, remakes
 and conflicting season numbers. Identifying the show doesn't identify the episode.
 
-### 2. Handle download problems consistently · Next
+### 2. Give transfers one owner · In progress
+
+**Moved:** Registration is the moment Podible asks the torrent client to
+add a release. Books, movies, TV, cross-seeding and the book migration tool
+now call [the transfer manager](../src/media/transfer-manager.ts). Its
+`registerTransfer` checks that the torrent sent and the one returned match
+the intended identity. Cross-seeding explicitly asks for seed-only mode.
+
+**What changed beyond sharing a function:** Suppose two requests pick the
+same season pack at once. Both may have already chosen different folders.
+`registerLibraryDownload` lets only one register at a time, checks again
+which folder owns the torrent, prepares storage and records the transfer
+and release choice together. Both movies and TV use this sequence. TV
+decides whether a pack can use existing episodes; the manager refuses to
+start a full download if reuse was required but couldn't be arranged.
+
+Books already reserve a folder before adding the torrent. Each overlapping
+request must keep its own protection against deletion. The
+[registration tests](../test/integration/transfer-manager.test.ts) and
+[book ownership tests](../test/unit/torrent-producer-admission.test.ts)
+show why those two paths aren't identical.
+
+**Next:** Move pause, resume and removal behind the same boundary. A request
+can release its interest in a transfer; only the manager should decide
+that nobody else needs it. Extend the automated check that currently
+catches code calling the torrent client's add method directly.
 
 Podible waits up to 30 seconds for an indexer to send the torrent details
 for a movie. For a book, it can wait indefinitely. Give every format the
@@ -98,7 +176,12 @@ stores progress a potential breaking change for Podible.
 new version and see one download that finishes without manual intervention.
 Repeat while a replacement is being added to Plex.
 
-### 4. Make upgrades as dependable as first downloads · Planned
+### 4. Move the acquisition lifecycle into the engine · Planned
+
+Replace separate book, movie and TV workflows one decision at a time. Start
+with deciding if an item needs work, then selecting a release, attaching a
+transfer, claiming files and publishing. Run old and new decisions side by
+side on recorded examples, but let only one path take real actions.
 
 First downloads, upgrades and repairs should use the same checks for which
 files arrived and when they're ready to use. Books still need the right
@@ -114,7 +197,11 @@ still depends on the format.
 should still play and seed. A successful replacement still has to respect the
 old torrent's seeding commitments.
 
-### 5. Keep the fix in one place · Throughout the project
+### 5. Share one file inventory and keep the boundaries · Throughout the project
+
+Imports, upgrades, cross-seeding and retirement must consult the same file
+inventory. Replacing an episode in Plex doesn't mean its old file is free
+to delete. Only retire it after checking all uses and seeding commitments.
 
 Add automated checks that catch a format bypassing the shared rules. Give
 each part of Podible access only to the data it needs to change.
@@ -163,8 +250,8 @@ acquisitions and successful registrations against replay before widening scope.
 
 1. **Identify once per feed batch.** Start with movies, audiobooks and ebooks.
    Retain the existing acquisition batches. Give reuse the validated results
-   before acquisition waits on a busy target. Match only uncovered or changed
-   targets. Keep positives and negatives specific to the evidence, format and
+   before acquisition waits on a busy item. Match only uncovered or changed
+   items. Keep positives and negatives specific to the evidence, format and
    matcher version. Never treat failure as a negative. Prove replay after a lost
    checkpoint, reuse-only coverage, invalidation and idempotent dispatch.
    Compare calls, tokens and recall against recorded picks and registrations

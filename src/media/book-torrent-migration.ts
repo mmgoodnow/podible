@@ -6,6 +6,7 @@ import { z } from "zod";
 import { BookTorrentsRepo, type BookTorrentBinding } from "./book-torrents";
 import { initializeManagedContent } from "./library-view";
 import { inspectMetainfo } from "./metainfo";
+import { registerTransfer } from "./transfer-manager";
 import type { RtorrentDownloadState, RtorrentImportSource } from "../rtorrent";
 import type { TorrentClient, TorrentRef, TorrentSnapshot } from "./torrent-client";
 
@@ -398,8 +399,8 @@ export async function migrateBookTorrents(deps: MigrationDependencies, options: 
       operation = "add-paused";
       await save("adding-paused");
       attemptedAdd = true;
-      const added = await client.ensureAdded({ metainfo: bytes, location: { rootId: "books", relativePath: release.infoHash } });
-      requireSafe(added.clientId === targetRef.clientId && added.nativeId === targetRef.nativeId, "target-identity-changed");
+      await registerTransfer(client, { mode: "download", infoHash: release.infoHash, metainfo: bytes,
+        location: { rootId: "books", relativePath: release.infoHash } });
       operation = "pause-target";
       await client.quiesce(targetRef);
       const paused = await client.inspect(targetRef);

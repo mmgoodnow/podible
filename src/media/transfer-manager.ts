@@ -1,0 +1,124 @@
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import { prepareCanonicalDownload } from "./canonical-download";
+import { downloadCapacityProblem } from "./download-capacity";
+import { inspectMetainfo } from "./metainfo";
+import type { ReuseSourceFile } from "./reuse-plan";
+import type { DownloadLocation, TorrentClient, TorrentRef } from "./torrent-client";
+import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
+import { withTorrentRegistration } from "./torrent-use";
+
+type Client = Pick<TorrentClient, "id" | "ensureAdded">;
+type Registration = {
+  mode: "download" | "seed-only";
+  infoHash: string;
+  location: DownloadLocation;
+  metainfo: Uint8Array;
+};
+
+/** All adds, including migration and seed-only registrations, cross this boundary. */
+export async function registerTransfer(client: Client, input: Registration): Promise<TorrentRef> {
+  const { metainfo, location, infoHash } = input;
+  if (inspectMetainfo(metainfo).infoHash !== infoHash)
+    throw new Error("Torrent metadata changed identity before registration");
+  const ref = await client.ensureAdded({
+    location, metainfo, ...(input.mode === "seed-only" ? { seedOnly: true } : {}),
+  });
+  if (ref.clientId !== client.id || ref.nativeId !== infoHash)
+    throw new Error("Torrent client returned another torrent identity");
+  return ref;
+}
+
+type Layout = { rootId: string; downloadRoot: string; contentRoot: string; owner: string };
+type Intent = { location: DownloadLocation; canonicalDownload?: boolean };
+type Records = {
+  torrent(clientId: string, hash: string): TorrentRecord | null;
+  bindDownload(acquisitionId: number, ref: TorrentRef, location: DownloadLocation, offerKey: string): number;
+};
+
+export function downloadDirectory(layout: Layout, location: DownloadLocation) {
+  const root = path.resolve(layout.downloadRoot);
+  const directory = path.resolve(root, location.relativePath);
+  if (location.rootId !== layout.rootId || !directory.startsWith(root + path.sep))
+    throw new Error("Download escaped its managed root");
+  return directory;
+}
+
+type Download = {
+  client: Client & Pick<TorrentClient, "capabilities">;
+  records: Records;
+  layout: Layout;
+  intent: Intent;
+  acquisitionId: number;
+  offerKey: string;
+  metainfo: Uint8Array;
+  metadata: ReturnType<typeof inspectMetainfo>;
+  currentMetainfo(): Uint8Array;
+  assertActive(): void;
+  checkStorage(): Promise<void>;
+  recordPick(ref: TorrentRef, location: DownloadLocation, downloadId: number): void;
+  // An upgrade built from existing files must never silently become a full download.
+  requireReuse?: {
+    eligible(): boolean;
+    mayRejoin(downloadId: number): boolean;
+    assertActive(): void;
+    plan(): Promise<ReadonlyMap<string, ReuseSourceFile> | null>;
+  };
+};
+
+type Registered = { ref: TorrentRef; location: DownloadLocation; existingId: number | null };
+
+/** Serialize the ownership check, layout, daemon add and binding, never the transfer itself. */
+export function registerLibraryDownload(
+  store: Parameters<typeof withTorrentRegistration>[0],
+  input: Download,
+): Promise<Registered | { noSpace: string } | { skipped: true }> {
+  const { client, records, intent, layout, requireReuse, assertActive } = input;
+  const { infoHash, files } = input.metadata;
+  return withTorrentRegistration(store, { clientId: client.id, infoHash }, async () => {
+    assertActive();
+    await input.checkStorage();
+    assertActive();
+    // The saved intent may predate another request registering this same torrent.
+    const existing = records.torrent(client.id, infoHash);
+    if (requireReuse && (!requireReuse.eligible() || existing &&
+      (existing.ownership_tag !== layout.owner || !requireReuse.mayRejoin(existing.id))))
+      return { skipped: true } as const;
+    if (existing && existing.ownership_tag !== layout.owner)
+      throw new Error("Torrent ownership conflicts with another domain");
+    const location = existing ? torrentLocation(JSON.parse(existing.location_json)) : intent.location;
+    const sourceRoot = downloadDirectory(layout, location);
+    if (existing && requireReuse)
+      return { ref: { clientId: existing.client_id, nativeId: existing.native_id }, location, existingId: existing.id };
+
+    await fs.mkdir(sourceRoot, { recursive: true });
+    if (await fs.realpath(sourceRoot) !== sourceRoot)
+      throw new Error("Download layout traverses a symlink");
+    const canonical = !existing && Boolean(intent.canonicalDownload);
+    let prefill: ReadonlyMap<string, ReuseSourceFile> | undefined;
+    if (requireReuse) {
+      if (!canonical || !client.capabilities.pausedAdd || !client.capabilities.recheck)
+        return { skipped: true } as const;
+      prefill = await requireReuse.plan() ?? undefined;
+      if (!prefill?.size) return { skipped: true } as const;
+    }
+    const { contentRoot } = layout;
+    if (!existing) {
+      const noSpace = await downloadCapacityProblem({ contentRoot, sourceRoot, canonical, files });
+      if (noSpace) return { noSpace };
+    }
+    await prepareCanonicalDownload({ contentRoot, sourceRoot, clientId: client.id, metainfo: input.metainfo,
+      allowCreate: canonical, prefill, assertActive: requireReuse?.assertActive ?? assertActive });
+    assertActive();
+    if (requireReuse && !requireReuse.eligible()) return { skipped: true } as const;
+    const ref = await registerTransfer(client, {
+      mode: "download", infoHash, location, metainfo: input.currentMetainfo(),
+    });
+    assertActive();
+    store.transaction(() => {
+      const id = records.bindDownload(input.acquisitionId, ref, location, input.offerKey);
+      input.recordPick(ref, location, id);
+    });
+    return { ref, location, existingId: existing?.id ?? null };
+  });
+}

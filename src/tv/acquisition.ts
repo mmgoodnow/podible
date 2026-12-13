@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { downloadCapacityProblem } from "../media/download-capacity";
+import { downloadDirectory, registerLibraryDownload } from "../media/transfer-manager";
 import { matchesTorrent, DOWNLOAD_STALL_MS } from "../media/download-lifecycle";
 import { waitForPlexPublication, waitForTorrentCompletion } from "../worker/media-completion";
 import { effectPhaseReceipt } from "../runtime/execution-effects";
@@ -26,9 +26,8 @@ import type { MovieOffer } from "../movies/offers";
 import { refreshTvFeedOffers } from "./feed";
 import { completeTvSource, recordedLegacyTvSource, reusableTvSources, tvSourceFiles, tvSourceSchema, type TvSource } from "./source-reuse";
 import { recoverMissingTorrentSource } from "../media/recovery-source";
-import { withTorrentRegistration } from "../media/torrent-use";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
-import { finalizeCanonicalDownloadFile, prepareCanonicalDownload, readCanonicalDownload, resolveDownloadFile, sealCanonicalDownload } from "../media/canonical-download";
+import { finalizeCanonicalDownloadFile, readCanonicalDownload, resolveDownloadFile, sealCanonicalDownload } from "../media/canonical-download";
 import { configuredTvCatalog, TvCatalogError } from "./catalog";
 import { tvSeasonPackPromotionTargets } from "./season-promotion-pilot";
 import { hasVerifiedLocalSeasonPackPrefill, hasVerifiedSeasonPackReuse, planSeasonPackPrefill } from "./season-pack-reuse";
@@ -587,58 +586,41 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       });
       // In-flight pre-canonical jobs retain their original intent and regular-file layout.
       const intendedLocation = "location" in binding ? binding.location : binding as DownloadLocation;
-      const registered = await durableStep<TorrentRef | { ref: TorrentRef; location: DownloadLocation; shared?: boolean } | { noSpace: string } | { promotionSkipped: true }>(ctx, `${prefix}:snatch`, () =>
-        withTorrentRegistration(ctx.repo, { clientId: services.client.id, infoHash: metadata.infoHash }, async () => {
-          active(); await assertMovieStorage(ctx.repo, roots.contentRoot);
-          // A sibling may have registered this identity after our earlier intent was checkpointed.
-          const existing = repo.torrent(services.client.id, metadata.infoHash);
-          if (promotion && !promotionScope()) return { promotionSkipped: true };
-          if (promotion && existing) {
-            if (existing.ownership_tag !== "Podible TV" || !repo.acquisitionDownloads(acquisition.id).some(download => download.id === existing.id))
-              return { promotionSkipped: true };
-            return { ref: { clientId: existing.client_id, nativeId: existing.native_id }, location: JSON.parse(existing.location_json) };
-          }
-          if (existing && existing.ownership_tag !== "Podible TV") throw new Error("TV torrent ownership conflicts with another domain");
-          const location: DownloadLocation = existing ? JSON.parse(existing.location_json) : intendedLocation;
-          const sourceRoot = path.resolve(settings.tv.managedRoot, "downloads", location.relativePath);
-          if (location.rootId !== "tv" || !sourceRoot.startsWith(path.resolve(settings.tv.managedRoot, "downloads") + path.sep)) throw new Error("TV download escaped its owned root");
-          await fs.mkdir(sourceRoot, { recursive: true });
-          if (await fs.realpath(sourceRoot) !== sourceRoot) throw new Error("TV download layout traverses a symlink");
-          const canonical = !existing && "canonicalDownload" in binding && binding.canonicalDownload;
-          const assertPrefillActive = () => {
-            active();
-            if (!promotionAllowed()) throw new TvPromotionRejected("TV season promotion was disabled during pack preparation");
-          };
-          let prefill: Awaited<ReturnType<typeof planSeasonPackPrefill>> | undefined;
-          if (promotion) {
-            const current = promotionSelection();
-            if (!current || !canonical || !services.client.capabilities.pausedAdd || !services.client.capabilities.recheck)
-              return { promotionSkipped: true };
-            prefill = await planSeasonPackPrefill({ repo: ctx.repo, contentRoot: roots.contentRoot,
-              selection: current, metadata, active: assertPrefillActive });
-            if (!prefill.length) return { promotionSkipped: true };
-          }
-          if (!existing) {
-            const noSpace = await downloadCapacityProblem({ contentRoot: roots.contentRoot, sourceRoot, canonical, files: metadata.files });
-            if (noSpace) return { noSpace };
-          }
-          await prepareCanonicalDownload({ contentRoot: roots.contentRoot, sourceRoot, clientId: services.client.id, metainfo,
-            allowCreate: canonical, assertActive: promotion ? assertPrefillActive : active,
-            ...(prefill ? { prefill: new Map(prefill) } : {}) });
-          if (promotion && !promotionScope()) return { promotionSkipped: true };
-          const added = await services.client.ensureAdded({
-            metainfo: ctx.repo.trackerAnnounces.currentMetainfo(offer.provider, metainfo), location,
-          });
-          if (added.clientId !== services.client.id || added.nativeId.toLowerCase() !== metadata.infoHash)
-            throw new Error("TV client returned another torrent identity");
-          active(); repo.transaction(() => {
-            const id = repo.bindDownload(acquisition.id, added, location, offer.key);
+      const layout = { rootId: "tv", owner: "Podible TV", contentRoot: roots.contentRoot,
+        downloadRoot: path.join(settings.tv.managedRoot, "downloads") };
+      const registered = await durableStep<TorrentRef | { ref: TorrentRef; location: DownloadLocation; shared?: boolean } | { noSpace: string } | { promotionSkipped: true }>(ctx, `${prefix}:snatch`, async () => {
+        const assertPrefillActive = () => {
+          active();
+          if (!promotionAllowed()) throw new TvPromotionRejected("TV season promotion was disabled during pack preparation");
+        };
+        const result = await registerLibraryDownload(ctx.repo, {
+          client: services.client, records: repo, layout,
+          intent: "location" in binding ? binding : { location: intendedLocation },
+          acquisitionId: acquisition.id, offerKey: offer.key, metainfo, metadata, assertActive: active,
+          checkStorage: () => assertMovieStorage(ctx.repo, roots.contentRoot),
+          currentMetainfo: () => ctx.repo.trackerAnnounces.currentMetainfo(offer.provider, metainfo),
+          requireReuse: promotion ? {
+            eligible: () => Boolean(promotionScope()),
+            mayRejoin: id => repo.acquisitionDownloads(acquisition.id).some(download => download.id === id),
+            assertActive: assertPrefillActive,
+            async plan() {
+              const selection = promotionSelection();
+              if (!selection) return null;
+              return new Map(await planSeasonPackPrefill({ repo: ctx.repo, contentRoot: roots.contentRoot,
+                selection, metadata, active: assertPrefillActive }));
+            },
+          } : undefined,
+          recordPick(ref, location, id) {
             ctx.repo.releaseInbox.recordPick(offer.inboxId, "tv", target.id, acquisition.reason);
-            const proof = tvSourceSchema.safeParse({ ref: added, location, offerKey: offer.key, title: offer.title, provider: offer.provider, manifest: metadata });
+            const proof = tvSourceSchema.safeParse({ ref, location, offerKey: offer.key, title: offer.title, provider: offer.provider, manifest: metadata });
             if (proof.success) repo.recordPackEvidence(id, proof.data);
-          });
-          return { ref: added, location, shared: Boolean(existing && repo.hasOtherUnfinishedDownload(existing.id, acquisition.id)) };
-        }));
+          },
+        });
+        if ("skipped" in result) return { promotionSkipped: true };
+        if ("noSpace" in result) return result;
+        const { ref, location, existingId } = result;
+        return { ref, location, shared: existingId !== null && repo.hasOtherUnfinishedDownload(existingId, acquisition.id) };
+      });
       // Completed pre-change checkpoints contain only the ref and retain their original location.
       if ("promotionSkipped" in registered) {
         reject(offer.key, metadata.infoHash);
@@ -651,8 +633,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       }
       const ref = "ref" in registered ? registered.ref : registered;
       const location = "ref" in registered ? registered.location : intendedLocation;
-      const sourceRoot = path.resolve(settings.tv.managedRoot, "downloads", location.relativePath);
-      if (location.rootId !== "tv" || !sourceRoot.startsWith(path.resolve(settings.tv.managedRoot, "downloads") + path.sep)) throw new Error("TV download escaped its owned root");
+      const sourceRoot = downloadDirectory(layout, location);
       const downloadId = repo.torrent(ref.clientId, ref.nativeId)!.id;
       const observeDownload = async () => {
         const seen = await services.client.inspect(ref);
