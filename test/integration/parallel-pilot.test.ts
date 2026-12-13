@@ -75,7 +75,7 @@ async function run(engine: Engine, fault: Fault, changeMember = false) {
       }
       if (changeMember && at === "resume") {
         expect(await child.exited).not.toBe(0);
-        expect(await errors).toContain("Previously verified TV source file changed");
+        expect(await errors).toContain("Previously verified video source file changed");
         return;
       }
       if (at !== "resume" || (await child.exited) !== 0)

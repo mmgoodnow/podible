@@ -25,6 +25,7 @@
     "typecheck": "bun check && bun check -p web"
   },
   "dependencies": {
+    "@podible/engine": "workspace:*",
     "@podible/policy": "workspace:*",
     "@podible/video": "workspace:*",
     "@leeoniya/ufuzzy": "^1.0.19",

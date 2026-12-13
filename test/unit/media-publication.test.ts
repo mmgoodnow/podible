@@ -3,7 +3,8 @@ import { Database } from "bun:sqlite";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { activateVerified, publishToPlex } from "../../src/media/publication";
+import { activateVerified } from "@podible/engine/activation";
+import { publishToPlex } from "../../src/media/publication";
 import { bookFilesUnder, bookUsesPath, claimAssetFiles, claimManagedFile, managedFile, physicalFileProof } from "../../src/media/file-inventory";
 
 test("file mappings and claims commit or roll back as one change", () => {

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
-import { acquire, importVersion, receiveDownload, type Alternatives } from "../../src/media/acquisition-engine";
-import { formatJobs, libraryFormats, type LibraryFormat } from "../../src/media/formats";
+import { acquire, importVersion, receiveDownload, type Alternatives } from "@podible/engine/acquisition";
+import { formatJobs } from "../../src/media/formats";
+import { libraryFormats, type LibraryFormat } from "@podible/engine/item";
 import { isMediaJob } from "../../src/worker/media-adapters";
 
 function example(media: LibraryFormat, events: string[]) {

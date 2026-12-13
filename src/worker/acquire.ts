@@ -1,7 +1,7 @@
-import { bookFormats } from "../media/formats";
-import { acquire, type Evidence } from "../media/acquisition-engine";
+import { bookFormats } from "@podible/engine/item";
+import { acquire, type Evidence } from "@podible/engine/acquisition";
 import { bookDemand } from "./book-demand";
-import { acceptCandidate } from "../media/acquisition";
+import { acceptCandidate } from "@podible/engine/rules";
 import { selectSearchCandidates } from "../library/agents";
 import { runSnatchGroup } from "../library/service";
 import { currentBookQualityBaseline, bookAutomaticUpgradeAllowed, validateBookRepair } from "../library/quality-state";

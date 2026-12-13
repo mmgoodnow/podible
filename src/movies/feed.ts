@@ -1,4 +1,4 @@
-import { admitItem } from "../media/acquisition";
+import { admitItem } from "@podible/engine/rules";
 import { createHash } from "node:crypto";
 import { feedBatch } from "../media/feed-identity";
 import { matchFeedItems } from "../worker/feed-matching";

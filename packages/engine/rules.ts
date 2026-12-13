@@ -1,4 +1,4 @@
-import { itemKey, type LibraryItemRef } from "./library-item";
+import { itemKey, type LibraryItemRef } from "./item";
 
 type Demand = {
   requested: boolean;
@@ -43,6 +43,8 @@ export function fileClaims<F, K>(items: readonly LibraryItemRef[], files: readon
   options: { multipart?: boolean; itemLabel?: string } = {}) {
   const wanted = new Set(items.map(itemKey));
   const available = new Map(files.map(file => [key(file), file]));
+  if (wanted.size !== items.length) throw new Error("Import received a duplicate item");
+  if (available.size !== files.length) throw new Error("Import received a duplicate file");
   const assigned = new Set<string>();
   return (fileKey: K, coverage: readonly LibraryItemRef[]) => {
     const file = available.get(fileKey);

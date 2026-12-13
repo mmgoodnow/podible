@@ -42,15 +42,17 @@ torrents. Cross-seeding is another use of those files, not a separate library.
 
 | Identity | Authority | Constraint |
 | --- | --- | --- |
-| Item and request | Format repositories, with shared identity in `src/media/library-item.ts` | Request ownership is not ownership of a transfer. |
-| Acquisition | `src/media/acquisition-engine.ts` and format adapters | One attempt may cover multiple items. TV intake excludes transient progress. |
+| Item and request | Format repositories, with shared identity in `packages/engine/item.ts` | Request ownership is not ownership of a transfer. |
+| Acquisition | `packages/engine/acquisition.ts` and format adapters | One attempt may cover multiple items. TV intake excludes transient progress. |
 | Release | `src/media/release-offer.ts` and `feed-offers.ts` | A rotated URL is not a new release. A different content identity is. |
 | Transfer | `src/media/transfer-manager.ts` and `transfer-controls.ts` | Client plus native ID and checked location. Recheck demand before changing it. |
 | File | `src/media/file-inventory.ts` | Claims are made independently of a displayed path; a seed-only claim cannot authorize repair. |
 | Version and publication | Format repositories and `src/media/publication.ts` | Stage, verify external paths, then promote. Retain the old version on failure. |
 | Follow-up | `src/media/reuse-dispatch.ts` and `src/db/operations.ts` | Reuse enqueue and the dispatch completion commit together. A later import may reopen dispatch; copy receipts still deduplicate. |
 
-Quality comparison and language normalization live in `@podible/policy`. Only `@podible/video` knows the video-specific quality and probe rules. Neither workspace imports the application. See the [architecture plan](architecture-plan.md) for what remains to migrate.
+The dependency-free `@podible/engine` owns item identity, the order of acquisition stages, candidate admission, file claims and the final verification gate. Adapters still perform I/O, decide what counts as an improvement and checkpoint long-running work through Reflow. The engine is not a replacement scheduler.
+
+Quality comparison and language normalization live in `@podible/policy`. Only `@podible/video` knows the video-specific quality and probe rules. None of these workspaces import the application. See the [architecture plan](architecture-plan.md) for what remains to migrate.
 
 ## Who decides what?
 
@@ -79,7 +81,7 @@ A rule or an AI model can supply an answer. Neither gets permission to start
 a download, move a file or delete a copy. The engine checks current requests,
 ownership and policy before acting.
 
-**How to read the code:** [LibraryItemRef](../src/media/library-item.ts)
+**How to read the code:** [LibraryItemRef](../packages/engine/item.ts)
 identifies an item by format and a stable local ID. An ebook and an audiobook
 can share a book ID without being the same item. Existing database names and
 saved jobs stay readable. In particular, a TV series ID isn't an episode ID;
@@ -92,7 +94,7 @@ the job names saved in the database. [Worker adapters](../src/worker/media-adapt
 connect those names to code. For example, a TV release goes to `tv_feed_match`;
 if the show needs it, `tv_acquire` handles the acquisition.
 
-The [acquisition engine](../src/media/acquisition-engine.ts) runs the same
+The [acquisition engine](../packages/engine/acquisition.ts) runs the same
 sequence for new downloads:
 
 ```text
@@ -240,7 +242,7 @@ leaves a check to rerun, even for old movie jobs with that saved answer.
 
 Follow a season pack through the code:
 
-1. [Admit an item](../src/media/acquisition.ts). At feed intake, skip work
+1. [Admit an item](../packages/engine/rules.ts). At feed intake, skip work
    nobody wants and don't replace an available copy without permission.
    TV ordinarily wants the missing episodes. Replacing a whole season
    requires a separate check of the complete season and existing quality.

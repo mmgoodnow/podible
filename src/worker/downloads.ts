@@ -1,5 +1,5 @@
 import { bookJobs } from "../media/formats";
-import { receiveDownload } from "../media/acquisition-engine";
+import { receiveDownload } from "@podible/engine/acquisition";
 import { bookDownloadClient, legacyBookSnapshot } from "../media/book-torrents";
 import { downloadRemainingBytes, downloadPollDecision, downloadRecovery } from "../media/download-lifecycle";
 import { waitForTorrentCompletion } from "./media-completion";

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { acceptCandidate, admitItem, fileClaims, resolveReleaseIndexes } from "../../src/media/acquisition";
+import { acceptCandidate, admitItem, fileClaims, resolveReleaseIndexes } from "@podible/engine/rules";
 import { bookDemand } from "../../src/worker/book-demand";
 
 test("compare the former feed admission rules across presence, demand and manual choice", () => {
@@ -60,4 +60,10 @@ test("one file can fill two episodes, one book can span files, but neither can c
   expect(() => parts(2, [audio])).toThrow("file");
   expect(() => parts(1, [{ media: "ebook", id: 1 }])).toThrow("item");
   expect(parts(1, [audio])).toBe(files[0]);
+});
+
+test("ambiguous input identities fail before the first file can be claimed", () => {
+  const item = { media: "movie", id: 1 };
+  expect(() => fileClaims([item], [1, 1], index => index)).toThrow("duplicate file");
+  expect(() => fileClaims([item, item], [1], index => index)).toThrow("duplicate item");
 });

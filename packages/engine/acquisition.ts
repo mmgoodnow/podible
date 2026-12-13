@@ -1,5 +1,4 @@
-import type { LibraryFormat } from "./formats";
-import { itemKey, type LibraryItemRef } from "./library-item";
+import { itemKey, type LibraryFormat, type LibraryItemRef } from "./item";
 
 // These are in-memory transitions, not new journal entries. An exception (including
 // a suspended workflow) must escape, never become a reason to try another release.

@@ -1,0 +1,11 @@
+{
+  "name": "@podible/engine",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./item": "./item.ts",
+    "./rules": "./rules.ts",
+    "./acquisition": "./acquisition.ts",
+    "./activation": "./activation.ts"
+  }
+}

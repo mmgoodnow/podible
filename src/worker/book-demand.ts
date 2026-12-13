@@ -1,4 +1,4 @@
-import { admitItem } from "../media/acquisition";
+import { admitItem } from "@podible/engine/rules";
 import { bookAutomaticUpgradeAllowed } from "../library/quality-state";
 import type { BooksRepo } from "../repo";
 import type { MediaType, LibraryBook } from "../app-types";

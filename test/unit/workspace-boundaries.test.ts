@@ -3,6 +3,7 @@ import path from "node:path";
 
 const root = path.resolve(import.meta.dir, "../..");
 const edges: Record<string, string[]> = {
+  engine: [],
   policy: [],
   video: ["@podible/policy", "zod"],
 };
@@ -40,12 +41,14 @@ test("package dependencies are explicit and only point toward shared policy", as
     for (const dependency of violations(file, await Bun.file(path.join(root, file)).text()))
       errors.push({ file, dependency });
   }
-  for (const file of ["src/tv/acquisition.ts", "src/movies/acquisition.ts", "packages/video/probe.ts", "web/src/main.tsx"])
+  for (const file of ["src/tv/acquisition.ts", "src/movies/acquisition.ts", "packages/engine/acquisition.ts", "packages/video/probe.ts", "web/src/main.tsx"])
     expect(scanned.has(file)).toBe(true);
   expect(errors).toEqual([]);
 });
 
 test("guards reject cross-format, deep relative, undeclared and reverse dependencies", () => {
+  expect(violations("packages/engine/item.ts", 'import "../../src/repo"')).toHaveLength(1);
+  expect(violations("packages/engine/acquisition.ts", 'import "reflow-ts"')).toHaveLength(1);
   expect(violations("src/tv/x.ts", 'import type { X } from "../movies/x"')).toHaveLength(1);
   expect(violations("src/movies/x.ts", 'import("../tv/x")')).toHaveLength(1);
   expect(violations("src/a.ts", 'export * from "../packages/video/probe"')).toHaveLength(1);

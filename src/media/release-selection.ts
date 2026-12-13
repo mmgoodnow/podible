@@ -1,4 +1,4 @@
-import { resolveReleaseIndexes } from "./acquisition";
+import { resolveReleaseIndexes } from "@podible/engine/rules";
 import { tool } from "@openai/agents";
 import { z } from "zod";
 import type { ReleaseOffer } from "../media/offers";

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { itemKey, type LibraryItemRef } from "./library-item";
+import { itemKey, type LibraryItemRef } from "@podible/engine/item";
 
 const id = z.number().int().positive();
 export const feedBatch = z.object({

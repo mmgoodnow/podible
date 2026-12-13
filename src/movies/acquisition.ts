@@ -1,7 +1,7 @@
-import { fileClaims, acceptCandidate } from "../media/acquisition";
+import { fileClaims, acceptCandidate } from "@podible/engine/rules";
 import path from "node:path";
 import { attachDownload } from "../worker/attach-download";
-import { acquire, type Evidence } from "../media/acquisition-engine";
+import { acquire, type Evidence } from "@podible/engine/acquisition";
 import { promises as fs } from "node:fs";
 import { randomUUID, createHash } from "node:crypto";
 import { z } from "zod";

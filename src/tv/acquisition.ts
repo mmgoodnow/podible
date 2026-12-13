@@ -1,10 +1,10 @@
 import { playableVideoMember } from "@podible/video/containers";
 import { formatJobs } from "../media/formats";
-import { acceptCandidate } from "../media/acquisition";
+import { acceptCandidate } from "@podible/engine/rules";
 import { createHash, randomUUID } from "node:crypto";
 import { recheckDownload, resumeDownload } from "../media/transfer-controls";
 import { attachDownload } from "../worker/attach-download";
-import { acquire, type Alternatives, type Evidence } from "../media/acquisition-engine";
+import { acquire, type Alternatives, type Evidence } from "@podible/engine/acquisition";
 import { matchesTorrent, DOWNLOAD_STALL_MS } from "../media/download-lifecycle";
 import { publishWhenVerified, finishAttachedDownload, waitForTorrentCompletion } from "../worker/media-completion";
 import { recordPublicationLatency, recordViewLatency, savedCompletionTime } from "../media/acquisition-latency";

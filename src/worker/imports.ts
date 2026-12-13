@@ -1,5 +1,5 @@
 import { bookJobs } from "../media/formats";
-import { importVersion, type Evidence } from "../media/acquisition-engine";
+import { importVersion, type Evidence } from "@podible/engine/acquisition";
 import { selectManualImportPaths } from "../library/agents";
 import { importReleaseFromPath, inspectImportPath, type ImportInspectionFile } from "../library/importer";
 import { bookDownloadClient } from "../media/book-torrents";

@@ -1,5 +1,5 @@
-import { fileClaims } from "../media/acquisition";
-import { activateVerified } from "../media/publication";
+import { fileClaims } from "@podible/engine/rules";
+import { activateVerified } from "@podible/engine/activation";
 import { physicalFileProof } from "../media/file-inventory";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";

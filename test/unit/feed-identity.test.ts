@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { itemKey } from "../../src/media/library-item";
+import { itemKey } from "@podible/engine/item";
 import { bookIdentity } from "../../src/library/feed-matcher";
 import {
   feedEvidence, identityByItem, identityReceipt, matchUnidentified, validateMatches,

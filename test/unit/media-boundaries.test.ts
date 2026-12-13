@@ -13,9 +13,12 @@ test("only the journal adapter knows Reflow storage tables", async () => {
 });
 
 test("engine decisions do not import format workflows or application storage", async () => {
-  for (const unit of ["acquisition", "acquisition-engine", "formats", "library-item", "feed-identity", "download-lifecycle",
-    "transfer-controls", "transfer-manager", "file-inventory", "publication"]) {
-    const file = "media/" + unit + ".ts";
+  const units = ["formats", "feed-identity", "download-lifecycle",
+    "transfer-controls", "transfer-manager", "file-inventory", "publication"];
+  for (const file of [
+    ...units.map(unit => "media/" + unit + ".ts"),
+    ...["acquisition", "item", "activation", "rules"].map(unit => "../packages/engine/" + unit + ".ts"),
+  ]) {
     const source = await Bun.file(path.join(src, file)).text();
     const dependencies = [...source.matchAll(/(?:from\s+|import\s*\(\s*|import\s+)["']([^"']+)["']/g)]
       .map(match => match[1]!)

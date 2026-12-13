@@ -1,4 +1,5 @@
-import { bookJobs, bookFormats } from "../media/formats";
+import { bookJobs } from "../media/formats";
+import { bookFormats } from "@podible/engine/item";
 import { BooksRepo } from "../repo";
 import { ensureBookTorrentAdded } from "../media/book-torrents";
 import type { TorrentClient } from "../media/torrent-client";

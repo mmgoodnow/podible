@@ -1,21 +1,8 @@
+import { activateVerified } from "@podible/engine/activation";
 import path from "node:path";
 import { measurePublicationPhase, recordPublicationPhase } from "./acquisition-latency";
 import { effectPhase } from "../runtime/execution-effects";
 import { withKeyedMutex } from "../runtime/keyed-mutex";
-
-// Verification can yield to another request. Recheck ownership before the
-// synchronous selection transaction, including on the negative path.
-export async function activateVerified<T>(input: {
-  verify(): Promise<boolean>;
-  assertActive?(): void;
-  promote(): T | Promise<T>;
-  unverified(): T;
-}): Promise<T> {
-  input.assertActive?.();
-  const verified = await input.verify();
-  input.assertActive?.();
-  return verified ? input.promote() : input.unverified();
-}
 
 export function withPublicationLock<T>(root: string, action: () => Promise<T>): Promise<T> {
   return withKeyedMutex({ kind: "publication", key: path.resolve(root) }, action);

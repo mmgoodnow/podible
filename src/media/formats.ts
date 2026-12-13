@@ -1,13 +1,5 @@
+import type { LibraryFormat } from "@podible/engine/item";
 import type { JobType } from "../app-types";
-
-// Keep the feed iteration order stable for workers resuming an existing sync.
-export const screenFormats = ["movie", "tv"] as const;
-export const bookFormats = ["audio", "ebook"] as const;
-export const libraryFormats = [...screenFormats, ...bookFormats] as const;
-
-export type BookFormat = (typeof bookFormats)[number];
-export type ScreenFormat = (typeof screenFormats)[number];
-export type LibraryFormat = (typeof libraryFormats)[number];
 
 // These names are persisted. Both book formats can be acquired in one job.
 export const bookJobs = {

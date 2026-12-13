@@ -1,4 +1,4 @@
-import { admitItem } from "../media/acquisition";
+import { admitItem } from "@podible/engine/rules";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { JobRow } from "../app-types";

@@ -1,7 +1,7 @@
-import { acceptCandidate } from "../media/acquisition";
+import { acceptCandidate } from "@podible/engine/rules";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { activateVerified } from "../media/publication";
+import { activateVerified } from "@podible/engine/activation";
 import { physicalFileProof } from "../media/file-inventory";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
