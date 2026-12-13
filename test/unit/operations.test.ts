@@ -1,0 +1,87 @@
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runMigrations } from "../../src/db";
+import { LostLease, OperationStore } from "../../src/db/operations";
+
+const limits = { concurrency: 1, leaseMs: 10 };
+const kind = "fixture";
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(), "operation-"));
+  const file = join(root, "app.sqlite");
+  const db = new Database(file);
+  runMigrations(db);
+  db.exec("CREATE TABLE effects (id TEXT PRIMARY KEY)");
+  const second = new Database(file);
+  let now = 100;
+  const store = (conn: Database) => new OperationStore(conn, () => {}, () => now);
+  const a = store(db), b = store(second);
+  a.enqueue("one", kind, "observe", { id: 1 });
+  return { a, b, db, tick: (ms: number) => { now += ms; },
+    [Symbol.dispose]() { second.close(); db.close(); rmSync(root, { recursive: true, force: true }); } };
+}
+
+test("two connections share limits, renewal, reclaim, cancellation and fencing", () => {
+  using f = fixture();
+  const { a, b } = f;
+  expect(a.enqueue("one", kind, "observe", { id: 1 })).toBe(false);
+  expect(() => a.enqueue("one", kind, "observe", { id: 2 })).toThrow("Conflicting");
+  const old = a.claim(kind, limits)!;
+  b.enqueue("two", kind, "start", {});
+  expect(b.claim(kind, limits)).toBeNull();
+  f.tick(7);
+  expect(a.renew(old, 10)).toBe(true);
+  f.tick(4);
+  expect(b.claim(kind, limits)).toBeNull();
+  f.tick(6);
+  const fresh = b.claim(kind, { ...limits, id: "one" })!;
+  expect(fresh.lease).not.toBe(old.lease);
+  expect(a.renew(old, 10)).toBe(false);
+  expect(() => a.advance(old, () => ({ to: "done" }))).toThrow(LostLease);
+  expect(a.cancel("one")).toBe(true);
+  expect(() => b.advance(fresh, () => ({ to: "done" }))).toThrow(LostLease);
+  expect(a.claim(kind, limits)?.id).toBe("two");
+});
+
+test("no lost wake either side of committing a wait; deadline also resumes", () => {
+  using f = fixture();
+  for (const signal of ["before", "after", "timeout"]) {
+    const claim = f.a.claim(kind, limits)!;
+    if (signal === "before") f.b.wake("one");
+    f.a.advance(claim, () => ({ to: "waiting", stage: signal, deadline: 200 }));
+    if (signal !== "before") expect(f.b.claim(kind, limits)).toBeNull();
+    if (signal === "after") f.b.wake("one");
+    if (signal === "timeout") f.tick(100);
+    expect(f.b.get("one")?.stage).toBe(signal);
+  }
+  const last = f.b.claim(kind, limits)!;
+  f.b.advance(last, () => ({ to: "done" }));
+  expect(f.a.wake("one")).toBe(false);
+  expect(f.a.prune(201)).toBe(1);
+});
+
+test("domain writes roll back with failed or expired advances; retries respect time and budget", () => {
+  using f = fixture();
+  const claim = f.a.claim(kind, limits)!;
+  expect(() => f.a.advance(claim, () => {
+    f.db.exec("INSERT INTO effects VALUES ('before')");
+    throw new Error("crash");
+  })).toThrow("crash");
+  expect(() => f.a.advance(claim, () => {
+    f.db.exec("INSERT INTO effects VALUES ('late')");
+    f.tick(10);
+    return { to: "done" };
+  })).toThrow(LostLease);
+  expect(f.db.query("SELECT * FROM effects").all()).toEqual([]);
+  const retry = () => f.b.advance(f.b.claim(kind, limits)!, () => ({ to: "retry", at: 150, limit: 2, reason: "offline" }));
+  retry();
+  f.a.wake("one");
+  expect(f.a.claim(kind, limits)).toBeNull();
+  f.tick(40);
+  retry();
+  expect(f.a.get("one")).toMatchObject({ status: "failed", failures: 2, failure: "offline" });
+  expect(f.b.claim(kind, limits)).toBeNull();
+  expect(f.a.prune(200)).toBe(0);
+});

@@ -1279,6 +1279,24 @@ export function runMigrations(db: Database): void {
     DROP TABLE device_login_plex_access;
     DROP TABLE device_login_grants;
   `));
+  apply(70, () => db.exec(`
+    CREATE TABLE operations (
+      id TEXT PRIMARY KEY NOT NULL,
+      kind TEXT NOT NULL,
+      stage TEXT NOT NULL,
+      input_json TEXT NOT NULL CHECK(json_valid(input_json)),
+      status TEXT NOT NULL CHECK(status IN ('ready','running','waiting','failed','cancelled','done')),
+      due_ms INTEGER NOT NULL,
+      updated_ms INTEGER NOT NULL,
+      failures INTEGER NOT NULL DEFAULT 0,
+      failure TEXT,
+      wake_seq INTEGER NOT NULL DEFAULT 0,
+      lease TEXT,
+      CHECK ((status='running') = (lease IS NOT NULL))
+    ) WITHOUT ROWID;
+    CREATE INDEX operations_due ON operations(kind, status, due_ms);
+    CREATE INDEX operations_history ON operations(status, updated_ms);
+  `));
 }
 
 /** Only called after all old rows have a verified, durable journal copy. */

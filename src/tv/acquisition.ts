@@ -20,7 +20,7 @@ import { evaluateMovieQuality, movieQualityPolicySchema } from "../movies/qualit
 import { MovieIndexerError } from "../movies/offers";
 import { publishTvVersion, TvPromotionRejected, tvRoots, type TvPublicationGuard } from "./publication";
 import { rememberSelectedCopies } from "../media/selected-copies";
-import { queueSelectedCrossSeeds } from "../media/cross-seed";
+import { dispatchVideoCopies } from "../media/reuse-dispatch";
 import { TvUpstreamError } from "./upstream";
 import { configuredTvServices, type TvServices } from "./runtime";
 import { tvImportPlanSchema, validateTvImportPlan, type TvDecider, type TvFileCandidate } from "./agents";
@@ -287,7 +287,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     const selectedKey = facts?.selectedOfferKey ?? facts?.source?.offerKey;
     if (selectedKey && !promotion) await durableStep(ctx, `${prefix}:cross-seed-copies`, () => {
       active();
-      return queueSelectedCrossSeeds(ctx.repo, { media: "tv", targetId: target.id }, acquisition.id, selectedKey);
+      dispatchVideoCopies(ctx.repo, { media: "tv", targetId: target.id }, acquisition.id, selectedKey);
     });
     const eventKey = prefix.startsWith("tv:attempt:") ? prefix.slice("tv:attempt:".length) : prefix;
     emit(`${eventKey}:publishing`, "publishing", "Publishing an isolated TV view and verifying each episode in Plex");

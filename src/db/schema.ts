@@ -320,6 +320,20 @@ export interface DB {
     "updated_at": string;
   };
 
+  "operations": {
+    "id": string;
+    "kind": string;
+    "stage": string;
+    "input_json": string;
+    "status": string;
+    "due_ms": number;
+    "updated_ms": number;
+    "failures": Generated<number>;
+    "failure": string | null;
+    "wake_seq": Generated<number>;
+    "lease": string | null;
+  };
+
   "plex_login_attempts": {
     "pin_id": Generated<number>;
     "client_identifier": string;

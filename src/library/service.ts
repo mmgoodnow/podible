@@ -13,7 +13,7 @@ import type { AppSettings, MediaType, ReleaseRow } from "../app-types";
 import type { WorkerContext } from "../worker/context";
 import { releaseOfferFromResult } from "../media/release-offer";
 import { rememberSelectedCopies } from "../media/selected-copies";
-import { queueSelectedCrossSeeds } from "../media/cross-seed";
+import { bookSelectionKey, scheduleBookCopies } from "../media/reuse-dispatch";
 import { z } from "zod";
 import { bookManualSelectionKey, stageBookUpgrade, stageBookRepair, type BookUpgradeBaseline } from "./quality-state";
 import type { BookQualityAssessment } from "./quality";
@@ -96,7 +96,6 @@ type SnatchRuntimeOptions = {
   feedReleaseIdsByPart?: number[];
 };
 
-const bookSelectionKey = (releaseId: number) => `book-release-selection:${releaseId}`;
 const selectionResultSchema = z.object({
   title: z.string(), provider: z.string(), mediaType: z.enum(bookFormats),
   sizeBytes: z.number().int().nullable(), url: z.url(), guid: z.string().nullable(),
@@ -147,15 +146,6 @@ function retainBookSelectedCopies(repo: BooksRepo, release: ReleaseRow, evidence
     offer, evidence.alternatives.map(copy => releaseOfferFromResult(copy)));
   const keys = z.array(z.string().min(1)).parse(repo.getJsonState(bookSelectionKey(release.id)) ?? []);
   repo.setJsonState(bookSelectionKey(release.id), [...new Set([...keys, offer.key])]);
-}
-
-/** Imported data may predate newly retained search evidence; import replay must reconsider it too. */
-export function queueBookSelectedCopies(repo: Parameters<typeof queueSelectedCrossSeeds>[0], release: ReleaseRow) {
-  return repo.transaction(() => {
-    const keys = z.array(z.string().min(1)).parse(repo.getJsonState(bookSelectionKey(release.id)) ?? []);
-    return keys.flatMap(key => queueSelectedCrossSeeds(repo,
-      { media: release.media_type, targetId: release.book_id }, release.id, key));
-  });
 }
 
 type RankedSearchResult = {
@@ -371,7 +361,7 @@ export async function runSnatch(
       retainManualChoice();
       for (const evidence of retainedEvidence) retainBookSelectedCopies(repo, existingByDerived, evidence);
       if (repo.listAssetsByBook(existingByDerived.book_id).some(asset => asset.source_release_id === existingByDerived.id))
-        queueBookSelectedCopies(repo, existingByDerived);
+        scheduleBookCopies(repo, existingByDerived);
       return idempotentResult(repo, existingByDerived);
     });
   }
@@ -397,7 +387,7 @@ export async function runSnatch(
       checkEditionReplay(existing);
       for (const evidence of retainedEvidence) retainBookSelectedCopies(repo, existing, evidence);
       if (repo.listAssetsByBook(existing.book_id).some(asset => asset.source_release_id === existing.id))
-        queueBookSelectedCopies(repo, existing);
+        scheduleBookCopies(repo, existing);
       return idempotentResult(repo, existing);
     }
     if (manifestationId === null) {

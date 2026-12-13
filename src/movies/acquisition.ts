@@ -27,7 +27,7 @@ import { refreshFeedOffer } from "../media/feed-offers";
 import { recoverMissingTorrentSource } from "../media/recovery-source";
 import { assessConfirmedNukeReplacement } from "../media/release-health";
 import { rememberSelectedCopies } from "../media/selected-copies";
-import { queueSelectedCrossSeeds } from "../media/cross-seed";
+import { dispatchVideoCopies } from "../media/reuse-dispatch";
 import { resolveDownloadFile } from "../media/canonical-download";
 
 export const movieAcquisitionPayloadSchema = z.object({
@@ -559,7 +559,7 @@ export async function acquireMovie(
     async publish({ prefix, attempt, ref, versionId, offer }) {
       await durableStep(ctx, `${prefix}:cross-seed-copies`, () => {
         active();
-        return queueSelectedCrossSeeds(ctx.repo, { media: "movie", targetId: target.id }, acquisition.id, offer.key);
+        dispatchVideoCopies(ctx.repo, { media: "movie", targetId: target.id }, acquisition.id, offer.key);
       });
       emit(
         `${attempt}:publish`,

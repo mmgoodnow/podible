@@ -1,3 +1,4 @@
+import { runCopyDispatch } from "../../src/media/reuse-dispatch";
 import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { Usage, type ModelProvider } from "@openai/agents-core";
@@ -79,17 +80,24 @@ test("book snatch publishes retained copies atomically before its download job; 
   } finally { await f.close(); }
 });
 
-test("canonical import queues book copies on replay after lost queue publication without duplicating assets", async () => {
+test("a failed reuse enqueue cannot invalidate a canonical book import or its replay", async () => {
   const f = await fixture();
   try {
     const snatch = await runSnatch(f.repo, f.settings, f.request(), { bookTorrentClient: f.client,
       selectedCopies: { selected: f.primary, alternatives: [f.copy] } });
     const source = path.join(f.root, "source.pdf"); await fs.writeFile(source, "%PDF-test!");
     f.db.exec("CREATE TRIGGER fail_reuse BEFORE INSERT ON jobs WHEN NEW.type='torrent_reuse' BEGIN SELECT RAISE(ABORT,'reuse queue failed'); END");
-    await expect(importReleaseFromPath(f.repo, snatch.release, source, f.settings.libraryRoot, { importKey: "book-copy-import" }))
-      .rejects.toThrow("reuse queue failed");
+    const publish = () => importReleaseFromPath(f.repo, snatch.release, source, f.settings.libraryRoot, { importKey: "book-copy-import" });
+    const first = await publish();
+    expect(await publish()).toEqual(first);
+    expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(0);
     expect(f.repo.listAssetsByBook(f.book.id)).toHaveLength(1);
-    f.db.exec("DROP TRIGGER fail_reuse");
+    expect(f.db.query("SELECT status, failures, failure FROM operations").get())
+      .toEqual({ status: "ready", failures: 1, failure: "reuse-enqueue-failed" });
+    expect(runCopyDispatch(f.repo)).toBe(false);
+    f.db.exec("DROP TRIGGER fail_reuse; UPDATE operations SET due_ms = 0");
+    expect(runCopyDispatch(new BooksRepo(f.db))).toBe(true);
+    expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(1);
     const imported = await importReleaseFromPath(f.repo, snatch.release, source, f.settings.libraryRoot, { importKey: "book-copy-import" });
     await importReleaseFromPath(f.repo, snatch.release, source, f.settings.libraryRoot, { importKey: "book-copy-import" });
     expect(f.repo.listAssetsByBook(f.book.id)).toHaveLength(1);

@@ -1,3 +1,4 @@
+import { runCopyDispatch } from "./media/reuse-dispatch";
 import { workerLog, type WorkerContext } from "./worker/context";
 import { createJobExecutionRuntime } from "./worker/execution";
 import { randomUUID, createHash } from "node:crypto";
@@ -30,6 +31,8 @@ export async function runWorker(
   try {
     const schedule = (input: Parameters<typeof ctx.repo.createJob>[0]) => queuePeriodicJob(ctx.repo, input);
     const boot = randomUUID();
+    let nextCopies = 0;
+    let nextHistory = 0;
     let nextMovieMaintenance = 0;
     let nextBookMaintenance = 0;
     let nextShadowSync = 0;
@@ -132,6 +135,14 @@ export async function runWorker(
           nextRetention = Date.now() + RETENTION_PRESSURE_INTERVAL_MS;
         }
         await runtime.reconcile();
+        if (Date.now() >= nextCopies) {
+          nextCopies = Date.now() + 5_000;
+          for (let i = 0; i < 8 && !ctx.shouldStop?.(); i++) if (!runCopyDispatch(ctx.repo)) break;
+        }
+        if (Date.now() >= nextHistory) {
+          nextHistory = Date.now() + 3_600_000;
+          ctx.repo.operations.prune(Date.now() - 30 * 86_400_000);
+        }
       } catch (error) {
         workerLog(
           ctx,

@@ -11,7 +11,7 @@ import { computeEpubWordCount } from "./chapter-analysis";
 import { inferLanguageFromReleaseTitles } from "./language";
 import { type BookStorageRepo, adoptBookContent, bookViewDirectory, reconcileBookView, prepareBookStorage } from "./book-storage";
 import { readCanonicalDownload, resolveDownloadFile } from "../media/canonical-download";
-import { queueBookSelectedCopies } from "./service";
+import { runCopyDispatch, scheduleBookCopies } from "../media/reuse-dispatch";
 
 import type { BooksRepo } from "../repo";
 import type { AssetKind, MediaType, ReleaseRow } from "../app-types";
@@ -202,7 +202,7 @@ function chooseFilesForMedia(
  * Source bytes are never moved; view failure can be retried after DB publication.
  */
 export async function importReleaseFromPath(
-  repo: BookStorageRepo & Parameters<typeof queueBookSelectedCopies>[0] &
+  repo: BookStorageRepo & Parameters<typeof scheduleBookCopies>[0] &
     Pick<BooksRepo, "findAssetByImportKey" | "addManifestation" | "addAsset" | "updateBookMetadata">,
   release: ReleaseRow,
   basePath: string,
@@ -218,7 +218,7 @@ export async function importReleaseFromPath(
     if (existing.book_id !== release.book_id || existing.source_release_id !== release.id)
       throw new Error("Import replay belongs to another book or release");
     await reconcileBookView(repo, libraryRoot);
-    queueBookSelectedCopies(repo, release);
+    runCopyDispatch(repo, scheduleBookCopies(repo, release));
     return { assetId: existing.id, linkedFiles: repo.getAssetFiles(existing.id).map((file) => file.path) };
   }
 
@@ -283,12 +283,12 @@ export async function importReleaseFromPath(
       : null;
   // Publish the container, files, and derived book metadata together. The
   // import identity reconciles a crash after commit but before step checkpoint.
-  const asset = await activateVerified({
+  const { asset, dispatchId } = await activateVerified({
     verify: async () => await physicalFileProof(assetFiles) !== null,
     unverified() { throw new Error("Book files changed before import"); },
     promote: () => repo.transaction(() => {
       const published = options.importKey ? repo.findAssetByImportKey(options.importKey) : null;
-      if (published) return published;
+      if (published) return { asset: published, dispatchId: scheduleBookCopies(repo, release) };
       const manifestationId =
         options.manifestationId ??
         repo.addManifestation({
@@ -313,12 +313,12 @@ export async function importReleaseFromPath(
       if (wordCount !== null) {
         repo.updateBookMetadata(book.id, { wordCount });
       }
-      return asset;
+      return { asset, dispatchId: scheduleBookCopies(repo, release) };
     }),
   });
 
   await reconcileBookView(repo, libraryRoot);
-  queueBookSelectedCopies(repo, release);
+  runCopyDispatch(repo, dispatchId);
 
   return {
     assetId: asset.id,

@@ -1,3 +1,4 @@
+import { OperationStore } from "./db/operations";
 import { claimAssetFiles, type AssetFileClaim } from "./media/file-inventory";
 import { Database } from "bun:sqlite";
 import { readHomeRecent, type HomeRecentInput } from "./media/home-recent";
@@ -282,6 +283,7 @@ export class BooksRepo {
   get screenIssues() { return new ScreenIssuesRepo(this.db, this.beforeWrite); }
   get releaseInbox() { return new ReleaseInboxRepo(this.db, this.beforeWrite); }
   get bookTorrents() { return new BookTorrentsRepo(this.db, this.beforeWrite); }
+  get operations() { return new OperationStore(this.db, this.beforeWrite); }
   get movieShadow() {
     return new MovieShadowRepo(this.db, this.beforeWrite, (id) => this.getJob(id));
   }

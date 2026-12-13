@@ -8,9 +8,11 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 
 | Items | Status | Evidence |
 |---|---|---|
+| 1 | Fixed locally | Book import succeeds through a forced reuse queue failure; retry works without replaying import (book-selected-copies.test.ts). |
 | 2-4 | Fixed locally | TV acquisition restart and URL rotation scenarios; Compose supervisor packaging test. |
 | 8, 20, 31 | Partial | Shared release schema and identity-checked inbox refresh; TV Activity and library read the same decision status. |
-| 12-17 | Experiment only | See the two execution pilots below. The deployed worker still uses Reflow. |
+| 9, 11-16, 22, 33 | First workload | Migration 70: Kysely OperationStore and independent selected-copy dispatch for books, movies and TV. See operations.test.ts for lease expiry, retry, cancellation, wake races and rollback. Prune completed/cancelled operations after 30 days; keep failures. |
+| 16-17 | Open | Acquisition, torrent registration, chapter analysis and other jobs still run on Reflow. The two execution pilots below are experiments, not migrated jobs. |
 
 ## Release gates
 

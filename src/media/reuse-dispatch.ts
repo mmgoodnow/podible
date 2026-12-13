@@ -1,0 +1,60 @@
+import { createHash } from "node:crypto";
+import { z } from "zod";
+import type { BooksRepo } from "../repo";
+import type { ReleaseRow } from "../app-types";
+import { crossSeedScopeSchema, isBookCrossSeedScope, type CrossSeedScope } from "./cross-seed-state";
+import { queueSelectedCrossSeeds, type ReuseQueue } from "./cross-seed";
+
+type DispatchRepo = ReuseQueue & Pick<BooksRepo, "operations" | "listAssetsByBook">;
+export const bookSelectionKey = (releaseId: number) => `book-release-selection:${releaseId}`;
+const input = z.object({
+  scope: crossSeedScopeSchema,
+  acquisitionId: z.number().int().positive(),
+  selectedKey: z.string().min(1).optional(),
+}).strict();
+
+const dispatch = { kind: "dispatch-selected-copies", stage: "enqueue", concurrency: 1, leaseMs: 30_000, limit: 8 };
+
+function schedule(repo: DispatchRepo, scope: CrossSeedScope, acquisitionId: number, selectedKey?: string) {
+  const payload = { scope, acquisitionId, selectedKey };
+  const id = dispatch.kind + ":" + createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+  // A later import can make more files available for the same selected release.
+  // Each actual reuse receipt remains keyed by copy and content revision.
+  repo.operations.enqueue(id, dispatch.kind, dispatch.stage, payload, true);
+  return id;
+}
+
+export function scheduleBookCopies(repo: DispatchRepo, release: ReleaseRow) {
+  return schedule(repo, { media: release.media_type, targetId: release.book_id }, release.id);
+}
+
+export function dispatchVideoCopies(repo: DispatchRepo, scope: CrossSeedScope, acquisitionId: number, selectedKey: string) {
+  if (isBookCrossSeedScope(scope)) throw new Error("Expected a video scope");
+  runCopyDispatch(repo, schedule(repo, scope, acquisitionId, selectedKey));
+}
+
+export function runCopyDispatch(repo: DispatchRepo, id?: string) {
+  const operations = repo.operations;
+  const claim = operations.claim(dispatch.kind, { ...dispatch, id });
+  if (!claim) return false;
+  try {
+    operations.advance(claim, () => {
+      const { scope, acquisitionId, selectedKey } = input.parse(JSON.parse(claim.input_json));
+      if (isBookCrossSeedScope(scope) && !repo.listAssetsByBook(scope.targetId)
+        .some(asset => asset.source_release_id === acquisitionId)) return { to: "done" };
+      const keys = isBookCrossSeedScope(scope)
+        ? z.array(z.string().min(1)).parse(repo.getJsonState(bookSelectionKey(acquisitionId)) ?? [])
+        : [z.string().min(1).parse(selectedKey)];
+      for (const key of keys) queueSelectedCrossSeeds(repo, scope, acquisitionId, key);
+      return { to: "done" };
+    });
+  } catch (error) {
+    // The failed transaction rolled back all receipts. The fenced retry must
+    // itself succeed; cancellation or loss of ownership still propagates.
+    const reason = error instanceof z.ZodError ? "invalid-copy-evidence" : "reuse-enqueue-failed";
+    const delay = Math.min(3_600_000, 30_000 * 2 ** claim.failures);
+    operations.advance(claim, () => ({ to: "retry", reason, at: Date.now() + delay, limit: dispatch.limit }));
+    console.warn(`[reuse] ${reason} operation=${claim.id} attempt=${claim.failures + 1}/${dispatch.limit}`);
+  }
+  return true;
+}
