@@ -1,8 +1,7 @@
 import type { inspectMetainfo } from "../media/metainfo";
-
-export const playableTvMember = (name: string) => /\.(mkv|mp4|m4v|avi|mov|ts)$/i.test(name);
+import { playableVideoMember } from "@podible/video/containers";
 
 /** TV imports exact metainfo members; archive extraction is not supported. */
 export function tvMetainfoBlockers(metadata: Pick<ReturnType<typeof inspectMetainfo>, "files">): string[] {
-  return metadata.files.some(file => file.size > 0 && playableTvMember(file.path)) ? [] : ["no-playable-video"];
+  return metadata.files.some(file => file.size > 0 && playableVideoMember(file.path)) ? [] : ["no-playable-video"];
 }

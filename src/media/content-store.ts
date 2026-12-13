@@ -1,3 +1,4 @@
+import { isVideoExtension } from "@podible/video/containers";
 import { constants } from "node:fs";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -72,7 +73,7 @@ export async function adoptContentFile(input: {
     JSON.parse(await fs.readFile(marker, "utf8")),
   );
   const extension = path.extname(source).toLowerCase();
-  if (![".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts"].includes(extension))
+  if (!isVideoExtension(extension))
     throw new Error("Unsupported content container");
   active();
   await realDirectory(path.join(root, "files"));

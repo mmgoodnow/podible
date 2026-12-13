@@ -1,3 +1,4 @@
+import { isVideoExtension } from "@podible/video/containers";
 import { constants, type BigIntStats } from "node:fs";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -275,7 +276,7 @@ export class RetentionService {
       const file = parsed.data;
       const extension = path.extname(file.relative_path);
       if (!z.string().uuid().safeParse(file.id).success ||
-          ![".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts"].includes(extension) ||
+          !isVideoExtension(extension) ||
           file.relative_path !== `files/${file.id.slice(0, 2)}/${file.id}${extension}`) {
         detail.reasons.push("Database path does not match the owned canonical object layout; no filesystem lookup was attempted."); continue;
       }

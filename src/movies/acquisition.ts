@@ -28,7 +28,8 @@ import { recoverMissingTorrentSource } from "../media/recovery-source";
 import { assessConfirmedNukeReplacement } from "../media/release-health";
 import { rememberSelectedCopies } from "../media/selected-copies";
 import { dispatchVideoCopies } from "../media/reuse-dispatch";
-import { resolveDownloadFile } from "../media/canonical-download";
+import { inspectVideoMembers } from "../media/video-members";
+import { playableVideoMember } from "@podible/video/containers";
 
 export const movieAcquisitionPayloadSchema = z.object({
   acquisitionId: z.number().int().positive(),
@@ -435,24 +436,13 @@ export async function acquireMovie(
     );
     const files = await durableStep(ctx, `${prefix}:probe`, async () => {
       const clientFiles = await services.client.files(ref);
+      await inspectVideoMembers({ managedRoot: settings.movies.managedRoot, sourceRoot,
+        files: clientFiles, manifest: metadata.files });
       const result: MovieFileCandidate[] = [];
       for (const file of clientFiles) {
-        const expected = metadata.files[file.index];
-        if (
-          !expected ||
-          path.resolve(file.path) !== path.resolve(sourceRoot, expected.path)
-        )
-          throw new Error("Client file mapping escaped its layout");
-        await resolveDownloadFile(roots.contentRoot, sourceRoot, file.path, expected.size);
-        if (
-          ![".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts"].includes(
-            path.extname(file.path).toLowerCase(),
-          )
-        )
-          continue;
-        const stat = await fs.stat(file.path);
-        if (stat.size !== expected.size)
-          throw new Error("Completed file size differs from metainfo");
+        const expected = metadata.files[file.index]!;
+        if (!playableVideoMember(path.extname(file.path))) continue;
+        active();
         try {
           result.push({
             index: file.index,
@@ -474,7 +464,7 @@ export async function acquireMovie(
         files,
         selection,
         allowDecisions: attempt === 0 && !current && !manual?.manualOffer && !replacingNukedCurrent() &&
-          metadata.files.filter(file => /\.(mkv|mp4|m4v|avi|mov|ts)$/i.test(file.path)).length === 1,
+          metadata.files.filter(file => playableVideoMember(file.path)).length === 1,
       });
       active();
       repo.decision(acquisition.id, {

@@ -1,3 +1,4 @@
+import { isVideoExtension } from "@podible/video/containers";
 import path from "node:path";
 import { measurePublicationPhase, measureView } from "../media/acquisition-latency";
 import { publishToPlex, withPublicationLock } from "../media/publication";
@@ -50,7 +51,7 @@ export function renderTvFileEntry(entry: Pick<TvEntry, "title" | "year" | "tvdbI
   const code = `S${String(first.season).padStart(2, "0")}E${String(first.episode).padStart(2, "0")}` +
     (coordinates.length > 1 ? `-E${String(coordinates.at(-1)!.episode).padStart(2, "0")}` : "");
   const extension = path.extname(filePath).toLowerCase();
-  if (![".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts"].includes(extension)) throw new Error("Unsupported TV container");
+  if (!isVideoExtension(extension)) throw new Error("Unsupported TV container");
   const contentPath = path.resolve(roots.contentRoot, filePath);
   if (!contentPath.startsWith(path.resolve(roots.contentRoot) + path.sep)) throw new Error("TV file escaped its canonical root");
   return { relativePath: `${folder}/Season ${String(first.season).padStart(2, "0")}/${title} - ${code} - t${targetId}v${versionId}${extension}`,

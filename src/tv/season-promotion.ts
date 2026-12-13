@@ -6,9 +6,6 @@ import { evaluateVideoQuality, videoQualityPolicySchema, type VideoQualityPolicy
 import { tvImportPlanSchema, type TvFileCandidate, type TvImportPlan } from "./agents";
 import { canonicalTvSeasons, type TvCatalog } from "./catalog";
 import type { TvActiveEpisode, TvEntry, TvEpisode, TvTarget, TvVersion } from "./types";
-import { playableTvMember } from "./metainfo";
-
-export { playableTvMember } from "./metainfo";
 
 const maxEpisodes = 64;
 const id = z.number().int().positive().safe();

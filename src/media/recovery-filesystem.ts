@@ -1,3 +1,4 @@
+import { isVideoExtension } from "@podible/video/containers";
 import { createHash, randomUUID } from "node:crypto";
 import {
   constants, closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync,
@@ -84,7 +85,7 @@ export function observeRecoveryFile(mount: RecoveryMount, file: { id: string; re
   if (mount.state !== "verified") return unknown;
   try {
     if (!z.string().uuid().safeParse(file.id).success || !Number.isSafeInteger(file.sizeBytes) || file.sizeBytes < 0 ||
-        !/\.(mkv|mp4|m4v|avi|mov|ts)$/.test(file.relativePath) ||
+        !isVideoExtension(path.extname(file.relativePath)) ||
         file.relativePath !== `files/${file.id.slice(0, 2)}/${file.id}${path.extname(file.relativePath)}`) return unknown;
     const full = recoveryContained(mount.contentRoot, file.relativePath);
     if (!recoveryDirectory(path.dirname(full))) return { presence: "missing" as const, evidence: null };

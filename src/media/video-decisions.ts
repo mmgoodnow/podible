@@ -1,3 +1,4 @@
+import { playableVideoMember } from "@podible/video/containers";
 import path from "node:path";
 import { DECISION_MAX_CANDIDATES, modelEvidenceText } from "../library/decisions";
 import type { ReleaseOffer } from "../media/offers";
@@ -97,7 +98,7 @@ export function screenedVideoFile(identity: Identity, releaseTitle: string, file
   if (files.length !== 1 || !file || !Number.isSafeInteger(file.sizeBytes) || file.sizeBytes <= 0 || !runtimeMinutes || !Number.isFinite(runtimeMinutes) || runtimeMinutes <= 0 ||
       modelEvidenceText(file.name) !== file.name) return null;
   const title = path.posix.basename(file.name.replaceAll("\\", "/"));
-  if (!/\.(mkv|mp4|m4v|avi|mov|ts)$/i.test(title)) return null;
+  if (!playableVideoMember(title)) return null;
   const release = advertised(identity, releaseTitle), named = advertised(identity, title.slice(0, title.lastIndexOf(".")));
   if (!release || !named || release.source !== named.source || release.videoCodec !== named.videoCodec || release.height !== named.height ||
       release.proper !== named.proper) return null;

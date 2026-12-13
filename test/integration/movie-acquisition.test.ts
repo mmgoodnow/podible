@@ -179,6 +179,28 @@ test("movie acquisition publishes, upgrades without losing old bytes, and retain
     await s.close();
   }
 });
+
+for (const issue of ["missing", "duplicated"] as const) {
+  test(`movie inspection refuses a ${issue} file index before probing or publishing`, async () => {
+    const s = await setup();
+    try {
+      const { client } = s.fixture.services;
+      s.fixture.addOffer("invalid-manifest", 1280);
+      const files = client.files.bind(client);
+      client.files = async ref => {
+        const members = await files(ref);
+        return issue === "missing" ? [] : [...members, members[0]!];
+      };
+      let probes = 0;
+      s.fixture.services.probe = async () => { probes++; throw new Error("Unexpected probe"); };
+      const acquisition = s.enqueue();
+      await expect(acquireMovie(s.context, s.repo.getJob(acquisition.job_id!)!, s.fixture.services))
+        .rejects.toThrow("manifest changed");
+      expect(probes).toBe(0);
+      expect(s.repo.movies.publications()).toHaveLength(0);
+    } finally { await s.close(); }
+  });
+}
 test("stalled movie downloads are retained and replaced, with visible recovery events", async () => {
   const s = await setup();
   try {

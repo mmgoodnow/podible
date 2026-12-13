@@ -1,3 +1,4 @@
+import { isVideoExtension } from "@podible/video/containers";
 import path from "node:path";
 import { measureView } from "../media/acquisition-latency";
 import type { MovieRepo } from "./repo";
@@ -55,7 +56,7 @@ export function movieViewEntries(
     const folder = `${title}${movie.year ? ` (${movie.year})` : ""} {tmdb-${movie.tmdbId}}`;
     return repo.version(versionId)!.files.map((file, index) => {
       const extension = path.extname(file.relativePath).toLowerCase();
-      if (![".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts"].includes(extension))
+      if (!isVideoExtension(extension))
         throw new Error("Unsupported movie container");
       const contentPath = path.resolve(roots.contentRoot, file.relativePath);
       if (

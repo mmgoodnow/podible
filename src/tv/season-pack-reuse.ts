@@ -1,9 +1,10 @@
+import { playableVideoMember } from "@podible/video/containers";
 import path from "node:path";
 import type { BooksRepo } from "../repo";
 import { captureReuseFile, captureReuseRoot } from "../media/reuse-layout";
 import { planContentReuse, type ReuseSourceFile } from "../media/reuse-plan";
 import type { TorrentSnapshot } from "../media/torrent-client";
-import { playableTvMember, type TvSeasonSelection } from "./season-promotion";
+import { type TvSeasonSelection } from "./season-promotion";
 
 const minReuseRatio = 0.5;
 
@@ -14,7 +15,7 @@ export async function planSeasonPackPrefill(input: {
   const { repo, contentRoot, selection, metadata, active } = input;
   const root = await captureReuseRoot({ rootPath: contentRoot, markerName: ".podible-content.json" });
   const selectedVersion = new Map(selection.selections.map(row => [row.episode_id, row.version_id]));
-  const sizes = new Set(metadata.files.filter(file => playableTvMember(file.path)).map(file => file.size));
+  const sizes = new Set(metadata.files.filter(file => playableVideoMember(file.path)).map(file => file.size));
   const sources = new Map<string, ReuseSourceFile>();
   for (const versionId of new Set(selectedVersion.values())) {
     for (const file of repo.tv.version(versionId)?.files ?? []) {
@@ -27,7 +28,7 @@ export async function planSeasonPackPrefill(input: {
     }
   }
   const plan = planContentReuse({ candidate: { identity: { v1: metadata.infoHash }, files: metadata.files.map(file => ({
-    ...file, role: playableTvMember(file.path) ? "content" : "sidecar",
+    ...file, role: playableVideoMember(file.path) ? "content" : "sidecar",
   })) }, sources: [...sources.values()], policy: { version: 1, minReuseRatio, maxExtraDownloadBytes: Number.MAX_SAFE_INTEGER } });
   if (plan.status === "rejected") return [];
   return plan.files.flatMap(file => file.source ? [[file.candidatePath, file.source] as [string, ReuseSourceFile]] : []);

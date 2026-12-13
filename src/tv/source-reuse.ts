@@ -1,4 +1,4 @@
-import { promises as fs } from "node:fs";
+import { playableVideoMember } from "@podible/video/containers";
 import path from "node:path";
 import { z } from "zod";
 import { SQLiteStorage } from "reflow-ts/sqlite-bun";
@@ -6,7 +6,7 @@ import type { BooksRepo } from "../repo";
 import type { TorrentClient, TorrentSnapshot } from "../media/torrent-client";
 import { downloadComplete, matchesTorrent } from "../media/download-lifecycle";
 import { inspectMetainfo } from "../media/metainfo";
-import { readCanonicalDownload, resolveDownloadMembers } from "../media/canonical-download";
+import { inspectVideoMembers } from "../media/video-members";
 
 const relative = z.string().min(1).refine((value) => !path.isAbsolute(value) && !/[\\\x00-\x1f\x7f]/.test(value) &&
   value.split("/").every((part) => part && part !== "." && part !== ".."));
@@ -129,7 +129,7 @@ export async function reusableTvSources(repo: BooksRepo, targetId: number, acqui
   let consumed = 0;
   for (const { source, accounted } of sources.values()) {
     const skipFileIndexes = [...accounted].filter(([, ids]) => !missingEpisodeIds.some((id) => ids.has(id))).map(([index]) => index);
-    if (source.manifest.files.every((file, index) => !/\.(mkv|mp4|m4v|avi|mov|ts)$/i.test(file.path) || skipFileIndexes.includes(index))) consumed++;
+    if (source.manifest.files.every((file, index) => !playableVideoMember(file.path) || skipFileIndexes.includes(index))) consumed++;
     else useful.push({ source, skipFileIndexes });
   }
   return { sources: useful, consumed };
@@ -145,30 +145,9 @@ export function completeTvSource(source: TvSource, observation: TorrentSnapshot)
 export async function tvSourceFiles(source: TvSource, client: TorrentClient, managedRoot: string) {
   if (source.ref.clientId !== client.id) throw new Error("TV source belongs to another client");
   const root = path.resolve(managedRoot, "downloads"), sourceRoot = path.resolve(root, source.location.relativePath);
-  if (!sourceRoot.startsWith(root + path.sep) || await fs.realpath(root) !== root || await fs.realpath(sourceRoot) !== sourceRoot)
-    throw new Error("TV source layout is not canonical");
   const files = await client.files(source.ref);
-  if (files.length !== source.manifest.files.length || new Set(files.map((file) => file.index)).size !== files.length)
-    throw new Error("TV client file manifest changed");
+  const identities = await inspectVideoMembers({ managedRoot, sourceRoot, files, manifest: source.manifest.files });
   const manifest = structuredClone(source.manifest);
-  const contentRoot = path.join(managedRoot, "objects");
-  const reservation = await readCanonicalDownload(contentRoot, sourceRoot);
-  const resolve = resolveDownloadMembers(contentRoot, sourceRoot, reservation);
-  for (const file of files) {
-    const expected = source.manifest.files[file.index];
-    if (!Number.isInteger(file.index) || !expected || path.resolve(file.path) !== path.resolve(sourceRoot, expected.path) ||
-      !path.resolve(file.path).startsWith(sourceRoot + path.sep))
-      throw new Error("TV client file escaped metainfo layout");
-    const resolved = await resolve(file.path, expected.size);
-    const stat = await fs.lstat(resolved.path);
-    if (!stat.isFile() || stat.size !== expected.size || BigInt(stat.dev) !== resolved.stat.dev || BigInt(stat.ino) !== resolved.stat.ino)
-      throw new Error("Completed TV file changed during verification");
-    const current = { mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, device: stat.dev, inode: stat.ino };
-    if (expected.identity && Object.keys(current).some((key) => current[key as keyof typeof current] !== expected.identity![key as keyof typeof current]))
-      throw new Error("Previously verified TV source file changed");
-    manifest.files[file.index]!.identity = current;
-  }
-  if (JSON.stringify(await readCanonicalDownload(contentRoot, sourceRoot)) !== JSON.stringify(reservation))
-    throw new Error("TV canonical source reservation changed");
+  manifest.files.forEach((file, index) => { file.identity = identities[index]!; });
   return { files, sourceRoot, source: tvSourceSchema.parse({ ...source, manifest }) };
 }

@@ -1,3 +1,4 @@
+import { playableVideoMember } from "@podible/video/containers";
 import { formatJobs } from "../media/formats";
 import { acceptCandidate } from "../media/acquisition";
 import { createHash, randomUUID } from "node:crypto";
@@ -35,7 +36,7 @@ import { configuredTvCatalog, TvCatalogError } from "./catalog";
 import { tvSeasonPackPromotionTargets } from "./season-promotion-pilot";
 import { hasVerifiedLocalSeasonPackPrefill, hasVerifiedSeasonPackReuse, planSeasonPackPrefill } from "./season-pack-reuse";
 import { tvMetainfoBlockers } from "./metainfo";
-import { eligibleTvSeasonPlan, eligibleTvSeasonVersion, matchesTvSeasonRoster, playableTvMember,
+import { eligibleTvSeasonPlan, eligibleTvSeasonVersion, matchesTvSeasonRoster,
   readTvSeasonPromotion, readTvSeasonSelection, tvSeasonPackHint, tvSeasonPromotionSchema, type TvSeasonSelection } from "./season-promotion";
 
 export function queueTvAcquisition(repo: BooksRepo, requestId: number, reason: "initial" | "recovery" | "upgrade" = "initial", batchEpisodeIds?: number[]) {
@@ -539,7 +540,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       if (offer.infoHash && offer.infoHash.toLowerCase() !== metadata.infoHash) {
         reject(offer.key); return "retry" as const;
       }
-      const playable = metadata.files.filter(file => playableTvMember(file.path));
+      const playable = metadata.files.filter(file => playableVideoMember(file.path));
       const covered = await durableStep(ctx, `${prefix}:promotion-coverage`, async () => {
         const decider = services.decider(entry);
         if (!decider.matchPack || !playable.length || playable.length > episodes.length) return false;
@@ -708,7 +709,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     emit(`${attempt}:verifying`, "verifying", "Checking playable streams and exact episode coverage");
     const files: TvFileCandidate[] = [];
     let incompleteProbe = false;
-    const candidates = prepared.files.filter(file => !skipFileIndexes.includes(file.index) && playableTvMember(path.extname(file.path)));
+    const candidates = prepared.files.filter(file => !skipFileIndexes.includes(file.index) && playableVideoMember(path.extname(file.path)));
     async function probeCandidate(file: typeof candidates[number]) {
       active();
       const probeFile = async () => {
@@ -733,7 +734,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     const inspectFiles = async () => {
       const result = validateTvImportPlan(await services.decider(entry).inspect({ entry, episodes, policy, offer: releaseEvidence, files,
         allowDecisions: snapshot.sourceReuse && !promotion && !reusable && attempt === 0 && !incompleteProbe &&
-          source.manifest.files.filter(file => playableTvMember(file.path)).length === 1 }), files, episodes, entry);
+          source.manifest.files.filter(file => playableVideoMember(file.path)).length === 1 }), files, episodes, entry);
       active(); repo.decision(acquisition.id, { ...intake, releaseTitle: releaseEvidence.title, provider: releaseEvidence.provider, plan: result, attempt }); return result;
     };
     const plan = snapshot.sourceReuse ? await durableStep(ctx, `${prefix}:inspect`, inspectFiles) : await inspectFiles();
@@ -743,7 +744,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       if (!selection) return stopPromotion("TV season scope changed during import; existing episodes retained");
       const observation = await services.client.inspect(ref);
       if (observation.integrityError || !completeTvSource(source, observation) ||
-          !eligibleTvSeasonPlan(selection, plan, files, source.manifest.files.filter(file => playableTvMember(file.path)).length)) {
+          !eligibleTvSeasonPlan(selection, plan, files, source.manifest.files.filter(file => playableVideoMember(file.path)).length)) {
         reject(releaseEvidence.key, ref.nativeId);
         emit(`${prefix}:promotion-ineligible`, "retained", "Pack is incomplete or would regress selected episode quality; existing episodes retained");
         return "retry" as const;

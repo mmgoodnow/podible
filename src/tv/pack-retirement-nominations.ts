@@ -1,7 +1,7 @@
+import { playableVideoMember } from "@podible/video/containers";
 import { z } from "zod";
 import { reuseDigest } from "../media/reuse-plan";
 import type { TorrentRecord } from "../media/torrent-records";
-import { playableTvMember } from "./season-promotion";
 import { tvSourceSchema } from "./source-reuse";
 import type { TvContentFile, TvVersion } from "./types";
 
@@ -64,7 +64,7 @@ export function tvPackRetirementSource(version: NominationVersion, binding: Torr
   if (!boundLocation.success || boundLocation.data.relativePath !== source.location.relativePath) return null;
 
   if (source.manifest.files.some(file => !file.identity)) return null;
-  const playable = new Set(source.manifest.files.flatMap((file, i) => playableTvMember(file.path) ? [i] : []));
+  const playable = new Set(source.manifest.files.flatMap((file, i) => playableVideoMember(file.path) ? [i] : []));
   if (playable.size !== plan.files.length || playable.size !== version.files.length) return null;
   const members: SourceProof["members"] = [];
   for (const [sequence, mapping] of plan.files.entries()) {

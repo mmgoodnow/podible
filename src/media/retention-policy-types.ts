@@ -1,3 +1,4 @@
+import { isVideoExtension } from "@podible/video/containers";
 import { z } from "zod";
 
 const count = z.number().int().nonnegative().safe();
@@ -20,8 +21,8 @@ export const retentionFilePlanSchema = z.object({
   mtimeNs: z.string().regex(/^\d+$/), ctimeNs: z.string().regex(/^\d+$/),
   allocatedBytes: count, reclaimableBytes: count,
 }).strict().refine((file) => {
-  const extension = /\.(mkv|mp4|m4v|avi|mov|ts)$/.exec(file.relativePath)?.[0];
-  return !!extension && file.relativePath === `files/${file.id.slice(0, 2)}/${file.id}${extension}`;
+  const extension = file.relativePath.slice(file.relativePath.lastIndexOf("."));
+  return isVideoExtension(extension) && file.relativePath === `files/${file.id.slice(0, 2)}/${file.id}${extension}`;
 });
 export const retentionEvictionPlanSchema = z.object({
   id: z.string().uuid(), targetId: id, mode: z.enum(["operator", "pressure"]), reason: z.string().trim().min(1).max(1000),

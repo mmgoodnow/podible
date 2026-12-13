@@ -1,3 +1,4 @@
+import { playableVideoMember } from "@podible/video/containers";
 import { fileClaims } from "../media/acquisition";
 import { Agent, OpenAIProvider, Runner, tool } from "@openai/agents";
 import type { AgentInputItem, ModelProvider } from "@openai/agents-core";
@@ -172,7 +173,7 @@ Omit previously-attempted or release-size-limit copies; optional copies can't ju
         ...(deferred.length ? { deferred } : {}) };
     },
     async matchPack({ entry, episodes, title, files }) {
-      const playable = files.flatMap((file, index) => file.size > 0 && /\.(mkv|mp4|m4v|avi|mov|ts)$/i.test(file.path)
+      const playable = files.flatMap((file, index) => file.size > 0 && playableVideoMember(file.path)
         ? [{ index, name: modelEvidenceText(file.path, 240), sizeBytes: file.size }] : []);
       if (!playable.length || !episodes.length) return [];
       const wanted = new Set(episodes.map(episode => episode.id));
