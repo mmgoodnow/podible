@@ -30,6 +30,10 @@ const exact = (a: readonly number[], b: readonly number[]) => JSON.stringify(sor
 const aired = (episode: { airDate: string | null }) => Boolean(episode.airDate && Date.parse(episode.airDate) <= Date.now());
 const airedNumber = (episode: TvEpisode) => episode.numbering.find(number => number.scheme === "tvdb:aired");
 
+export function eligibleFeedSeason(seasons: readonly number[] | undefined, hint: number | null) {
+  return !seasons || seasons.includes(hint ?? 0);
+}
+
 /** A feed-title hint limits speculative intake; it never proves pack coverage. */
 export function tvSeasonPackHint(title: string): number | null {
   const seasons = [...title.matchAll(/(?:^|[^\p{L}\p{N}])(?:s|season[ ._-]+)(\d{1,3})(?![\p{L}\p{N}])/giu)];

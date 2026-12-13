@@ -88,7 +88,10 @@ Movies, TV, audiobooks and ebooks now share that answer within each feed batch.
 the episodes we want.” A match for reuse alone cannot start a download.
 If the show metadata changes, the reuse worker asks again.
 In a simulated catalog, we got the same 250 matches with 40% fewer comparisons.
-We haven't measured production savings yet.
+The [paired TV replay](tv-feed-routing-eval.md#comparing-acquisition-and-reuse-together)
+used live model calls on three synthetic batches, each repeated three times.
+It found the same 15 acquisition and 33 reuse matches with 9 calls instead
+of 18 and 37% lower estimated cost. We haven't measured production savings.
 
 #### A short walk through the code
 

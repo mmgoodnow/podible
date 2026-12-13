@@ -306,6 +306,27 @@ test("TV agents receive the current episode scope once, not a duplicated whole-s
   }
 });
 
+test("joint TV decisions separate demand from reuse and reject conflicting or empty answers", async () => {
+  const input = tvFeedCases[0]!.input;
+  const promotion = provider([{ matches: [] }]);
+  await createTvFeedMatcher(defaultSettings(), promotion.model, "joint")({
+    targets: [{ ...input.targets[0]!, promotionSeasons: [1] }], offers: input.offers,
+  });
+  const evidence = JSON.stringify(promotion.calls[0]!.input);
+  expect(evidence).toContain("promotionSeasons");
+  expect(evidence).not.toContain("Episode 1");
+  const row = { targetId: 1, wanted: [0], reuseOnly: [1], reason: "One show, two seasons" };
+  const run = (matches: typeof row[]) =>
+    createTvFeedMatcher(defaultSettings(), provider([{ matches }]).model, "joint")(input);
+  expect(await run([row])).toEqual([
+    { targetId: 1, releaseIndexes: [0], reuseOnly: false, reason: row.reason },
+    { targetId: 1, releaseIndexes: [1], reuseOnly: true, reason: row.reason },
+  ]);
+  await expect(run([{ ...row, reuseOnly: [0] }])).rejects.toThrow("Ambiguous");
+  await expect(run([{ ...row, wanted: [], reuseOnly: [] }])).rejects.toThrow("Ambiguous");
+  await expect(run([row, row])).rejects.toThrow("Ambiguous");
+});
+
 test("TV expanded research candidates participate in the shared evidence tool and final semantic group", async () => {
   const offers = [{ ...offer, provider: "Tracker A" }, { ...offer, key: "same-tracker-copy", provider: " TRACKER A " }];
   const expanded = { ...offer, key: "new-tracker-copy", provider: "Tracker B", infoHash: "c".repeat(40),
@@ -497,9 +518,11 @@ test("joint TV routing preserves labeled series and episode sets across pages wi
     for (let start = 0; start < input.targets.length; start += DECISION_MAX_CANDIDATES) {
       const cohort = input.targets.slice(start, start + DECISION_MAX_CANDIDATES);
       for (let i = 0; i < expected.length; i += 50) {
-        const matches = expected.slice(i, i + 50).flatMap((ids, index) => ids
-          .filter(id => cohort.some(t => t.targetId === id))
-          .map(targetId => ({ targetId, releaseIndexes: [index], reuseOnly: mode === "reuse", reason: "Fixture" })));
+        const matches = cohort.flatMap(({ targetId }) => {
+          const indexes = expected.slice(i, i + 50).flatMap((ids, index) => ids.includes(targetId) ? [index] : []);
+          return !indexes.length ? [] : [{ targetId, reason: "Fixture",
+            wanted: mode === "acquire" ? indexes : [], reuseOnly: mode === "reuse" ? indexes : [] }];
+        });
         pages.push({ matches });
       }
     }

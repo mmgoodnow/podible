@@ -103,3 +103,27 @@ export const sparseTvFeedCases = [
   fixture("sparse-one-translated-title", "sparse", "reuse", stressWorks, offer(2, "La.Casa.De.Papel.2017.S01E03"), noise),
   fixture("sparse-one-absolute-episode", "sparse", "acquire", stressWorks, offer(3, "[Fixture] Shingeki no Kyojin - 63"), noise),
 ];
+
+// Same offers, different questions. Keep the two labels out of the matcher input.
+export type PairedTvCase = TvFeedCase & { reuseExpected: number[][] };
+function paired(id: string, works: Work[], wanted: Offer[], retained: Offer[], unrelated: string[], promotion?: number): PairedTvCase {
+  const all = fixture(id, "holdout", "acquire", works, [...wanted, ...retained], unrelated, promotion);
+  const demand = new Map(wanted.map(row => [row.title, row.targets]));
+  return { ...all, reuseExpected: all.expected, expected: all.input.offers.map(row => demand.get(row.title) ?? []) };
+}
+
+export const pairedTvCases = [
+  paired("mixed-seasons", [{ title: "The Office", year: 2005, season: 2 }, { title: "Detectorists", year: 2014 }],
+    [...offer(1, "The Office US 2005 S02E02"), ...offer(2, "Detectorists 1x03")],
+    [...offer(1, "The Office US 2005 S01 Complete"), ...offer(2, "Detectorists S03E01")],
+    ["The Office UK 2001 S02E02", ...noise.slice(0, 5)]),
+  paired("alias-and-special", [{ title: "Attack on Titan", alias: "Shingeki no Kyojin", year: 2013,
+    season: 4, absoluteStart: 60 }, { title: "Derry Girls", year: 2018, season: 2 }],
+    [...offer(1, "Shingeki no Kyojin - 63"), ...offer(2, "Derry Girls S02E02")],
+    [...offer(1, "Attack on Titan S01E03"), ...offer(2, "Derry Girls S00E01 Special")],
+    ["Titan A.E. 2000", ...noise.slice(5, 10)]),
+  paired("pack-only", [{ title: "Battlestar Galactica", year: 2004, season: 4 }],
+    offer(1, "Battlestar Galactica 2004 S04 Complete"),
+    offer(1, "Battlestar Galactica 2004 S04E01", "Battlestar Galactica 2004 Season 3 Complete"),
+    ["Battlestar Galactica 1978 S01E04", ...noise.slice(10, 15)], 4),
+];

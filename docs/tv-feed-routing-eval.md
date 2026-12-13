@@ -30,6 +30,44 @@ from old counters. Keep the Responses-only default unless a fresh, repeatable,
 matched end-to-end eval
 demonstrates a better policy; a historical escalation ratio is not such an eval.
 
+## Comparing acquisition and reuse together
+
+Run with the approved OpenAI key available as `OPENAI_API_KEY`:
+
+```sh
+bun run test/lab/eval-tv-feed-routing.ts --split=paired --repeats=3
+```
+
+This is a paid model eval, not a download test. The paired split defaults
+to `separate,joint`. Each gets the same three synthetic batches, in rotating
+order. Compare the missed and extra work/offer pairs in `acquisition`,
+`afterSeasonCheck` (after the same pack-title filter used before dispatch)
+and `reuse`. An older episode can be a correct reuse match and an incorrect
+acquisition match. The joint path passes the actual identity receipt to the
+reuse matcher; count any extra model calls there too.
+
+December 13, 2026, final local run with the configured Responses model,
+three repeats, nine batches per path:
+
+| Path | Calls | Input tokens | Output tokens | Estimated USD | Wanted | Reusable |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Separate | 18 | 10,806 | 2,895 | 0.0025281 | 15/15 | 33/33 |
+| Joint | 9 | 6,513 | 1,883 | 0.0015928 | 15/15 | 33/33 |
+
+Neither path returned extra matches before or after the season check in
+that run. No missing usage or unpriced calls. Estimated cost decreased 37%.
+The three repeated cases are **not** independent production samples.
+These are the cases used to tune the prompt, not an unseen accuracy test.
+
+An earlier joint prompt sometimes included a single episode as a pack.
+The dispatch filter stopped it, but counting only dispatched work hid the
+routing error. Returning two disjoint lists per show reduced output; explicitly
+including unrequested seasons protected reuse. A pack-only request now sends
+the wanted season numbers, not an episode list that looks like missing
+episodes. The full roster is still checked at import and promotion.
+Retained-only works still need their own lookup, so the call reduction here
+is for overlapping lists, not a blanket forecast.
+
 ## Running a replay
 
 Run from a checkout with the approved OpenAI key available as `OPENAI_API_KEY`:

@@ -10,7 +10,7 @@ import type { TvEntry, TvEpisode, TvTarget } from "./types";
 import { createTvFeedMatcher, seriesIdentity } from "./feed-agent";
 import { feedBatch } from "../media/feed-identity";
 import { matchFeedItems } from "../worker/feed-matching";
-import { captureTvSeasonScope, tvSeasonPackHint, type TvFeedDemand, type TvSeasonPromotion } from "./season-promotion";
+import { captureTvSeasonScope, eligibleFeedSeason, tvSeasonPackHint, type TvFeedDemand, type TvSeasonPromotion } from "./season-promotion";
 import { tvSeasonPackPromotionTargets } from "./season-promotion-pilot";
 
 export type TvFeedOffer = Pick<MovieOffer, "title" | "provider" | "sizeBytes" | "seeders"> & {
@@ -208,7 +208,7 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
         : await runMatcher([current], `tv-rss:rematch:${releaseRevision}:${targetId}:${current.revision}`);
       const indexes = [...new Set(matching.flatMap(m => m.releaseIndexes))];
       const unseen = indexes.filter(i => !seen(i, current) &&
-        (!current.promotionSeasons || current.promotionSeasons.includes(seasonHints[i] ?? 0)));
+        eligibleFeedSeason(current.promotionSeasons, seasonHints[i] ?? null));
       if (!unseen.length) continue;
       const batches = acquisitionBatches(current);
       const active = ctx.repo.tv.acquisitions(targetId).filter(a => !a.finished_at);

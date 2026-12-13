@@ -1,12 +1,14 @@
+import { eligibleFeedSeason, tvSeasonPackHint } from "../../src/tv/season-promotion";
 import { Database } from "bun:sqlite";
 import { agentUsagePrometheus, estimateAgentUsageUsd, withAgentUsageAccounting } from "../../src/agent-usage";
 import { TEXT_AGENT_MODEL } from "../../src/ai-models";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
-import { createTvFeedMatcher, type TvFeedRoutingPolicy } from "../../src/tv/feed-agent";
-import type { TvFeedMatch } from "../../src/tv/feed";
-import { sparseTvFeedCases, tvFeedCases, type TvFeedCase } from "../fixtures/tv-feed-eval";
+import { identityByItem, matchUnidentified, feedEvidence } from "../../src/media/feed-identity";
+import { createTvFeedMatcher, seriesIdentity, type TvFeedRoutingPolicy } from "../../src/tv/feed-agent";
+import type { TvFeedMatch, TvFeedMatcher } from "../../src/tv/feed";
+import { pairedTvCases, type PairedTvCase, sparseTvFeedCases, tvFeedCases, type TvFeedCase } from "../fixtures/tv-feed-eval";
 
 export const policies: Record<string, TvFeedRoutingPolicy> = {
   baseline: {}, compact95: { compact: true }, compact90: { compact: true, noMatchConfidence: 0.9 },
@@ -39,7 +41,32 @@ export function scoreRoutes(fixture: TvFeedCase, matches: TvFeedMatch[]) {
   return { positives, missed, extra };
 }
 
-async function replay(fixture: TvFeedCase, policy: TvFeedRoutingPolicy, apiKey: string) {
+type PairMode = "separate" | "joint";
+export async function replayPair(fixture: PairedTvCase, mode: PairMode,
+  matcher: (mode: "acquire" | "reuse" | "joint") => TvFeedMatcher) {
+  const { targets, offers } = fixture.input;
+  const entries = offers.map((offer, i) => ({ id: i + 1, result: { ...offer, mediaType: "tv", raw: {} } }));
+  const routes = await matcher(mode === "joint" ? "joint" : "acquire")(fixture.input);
+  const receipt = mode === "joint" ? {
+    evidence: feedEvidence(entries), byTarget: identityByItem(seriesIdentity, targets, entries, routes),
+  } : undefined;
+  const retained = targets.map(({ targetId, entry }) => ({ targetId, entry, episodes: [] }));
+  const reuse = await matchUnidentified(retained, seriesIdentity, receipt, entries,
+    pending => matcher("reuse")({ targets: pending, offers }));
+  const acquisition = routes.filter(row => !row.reuseOnly);
+  const hints = offers.map(offer => tvSeasonPackHint(offer.title));
+  const admitted = acquisition.map(row => {
+    const seasons = targets.find(item => item.targetId === row.targetId)?.promotionSeasons;
+    return { ...row, releaseIndexes: row.releaseIndexes.filter(i => eligibleFeedSeason(seasons, hints[i] ?? null)) };
+  });
+  return {
+    acquisition: scoreRoutes(fixture, acquisition),
+    afterSeasonCheck: scoreRoutes(fixture, admitted),
+    reuse: scoreRoutes({ ...fixture, expected: fixture.reuseExpected }, reuse),
+  };
+}
+
+async function replay(fixture: TvFeedCase | PairedTvCase, policy: TvFeedRoutingPolicy, apiKey: string, pair?: PairMode) {
   using db = new Database(":memory:");
   runMigrations(db);
   const repo = new BooksRepo(db);
@@ -57,9 +84,13 @@ async function replay(fixture: TvFeedCase, policy: TvFeedRoutingPolicy, apiKey: 
     }
     return response;
   };
-  const matcher = createTvFeedMatcher(defaultSettings({ agents: { apiKey } }), undefined, fixture.mode, transport, policy);
+  const matcher = (mode: "acquire" | "reuse" | "joint") =>
+    createTvFeedMatcher(defaultSettings({ agents: { apiKey } }), undefined, mode, transport, policy);
   const started = performance.now();
-  const matches = await withAgentUsageAccounting(repo, () => matcher(fixture.input));
+  const score = await withAgentUsageAccounting(repo, async () => {
+    if ("reuseExpected" in fixture && pair) return replayPair(fixture, pair, matcher);
+    return scoreRoutes(fixture, await matcher(fixture.mode)(fixture.input));
+  });
   const ms = Math.round(performance.now() - started);
   const metrics = agentUsagePrometheus(repo).split("\n");
   const count = (name: string, api: string) => metrics.filter(line => line.startsWith(`podible_agent_${name}{`)
@@ -78,22 +109,23 @@ async function replay(fixture: TvFeedCase, policy: TvFeedRoutingPolicy, apiKey: 
     const match = /^podible_agent_feed_decisions_total\{question="tv_feed",reason="([a-z_]+)"\} (\d+)$/.exec(line);
     return match && Number(match[2]) ? [[match[1], Number(match[2])]] : [];
   }));
-  return { ...scoreRoutes(fixture, matches), usage, reasons, ms, ...(policy.batchNegativeOnly ? { gateScores } : {}) };
+  return { ...score, usage, reasons, ms, ...(policy.batchNegativeOnly ? { gateScores } : {}) };
 }
 
 async function main() {
   const args = new Map(process.argv.slice(2).map(arg => {
     const match = /^--(split|policies|repeats|case)=(.+)$/.exec(arg);
-    if (!match) throw new Error("Expected --split=dev|holdout|sparse|all --policies=baseline,compact95,... --repeats=1..5 --case=fixture-id");
+    if (!match) throw new Error("Expected --split=dev|holdout|sparse|all|paired --policies=baseline,compact95,... --repeats=1..5 --case=fixture-id");
     return [match[1], match[2]];
   }));
   const apiKey = process.env.OPENAI_API_KEY?.trim();
   if (!apiKey) throw new Error("OPENAI_API_KEY is required for live replay");
   const split = args.get("split") ?? "dev", repeats = Number(args.get("repeats") ?? 1);
-  const names = (args.get("policies") ?? "baseline,compact95").split(",");
-  if (!["all", "dev", "holdout", "sparse"].includes(split) || !Number.isInteger(repeats) || repeats < 1 || repeats > 5 ||
-    names.some(name => !Object.hasOwn(policies, name))) throw new Error("Invalid split, policy, or repeat count");
-  const cases = [...tvFeedCases, ...sparseTvFeedCases].filter(fixture => (split === "all" || fixture.split === split) && (!args.has("case") || fixture.id === args.get("case")));
+  const paired = split === "paired";
+  const names = (args.get("policies") ?? (paired ? "separate,joint" : "baseline,compact95")).split(",");
+  if (!["all", "dev", "holdout", "sparse", "paired"].includes(split) || !Number.isInteger(repeats) || repeats < 1 || repeats > 5 ||
+    names.some(name => paired ? name !== "separate" && name !== "joint" : !Object.hasOwn(policies, name))) throw new Error("Invalid split, policy, or repeat count");
+  const cases = (paired ? pairedTvCases : [...tvFeedCases, ...sparseTvFeedCases]).filter(fixture => (paired || split === "all" || fixture.split === split) && (!args.has("case") || fixture.id === args.get("case")));
   if (!cases.length) throw new Error("No matching fixtures");
   const jobs = Array.from({ length: repeats }, (_, run) => cases.flatMap((fixture, i) => {
     const rotation = (run + i) % names.length;
@@ -103,8 +135,8 @@ async function main() {
   await Promise.all(Array.from({ length: 3 }, async () => {
     while (next < jobs.length) {
       const { fixture, policy, run } = jobs[next++]!;
-      const key = { case: fixture.id, split: fixture.split, mode: fixture.mode, policy, run, offers: fixture.expected.length };
-      try { console.log(JSON.stringify({ ...key, ...await replay(fixture, policies[policy]!, apiKey) })); }
+      const key = { case: fixture.id, split: fixture.split, mode: paired ? "paired" : fixture.mode, policy, run, offers: fixture.expected.length };
+      try { console.log(JSON.stringify({ ...key, ...await replay(fixture, policies[paired ? "tableResponses" : policy]!, apiKey, paired ? policy as PairMode : undefined) })); }
       catch {
         console.log(JSON.stringify({ ...key, error: "replay_failed" }));
         errors++;
