@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { isRunControlError } from "reflow-ts";
+import { isExecutionInterruption } from "../runtime/execution-control";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
@@ -255,7 +255,7 @@ export async function processCrossSeedBackfill(ctx: WorkerContext, job: JobRow, 
           const sources = [...new Map((await sourceList(media)).map(source => [feedIdentity(source, media), { key: feedIdentity(source, media), provider: safeName(source.name) }])).values()];
           result = { generation, round, sources, failure: sources.length ? null : indexerFailure(`No configured ${media} indexers`, 400, null) };
         } catch (error) {
-          if (isRunControlError(error)) throw error;
+          if (isExecutionInterruption(error)) throw error;
           result = { generation, round, sources: [], failure: error instanceof IndexerError ? error.failure : indexerFailure("Indexer discovery", null, Date.now() + 60_000) };
         }
         active(); ctx.repo.setJsonState(cacheKey, result); return result;
@@ -306,7 +306,7 @@ export async function processCrossSeedBackfill(ctx: WorkerContext, job: JobRow, 
             batch = await gateway.search([source], plan.primaryQuery, media, { limit: state.limitPerProvider,
               ...options, alternateQuery: plan.alternateQuery,
               onRequest: mode => recordIndexerTraffic(ctx.repo, "reuse", mode === "id" ? "search_id" : "search_text") });
-          } catch (error) { if (isRunControlError(error)) throw error; return remember([], error instanceof IndexerError ? error.failure : indexerFailure(provider.provider, null, Date.now() + 60_000)); }
+          } catch (error) { if (isExecutionInterruption(error)) throw error; return remember([], error instanceof IndexerError ? error.failure : indexerFailure(provider.provider, null, Date.now() + 60_000)); }
           active();
           return ctx.repo.transaction(() => {
             ctx.repo.releaseInbox.ensureFeed(provider.key, provider.provider, target.scope.media, new Date().toISOString());

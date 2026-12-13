@@ -1,6 +1,6 @@
 import { libraryFormats } from "@podible/engine/item";
 import { createHash } from "node:crypto";
-import { isRunControlError } from "reflow-ts";
+import { isExecutionInterruption } from "../runtime/execution-control";
 import type { AppSettings } from "../app-types";
 import type { IndexerMedia } from "./indexer-gateway";
 import { ProwlarrDiscovery, type DiscoveredIndexer } from "./prowlarr";
@@ -46,7 +46,7 @@ export async function indexerDiscoveryStatus(settings: AppSettings, sourcesFor =
     });
     return { state: "available" as const, indexers: [...rows.values()].sort((a, b) => a.name.localeCompare(b.name)), duplicates };
   } catch (error) {
-    if (isRunControlError(error)) throw error;
+    if (isExecutionInterruption(error)) throw error;
     return { state: "unavailable" as const, indexers: [], duplicates: [] };
   }
 }
@@ -85,7 +85,7 @@ async function prowlarrSources(settings: AppSettings, media: IndexerMedia, mode:
     entry.failure = undefined;
     return sources;
   } catch (error) {
-    if (isRunControlError(error)) throw error;
+    if (isExecutionInterruption(error)) throw error;
     // The shared discovery API currently exposes HTTP status in its safe error, not a typed field.
     const status = error instanceof Error ? /\bHTTP (\d{3})\b/.exec(error.message)?.[1] : undefined;
     entry.until = Date.now() + INDEXER_RETRY_MS;

@@ -1,7 +1,7 @@
 import { Agent, OpenAIProvider, Runner } from "@openai/agents";
 import type { ModelProvider } from "@openai/agents-core";
 import { createHash } from "node:crypto";
-import { isRunControlError } from "reflow-ts";
+import { isExecutionInterruption } from "../runtime/execution-control";
 import { z } from "zod";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import { meterAgentProvider } from "../agent-usage";
@@ -49,7 +49,7 @@ export async function planIndexerQuery(settings: AppSettings, evidence: QueryEvi
       const result = await runner.run(agent, input, { maxTurns: 1, signal: AbortSignal.timeout(Math.min(20_000, settings.agents.timeoutMs)) });
       return output.parse(result.finalOutput);
     } catch (error) {
-      if (isRunControlError(error)) throw error;
+      if (isExecutionInterruption(error)) throw error;
       // Search remains available during a model outage. Do not retain its fallback for the full success TTL.
       const current = cache.get(key);
       if (current) current.expiresAt = Date.now() + 60_000;

@@ -1,5 +1,5 @@
 import type { JobRow } from "../app-types";
-import { isRunControlError } from "reflow-ts";
+import { isExecutionInterruption } from "../runtime/execution-control";
 import {
   CURRENT_OPENLIBRARY_METADATA_VERSION,
   hydrateBookFromOpenLibrary,
@@ -40,7 +40,7 @@ export async function processMetadataHydrationJob(ctx: WorkerContext, job: JobRo
         continue;
       }
     } catch (error) {
-      if (isRunControlError(error)) throw error;
+      if (isExecutionInterruption(error)) throw error;
       ctx.execution?.assertActive();
       fatalStepError ??= error;
       failed.push(row.id);

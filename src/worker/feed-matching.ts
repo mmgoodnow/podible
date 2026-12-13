@@ -1,5 +1,5 @@
 import { APIConnectionError, APIError, APIUserAbortError } from "openai";
-import { isRunControlError } from "reflow-ts";
+import { isExecutionInterruption } from "../runtime/execution-control";
 import { durableStep, type WorkerContext } from "./context";
 import {
   feedEvidence, identityByItem, validateMatches,
@@ -19,7 +19,7 @@ export async function matchWithRetry<T>(ctx: Pick<WorkerContext, "execution">, n
       try {
         return await match();
       } catch (error) {
-        if (isRunControlError(error)) throw error;
+        if (isExecutionInterruption(error)) throw error;
         ctx.execution?.assertActive();
         if (!ctx.execution || !transientMatcherFailure(error)) throw error;
         // A transient outage is not no-match. Persist only intent, never a provider error/body.

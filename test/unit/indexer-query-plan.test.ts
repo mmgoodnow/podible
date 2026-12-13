@@ -1,3 +1,5 @@
+import { LostLease } from "../../src/runtime/lease";
+import { LeaseExpiredError, RunCancelledError } from "reflow-ts";
 import { expect, test } from "bun:test";
 import { Usage, type ModelProvider } from "@openai/agents-core";
 import { planIndexerQuery, tvSearchEvidence } from "../../src/media/indexer-query-plan";
@@ -43,6 +45,23 @@ test("query planner shares a bounded text-only plan across provider searches", a
   const plan = () => planIndexerQuery(defaultSettings(), evidence, f.provider);
   expect(await Promise.all([plan(), plan()])).toEqual([expected, expected]);
   expect(f.calls()).toBe(1);
+});
+
+test("a lost lease or cancellation cannot turn into a cached fallback search", async () => {
+  for (const stopped of [new LostLease(), new LeaseExpiredError("run"), new RunCancelledError("run")]) {
+    const expected = { primaryQuery: "Rei S02", alternateQuery: null };
+    const f = fixture(expected);
+    const model = await f.provider.getModel("fixture");
+    const response = model.getResponse.bind(model);
+    let interrupted = false;
+    model.getResponse = async request => {
+      if (!interrupted) { interrupted = true; throw stopped; }
+      return response(request);
+    };
+    const provider = { getModel: () => model };
+    await expect(planIndexerQuery(defaultSettings(), evidence, provider)).rejects.toBe(stopped);
+    expect(await planIndexerQuery(defaultSettings(), evidence, provider)).toEqual(expected);
+  }
 });
 
 test("query planner cannot supply an invented ID or prevent a fallback search", async () => {

@@ -1,3 +1,4 @@
+import { LostLease } from "../runtime/lease";
 import { randomUUID } from "node:crypto";
 import type { Database } from "bun:sqlite";
 import type { Selectable } from "kysely";
@@ -15,7 +16,6 @@ export type Transition =
 
 const live = ["ready", "waiting", "running"] as const;
 const terminal = ["done", "cancelled"] as const;
-export class LostLease extends Error {}
 
 /** due_ms is the next runnable time, including the expiry of an in-flight lease. */
 export class OperationStore {

@@ -9,7 +9,7 @@ import { assessBookUpgrade } from "../library/quality-agent";
 import { assessBookQuality } from "../library/quality";
 import type { JobRow, MediaType } from "../app-types";
 import { durableStep, workerLog, type WorkerContext } from "./context";
-import { isRunControlError } from "reflow-ts";
+import { isExecutionInterruption } from "../runtime/execution-control";
 import { selectWithIndexerRecovery } from "./indexer-search";
 import { z } from "zod";
 import type { TorznabResult } from "../library/torznab";
@@ -259,7 +259,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow): Promis
           select: selectGroup, enqueueDownloads, exhausted: async () => "done" as const,
         });
       } catch (error) {
-        if (isRunControlError(error)) throw error;
+        if (isExecutionInterruption(error)) throw error;
         const message = (error as Error).message;
         workerLog(ctx, `[acquire] job=${job.id} book=${book.id} media=${media} snatch_error=${JSON.stringify(message)}`);
         result.snatchError = `${media}: ${message}`;

@@ -4,7 +4,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runMigrations } from "../../src/db";
-import { LostLease, OperationStore } from "../../src/db/operations";
+import { LostLease } from "../../src/runtime/lease";
+import { OperationStore } from "../../src/db/operations";
 
 const limits = { concurrency: 1, leaseMs: 10 };
 const kind = "fixture";

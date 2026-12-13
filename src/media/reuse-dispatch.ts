@@ -1,3 +1,4 @@
+import { isExecutionInterruption } from "../runtime/execution-control";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
@@ -64,6 +65,7 @@ export function runCopyDispatch(repo: DispatchRepo, id?: string) {
       return { to: "done" };
     });
   } catch (error) {
+    if (isExecutionInterruption(error)) throw error;
     // The failed transaction rolled back all receipts. The fenced retry must
     // itself succeed; cancellation or loss of ownership still propagates.
     const reason = error instanceof z.ZodError ? "invalid-copy-evidence" : "reuse-enqueue-failed";

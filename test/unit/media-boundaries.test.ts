@@ -52,3 +52,13 @@ test("media workflows share the attempt loop and screen registration checkpoints
   expect(await Bun.file(path.join(src, "worker/downloads.ts")).text()).toContain("receiveDownload({");
   expect(await Bun.file(path.join(src, "worker/imports.ts")).text()).toContain("importVersion({");
 });
+
+test("only execution adapters import Reflow", async () => {
+  const adapters = [];
+  for await (const file of new Bun.Glob("**/*.ts").scan(src)) {
+    const source = await Bun.file(path.join(src, file)).text();
+    if (/(?:from\s+|import\s*\(\s*|require\s*\(\s*|import\s+)["']reflow-ts(?:\/|["'])/.test(source))
+      adapters.push(file);
+  }
+  expect(adapters.sort()).toEqual(["runtime/execution-control.ts", "worker/execution.ts", "worker/job-journal.ts"]);
+});

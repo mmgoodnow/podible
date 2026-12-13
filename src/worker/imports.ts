@@ -3,7 +3,7 @@ import { importVersion, type Evidence } from "@podible/engine/acquisition";
 import { selectManualImportPaths } from "../library/agents";
 import { importReleaseFromPath, inspectImportPath, type ImportInspectionFile } from "../library/importer";
 import { bookDownloadClient } from "../media/book-torrents";
-import { isRunControlError } from "reflow-ts";
+import { isExecutionInterruption } from "../runtime/execution-control";
 import { finalizeBookUpgrade, stageBookRepair } from "../library/quality-state";
 import { audioEditionPart, finalizeAudioEdition } from "../library/audio-editions";
 import type { JobRow, ReleaseRow } from "../app-types";
@@ -142,7 +142,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
         }
       }
     } catch (agentImportError) {
-      if (isRunControlError(agentImportError)) throw agentImportError;
+      if (isExecutionInterruption(agentImportError)) throw agentImportError;
       agentDecisionError = (agentImportError as Error).message || "agent import failed";
       agentDecisionReason = "agent_import_exception";
       workerLog(
@@ -218,7 +218,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
       );
       if (requireReviewedSelection) throw new Error("Book import review did not confirm a safe file; deterministic publish was not attempted");
     } catch (error) {
-      if (isRunControlError(error) || requireReviewedSelection) throw error;
+      if (isExecutionInterruption(error) || requireReviewedSelection) throw error;
       const agentFirstError = (error as Error).message || "agent-first import failed";
       workerLog(
         ctx,
@@ -240,7 +240,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
     ctx.repo.setReleaseStatus(release.id, "imported", null);
     return "done";
   } catch (firstError) {
-    if (isRunControlError(firstError)) throw firstError;
+    if (isExecutionInterruption(firstError)) throw firstError;
     if (payload.audioEditionRequestId !== undefined) throw firstError;
     const deterministicMessage = (firstError as Error).message || "deterministic import failed";
     workerLog(
@@ -287,7 +287,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
         return "done";
       }
     } catch (agentImportError) {
-      if (isRunControlError(agentImportError)) throw agentImportError;
+      if (isExecutionInterruption(agentImportError)) throw agentImportError;
       agentDecisionError = (agentImportError as Error).message || "agent import failed";
       agentDecisionReason = "agent_import_exception";
       workerLog(ctx, `[import] job=${job.id} release=${release.id} agent_error=${JSON.stringify(agentDecisionError)}`);

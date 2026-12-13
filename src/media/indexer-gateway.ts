@@ -1,7 +1,7 @@
 import { XMLParser } from "fast-xml-parser";
 import type { DiscoveredIndexer } from "./prowlarr";
 import { createHash } from "node:crypto";
-import { isRunControlError } from "reflow-ts";
+import { isExecutionInterruption } from "../runtime/execution-control";
 
 import type { MediaType, TorznabSource } from "../app-types";
 import { normalizeInfoHash } from "../library/torrent";
@@ -290,7 +290,7 @@ export class IndexerGateway {
         if (this.backoff.get(providerKey) === blocked) this.backoff.delete(providerKey);
         return this.rememberXml(requestKey, xml, criteria.mode === "caps" ? 3_600_000 : 30_000);
       } catch (error) {
-        if (isRunControlError(error)) throw error;
+        if (isExecutionInterruption(error)) throw error;
         const failure = error instanceof IndexerError ? error.failure : indexerFailure(source.name, null, this.now() + INDEXER_RETRY_MS);
         const count = (this.backoff.get(providerKey)?.count ?? 0) + 1;
         const until = failure.kind === "unavailable"
@@ -344,7 +344,7 @@ export class IndexerGateway {
           results = await run({ ...request, query: options.alternateQuery });
         return { results, failures: [] };
       } catch (error) {
-        if (isRunControlError(error)) throw error;
+        if (isExecutionInterruption(error)) throw error;
         if (!(error instanceof IndexerError)) throw error;
         return { results: [], failures: [error.failure] };
       }

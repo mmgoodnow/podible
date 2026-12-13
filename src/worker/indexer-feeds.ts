@@ -1,6 +1,6 @@
 import { bookFormats, libraryFormats } from "@podible/engine/item";
 import { createHash } from "node:crypto";
-import { isRunControlError } from "reflow-ts";
+import { isExecutionInterruption } from "../runtime/execution-control";
 import { indexerSources } from "../media/indexer-discovery";
 import {
   indexerGateway,
@@ -122,7 +122,7 @@ export async function syncIndexerFeeds(
             active();
             return { kind: "success", page };
           } catch (error) {
-            if (isRunControlError(error)) throw error;
+            if (isExecutionInterruption(error)) throw error;
             active();
             if (!(error instanceof IndexerError)) throw error;
             // Only the gateway's safe metadata, never the Error/cause/body.
