@@ -2004,4 +2004,5 @@ export async function processChapterAnalysisJob(
 }
 
 export { CHAPTERS_API_VERSION, CHAPTER_ANALYSIS_ALGORITHM_VERSION };
+export { computeManifestationFingerprint, transcribeAssetWithDeps, storedTranscriptPayload, persistTranscriptArtifact };
 export type { StoredTranscriptPayload, StoredTranscriptUtterance, TranscriptWord, TranscriptChunkPlan, TranscriptSegment };

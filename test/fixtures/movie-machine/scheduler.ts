@@ -37,6 +37,7 @@ export function scheduler<S extends { stage: string }>(
     advance: (job: JobRow, state: S, scoped: BooksRepo, guard: () => void) => Promise<Transition<S>>;
     checkpoint: (id: number, name: string) => Promise<void>;
     leaseMs: number;
+    renewLease?: boolean;
   },
 ) {
   repo.finishJobJournalMigration();
@@ -117,6 +118,17 @@ export function scheduler<S extends { stage: string }>(
     };
     const job = repo.getJob(row.job)!;
     let result: Transition<S>;
+    const heartbeat = options.renewLease
+      ? setInterval(
+          () => {
+            repo.transaction(() => {
+              if (owns())
+                db.run("UPDATE pilot_runs SET lease=? WHERE id=?", [Date.now() + options.leaseMs, row.id]);
+            });
+          },
+          Math.max(1, Math.floor(options.leaseMs / 3)),
+        )
+      : undefined;
     try {
       result = await options.advance(job, options.decode(JSON.parse(row.state)), repo.forExecution(guard), guard);
       repo.transaction(() => {
@@ -150,6 +162,8 @@ export function scheduler<S extends { stage: string }>(
         ]);
       });
       return true;
+    } finally {
+      if (heartbeat) clearInterval(heartbeat);
     }
     if (result.checkpoint) await options.checkpoint(row.job, result.checkpoint);
     return true;

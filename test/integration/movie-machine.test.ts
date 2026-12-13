@@ -21,6 +21,29 @@ function setup(db: Database, advance: Parameters<typeof scheduler<State>>[2]["ad
   return { worker, job, repo };
 }
 
+test("pilot renews a lease while a parallel stage is still working", async () => {
+  using db = new Database(":memory:");
+  runMigrations(db);
+  const repo = new BooksRepo(db);
+  const worker = scheduler<State>(db, repo, {
+    initial: { stage: "start" },
+    decode: (s) => state.parse(s),
+    leaseMs: 300,
+    renewLease: true,
+    checkpoint: async () => {},
+    advance: async () => {
+      await Bun.sleep(500);
+      return { commit: () => ({ stage: "done" }) };
+    },
+  });
+  const job = repo.createJob({ type: "movie_reconcile", maxAttempts: 1 });
+  const running = worker.tick();
+  await Bun.sleep(375);
+  expect(await worker.tick()).toBe(false);
+  await running;
+  expect(repo.getJobStatus(job.id)).toBe("succeeded");
+});
+
 test("pilot rolls back domain writes if advancing fails, then retries the same stage", async () => {
   using db = new Database(":memory:");
   let attempts = 0;
