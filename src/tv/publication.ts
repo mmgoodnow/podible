@@ -6,6 +6,11 @@ import { reconcileLibraryView, type LibraryViewEntry } from "../media/library-vi
 import type { TvRepo } from "./repo";
 import type { TvEntry, TvEpisode, TvVersion } from "./types";
 
+type TvView = Pick<TvRepo, "publicationViewRows">;
+type TvPublicationStore = TvView & Pick<TvRepo,
+  "entry" | "target" | "version" | "publications" | "activeEpisodes" | "transaction" |
+  "stagePublication" | "promotePublication" | "clearPublication" | "abortPublication" | "event">;
+
 export type TvRoots = { contentRoot: string; viewRoot: string; serverViewRoot: string };
 export type TvPublishedFile = { serverPath: string; episodes: TvEpisode[] };
 export interface TvLibrary {
@@ -53,7 +58,7 @@ export function renderTvFileEntry(entry: Pick<TvEntry, "title" | "year" | "tvdbI
 }
 
 /** The provider's Plex projection is replaceable; it never establishes episode identity. */
-export function tvViewEntries(repo: TvRepo, roots: TvRoots, scope?: { targetId: number; includeStaged: boolean }): LibraryViewEntry[] {
+export function tvViewEntries(repo: TvView, roots: TvRoots, scope?: { targetId: number; includeStaged: boolean }): LibraryViewEntry[] {
   const rows = repo.publicationViewRows(scope?.targetId, scope?.includeStaged);
   const entries: LibraryViewEntry[] = [];
   for (let i = 0; i < rows.length;) {
@@ -72,13 +77,13 @@ export function tvViewEntries(repo: TvRepo, roots: TvRoots, scope?: { targetId: 
   }
   return entries;
 }
-export function reconcileTvView(repo: TvRepo, roots: TvRoots, assertActive: () => void = () => {}) {
+export function reconcileTvView(repo: TvView, roots: TvRoots, assertActive: () => void = () => {}) {
   return withPublicationLock(roots.viewRoot, () => reconcileLibraryView({ ...roots, entries: tvViewEntries(repo, roots), assertActive }));
 }
 export class TvPromotionRejected extends Error {}
 export type TvPublicationGuard = { expectedRevision: number; validate(): void; verifyRoster(): Promise<boolean> };
 
-export async function publishTvVersion(input: { repo: TvRepo; roots: TvRoots; library: TvLibrary; targetId: number; versionId: number; assertActive?: () => void; scan?: boolean; pendingIsExpected?: boolean; onReconcile?: (ms: number) => void; guard?: TvPublicationGuard }) {
+export async function publishTvVersion(input: { repo: TvPublicationStore; roots: TvRoots; library: TvLibrary; targetId: number; versionId: number; assertActive?: () => void; scan?: boolean; pendingIsExpected?: boolean; onReconcile?: (ms: number) => void; guard?: TvPublicationGuard }) {
   const { repo, roots, targetId, versionId, library, guard } = input;
   const active = input.assertActive ?? (() => {});
   let recheckUnchangedPaths: ReadonlySet<string> | undefined;

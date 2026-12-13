@@ -8,6 +8,9 @@ import {
   type LibraryViewEntry,
 } from "../media/library-view";
 
+type MovieView = Pick<MovieRepo, "targets" | "publications" | "target" | "movie" | "version">;
+type MoviePublication = MovieView & Pick<MovieRepo, "stagePublication" | "selectVersion" | "clearPublication" | "event">;
+
 export interface MovieLibrary {
   scan(paths?: string[]): Promise<void>;
   verify(movie: Movie, serverVisiblePaths: string[]): Promise<boolean>;
@@ -30,7 +33,7 @@ function safeTitle(value: string) {
 }
 /** A pure desired-state renderer: code/naming changes are applied by reconciliation. */
 export function movieViewEntries(
-  repo: MovieRepo,
+  repo: MovieView,
   roots: MovieViewRoots,
 ): LibraryViewEntry[] {
   const versions = new Map<string, { targetId: number; versionId: number }>();
@@ -68,7 +71,7 @@ export function movieViewEntries(
 }
 
 export async function reconcileMovieView(
-  repo: MovieRepo,
+  repo: MovieView,
   roots: MovieViewRoots,
   assertActive: () => void = () => {},
 ) {
@@ -85,7 +88,7 @@ export async function reconcileMovieView(
 
 /** Intent survives a crash before indexing, after promotion, or during link retirement. */
 export async function publishMovieVersion(input: {
-  repo: MovieRepo;
+  repo: MoviePublication;
   roots: MovieViewRoots;
   library: MovieLibrary;
   targetId: number;

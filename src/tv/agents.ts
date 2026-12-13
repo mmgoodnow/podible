@@ -1,3 +1,4 @@
+import { fileClaims } from "../media/acquisition";
 import { Agent, OpenAIProvider, Runner, tool } from "@openai/agents";
 import type { AgentInputItem, ModelProvider } from "@openai/agents-core";
 import { z } from "zod";
@@ -59,17 +60,10 @@ function contradictsSeason(name: string, assigned: TvEpisode[], entry: TvEntry):
 export function validateTvImportPlan(raw: unknown, files: TvFileCandidate[], episodes: TvEpisode[], entry: TvEntry): TvImportPlan {
   const plan = tvImportPlanSchema.parse(raw);
   const wanted = new Map(episodes.map(episode => [episode.id, episode]));
-  const assigned = new Set<number>();
-  const selectedFiles = new Set<number>();
+  const item = (id: number) => ({ media: "tv", id });
+  const claim = fileClaims(episodes.map(episode => item(episode.id)), files, file => file.index, { itemLabel: "episode" });
   const accepted = plan.files.filter(file => {
-    const candidate = files.find(item => item.index === file.fileIndex);
-    if (!candidate || selectedFiles.has(file.fileIndex))
-      throw new Error("TV import plan selected an unknown or duplicate file");
-    selectedFiles.add(file.fileIndex);
-    for (const episode of file.episodeIds) {
-      if (!wanted.has(episode) || assigned.has(episode)) throw new Error("TV import plan selected an unknown or duplicate episode");
-      assigned.add(episode);
-    }
+    const candidate = claim(file.fileIndex, file.episodeIds.map(item));
     return !contradictsSeason(candidate.name, file.episodeIds.map(id => wanted.get(id)!), entry);
   });
   if (accepted.length !== plan.files.length)

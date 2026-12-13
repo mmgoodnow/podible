@@ -1,3 +1,6 @@
+import { pauseIfUnneeded, resumeDownload, type DownloadClaim } from "../media/transfer-controls";
+import { sealCanonicalDownload } from "../media/canonical-download";
+import type { TorrentClient } from "../media/torrent-client";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
 import { advanceDownloadProgress, downloadComplete, downloadDeadline, DOWNLOAD_STALL_MS, matchesTorrent,
   type DownloadProgress } from "../media/download-lifecycle";
@@ -140,4 +143,47 @@ export async function waitForPlexPublication(ctx: Pick<WorkerContext, "execution
       throw new Error("Plex did not verify the exact media before the scan deadline; existing media remains selected");
     timedOut = !await execution.waitForCompletion!(slot, result.remaining);
   }
+}
+
+// An attachment may be shared even when the original add was exclusive.
+// pauseIfUnneeded checks for new consumers under the registration lock.
+export async function finishAttachedDownload(
+  ctx: Pick<WorkerContext, "execution" | "downloadNetworkAvailable" | "onAcquisitionChange">,
+  prefix: string,
+  input: {
+    client: TorrentClient;
+    claim: DownloadClaim & { records: { observeDownload(id: number, seen: TorrentSnapshot): void } };
+    contentRoot: string;
+    sourceRoot: string;
+    stallStep: "stall" | "retain-stalled";
+    stallMs?: number;
+    pollMs?: number;
+    shared?: boolean;
+    guardedResume?: () => Promise<unknown>;
+  },
+) {
+  const { claim, client, shared } = input;
+  const { ref, location, assertActive } = claim;
+  const resume = shared ? undefined : input.guardedResume ?? (() => resumeDownload(client, claim));
+  const { complete, seen } = await waitForTorrentCompletion(ctx, prefix, {
+    ref, location, stallMs: input.stallMs, pollMs: input.pollMs,
+    observe: () => { assertActive(); return client.inspect(ref); },
+    onObservation: observed => {
+      assertActive();
+      claim.records.observeDownload(claim.downloadId, observed);
+      ctx.onAcquisitionChange?.();
+    },
+    resume,
+    resumeWhenStable: !input.guardedResume && client.resumeWhenStable ? resume : undefined,
+  });
+  if (!complete) {
+    if (!shared && seen && !seen.seedOnly)
+      await durableStep(ctx, `${prefix}:${input.stallStep}`, () => pauseIfUnneeded(client, { ...claim, observed: seen }));
+    return false;
+  }
+  await durableStep(ctx, `${prefix}:seal-download`, async () => {
+    await sealCanonicalDownload(input.contentRoot, input.sourceRoot, client, ref, assertActive);
+    return { phases: effectPhaseReceipt() };
+  });
+  return true;
 }

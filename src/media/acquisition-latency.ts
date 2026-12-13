@@ -3,6 +3,7 @@ import { currentEffects } from "../runtime/execution-effects";
 import type { BooksRepo } from "../repo";
 import type { TorrentSnapshot } from "./torrent-client";
 
+type LatencyStore = Pick<BooksRepo, "transaction" | "getJsonState" | "setJsonState">;
 type Media = "movie" | "tv";
 type Phase = "queued_to_ready" | "complete_to_ready" | "complete_to_publish" | "publish_to_ready" | "view_reconcile";
 type Histogram = { buckets: number[]; count: number; sum: number };
@@ -123,7 +124,7 @@ function observe(state: State, media: Media, phase: Phase, seconds: number) {
   observeHistogram(phases[phase] ??= histogram(buckets), buckets, seconds);
 }
 
-export function recordPublicationLatency(repo: BooksRepo, input: {
+export function recordPublicationLatency(repo: LatencyStore & Pick<BooksRepo, "readAcquisitionEventTime" | "claimAcquisitionLatency">, input: {
   media: Media; acquisitionId: number; queuedAt: string; completeAt?: string | null;
   publishingEvent: string; publicationEvent: string;
 }) {
@@ -151,7 +152,7 @@ export function recordPublicationLatency(repo: BooksRepo, input: {
   }
 }
 
-export function recordViewLatency(repo: BooksRepo, media: Media, ms: number) {
+export function recordViewLatency(repo: LatencyStore, media: Media, ms: number) {
   try {
     repo.transaction(() => {
       const state = repo.getJsonState<State>(key) ?? {};
@@ -170,7 +171,7 @@ export async function measureView<T>(operation: () => Promise<T>, report?: (ms: 
   return result;
 }
 
-export function acquisitionLatencyPrometheus(repo: BooksRepo) {
+export function acquisitionLatencyPrometheus(repo: Pick<BooksRepo, "getJsonState">) {
   const state = repo.getJsonState<State>(key) ?? {};
   const lines = [`# HELP ${metric} Successful acquisition and filesystem reconciliation durations.`, `# TYPE ${metric} histogram`];
   for (const media of mediaTypes) {

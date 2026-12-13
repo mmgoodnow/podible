@@ -1,13 +1,12 @@
+import { fileClaims, acceptCandidate } from "../media/acquisition";
 import path from "node:path";
-import { pauseIfUnneeded, resumeDownload } from "../media/transfer-controls";
 import { downloadDirectory, registerLibraryDownload } from "../media/transfer-manager";
 import { promises as fs } from "node:fs";
 import { randomUUID, createHash } from "node:crypto";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
 import { durableStep, type WorkerContext } from "../worker/context";
-import { publishWhenVerified, waitForTorrentCompletion } from "../worker/media-completion";
-import { effectPhaseReceipt } from "../runtime/execution-effects";
+import { publishWhenVerified, finishAttachedDownload } from "../worker/media-completion";
 import { recordPublicationLatency, recordViewLatency, savedCompletionTime } from "../media/acquisition-latency";
 import { assertMovieStorage, prepareMovieStorage } from "./storage";
 import { adoptContentFile } from "../media/content-store";
@@ -29,7 +28,7 @@ import { recoverMissingTorrentSource } from "../media/recovery-source";
 import { assessConfirmedNukeReplacement } from "../media/release-health";
 import { rememberSelectedCopies } from "../media/selected-copies";
 import { queueSelectedCrossSeeds } from "../media/cross-seed";
-import { resolveDownloadFile, sealCanonicalDownload } from "../media/canonical-download";
+import { resolveDownloadFile } from "../media/canonical-download";
 
 export const movieAcquisitionPayloadSchema = z.object({
   acquisitionId: z.number().int().positive(),
@@ -346,12 +345,10 @@ export async function acquireMovie(
       return "done";
     }
     const provisional = evaluateMovieQuality(policy, selection.facts);
-    if (
-      provisional.eligibility === "ineligible" ||
-      (current &&
-        provisional.eligibility === "eligible" &&
-        !improvesOrRepairs(selection.facts))
-    ) {
+    if (!acceptCandidate("release", {
+      eligibility: provisional.eligibility,
+      improvesOrRepairs: () => improvesOrRepairs(selection.facts),
+    })) {
       excluded.add(offer.key);
       emit(
         `${attempt}:reject`,
@@ -422,22 +419,13 @@ export async function acquireMovie(
     if (initial.lossRecoveryKeys?.includes(offer.key))
       await recoverMissingTorrentSource({ ctx, client: services.client, claim: control, sourceRoot, metadata, prefix });
     emit(`${attempt}:download`, "downloading", `Downloading ${offer.title}`);
-    const resume = () => resumeDownload(services.client, control);
-    const { complete, seen } = await waitForTorrentCompletion(ctx, prefix, {
-      ref, location, stallMs: services.timing?.stallMs,
+    const complete = await finishAttachedDownload(ctx, prefix, {
+      client: services.client, claim: control, contentRoot: roots.contentRoot, sourceRoot,
+      stallStep: "stall", stallMs: services.timing?.stallMs,
       pollMs: services.timing?.pollMs ?? Math.max(5000, settings.polling.rtorrentMs),
-      observe: () => { active(); return services.client.inspect(ref); },
-      onObservation: observed => {
-        active();
-        repo.observeDownload(downloadId, observed);
-        ctx.onAcquisitionChange?.();
-      },
-      resume,
-      resumeWhenStable: services.client.resumeWhenStable && resume,
     });
     if (!complete) {
       feedDownloadFailed = Boolean(manual?.feedOffers);
-      if (seen && !seen.seedOnly) await durableStep(ctx, `${prefix}:stall`, () => pauseIfUnneeded(services.client, { ...control, observed: seen }));
       excluded.add(offer.key);
       emit(
         `${attempt}:replacing`,
@@ -446,10 +434,6 @@ export async function acquireMovie(
       );
       continue;
     }
-    await durableStep(ctx, `${prefix}:seal-download`, async () => {
-      await sealCanonicalDownload(roots.contentRoot, sourceRoot, services.client, ref, active);
-      return { phases: effectPhaseReceipt() };
-    });
     emit(
       `${attempt}:verify`,
       "verifying",
@@ -507,8 +491,7 @@ export async function acquireMovie(
       });
       return result;
     });
-    const chosen = files.find((file) => file.index === inspected.fileIndex);
-    if (!chosen) {
+    if (!files.some(file => file.index === inspected.fileIndex)) {
       feedDownloadFailed = Boolean(manual?.feedOffers);
       excluded.add(offer.key);
       emit(
@@ -518,13 +501,14 @@ export async function acquireMovie(
       );
       continue;
     }
+    const item = { media: "movie", id: movie.id };
+    const chosen = fileClaims([item], files, file => file.index)(inspected.fileIndex!, [item]);
     const facts = factsFromMovieProbe(chosen.probe, inspected.facts);
     const assessed = evaluateMovieQuality(policy, facts);
-    if (
-      assessed.eligibility !== "eligible" ||
-      !improvesOrRepairs(facts) ||
-      ctx.repo.releaseHealth.isOfferBlocked({ key: offer.key, infoHash: metadata.infoHash })
-    ) {
+    if (!acceptCandidate("imported", {
+      eligibility: assessed.eligibility, improvesOrRepairs: () => improvesOrRepairs(facts),
+      blocked: ctx.repo.releaseHealth.isOfferBlocked({ key: offer.key, infoHash: metadata.infoHash }),
+    })) {
       if (assessed.eligibility !== "eligible")
         feedDownloadFailed = Boolean(manual?.feedOffers);
       excluded.add(offer.key);

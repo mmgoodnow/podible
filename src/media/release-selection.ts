@@ -1,3 +1,4 @@
+import { resolveReleaseIndexes } from "./acquisition";
 import { tool } from "@openai/agents";
 import { z } from "zod";
 import type { MovieOffer } from "../movies/offers";
@@ -13,11 +14,7 @@ Set matchingIndexes to all other known copies in the chosen group, including dis
 
 function knownIndexes(offers: readonly MovieOffer[], indexes: readonly number[]) {
   const parsed = indexesSchema.parse(indexes);
-  if (new Set(parsed).size !== parsed.length)
-    throw new Error("Release selection indexes must be unique");
-  if (parsed.some(index => !offers[index]))
-    throw new Error("Release selection references an unknown index");
-  return parsed;
+  return resolveReleaseIndexes(offers, parsed);
 }
 
 export function matchingSelectionOffers(offers: readonly MovieOffer[], selectedIndex: number | null,
@@ -29,8 +26,7 @@ export function matchingSelectionOffers(offers: readonly MovieOffer[], selectedI
   }
   knownIndexes(offers, [selectedIndex]);
   const seen = new Set([offers[selectedIndex]!.key]);
-  return indexes.flatMap(index => {
-    const offer = offers[index]!;
+  return indexes.flatMap(offer => {
     if (seen.has(offer.key)) return [];
     seen.add(offer.key);
     return [offer];
@@ -66,7 +62,7 @@ export function releaseDownloadVolumeFactor(offer: MovieOffer): number | null {
 }
 
 export function assessReleaseCrossSeedability(offers: readonly MovieOffer[], indexes: readonly number[]) {
-  const group = knownIndexes(offers, indexes).map(index => ({ index, offer: offers[index]! }));
+  const group = knownIndexes(offers, indexes).map((offer, i) => ({ index: indexes[i]!, offer }));
   const providers = group.map(({ offer }) => normalizedProviderName(offer.provider)).filter(Boolean);
   const sizes = group.flatMap(({ offer }) => Number.isSafeInteger(offer.sizeBytes) && offer.sizeBytes! >= 0 ? [offer.sizeBytes!] : []);
   const hashes = group.flatMap(({ offer }) => offer.infoHash && /^[a-f0-9]{40}$|^[a-f0-9]{64}$/i.test(offer.infoHash) ? [offer.infoHash.toLowerCase()] : []);

@@ -11,3 +11,30 @@ test("only the journal adapter knows Reflow storage tables", async () => {
   }
   expect(readers).toEqual(["worker/job-journal.ts"]);
 });
+
+test("engine decisions do not import format workflows or application storage", async () => {
+  for (const unit of ["acquisition", "library-item", "feed-identity", "download-lifecycle",
+    "transfer-controls", "transfer-manager", "file-inventory", "publication", "quality-decision"]) {
+    const file = "media/" + unit + ".ts";
+    const source = await Bun.file(path.join(src, file)).text();
+    const dependencies = [...source.matchAll(/(?:from\s+|import\s*\(\s*|import\s+)["']([^"']+)["']/g)]
+      .map(match => match[1]!)
+      .filter(name => /^\.\.\/(movies|tv|library|worker|repo)(?:[/.]|$)/.test(name));
+    expect({ file, dependencies }).toEqual({ file, dependencies: [] });
+  }
+});
+
+test("only inventory writes claims and only verified publication adapters can promote", async () => {
+  const claims: string[] = [], promotions: string[] = [];
+  for await (const file of new Bun.Glob("**/*.ts").scan(src)) {
+    const source = await Bun.file(path.join(src, file)).text();
+    if (/\b(?:insert(?:\s+or\s+\w+)?|replace)\s+into\s+["`\[]?(?:asset_files|managed_content_files)\b/i.test(source))
+      claims.push(file);
+    if (/\.(?:stagePublication|selectVersion|promotePublication)\s*\(/.test(source)) promotions.push(file);
+  }
+  expect(claims).toEqual(["media/file-inventory.ts"]);
+  expect(promotions.sort()).toEqual(["movies/publication.ts", "tv/publication.ts"]);
+  for (const file of promotions) expect(await Bun.file(path.join(src, file)).text()).toContain("publishToPlex(");
+  for (const file of ["library/importer.ts", "library/quality-state.ts"])
+    expect(await Bun.file(path.join(src, file)).text()).toContain("activateVerified(");
+});

@@ -1,3 +1,4 @@
+import { resolveReleaseIndexes } from "../media/acquisition";
 import { Agent, OpenAIProvider, Runner, tool } from "@openai/agents";
 import type { ModelProvider } from "@openai/agents-core";
 import { z } from "zod";
@@ -297,32 +298,16 @@ function parseSearchAgentSelections(output: SearchAgentOutput, ranked: ReturnTyp
     if (!Array.isArray(parts)) {
       throw new Error("Agent returned selection without parts");
     }
-    const selectedParts: TorznabResult[] = [];
-    const seen = new Set<number>();
-    for (const index of parts) {
-      if (!Number.isInteger(index) || index < 0 || index >= ranked.length) {
-        throw new Error("Agent selected invalid candidate index");
-      }
-      if (seen.has(index)) {
-        throw new Error("Agent selected the same candidate more than once");
-      }
-      seen.add(index);
-      selectedParts.push(ranked[index]!.result);
-    }
+    const claimed = new Set<number>();
+    const selectedParts = resolveReleaseIndexes(ranked, parts, claimed).map(candidate => candidate.result);
     if (selectedParts.length === 0) continue;
     let matchingCopies: TorznabResult[][] | undefined;
     if (selection.matchingIndexes !== undefined) {
       if (!Array.isArray(selection.matchingIndexes) || selection.matchingIndexes.length !== parts.length)
         throw new Error("Matching copy indexes must align with the ordered parts");
-      const claimed = new Set<number>();
       matchingCopies = selection.matchingIndexes.map(indexes => {
         if (!Array.isArray(indexes)) throw new Error("Invalid matching copy indexes");
-        return indexes.map(index => {
-          if (!Number.isInteger(index) || index < 0 || index >= ranked.length || seen.has(index) || claimed.has(index))
-            throw new Error("Agent selected invalid or repeated matching copy index");
-          claimed.add(index);
-          return ranked[index]!.result;
-        });
+        return resolveReleaseIndexes(ranked, indexes, claimed).map(candidate => candidate.result);
       });
     }
     const manifestation = selection?.manifestation ?? null;

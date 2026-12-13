@@ -1,9 +1,9 @@
+import { acceptCandidate } from "../media/acquisition";
 import { createHash, randomUUID } from "node:crypto";
-import { pauseIfUnneeded, recheckDownload, resumeDownload } from "../media/transfer-controls";
+import { recheckDownload, resumeDownload } from "../media/transfer-controls";
 import { downloadDirectory, registerLibraryDownload } from "../media/transfer-manager";
 import { matchesTorrent, DOWNLOAD_STALL_MS } from "../media/download-lifecycle";
-import { publishWhenVerified, waitForTorrentCompletion } from "../worker/media-completion";
-import { effectPhaseReceipt } from "../runtime/execution-effects";
+import { publishWhenVerified, finishAttachedDownload, waitForTorrentCompletion } from "../worker/media-completion";
 import { recordPublicationLatency, recordViewLatency, savedCompletionTime } from "../media/acquisition-latency";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -695,25 +695,15 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       if (snapshot.lossRecoveryHashes?.includes(metadata.infoHash))
         await recoverMissingTorrentSource({ ctx, client: services.client, claim: control, sourceRoot, metadata, prefix });
       emit(`${attempt}:downloading`, "downloading", `Downloading ${offer.title}`);
-      const { complete, seen } = await waitForTorrentCompletion(ctx, prefix, {
-        ref, location, stallMs: stallDeadlineMs, pollMs: services.timing?.pollMs,
-        observe: observeDownload,
-        onObservation: observed => {
-          repo.observeDownload(downloadId, observed);
-          ctx.onAcquisitionChange?.();
-        },
-        resume: shared ? undefined : resume,
-        resumeWhenStable: !shared && !promotion && services.client.resumeWhenStable ? resume : undefined,
+      const complete = await finishAttachedDownload(ctx, prefix, {
+        client: services.client, claim: control, contentRoot: roots.contentRoot, sourceRoot,
+        stallStep: "retain-stalled", stallMs: stallDeadlineMs, pollMs: services.timing?.pollMs,
+        shared, guardedResume: promotion ? resume : undefined,
       });
       if (!complete) {
-        if (!shared && seen && !seen.seedOnly) await durableStep(ctx, `${prefix}:retain-stalled`, () => pauseIfUnneeded(services.client, { ...control, observed: seen }));
         stalledPacks.push({ key: offer.key, hash: ref.nativeId });
         reject(offer.key, ref.nativeId); emit(`${attempt}:stalled`, "replacing", "Retained a stalled TV download and searching another release"); continue;
       }
-      await durableStep(ctx, `${prefix}:seal-download`, async () => {
-        await sealCanonicalDownload(roots.contentRoot, sourceRoot, services.client, ref, active);
-        return { phases: effectPhaseReceipt() };
-      });
       prepared = await tvSourceFiles(tvSourceSchema.parse({ ref, location, offerKey: offer.key, title: offer.title, provider: offer.provider, manifest: metadata }), services.client, settings.tv.managedRoot);
     }
     const source = snapshot.sourceReuse
@@ -767,7 +757,11 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     }
     const eligible = plan.files.filter((mapping) => {
       const file = files.find((candidate) => candidate.index === mapping.fileIndex);
-      return file && evaluateMovieQuality(policy, factsFromMovieProbe(file.probe, mapping.facts)).eligibility === "eligible";
+      return file && acceptCandidate("imported", {
+        eligibility: evaluateMovieQuality(policy, factsFromMovieProbe(file.probe, mapping.facts)).eligibility,
+        // Ordinary batches fill gaps; a season replacement must pass eligibleTvSeasonPlan above.
+        improvesOrRepairs: () => true,
+      });
     });
     if (!eligible.length) {
       active();

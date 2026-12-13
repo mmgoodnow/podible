@@ -1,3 +1,4 @@
+import { admitItem } from "../media/acquisition";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
@@ -93,7 +94,12 @@ function scope(ctx: TvFeedContext, target: TvTarget, demand: TvFeedDemand, packS
   const retention = ctx.repo.retention.get({ namespace: "tv-target", id: String(targetId) });
   if (retention?.desiredPresence === "evicted") return null;
   const active = new Map(ctx.repo.tv.activeEpisodes(targetId).map(row => [row.episode_id, row]));
-  const missing = demand.map(request => ({ requestId: request.requestId, episodeIds: request.episodeIds.filter(id => !active.has(id)) }));
+  const missing = demand.map(request => ({
+    requestId: request.requestId,
+    episodeIds: request.episodeIds.filter(id => admitItem({ media: "tv", id }, {
+      requested: true, available: active.has(id), allowReplacement: () => false,
+    })),
+  }));
   if (!packSeasons.length && !missing.some(request => request.episodeIds.length)) return null;
   const catalog = ctx.repo.tv.entry(target.entry_id);
   if (!catalog) throw new Error("TV target catalog entry is missing");

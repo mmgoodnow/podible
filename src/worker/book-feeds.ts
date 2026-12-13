@@ -11,7 +11,7 @@ import {
 } from "../library/feed-matcher";
 import type { TorznabResult } from "../library/torznab";
 import { durableStep, type WorkerContext } from "./context";
-import { bookAutomaticUpgradeAllowed } from "../library/quality-state";
+import { bookDemand } from "./book-demand";
 
 export type BookFeedContext = WorkerContext & {
   bookFeedMatcher?: BookFeedMatcher;
@@ -24,9 +24,7 @@ export function hasWantedBookMedia(repo: BooksRepo): boolean {
     .listAllBooks()
     .some(
       (book) =>
-        book.audioStatus !== "imported" || book.ebookStatus !== "imported" ||
-        (canReview && ["audio", "ebook"].some(media =>
-          bookAutomaticUpgradeAllowed(repo, book.id, media as MediaType))),
+        (["audio", "ebook"] as const).some(media => bookDemand(repo, book, media, canReview)),
     );
 }
 
@@ -36,12 +34,7 @@ export function bookFeedRevision(
   media: MediaType,
 ): string | null {
   const book = ctx.repo.getBook(bookId);
-  if (
-    !book ||
-    ((media === "audio" ? book.audioStatus : book.ebookStatus) === "imported" &&
-      (!bookAutomaticUpgradeAllowed(ctx.repo, bookId, media) ||
-        (!ctx.modelProvider && !ctx.getSettings().agents.apiKey.trim())))
-  )
+  if (!book || !bookDemand(ctx.repo, book, media, !!ctx.modelProvider || !!ctx.getSettings().agents.apiKey.trim()))
     return null;
   return createHash("sha256")
     .update(
@@ -126,9 +119,7 @@ export async function matchBookFeed(
   const targets = await durableStep(ctx, "book-rss:targets", () =>
     ctx.repo.listAllBooks().flatMap((book) =>
       [...media].flatMap((kind): BookFeedTarget[] =>
-        (kind === "audio" ? book.audioStatus : book.ebookStatus) === "imported" &&
-          (!bookAutomaticUpgradeAllowed(ctx.repo, book.id, kind) ||
-            (!ctx.modelProvider && !ctx.getSettings().agents.apiKey.trim()))
+        !bookDemand(ctx.repo, book, kind, !!ctx.modelProvider || !!ctx.getSettings().agents.apiKey.trim())
           ? []
           : [
               {

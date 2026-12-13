@@ -13,7 +13,7 @@ function transientMatcherFailure(error: unknown): boolean {
     error instanceof DOMException && (error.name === "AbortError" || error.name === "TimeoutError");
 }
 
-export async function matchWithRetry<T>(ctx: WorkerContext, name: string, match: () => Promise<T[]>): Promise<T[]> {
+export async function matchWithRetry<T>(ctx: Pick<WorkerContext, "execution">, name: string, match: () => Promise<T[]>): Promise<T[]> {
   for (let retry = 0; ; retry++) {
     const result = await durableStep<T[] | { retry: true }>(ctx, retry ? `${name}:retry:${retry}` : name, async () => {
       try {
@@ -35,7 +35,7 @@ export async function matchWithRetry<T>(ctx: WorkerContext, name: string, match:
 
 /** Legacy jobs have a separately enqueued reuse sibling and must replay their original steps. */
 export async function matchFeedItems<T, M extends FeedMatch>(
-  ctx: WorkerContext,
+  ctx: Pick<WorkerContext, "execution"> & { repo: Pick<WorkerContext["repo"], "createJob"> },
   input: {
     jobId: number;
     shareIdentity?: 1;

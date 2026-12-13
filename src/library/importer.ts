@@ -1,3 +1,4 @@
+import { fileClaims } from "../media/acquisition";
 import { activateVerified } from "../media/publication";
 import { physicalFileProof } from "../media/file-inventory";
 import { constants, promises as fs } from "node:fs";
@@ -8,7 +9,7 @@ import { getDurationSeconds } from "../media/probe-cache";
 import { normalizeAudioExt } from "../media/metadata";
 import { computeEpubWordCount } from "./chapter-analysis";
 import { inferLanguageFromReleaseTitles } from "./language";
-import { adoptBookContent, bookViewDirectory, reconcileBookView, prepareBookStorage } from "./book-storage";
+import { type BookStorageRepo, adoptBookContent, bookViewDirectory, reconcileBookView, prepareBookStorage } from "./book-storage";
 import { readCanonicalDownload, resolveDownloadFile } from "../media/canonical-download";
 import { queueBookSelectedCopies } from "./service";
 
@@ -201,7 +202,8 @@ function chooseFilesForMedia(
  * Source bytes are never moved; view failure can be retried after DB publication.
  */
 export async function importReleaseFromPath(
-  repo: BooksRepo,
+  repo: BookStorageRepo & Parameters<typeof queueBookSelectedCopies>[0] &
+    Pick<BooksRepo, "findAssetByImportKey" | "addManifestation" | "addAsset" | "updateBookMetadata">,
   release: ReleaseRow,
   basePath: string,
   libraryRoot: string,
@@ -227,6 +229,9 @@ export async function importReleaseFromPath(
   const candidateFiles = selectDiscoveredFiles(discovered, options.selectedPaths, selectionRoot);
   const selected = chooseFilesForMedia(release.media_type, candidateFiles);
 
+  const item = { media: release.media_type, id: book.id };
+  const claim = fileClaims([item], discovered, file => file.sourcePath, { multipart: true });
+  const claimed = selected.files.map(file => claim(file.sourcePath, [item]));
   const linkedFiles: string[] = [];
 
   let cursor = 0;
@@ -242,7 +247,7 @@ export async function importReleaseFromPath(
     title?: string | null;
   }> = [];
 
-  for (const [index, file] of selected.files.entries()) {
+  for (const [index, file] of claimed.entries()) {
     const identity = createHash("sha256").update(JSON.stringify([
       release.id, index, file.sourcePath, file.size, file.mtimeMs
     ])).digest("hex");

@@ -51,7 +51,19 @@ const configuredClient = async (settings: AppSettings, scope: CrossSeedScope) =>
 const configuration = (settings: AppSettings, scope: CrossSeedScope) => createHash("sha256")
   .update(JSON.stringify([root(settings, scope), settings.prowlarr, settings.torznab])).digest("hex");
 
-export function assertCrossSeedDemand(repo: BooksRepo, scope: CrossSeedScope) {
+type ReuseDemand = Pick<BooksRepo, "getBookRow"> & {
+  movies: Pick<BooksRepo["movies"], "target">;
+  tv: Pick<BooksRepo["tv"], "target">;
+  retention: Pick<BooksRepo["retention"], "get">;
+};
+type ReuseOffers = Pick<BooksRepo, "getJsonState"> & {
+  releaseInbox: Pick<BooksRepo["releaseInbox"], "entries">;
+};
+export type ReuseQueue = ReuseDemand & ReuseOffers & Pick<BooksRepo, "transaction" | "createJob" | "setJsonState"> & {
+  crossSeed: Pick<BooksRepo["crossSeed"], "contentRevision" | "receipt">;
+};
+
+export function assertCrossSeedDemand(repo: ReuseDemand, scope: CrossSeedScope) {
   if (isBookCrossSeedScope(scope)) {
     if (!repo.getBookRow(scope.targetId)) throw new Error("Reuse book is missing");
     return;
@@ -61,7 +73,7 @@ export function assertCrossSeedDemand(repo: BooksRepo, scope: CrossSeedScope) {
   if (!target || intent?.desiredPresence === "evicted") throw new Error("Reuse target is missing or intentionally evicted");
 }
 
-export function crossSeedOffer(repo: BooksRepo, command: Pick<CrossSeedCommand, "scope" | "releaseId" | "selectionCopyId">) {
+export function crossSeedOffer(repo: ReuseOffers, command: Pick<CrossSeedCommand, "scope" | "releaseId" | "selectionCopyId">) {
   if (command.selectionCopyId) return selectedCopyOffer(repo, command.scope, command.selectionCopyId);
   if (!command.releaseId) throw new Error("Missing reuse candidate");
   const entry = repo.releaseInbox.entries([command.releaseId])[0];
@@ -69,7 +81,7 @@ export function crossSeedOffer(repo: BooksRepo, command: Pick<CrossSeedCommand, 
   return releaseOfferFromResult(entry.result);
 }
 
-export function queueCrossSeed(repo: BooksRepo, raw: z.input<typeof crossSeedCommandSchema>, origin?: CrossSeedOrigin) {
+export function queueCrossSeed(repo: ReuseQueue, raw: z.input<typeof crossSeedCommandSchema>, origin?: CrossSeedOrigin) {
   const command = crossSeedCommandSchema.parse(raw), commandHash = crossSeedCommandHash(command);
   return repo.transaction(() => {
     const previous = repo.crossSeed.receipt(command.operationId);
@@ -96,7 +108,7 @@ export function queueCrossSeed(repo: BooksRepo, raw: z.input<typeof crossSeedCom
 }
 
 /** Called after canonical import, before Plex verification; each copy is independently recoverable. */
-export function queueSelectedCrossSeeds(repo: BooksRepo, scope: CrossSeedScope, acquisitionId: number, selectedKey: string) {
+export function queueSelectedCrossSeeds(repo: ReuseQueue, scope: CrossSeedScope, acquisitionId: number, selectedKey: string) {
   return repo.transaction(() => {
     const revision = repo.crossSeed.contentRevision(scope);
     return selectedCopies(repo, scope, acquisitionId, selectedKey).map(copy => {

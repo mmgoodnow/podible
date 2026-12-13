@@ -40,10 +40,11 @@ torrents. Cross-seeding is another use of those files, not a separate library.
 
 ## Who decides what?
 
-This is the design we're moving toward. So far, movies and books share feed
-matching, and all formats share torrent retrieval, registration, observation
-and routine transfer controls. The full request-to-library process still runs separately
-for books, movies and TV.
+The shared engine owns decisions and side effects that need the same rules.
+The workers still tell different stories: books can arrive in ordered parts,
+TV can fill several episodes at once, and a movie can have a separate 4K
+copy. Keeping those workflows readable also means an update doesn't have
+to throw away a job that's halfway through.
 
 **Media types answer questions. The engine acts on the answers.** For a
 season pack, TV describes which episodes it covers and maps files to episodes.
@@ -75,14 +76,17 @@ we can't get this model by renaming every old field.
 Give each operation one owner, move callers over and prohibit the old path.
 We'll keep one app and one library, without asking anyone to reimport files.
 
-### 1. Recognize a release once · In progress
+### 1. Recognize a release once · Implemented for feed batches
 
 Podible used to ask what a release was twice: once to decide whether to
 download it, and again to see whether it could seed files we already have
 on another tracker. That's cross-seeding. We can share the answer without
 confusing "same movie" with "same files."
 
-Movies, audiobooks and ebooks now share that answer within each feed batch.
+Movies, TV, audiobooks and ebooks now share that answer within each feed batch.
+[TV](../src/tv/feed.ts) separates “this is the right show” from “this covers
+the episodes we want.” A match for reuse alone cannot start a download.
+If the show metadata changes, the reuse worker asks again.
 In a simulated catalog, we got the same 250 matches with 40% fewer comparisons.
 We haven't measured production savings yet.
 
@@ -118,8 +122,9 @@ never have checked it, but it can still be a cross-seeding opportunity.
 
 **How we'll know:** Compare AI calls and cost per 1,000 releases, then replay
 past releases to check that we still find the downloads and cross-seeds we
-previously found. Before including TV, test shows with multiple names, remakes
-and conflicting season numbers. Identifying the show doesn't identify the episode.
+previously found. The [TV fixture tests](../test/unit/tv-agents.test.ts) exercise
+the routing contract without paying for live model calls. They don't establish
+live recall. Identifying the show doesn't identify the episode.
 
 ### 2. Give transfers one owner · Implemented for normal workflows
 
@@ -167,62 +172,74 @@ movies, TV and cross-seeding. It classifies HTTP failures and reads the
 provider's retry delay. The webhook path still refuses redirects. These
 limits don't apply to the media download itself.
 
-**Next:** Test upgrades across worker versions before we change the order
-of the steps below. The transfer changes keep existing saved step names.
+### 3. Make updates safe during a download · Tested across worker versions
 
-### 3. Make updates safe during a download · Planned
+What if the torrent client accepts a movie just as Podible restarts? The
+worker must find the existing download instead of starting a second one.
+[The upgrade test](../scripts/check-worker-upgrade.ts) starts the pinned
+pre-change worker with the current dependency install. It kills the process
+after the client accepts the add but before the receipt, after the saved
+download step, and during publication. The new worker resumes the same
+database each time. This is a movie upgrade with local test services, not
+a replay of every historical job or a production crash test.
 
-Suppose the torrent client accepts a download and Podible restarts before
-it records the answer. Podible should check what actually happened before
-trying again. We'll test this before changing the order of the download steps.
+Only [the journal adapter](../src/worker/job-journal.ts) knows the names of
+Reflow's internal tables. The [retry tests](../test/unit/media-completion.test.ts)
+also cover a subtle failure: recording “Plex isn't ready yet” as the last
+completed check made a retry repeat that answer forever. A final failure now
+leaves a check to rerun, even for old movie jobs with that saved answer.
 
-**Where to look:** Reflow is the library that remembers how far a job got.
-In [`JournalCommands`](../src/worker/job-journal.ts), Podible edits Reflow's
-records directly to retry or cancel jobs. That makes a change to how Reflow
-stores progress a potential breaking change for Podible.
+### 4. Share acquisition and publication · Implemented in the working paths
 
-**How we'll know:** Interrupt the old version at that exact moment, start the
-new version and see one download that finishes without manual intervention.
-Repeat while a replacement is being added to Plex.
+Follow a season pack through the code:
 
-### 4. Move the acquisition lifecycle into the engine · Planned
+1. [Admit an item](../src/media/acquisition.ts). At feed intake, skip work
+   nobody wants and don't replace an available copy without permission.
+   TV ordinarily wants the missing episodes. Replacing a whole season
+   requires a separate check of the complete season and existing quality.
+2. Resolve release choices against the actual offers, including follow-up
+   searches. Extra copies are possibilities for seeding, not proof. An
+   unknown quality can justify inspection but not publication.
+3. [Attach and observe](../src/worker/media-completion.ts). After registration,
+   movies and TV use the same observation, stall handling and file sealing
+   steps. Books use the same observer with their own download bindings.
+   Losing demand for one episode can't stop somebody else's pack.
+4. Claim only files we actually saw and items we asked for. A combined
+   episode file can cover two episodes, but two files can't both claim the
+   same episode. By contrast, a multipart audiobook can use several files
+   for one item. The format supplies that distinction.
+5. [Publish](../src/media/publication.ts). Prepare the new paths alongside the
+   old ones, verify them in Plex, then promote the new version. A season
+   replacement also rechecks the episode roster and request under the
+   revision guard. Only then reconcile obsolete links. Books use the same
+   activation gate with [ordered parts and file checks](../src/library/quality-state.ts)
+   instead of Plex. Failure doesn't authorize deletion of the old bytes.
 
-Replace separate book, movie and TV workflows one decision at a time. Start
-with deciding if an item needs work, then selecting a release, attaching a
-transfer, claiming files and publishing. Run old and new decisions side by
-side on recorded examples, but let only one path take real actions.
+The [decision comparisons](../test/unit/media-acquisition.test.ts) cover the
+old feed and movie quality rules without performing an extra download.
+[TV acquisition](../test/integration/tv-acquisition.test.ts) and
+[retirement tests](../test/integration/tv-pack-retirement-nomination.test.ts)
+cover delayed verification, restarts and failed replacements.
 
-First downloads, upgrades and repairs should use the same checks for which
-files arrived and when they're ready to use. Books still need the right
-edition, TV needs the right episodes and Plex needs to see the right files.
+### 5. One file inventory and enforced boundaries · Implemented
 
-**Where to look:** In [TV publishing](../src/tv/publication.ts), follow
-`stagePublication`, `library.verify` and `promote`. In plain English: prepare
-the replacement, check that Plex sees it, then make it the active copy.
-That's the sequence we want to share. What counts as a successful check
-still depends on the format.
+[The inventory](../src/media/file-inventory.ts) writes file claims in the
+same SQLite transaction as the version or book asset. It reads those same
+records for reuse and checks book paths, source paths and original identities
+during retirement. A book and a video don't need identical database rows.
+No backfill, library move or second database is required. Retiring a torrent
+still requires independent checks for other users of the files and seed time.
 
-**How we'll know:** Force a replacement to fail its final check. The old copy
-should still play and seed. A successful replacement still has to respect the
-old torrent's seeding commitments.
-
-### 5. Share one file inventory and keep the boundaries · Throughout the project
-
-Imports, upgrades, cross-seeding and retirement must consult the same file
-inventory. Replacing an episode in Plex doesn't mean its old file is free
-to delete. Only retire it after checking all uses and seeding commitments.
-
-Add automated checks that catch a format bypassing the shared rules. Give
-each part of Podible access only to the data it needs to change.
-
-**Where to look:** [`BooksRepo`](../src/repo.ts) started as the place to
-read and write book data. It now also handles movies, TV and torrents.
-Renaming it wouldn't change what it can do. A feed matcher should be able
-to look up titles without also getting the power to change the library.
-
-**How we'll know:** The next time we change what counts as a stall, we change
-one rule and test it across every format. If we added music, we'd need to
-teach Podible about albums and tracks, not how to download a torrent again.
+[Boundary tests](../test/unit/media-boundaries.test.ts) flag direct file
+inserts outside inventory, screen promotion outside publication adapters,
+and format imports in engine code. View rendering, matching, quality checks
+and reuse queues get smaller interfaces, not the whole application's write
+API. The worker still composes these operations over one database.
+[File tests](../test/unit/media-publication.test.ts) inject a mapping failure;
+[movie requests](../test/integration/movie-dual-write.test.ts),
+[TV requests](../test/integration/tv-native.test.ts) and
+[feed dispatch](../test/integration/indexer-feeds.test.ts) also test rollback
+when a later write fails.
 
 ## How we'll judge the project
 
@@ -252,9 +269,9 @@ effects; a completed step alone cannot prove that the effect still exists.
 
 ### Implementation and exit tests
 
-First increment: [feed identity handoff](indexer-feeds.md#shared-identity-before-dispatch).
+Implementation: [feed identity handoff](indexer-feeds.md#shared-identity-before-dispatch).
 This shares work inside one intake batch, not a permanent cache across searches.
-Next gate: measure model calls per 1,000 releases and compare historical
+Production follow-up: measure model calls per 1,000 releases and compare historical
 acquisitions and successful registrations against replay before widening scope.
 
 1. **Identify once per feed batch.** Start with movies, audiobooks and ebooks.

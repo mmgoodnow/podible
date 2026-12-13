@@ -1,3 +1,4 @@
+import { admitItem } from "../media/acquisition";
 import { createHash } from "node:crypto";
 import { feedBatch } from "../media/feed-identity";
 import { matchFeedItems } from "../worker/feed-matching";
@@ -30,14 +31,16 @@ export async function matchMovieFeed(
     ...movieOfferFromResult(entry.result as SearchResult<"movie">),
     inboxId: entry.id,
   }));
+  const demand = (row: { id: number; movie_id: number; active_version_id: number | null }) =>
+    admitItem({ media: "movie", id: row.movie_id }, {
+      requested: ctx.repo.movies.activeRequestCount(row.id) > 0,
+      evicted: ctx.repo.retention.get({ namespace: "movie-target", id: String(row.id) })?.desiredPresence === "evicted",
+      available: row.active_version_id !== null, allowReplacement: () => true,
+    });
   const targets = await durableStep(ctx, "rss:targets", () =>
     ctx.repo.movies
       .targets()
-      .filter(
-        (target) =>
-          ctx.repo.movies.activeRequestCount(target.id) > 0 &&
-          ctx.repo.retention.get({ namespace: "movie-target", id: String(target.id) })?.desiredPresence !== "evicted",
-      )
+      .filter(demand)
       .map((target) => ({
         targetId: target.id,
         movie: ctx.repo.movies.movie(target.movie_id)!,
@@ -55,12 +58,7 @@ export async function matchMovieFeed(
       ctx.execution?.assertActive();
       const target = ctx.repo.movies.target(targetId);
       const nuke = ctx.repo.releaseHealth.currentMovieNuke(targetId);
-      if (
-        !target ||
-        !ctx.repo.movies.activeRequestCount(targetId) ||
-        ctx.repo.retention.get({ namespace: "movie-target", id: String(targetId) })?.desiredPresence === "evicted"
-      )
-        continue;
+      if (!target || !demand(target)) continue;
       const unfinished = ctx.repo.movies
         .acquisitions(targetId)
         .some(
@@ -101,10 +99,10 @@ export async function matchMovieFeed(
           ctx.execution?.assertActive();
           const current = ctx.repo.movies.target(targetId);
           const currentNuke = ctx.repo.releaseHealth.currentMovieNuke(targetId);
-          if (ctx.repo.retention.get({ namespace: "movie-target", id: String(targetId) })?.desiredPresence === "evicted") return;
-          if (!ctx.repo.movies.activeRequestCount(targetId)) return;
+          if (!current) return;
+          const admitted = demand(current);
+          if (!admitted) return;
           if (
-            !current ||
             revision(current.policy_json, current.revision, currentNuke?.evidence.source.id) !== targetRevision
           )
             throw new Error(
@@ -115,7 +113,7 @@ export async function matchMovieFeed(
           const queued = queueMovieAcquisition(
             ctx.repo,
             targetId,
-            current.active_version_id && !currentNuke ? "upgrade" : "recovery",
+            admitted.purpose === "replacement" && !currentNuke ? "upgrade" : "recovery",
             undefined,
             stillUnseen.map((index) => offers[index]),
           );

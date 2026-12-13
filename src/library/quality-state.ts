@@ -1,3 +1,4 @@
+import { acceptCandidate } from "../media/acquisition";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { activateVerified } from "../media/publication";
@@ -106,7 +107,7 @@ export function currentBookQualityBaseline(repo: BookQualityStore, bookId: numbe
   return manifestation ? { id: manifestation.id, fingerprint: fingerprint(repo, manifestation), facts: factsFor(repo, manifestation) } : null;
 }
 
-export function bookAutomaticUpgradeAllowed(repo: BookQualityStore, bookId: number, media: MediaType): boolean {
+export function bookAutomaticUpgradeAllowed(repo: Pick<BookQualityStore, "getJsonState">, bookId: number, media: MediaType): boolean {
   return repo.getJsonState(bookManualSelectionKey(bookId, media)) === null;
 }
 
@@ -174,7 +175,7 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
     media: intent.media, editionPreference: settings.agents.editionPreference, phase: "imported",
     current: baseline.facts, candidate: factsFor(repo, candidate),
   }, modelProvider);
-  if (!assessment || !assessBookQuality(assessment).upgrade) return retain(assessment?.reason ?? "No quality reviewer available", assessment);
+  if (!assessment || !acceptCandidate("imported", { eligibility: "eligible", improvesOrRepairs: () => assessBookQuality(assessment).upgrade })) return retain(assessment?.reason ?? "No quality reviewer available", assessment);
   return activateVerified({
     assertActive,
     verify: async () => await physicalProof() === proof,

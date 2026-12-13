@@ -149,7 +149,7 @@ function retainBookSelectedCopies(repo: BooksRepo, release: ReleaseRow, evidence
 }
 
 /** Imported data may predate newly retained search evidence; import replay must reconsider it too. */
-export function queueBookSelectedCopies(repo: BooksRepo, release: ReleaseRow) {
+export function queueBookSelectedCopies(repo: Parameters<typeof queueSelectedCrossSeeds>[0], release: ReleaseRow) {
   return repo.transaction(() => {
     const keys = z.array(z.string().min(1)).parse(repo.getJsonState(bookSelectionKey(release.id)) ?? []);
     return keys.flatMap(key => queueSelectedCrossSeeds(repo,

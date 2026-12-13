@@ -1,3 +1,5 @@
+import { bookDemand } from "./book-demand";
+import { acceptCandidate } from "../media/acquisition";
 import { selectSearchCandidates } from "../library/agents";
 import { runSnatchGroup } from "../library/service";
 import { currentBookQualityBaseline, bookAutomaticUpgradeAllowed, validateBookRepair } from "../library/quality-state";
@@ -43,12 +45,10 @@ function currentFeedCandidates(ctx: WorkerContext, ids: number[], media: MediaTy
   return entries.map((entry) => ({ id: entry.id, result: entry.result as TorznabResult }));
 }
 
-function mediaReady(ctx: WorkerContext, bookId: number, media: MediaType, considerUpgrade = false): boolean {
-  const current = ctx.repo.getBook(bookId);
-  if (!current) return true;
-  const ready = (media === "audio" ? current.audioStatus : current.ebookStatus) === "imported";
-  return ready && (!considerUpgrade || !bookAutomaticUpgradeAllowed(ctx.repo, bookId, media) ||
-    (!ctx.modelProvider && !ctx.getSettings().agents.apiKey.trim()));
+function feedNeedsBook(ctx: WorkerContext, bookId: number, media: MediaType, considerUpgrade = false) {
+  const book = ctx.repo.getBook(bookId);
+  return !!book && !!bookDemand(ctx.repo, book, media, considerUpgrade &&
+    (!!ctx.modelProvider || !!ctx.getSettings().agents.apiKey.trim()));
 }
 
 function selectionNote(media: MediaType, decision: { mode: string; trigger: string; confidence: number; reason: string }): string {
@@ -92,7 +92,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow): Promis
       };
 
       const feedEligible = payload.feedCandidateIds
-        ? await durableStep(ctx, `${media}:feed-eligibility`, () => !mediaReady(ctx, book.id, media, payload.considerUpgrade))
+        ? await durableStep(ctx, `${media}:feed-eligibility`, () => feedNeedsBook(ctx, book.id, media, payload.considerUpgrade))
         : true;
       if (!feedEligible) return result;
       const repair = payload.repairReviewJobId === undefined ? null :
@@ -160,7 +160,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow): Promis
       try {
         for (const [selectionIndex, selection] of decision.selections.entries()) {
           const groupEligible = payload.feedCandidateIds
-            ? await durableStep(ctx, `${media}:feed-group:${selectionIndex}:eligibility`, () => !mediaReady(ctx, book.id, media, payload.considerUpgrade))
+            ? await durableStep(ctx, `${media}:feed-group:${selectionIndex}:eligibility`, () => feedNeedsBook(ctx, book.id, media, payload.considerUpgrade))
             : true;
           if (!groupEligible) return result;
           // Resolve server-owned IDs again after agent work/replay: feed polling may
@@ -190,7 +190,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow): Promis
                 title: part.title, provider: part.provider, sizeBytes: part.sizeBytes,
               })) },
             }, ctx.modelProvider));
-            if (!assessment || !assessBookQuality(assessment).upgrade) {
+            if (!assessment || !acceptCandidate("release", { eligibility: "eligible", improvesOrRepairs: () => assessBookQuality(assessment).upgrade })) {
               result.noResultReason = assessment?.reason ?? "No book quality reviewer configured";
               continue;
             }

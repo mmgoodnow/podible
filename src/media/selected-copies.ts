@@ -31,7 +31,7 @@ export function selectedCopyId(value: string): string {
 }
 
 /** Server-owned search evidence, captured before downloading, independent of RSS retention. */
-export function rememberSelectedCopies(repo: BooksRepo, scope: CrossSeedScope, acquisitionId: number,
+export function rememberSelectedCopies(repo: Pick<BooksRepo, "getRelease" | "transaction" | "getJsonState" | "setJsonState">, scope: CrossSeedScope, acquisitionId: number,
   selected: ReleaseOffer, alternatives: ReleaseOffer[] = []) {
   crossSeedScopeSchema.parse(scope);
   z.number().int().positive().parse(acquisitionId);
@@ -58,14 +58,14 @@ export function rememberSelectedCopies(repo: BooksRepo, scope: CrossSeedScope, a
   });
 }
 
-export function selectedCopyOffer(repo: BooksRepo, scope: CrossSeedScope, id: string): ReleaseOffer {
+export function selectedCopyOffer(repo: Pick<BooksRepo, "getJsonState">, scope: CrossSeedScope, id: string): ReleaseOffer {
   const copy = copySchema.parse(repo.getJsonState(copyKey(id)));
   if (copy.scope.media !== scope.media || copy.scope.targetId !== scope.targetId)
     throw new Error("Selected copy belongs to another target");
   return copy.offer;
 }
 
-export function selectedCopies(repo: BooksRepo, scope: CrossSeedScope, acquisitionId: number, selectedKey: string) {
+export function selectedCopies(repo: Pick<BooksRepo, "getJsonState">, scope: CrossSeedScope, acquisitionId: number, selectedKey: string) {
   const raw = repo.getJsonState<unknown>(groupKey(scope, acquisitionId, selectedKey));
   // A retained pack may be imported by several acquisitions; search evidence belongs to its source too.
   const ids = z.array(z.string().uuid()).parse(repo.getJsonState(sourceKey(scope, selectedKey)) ?? []);
