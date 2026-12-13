@@ -2,7 +2,7 @@ import { pauseIfUnneeded, resumeDownload, type DownloadClaim } from "../media/tr
 import { sealCanonicalDownload } from "../media/canonical-download";
 import type { TorrentClient } from "../media/torrent-client";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
-import { advanceDownloadProgress, downloadComplete, downloadDeadline, DOWNLOAD_STALL_MS, matchesTorrent,
+import { advanceDownloadProgress, downloadComplete, downloadDeadline, DOWNLOAD_STALL_MS, assertDownloadObservation, downloadRecovery,
   type DownloadProgress } from "../media/download-lifecycle";
 import { durableStep, type WorkerContext } from "./context";
 import { effectPhase, effectPhaseReceipt } from "../runtime/execution-effects";
@@ -34,28 +34,28 @@ export async function waitForTorrentCompletion(ctx: Pick<WorkerContext, "executi
     const slot = `${name}:completion:${index}`;
     const poll = watch.initial ? `${name}:observe:${index - 1}` : `${name}:poll:${index}`;
     const inspect = events ? `${slot}:inspect` : poll;
+    const clear = () => { if (events) execution.clearCompletion!(slot); };
     const raw = !events && index === 0 && watch.initial ? watch.initial : await durableStep(ctx, inspect, async () => {
       execution?.assertActive();
       if (events) execution.armCompletion!(slot, "torrent:" + watch.ref.nativeId.toLowerCase());
-      const snapshot = await watch.observe();
-      execution?.assertActive();
-      if (!snapshot) return null;
-      if (!matchesTorrent(snapshot, watch.ref, watch.location))
-        throw new Error("Torrent observation changed identity or layout");
-      // Fail the inspection itself so a retry reads the client again.
-      if (snapshot.errorKind === "storage" && !snapshot.integrityError)
-        throw new Error("Torrent client reported a storage error; download retained");
-      watch.onObservation?.(snapshot);
-      return snapshot;
+      try {
+        const snapshot = await watch.observe();
+        execution?.assertActive();
+        if (!snapshot) return null;
+        // Validate inside the step so a retry reads the client again.
+        assertDownloadObservation(snapshot, watch.ref, watch.location);
+        watch.onObservation?.(snapshot);
+        return snapshot;
+      } catch (error) {
+        clear();
+        throw error;
+      }
     });
     const legacy = !events && raw ? watch.legacyPoll?.(raw) : undefined;
     const seen = legacy?.seen ?? raw;
-    const clear = () => { if (events) execution.clearCompletion!(slot); };
     if (!seen) { clear(); return { complete: false, seen }; }
-    if (!matchesTorrent(seen, watch.ref, watch.location)) {
-      clear();
-      throw new Error("Torrent observation changed identity or layout");
-    }
+    // Initial pack observations and replayed results bypass the inspection callback.
+    assertDownloadObservation(seen, watch.ref, watch.location);
     const complete = downloadComplete(seen) && (!watch.isComplete || watch.isComplete(seen));
     if (complete || seen.seedOnly || seen.integrityError || legacy?.action === "recover") {
       clear();
@@ -177,7 +177,7 @@ export async function finishAttachedDownload(
     resumeWhenStable: !input.guardedResume && client.resumeWhenStable ? resume : undefined,
   });
   if (!complete) {
-    if (!shared && seen && !seen.seedOnly)
+    if (seen && downloadRecovery(seen, { attachment: shared ? "shared" : "exclusive" }) === "check-pause-and-replace")
       await durableStep(ctx, `${prefix}:${input.stallStep}`, () => pauseIfUnneeded(client, { ...claim, observed: seen }));
     return false;
   }

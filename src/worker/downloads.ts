@@ -1,7 +1,7 @@
 import { bookJobs } from "../media/formats";
 import { receiveDownload } from "../media/acquisition-engine";
 import { bookDownloadClient, legacyBookSnapshot } from "../media/book-torrents";
-import { downloadRemainingBytes, downloadPollDecision } from "../media/download-lifecycle";
+import { downloadRemainingBytes, downloadPollDecision, downloadRecovery } from "../media/download-lifecycle";
 import { waitForTorrentCompletion } from "./media-completion";
 import type { TorrentSnapshot } from "../media/torrent-client";
 import type { JobRow, MediaType } from "../app-types";
@@ -92,12 +92,15 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow): Promi
       });
       if (!state) throw new Error("Missing book download observation");
       if (!complete) {
-        const action = payload.audioEditionRequestId === undefined ? "queuing forced reacquire" : "requested edition retained";
+        const recovery = downloadRecovery(state, {
+          attachment: "observe", exactEdition: payload.audioEditionRequestId !== undefined,
+        });
+        const action = recovery === "replace" ? "queuing forced reacquire" : "requested edition retained";
         const error = `Torrent stopped making progress; ${action}; state=${state.state}; leftBytes=${downloadRemainingBytes(state)}`;
         await durableStep(ctx, "download:recover", () =>
           ctx.repo.transaction(() => {
             ctx.repo.setReleaseStatus(release.id, "failed", error);
-            if (payload.audioEditionRequestId !== undefined) {
+            if (recovery === "retain") {
               // A generic recovery search could fetch a different performance or replace current audio.
               ctx.repo.markJobCancelled(job.id, "Requested audiobook edition download failed");
               return;

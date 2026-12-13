@@ -4,6 +4,7 @@ import { z } from "zod";
 import { SQLiteStorage } from "reflow-ts/sqlite-bun";
 import type { BooksRepo } from "../repo";
 import type { TorrentClient, TorrentSnapshot } from "../media/torrent-client";
+import { downloadComplete, matchesTorrent } from "../media/download-lifecycle";
 import { inspectMetainfo } from "../media/metainfo";
 import { readCanonicalDownload, resolveDownloadMembers } from "../media/canonical-download";
 
@@ -136,9 +137,7 @@ export async function reusableTvSources(repo: BooksRepo, targetId: number, acqui
 
 export function completeTvSource(source: TvSource, observation: TorrentSnapshot) {
   const safeHealth = observation.errorKind === "tracker" || (observation.errorKind == null && observation.message === null);
-  return observation.ref.clientId === source.ref.clientId && observation.ref.nativeId === source.ref.nativeId &&
-    observation.location.rootId === source.location.rootId && observation.location.relativePath === source.location.relativePath &&
-    observation.complete && observation.state !== "checking" && safeHealth &&
+  return matchesTorrent(observation, source.ref, source.location) && downloadComplete(observation) && safeHealth &&
     observation.bytesDone === source.manifest.size && observation.sizeBytes === source.manifest.size;
 }
 

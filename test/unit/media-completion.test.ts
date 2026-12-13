@@ -82,6 +82,11 @@ for (const mode of ["event", "poll", "shared"] as const) {
     expect(run.delays).toEqual([10_000, 10_000]);
     expect(run.armed()).toBe(false);
   });
+  test(`${mode}: storage errors retain the download and disarm the listener`, async () => {
+    const run = simulate([{ complete: true, errorKind: "storage" }], []);
+    await expect(run.result).rejects.toThrow("storage error");
+    expect(run.armed()).toBe(false);
+  });
   test(`${mode}: outages defer recovery and allow reconnection before another stall`, async () => {
     const run = simulate([{}, {}, {}, {}, { complete: true, bytesDone: 100 }], [false, false, true]);
     expect((await run.result).complete).toBe(true);

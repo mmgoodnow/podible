@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { advanceDownloadProgress, downloadComplete, downloadPollDecision, downloadRemainingBytes } from "../../src/media/download-lifecycle";
+import { advanceDownloadProgress, downloadRecovery, downloadComplete, downloadPollDecision, downloadRemainingBytes } from "../../src/media/download-lifecycle";
 import type { TorrentSnapshot } from "../../src/media/torrent-client";
 
 const snapshot = (patch: Partial<TorrentSnapshot> = {}): TorrentSnapshot => ({
@@ -23,4 +23,15 @@ test("the progress clock protects active transfers, rechecking and unknown telem
   for (const patch of [{}, { bytesDone: null }, { bytesDone: 5 }, { state: "checking" }] as Partial<TorrentSnapshot>[])
     expect(advanceDownloadProgress(snapshot(patch), previous).progressedAt).toBe(Date.parse(snapshot().observedAt));
   expect(() => advanceDownloadProgress(snapshot({ observedAt: "invalid" }), previous)).toThrow("observation time");
+});
+
+test("a recovery search never authorizes stopping another owner's transfer", () => {
+  const exclusive = { attachment: "exclusive" } as const;
+  expect(downloadRecovery(snapshot(), exclusive)).toBe("check-pause-and-replace");
+  expect(downloadRecovery(null, exclusive)).toBe("replace");
+  expect(downloadRecovery(snapshot({ seedOnly: true }), exclusive)).toBe("replace");
+  for (const attachment of ["shared", "observe", "exclusive"] as const) {
+    expect(downloadRecovery(snapshot(), { attachment, exactEdition: true })).toBe("retain");
+    if (attachment !== "exclusive") expect(downloadRecovery(snapshot(), { attachment })).toBe("replace");
+  }
 });

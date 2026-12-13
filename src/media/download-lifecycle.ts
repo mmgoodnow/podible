@@ -8,8 +8,26 @@ export function matchesTorrent(snapshot: TorrentSnapshot, ref: TorrentRef, locat
     snapshot.location.rootId === location.rootId && snapshot.location.relativePath === location.relativePath;
 }
 
+export function assertDownloadObservation(snapshot: TorrentSnapshot, ref: TorrentRef, location: DownloadLocation) {
+  if (!matchesTorrent(snapshot, ref, location))
+    throw new Error("Torrent observation changed identity or layout");
+  if (snapshot.errorKind === "storage" && !snapshot.integrityError)
+    throw new Error("Torrent client reported a storage error; download retained");
+}
+
+// Choosing another release is independent of permission to touch the old one.
+// Even an exclusive attachment must recheck current demand under the client lock.
+export function downloadRecovery(seen: TorrentSnapshot | null, constraints: {
+  attachment: "exclusive" | "shared" | "observe";
+  exactEdition?: boolean;
+}) {
+  if (constraints.exactEdition) return "retain";
+  if (!seen || seen.seedOnly || constraints.attachment !== "exclusive") return "replace";
+  return "check-pause-and-replace";
+}
+
 export function downloadComplete(snapshot: TorrentSnapshot): boolean {
-  return snapshot.complete && snapshot.state !== "checking" && !snapshot.integrityError;
+  return snapshot.complete && snapshot.state !== "checking" && !snapshot.integrityError && snapshot.errorKind !== "storage";
 }
 
 export function downloadRemainingBytes(snapshot: Pick<TorrentSnapshot, "sizeBytes" | "bytesDone">): number | null {
