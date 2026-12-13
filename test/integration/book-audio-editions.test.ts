@@ -10,6 +10,7 @@ import { PENDING_AUDIO_EDITION_SCORE, type AudioEdition } from "../../src/librar
 import { streamAudioManifestation } from "../../src/library/media";
 import { bookManualSelectionKey } from "../../src/library/quality-state";
 import { infoHashFromTorrentBytes } from "../../src/library/torrent";
+import { DOWNLOAD_STALL_MS } from "../../src/media/download-lifecycle";
 import { BooksRepo } from "../../src/repo";
 import { appRouter } from "../../src/trpc";
 import { createJobExecutionRuntime } from "../../src/worker/execution";
@@ -73,7 +74,20 @@ async function fixture(reply: (prompt: string) => unknown, options: { stalled?: 
   async function complete(id: string) {
     const record = torrentClient.records.get(infoHashFromTorrentBytes(torrents[id]!))!;
     const file = record.files[0]!.path;
-    if (options.stalled === id) { record.snapshot.message = "private tracker error"; return; }
+    if (options.stalled === id) {
+      // A tracker warning alone isn't a stall. Simulate a full interval without progress.
+      record.snapshot.message = "private tracker error";
+      const inspect = torrentClient.inspect.bind(torrentClient);
+      let elapsed = 0;
+      torrentClient.inspect = async ref => {
+        const snapshot = await inspect(ref);
+        if (snapshot !== record.snapshot) return snapshot;
+        const observedAt = new Date(Date.parse(snapshot.observedAt) + elapsed).toISOString();
+        elapsed += DOWNLOAD_STALL_MS;
+        return { ...snapshot, observedAt };
+      };
+      return;
+    }
     await mkdir(path.dirname(file), { recursive: true });
     await writeFile(file, audioBytes);
     Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: audioBytes.length });
