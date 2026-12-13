@@ -1,9 +1,10 @@
 import { ProwlarrDiscovery, type DiscoveredIndexer } from "../media/prowlarr";
 import { IndexerGateway, indexerGateway, type SearchOptions } from "../media/indexer-gateway";
-import { INDEXER_RETRY_MS, parseIndexerRetryAfter } from "../media/indexer-errors";
+import { fetchAutobrrTorrentBytes, fetchTorrentBytes, ReleaseIndexerError as MovieIndexerError } from "../media/metainfo-client";
+export { MetainfoHttpError, ReleaseIndexerError as MovieIndexerError } from "../media/metainfo-client";
 import { inspectMetainfo } from "../media/metainfo";
 import type { BooksRepo } from "../repo";
-import { fetchAutobrrTorrentBytes, getOrFetchCachedTorrentBytes } from "../library/torrent-cache";
+import { getOrFetchCachedTorrentBytes } from "../library/torrent-cache";
 import { AUTOBRR_ID_PREFIX } from "../media/autobrr";
 import type { TrafficPurpose } from "../media/indexer-traffic";
 import type { Movie } from "./types";
@@ -15,27 +16,6 @@ export type MovieSearch = {
   warnings: string[];
   deferred?: { provider: string; retryAt: string }[];
 };
-export class MovieIndexerError extends Error {
-  constructor(
-    message: string,
-    readonly retryAfterMs: number = 60_000,
-    readonly retryable = true,
-  ) {
-    super(message);
-  }
-}
-export class MetainfoHttpError extends MovieIndexerError {
-  readonly code: string;
-  constructor(readonly status: number, retryAfterMs: number) {
-    super(`Metainfo retrieval returned HTTP ${status}`, retryAfterMs,
-      status === 408 || status === 425 || status === 429 || status >= 500);
-    this.code = `podible:metainfo-http:${status}`;
-  }
-}
-function retryDelay(value: string | null): number {
-  const delay = parseIndexerRetryAfter(value) ?? INDEXER_RETRY_MS;
-  return Math.min(24 * 60 * 60_000, Math.max(1000, Math.ceil(delay)));
-}
 /** Books, movies and RSS use the same transport, response bounds and provider cooldowns. */
 export class MovieIndexers {
   private gateway: IndexerGateway;
@@ -100,31 +80,6 @@ export class DiscoveredMovieIndexers {
   }
 }
 
-async function fetchMetainfoResponse(downloadUrl: string): Promise<Uint8Array> {
-  const url = new URL(downloadUrl);
-  if (!["http:", "https:"].includes(url.protocol))
-    throw new Error("Unsupported metainfo retrieval protocol");
-  const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
-  if (!response.ok)
-    throw new MetainfoHttpError(response.status, retryDelay(response.headers.get("retry-after")));
-  if (!response.body) throw new Error("Metainfo response has no body");
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      size += value.length;
-      if (size > 8 * 1024 ** 2) throw new Error("Metainfo exceeds 8 MiB");
-      chunks.push(value);
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-  }
-  return new Uint8Array(Buffer.concat(chunks));
-}
-
 function validateMetainfo(bytes: Uint8Array, advertisedHash: string | null) {
   const inspected = inspectMetainfo(bytes);
   if (advertisedHash && inspected.infoHash !== advertisedHash.toLowerCase())
@@ -135,7 +90,7 @@ function validateMetainfo(bytes: Uint8Array, advertisedHash: string | null) {
 
 export async function fetchMovieMetainfo(offer: MovieOffer): Promise<Uint8Array> {
   const bytes = await (offerGuid(offer)?.startsWith(AUTOBRR_ID_PREFIX)
-    ? fetchAutobrrTorrentBytes : fetchMetainfoResponse)(offer.url);
+    ? fetchAutobrrTorrentBytes : fetchTorrentBytes)(offer.url);
   validateMetainfo(bytes, offer.infoHash);
   return bytes;
 }
@@ -150,7 +105,6 @@ export async function cachedMovieMetainfo(repo: BooksRepo, offer: MovieOffer, pu
   const providerGuid = offerGuid(offer);
   return (await getOrFetchCachedTorrentBytes(repo, { provider: offer.provider, providerGuid, url: offer.url, infoHash: offer.infoHash }, {
     purpose,
-    fetchBytes: fetchMetainfoResponse,
     validate: bytes => validateMetainfo(bytes, offer.infoHash),
   })).bytes;
 }

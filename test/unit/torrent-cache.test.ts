@@ -5,7 +5,7 @@ import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { getOrFetchCachedTorrentBytes, torrentCacheKeyFor } from "../../src/library/torrent-cache";
 import { infoHashFromTorrentBytes } from "../../src/library/torrent";
-import { cachedMovieMetainfo } from "../../src/movies/offers";
+import { cachedMovieMetainfo, MetainfoHttpError } from "../../src/movies/offers";
 import { indexerTrafficPrometheus } from "../../src/media/indexer-traffic";
 
 const torrent = (name: string) => bencode.encode({ info: {
@@ -26,6 +26,36 @@ async function fixture(run: (repo: BooksRepo, calls: string[], db: Database) => 
 }
 
 const identity = { provider: "fixture", providerGuid: "reused", url: "https://fixture.invalid/download" };
+
+test("book, screen and reuse fetches share timeouts, HTTP classification and streamed limits", async () => fixture(async repo => {
+  const offer = { ...identity, key: "fixture", title: "Fixture", sizeBytes: 10, seeders: 1,
+    infoHash: null, attributes: { guid: identity.providerGuid } };
+  for (const read of [() => getOrFetchCachedTorrentBytes(repo, identity),
+    () => cachedMovieMetainfo(repo, offer, "acquisition"), () => cachedMovieMetainfo(repo, offer, "reuse")]) {
+    for (const status of [403, 429, 503]) {
+      globalThis.fetch = (async (_url: string, init: RequestInit) => {
+        expect(init.signal).toBeInstanceOf(AbortSignal);
+        expect(init.redirect).toBe("follow");
+        return new Response("private provider detail", { status, headers: { "Retry-After": "120" } });
+      }) as typeof fetch;
+      const failure = await read().catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(MetainfoHttpError);
+      expect(failure).toMatchObject({ status, retryable: status !== 403, retryAfterMs: 120_000 });
+      expect(String(failure)).not.toContain("private provider detail");
+    }
+    let cancelled = false;
+    globalThis.fetch = (async (_url: string) => new Response(new ReadableStream({
+      start(stream) {
+        stream.enqueue(new Uint8Array(8 * 1024 ** 2));
+        stream.enqueue(new Uint8Array(1));
+      },
+      cancel() { cancelled = true; },
+    }))) as typeof fetch;
+    await expect(read()).rejects.toThrow("exceeds 8 MiB");
+    expect(cancelled).toBe(true);
+    expect(repo.getTorrentCache(torrentCacheKeyFor(identity))).toBeNull();
+  }
+}));
 
 test("old metainfo is kept when pinned by infohash but refreshed when unpinned", async () => fixture(async (repo, calls, db) => {
   const bytes = torrent("current.mp3"), infoHash = infoHashFromTorrentBytes(bytes), key = torrentCacheKeyFor(identity);

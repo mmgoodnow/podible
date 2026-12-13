@@ -1,4 +1,6 @@
 import bencode from "bencode";
+import { fetchAutobrrTorrentBytes, fetchTorrentBytes, MAX_METAINFO_BYTES } from "../media/metainfo-client";
+export { fetchAutobrrTorrentBytes, fetchTorrentBytes };
 
 import type { BooksRepo } from "../repo";
 import { infoHashFromTorrentBytes, normalizeInfoHash } from "./torrent";
@@ -49,38 +51,6 @@ export function torrentCacheKeyFor(identity: TorrentCacheIdentity): string {
   }
   const normalizedUrl = normalizeUrlForCache(identity.url);
   return `url:${provider}:${normalizedUrl}`;
-}
-
-export async function fetchTorrentBytes(url: string): Promise<Uint8Array> {
-  const response = await fetch(url, { method: "GET" });
-  if (!response.ok) {
-    throw new Error(`Failed to download torrent: ${response.status}`);
-  }
-  return new Uint8Array(await response.arrayBuffer());
-}
-
-export async function fetchAutobrrTorrentBytes(url: string, fetcher: typeof fetch = fetch): Promise<Uint8Array> {
-  // The webhook checks the initial origin; a redirect must not bypass that check.
-  const response = await fetcher(url, { redirect: "manual", signal: AbortSignal.timeout(30_000) });
-  if (!response.ok || !response.body) {
-    await response.body?.cancel().catch(() => {});
-    throw new Error("Autobrr metainfo retrieval returned HTTP " + response.status);
-  }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > 8 * 1024 * 1024) throw new Error("Autobrr metainfo exceeds 8 MiB");
-      chunks.push(value);
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-  }
-  return Buffer.concat(chunks);
 }
 
 export function inspectTorrentFiles(bytes: Uint8Array): TorrentFileEntry[] {
@@ -136,7 +106,7 @@ export async function getOrFetchCachedTorrentBytes(
   const age = cached ? Date.now() - Date.parse(cached.updated_at) : Infinity;
   const fresh = identity.infoHash || (age >= 0 && age <= unpinnedMetainfoMaxAgeMs);
   let cachedHash: string | null = null;
-  if (cached?.torrent_bytes && fresh && !options.revalidate) {
+  if (cached?.torrent_bytes && cached.torrent_bytes.byteLength <= MAX_METAINFO_BYTES && fresh && !options.revalidate) {
     try {
       options.validate?.(cached.torrent_bytes);
       cachedHash = infoHashFromTorrentBytes(cached.torrent_bytes);
