@@ -22,11 +22,14 @@ function check(db: Database) {
 }
 
 const protectedTables = [
-  "asset_files", "assets", "manifestations", "manifestation_transcripts", "releases",
+  "app_state", "books", "chapter_analysis", "asset_files", "assets", "manifestations", "manifestation_transcripts", "releases",
   "book_torrent_bindings", "media_torrents", "managed_content_files", "cross_seed_file_history",
   "movie_acquisitions", "movie_version_files", "movie_targets", "movie_publications",
   "tv_acquisitions", "tv_active_episodes", "tv_version_files", "tv_version_file_episodes", "tv_publications",
-  "jobs", "job_commands", "job_executions",
+  "movie_requests", "movie_acquisition_downloads", "movie_versions",
+  "tv_requests", "tv_request_episodes", "tv_acquisition_downloads", "tv_acquisition_pack_evidence",
+  "tv_targets", "tv_versions", "retention_resources", "retention_evictions", "tv_retention_evictions",
+  "transfer_metric_records", "transfer_tracker_mappings", "jobs", "job_commands", "job_executions",
 ] as const;
 
 function inventory(domain: string, execution: string) {
@@ -58,6 +61,29 @@ function inventory(domain: string, execution: string) {
 
   const reader = jobJournalReader(execution);
   reader.assertLinks!(domain);
+  // Presence alone cannot distinguish a valid link from a stale retry or
+  // another job's run. Check the same identity the worker admits on resume.
+  app.exec("PRAGMA query_only=ON");
+  app.query("ATTACH DATABASE ? AS history").run(execution);
+  if (app.query(`SELECT 1 FROM jobs j JOIN job_executions e ON e.job_id=j.id
+    JOIN history.workflow_runs r ON r.id=e.run_id
+    WHERE r.workflow IS NOT ('media-' || j.type || '-v1')
+      OR json_type(r.input, '$.jobId') IS NOT 'integer'
+      OR json_extract(r.input, '$.jobId') IS NOT j.id
+      OR coalesce(json_type(r.input, '$.generation'), 'integer') <> 'integer'
+      OR coalesce(json_extract(r.input, '$.generation'), 0) IS NOT j.execution_generation LIMIT 1`).get())
+    throw new Error("Mismatched execution identity");
+  if (app.query(`SELECT 1 FROM history.workflow_runs r
+    WHERE (r.status IS NULL OR r.status NOT IN ('completed','failed','cancelled'))
+    AND NOT EXISTS (SELECT 1 FROM job_executions e JOIN jobs j ON j.id=e.job_id WHERE e.run_id=r.id) LIMIT 1`).get())
+    throw new Error("Unlinked active execution");
+  const runState = z.enum(["pending", "running", "sleeping", "waiting", "completed", "cancelled", "failed"]);
+  const executionStates = Object.fromEntries(app.query<{ status: string; n: number }, []>(`
+    SELECT r.status, count(*) AS n FROM history.workflow_runs r JOIN job_executions e ON e.run_id=r.id
+    GROUP BY r.status ORDER BY r.status`).all().map(row => [runState.parse(row.status), row.n]));
+  const commands = Object.fromEntries(app.query<{ kind: string; n: number }, []>(
+    "SELECT kind, count(*) AS n FROM job_commands GROUP BY kind ORDER BY kind").all()
+    .map(row => [z.enum(["cancel", "retry", "enqueue"]).parse(row.kind), row.n]));
   const statuses: Record<string, Record<string, number>> = {};
   const links = app.query<{ type: string; run_id: string | null; pending: number }, []>(`
     SELECT j.type, e.run_id, EXISTS (SELECT 1 FROM job_commands c
@@ -98,7 +124,7 @@ function inventory(domain: string, execution: string) {
   return {
     schema, bytes: { domain: statSync(domain).size, execution: statSync(execution).size },
     fingerprint: digest.digest("hex"),
-    totals: { counts, statuses, operations, published, reuse, cost, latency },
+    totals: { counts, statuses, executionStates, commands, operations, published, reuse, cost, latency },
   };
 }
 
@@ -142,6 +168,7 @@ if (import.meta.main) {
     const reason = error instanceof Error ? error.message : "";
     const safe = ["Expected a closed SQLite backup with no sidecars", "Database integrity check failed",
       "Job has no readable execution or pending enqueue", "Unmapped job type",
+      "Mismatched execution identity", "Unlinked active execution",
       "Ownership or work changed during migration", "Restored state differs"];
     console.error(safe.includes(reason) ? reason : "Rehearsal blocked: check schema, execution links and snapshot integrity.");
     process.exitCode = 1;
