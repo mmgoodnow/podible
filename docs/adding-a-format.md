@@ -2,7 +2,7 @@
 
 Start with [the two-track album test](../test/integration/new-format.test.ts).
 Run `bun test test/integration/new-format.test.ts`. Music is deliberately **not**
-registered. The test exercises the shared lifecycle before making the format
+registered in the product. The test exercises the shared lifecycle before making the format
 available to users or allowing any real torrent operations.
 
 ## Decide what can be replaced independently
@@ -24,9 +24,19 @@ instead. These are product decisions, not worker states.
 | File inspection, track coverage and proof the replacement is accessible | [File claims](../packages/engine/rules.ts) reject duplicate or unknown assignments. The adapter must also check required coverage. [Activation](../packages/engine/activation.ts) verifies before promoting. Keep the old version until then. |
 | Optional removal audit and guarded commit | [Storage pressure](../packages/engine/retention.ts) ranks complete plans together per device, checks unfinished work and rechecks capacity. A format without safe removal evidence can wait for space without offering anything for deletion. |
 
-The test reopens SQLite between worker claims. It loses the acknowledgement
+The fixture supplies typed independent work to [startup](../src/db/job-store.ts).
+It deliberately reopens once without the registration and checks that the worker
+refuses unknown work. Each admission uses the same [claim checks](../src/db/operations.ts)
+as the sampling and copy queues. These are private background operations, not
+user jobs: a real request still needs the job policy and UI below.
+
+The test imports the original and then upgrades it. It loses the acknowledgement
 after a simulated add, wakes on completion, and interrupts inspection after one
-track. It expects one search, one add, two inspections and no early promotion.
+track. It expects one search, one add and two track inspections per release.
+A [copy dispatch](../src/media/selected-copies.ts) failure must leave the upgrade
+published and neither copy queued. Retrying creates exactly two checks. Finally
+[retirement](../packages/engine/retirement.ts) checks shared demand, ownership,
+unknown and regressing observations, and separate seed clocks for the two releases.
 The client, media, publication and removal are simulated. This is not an
 end-to-end test of a music provider, a player or filesystem cleanup.
 

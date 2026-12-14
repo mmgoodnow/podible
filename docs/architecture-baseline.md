@@ -66,8 +66,15 @@ Run `bun scripts/rehearse-backfill.ts APP_BACKUP EXECUTION_BACKUP` for the stric
 
 ## Baseline worker rollback
 
-Run `bun scripts/check-worker-rollback.ts` from a checkout containing revision
-`3bddd46`. This is a separate local test with synthetic files and services.
+Run `bun scripts/check-worker-upgrade.ts` with commit `dfd14bd` available
+locally. It builds the prior native-capable worker separately and exercises
+interrupted movie operations in both directions. This is a compatibility
+test for those operations, not permission to downgrade an arbitrary database.
+Keep paired backups for legacy installations and reconcile any external effects.
+
+Historical rehearsal (script available at `dfd14bd`):
+`bun scripts/check-worker-rollback.ts` used revision `3bddd46` with synthetic
+files and services.
 It starts the baseline worker on schema 70, interrupts a pending upgrade at
 Plex verification, and takes standalone backups of both stopped databases.
 It applies current migrations, marks both databases, checkpoints the WAL,

@@ -20,6 +20,34 @@ Keep the old binary and its matching snapshots outside the running app. Do not
 make a failed migration look successful by starting an empty queue. Do not
 enable automatic book deletion without proof of consumption and seed safety.
 
+## Results and review
+
+| Gate | Outcome and evidence |
+|---|---|
+| 1. One worker | The shipped dependency, patch, replay dispatcher and journal reader are gone. Startup uses the same schema for fresh and converted databases. Historical reads are confined to offline migration tooling and detached terminal outcomes. The [upgrade check](../scripts/check-worker-upgrade.ts) kills a movie operation at client acceptance and Plex verification, then resumes it across the previous native-capable release in both directions. It does not certify downgrading arbitrary in-flight work. |
+| 2. One lifecycle | [Seed and consumer rules](../packages/engine/retirement.ts) reject incomplete evidence. [Copy dispatch](../src/media/reuse-dispatch.ts) commits the entire fanout or schedules an independent retry. Parallel TV batches pin request, policy and episode scope instead of rejecting an unrelated season's publication. Feed retries remember completed providers, safe cooldown evidence and validated episode research, not replayable HTTP calls. |
+| 3. Smaller dependencies | [JobStore](../src/db/job-store.ts) owns job state and [SettingsStore](../src/db/settings-store.ts) owns configuration. Media audits use [scoped reference reads](../src/db/retention-inventory.ts), not a generic table browser. Removed the unused application-wide wipe capability. [Boundary tests](../test/unit/media-boundaries.test.ts) enforce the runtime exclusions. BooksRepo still assembles stores and exposes forwarding methods; this was not a wholesale SQL rewrite. |
+| 4. New format | [The album fixture](../test/integration/new-format.test.ts) passes through startup, claims, initial acquisition, interrupted upgrade, independent reuse and retirement checks. The default registry refuses the fixture's operations. Catalog state, publishing and clients are simulated. [A real format](adding-a-format.md) still needs application registration, integrations and interface work. |
+| 5. Independent review | The reviewer assessed the pre-fix tree at B- and reproduced two book deletion defects. The fixes and regression checks are below. This is not a post-fix grade or a production observation. |
+
+### Findings addressed
+
+* **Restart after deletion.** Removing a book used to cascade through the job link but leave a runnable operation. A transaction now blocks a running worker and cancels queued, waiting and failed jobs before deleting their links. [Restart cases](../test/unit/repo.test.ts).
+* **Shared requests.** A user can withdraw only their own request. Global removal is admin-only; it does not reclaim files. [Authorization cases](../test/unit/rpc.test.ts).
+* **Lost removal acknowledgement.** The same daemon can confirm absence after a restart. A present record still requires the original session before retry. [Retirement cases](../test/unit/torrent-retirement.test.ts).
+* **Unrelated inventory volume.** Bound the rows referencing the audited movie rather than every row in the library. Check the same evidence again after asynchronous observations. [Large unrelated table and shared file](../test/integration/retention-execution.test.ts).
+* **Startup coverage.** The album previously bypassed application validation. It now uses explicit capabilities for independent work and fails closed without them. This is not runtime plugin loading.
+
+Local verification for `c4b67b5`: 2,129 tests passed across 237 files using
+`bun test --only-failures`. After removing the unused database-wipe helper,
+the affected handoff and boundary tests passed again in a 153-test focused run.
+Also passed: server and web types, generated database types, web build,
+runtime scripts, the books Chrome suite, and both directions of the previous
+worker rehearsal. A parallel test run missed a process checkpoint; the isolated
+crash suite and normal serial run passed. Keep the operational comparison
+separate. No new production sample is implied by a local pass.
+The historical ledger below describes intermediate versions, not current execution paths.
+
 ## Historical implementation record
 
 [How a request works](architecture-map.md) describes ownership and failure boundaries. Cyprus switched to application operations on schema 72. [Cutover evidence](architecture-baseline.md#production-handoff) is separate from the seven-day comparison. Do not dispatch the old journal in parallel.

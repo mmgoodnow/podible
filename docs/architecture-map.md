@@ -35,10 +35,10 @@ removal plans, not names, file sizes or counts of registrations.
 
 ## Follow one movie upgrade
 
-1. The request transaction records a job. On a converted database the [job binding](../src/db/operation-jobs.ts) links it to an operation by kind, job ID and generation. Retrying a failed native operation reuses its checkpoint. Retrying a cancelled or archived job starts a new generation. Ordinary unconverted installations still use journal commands.
+1. The request transaction records a job. The [job binding](../src/db/operation-jobs.ts) links it to an operation by kind, job ID and generation. Retrying a failed native operation reuses its checkpoint. Retrying a cancelled or archived job starts a new generation.
 2. [Job policy](../src/job-types.ts) specifies the initial stage, resource and retry rules. [Admission](../src/worker/operation-admission.ts) checks competing work. [Dispatch](../src/worker/operation-dispatcher.ts) hands a lease to the [movie handler](../src/worker/movie-operation.ts).
 3. [Movie acquisition](../src/movies/acquisition.ts) coordinates the stages. [Transfer](../src/movies/acquisition-transfer.ts) persists the intended registration before contacting the torrent client. A crash after client acceptance can leave the receipt missing. Reconcile the same registration rather than picking a different release. A provider or transfer wait releases the worker slot.
-4. Inspect the completed files against the saved selection. Keep the existing version until the replacement passes the publication checks. Verify the exact Plex file, not just a successful scan request. Test both workers with [movie upgrade acceptance](../test/integration/movie-upgrade-acceptance.test.ts).
+4. Inspect the completed files against the saved selection. Keep the existing version until the replacement passes the publication checks. Verify the exact Plex file, not just a successful scan request. Test recovery across releases with [movie upgrade acceptance](../test/integration/movie-upgrade-acceptance.test.ts).
 
 ## Storage ownership
 
@@ -57,11 +57,21 @@ detecting lease loss, the worker signals cooperative I/O and holds the local
 resource until the callback exits. A request that reached the other service
 may still have taken effect.
 
-Cyprus uses the converted application database. There is only one job owner. Without a cutover marker, Reflow runs jobs and the
-application separately handles selected-copy dispatch and periodic sampling.
-With the marker, the [application worker](../src/worker/operation-runtime.ts)
-runs jobs, while [terminal history](../src/db/terminal-history.ts) supplies old
-outcomes without replay. Never enable both for comparison. See [staging and rollback](architecture-baseline.md#offline-staging).
+[Startup](../src/db/job-store.ts) opens one application database. A fresh
+database gets the same job schema as an offline conversion. Existing jobs
+without a verified handoff, unrecognized commands and unsupported stages stop
+startup rather than silently losing work. The [application worker](../src/worker/operation-runtime.ts)
+runs jobs. [Terminal history](../src/db/terminal-history.ts) supplies old
+outcomes without replay. See [staging and rollback](architecture-baseline.md#offline-staging).
+
+## Who can remove a book?
+
+A user can withdraw their own request. The library keeps the title even when
+the last request is withdrawn. Global removal requires an administrator.
+The catalog transaction checks activity and cancels work linked through the
+book or its releases before cascading the deletion. A running operation blocks
+removal. View cleanup is enqueued atomically; the torrent records and bytes
+are not deleted. Test requests have a separate ownership and seed-time check.
 
 The [plan](architecture-plan.md) tracks what is still split, including matching,
 status interpretation and the broad application repository. The package diagram
