@@ -390,6 +390,33 @@ describe("operational facts from the execution authority", () => {
     expect(f.fetches()).toBe(0);
   });
 
+  test("Activity follows the same selected transfer as the movie page, never an earlier attempt", async () => {
+    await using f = await fixture();
+    const movie = movieAcquisition(f, 405);
+    const selected = await managedSource(f, movie.acquisition.id, "movie", "1".repeat(40), "selected");
+    const old = await managedSource(f, movie.acquisition.id, "movie", "2".repeat(40), "old");
+    f.repo.movies.observeDownload(selected.id, {
+      ref: { clientId: privateClientId, nativeId: selected.hash }, location: selected.location,
+      state: "downloading", complete: false, bytesDone: 40, sizeBytes: 100,
+      downloadBytesPerSecond: 5, message: null, observedAt: new Date(NOW).toISOString(),
+    });
+    f.repo.movies.event(movie.targetId, movie.acquisition.id, "downloading", "downloading", "Downloading");
+    f.repo.movies.decision(movie.acquisition.id, { transfer: { downloadId: selected.id } });
+    const inventory = liveInventory(f, [
+      liveTorrent(old.hash, old.directory, { error: 1, errorString: "tracker error" }),
+      liveTorrent(selected.hash, selected.directory),
+    ]);
+    expect(movieRequestView(f.repo, movie.requestId).download?.bytesDone).toBe(40);
+    const result = await inventory.read();
+    expect(inventory.calls[0]?.args.ids).toEqual([selected.hash]);
+    expect(result.downloads.map(row => row.torrentId)).toEqual([selected.id]);
+    expect(result.incidents).toEqual([]);
+    f.repo.movies.decision(movie.acquisition.id, { transfer: { downloadId: 999999 } });
+    expect(movieRequestView(f.repo, movie.requestId).download).toBeNull();
+    expect((await inventory.read()).downloads).toEqual([]);
+    expect(inventory.calls).toHaveLength(1);
+  });
+
   test("retained stopped sources cannot create an active download or manual-retry incident while a fallback is downloading", async () => {
     await using f = await fixture();
     const movie = movieAcquisition(f, 402);

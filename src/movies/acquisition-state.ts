@@ -59,7 +59,7 @@ export function readMovieIntake(json: string | null) {
   return row.data;
 }
 
-export function movieOutcome(json: string | null | undefined) {
+function movieOutcome(json: string | null | undefined) {
   if (!json) return null;
   try { return outcome.parse(JSON.parse(json)); }
   catch { return null; }
@@ -67,11 +67,20 @@ export function movieOutcome(json: string | null | undefined) {
 
 // A failed match can also mean no disk space or exhausted attempts. Only
 // an explicit wait event means the request will watch the feed for a copy.
-export function movieProgress(stage: MovieStage | null, finished: boolean) {
+export function movieProgress(stage: MovieStage | null, finished: boolean, json: string | null | undefined) {
+  const decision = movieOutcome(json);
+  const downloading = !finished && stage === "downloading";
   return {
+    decision,
+    acceptsDownload(id: number) {
+      // Old jobs without a stage can still have live client telemetry.
+      // Never substitute another attempt for a missing or malformed selection.
+      if (finished || (stage !== null && !downloading) || (json && !decision)) return false;
+      return !decision?.transfer || decision.transfer.downloadId === id;
+    },
     stage: stage ?? "requested" as const,
     waiting: finished && stage === "waiting",
-    showTransfer: !finished && stage === "downloading",
+    showTransfer: downloading,
   };
 }
 

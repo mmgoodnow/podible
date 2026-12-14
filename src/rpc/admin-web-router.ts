@@ -251,11 +251,13 @@ async function operationalView(repo: BooksRepo, settings: AppSettings, includeJo
   const relevantIds = jobs.map(job => job.id);
   let waiting = 0;
   try {
+    const movieTransfers = new Map<number, (id: number) => boolean>();
     const waitIds = new Set<number>();
     const batches: Parameters<typeof reads.tvBatchScopes>[0] = [];
     for (const row of reads.movieAcquisitions(relevantIds)) {
       const suppressed = !row.latest || row.available || !row.active_request || row.evicted;
-      const progress = movieProgress(row.stage, Boolean(row.finished_at));
+      const progress = movieProgress(row.stage, Boolean(row.finished_at), row.decision_json);
+      if (byId.has(row.job_id)) movieTransfers.set(row.job_id, progress.acceptsDownload);
       if (!suppressed && progress.waiting) waitIds.add(row.job_id);
       if (byId.has(row.job_id)) contexts.set(row.job_id, {
         key: `movie:${row.id}`, title: label(row.title ?? `Movie target ${row.target_id}`), media: "movie", targetId: row.target_id,
@@ -284,6 +286,7 @@ async function operationalView(repo: BooksRepo, settings: AppSettings, includeJo
     for (const [jobId, scope] of reads.tvBatchScopes(batches)) contexts.get(jobId)!.scope = scope;
     for (const media of ["movie", "tv"] as const) {
       for (const { job_id, ...torrent } of reads.acquisitionTorrents(media, activeIds.filter(jobId => contexts.get(jobId)?.media === media))) {
+        if (media === "movie" && !movieTransfers.get(job_id)?.(torrent.id)) continue;
         const bindings = torrents.get(job_id) ?? [];
         bindings.push(torrent);
         torrents.set(job_id, bindings);

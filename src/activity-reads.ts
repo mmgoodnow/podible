@@ -46,7 +46,7 @@ export class ActivityReads {
 
   movieAcquisitions(jobIds: number[]) {
     return this.db.query<MovieActivity, [string]>(`SELECT a.id,a.job_id,a.target_id,a.finished_at,
-      NULL AS decision_json, json_extract(m.metadata_json,'$.title') AS title, m.tmdb_id,
+      CASE WHEN a.finished_at IS NULL THEN a.decision_json END AS decision_json, json_extract(m.metadata_json,'$.title') AS title, m.tmdb_id,
       t.active_version_id IS NOT NULL AS available, a.id=latest.id AS latest,
       EXISTS(SELECT 1 FROM movie_requests r WHERE r.target_id=t.id AND r.withdrawn_at IS NULL) AS active_request,
       COALESCE(rr.desired_presence='evicted',0) AS evicted,

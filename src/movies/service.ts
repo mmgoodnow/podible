@@ -1,4 +1,4 @@
-import { movieDownload, movieOutcome, movieProgress } from "./acquisition-state";
+import { movieDownload, movieProgress } from "./acquisition-state";
 import { formatJobs } from "../media/formats";
 import type { BooksRepo } from "../repo";
 import type { MovieAcquisition } from "./repo";
@@ -76,8 +76,8 @@ export function movieRequestView(repo: BooksRepo, requestId: number) {
     ? [...events].reverse().find(event => event.acquisitionId === acquisition.id ||
         (event.acquisitionId === null && event.stage === "available" && available))
     : events.at(-1);
-  const progress = movieProgress(latest?.stage ?? null, Boolean(acquisition?.finished_at));
-  const decision = movieOutcome(acquisition?.decision_json);
+  const progress = movieProgress(latest?.stage ?? null, Boolean(acquisition?.finished_at), acquisition?.decision_json);
+  const { decision } = progress;
   const waiting = progress.waiting && job?.status !== "failed" && job?.status !== "cancelled";
   const state = request.withdrawn_at
     ? ("withdrawn" as const)
@@ -100,7 +100,7 @@ export function movieRequestView(repo: BooksRepo, requestId: number) {
             : ("queued" as const);
   const bindings = acquisition && progress.showTransfer && state !== "withdrawn" &&
     (job?.status === "running" || job?.status === "queued") ? repo.movies.downloads(target.id, acquisition.id) : [];
-  const binding = decision?.transfer ? bindings.find(row => row.id === decision.transfer!.downloadId) : bindings[0];
+  const binding = bindings.find(row => progress.acceptsDownload(row.id));
   return {
     id: request.id,
     targetId: target.id,
