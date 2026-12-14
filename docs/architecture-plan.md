@@ -16,7 +16,7 @@ The four known bugs have local regression coverage. The shared acquisition rules
 | P5 | Scoped Activity retry and bounded successful-operation history | Show the same decision and status in every view, including remaining Reflow workflows. |
 | P6 | Cyprus baseline, migration and restore rehearsal, sleeping job conversion check | Complete the live work converters, freeze and verify the final pair, cut over and soak. |
 
-**Next migration: movies.** First prove the application can resume a real movie stage after process death using only data in its own database. Include manual picks, feed offers, upgrades, stalled transfers, cancellation, missing files and a delayed Plex response. Use the existing acceptance harness against both implementations in isolation. Do not hand a production job to a second scheduler to compare outcomes.
+**Next migration: movies.** Publication now resumes after process death using the application database alone. Extend that guarantee to earlier stages. Include manual picks, feed offers, upgrades, stalled transfers, cancellation, missing files and a delayed Plex response. Use the existing acceptance harness against both implementations in isolation. Do not hand a production job to a second scheduler to compare outcomes.
 
 ## Implementation ledger
 
@@ -42,7 +42,7 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 | 17, 28 | Execution boundary | Only worker/execution.ts, worker/job-journal.ts and runtime/execution-control.ts import Reflow in src. Both schedulers' lost leases stop provider fallback. See media-boundaries.test.ts and indexer-query-plan.test.ts. |
 | 12-16 | Periodic metrics | One leased operation replaces per-minute jobs. transfer-metrics.test.ts covers legacy cancellation, revocation during I/O, restart and atomic retry. |
 | 8, 28 | Chapter contracts | Chapter readers share an evidence module. New receipts pin a JSON digest; old ones require matching intervals and counts. workspace-boundaries.test.ts checks static runtime cycles in src, not type-only edges. |
-| 13, 16, 27 | Movie publication | Version, source and publication intent commit together. movie-maintenance.test.ts reopens the database without a journal, rejects changed settings and missing content, then finishes without a second search, snatch or probe. |
+| 13, 16, 27 | Movie publication | Version, source and publication intent commit together. movie-maintenance.test.ts reopens the database without a journal, rejects changed settings and missing content, then finishes without a second search, snatch or probe. Both manual and feed upgrades also survive SIGKILL during Plex verification without replacing the old copy early. |
 | 5, 8, 16-17 | TV evidence | New pre-publication TV file evidence is pinned to the job generation, acquisition and transfer. The offline converter recovered all 11 historical versions lacking source facts and 33 earlier receipts. Keep the journal reader until converted live rows are verified. |
 | 16-17 | Open | Acquisition, torrent registration, chapter analysis and other jobs still run on Reflow. The two execution pilots below are experiments, not migrated jobs. |
 
