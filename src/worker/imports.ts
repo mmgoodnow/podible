@@ -133,7 +133,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
               importKey: `import:${job.id}`
             })
           );
-          ctx.repo.setReleaseStatus(release.id, "imported", null);
+          ctx.repo.bookReleases.setStatus(release.id, "imported", null);
           workerLog(
             ctx,
             `[import] job=${job.id} release=${release.id} wrong_file_agent_reimport=success selected=${decision.selectedPaths.length}`
@@ -154,7 +154,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
     const terminalError = `Wrong-file review failed to produce alternate import. decision=${agentDecisionReason}; agentError=${agentDecisionError ?? "none"}`;
     await durableStep(ctx, "import:review:recover", () =>
       ctx.repo.transaction(() => {
-        ctx.repo.setReleaseStatus(release.id, "failed", terminalError);
+        ctx.repo.bookReleases.setStatus(release.id, "failed", terminalError);
         ctx.repo.createJob({
           type: bookJobs.acquire,
           bookId: release.book_id,
@@ -205,7 +205,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
             importKey: `import:${job.id}`
           })
         );
-        ctx.repo.setReleaseStatus(release.id, "imported", null);
+        ctx.repo.bookReleases.setStatus(release.id, "imported", null);
         workerLog(
           ctx,
           `[import] job=${job.id} release=${release.id} agent_first=success mode=${decision.mode} selected=${decision.selectedPaths.length}`
@@ -237,7 +237,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
         importKey: `import:${job.id}`
       })
     );
-    ctx.repo.setReleaseStatus(release.id, "imported", null);
+    ctx.repo.bookReleases.setStatus(release.id, "imported", null);
     return "done";
   } catch (firstError) {
     if (isExecutionInterruption(firstError)) throw firstError;
@@ -279,7 +279,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
             importKey: `import:${job.id}`
           })
         );
-        ctx.repo.setReleaseStatus(release.id, "imported", null);
+        ctx.repo.bookReleases.setStatus(release.id, "imported", null);
         workerLog(
           ctx,
           `[import] job=${job.id} release=${release.id} agent_recovery=success selected=${decision.selectedPaths.length}`
@@ -296,7 +296,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
     const terminalError = `Import failed after deterministic+agent attempts. deterministic=${deterministicMessage}; decision=${agentDecisionReason}; agentError=${agentDecisionError ?? "none"}`;
     await durableStep(ctx, "import:recovery:reacquire", () =>
       ctx.repo.transaction(() => {
-        ctx.repo.setReleaseStatus(release.id, "failed", terminalError);
+        ctx.repo.bookReleases.setStatus(release.id, "failed", terminalError);
         ctx.repo.createJob({
           type: bookJobs.acquire,
           bookId: release.book_id,
@@ -326,7 +326,7 @@ export async function processImportJob(ctx: WorkerContext, job: JobRow): Promise
     throw new Error("Import job missing release_id");
   }
 
-  const release = ctx.repo.getRelease(job.release_id);
+  const release = ctx.repo.bookReleases.get(job.release_id);
   if (!release) {
     throw new Error(`Release ${job.release_id} not found`);
   }
@@ -336,7 +336,7 @@ export async function processImportJob(ctx: WorkerContext, job: JobRow): Promise
     inspect: source => inspectBookSource(ctx, job, payload, source),
     async claim(inspection) {
       await importBook(ctx, job, inspection);
-      if (ctx.repo.getRelease(release.id)?.status !== "imported") return "done" as const;
+      if (ctx.repo.bookReleases.get(release.id)?.status !== "imported") return "done" as const;
       const asset = ctx.repo.findAssetByImportKey(`import:${job.id}`);
       return asset?.manifestation_id ? { manifestationId: asset.manifestation_id } : "done" as const;
     },

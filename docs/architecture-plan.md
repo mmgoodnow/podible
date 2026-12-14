@@ -9,7 +9,7 @@ Make the shared media engine responsible for shared behavior. Keep one self-host
 | Phase | Delivered in the repo | Still needed |
 |---|---|---|
 | P0 | Four regression fixes | Verify real outcomes against the baseline. |
-| P1 | Three private packages, ownership map, typed chapter, metadata and operation stores | Split remaining repository responsibilities and delete legacy readers after cutover. |
+| P1 | Three private packages, ownership map, typed book release, chapter, metadata and operation stores | Split remaining repository responsibilities and delete legacy readers after cutover. |
 | P2 | All 31 job routes and a marker-gated worker on private databases | Verify remaining effect boundaries, convert live work and remove Reflow. |
 | P3 | Shared acquisition order, recovery constraints, selected-copy dispatch, torrent manifests and recent work matching | Finish acquisition and reuse retrieval and retirement rules. Measure repeated matching on real traffic. |
 | P4 | Engine, policy and video package boundaries; common video file inspection | Extract the rest of the large workflow decisions, narrow service interfaces and reduce type-level coupling. |
@@ -24,6 +24,8 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 
 | Items | Status | Evidence |
 |---|---|---|
+| 8-9, 33, 37 | Import recovery | Reconciliation checkpoints IDs, then reads just the current release and its import statuses under the writer lock. The schema 72 partial index avoids scanning unrelated jobs. architecture-rehearsal.test.ts verifies the query plan and byte-identical restoration of a synthetic schema 71 backup. maintenance-execution.test.ts covers a lost checkpoint and a stale one. |
+| 8-9, 28 | Book release records | BookReleases owns inserts, status changes, lookups and recovery queries. Kysely uses the existing transaction. Format and status are checked at runtime. repo.test.ts verifies rollback and lease fencing. media-boundaries.test.ts checks literal SQL and query builder writes. |
 | 21 | Overlapping release batches | RSS reuse and backfill share up to 50,000 work/release pairs in one worker (positive: one hour, negative: five minutes). Reordered releases map back to their new positions. Errors, malformed results and corrected evidence require a new check. No file, transfer or acquisition permission is cached. See feed-identity.test.ts and reuse-feed-retry.test.ts. |
 | 13, 16, 25 | Plex verification | SQLite movie and TV operations subscribe before checking. One stream wakes the matching section or every waiter on reconnect. A missed update falls back to a timed check, not a fresh scan every five seconds. A reopened movie operation takes one scan and two checks when the first check races a notification (movie-maintenance.test.ts). The wait still occupies an operation slot. |
 | 31 | Movie progress | Activity and request views select the same saved transfer. A missing selected source never falls back to an earlier attempt, even if that torrent reports a live error (admin-web.test.ts). |

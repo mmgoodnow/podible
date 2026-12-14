@@ -315,8 +315,8 @@ export async function runSnatch(
     `[snatch] start book=${request.bookId} media=${request.mediaType} provider=${JSON.stringify(request.provider)} title=${JSON.stringify(request.title)} guid=${JSON.stringify(providerGuid)} explicit_hash=${JSON.stringify(explicitHash)} manifestation=${manifestationId ?? "auto"} sequence=${sequenceInManifestation ?? "auto"}`
   );
 
-  const existingByGuid = providerGuid ? repo.findReleaseByProviderGuid(request.provider, providerGuid) : null;
-  const existingByClaimedHash = explicitHash ? repo.findReleaseByInfoHash(explicitHash) : null;
+  const existingByGuid = providerGuid ? repo.bookReleases.byProviderGuid(request.provider, providerGuid) : null;
+  const existingByClaimedHash = explicitHash ? repo.bookReleases.byInfoHash(explicitHash) : null;
 
   snatchLog(`[snatch] fetch_torrent start`);
   const { bytes: torrentBytes, cacheHit, metadata } = await getOrFetchCachedTorrentBytes(
@@ -339,7 +339,7 @@ export async function runSnatch(
 
   if (runtime.audioEditionRequestId !== undefined) {
     const { part } = audioEditionPart(repo, runtime.audioEditionRequestId, manifestationId, sequenceInManifestation);
-    if (part && repo.getRelease(part.releaseId)?.info_hash !== derivedHash)
+    if (part && repo.bookReleases.get(part.releaseId)?.info_hash !== derivedHash)
       throw new Error("Audiobook edition part changed torrent identity");
   }
 
@@ -350,7 +350,7 @@ export async function runSnatch(
   };
 
   const retainedEvidence = retainBookSelectionIntent(repo, request, derivedHash, runtime.selectedCopies);
-  const existingByDerived = repo.findReleaseByInfoHash(derivedHash);
+  const existingByDerived = repo.bookReleases.byInfoHash(derivedHash);
   if (existingByDerived) {
     if (existingByDerived.book_id !== request.bookId) {
       throw new Error(`Infohash already linked to book ${existingByDerived.book_id}`);
@@ -383,7 +383,7 @@ export async function runSnatch(
 
   return repo.transaction(() => {
     retainManualChoice();
-    const existing = repo.findReleaseByInfoHash(derivedHash);
+    const existing = repo.bookReleases.byInfoHash(derivedHash);
     if (existing) {
       if (existing.book_id !== request.bookId) throw new Error(`Infohash already linked to book ${existing.book_id}`);
       checkEditionReplay(existing);
@@ -404,7 +404,7 @@ export async function runSnatch(
       sequenceInManifestation ??= 0;
     }
 
-    const release = repo.createRelease({
+    const release = repo.bookReleases.create({
       bookId: request.bookId,
       provider: request.provider,
       providerGuid,

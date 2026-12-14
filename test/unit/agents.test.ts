@@ -521,11 +521,11 @@ describe("agent decisions", () => {
     const repo = new BooksRepo(db);
     const book = repo.createBook({ title: "Foundation", author: "Isaac Asimov" });
     const url = "https://example.invalid/mutable.torrent";
-    const failed = repo.createRelease({
+    const failed = repo.bookReleases.create({
       bookId: book.id, provider: "mock", providerGuid: "mutable", title: "Foundation old content",
       mediaType: "audio", infoHash: "a".repeat(40), url,
     });
-    repo.setReleaseStatus(failed.id, "failed", "Wrong content");
+    repo.bookReleases.setStatus(failed.id, "failed", "Wrong content");
     const candidates: TorznabResult[] = [
       { name: "unknown", hash: null }, { name: "old-content", hash: "a".repeat(40) },
       { name: "new-content", hash: "b".repeat(40) }, { name: "other-rejected-content", hash: "c".repeat(40) },

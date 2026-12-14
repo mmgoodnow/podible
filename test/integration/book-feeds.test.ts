@@ -495,7 +495,7 @@ test("an in-flight import waits, then a newly-ready book is skipped without anot
   try {
     const book = f.book(),
       ids = f.ingest([release("one")]);
-    const released = f.repo.createRelease({
+    const released = f.repo.bookReleases.create({
       bookId: book.id,
       provider: "Old",
       title: "Old edition",
@@ -900,7 +900,7 @@ test("multipart RSS replay completes remaining parts after its first part has al
         torznab: [],
       }),
     );
-    const failed = f.repo.createRelease({
+    const failed = f.repo.bookReleases.create({
       bookId: book.id,
       provider: source.name,
       providerGuid: "Part 1",
@@ -909,7 +909,7 @@ test("multipart RSS replay completes remaining parts after its first part has al
       infoHash: "a".repeat(40),
       url: server.url.origin + "/1",
     });
-    f.repo.setReleaseStatus(
+    f.repo.bookReleases.setStatus(
       failed.id,
       "failed",
       "Wrong earlier torrent contents",
@@ -978,7 +978,7 @@ test("multipart RSS replay completes remaining parts after its first part has al
         },
       ],
     });
-    f.repo.setReleaseStatus(firstDownload.release_id!, "imported");
+    f.repo.bookReleases.setStatus(firstDownload.release_id!, "imported");
     expect(f.repo.getBook(book.id)?.audioStatus).toBe("imported");
     failSecond = false;
     await processAcquireJob(f.ctx, acquire);
@@ -994,13 +994,13 @@ test("multipart RSS replay completes remaining parts after its first part has al
     ).toEqual([0, 1]);
     expect(
       f.repo
-        .listReleasesByBook(book.id)
+        .bookReleases.forBook(book.id)
         .map((release) => release.info_hash)
         .sort(),
     ).toEqual([...hashes, failed.info_hash].sort());
-    expect(f.repo.getRelease(failed.id)?.status).toBe("failed");
-    expect(f.repo.findReleaseByInfoHash(hashes[0])?.url).toBe(failed.url);
-    expect(f.repo.findReleaseByInfoHash(hashes[0])?.provider_guid).toBe(
+    expect(f.repo.bookReleases.get(failed.id)?.status).toBe("failed");
+    expect(f.repo.bookReleases.byInfoHash(hashes[0])?.url).toBe(failed.url);
+    expect(f.repo.bookReleases.byInfoHash(hashes[0])?.provider_guid).toBe(
       failed.provider_guid,
     );
   } finally {
@@ -1028,7 +1028,7 @@ test("feed evidence rejects unrelated releases without a per-title search, and a
     await matchBookFeed(f.ctx, f.job(ids));
     const acquire = f.repo.listJobsByType("acquire")[0];
     await processAcquireJob(f.ctx, acquire);
-    expect(f.repo.listReleasesByBook(book.id)).toHaveLength(0);
+    expect(f.repo.bookReleases.forBook(book.id)).toHaveLength(0);
     expect(f.repo.listManifestationsByBook(book.id)).toHaveLength(0);
     f.ready(book.id, "audio");
     f.ctx.modelProvider = model(() => {
@@ -1062,7 +1062,7 @@ test("feed acquisition refuses missing, wrong-media and client-shaped candidate 
           f.repo.createJob({ type: "acquire", bookId: book.id, payload }),
         ),
       ).rejects.toThrow();
-    expect(f.repo.listReleasesByBook(book.id)).toHaveLength(0);
+    expect(f.repo.bookReleases.forBook(book.id)).toHaveLength(0);
   } finally {
     f.close();
   }

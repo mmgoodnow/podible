@@ -15,7 +15,7 @@ function snapshots() {
   using journal = new Database(execution);
   runMigrations(app);
   finalizeJobJournalMigration(app);
-  app.exec("DROP TABLE operations; DELETE FROM schema_migrations WHERE id>=70");
+  app.exec("DROP INDEX jobs_by_release; DROP TABLE operations; DELETE FROM schema_migrations WHERE id>=70");
   journal.exec(`CREATE TABLE workflow_runs(id TEXT PRIMARY KEY, status TEXT, workflow TEXT, input TEXT);
     INSERT INTO workflow_runs VALUES ('run', 'waiting', 'media-tv_acquire-v1', '{"jobId":2,"generation":0}')`);
   const repo = new BooksRepo(app);
@@ -32,7 +32,7 @@ test("offline rehearsal migrates a previous snapshot, preserves pending work and
   using f = snapshots();
   const app = readFileSync(f.domain), journal = readFileSync(f.execution);
   const report = rehearse(f.domain, f.execution);
-  expect(report).toMatchObject({ from: 69, to: 71, restored: 69,
+  expect(report).toMatchObject({ from: 69, to: 72, restored: 69,
     executionStates: { waiting: 1 }, commands: { enqueue: 1 },
     statuses: { movie_acquire: { outbox: 1 }, tv_acquire: { queued: 1 } },
     latency: { tv: { complete_to_ready: { sum: 50, count: 2 } } }, cost: { estimatedUsd: 1.1, calls: 5 } });
@@ -47,13 +47,31 @@ test("existing dispatches survive the stage cursor migration unchanged", () => {
     using db = new Database(f.domain);
     runMigrations(db);
     db.exec(`ALTER TABLE operations DROP COLUMN state_json;
-      DELETE FROM schema_migrations WHERE id = 71;
+      DROP INDEX jobs_by_release;
+      DELETE FROM schema_migrations WHERE id >= 71;
       INSERT INTO operations(id, kind, stage, input_json, status, due_ms, updated_ms)
       VALUES ('a', 'dispatch-selected-copies', 'enqueue', '{}', 'ready', 100, 90)`);
   }
   expect(rehearse(f.domain, f.execution)).toMatchObject({
-    from: 70, to: 71, restored: 70, operations: [{ status: "ready", n: 1 }],
+    from: 70, to: 72, restored: 70, operations: [{ status: "ready", n: 1 }],
   });
+});
+
+test("release lookup upgrade restores schema 71 and avoids scanning unrelated jobs", () => {
+  using f = snapshots();
+  {
+    using db = new Database(f.domain);
+    runMigrations(db);
+    db.exec("DROP INDEX jobs_by_release; DELETE FROM schema_migrations WHERE id=72");
+  }
+  const original = readFileSync(f.domain);
+  expect(rehearse(f.domain, f.execution)).toMatchObject({ from: 71, to: 72, restored: 71 });
+  expect(readFileSync(f.domain).equals(original)).toBe(true);
+  using db = new Database(f.domain);
+  runMigrations(db);
+  const plan = db.query("EXPLAIN QUERY PLAN SELECT id FROM jobs WHERE release_id=? AND type=?").all(1, "import");
+  expect(JSON.stringify(plan)).toContain("jobs_by_release");
+  expect(rehearse(f.domain, f.execution)).toMatchObject({ from: 72, to: 72, restored: 72 });
 });
 
 test("rehearsal fails closed for lost execution links or non-standalone backups", () => {

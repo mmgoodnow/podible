@@ -68,7 +68,7 @@ async function fixture(native = false) {
     reserve,
     async attach() {
       const binding = await reserve();
-      const release = repo.createRelease({
+      const release = repo.bookReleases.create({
         bookId: book.id,
         provider: "fixture",
         title: "A book",
@@ -120,7 +120,7 @@ test.each(["complete", "ordinary stall", "explicit stall"])("application-owned b
     expect(f.repo.listJobsByType("import")).toHaveLength(1);
     expect(await step()).toBe(true);
     expect(f.repo.listJobsByType("import")[0]?.status).toBe("succeeded");
-    expect(f.repo.getRelease(release.id)?.status).toBe("imported");
+    expect(f.repo.bookReleases.get(release.id)?.status).toBe("imported");
     expect(f.repo.listAssetsByBook(f.book.id)).toHaveLength(1);
     expect(f.repo.listJobCommands()).toEqual([]);
   } finally { await f.close(); }
@@ -259,7 +259,7 @@ test("book deletion retains an ownership tombstone and never removes a seeding t
     record.snapshot.complete = true;
     record.snapshot.state = "seeding";
     expect(f.repo.deleteBook(f.book.id)).toBe(true);
-    expect(f.repo.getRelease(release.id)).toBeNull();
+    expect(f.repo.bookReleases.get(release.id)).toBeNull();
     expect(f.repo.bookTorrents.get(binding.info_hash)).toMatchObject({
       book_id: f.book.id,
       release_id: null,
@@ -333,7 +333,7 @@ test("delete and re-add reclaims only an orphaned owned torrent without another 
     expect(f.client.controls).toHaveLength(0);
     expect(await fs.readFile(record.files[0]!.path, "utf8")).toBe("ID3fixture");
     expect(record.snapshot.state).toBe("seeding");
-    const release = f.repo.createRelease({
+    const release = f.repo.bookReleases.create({
       bookId: book.id,
       provider: "fixture",
       title: "A book",
@@ -530,7 +530,7 @@ test("legacy releases continue to use rTorrent even with a private client availa
     "getImportSource",
   ).mockResolvedValue(source);
   try {
-    f.repo.createRelease({
+    f.repo.bookReleases.create({
       bookId: f.book.id,
       provider: "old",
       title: "Legacy",
@@ -719,7 +719,7 @@ test("managed reimport ignores stale payload paths and hardlinks only current ow
       },
       job,
     );
-    expect(f.repo.getRelease(release.id)?.status).toBe("imported");
+    expect(f.repo.bookReleases.get(release.id)?.status).toBe("imported");
     const asset = f.repo.listAssetsByBook(f.book.id)[0]!;
     const file = f.repo.getAssetFiles(asset.id)[0]!;
     expect(file.source_path).toBe(source);

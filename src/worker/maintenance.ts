@@ -12,22 +12,18 @@ export async function processReconcileJob(ctx: WorkerContext, job: JobRow): Prom
   }
   const storage = await reconcileBookStorage(ctx.repo, ctx.getSettings().libraryRoot, () => assertWorkerActive(ctx));
   if (storage.failures.length) throw new Error(`Book storage adoption failed: ${JSON.stringify(storage.failures)}`);
-  const releases = await durableStep(ctx, "reconcile-targets", () => ctx.repo.findReleasesDownloadedWithoutAssets());
+  const releases = await durableStep(ctx, "reconcile-targets", () => ctx.repo.bookReleases.downloadedWithoutAssets());
   for (const release of releases) {
     await durableStep(ctx, `reconcile-import:${release.id}`, () => ctx.repo.transaction(() => {
       assertWorkerActive(ctx);
-      if (!ctx.repo.findReleasesDownloadedWithoutAssets().some((current) => current.id === release.id)) return;
-      const existingImportJobs = ctx.repo
-        .listJobsByType("import")
-        .some(
-          (candidate: JobRow) =>
-            candidate.release_id === release.id && (candidate.status === "queued" || candidate.status === "running")
-        );
-      if (existingImportJobs) return;
+      const current = ctx.repo.bookReleases.importCandidate(release.id);
+      if (!current) return;
+      const statuses = ctx.repo.getJobStatuses(current.jobIds);
+      if ([...statuses.values()].some(status => status === "queued" || status === "running")) return;
       ctx.repo.createJob({
         type: "import",
         releaseId: release.id,
-        bookId: release.book_id,
+        bookId: current.bookId,
         payload: { reason: "reconcile" },
       });
     }));

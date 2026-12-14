@@ -34,7 +34,7 @@ function fixture(legacy = false) {
   const repo = new BooksRepo(db);
   repo.ensureSettings();
   const book = repo.createBook({ title: "Consolidation", author: "Fixture" });
-  const release = repo.createRelease({ bookId: book.id, provider: "fixture", title: "Consolidation", mediaType: "audio",
+  const release = repo.bookReleases.create({ bookId: book.id, provider: "fixture", title: "Consolidation", mediaType: "audio",
     infoHash: hash, url: "https://fixture.invalid", status: "downloading" });
   const reserve = { infoHash: hash, bookId: book.id, clientId, rootPath: "/library/.podible/downloads", rootToken };
   const binding: BookTorrentBinding = { info_hash: hash, book_id: book.id, release_id: release.id, backend: "transmission",

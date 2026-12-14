@@ -27,15 +27,20 @@ test("engine decisions do not import format workflows or application storage", a
   }
 });
 
-test("only inventory writes claims and only verified publication adapters can promote", async () => {
-  const claims: string[] = [], promotions: string[] = [];
+const insert = /(?:\b(?:insert(?:\s+or\s+\w+)?|replace)\s+into\s+|\.(?:insertInto|replaceInto)\s*\(\s*)["'`\[]?(\w+)/gi;
+const releaseUpdate = /(?:\bupdate(?:\s+or\s+\w+)?\s+|\.updateTable\s*\(\s*)["'`\[]?releases\b/i;
+
+test("only inventory writes claims, the release store saves book releases and publication adapters promote", async () => {
+  const claims: string[] = [], releases: string[] = [], promotions: string[] = [];
   for await (const file of new Bun.Glob("**/*.ts").scan(src)) {
     const source = await Bun.file(path.join(src, file)).text();
-    if (/\b(?:insert(?:\s+or\s+\w+)?|replace)\s+into\s+["`\[]?(?:asset_files|managed_content_files)\b/i.test(source))
-      claims.push(file);
+    const tables = new Set(Array.from(source.matchAll(insert), match => match[1]!.toLowerCase()));
+    if (tables.has("asset_files") || tables.has("managed_content_files")) claims.push(file);
+    if (tables.has("releases") || releaseUpdate.test(source)) releases.push(file);
     if (/\.(?:stagePublication|selectVersion|promotePublication)\s*\(/.test(source)) promotions.push(file);
   }
   expect(claims).toEqual(["media/file-inventory.ts"]);
+  expect(releases).toEqual(["library/book-releases.ts"]);
   expect(promotions.sort()).toEqual(["movies/publication.ts", "tv/publication.ts"]);
   for (const file of promotions) expect(await Bun.file(path.join(src, file)).text()).toContain("publishToPlex(");
   for (const file of ["library/importer.ts", "library/quality-state.ts"])

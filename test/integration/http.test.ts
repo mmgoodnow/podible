@@ -114,7 +114,7 @@ describe("podible http", () => {
       expect(repo.bookTorrents.get(hash)).toMatchObject({
         book_id: book.id, release_id: result.result.release.id, client_id: bookTorrentClient.id,
       });
-      expect(repo.listReleasesByBook(book.id)).toHaveLength(1);
+      expect(repo.bookReleases.forBook(book.id)).toHaveLength(1);
       expect(repo.listManifestationsByBook(book.id)).toHaveLength(1);
       const binding = repo.bookTorrents.get(hash)!;
       expect((await bookTorrentClient.files({ clientId: bookTorrentClient.id, nativeId: hash }))[0]!.path)
@@ -359,7 +359,7 @@ describe("podible http", () => {
     });
 
     const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-    const standardRelease = repo.createRelease({
+    const standardRelease = repo.bookReleases.create({
       bookId: book.id,
       provider: "mock",
       providerGuid: "standard-guid",
@@ -578,7 +578,7 @@ describe("podible http", () => {
       ],
     });
     const failed = repo.createBook({ title: "Broken Book", author: "Someone" });
-    const failedRelease = repo.createRelease({
+    const failedRelease = repo.bookReleases.create({
       bookId: failed.id,
       provider: "test",
       title: "Broken Book",
@@ -587,7 +587,7 @@ describe("podible http", () => {
       url: "https://example.com/broken.torrent",
       status: "failed",
     });
-    repo.setReleaseStatus(failedRelease.id, "failed", "boom");
+    repo.bookReleases.setStatus(failedRelease.id, "failed", "boom");
     const runningJob = repo.createJob({ type: "acquire", bookId: book.id, status: "running" });
     const failedJob = repo.createJob({ type: "download", bookId: failed.id, status: "failed" });
 

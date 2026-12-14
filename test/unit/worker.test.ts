@@ -132,7 +132,7 @@ describe("worker acquire auto-acquire retries", () => {
       expect(current?.status).toBe("failed");
       expect(current?.attempt_count).toBe(5);
       expect((current?.error ?? "").length).toBeGreaterThan(0);
-      expect(repo.listReleasesByBook(book.id).length).toBe(0);
+      expect(repo.bookReleases.forBook(book.id).length).toBe(0);
       expect(logs.some((line) => line.includes("snatch_error="))).toBe(true);
     } finally {
       stopWorker = true;
@@ -211,7 +211,7 @@ describe("worker acquire auto-acquire retries", () => {
       expect(String(current?.error || "")).toContain("partially failed");
       expect(String(current?.error || "")).toContain("audio:");
 
-      const releases = repo.listReleasesByBook(book.id);
+      const releases = repo.bookReleases.forBook(book.id);
       expect(releases.length).toBe(1);
       expect(releases[0]?.media_type).toBe("ebook");
       expect(repo.listJobsByType("download").length).toBe(1);
@@ -302,7 +302,7 @@ describe("worker acquire auto-acquire retries", () => {
       expect(manifestations[0]?.label).toBe("GraphicAudio dramatization");
       expect(manifestations[0]?.edition_note).toBe("full cast");
 
-      const releases = repo.listReleasesByBook(book.id);
+      const releases = repo.bookReleases.forBook(book.id);
       expect(releases.map((release) => release.title).sort()).toEqual([
         "Red Rising GraphicAudio Part 1 [MP3]",
         "Red Rising GraphicAudio Part 2 [MP3]"
@@ -362,7 +362,7 @@ describe("worker import recovery", () => {
       kind: "audio",
       label: "GraphicAudio dramatization"
     });
-    const release = repo.createRelease({
+    const release = repo.bookReleases.create({
       bookId: book.id,
       provider: "mock",
       providerGuid: "guid-red-part-2",
@@ -432,7 +432,7 @@ describe("worker import recovery", () => {
     );
 
     const book = repo.createBook({ title: "Red Rising", author: "Pierce Brown" });
-    const release = repo.createRelease({
+    const release = repo.bookReleases.create({
       bookId: book.id,
       provider: "mock",
       providerGuid: "guid-red",
@@ -476,7 +476,7 @@ describe("worker import recovery", () => {
       expect(cancellation).toBeDefined();
       expect(cancellation?.payload_json).toContain("no_alternative_single_importable_file:1");
 
-      const failedRelease = repo.getRelease(release.id);
+      const failedRelease = repo.bookReleases.get(release.id);
       expect(failedRelease?.status).toBe("failed");
       expect(String(failedRelease?.error || "")).toContain("no_alternative_single_importable_file:1");
 
@@ -527,7 +527,7 @@ describe("worker import recovery", () => {
     );
 
     const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-    const release = repo.createRelease({
+    const release = repo.bookReleases.create({
       bookId: book.id,
       provider: "mock",
       providerGuid: "guid-1",
@@ -606,7 +606,7 @@ describe("worker import recovery", () => {
       expect(finalImportJob?.status).toBe("cancelled");
       expect(String(finalImportJob?.error || "")).toContain("recoveryQueued=true");
 
-      const failedRelease = repo.getRelease(release.id);
+      const failedRelease = repo.bookReleases.get(release.id);
       expect(failedRelease?.status).toBe("failed");
       expect(String(failedRelease?.error || "")).toContain("deterministic+agent");
 
@@ -654,7 +654,7 @@ describe("worker stalled torrent recovery", () => {
     );
 
     const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-    const release = repo.createRelease({
+    const release = repo.bookReleases.create({
       bookId: book.id,
       provider: "mock",
       providerGuid: "guid-stalled",
@@ -733,7 +733,7 @@ describe("worker stalled torrent recovery", () => {
       expect(finalDownloadJob?.status).toBe("cancelled");
       expect(String(finalDownloadJob?.error || "")).toContain("recoveryAcquireJob=");
 
-      const failedRelease = repo.getRelease(release.id);
+      const failedRelease = repo.bookReleases.get(release.id);
       expect(failedRelease?.status).toBe("failed");
       expect(String(failedRelease?.error || "")).toContain("queuing forced reacquire");
 
@@ -777,7 +777,7 @@ describe("worker stalled torrent recovery", () => {
     );
 
     const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-    const release = repo.createRelease({
+    const release = repo.bookReleases.create({
       bookId: book.id,
       provider: "mock",
       providerGuid: "guid-manual",
@@ -851,7 +851,7 @@ describe("worker stalled torrent recovery", () => {
       expect(payload.media).toEqual(["audio"]);
       expect(payload.requireResult).toBe(true);
       expect(payload.notifyOnFailure).toBe(true);
-      expect(repo.getRelease(release.id)?.status).toBe("failed");
+      expect(repo.bookReleases.get(release.id)?.status).toBe("failed");
       expect(String(repo.getJob(downloadJob.id)?.error || "")).toContain("recoveryAcquireJob=");
     } finally {
       stopWorker = true;

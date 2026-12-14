@@ -12,7 +12,7 @@ import { assessBookQuality, bookQualityAssessmentSchema, type BookQualityAssessm
 import { assessBookUpgrade } from "./quality-agent";
 
 type BookQualityStore = Pick<BooksRepo,
-  "getJob" | "getRelease" | "transaction" | "getJsonState" |
+  "getJob" | "bookReleases" | "transaction" | "getJsonState" |
   "getManifestation" | "setManifestationPreference" | "setJsonState" | "listAssetsByManifestation" |
   "getAssetFiles" | "listManifestationsByBook" | "listAssetsByBook" | "getBookRow">;
 
@@ -30,7 +30,7 @@ const repairSchema = z.object({
 export function validateBookRepair(repo: BookQualityStore, bookId: number, media: MediaType, reviewJobId: number) {
   const job = repo.getJob(reviewJobId);
   const payload = job?.payload_json ? JSON.parse(job.payload_json) : null;
-  const release = job?.release_id ? repo.getRelease(job.release_id) : null;
+  const release = job?.release_id ? repo.bookReleases.get(job.release_id) : null;
   if (!job || job.type !== "import" || payload?.userReportedIssue !== true || !release ||
     release.book_id !== bookId || release.media_type !== media || (job.book_id !== null && job.book_id !== bookId))
     throw new Error("Invalid explicit book repair provenance");
@@ -70,7 +70,7 @@ export type BookUpgradeBaseline = z.infer<typeof baselineSchema>;
 function assetsFor(repo: BookQualityStore, manifestation: ManifestationRow) {
   return repo.listAssetsByManifestation(manifestation.id).map(asset => ({
     ...asset, files: repo.getAssetFiles(asset.id),
-    release: asset.source_release_id === null ? null : repo.getRelease(asset.source_release_id),
+    release: asset.source_release_id === null ? null : repo.bookReleases.get(asset.source_release_id),
   }));
 }
 

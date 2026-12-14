@@ -57,7 +57,7 @@ async function fixture(media: MediaType = "audio") {
     await fs.writeFile(source, "%PDF-1.4\nVerified fixture bytes.");
     const file = await adoptBookContent(root, source);
     const size = (await fs.stat(file)).size;
-    const release = repo.createRelease({ bookId: book.id, mediaType: media, title: `A complete book English original narrator Unabridged ${ext}`,
+    const release = repo.bookReleases.create({ bookId: book.id, mediaType: media, title: `A complete book English original narrator Unabridged ${ext}`,
       provider: "fixture", url: `https://fixture.invalid/${n}`, infoHash: n.toString(16).padStart(40, "0"), status: "imported" });
     return repo.addAsset({ bookId: book.id, manifestationId: id, sequenceInManifestation: sequence, kind: "single", mime,
       totalSize: size, durationMs: media === "audio" ? 120000 : null, sourceReleaseId: release.id,
@@ -196,7 +196,7 @@ test("an invalid preferred ebook does not hide the remaining valid upgrade basel
     const valid = f.manifestation(); await f.add(valid.id, "application/pdf");
     const invalid = f.manifestation(), invalidAsset = await f.add(invalid.id, "application/epub+zip");
     f.repo.setManifestationPreference(invalid.id, 10);
-    f.repo.setReleaseStatus(invalidAsset.source_release_id!, "failed", "Wrong imported ebook");
+    f.repo.bookReleases.setStatus(invalidAsset.source_release_id!, "failed", "Wrong imported ebook");
     expect(currentBookQualityBaseline(f.repo, f.book.id, "ebook")?.id).toBe(valid.id);
   } finally { await f.close(); }
 });

@@ -681,7 +681,7 @@ for (const policy of crashPolicies) {
     const f = await fixture();
     const book = f.repo.createBook({ title: "Policy fixture", author: "Fixture" });
     const manifestation = f.repo.addManifestation({ bookId: book.id, kind: "audio" });
-    const release = f.repo.createRelease({ bookId: book.id, mediaType: "audio", provider: "Fixture", title: "Policy fixture",
+    const release = f.repo.bookReleases.create({ bookId: book.id, mediaType: "audio", provider: "Fixture", title: "Policy fixture",
       infoHash: "a".repeat(40), url: "https://fixture.invalid/unused" });
     const job = f.repo.createJob({ type: policy.type, bookId: book.id, maxAttempts: policy.maxAttempts,
       releaseId: policy.type === "download" ? release.id : null,

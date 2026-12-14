@@ -189,11 +189,11 @@ test("only the fixed authenticated edition request is accepted; uncertain or mis
 test("a provider alias for an existing torrent cannot reparent it or mark a new edition ready", async () => {
   const f = await fixture((prompt) => matching(prompt, "narrated", [releases[2]!.title]));
   try {
-    const release = f.repo.createRelease({ bookId: f.book.id, mediaType: "audio", title: "Prior release", provider: "previous",
+    const release = f.repo.bookReleases.create({ bookId: f.book.id, mediaType: "audio", title: "Prior release", provider: "previous",
       url: "https://fixture.invalid/old-url", infoHash: infoHashFromTorrentBytes(f.torrents.reading!), status: "imported" });
     await f.queue("narrated");
     await f.until(async () => (await f.status("narrated")).status === "failed");
-    expect(f.repo.listReleasesByBook(f.book.id).map((row) => row.id)).toEqual([release.id]);
+    expect(f.repo.bookReleases.forBook(f.book.id).map((row) => row.id)).toEqual([release.id]);
     expect(f.torrentClient.adds).toEqual([]);
     expect(f.repo.listJobsByType("download")).toEqual([]);
   } finally { await f.close(); }

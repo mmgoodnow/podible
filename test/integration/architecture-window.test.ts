@@ -39,7 +39,7 @@ test("soak counters use deltas, pending is not rejection and the end is exclusiv
     repo.claimAcquisitionLatency("movie", acquisition.id);
     db.query("UPDATE movie_acquisitions SET created_at=?,finished_at=?").run(start, start);
     const book = repo.createBook({ title: "private", author: "private" });
-    repo.createRelease({ bookId: book.id, provider: "fixture", title: "private", mediaType: "audio",
+    repo.bookReleases.create({ bookId: book.id, provider: "fixture", title: "private", mediaType: "audio",
       infoHash: "a".repeat(40), url: "https://fixture.invalid", status: "imported" });
     db.query("UPDATE releases SET snatched_at=?").run(start);
     for (const [id, kind, createdAt] of [["1", "seeding", start], ["2", "skipped", start],

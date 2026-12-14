@@ -14,6 +14,29 @@ function setupRepo(): { db: Database; repo: BooksRepo } {
 }
 
 describe("books repo", () => {
+  test("book releases use the caller's transaction and check ownership on every write", () => {
+    const { db, repo } = setupRepo();
+    try {
+      const book = repo.createBook({ title: "Work", author: "Author" });
+      let owned = true;
+      const releases = repo.forExecution(() => { if (!owned) throw new Error("lease lost"); }).bookReleases;
+      const input = { bookId: book.id, provider: "source", providerGuid: "guid", title: "Work",
+        mediaType: "audio" as const, infoHash: "A".repeat(40), url: "fixture" };
+      const row = releases.create(input);
+      expect(releases.byInfoHash(" " + input.infoHash.toLowerCase())).toEqual(row);
+      expect(releases.byProviderGuid(input.provider, "guid")).toEqual(row);
+      expect(() => repo.transaction(() => {
+        releases.setStatus(row.id, "downloaded");
+        expect(repo.bookReleases.downloadedWithoutAssets()).toHaveLength(1);
+        throw new Error("rollback");
+      })).toThrow("rollback");
+      owned = false;
+      expect(() => releases.create(input)).toThrow("lease lost");
+      expect(() => releases.setStatus(row.id, "failed")).toThrow("lease lost");
+      expect(repo.bookReleases.get(row.id)).toEqual(row);
+    } finally { db.close(); }
+  });
+
   test("creates and updates settings", () => {
     const { db, repo } = setupRepo();
 
@@ -223,7 +246,7 @@ describe("books repo", () => {
     const { db, repo } = setupRepo();
 
     const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-    repo.createRelease({
+    repo.bookReleases.create({
       bookId: book.id,
       provider: "test",
       title: "Dune audio",
@@ -265,7 +288,7 @@ describe("books repo", () => {
 
     const book1 = repo.createBook({ title: "Book One", author: "Author" });
     const book2 = repo.createBook({ title: "Book Two", author: "Author" });
-    const release = repo.createRelease({
+    const release = repo.bookReleases.create({
       bookId: book1.id,
       provider: "test",
       title: "Book One audio",
@@ -333,7 +356,7 @@ describe("books repo", () => {
     const deleted = repo.deleteBook(book1.id);
     expect(deleted).toBe(true);
     expect(repo.getBook(book1.id)).toBeNull();
-    expect(repo.getRelease(release.id)).toBeNull();
+    expect(repo.bookReleases.get(release.id)).toBeNull();
     expect(repo.getJob(linkedJob.id)).toBeNull();
     expect(repo.listAssetsByBook(book1.id)).toEqual([]);
 
@@ -465,7 +488,7 @@ describe("books repo", () => {
   test("deleteAsset keeps empty manifestations referenced by active jobs", () => {
     const { db, repo } = setupRepo();
     const book = repo.createBook({ title: "Pending Import", author: "A" });
-    const release = repo.createRelease({
+    const release = repo.bookReleases.create({
       bookId: book.id,
       provider: "mock",
       providerGuid: "pending",

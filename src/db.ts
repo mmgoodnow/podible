@@ -1301,6 +1301,9 @@ export function runMigrations(db: Database): void {
     ALTER TABLE operations ADD COLUMN state_json TEXT
       CHECK(state_json IS NULL OR json_valid(state_json));
   `));
+  apply(72, () => db.exec(`
+    CREATE INDEX jobs_by_release ON jobs(release_id, type) WHERE release_id IS NOT NULL;
+  `));
 }
 
 /** Only called after all old rows have a verified, durable journal copy. */

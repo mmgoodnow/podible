@@ -324,7 +324,7 @@ describe("books e2e", () => {
       expect(feedXml.includes(`/stream/m/${manifestation!.id}.`)).toBe(true);
 
       const book2 = repo.createBook({ title: "Dune 2", author: "Frank Herbert" });
-      repo.createRelease({
+      repo.bookReleases.create({
         bookId: book2.id,
         provider: "mock",
         title: "Dune 2 recon",

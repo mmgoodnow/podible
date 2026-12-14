@@ -125,7 +125,7 @@ test("reconciliation retry after a lost checkpoint does not duplicate its import
   runMigrations(db);
   const repo = new BooksRepo(db);
   const book = repo.createBook({ title: "Book", author: "Author" });
-  const release = repo.createRelease({
+  const release = repo.bookReleases.create({
     bookId: book.id, mediaType: "ebook", provider: "fixture", title: "Book",
     url: "https://unused.invalid", infoHash: "c".repeat(40), status: "downloaded",
   });
@@ -134,11 +134,18 @@ test("reconciliation retry after a lost checkpoint does not duplicate its import
   const step = `reconcile-import:${release.id}`;
   try {
     await expect(processReconcileJob(journalContext(repo, results, step), job)).rejects.toThrow("interruption");
+    expect(results.get("reconcile-targets")).toEqual([{ id: release.id }]);
     results.delete(step);
     await processReconcileJob(journalContext(repo, results), job);
     const imports = repo.listJobsByType("import");
     expect(imports).toHaveLength(1);
     expect(imports[0]?.release_id).toBe(release.id);
+    repo.markJobCancelled(imports[0]!.id);
+    repo.bookReleases.setStatus(release.id, "imported");
+    results.delete(step);
+    results.set("reconcile-targets", [release]);
+    await processReconcileJob(journalContext(repo, results), job);
+    expect(repo.listJobsByType("import")).toHaveLength(1);
   } finally {
     db.close();
   }

@@ -78,7 +78,7 @@ for (const { boundary, mode } of scenarios) {
       await waitFor(`${root}/events`, boundary);
       if (boundary === "external-snatch") {
         expect(bookTorrentClient.adds).toEqual([hashes[0]!]);
-        expect(repo.listReleasesByBook(book.id)).toHaveLength(0);
+        expect(repo.bookReleases.forBook(book.id)).toHaveLength(0);
         expect(repo.bookTorrents.get(hashes[0]!)).toMatchObject({ book_id: book.id, release_id: null });
         expect(await bookTorrentClient.inspect({ clientId: bookTorrentClient.id, nativeId: hashes[0]! }))
           .toMatchObject({ state: "inactive", complete: false });
@@ -99,7 +99,7 @@ for (const { boundary, mode } of scenarios) {
         expect(exit).toBe(0);
         expect(repo.getJob(target)?.status).toBe("cancelled");
         if (boundary !== "asset-publication") {
-          expect(repo.listReleasesByBook(book.id)).toHaveLength(0);
+          expect(repo.bookReleases.forBook(book.id)).toHaveLength(0);
           expect(repo.listAssetsByBook(book.id)).toHaveLength(0);
           expect(bookTorrentClient.adds).toHaveLength(0);
         }
@@ -132,7 +132,7 @@ for (const { boundary, mode } of scenarios) {
         expect(files).toHaveLength(1);
         expect(files[0]!.path).toStartWith(path.join(binding!.root_path, hash) + path.sep);
       }
-      expect(repo.listReleasesByBook(book.id)).toHaveLength(2);
+      expect(repo.bookReleases.forBook(book.id)).toHaveLength(2);
       const manifestations = repo.listManifestationsByBook(book.id);
       expect(manifestations).toHaveLength(1);
       expect(
@@ -140,7 +140,7 @@ for (const { boundary, mode } of scenarios) {
       ).toEqual([0, 1]);
       expect(
         repo.listAssetsByManifestation(manifestations[0]!.id)
-          .map((asset) => repo.getRelease(asset.source_release_id!)!.info_hash)
+          .map((asset) => repo.bookReleases.get(asset.source_release_id!)!.info_hash)
       ).toEqual(hashes);
       expect(repo.listJobsByType("import")).toHaveLength(2);
       expect(repo.listRecentJobs(100).every((job) => job.status === "succeeded")).toBe(true);

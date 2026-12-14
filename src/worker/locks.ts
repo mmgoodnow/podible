@@ -27,7 +27,7 @@ function mediaLaneKey(bookId: number | null | undefined, mediaType: MediaType | 
 
 function releaseLockKeys(repo: BooksRepo, releaseId: number | null | undefined): string[] {
   if (!releaseId) return [];
-  const release = repo.getRelease(releaseId);
+  const release = repo.bookReleases.get(releaseId);
   if (!release) return [`release:${releaseId}`];
   return unique([`release:${release.id}`, mediaLaneKey(release.book_id, release.media_type)]);
 }

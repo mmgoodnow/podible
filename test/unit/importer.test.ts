@@ -84,7 +84,7 @@ describe("importer path collisions", () => {
     await createMinimalEpub(sourceB, "Second ebook content");
 
     const book = repo.createBook({ title: "Twilight", author: "Stephenie Meyer" });
-    const release1 = repo.createRelease({
+    const release1 = repo.bookReleases.create({
       bookId: book.id,
       provider: "test",
       title: "Twilight [EPUB]",
@@ -93,7 +93,7 @@ describe("importer path collisions", () => {
       url: "https://example.com/1.torrent",
       status: "downloaded",
     });
-    const release2 = repo.createRelease({
+    const release2 = repo.bookReleases.create({
       bookId: book.id,
       provider: "test",
       title: "Twilight (other source) [EPUB]",
@@ -146,7 +146,7 @@ describe("importer path collisions", () => {
 
     const book = repo.createBook({ title: "New Moon", author: "Stephenie Meyer" });
     const manifestation = repo.addManifestation({ bookId: book.id, kind: "ebook", label: "Annotated EPUB" });
-    const release = repo.createRelease({
+    const release = repo.bookReleases.create({
       bookId: book.id,
       provider: "test",
       title: "New Moon [EPUB]",

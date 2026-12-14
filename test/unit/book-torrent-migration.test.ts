@@ -46,7 +46,7 @@ async function fixture(multi = false) {
   runMigrations(db);
   const repo = new BooksRepo(db);
   const book = repo.createBook({ title: "Book", author: "Author" });
-  const release = repo.createRelease({
+  const release = repo.bookReleases.create({
     bookId: book.id, title: "Book", provider: "fixture", mediaType: "audio",
     infoHash: metadata.infoHash, url: "https://indexer.invalid/SECRET", status: "imported",
   });
@@ -210,16 +210,16 @@ for (const multi of [false, true]) {
 test("LL-tagged completed failed DB releases qualify; unrelated tags and nonterminal releases do not", async () => {
   const f = await fixture();
   f.legacy.tag = "LazyLibrarian";
-  f.repo.setReleaseStatus(f.release.id, "failed");
+  f.repo.bookReleases.setStatus(f.release.id, "failed");
   expect((await f.run())[0]?.phase).toBe("complete");
-  expect(f.repo.getRelease(f.release.id)?.status).toBe("failed");
+  expect(f.repo.bookReleases.get(f.release.id)?.status).toBe("failed");
   const other = await fixture();
   other.legacy.tag = "Other";
   expect((await other.run())[0]).toMatchObject({ phase: "skipped", reason: "legacy-tag-excluded" });
   expect(other.events).toEqual(["inspect-source", "save:skipped"]);
   other.legacy.tag = "LazyLibrarian";
   expect((await other.run({ apply: true, allowedLegacyTags: ["Podible"] }))[0]?.phase).toBe("skipped");
-  other.repo.setReleaseStatus(other.release.id, "downloading");
+  other.repo.bookReleases.setStatus(other.release.id, "downloading");
   expect((await other.run())[0]?.reason).toBe("release-status-excluded");
 });
 
@@ -378,7 +378,7 @@ test("binding and matching source_path updates are atomic; canonical paths, iden
 test("release changes during verification abort the entire binding transaction", async () => {
   const f = await fixture();
   const verify = f.deps.assertVerified;
-  f.deps.assertVerified = async (...args) => { await verify(...args); f.repo.setReleaseStatus(f.release.id, "failed"); };
+  f.deps.assertVerified = async (...args) => { await verify(...args); f.repo.bookReleases.setStatus(f.release.id, "failed"); };
   expect((await f.run())[0]?.reason).toBe("release-changed");
   expect(f.repo.bookTorrents.get(f.metadata.infoHash)).toBeNull();
   expect(f.events).not.toContain("resume");

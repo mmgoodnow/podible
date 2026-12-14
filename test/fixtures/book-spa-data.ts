@@ -70,7 +70,7 @@ export async function createBookSpaData() {
   const audioSize = (await Bun.file(audioPath).stat()).size;
   const manifestations = [];
   for (const label of ["Original narration", "Alternate narration"]) {
-    const release = repo.createRelease({
+    const release = repo.bookReleases.create({
       bookId: book.id,
       provider: "fixture",
       providerGuid: null,
@@ -138,7 +138,7 @@ export async function createBookSpaData() {
         : "%PDF-1.4\nfixture PDF download",
     );
     const size = (await Bun.file(file).stat()).size;
-    const release = repo.createRelease({
+    const release = repo.bookReleases.create({
       bookId: book.id,
       provider: "fixture",
       providerGuid: null,

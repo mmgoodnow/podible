@@ -627,7 +627,7 @@ export async function selectSearchCandidates(
   runtime: SearchSelectionRuntime = {}
 ): Promise<SearchSelectionResult> {
   const mediaReleases = runtime.repo && input.book
-    ? runtime.repo.listReleasesByBook(input.book.id).filter(release => release.media_type === input.media)
+    ? runtime.repo.bookReleases.forBook(input.book.id).filter(release => release.media_type === input.media)
     : [];
   const knownFailedReleases = mediaReleases.filter(release => release.status === "failed");
   const noEditionMatch: SearchSelectionResult = {

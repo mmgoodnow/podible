@@ -66,7 +66,7 @@ try {
     await fs.writeFile(source, data);
     canonical = await adoptBookContent(root, source);
     const book = repo.createBook({ title: "Synthetic Book", author: "Synthetic Author" });
-    const release = repo.createRelease({ bookId: book.id, provider: "First", title: book.title,
+    const release = repo.bookReleases.create({ bookId: book.id, provider: "First", title: book.title,
       mediaType: bookMedia, infoHash: "a".repeat(40), url: "https://fixture.invalid/original", status: "imported" });
     const manifestation = repo.addManifestation({ bookId: book.id, kind: bookMedia });
     repo.addAsset({ bookId: book.id, manifestationId: manifestation.id, sourceReleaseId: release.id, kind: "single",

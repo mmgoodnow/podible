@@ -40,7 +40,7 @@ for (const [index, tag] of ["Podible", "LazyLibrarian", "Podible", ...Array<stri
   await fs.mkdir(source, { recursive: true });
   for (const [i, file] of files.entries()) await fs.writeFile(path.join(source, file), index === 2 ? Buffer.alloc(contents[i]!.length, 0) : contents[i]!);
   const book = repo.createBook({ title: `Legacy ${index}`, author: "Synthetic" });
-  const release = repo.createRelease({ bookId: book.id, provider: "Fixture", title: book.title,
+  const release = repo.bookReleases.create({ bookId: book.id, provider: "Fixture", title: book.title,
     mediaType: "ebook", infoHash: metadata.infoHash, url: `https://fixture.invalid/${index}`, status: "imported" });
   repo.registrationCache.put({ key: metadata.infoHash, infoHash: metadata.infoHash, url: release.url, torrentBytes: torrent });
   const manifestation = repo.addManifestation({ bookId: book.id, kind: "ebook" });

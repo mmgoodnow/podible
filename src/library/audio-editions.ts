@@ -118,7 +118,7 @@ export function finalizeAudioEdition(repo: BooksRepo, jobId: number, manifestati
       return asset.sequence_in_manifestation !== index || releaseId === null || releaseId !== candidate.parts[index]?.releaseId ||
         !asset.mime.startsWith("audio/") || files.length === 0 || files.some((file) => file.size <= 0 || file.duration_ms <= 0);
     })) throw new Error("Requested audiobook does not contain playable audio for all ordered parts");
-    if (assets.some((asset) => repo.getRelease(asset.source_release_id!)?.status !== "imported")) return;
+    if (assets.some((asset) => repo.bookReleases.get(asset.source_release_id!)?.status !== "imported")) return;
     const incumbent = selectPreferredAudioManifestation(repo.listManifestationsByBook(request.bookId)
       .filter((row) => row.id !== manifestationId && row.kind === "audio" && row.preferred_score >= 0)
       .map((row) => ({ manifestation: row, containers: repo.listAssetsByManifestation(row.id) })));

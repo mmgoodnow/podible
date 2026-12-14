@@ -57,7 +57,7 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow): Promi
   if (!job.release_id) {
     throw new Error("Download job missing release_id");
   }
-  const release = ctx.repo.getRelease(job.release_id);
+  const release = ctx.repo.bookReleases.get(job.release_id);
   if (!release) {
     throw new Error(`Release ${job.release_id} not found`);
   }
@@ -79,7 +79,7 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow): Promi
         location: { rootId: binding?.root_id ?? "legacy", relativePath: binding?.relative_path ?? hash },
         observe: () => client.inspect(hash),
         onObservation: seen => {
-          if (!seen.complete) ctx.repo.setReleaseStatus(release.id, "downloading", null);
+          if (!seen.complete) ctx.repo.bookReleases.setStatus(release.id, "downloading", null);
           ctx.onAcquisitionChange?.();
         },
         resume,
@@ -100,7 +100,7 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow): Promi
         const error = `Torrent stopped making progress; ${action}; state=${state.state}; leftBytes=${downloadRemainingBytes(state)}`;
         await durableStep(ctx, "download:recover", () =>
           ctx.repo.transaction(() => {
-            ctx.repo.setReleaseStatus(release.id, "failed", error);
+            ctx.repo.bookReleases.setStatus(release.id, "failed", error);
             if (recovery === "retain") {
               // A generic recovery search could fetch a different performance or replace current audio.
               ctx.repo.markJobCancelled(job.id, "Requested audiobook edition download failed");
@@ -144,7 +144,7 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow): Promi
       );
       await durableStep(ctx, "download:handoff", () =>
         ctx.repo.transaction(() => {
-          ctx.repo.setReleaseStatus(release.id, "downloaded", null);
+          ctx.repo.bookReleases.setStatus(release.id, "downloaded", null);
           const importJob = ctx.repo.createJob({
             type: bookJobs.import,
             releaseId: release.id,

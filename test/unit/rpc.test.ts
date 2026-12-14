@@ -204,7 +204,7 @@ describe("json-rpc handler", () => {
     const wanted = repo.createBook({ title: "Wanted Book", author: "Author" });
 
     const partial = repo.createBook({ title: "Partial Book", author: "Author" });
-    const partialAudio = repo.createRelease({
+    const partialAudio = repo.bookReleases.create({
       bookId: partial.id,
       provider: "test",
       title: "Partial audio",
@@ -234,7 +234,7 @@ describe("json-rpc handler", () => {
     });
 
     const imported = repo.createBook({ title: "Imported Book", author: "Author" });
-    const importedAudio = repo.createRelease({
+    const importedAudio = repo.bookReleases.create({
       bookId: imported.id,
       provider: "test",
       title: "Imported audio",
@@ -262,7 +262,7 @@ describe("json-rpc handler", () => {
         },
       ],
     });
-    const importedEbook = repo.createRelease({
+    const importedEbook = repo.bookReleases.create({
       bookId: imported.id,
       provider: "test",
       title: "Imported ebook",
@@ -292,7 +292,7 @@ describe("json-rpc handler", () => {
     });
 
     const errored = repo.createBook({ title: "Errored Book", author: "Author" });
-    repo.createRelease({
+    repo.bookReleases.create({
       bookId: errored.id,
       provider: "test",
       title: "Errored audio",
@@ -301,7 +301,7 @@ describe("json-rpc handler", () => {
       url: "https://example.com/errored-audio.torrent",
       status: "failed",
     });
-    repo.createRelease({
+    repo.bookReleases.create({
       bookId: errored.id,
       provider: "test",
       title: "Errored ebook",
@@ -351,7 +351,7 @@ describe("json-rpc handler", () => {
     repo.ensureSettings();
 
     const book = repo.createBook({ title: "Twilight", author: "Stephenie Meyer" });
-    repo.createRelease({
+    repo.bookReleases.create({
       bookId: book.id,
       provider: "test",
       title: "Twilight audio failed",
@@ -360,7 +360,7 @@ describe("json-rpc handler", () => {
       url: "https://example.com/twilight-audio.torrent",
       status: "failed",
     });
-    repo.createRelease({
+    repo.bookReleases.create({
       bookId: book.id,
       provider: "test",
       title: "Twilight ebook failed",
@@ -439,7 +439,7 @@ describe("json-rpc handler", () => {
 
     const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
     repo.updateBookMetadata(book.id, { coverPath });
-    const release = repo.createRelease({
+    const release = repo.bookReleases.create({
       bookId: book.id,
       provider: "manual",
       providerGuid: null,
@@ -648,7 +648,7 @@ describe("json-rpc handler", () => {
       );
 
       const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-      const release = repo.createRelease({
+      const release = repo.bookReleases.create({
         bookId: book.id,
         provider: "mock",
         providerGuid: "guid-1",
@@ -733,7 +733,7 @@ describe("json-rpc handler", () => {
       expect(result.result.deletedAssetFileCount).toBe(0);
       expect(result.result.deletedAssetPaths).toEqual([]);
 
-      const failedRelease = repo.getRelease(release.id);
+      const failedRelease = repo.bookReleases.get(release.id);
       expect(failedRelease?.status).toBe("imported");
       expect(repo.getAsset(asset.id)).not.toBeNull();
       expect(await Bun.file(importedPath).exists()).toBe(true);
@@ -775,7 +775,7 @@ describe("json-rpc handler", () => {
       );
 
       const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-      const importedRelease = repo.createRelease({
+      const importedRelease = repo.bookReleases.create({
         bookId: book.id,
         provider: "mock",
         providerGuid: "guid-imported",
@@ -808,7 +808,7 @@ describe("json-rpc handler", () => {
           },
         ],
       });
-      const newerRelease = repo.createRelease({
+      const newerRelease = repo.bookReleases.create({
         bookId: book.id,
         provider: "mock",
         providerGuid: "guid-newer",
@@ -838,9 +838,9 @@ describe("json-rpc handler", () => {
       expect(result.result.releaseId).not.toBe(newerRelease.id);
       expect(result.result.deletedAssetCount).toBe(0);
 
-      const failedImported = repo.getRelease(importedRelease.id);
+      const failedImported = repo.bookReleases.get(importedRelease.id);
       expect(failedImported?.status).toBe("imported");
-      const untouchedNewer = repo.getRelease(newerRelease.id);
+      const untouchedNewer = repo.bookReleases.get(newerRelease.id);
       expect(untouchedNewer?.status).toBe("snatched");
       expect(repo.listAssetsByBook(book.id)).toHaveLength(1);
       expect(await Bun.file(importedPath).exists()).toBe(true);
@@ -864,7 +864,7 @@ describe("json-rpc handler", () => {
     repo.updateSettings(defaultSettings({ auth: { mode: "plex" } }));
 
     const book = repo.createBook({ title: "Red Rising", author: "Pierce Brown" });
-    const release = repo.createRelease({
+    const release = repo.bookReleases.create({
       bookId: book.id,
       provider: "mock",
       providerGuid: "guid-red",
@@ -1537,7 +1537,7 @@ describe("json-rpc handler", () => {
 
     const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
     repo.updateBookMetadata(book.id, { coverPath });
-    const release = repo.createRelease({
+    const release = repo.bookReleases.create({
       bookId: book.id,
       provider: "test",
       title: "Dune audio",
@@ -1579,7 +1579,7 @@ describe("json-rpc handler", () => {
     expect(result.result.deletedBookId).toBe(book.id);
     expect(result.result.deletedAssetFileCount).toBe(0);
     expect(repo.getBook(book.id)).toBeNull();
-    expect(repo.listReleasesByBook(book.id)).toEqual([]);
+    expect(repo.bookReleases.forBook(book.id)).toEqual([]);
     expect(repo.listAssetsByBook(book.id)).toEqual([]);
 
     expect(JSON.parse(repo.latestJobByType("reconcile")!.payload_json!)).toEqual({ bookViewOnly: true });
@@ -1642,7 +1642,7 @@ describe("json-rpc handler", () => {
       );
 
       const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-      const release = repo.createRelease({
+      const release = repo.bookReleases.create({
         bookId: book.id,
         provider: "test",
         title: "Dune Audio",
@@ -1725,7 +1725,7 @@ describe("json-rpc handler", () => {
       );
 
       const book = repo.createBook({ title: "Twilight", author: "Stephenie Meyer" });
-      repo.createRelease({
+      repo.bookReleases.create({
         bookId: book.id,
         provider: "test",
         title: "Twilight Audio",
@@ -1734,7 +1734,7 @@ describe("json-rpc handler", () => {
         url: "https://example.com/twilight-audio.torrent",
         status: "downloading",
       });
-      const ebookRelease = repo.createRelease({
+      const ebookRelease = repo.bookReleases.create({
         bookId: book.id,
         provider: "test",
         title: "Twilight Ebook",

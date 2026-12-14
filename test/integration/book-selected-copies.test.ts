@@ -58,7 +58,7 @@ test("book snatch publishes retained copies atomically before its download job; 
     const original = f.repo.createJob.bind(f.repo);
     const inspected = spyOn(f.repo, "createJob").mockImplementation(input => {
       if (input.type === "download") {
-        const release = f.repo.getRelease(input.releaseId!)!;
+        const release = f.repo.bookReleases.get(input.releaseId!)!;
         const copies = selectedCopies(f.repo, { media: "ebook", targetId: f.book.id }, release.id, releaseOfferFromResult(f.primary).key);
         expect(copies.map(copy => copy.offer.url)).toEqual([f.copy.url]);
       }
@@ -67,7 +67,7 @@ test("book snatch publishes retained copies atomically before its download job; 
     f.db.exec("CREATE TRIGGER fail_copy_download BEFORE INSERT ON jobs WHEN NEW.type='download' BEGIN SELECT RAISE(ABORT,'publication failed'); END");
     const options = { bookTorrentClient: f.client, selectedCopies: { selected: f.primary, alternatives: [f.copy] } };
     await expect(runSnatch(f.repo, f.settings, f.request(), options)).rejects.toThrow("publication failed");
-    expect(f.repo.listReleasesByBook(f.book.id)).toHaveLength(0);
+    expect(f.repo.bookReleases.forBook(f.book.id)).toHaveLength(0);
     expect(f.db.query("SELECT key FROM app_state WHERE key LIKE 'book-release-selection:%'").all()).toHaveLength(0);
     f.db.exec("DROP TRIGGER fail_copy_download");
     // Simulate a non-Reflow/internal caller retrying without its lost in-memory evidence.
@@ -119,7 +119,7 @@ test("mismatched per-part or media evidence is rejected before torrent addition"
       selectedCopies: { selected: f.primary, alternatives: [{ ...f.copy, mediaType: "audio" }] } }))
       .rejects.toThrow("does not belong");
     expect(f.client.adds).toHaveLength(0);
-    expect(f.repo.listReleasesByBook(f.book.id)).toHaveLength(0);
+    expect(f.repo.bookReleases.forBook(f.book.id)).toHaveLength(0);
     expect(f.repo.listJobsByType("download")).toHaveLength(0);
   } finally { await f.close(); }
 });
@@ -162,7 +162,7 @@ for (const mode of ["search", "rss"] as const) test(`automatic ${mode} selection
     const job = f.repo.createJob({ type: "acquire", bookId: f.book.id, payload: { bookId: f.book.id,
       media: ["ebook"], forceAgent: true, ...(ids ? { feedCandidateIds: ids } : {}) } });
     await processAcquireJob({ repo: f.repo, getSettings: () => f.settings, modelProvider, bookTorrentClient: f.client }, job);
-    const [release] = f.repo.listReleasesByBook(f.book.id);
+    const [release] = f.repo.bookReleases.forBook(f.book.id);
     expect(release).toBeDefined();
     // Search normalizes GUIDs; the persisted association is deliberately the authoritative key.
     const keys = f.repo.getJsonState<string[]>(`book-release-selection:${release!.id}`)!;

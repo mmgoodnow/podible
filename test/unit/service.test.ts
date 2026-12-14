@@ -183,7 +183,7 @@ describe("snatch transport", () => {
           book_id: f.book.id, backend: "transmission", client_id: f.client.id, release_id: null,
           root_path: path.join(f.settings.libraryRoot, ".podible", "downloads"), relative_path: hash,
         });
-        expect(f.repo.listReleasesByBook(f.book.id)).toHaveLength(0);
+        expect(f.repo.bookReleases.forBook(f.book.id)).toHaveLength(0);
       };
       const result = await f.snatch();
       expect(result.idempotent).toBe(false);
@@ -218,7 +218,7 @@ describe("snatch transport", () => {
     try {
       f.client.failResumeOnce = true;
       await expect(f.snatch()).rejects.toThrow("Lost resume acknowledgment");
-      expect(f.repo.listReleasesByBook(f.book.id)).toHaveLength(0);
+      expect(f.repo.bookReleases.forBook(f.book.id)).toHaveLength(0);
       const hash = f.client.adds[0]!;
       expect(f.repo.bookTorrents.get(hash)?.release_id).toBeNull();
       const result = await f.snatch();
@@ -243,14 +243,14 @@ describe("snatch transport", () => {
       expect(second.idempotent).toBe(false);
       expect(second.release.info_hash).toBe(hash);
       expect(second.release.id).not.toBe(first.release.id);
-      expect(f.repo.findReleaseByProviderGuid("fixture", "reused")?.id).toBe(second.release.id);
-      expect(f.repo.listReleasesByBook(f.book.id)).toHaveLength(2);
+      expect(f.repo.bookReleases.byProviderGuid("fixture", "reused")?.id).toBe(second.release.id);
+      expect(f.repo.bookReleases.forBook(f.book.id)).toHaveLength(2);
       expect(f.client.adds).toHaveLength(2);
       expect(oldRecord.snapshot.state).toBe("seeding");
       expect(f.client.controls).toHaveLength(0);
       expect(f.requests()).toBe(2);
       runMigrations(f.db);
-      expect(f.repo.listReleasesByBook(f.book.id)).toHaveLength(2);
+      expect(f.repo.bookReleases.forBook(f.book.id)).toHaveLength(2);
     } finally { await f.close(); }
   });
 
@@ -309,7 +309,7 @@ describe("snatch transport", () => {
       const second = await f.snatch({ providerGuid: "same-content", infoHash: "a".repeat(40) });
       expect(second.idempotent).toBe(true);
       expect(second.release.id).toBe(first.release.id);
-      expect(f.repo.listReleasesByBook(f.book.id)).toHaveLength(1);
+      expect(f.repo.bookReleases.forBook(f.book.id)).toHaveLength(1);
       expect(f.client.adds).toHaveLength(1);
       expect(f.requests()).toBe(2);
     } finally { await f.close(); }
@@ -323,7 +323,7 @@ describe("snatch transport", () => {
       await expect(f.snatch({ bookId: other.id, providerGuid: "shared-guid", infoHash: "a".repeat(40) }))
         .rejects.toThrow("Infohash already linked to book " + f.book.id);
       expect(f.repo.bookTorrents.get(first.release.info_hash)?.book_id).toBe(f.book.id);
-      expect(f.repo.listReleasesByBook(other.id)).toHaveLength(0);
+      expect(f.repo.bookReleases.forBook(other.id)).toHaveLength(0);
       expect(f.client.adds).toHaveLength(1);
       expect(f.client.controls).toHaveLength(0);
     } finally { await f.close(); }
@@ -356,7 +356,7 @@ describe("snatch transport", () => {
       f.db.exec("CREATE TRIGGER fail_download BEFORE INSERT ON jobs WHEN NEW.type = 'download' BEGIN SELECT RAISE(ABORT, 'fixture publication failure'); END");
       await expect(f.snatch()).rejects.toThrow("fixture publication failure");
       const hash = f.client.adds[0]!;
-      expect(f.repo.listReleasesByBook(f.book.id)).toHaveLength(0);
+      expect(f.repo.bookReleases.forBook(f.book.id)).toHaveLength(0);
       expect(f.repo.listManifestationsByBook(f.book.id)).toHaveLength(0);
       expect(f.repo.bookTorrents.get(hash)?.release_id).toBeNull();
       f.db.exec("DROP TRIGGER fail_download");
@@ -370,7 +370,7 @@ describe("snatch transport", () => {
   test("preserves legacy rTorrent releases and removes empty redundant group manifestations", async () => {
     const f = await fixture();
     try {
-      const release = f.repo.createRelease({
+      const release = f.repo.bookReleases.create({
         bookId: f.book.id, provider: "fixture", providerGuid: "legacy", title: "Red Rising", mediaType: "audio",
         infoHash: infoHashFromTorrentBytes(makeTorrentBytes("legacy")), sizeBytes: 100, url: "https://fixture.invalid/legacy", status: "imported",
       });

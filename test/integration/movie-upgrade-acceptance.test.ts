@@ -271,7 +271,7 @@ if (rollbackWorker) test("restore the baseline pair and resume a pending upgrade
       using db = new Database(file, { create: false });
       if (file === files[0]) {
         runMigrations(db);
-        expect(schema(db)).toEqual({ id: 71 });
+        expect(schema(db)).toEqual({ id: 72 });
       }
       db.exec("CREATE TABLE after_snapshot (id INTEGER)");
       expect(db.query("PRAGMA wal_checkpoint(TRUNCATE)").get()).toMatchObject({ busy: 0 });

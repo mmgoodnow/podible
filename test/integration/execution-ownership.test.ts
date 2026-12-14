@@ -54,7 +54,7 @@ test("durable import respects the filesystem-refresh lane", async () => {
   const book = repo.createBook({ title: "Lane fixture", author: "Test" });
   const source = path.join(root, "source.pdf");
   await writeFile(source, "%PDF-fixture");
-  const release = repo.createRelease({
+  const release = repo.bookReleases.create({
     bookId: book.id,
     mediaType: "ebook",
     provider: "fixture",

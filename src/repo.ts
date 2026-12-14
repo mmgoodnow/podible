@@ -1,3 +1,4 @@
+import { BookReleases } from "./library/book-releases";
 import { RegistrationCache } from "./db/registration-cache";
 import { ChapterStore } from "./library/chapter-store";
 import { jobPolicy } from "./job-types";
@@ -41,7 +42,7 @@ import { randomUUID } from "node:crypto";
 import { JobLinks } from "./db/job-links";
 import { jobJournalReader, type JobJournalReader } from "./worker/job-journal";
 import { pseudoProgressForBook } from "./library/progress";
-import { deriveBookStatus, deriveMediaStatus, MediaStatus, ReleaseStatus } from "./library/status";
+import { deriveBookStatus, deriveMediaStatus, MediaStatus } from "./library/status";
 import { defaultSettings, parseSettings } from "./settings";
 import { selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset } from "./library/asset-selection";
 import type {
@@ -62,7 +63,6 @@ import type {
   LibraryBook,
   MediaType,
   ReleaseSearchRow,
-  ReleaseRow,
   SessionWithUserRow,
   SessionKind,
   UserRow,
@@ -73,18 +73,6 @@ type CreateBookInput = {
   title: string;
   author: string;
   addedByUserId?: number | null;
-};
-
-type CreateReleaseInput = {
-  bookId: number;
-  provider: string;
-  providerGuid?: string | null;
-  title: string;
-  mediaType: MediaType;
-  infoHash: string;
-  sizeBytes?: number | null;
-  url: string;
-  status?: ReleaseStatus;
 };
 
 type CreateReleaseSearchInput = {
@@ -224,10 +212,6 @@ function stringifySettings(value: AppSettings): string {
   return JSON.stringify(value, null, 2);
 }
 
-function normalizeHash(hash: string): string {
-  return hash.trim().toLowerCase();
-}
-
 function assertPositiveInt(value: number): void {
   if (!Number.isInteger(value) || value <= 0) {
     throw new Error("Expected positive integer id");
@@ -260,6 +244,7 @@ export class BooksRepo {
   get movieSeerr() { return new MovieSeerrRepo(this.db, this.beforeWrite); }
   get screenIssues() { return new ScreenIssuesRepo(this.db, this.beforeWrite); }
   get releaseInbox() { return new ReleaseInboxRepo(this.db, this.beforeWrite); }
+  get bookReleases() { return new BookReleases(this.db, this.beforeWrite); }
   get bookTorrents() { return new BookTorrentsRepo(this.db, this.beforeWrite); }
   get chapters() { return new ChapterStore(this.db, this.beforeWrite); }
   get operations() { return new OperationStore(this.db, this.beforeWrite); }
@@ -1139,81 +1124,6 @@ export class BooksRepo {
     })();
   }
 
-  createRelease(input: CreateReleaseInput): ReleaseRow {
-    this.beforeWrite();
-    const now = nowIso();
-    const hash = normalizeHash(input.infoHash);
-    const row = this.db
-      .query(
-        `INSERT INTO releases (book_id, provider, provider_guid, title, media_type, info_hash, size_bytes, url, snatched_at, status, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         RETURNING *`
-      )
-      .get(
-        input.bookId,
-        input.provider,
-        input.providerGuid ?? null,
-        input.title,
-        input.mediaType,
-        hash,
-        input.sizeBytes ?? null,
-        input.url,
-        now,
-        input.status ?? "snatched",
-        now
-      ) as ReleaseRow;
-    return row;
-  }
-
-  findReleaseByInfoHash(infoHash: string): ReleaseRow | null {
-    const hash = normalizeHash(infoHash);
-    return (this.db.query("SELECT * FROM releases WHERE info_hash = ?").get(hash) as ReleaseRow | null) ?? null;
-  }
-
-  findReleaseByProviderGuid(provider: string, providerGuid: string): ReleaseRow | null {
-    return (
-      (this.db
-        .query("SELECT * FROM releases WHERE provider = ? AND provider_guid = ? ORDER BY id DESC LIMIT 1")
-        .get(provider, providerGuid) as ReleaseRow | null) ?? null
-    );
-  }
-
-  getRelease(releaseId: number): ReleaseRow | null {
-    assertPositiveInt(releaseId);
-    return (this.db.query("SELECT * FROM releases WHERE id = ?").get(releaseId) as ReleaseRow | null) ?? null;
-  }
-
-  listReleasesByBook(bookId: number): ReleaseRow[] {
-    assertPositiveInt(bookId);
-    return this.db.query("SELECT * FROM releases WHERE book_id = ? ORDER BY id DESC").all(bookId) as ReleaseRow[];
-  }
-
-  setReleaseStatus(releaseId: number, status: ReleaseStatus, error?: string | null): ReleaseRow {
-    this.beforeWrite();
-    assertPositiveInt(releaseId);
-    const now = nowIso();
-    const row = this.db
-      .query("UPDATE releases SET status = ?, error = ?, updated_at = ? WHERE id = ? RETURNING *")
-      .get(status, error ?? null, now, releaseId) as ReleaseRow;
-    return row;
-  }
-
-  findReleaseById(releaseId: number): ReleaseRow | null {
-    return this.getRelease(releaseId);
-  }
-
-  findReleasesDownloadedWithoutAssets(): ReleaseRow[] {
-    return this.db
-      .query(
-        `SELECT r.*
-         FROM releases r
-         LEFT JOIN assets a ON a.source_release_id = r.id
-         WHERE r.status = 'downloaded' AND a.id IS NULL
-         ORDER BY r.id ASC`
-      )
-      .all() as ReleaseRow[];
-  }
-
   addAsset(input: AddAssetInput): AssetRow {
     this.beforeWrite();
     assertPositiveInt(input.bookId);
@@ -1651,7 +1561,7 @@ export class BooksRepo {
 
   private downloadViews(jobs: JobRow[]): DownloadView[] {
     return jobs.map((job) => {
-      const release = job.release_id ? this.getRelease(job.release_id) : null;
+      const release = job.release_id ? this.bookReleases.get(job.release_id) : null;
       return {
         job_id: job.id,
         job_type: job.type,
@@ -1785,7 +1695,7 @@ export class BooksRepo {
   }
 
   private toLibraryBook(row: BookRow): LibraryBook {
-    const releases = this.listReleasesByBook(row.id);
+    const releases = this.bookReleases.forBook(row.id);
     const manifestations = this.listManifestationsByBook(row.id);
     const addedByUser = row.added_by_user_id ? this.getUserById(row.added_by_user_id) : null;
 

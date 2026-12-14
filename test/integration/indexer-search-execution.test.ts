@@ -99,7 +99,7 @@ test.each(["Reflow", "SQLite"])("a queued ebook outage survives %s restart while
     expect(before!.steps.find((step) => step.name === "ebook:search")!.output).toMatchObject({ kind: "indexer-search-deferred", results: [], failures: [{ status: 429 }] });
     expect(before!.steps.find((step) => step.name === "ebook:search")!.attempts).toBe(1);
     expect(before!.steps.find((step) => step.name === "ebook:search:wait:0")!.status).toBe("sleeping");
-    expect(f.repo.listReleasesByBook(book.id)).toHaveLength(1);
+    expect(f.repo.bookReleases.forBook(book.id)).toHaveLength(1);
     expect(f.bookTorrentClient.adds).toHaveLength(1);
     expect(f.context.activeLocks.size).toBe(0);
     expect(calls).toEqual({ audio: 1, ebook: 1, torrents: 1 });
@@ -123,7 +123,7 @@ test.each(["Reflow", "SQLite"])("a queued ebook outage survives %s restart while
     expect(calls).toEqual({ audio: 1, ebook: 2, torrents: 2 });
     expect(f.bookTorrentClient.adds).toHaveLength(2);
     expect(new Set(f.bookTorrentClient.adds).size).toBe(2);
-    expect(f.repo.listReleasesByBook(book.id)).toHaveLength(2);
+    expect(f.repo.bookReleases.forBook(book.id)).toHaveLength(2);
     expect(f.repo.listManifestationsByBook(book.id)).toHaveLength(2);
     expect(f.repo.listJobsByType("download")).toHaveLength(2);
     expect(after!.steps.find((step) => step.name === "ebook:search:retry:1")!.attempts).toBe(1);
@@ -167,7 +167,7 @@ test("only-provider downtime queues both media with one upstream request, and re
     await until(async () => (await runtime!.engine.getRunStatus(runId))!.run.status === "cancelled");
     expect(f.repo.getJob(job.id)?.status).toBe("cancelled");
     expect(calls).toBe(1);
-    expect(f.repo.listReleasesByBook(book.id)).toHaveLength(0);
+    expect(f.repo.bookReleases.forBook(book.id)).toHaveLength(0);
   } finally {
     if (runtime) await runtime.stop();
     await server.stop(true);

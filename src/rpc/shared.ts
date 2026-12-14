@@ -211,7 +211,7 @@ export async function enrichLibraryBookProgress(
     return book;
   }
 
-  const releases = repo.listReleasesByBook(book.id);
+  const releases = repo.bookReleases.forBook(book.id);
   const [audioFraction, ebookFraction] = await Promise.all([
     liveFractionForMedia(releases, "audio", client),
     liveFractionForMedia(releases, "ebook", client),

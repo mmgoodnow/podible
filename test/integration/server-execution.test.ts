@@ -19,7 +19,7 @@ test("server starts durable media execution, serves its published asset, and dra
   repo.updateSettings(defaultSettings({ libraryRoot: path.join(root, "library") }));
   const book = repo.createBook({ title: "Acceptance PDF", author: "Fixture" });
   repo.updateBookMetadata(book.id, { openLibraryMetadataVersion: CURRENT_OPENLIBRARY_METADATA_VERSION });
-  const release = repo.createRelease({
+  const release = repo.bookReleases.create({
     bookId: book.id,
     provider: "fixture",
     title: book.title,

@@ -136,7 +136,7 @@ export const libraryRouter = defineRouter({
       const enrichedBook = await enrichLibraryBookProgress(ctx.repo, book, bookClient);
       return {
         book: enrichLibraryBookPlayback(ctx.repo, ctx.request, enrichedBook),
-        releases: ctx.repo.listReleasesByBook(params.bookId),
+        releases: ctx.repo.bookReleases.forBook(params.bookId),
         assets: ctx.repo.listAssetsByBook(params.bookId),
       };
     },
@@ -508,7 +508,7 @@ export const libraryRouter = defineRouter({
         }
       }
 
-      const releases = ctx.repo.listReleasesByBook(params.bookId).filter((release) => release.media_type === params.mediaType);
+      const releases = ctx.repo.bookReleases.forBook(params.bookId).filter((release) => release.media_type === params.mediaType);
       const assets = ctx.repo.listAssetsByBook(params.bookId);
       const release = (() => {
         if (params.releaseId !== undefined) {
@@ -719,7 +719,7 @@ export const releasesRouter = defineRouter({
       releases: z.array(releaseRowSchema),
     }),
     async handler(ctx, params) {
-      return { releases: ctx.repo.listReleasesByBook(params.bookId) };
+      return { releases: ctx.repo.bookReleases.forBook(params.bookId) };
     },
   }),
 });

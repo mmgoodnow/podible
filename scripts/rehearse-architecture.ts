@@ -38,8 +38,8 @@ function inventory(domain: string, execution: string) {
   check(app);
   check(journal);
   const schema = app.query<{ id: number }, []>("SELECT max(id) AS id FROM schema_migrations").get()?.id;
-  if (!schema || schema < 69 || schema > 71 || !app.query("SELECT 1 FROM schema_migrations WHERE id=34").get())
-    throw new Error("Unsupported baseline schema; expected a finalized journal and schema 69 through 71");
+  if (!schema || schema < 69 || schema > 72 || !app.query("SELECT 1 FROM schema_migrations WHERE id=34").get())
+    throw new Error("Unsupported baseline schema; expected a finalized journal and schema 69 through 72");
 
   // Digest rows in deterministic primary key order. Never emit private row contents.
   const digest = createHash("sha256");

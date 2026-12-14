@@ -171,7 +171,7 @@ test("book scopes enforce retained media, release association, deletion fencing,
   try {
     const selected = releaseOfferFromResult({ ...f.result, guid: "original", infoHash: "1".repeat(40) });
     const copy = releaseOfferFromResult(f.result);
-    const release = f.repo.createRelease({ bookId: f.book.id, mediaType: "ebook", provider: "Original", title: "Reusable book",
+    const release = f.repo.bookReleases.create({ bookId: f.book.id, mediaType: "ebook", provider: "Original", title: "Reusable book",
       infoHash: "1".repeat(40), url: "https://fixture.invalid/original" });
     expect(() => rememberSelectedCopies(f.repo, { ...f.scope, media: "audio" }, release.id, selected, [copy])).toThrow("matching-format");
     const group = rememberSelectedCopies(f.repo, f.scope, release.id, selected, [copy]);

@@ -87,7 +87,7 @@ if (process.env.ADMIN_FIXTURE) {
   const activeBook = repo.createBook({ title: "Fixture Active Book", author: "Operational author" });
   repo.createJob({ type: "acquire", bookId: activeBook.id, payload: { media: ["audio"] }, status: "queued", nextRunAt: new Date(Date.now() + 600_000).toISOString() });
   const downloadBook = repo.createBook({ title: "Fixture Active Download", author: "Operational author" });
-  const release = repo.createRelease({ bookId: downloadBook.id, provider: "Fixture provider", title: "Fixture audiobook", mediaType: "audio",
+  const release = repo.bookReleases.create({ bookId: downloadBook.id, provider: "Fixture provider", title: "Fixture audiobook", mediaType: "audio",
     infoHash: "a".repeat(40), url: "https://provider.invalid/private-torrent", status: "downloading" });
   repo.createJob({ type: "download", bookId: downloadBook.id, releaseId: release.id, status: "queued", nextRunAt: new Date(Date.now() + 600_000).toISOString() });
   const dispatch = "dispatch-selected-copies";

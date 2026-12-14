@@ -71,7 +71,7 @@ export const importRouter = defineRouter({
         throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
       }
 
-      const release = ctx.repo.createRelease({
+      const release = ctx.repo.bookReleases.create({
         bookId: params.bookId,
         provider: "manual",
         providerGuid: null,
@@ -87,7 +87,7 @@ export const importRouter = defineRouter({
         const imported = await importReleaseFromPath(ctx.repo, release, sourcePath, ctx.repo.getSettings().libraryRoot, {
           selectedPaths: params.selectedPaths,
         });
-        const finalRelease = ctx.repo.setReleaseStatus(release.id, "imported", null);
+        const finalRelease = ctx.repo.bookReleases.setStatus(release.id, "imported", null);
         return {
           release: finalRelease,
           assetId: imported.assetId,
@@ -95,7 +95,7 @@ export const importRouter = defineRouter({
         };
       } catch (error) {
         const message = (error as Error).message || "Manual import failed";
-        ctx.repo.setReleaseStatus(release.id, "failed", message);
+        ctx.repo.bookReleases.setStatus(release.id, "failed", message);
         throw new RpcError(-32000, "Manual import failed", { message, sourcePath, mediaType: params.mediaType });
       }
     },

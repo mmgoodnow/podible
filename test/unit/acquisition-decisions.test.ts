@@ -202,7 +202,7 @@ test("a reviewed managed book import cannot fall through to deterministic publis
   using db = new Database(":memory:");
   runMigrations(db);
   const repo = new BooksRepo(db), book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-  const release = repo.createRelease({ bookId: book.id, provider: "fixture", title: "Dune Frank Herbert EPUB", mediaType: "ebook",
+  const release = repo.bookReleases.create({ bookId: book.id, provider: "fixture", title: "Dune Frank Herbert EPUB", mediaType: "ebook",
     url: offer.url, infoHash: "a".repeat(40) });
   const job = repo.createJob({ type: "import", bookId: book.id, releaseId: release.id, payload: { preferAgentFirst: true } });
   for (const [selectedPaths, reason] of [[[], "did not confirm a safe file"], [["/unowned/book.epub"], "outside the owned torrent"]] as const) {

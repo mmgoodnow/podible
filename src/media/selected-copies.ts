@@ -24,12 +24,12 @@ export function selectedCopyId(value: string): string {
 }
 
 /** Server-owned search evidence, captured before downloading, independent of RSS retention. */
-export function rememberSelectedCopies(repo: Pick<BooksRepo, "getRelease" | "transaction" | "getJsonState" | "setJsonState">, scope: CrossSeedScope, acquisitionId: number,
+export function rememberSelectedCopies(repo: Pick<BooksRepo, "bookReleases" | "transaction" | "getJsonState" | "setJsonState">, scope: CrossSeedScope, acquisitionId: number,
   selected: ReleaseOffer, alternatives: ReleaseOffer[] = []) {
   crossSeedScopeSchema.parse(scope);
   z.number().int().positive().parse(acquisitionId);
   if (isBookCrossSeedScope(scope)) {
-    const release = repo.getRelease(acquisitionId);
+    const release = repo.bookReleases.get(acquisitionId);
     if (!release || release.book_id !== scope.targetId || release.media_type !== scope.media)
       throw new Error("Selected copies require the book's matching-format release association");
   }

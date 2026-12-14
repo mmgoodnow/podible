@@ -1,6 +1,6 @@
 export type MediaType = import("@podible/engine/item").BookFormat;
 
-export type ReleaseStatus = "snatched" | "downloading" | "downloaded" | "imported" | "failed";
+export type ReleaseStatus = import("../app-types").ReleaseStatus;
 
 export type MediaStatus = "wanted" | "snatched" | "downloading" | "downloaded" | "imported" | "error";
 

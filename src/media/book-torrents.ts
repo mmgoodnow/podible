@@ -197,7 +197,7 @@ export function legacyBookSnapshot(state: RtorrentDownloadState, hash: string): 
   };
 }
 
-type BookRepo = Pick<BooksRepo, "findReleaseByInfoHash" | "getBookRow"> & {
+type BookRepo = Pick<BooksRepo, "bookReleases" | "getBookRow"> & {
   readonly bookTorrents: BookTorrentsRepo;
 };
 const locationFor = (binding: BookTorrentBinding): DownloadLocation => ({
@@ -457,7 +457,7 @@ export function bookDownloadClient(
   const bindingFor = (hash: string) => {
     const binding = repo.bookTorrents.get(hash);
     if (!binding) return null;
-    const release = repo.findReleaseByInfoHash(hash);
+    const release = repo.bookReleases.byInfoHash(hash);
     if (
       !release ||
       release.id !== binding.release_id ||

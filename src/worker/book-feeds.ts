@@ -48,7 +48,7 @@ export function bookFeedRevision(
         media,
         editionPreference: ctx.getSettings().agents.editionPreference,
         releases: ctx.repo
-          .listReleasesByBook(bookId)
+          .bookReleases.forBook(bookId)
           .filter((release) => release.media_type === media)
           .map((release) => [release.id, release.status, release.info_hash]),
         manifestations: ctx.repo
@@ -86,7 +86,7 @@ function activeAcquisition(
     return true;
   const releases = new Set(
     ctx.repo
-      .listReleasesByBook(bookId)
+      .bookReleases.forBook(bookId)
       .filter((release) => release.media_type === media)
       .map((release) => release.id),
   );
@@ -210,7 +210,7 @@ export async function matchBookFeed(
               ]),
             ].slice(0, 1000);
             const rejected = ctx.repo
-              .listReleasesByBook(target.bookId)
+              .bookReleases.forBook(target.bookId)
               .filter(
                 (release) =>
                   release.media_type === target.media &&

@@ -10,6 +10,7 @@ or publication may still need verification.
 | Question | Start here | Rule |
 |---|---|---|
 | What do we want? | [Item identity](../packages/engine/item.ts), [adapters](../src/worker/media-adapters.ts) | Keep a book format, movie copy and TV episode distinct. A shared pack does not merge the requests for its episodes. |
+| Which release did we get? | [Book releases](../src/library/book-releases.ts), [release inbox](../src/media/release-inbox.ts) | Inbox rows are offers. Book release rows track a chosen source through download and import. A downloaded source without an asset is still recoverable work. |
 | Is this a candidate? | [Release inbox](../src/media/release-inbox.ts), [selection](../src/media/release-selection.ts) | A provider listing is evidence, not permission to download. Refreshing an expired URL must preserve identity. |
 | What can we do next? | [Acquisition](../packages/engine/acquisition.ts), [admission and activation](../packages/engine/activation.ts) | The engine orders work. Media code supplies policy, inspection and evidence of coverage. |
 | Who controls the torrent? | [Transfer manager](../src/media/transfer-manager.ts), [reuse](../src/media/cross-seed.ts) | A transfer can serve several items. Observing one does not confer authority to pause it or download repair pieces. |

@@ -106,7 +106,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
 
       const query = `${book.title} ${book.author}`.trim();
       const select = (results: TorznabResult[], completeFreshBatch = false) => {
-        const owned = audioEdition ? ctx.repo.listReleasesByBook(book.id) : [];
+        const owned = audioEdition ? ctx.repo.bookReleases.forBook(book.id) : [];
         const tryDecisions = completeFreshBatch && !audioEdition && !repair && !baseline &&
           !payload.feedCandidateIds && !payload.considerUpgrade && !payload.forceAgent && !payload.priorFailure && !ctx.modelProvider;
         return selectSearchCandidates(settings, {
@@ -186,7 +186,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
           let bookUpgrade;
           if (baseline) {
             const currentReleases = ctx.repo.listAssetsByManifestation(baseline.id)
-              .flatMap(asset => asset.source_release_id === null ? [] : [ctx.repo.getRelease(asset.source_release_id)])
+              .flatMap(asset => asset.source_release_id === null ? [] : [ctx.repo.bookReleases.get(asset.source_release_id)])
               .filter(release => release !== null);
             if (parts.some(part => currentReleases.some(release =>
               (part.infoHash && part.infoHash.toLowerCase() === release.info_hash.toLowerCase()) || part.url === release.url))) return "retry" as const;
