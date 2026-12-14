@@ -162,7 +162,13 @@ async function convert(domain: string, journal: string,
     if (destination) {
       // Preserve rowids referenced by registration receipts. VACUUM INTO
       // can renumber them. Our private main database is not using WAL.
-      snapshotStamp(path);
+      // macOS SQLite may leave an inert -shm after switching this private
+      // copy from WAL to DELETE. Require the actual mode and no write log;
+      // external backups and staged output still reject every sidecar.
+      if (db.inTransaction || detached.inTransaction ||
+          db.query<{ journal_mode: string }, []>("PRAGMA main.journal_mode").get()?.journal_mode !== "delete" ||
+          existsSync(path + "-wal") || existsSync(path + "-journal"))
+        throw new Error("Private copy not ready for staging");
       mkdirSync(destination, { mode: 0o700 });
       const output = join(destination, ".staging.sqlite");
       try {

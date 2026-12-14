@@ -17,6 +17,7 @@ export async function runWorker(
   ctx: WorkerContext,
   options: Parameters<typeof createJobExecutionRuntime>[2] & {
     databasePath?: string;
+    draining?: () => boolean;
     runtime?: Pick<Awaited<ReturnType<typeof createJobExecutionRuntime>>, "reconcile" | "stop">;
   } = {},
 ): Promise<void> {
@@ -29,9 +30,11 @@ export async function runWorker(
       options,
     ));
   const stopNotifications = startNotificationDelivery(ctx.repo.notifications.delivery, message => workerLog(ctx, message));
-  const stopOperations = startOperationWorker(ctx, message => workerLog(ctx, message));
+  const stopOperations = startOperationWorker(ctx, message => workerLog(ctx, message), options.draining);
   try {
-    const schedule = (input: Parameters<typeof ctx.repo.createJob>[0]) => queuePeriodicJob(ctx.repo, input);
+    const schedule = (input: Parameters<typeof ctx.repo.createJob>[0]) => {
+      if (!options.draining?.()) queuePeriodicJob(ctx.repo, input);
+    };
     const boot = randomUUID();
     let nextMovieMaintenance = 0;
     let nextBookMaintenance = 0;

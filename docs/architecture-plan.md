@@ -14,7 +14,7 @@ Make the shared media engine responsible for shared behavior. Keep one self-host
 | P3 | Shared acquisition order, recovery constraints, selected-copy dispatch and video provider handling | Finish acquisition and reuse retrieval, matching across independently observed batches and retirement rules. |
 | P4 | Engine, policy and video package boundaries; common video file inspection | Extract the rest of the large workflow decisions, narrow service interfaces and reduce type-level coupling. |
 | P5 | Scoped Activity retry, safe diagnoses and bounded routine sync history | Show the same decision and status in every view, including remaining Reflow workflows. |
-| P6 | Cyprus baseline, migration and restore rehearsal, sleeping job conversion check | Drain live work, freeze and verify the final pair, cut over and soak. |
+| P6 | Cyprus baseline, migration and restore rehearsal, sleeping job conversion check | Use the tested drain on live work, freeze and verify the final pair, cut over and soak. |
 
 **Next migration: production readiness.** The application database chooses the worker. Ordinary schema upgrades do **not** create the cutover marker. Only the offline converter creates it, on a new copy. Use [the staging procedure](architecture-baseline.md#offline-staging) with a drained queue. Do not hand a production job to a second scheduler to compare outcomes.
 
@@ -24,6 +24,7 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 
 | Items | Status | Evidence |
 |---|---|---|
+| 37-38 | Supervised drain | [Operator hold](architecture-baseline.md#drain-before-taking-final-backups) pauses intake, drains existing work and blocks restarts without stopping Transmission. handoff-drain.test.ts runs both server processes in sequence on temporary files. Not activated on Cyprus. |
 | 12, 15-17 | Resume and cancellation | Startup, checkpoints and transitions validate resume steps against job-types.ts. Losing ownership signals cooperative work and holds local resources until it exits. operation-dispatcher.test.ts, movie-maintenance.test.ts and architecture-handoff.test.ts cover cancellation, immediate retry and sleeping backfill recovery. |
 | 17, 37-38 | Offline staging verified | stage-handoff.ts refuses outstanding work, verifies the new database and leaves both inputs intact. All 326,636 jobs matched on the second Cyprus pair. No writer switch. |
 | 10, 31-32 | Cross-seed Activity | Both workers distinguish filesystem checks from metadata failures. Only typed HTTP codes become status details. A reopened worker clears the diagnosis on retry (cross-seed.test.ts). |

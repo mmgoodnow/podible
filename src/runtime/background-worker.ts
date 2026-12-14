@@ -26,7 +26,7 @@ export class BackgroundWorker {
   private plannedStop = false;
   private currentState: BackgroundWorkerState = "idle";
   private watchdog?: ReturnType<typeof setInterval>;
-  private progress = { activeEffects: 0, stalledEffects: 0, reservations: 0, observedAt: 0 };
+  private progress = { draining: false, activeEffects: 0, stalledEffects: 0, reservations: 0, observedAt: 0 };
   private readonly databasePath: string;
   constructor(private readonly options: BackgroundWorkerOptions) {
     if (!options.databasePath || options.databasePath === ":memory:")
@@ -85,7 +85,7 @@ export class BackgroundWorker {
           ready = true;
           clearTimeout(timer);
           this.currentState = "ready";
-          this.progress = { activeEffects: 0, stalledEffects: 0, reservations: 0, observedAt: Date.now() };
+          this.progress = { draining: false, activeEffects: 0, stalledEffects: 0, reservations: 0, observedAt: Date.now() };
           const heartbeatTimeout = this.options.heartbeatTimeoutMs ?? 60_000;
           this.watchdog = setInterval(() => {
             if (!this.plannedStop && Date.now() - this.progress.observedAt > heartbeatTimeout)
@@ -98,7 +98,7 @@ export class BackgroundWorker {
           this.options.onAcquisitionChange?.();
         } else if (message?.type === "heartbeat" && ready && !this.plannedStop) {
           if ([message.activeEffects, message.stalledEffects, message.reservations].every(value => Number.isSafeInteger(value) && value >= 0))
-            this.progress = { activeEffects: message.activeEffects, stalledEffects: message.stalledEffects,
+            this.progress = { draining: message.draining === true, activeEffects: message.activeEffects, stalledEffects: message.stalledEffects,
               reservations: message.reservations, observedAt: Date.now() };
         } else if (message?.type === "failed") {
           failed("Background worker initialization or execution failed");
@@ -127,7 +127,7 @@ export class BackgroundWorker {
     try { worker.postMessage({ type: "stop" }); } catch { /* Exit may already be queued. */ }
     this.stopping = (async () => {
       const graceful = await this.waitForExit(exited, this.options.shutdownTimeoutMs ?? 5_000);
-      if (graceful) return { forced: false };
+      if (graceful) return { forced: (await exited) !== 0 };
       void worker.terminate().catch(() => {});
       if (!(await this.waitForExit(exited, this.options.terminateTimeoutMs ?? 2_000))) {
         this.currentState = "failed";

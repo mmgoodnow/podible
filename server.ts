@@ -1,4 +1,5 @@
-import { ensureConfigDir, booksDbPath, port } from "./src/config";
+import { drainBlocker, drainedExit, handoffFence } from "./src/runtime/handoff";
+import { configDir, ensureConfigDir, booksDbPath, port } from "./src/config";
 import { openDatabase } from "./src/db";
 import { createPodibleFetchHandler } from "./src/http";
 import { decodePlexTokenExpiry, pingPlexOwnerToken } from "./src/plex";
@@ -13,9 +14,15 @@ export async function startServer(frontend?: HTMLBundle) {
   const startTime = Date.now();
 
   await ensureConfigDir();
+  const fence = handoffFence(configDir);
+  if (fence.requested()) throw new Error("Application held for handoff");
   const db = openDatabase(booksDbPath);
   let server: ReturnType<typeof Bun.serve> | undefined;
   let stopping = false;
+  let draining = false;
+  let requests = 0;
+  let checkDrain: ReturnType<typeof setInterval> | undefined;
+  let journal: string | null = null;
   let plexRenewalTimer: ReturnType<typeof setInterval> | undefined;
   const plexLifetime = new AbortController();
   let autobrrTimer: ReturnType<typeof setTimeout> | undefined;
@@ -28,16 +35,18 @@ export async function startServer(frontend?: HTMLBundle) {
   async function shutdown(exitCode = 0): Promise<void> {
     if (stopping) return;
     stopping = true;
+    clearInterval(checkDrain);
     clearInterval(plexRenewalTimer);
     plexLifetime.abort();
     clearTimeout(autobrrTimer);
     autobrrLifetime.abort();
     acquisitionEvents.close();
-    const deadline = setTimeout(() => process.exit(exitCode || 1), 8_000);
+    const deadline = setTimeout(() => process.exit(1), 8_000);
     deadline.unref();
     try {
       const [, result] = await Promise.all([server?.stop(), background.stop()]);
       if (result.forced) console.warn("[background] worker terminated after shutdown deadline; durable leases will recover work");
+      if (exitCode === drainedExit && (result.forced || requests || drainBlocker(db, journal))) exitCode = 1;
       db.close();
       clearTimeout(deadline);
       process.exit(exitCode);
@@ -115,10 +124,13 @@ export async function startServer(frontend?: HTMLBundle) {
             development: { hmr: true, console: true },
           }
         : { development: false }),
-      fetch: (request, httpServer) => {
+      fetch: async (request, httpServer) => {
+        if (draining) return new Response("Library maintenance", { status: 503, headers: { "Retry-After": "60" } });
         if (stopping || background.state !== "ready") return new Response("Background execution unavailable", { status: 503 });
         if (request.method === "GET" && [acquisitionEventsPath, acquisitionTransferPath].includes(new URL(request.url).pathname)) httpServer.timeout(request, 0);
-        return fetchHandler(request);
+        requests++;
+        try { return await fetchHandler(request); }
+        finally { requests--; }
       },
     });
     if (autobrr) {
@@ -149,6 +161,24 @@ export async function startServer(frontend?: HTMLBundle) {
       void register();
     }
 
+    journal = repo.legacyEvidencePath();
+    let lastBlocker: string | null = null;
+    checkDrain = setInterval(() => {
+      try {
+        draining = fence.requested();
+        if (!draining) { lastBlocker = null; return; }
+        const { draining: paused, activeEffects, reservations } = background.diagnostics;
+        const blocker = requests || !paused || activeEffects || reservations
+          ? "active work" : drainBlocker(db, journal);
+        if (blocker !== lastBlocker && blocker) console.log("[handoff] waiting for " + blocker);
+        lastBlocker = blocker;
+        if (!blocker && background.state === "ready") void shutdown(drainedExit);
+      } catch {
+        draining = true;
+        if (lastBlocker !== "error") console.error("[handoff] cannot verify drain; not confirming closure");
+        lastBlocker = "error";
+      }
+    }, 1000);
     const localBase = `http://localhost${server.port === 80 ? "" : `:${server.port}`}`;
     console.log(`Podible backend listening on ${localBase}`);
     console.log(`Library root: ${current.libraryRoot}`);

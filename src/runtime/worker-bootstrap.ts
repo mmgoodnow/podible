@@ -1,3 +1,5 @@
+import { dirname } from "node:path";
+import { handoffFence } from "./handoff";
 import { createOperationRuntime } from "../worker/operation-runtime";
 import { isMainThread, parentPort, threadId, workerData } from "node:worker_threads";
 import { openDatabase } from "../db";
@@ -64,15 +66,20 @@ export async function bootBackgroundWorker(options: {
     if (stopping) return;
     post({ type: "ready", pid: process.pid, threadId,
       busyTimeoutMs: (db.query("PRAGMA busy_timeout").get() as { timeout: number }).timeout });
+    const fence = handoffFence(dirname(data.databasePath));
+    let draining = false;
+    let startupFinished = false;
     heartbeat = setInterval(() => {
+      draining = fence.requested();
       const diagnostics = runtime!.diagnostics();
-      post({ type: "heartbeat", stalledEffects: diagnostics.effects.filter(effect => effect.stalled).length,
+      post({ type: "heartbeat", draining: draining && startupFinished, stalledEffects: diagnostics.effects.filter(effect => effect.stalled).length,
         activeEffects: diagnostics.effects.length, reservations: diagnostics.reservations });
     }, 1000);
     loopOwnsRuntime = true;
-    const loop = runWorker(context, { runtime });
+    const loop = runWorker(context, { runtime, draining: () => draining });
     maintenance = options.startupMaintenance === false ? Promise.resolve()
       : startupMaintenance(repo, () => stopping).catch(error => { console.error("[background] startup maintenance failed", error); });
+    void maintenance.then(() => { startupFinished = true; });
     await loop;
   } catch (error) {
     post({ type: "failed" });

@@ -1,9 +1,11 @@
+import { handoffFence } from "../src/runtime/handoff";
 import path from "node:path";
 import { configDir } from "../src/config";
 import { notifyTransmissionRestart, prepareTransmission } from "../src/media/managed-transmission";
 import { TransmissionRpc } from "../src/media/transmission-client";
 import { stopSupervisedChildren } from "../src/runtime/child-shutdown";
 
+const fence = handoffFence(configDir);
 let stopping = false;
 const children = new Map<string, ReturnType<typeof Bun.spawn>>();
 async function supervise(
@@ -17,6 +19,10 @@ async function supervise(
     let child: ReturnType<typeof Bun.spawn> | undefined;
     const started = Date.now();
     try {
+      if (name === "application" && fence.requested()) {
+        await Bun.sleep(500);
+        continue;
+      }
       beforeStart?.();
       child = Bun.spawn(command, {
         stdin: "ignore",
@@ -25,7 +31,13 @@ async function supervise(
       });
       children.set(name, child);
       if (failures) onRestart?.(child);
-      await child.exited;
+      const exit = await child.exited;
+      if (name === "application" && fence.requested()) {
+        fence.exited(exit);
+        console.log("[supervisor] application held for handoff: " + fence.status());
+        failures = 0;
+        continue;
+      }
     } catch {
       console.error(`[supervisor] ${name} failed to start`);
     } finally {

@@ -119,6 +119,37 @@ timeout. Freeze writers first, prepare and verify a separate copy, then
 switch while dispatch remains stopped. A new write to either source invalidates
 the pair. The running application was not switched during these checks.
 
+## Drain before taking final backups
+
+This is an **outage**, not a health check. Run only in an approved window,
+with a single supervisor, no external writers or simultaneous CD update, and
+a known-good image to resume. Use the running container's CONFIG_DIR.
+
+1. Run `bun scripts/drain-worker.ts begin` inside the supervised container.
+   New API requests receive 503. Scheduled work pauses while existing jobs
+   (including sleepers) and copy dispatch finish. No work is cancelled.
+   Transmission continues seeding. Check the supervisor log for blockers.
+2. Wait for `bun scripts/drain-worker.ts status` to print **closed**. This
+   requires the supervisor to observe a clean app exit after a second queue
+   check. **unconfirmed** is not sufficient, even if HTTP has stopped. A
+   crash, forced stop or long sleep can leave the fence in place. Never
+   delete jobs to clear it. To abandon the attempt before changing any files,
+   use `bun scripts/drain-worker.ts resume` and verify the old app is healthy.
+3. Check there are no other writers. Capture **both** standalone SQLite
+   backups via the backup API, including WAL contents. Verify and stage as
+   below. The marker remains in CONFIG_DIR across container restarts. Do
+   not point another instance at that directory, remove sidecars from a
+   live database, or boot a build that does not honor the fence.
+4. Only after separately verifying the installed files or restoring the
+   original pair, run `bun scripts/drain-worker.ts resume`. This permits
+   normal startup; **open** means the hold is released, not that the app
+   is healthy. Verify service health, current transfer samples, expected
+   scheduler ownership and the absence of duplicate external work.
+
+The drain tool does not install anything. The process-level test in
+`handoff-drain.test.ts` exercises closed backups, staging and a fresh
+server in a separate directory. It does not change Cyprus.
+
 ## Offline staging
 
 Use `bun scripts/stage-handoff.ts APP_BACKUP EXECUTION_BACKUP NEW_DIRECTORY`

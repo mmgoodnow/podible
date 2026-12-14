@@ -4,7 +4,7 @@ import type { WorkerContext } from "./context";
 
 // Drain independent work even if the old journal's reconciliation is blocked.
 export function startOperationWorker(ctx: Pick<WorkerContext, "repo" | "shouldStop" | "activeLocks" | "transferMetricsAdapters">,
-    log: (message: string) => void) {
+    log: (message: string) => void, draining?: () => boolean) {
   let observation: Promise<void> | undefined;
   let pruneAt = 0;
   function tick() {
@@ -16,6 +16,7 @@ export function startOperationWorker(ctx: Pick<WorkerContext, "repo" | "shouldSt
     } catch {
       log("[operations] Could not dispatch copy checks; uncommitted leases will expire");
     }
+    if (draining?.()) return;
     observation ??= observeTransfers(ctx).then(() => {}, () => {
       log("[operations] Transfer observation failed; the next observation will retry");
     }).finally(() => { observation = undefined; });
