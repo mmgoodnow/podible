@@ -31,7 +31,10 @@ A network call or file move cannot join that transaction. Save intent before it
 and check the outside result after a restart. A scoped repository checks ownership
 on writes; it does not automatically make earlier writes atomic with final success.
 [Job execution](../src/worker/job-operation.ts) checks the link, generation and lease
-again before advancing. Cancellation invalidates authority, not an in-flight HTTP request.
+again before advancing. Cancellation invalidates authority immediately. On
+detecting lease loss, the worker signals cooperative I/O and holds the local
+resource until the callback exits. A request that reached the other service
+may still have taken effect.
 
 There is only one job owner. Without a cutover marker, Reflow runs jobs and the
 application separately handles selected-copy dispatch and periodic sampling.

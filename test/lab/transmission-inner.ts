@@ -19,6 +19,7 @@ import {
   readTransmissionIdentity,
 } from "../../src/media/managed-transmission";
 import { TransmissionRpc } from "../../src/media/transmission-client";
+import { handoffFence } from "../../src/runtime/handoff";
 import { infoHashFromTorrentBytes, rewriteTorrentAnnounces } from "../../src/media/torrent";
 const root = await fs.mkdtemp("/tmp/transmission-acceptance-");
 const directory = path.join(root, "engine");
@@ -416,6 +417,17 @@ try {
       throw new Error("Restart changed client identity");
     if (!(await healthy()))
       throw new Error("Daemon failure stopped application");
+    const fence = handoffFence(config);
+    const [seedingPid] = await daemonPids();
+    fence.begin();
+    await until(async () => fence.status() === "closed");
+    if (await healthy()) throw new Error("Application still serves requests during handoff");
+    await privateRpc.call("session-get");
+    fence.resume();
+    await until(healthy);
+    if (!seedingPid || !(await daemonPids()).includes(seedingPid))
+      throw new Error("Handoff interrupted the private torrent engine");
+    console.log("Supervisor acceptance: confirmed clean drain and resume without restarting Transmission");
     // Add immediately before shutdown, before Transmission's periodic resume flush.
     supervisedRef = await managedTvTransmission(supervisedRoot, path.join(config, "transmission")).ensureAdded({
       metainfo, location: { rootId: "tv", relativePath: "fresh-before-stop" },

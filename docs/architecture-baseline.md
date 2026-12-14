@@ -148,7 +148,11 @@ a known-good image to resume. Use the running container's CONFIG_DIR.
 
 The drain tool does not install anything. The process-level test in
 `handoff-drain.test.ts` exercises closed backups, staging and a fresh
-server in a separate directory. It does not change Cyprus.
+server in a separate directory. The Transmission acceptance lab additionally
+checks supervisor shutdown confirmation, authenticated daemon access during
+the hold, and the same daemon PID after resuming. This passed on Cyprus
+using a disposable network-disabled container without host mounts. The live
+service was not drained.
 
 ## Offline staging
 
