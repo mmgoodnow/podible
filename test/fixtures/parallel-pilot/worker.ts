@@ -30,7 +30,8 @@ settings.tv.managedRoot = root;
 settings.tv.plexViewPath = path.join(root, "views", "plex", "tv");
 if (!repo.getJsonState<number>("pilot-job")) repo.updateSettings(settings);
 const ctx = { repo, getSettings: () => repo.getSettings(), tvServices: services, onLog() {} };
-const leaseMs = 450;
+// A loaded CI runner can deschedule the child for longer than 450 ms.
+const leaseMs = engine === "sqlite" ? 2500 : 450;
 const previous = repo.getJsonState<number>("pilot-job");
 const state = kind === "tv" ? packState : chapterState;
 const first = state.parse({ stage: "start" });

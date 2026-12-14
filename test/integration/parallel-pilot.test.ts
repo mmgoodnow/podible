@@ -133,9 +133,9 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
       expect(before.filter((e) => e.startsWith("judge:"))).toHaveLength(fault === "curation" ? 2 : 0);
       expect(repo.chapters.transcript(manifestationId)?.status === "succeeded").toBe(fault === "curation");
     }
-    // Exclude downtime from the measurement. Waiting longer than the 450 ms
+    // Exclude downtime from the measurement. Waiting longer than the worker's
     // lease separates restart work from waiting for a dead worker's claim.
-    const downtime = process.env.PODIBLE_PILOT_EXPIRE_LEASE === "1" ? 750 : 0;
+    const downtime = process.env.PODIBLE_PILOT_EXPIRE_LEASE === "1" ? (engine === "sqlite" ? 2800 : 750) : 0;
     if (downtime) await Bun.sleep(downtime);
     const start = performance.now();
     await execute("resume");

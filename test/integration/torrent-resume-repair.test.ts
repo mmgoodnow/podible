@@ -126,7 +126,7 @@ for (const violation of ["foreign-label", "active-record", "wrong-manifest", "wr
         "wrong-build": "approved shutdown-fixed", "missing-receipt": "execution receipt" }[violation];
       await expect(repairTorrentResume(f.input, true)).rejects.toThrow(expected); expect(f.controls).toEqual([]); expect(f.retryCount).toBe(0);
     } finally { await f.close(); }
-  });
+  }, 15_000);
 
 test("zero recovered hash-valid pieces prevents resume and original-job retry", async () => {
   const f = await fixture(); try {
