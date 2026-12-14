@@ -1,4 +1,5 @@
 books/
+/library/
 !src/books/
 !src/books/**
 node_modules/

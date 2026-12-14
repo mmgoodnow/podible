@@ -5,6 +5,7 @@ node_modules
 tmp
 data
 books
+/library/
 web/dist
 .playwright-cli
 test
