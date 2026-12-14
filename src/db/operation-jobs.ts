@@ -1,3 +1,4 @@
+import { isCopyCommand } from "../media/reuse-command";
 import { reuseFailure } from "../media/reuse-failure";
 import { isOperationJob, JOB_TYPES, jobPolicy } from "../job-types";
 import { terminalHistoryReader } from "./terminal-history";
@@ -41,19 +42,25 @@ export function operationJobs(db: Database, ops: OperationStore) {
       eb("o.id", "is", null), eb("e.owner_token", "is not", null),
       eb("o.kind", "not in", JOB_TYPES), eb("o.kind", "!=", eb.ref("j.type")),
       sql<boolean>`o.id IS NOT ('job:' || j.type || ':' || j.id || ':' || j.execution_generation)
+        OR json_type(o.input_json, '$.v') IS NOT 'integer'
+        OR json_type(o.input_json, '$.jobId') IS NOT 'integer'
+        OR json_type(o.input_json, '$.generation') IS NOT 'integer'
+        OR (SELECT count(*) FROM json_each(o.input_json)) != 3
         OR json_extract(o.input_json, '$.v') IS NOT 1
         OR json_extract(o.input_json, '$.jobId') IS NOT j.id
         OR json_extract(o.input_json, '$.generation') IS NOT j.execution_generation`,
     ])).limit(1));
-  const unlinked = typedGet(db, dbSql.selectFrom("operations as o")
-    .leftJoin("job_executions as e", "o.id", "e.run_id").select("o.id")
-    .where("o.kind", "in", JOB_TYPES).where("e.job_id", "is", null)
-    .where(eb => eb.not(eb.and([
-      eb("o.id", "=", metricsId), eb("o.kind", "=", "torrent_metrics_collect"),
-      eb("o.stage", "=", "observe"), eb("o.input_json", "=", '{"v":1}'),
-    ])))
-    .where("o.status", "not in", ["done", "cancelled"]).limit(1));
-  if (pending || foreign || unlinked) throw new Error("Unconverted jobs or commands prevent SQLite worker startup");
+  // The timer and selected-copy queue are the only independent operations.
+  // An allowlist of job kinds would silently ignore unknown pending work.
+  const standalone = typedAll(db, dbSql.selectFrom("operations as o")
+    .leftJoin("job_executions as e", "o.id", "e.run_id")
+    .select(["o.id", "o.kind", "o.stage", "o.input_json"])
+    .where("e.job_id", "is", null)
+    .where("o.status", "not in", ["done", "cancelled"]));
+  const recognized = standalone.every(row => row.id === metricsId
+    ? row.kind === "torrent_metrics_collect" && row.stage === "observe" && row.input_json === '{"v":1}'
+    : isCopyCommand(row));
+  if (pending || foreign || !recognized) throw new Error("Unconverted jobs or commands prevent SQLite worker startup");
 
   function control(jobId: number, command: "enqueue" | "cancel" | "retry") {
     const job = typedGet(db, dbSql.selectFrom("jobs as j").leftJoin("job_executions as e","e.job_id","j.id")

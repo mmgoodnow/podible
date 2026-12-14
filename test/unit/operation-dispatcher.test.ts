@@ -1,4 +1,5 @@
 import { agentUsagePrometheus, recordAgentUsage } from "../../src/agent-usage";
+import { scheduleBookCopies } from "../../src/media/reuse-dispatch";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
@@ -34,7 +35,7 @@ test("neither an old handle nor the converted repository can reassign a journal 
   expect(new BooksRepo(db).listActivityJobs().map(row => row.id)).toEqual([job.id]);
 });
 
-test.each(["foreign", "owner", "command", "orphan", "generation", "input"])(
+test.each(["foreign", "owner", "command", "orphan", "generation", "input", "extended", "boolean"])(
   "refuses application dispatch with %s work before claiming any jobs", fault => {
     using db = new Database(":memory:");
     const { repo } = setup(db);
@@ -46,6 +47,8 @@ test.each(["foreign", "owner", "command", "orphan", "generation", "input"])(
     if (fault === "command") db.exec("INSERT INTO job_commands(job_id,kind,generation,created_at) SELECT id,'cancel',execution_generation,created_at FROM jobs");
     if (fault === "orphan") db.exec("DELETE FROM jobs");
     if (fault === "generation") db.exec("UPDATE jobs SET execution_generation=1");
+    if (fault === "extended") db.exec("UPDATE operations SET input_json=json_set(input_json,'$.extra',0)");
+    if (fault === "boolean") db.exec("UPDATE operations SET input_json=json_set(input_json,'$.v',json('true'))");
     if (fault === "input") db.exec("UPDATE operations SET input_json='{}'");
     const fresh = new BooksRepo(db);
     expect(() => operationDispatcher({ repo: fresh, getSettings: () => fresh.getSettings() })).toThrow("Unconverted");
@@ -139,3 +142,17 @@ test("requested recovery alerts fire only after terminal failure and honor dry r
   expect(alerts()).toHaveLength(1);
   expect(logs.join(" ")).not.toContain("Book request changed");
 });
+
+test.each(["unknown", "renamed", "wrong-input", "wrong-stage"])(
+  "refuses to strand a standalone %s operation after conversion", fault => {
+    using db = new Database(":memory:");
+    const { repo } = setup(db);
+    const id = scheduleBookCopies(repo, { id: 1, book_id: 2, media_type: "audio" });
+    expect(() => new BooksRepo(db).useOperationJobs()).not.toThrow();
+    if (fault === "unknown") repo.operations.enqueue("future", "unknown", "scan", {});
+    if (fault === "renamed") db.exec("UPDATE operations SET id='dispatch-selected-copies:' || lower(hex(randomblob(32)))");
+    if (fault === "wrong-input") db.exec("UPDATE operations SET input_json=json_set(input_json,'$.acquisitionId',20)");
+    if (fault === "wrong-stage") db.exec("UPDATE operations SET stage='scan'");
+    expect(() => new BooksRepo(db).useOperationJobs()).toThrow("Unconverted");
+    if (fault !== "renamed") expect(repo.operations.get(id)?.status).toBe("ready");
+  });

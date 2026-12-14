@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runMigrations, finalizeJobJournalMigration } from "../../src/db";
@@ -166,6 +166,19 @@ test("offline staging refuses a sleeper and preserves detached history on a drai
     db.exec("UPDATE app_state SET value_json=json_set(value_json,'$.status','completed') WHERE json_type(value_json,'$.scanned') IS NOT NULL");
     db.exec("INSERT INTO torrent_cache(rowid,key,url,torrent_bytes,created_at,updated_at) VALUES(711,'fixture','fixture',x'00','now','now')");
     db.exec("INSERT INTO operations(id,kind,stage,status,input_json,due_ms,updated_ms) VALUES('periodic:transfer-metrics','torrent_metrics_collect','observe','waiting','{\"v\":1}',0,0)");
+  }
+  {
+    using db = new Database(f.domain);
+    new BooksRepo(db).operations.enqueue("future", "unknown", "check", {});
+  }
+  const originals = () => [f.domain, f.journal].map(file => Bun.hash(readFileSync(file)));
+  const before = originals();
+  await expect(stageHandoff(f.domain, f.journal, output)).rejects.toThrow("Unconverted");
+  expect(existsSync(output)).toBe(false);
+  expect(originals()).toEqual(before);
+  {
+    using db = new Database(f.domain);
+    db.exec("DELETE FROM operations WHERE id='future'");
   }
   const result = await stageHandoff(f.domain, f.journal, output);
   expect(result).toMatchObject({ inactive: 2, verified: 2, failed: 1, backfills: [] });

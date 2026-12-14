@@ -1,20 +1,13 @@
 import { isExecutionInterruption } from "../runtime/execution-control";
-import { createHash } from "node:crypto";
+import { copyId, copyInput as input, dispatch } from "./reuse-command";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import type { ReleaseRow } from "../app-types";
-import { crossSeedScopeSchema, isBookCrossSeedScope, type CrossSeedScope } from "./cross-seed-state";
+import { isBookCrossSeedScope, type CrossSeedScope } from "./cross-seed-state";
 import { queueSelectedCrossSeeds, type ReuseQueue } from "./cross-seed";
 
 type DispatchRepo = ReuseQueue & Pick<BooksRepo, "operations" | "listAssetsByBook">;
 export const bookSelectionKey = (releaseId: number) => `book-release-selection:${releaseId}`;
-const input = z.object({
-  scope: crossSeedScopeSchema,
-  acquisitionId: z.number().int().positive(),
-  selectedKey: z.string().min(1).optional(),
-}).strict();
-
-const dispatch = { kind: "dispatch-selected-copies", stage: "enqueue", concurrency: 1, leaseMs: 30_000, limit: 8 };
 
 export const copyDispatchId = z.string().regex(/^dispatch-selected-copies:[a-f0-9]{64}$/);
 
@@ -33,14 +26,14 @@ export function retryCopyDispatch(repo: Pick<DispatchRepo, "operations">, id: st
 
 function schedule(repo: DispatchRepo, scope: CrossSeedScope, acquisitionId: number, selectedKey?: string) {
   const payload = { scope, acquisitionId, selectedKey };
-  const id = dispatch.kind + ":" + createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+  const id = copyId(JSON.stringify(payload));
   // A later import can make more files available for the same selected release.
   // Each actual reuse receipt remains keyed by copy and content revision.
   repo.operations.enqueue(id, dispatch.kind, dispatch.stage, payload, true);
   return id;
 }
 
-export function scheduleBookCopies(repo: DispatchRepo, release: ReleaseRow) {
+export function scheduleBookCopies(repo: DispatchRepo, release: Pick<ReleaseRow, "media_type" | "book_id" | "id">) {
   return schedule(repo, { media: release.media_type, targetId: release.book_id }, release.id);
 }
 
