@@ -1,9 +1,11 @@
 import { runCopyDispatch } from "../media/reuse-dispatch";
+import { observeTransfers } from "./metrics-operation";
 import type { WorkerContext } from "./context";
 
-// These handlers perform only synchronous, fenced SQLite transitions. They must
-// keep draining even while the old journal's async reconciliation is blocked.
-export function startOperationWorker(ctx: Pick<WorkerContext, "repo" | "shouldStop">, log: (message: string) => void) {
+// Drain independent work even if the old journal's reconciliation is blocked.
+export function startOperationWorker(ctx: Pick<WorkerContext, "repo" | "shouldStop" | "activeLocks" | "transferMetricsAdapters">,
+    log: (message: string) => void) {
+  let observation: Promise<void> | undefined;
   let pruneAt = 0;
   function tick() {
     if (ctx.shouldStop?.()) return;
@@ -14,6 +16,9 @@ export function startOperationWorker(ctx: Pick<WorkerContext, "repo" | "shouldSt
     } catch {
       log("[operations] Could not dispatch copy checks; uncommitted leases will expire");
     }
+    observation ??= observeTransfers(ctx).then(() => {}, () => {
+      log("[operations] Transfer observation failed; the next observation will retry");
+    }).finally(() => { observation = undefined; });
     const now = Date.now();
     if (now < pruneAt || ctx.shouldStop?.()) return;
     try {
@@ -27,5 +32,5 @@ export function startOperationWorker(ctx: Pick<WorkerContext, "repo" | "shouldSt
   }
   tick();
   const timer = setInterval(tick, 5000);
-  return () => clearInterval(timer);
+  return async () => { clearInterval(timer); await observation; };
 }

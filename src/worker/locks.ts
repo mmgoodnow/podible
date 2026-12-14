@@ -5,6 +5,7 @@ import type { BooksRepo } from "../repo";
 import type { AcquirePayload } from "./acquire";
 
 const GLOBAL_LOCK_KEY = "*";
+export const metricsLane = "torrent-metrics";
 
 function parseJson<T>(value: string | null): T | null {
   if (!value) return null;
@@ -48,7 +49,7 @@ export function jobLockKeys(repo: BooksRepo, job: JobRow, stepName?: string): st
   // Serialize monitors without taking the global retirement/maintenance lock.
   if (resource === "stewardship" && stepName?.startsWith("optimistic-monitor:"))
     return ["optimistic-monitor"];
-  if (resource === "metrics") return ["torrent-metrics"];
+  if (resource === "metrics") return [metricsLane];
   if (resource === "reuse") {
     const payload = parseJson<{ operationId?: string }>(job.payload_json);
     const scope = payload?.operationId ? repo.crossSeed.receipt(payload.operationId)?.command.scope : null;

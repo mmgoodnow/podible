@@ -11,6 +11,7 @@ import { crossSeedCommandSchema, crossSeedStateKey } from "../../src/media/cross
 import { prepareReuseLayoutRoot } from "../../src/media/reuse-layout";
 import { createJobExecutionRuntime } from "../../src/worker/execution";
 import { processJob } from "../../src/worker/dispatcher";
+import { metricsId, observeTransfers } from "../../src/worker/metrics-operation";
 
 async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "transfer-metrics-")));
@@ -145,6 +146,76 @@ test("equal display names never make multi-announce transfer attribution unambig
     expect(status.trackers).toHaveLength(1);
     expect(status.trackers[0]).toMatchObject({ seedBytes: 100, seedingTorrents: 1, uploadedBytes: null, downloadedBytes: null, uploadBytesPerSecond: null });
     expect(status.summary!.uploadedBytes).toBe(1000);
+  } finally { await f.close(); }
+});
+
+test("one durable clock drains old work, honors exclusive maintenance and coalesces missed observations", async () => {
+  const f = await fixture();
+  try {
+    await f.add(1);
+    const ctx = { repo: f.repo, transferMetricsAdapters: f.adapters, activeLocks: new Set(["*"]) };
+    expect(await observeTransfers(ctx)).toBe(false);
+    ctx.activeLocks.clear();
+    expect(await observeTransfers(ctx)).toBe(true);
+    expect(await observeTransfers(ctx)).toBe(false);
+    expect(f.calls()).toBe(1);
+    expect(f.repo.operations.get(metricsId)).toMatchObject({ status: "waiting", lease: null });
+    expect(f.repo.transferMetrics.status({}, f.now()).summary!.seedingTorrents).toBe(1);
+    f.db.query("UPDATE operations SET status='running', lease='dead', due_ms=0 WHERE id=?").run(metricsId);
+    expect(await observeTransfers({ ...ctx, repo: new BooksRepo(f.db) })).toBe(true);
+    expect(f.calls()).toBe(2);
+    expect(f.repo.listJobsByType("torrent_metrics_collect")).toHaveLength(0);
+  } finally { await f.close(); }
+});
+
+test("a pending cancellation is not confirmation that Reflow has drained", async () => {
+  const f = await fixture();
+  try {
+    const ctx = { repo: f.repo, transferMetricsAdapters: f.adapters };
+    const old = f.repo.createJob({ type: "torrent_metrics_collect" });
+    f.repo.markJobCancelled(old.id);
+    expect(await observeTransfers(ctx)).toBe(false);
+    expect(f.repo.operations.get(metricsId)).toBeNull();
+    const runtime = await createJobExecutionRuntime({ ...ctx, getSettings: () => f.repo.getSettings() },
+      path.join(f.root, "execution.sqlite"), { processJob });
+    try {
+      await runtime.reconcile();
+      expect(f.repo.getJobStatus(old.id)).toBe("cancelled");
+      expect(await observeTransfers(ctx)).toBe(true);
+    } finally { await runtime.stop(); }
+  } finally { await f.close(); }
+});
+
+test("revoking a lease during client I/O prevents stale counter writes", async () => {
+  const f = await fixture();
+  try {
+    const { record } = await f.add(1);
+    const { connection } = f.adapters;
+    const ctx = { repo: f.repo, transferMetricsAdapters: { ...f.adapters, connection: {
+      ...connection, get: async (...args: Parameters<typeof connection.get>) => {
+        f.repo.operations.cancel(metricsId);
+        return connection.get(...args);
+      },
+    } } };
+    await expect(observeTransfers(ctx)).rejects.toThrow("expired");
+    expect(f.repo.transferMetrics.record(record.id)).toBeNull();
+    expect(f.repo.operations.get(metricsId)?.status).toBe("cancelled");
+  } finally { await f.close(); }
+});
+
+test("sample and deadline commit together, with retry after a failed commit", async () => {
+  const f = await fixture();
+  try {
+    await f.add(1);
+    const ctx = { repo: f.repo, transferMetricsAdapters: f.adapters };
+    f.db.exec(`CREATE TRIGGER block_finish BEFORE UPDATE ON operations WHEN NEW.status='waiting'
+      BEGIN SELECT RAISE(ABORT,'interrupted'); END`);
+    await expect(observeTransfers(ctx)).rejects.toThrow("interrupted");
+    expect(f.repo.operations.get(metricsId)).toMatchObject({ status: "ready", failures: 1 });
+    expect(f.db.query("SELECT 1 FROM transfer_metric_samples").get()).toBeNull();
+    f.db.exec("DROP TRIGGER block_finish; UPDATE operations SET due_ms=0");
+    expect(await observeTransfers(ctx)).toBe(true);
+    expect(f.repo.transferMetrics.status({}, f.now()).summary!.uploadedBytes).toBe(1000);
   } finally { await f.close(); }
 });
 

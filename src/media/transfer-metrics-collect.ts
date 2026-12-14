@@ -74,7 +74,8 @@ async function ownedDirectory(repo: BooksRepo, record: MetricInventory, clientId
 }
 
 /** Bounded batches of every registered identity, independent of domain acquisition tables. No controls. */
-export async function collectTransferMetrics(repo: BooksRepo, adapters: TransferMetricsAdapters = {}) {
+export async function collectTransferMetrics(repo: BooksRepo, adapters: TransferMetricsAdapters = {},
+    finish?: (at: string, reason: string | null) => void) {
   const now = (adapters.now ?? Date.now)(), at = new Date(now).toISOString(), metrics = repo.transferMetrics;
   adapters.assertActive?.();
   repo.transaction(() => metrics.learnCachedTrackers(at));
@@ -138,7 +139,8 @@ export async function collectTransferMetrics(repo: BooksRepo, adapters: Transfer
     scanned += records.length; after = records.at(-1)!.id;
   }
   adapters.assertActive?.();
-  repo.transaction(() => metrics.finishCollection(at, unavailableReason));
+  if (finish) finish(at, unavailableReason);
+  else repo.transaction(() => metrics.finishCollection(at, unavailableReason));
   return { observedAt: at, scanned, unavailableReason };
 }
 export async function processTransferMetrics(ctx: WorkerContext, _job: JobRow): Promise<"done"> {

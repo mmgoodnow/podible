@@ -6,7 +6,6 @@ import { INDEXER_FEED_INTERVAL_MS } from "./worker/indexer-feeds";
 import { RETENTION_PRESSURE_INTERVAL_MS } from "./media/retention-policy-types";
 import { STEWARDSHIP_INTERVAL_MS } from "./media/torrent-stewardship-types";
 import { hasTorrentStewardshipBindings } from "./media/torrent-stewardship";
-import { TRANSFER_METRICS_INTERVAL_MS } from "./media/transfer-metrics-types";
 import { queuePeriodicJob } from "./worker/periodic";
 import { startNotificationDelivery } from "./notifications/delivery";
 
@@ -42,14 +41,8 @@ export async function runWorker(
     let nextRetention = 0;
     let nextTvRetention = 0;
     let nextStewardship = 0;
-    let nextTransferMetrics = 0;
     while (!ctx.shouldStop?.()) {
       try {
-        if (Date.now() >= nextTransferMetrics) {
-          schedule({ type: "torrent_metrics_collect",
-            idempotencyKey: `torrent-metrics:${Math.floor(Date.now() / TRANSFER_METRICS_INTERVAL_MS)}`, maxAttempts: 2 });
-          nextTransferMetrics = Date.now() + TRANSFER_METRICS_INTERVAL_MS;
-        }
         if (Date.now() >= nextStewardship) {
           if (hasTorrentStewardshipBindings(ctx.repo) || ctx.repo.trackerAnnounces.pendingProvider()) schedule({
               type: "torrent_stewardship_collect",
@@ -143,7 +136,6 @@ export async function runWorker(
       await Bun.sleep(100);
     }
   } finally {
-    stopOperations();
-    await Promise.all([runtime.stop(), stopNotifications()]);
+    await Promise.all([stopOperations(), runtime.stop(), stopNotifications()]);
   }
 }
