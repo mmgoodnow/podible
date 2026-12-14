@@ -1,6 +1,7 @@
+import { syncDirectory, stagingDirectory, assertStagingOwner } from "./retention-staging";
 import { ownsMaintenance, retentionProof, retentionDisk } from "../worker/maintenance-operation";
 import { assertWorkerActive } from "../worker/context";
-import { constants, promises as fs, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync, readlinkSync as readFileLink, openSync, fsyncSync, closeSync } from "node:fs";
+import { promises as fs, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync, readlinkSync as readFileLink, openSync, fsyncSync, closeSync } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
@@ -21,38 +22,6 @@ const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(valu
 const plex = createTvRetentionPlexReader();
 const staged = (plan: TvRetentionPlan, file: TvRetentionPlan["files"][number]) => `.podible-tv-retention/${plan.id}-${file.id}${path.extname(file.relativePath)}`;
 
-async function syncDirectory(directory: string) {
-  const handle = await fs.open(directory, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try { await handle.sync(); } finally { await handle.close(); }
-}
-function assertStagingOwner(contentRoot: string, contentId: string) {
-  try {
-    const directory = path.join(contentRoot, ".podible-tv-retention"), marker = path.join(directory, ".owner.json");
-    if (!recoveryDirectory(directory)) throw new Error();
-    const stat = lstatSync(marker);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 || JSON.parse(readFileSync(marker, "utf8")).contentId !== contentId) throw new Error();
-  } catch { throw new Error("TV retention staging ownership changed or is unverified"); }
-}
-async function ensureStaging(root: string, contentId: string, adapters: TvRetentionAdapters) {
-  const directory = path.join(root, ".podible-tv-retention");
-  const verify = async () => {
-    if (!recoveryDirectory(directory)) return false;
-    const marker = path.join(directory, ".owner.json"), stat = await fs.lstat(marker);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 || JSON.parse(await fs.readFile(marker, "utf8")).contentId !== contentId)
-      throw new Error("TV retention staging ownership is unverified");
-    return true;
-  };
-  if (await verify()) return directory;
-  const temporary = await fs.mkdtemp(path.join(root, ".podible-tv-retention-init-"));
-  await adapters.afterCheckpoint?.("staging-created");
-  const marker = await fs.open(path.join(temporary, ".owner.json"), "wx", 0o600);
-  try { await marker.writeFile(JSON.stringify({ contentId })); await marker.sync(); } finally { await marker.close(); }
-  await syncDirectory(temporary);
-  if (!(await verify())) { await fs.rename(temporary, directory); await syncDirectory(root); }
-  await adapters.afterCheckpoint?.("staging-initialized");
-  if (!(await verify())) throw new Error("TV staging initialization failed");
-  return directory;
-}
 
 function retireView(plan: TvRetentionPlan, root: string, fence: (action: () => void) => void) {
   const viewRoot = path.join(root, "views", "plex", "tv"), manifestPath = path.join(viewRoot, ".podible-view.json");
@@ -138,7 +107,7 @@ export async function runTvRetentionCleanup(ctx: WorkerContext, job: JobRow, ada
       let canonical = await inspectRetentionFile(contentRoot, file);
       const moved = await inspectRetentionFile(contentRoot, { relativePath: staged(plan, file) });
       if (moved) {
-        assertStagingOwner(contentRoot, plan.contentId);
+        assertStagingOwner(path.join(contentRoot, ".podible-tv-retention"), plan.contentId);
         const ownRecoveryLink = canonical && canonical.stat.dev === moved.stat.dev && canonical.stat.ino === moved.stat.ino &&
           canonical.stat.nlink === 2n && moved.stat.nlink === 2n;
         if (!matchesRetentionFile(ownRecoveryLink ? { ...moved.stat, nlink: 1n } : moved.stat, file, true) || await tvRetentionDigest(moved.path, budget()) !== proofs.get(file.id))
@@ -167,7 +136,7 @@ export async function runTvRetentionCleanup(ctx: WorkerContext, job: JobRow, ada
   await durableStep(ctx, `tv-retention:${plan.id}:execute`, async () => {
     try {
       active(); retireView(plan, root, fence); await adapters.afterCheckpoint?.("view-retired");
-      const staging = await ensureStaging(contentRoot, plan.contentId, adapters);
+      const staging = await stagingDirectory(contentRoot, ".podible-tv-retention", plan.contentId, adapters);
       const revalidate = async (currentFile: TvRetentionPlan["files"][number]) => {
         active();
         const membership = await new TvRetentionService(ctx.repo, adapters).membership(plan.work, plan.scope);
@@ -200,7 +169,7 @@ export async function runTvRetentionCleanup(ctx: WorkerContext, job: JobRow, ada
         if (source) {
           const destination = path.join(staging, path.basename(staged(plan, file)));
           fence(() => {
-            assertStagingOwner(contentRoot, plan.contentId);
+            assertStagingOwner(path.join(contentRoot, ".podible-tv-retention"), plan.contentId);
             if (!recoveryDirectory(path.dirname(source!.path)) || !matchesRetentionFile(lstatSync(source!.path, { bigint: true }), file)) throw new Error("TV object changed at staging fence");
             try { lstatSync(destination); throw new Error("TV staging path already exists"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
             if (!recoveryDirectory(staging)) throw new Error("TV staging directory changed");
@@ -219,11 +188,12 @@ export async function runTvRetentionCleanup(ctx: WorkerContext, job: JobRow, ada
         const latest = await inspectRetentionFile(contentRoot, { relativePath: staged(plan, file) });
         if (!latest || !matchesRetentionFile(latest.stat, file, true) || latest.stat.ctimeNs !== moved.stat.ctimeNs) throw new Error("TV staged object changed before unlink");
         fence(() => {
-          assertStagingOwner(contentRoot, plan.contentId);
+          assertStagingOwner(path.join(contentRoot, ".podible-tv-retention"), plan.contentId);
           const current = lstatSync(latest.path, { bigint: true });
           if (!current.isFile() || !matchesRetentionFile(current, file, true) || current.ctimeNs !== latest.stat.ctimeNs || realpathSync(latest.path) !== latest.path)
             throw new Error("TV staged object changed at unlink fence");
-          unlinkSync(latest.path);
+          assertStagingOwner(staging, plan.contentId);
+      unlinkSync(latest.path);
         });
         await syncDirectory(staging); await adapters.afterCheckpoint?.("file-unlinked");
       }

@@ -1,6 +1,7 @@
+import { syncDirectory, stagingDirectory, assertStagingOwner } from "./retention-staging";
 import { ownsMaintenance, retentionProof, retentionDisk } from "../worker/maintenance-operation";
 import { assertWorkerActive } from "../worker/context";
-import { constants, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, renameSync, unlinkSync } from "node:fs";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
@@ -16,43 +17,6 @@ import { RETENTION_MAX_TARGETS, type RetentionDisk, type RetentionEviction } fro
 
 const freshWatch = createPlexWatchHistoryReader({ cacheTtlMs: 0 });
 
-async function syncDirectory(directory: string) {
-  const handle = await fs.open(directory, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try { await handle.sync(); } finally { await handle.close(); }
-}
-
-async function checkStagingDirectory(directory: string, contentId: string) {
-  const stat = await fs.lstat(directory);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || await fs.realpath(directory) !== directory) throw new Error("Retention staging is not canonical");
-  const marker = path.join(directory, ".owner.json");
-  const owned = await fs.lstat(marker);
-  if (!owned.isFile() || owned.isSymbolicLink() || owned.size > 1024 || JSON.parse(await fs.readFile(marker, "utf8")).contentId !== contentId)
-    throw new Error("Retention staging ownership is unknown");
-}
-
-async function stagingDirectory(root: string, contentId: string, adapters: RetentionAdapters) {
-  const directory = path.join(root, ".podible-retention");
-  const exists = async () => {
-    try { await fs.lstat(directory); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
-    await checkStagingDirectory(directory, contentId);
-    return true;
-  };
-  if (await exists()) return directory;
-  // Publish only a fully initialized directory. A crash can leave an unused private
-  // initializer, never an unmarked staging directory that blocks every retry.
-  const temporary = await fs.mkdtemp(path.join(root, ".podible-retention-init-"));
-  await adapters.afterCheckpoint?.("staging-created");
-  const marker = await fs.open(path.join(temporary, ".owner.json"), "wx", 0o600);
-  try { await marker.writeFile(JSON.stringify({ contentId })); await marker.sync(); } finally { await marker.close(); }
-  await syncDirectory(temporary);
-  await adapters.afterCheckpoint?.("staging-initialized");
-  if (await exists()) return directory;
-  await fs.rename(temporary, directory);
-  await syncDirectory(root);
-  await checkStagingDirectory(directory, contentId);
-  return directory;
-}
 
 type Proofs = Map<string, string>;
 const stagedPath = (eviction: RetentionEviction, file: RetentionEviction["plan"]["files"][number]) =>
@@ -80,7 +44,7 @@ async function restoreSupersededDemand(ctx: WorkerContext, eviction: RetentionEv
     let canonical = await inspectRetentionFile(root, file);
     const staged = await inspectRetentionFile(root, { relativePath: stagedPath(eviction, file) });
     if (staged) {
-      await checkStagingDirectory(path.dirname(staged.path), eviction.plan.contentId);
+      assertStagingOwner(path.dirname(staged.path), eviction.plan.contentId);
       const ownRecoveryLink = canonical && canonical.stat.dev === staged.stat.dev && canonical.stat.ino === staged.stat.ino &&
         canonical.stat.nlink === 2n && staged.stat.nlink === 2n;
       if (canonical && !ownRecoveryLink) throw new Error("Recovery refuses to overwrite a canonical object");
@@ -172,7 +136,7 @@ async function executeEvictionEffects(ctx: WorkerContext, input: RetentionEvicti
   await mount();
   await reconcileMovieView(repo.movies, roots, active);
   await adapters.afterCheckpoint?.("view-retired");
-  const staging = await stagingDirectory(root, plan.contentId, adapters);
+  const staging = await stagingDirectory(root, ".podible-retention", plan.contentId, adapters);
   for (const file of plan.files) {
     const stagedRelative = stagedPath(raw, file);
     const source = await inspectRetentionFile(root, file), staged = await inspectRetentionFile(root, { relativePath: stagedRelative });
@@ -192,7 +156,7 @@ async function executeEvictionEffects(ctx: WorkerContext, input: RetentionEvicti
           throw new Error("Canonical retention identity changed at staging fence");
         try { lstatSync(destination); throw new Error("Staging destination already exists"); }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-        if (realpathSync(staging) !== staging) throw new Error("Retention staging changed");
+        assertStagingOwner(staging, plan.contentId);
         renameSync(latest.path, destination);
       });
       await syncDirectory(path.dirname(latest.path)); await syncDirectory(staging);
@@ -214,6 +178,7 @@ async function executeEvictionEffects(ctx: WorkerContext, input: RetentionEvicti
       const current = lstatSync(latest.path, { bigint: true });
       if (!current.isFile() || realpathSync(latest.path) !== latest.path || !matchesRetentionFile(current, file, true) ||
           current.ctimeNs !== latest.stat.ctimeNs) throw new Error("Staged retention identity changed at unlink fence");
+      assertStagingOwner(staging, plan.contentId);
       unlinkSync(latest.path);
     });
     await syncDirectory(staging);

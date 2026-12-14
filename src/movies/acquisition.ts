@@ -12,7 +12,7 @@ import { publishWhenVerified, finishAttachedDownload } from "../worker/media-com
 import { recordPublicationLatency, recordViewLatency, savedCompletionTime } from "../media/acquisition-latency";
 import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage";
 import { adoptContentFile } from "../media/content-store";
-import { inspectMetainfo } from "../media/metainfo";
+import { downloadDescriptor } from "../media/release-retrieval";
 import {
   assessVideoUpgrade,
   evaluateVideoQuality,
@@ -23,7 +23,7 @@ import { publishMovieVersion } from "./publication";
 import type { ReleaseSearch } from "../media/offers";
 import type { MovieServices, MovieFileCandidate } from "./operations";
 import { readTransmissionIdentity } from "../media/managed-transmission";
-import { providerStep } from "../worker/provider-step";
+import { providerStep, waitForIndexers } from "../worker/provider-step";
 import { refreshFeedOffer } from "../media/feed-offers";
 import { recoverMissingTorrentSource } from "../media/recovery-source";
 import { assessConfirmedNukeReplacement } from "../media/release-health";
@@ -341,28 +341,12 @@ export async function acquireMovie(
         );
         if (!offer && search.deferred?.length) {
           active();
-          const retryAt = Math.min(
-            ...search.deferred
-              .map((source) => Date.parse(source.retryAt))
-              .filter(Number.isFinite),
-          );
-          const delay = Math.max(
-            1000,
-            Math.min(3_600_000, retryAt - Date.now() || 60_000),
-          );
           emit(
             `${attempt}:waiting-indexers:${wave}`,
             "searching",
             `Waiting for deferred indexers: ${search.deferred.map((source) => source.provider).join(", ")}`,
           );
-          ctx.deferProvider?.(delay);
-          if (ctx.execution)
-            await ctx.execution.sleep(`${phase}:wait-indexers`, delay);
-          else {
-            if (wave >= 2)
-              throw new Error("Indexer retry requires durable execution");
-            await Bun.sleep(delay);
-          }
+          await waitForIndexers(ctx, `${phase}:wait-indexers`, search.deferred, wave);
           continue;
         }
         return { offer, selection, selectedInfoHash: search.offers.find((entry) => entry.key === selection.offerKey)?.infoHash ?? offer?.infoHash ?? null };
@@ -406,14 +390,7 @@ export async function acquireMovie(
   type Resuming = z.infer<typeof addIntent> & { prefix: string };
   const attach = async (release: Evidence<typeof select> | Resuming) => {
     const { attempt, prefix, offer } = release;
-    const encoded = "cache" in release
-      ? ctx.repo.registrationCache.resolve(release.cache, release.offer.provider)
-      : await providerStep(ctx, `${prefix}:metainfo`, async () => {
-          const current = refreshFeedOffer(ctx.repo, "movie", release.offer);
-          return Buffer.from(await services.fetchMetainfo(current)).toString("base64");
-        });
-    const metainfo = typeof encoded === "string" ? Buffer.from(encoded, "base64") : encoded;
-    const metadata = inspectMetainfo(metainfo);
+    const { metainfo, metadata } = await downloadDescriptor(ctx, "movie", prefix, release, current => services.fetchMetainfo(current));
     active();
     if (ctx.repo.releaseHealth.isOfferBlocked({ key: offer.key, infoHash: metadata.infoHash })) {
       excluded.add(offer.key);

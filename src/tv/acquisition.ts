@@ -14,12 +14,12 @@ import path from "node:path";
 import type { JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
 import { durableStep, type WorkerContext } from "../worker/context";
-import { inspectMetainfo } from "../media/metainfo";
+import { downloadDescriptor } from "../media/release-retrieval";
 import { adoptContentFile } from "../media/content-store";
 import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage";
 import { factsFromVideoProbe } from "@podible/video/probe";
 import { evaluateVideoQuality, videoQualityPolicySchema } from "@podible/video/quality";
-import { providerStep } from "../worker/provider-step";
+import { providerStep, waitForIndexers } from "../worker/provider-step";
 import { publishTvVersion, TvPromotionRejected, tvRoots, type TvPublicationGuard } from "./publication";
 import { rememberSelectedCopies } from "../media/selected-copies";
 import { dispatchVideoCopies } from "../media/reuse-dispatch";
@@ -27,7 +27,7 @@ import { configuredTvServices, type TvServices } from "./runtime";
 import { tvImportPlanSchema, validateTvImportPlan, type TvDecider, type TvFileCandidate } from "./agents";
 import type { TvContentFile, TvEpisode } from "./types";
 import type { ReleaseOffer } from "../media/offers";
-import { refreshFeedOffer, refreshFeedOffers } from "../media/feed-offers";
+import { refreshFeedOffers } from "../media/feed-offers";
 import { tvIntakeSchema } from "./decision";
 import { completeTvSource, recordedLegacyTvSource, reusableTvSources, tvSourceFiles, tvSourceSchema, type TvSource } from "./source-reuse";
 import { recoverMissingTorrentSource } from "../media/recovery-source";
@@ -441,11 +441,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       });
       const deferred = [...search.deferred ?? [], ...selection.deferred ?? []];
       if (selection.offer || !deferred.length) break;
-      const retryAt = Math.min(...deferred.map((provider) => Date.parse(provider.retryAt)).filter(Number.isFinite));
-      const delay = Math.max(1000, Math.min(3_600_000, retryAt - Date.now() || 60_000));
-      ctx.deferProvider?.(delay);
-      if (!ctx.execution) throw new Error("Deferred TV indexers require durable execution");
-      await ctx.execution.sleep(`${prefix}:indexer-wait:${wave}`, delay);
+      await waitForIndexers(ctx, `${prefix}:indexer-wait:${wave}`, deferred, wave);
       search = await providerStep(ctx, `${prefix}:search-wave:${wave}`, () => sharedSearch(`${attempt}:retry:${wave}`, attempt > 0, searchEpisodes));
     }
     if (!selection.offer) {
@@ -541,11 +537,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const attach = async (release: Evidence<typeof select> | Registering) => {
     if (release.kind === "reuse") return release;
     const { plan: { prefix, attempt }, offer } = release;
-    const metainfo = "cache" in release
-      ? ctx.repo.registrationCache.resolve(release.cache, offer.provider)
-      : Buffer.from(await providerStep(ctx, `${prefix}:metainfo`, async () =>
-          Buffer.from(await services.fetchMetainfo(refreshFeedOffer(ctx.repo, "tv", release.offer))).toString("base64")), "base64");
-    const metadata = inspectMetainfo(metainfo);
+    const { metainfo, metadata } = await downloadDescriptor(ctx, "tv", prefix, release, current => services.fetchMetainfo(current));
     active();
     if (metadata.size > (settings.tv.maximumReleaseBytes ?? Infinity)) {
       reject(offer.key); emit(`${attempt}:oversize`, "replacing", "Release exceeds the configured size limit; selecting another release"); return "retry" as const;

@@ -1,3 +1,4 @@
+import { providerDelay, nextProviderDelay } from "../media/indexer-errors";
 import { durableStep, type WorkerContext } from "./context";
 import { ProviderFailure } from "../media/provider-failure";
 
@@ -25,7 +26,7 @@ export async function providerStep<T>(
             throw error;
           return {
             ok: false as const,
-            delay: Math.max(1000, Math.min(3_600_000, error.retryAfterMs)),
+            delay: providerDelay(error.retryAfterMs),
           };
         }
       },
@@ -39,4 +40,15 @@ export async function providerStep<T>(
     else await Bun.sleep(result.delay);
   }
   throw new Error("Upstream retry budget exhausted");
+}
+
+export async function waitForIndexers(ctx: Pick<WorkerContext, "execution" | "deferProvider" | "assertOperationActive">,
+  step: string, sources: { retryAt: string }[], wave: number) {
+  const delay = nextProviderDelay(sources);
+  if (delay === null) throw new Error("Missing indexer deadline");
+  ctx.assertOperationActive?.();
+  ctx.deferProvider?.(delay);
+  if (ctx.execution) return ctx.execution.sleep(step, delay);
+  if (wave >= 2) throw new Error("Indexer retry requires durable execution");
+  await Bun.sleep(delay);
 }

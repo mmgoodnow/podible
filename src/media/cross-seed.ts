@@ -1,3 +1,4 @@
+import { readRelease, retrieveRelease } from "./release-retrieval";
 import { ReuseStepFailure } from "./reuse-failure";
 import { MetainfoHold } from "./metainfo-client";
 import path from "node:path";
@@ -272,13 +273,9 @@ async function runSeed(ctx: WorkerContext, job: JobRow, adapters: CrossSeedAdapt
     recordIndexerTraffic(ctx.repo, "reuse", "metainfo_prefiltered");
     return finish({ kind: "unsupported", reason: "Client cannot safely add this paused derived v1 layout" });
   }
-  const fetchMetadata = async () => {
-    const current = crossSeedOffer(ctx.repo, command);
-    if (current.key !== offer.key) throw new Error("Reuse candidate changed identity");
-    const bytes = await (adapters.fetchMetainfo?.(current) ?? services?.fetchMetainfo(current, "reuse") ??
+  const fetchMetadata = () => retrieveRelease(offer, () => crossSeedOffer(ctx.repo, command),
+    current => adapters.fetchMetainfo?.(current) ?? services?.fetchMetainfo(current, "reuse") ??
       cachedReleaseMetainfo(ctx.repo, current, "reuse"));
-    return Buffer.from(bytes).toString("base64");
-  };
   // Keep old successful string checkpoints replayable. A proxy 429 says nothing
   // about the underlying cause. Park this candidate without holding its lane.
   const attempt = async () => {
@@ -316,7 +313,7 @@ async function runSeed(ctx: WorkerContext, job: JobRow, adapters: CrossSeedAdapt
     active();
     encoded = await ctx.execution!.run("reuse:metainfo:retry", fetchMetadata, { retry: false });
   }
-  const bytes = Buffer.from(encoded, "base64"), metadata = inspectMetainfo(bytes);
+  const { metainfo: bytes, metadata } = readRelease(encoded, advertisedHash);
   active();
   if (ctx.repo.releaseHealth.isOfferBlocked({ ...crossSeedOffer(ctx.repo, command), infoHash: metadata.infoHash }))
     return finish({ kind: "skipped", reason: "Candidate is a confirmed nuked release" });

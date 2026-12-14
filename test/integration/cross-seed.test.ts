@@ -28,7 +28,7 @@ import type { WorkerContext } from "../../src/worker/context";
 import { materializeReuseLayout } from "../../src/media/reuse-layout";
 import { publishTvVersion, tvRoots, tvViewEntries } from "../../src/tv/publication";
 
-async function fixture(original = "abcdefgh", desired = "abcdefgh", sidecar = "", native = false) {
+async function fixture(original = "abcdefgh", desired = "abcdefgh", sidecar = "", native = false, descriptor?: Uint8Array) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "podible-cross-seed-")));
   const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
   if (native) finalizeJobJournalMigration(db);
@@ -49,7 +49,7 @@ async function fixture(original = "abcdefgh", desired = "abcdefgh", sidecar = ""
   const files = [{ path: "Pack/renamed.mkv", bytes: Buffer.from(desired) }, ...(sidecar ? [{ path: "Pack/tracker.nfo", bytes: Buffer.from(sidecar) }] : [])];
   const data = Buffer.concat(files.map(file => file.bytes)), pieces: Buffer[] = [];
   for (let i = 0; i < data.length; i += 4) pieces.push(createHash("sha1").update(data.subarray(i, i + 4)).digest());
-  const metainfo = new Uint8Array(bencode.encode({ info: { name: "Pack", "piece length": 4, pieces: Buffer.concat(pieces),
+  const metainfo = descriptor ?? new Uint8Array(bencode.encode({ info: { name: "Pack", "piece length": 4, pieces: Buffer.concat(pieces),
     files: files.map(file => ({ path: [path.basename(file.path)], length: file.bytes.length })) } }));
   const metadata = inspectMetainfo(metainfo);
   const feed = repo.releaseInbox.ensureFeed("reuse-fixture", "Other tracker", "movie", new Date().toISOString());
@@ -484,11 +484,10 @@ test("reuse recognizes the same book and audio formats as canonical downloads", 
 });
 
 test("a manifest over 2000 files is evaluated and skipped when no members match", async () => {
-  const f = await fixture();
-  try {
-    const metainfo = new Uint8Array(bencode.encode({ info: { name: "LargeList", "piece length": 16384,
+  const metainfo = new Uint8Array(bencode.encode({ info: { name: "LargeList", "piece length": 16384,
       pieces: Buffer.alloc(20), files: Array.from({ length: 2001 }, (_, i) => ({ path: [`file-${i}.mkv`], length: 1 })) } }));
-    f.adapters.fetchMetainfo = async () => metainfo;
+  const f = await fixture("abcdefgh", "abcdefgh", "", false, metainfo);
+  try {
     const result = await execute(f);
     expect(result.outcome?.kind).toBe("skipped");
     expect(result.outcome?.reason).not.toContain("limit");

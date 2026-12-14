@@ -14,6 +14,12 @@ Captured 2026-12-13 21:31:02 UTC on 3bddd46, schema 70. The seven-day window sta
 | Reuse | 227 intents created. 10 seeding / 187 decided (5.35%), 176 skipped, 1 unsupported, 40 without an outcome. Do not count those 40 as rejections. |
 | AI | 34,367 model calls, $5.1832 estimated, five missing usage reports and zero unpriced. Not an invoice. |
 
+## Production handoff
+
+2026-12-14 16:04 UTC, 8a5d846, schema 72. The drained conversion accounted for all 329,523 outcomes (322,112 succeeded, 7,409 historical failures, two cancelled), with no pending commands. Integrity and foreign keys passed. Eleven TV versions and 33 receipts were converted; 16 missing proofs were not invented. The original databases are retained outside the running configuration. All 469 torrent identities and 402 seeding registrations were unchanged.
+
+At 17:02 UTC, 299 of 299 new jobs across 17 kinds had completed. No new acquisition or import was demonstrated, and the only reuse decision was a skip. This is a startup check, not the seven-day comparison.
+
 ## How to compare
 
 Pin read transactions on both databases using the SQLite backup API. Check the application's data version on one independent connection before and after pinning, and require an empty job outbox. For a real switch also **stop dispatch and drain running leases first**. Use private standalone copies, never live database paths. No media, network or provider credentials are required.

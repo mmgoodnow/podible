@@ -1,3 +1,4 @@
+import { INDEXER_RETRY_MS, nextProviderDelay } from "./indexer-errors";
 import type { SearchResult } from "./indexer-gateway";
 import type { IndexerFailure } from "./indexer-errors";
 import { ReleaseIndexerError, fetchAutobrrTorrentBytes, fetchTorrentBytes } from "./metainfo-client";
@@ -22,10 +23,9 @@ export function videoSearchResult(
 ): ReleaseSearch {
   if (batch.failures.length === sourceCount ||
       (!batch.results.length && batch.failures.some(f => f.kind === "configuration"))) {
-    const times = batch.failures.flatMap(f => f.retryAt === null ? [] : [f.retryAt]);
     throw new ReleaseIndexerError(
       batch.failures.map(f => f.message).join("; "),
-      times.length ? Math.max(1000, Math.min(...times) - Date.now()) : 60_000,
+      nextProviderDelay(batch.failures) ?? INDEXER_RETRY_MS,
       batch.failures.some(f => f.kind === "unavailable"),
     );
   }

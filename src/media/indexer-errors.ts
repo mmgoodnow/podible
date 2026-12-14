@@ -8,6 +8,22 @@ export type IndexerFailure = {
 
 export const INDEXER_RETRY_MS = 60_000;
 
+export function providerDelay(ms: number) {
+  return Number.isFinite(ms) ? Math.min(86_400_000, Math.max(1000, Math.ceil(ms))) : INDEXER_RETRY_MS;
+}
+
+// Alternative providers: retry when the first can answer. Configuration
+// failures have no retry deadline and must not trigger an endless wait.
+export function nextProviderDelay(sources: readonly { retryAt: number | string | null }[], now = Date.now()) {
+  let earliest: number | null = null;
+  for (const { retryAt } of sources) {
+    if (retryAt === null) continue;
+    const time = typeof retryAt === "string" ? Date.parse(retryAt) : retryAt;
+    earliest = Math.min(earliest ?? Infinity, Number.isFinite(time) ? time : Infinity);
+  }
+  return earliest === null ? null : providerDelay(earliest - now);
+}
+
 /** Error metadata is safe to checkpoint: no request URLs, bodies, or causes. */
 export class IndexerError extends Error {
   constructor(readonly failure: IndexerFailure) {
@@ -31,8 +47,7 @@ export class IndexerSearchError extends Error {
   }
 
   get retryAfterMs(): number | null {
-    const times = this.failures.flatMap((failure) => failure.retryAt === null ? [] : [failure.retryAt]);
-    return times.length ? Math.max(0, Math.min(...times) - Date.now()) : null;
+    return nextProviderDelay(this.failures);
   }
 
   get retryable(): boolean {

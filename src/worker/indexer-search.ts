@@ -1,5 +1,5 @@
 import type { MediaType } from "../app-types";
-import { IndexerSearchError, type IndexerFailure } from "../media/indexer-errors";
+import { nextProviderDelay, IndexerSearchError, type IndexerFailure } from "../media/indexer-errors";
 import { runSearchBatch } from "../library/service";
 import type { TorznabResult } from "../library/torznab";
 import { durableStep, workerLog, type WorkerContext } from "./context";
@@ -37,8 +37,8 @@ export async function selectWithIndexerRecovery<T extends { selections: unknown[
       ? await select(results, `${request.media}:selection${suffix}`, searched && phase === 0 && failures.length === 0)
       : null;
     if (decision?.selections.length || !failures.length) return decision!;
-    const retryAt = failures.flatMap((failure) => failure.retryAt === null ? [] : [failure.retryAt]);
-    if (!retryAt.length) {
+    const delay = nextProviderDelay(failures);
+    if (delay === null) {
       // Explicit retry preserves completed checkpoints. Skip an old configuration
       // failure, but fail a fresh probe, so fixing credentials can recover the run.
       if (!searched && ctx.execution) continue;
@@ -48,6 +48,6 @@ export async function selectWithIndexerRecovery<T extends { selections: unknown[
     for (const failure of failures) workerLog(ctx, `[acquire] job=${request.jobId} media=${request.media} indexer_wait=${JSON.stringify(failure.message)}`);
     ctx.execution.assertActive();
     // Sleep is outside run(): it releases ownership/lanes without spending step retry attempts.
-    await ctx.execution.sleep(`${request.media}:search:wait:${phase}`, Math.max(0, Math.min(...retryAt) - Date.now()));
+    await ctx.execution.sleep(`${request.media}:search:wait:${phase}`, delay);
   }
 }

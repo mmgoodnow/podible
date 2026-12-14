@@ -37,7 +37,7 @@ detecting lease loss, the worker signals cooperative I/O and holds the local
 resource until the callback exits. A request that reached the other service
 may still have taken effect.
 
-There is only one job owner. Without a cutover marker, Reflow runs jobs and the
+Cyprus uses the converted application database. There is only one job owner. Without a cutover marker, Reflow runs jobs and the
 application separately handles selected-copy dispatch and periodic sampling.
 With the marker, the [application worker](../src/worker/operation-runtime.ts)
 runs jobs, while [terminal history](../src/db/terminal-history.ts) supplies old

@@ -1,5 +1,5 @@
 import { ProviderFailure } from "./provider-failure";
-import { INDEXER_RETRY_MS, parseIndexerRetryAfter } from "./indexer-errors";
+import { providerDelay, INDEXER_RETRY_MS, parseIndexerRetryAfter } from "./indexer-errors";
 
 export class ReleaseIndexerError extends ProviderFailure {
   constructor(message: string, retryAfterMs = 60_000, retryable = true) {
@@ -22,7 +22,7 @@ export class MetainfoHttpError extends ReleaseIndexerError {
 }
 function retryDelay(value: string | null): number {
   const delay = parseIndexerRetryAfter(value) ?? INDEXER_RETRY_MS;
-  return Math.min(24 * 60 * 60_000, Math.max(1000, Math.ceil(delay)));
+  return providerDelay(delay);
 }
 
 export const MAX_METAINFO_BYTES = 8 * 1024 ** 2;

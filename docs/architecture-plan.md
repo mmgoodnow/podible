@@ -4,19 +4,18 @@ Make the shared media engine responsible for shared behavior. Keep one self-host
 
 ## Where we are
 
-[How a request works](architecture-map.md) describes ownership and failure boundaries. The four known bugs have local regression coverage. The shared acquisition rules are now a package, not a convention. Two workloads now use application operations: dispatching selected copies and periodic transfer sampling. Reflow still owns actual cross-seeding, the acquisition workflows and old telemetry jobs.
+[How a request works](architecture-map.md) describes ownership and failure boundaries. Cyprus switched to application operations on schema 72. [Cutover evidence](architecture-baseline.md#production-handoff) is separate from the seven-day comparison. Do not dispatch the old journal in parallel.
 
-| Phase | Delivered in the repo | Still needed |
+## During the soak
+
+| Order | Work | Completion check |
 |---|---|---|
-| P0 | Four regression fixes | Verify real outcomes against the baseline. |
-| P1 | Three private packages, ownership map, typed book release, chapter, metadata and operation stores | Split remaining repository responsibilities and delete legacy readers after cutover. |
-| P2 | All 31 job routes and a marker-gated worker on private databases | Verify remaining effect boundaries, convert live work and remove Reflow. |
-| P3 | Shared acquisition order, recovery constraints, selected-copy dispatch, torrent manifests and recent work matching | Finish acquisition and reuse retrieval and retirement rules. Measure repeated matching on real traffic. |
-| P4 | Engine, policy and video package boundaries; common video file inspection | Extract the rest of the large workflow decisions, narrow service interfaces and reduce type-level coupling. |
-| P5 | Scoped Activity retry, safe diagnoses and bounded routine sync history | Show the same decision and status in every view, including remaining Reflow workflows. |
-| P6 | Cyprus baseline, migration and restore rehearsal, sleeping job conversion check | Use the tested drain on live work, freeze and verify the final pair, cut over and soak. |
+| 1 | Shared acquisition, reuse and recovery | One policy for provider delays, failed sources and safe reuse, with tests for ownership and cooldowns. |
+| 2 | Movie and TV workflows | Separate the decisions from orchestration. Exercise them without a worker and rerun restart and promotion tests. |
+| 3 | Repository and typed storage | Split unrelated responsibilities into focused stores. Validate stored data and test rollback and lease fencing. |
+| 4 | Status and explanations | Share outcomes, safe reasons and retry guidance across views. Test disagreement and redaction cases. |
 
-**Next migration: production readiness.** The application database chooses the worker. Ordinary schema upgrades do **not** create the cutover marker. Only the offline converter creates it, on a new copy. Use [the staging procedure](architecture-baseline.md#offline-staging) with a drained queue. Do not hand a production job to a second scheduler to compare outcomes.
+After the soak, compare equivalent windows for real acquisitions, reuse, cost and Plex latency. Keep the rollback pair and Reflow until outcomes have been reviewed; then retire obsolete paths and repeat the architecture assessment independently.
 
 ## Implementation ledger
 
@@ -24,6 +23,7 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 
 | Items | Status | Evidence |
 |---|---|---|
+| Soak 1 | Shared policies | release-retrieval, indexer-search-execution, cross-seed and retention suites cover refreshed identities, deadlines, seed-only authority and staging ownership at mutation time. |
 | 8-9, 33, 37 | Import recovery | Reconciliation checkpoints IDs, then reads just the current release and its import statuses under the writer lock. The schema 72 partial index avoids scanning unrelated jobs. architecture-rehearsal.test.ts verifies the query plan and byte-identical restoration of a synthetic schema 71 backup. maintenance-execution.test.ts covers a lost checkpoint and a stale one. |
 | 8-9, 28 | Book release records | BookReleases owns inserts, status changes, lookups and recovery queries. Kysely uses the existing transaction. Format and status are checked at runtime. repo.test.ts verifies rollback and lease fencing. media-boundaries.test.ts checks literal SQL and query builder writes. |
 | 21 | Overlapping release batches | RSS reuse and backfill share up to 50,000 work/release pairs in one worker (positive: one hour, negative: five minutes). Reordered releases map back to their new positions. Errors, malformed results and corrected evidence require a new check. No file, transfer or acquisition permission is cached. See feed-identity.test.ts and reuse-feed-retry.test.ts. |
@@ -80,7 +80,7 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 | 13, 16, 24 | Maintenance | Exclusive leases protect movie and TV cleanup. Both resume after staging or unlinking with original proofs and unchanged seed bytes. Pressure intake and stewardship run without a configured client. 275 tests passed including boundaries and retirement. No live cleanup was triggered. |
 | 12, 15-17, 31 | Whole-worker rehearsal | background-worker.test.ts exercises API enqueue, worker startup, the independent metrics timer and restart without creating a replay journal. indexer-search-execution.test.ts shows only the waiting format in Activity. The detached reader filters successful history in SQL. This is not the production switch. |
 | 8-10, 20 | Metadata retrieval | RegistrationCache owns typed reads, writes, tracker identity and telemetry under a single transaction. A 429 pauses new background metadata fetches on that provider and origin, including across worker restarts. Cache hits, other providers and primary acquisition remain available. torrent-cache.test.ts and cross-seed.test.ts exercise rollback, stale leases and recovery. |
-| 16-17 | Live switch open | The converted worker has routes for all jobs. Cyprus still uses Reflow. Do not delete the journal until the new worker has demonstrated equivalent outcomes. |
+| 16-17, 38 | Live handoff | Cyprus is on the application worker. The seven-day comparison is pending. |
 
 ## Offline rehearsal
 
@@ -88,7 +88,7 @@ Use `bun scripts/rehearse-handoff.ts APP_BACKUP EXECUTION_BACKUP` to exercise th
 
 Run `bun run scripts/rehearse-architecture.ts APP_BACKUP EXECUTION_BACKUP` on a **matched pair of closed SQLite backups** taken with dispatch quiesced, never the live files. Allow space for two copies. The script refuses sidecars. It uses a temporary private directory, does not start workers and prints aggregates only.
 
-Current scope: finalized schema 69 to 71. Check integrity and foreign keys, identify orphaned jobs, inventory linked statuses and pending enqueue commands, migrate a copy twice, compare protected ownership records and activity totals, and restore the original pair into a fresh directory. This is a database rehearsal only. It does not exercise external systems, run old binaries, prove the two snapshots were taken at the same instant or convert Reflow histories. The report groups waiting and sleeping jobs under queued in `statuses`, but separates them in `executionStates`. An absent generation means zero, as in the existing worker. Block on mismatched job, generation or workflow, and on any unlinked nonterminal run. Resolve outstanding commands, including a possible crash between enqueue and attachment, through normal reconciliation before taking another backup.
+Current scope: finalized schema 69 to 72. Check integrity and foreign keys, identify orphaned jobs, inventory linked statuses and pending enqueue commands, migrate a copy twice, compare protected ownership records and activity totals, and restore the original pair into a fresh directory. This is a database rehearsal only. It does not exercise external systems, run old binaries, prove the two snapshots were taken at the same instant or convert Reflow histories. The report groups waiting and sleeping jobs under queued in `statuses`, but separates them in `executionStates`. An absent generation means zero, as in the existing worker. Block on mismatched job, generation or workflow, and on any unlinked nonterminal run. Resolve outstanding commands, including a possible crash between enqueue and attachment, through normal reconciliation before taking another backup.
 
 Record snapshot times separately. Compare differences between two snapshots, not lifetime totals: seconds per sample = change in complete_to_ready.sum / change in count. No new samples means unknown. Compare completed reuse decisions and actual seeding receipts, not candidates alone. Model USD is estimated; check missing and unpriced counts. Publication counts are not a success rate without acquisition denominators. Jobs can finish without a publication. Use the same acquisition cohort and account for work still in progress before judging outcomes.
 
@@ -142,7 +142,7 @@ This has moved considerably higher on the list following our experiments.
 
 **What we've established:** movie acquisition, TV season packs and parallel chapter analysis can all recover from crashes without general-purpose function replay.
 
-**What remains unproven:** production-scale concurrency, conflicting external operations, a live handoff and complete feature parity.
+**What remains unproven:** production-scale concurrency, conflicting external operations, and complete feature parity.
 
 [Movie experiment](movie-execution-pilot.md) · [TV and chapter experiments](parallel-execution-pilot.md)
 
