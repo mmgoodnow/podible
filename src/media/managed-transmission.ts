@@ -113,49 +113,37 @@ export function prepareTransmission(
   prepareSeedOnlyResumes(directory, seedOnlyIntentDirectory(directory));
   return identity;
 }
-export function managedTransmission(
-  root: string,
-  directory = path.join(configDir, "transmission"),
-) {
+export function privateTransmissionConnection(directory = path.join(configDir, "transmission")) {
   const identity = readTransmissionIdentity(directory);
-  return new TransmissionAdapter({
+  return {
     clientId: `transmission:${identity.id}`,
-    roots: { movies: path.join(root, "downloads") },
-    ownershipTag: "Podible Movies",
-    seedOnlyIntentDirectory: seedOnlyIntentDirectory(directory),
     rpc: new TransmissionRpc({
       url: "http://127.0.0.1:9091/transmission/rpc",
       username: identity.username,
       password: identity.password,
     }),
+  };
+}
+
+const labels = { movies: "Podible Movies", books: "Podible Books", tv: "Podible TV" } as const;
+
+function managedClient(rootId: keyof typeof labels, downloadsRoot: string, directory = path.join(configDir, "transmission")) {
+  return new TransmissionAdapter({
+    ...privateTransmissionConnection(directory),
+    roots: { [rootId]: downloadsRoot },
+    ownershipTag: labels[rootId],
+    seedOnlyIntentDirectory: seedOnlyIntentDirectory(directory),
   });
 }
 
-export function managedBookTransmission(
-  downloadsRoot: string,
-  directory = path.join(configDir, "transmission"),
-) {
-  const identity = readTransmissionIdentity(directory);
-  return new TransmissionAdapter({
-    clientId: `transmission:${identity.id}`,
-    roots: { books: downloadsRoot },
-    ownershipTag: "Podible Books",
-    seedOnlyIntentDirectory: seedOnlyIntentDirectory(directory),
-    rpc: new TransmissionRpc({
-      url: "http://127.0.0.1:9091/transmission/rpc",
-      username: identity.username,
-      password: identity.password,
-    }),
-  });
+export function managedTransmission(root: string, directory?: string) {
+  return managedClient("movies", path.join(root, "downloads"), directory);
 }
 
-export function managedTvTransmission(root: string, directory = path.join(configDir, "transmission")) {
-  const identity = readTransmissionIdentity(directory);
-  return new TransmissionAdapter({
-    clientId: `transmission:${identity.id}`,
-    roots: { tv: path.join(root, "downloads") },
-    ownershipTag: "Podible TV",
-    seedOnlyIntentDirectory: seedOnlyIntentDirectory(directory),
-    rpc: new TransmissionRpc({ url: "http://127.0.0.1:9091/transmission/rpc", username: identity.username, password: identity.password }),
-  });
+export function managedBookTransmission(downloadsRoot: string, directory?: string) {
+  return managedClient("books", downloadsRoot, directory);
+}
+
+export function managedTvTransmission(root: string, directory?: string) {
+  return managedClient("tv", path.join(root, "downloads"), directory);
 }

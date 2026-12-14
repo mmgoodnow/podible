@@ -46,6 +46,7 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 | 5, 8, 16-17 | TV evidence | New pre-publication TV file evidence is pinned to the job generation, acquisition and transfer. The offline converter recovered all 11 historical versions lacking source facts and 33 earlier receipts. Keep the journal reader until converted live rows are verified. |
 | 17, 33, 37 | Detached history | The offline handoff now converts and verifies all 323,831 linked terminal jobs without loading step payloads into the application database. The live job reader has not switched. |
 | 13, 16, 29, 37 | Backfill restart | The application worker resumed round 110 under simulated provider cooldown on the isolated pair. Local tests also cover successful routing, revocation and cancellation. Not registered for live dispatch. |
+| 23-25, 30 | Seed checks | All media use a single managed-client factory. Movie and TV retention use one bounded, read-only seed lookup and one seeding minimum. Both reject duplicate file names, incomplete data and unowned records. Independent file evidence and tracker obligations remain required. |
 | 16-17 | Open | Acquisition, torrent registration, chapter analysis and other jobs still run on Reflow. The two execution pilots below are experiments, not migrated jobs. |
 
 ## Offline rehearsal

@@ -1,3 +1,5 @@
+import { MINIMUM_SEED_SECONDS as MIN_SEED_SECONDS } from "./torrent-stewardship-types";
+
 export type ResourceKey = { namespace: string; id: string };
 export type DesiredPresence = "present" | "evicted";
 export type ActualPresence = "present" | "missing" | "unknown";
@@ -46,7 +48,7 @@ export function recoveryDecision(resource: RetentionResource | null): RecoveryDe
   return { action: "none", reason: "Desired present and observed present; no recovery needed." };
 }
 
-export const MIN_SEED_SECONDS = 30 * 24 * 60 * 60;
+export { MIN_SEED_SECONDS };
 
 export type DeletionFileEvidence = {
   /** Stable physical allocation identity, not a pathname or a content hash. */

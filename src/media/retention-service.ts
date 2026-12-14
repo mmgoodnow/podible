@@ -6,8 +6,7 @@ import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import { assertVideoStorage } from "../media/video-storage";
 import { defaultMovieSettings } from "../movies/settings";
-import { readTransmissionIdentity } from "./managed-transmission";
-import { TransmissionRpc } from "./transmission-client";
+import { observeSeedRecords, seedReader, type SeedReader } from "./retention-seeds";
 import { retentionDigest } from "./retention-filesystem";
 import {
   auditDeletion, recoveryDecision, validateResourceKey,
@@ -95,7 +94,7 @@ export type RetentionServiceAdapters = {
   /** Must account for clone/snapshot/allocation sharing. stat.blocks alone is NOT this evidence. */
   reclaimableAllocation?: (file: PhysicalFile) => Promise<number | null>;
   /** undefined uses the existing private identity; null explicitly leaves seed telemetry unknown. */
-  transmission?: { clientId: string; rpc: Pick<TransmissionRpc, "call"> } | null;
+  transmission?: SeedReader | null;
 };
 
 const objectRowSchema = z.object({ id: z.string(), relative_path: z.string(), size_bytes: count });
@@ -423,15 +422,8 @@ export class RetentionService {
   async seedEvidence(targetId: number, root: string, objects: PhysicalFile[]): Promise<RetentionResourceDetail["seeding"]> {
     const obligations: SeedObligation[] = [];
     const objectHashes = new Set<string>(), covered = new Set<string>();
-    let reader = this.adapters.transmission;
     try {
-      if (reader === undefined) {
-        const identity = readTransmissionIdentity();
-        reader = { clientId: `transmission:${identity.id}`, rpc: new TransmissionRpc({
-          url: "http://127.0.0.1:9091/transmission/rpc", username: identity.username, password: identity.password,
-        }) };
-      }
-      if (!reader || !/^transmission:[a-f0-9-]{36}$/.test(reader.clientId)) throw new Error("Private identity unavailable");
+      const reader = seedReader(this.adapters.transmission);
       const fileIds = objects.map((object) => object.id ?? path.basename(object.canonicalPath, path.extname(object.canonicalPath)));
       if (fileIds.some((id) => !z.string().uuid().safeParse(id).success)) throw new Error("Canonical object identities are unknown");
       const downloads = this.repo.retention.seedDownloads(targetId, fileIds);
@@ -447,32 +439,20 @@ export class RetentionService {
         id: `${download.client_id}:${download.native_id}`, remainingSeedableCopies: null,
         verifiedSecondsSeeded: null, requiredSecondsSeeded: null, otherRequirements: "unknown",
       });
-      const ids = downloads.filter((d) => d.client_id === reader!.clientId && /^[a-f0-9]{40}$/.test(d.native_id)).map((d) => d.native_id);
-      const result = ids.length ? await reader.rpc.call("torrent-get", { ids, fields: [
-        "hashString", "downloadDir", "labels", "files", "leftUntilDone", "secondsSeeding", "error", "status",
-      ] }) : { torrents: [] };
-      const torrents = z.array(z.object({ hashString: z.string(), downloadDir: z.string(), labels: z.array(z.string()),
-        files: z.array(z.object({ name: z.string(), length: count, bytesCompleted: count })),
-        leftUntilDone: count, secondsSeeding: count.nullish(), error: count, status: count,
-      })).parse(result.torrents);
+      const ids = downloads.filter((d) => d.client_id === reader.clientId && /^[a-f0-9]{40}$/.test(d.native_id)).map((d) => d.native_id);
+      const lookup = await observeSeedRecords(reader, ids);
       for (const [index, download] of downloads.entries()) {
         const obligation = obligations[index]!;
         try {
           if (download.client_id !== reader.clientId || !/^[a-f0-9]{40}$/.test(download.native_id)) throw new Error("Wrong client identity");
           const location = z.object({ rootId: z.literal("movies"), relativePath: z.string() }).strict().parse(JSON.parse(download.location_json));
           const directory = contained(downloadsRoot, location.relativePath);
-          const matches = torrents.filter((torrent) => torrent.hashString.toLowerCase() === download.native_id);
-          if (matches.length !== 1) throw new Error("Ambiguous seed identity");
-          const torrent = matches[0]!;
-          if (torrent.hashString.toLowerCase() !== download.native_id || !torrent.labels.includes("Podible Movies") ||
-              torrent.downloadDir !== directory || (await fs.realpath(directory)) !== directory) throw new Error("Unowned seed store");
+          if (await fs.realpath(directory) !== directory) throw new Error("Unowned seed store");
+          const torrent = lookup(download.native_id, directory, "Podible Movies");
           obligation.verifiedSecondsSeeded = torrent.secondsSeeding ?? null;
-          if (torrent.leftUntilDone !== 0 || torrent.error !== 0 || ![0, 5, 6].includes(torrent.status) ||
-              !torrent.files.length || torrent.files.length > 1000) throw new Error("Seed copy not verified complete");
           let independent = true;
           const byteMatches = new Set<string>();
           for (const file of torrent.files) {
-            if (file.bytesCompleted !== file.length) throw new Error("Incomplete seed file");
             const found = await physicalFile(downloadsRoot, `${location.relativePath}/${file.name}`);
             if (!found || found.stat.size !== BigInt(file.length)) { independent = false; break; }
             if (objects.some((object) => object.device === String(found.stat.dev) && object.inode === String(found.stat.ino))) independent = false;

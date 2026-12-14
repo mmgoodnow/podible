@@ -6,12 +6,10 @@ import type { PhysicalFile } from "./retention-service";
 import type { TvRetentionAudit, TvRetentionInventory, TvRetentionSeedProof } from "./tv-retention-types";
 import { inspectRetentionFile } from "./retention-filesystem";
 import { recoveryContained, recoveryDirectory } from "./recovery-filesystem";
-import { readTransmissionIdentity } from "./managed-transmission";
-import { TransmissionRpc } from "./transmission-client";
+import { observeSeedRecords, seedReader, type SeedReader } from "./retention-seeds";
 
-export type TvRetentionTransmission = { clientId: string; rpc: Pick<TransmissionRpc, "call"> };
+export type TvRetentionTransmission = SeedReader;
 export type TvRetentionHashBudget = { remainingBytes: number; deadline: number; onBytesRead?: (file: string, bytes: number) => void };
-const count = z.number().int().nonnegative().safe();
 const digestIdentity = (stat: import("node:fs").BigIntStats) => [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String).join(":");
 
 /** No cached byte proof, pathname/size equality, or torrent completion counter substitutes for this read. */
@@ -46,15 +44,9 @@ export async function observeTvRetentionSeeds(input: {
     remainingSeedableCopies: null, verifiedSecondsSeeded: null, requiredSecondsSeeded: null, otherRequirements: "unknown",
   }));
   const unknown = (): TvRetentionAudit["seeding"] => ({ state: "last-copy-or-unknown", obligations: obligations.map((o) => ({ ...o, remainingSeedableCopies: null })) });
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    let reader = input.transmission;
-    if (reader === undefined) {
-      const identity = readTransmissionIdentity();
-      reader = { clientId: `transmission:${identity.id}`, rpc: new TransmissionRpc({ url: "http://127.0.0.1:9091/transmission/rpc",
-        username: identity.username, password: identity.password }) };
-    }
-    if (!reader || !/^transmission:[a-f0-9-]{36}$/.test(reader.clientId) || !input.objects.length || input.objects.length > 20 ||
+    const reader = seedReader(input.transmission);
+    if (!input.objects.length || input.objects.length > 20 ||
         !input.downloads.length || input.downloads.length > 20) return unknown();
     const root = path.join(input.root, "downloads");
     if (!recoveryDirectory(root) || await fs.realpath(root) !== root) return unknown();
@@ -66,28 +58,15 @@ export async function observeTvRetentionSeeds(input: {
       if (!/^[a-f0-9]{64}$/.test(proof)) return unknown();
       hashes.set(object.id!, proof);
     }
-    const remaining = Math.min(5000, input.budget.deadline - performance.now());
-    if (remaining <= 0) return unknown();
-    const expires = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("TV seed observation deadline")), remaining); });
-    const result = await Promise.race([reader.rpc.call("torrent-get", { ids: [...new Set(input.downloads.map((download) => download.nativeId))],
-      fields: ["hashString", "downloadDir", "labels", "files", "leftUntilDone", "secondsSeeding", "error", "status"] }), expires]);
-    const torrents = z.array(z.object({ hashString: z.string(), downloadDir: z.string(), labels: z.array(z.string()).max(100),
-      leftUntilDone: count, secondsSeeding: count.nullish(), error: count, status: count,
-      files: z.array(z.object({ name: z.string(), length: count, bytesCompleted: count })).min(1).max(500),
-    })).max(20).parse(result.torrents);
+    const lookup = await observeSeedRecords(reader, input.downloads.map(d => d.nativeId), input.budget.deadline);
     const covered = new Set<string>(), verified: TvRetentionSeedProof[] = [];
     for (const [index, download] of input.downloads.entries()) {
       const location = z.object({ rootId: z.literal("tv"), relativePath: z.string() }).strict().parse(JSON.parse(download.locationJson));
       const directory = recoveryContained(root, location.relativePath);
       if (!recoveryDirectory(directory)) return unknown();
-      const matches = torrents.filter((torrent) => torrent.hashString.toLowerCase() === download.nativeId);
-      if (matches.length !== 1) return unknown();
-      const torrent = matches[0]!;
+      const torrent = lookup(download.nativeId, directory, "Podible TV");
       obligations[index]!.verifiedSecondsSeeded = torrent.secondsSeeding ?? null;
-      if (!torrent.labels.includes("Podible TV") || torrent.downloadDir !== directory || torrent.leftUntilDone !== 0 ||
-          torrent.error !== 0 || ![0, 5, 6].includes(torrent.status)) return unknown();
       const matchesForBinding = new Set<string>();
-      if (new Set(torrent.files.map((file) => file.name)).size !== torrent.files.length || torrent.files.some((file) => file.bytesCompleted !== file.length)) return unknown();
       const proofs = input.memberProofs?.filter((proof) => proof.bindingId === download.id && download.fileIds.includes(proof.fileId));
       if (proofs && download.fileIds.some((id) => !proofs.some((proof) => proof.fileId === id && proof.sha256 === hashes.get(id)))) return unknown();
       const requestedMembers = proofs ? new Set(proofs.map((proof) => proof.memberName)) : null;
@@ -113,5 +92,4 @@ export async function observeTvRetentionSeeds(input: {
     input.onVerifiedMembers?.(verified);
     return { state: "verified-independent-seed-store", obligations };
   } catch { return unknown(); }
-  finally { if (timer !== undefined) clearTimeout(timer); }
 }
