@@ -36,6 +36,7 @@ export type WorkerContext = {
   feedDecisions?: import("./feed-matching").FeedDecisions;
   assertOperationActive?: () => void;
   deferProvider?: (delayMs: number) => never;
+  onPlexChange?: (section: string, wake: () => void) => () => void;
   transferWait?: import("./media-completion").TransferWait;
   execution?: {
     key: string;

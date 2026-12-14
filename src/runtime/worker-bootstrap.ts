@@ -61,7 +61,7 @@ export async function bootBackgroundWorker(options: {
       ...(options.startupMaintenance !== false ? { torrentCompletionDirectory: transmissionCompletionDirectory() } : {}),
       ...options.execution,
     };
-    runtime = repo.usesOperationJobs() ? createOperationRuntime(context, optionsForRuntime.torrentCompletionDirectory)
+    runtime = repo.usesOperationJobs() ? createOperationRuntime(context, optionsForRuntime.torrentCompletionDirectory, optionsForRuntime.plexEventFetcher)
       : await createJobExecutionRuntime(context, repo.executionDatabasePath(), optionsForRuntime);
     if (stopping) return;
     post({ type: "ready", pid: process.pid, threadId,

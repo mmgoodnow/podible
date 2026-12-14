@@ -24,6 +24,7 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 
 | Items | Status | Evidence |
 |---|---|---|
+| 13, 16, 25 | Plex verification | SQLite movie and TV operations subscribe before checking. One stream wakes the matching section or every waiter on reconnect. A missed update falls back to a timed check, not a fresh scan every five seconds. A reopened movie operation takes one scan and two checks when the first check races a notification (movie-maintenance.test.ts). The wait still occupies an operation slot. |
 | 31 | Movie progress | Activity and request views select the same saved transfer. A missing selected source never falls back to an earlier attempt, even if that torrent reports a live error (admin-web.test.ts). |
 | 12, 16, 38 | Scheduled jobs | Both schedulers finish delayed work before closure. Future starts in SQLite survive a restart, duplicate enqueue and early wakes. The journal adapter is the only runtime code that reads the old workflow tables. |
 | 26, 28, 30 | Adapter boundaries | No direct imports among library, movies and TV, including type imports (workspace-boundaries.test.ts). Shared model evidence and selection policy live in media; the Decisions HTTP client has no application imports. |

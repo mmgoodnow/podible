@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { AcquisitionEvents } from "../../src/runtime/acquisition-events";
 import { CompletionSignals } from "../../src/runtime/completion-signals";
-import { plexPublicationChanged, watchPlexCompletions } from "../../src/runtime/plex-completion";
+import { plexPublicationChanged, publicationSignals, watchPlexCompletions } from "../../src/runtime/plex-completion";
 
 test("an unacknowledged completion remains deliverable after a dispatch error", async () => {
   const db = new Database(":memory:");
@@ -125,4 +125,30 @@ test("browser gets an invalidation on every connection and after an update durin
   const disconnected = reconnect.next();
   events.close();
   await expect(disconnected).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+});
+
+test("native publications share one stream; reconnect wakes all but a timeline update wakes only its section", async () => {
+  let streams = 0;
+  const events = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"TimelineEntry":{"sectionID":"16","type":4,"state":5}}\n\n'));
+      controller.close();
+    },
+  });
+  const closed = Promise.withResolvers<void>();
+  const signals = publicationSignals(() => ({ url: "http://plex", token: "fixture" }), () => closed.resolve(),
+    (async (_url: URL) => {
+      streams++;
+      return new Response(events, { headers: { "Content-Type": "text/event-stream" } });
+    }) as typeof fetch);
+  const seen: string[] = [];
+  try {
+    signals.subscribe("16", () => seen.push("stale"))();
+    signals.subscribe("15", () => seen.push("movie"));
+    signals.subscribe("16", () => seen.push("tv"));
+    signals.subscribe("16", () => seen.push("pack"));
+    await closed.promise;
+    expect(streams).toBe(1);
+    expect(seen).toEqual(["movie", "tv", "pack", "tv", "pack"]);
+  } finally { await signals.stop(); }
 });

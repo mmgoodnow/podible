@@ -6,7 +6,7 @@ import type { MovieServices } from "../movies/operations";
 import type { WorkerContext } from "./context";
 import { withVideoWaits } from "./transfer-wait";
 
-type MovieContext = Pick<WorkerContext, "repo" | "modelProvider" | "getSettings" | "downloadNetworkAvailable" | "onAcquisitionChange">;
+type MovieContext = Pick<WorkerContext, "repo" | "modelProvider" | "getSettings" | "onPlexChange" | "downloadNetworkAvailable" | "onAcquisitionChange">;
 
 export async function advanceMovie(ctx: MovieContext, claim: Claim, override?: MovieServices) {
   if (claim.kind !== "movie_acquire")
@@ -15,7 +15,7 @@ export async function advanceMovie(ctx: MovieContext, claim: Claim, override?: M
     const services = override ?? configuredMovieServices(ctx.getSettings(), ctx.modelProvider, repo);
     return withVideoWaits(repo.operations, claim, waits => acquireMovie({
       repo, getSettings: ctx.getSettings, movieServices: services, ...waits,
-      onAcquisitionChange: ctx.onAcquisitionChange, downloadNetworkAvailable: ctx.downloadNetworkAvailable,
+      onPlexChange: ctx.onPlexChange, onAcquisitionChange: ctx.onAcquisitionChange, downloadNetworkAvailable: ctx.downloadNetworkAvailable,
       assertOperationActive: active,
     }, job, services));
   });

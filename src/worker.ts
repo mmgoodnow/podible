@@ -23,7 +23,7 @@ export async function runWorker(
 ): Promise<void> {
   const runtime =
     options.runtime ??
-    (ctx.repo.usesOperationJobs() ? createOperationRuntime(ctx, options.torrentCompletionDirectory) :
+    (ctx.repo.usesOperationJobs() ? createOperationRuntime(ctx, options.torrentCompletionDirectory, options.plexEventFetcher) :
     await createJobExecutionRuntime(
       ctx,
       options.databasePath ?? ctx.repo.executionDatabasePath(),

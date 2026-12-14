@@ -5,7 +5,7 @@ import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/tor
 import { advanceDownloadProgress, downloadComplete, downloadDeadline, DOWNLOAD_STALL_MS, assertDownloadObservation, downloadRecovery,
   type DownloadProgress } from "../media/download-lifecycle";
 import { durableStep, type WorkerContext } from "./context";
-import { effectPhase, effectPhaseReceipt } from "../runtime/execution-effects";
+import { currentEffects, effectPhase, effectPhaseReceipt } from "../runtime/execution-effects";
 
 type SavedProgress = { progress: DownloadProgress; offline: boolean };
 export type TransferWait = {
@@ -97,7 +97,7 @@ export async function waitForTorrentCompletion(ctx: Pick<WorkerContext, "executi
   }
 }
 
-export async function publishWhenVerified(ctx: Pick<WorkerContext, "execution">, prefix: string, input: {
+export async function publishWhenVerified(ctx: Pick<WorkerContext, "execution" | "onPlexChange">, prefix: string, input: {
   section: string; timing?: { plexAttempts?: number; plexRetryMs?: number };
   attempt(scan: boolean, pendingIsExpected: boolean): Promise<boolean>;
   assertActive(): void;
@@ -106,6 +106,36 @@ export async function publishWhenVerified(ctx: Pick<WorkerContext, "execution">,
 }) {
   if (ctx.execution?.armCompletion)
     return waitForPlexPublication(ctx, prefix, input.section, scan => input.attempt(scan, true));
+  if (!ctx.execution && ctx.onPlexChange) {
+    const interval = Math.max(1, input.timing?.plexRetryMs ?? 5000);
+    const deadline = Date.now() + Math.max(0, (input.timing?.plexAttempts ?? 120) - 1) * interval;
+    const signal = currentEffects()?.signal;
+    let scanAt = 0;
+    for (;;) {
+      input.assertActive();
+      signal?.throwIfAborted();
+      // Subscribe before checking. A notification only invalidates the last
+      // observation; neither it nor a successful scan proves the exact path.
+      const wake = Promise.withResolvers<void>();
+      const notify = () => wake.resolve();
+      const unsubscribe = ctx.onPlexChange(input.section, notify);
+      signal?.addEventListener("abort", notify, { once: true });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const now = Date.now();
+        const scan = now >= scanAt;
+        if (await input.attempt(scan, true)) return;
+        if (scan && input.isStaged()) scanAt = now + 30_000;
+        if (now >= deadline) throw new Error(input.failure);
+        timer = setTimeout(notify, Math.max(0, Math.min(interval, deadline - Date.now())));
+        await wake.promise;
+      } finally {
+        clearTimeout(timer);
+        unsubscribe();
+        signal?.removeEventListener("abort", notify);
+      }
+    }
+  }
   for (let scan = 0; ; scan++) {
     const published = await durableStep(ctx, `${prefix}:publish:${scan}`, async () => {
       try {

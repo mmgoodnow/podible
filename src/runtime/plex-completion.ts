@@ -129,3 +129,23 @@ export function watchPlexCompletions(
     },
   };
 }
+
+/** One notification stream for all active publications. A reconnect wakes
+ * every section because Plex doesn't replay events missed while offline. */
+export function publicationSignals(settings: () => { url: string; token: string },
+  disconnected: () => void, fetcher?: typeof fetch) {
+  const pending = new Map<() => void, string>();
+  const watcher = watchPlexCompletions(async (source, prefix) => {
+    for (const [wake, key] of pending)
+      if (prefix ? key.startsWith(source) : key === source) wake();
+  }, disconnected, fetcher);
+  return {
+    subscribe(section: string, wake: () => void) {
+      pending.set(wake, "plex:" + section);
+      try { watcher.configure(settings()); }
+      catch (error) { pending.delete(wake); throw error; }
+      return () => { pending.delete(wake); };
+    },
+    stop: watcher.stop,
+  };
+}

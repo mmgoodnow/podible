@@ -153,3 +153,37 @@ for (const legacy of [true, false]) test("retry observes Plex after the final sc
   await retry();
   expect(scans).toBe(2);
 });
+
+for (const event of [true, false]) test("native publication rechecks the exact path via " + (event ? "early notification" : "timer"), async () => {
+  const scans: boolean[] = [];
+  let listener: (() => void) | undefined;
+  await publishWhenVerified({ onPlexChange(section, wake) {
+    expect(section).toBe("15");
+    expect(listener).toBeUndefined();
+    listener = wake;
+    return () => { listener = undefined; };
+  } }, "movie", {
+    section: "15", timing: { plexRetryMs: event ? 60_000 : 5, plexAttempts: 2 },
+    assertActive() {}, isStaged: () => true, failure: "not verified",
+    async attempt(scan, pending) {
+      expect(pending).toBe(true);
+      scans.push(scan);
+      if (event) listener!();
+      return scans.length === 2;
+    },
+  });
+  expect(scans).toEqual([true, false]);
+  expect(listener).toBeUndefined();
+});
+
+test("a Plex notification is not a successful verification at the deadline", async () => {
+  let removed = false;
+  await expect(publishWhenVerified({ onPlexChange(_section, wake) {
+    wake();
+    return () => { removed = true; };
+  } }, "tv", {
+    section: "16", timing: { plexAttempts: 1 }, failure: "not verified",
+    assertActive() {}, isStaged: () => true, async attempt() { return false; },
+  })).rejects.toThrow("not verified");
+  expect(removed).toBe(true);
+});

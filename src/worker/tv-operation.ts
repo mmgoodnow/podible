@@ -6,7 +6,7 @@ import type { WorkerContext } from "./context";
 import { transferAttachment, withVideoWaits } from "./transfer-wait";
 import { runJobOperation } from "./job-operation";
 
-export async function advanceTv(ctx: Pick<WorkerContext, "repo" | "modelProvider" | "getSettings" | "downloadNetworkAvailable" | "onAcquisitionChange">,
+export async function advanceTv(ctx: Pick<WorkerContext, "repo" | "modelProvider" | "getSettings" | "onPlexChange" | "downloadNetworkAvailable" | "onAcquisitionChange">,
   claim: Claim, services?: TvServices, afterBatch?: TvInspectionStore["afterBatch"]) {
   if (claim.kind !== "tv_acquire") throw new Error("Invalid TV operation");
   await runJobOperation(ctx.repo, claim, "tv-acquisition-failed", async (repo, job, active) => {
@@ -15,7 +15,7 @@ export async function advanceTv(ctx: Pick<WorkerContext, "repo" | "modelProvider
       : claim.stage === "observe-transfer" ? tvAttachment.parse(transferAttachment(claim)) : undefined;
     return withVideoWaits(repo.operations, claim, waits => acquireTv({
       repo, ...waits, modelProvider: ctx.modelProvider, getSettings: ctx.getSettings, tvServices: services, assertOperationActive: active,
-      downloadNetworkAvailable: ctx.downloadNetworkAvailable, onAcquisitionChange: ctx.onAcquisitionChange,
+      onPlexChange: ctx.onPlexChange, downloadNetworkAvailable: ctx.downloadNetworkAvailable, onAcquisitionChange: ctx.onAcquisitionChange,
     }, job, services, {
       resume: claim.stage === "inspect" ? inspectionSchema.parse(saved) : undefined,
       attachment,

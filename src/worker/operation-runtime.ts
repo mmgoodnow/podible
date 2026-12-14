@@ -1,3 +1,4 @@
+import { publicationSignals } from "../runtime/plex-completion";
 import { executionDiagnostics } from "../runtime/execution-effects";
 import { watchTorrentCompletions } from "../runtime/completion-signals";
 import { workerLog, type WorkerContext } from "./context";
@@ -5,9 +6,14 @@ import { operationDispatcher } from "./operation-dispatcher";
 
 // runWorker owns periodic enqueue, notification delivery and transfer samples.
 // This runtime owns only application jobs. It never opens a replay journal.
-export function createOperationRuntime(ctx: WorkerContext, directory?: string) {
+export function createOperationRuntime(ctx: WorkerContext, directory?: string, plexEventFetcher?: typeof fetch) {
   if (!ctx.repo.usesOperationJobs()) throw new Error("Operation cutover required");
-  const tick = operationDispatcher(ctx);
+  const plex = publicationSignals(() => {
+    const { plexUrl, plexToken } = ctx.getSettings().movies;
+    return { url: plexUrl, token: plexToken };
+  }, () => workerLog(ctx, "[operations] Plex notifications disconnected; verification continues"), plexEventFetcher);
+  ctx.activeLocks ??= new Set();
+  const tick = operationDispatcher({ ...ctx, onPlexChange: plex.subscribe });
   const inFlight = new Set<Promise<void>>();
   let stopping = false;
   const stopSignals = directory ? watchTorrentCompletions(directory, async (source, prefix) => {
@@ -30,6 +36,7 @@ export function createOperationRuntime(ctx: WorkerContext, directory?: string) {
       stopping = true;
       await stopSignals?.();
       await Promise.all(inFlight);
+      await plex.stop();
     },
   };
 }

@@ -381,12 +381,27 @@ test("SQLite owns a movie through registration, a database reopen, a torrent wak
     expect(repo.getJob(jobId)?.next_run_at).not.toBeNull();
     expect(repo.operations.signalTransfers("torrent:" + offer.infoHash)).toBe(1);
     const next = repo.operations.claim(kind,limits)!;
-    const resume = () => advanceMovie({ repo, getSettings: () => repo.getSettings() }, next, fixture.services);
+    let notify: (() => void) | undefined;
+    let checks = 0;
+    fixture.services.timing = { ...fixture.services.timing, plexAttempts: 2, plexRetryMs: 60_000 };
+    fixture.services.library.verify = async () => {
+      if (++checks === 1) { notify!(); return false; }
+      return true;
+    };
+    const resume = () => advanceMovie({ repo, getSettings: () => repo.getSettings(),
+      onPlexChange(_section, wake) {
+        notify = wake;
+        return () => { notify = undefined; };
+      },
+    }, next, fixture.services);
     db.exec("UPDATE job_executions SET owner_token='other'");
     await expect(resume()).rejects.toThrow("exclusive ownership");
     expect(() => repo.markJobCancelled(jobId)).toThrow("another execution owner");
     db.exec("UPDATE job_executions SET owner_token=NULL");
     await resume();
+    expect(notify).toBeUndefined();
+    expect(checks).toBe(2);
+    expect(fixture.stats.scans).toBe(1);
     expect(repo.operations.get(id)?.status).toBe("done");
     repo.operations.prune(Date.now() + 1);
     expect(repo.getJobStatus(jobId)).toBe("succeeded");
