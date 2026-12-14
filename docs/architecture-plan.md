@@ -4,7 +4,7 @@ Make the shared media engine responsible for shared behavior. Keep one self-host
 
 ## Where we are
 
-The four known bugs have local regression coverage. The shared acquisition rules are now a package, not a convention. One secondary workload uses the new operation store: asking the reuse queue to check alternative copies. The important distinction is that **Podible can retry that handoff without re-importing a book, but Reflow still executes the actual cross-seeding job.** All 31 existing job types still use Reflow.
+The four known bugs have local regression coverage. The shared acquisition rules are now a package, not a convention. Two workloads now use application operations: dispatching selected copies and periodic transfer sampling. Reflow still owns actual cross-seeding, the acquisition workflows and old telemetry jobs.
 
 | Phase | Delivered in the repo | Still needed |
 |---|---|---|
@@ -14,7 +14,7 @@ The four known bugs have local regression coverage. The shared acquisition rules
 | P3 | Shared acquisition order, recovery constraints, selected-copy dispatch and video provider handling | Reconcile search and feed evidence, finish release retrieval and consolidate retirement rules. |
 | P4 | Engine, policy and video package boundaries; common video file inspection | Extract the rest of the large workflow decisions, narrow service interfaces and break remaining app cycles. |
 | P5 | Scoped Activity retry and bounded successful-operation history | Show the same decision and status in every view, including remaining Reflow workflows. |
-| P6 | Offline database integrity, migration and restore tool tested on fixtures | Capture real baseline, rehearse active work on a matched Cyprus copy, cut over and soak. |
+| P6 | Cyprus baseline, migration and restore rehearsal, sleeping job conversion check | Complete the live work converters, freeze and verify the final pair, cut over and soak. |
 
 **Next migration: movies.** First prove the application can resume a real movie stage after process death using only data in its own database. Include manual picks, feed offers, upgrades, stalled transfers, cancellation, missing files and a delayed Plex response. Use the existing acceptance harness against both implementations in isolation. Do not hand a production job to a second scheduler to compare outcomes.
 
@@ -40,6 +40,9 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 | 6-7, 18, 26, 28 | Engine boundary | Dependency-free @podible/engine owns item identity, acquisition sequencing, admission, claim validation and the verification gate. Duplicate item or file identities are rejected at the boundary. No new scheduler for acquisitions yet. |
 | 5, 8, 17 | Evidence safety | Journal adapter validates workflow, job ID and execution generation for older TV and reuse evidence. Keep the fallback until a real snapshot shows which files still require it. |
 | 17, 28 | Execution boundary | Only worker/execution.ts, worker/job-journal.ts and runtime/execution-control.ts import Reflow in src. Both schedulers' lost leases stop provider fallback. See media-boundaries.test.ts and indexer-query-plan.test.ts. |
+| 12-16 | Periodic metrics | One leased operation replaces per-minute jobs. transfer-metrics.test.ts covers legacy cancellation, revocation during I/O, restart and atomic retry. |
+| 8, 28 | Chapter contracts | Chapter readers share an evidence module. New receipts pin a JSON digest; old ones require matching intervals and counts. workspace-boundaries.test.ts checks static runtime cycles in src, not type-only edges. |
+| 13, 16, 27 | Movie publication | Version, source and publication intent commit together. movie-maintenance.test.ts reopens the database without a journal, rejects changed settings and missing content, then finishes without a second search, snatch or probe. |
 | 16-17 | Open | Acquisition, torrent registration, chapter analysis and other jobs still run on Reflow. The two execution pilots below are experiments, not migrated jobs. |
 
 ## Offline rehearsal

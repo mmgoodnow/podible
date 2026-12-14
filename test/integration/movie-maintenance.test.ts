@@ -15,6 +15,54 @@ import {
   createFixtureMovieServices,
   fixtureMovie,
 } from "../fixtures/movie-services";
+test("a fresh worker resumes an imported movie from SQLite alone, without searching or probing again", async () => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "movie-resume-")));
+  const filename = path.join(root, "app.sqlite");
+  const fixture = createFixtureMovieServices(root);
+  fixture.addOffer("initial", 1280);
+  fixture.setPlexVerified(false);
+  const run = (repo: BooksRepo, id: number) => acquireMovie({
+    repo, getSettings: () => repo.getSettings(), movieServices: fixture.services,
+  }, repo.getJob(id)!, fixture.services);
+  try {
+    let jobId: number, targetId: number, acquisitionId: number;
+    {
+      using db = new Database(filename);
+      runMigrations(db);
+      const repo = new BooksRepo(db);
+      const settings = repo.ensureSettings();
+      settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view" };
+      repo.updateSettings(settings);
+      const user = repo.upsertUser({ provider: "local", providerUserId: "resume", username: "test", isAdmin: false });
+      targetId = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy).targetId;
+      const acquisition = queueMovieAcquisition(repo, targetId, "initial").acquisition;
+      acquisitionId = acquisition.id;
+      jobId = acquisition.job_id!;
+      await expect(run(repo, jobId)).rejects.toThrow("Plex");
+      expect(repo.movies.target(targetId)!.active_version_id).toBeNull();
+    }
+    const before = { ...fixture.stats };
+    fixture.clearOffers();
+    fixture.setPlexVerified(true);
+    using db = new Database(filename);
+    const repo = new BooksRepo(db);
+    const settings = repo.getSettings();
+    repo.updateSettings({ ...settings, movies: { ...settings.movies, plexViewPath: "/other" } });
+    await expect(run(repo, jobId)).rejects.toThrow("saved import");
+    repo.updateSettings(settings);
+    const version = repo.movies.importedVersion(acquisitionId)!;
+    const file = path.join(root, "objects", repo.movies.version(version)!.files[0]!.relativePath);
+    await fs.rename(file, file + ".missing");
+    await expect(run(repo, jobId)).rejects.toThrow();
+    expect(repo.movies.target(targetId)!.active_version_id).toBeNull();
+    await fs.rename(file + ".missing", file);
+    await run(repo, jobId);
+    expect(repo.movies.target(targetId)!.active_version_id).toBe(version);
+    expect(repo.movies.acquisition(acquisitionId)!.finished_at).not.toBeNull();
+    expect(fixture.stats).toMatchObject({ searches: before.searches, snatches: before.snatches, probes: before.probes });
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
 test("reconciliation does not search; explicit recovery and upgrades preserve current content", async () => {
   const root = await fs.realpath(
     await fs.mkdtemp(path.join(os.tmpdir(), "movie-maintenance-")),

@@ -1,3 +1,5 @@
+import { dbSql, typedGet } from "../db/typed";
+import { releaseOfferSchema } from "../media/release-offer";
 import { claimManagedFile } from "../media/file-inventory";
 import type { Database } from "bun:sqlite";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
@@ -241,9 +243,10 @@ export class MovieRepo {
       .get(searchId, userId, targetId, new Date().toISOString()) as {
       offers_json: string;
     } | null;
-    return search
-      ? ((JSON.parse(search.offers_json) as ReleaseOffer[])[index] ?? null)
-      : null;
+    if (!search) return null;
+    const offers: unknown = JSON.parse(search.offers_json);
+    if (!Array.isArray(offers)) return null;
+    return releaseOfferSchema.safeParse(offers[index]).data ?? null;
   }
   bindDownload(
     acquisitionId: number,
@@ -306,6 +309,10 @@ export class MovieRepo {
     return this.db
       .query("SELECT * FROM movie_acquisitions WHERE id=?")
       .get(id) as MovieAcquisition | null;
+  }
+  importedVersion(acquisitionId: number) {
+    return typedGet(this.db, dbSql.selectFrom("movie_versions").select("id")
+      .where("acquisition_id", "=", acquisitionId))?.id ?? null;
   }
   acquisitions(targetId: number): MovieAcquisition[] {
     return this.db

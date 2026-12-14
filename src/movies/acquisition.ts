@@ -1,3 +1,4 @@
+import { publicationIntent, readMovieIntake } from "./acquisition-state";
 import { fileClaims, acceptCandidate } from "@podible/engine/rules";
 import path from "node:path";
 import { attachDownload } from "../worker/attach-download";
@@ -19,7 +20,7 @@ import {
 } from "@podible/video/quality";
 import { factsFromVideoProbe } from "@podible/video/probe";
 import { publishMovieVersion } from "./publication";
-import type { ReleaseOffer, ReleaseSearch } from "../media/offers";
+import type { ReleaseSearch } from "../media/offers";
 import type { MovieServices, MovieFileCandidate } from "./operations";
 import { readTransmissionIdentity } from "../media/managed-transmission";
 import { providerStep } from "../worker/provider-step";
@@ -93,10 +94,13 @@ export async function acquireMovie(
       throw new Error("Movie target is intentionally evicted; only an explicit re-request restores demand");
   };
   active();
+  const manual = readMovieIntake(acquisition.decision_json);
   const initial = await durableStep(ctx, "movie:target-snapshot", () => {
     const retry = new Set(ctx.repo.contentLoss.retryDownloads({ namespace: "movie-target", id: String(target.id) }).map(d => d.offer_key));
     return {
     policy: JSON.parse(target.policy_json),
+    // Pin the branch: old runs still visit their original journal checkpoints.
+    resume: manual?.publication ?? null,
     current: target.active_version_id
       ? repo.version(target.active_version_id)!.facts
       : null,
@@ -113,12 +117,6 @@ export async function acquireMovie(
     (replacingNukedCurrent()
       ? assessConfirmedNukeReplacement(policy, current, facts).allowed
       : assessVideoUpgrade(policy, current, facts).upgrade);
-  const manual = acquisition.decision_json
-    ? (JSON.parse(acquisition.decision_json) as {
-        manualOffer?: ReleaseOffer;
-        feedOffers?: ReleaseOffer[];
-      })
-    : null;
   await durableStep(ctx, "movie:storage", async () => {
     active();
     await prepareVideoStorage(ctx.repo, roots.contentRoot);
@@ -155,6 +153,52 @@ export async function acquireMovie(
       completeAt, publishingEvent: `acquisition:${acquisition.id}:${eventKey}`,
       publicationEvent: `published:${target.id}:${versionId}` });
   };
+  const checkFiles = async (versionId: number) => {
+    const version = repo.version(versionId);
+    if (!version?.files.length) throw new Error("Reusable movie version disappeared");
+    for (const file of version.files) {
+      const canonical = path.resolve(roots.contentRoot, file.relativePath);
+      if (!canonical.startsWith(`${path.resolve(roots.contentRoot)}${path.sep}`) || await fs.realpath(canonical) !== canonical)
+        throw new Error("Reusable movie content escaped its canonical root");
+      const stat = await fs.lstat(canonical);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== file.sizeBytes)
+        throw new Error("Reusable movie content no longer matches its recorded file");
+    }
+  };
+  const publishImport = async (versionId: number, attempt: number, offerKey: string,
+      ref: { clientId: string; nativeId: string }) => {
+    const prefix = `movie:attempt:${attempt}`;
+    await durableStep(ctx, `${prefix}:cross-seed-copies`, () => {
+      active();
+      dispatchVideoCopies(ctx.repo, { media: "movie", targetId: target.id }, acquisition.id, offerKey);
+    });
+    emit(
+      `${attempt}:publish`,
+      "publishing",
+      "Publishing to Plex; the previous version stays available until verification",
+    );
+    await publish(versionId, prefix, `${attempt}:publish`, savedCompletionTime(repo.torrent(ref.clientId, ref.nativeId)?.observation_json));
+    await durableStep(ctx, "movie:finish", () => {
+      active();
+      repo.finishAcquisition(acquisition.id);
+    });
+    ctx.onAcquisitionChange?.();
+    return "done" as const;
+  };
+  if (initial.resume) {
+    const intent = publicationIntent.parse(initial.resume);
+    const download = repo.downloads(target.id, acquisition.id).find(d => d.id === intent.downloadId);
+    if (intent.jobId !== job.id || intent.acquisitionId !== acquisition.id || intent.targetId !== target.id ||
+        intent.configuration !== configuration || repo.importedVersion(acquisition.id) !== intent.versionId ||
+        !download || download.client_id !== services.client.id ||
+        (target.revision !== intent.revision && target.active_version_id !== intent.versionId))
+      throw new Error("Movie publication no longer matches its saved import");
+    await checkFiles(intent.versionId);
+    active();
+    ctx.repo.releaseHealth.bindMovieVersionSource(intent.versionId, download.id);
+    return publishImport(intent.versionId, intent.attempt, intent.offerKey,
+      { clientId: download.client_id, nativeId: download.native_id });
+  }
   const reusable = await durableStep(ctx, "movie:existing-version", () => {
     if (current || manual?.manualOffer || manual?.feedOffers) return null;
     const candidates = repo.publishedVersionsForMovie(movie.id).map(version => ({
@@ -166,16 +210,7 @@ export async function acquireMovie(
   });
   if (reusable !== null) {
     active();
-    const version = repo.version(reusable);
-    if (!version) throw new Error("Reusable movie version disappeared");
-    for (const file of version.files) {
-      const canonical = path.resolve(roots.contentRoot, file.relativePath);
-      if (!canonical.startsWith(`${path.resolve(roots.contentRoot)}${path.sep}`) || await fs.realpath(canonical) !== canonical)
-        throw new Error("Reusable movie content escaped its canonical root");
-      const stat = await fs.lstat(canonical);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== file.sizeBytes)
-        throw new Error("Reusable movie content no longer matches its recorded file");
-    }
+    await checkFiles(reusable);
     active();
     repo.decision(acquisition.id, { reusedVersionId: reusable,
       importDecision: { reason: "An already published canonical version satisfies this target; no download needed" } });
@@ -537,6 +572,10 @@ export async function acquireMovie(
         if (!repo.version(versionId)?.files.some((file) => file.id === content.id))
           throw new Error("Movie version belongs to another import attempt; source identity was not changed");
         ctx.repo.releaseHealth.bindMovieVersionSource(versionId, downloadId);
+        const publication = publicationIntent.parse({ v: 1, jobId: job.id, acquisitionId: acquisition.id,
+          targetId: target.id, versionId, downloadId, offerKey: offer.key, configuration, attempt, revision: target.revision });
+        const decision = repo.acquisition(acquisition.id)!.decision_json;
+        repo.decision(acquisition.id, { ...JSON.parse(decision ?? "{}"), publication });
         return versionId;
       });
     });
@@ -546,24 +585,7 @@ export async function acquireMovie(
   return acquire({
     items: [{ media: "movie", id: movie.id }], assertActive: active,
     attempts: [0, 1, 2], select, attach, download, inspect, claim,
-    async publish({ prefix, attempt, ref, versionId, offer }) {
-      await durableStep(ctx, `${prefix}:cross-seed-copies`, () => {
-        active();
-        dispatchVideoCopies(ctx.repo, { media: "movie", targetId: target.id }, acquisition.id, offer.key);
-      });
-      emit(
-        `${attempt}:publish`,
-        "publishing",
-        "Publishing to Plex; the previous version stays available until verification",
-      );
-      await publish(versionId, prefix, `${attempt}:publish`, savedCompletionTime(repo.torrent(ref.clientId, ref.nativeId)?.observation_json));
-      await durableStep(ctx, "movie:finish", () => {
-        active();
-        repo.finishAcquisition(acquisition.id);
-      });
-      ctx.onAcquisitionChange?.();
-      return "done";
-    },
+    publish: ({ attempt, ref, versionId, offer }) => publishImport(versionId, attempt, offer.key, ref),
     async exhausted() {
       emit(
         "blocked",

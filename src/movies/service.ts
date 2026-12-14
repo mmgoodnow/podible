@@ -1,3 +1,4 @@
+import { movieOutcome } from "./acquisition-state";
 import { formatJobs } from "../media/formats";
 import type { BooksRepo } from "../repo";
 import type { MovieAcquisition } from "./repo";
@@ -73,11 +74,7 @@ export function movieRequestView(repo: BooksRepo, requestId: number) {
   const job = acquisition?.job_id ? repo.getJob(acquisition.job_id) : null;
   const events = repo.movies.events(target.id);
   const latest = events.at(-1);
-  const decision = acquisition?.decision_json
-    ? (JSON.parse(acquisition.decision_json) as {
-        selection?: { offerKey?: string | null; reason?: string };
-        importDecision?: { reason?: string };
-      }) : null;
+  const decision = movieOutcome(acquisition?.decision_json);
   const waiting = !!acquisition?.finished_at && job?.status !== "failed" && job?.status !== "cancelled" &&
     (latest?.stage === "waiting" || decision?.selection?.offerKey === null);
   const state = request.withdrawn_at
