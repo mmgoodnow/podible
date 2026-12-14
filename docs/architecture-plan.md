@@ -16,7 +16,7 @@ The four known bugs have local regression coverage. The shared acquisition rules
 | P5 | Scoped Activity retry and bounded successful-operation history | Show the same decision and status in every view, including remaining Reflow workflows. |
 | P6 | Cyprus baseline, migration and restore rehearsal, sleeping job conversion check | Complete the live work converters, freeze and verify the final pair, cut over and soak. |
 
-**Next migration: movies.** Publication now resumes after process death using the application database alone. Extend that guarantee to earlier stages. Include manual picks, feed offers, upgrades, stalled transfers, cancellation, missing files and a delayed Plex response. Use the existing acceptance harness against both implementations in isolation. Do not hand a production job to a second scheduler to compare outcomes.
+**Next migration: movies.** Publication now resumes after process death using the application database alone. Tests cover manual picks, feed offers, upgrades, stalled transfers, withdrawal, missing files and delayed Plex verification. Next: wake on completion without replay, preserve the last-progress deadline across restarts, and verify multi-worker admission before routing new jobs. Use the existing acceptance harness against both implementations in isolation. Do not hand a production job to a second scheduler to compare outcomes.
 
 ## Implementation ledger
 
@@ -47,7 +47,7 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 | 17, 33, 37 | Detached history | The offline handoff now converts and verifies all 323,831 linked terminal jobs without loading step payloads into the application database. The live job reader has not switched. |
 | 13, 16, 29, 37 | Backfill restart | The application worker resumed round 110 under simulated provider cooldown on the isolated pair. Local tests also cover successful routing, revocation and cancellation. Not registered for live dispatch. |
 | 23-25, 30 | Seed checks | All media use a single managed-client factory. Movie and TV retention use one bounded, read-only seed lookup and one seeding minimum. Both reject duplicate file names, incomplete data and unowned records. Independent file evidence and tracker obligations remain required. |
-| 13, 16, 23 | Movie transfer | After registration the application stores the exact attachment, manifest and import file identity. Restart tests cover reattachment with no indexer, changed ownership and location, withdrawal and replacement after a stall. An interruption during the external add before binding still depends on replay. |
+| 13, 16, 23 | Movie transfer | After registration the application stores the exact attachment, manifest and import file identity. Restart tests cover reattachment with no indexer, changed ownership and location, withdrawal and replacement after a stall. Lost add acknowledgement reuses the saved cache reference and checks the client by hash; changed cache metadata blocks recovery. The production scheduler still uses Reflow. |
 | 16-17 | Open | Acquisition, torrent registration, chapter analysis and other jobs still run on Reflow. The two execution pilots below are experiments, not migrated jobs. |
 
 ## Offline rehearsal

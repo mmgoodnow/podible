@@ -61,7 +61,7 @@ test.each(["manual", "feed"] as const)("SIGKILL during Plex verification resumes
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 }, 20000);
 
-test.each(["resume", "withdrawn", "changed ownership", "changed client location", "stalled"])(
+test.each(["lost acknowledgement", "changed cache", "resume", "withdrawn", "changed ownership", "changed client location", "stalled"])(
   "restart at first movie observation without a journal: %s", async scenario => {
     const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "movie-transfer-")));
     try {
@@ -70,6 +70,8 @@ test.each(["resume", "withdrawn", "changed ownership", "changed client location"
       fixture.addOffer("selected", 1280, scenario === "stalled");
       const { services, stats } = fixture;
       const inspect = services.client.inspect;
+      const ensure = services.client.ensureAdded;
+      const duringAdd = scenario === "lost acknowledgement" || scenario === "changed cache";
       const run = (repo: BooksRepo, id: number) => acquireMovie({
         repo, getSettings: () => repo.getSettings(), movieServices: services,
       }, repo.getJob(id)!, services);
@@ -85,12 +87,21 @@ test.each(["resume", "withdrawn", "changed ownership", "changed client location"
         ({ targetId, requestId } = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy));
         const acquisition = queueMovieAcquisition(repo, targetId, "initial").acquisition;
         jobId = acquisition.job_id!;
-        services.client.inspect = async () => { throw new Error("Interrupted before observation"); };
-        await expect(run(repo,jobId)).rejects.toThrow("Interrupted before observation");
+        if (duringAdd) services.client.ensureAdded = async input => {
+          await ensure(input);
+          throw new Error("Interrupted after acceptance");
+        };
+        else services.client.inspect = async () => { throw new Error("Interrupted before observation"); };
+        await expect(run(repo,jobId)).rejects.toThrow("Interrupted");
         const saved = JSON.parse(repo.movies.acquisition(acquisition.id)!.decision_json!);
-        expect(saved.transfer.offer).toEqual({ key: "selected", title: "A Fixture Film selected" });
+        if (duringAdd) {
+          expect(saved.adding.cache.infoHash).toBe([...fixture.downloads.keys()][0]);
+          expect(JSON.stringify(saved.adding)).not.toContain("fixture.invalid");
+          expect(repo.movies.downloads(targetId)).toHaveLength(0);
+        } else expect(saved.transfer.offer).toEqual({ key: "selected", title: "A Fixture Film selected" });
         expect(stats.snatches).toBe(1);
       }
+      services.client.ensureAdded = ensure;
       fixture.clearOffers();
       if (scenario === "stalled") fixture.addOffer("replacement", 1920);
       else services.fetchMetainfo = async () => { throw new Error("Unexpected metadata fetch"); };
@@ -105,10 +116,11 @@ test.each(["resume", "withdrawn", "changed ownership", "changed client location"
       };
       if (scenario === "withdrawn") repo.movies.withdrawRequest(requestId);
       if (scenario === "changed ownership") db.exec("UPDATE media_torrents SET ownership_tag='Podible TV'");
-      if (scenario === "resume" || scenario === "stalled") {
+      if (scenario === "changed cache") db.exec("UPDATE torrent_cache SET key='another provider'");
+      if (scenario === "resume" || scenario === "stalled" || scenario === "lost acknowledgement") {
         await run(repo,jobId);
         expect(repo.movies.target(targetId)!.active_version_id).not.toBeNull();
-        expect(stats.snatches).toBe(scenario === "resume" ? 1 : 2);
+        expect(stats.snatches).toBe(scenario === "stalled" ? 2 : 1);
         expect(stats.searches).toBe(stats.snatches);
       } else {
         await expect(run(repo,jobId)).rejects.toThrow();

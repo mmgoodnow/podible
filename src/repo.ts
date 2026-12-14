@@ -1,3 +1,4 @@
+import { RegistrationCache } from "./db/registration-cache";
 import { ChapterStore } from "./library/chapter-store";
 import { jobPolicy } from "./job-types";
 import { OperationStore } from "./db/operations";
@@ -236,6 +237,7 @@ export const PLEX_OWNER_DEVICE_STATE = "plex-owner-device";
 
 export class BooksRepo {
   get notifications() { return new NotificationsRepo(this.db, this.beforeWrite); }
+  get registrationCache() { return new RegistrationCache(this.db); }
   get trackerAnnounces() { return new TrackerAnnounceState(this.db, this.beforeWrite); }
   get activityReads() { return new ActivityReads(this.db); }
   get transferMetrics() {

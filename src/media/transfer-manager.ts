@@ -56,6 +56,7 @@ type Download = {
   currentMetainfo(): Uint8Array;
   assertActive(): void;
   checkStorage(): Promise<void>;
+  beforeAdd?(location: DownloadLocation): void;
   recordPick(ref: TorrentRef, location: DownloadLocation, downloadId: number): void;
   // An upgrade built from existing files must never silently become a full download.
   requireReuse?: {
@@ -111,6 +112,7 @@ export function registerLibraryDownload(
       allowCreate: canonical, prefill, assertActive: requireReuse?.assertActive ?? assertActive });
     assertActive();
     if (requireReuse && !requireReuse.eligible()) return { skipped: true } as const;
+    input.beforeAdd?.(location);
     const ref = await registerTransfer(client, {
       mode: "download", infoHash, location, metainfo: input.currentMetainfo(),
     });

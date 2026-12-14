@@ -4,7 +4,7 @@ import { ReleaseIndexerError, fetchAutobrrTorrentBytes, fetchTorrentBytes } from
 export { MetainfoHttpError, ReleaseIndexerError } from "./metainfo-client";
 import { inspectMetainfo } from "./metainfo";
 import type { BooksRepo } from "../repo";
-import { getOrFetchCachedTorrentBytes } from "../library/torrent-cache";
+import { getOrFetchCachedTorrentBytes, torrentCacheKeyFor } from "../library/torrent-cache";
 import { AUTOBRR_ID_PREFIX } from "./autobrr";
 import type { TrafficPurpose } from "./indexer-traffic";
 import { releaseOfferFromResult, type ReleaseOffer } from "./release-offer";
@@ -62,6 +62,19 @@ function offerGuid(offer: ReleaseOffer) {
   const guid = offer.attributes.guid;
   return typeof guid === "string" ? guid : guid && typeof guid === "object" && "#text" in guid && typeof guid["#text"] === "string"
     ? guid["#text"] : null;
+}
+
+export function registrationReference(repo: BooksRepo, offer: ReleaseOffer, torrentBytes: Uint8Array, infoHash: string) {
+  const { provider, url } = offer;
+  const providerGuid = offerGuid(offer);
+  const key = torrentCacheKeyFor({ provider, providerGuid, url, infoHash });
+  const ref = repo.registrationCache.locate(key, provider, infoHash);
+  if (ref) return ref;
+  // Injected clients and old checkpoints may not have populated the cache.
+  // Never overwrite a newer release that reused the same provider GUID.
+  const fallback = JSON.stringify(["registration", provider, infoHash]);
+  repo.putTorrentCache({ key: fallback, provider, providerGuid, url, infoHash, torrentBytes });
+  return repo.registrationCache.locate(fallback, provider, infoHash);
 }
 
 export async function cachedReleaseMetainfo(repo: BooksRepo, offer: ReleaseOffer, purpose: TrafficPurpose): Promise<Uint8Array> {

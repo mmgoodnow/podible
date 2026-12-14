@@ -1,3 +1,4 @@
+import { registrationCacheRef } from "../db/registration-cache";
 import { videoFactsSchema } from "@podible/video/quality";
 import { z } from "zod";
 import { releaseOfferSchema } from "../media/release-offer";
@@ -5,7 +6,7 @@ import { releaseOfferSchema } from "../media/release-offer";
 const id = z.number().int().positive();
 // The client has accepted the transfer. Restart from a manifest and an owned
 // binding, not a second search or a serialized tracker URL.
-export const transferIntent = z.object({
+const transfer = z.object({
   v: z.literal(1), jobId: id, acquisitionId: id, targetId: id, downloadId: id,
   configuration: z.string().length(64), revision: z.number().int().nonnegative(),
   attempt: z.number().int().min(0).max(2), fileId: z.string().uuid(), shared: z.boolean(),
@@ -16,7 +17,16 @@ export const transferIntent = z.object({
     infoHash: z.string().regex(/^[a-f0-9]{40}$/), name: z.string(), size: z.number().int().nonnegative(),
     files: z.array(z.object({ path: z.string(), size: z.number().int().nonnegative() })).min(1),
   }),
-}).strict().refine(row => row.selection.offerKey === row.offer.key);
+}).strict();
+export const transferIntent = transfer.refine(row => row.selection.offerKey === row.offer.key);
+
+export const addIntent = transfer.pick({
+  v: true, jobId: true, acquisitionId: true, targetId: true, revision: true, configuration: true,
+  attempt: true, location: true, selection: true,
+}).extend({
+  clientId: z.string().min(1), cache: registrationCacheRef,
+  offer: releaseOfferSchema.pick({ key: true, title: true, provider: true, inboxId: true }),
+}).refine(row => row.offer.key === row.selection.offerKey);
 
 export const publicationIntent = z.object({
   v: z.literal(1), jobId: id, acquisitionId: id, targetId: id,
@@ -32,7 +42,9 @@ const intake = z.object({
   feedOffers: z.array(releaseOfferSchema).optional(),
   publication: publicationIntent.optional(),
   transfer: transferIntent.optional(),
-}).refine(row => !(row.manualOffer && row.feedOffers));
+  adding: addIntent.optional(),
+}).refine(row => [row.adding, row.transfer, row.publication].filter(Boolean).length <= 1)
+  .refine(row => !(row.manualOffer && row.feedOffers));
 const outcome = z.object({
   selection: z.object({ offerKey: z.string().nullable().optional(), reason: z.string().optional() }).optional(),
   importDecision: z.object({ reason: z.string().optional() }).optional(),

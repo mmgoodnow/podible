@@ -1,4 +1,4 @@
-import { publicationIntent, readMovieIntake, transferIntent } from "./acquisition-state";
+import { addIntent, publicationIntent, readMovieIntake, transferIntent } from "./acquisition-state";
 import { fileClaims, acceptCandidate } from "@podible/engine/rules";
 import path from "node:path";
 import { attachDownload, restoreDownload } from "../worker/attach-download";
@@ -20,7 +20,7 @@ import {
 } from "@podible/video/quality";
 import { factsFromVideoProbe } from "@podible/video/probe";
 import { publishMovieVersion } from "./publication";
-import type { ReleaseSearch } from "../media/offers";
+import { registrationReference, type ReleaseSearch } from "../media/offers";
 import type { MovieServices, MovieFileCandidate } from "./operations";
 import { readTransmissionIdentity } from "../media/managed-transmission";
 import { providerStep } from "../worker/provider-step";
@@ -94,7 +94,7 @@ export async function acquireMovie(
       throw new Error("Movie target is intentionally evicted; only an explicit re-request restores demand");
   };
   active();
-  const { transfer: savedTransfer, ...manual } = readMovieIntake(acquisition.decision_json) ?? {};
+  const { adding: savedAdd, transfer: savedTransfer, ...manual } = readMovieIntake(acquisition.decision_json) ?? {};
   const initial = await durableStep(ctx, "movie:target-snapshot", () => {
     const retry = new Set(ctx.repo.contentLoss.retryDownloads({ namespace: "movie-target", id: String(target.id) }).map(d => d.offer_key));
     return {
@@ -102,6 +102,7 @@ export async function acquireMovie(
     // Pin the branch: old runs still visit their original journal checkpoints.
     resume: manual.publication ?? null,
     transfer: savedTransfer ?? null,
+    adding: savedAdd ?? null,
     current: target.active_version_id
       ? repo.version(target.active_version_id)!.facts
       : null,
@@ -201,7 +202,7 @@ export async function acquireMovie(
       { clientId: download.client_id, nativeId: download.native_id });
   }
   const reusable = await durableStep(ctx, "movie:existing-version", () => {
-    if (initial.transfer || current || manual?.manualOffer || manual?.feedOffers) return null;
+    if (initial.transfer || initial.adding || current || manual?.manualOffer || manual?.feedOffers) return null;
     const candidates = repo.publishedVersionsForMovie(movie.id).map(version => ({
       id: version.id, quality: evaluateVideoQuality(policy, version.facts),
     })).filter(candidate => candidate.quality.eligibility === "eligible");
@@ -400,17 +401,16 @@ export async function acquireMovie(
 
   const layout = { rootId: "movies", owner: "Podible Movies", contentRoot: roots.contentRoot,
     downloadRoot: path.join(settings.movies.managedRoot, "downloads") };
-  const attach = async (release: Evidence<typeof select>) => {
+  type Resuming = z.infer<typeof addIntent> & { prefix: string };
+  const attach = async (release: Evidence<typeof select> | Resuming) => {
     const { attempt, prefix, offer } = release;
-    const encoded = await providerStep(
-      ctx,
-      `${prefix}:metainfo`,
-      async () =>
-        Buffer.from(
-          await services.fetchMetainfo(refreshFeedOffer(ctx.repo, "movie", offer)),
-        ).toString("base64"),
-    );
-    const metainfo = Buffer.from(encoded, "base64");
+    const encoded = "cache" in release
+      ? ctx.repo.registrationCache.resolve(release.cache, release.offer.provider)
+      : await providerStep(ctx, `${prefix}:metainfo`, async () => {
+          const current = refreshFeedOffer(ctx.repo, "movie", release.offer);
+          return Buffer.from(await services.fetchMetainfo(current)).toString("base64");
+        });
+    const metainfo = typeof encoded === "string" ? Buffer.from(encoded, "base64") : encoded;
     const metadata = inspectMetainfo(metainfo);
     active();
     if (ctx.repo.releaseHealth.isOfferBlocked({ key: offer.key, infoHash: metadata.infoHash })) {
@@ -428,6 +428,21 @@ export async function acquireMovie(
       acquisitionId: acquisition.id, offerKey: offer.key, metainfo, metadata, assertActive: active,
       checkStorage: () => assertVideoStorage(ctx.repo, roots.contentRoot),
       currentMetainfo: () => ctx.repo.trackerAnnounces.currentMetainfo(offer.provider, metainfo),
+      beforeAdd: location => {
+        if ("cache" in release) {
+          if (location.rootId !== release.location.rootId || location.relativePath !== release.location.relativePath)
+            throw new Error("Movie registration moved before reconciliation");
+          return;
+        }
+        active();
+        ctx.repo.transaction(() => {
+          const cache = registrationReference(ctx.repo, release.offer, metainfo, metadata.infoHash);
+          const adding = addIntent.parse({ v: 1, jobId: job.id, acquisitionId: acquisition.id, targetId: target.id,
+            revision: target.revision, configuration, clientId: services.client.id, location, cache,
+            attempt, offer, selection: release.selection });
+          repo.decision(acquisition.id, { ...manual, attempt, selection: release.selection, adding });
+        });
+      },
       recordPick: (_ref, location, downloadId) => {
         ctx.repo.releaseInbox.recordPick(offer.inboxId, "movie", target.id, acquisition.reason);
         const transfer = transferIntent.parse({ v: 1, jobId: job.id, acquisitionId: acquisition.id,
@@ -444,7 +459,7 @@ export async function acquireMovie(
       emit(`${attempt}:disk-space`, "replacing", registered.noSpace);
       return "retry" as const;
     }
-    return { ...release, ...registered, metadata };
+    return { attempt, prefix, offer, selection: release.selection, ...registered, metadata };
   };
 
   type Attachment = Omit<Evidence<typeof attach>, "offer"> & { offer: { key: string; title: string } };
@@ -597,6 +612,16 @@ export async function acquireMovie(
     items: [{ media: "movie" as const, id: movie.id }], assertActive: active, download, inspect, claim,
     publish: ({ attempt, ref, versionId, offer }: Evidence<typeof claim>) => publishImport(versionId, attempt, offer.key, ref),
   };
+  const adding = initial.adding;
+  if (adding) {
+    if (adding.jobId !== job.id || adding.acquisitionId !== acquisition.id || adding.targetId !== target.id ||
+        adding.clientId !== services.client.id || adding.configuration !== configuration || adding.revision !== target.revision)
+      throw new Error("Movie registration no longer matches its request");
+    const attached = await attach({ ...adding, prefix: `movie:attempt:${adding.attempt}` });
+    if (attached === "retry") throw new Error("Cannot reconcile pending movie registration");
+    if (await receiveDownload(stages, attached) === "done") return "done";
+    excluded.add(adding.offer.key);
+  }
   const pending = initial.transfer;
   if (pending) {
     if (pending.configuration !== configuration || pending.revision !== target.revision ||
@@ -619,7 +644,7 @@ export async function acquireMovie(
 
   return acquire({
     ...stages,
-    attempts: [0, 1, 2].slice(pending ? pending.attempt + 1 : 0), select, attach,
+    attempts: [0, 1, 2].slice((pending?.attempt ?? adding?.attempt ?? -1) + 1), select, attach,
     async exhausted() {
       emit(
         "blocked",
