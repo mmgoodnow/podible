@@ -4,16 +4,12 @@ import { z } from "zod";
 import type { JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
 import { durableStep, type WorkerContext } from "../worker/context";
-import { createBookFeedMatcher } from "../library/feed-matcher";
-import { createMovieFeedMatcher } from "../movies/agents";
-import { createTvFeedMatcher } from "../tv/feed-agent";
+import { canReuse, matchRetainedItem, type ReuseMatching } from "./reuse-matching";
 import { indexerSources } from "./indexer-discovery";
 import { indexerGateway, type IndexerGateway, type IndexerMedia, type SearchResult } from "./indexer-gateway";
 import { IndexerError, indexerFailure } from "./indexer-errors";
 import type { DiscoveredIndexer } from "./prowlarr";
 import { feedIdentity } from "./release-inbox";
-import { releaseOfferFromResult } from "./release-offer";
-import type { CrossSeedScope } from "./cross-seed-state";
 import { queueCrossSeed } from "./cross-seed";
 import { selectedCopyId } from "./selected-copies";
 import { movieQueryEvidence, movieSearchIds, planIndexerQuery, tvSearchEvidence } from "./indexer-query-plan";
@@ -34,26 +30,20 @@ export type CrossSeedBackfillAdapters = {
   gateway?: Pick<IndexerGateway, "search">;
 };
 
-function eligible(repo: BooksRepo, scope: CrossSeedScope) {
-  if (!repo.crossSeed.hasFiles(scope)) return false;
-  if (scope.media === "audio" || scope.media === "ebook") return !!repo.getBookRow(scope.targetId);
-  return repo.retention.get({ namespace: `${scope.media}-target`, id: String(scope.targetId) })?.desiredPresence !== "evicted";
-}
-
 function snapshot(repo: BooksRepo): Snapshot {
   const targets: Target[] = [];
   for (const book of repo.listAllBooks()) for (const media of ["audio", "ebook"] as const) {
     const scope = { media, targetId: book.id };
-    if (eligible(repo, scope)) targets.push({ scope, title: book.title, query: `${book.title} ${book.author}`.trim() });
+    if (canReuse(repo, scope)) targets.push({ scope, title: book.title, query: `${book.title} ${book.author}`.trim() });
   }
   for (const target of repo.movies.targets()) {
     const scope = { media: "movie" as const, targetId: target.id }, movie = repo.movies.movie(target.movie_id);
-    if (movie && target.active_version_id !== null && eligible(repo, scope))
+    if (movie && target.active_version_id !== null && canReuse(repo, scope))
       targets.push({ scope, title: movie.title, query: `${movie.title}${movie.year ? ` ${movie.year}` : ""}` });
   }
   for (const target of repo.tv.targets()) {
     const scope = { media: "tv" as const, targetId: target.id }, entry = repo.tv.entry(target.entry_id);
-    if (entry && repo.tv.activeEpisodes(target.id).length && eligible(repo, scope))
+    if (entry && repo.tv.activeEpisodes(target.id).length && canReuse(repo, scope))
       targets.push({ scope, title: entry.title, query: entry.title });
   }
   return { targets, throughId: repo.releaseInbox.retainedHighWater() };
@@ -125,37 +115,7 @@ function updateTarget(repo: BooksRepo, id: string, index: number, change: (targe
   });
 }
 
-type BackfillContext = Pick<WorkerContext, "repo" | "getSettings" | "modelProvider" | "bookFeedMatcher" |
-  "movieFeedMatcher" | "tvFeedMatcher" | "execution">;
-
-async function matchingIndexes(ctx: BackfillContext, target: Target, results: SearchResult<IndexerMedia>[]): Promise<number[]> {
-  if (!results.length) return [];
-  const { scope } = target;
-  let indexes: number[];
-  if (scope.media === "audio" || scope.media === "ebook") {
-    const book = ctx.repo.getBookRow(scope.targetId)!;
-    const matches = await (ctx.bookFeedMatcher ?? createBookFeedMatcher(ctx.getSettings(), ctx.modelProvider))({
-      targets: [{ bookId: book.id, media: scope.media, title: book.title, author: book.author, language: book.language }],
-      releases: results as SearchResult<"audio" | "ebook">[] });
-    if (matches.some(match => match.bookId !== book.id || match.media !== scope.media)) throw new Error("Backfill matcher returned an unknown target");
-    indexes = matches.flatMap(match => match.releaseIndexes);
-  } else if (scope.media === "movie") {
-    const row = ctx.repo.movies.target(scope.targetId)!;
-    const matches = await (ctx.movieFeedMatcher ?? createMovieFeedMatcher(ctx.getSettings(), ctx.modelProvider))({
-      targets: [{ targetId: row.id, movie: ctx.repo.movies.movie(row.movie_id)! }], offers: results.map(releaseOfferFromResult) });
-    if (matches.some(match => match.targetId !== scope.targetId)) throw new Error("Backfill matcher returned an unknown target");
-    indexes = matches.flatMap(match => match.releaseIndexes);
-  } else {
-    const row = ctx.repo.tv.target(scope.targetId)!, entry = ctx.repo.tv.entry(row.entry_id)!;
-    const matches = await (ctx.tvFeedMatcher ?? createTvFeedMatcher(ctx.getSettings(), ctx.modelProvider, "reuse"))({
-      targets: [{ targetId: row.id, entry: { ...entry, episodes: [] }, episodes: [] }],
-      offers: results.map(result => ({ ...releaseOfferFromResult(result), attributes: [] })) });
-    if (matches.some(match => match.targetId !== scope.targetId)) throw new Error("Backfill matcher returned an unknown target");
-    indexes = matches.flatMap(match => match.releaseIndexes);
-  }
-  if (indexes.some(index => !Number.isSafeInteger(index) || index < 0 || !results[index])) throw new Error("Backfill matcher returned an unknown release");
-  return [...new Set(indexes)];
-}
+type BackfillContext = ReuseMatching & Pick<WorkerContext, "execution">;
 
 async function route(ctx: BackfillContext, id: string, target: Target, entries: { id: number; result: SearchResult<IndexerMedia> }[],
   step: string, origin: "backfill-history" | "backfill-search") {
@@ -164,14 +124,14 @@ async function route(ctx: BackfillContext, id: string, target: Target, entries: 
     const saved = ctx.repo.getJsonState<{ queued: number; skipped: number }>(receiptKey);
     if (saved) return saved;
   }
-  const indexes = await durableStep(ctx, step + ":match", () => eligible(ctx.repo, target.scope) ? matchingIndexes(ctx, target, entries.map(entry => entry.result)) : []);
+  const indexes = await durableStep(ctx, step + ":match", () => canReuse(ctx.repo, target.scope) ? matchRetainedItem(ctx, target.scope, entries) : []);
   return durableStep(ctx, step + ":queue", () => ctx.repo.transaction(() => {
     ctx.execution?.assertActive();
     const previous = ctx.repo.getJsonState<{ queued: number; skipped: number }>(receiptKey);
     if (previous) return previous;
     let queued = 0, skipped = entries.length - indexes.length;
     for (const index of indexes) {
-      if (!eligible(ctx.repo, target.scope)) { skipped++; continue; }
+      if (!canReuse(ctx.repo, target.scope)) { skipped++; continue; }
       const releaseId = entries[index]!.id;
       const attempts = ctx.repo.crossSeed.attemptsForRelease(target.scope, releaseId);
       if (attempts.some(attempt => attempt.outcome?.kind === "seeding" && ctx.repo.crossSeed.hasRegistration(attempt) ||
@@ -185,7 +145,7 @@ async function route(ctx: BackfillContext, id: string, target: Target, entries: 
 }
 
 /** Explicit one-off library search. Provider cooldown sleeps are outside durable handlers. */
-export async function processCrossSeedBackfill(ctx: WorkerContext, job: JobRow, adapters: CrossSeedBackfillAdapters = {}): Promise<"done"> {
+export async function processCrossSeedBackfill(ctx: BackfillContext, job: JobRow, adapters: CrossSeedBackfillAdapters = {}): Promise<"done"> {
   if (!ctx.execution) throw new Error("Cross-seed backfill requires durable execution");
   const { requestId: id } = z.object({ requestId: z.string().uuid() }).strict().parse(JSON.parse(job.payload_json ?? "{}"));
   const state = backfillSummarySchema.parse(ctx.repo.getJsonState(key(id)));

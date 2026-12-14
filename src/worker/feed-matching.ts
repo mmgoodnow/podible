@@ -55,6 +55,28 @@ export async function matchWithRetry<T>(ctx: Pick<WorkerContext, "execution" | "
   }
 }
 
+export async function rememberFeedMatch<T, M extends FeedMatch>(
+  decisions: FeedDecisions | undefined, name: string, entries: FeedEntry[], batch: T[],
+  adapter: IdentityAdapter<T, M>, matchBatch: () => Promise<M[]>,
+): Promise<M[]> {
+  const key = decisions && createHash("sha256")
+    .update(JSON.stringify([name, feedEvidence(entries), batch])).digest("hex");
+  const saved = key ? decisions?.read(key) : undefined;
+  const result = saved ? saved.map(({ item, releaseIndexes, reason, reuseOnly }) => {
+    if (!batch[item]) throw new Error("Feed decision outside its batch");
+    return { ...adapter.restore(batch[item], releaseIndexes), reason, ...(reuseOnly === undefined ? {} : { reuseOnly }) };
+  }) : await matchBatch();
+  validateMatches(adapter, batch, entries, result);
+  if (!saved && key) {
+    const ids = batch.map(item => itemKey(adapter.reference(item)));
+    decisions!.write(key, result.map(match => ({
+      item: ids.indexOf(itemKey(adapter.reference(match))), releaseIndexes: match.releaseIndexes,
+      reason: match.reason, ...("reuseOnly" in match && typeof match.reuseOnly === "boolean" ? { reuseOnly: match.reuseOnly } : {}),
+    })));
+  }
+  return result;
+}
+
 /** Legacy jobs have a separately enqueued reuse sibling and must replay their original steps. */
 export async function matchFeedItems<T, M extends FeedMatch>(
   ctx: Pick<WorkerContext, "execution" | "deferProvider" | "feedDecisions"> & { repo: Pick<WorkerContext["repo"], "createJob"> },
@@ -74,23 +96,9 @@ export async function matchFeedItems<T, M extends FeedMatch>(
   for (let start = 0; start < items.length; start += 100) {
     const batch = items.slice(start, start + 100);
     const name = input.step + start;
-    const key = ctx.feedDecisions && createHash("sha256")
-      .update(JSON.stringify([name, feedEvidence(entries), batch])).digest("hex");
-    const saved = key ? ctx.feedDecisions?.read(key) : undefined;
-    const result = saved ? saved.map(({ item, releaseIndexes, reason, reuseOnly }) => {
-      if (!batch[item]) throw new Error("Feed decision outside its batch");
-      return { ...input.adapter.restore(batch[item], releaseIndexes), reason, ...(reuseOnly === undefined ? {} : { reuseOnly }) };
-    }) : shareIdentity
-      ? await matchWithRetry(ctx, name, () => input.match(batch))
-      : await durableStep(ctx, name, () => input.match(batch));
-    validateMatches(input.adapter, batch, entries, result);
-    if (!saved && key) {
-      const ids = batch.map(item => itemKey(input.adapter.reference(item)));
-      ctx.feedDecisions!.write(key, result.map(match => ({
-        item: ids.indexOf(itemKey(input.adapter.reference(match))), releaseIndexes: match.releaseIndexes,
-        reason: match.reason, ...("reuseOnly" in match && typeof match.reuseOnly === "boolean" ? { reuseOnly: match.reuseOnly } : {}),
-      })));
-    }
+    const result = await rememberFeedMatch(ctx.feedDecisions, name, entries, batch, input.adapter, () =>
+      shareIdentity ? matchWithRetry(ctx, name, () => input.match(batch))
+        : durableStep(ctx, name, () => input.match(batch)));
     matches.push(...result);
   }
   if (evidence) {

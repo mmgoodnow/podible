@@ -1,3 +1,4 @@
+import { feedDecisions } from "../../src/worker/feed-matching";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { APIError, APIUserAbortError } from "openai";
@@ -208,3 +209,28 @@ for (const media of ["movie", "tv", "ebook"] as const) test(`${media} Reflow res
     expect(JSON.stringify(steps)).not.toContain("SECRET_PROVIDER_BODY");
   } finally { await runtime?.stop(); await f.close(); }
 }, 15_000);
+
+test.each(["movie", "tv", "ebook"] as const)("a retry reuses %s identity but checks changed release evidence", async media => {
+  let calls = 0;
+  const f = await fixture(() => { calls++; }, media);
+  try {
+    let saved: unknown = {};
+    const run = () => discoverCrossSeeds({ ...f.ctx,
+      feedDecisions: feedDecisions(saved, next => { saved = structuredClone(next); }),
+    }, f.job);
+    await run();
+    await run();
+    expect(calls).toBe(1);
+    const entry = f.repo.releaseInbox.entries(f.releaseIds)[0]!;
+    const result = { ...entry.result, url: "https://fixture.invalid/rotated" };
+    f.repo.releaseInbox.ingest(entry.feed_id, [result], new Date().toISOString());
+    await run();
+    expect(calls).toBe(1);
+    f.repo.releaseInbox.ingest(entry.feed_id, [{ ...result, raw: { attr: [{ name: "year", value: "2021" }] } }],
+      new Date().toISOString());
+    await run();
+    expect(calls).toBe(2);
+    expect(f.repo.crossSeed.receipts()).toHaveLength(1);
+    expect(JSON.stringify(saved)).not.toContain("fixture.invalid");
+  } finally { await f.close(); }
+});

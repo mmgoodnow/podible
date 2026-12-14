@@ -96,6 +96,19 @@ test("backfill snapshots all formats, separates same-title TV identities, and ex
   } finally { await f.close(); }
 });
 
+test("a backfill cannot queue an unsubstantiated book match rejected by RSS", async () => {
+  const f = await fixture();
+  try {
+    const book = f.book("audio");
+    const now = new Date().toISOString();
+    f.repo.releaseInbox.ensureFeed("fixture", source.name, "audio", now);
+    f.repo.releaseInbox.ingest("fixture", [result("audio")], now);
+    f.ctx.bookFeedMatcher = async () => [{ bookId: book.id, media: "audio", releaseIndexes: [0], reason: " " }];
+    await expect(f.run(randomUUID(), { sources: async () => [] })).rejects.toThrow("missing evidence");
+    expect(f.repo.crossSeed.receipts()).toEqual([]);
+  } finally { await f.close(); }
+});
+
 test("explicit backfill reconsiders terminal attempts but skips pending and currently registered seeds", async () => {
   const f = await fixture();
   try {
