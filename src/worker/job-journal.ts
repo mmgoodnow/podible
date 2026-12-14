@@ -113,12 +113,18 @@ function errorMessage(value: string | null): string | null {
 }
 
 /** Read-only, synchronous batch adapter for the pinned Reflow SQLite schema. */
-export function jobJournalReader(filename: string): JobJournalReader {
+export function jobJournalReader(filename: string, options?: { closedSnapshot: true }): JobJournalReader {
+  const open = () => {
+    if (!options?.closedSnapshot) return new Database(filename, { readonly: true });
+    const uri = pathToFileURL(filename);
+    uri.search = "?mode=ro&immutable=1";
+    return new Database(uri.toString(), constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI);
+  };
   return {
     activityJobIds: domainFilename => activityJobIds(domainFilename, filename),
     readStatuses(runIds) {
       if (!runIds.length) return new Map();
-      using db = new Database(filename, { readonly: true });
+      using db = open();
       db.exec("PRAGMA busy_timeout=5000");
       const rows = db.query<{ id: string; status: string }, [string]>(`SELECT r.id,r.status
         FROM json_each(?) ids JOIN workflow_runs r ON r.id=ids.value`).all(JSON.stringify(runIds));
@@ -128,7 +134,7 @@ export function jobJournalReader(filename: string): JobJournalReader {
       }));
     },
     activityReuseFailure(runId) {
-      using db = new Database(filename, { readonly: true });
+      using db = open();
       // Use only the step that actually stopped this run, not an older attempt.
       const step = db.query<{ name: string; output: string | null; error: string | null }, [string]>(`SELECT s.name, s.output, s.error
         FROM workflow_runs r JOIN workflow_steps s ON s.run_id=r.id AND s.name=json_extract(r.error,'$.stepName')
@@ -145,7 +151,7 @@ export function jobJournalReader(filename: string): JobJournalReader {
       return { stage: "metainfo", httpStatus: output?.code === null && step.error === "Metainfo retrieval returned HTTP 429" ? 429 : null };
     },
     readStatus(runId) {
-      const db = new Database(filename, { readonly: true });
+      const db = open();
       db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=5000");
       try {
         const row = db.query("SELECT status FROM workflow_runs WHERE id=?").get(runId) as { status: string } | null;
@@ -173,7 +179,7 @@ export function jobJournalReader(filename: string): JobJournalReader {
       const out = new Map<string, JobWait[]>();
       if (!runIds.length) return out;
       if (runIds.length > 100) throw new Error("Job wait observation budget exceeded");
-      const db = new Database(filename, { readonly: true });
+      const db = open();
       db.exec("PRAGMA busy_timeout = 5000");
       try {
         const rows = db.query(`SELECT run_id,name FROM workflow_steps WHERE run_id IN (${runIds.map(() => "?").join(",")})
@@ -192,7 +198,7 @@ export function jobJournalReader(filename: string): JobJournalReader {
     read(runIds) {
       const out = new Map<string, JobLifecycle>();
       if (!runIds.length) return out;
-      const db = new Database(filename, { readonly: true });
+      const db = open();
       db.exec("PRAGMA busy_timeout = 5000");
       try {
         for (let offset = 0; offset < runIds.length; offset += 500) {

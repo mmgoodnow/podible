@@ -4,14 +4,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
+import { copyTerminalHistory, verifyTerminalHistory } from "./terminal-history";
 import { runMigrations } from "../src/db";
-import { OperationStore } from "../src/db/operations";
+import { OperationStore, type Claim } from "../src/db/operations";
 import { jobPolicy } from "../src/job-types";
 import { backfillInput, providerCursor, verifyWaitingBackfill } from "../src/media/backfill-progress";
 
 // Only the disposable application copy is writable. Never register the converted
 // work in a live worker, even if the caller supplies a production path.
-export function rehearseHandoff(domain: string, journal: string) {
+export async function rehearseHandoff(domain: string, journal: string,
+  exercise?: (db: Database, work: Claim, now: number) => Promise<void>) {
   for (const file of [domain, journal]) {
     if (!lstatSync(file).isFile() || ["-shm","-wal","-journal"].some(s => existsSync(file + s)))
       throw new Error("Expected closed backups");
@@ -45,7 +47,8 @@ export function rehearseHandoff(domain: string, journal: string) {
     if (inactive + rows.length !== db.query<{ n: number }, []>("SELECT count(*) n FROM jobs").get()!.n)
       throw new Error("Job count mismatch");
     const read = db.query<{ value_json: string }, [string]>("SELECT value_json FROM app_state WHERE key=?");
-    const results = rows.map(row => {
+    const results = [];
+    for (const row of rows) {
       if (row.type !== "torrent_reuse_backfill" || row.status !== "sleeping" ||
           row.workflow !== "media-torrent_reuse_backfill-v1" || !row.wake_at || !Number.isSafeInteger(row.wake_at))
         throw new Error("Unmapped active work");
@@ -87,14 +90,26 @@ export function rehearseHandoff(domain: string, journal: string) {
           providerCursor.parse(JSON.parse(work.state_json)).round !== last + 1 ||
           JSON.stringify(backfillInput.parse(JSON.parse(work.input_json))) !== JSON.stringify(identity) ||
           operations.claim("backfill", options)) throw new Error("Cannot uniquely resume");
-      return { ...progress, round: cursor.round, wake: new Date(now).toISOString() };
-    });
-    return { inactive, backfills: results };
+      if (exercise) {
+        await exercise(reopened, work, now);
+        const next = resumed.get(id);
+        const after = verifyWaitingBackfill(k => JSON.parse(read.get(k)?.value_json ?? "null"), identity);
+        if (next?.status !== "waiting" || next.due_ms <= now || !next.state_json ||
+            providerCursor.parse(JSON.parse(next.state_json)).round !== cursor.round + 1 ||
+            JSON.stringify(after) !== JSON.stringify(progress) || db.query("SELECT 1 FROM job_commands LIMIT 1").get())
+          throw new Error("Backfill changed after unavailable provider");
+      }
+      results.push({ ...progress, round: cursor.round, wake: new Date(now).toISOString() });
+    }
+    const archive = copyTerminalHistory(db, journal);
+    if (archive.count !== inactive) throw new Error("Historical count mismatch");
+    using detached = new Database(path, { readonly: true });
+    return { inactive, verified: verifyTerminalHistory(detached, archive), backfills: results };
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
 if (import.meta.main) {
-  try { console.log(JSON.stringify(rehearseHandoff(Bun.argv[2]!, Bun.argv[3]!))); }
+  try { console.log(JSON.stringify(await rehearseHandoff(Bun.argv[2]!, Bun.argv[3]!))); }
   catch (error) {
     const reason = error instanceof Error ? error.message : "";
     console.error(/^[A-Za-z ]{1,50}$/.test(reason) ? reason : "Invalid handoff data");

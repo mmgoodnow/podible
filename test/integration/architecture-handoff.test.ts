@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { runMigrations, finalizeJobJournalMigration } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { key, latestKey, targetKey } from "../../src/media/backfill-progress";
+import { copyTerminalHistory, terminalHistoryReader, verifyTerminalHistory } from "../../scripts/terminal-history";
 import { rehearseHandoff } from "../../scripts/rehearse-handoff";
 
 function fixture() {
@@ -37,33 +38,59 @@ function fixture() {
     CREATE TABLE workflow_steps(run_id TEXT, name TEXT, kind TEXT, status TEXT, output TEXT);
     INSERT INTO workflow_steps VALUES ('sleep','backfill:wait:109','sleep','sleeping',NULL)`);
   history.query("INSERT INTO workflow_steps VALUES ('sleep','backfill:round:109:finish','step','completed',?)").run(JSON.stringify(summary));
+  history.exec(`ALTER TABLE workflow_runs ADD COLUMN error TEXT;
+    ALTER TABLE workflow_runs ADD COLUMN updated_at INTEGER DEFAULT 1000;
+    ALTER TABLE workflow_steps ADD COLUMN attempts INTEGER DEFAULT 1;
+    ALTER TABLE workflow_steps ADD COLUMN error TEXT;
+    CREATE TABLE workflow_events(id TEXT PRIMARY KEY,payload TEXT);
+    INSERT INTO workflow_events VALUES ('podible:legacy:failed','{"legacyJob":{"attempt_count":7}}')`);
   return { domain, journal, run: () => rehearseHandoff(domain,journal),
     [Symbol.dispose]() { rmSync(root,{ recursive: true, force: true }); } };
 }
 
-test("only the sleeping backfill gets a cursor; source work and terminal failures stay untouched", () => {
+test("only the sleeping backfill gets a cursor; source work and terminal failures stay untouched", async () => {
   using f = fixture();
-  const report = f.run();
-  expect(report).toEqual({ inactive: 1, backfills: [{ scanned: 0, total: 1, queued: 2, skipped: 1,
+  const report = await f.run();
+  expect(report).toEqual({ inactive: 1, verified: 1, backfills: [{ scanned: 0, total: 1, queued: 2, skipped: 1,
     errors: 0, waiting: 1, round: 110, wake: "1970-01-01T00:00:02.000Z" }] });
-  expect(f.run()).toEqual(report);
+  expect(await f.run()).toEqual(report);
   using db = new Database(f.domain, { readonly: true });
   expect(db.query("select * from operations").all()).toEqual([]);
 });
 
-test("handoff refuses missing progress, a stale generation or another in-flight effect", () => {
+test("handoff refuses missing progress, a stale generation or another in-flight effect", async () => {
   for (const [sql, reason] of [
     ["UPDATE workflow_runs SET input='{\"jobId\":1,\"generation\":1}' WHERE id='sleep'", "generation"],
+    ["UPDATE workflow_runs SET input='{\"jobId\":1}' WHERE id='failed'", "Historical execution mismatch"],
     ["DELETE FROM workflow_steps WHERE kind='step'", "completion"],
     ["UPDATE workflow_runs SET status='running' WHERE id='failed'", "Unmapped"],
-    ["INSERT INTO workflow_steps VALUES ('sleep','search','step','running',NULL)", "Ambiguous"],
+    ["INSERT INTO workflow_steps VALUES ('sleep','search','step','running',NULL,1,NULL)", "Ambiguous"],
   ] as const) {
     using f = fixture();
     { using db = new Database(f.journal); db.exec(sql); }
-    expect(f.run).toThrow(reason);
+    await expect(f.run()).rejects.toThrow(reason);
   }
   using f = fixture();
   { using db = new Database(f.domain);
     db.exec("UPDATE app_state SET value_json=json_set(value_json,'$.retainedQueued',1) WHERE key LIKE '%:target:0'"); }
-  expect(f.run).toThrow("progress mismatch");
+  await expect(f.run()).rejects.toThrow("progress mismatch");
+});
+
+test("detached history preserves Activity failure classification and legacy retry counts", () => {
+  using f = fixture();
+  using db = new Database(f.domain);
+  db.exec("UPDATE jobs SET type='torrent_reuse' WHERE id=2");
+  db.query("ATTACH DATABASE ? AS history").run(f.journal);
+  db.exec(`UPDATE history.workflow_runs SET workflow='media-torrent_reuse-v1',
+    error='{"stepName":"reuse:metainfo","message":"unavailable"}' WHERE id='failed';
+    INSERT INTO history.workflow_steps VALUES ('failed','reuse:metainfo','step','failed',
+      '{"code":"podible:metainfo-http:429"}',3,'unavailable')`);
+  const signature = copyTerminalHistory(db,f.journal);
+  db.exec("DETACH DATABASE history");
+  expect(verifyTerminalHistory(db,signature)).toBe(1);
+  const reader = terminalHistoryReader(db);
+  expect(reader.read(["failed"]).get("failed")).toMatchObject({ status: "failed", attempt_count: 7, error: "unavailable" });
+  expect(reader.activityReuseFailure!("failed")).toEqual({ stage: "metainfo", httpStatus: 429 });
+  db.exec("UPDATE terminal_history SET attempt_count=0");
+  expect(() => verifyTerminalHistory(db,signature)).toThrow("changed after reopen");
 });
