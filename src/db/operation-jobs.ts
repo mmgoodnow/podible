@@ -1,3 +1,4 @@
+import { reuseFailure } from "../media/reuse-failure";
 import { isOperationJob, operationStarts } from "../job-types";
 import { terminalHistoryReader } from "./terminal-history";
 import { sql } from "kysely";
@@ -93,7 +94,11 @@ export function operationJobs(db: Database, ops: OperationStore) {
 
 function operationJobReader(db: Database, archive?: JobJournalReader): JobJournalReader {
   return {
-    activityReuseFailure: archive?.activityReuseFailure,
+    activityReuseFailure(id) {
+      const row = typedGet(db, dbSql.selectFrom("operations").select("failure")
+        .where("id", "=", id).where("kind", "=", "torrent_reuse").where("status", "=", "failed"));
+      return row ? reuseFailure(row.failure) : archive?.activityReuseFailure?.(id) ?? null;
+    },
     activityJobIds() {
       // Never hydrate successful jobs or their payloads just to build Activity.
       const history = archive ? `UNION ALL SELECT h.job_id FROM terminal_history h

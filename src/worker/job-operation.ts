@@ -6,7 +6,7 @@ import { LostLease } from "../runtime/lease";
 
 type Handler = (scoped: BooksRepo, job: JobRow, active: () => void) => Promise<Transition | "parked">;
 
-export async function runJobOperation(repo: BooksRepo, claim: Claim, reason: string, run: Handler) {
+export async function runJobOperation(repo: BooksRepo, claim: Claim, reason: string | ((error: unknown) => string), run: Handler) {
   const { jobId, generation } = jobOperationInput.parse(JSON.parse(claim.input_json));
   const ops = repo.operations;
   if (claim.id !== operationId(claim.kind, jobId, generation)) throw new Error("Invalid operation job link");
@@ -39,7 +39,7 @@ export async function runJobOperation(repo: BooksRepo, claim: Claim, reason: str
     if (!(error instanceof LostLease)) ops.advance(claim, () => {
       active();
       return { to: "retry", at: Date.now() + Math.min(300_000, 5000 * 2 ** claim.failures),
-        reason, limit: job.max_attempts };
+        reason: typeof reason === "string" ? reason : reason(error), limit: job.max_attempts };
     });
     throw error;
   } finally {

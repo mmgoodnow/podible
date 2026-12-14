@@ -1,3 +1,4 @@
+import { ReuseStepFailure } from "./reuse-failure";
 import { MetainfoHold } from "./metainfo-client";
 import path from "node:path";
 import { promises as fs } from "node:fs";
@@ -146,7 +147,14 @@ export async function crossSeedPlan(repo: BooksRepo, settings: AppSettings, comm
   const ownedRoot = await captureReuseRoot({ rootPath: contentRoot, markerName: ".podible-content.json" });
   const sizes = [...new Set(candidate.files.map(file => file.size))];
   const sources: ReuseSourceFile[] = [];
-  const run = <T>(name: string, work: () => Promise<T> | T) => ctx ? durableStep(ctx, name, work) : Promise.resolve().then(work);
+  const run = async <T>(name: string, work: () => Promise<T> | T): Promise<T> => {
+    if (!ctx) return work();
+    try { return await durableStep(ctx, name, work); }
+    catch (error) {
+      if (!ctx.execution && name.startsWith("reuse:inventory:")) ReuseStepFailure.fail("inventory", error);
+      throw error;
+    }
+  };
   for (const page of repo.crossSeed.filePages(command.scope, sizes)) {
     sources.push(...await run(`reuse:inventory:files:${reuseDigest([ownedRoot, page])}`, async () => {
       const members: ReuseSourceFile[] = [];
@@ -277,7 +285,10 @@ async function runSeed(ctx: WorkerContext, job: JobRow, adapters: CrossSeedAdapt
     try { return await fetchMetadata(); }
     catch (error) {
       if (error instanceof MetainfoHold) return { delay: error.retryAfterMs, held: true };
-      if (!(error instanceof MetainfoHttpError) || error.status !== 429) throw error;
+      if (!(error instanceof MetainfoHttpError) || error.status !== 429) {
+        if (native) ReuseStepFailure.fail("metainfo", error);
+        throw error;
+      }
       return { delay: error.retryAfterMs };
     }
   };
@@ -297,7 +308,7 @@ async function runSeed(ctx: WorkerContext, job: JobRow, adapters: CrossSeedAdapt
   if (typeof first === "string") encoded = first;
   else {
     if (native) {
-      if (attempted) throw new MetainfoHttpError(429, first.delay);
+      if (attempted) ReuseStepFailure.fail("metainfo", new MetainfoHttpError(429, first.delay));
       return { to: "waiting", deadline: Date.now() + first.delay, stage: "cooldown",
         state: { ...native, holds: resume?.holds ?? 0, attempted: true } };
     }

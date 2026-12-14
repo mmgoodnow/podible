@@ -1,3 +1,4 @@
+import { ReuseStepFailure } from "../media/reuse-failure";
 import { maintenanceReceipts } from "./maintenance-operation";
 import { jobLockKeys } from "./locks";
 import { operationStarts, type OperationJob } from "../job-types";
@@ -76,10 +77,12 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
     download: claim => advanceBookDownload(ctx, claim),
     import: run("import"),
     torrent_reuse_backfill: claim => advanceBackfill(ctx, claim, options.backfill),
-    torrent_reuse: claim => runJobOperation(ctx.repo, claim, "seed-failed", async (repo, job, active) => {
-      const result = await stepSeed({ ...ctx, repo, assertOperationActive: active }, job, claim.stage, claim.state_json);
-      return result === "done" ? { to: "done" } : result;
-    }),
+    torrent_reuse: claim => runJobOperation(ctx.repo, claim,
+      error => error instanceof ReuseStepFailure ? error.code : "seed-failed",
+      async (repo, job, active) => {
+        const result = await stepSeed({ ...ctx, repo, assertOperationActive: active }, job, claim.stage, claim.state_json);
+        return result === "done" ? { to: "done" } : result;
+      }),
     chapter_analysis: claim => advanceChapters(ctx, claim, options.chapterDeps),
     movie_reconcile: run("movie_reconcile"),
     tv_reconcile: run("tv_reconcile"),

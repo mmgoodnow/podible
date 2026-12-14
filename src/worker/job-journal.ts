@@ -1,3 +1,4 @@
+import { reuseFailure, type ReuseFailure } from "../media/reuse-failure";
 import { Database, constants } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
@@ -74,7 +75,6 @@ export function sourceEvidenceReader(filename: string | null) {
 
 export type JobLifecycle = Pick<JobRow, "status" | "error" | "attempt_count" | "next_run_at" | "updated_at">;
 export type JobWait = { reason: "provider-search"; media: "audio" | "ebook" };
-export type ReuseFailure = { stage: "metainfo"; httpStatus: number | null } | { stage: "inventory" };
 export type JobJournalReader = {
   read(runIds: string[]): Map<string, JobLifecycle>;
   readStatus?(runId: string): JobStatus | null;
@@ -144,8 +144,8 @@ export function jobJournalReader(filename: string, options?: { closedSnapshot: t
       if (/^reuse:inventory:(?:torrent|files):[a-f0-9]{64}$/.test(step.name)) return { stage: "inventory" };
       if (step.name !== "reuse:metainfo" && step.name !== "reuse:metainfo:retry") return null;
       const output: { code?: unknown } | null = JSON.parse(step.output ?? "null");
-      const code = typeof output?.code === "string" ? /^podible:metainfo-http:([1-5][0-9]{2})$/.exec(output.code) : null;
-      if (code) return { stage: "metainfo", httpStatus: Number(code[1]) };
+      const failure = reuseFailure(output?.code);
+      if (failure?.stage === "metainfo") return failure;
       // Older builds did not save a code. Recognize only the exact app-owned
       // message at this known step, never a substring of an upstream error.
       return { stage: "metainfo", httpStatus: output?.code === null && step.error === "Metainfo retrieval returned HTTP 429" ? 429 : null };

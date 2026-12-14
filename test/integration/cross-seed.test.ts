@@ -98,6 +98,35 @@ async function execute(f: Awaited<ReturnType<typeof fixture>>, receipt = queueCr
   } finally { await runtime.stop(); }
 }
 
+test.each(["http", "network", "inventory"])("detached Activity explains a failed reuse step and clears it on retry: %s", async scenario => {
+  const f = await fixture(undefined, undefined, "", true);
+  try {
+    if (scenario === "inventory") {
+      await fs.rename(f.canonical, f.canonical + ".old");
+      await fs.symlink(f.canonical + ".old", f.canonical);
+    } else f.adapters.fetchMetainfo = async () => {
+      throw scenario === "http" ? new MetainfoHttpError(429, 5000) : new Error("private podible:metainfo-http:429");
+    };
+    const { jobId } = queueCrossSeed(f.repo, f.command);
+    f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(jobId);
+    const tick = operationDispatcher(f.ctx);
+    if (scenario === "http") {
+      await tick();
+      expect(f.repo.activityReuseFailure(jobId)).toBeNull();
+      f.db.query("UPDATE operations SET due_ms=0 WHERE id=?").run(f.repo.getJobExecution(jobId)!.run_id);
+    }
+    await expect(tick()).rejects.toThrow();
+    const reopened = new BooksRepo(f.db);
+    reopened.useOperationJobs();
+    expect(reopened.getJob(jobId)?.error).not.toContain("private");
+    expect(reopened.activityReuseFailure(jobId)).toEqual(scenario === "inventory" ? { stage: "inventory" }
+      : { stage: "metainfo", httpStatus: scenario === "http" ? 429 : null });
+    reopened.retryJob(jobId);
+    expect(reopened.activityReuseFailure(jobId)).toBeNull();
+    expect(f.counts().adds).toBe(0);
+  } finally { await f.cleanup(); }
+});
+
 test.each(["lost acknowledgement", "changed client", "cooldown", "hold then cooldown", "revoked"])("isolated reuse: %s", async scenario => {
   const f = await fixture(undefined, undefined, "", true);
   try {
