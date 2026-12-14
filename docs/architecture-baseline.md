@@ -23,6 +23,31 @@ Pin read transactions on both databases using the SQLite backup API. Check the a
 - For Prometheus counters subtract sum at the start from sum at the end, checking resets and changing labels first. No resets observed here. For podible_acquisition_latency_seconds_sum and _count use phase="complete_to_ready" grouped by media. For podible_agent_ use model_calls_total, estimated_cost_usd_total, usage_missing_total, usage_unpriced_total. Do not divide by publication receipts without a completion time.
 - Snapshot-wide: 323,832 linked jobs, 7,179 historical failures, zero pending commands, one sleeping backfill, no other live work. The backfill had 77,936 journal steps, not 77,936 pending actions.
 
+## Compare the soak
+
+Use two **closed application backups** from the same installation. Record
+the UTC times at which the snapshots were pinned, not when copying finished.
+
+```sh
+bun scripts/architecture-window.ts BEFORE.sqlite AFTER.sqlite START_UTC END_UTC
+```
+
+Use millisecond timestamps such as `2026-12-06T21:31:02.000Z`. The start is
+inclusive and the end exclusive. Run on an equal-length pre/post window.
+The tool cannot prove the supplied times are correct. It needs the preserved
+installation identifier, but does not print it, model names or titles.
+
+- Cost and completion-to-ready timing are differences of saved counters.
+  A zero sample count yields a null mean. Declining or missing counters
+  invalidate the comparison. Treat missing usage or unpriced calls separately.
+- Screen cohorts count new acquisitions and how many have a publication
+  receipt by the second snapshot. Not every acquisition should publish.
+  Book cohorts count new snatches and their latest status. Reuse yield is
+  seeding divided by decided, not all candidates.
+- Keep the baseline worker status inventory and operational checks separate.
+  This report cannot prove playback, demand, transfer ownership or data safety.
+  Manually verify those against the actual services before retiring the journal.
+
 ## Offline handoff
 
 The closed pair passed `scripts/rehearse-architecture.ts` in a network-disabled container. Applied schema 70 to 71 twice, then restored schema 70 into a separate directory. Integrity, foreign keys, protected-record digests, links, generation checks and aggregate outcomes matched. 466 media torrents, 1,821 managed files, 27 movie versions and 184 TV versions. 316,650 completed, 7,179 failed, two cancelled, one sleeping. No pending job commands or independent operations. The previous image was not started against this copy.

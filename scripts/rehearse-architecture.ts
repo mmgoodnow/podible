@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { runMigrations } from "../src/db";
-import { dbSql, typedGet } from "../src/db/typed";
+import { counters } from "./architecture-window";
 import { jobJournalReader } from "../src/worker/job-journal";
 import { jobPolicy } from "../src/job-types";
 
@@ -102,20 +102,7 @@ function inventory(domain: string, execution: string) {
     }
   }
 
-  function state(key: string): unknown {
-    const row = typedGet(app, dbSql.selectFrom("app_state").select("value_json").where("key", "=", key));
-    return JSON.parse(row?.value_json ?? "{}");
-  }
-  const histogram = z.object({ complete_to_ready: z.object({ sum: z.number(), count: z.number() }).optional() });
-  const latency = z.object({ tv: histogram.optional(), movie: histogram.optional() }).parse(state("acquisition-latency:v1"));
-  const cost = { calls: 0, estimatedUsd: 0, missing: 0, unpriced: 0 };
-  const usage = z.object({ calls: z.number(), usd: z.number(), missing: z.number(), unpriced: z.number() });
-  for (const row of Object.values(z.record(z.string(), usage).parse(state("agent-usage:v1")))) {
-    cost.calls += row.calls;
-    cost.estimatedUsd += row.usd;
-    cost.missing += row.missing;
-    cost.unpriced += row.unpriced;
-  }
+  const { cost, latency } = counters(app);
   const reuse = app.query(`SELECT count(*) AS candidates,
     count(json_extract(value_json,'$.outcome.kind')) AS decided,
     count(*) FILTER (WHERE json_extract(value_json,'$.outcome.kind')='seeding') AS seeded
