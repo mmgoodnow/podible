@@ -35,6 +35,10 @@ test("job definitions have handlers, real limits and unambiguous periodic keys",
     expect(typeof handlers[type]).toBe("function");
     const policy = jobPolicy[type];
     expect(policy.stage).toMatch(/^[a-z-]+$/);
+    if (policy.expireRoutineSuccess) {
+      expect(policy.periodic?.length).toBeGreaterThan(0);
+      expect(policy.stage).toBe("sync");
+    }
     if (policy.mode === "maintenance") expect(["exclusive", "stewardship"]).toContain(policy.resource);
     expect(policy.concurrency).toBeGreaterThan(0);
     expect(policy.attempts).toBeGreaterThan(0);

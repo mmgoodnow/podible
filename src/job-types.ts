@@ -2,6 +2,7 @@ type Resource = "none" | "exclusive" | "stewardship" | "metrics" | "reuse" | "tv
 type Options = {
   exclusive?: boolean;
   periodic?: readonly string[];
+  expireRoutineSuccess?: boolean;
   activity?: "acquisition" | "download";
   completionEvents?: boolean;
   refreshLibrary?: boolean;
@@ -35,10 +36,10 @@ export const jobPolicy = {
   cover_generation: job("handler", "generate", 16, "none"),
   screen_issue_diagnosis: job("handler", "diagnose", 1, "none"),
   torrent_metrics_collect: job("handler", "sample", 1, "metrics", { periodic: ["torrent-metrics:"] }),
-  tv_sync: job("handler", "sync", 1, "none", { periodic: ["tv-seerr:", "tv-native:"] }),
-  movie_dual_write_sync: job("handler", "sync", 1, "none", { periodic: ["movie-seerr:"] }),
-  tv_shadow_sync: job("handler", "sync", 1, "none", { periodic: ["tv-shadow:"] }),
-  movie_shadow_sync: job("handler", "sync", 1, "none", { periodic: ["movie-shadow-sync:"] }),
+  tv_sync: job("handler", "sync", 1, "none", { expireRoutineSuccess: true, periodic: ["tv-seerr:", "tv-native:"] }),
+  movie_dual_write_sync: job("handler", "sync", 1, "none", { expireRoutineSuccess: true, periodic: ["movie-seerr:"] }),
+  tv_shadow_sync: job("handler", "sync", 1, "none", { expireRoutineSuccess: true, periodic: ["tv-shadow:"] }),
+  movie_shadow_sync: job("handler", "sync", 1, "none", { expireRoutineSuccess: true, periodic: ["movie-shadow-sync:"] }),
   tv_shadow_evaluate: job("handler", "evaluate", 2, "none"),
   movie_shadow_evaluate: job("handler", "evaluate", 2, "none"),
   indexer_feed_sync: job("handler", "ingest", 1, "none", { periodic: ["indexer-feeds:"] }),

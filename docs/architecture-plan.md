@@ -4,7 +4,7 @@ Make the shared media engine responsible for shared behavior. Keep one self-host
 
 ## Where we are
 
-The four known bugs have local regression coverage. The shared acquisition rules are now a package, not a convention. Two workloads now use application operations: dispatching selected copies and periodic transfer sampling. Reflow still owns actual cross-seeding, the acquisition workflows and old telemetry jobs.
+[How a request works](architecture-map.md) describes ownership and failure boundaries. The four known bugs have local regression coverage. The shared acquisition rules are now a package, not a convention. Two workloads now use application operations: dispatching selected copies and periodic transfer sampling. Reflow still owns actual cross-seeding, the acquisition workflows and old telemetry jobs.
 
 | Phase | Delivered in the repo | Still needed |
 |---|---|---|
@@ -13,7 +13,7 @@ The four known bugs have local regression coverage. The shared acquisition rules
 | P2 | All 31 job routes and a marker-gated worker on private databases | Verify remaining effect boundaries, convert live work and remove Reflow. |
 | P3 | Shared acquisition order, recovery constraints, selected-copy dispatch and video provider handling | Reconcile search and feed evidence, finish release retrieval and consolidate retirement rules. |
 | P4 | Engine, policy and video package boundaries; common video file inspection | Extract the rest of the large workflow decisions, narrow service interfaces and break remaining app cycles. |
-| P5 | Scoped Activity retry and bounded successful-operation history | Show the same decision and status in every view, including remaining Reflow workflows. |
+| P5 | Scoped Activity retry, safe diagnoses and bounded routine sync history | Show the same decision and status in every view, including remaining Reflow workflows. |
 | P6 | Cyprus baseline, migration and restore rehearsal, sleeping job conversion check | Drain live work, freeze and verify the final pair, cut over and soak. |
 
 **Next migration: production readiness.** The application database chooses the worker. Ordinary schema upgrades do **not** create the cutover marker. Only the offline converter creates it, on a new copy. Use [the staging procedure](architecture-baseline.md#offline-staging) with a drained queue. Do not hand a production job to a second scheduler to compare outcomes.
@@ -27,6 +27,8 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 | 17, 37-38 | Offline staging verified | stage-handoff.ts refuses outstanding work, verifies the new database and leaves both inputs intact. All 326,636 jobs matched on the second Cyprus pair. No writer switch. |
 | 10, 31-32 | Cross-seed Activity | Both workers distinguish filesystem checks from metadata failures. Only typed HTTP codes become status details. A reopened worker clears the diagnosis on retry (cross-seed.test.ts). |
 | 15, 28, 35 | Job registry | job-types.ts now declares execution mode, starting stage, resource, concurrency, retry and presentation together in dispatch order. The dispatcher derives routes for ordinary and maintenance jobs. Type checking requires a continuation for each multi-stage job. |
+| 34 | Architecture map | Follow a movie upgrade through the request, claim, transfer, publication, retry and retirement boundaries in [the map](architecture-map.md). |
+| 33 | Native sync history | Keep 30 days of successful, automatic TV and movie request and shadow syncs. Expire at most 20 per transaction. Preserve migrated history, manual jobs, requests, payloads, later generations and failures. sync-history.test.ts covers bounded deletion and rollback on a domain reference. |
 | 1 | Fixed locally | Book import succeeds through a forced reuse queue failure; retry works without replaying import (book-selected-copies.test.ts). |
 | 2-4 | Fixed locally | TV acquisition restart and URL rotation scenarios; Compose supervisor packaging test. |
 | 8, 20, 31 | Partial | Shared release schema and identity-checked inbox refresh; TV Activity and library read the same decision status. |
@@ -39,8 +41,8 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 | 19, 23 | Download recovery | One policy for exact editions, passive attachments and exclusive pause checks. Event, polling and initial pack snapshots reject storage errors. See download-lifecycle.test.ts and media-completion.test.ts. |
 | 22, 31-32 | Activity and retry | Failed copy dispatches link to the affected item when available. Admin-only retries reset just that failed operation. admin-web.test.ts and test/browser/admin.ts cover privacy, duplicate requests, authority and the button in Chrome. |
 | 24-25, 27, 35 | Video inspection | Both imports require a full, unique client file mapping against the saved manifest. Shared video container rules cover discovery, publication and retirement. movie-acquisition.test.ts rejects missing and repeated indices before probing. |
-| 12, 22, 33 | Independent retries | After startup, the SQLite worker drains bounded batches even when Reflow reconciliation fails. operation-scheduling.test.ts exercises the failure and shutdown. Reuse jobs themselves still need Reflow. |
-| 6-7, 18, 26, 28 | Engine boundary | Dependency-free @podible/engine owns item identity, acquisition sequencing, admission, claim validation and the verification gate. Duplicate item or file identities are rejected at the boundary. No new scheduler for acquisitions yet. |
+| 12, 22, 33 | Independent retries | After startup, the SQLite worker drains bounded batches even when Reflow reconciliation fails. operation-scheduling.test.ts exercises the failure and shutdown. On unconverted databases reuse jobs themselves still run on Reflow. |
+| 6-7, 18, 26, 28 | Engine boundary | Dependency-free @podible/engine owns item identity, acquisition sequencing, admission, claim validation and the verification gate. Duplicate item or file identities are rejected at the boundary. Application scheduling is enabled only on converted copies. |
 | 5, 8, 17 | Evidence safety | Journal adapter validates workflow, job ID and execution generation for older TV and reuse evidence. The snapshot below identified the rows that require conversion. |
 | 17, 28 | Execution boundary | Only worker/execution.ts, worker/job-journal.ts and runtime/execution-control.ts import Reflow in src. Both schedulers' lost leases stop provider fallback. See media-boundaries.test.ts and indexer-query-plan.test.ts. |
 | 12-16 | Periodic metrics | One leased operation replaces per-minute jobs. transfer-metrics.test.ts covers legacy cancellation, revocation during I/O, restart and atomic retry. Observed three successive collections on Cyprus without new metrics jobs. |
@@ -57,12 +59,12 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 | 11-16, 22, 29 | Chapter restart | The isolated job worker uses the same lease and retry runner as movies, plus identify, transcribe and curate stages. parallel-pilot.test.ts kills it mid-transcription, after an uncommitted provider response and during parallel chapter decisions. Only the uncommitted call repeats. The completed cursor is cleared. Paid providers were simulated; not enabled live. |
 | 11-16, 23, 27 | TV pack inspection | The isolated worker runs acquireTv, pins source identities and coverage, resumes groups of four probes and revalidates the import mapping before publication. parallel-pilot.test.ts kills it after probe and adoption batches, verifies one search, selection, registration and mapping, and rejects changed content or ownership. A separate SIGKILL at half-downloaded now resumes from the saved client, binding and progress after a completion signal. Movies and TV park for provider cooldowns without holding a slot. The SQLite TV pack test also kills the process after daemon acceptance and before acknowledgement. A shared movie and TV registration checkpoint recovers one actual add without another search, selection or metadata request. All 16 season-promotion scenarios now run against both workers, including lost start acknowledgements and roster changes during Plex verification. The SQLite worker retains the verified pre-download byte count across waits and rejects diminished proof. |
 | 12, 15-17, 29 | Isolated dispatcher | Movie and TV acquisitions, chapters, movie and TV reconciliation and metadata hydration share a rotating dispatcher. Two maintenance jobs require exclusive access. Startup rejects unconverted jobs, commands, orphans, foreign owners and generation mismatches. Exercised in operation-dispatcher.test.ts and process-kill tests. |
-| 12-17, 23 | Converted dispatcher | The detached reader now serves both archived outcomes and live application operations. A manual retry preserves the original record. Fresh backfills inventory once and converted ones skip directly to their saved provider round. The same dispatcher owns seed-only registration, persists intent before add and observes from a checked layout after restart. See architecture-handoff, cross-seed and cross-seed-backfill integration tests. The previous Cyprus-scale rehearsal tested the components separately, not this combination. |
+| 12-17, 23 | Converted dispatcher | The detached reader now serves both archived outcomes and live application operations. A manual retry preserves the original record. Fresh backfills inventory once and converted ones skip directly to their saved provider round. The same dispatcher owns seed-only registration, persists intent before add and observes from a checked layout after restart. See architecture-handoff, cross-seed and cross-seed-backfill integration tests. The second Cyprus rehearsal combined TV evidence, terminal history and a detached Activity read. It did not dispatch against live services. |
 | 13, 16, 18-22 | Books and feeds | Per-format selection and queue receipts survive provider cooldowns. Feed jobs retain decisions for the same evidence and batch on retry. Targeted book and feed suites passed (213 and 287 tests respectively). |
 | 13, 16, 24 | Maintenance | Exclusive leases protect movie and TV cleanup. Both resume after staging or unlinking with original proofs and unchanged seed bytes. Pressure intake and stewardship run without a configured client. 275 tests passed including boundaries and retirement. No live cleanup was triggered. |
 | 12, 15-17, 31 | Whole-worker rehearsal | background-worker.test.ts exercises API enqueue, worker startup, the independent metrics timer and restart without creating a replay journal. indexer-search-execution.test.ts shows only the waiting format in Activity. The detached reader filters successful history in SQL. This is not the production switch. |
 | 8-10, 20 | Metadata retrieval | RegistrationCache owns typed reads, writes, tracker identity and telemetry under a single transaction. A 429 pauses new background metadata fetches on that provider and origin, including across worker restarts. Cache hits, other providers and primary acquisition remain available. torrent-cache.test.ts and cross-seed.test.ts exercise rollback, stale leases and recovery. |
-| 16-17 | Open | Acquisition, torrent registration, chapter analysis and other jobs still run on Reflow. The two execution pilots below are experiments, not migrated jobs. |
+| 16-17 | Live switch open | The converted worker has routes for all jobs. Cyprus still uses Reflow. Do not delete the journal until the new worker has demonstrated equivalent outcomes. |
 
 ## Offline rehearsal
 
@@ -124,7 +126,7 @@ This has moved considerably higher on the list following our experiments.
 
 **What we've established:** movie acquisition, TV season packs and parallel chapter analysis can all recover from crashes without general-purpose function replay.
 
-**What remains unproven:** production-scale concurrency, conflicting operations, migration of existing jobs and complete feature parity.
+**What remains unproven:** production-scale concurrency, conflicting external operations, a live handoff and complete feature parity.
 
 [Movie experiment](movie-execution-pilot.md) · [TV and chapter experiments](parallel-execution-pilot.md)
 

@@ -6,7 +6,7 @@ Captured 2026-12-13 21:31:02 UTC on 3bddd46, schema 70. The seven-day window sta
 |---|---|
 | SQLite | Application 4,901,818,368 bytes, execution 56,469,438,464 bytes in closed backups. History dominates storage. |
 | Jobs created | 55,241. 55,197 completed, 43 failed (40 reuse, two TV feed matches, one book acquisition), one cancelled. No current generation above zero in that cohort; that does not measure internal retries. |
-| Routine observations | 9,112 transfer metrics collections completed. Measure continued collection via sample times, not by requiring more jobs in Reflow. |
+| Routine observations | 9,112 transfer metrics collections completed. There were also 9,350 movie request, 9,343 TV request, 9,162 TV shadow and 2,007 movie shadow jobs. These are counts by type, not counts eligible for deletion. Measure continued collection via sample times, not by requiring more jobs in Reflow. |
 | Movies | 7 initial, 1 recovery, 4 upgrade jobs finished. Four initial acquisitions with publication timing receipts. Search completion does not imply a new version. |
 | TV | Three recovery jobs finished with publication receipts. Two measured completion-to-ready intervals. |
 | Books | Two audiobook and one ebook imports, one unsuccessful audiobook snatch. |
@@ -56,6 +56,11 @@ Normal CD reached 54ab4da, schema 71. The leased collector wrote consecutive sam
 Of the 40 reuse failures in the baseline, 37 received HTTP 429 through the indexer proxy and three received HTTP 500 fetching metainfo. These are proxy results, not proof of tracker rate limiting. In a later window 67 TV sync failures came from one approved request missing in Sonarr. The regression test now exercises moving past it and retrying after restart, without accepting a conflicting identity. Normal CD delivered the fix. After the last failure at 03:06:07 UTC on December 14, 156 consecutive TV sync jobs completed between 03:07:07 and 05:44:48. This confirms job recovery, not that every upstream request mapped to a title.
 
 From 03:07 through 05:49 UTC, another 127 reuse jobs stopped at metadata retrieval: 114 HTTP 429 and 13 HTTP 500. The proxy's upstream cause remains unknown. Compare real requests (`metainfo_fetch`), blocked calls (`metainfo_deferred`), and completed registrations after rollout. Never count a hold as a successful reuse. The backfill subsequently finished scanning all 141 items with no scan errors; individual registrations have separate outcomes.
+
+A follow-up from 05:49 through 06:30 UTC showed 41 completed TV syncs and
+two completed chapter analyses, with 12 completed and six failed cross-seed
+jobs. Three failures returned HTTP 429 and three HTTP 500. All six preceded
+deployment of the shared proxy cooldown. They are not post-change samples.
 
 ## TV source history
 

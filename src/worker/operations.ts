@@ -22,9 +22,11 @@ export function startOperationWorker(ctx: Pick<WorkerContext, "repo" | "shouldSt
     const now = Date.now();
     if (now < pruneAt || ctx.shouldStop?.()) return;
     try {
-      const count = ctx.repo.operations.prune(now - 30 * 86_400_000);
+      const before = now - 30 * 86_400_000;
+      const count = ctx.repo.operations.prune(before);
+      const syncs = ctx.repo.usesOperationJobs() ? ctx.repo.operations.pruneSyncHistory(before) : 0;
       // Drain large backlogs one page per tick without blocking the worker.
-      pruneAt = count === 100 ? now : now + 3_600_000;
+      pruneAt = count === 100 || syncs === 20 ? now : now + 3_600_000;
     } catch {
       pruneAt = now + 60_000;
       log("[operations] Could not prune completed history");

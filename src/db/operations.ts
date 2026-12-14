@@ -1,3 +1,4 @@
+import { JOB_TYPES, jobPolicy } from "../job-types";
 import { sql } from "kysely";
 import { LostLease } from "../runtime/lease";
 import { randomUUID } from "node:crypto";
@@ -200,6 +201,38 @@ export class OperationStore {
       return typedRun(this.db, dbSql.updateTable("operations").set({
         status: "ready", due_ms: now, updated_ms: now, failures: 0, failure: null,
       }).where("kind", "=", kind).where("id", "=", id).where("status", "=", "failed")).changes === 1;
+    });
+  }
+
+  /** Only disposable scheduler ticks. Actual sync results live in domain
+   * tables. Never prune an archived generation, an evaluation or user work. */
+  pruneSyncHistory(before: number) {
+    const routine = JOB_TYPES.filter(kind => jobPolicy[kind].expireRoutineSuccess);
+    return immediateTransaction(this.db, this.guard, () => {
+      if (!this.db.query<{ foreign_keys: number }, []>("PRAGMA foreign_keys").get()?.foreign_keys)
+        throw new Error("Sync cleanup requires foreign keys");
+      const rows = typedAll(this.db, dbSql.selectFrom("operations as o")
+        .innerJoin("job_executions as e", "o.id", "e.run_id")
+        .innerJoin("jobs as j", "e.job_id", "j.id")
+        .select(["o.id", "e.job_id"])
+        .where("o.status", "=", "done").where("o.updated_ms", "<", before)
+        .where("o.stage", "=", "sync").where("o.kind", "in", routine)
+        .whereRef("o.kind", "=", "j.type").where("e.owner_token", "is", null)
+        .where("j.book_id", "is", null).where("j.release_id", "is", null)
+        .where("j.payload_json", "is", null).where("j.execution_generation", "=", 0)
+        .where(sql<boolean>`o.id = 'job:' || j.type || ':' || j.id || ':0'`)
+        .where(eb => eb.not(eb.exists(eb.selectFrom("job_commands").select("id").whereRef("job_id", "=", "j.id"))))
+        .where(eb => eb.or(routine.flatMap(kind => (jobPolicy[kind].periodic ?? []).map(prefix =>
+          eb.and([eb("j.type", "=", kind), sql<boolean>`substr(j.dedupe_key,1,${prefix.length}) = ${prefix}
+            AND substr(j.dedupe_key,-1) GLOB '[0-9]'`])))))
+        .orderBy("o.updated_ms").limit(20));
+      if (!rows.length) return 0;
+      // Foreign keys protect domain references and cascade only the execution
+      // link. A conflict rolls back the operation deletion as well.
+      const removed = typedRun(this.db, dbSql.deleteFrom("operations").where("id", "in", rows.map(row => row.id)));
+      const jobs = typedRun(this.db, dbSql.deleteFrom("jobs").where("id", "in", rows.map(row => row.job_id)));
+      if (removed.changes !== rows.length || jobs.changes !== rows.length) throw new Error("Sync history changed");
+      return jobs.changes;
     });
   }
 
