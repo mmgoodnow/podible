@@ -2,7 +2,7 @@ import { runCopyDispatch } from "../media/reuse-dispatch";
 import { observeTransfers } from "./metrics-operation";
 import type { WorkerContext } from "./context";
 
-// Drain independent work even if the old journal's reconciliation is blocked.
+// Drain independent work without occupying a media acquisition slot.
 export function startOperationWorker(ctx: Pick<WorkerContext, "repo" | "shouldStop" | "activeLocks" | "transferMetricsAdapters">,
     log: (message: string) => void, draining?: () => boolean) {
   let observation: Promise<void> | undefined;
@@ -25,7 +25,7 @@ export function startOperationWorker(ctx: Pick<WorkerContext, "repo" | "shouldSt
     try {
       const before = now - 30 * 86_400_000;
       const count = ctx.repo.operations.prune(before);
-      const syncs = ctx.repo.usesOperationJobs() ? ctx.repo.operations.pruneSyncHistory(before) : 0;
+      const syncs = ctx.repo.operations.pruneSyncHistory(before);
       // Drain large backlogs one page per tick without blocking the worker.
       pruneAt = count === 100 || syncs === 20 ? now : now + 3_600_000;
     } catch {

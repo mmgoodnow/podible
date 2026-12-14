@@ -58,7 +58,7 @@ async function run(root: string, check: (base: string) => Promise<void>) {
   }
 }
 
-test("hold intake, finish sleeping work, stage a closed pair and start only the new worker", async () => {
+test("drain sleeping work and restart from a closed single-file backup", async () => {
   using f = fixture();
   const app = join(f.root, "podible.sqlite");
   const journal = join(f.root, "execution.sqlite");
@@ -82,14 +82,15 @@ test("hold intake, finish sleeping work, stage a closed pair and start only the 
   const refused = server(f.root);
   expect(await refused.exited).not.toBe(0);
   // Simulate standalone backups only after confirming a complete checkpoint.
-  for (const path of [app, journal]) {
+  expect(await Bun.file(journal).exists()).toBe(false);
+  for (const path of [app]) {
     using db = new Database(path, { readwrite: true });
     expect(db.query("PRAGMA wal_checkpoint(TRUNCATE)").get()).toMatchObject({ busy: 0, log: 0, checkpointed: 0 });
     copyFileSync(path, path + ".backup");
   }
-  const report = await stageHandoff(app + ".backup", journal + ".backup", destination);
-  expect(report.verified).toBeGreaterThan(0);
+  await Bun.$`mkdir -p ${destination}`;
   const staged = join(destination, "podible.sqlite");
+  copyFileSync(app + ".backup", staged);
   const native = handoffFence(destination);
   let next: number;
   {
@@ -97,12 +98,12 @@ test("hold intake, finish sleeping work, stage a closed pair and start only the 
     const repo = new BooksRepo(db);
     expect(repo.getJobStatus(jobId)).toBe("succeeded");
     next = repo.createJob({ type: "metadata_hydration", nextRunAt: new Date(Date.now() + 2500).toISOString() }).id;
-    expect(drainBlocker(db, null)).toBe("operations");
+    expect(drainBlocker(db)).toBe("operations");
   }
   await run(destination, async () => { native.begin(); });
   using db = openDatabase(staged);
   expect(new BooksRepo(db).getJobStatus(next)).toBe("succeeded");
-  expect(drainBlocker(db, null)).toBeNull();
+  expect(drainBlocker(db)).toBeNull();
   expect(await Bun.file(join(destination, "execution.sqlite")).exists()).toBe(false);
   expect(f.fence.status()).toBe("closed");
 }, 35_000);

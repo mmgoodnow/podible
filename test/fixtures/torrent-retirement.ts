@@ -19,8 +19,6 @@ export async function retirementFixture(options: { frozenSeedSeconds?: number; t
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "torrent-retirement-")));
   const db = new Database(path.join(root, "domain.sqlite")); runMigrations(db); finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db);
-  if (options.testBook) repo.useOperationJobs();
-  else repo.bindJobJournalReader({ read: () => new Map() });
   const settings = repo.ensureSettings(); settings.libraryRoot = root; repo.updateSettings(settings);
   const admin = options.testBook ? repo.identity.upsertUser({ provider: "local", providerUserId: "test", username: "Fixture", isAdmin: true }) : null;
   const book = repo.catalog.createBook({ title: "Deleted source owner", author: "Fixture", addedByUserId: admin?.id ?? null });

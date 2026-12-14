@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { LeaseExpiredError, RunCancelledError } from "reflow-ts";
+import { LostLease } from "../../src/runtime/lease";
 import { IndexerSearchError, parseIndexerRetryAfter } from "../../src/media/indexer-errors";
 import { parseTorznabSearch, TorznabSearchClient } from "../../src/library/torznab";
 import { runSearch, runSearchBatch } from "../../src/library/service";
@@ -86,7 +86,7 @@ describe("safe indexer failures and backoff", () => {
     expect(batch.failures[0]?.kind).toBe("unavailable");
     expect(JSON.stringify(batch)).not.toContain("private-api-key");
     expect(JSON.stringify(batch)).not.toContain("indexer.example");
-    for (const error of [new LeaseExpiredError("fixture"), new RunCancelledError("fixture")]) {
+    for (const error of [new LostLease("fixture"), new LostLease("fixture")]) {
       const controlled = new TorznabSearchClient(async () => { throw error; });
       await expect(controlled.search([source], "Dune", "audio")).rejects.toBe(error);
     }
@@ -325,7 +325,7 @@ describe("book discovery and durable search phases", () => {
     const server = Bun.serve({ port: 0, fetch() { return new Response("private", { status: 403 }); } });
     try {
       for (const kind of ["configuration", "unavailable"] as const) {
-        const cancelled = new RunCancelledError("fixture");
+        const cancelled = new LostLease("fixture");
         const ctx = { onLog() {}, repo: { catalog: { getBookRow: () => null }, transaction: (fn: () => void) => fn(), getJsonState: () => null, setJsonState() {} },
           getSettings: () => defaultSettings({ torznab: [{ name: "MAM", baseUrl: server.url.origin }] }), execution: {
           key: "fixture", assertActive() {}, async sleep() { throw cancelled; },

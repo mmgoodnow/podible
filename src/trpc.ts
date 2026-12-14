@@ -452,6 +452,10 @@ export const appRouter = t.router({
       .input(libraryRouter.routes.rehydrate.paramsSchema)
       .output(libraryRouter.routes.rehydrate.resultSchema)
       .mutation(({ ctx, input }) => executeMethod(libraryRouter.routes.rehydrate, ctx, input)),
+    withdraw: procedure
+      .input(libraryRouter.routes.withdraw.paramsSchema)
+      .output(libraryRouter.routes.withdraw.resultSchema)
+      .mutation(({ ctx, input }) => executeMethod(libraryRouter.routes.withdraw, ctx, input)),
     delete: procedure
       .input(libraryRouter.routes.delete.paramsSchema)
       .output(libraryRouter.routes.delete.resultSchema)

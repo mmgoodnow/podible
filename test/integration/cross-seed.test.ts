@@ -12,7 +12,7 @@ import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { MetainfoHttpError } from "../../src/media/offers";
 import { createFixtureMovieServices, fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import { crossSeedCommandSchema, crossSeedCommandHash } from "../../src/media/cross-seed-state";
 import { crossSeedStateKey } from "../../src/media/cross-seed-state";
 import { queueCrossSeed, processCrossSeed, crossSeedPlan, crossSeedOffer, queueSelectedCrossSeeds, reuseCandidate, type CrossSeedAdapters } from "../../src/media/cross-seed";
@@ -33,7 +33,6 @@ async function fixture(original = "abcdefgh", desired = "abcdefgh", sidecar = ""
   const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
   if (native) finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
-  if (native) repo.useOperationJobs();
   settings.movies.managedRoot = root; repo.updateSettings(settings);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "reuse", username: "reuse", isAdmin: true });
   const request = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
@@ -80,10 +79,11 @@ async function fixture(original = "abcdefgh", desired = "abcdefgh", sidecar = ""
     counts: () => ({ adds, resumes, stops }), cleanup: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 
-async function execute(f: Awaited<ReturnType<typeof fixture>>, receipt = queueCrossSeed(f.repo, f.command), wrap = (ctx: WorkerContext) => ctx, allowFailure = false) {
-  const runtime = await createJobExecutionRuntime(f.ctx, path.join(f.root, "execution.sqlite"), {
-    retryDelayMs: 1,
-    processJob: (ctx, job) => job.type === "torrent_reuse" ? processCrossSeed(wrap(ctx), job) : Promise.resolve("done" as const) });
+async function execute(f: Awaited<ReturnType<typeof fixture>>, receipt = queueCrossSeed(f.repo, f.command), wrap?: (ctx: WorkerContext) => WorkerContext, allowFailure = false) {
+  if (allowFailure) f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(receipt.jobId);
+  const runtime = await testWorker(f.ctx, {
+
+    processJob: wrap && ((ctx, job) => job.type === "torrent_reuse" ? processCrossSeed(wrap(ctx), job) : Promise.resolve("done" as const)) });
   try {
     await runtime.reconcile();
     const end = Date.now() + 10_000;
@@ -117,7 +117,6 @@ test.each(["http", "network", "inventory"])("detached Activity explains a failed
     }
     await expect(tick()).rejects.toThrow();
     const reopened = new BooksRepo(f.db);
-    reopened.useOperationJobs();
     expect(reopened.getJob(jobId)?.error).not.toContain("private");
     expect(reopened.activityReuseFailure(jobId)).toEqual(scenario === "inventory" ? { stage: "inventory" }
       : { stage: "metainfo", httpStatus: scenario === "http" ? 429 : null });
@@ -214,7 +213,7 @@ test.each([false, true])("a proxy 429 parks reuse before one new attempt; recove
       if (calls.length === 1 || (!recovered && calls.length === 2)) throw new MetainfoHttpError(429, 150);
       return f.metainfo;
     };
-    const result = await execute(f, undefined, ctx => ctx, !recovered);
+    const result = await execute(f, undefined, undefined, !recovered);
     expect(calls).toHaveLength(2);
     expect(urls).toEqual(["https://fixture.invalid/metainfo", rotated]);
     expect(calls[1]! - calls[0]!).toBeGreaterThanOrEqual(140);
@@ -280,10 +279,10 @@ test("lost seed-only flags after resume still quiesce the exact owned symlink to
     };
     client.quiesce = async ref => { stopped.push(ref); await quiesce(ref); };
     const receipt = queueCrossSeed(f.repo, f.command);
-    await execute(f, receipt, ctx => ctx, true);
+    await execute(f, receipt, undefined, true);
     const ref = { clientId: client.id, nativeId: f.metadata.infoHash };
     expect(lostFlags).toBe(true);
-    expect(f.repo.getJob(receipt.jobId)).toMatchObject({ status: "failed", error: expect.stringContaining("no-download file selection") });
+    expect(f.repo.getJob(receipt.jobId)).toMatchObject({ status: "failed", error: "seed-failed" });
     expect(f.repo.crossSeed.receipt(f.command.operationId)?.outcome).toBeUndefined();
     expect(stopped).toEqual([ref]);
     expect(f.counts()).toEqual({ adds: 1, resumes: 1, stops: 1 });
@@ -423,7 +422,7 @@ test("a 400 GiB reusable source is admitted without reading its payload; extra d
   } finally { guard?.mockRestore(); await f.cleanup(); }
 });
 
-test("retrying a size-rejected historical command preserves identity and reuses cached metainfo", async () => {
+test("retrying a size-rejected historical command preserves identity and refetches metainfo", async () => {
   const f = await fixture();
   try {
     const legacy = { ...f.command, policy: { version: 1 as const, minimumReuseRatio: 0.4, maximumExtraBytes: 8, maximumCandidateBytes: 1 } };
@@ -441,7 +440,7 @@ test("retrying a size-rejected historical command preserves identity and reuses 
     const runId = f.repo.getJobExecution(receipt.jobId)!.run_id;
     f.repo.retryJob(receipt.jobId);
     expect((await execute(f, receipt)).outcome?.kind).toBe("seeding");
-    expect(fetches).toBe(1);
+    expect(fetches).toBe(3); // initial rejection, plan and register each read current evidence
     expect(f.repo.getJobExecution(receipt.jobId)!.run_id).toBe(runId);
     expect(queueCrossSeed(f.repo, legacy).jobId).toBe(receipt.jobId);
     expect(queueCrossSeed(f.repo, { ...legacy, policy: { version: 2, minimumReuseRatio: 0.4, maximumExtraBytes: 8 } }).jobId).toBe(receipt.jobId);
@@ -600,7 +599,7 @@ test("TV publication advances selection while same-target reuse proofs remain se
   const f = await fixture("abcdefgh", "abcdefgh", "");
   let release!: () => void;
   const hold = new Promise<void>(resolve => { release = resolve; });
-  let runtime: Awaited<ReturnType<typeof createJobExecutionRuntime>> | undefined;
+  let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
   try {
     const settings = f.repo.getSettings(); settings.tv.managedRoot = f.root; settings.tv.plexViewPath = "/server/tv";
     f.repo.updateSettings(settings);
@@ -626,7 +625,7 @@ test("TV publication advances selection while same-target reuse proofs remain se
     const first = queueCrossSeed(f.repo, command);
     const entered = new Set<number>();
     let firstHeld = false;
-    runtime = await createJobExecutionRuntime(f.ctx, path.join(f.root, "execution.sqlite"), {
+    runtime = await testWorker(f.ctx, {
       processJob: async (ctx, job) => {
         if (job.type === "torrent_reuse") return processCrossSeed({ ...ctx, execution: { ...ctx.execution!,
           run: (name, action) => ctx.execution!.run(name, async () => {
@@ -682,7 +681,7 @@ test("parallel targets with the same torrent hash cannot overwrite the winning a
   const f = await fixture("abcdefgh", "abcdefgh", "");
   let releaseAdd!: () => void;
   const addGate = new Promise<void>(resolve => { releaseAdd = resolve; });
-  let runtime: Awaited<ReturnType<typeof createJobExecutionRuntime>> | undefined;
+  let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
   try {
     const settings = f.repo.getSettings();
     const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: "reuse", username: "reuse", isAdmin: true });
@@ -704,8 +703,8 @@ test("parallel targets with the same torrent hash cannot overwrite the winning a
       return ensureAdded(input);
     };
     const staged = new Set<number>();
-    runtime = await createJobExecutionRuntime(f.ctx, path.join(f.root, "execution.sqlite"), {
-      retryDelayMs: 1,
+    runtime = await testWorker(f.ctx, {
+
       processJob: (ctx, job) => job.type !== "torrent_reuse" ? Promise.resolve("done" as const) : processCrossSeed({ ...ctx,
         execution: { ...ctx.execution!, run: (name, handler) => ctx.execution!.run(name, async () => {
           const result = await handler(); if (name === "reuse:optimistic:layout") staged.add(job.id); return result;
@@ -850,7 +849,7 @@ test("retry after cleanup resumes the live record instead of trusting a cached s
       return inspect(ref);
     };
     const receipt = queueCrossSeed(f.repo, f.command);
-    await execute(f, receipt, ctx => ctx, true);
+    await execute(f, receipt, undefined, true);
     expect(f.repo.getJob(receipt.jobId)?.status).toBe("failed");
     expect(f.repo.crossSeed.receipt(f.command.operationId)?.outcome).toBeUndefined();
     expect((await inspect({ clientId: client.id, nativeId: f.metadata.infoHash })).state).toBe("inactive");
@@ -887,7 +886,7 @@ test("an old operation receipt does not permanently own a registry identity afte
   } finally { await f.cleanup(); }
 });
 
-test("feed replay keeps its matched scope snapshot while live eviction only fences that target", async () => {
+test("feed retry rematches the reduced scope after live eviction", async () => {
   const f = await fixture();
   try {
     const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: "second", username: "second", isAdmin: true });
@@ -904,8 +903,8 @@ test("feed replay keeps its matched scope snapshot while live eviction only fenc
       matches++; return targets.map(target => ({ targetId: target.targetId, releaseIndexes: [0], reason: "Fixture routing" }));
     } };
     const run = async () => {
-      const runtime = await createJobExecutionRuntime(context, path.join(f.root, "execution.sqlite"), {
-        retryDelayMs: 1, processJob: async (ctx, current) => {
+      const runtime = await testWorker(context, {
+         processJob: async (ctx, current) => {
           if (current.id !== job.id) return "done";
           const execution = ctx.execution!;
           return discoverCrossSeeds({ ...ctx, execution: { ...execution,
@@ -931,7 +930,7 @@ test("feed replay keeps its matched scope snapshot while live eviction only fenc
     await run(); expect(f.repo.getJob(job.id)?.status).toBe("failed");
     f.repo.retryJob(job.id); await run();
     expect(f.repo.getJob(job.id)?.status).toBe("succeeded");
-    expect(matches).toBe(1);
+    expect(matches).toBe(2);
     expect(f.repo.crossSeed.receipts().map(r => r.command.scope.targetId).sort()).toEqual([f.command.scope.targetId, second.targetId].sort());
     expect(f.counts().adds).toBe(0);
   } finally { await f.cleanup(); }

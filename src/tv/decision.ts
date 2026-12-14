@@ -9,6 +9,7 @@ export const tvIntakeSchema = batch.extend({
   searchGroup: z.string().optional(),
   feedOffers: z.array(releaseOfferSchema).optional(),
   feedEvidence: z.unknown().optional(),
+  unsupported: z.array(z.object({ key: z.string(), hash: z.string() })).optional(),
   stalledPacks: z.array(z.object({ key: z.string(), hash: z.string() })).optional(),
   splitStalledPack: z.boolean().optional(),
   seasonPromotion: z.unknown().optional(),

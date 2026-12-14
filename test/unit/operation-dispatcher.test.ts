@@ -19,22 +19,17 @@ function setup(db: Database) {
   return { repo, ctx };
 }
 
-test("neither an old handle nor the converted repository can reassign a journal owner", () => {
+test("a fresh database always uses SQLite operations; pre-handoff work is never adopted silently", () => {
   using db = new Database(":memory:");
-  const { repo: old } = setup(db);
-  db.exec("CREATE TABLE operation_cutover(version INTEGER PRIMARY KEY); INSERT INTO operation_cutover VALUES (1)");
+  runMigrations(db);
+  db.exec("INSERT INTO jobs(type,status,created_at,updated_at) VALUES ('metadata_hydration','queued','now','now')");
+  expect(() => new BooksRepo(db)).toThrow("Unconverted");
+  expect(db.query("SELECT status FROM jobs").get()).toEqual({status:"queued"});
+  db.exec("DELETE FROM jobs");
   const current = new BooksRepo(db);
   const job = current.createJob({ type: "metadata_hydration" });
   const link = current.getJobExecution(job.id)!;
-  for (const repo of [old, current]) {
-    expect(() => repo.ownJobExecution(job.id, link.run_id, "legacy")).toThrow("after cutover");
-    expect(() => repo.attachJobExecution(job.id, "legacy")).toThrow("after cutover");
-    expect(() => repo.acknowledgeJobCommand(1)).toThrow("after cutover");
-    expect(() => repo.finishJobJournalMigration()).toThrow("after cutover");
-  }
-  expect(() => old.createJob({ type: "metadata_hydration" })).toThrow("after cutover");
-  expect(current.listJobCommands()).toEqual([]);
-  expect(current.getJobExecution(job.id)).toEqual({ ...link, owner_token: null });
+  expect(current.operations.get(link.run_id)?.status).toBe("ready");
   expect(new BooksRepo(db).listActivityJobs().map(row => row.id)).toEqual([job.id]);
 });
 
@@ -42,7 +37,6 @@ test.each(["foreign", "owner", "command", "orphan", "generation", "input", "exte
   "refuses application dispatch with %s work before claiming any jobs", fault => {
     using db = new Database(":memory:");
     const { repo } = setup(db);
-    repo.useOperationJobs();
     const job = repo.createJob({ type: "metadata_hydration" });
     const id = repo.getJobExecution(job.id)!.run_id;
     if (fault === "foreign") db.exec("UPDATE job_executions SET run_id='reflow'");
@@ -54,15 +48,13 @@ test.each(["foreign", "owner", "command", "orphan", "generation", "input", "exte
     if (fault === "boolean") db.exec("UPDATE operations SET input_json=json_set(input_json,'$.v',json('true'))");
     if (fault === "stage") db.exec("UPDATE operations SET stage='observe-transfer'");
     if (fault === "input") db.exec("UPDATE operations SET input_json='{}'");
-    const fresh = new BooksRepo(db);
-    expect(() => operationDispatcher({ repo: fresh, getSettings: () => fresh.getSettings() })).toThrow("Unconverted");
+    expect(() => new BooksRepo(db)).toThrow("Unconverted");
     expect(repo.operations.get(id)?.status).toBe("ready");
   });
 
 test("maintenance waits for jobs without named resources too", () => {
   using db = new Database(":memory:");
   const { repo } = setup(db);
-  repo.useOperationJobs();
   const job = repo.createJob({ type: "metadata_hydration" });
   expect(claimJob(repo, "metadata_hydration")).not.toBeNull();
   repo.createJob({ type: "tv_reconcile" });
@@ -93,7 +85,7 @@ test("dispatch honors exclusive view repairs, rejects unsupported jobs and stops
     expect(await tick()).toBe(true);
     expect(repo.getJobStatus(job.id)).toBe("succeeded");
   }
-  expect(repo.listJobCommands()).toEqual([]);
+  expect(repo.listExecutionJobs().every(job => repo.getJobExecution(job.id) !== null)).toBe(true);
   expect(await tick()).toBe(false);
 });
 
@@ -172,19 +164,18 @@ test.each(["unknown", "renamed", "wrong-input", "wrong-stage"])(
     using db = new Database(":memory:");
     const { repo } = setup(db);
     const id = scheduleBookCopies(repo, { id: 1, book_id: 2, media_type: "audio" });
-    expect(() => new BooksRepo(db).useOperationJobs()).not.toThrow();
+    expect(() => new BooksRepo(db)).not.toThrow();
     if (fault === "unknown") repo.operations.enqueue("future", "unknown", "scan", {});
     if (fault === "renamed") db.exec("UPDATE operations SET id='dispatch-selected-copies:' || lower(hex(randomblob(32)))");
     if (fault === "wrong-input") db.exec("UPDATE operations SET input_json=json_set(input_json,'$.acquisitionId',20)");
     if (fault === "wrong-stage") db.exec("UPDATE operations SET stage='scan'");
-    expect(() => new BooksRepo(db).useOperationJobs()).toThrow("Unconverted");
+    expect(() => new BooksRepo(db)).toThrow("Unconverted");
     if (fault !== "renamed") expect(repo.operations.get(id)?.status).toBe("ready");
   });
 
 test("a real operation persists only the safe cause and reports the same outcome across surfaces", async () => {
   using db = new Database(":memory:");
   const { repo } = setup(db);
-  repo.useOperationJobs();
   const job = repo.createJob({ type: "metadata_hydration", maxAttempts: 2 });
   for (const terminal of [false, true]) {
     const claim = claimJob(repo, "metadata_hydration")!;
@@ -217,7 +208,6 @@ test("stale failures do not survive cancellation, completion or a pending retry"
 test("a job cannot save a resume step belonging to another machine", () => {
   using db = new Database(":memory:");
   const { repo } = setup(db);
-  repo.useOperationJobs();
   repo.createJob({ type: "metadata_hydration" });
   const claim = claimJob(repo, "metadata_hydration")!;
   const ops = repo.operations;
@@ -229,7 +219,6 @@ test("a job cannot save a resume step belonging to another machine", () => {
 test("ownership loss aborts cooperative I/O without retrying a cancelled job", async () => {
   using db = new Database(":memory:");
   const { repo } = setup(db);
-  repo.useOperationJobs();
   const job = repo.createJob({ type: "metadata_hydration" });
   const claim = claimJob(repo, "metadata_hydration", 300)!;
   let aborted = false;
@@ -250,7 +239,6 @@ test("ownership loss aborts cooperative I/O without retrying a cancelled job", a
 test("a scheduled start survives reopen, duplicate enqueue and unrelated wakes", async () => {
   using db = new Database(":memory:");
   const { repo } = setup(db);
-  repo.useOperationJobs();
   const nextRunAt = new Date(Date.now() + 60_000).toISOString();
   const request = { type: "metadata_hydration", idempotencyKey: "scheduled" } as const;
   const job = repo.createJob({ ...request, nextRunAt });
@@ -265,7 +253,7 @@ test("a scheduled start survives reopen, duplicate enqueue and unrelated wakes",
   db.query("UPDATE operations SET due_ms=? WHERE id=?").run(Date.now(), id);
   expect(await tick()).toBe(true);
   expect(reopened.getJobStatus(job.id)).toBe("succeeded");
-  expect(reopened.listJobCommands()).toEqual([]);
+  expect(reopened.listExecutionJobs().every(job => reopened.getJobExecution(job.id) !== null)).toBe(true);
   expect(() => reopened.createJob({ type: "metadata_hydration", nextRunAt: "never" })).toThrow("schedule");
   expect(db.query("SELECT id FROM jobs").all()).toEqual([{ id: job.id }]);
 });

@@ -121,6 +121,7 @@ export const libraryRouter = defineRouter({
     }),
     resultSchema: z.object({
       book: libraryBookWithPlaybackSchema,
+      requestedByMe: z.boolean(),
       releases: z.array(releaseRowSchema),
       assets: z.array(assetRowSchema),
     }),
@@ -136,6 +137,7 @@ export const libraryRouter = defineRouter({
       const enrichedBook = await enrichLibraryBookProgress(ctx.repo, book, bookClient);
       return {
         book: enrichLibraryBookPlayback(ctx.repo, ctx.request, enrichedBook),
+        requestedByMe: ctx.repo.catalog.claims(book).some(claim => claim.userId === ctx.session!.user_id),
         releases: ctx.repo.bookReleases.forBook(params.bookId),
         assets: ctx.repo.assets.listAssetsByBook(params.bookId),
       };
@@ -674,8 +676,18 @@ export const libraryRouter = defineRouter({
     },
   }),
 
-  delete: defineMethod({
+  withdraw: defineMethod({
     auth: "user",
+    summary: "Withdraw only your own request. Keep library files and other requests.",
+    paramsSchema: emptyParamsSchema.extend({ bookId: positiveIntSchema }),
+    resultSchema: z.object({ withdrawn: z.boolean() }),
+    handler(ctx, { bookId }) {
+      return { withdrawn: ctx.repo.catalog.withdrawRequest(bookId, ctx.session!.user_id) };
+    },
+  }),
+
+  delete: defineMethod({
+    auth: "admin",
     summary: "Remove a book and queue view reconciliation without reclaiming its files.",
     paramsSchema: emptyParamsSchema.extend({
       bookId: positiveIntSchema,

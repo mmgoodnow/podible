@@ -1,3 +1,4 @@
+import { setJob, seedJob } from "./jobs";
 import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -29,7 +30,7 @@ const contentRoot = path.join(settings.movies.managedRoot, "objects");
 await prepareVideoStorage(repo, contentRoot);
 const roots = { contentRoot, viewRoot: path.join(settings.movies.managedRoot, "views", "plex", "movies"), serverViewRoot: settings.movies.plexViewPath };
 const requested = repo.movies.request(member.id, { ...fixtureMovie, title: "Repairable movie" }, settings.movies.qualityPolicy);
-const acquisition = repo.movies.startAcquisition(requested.targetId, "initial", () => repo.createJob({ type: "metadata_hydration", status: "succeeded" }).id).acquisition;
+const acquisition = repo.movies.startAcquisition(requested.targetId, "initial", () => seedJob(repo, { type: "metadata_hydration", status: "succeeded" }).id).acquisition;
 const id = randomUUID(), relativePath = `files/${id.slice(0, 2)}/${id}.mkv`;
 const canonical = path.join(contentRoot, relativePath);
 await fs.mkdir(path.dirname(canonical), { recursive: true });
@@ -39,11 +40,11 @@ const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id,
 repo.movies.selectVersion(requested.targetId, version, 0);
 repo.movies.finishAcquisition(acquisition.id);
 const healthy = repo.movies.request(member.id, { ...fixtureMovie, tmdbId: 102, title: "Healthy owned movie" }, settings.movies.qualityPolicy);
-const oldAcquisition = repo.movies.startAcquisition(healthy.targetId, "initial", () => repo.createJob({ type: "metadata_hydration", status: "succeeded" }).id).acquisition;
+const oldAcquisition = repo.movies.startAcquisition(healthy.targetId, "initial", () => seedJob(repo, { type: "metadata_hydration", status: "succeeded" }).id).acquisition;
 const oldId = randomUUID();
 repo.movies.recordVersion(oldAcquisition.id, fixtureFacts(), [{ id: oldId, relativePath: `files/${oldId.slice(0, 2)}/${oldId}.mkv`, sizeBytes: 1, probe: {} }]);
 repo.movies.finishAcquisition(oldAcquisition.id);
-const healthyAcquisition = repo.movies.startAcquisition(healthy.targetId, "initial", () => repo.createJob({ type: "metadata_hydration", status: "succeeded" }).id).acquisition;
+const healthyAcquisition = repo.movies.startAcquisition(healthy.targetId, "initial", () => seedJob(repo, { type: "metadata_hydration", status: "succeeded" }).id).acquisition;
 const healthyId = randomUUID(), healthyRelative = `files/${healthyId.slice(0, 2)}/${healthyId}.mkv`;
 const healthyCanonical = path.join(contentRoot, healthyRelative);
 await fs.mkdir(path.dirname(healthyCanonical), { recursive: true });

@@ -7,14 +7,14 @@ import { observeRetentionDisk } from "../media/retention-filesystem";
 
 // runWorker owns periodic enqueue, notification delivery and transfer samples.
 // This runtime owns only application jobs. It never opens a replay journal.
-export function createOperationRuntime(ctx: WorkerContext, directory?: string, plexEventFetcher?: typeof fetch) {
-  if (!ctx.repo.usesOperationJobs()) throw new Error("Operation cutover required");
+export function createOperationRuntime(ctx: WorkerContext, directory?: string, plexEventFetcher?: typeof fetch,
+  options: Pick<NonNullable<Parameters<typeof operationDispatcher>[1]>, "leaseMs" | "processJob" | "chapterDeps" | "backfill"> = {}) {
   const plex = publicationSignals(() => {
     const { plexUrl, plexToken } = ctx.getSettings().movies;
     return { url: plexUrl, token: plexToken };
   }, () => workerLog(ctx, "[operations] Plex notifications disconnected; verification continues"), plexEventFetcher);
   ctx.activeLocks ??= new Set();
-  const tick = operationDispatcher({ ...ctx, onPlexChange: plex.subscribe }, { observeDisk: observeRetentionDisk });
+  const tick = operationDispatcher({ ...ctx, onPlexChange: plex.subscribe }, { observeDisk: observeRetentionDisk, ...options });
   const inFlight = new Set<Promise<void>>();
   let stopping = false;
   const stopSignals = directory ? watchTorrentCompletions(directory, async (source, prefix) => {

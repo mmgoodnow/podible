@@ -33,7 +33,7 @@ import {
 import { processAcquireJob } from "../../src/worker/acquire";
 import { processDownloadJob } from "../../src/worker/downloads";
 import { processImportJob } from "../../src/worker/imports";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import { ProwlarrDiscovery } from "../../src/media/prowlarr";
 
 const source = {
@@ -63,7 +63,6 @@ function setup(native = false) {
   runMigrations(db);
   if (native) finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db);
-  if (native) repo.useOperationJobs();
   repo.ensureSettings();
   const ctx: BookFeedContext & IndexerFeedContext = {
     repo,
@@ -125,7 +124,7 @@ function setup(native = false) {
     return { manifestation, asset };
   };
   const finish = (id: number) =>
-    db.query("UPDATE jobs SET status='succeeded' WHERE id=?").run(id);
+    db.query("UPDATE operations SET status='done' WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run(id);
   return {
     db,
     repo,
@@ -321,12 +320,12 @@ test("dispatch and consideration receipts roll back together, and lost checkpoin
 test("modern book RSS dispatch atomically rolls back its command outbox with the acquisition and receipt", async () => {
   const f = setup();
   try {
-    f.repo.finishJobJournalMigration();
-    f.repo.bindJobJournalReader({ read: () => new Map() });
+
+
     f.book();
     const ids = f.ingest([release("one")]);
     const matching = f.job(ids);
-    const before = f.repo.listJobCommands().length;
+    const before = f.repo.pendingJobs().length;
     f.db.exec(
       "CREATE TRIGGER reject_book_receipt BEFORE INSERT ON release_considerations BEGIN SELECT RAISE(ABORT,'atomic receipt failure'); END",
     );
@@ -334,16 +333,16 @@ test("modern book RSS dispatch atomically rolls back its command outbox with the
       "atomic receipt failure",
     );
     expect(f.repo.listJobsByType("acquire")).toHaveLength(0);
-    expect(f.repo.listJobCommands()).toHaveLength(before);
+    expect(f.repo.pendingJobs()).toHaveLength(before);
     f.db.exec("DROP TRIGGER reject_book_receipt");
     await matchBookFeed(f.ctx, matching);
     const acquire = f.repo.listJobsByType("acquire")[0];
     expect(
       f.repo
-        .listJobCommands()
+        .pendingJobs()
         .filter(
           (command) =>
-            command.job_id === acquire.id && command.kind === "enqueue",
+            command.id === acquire.id,
         ),
     ).toHaveLength(1);
     expect(
@@ -400,7 +399,7 @@ test("SQLite feed dispatch preserves a paid decision while another acquisition i
     expect(calls).toBe(1);
     expect(f.repo.listJobsByType("acquire")).toHaveLength(2);
     expect(f.repo.listJobsByType("torrent_reuse_feed")).toHaveLength(1);
-    expect(f.repo.listJobCommands()).toEqual([]);
+    expect(f.repo.listExecutionJobs().every(job => f.repo.getJobExecution(job.id) !== null)).toBe(true);
   } finally { f.close(); }
 });
 
@@ -527,11 +526,11 @@ test("an in-flight import waits, then a newly-ready book is skipped without anot
   }
 });
 
-test("busy book feed matching survives a real Reflow restart and consumes retained offers after cancellation", async () => {
+test("busy book feed matching survives a SQLite restart and consumes retained offers after cancellation", async () => {
   const f = setup();
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "book-rss-restart-"));
   let runtime:
-    | Awaited<ReturnType<typeof createJobExecutionRuntime>>
+    | Awaited<ReturnType<typeof testWorker>>
     | undefined;
   let clock: ReturnType<typeof spyOn<typeof Date, "now">> | undefined;
   const until = async (check: () => boolean | Promise<boolean>) => {
@@ -543,24 +542,13 @@ test("busy book feed matching survives a real Reflow restart and consumes retain
     }
   };
   const start = () =>
-    createJobExecutionRuntime(f.ctx, path.join(root, "execution.sqlite"), {
-      retryDelayMs: 1,
-      processJob: async (ctx, job) => {
-        if (job.type === "book_feed_match") return matchBookFeed(ctx, job);
-        if (
-          job.type === "acquire" &&
-          !JSON.parse(job.payload_json ?? "{}").feedCandidateIds
-        )
-          await ctx.execution!.sleep("initial-acquisition-pending", 3_600_000);
-        return "done";
-      },
-    });
+    testWorker(f.ctx);
   try {
     const book = f.book(),
       ids = f.ingest([release("one")]);
     const busy = f.repo.createJob({
       type: "acquire",
-      bookId: book.id,
+      bookId: book.id, nextRunAt: new Date(Date.now()+3600000).toISOString(),
       payload: { bookId: book.id, media: ["audio"] },
     });
     runtime = await start();
@@ -570,8 +558,7 @@ test("busy book feed matching survives a real Reflow restart and consumes retain
       const execution = f.repo.getJobExecution(job.id);
       return Boolean(
         execution &&
-          (await runtime!.engine.getRunStatus(execution.run_id))?.run.status ===
-            "sleeping",
+          f.repo.operations.get(execution.run_id)?.status === "waiting",
       );
     });
     expect(f.repo.listJobsByType("acquire")).toHaveLength(1);

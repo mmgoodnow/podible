@@ -12,7 +12,7 @@ export type TvFetcher = (
   ...args: Parameters<typeof fetch>
 ) => ReturnType<typeof fetch>;
 
-/** Retry data is for the caller's durable Reflow wait, never a fetch retry loop. */
+/** Retry data is for the caller's durable wait, never a fetch retry loop. */
 export class TvUpstreamError extends ProviderFailure {
   constructor(
     readonly provider: TvProvider,

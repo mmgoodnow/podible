@@ -1,3 +1,4 @@
+import { setJob, seedJob } from "../fixtures/jobs";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
@@ -13,11 +14,11 @@ import { prepareVideoStorage } from "../../src/media/video-storage";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { TorrentNotFoundError, type TorrentClient } from "../../src/media/torrent-client";
 import { processStewardshipCollection } from "../../src/media/torrent-stewardship-worker";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 
 async function fixture(mode: "optimistic" | "verified" | "clone" = "optimistic") {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "optimistic-monitor-")));
-  const app = path.join(root, "app.sqlite"), journal = path.join(root, "execution.sqlite");
+  const app = path.join(root, "app.sqlite");
   let db = new Database(app); runMigrations(db); let repo = new BooksRepo(db);
   const settings = repo.ensureSettings(); settings.movies.managedRoot = root; repo.updateSettings(settings);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "monitor", username: "monitor", isAdmin: true });
@@ -51,7 +52,7 @@ async function fixture(mode: "optimistic" | "verified" | "clone" = "optimistic")
   }
   const location = { rootId: "movies", relativePath: path.relative(path.join(root, "downloads"), await fs.realpath(layout.dataPath)) };
   const command = crossSeedCommandSchema.parse({ operationId: randomUUID(), scope: { media: "movie", targetId: request.targetId }, releaseId: 1 });
-  const job = repo.createJob({ type: "torrent_reuse", status: "succeeded", payload: { operationId: command.operationId } });
+  const job = seedJob(repo, { type: "torrent_reuse", status: "succeeded", payload: { operationId: command.operationId } });
   const ref = { clientId, nativeId: hash };
   const receipt = { command, commandHash: crossSeedCommandHash(command), jobId: job.id, createdAt: new Date().toISOString() };
   repo.setJsonState(crossSeedStateKey(command.operationId), receipt);
@@ -74,10 +75,10 @@ async function fixture(mode: "optimistic" | "verified" | "clone" = "optimistic")
     resume: async () => { throw new Error("Monitor must not resume"); },
     removeRecord: async () => { removals++; removed = true; if (lostAck) { lostAck = false; throw new Error("Lost remove acknowledgement"); } }
   };
-  let runtime: Awaited<ReturnType<typeof createJobExecutionRuntime>> | undefined;
+  let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
   let inFlightJobId = 0;
   const collect = async () => {
-    runtime ??= await createJobExecutionRuntime({ repo, getSettings: () => repo.getSettings(), onLog() {} }, journal, {
+    runtime ??= await testWorker({ repo, getSettings: () => repo.getSettings(), onLog() {} }, {
       processJob: async (ctx, input) => {
         if (input.id === inFlightJobId) { await ctx.execution!.sleep("unfinished-source-job", 600_000); return "done"; }
         return processStewardshipCollection(ctx, input, { connection: null, retirement: { daemon: null }, optimistic: { client: () => client } });
@@ -94,7 +95,7 @@ async function fixture(mode: "optimistic" | "verified" | "clone" = "optimistic")
     get repo() { return repo; }, get db() { return db; }, counts: () => ({ removals, stops }),
     tracker: () => { tracker = true; }, loseAck: () => { lostAck = true; },
     inFlight: () => {
-      inFlightJobId = repo.createJob({ type: "torrent_reuse", payload: { operationId: command.operationId } }).id;
+      inFlightJobId = repo.createJob({ type: "torrent_reuse", nextRunAt: new Date(Date.now()+3600000).toISOString(), payload: { operationId: command.operationId } }).id;
       repo.setJsonState(crossSeedStateKey(command.operationId), { ...repo.crossSeed.receipt(command.operationId)!, jobId: inFlightJobId });
     },
     restart: async () => { await runtime?.stop(); runtime = undefined; db.close(); db = new Database(app); repo = new BooksRepo(db); },

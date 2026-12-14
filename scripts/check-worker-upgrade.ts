@@ -1,18 +1,17 @@
 import { $ } from "bun";
-import { copyFile, mkdtemp, rm, symlink } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-// Fixed baseline, not HEAD~1: a multi-commit rollout must still read pre-rollout jobs.
-const revision = "bbd1eaef64e3a1275664ae0ad16ab0123423195e";
+// Last dual worker, running its native operations path. Its dependencies and
+// workspace packages must never resolve through the current checkout.
+const revision = "dfd14bdbd7e486788e44cfa388a1b2f9767aa8fe";
 const previous = await mkdtemp(path.join(os.tmpdir(), "podible-previous-"));
 try {
-  await $`git archive ${revision} src test/fixtures package.json tsconfig.json | tar -x -C ${previous}`;
-  await symlink(path.resolve("node_modules"), path.join(previous, "node_modules"), "dir");
-  // The fault injector is test instrumentation, not part of the old application.
-  const injector = "test/fixtures/movie-upgrade-process.ts";
-  await copyFile(injector, path.join(previous, injector));
-  await $`PODIBLE_PREVIOUS_WORKER=${previous} bun test test/integration/movie-upgrade-acceptance.test.ts -t "authenticated upgrade survives"`;
+  await $`git archive ${revision} src packages test/fixtures patches package.json bun.lock tsconfig.json | tar -x -C ${previous}`;
+  await $`bun install --frozen-lockfile --ignore-scripts`.cwd(previous);
+  await $`PODIBLE_PREVIOUS_WORKER=${previous} bun test test/integration/movie-upgrade-acceptance.test.ts -t "SQLite RPC upgrade"`;
+  await $`PODIBLE_ROLLBACK_WORKER=${previous} bun test test/integration/movie-upgrade-acceptance.test.ts -t "SQLite RPC upgrade"`;
 } finally {
   await rm(previous, { recursive: true, force: true });
 }

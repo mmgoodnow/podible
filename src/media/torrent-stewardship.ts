@@ -1,3 +1,4 @@
+import { seedObligation } from "@podible/engine/retirement";
 import { captureReuseRoot, publishedReuseLayoutCapabilities } from "./reuse-layout";
 import { constants } from "node:fs";
 import { promises as fs } from "node:fs";
@@ -203,7 +204,7 @@ function observation(target: Binding, row: z.infer<typeof torrentSchema>, now: n
           : tracker.trackerState === "healthy" ? "Current non-backup tracker announcements succeeded." : "Tracker telemetry is unavailable, stale, timed out, or incomplete; no tracker failure is inferred."),
     ...tracker, state, complete: row.leftUntilDone === 0, bytesRemaining: row.leftUntilDone, actualSeedSeconds,
     daemonError: (["none", "tracker-warning", "tracker-error", "storage-error"] as const)[row.error]!,
-    seedCounterRegressed: regressed, seedProtection: actualSeedSeconds === null ? "unknown" : actualSeedSeconds >= MINIMUM_SEED_SECONDS ? "minimum-met" : "protected",
+    seedCounterRegressed: regressed, seedProtection: seedObligation(actualSeedSeconds),
     remainingSeedSeconds: actualSeedSeconds === null ? null : Math.max(0, MINIMUM_SEED_SECONDS - actualSeedSeconds),
     consistentUnregisteredAnnouncements: streak, repeatedUnregistered: streak >= 3,
   };

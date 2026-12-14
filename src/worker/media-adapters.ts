@@ -39,7 +39,11 @@ export function isMediaJob(type: JobType): type is MediaJob {
 
 // Resumable jobs own their checkpoints. Feed and import handlers above
 // run as single steps; the dispatcher supplies their standard retry policy.
-export function mediaOperations(ctx: WorkerContext, afterBatch?: Parameters<typeof advanceTv>[3]) {
+type AcquisitionContext = Parameters<typeof advanceMovie>[0] & Parameters<typeof advanceTv>[0] &
+  Parameters<typeof advanceBook>[0] & Parameters<typeof advanceBookDownload>[0] &
+  Pick<WorkerContext, "movieServices" | "tvServices">;
+
+export function mediaOperations(ctx: AcquisitionContext, afterBatch?: Parameters<typeof advanceTv>[3]) {
   return {
     [formatJobs.movie.acquire]: claim => advanceMovie(ctx, claim, ctx.movieServices),
     [formatJobs.tv.acquire]: claim => advanceTv(ctx, claim, ctx.tvServices, afterBatch),

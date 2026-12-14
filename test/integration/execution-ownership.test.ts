@@ -6,7 +6,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { defaultSettings } from "../../src/settings";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import { notifyJobFailure } from "../../src/worker/failure";
 
 test("job handoffs and manifestations have stable retry identities", () => {
@@ -28,20 +28,20 @@ test("superseded execution cannot publish or complete after cancellation", () =>
   const repo = new BooksRepo(db);
   const book = repo.catalog.createBook({ title: "Acceptance", author: "Test" });
   const job = repo.createJob({ type: "acquire", bookId: book.id });
-  repo.attachJobExecution(job.id, "run");
-  expect(repo.ownJobExecution(job.id, "run", "old")).toBe(true);
+  const first = repo.getJobExecution(job.id)!;
   const fenced = repo.forExecution(() => {
-    if (repo.getJobExecution(job.id)?.owner_token !== "old" || repo.getJob(job.id)?.status === "cancelled") {
+    if (repo.getJobExecution(job.id)?.run_id !== first.run_id || repo.getJobStatus(job.id) === "cancelled") {
       throw new Error("Execution lost ownership");
     }
   });
-  expect(repo.ownJobExecution(job.id, "run", "new")).toBe(true);
+  repo.markJobCancelled(job.id);
+  repo.retryJob(job.id);
   expect(() => fenced.assets.addManifestation({ bookId: book.id, kind: "audio" })).toThrow("lost ownership");
   expect(() => fenced.createJob({ type: "import" })).toThrow("lost ownership");
   expect(repo.assets.listManifestationsByBook(book.id)).toHaveLength(0);
   repo.markJobCancelled(job.id);
-  expect(repo.isJobCancellationRequested(job.id)).toBe(true);
-  expect(repo.ownJobExecution(job.id, "run", "third")).toBe(false);
+  expect(repo.getJobStatus(job.id) === "cancelled").toBe(true);
+  expect(repo.operations.get(first.run_id)?.status).toBe("cancelled");
   db.close();
 });
 
@@ -65,10 +65,7 @@ test("durable import respects the filesystem-refresh lane", async () => {
   });
   const job = repo.createJob({ type: "import", bookId: book.id, releaseId: release.id, payload: { basePath: source } });
   const activeLocks = new Set(["*"]);
-  const runtime = await createJobExecutionRuntime(
-    { repo, getSettings: () => repo.getSettings(), activeLocks, onLog: () => {} },
-    path.join(root, "execution.sqlite")
-  );
+  const runtime = await testWorker({ repo, getSettings: () => repo.getSettings(), activeLocks, onLog: () => {} });
   try {
     await runtime.reconcile();
     await Bun.sleep(100);
@@ -91,20 +88,18 @@ test("failure notifications cannot mutate authoritative execution status or atte
   const db = new Database(":memory:");
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const job = repo.createJob({ type: "acquire", payload: {}, maxAttempts: 1 });
+  const job = repo.createJob({ type: "metadata_hydration", payload: {}, maxAttempts: 1 });
   const ctx = { repo, getSettings: () => defaultSettings(), onLog: () => {} };
-  const runtime = await createJobExecutionRuntime(ctx, ":memory:", {
+  const runtime = await testWorker(ctx, {
     processJob: async (ctx) => {
-      await ctx.execution!.run("fails", () => {
-        throw new Error("original failure");
-      });
-      return "done";
+      throw new Error("original failure");
     }
   });
   try {
     await runtime.reconcile();
     const id = repo.getJobExecution(job.id)!.run_id;
-    await runtime.engine.waitForRun(id);
+    await runtime.stop();
+    expect(repo.operations.get(id)?.status).toBe("failed");
     const original = repo.getJob(job.id);
     await notifyJobFailure(ctx, job, new Error("old failure"));
     await notifyJobFailure(ctx, job, new Error("duplicate failure"));

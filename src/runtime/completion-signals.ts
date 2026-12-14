@@ -1,49 +1,4 @@
-import { legacyAdmissions } from "../worker/job-journal";
 import { mkdirSync, readdirSync, unlinkSync, watch, type FSWatcher } from "node:fs";
-import type { Database } from "bun:sqlite";
-
-export const completionEvent = "podible-completion";
-
-/** Subscriptions live beside the workflow journal, not in worker memory. */
-export class CompletionSignals {
-  private tail = Promise.resolve();
-  constructor(private db: Database, private send: (runId: string, slot: string) => Promise<unknown>) {
-    db.exec(`CREATE TABLE IF NOT EXISTS podible_completion_waits (
-      run_id TEXT NOT NULL, slot TEXT NOT NULL, source TEXT NOT NULL,
-      PRIMARY KEY (run_id, slot)
-    );
-    CREATE INDEX IF NOT EXISTS podible_completion_waits_source ON podible_completion_waits(source);`);
-  }
-  arm(runId: string, slot: string, source: string) {
-    this.db.run("INSERT OR IGNORE INTO podible_completion_waits VALUES (?, ?, ?)", [runId, slot, source]);
-  }
-  clear(runId: string, slot?: string) {
-    if (slot === undefined) this.db.run("DELETE FROM podible_completion_waits WHERE run_id = ?", [runId]);
-    else this.db.run("DELETE FROM podible_completion_waits WHERE run_id = ? AND slot = ?", [runId, slot]);
-  }
-  // Before shared, timed admission waits, siblings could consume each other's
-  // wakes. Drain those unbounded waits once, before the engine starts claiming.
-  async wakeLegacyAdmissions() {
-    const parked = legacyAdmissions(this.db);
-    for (const row of parked) await this.send(row.run_id, row.slot);
-  }
-  signal(source: string, prefix = false) {
-    const dispatch = this.tail.then(async () => {
-      const pending = this.db.query<{ run_id: string; slot: string }, [string]>(
-        prefix ? "SELECT run_id, slot FROM podible_completion_waits WHERE source GLOB ?" :
-          "SELECT run_id, slot FROM podible_completion_waits WHERE source = ?"
-      ).all(prefix ? source + "*" : source);
-      for (const row of pending) {
-        await this.send(row.run_id, row.slot);
-        // A crash between send and clear can duplicate a wake, never lose it.
-        this.clear(row.run_id, row.slot);
-      }
-    });
-    this.tail = dispatch.catch(() => {});
-    return dispatch;
-  }
-  drained() { return this.tail; }
-}
 
 const torrentEvent = /^([0-9a-f]{40}|[0-9a-f]{64})\.[A-Za-z0-9]+\.done$/;
 

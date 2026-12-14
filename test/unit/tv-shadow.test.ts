@@ -15,7 +15,7 @@ import type { RpcContext } from "../../src/rpc/shared";
 import type { WorkerContext } from "../../src/worker/context";
 import type { SonarrObservation } from "../../src/tv/sonarr";
 import type { TvDecider } from "../../src/tv/agents";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
@@ -59,7 +59,7 @@ async function setup(names = ["episode.mkv"]) {
     },
   };
   const ctx = { repo, getSettings: () => settings, tvShadowServices: services, onLog() {} } satisfies WorkerContext & { tvShadowServices: TVShadowServices };
-  const runtime = await createJobExecutionRuntime(ctx, path.join(root, "execution.sqlite"));
+  const runtime = await testWorker(ctx);
   cleanups.push(async () => { await runtime.stop(); db.close(); await fs.rm(root, { recursive: true, force: true }); });
   const latest = () => repo.tvShadow.list()[0]!;
   const evaluate = async () => { const row = latest(); await evaluateTvShadow(ctx, repo.getJob(row.jobId!)!); return repo.tvShadow.get(row.id)!; };
@@ -107,7 +107,7 @@ describe("TV immutable audit capture", () => {
     expect(f.repo.movies.targets()).toEqual([]);
     expect(f.db.query("SELECT COUNT(*) AS n FROM tv_acquisition_downloads").get()).toEqual({ n: 0 });
     expect(f.db.query("SELECT COUNT(*) AS n FROM media_torrents").get()).toEqual({ n: 0 });
-    expect(f.db.query("SELECT COUNT(*) AS n FROM job_commands WHERE job_id=? AND kind='enqueue'").get(captured.jobId!)).toEqual({ n: 1 });
+    expect(f.db.query("SELECT COUNT(*) AS n FROM job_executions WHERE job_id=?").get(captured.jobId!)).toEqual({ n: 1 });
     expect(f.repo.getJob(captured.jobId!)?.status).toBe("queued");
   });
 
@@ -182,7 +182,7 @@ describe("TV immutable audit capture", () => {
       ? "CREATE TRIGGER fail_tv_job BEFORE INSERT ON jobs WHEN NEW.type='tv_shadow_evaluate' BEGIN SELECT RAISE(ABORT,'injected job failure'); END"
       : "CREATE TRIGGER fail_tv_attach BEFORE UPDATE OF job_id ON tv_shadow_cases BEGIN SELECT RAISE(ABORT,'injected attachment failure'); END");
     await expect(syncTvShadow(f.ctx)).rejects.toThrow("injected");
-    for (const table of ["tv_entries", "tv_episodes", "tv_shadow_cases", "jobs", "job_commands"])
+    for (const table of ["tv_entries", "tv_episodes", "tv_shadow_cases", "jobs", "job_executions"])
       expect(f.db.query(`SELECT COUNT(*) AS n FROM ${table}`).get()).toEqual({ n: 0 });
   });
 

@@ -19,7 +19,7 @@ function setup() {
   runMigrations(db);
   finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db);
-  repo.bindJobJournalReader({ read: () => new Map() });
+
   const users = [1, 2].map((n) =>
     repo.identity.upsertUser({
       provider: "plex",
@@ -64,7 +64,7 @@ test("movie requests share compatible targets, retain user ownership and enqueue
     expect(a.shared).toBe(false);
     expect(b.shared).toBe(true);
     expect(calls).toBe(1);
-    expect(repo.listJobCommands()).toHaveLength(1);
+    expect(repo.pendingJobs()).toHaveLength(1);
     expect(db.query("SELECT COUNT(*) AS n FROM books").get()).toEqual({ n: 0 });
   } finally {
     db.close();

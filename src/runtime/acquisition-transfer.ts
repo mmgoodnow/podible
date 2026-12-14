@@ -17,7 +17,7 @@ export async function readTransfer(repo: BooksRepo, scope: Scope, transmission?:
     const request = repo.movies.requestById(scope.id);
     if (!request || request.withdrawn_at !== null) return null;
     const acquisition = repo.movies.latestAcquisition(request.target_id);
-    if (!acquisition || acquisition.finished_at || acquisition.job_id === null || repo.isJobCancellationRequested(acquisition.job_id) ||
+    if (!acquisition || acquisition.finished_at || acquisition.job_id === null ||
         !["queued", "running"].includes(repo.getJobStatus(acquisition.job_id) ?? "")) return null;
     if (repo.movies.latestTransferStage(request.target_id, acquisition.id) !== "downloading") return null;
     const bindings = repo.movies.downloads(request.target_id, acquisition.id).filter(row => row.ownership_tag === "Podible Movies");
@@ -28,8 +28,7 @@ export async function readTransfer(repo: BooksRepo, scope: Scope, transmission?:
   } else {
     const active = repo.tv.showDownloadingAcquisitions(scope.id);
     const statuses = repo.getJobStatuses(active.map(a => a.job_id));
-    const ids = active.filter(a => ["queued", "running"].includes(statuses.get(a.job_id) ?? "") &&
-      !repo.isJobCancellationRequested(a.job_id)).map(a => a.id);
+    const ids = active.filter(a => ["queued", "running"].includes(statuses.get(a.job_id) ?? "")).map(a => a.id);
     sources = ids.length ? repo.tv.downloadBindings(ids)
       .map(row => ({ media: "tv", binding: { ...row, id: row.torrentId } })) : [];
   }

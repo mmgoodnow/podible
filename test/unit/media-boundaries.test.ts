@@ -3,13 +3,13 @@ import path from "node:path";
 
 const src = path.resolve(import.meta.dir, "../../src");
 
-test("only the journal adapter knows Reflow storage tables", async () => {
+test("application code cannot read replay tables", async () => {
   const readers = [];
   for await (const file of new Bun.Glob("**/*.ts").scan(src)) {
     const source = await Bun.file(path.join(src, file)).text();
     if (/\bworkflow_(runs|steps|events|signals)\b/.test(source)) readers.push(file);
   }
-  expect(readers).toEqual(["worker/job-journal.ts"]);
+  expect(readers).toEqual([]);
 });
 
 test("engine decisions do not import format workflows or application storage", async () => {
@@ -17,7 +17,7 @@ test("engine decisions do not import format workflows or application storage", a
     "transfer-controls", "transfer-manager", "file-inventory", "publication"];
   for (const file of [
     ...units.map(unit => "media/" + unit + ".ts"),
-    ...["acquisition", "item", "activation", "rules", "retention"].map(unit => "../packages/engine/" + unit + ".ts"),
+    ...["acquisition", "item", "activation", "rules", "retention", "retirement"].map(unit => "../packages/engine/" + unit + ".ts"),
   ]) {
     const source = await Bun.file(path.join(src, file)).text();
     const dependencies = [...source.matchAll(/(?:from\s+|import\s*\(\s*|import\s+)["']([^"']+)["']/g)]
@@ -70,5 +70,16 @@ test("only execution adapters import Reflow", async () => {
     if (/(?:from\s+|import\s*\(\s*|require\s*\(\s*|import\s+)["']reflow-ts(?:\/|["'])/.test(source))
       adapters.push(file);
   }
-  expect(adapters.sort()).toEqual(["runtime/execution-control.ts", "worker/execution.ts", "worker/job-journal.ts"]);
+  expect(adapters.sort()).toEqual([]);
+});
+
+test("the shipped worker has no replay dependency and media code cannot browse administrative tables", async () => {
+  const manifest = await Bun.file(path.join(src, "../package.json")).json();
+  expect(Object.keys(manifest.dependencies)).not.toContain("reflow-ts");
+  for (const name of new Bun.Glob("**/*.ts").scanSync(src)) {
+    const source = await Bun.file(path.join(src, name)).text();
+    expect(source).not.toMatch(/reflow-ts|\bwipeDatabase\s*\(/);
+    if (/^(?:worker|library|movies|tv|media)\//.test(name))
+      expect(source).not.toMatch(/\.readAdminTable\(|\.admin\.readTable/);
+  }
 });

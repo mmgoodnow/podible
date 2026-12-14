@@ -1,3 +1,4 @@
+import { seedObligation } from "@podible/engine/retirement";
 import type { CrossSeedScope } from "./cross-seed-state";
 import type { ReuseFileIdentity } from "./reuse-plan";
 import type { TorrentRef } from "./torrent-client";
@@ -262,8 +263,8 @@ export function planSeedConsolidation(input: SeedConsolidationInput): SeedConsol
     if (registration.objectIds.some(id => objects.get(id)?.activeWriter !== false)) blockers.push("object-writer-active-or-unknown");
     if (registration.coverage.some(unit => !unit.verified)) blockers.push("coverage-unverified");
     if (pack || !unregistered(registration)) {
-      if (registration.seedCounterRegressed !== false || registration.actualSeedSeconds === null) blockers.push("seed-time-unknown");
-      else if (registration.actualSeedSeconds < MINIMUM_SEED_SECONDS) blockers.push("minimum-seeding-obligation");
+      if (registration.seedCounterRegressed !== false || seedObligation(registration.actualSeedSeconds) === "unknown") blockers.push("seed-time-unknown");
+      else if (seedObligation(registration.actualSeedSeconds) === "protected") blockers.push("minimum-seeding-obligation");
     }
     return blockers;
   };

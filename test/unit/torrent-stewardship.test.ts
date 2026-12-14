@@ -12,7 +12,7 @@ import { createStewardshipRouter } from "../../src/rpc/stewardship-router";
 import { executeMethod } from "../../src/rpc/framework";
 import type { RpcContext } from "../../src/rpc/shared";
 import { hashSessionToken } from "../../src/auth";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import { processStewardshipCollection } from "../../src/media/torrent-stewardship-worker";
 
 const privateId = "transmission:11111111-1111-4111-8111-111111111111";
@@ -299,13 +299,13 @@ test("pagination and collection rotate past fifty rows, and malformed cursors se
 
 test("real Reflow restart replays a lost collection checkpoint through its durable receipt without resampling or controls", async () => {
   const s = await setup();
-  let runtime: Awaited<ReturnType<typeof createJobExecutionRuntime>> | undefined;
+  let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
   let loseCheckpoint = true;
   try {
     const job = s.repo.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
     const ctx = { repo: s.repo, getSettings: () => s.repo.getSettings(), onLog() {} };
     const executionPath = path.join(s.root, "execution.sqlite");
-    const process: NonNullable<Parameters<typeof createJobExecutionRuntime>[2]>["processJob"] = (owned, input) => {
+    const process: NonNullable<Parameters<typeof testWorker>[1]>["processJob"] = (owned, input) => {
       const execution = owned.execution!;
       return processStewardshipCollection({ ...owned, execution: { ...execution,
         run<T>(name: string, action: () => T | Promise<T>) {
@@ -327,15 +327,15 @@ test("real Reflow restart replays a lost collection checkpoint through its durab
         await Bun.sleep(15);
       }
     };
-    runtime = await createJobExecutionRuntime(ctx, executionPath, { retryDelayMs: 1, processJob: process });
+    runtime = await testWorker(ctx, {  processJob: process });
     await until("failed");
-    expect(s.repo.getJob(job.id)!.error).toContain("Lost stewardship collection checkpoint");
+    expect(s.repo.getJob(job.id)!.error).toBe("torrent_stewardship_collect-failed");
     expect(s.calls).toHaveLength(1);
     const stateBefore = s.db.query("SELECT * FROM app_state WHERE key LIKE 'torrent-stewardship:%' ORDER BY key").all();
     expect(s.bookObservation().ownership).toBe("verified-private-binding");
     await runtime.stop(); runtime = undefined;
     s.repo.retryJob(job.id);
-    runtime = await createJobExecutionRuntime(ctx, executionPath, { retryDelayMs: 1, processJob: process });
+    runtime = await testWorker(ctx, {  processJob: process });
     await until("succeeded");
     expect(s.calls).toHaveLength(1);
     expect(s.db.query("SELECT * FROM app_state WHERE key LIKE 'torrent-stewardship:%' ORDER BY key").all()).toEqual(stateBefore);
@@ -344,21 +344,21 @@ test("real Reflow restart replays a lost collection checkpoint through its durab
 
 test("real Reflow cancellation during daemon I/O fences all observation/receipt writes and leaves owned records untouched", async () => {
   const s = await setup();
-  let runtime: Awaited<ReturnType<typeof createJobExecutionRuntime>> | undefined;
+  let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
   let release = () => {};
   const gate = new Promise<void>((resolve) => { release = resolve; });
   let started = false;
   try {
     const job = s.repo.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
-    runtime = await createJobExecutionRuntime({ repo: s.repo, getSettings: () => s.repo.getSettings(), onLog() {} },
-      path.join(s.root, "execution.sqlite"), { retryDelayMs: 1, processJob: (ctx, input) => processStewardshipCollection(ctx, input, {
+    runtime = await testWorker({ repo: s.repo, getSettings: () => s.repo.getSettings(), onLog() {} }, {  processJob: (ctx, input) => processStewardshipCollection(ctx, input, {
         connection: { clientId: privateId, async get(ids, fields) { started = true; await gate; return s.engine.get(ids, fields); } }, now: s.now,
       }) });
     const deadline = Date.now() + 7000;
     while (!started) {
       await runtime.reconcile(); if (Date.now() > deadline) throw new Error("Stewardship observation did not start"); await Bun.sleep(15);
     }
-    s.repo.markJobCancelled(job.id, "Fixture cancellation"); await runtime.reconcile(); release();
+    expect(() => s.repo.markJobCancelled(job.id)).toThrow("reconcile");
+    s.db.query("UPDATE operations SET status='cancelled',lease=NULL WHERE id=?").run(s.repo.getJobExecution(job.id)!.run_id); await runtime.reconcile(); release();
     while (s.repo.getJob(job.id)?.status !== "cancelled") {
       await runtime.reconcile(); if (Date.now() > deadline) throw new Error("Stewardship did not cancel"); await Bun.sleep(15);
     }

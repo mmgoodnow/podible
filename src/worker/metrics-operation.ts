@@ -2,13 +2,12 @@ import { metricsId } from "../db/operations";
 import { LostLease } from "../runtime/lease";
 import { collectTransferMetrics } from "../media/transfer-metrics-collect";
 import { TRANSFER_METRICS_INTERVAL_MS } from "../media/transfer-metrics-types";
-import { jobPolicy } from "../job-types";
+import { metricsWork } from "../db/operation-jobs";
 import { lockSetsConflict, metricsLane } from "./locks";
 import type { WorkerContext } from "./context";
 
 const kind = "torrent_metrics_collect";
-const policy = jobPolicy[kind];
-const leaseMs = 90_000;
+const { leaseMs } = metricsWork;
 export { metricsId };
 type Context = Pick<WorkerContext, "repo" | "transferMetricsAdapters" | "activeLocks" | "shouldStop">;
 
@@ -25,7 +24,7 @@ export async function observeTransfers(ctx: Context) {
     if (legacy && ["queued", "running"].includes(legacy.status)) return false;
     ops.enqueue(metricsId, kind, "observe", { v: 1 });
   } else if (prior.due_ms > Date.now()) return false;
-  const claim = ops.claim(kind, { id: metricsId, leaseMs, concurrency: policy.concurrency });
+  const claim = ops.claimIndependent(metricsWork, metricsId);
   if (!claim) return false;
   locks.add(metricsLane);
   const started = Date.now();

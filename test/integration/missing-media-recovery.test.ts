@@ -8,10 +8,10 @@ import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { RecoveryService } from "../../src/media/recovery";
 import { queueMovieAcquisition, movieRequestView } from "../../src/movies/service";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 
-for (const loseSeed of [false, true]) test(`real Reflow restores a lost selected movie at equal quality; seed loss=${loseSeed}`, async () => {
+for (const loseSeed of [false, true]) test(`SQLite restores a lost selected movie at equal quality; seed loss=${loseSeed}`, async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "missing-movie-")));
   const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
@@ -20,8 +20,7 @@ for (const loseSeed of [false, true]) test(`real Reflow restores a lost selected
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "loss", username: "loss", isAdmin: true });
   const requested = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
   const fixture = createFixtureMovieServices(root); fixture.addOffer("only-release", 1280);
-  const runtime = await createJobExecutionRuntime({ repo, getSettings: () => repo.getSettings(), movieServices: fixture.services, onLog() {} },
-    path.join(root, "execution.sqlite"), { retryDelayMs: 1 });
+  const runtime = await testWorker({ repo, getSettings: () => repo.getSettings(), movieServices: fixture.services, onLog() {} });
   const until = async (check: () => boolean) => {
     const deadline = Date.now() + 10000;
     while (!check()) { await runtime.reconcile(); if (Date.now() > deadline) throw new Error("Recovery runtime timed out"); await Bun.sleep(15); }

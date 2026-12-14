@@ -13,7 +13,7 @@ import type { TvCatalogEntry } from "./types";
 import type { BooksRepo } from "../repo";
 import { configuredTvCatalog, canonicalTvSeasons, TvCatalogError, type TvCatalog } from "./catalog";
 import { nativeTvRequestScope, refreshNativeTvRequests } from "./service";
-import { EpisodeMappingError, mapRequestedEpisodes, type EpisodeMappingResearch } from "./episode-crosswalk";
+import { EpisodeMappingError, episodeMappingDecisionSchema, mapRequestedEpisodes, type EpisodeMappingResearch } from "./episode-crosswalk";
 import { createEpisodeMappingResearch } from "./episode-mapping-agent";
 
 export const tvSyncPayloadSchema = z.object({
@@ -237,7 +237,9 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
         const mapped = await mapRequestedEpisodes({
           entry: catalog, tmdbId: request.media.tmdbId, seasons: [...seasons], metadata, previous,
           research: async input => {
-            const fingerprint = createHash("sha256").update(JSON.stringify(input)).digest("hex");
+            const fingerprint = createHash("sha256").update(JSON.stringify([configuration, instance, request.id, input])).digest("hex");
+            const saved = ctx.syncReceipts?.research(fingerprint);
+            if (saved !== undefined) return episodeMappingDecisionSchema.array().parse(saved);
             const outcome = await durableStep(ctx, `tv-seerr:episode-research:${request.id}:${fingerprint}`, async () => {
               workerLog(ctx, `[tv-episode-mapping] request=${request.id} researching ${input.sources.length} episodes (${fingerprint.slice(0, 8)})`);
               try {
@@ -251,6 +253,8 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
               }
             });
             if (!outcome.decisions) throw new EpisodeMappingError(outcome.error);
+            active();
+            ctx.syncReceipts?.recordResearch(fingerprint, episodeMappingDecisionSchema.array().parse(outcome.decisions));
             return outcome.decisions;
           },
         });

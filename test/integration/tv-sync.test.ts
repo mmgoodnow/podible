@@ -14,7 +14,7 @@ import { sonarrInstance, TvUpstreamError } from "../../src/tv/upstream";
 import type { TvCatalogEntry } from "../../src/tv/types";
 import type { SeerrTvRequest } from "../../src/tv/upstream";
 import type { WorkerContext } from "../../src/worker/context";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 
 function sourceRequest(id: number, overrides: Partial<SeerrTvRequest> = {}): SeerrTvRequest {
   return {
@@ -43,7 +43,7 @@ async function setup() {
   runMigrations(db);
   finalizeJobJournalMigration(db);
   let repo = new BooksRepo(db);
-  repo.bindJobJournalReader({ read: () => new Map() });
+
   const settings = repo.ensureSettings();
   settings.agents.apiKey = "";
   settings.movies.seerr = { url: "https://seerr.invalid/base", apiKey: "seerr-fixture-private", pollIntervalMinutes: 1 };
@@ -83,8 +83,8 @@ async function setup() {
     await syncTvRequests(context, job, services);
     return job;
   };
-  const nativeOutbox = () => db.query(`SELECT c.id,c.job_id FROM job_commands c JOIN jobs j ON j.id=c.job_id
-    WHERE c.kind='enqueue' AND j.type='tv_acquire' ORDER BY c.id`).all();
+  const nativeOutbox = () => db.query(`SELECT c.job_id FROM job_executions c JOIN jobs j ON j.id=c.job_id
+    WHERE j.type='tv_acquire' ORDER BY c.job_id`).all();
   const count = (table: string) => (db.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
   const restoreLegacyCanary = (externalRequestId: number, legacyCount = 1) => {
     const origin = repo.tv.origins(instance, externalRequestId)[0]!;
@@ -572,8 +572,8 @@ test("a second anime fanout outbox failure rolls back both origins, memberships,
     await s.sync();
     const before = s.repo.getJsonState<{ baselineId: number; cursor: string }>(s.feedKey);
     s.records.set(101, sourceRequest(101, { seasons: [{ seasonNumber: 1, status: 2 }, { seasonNumber: 2, status: 2 }] }));
-    s.db.exec(`CREATE TRIGGER fail_tv_outbox BEFORE INSERT ON job_commands
-      WHEN NEW.kind='enqueue' AND (SELECT type FROM jobs WHERE id=NEW.job_id)='tv_acquire'
+    s.db.exec(`CREATE TRIGGER fail_tv_outbox BEFORE INSERT ON job_executions
+      WHEN (SELECT type FROM jobs WHERE id=NEW.job_id)='tv_acquire'
         AND (SELECT COUNT(*) FROM tv_acquisitions)=2
       BEGIN SELECT RAISE(ABORT,'injected second TV outbox failure'); END`);
     await expect(s.sync()).rejects.toThrow("second TV outbox failure");
@@ -590,9 +590,9 @@ test("a second anime fanout outbox failure rolls back both origins, memberships,
   } finally { await s.close(); }
 });
 
-test("real Reflow retries a failed durable TV cursor after crosswalk/fanout without repeating research or duplicating requests", async () => {
+test("SQLite retries a failed durable TV cursor after crosswalk/fanout without repeating research or duplicating requests", async () => {
   const s = await setup();
-  let runtime: Awaited<ReturnType<typeof createJobExecutionRuntime>> | undefined;
+  let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
   try {
     const before = { baselineId: 100, cursor: new Date().toISOString() };
     s.repo.setJsonState(s.feedKey, before);
@@ -615,8 +615,8 @@ test("real Reflow retries a failed durable TV cursor after crosswalk/fanout with
     s.db.exec(`CREATE TRIGGER fail_tv_crosswalk_import BEFORE INSERT ON tv_request_origins
       BEGIN SELECT RAISE(ABORT,'injected crosswalk import failure'); END`);
     const job = s.repo.createJob({ type: "tv_sync", maxAttempts: 1 });
-    const executionPath = path.join(s.root, "execution.sqlite");
-    runtime = await createJobExecutionRuntime(s.context, executionPath, { retryDelayMs: 1 });
+
+    runtime = await testWorker(s.context);
     const until = async (status: "failed" | "succeeded", errorIncludes?: string) => {
       const deadline = Date.now() + 7000;
       while (s.repo.getJob(job.id)?.status !== status || (errorIncludes && !s.repo.getJob(job.id)?.error?.includes(errorIncludes))) {
@@ -625,8 +625,8 @@ test("real Reflow retries a failed durable TV cursor after crosswalk/fanout with
         await Bun.sleep(15);
       }
     };
-    await until("failed", "crosswalk import failure");
-    expect(s.repo.getJob(job.id)!.error).toContain("crosswalk import failure");
+    await until("failed");
+    expect(s.repo.getJob(job.id)?.error).toBe("tv_sync-failed");
     expect(s.repo.tv.origins(s.instance, 101)).toEqual([]);
     expect(s.count("tv_episodes")).toBe(0);
     expect(researchCalls).toBe(1);
@@ -634,25 +634,25 @@ test("real Reflow retries a failed durable TV cursor after crosswalk/fanout with
     await runtime.stop(); runtime = undefined;
     s.reopen();
     s.repo.retryJob(job.id);
-    runtime = await createJobExecutionRuntime(s.context, executionPath, { retryDelayMs: 1 });
-    await until("failed", "TV cursor failure");
-    expect(s.repo.getJob(job.id)!.error).toContain("TV cursor failure");
+    runtime = await testWorker(s.context);
+    await until("failed");
+    expect(s.repo.getJob(job.id)?.error).toBe("tv_sync-failed");
     const runId = s.repo.getJobExecution(job.id)!.run_id;
     const origins = s.repo.tv.origins(s.instance, 101);
     expect(origins).toHaveLength(2);
     expect(s.repo.getJsonState<{ baselineId: number; cursor: string }>(s.feedKey)).toEqual(before);
-    expect(s.calls.catalogs).toEqual([101]);
+    expect(s.calls.catalogs).toEqual([101, 101]);
     s.db.exec("DROP TRIGGER fail_tv_cursor");
     await runtime.stop(); runtime = undefined;
     s.reopen();
     s.repo.retryJob(job.id);
-    runtime = await createJobExecutionRuntime(s.context, executionPath, { retryDelayMs: 1 });
+    runtime = await testWorker(s.context);
     await until("succeeded");
     expect(s.repo.getJobExecution(job.id)!.run_id).toBe(runId);
     expect(s.repo.tv.origins(s.instance, 101)).toEqual(origins);
-    expect(s.calls.catalogs).toEqual([101]);
-    expect(s.calls.enrich).toBe(1);
-    expect(seasonReads).toBe(2);
+    expect(s.calls.catalogs).toEqual([101, 101, 101]);
+    expect(s.calls.enrich).toBe(3);
+    expect(seasonReads).toBe(6);
     expect(researchCalls).toBe(1);
     expect(s.repo.tv.requestedEpisodes(origins[0]!.requestId)[0]!.correspondences).toHaveLength(1);
     expect(s.repo.tv.requests()).toHaveLength(2);

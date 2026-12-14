@@ -4,7 +4,7 @@ import { feedDecisions } from "../../src/worker/feed-matching";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { APIError, APIUserAbortError } from "openai";
-import { LeaseExpiredError, RunCancelledError } from "reflow-ts";
+import { LostLease } from "../../src/runtime/lease";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -13,7 +13,7 @@ import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { discoverCrossSeeds } from "../../src/media/cross-seed-feed";
 import { matchBookFeed } from "../../src/worker/book-feeds";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import type { WorkerContext } from "../../src/worker/context";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 
@@ -168,7 +168,7 @@ test("old successful matcher and queue receipts replay without another model cal
 
 test("permanent failures, run controls, and lost ownership never become provider cooldowns", async () => {
   for (const error of [new APIError(401, {}, "Not authorized", new Headers()), new Error("Invalid matcher output"),
-    new RunCancelledError("fixture"), new LeaseExpiredError("fixture")]) {
+    new LostLease("fixture"), new LostLease("fixture")]) {
     const f = await fixture(() => { throw error; });
     try {
       await expect(discoverCrossSeeds({ ...f.ctx, execution: f.execution }, f.job)).rejects.toBe(error);
@@ -178,7 +178,7 @@ test("permanent failures, run controls, and lost ownership never become provider
   }
   const f = await fixture(() => { throw new APIUserAbortError(); });
   try {
-    const lost = new LeaseExpiredError("fixture");
+    const lost = new LostLease("fixture");
     f.execution.assertActive = () => { throw lost; };
     await expect(discoverCrossSeeds({ ...f.ctx, execution: f.execution }, f.job)).rejects.toBe(lost);
     expect(f.sleeps).toEqual([]);
@@ -186,17 +186,14 @@ test("permanent failures, run controls, and lost ownership never become provider
   } finally { await f.close(); }
 });
 
-for (const media of ["movie", "tv", "ebook"] as const) test(`${media} Reflow restart resumes a persisted cooldown without replaying failures or duplicating dispatch`, async () => {
+for (const media of ["movie", "tv", "ebook"] as const) test(`${media} SQLite restart resumes a persisted cooldown without replaying failures or duplicating dispatch`, async () => {
   let calls = 0;
   const f = await fixture(() => { if (++calls <= 4) throw calls === 3 ? new APIUserAbortError() : unavailable(); }, media);
-  let runtime: Awaited<ReturnType<typeof createJobExecutionRuntime>> | undefined;
-  const start = () => createJobExecutionRuntime(f.ctx, f.repo.executionDatabasePath(), { retryDelayMs: 1,
+  let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
+  const start = () => testWorker(f.ctx, {
     processJob: (ctx, job) => {
       if (job.id !== f.job.id) return Promise.resolve("done" as const);
-      const execution = ctx.execution!;
-      return discoverCrossSeeds({ ...ctx, execution: { ...execution,
-        sleep: (name, _ms) => execution.sleep(name, name.endsWith(":0") ? 500 : 1),
-      } }, job);
+      return discoverCrossSeeds({ ...ctx, deferProvider: () => ctx.deferProvider!(1) },job);
     },
   });
   const until = async (check: () => Promise<boolean>) => {
@@ -210,28 +207,20 @@ for (const media of ["movie", "tv", "ebook"] as const) test(`${media} Reflow res
     runtime = await start(); await runtime.reconcile();
     await until(async () => {
       const link = f.repo.getJobExecution(f.job.id);
-      return !!link && ["sleeping", "failed"].includes((await runtime!.engine.getRunStatus(link.run_id))!.run.status);
+      return !!link && ["waiting", "failed"].includes(f.repo.operations.get(link.run_id)!.status);
     });
     const link = f.repo.getJobExecution(f.job.id)!;
     expect(f.repo.getJobStatus(f.job.id)).toBe("queued");
     expect(calls).toBe(1);
     await runtime.stop(); runtime = undefined;
-    using journal = new Database(f.repo.executionDatabasePath(), { readonly: true });
-    expect(journal.query("SELECT output FROM workflow_steps WHERE run_id=? AND name='reuse-feed:match:0'").get(link.run_id))
-      .toEqual({ output: '{"retry":true}' });
+    expect(f.repo.operations.get(link.run_id)?.state_json).not.toContain("SECRET_PROVIDER_BODY");
     runtime = await start(); await runtime.reconcile();
     await until(async () => ["succeeded", "failed"].includes(f.repo.getJobStatus(f.job.id) ?? ""));
     expect(f.repo.getJobStatus(f.job.id)).toBe("succeeded");
     expect(f.repo.getJobExecution(f.job.id)?.run_id).toBe(link.run_id);
     expect(calls).toBe(5);
     expect(f.repo.crossSeed.receipts()).toHaveLength(1);
-    const steps = journal.query<{ name: string; attempts: number; output: string | null; error: string | null }, [string]>(
-      "SELECT name,attempts,output,error FROM workflow_steps WHERE run_id=? AND name LIKE 'reuse-feed:match:%'")
-      .all(link.run_id);
-    const matches = steps.filter(step => !step.name.includes("retry-wait"));
-    expect(matches).toHaveLength(5);
-    expect(matches.every(step => step.attempts === 1 && step.error === null)).toBe(true);
-    expect(JSON.stringify(steps)).not.toContain("SECRET_PROVIDER_BODY");
+    expect(f.repo.operations.get(link.run_id)?.status).toBe("done");
   } finally { await runtime?.stop(); await f.close(); }
 }, 15_000);
 

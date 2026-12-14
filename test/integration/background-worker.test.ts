@@ -6,7 +6,6 @@ import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { BackgroundWorker } from "../../src/runtime/background-worker";
 import { createPodibleFetchHandler } from "../../src/http";
-import { SQLiteStorage } from "reflow-ts/sqlite-bun";
 
 const entrypoint = new URL("../fixtures/background-worker.ts", import.meta.url);
 async function until(check: () => boolean, timeout = 8000) {
@@ -29,13 +28,13 @@ async function fixture(action: (f: {
   } finally { await worker.stop(); db.close(); await rm(root, { recursive: true, force: true }); }
 }
 
-test("real Bun worker migrates legacy journal before readiness and processes the durable main-thread outbox", async () => {
+test("real Bun worker sees the same SQLite history as the main thread", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-background-migration-"));
   const databasePath = path.join(root, "app.sqlite"), db = openDatabase(databasePath);
   const legacy = new BooksRepo(db);
   legacy.ensureSettings();
   const old = legacy.createJob({ type: "metadata_hydration" });
-  db.query("UPDATE jobs SET status='failed',error='historical',attempt_count=3 WHERE id=?").run(old.id);
+  db.query("UPDATE operations SET status='failed',failure='historical',failures=3 WHERE id=?").run(legacy.getJobExecution(old.id)!.run_id);
   const worker = new BackgroundWorker({ databasePath, entrypoint });
   try {
     await worker.start();
@@ -45,7 +44,7 @@ test("real Bun worker migrates legacy journal before readiness and processes the
     const job = repo.createJob({ type: "metadata_hydration" });
     await until(() => repo.getJob(job.id)?.status === "succeeded");
     expect(repo.getJsonState<boolean>(`finished:${job.id}`)).toBe(true);
-    expect(repo.listJobCommands()).toEqual([]);
+    expect(repo.listExecutionJobs().every(job => repo.getJobExecution(job.id) !== null)).toBe(true);
     expect(repo.getJobExecution(job.id)?.run_id).toBeTruthy();
     expect((db.query("PRAGMA busy_timeout").get() as { timeout: number }).timeout).toBe(2000);
   } finally { await worker.stop(); db.close(); await rm(root, { recursive: true, force: true }); }
@@ -82,13 +81,7 @@ test("abnormal worker exit preserves checkpoint, run/job/generation identity and
   expect(f.repo.getJobExecution(job.id)?.run_id).toBe(original.run_id);
   expect(f.repo.jobExecutionGeneration(job.id)).toBe(generation);
   expect(f.repo.getJsonState<boolean>(`finished:${job.id}`)).toBe(true);
-  const storage = new SQLiteStorage(f.repo.executionDatabasePath());
-  await storage.initialize();
-  try {
-    const runs = (await storage.listRuns()).filter(run => (run.input as { jobId?: number }).jobId === job.id);
-    expect(runs).toHaveLength(1);
-    expect((await storage.getStepResults(original.run_id)).find(step => step.name === "before-crash")?.status).toBe("completed");
-  } finally { await storage.close(); }
+  expect(f.repo.operations.get(original.run_id)?.status).toBe("done");
 }));
 
 test("single-flight lifecycle refuses a second owner, replaces only after exit, and stops within deadlines", () => fixture(async f => {
@@ -126,15 +119,11 @@ test("cancel then retry fences the old worker callback while only the new run/ge
   expect(f.repo.getJobExecution(job.id)?.run_id).not.toBe(original.run_id);
   expect(f.repo.getJsonState<boolean>(`finished:${job.id}:${generation}`)).not.toBe(true);
   expect(f.repo.getJsonState<boolean>(`finished:${job.id}:${generation + 1}`)).toBe(true);
-  expect(f.repo.listJobCommands()).toEqual([]);
-  const storage = new SQLiteStorage(f.repo.executionDatabasePath());
-  await storage.initialize();
-  try {
-    expect((await storage.getRun(original.run_id))?.status).toBe("cancelled");
-    const current = await storage.getRun(f.repo.getJobExecution(job.id)!.run_id);
-    expect(current?.input).toEqual({ jobId: job.id, generation: generation + 1 });
-    expect(current?.status).toBe("completed");
-  } finally { await storage.close(); }
+  expect(f.repo.listExecutionJobs().every(job => f.repo.getJobExecution(job.id) !== null)).toBe(true);
+  expect(f.repo.operations.get(original.run_id)?.status).toBe("cancelled");
+  const current = f.repo.operations.get(f.repo.getJobExecution(job.id)!.run_id)!;
+  expect(JSON.parse(current.input_json)).toEqual({ v: 1, jobId: job.id, generation: generation + 1 });
+  expect(current.status).toBe("done");
 }));
 
 test("app DB writes stop waiting at the configured 2000ms instead of an unbounded busy loop", () => fixture(async f => {
@@ -274,7 +263,7 @@ test("converted API and worker restart without a journal even with the periodic 
     const repo = new BooksRepo(db);
     repo.ensureSettings();
     const job = repo.createJob({ type: "metadata_hydration" });
-    expect(repo.listJobCommands()).toEqual([]);
+    expect(repo.listExecutionJobs().every(job => repo.getJobExecution(job.id) !== null)).toBe(true);
     await worker.start();
     await until(() => repo.getJobStatus(job.id) === "succeeded");
     await until(() => !!repo.operations.get("periodic:transfer-metrics"));
@@ -286,8 +275,8 @@ test("converted API and worker restart without a journal even with the periodic 
     await worker.stop();
     const waiting = second.createJob({ type: "metadata_hydration" });
     expect(repo.listActivityJobs().map(row => row.id)).toEqual([waiting.id]);
-    expect(repo.listJobCommands()).toEqual([]);
-    expect(await Bun.file(repo.executionDatabasePath()).exists()).toBe(false);
+    expect(repo.listExecutionJobs().every(job => repo.getJobExecution(job.id) !== null)).toBe(true);
+    expect(await Bun.file(path.join(root, "execution.sqlite")).exists()).toBe(false);
     db.exec("DELETE FROM operation_cutover");
     expect(() => new BooksRepo(db)).toThrow("Invalid operation cutover");
   } finally { await worker.stop(); db.close(); await rm(root, { recursive: true, force: true }); }

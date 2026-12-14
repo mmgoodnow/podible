@@ -23,7 +23,6 @@ export async function startServer(frontend?: HTMLBundle) {
   let draining = false;
   let requests = 0;
   let checkDrain: ReturnType<typeof setInterval> | undefined;
-  let journal: string | null = null;
   let plexRenewalTimer: ReturnType<typeof setInterval> | undefined;
   const plexLifetime = new AbortController();
   let autobrrTimer: ReturnType<typeof setTimeout> | undefined;
@@ -47,7 +46,7 @@ export async function startServer(frontend?: HTMLBundle) {
     try {
       const [, result] = await Promise.all([server?.stop(), background.stop()]);
       if (result.forced) console.warn("[background] worker terminated after shutdown deadline; durable leases will recover work");
-      if (exitCode === drainedExit && (result.forced || requests || drainBlocker(db, journal))) exitCode = 1;
+      if (exitCode === drainedExit && (result.forced || requests || drainBlocker(db))) exitCode = 1;
       db.close();
       clearTimeout(deadline);
       process.exit(exitCode);
@@ -62,7 +61,6 @@ export async function startServer(frontend?: HTMLBundle) {
   try {
     await background.start();
     if (stopping) throw new Error("Server stopped during background startup");
-    // Construct after the worker's durable journal migration, never cache legacy schema on main.
     const repo = new BooksRepo(db);
     repo.ensureSettings();
     const current = repo.getSettings();
@@ -162,7 +160,6 @@ export async function startServer(frontend?: HTMLBundle) {
       void register();
     }
 
-    journal = repo.legacyEvidencePath();
     let lastBlocker: string | null = null;
     checkDrain = setInterval(() => {
       try {
@@ -170,7 +167,7 @@ export async function startServer(frontend?: HTMLBundle) {
         if (!draining) { lastBlocker = null; return; }
         const { draining: paused, activeEffects, reservations } = background.diagnostics;
         const blocker = requests || !paused || activeEffects || reservations
-          ? "active work" : drainBlocker(db, journal);
+          ? "active work" : drainBlocker(db);
         if (blocker !== lastBlocker && blocker) console.log("[handoff] waiting for " + blocker);
         lastBlocker = blocker;
         if (!blocker && background.state === "ready") void shutdown(drainedExit);

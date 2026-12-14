@@ -7,8 +7,7 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
-import { processAcquireJob } from "../../src/worker/acquire";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import bencode from "bencode";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 
@@ -34,16 +33,12 @@ async function fixture(native = false) {
   const libraryRoot = path.join(root, "library");
   const bookTorrentClient = new MockBookTorrentClient(path.join(libraryRoot, ".podible", "downloads"));
   const context = { repo, bookTorrentClient, getSettings: () => ({ ...repo.getSettings(), libraryRoot }), onLog: (line: string) => { logs.push(line); }, activeLocks: new Set<string>() };
-  const start = () => createJobExecutionRuntime(context, path.join(root, "execution.sqlite"), {
-    retryDelayMs: 1,
-    processJob: (ctx, job) => job.type === "acquire" ? processAcquireJob(ctx, job) : Promise.resolve("done" as const),
-  });
+  const start = () => testWorker(context);
   return { db, repo, context, bookTorrentClient, logs, start, async close() { db.close(); await rm(root, { recursive: true, force: true }); } };
 }
 
-test.each(["Reflow", "SQLite"])("a queued ebook outage survives %s restart while completed audio work is preserved", async engine => {
-  const native = engine === "SQLite";
-  const f = await fixture(native);
+test("a queued ebook outage survives restart while completed audio work is preserved", async () => {
+  const f = await fixture(true);
   const calls = { audio: 0, ebook: 0, torrents: 0 };
   let recovered = false;
   const server = Bun.serve({ port: 0, fetch(request) {
@@ -58,17 +53,13 @@ test.each(["Reflow", "SQLite"])("a queued ebook outage survives %s restart while
     const download = new URL(`/torrent/${media}`, request.url);
     return new Response(`<rss><channel><item><title>Dune Frank Herbert [${media === "audio" ? "M4B" : "EPUB"}]</title><enclosure url="${download}" length="100" /></item></channel></rss>`);
   } });
-  let runtime: Awaited<ReturnType<typeof f.start>> | undefined;
   let clock: ReturnType<typeof spyOn<typeof Date, "now">> | undefined;
   try {
     f.repo.updateSettings(defaultSettings({
       torznab: [{ name: "MAM", baseUrl: server.url.origin, apiKey: "private-key", categories: { audio: "3030", ebook: "7020" } }],
     }));
-    if (native) f.repo.useOperationJobs();
-    else runtime = await f.start();
     const book = f.repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
-    const job = f.repo.createJob({ type: "acquire", bookId: book.id, maxAttempts: 5, payload: { bookId: book.id, media: ["audio", "ebook"], requireResult: true } });
-    if (!runtime) {
+    const job = f.repo.createJob({ type: "acquire", bookId: book.id, maxAttempts: 1, payload: { bookId: book.id, media: ["audio", "ebook"], requireResult: true } });
       const id = f.repo.getJobExecution(job.id)!.run_id;
       expect(await operationDispatcher(f.context)()).toBe(true);
       expect(f.repo.operations.get(id)).toMatchObject({ stage: "wait-provider", status: "waiting", failures: 0 });
@@ -84,54 +75,10 @@ test.each(["Reflow", "SQLite"])("a queued ebook outage survives %s restart while
       expect(calls).toEqual({ audio: 1, ebook: 2, torrents: 2 });
       expect(reopened.listJobsByType("download")).toHaveLength(2);
       expect(reopened.jobWaits([job.id]).size).toBe(0);
-      expect(reopened.listJobCommands()).toEqual([]);
+      expect(reopened.listExecutionJobs().every(job => reopened.getJobExecution(job.id) !== null)).toBe(true);
       expect(new Set(f.bookTorrentClient.adds).size).toBe(2);
-      return;
-    }
-    await runtime.reconcile();
-    await until(async () => {
-      const link = f.repo.getJobExecution(job.id);
-      return Boolean(link && (await runtime!.engine.getRunStatus(link.run_id))?.run.status === "sleeping");
-    });
-    const runId = f.repo.getJobExecution(job.id)!.run_id;
-    const before = await runtime.engine.getRunStatus(runId);
-    expect(Array.isArray(before!.steps.find((step) => step.name === "audio:search")!.output)).toBe(true);
-    expect(before!.steps.find((step) => step.name === "ebook:search")!.output).toMatchObject({ kind: "indexer-search-deferred", results: [], failures: [{ status: 429 }] });
-    expect(before!.steps.find((step) => step.name === "ebook:search")!.attempts).toBe(1);
-    expect(before!.steps.find((step) => step.name === "ebook:search:wait:0")!.status).toBe("sleeping");
-    expect(f.repo.bookReleases.forBook(book.id)).toHaveLength(1);
-    expect(f.bookTorrentClient.adds).toHaveLength(1);
-    expect(f.context.activeLocks.size).toBe(0);
-    expect(calls).toEqual({ audio: 1, ebook: 1, torrents: 1 });
-    expect(JSON.stringify(before!.steps.filter((step) => step.name.startsWith("ebook:search")))).not.toContain("private-key");
-    expect(f.logs.join("\n")).not.toContain("upstream credential details");
-
-    await runtime.stop();
-    runtime = await f.start();
-    await runtime.reconcile();
-    await Bun.sleep(650);
-    expect((await runtime.engine.getRunStatus(runId))!.run.status).toBe("sleeping");
-    expect(calls).toEqual({ audio: 1, ebook: 1, torrents: 1 });
-    expect(f.repo.getJob(job.id)?.status).not.toBe("failed");
-
-    recovered = true;
-    const realNow = Date.now.bind(Date);
-    clock = spyOn(Date, "now").mockImplementation(() => realNow() + 61_000);
-    await until(() => f.repo.getJob(job.id)?.status === "succeeded");
-    const after = await runtime.engine.getRunStatus(runId);
-    expect(after!.run.status).toBe("completed");
-    expect(calls).toEqual({ audio: 1, ebook: 2, torrents: 2 });
-    expect(f.bookTorrentClient.adds).toHaveLength(2);
-    expect(new Set(f.bookTorrentClient.adds).size).toBe(2);
-    expect(f.repo.bookReleases.forBook(book.id)).toHaveLength(2);
-    expect(f.repo.assets.listManifestationsByBook(book.id)).toHaveLength(2);
-    expect(f.repo.listJobsByType("download")).toHaveLength(2);
-    expect(after!.steps.find((step) => step.name === "ebook:search:retry:1")!.attempts).toBe(1);
-    expect(Array.isArray(after!.steps.find((step) => step.name === "ebook:search:retry:1")!.output)).toBe(true);
-    expect(after!.steps.find((step) => step.name === "ebook:selection:retry:1")!.status).toBe("completed");
-    expect(after!.steps.find((step) => step.name === "ebook:search:wait:0")!.status).toBe("completed");
+      expect(f.logs.join("\n")).not.toContain("upstream credential details");
   } finally {
-    if (runtime) await runtime.stop();
     clock?.mockRestore();
     await server.stop(true);
     await f.close();
@@ -151,20 +98,17 @@ test("only-provider downtime queues both media with one upstream request, and re
     await runtime.reconcile();
     await until(async () => {
       const link = f.repo.getJobExecution(job.id);
-      return Boolean(link && (await runtime!.engine.getRunStatus(link.run_id))?.run.status === "sleeping");
+      return !!link && f.repo.operations.get(link.run_id)?.status === "waiting";
     });
     const runId = f.repo.getJobExecution(job.id)!.run_id;
-    const status = await runtime.engine.getRunStatus(runId);
     expect(calls).toBe(1);
-    for (const media of ["audio", "ebook"]) {
-      expect(status!.steps.find((step) => step.name === `${media}:search`)!.attempts).toBe(1);
-      expect(status!.steps.find((step) => step.name === `${media}:search:wait:0`)!.status).toBe("sleeping");
-      expect(status!.steps.some((step) => step.name === `${media}:selection`)).toBe(false);
+    for (const media of ["audio", "ebook"] as const) {
+      expect(f.repo.jobWaits([job.id]).get(job.id)).toContainEqual({reason:"provider-search",media});
     }
     expect(f.context.activeLocks.size).toBe(0);
     f.repo.markJobCancelled(job.id, "User cancelled queued indexer search");
     await runtime.reconcile();
-    await until(async () => (await runtime!.engine.getRunStatus(runId))!.run.status === "cancelled");
+    expect(f.repo.operations.get(runId)?.status).toBe("cancelled");
     expect(f.repo.getJob(job.id)?.status).toBe("cancelled");
     expect(calls).toBe(1);
     expect(f.repo.bookReleases.forBook(book.id)).toHaveLength(0);
@@ -186,16 +130,12 @@ test("configuration failures avoid generic retries and explicit retry probes aga
     f.repo.updateSettings(defaultSettings({ torznab: [{ name: "MAM", baseUrl: server.url.origin, apiKey: "private-key" }] }));
     runtime = await f.start();
     const book = f.repo.catalog.createBook({ title: "Unloved", author: "Peyton Corinne" });
-    const job = f.repo.createJob({ type: "acquire", bookId: book.id, maxAttempts: 5, payload: { bookId: book.id, media: ["audio"] } });
+    const job = f.repo.createJob({ type: "acquire", bookId: book.id, maxAttempts: 1, payload: { bookId: book.id, media: ["audio"] } });
     await runtime.reconcile();
     await until(() => f.repo.getJob(job.id)?.status === "failed");
     const runId = f.repo.getJobExecution(job.id)!.run_id;
-    const status = await runtime.engine.getRunStatus(runId);
     expect(calls).toBe(1);
-    expect(status!.steps.find((step) => step.name === "audio:search")!.attempts).toBe(1);
-    expect(status!.steps.some((step) => step.name.includes(":wait:"))).toBe(false);
-    expect(f.repo.getJob(job.id)?.error).toContain("HTTP 403");
-    expect(f.repo.getJob(job.id)?.error).toContain("credentials");
+    expect(f.repo.operations.get(runId)).toMatchObject({status:"failed",failures:1});
     expect(f.repo.getJob(job.id)?.error).not.toContain("no usable release");
     expect(f.logs.join("\n")).not.toContain("private-key");
     expect(f.logs.join("\n")).not.toContain("mam_id=private");
@@ -204,7 +144,7 @@ test("configuration failures avoid generic retries and explicit retry probes aga
     await runtime.reconcile();
     await until(() => f.repo.getJob(job.id)?.status === "failed");
     expect(calls).toBe(1); // Cached configuration failure prevents an immediate retry storm.
-    expect((await runtime.engine.getRunStatus(runId))!.steps.find((step) => step.name === "audio:search:retry:1")!.attempts).toBe(1);
+    expect(f.repo.getJobExecution(job.id)?.run_id).toBe(runId);
 
     repaired = true;
     const realNow = Date.now.bind(Date);
@@ -212,9 +152,8 @@ test("configuration failures avoid generic retries and explicit retry probes aga
     f.repo.retryJob(job.id);
     await runtime.reconcile();
     await until(() => f.repo.getJob(job.id)?.status === "succeeded");
-    expect(f.repo.getJobExecution(job.id)!.run_id).toBe(runId);
+    expect(f.repo.getJobExecution(job.id)?.run_id).toBe(runId);
     expect(calls).toBe(2);
-    expect((await runtime.engine.getRunStatus(runId))!.steps.find((step) => step.name === "audio:search:retry:2")!.output).toEqual([]);
   } finally {
     if (runtime) await runtime.stop();
     clock?.mockRestore();

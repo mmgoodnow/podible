@@ -15,7 +15,6 @@ function snapshots() {
   using journal = new Database(execution);
   runMigrations(app);
   finalizeJobJournalMigration(app);
-  app.exec("DROP TABLE book_requests; DROP TABLE tv_episode_absences; DROP INDEX jobs_by_release; DROP TABLE operations; DELETE FROM schema_migrations WHERE id>=70");
   journal.exec(`CREATE TABLE workflow_runs(id TEXT PRIMARY KEY, status TEXT, workflow TEXT, input TEXT);
     INSERT INTO workflow_runs VALUES ('run', 'waiting', 'media-tv_acquire-v1', '{"jobId":2,"generation":0}')`);
   const repo = new BooksRepo(app);
@@ -23,7 +22,8 @@ function snapshots() {
   repo.setJsonState("acquisition-latency:v1", { tv: { complete_to_ready: { sum: 50, count: 2 } } });
   repo.createJob({ type: "movie_acquire", payload: { title: "private" } });
   const linked = repo.createJob({ type: "tv_acquire" });
-  repo.attachJobExecution(linked.id, "run");
+  app.exec("UPDATE job_executions SET run_id='run' WHERE job_id=2; DELETE FROM job_executions WHERE job_id=1; DROP TABLE operation_cutover; DROP TABLE book_requests; DROP TABLE tv_episode_absences; DROP INDEX jobs_by_release; DROP TABLE operations; DELETE FROM schema_migrations WHERE id>=70");
+  app.exec("INSERT INTO job_commands(job_id,kind,generation,created_at) VALUES (1,'enqueue',0,'now')");
   app.exec("DELETE FROM job_commands WHERE job_id=2");
   return { domain, execution, [Symbol.dispose]() { rmSync(dir, { recursive: true, force: true }); } };
 }

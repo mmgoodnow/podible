@@ -1,3 +1,4 @@
+import { setJob, seedJob } from "./jobs";
 import { Database } from "bun:sqlite";
 import { buildSessionCookie, createSessionToken, hashSessionToken } from "../../src/auth";
 import { runMigrations } from "../../src/db";
@@ -9,7 +10,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { createFixtureMovieServices } from "./movie-services";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "./native-worker";
 import { fixtureMovie } from "./movie-services";
 import { seerrInstance } from "../../src/media/seerr";
 import { tvSeerrFeedKey, tvSeerrMappingKey } from "../../src/tv/sync";
@@ -96,14 +97,14 @@ if (process.env.ADMIN_FIXTURE) {
   const claim = repo.operations.claim(dispatch, { leaseMs: 30000, concurrency: 1 })!;
   repo.operations.advance(claim, () => ({ to: "retry", at: Date.now(), reason: "reuse-enqueue-failed", limit: 1 }));
   const failedBook = repo.catalog.createBook({ title: "Fixture Import Failure", author: "Operational author" });
-  const failed = repo.createJob({ type: "import", bookId: failedBook.id, status: "failed", maxAttempts: 1 });
-  db.query("UPDATE jobs SET error=?,attempt_count=1 WHERE id=?").run("Invalid import from https://provider.invalid/?token=admin-fixture-provider-secret", failed.id);
+  const failed = seedJob(repo, { type: "import", bookId: failedBook.id, status: "failed", maxAttempts: 1 });
+  db.query("UPDATE operations SET failure=?,failures=1 WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run("Invalid import from https://provider.invalid/?token=admin-fixture-provider-secret", failed.id);
   const delayedBook = repo.catalog.createBook({ title: "Fixture Automatic Retry", author: "Operational author" });
   const delayed = repo.createJob({ type: "acquire", bookId: delayedBook.id, nextRunAt: new Date(Date.now() + 300_000).toISOString(), payload: { media: ["audio"] } });
-  db.query("UPDATE jobs SET error=?,attempt_count=1 WHERE id=?").run("HTTP 429 cooldown from https://provider.invalid/?token=admin-fixture-provider-secret", delayed.id);
+  db.query("UPDATE operations SET failure=?,failures=1 WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run("HTTP 429 cooldown from https://provider.invalid/?token=admin-fixture-provider-secret", delayed.id);
   const waiting = repo.movies.request(viewer.id, { ...fixtureMovie, tmdbId: 202, title: "Fixture Waiting For Offers" }, settings.movies.qualityPolicy);
   const acquisition = repo.movies.startAcquisition(waiting.targetId, "initial", (id) =>
-    repo.createJob({ type: "movie_acquire", payload: { acquisitionId: id }, status: "succeeded" }).id).acquisition;
+    seedJob(repo, { type: "movie_acquire", payload: { acquisitionId: id }, status: "succeeded" }).id).acquisition;
   repo.movies.event(waiting.targetId, acquisition.id, "admin-browser-waiting", "waiting", "No suitable release yet; monitoring feed offers automatically");
   repo.movies.finishAcquisition(acquisition.id);
   repo.releaseInbox.ensureFeed("admin-fixture-feed", "Fixture provider", "movie", new Date().toISOString());
@@ -123,7 +124,7 @@ if (process.env.ADMIN_FIXTURE) {
   feed.recordSeed(feed.second, 52, ["fixture-file"], "2026-11-14T20:02:00.000Z");
   const reuse = feed.recordSeed(feed.pending, 53, []);
   repo.crossSeed.recordOutcome(reuse, { kind: "skipped", reason: "Fixture reuse skipped", at: new Date().toISOString() }, []);
-  const upgrade = repo.createJob({ type: "acquire", bookId: feed.book, status: "succeeded", payload: { considerUpgrade: true } });
+  const upgrade = seedJob(repo, { type: "acquire", bookId: feed.book, status: "succeeded", payload: { considerUpgrade: true } });
   repo.releaseInbox.consider(feed.pending, "book:audio", feed.book, "feed-labels", upgrade.id, "Fixture upgrade candidate");
   repo.releaseInbox.ensureFeed("admin-fixture-gap", "History provider", "movie", new Date().toISOString());
   repo.releaseInbox.succeed("admin-fixture-gap", "fixture-head", "Earlier history could not be verified", new Date().toISOString());
@@ -192,7 +193,7 @@ if (process.env.TV_FIXTURE) {
       message: null, observedAt: new Date().toISOString() });
     advanceTvFixture = gib => { downloadedGiB = gib; };
   }
-  const acquisition = repo.tv.startAcquisition(native.targetId, "initial", (id) => repo.createJob({
+  const acquisition = repo.tv.startAcquisition(native.targetId, "initial", (id) => seedJob(repo, {
     type: "tv_acquire", payload: { acquisitionId: id }, status: "succeeded", idempotencyKey: "tv-browser-seed",
   }).id, native.requestId).acquisition;
   const probe = { format: { duration: "1440" }, streams: [
@@ -218,7 +219,7 @@ if (process.env.TV_FIXTURE) {
     sonarr: { outcome: "blocked" as const, messages: ["Fixture Sonarr import blocked"] } };
   const captured = repo.tvShadow.capture(tvShadowInputSchema.parse({ observation, entry: repo.tv.entry(native.entryId)!, episodeIds: [native.episodeIds[1]!],
     policy: settings.movies.qualityPolicy, ...await observedFiles(observation, settings.tv.pathMappings) }));
-  const auditJob = repo.createJob({ type: "tv_shadow_evaluate", payload: { caseId: captured.caseId }, status: "succeeded", idempotencyKey: "tv-browser-audit" });
+  const auditJob = seedJob(repo, { type: "tv_shadow_evaluate", payload: { caseId: captured.caseId }, status: "succeeded", idempotencyKey: "tv-browser-audit" });
   repo.tvShadow.attachJob(captured.caseId, auditJob.id);
   repo.tvShadow.finish(captured.caseId, auditJob.id, { decision: "import", reason: "Fixture independent episode and probe evidence agrees",
     files: [{ index: 0, name: "tv-audit.mkv", episodeIds: [native.episodeIds[1]!], facts,
@@ -227,8 +228,7 @@ if (process.env.TV_FIXTURE) {
 }
 const fixture = createFixtureMovieServices(root);
 let acquisitionEvents = new AcquisitionEvents();
-const runtime = process.env.TV_FIXTURE ? null : await createJobExecutionRuntime(
-  {
+const runtime = process.env.TV_FIXTURE ? null : await testWorker({
     repo,
     getSettings: () => repo.getSettings(),
     movieServices: fixture.services,
@@ -236,10 +236,8 @@ const runtime = process.env.TV_FIXTURE ? null : await createJobExecutionRuntime(
     indexerFeedSources: async () => [],
     onAcquisitionChange: () => acquisitionEvents.notify(),
     onLog() {},
-  },
-  path.join(root, "execution.sqlite"),
-);
-if (process.env.OPS_SCALE_FIXTURE) seedActivityHistory(db, repo.executionDatabasePath());
+  });
+if (process.env.OPS_SCALE_FIXTURE) seedActivityHistory(db);
 let pumping = false;
 const interval = setInterval(async () => {
   // TV browser actions exercise real queue receipts, never external acquisition.

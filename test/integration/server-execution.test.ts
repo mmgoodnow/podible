@@ -3,7 +3,6 @@ import os from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { SQLiteStorage } from "reflow-ts/sqlite-bun";
 import { hashSessionToken } from "../../src/auth";
 import { runMigrations } from "../../src/db";
 import { CURRENT_OPENLIBRARY_METADATA_VERSION } from "../../src/library/hydration";
@@ -64,16 +63,9 @@ test("server starts durable media execution, serves its published asset, and dra
     child.kill("SIGTERM");
     const exit = await Promise.race([child.exited, Bun.sleep(5_000).then(() => -1)]);
     expect(exit).toBe(0);
-    const storage = new SQLiteStorage(path.join(root, "execution.sqlite"));
-    await storage.initialize();
     const link = repo.getJobExecution(job.id)!;
-    expect((await storage.getRun(link.run_id))?.status).toBe("completed");
-    expect(
-      (await storage.getStepResults(link.run_id)).some(
-        (step) => step.name === "import:deterministic:publish" && step.status === "completed"
-      )
-    ).toBe(true);
-    await storage.close();
+    expect(repo.operations.get(link.run_id)?.status).toBe("done");
+    expect(await Bun.file(path.join(root, "execution.sqlite")).exists()).toBe(false);
   } finally {
     child.kill("SIGKILL");
     await child.exited;

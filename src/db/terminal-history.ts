@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
-import type { JobJournalReader } from "../worker/job-journal";
+import type { JobReader } from "./job-status";
 
 export const terminal = z.object({
   status: z.enum(["succeeded", "failed", "cancelled"]),
@@ -14,7 +14,7 @@ export const reason = z.discriminatedUnion("stage", [
   z.object({ stage: z.literal("metainfo"), httpStatus: z.number().int().min(100).max(599).nullable() })
 ]).nullable();
 
-export function terminalHistoryReader(db: Database): JobJournalReader {
+export function terminalHistoryReader(db: Database): JobReader {
   const rows = db.query<{ run_id: string }, [string]>(`
     SELECT h.run_id,h.status,h.error,h.attempt_count,NULL AS next_run_at,h.updated_at
     FROM json_each(?) ids CROSS JOIN terminal_history h ON h.run_id=ids.value

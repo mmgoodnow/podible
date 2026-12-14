@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { LeaseExpiredError, RunCancelledError } from "reflow-ts";
+import { LostLease } from "../../src/runtime/lease";
 import { runMigrations } from "../../src/db";
 import { IndexerError, indexerFailure } from "../../src/media/indexer-errors";
 import { feedIdentity } from "../../src/media/release-inbox";
@@ -57,7 +57,7 @@ test("expected failure resolves inside the checkpoint without serializing the Er
   } finally { db.close(); }
 });
 
-for (const error of [new TypeError("invalid page implementation"), new LeaseExpiredError("fixture"), new RunCancelledError("fixture")]) {
+for (const error of [new TypeError("invalid page implementation"), new LostLease("fixture"), new LostLease("fixture")]) {
   test(`RSS does not downgrade ${error.name} from the gateway into provider health`, async () => {
     const { db, repo, ctx } = setup();
     try {
@@ -77,7 +77,7 @@ for (const response of ["success", "failure"] as const) {
       const { db, repo, ctx } = setup();
       try {
         let changed = false;
-        const control = change === "cancellation" ? new RunCancelledError("fixture") : new LeaseExpiredError("fixture");
+        const control = change === "cancellation" ? new LostLease("fixture") : new LostLease("fixture");
         ctx.execution = { ...execution(), assertActive() {
           if (changed && change !== "configuration") throw control;
         } };

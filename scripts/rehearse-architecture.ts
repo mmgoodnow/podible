@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { runMigrations } from "../src/db";
 import { counters } from "./architecture-window";
-import { jobJournalReader } from "../src/worker/job-journal";
+import { jobJournalReader } from "./offline-journal";
 import { jobPolicy } from "../src/job-types";
 
 // Accept only closed, standalone backups. Never open the originals with SQLite.

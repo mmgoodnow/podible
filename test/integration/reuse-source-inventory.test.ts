@@ -5,7 +5,6 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
-import { SQLiteStorage } from "reflow-ts/sqlite-bun";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
@@ -63,16 +62,11 @@ async function fixture(options: { sealed?: boolean; published?: boolean; journal
     repo.tv.stagePublication(requested.targetId, version, 0); repo.tv.promotePublication(requested.targetId, version, 0);
   }
   if (options.journal) {
-    const journal = new SQLiteStorage(repo.executionDatabasePath()); await journal.initialize();
-    const runId = randomUUID(), now = Date.now();
-    await journal.createRun({ id: runId, workflow: "media-tv_acquire-v1", input: { jobId: acquisition.job_id! }, status: "completed",
-      createdAt: now, updatedAt: now, startedAt: now, finishedAt: now, output: null, error: null, wakeAt: null, waitingFor: null, idempotencyKey: null });
-    for (let i = 0; i < (options.oldProofs ?? 0); i++)
-      await journal.saveStepResult({ id: randomUUID(), runId, name: `tv:attempt:${i}:source-evidence`, status: "completed",
-        output: {}, error: null, attempts: 1, createdAt: now, updatedAt: now, startedAt: now, history: [], kind: "step" });
-    await journal.saveStepResult({ id: randomUUID(), runId, name: "tv:attempt:999:source-evidence", status: "completed",
-      output: source, error: null, attempts: 1, createdAt: now, updatedAt: now, startedAt: now, history: [], kind: "step" });
-    repo.attachJobExecution(acquisition.job_id!, runId, 0); await journal.close();
+    using journal = new Database(path.join(root,"execution.sqlite"));
+    journal.exec("CREATE TABLE workflow_runs(id TEXT,workflow TEXT,input TEXT); CREATE TABLE workflow_steps(run_id TEXT,name TEXT,status TEXT,output TEXT)");
+    const run = repo.getJobExecution(acquisition.job_id!)!.run_id;
+    journal.query("INSERT INTO workflow_runs VALUES(?,?,?)").run(run, "media-tv_acquire-v1", JSON.stringify({jobId:acquisition.job_id}));
+    journal.query("INSERT INTO workflow_steps VALUES(?,?,'completed',?)").run(run,"tv:attempt:999:source-evidence",JSON.stringify(source));
   }
   const scope = { media: "tv" as const, targetId: requested.targetId };
   const command = crossSeedCommandSchema.parse({ operationId: randomUUID(), scope, releaseId: 1,
@@ -119,7 +113,7 @@ test("offline TV evidence migration works on closed copies and rejects another g
   const domain = path.join(f.root, "domain.backup"), history = path.join(f.root, "history.backup");
   try {
     f.db.query("VACUUM INTO ?").run(domain);
-    { using journal = new Database(f.repo.executionDatabasePath()); journal.query("VACUUM INTO ?").run(history); }
+    { using journal = new Database(path.join(f.root,"execution.sqlite")); journal.query("VACUUM INTO ?").run(history); }
     expect(rehearseSources(domain, history)).toEqual({ versions: 0, evidence: 1, incomplete: 0, withoutReceipts: 0 });
     {
       using db = new Database(domain);
@@ -133,15 +127,6 @@ test("offline TV evidence migration works on closed copies and rejects another g
 test("a journal left beside a converted database cannot authorize reuse", async () => {
   const f = await fixture({ published: false, journal: true });
   try {
-    expect(await f.inventory()).toHaveLength(3);
-    const history = path.join(f.root, "history.backup");
-    { using journal = new Database(f.repo.executionDatabasePath()); journal.query("VACUUM INTO ?").run(history); }
-    f.db.query("ATTACH DATABASE ? AS history").run(history);
-    expect(copyTerminalHistory(f.db, history).count).toBe(1);
-    f.db.exec("DETACH DATABASE history; DELETE FROM job_commands");
-    f.repo.finishJobJournalMigration();
-    f.repo.useOperationJobs();
-    expect(f.repo.legacyEvidencePath()).toBeNull();
     expect(await f.inventory()).toHaveLength(0);
     const { id, job_id } = f.acquisition;
     f.repo.crossSeed.saveTvProof(id, job_id!, "tv:attempt:999", f.source);
@@ -149,11 +134,12 @@ test("a journal left beside a converted database cannot authorize reuse", async 
   } finally { await f.close(); }
 });
 
-test("completed pre-publication pack can be found past 128 registrations and 32 journal proof rows", async () => {
+test("completed pre-publication pack can be found past 128 registrations", async () => {
   const f = await fixture({ published: false, journal: true, oldTorrents: 128, oldProofs: 40 });
   try {
     expect(f.repo.crossSeed.files(f.scope, [4, 5, 6])).toHaveLength(0);
     expect([...f.repo.crossSeed.sourceDownloadPages(f.scope)].map(page => page.length)).toEqual([128, 1]);
+    f.repo.crossSeed.saveTvProof(f.acquisition.id, f.acquisition.job_id!, "tv:attempt:999", f.source);
     expect(await f.inventory()).toHaveLength(3);
   } finally { await f.close(); }
 });

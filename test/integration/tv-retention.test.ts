@@ -1,3 +1,4 @@
+import { setJob, seedJob } from "../fixtures/jobs";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -13,7 +14,7 @@ import { reconcileTvView, tvRoots, tvViewEntries } from "../../src/tv/publicatio
 import { TvRetentionService, type TvRetentionAdapters } from "../../src/media/tv-retention";
 import { tvRetentionAuditSchema } from "../../src/media/tv-retention-types";
 import { createTvRetentionPlexReader } from "../../src/media/tv-retention-plex";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import { createTvRetentionRouter } from "../../src/rpc/tv-retention-router";
 import { executeMethod } from "../../src/rpc/framework";
 import type { RpcContext } from "../../src/rpc/shared";
@@ -34,7 +35,6 @@ async function fixture(options: { native?: boolean; identicalMembers?: boolean; 
   const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
   if (options.native) finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
-  if (options.native) repo.useOperationJobs();
   settings.tv.managedRoot = path.join(root, "tv"); settings.tv.plexViewPath = "/server/tv"; settings.tv.plexSectionId = "3";
   settings.movies.plexUrl = "http://plex.fixture.invalid"; settings.movies.plexToken = "private-plex-token"; repo.updateSettings(settings);
   const roots = tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath); await prepareVideoStorage(repo, roots.contentRoot);
@@ -42,7 +42,7 @@ async function fixture(options: { native?: boolean; identicalMembers?: boolean; 
   const request = repo.tv.request(user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.slice(0, options.multi ? 4 : 3).map((episode) => episode.key));
   const key = { namespace: "tv-target", id: String(request.targetId) };
   repo.retention.request(key, { expectedRevision: 0, reason: "Explicit complete season request" });
-  const acquisition = repo.tv.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "metadata_hydration", ...(options.native ? {} : {status: "succeeded" as const}) }).id, request.requestId).acquisition;
+  const acquisition = repo.tv.startAcquisition(request.targetId, "initial", () => seedJob(repo, { type: "metadata_hydration", ...(options.native ? {} : {status: "succeeded" as const}) }).id, request.requestId).acquisition;
   const seedDir = path.join(settings.tv.managedRoot, "downloads", "season-pack"); await fs.mkdir(seedDir, { recursive: true });
   const files: { id: string; relativePath: string; sizeBytes: number; probe: Record<string, unknown>; episodeIds: number[];
     canonical: string; seed: string; name: string; bytes: Buffer<ArrayBuffer> }[] = [];
@@ -93,9 +93,9 @@ async function fixture(options: { native?: boolean; identicalMembers?: boolean; 
     } } },
   };
   const service = () => new TvRetentionService(repo, adapters);
-  let runtime: Awaited<ReturnType<typeof createJobExecutionRuntime>> | undefined;
-  const start = async () => runtime = await createJobExecutionRuntime({ repo, getSettings: () => repo.getSettings(), tvRetentionAdapters: adapters,
-    onLog: (message) => { logs.push(message); } }, path.join(root, "execution.sqlite"), { retryDelayMs: 1 });
+  let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
+  const start = async () => runtime = await testWorker({ repo, getSettings: () => repo.getSettings(), tvRetentionAdapters: adapters,
+    onLog: (message) => { logs.push(message); } });
   const stop = async () => { await runtime?.stop(); runtime = undefined; };
   const queue = async (operationId = randomUUID()) => {
     const preview = await service().audit(scope);
@@ -111,10 +111,9 @@ async function fixture(options: { native?: boolean; identicalMembers?: boolean; 
       if (job?.status === expected) return;
       if (!job || job.status === "succeeded" || job.status === "failed" || job.status === "cancelled" || performance.now() >= deadline) {
         const runId = repo.getJobExecution(jobId)?.run_id;
-        const run = runId ? await runtime.engine.getRunStatus(runId) : undefined;
-        const steps = run?.steps.slice(-5).map(({ name, status, attempts }) => ({ name, status, attempts }));
+        const run = runId ? repo.operations.get(runId) : undefined;
         throw new Error(`TV retention job ${jobId}: expected ${expected}, got ${job?.status ?? "missing"}; ` +
-          `error=${job?.error ?? "none"}; Reflow=${run?.run.status ?? "missing"}; recent steps=${JSON.stringify(steps ?? [])}`);
+          `error=${job?.error ?? "none"}; operation=${run?.status ?? "missing"}`);
       }
       await Bun.sleep(10);
     }
@@ -213,14 +212,14 @@ test("durable TV queue rolls back intent, selection, job/outbox and plan atomica
   await using f = await fixture(); await f.start(); await f.stop();
   const preview = await f.service().audit(f.scope), selected = f.repo.tv.activeEpisodes(f.scope.targetId), intent = f.repo.retention.get(f.key);
   const command = { ...f.scope, expectedRevision: preview.revision, operationId: randomUUID(), reason: "Atomic fixture eviction" };
-  f.db.exec("CREATE TRIGGER reject_tv_eviction BEFORE INSERT ON job_commands BEGIN SELECT RAISE(ABORT,'injected TV outbox outage'); END");
+  f.db.exec("CREATE TRIGGER reject_tv_eviction BEFORE INSERT ON job_executions BEGIN SELECT RAISE(ABORT,'injected TV outbox outage'); END");
   await expect(f.service().evict(command)).rejects.toThrow("injected TV outbox outage");
   expect(f.repo.tv.activeEpisodes(f.scope.targetId)).toEqual(selected); expect(f.repo.retention.get(f.key)).toEqual(intent);
   expect(f.repo.tvRetention.eviction(command.operationId)).toBeNull(); expect(f.repo.listJobsByType("tv_retention_cleanup")).toHaveLength(0);
   f.db.exec("DROP TRIGGER reject_tv_eviction");
   const queued = await f.service().evict(command);
   expect(queued.status).toBe("queued"); expect(await f.service().evict(command)).toEqual(queued);
-  expect(f.repo.listJobsByType("tv_retention_cleanup")).toHaveLength(1); expect(f.repo.listJobCommands()).toHaveLength(1);
+  expect(f.repo.listJobsByType("tv_retention_cleanup")).toHaveLength(1); expect(f.repo.pendingJobs()).toHaveLength(1);
   expect(f.repo.retention.get(f.key)!.desiredPresence).toBe("present");
   expect(f.repo.retention.get(preview.key)!.desiredPresence).toBe("evicted"); expect(f.repo.tv.activeEpisodes(f.scope.targetId)).toEqual([]);
 });
@@ -247,7 +246,7 @@ for (const checkpoint of ["audit-complete", "queue-file-inspected"] as const) {
   }
 }
 
-test("real Reflow hashes only the current file's exact seed members: linear bytes, not whole-season rehashes per file", async () => {
+test("SQLite hashes only the current file's exact seed members: linear bytes, not whole-season rehashes per file", async () => {
   await using f = await fixture(); const bytes = new Map<string, number>(); let reads = 0;
   f.adapters.onHashBytes = (file, count) => { bytes.set(file, (bytes.get(file) ?? 0) + count); reads++; };
   await f.start(); const queued = await f.queue(); bytes.clear(); reads = 0;
@@ -267,7 +266,7 @@ test("identical-sized identical-byte pack members still persist only one exact s
   expect(bytes).toBe(f.files.reduce((sum, file) => sum + file.sizeBytes, 0) * 4);
 }, integrationTimeoutMs);
 
-test("real Reflow removes the complete single-season target while retaining requests, seed bytes and registrations", async () => {
+test("SQLite removes the complete single-season target while retaining requests, seed bytes and registrations", async () => {
   await using f = await fixture(); await f.start();
   const queued = await f.queue(); expect(queued.status).toBe("queued");
   await f.wait(queued.jobId!, "succeeded");
@@ -283,15 +282,14 @@ test("real Reflow removes the complete single-season target while retaining requ
 }, integrationTimeoutMs);
 
 for (const checkpoint of ["view-retired", "staging-created", "file-staged", "file-unlinked"] as const) {
-  test(`real Reflow restart resumes whole-season eviction after ${checkpoint} with original durable proofs`, async () => {
+  test(`SQLite restart resumes whole-season eviction after ${checkpoint} with original durable proofs`, async () => {
     await using f = await fixture(); let interrupted = false;
     f.adapters.afterCheckpoint = (name) => { if (name === checkpoint && !interrupted) { interrupted = true; throw new Error("Injected TV retention interruption"); } };
     const runtime = await f.start(), queued = await f.queue();
     f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(queued.jobId!);
     await f.wait(queued.jobId!, "failed"); expect(interrupted).toBe(true);
     const runId = f.repo.getJobExecution(queued.jobId!)!.run_id;
-    const before = (await runtime.engine.getRunStatus(runId))!;
-    expect(before.steps.filter((step) => step.name.includes(":proof:")).every((step) => step.status === "completed" && step.attempts === 1)).toBe(true);
+    expect(f.repo.operations.get(runId)?.state_json).toBeTruthy();
     await f.stop(); delete f.adapters.afterCheckpoint; await f.start(); f.repo.retryJob(queued.jobId!);
     await f.wait(queued.jobId!, "succeeded");
     expect(f.repo.getJobExecution(queued.jobId!)!.run_id).toBe(runId); expect(f.repo.tvRetention.eviction(queued.evictionId!)!.finishedAt).not.toBeNull();
@@ -360,7 +358,6 @@ for (const checkpoint of ["file-staged", "file-unlinked"]) {
     await expect(tick(f.repo)).rejects.toThrow("interrupted");
     expect(f.repo.getJob(id)?.status).toBe("failed");
     const repo = new BooksRepo(f.db);
-    repo.useOperationJobs();
     delete f.adapters.afterCheckpoint;
     repo.retryJob(id);
     expect(() => repo.markJobCancelled(id)).toThrow("Maintenance");

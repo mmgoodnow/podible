@@ -1,3 +1,4 @@
+import { seedObligation } from "@podible/engine/retirement";
 import { ownsMaintenance } from "../worker/maintenance-operation";
 import { assertWorkerActive } from "../worker/context";
 import { randomUUID } from "node:crypto";
@@ -99,7 +100,7 @@ export async function retireTestRequest(ctx: WorkerContext, job: JobRow, test: T
     }
     await verifyStewardshipDirectory(repo, binding);
     const record = completeDaemonRecord(binding, await daemon.read(binding));
-    if (record.secondsSeeding < Math.max(MINIMUM_SEED_SECONDS, observedSeedFloor(repo, binding))) return;
+    if (seedObligation(record.secondsSeeding, observedSeedFloor(repo, binding)) !== "minimum-met") return;
   }
   repo.transaction(() => {
     assertWorkerActive(ctx);

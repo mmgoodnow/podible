@@ -1,3 +1,4 @@
+import { setJob, seedJob } from "../fixtures/jobs";
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
@@ -14,6 +15,22 @@ function setupRepo(): { db: Database; repo: BooksRepo } {
 }
 
 describe("books repo", () => {
+  test.each(["ready", "running", "waiting", "failed"])("deleting a book cannot orphan %s work", status => {
+    const { db, repo } = setupRepo();
+    try {
+      const book = repo.catalog.createBook({title:"Active", author:"Test"});
+      const job = repo.createJob({type:"acquire", bookId:book.id});
+      const run = repo.getJobExecution(job.id)!.run_id;
+      db.query("UPDATE operations SET status=?, lease=? WHERE id=?").run(status, status === "running" ? "lease" : null, run);
+      if (status === "running") {
+        expect(() => repo.catalog.deleteBook(book.id)).toThrow("still updating");
+        expect(new BooksRepo(db).getJobExecution(job.id)?.run_id).toBe(run);
+      } else {
+        expect(repo.catalog.deleteBook(book.id)).toBe(true);
+        expect(new BooksRepo(db).operations.get(run)?.status).toBe("cancelled");
+      }
+    } finally { db.close(); }
+  });
   test("identity, catalog and assets roll back together and captured stores respect lease revocation", () => {
     const { db, repo } = setupRepo();
     try {
@@ -104,7 +121,7 @@ describe("books repo", () => {
   test("execution outbox preserves running state and stable public IDs", () => {
     const { db, repo } = setupRepo();
 
-    const running = repo.createJob({ type: "download", status: "running" });
+    const running = seedJob(repo, { type: "download", status: "running" });
     const first = repo.createJob({ type: "download", status: "queued" });
     const second = repo.createJob({ type: "import", status: "queued" });
 
@@ -187,23 +204,18 @@ describe("books repo", () => {
     const { db, repo } = setupRepo();
 
     const job = repo.createJob({ type: "download", status: "queued", payload: { infoHash: "abc123" } });
-    repo.attachJobExecution(job.id, "test-run");
-    repo.bindJobJournalReader({
-      read: (ids) => new Map(ids.map((id) => [id, {
+    setJob(repo, job.id, {
         status: "failed" as const, error: "temporary socket error", attempt_count: 1,
         next_run_at: null, updated_at: job.updated_at,
-      }])),
-    });
-    repo.finishJobJournalMigration();
+      });
 
     const rescheduled = repo.retryJob(job.id);
-    // Reflow remains authoritative until it consumes the retry command.
-    expect(rescheduled.status).toBe("failed");
-    expect(rescheduled.error).toContain("socket");
+    expect(rescheduled.status).toBe("queued");
+    expect(rescheduled.error).toBeNull();
     expect(JSON.parse(rescheduled.payload_json ?? "{}").infoHash).toBe("abc123");
     repo.retryJob(job.id);
-    expect(repo.listJobCommands()).toMatchObject([{ job_id: job.id, kind: "retry", run_id: "test-run" }]);
-    expect(repo.listJobCommands()).toHaveLength(1);
+    expect(repo.pendingJobs()).toMatchObject([{ id: job.id }]);
+    expect(repo.pendingJobs()).toHaveLength(1);
 
     db.close();
   });

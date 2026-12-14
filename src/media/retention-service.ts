@@ -100,28 +100,6 @@ export type RetentionServiceAdapters = {
 const objectRowSchema = z.object({ id: z.string(), relative_path: z.string(), size_bytes: count });
 type ObjectRow = z.infer<typeof objectRowSchema>;
 type Tables = Map<string, { columns: string[]; rows: Record<string, unknown>[] }>;
-const inventoryLimit = 5000;
-const coreTables = new Set([
-  "managed_content_files", "movie_targets", "movie_versions", "movie_acquisitions",
-  "movie_version_files", "movie_publications", "asset_files",
-]);
-
-/** Bounded public repository reads, not private connection access or a second SQLite connection. */
-function inventory(repo: BooksRepo): Tables {
-  const tables: Tables = new Map();
-  for (const name of repo.adminDbTableNames()) {
-    const first = repo.adminDbTablePage(name, 100, 0);
-    if (!coreTables.has(name) && !first.columns.includes("file_id") && !name.endsWith("_acquisitions")) continue;
-    if (first.total > inventoryLimit) throw new Error("Retention inventory exceeds bounded read budget");
-    const rows = first.rows;
-    for (let offset = rows.length; offset < first.total; offset += 100)
-      rows.push(...repo.adminDbTablePage(name, 100, offset).rows);
-    if (rows.length !== first.total) throw new Error("Retention inventory changed during paging");
-    tables.set(name, { columns: first.columns, rows });
-  }
-  for (const name of coreTables) if (!tables.has(name)) throw new Error("Retention inventory is incomplete");
-  return tables;
-}
 const rows = (tables: Tables, name: string) => tables.get(name)?.rows ?? [];
 const fingerprint = (tables: Tables) => JSON.stringify([...tables]);
 
@@ -234,8 +212,10 @@ export class RetentionService {
     const stored = this.repo.retention.get(key);
     const settings = movieSettings(this.repo);
     const reasons: string[] = [];
+    const contentRoot = path.join(settings.managedRoot, "objects");
+    const inventory = () => this.repo.retentionInventory(targetId, contentRoot, !!options.wholeResource);
     let tables: Tables | null = null;
-    try { tables = inventory(this.repo); } catch { reasons.push("Database reference inventory is incomplete or exceeds the bounded read budget."); }
+    try { tables = inventory(); } catch { reasons.push("Database reference inventory is incomplete or exceeds the bounded read budget."); }
     const acquisitions = tables ? rows(tables, "movie_acquisitions").filter((a) => a.target_id === targetId) : [];
     const acquisitionIds = new Set(acquisitions.map((a) => a.id));
     const versionIds = new Set(tables ? rows(tables, "movie_versions").filter((v) => acquisitionIds.has(v.acquisition_id)).map((v) => v.id) : []);
@@ -245,7 +225,6 @@ export class RetentionService {
     const fileIds = new Set(associations.filter((a) => versionIds.has(a.version_id)).map((a) => a.file_id));
     const objectRows = tables ? rows(tables, "managed_content_files").filter((f) => fileIds.has(f.id)) : [];
     if (fileIds.size !== objectRows.length) reasons.push("Canonical object records are missing from the database inventory.");
-    const contentRoot = path.join(settings.managedRoot, "objects");
     let mountVerified = false;
     let contentId: string | null = null;
     let views: Set<string> | null = null;
@@ -386,7 +365,7 @@ export class RetentionService {
       await assertVideoStorage(this.repo, contentRoot);
       if (JSON.stringify(movieSettings(this.repo)) !== JSON.stringify(settings) ||
           JSON.stringify(this.repo.retention.get(key)) !== JSON.stringify(stored) ||
-          !tables || fingerprint(inventory(this.repo)) !== fingerprint(tables)) throw new Error("Inventory changed");
+          !tables || fingerprint(inventory()) !== fingerprint(tables)) throw new Error("Inventory changed");
       active = activeAcquisitions(this.repo, tables, options.wholeResource ? targetId : undefined);
     } catch {
       actualPresence = "unknown"; active = null;

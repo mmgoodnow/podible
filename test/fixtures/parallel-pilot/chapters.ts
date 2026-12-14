@@ -13,7 +13,6 @@ import { chapterArtifactStep } from "../../../src/library/chapter-execution";
 import type { BooksRepo } from "../../../src/repo";
 import type { JobRow } from "../../../src/app-types";
 import type { WorkerContext } from "../../../src/worker/context";
-import type { Transition } from "../movie-machine/scheduler";
 import type { Lab, Parts } from "./lab";
 
 export function createChapterJob(repo: BooksRepo, root: string) {
@@ -91,79 +90,6 @@ export function chapterDeps(lab: Lab, parts?: Parts): Deps {
         newItems: [],
         rawResponses: [],
       };
-    },
-  };
-}
-
-export const chapterState = z.discriminatedUnion("stage", [
-  z.object({ stage: z.literal("start") }),
-  z.object({ stage: z.enum(["transcribe", "curate"]), fingerprint: z.string() }),
-  z.object({ stage: z.literal("done") }),
-]);
-export async function advanceChapters(
-  ctx: WorkerContext,
-  job: JobRow,
-  state: z.infer<typeof chapterState>,
-  parts: Parts,
-  lab: Lab,
-  guard: () => void,
-): Promise<Transition<z.infer<typeof chapterState>>> {
-  const { manifestationId } = z.object({ manifestationId: z.number() }).parse(JSON.parse(job.payload_json!));
-  const data = ctx.repo.assets.getManifestationWithContainers(manifestationId)!;
-  if (data.containers.length !== 1 || state.stage === "done")
-    throw new Error("Expected one pilot audio container");
-  const fingerprint = await computeManifestationFingerprint(data.containers);
-  if (state.stage === "start") return { commit: () => ({ stage: "transcribe", fingerprint }) };
-  if (fingerprint !== state.fingerprint) throw new Error("Chapter audio changed");
-  const deps = chapterDeps(lab, parts);
-  if (state.stage === "transcribe") {
-    const { asset, files } = data.containers[0]!;
-    // Shared production cache already persists each paid chunk by audio identity
-    // and time range. No pilot_parts rows or replay needed for transcription.
-    const result = await transcribeAssetWithDeps(
-      ctx,
-      asset,
-      files,
-      ctx.repo.catalog.getBookRow(job.book_id!)!,
-      data.manifestation,
-      ctx.getSettings(),
-      deps,
-      job,
-      [],
-    );
-    guard();
-    const payload = storedTranscriptPayload(result.transcriptWords, result.plans, result.transcriptSegments);
-    const transcriptPath = await persistTranscriptArtifact(manifestationId, fingerprint, JSON.stringify(payload));
-    return {
-      commit() {
-        ctx.repo.chapters.saveTranscript({
-          manifestationId,
-          status: "succeeded",
-          source: "whisper_transcript",
-          algorithmVersion: CHAPTER_ANALYSIS_ALGORITHM_VERSION,
-          fingerprint,
-          transcriptPath,
-          error: null,
-        });
-        return { stage: "curate", fingerprint };
-      },
-    };
-  }
-  // The real analysis handler validates the published transcript and skips
-  // transcription on a cache hit. Never silently start a replacement here.
-  await processChapterAnalysisJob(ctx, job, {
-    ...deps,
-    transcribeChunk: async () => {
-      throw new Error("Missing completed transcript");
-    },
-  });
-  return {
-    commit() {
-      const analysis = ctx.repo.chapters.analysis(manifestationId);
-      if (!analysis?.chapters_json || analysis.fingerprint !== fingerprint)
-        throw new Error("Missing pilot chapter decisions");
-      parts.clear("boundary");
-      return { stage: "done" };
     },
   };
 }

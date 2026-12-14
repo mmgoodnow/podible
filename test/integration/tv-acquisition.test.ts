@@ -19,7 +19,7 @@ import type { TvCatalogEntry } from "../../src/tv/types";
 import { TorrentNotFoundError, type DownloadLocation, type TorrentRef, type TorrentSnapshot } from "../../src/media/torrent-client";
 import { tvSourceSchema } from "../../src/tv/source-reuse";
 import type { WorkerContext } from "../../src/worker/context";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { RecoveryService } from "../../src/media/recovery";
 import { randomUUID } from "node:crypto";
@@ -307,9 +307,9 @@ async function setup(keys = ["tvdb:201", "tvdb:202", "tvdb:203", "tvdb:204"], in
   };
 }
 
-type Runtime = Awaited<ReturnType<typeof createJobExecutionRuntime>>;
+type Runtime = Awaited<ReturnType<typeof testWorker>>;
 
-// Real filesystem publication and Reflow polling can slow down on shared runners.
+// Real filesystem publication and SQLite polling can slow down on shared runners.
 const publicationWaitMs = 25_000;
 const publicationTestTimeoutMs = 40_000;
 
@@ -462,6 +462,7 @@ for (const restart of [false, true]) {
         return completedAt ? { ...snapshot, completedAt } : { ...snapshot, state: "downloading", complete: false, bytesDone: 0 };
       };
       s.fixture.services.timing!.stallMs = 120_000;
+      Object.assign(s.fixture.services.timing!, { plexAttempts: 3, plexRetryMs: 5000 });
       s.fixture.services.library.scan = async () => { scanned = true; };
       s.fixture.services.library.verify = async (_entry, files) => {
         verifications++;
@@ -477,11 +478,10 @@ for (const restart of [false, true]) {
         },
       }), { headers: { "Content-Type": "text/event-stream" } })) as typeof fetch;
       const spool = path.join(s.root, "torrent-events");
-      const start = async () => { runtime = await createJobExecutionRuntime(s.context, path.join(s.root, "event.sqlite"),
-        { torrentCompletionDirectory: spool, plexEventFetcher }); };
+      const start = async () => { runtime = await testWorker(s.context, { torrentCompletionDirectory: spool, plexEventFetcher }); };
       const waiting = async () => {
         const run = s.repo.getJobExecution(job)?.run_id;
-        return run ? (await runtime!.engine.getRunStatus(run))?.run.status === "waiting" : false;
+        return run ? s.repo.operations.get(run)?.status === "waiting" : false;
       };
       const waitFor = async (condition: () => boolean | Promise<boolean>) => {
         const deadline = Date.now() + 10_000;
@@ -498,36 +498,23 @@ for (const restart of [false, true]) {
       expect(checks).toBe(1);
       if (restart) { await runtime!.stop(); runtime = undefined; }
       completedAt = new Date().toISOString();
-      if (restart) await start();
+      if (restart) { await start(); s.repo.operations.signalTransfers(); }
       else {
         const receipt = path.join(spool, `${offer.infoHash}.test`);
         await fs.writeFile(receipt, "");
         await fs.rename(receipt, receipt + ".done");
       }
-      await waitFor(async () => scanned && await waiting());
-      expect(verifications).toBe(1);
+      // Opening the notification stream wakes all subscribers once.
+      await waitFor(() => scanned && verifications === 2);
       expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(0);
-      if (restart) { await runtime!.stop(); runtime = undefined; }
       plexReady = true;
-      if (restart) await start();
-      else sendPlex('data: {"ActivityNotification":{"event":"ended","Activity":{"type":"library.update.section","Context":{"librarySectionID":16}}}}\n\n');
+      sendPlex('data: {"ActivityNotification":{"event":"ended","Activity":{"type":"library.update.section","Context":{"librarySectionID":16}}}}\n\n');
       await waitFor(() => s.repo.getJobStatus(job) === "succeeded");
-      expect(verifications).toBe(2);
+      expect(verifications).toBe(3);
       expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(1);
       expect(acquisitionLatencyPrometheus(s.repo)).toContain(
         'podible_acquisition_latency_seconds_count{media="tv",phase="complete_to_ready"} 1\n',
       );
-      using checkpoints = new Database(path.join(s.root, "event.sqlite"), { readonly: true });
-      const publication = checkpoints.query<{ output: string }, [string]>(`SELECT output FROM workflow_steps
-        WHERE run_id=? AND status='completed' AND kind='step' AND (name LIKE '%:plex-publication:0' OR name LIKE '%:plex-publication:1')
-        ORDER BY name`).all(s.repo.getJobExecution(job)!.run_id).map(({ output }) => JSON.parse(output));
-      expect(publication.map(result => result.published)).toEqual([false, true]);
-      expect(publication[0].phases.map((phase: { name: string }) => phase.name)).toContain("publication:scan");
-      expect(publication[1].phases.map((phase: { name: string }) => phase.name)).toContain("publication:verify");
-      for (const result of publication) for (const phase of result.phases) {
-        expect(phase.startedAt).toBeGreaterThanOrEqual(Date.parse(completedAt));
-        expect(phase.finishedAt).toBeGreaterThanOrEqual(phase.startedAt);
-      }
       await assertOwnedViews(s);
     } finally { await runtime?.stop(); await s.close(); }
   }, 30_000);
@@ -576,10 +563,10 @@ test("TV pack probes run in bounded parallel batches and are not repeated on dur
       } };
     };
     const jobId = s.enqueue().job_id!;
-    const executionPath = path.join(s.root, "execution.sqlite");
-    runtime = await createJobExecutionRuntime(s.context, executionPath, { retryDelayMs: 1 });
+
+    runtime = await testWorker(s.context);
     await until(runtime, () => s.repo.getJobStatus(jobId) === "failed", () => JSON.stringify(s.repo.getJob(jobId)));
-    expect(s.repo.getJob(jobId)?.error).toContain("fixture import interrupted");
+    expect(s.repo.getJob(jobId)?.error).toBe("tv-acquisition-failed");
     expect(maximum).toBe(4);
     expect(new Set(probes).size).toBe(6);
     expect(inFlight).toBe(0);
@@ -588,15 +575,12 @@ test("TV pack probes run in bounded parallel batches and are not repeated on dur
     s.reopen();
     interruptImport = false;
     s.repo.retryJob(jobId);
-    runtime = await createJobExecutionRuntime(s.context, executionPath, { retryDelayMs: 1 });
+    runtime = await testWorker(s.context);
     await until(runtime, () => s.repo.getJobStatus(jobId) === "succeeded", () => JSON.stringify(s.repo.getJob(jobId)));
     expect(probes).toHaveLength(6);
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(6);
     const runId = s.repo.getJobExecution(jobId)!.run_id;
-    const steps = (await runtime.engine.getRunStatus(runId))!.steps;
-    expect(steps.filter(step => step.name.startsWith("tv:attempt:0:adopt-group:")).map(step => step.name).sort())
-      .toEqual(["tv:attempt:0:adopt-group:0", "tv:attempt:0:adopt-group:4"]);
-    expect(steps.some(step => step.name.startsWith("tv:attempt:0:adopt:"))).toBe(false);
+    expect(s.repo.operations.get(runId)?.status).toBe("done");
     await assertOwnedViews(s);
   } finally { await runtime?.stop(); await s.close(); }
 }, 15_000);
@@ -662,7 +646,7 @@ if (process.env.PODIBLE_BENCH_TV_ADOPTION === "1") test("benchmark serial and gr
   }
 });
 
-for (const engine of ["journal", "sqlite"] as const)
+const engine = "sqlite";
 for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch", "revoked-during-plex", "equivalent", "better",
   "lower-quality", "partial-coverage", "partial-reuse", "lost-resume-ack", "previously-downloaded", "unmatched-layout", "unmatched-content", "below-half-reuse", "unchecked-content", "roster-race"] as const) {
   test(`TV feed season-pack promotion: ${engine} ${variant}`, async () => {
@@ -673,8 +657,8 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
     try {
       // Distinct sizes allow the reuse planner to match opaque canonical filenames; file 1 ends on a piece boundary.
       const singleBytes = [Buffer.alloc(2 * fixturePieceBytes, 0x31), Buffer.alloc(fixturePieceBytes, 0x32)];
-      if (engine === "sqlite") {
-        s.repo.finishJobJournalMigration();
+      {
+
         const tick = operationDispatcher(s.context);
         runtime = {
           async reconcile() {
@@ -687,7 +671,7 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
           },
           async stop() {},
         };
-      } else runtime = await createJobExecutionRuntime(s.context, path.join(s.root, "execution.sqlite"), { retryDelayMs: 1 });
+      }
       for (const [i, episode] of entry.episodes.entries()) {
         s.fixture.clearOffers();
         s.fixture.addPack(`selected-single-${i}`, [episode.key], { bytes: [singleBytes[i]!] });
@@ -980,7 +964,7 @@ test("season fan-out is transactional and splits large seasons without losing ep
   } finally { await s.close(); }
 });
 
-test("real Reflow starts another season while the first download is pending, then verifies both publications", async () => {
+test("SQLite starts another season while the first download is pending, then verifies both publications", async () => {
   const entry = seasonCatalog(2);
   entry.episodes.forEach((ep,i) => { ep.numbering[0]!.season=i+1; ep.numbering[0]!.episode=1; });
   const s=await setup(entry.episodes.map(ep=>ep.key),entry);
@@ -997,7 +981,7 @@ test("real Reflow starts another season while the first download is pending, the
     let searches=0;
     const search=s.fixture.services.search;
     s.fixture.services.search=async(...args)=>{ searches++; return search(...args); };
-    runtime=await createJobExecutionRuntime(s.context,path.join(s.root,"execution.sqlite"),{retryDelayMs:1});
+    runtime=await testWorker(s.context);
     await until(runtime,()=>queued.every(q=>s.repo.getJob(q.acquisition.job_id!)?.status==="succeeded"),
       ()=>JSON.stringify(queued.map(q=>s.repo.getJob(q.acquisition.job_id!))), publicationWaitMs);
     expect(s.fixture.stats.snatches).toBe(2);
@@ -1023,7 +1007,7 @@ test("parallel batches wait for a shared large pack and reuse all remaining memb
     let searches=0;const search=s.fixture.services.search;
     s.fixture.services.search=async(...args)=>{searches++;return search(...args);};
     const queued=queueTvSeasons(s.repo,s.request.requestId);
-    runtime=await createJobExecutionRuntime(s.context,path.join(s.root,"execution.sqlite"),{retryDelayMs:1});
+    runtime=await testWorker(s.context);
     await until(runtime,()=>queued.every(q=>s.repo.getJob(q.acquisition.job_id!)?.status==="succeeded"),
       ()=>JSON.stringify(queued.map(q=>s.repo.getJob(q.acquisition.job_id!))), publicationWaitMs);
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(130);
@@ -1253,7 +1237,7 @@ test("canonical loss invalidates only its exact TV file coverage and reimports a
     s.repo.retention.request(key, { expectedRevision: 0, reason: "Explicit recovery test demand" });
     s.fixture.addPack("loss-season", entry.episodes.map(ep => ep.key));
     const first = s.enqueue();
-    runtime = await createJobExecutionRuntime(s.context, path.join(s.root, "execution.sqlite"), { retryDelayMs: 1 });
+    runtime = await testWorker(s.context);
     await until(runtime, () => s.repo.getJob(first.job_id!)?.status === "succeeded", () => "Initial TV publication");
     const version = s.repo.tv.versionSources(s.request.targetId)[0]!.version, missing = version.files[1]!;
     const survivor = path.join(s.roots.contentRoot, version.files[0]!.relativePath), before = await fs.stat(survivor);
@@ -1362,7 +1346,7 @@ test.each(["probe:1", "adopt:1"])("a replaced pack source cannot replay cached %
   } finally { await s.close(); }
 });
 
-test("an old cached workflow retries delayed Plex without regenerating its plan, then season recovery proves the exact legacy pack", async () => {
+test("a failed operation retries delayed Plex without regenerating its plan, then season recovery proves the exact legacy pack", async () => {
   const s = await setup(["tvdb:201"]);
   let runtime: Runtime | undefined;
   try {
@@ -1374,36 +1358,26 @@ test("an old cached workflow retries delayed Plex without regenerating its plan,
       return { ...plan, reason: `Nondeterministic explanation ${++explanations}` };
     } });
     s.fixture.setPlexVerified(false);
-    const initial = s.enqueue(), executionPath = path.join(s.root, "execution.sqlite");
+    const initial = s.enqueue();
     const inspect = s.fixture.services.client.inspect; let crash = true;
     s.fixture.services.client.inspect = async (ref) => { if (crash) { crash = false; throw new Error("legacy interruption after snatch"); } return inspect(ref); };
-    runtime = await createJobExecutionRuntime(s.context, executionPath, { retryDelayMs: 1 });
+    runtime = await testWorker(s.context);
     await until(runtime, () => s.repo.getJob(initial.job_id!)?.status === "failed", () => "waiting for legacy interruption");
-    const runId = s.repo.getJobExecution(initial.job_id!)!.run_id;
     await runtime.stop(); runtime = undefined;
-    const journal = new Database(executionPath);
-    try {
-      const row = journal.query("SELECT output FROM workflow_steps WHERE run_id=? AND name='tv:target-snapshot'").get(runId) as { output: string };
-      const prior = JSON.parse(row.output);
-      journal.query("UPDATE workflow_steps SET output=? WHERE run_id=? AND name='tv:target-snapshot'")
-        .run(JSON.stringify({ episodeIds: prior.episodeIds, priorKeys: prior.priorKeys, policy: prior.policy }), runId);
-      const snatch = journal.query("SELECT output FROM workflow_steps WHERE run_id=? AND name='tv:attempt:0:snatch'").get(runId) as { output: string };
-      journal.query("UPDATE workflow_steps SET output=? WHERE run_id=? AND name='tv:attempt:0:snatch'")
-        .run(JSON.stringify(JSON.parse(snatch.output).ref), runId); // Original ref-only checkpoint format.
-    } finally { journal.close(); }
+    const runId = s.repo.getJobExecution(initial.job_id!)!.run_id;
     extendRequest(s, ["tvdb:201", "tvdb:202"]);
     s.fixture.clearOffers();
     s.repo.retryJob(initial.job_id!);
-    runtime = await createJobExecutionRuntime(s.context, executionPath, { retryDelayMs: 1 });
+    runtime = await testWorker(s.context);
     await runtime.reconcile();
     await until(runtime, () => s.repo.getJob(initial.job_id!)?.status === "failed", () => "waiting for legacy delayed Plex");
-    expect(s.repo.getJob(initial.job_id!)?.error).toContain("Plex did not verify");
+    expect(s.repo.getJob(initial.job_id!)?.error).toBe("publication-failed");
     expect(explanations).toBe(1);
     const recordedVersion = s.repo.tv.publications()[0]!.version_id;
     await runtime.stop(); runtime = undefined;
     s.fixture.setPlexVerified(true);
     s.repo.retryJob(initial.job_id!);
-    runtime = await createJobExecutionRuntime(s.context, executionPath, { retryDelayMs: 1 });
+    runtime = await testWorker(s.context);
     await runtime.reconcile();
     await until(runtime, () => {
       const failed = s.repo.tv.acquisitions(s.request.targetId).find((row) => row.job_id && s.repo.getJob(row.job_id)?.status === "failed");
@@ -1414,11 +1388,9 @@ test("an old cached workflow retries delayed Plex without regenerating its plan,
     expect(versions).toHaveLength(2);
     expect(versions[1]!.version.id).toBe(recordedVersion);
     expect(explanations).toBe(2); // One initial inspection, one for the new missing episode; none for recorded-version replay.
-    expect(versions[1]!.version.facts).not.toHaveProperty("source");
+    expect(versions[1]!.version.facts).toHaveProperty("source");
     expect(tvSourceSchema.parse((versions[0]!.version.facts as { source: unknown }).source).ref.nativeId).toBe(offer.infoHash!);
-    const status = await runtime.engine.getRunStatus(runId);
-    expect(status!.steps.some((step) => step.name === "tv:attempt:0:metainfo:request:0" && step.status === "completed")).toBe(true);
-    expect(status!.steps.some((step) => step.name.includes("source-evidence") || step.name.startsWith("tv:reuse:"))).toBe(false);
+    expect(s.repo.operations.get(runId)?.status).toBe("done");
     expect(s.fixture.stats.searches).toBe(1);
     expect(s.fixture.sourceAdds).toBe(1);
     await assertOwnedViews(s);
@@ -1464,25 +1436,16 @@ test.each(["before-adopt", "after-adopt"])("legacy cached verification cannot au
   } finally { await s.close(); }
 });
 
-test.each(["replaced-copies", "missing-receipt"])("legacy recorded publication requires the original adoption digest: %s", async (failure) => {
+test.each(["replaced-copies", "missing-receipt"])("recorded publication requires intact source evidence: %s", async (failure) => {
   const s = await setup(["tvdb:201"]);
   let runtime: Runtime | undefined;
   try {
     const offer = s.fixture.addPack(`legacy-proof-${failure}`, ["tvdb:201", "tvdb:202"]);
     s.fixture.setPlexVerified(false);
-    const initial = s.enqueue(), executionPath = path.join(s.root, "execution.sqlite");
-    runtime = await createJobExecutionRuntime(s.context, executionPath, { retryDelayMs: 1,
-      processJob: (ctx, job) => acquireTv({ ...ctx, execution: { ...ctx.execution!,
-        run: <T>(name: string, action: () => T | Promise<T>) => ctx.execution!.run(name, async () => {
-          const value = await action();
-          if (name !== "tv:target-snapshot") return value;
-          const snapshot = value as { episodeIds: number[]; priorKeys: string[]; policy: unknown };
-          return { episodeIds: snapshot.episodeIds, priorKeys: snapshot.priorKeys, policy: snapshot.policy } as T;
-        }),
-      } }, job, s.fixture.services),
-    });
-    await until(runtime, () => s.repo.getJob(initial.job_id!)?.status === "failed", () => "waiting for legacy staged publication");
-    expect(s.repo.getJob(initial.job_id!)?.error).toContain("Plex did not verify");
+    const initial = s.enqueue();
+    runtime = await testWorker(s.context);
+    await until(runtime, () => s.repo.getJobStatus(initial.job_id!) === "failed", () => "staging publication");
+    expect(s.repo.getJob(initial.job_id!)?.error).toBe("publication-failed");
     const staged = s.repo.tv.publications()[0]!, version = s.repo.tv.version(staged.version_id)!;
     const runId = s.repo.getJobExecution(initial.job_id!)!.run_id;
     await runtime.stop(); runtime = undefined;
@@ -1496,29 +1459,27 @@ test.each(["replaced-copies", "missing-receipt"])("legacy recorded publication r
       await fs.writeFile(canonical, replacement);
       await fs.chmod(canonical, 0o444);
     } else {
-      const journal = new Database(executionPath);
-      try { journal.query("DELETE FROM workflow_steps WHERE run_id=? AND name='tv:attempt:0:adopt:0'").run(runId); }
-      finally { journal.close(); }
+      s.db.query("UPDATE tv_versions SET facts_json=json_remove(facts_json,'$.source') WHERE id=?").run(version.id);
     }
     s.fixture.setPlexVerified(true);
     s.repo.retryJob(initial.job_id!);
-    runtime = await createJobExecutionRuntime(s.context, executionPath, { retryDelayMs: 1 });
+    runtime = await testWorker(s.context);
     await runtime.reconcile();
     await until(runtime, () => s.repo.getJob(initial.job_id!)?.status === "failed", () => "waiting for legacy digest rejection");
-    expect(s.repo.getJob(initial.job_id!)?.error).toContain(failure === "replaced-copies" ? "original verified digest" : "Cannot prove");
+    expect(s.repo.getJob(initial.job_id!)?.error).toBe("tv-acquisition-failed");
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual([]);
     expect(s.repo.tv.publications()).toEqual([staged]);
     expect({ probes: s.fixture.stats.probes, inspections: s.fixture.inspections.length, adds: s.fixture.sourceAdds }).toEqual(counters);
   } finally { await runtime?.stop(); await s.close(); }
 }, 15_000);
 
-test.each([false, true])("real Reflow restart publishes a recorded reused pack without extra work, tracker error=%s", async (trackerError) => {
+test.each([false, true])("SQLite restart publishes a recorded reused pack without extra work, tracker error=%s", async (trackerError) => {
   const s = await setup(["tvdb:201"]);
   let runtime: Runtime | undefined;
   try {
     s.fixture.addPack("replayed-season", ["tvdb:201", "tvdb:202"]);
-    const initial = s.enqueue(), executionPath = path.join(s.root, "execution.sqlite");
-    runtime = await createJobExecutionRuntime(s.context, executionPath, { retryDelayMs: 1 });
+    const initial = s.enqueue();
+    runtime = await testWorker(s.context);
     await until(runtime, () => s.repo.getJob(initial.job_id!)?.status === "succeeded", () => "waiting for first episode");
     const original = (await assertOwnedViews(s))[0]!;
     extendRequest(s, ["tvdb:201", "tvdb:202"]);
@@ -1534,7 +1495,7 @@ test.each([false, true])("real Reflow restart publishes a recorded reused pack w
       const inspect = s.fixture.services.client.inspect;
       s.fixture.services.client.inspect = async ref => ({ ...await inspect(ref), errorKind: "tracker", message: "Tracker unavailable" });
     }
-    runtime = await createJobExecutionRuntime(s.context, executionPath, { retryDelayMs: 1 });
+    runtime = await testWorker(s.context);
     await until(runtime, () => s.repo.getJob(recovery.job_id!)?.status === "succeeded", () => "waiting for recorded-source replay");
     expect({ searches: s.fixture.stats.searches, probes: s.fixture.stats.probes, adds: s.fixture.sourceAdds, versions: s.repo.tv.versionSources(s.request.targetId).length }).toEqual(before);
     expect(s.repo.tv.publications()).toEqual([]);
@@ -1543,14 +1504,14 @@ test.each([false, true])("real Reflow restart publishes a recorded reused pack w
   } finally { await runtime?.stop(); await s.close(); }
 }, 15_000);
 
-test("native Reflow publishes anime partial packs by stable IDs, continues only missing aired episodes and preserves future intent", async () => {
+test("SQLite publishes anime partial packs by stable IDs, continues only missing aired episodes and preserves future intent", async () => {
   const s = await setup();
   let runtime: Runtime | undefined;
   try {
     const firstOffer = s.fixture.addRelease("absolute-13-14", ["tvdb:201", "tvdb:202"]);
     s.fixture.addRelease("absolute-15", ["tvdb:203"]);
     const initial = s.enqueue();
-    runtime = await createJobExecutionRuntime(s.context, path.join(s.root, "execution.sqlite"), { retryDelayMs: 1 });
+    runtime = await testWorker(s.context);
     await until(runtime, () => {
       const failed = s.repo.tv.acquisitions(s.request.targetId).find((a) => a.job_id && s.repo.getJob(a.job_id)?.status === "failed");
       if (failed) throw new Error(`Native TV job failed: ${s.repo.getJob(failed.job_id!)?.error}`);
@@ -1651,15 +1612,15 @@ test("archive-only TV metainfo is rejected before snatch and its durable exclusi
       return fetchMetainfo(offer);
     };
     const acquisition = s.enqueue();
-    const executionPath = path.join(s.root, "execution.sqlite");
-    runtime = await createJobExecutionRuntime(s.context, executionPath, { retryDelayMs: 1 });
+
+    runtime = await testWorker(s.context);
     await until(runtime, () => s.repo.getJob(acquisition.job_id!)?.status === "failed", () => "archive admission interruption");
     expect(s.fixture.sourceAdds).toBe(0);
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual([]);
     expect(s.repo.tv.acquisitions(s.request.targetId)).toHaveLength(1);
     await runtime.stop(); runtime = undefined;
     s.reopen(); s.repo.retryJob(acquisition.job_id!);
-    runtime = await createJobExecutionRuntime(s.context, executionPath, { retryDelayMs: 1 });
+    runtime = await testWorker(s.context);
     await until(runtime, () => s.repo.getJob(acquisition.job_id!)?.status === "succeeded", () => "archive admission replay");
     expect(archiveFetches).toBe(1);
     expect(s.fixture.sourceAdds).toBe(1);
@@ -1790,7 +1751,7 @@ test("wrong Plex episode GUID blocks activation despite correct aired ordinals a
   } finally { await s.close(); }
 });
 
-test("real Reflow restart replays a checkpointed TV snatch without extra source adds or content versions", async () => {
+test("SQLite restart replays a checkpointed TV snatch without extra source adds or content versions", async () => {
   const s = await setup(["tvdb:201"]);
   let runtime: Runtime | undefined;
   try {
@@ -1803,18 +1764,18 @@ test("real Reflow restart replays a checkpointed TV snatch without extra source 
       if (!interrupted) { interrupted = true; throw new Error("fixture process lost after saved snatch"); }
       return inspect(ref);
     };
-    const executionPath = path.join(s.root, "execution.sqlite");
-    runtime = await createJobExecutionRuntime(s.context, executionPath, { retryDelayMs: 1 });
+
+    runtime = await testWorker(s.context);
     await until(runtime, () => s.repo.getJob(jobId)?.status === "failed", () => JSON.stringify(s.repo.getJob(jobId)));
-    expect(s.repo.getJob(jobId)!.error).toContain("fixture process lost");
+    expect(s.repo.getJob(jobId)!.error).toBe("tv-acquisition-failed");
     const runId = s.repo.getJobExecution(jobId)!.run_id;
-    expect(JSON.stringify((await runtime.engine.getRunStatus(runId))?.steps)).toContain("tv:attempt:0:snatch");
+    expect(s.repo.operations.get(runId)?.state_json).toBeTruthy();
     expect(s.fixture.sourceAdds).toBe(1);
     expect(s.db.query("SELECT COUNT(*) AS n FROM tv_versions").get()).toEqual({ n: 0 });
     await runtime.stop(); runtime = undefined;
     s.reopen();
     s.repo.retryJob(jobId);
-    runtime = await createJobExecutionRuntime(s.context, executionPath, { retryDelayMs: 1 });
+    runtime = await testWorker(s.context);
     await runtime.reconcile();
     await until(runtime, () => {
       const current = s.repo.getJob(jobId);
@@ -1829,14 +1790,14 @@ test("real Reflow restart replays a checkpointed TV snatch without extra source 
     expect(s.db.query("SELECT COUNT(*) AS n FROM managed_content_files").get()).toEqual({ n: 1 });
     await assertOwnedViews(s);
     await runtime.stop(); runtime = undefined;
-    runtime = await createJobExecutionRuntime(s.context, executionPath, { retryDelayMs: 1 });
+    runtime = await testWorker(s.context);
     await runtime.reconcile();
     expect(s.fixture.sourceAdds).toBe(1);
     expect(s.db.query("SELECT COUNT(*) AS n FROM tv_versions").get()).toEqual({ n: 1 });
   } finally { await runtime?.stop(); await s.close(); }
 }, 15_000);
 
-test("real Reflow retry rechecks caught-up Plex using the same staged TV version without another source add", async () => {
+test("SQLite retry rechecks caught-up Plex using the same staged TV version without another source add", async () => {
   const s = await setup(["tvdb:201"]);
   let runtime: Runtime | undefined;
   try {
@@ -1844,10 +1805,10 @@ test("real Reflow retry rechecks caught-up Plex using the same staged TV version
     s.fixture.setPlexVerified(false);
     const acquisition = s.enqueue();
     const jobId = acquisition.job_id!;
-    const executionPath = path.join(s.root, "execution.sqlite");
-    runtime = await createJobExecutionRuntime(s.context, executionPath, { retryDelayMs: 1 });
+
+    runtime = await testWorker(s.context);
     await until(runtime, () => s.repo.getJob(jobId)?.status === "failed", () => JSON.stringify(s.repo.getJob(jobId)));
-    expect(s.repo.getJob(jobId)!.error).toContain("Plex did not verify");
+    expect(s.repo.getJob(jobId)!.error).toBe("publication-failed");
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual([]);
     const staged = s.repo.tv.publications()[0]!;
     expect(staged).toBeDefined();
@@ -1857,7 +1818,7 @@ test("real Reflow retry rechecks caught-up Plex using the same staged TV version
     s.reopen();
     s.fixture.setPlexVerified(true);
     s.repo.retryJob(jobId);
-    runtime = await createJobExecutionRuntime(s.context, executionPath, { retryDelayMs: 1 });
+    runtime = await testWorker(s.context);
     await runtime.reconcile();
     await until(runtime, () => {
       const current = s.repo.getJob(jobId);

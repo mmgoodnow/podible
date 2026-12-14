@@ -9,7 +9,7 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import type { WorkerContext } from "../../src/worker/context";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import { startCrossSeedBackfill, processCrossSeedBackfill, crossSeedBackfillStatus, latestCrossSeedBackfill, cancelCrossSeedBackfill,
   type CrossSeedBackfillAdapters } from "../../src/media/cross-seed-backfill";
 import type { IndexerGateway, IndexerMedia, SearchResult } from "../../src/media/indexer-gateway";
@@ -33,7 +33,6 @@ async function fixture(native = false) {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-backfill-")), db = openDatabase(path.join(root, "app.sqlite"));
   if (native) finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db); repo.ensureSettings();
-  if (native) repo.useOperationJobs();
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
   const book = (media: "audio" | "ebook", title = "Retained work") => {
     const book = repo.catalog.createBook({ title, author: "Fixture Author" });
@@ -119,7 +118,7 @@ test("explicit backfill reconsiders terminal attempts but skips pending and curr
     for (const [index, book] of books.entries()) {
       const receipt = queueCrossSeed(f.repo, { operationId: randomUUID(), scope: { media: "audio", targetId: book.id }, releaseId: releaseId! });
       if (index === 1) continue;
-      f.db.query("UPDATE jobs SET status='succeeded' WHERE id=?").run(receipt.jobId);
+      f.db.query("UPDATE operations SET status='done' WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run(receipt.jobId);
       receipt.outcome = { kind: index === 0 ? "skipped" : "seeding", reason: "Historical result", at: now };
       if (index === 2) {
         const clientId = `transmission:${randomUUID()}`, hash = "c".repeat(40);
@@ -262,8 +261,8 @@ test("backfill RPCs require admin and never accept client-authored download URLs
   } finally { await f.close(); }
 });
 
-test("real Reflow restart preserves provider cooldown progress, isolates failures and retries only failed searches", async () => {
-  const f = await fixture(); let runtime: Awaited<ReturnType<typeof createJobExecutionRuntime>> | undefined;
+test("SQLite restart preserves provider cooldown progress, isolates failures and retries only failed searches", async () => {
+  const f = await fixture(); let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
   try {
     f.book("audio"); const id = randomUUID(), request = startCrossSeedBackfill(f.repo, { requestId: id });
     let cooled = false, fixed = false, healthyCalls = 0, brokenCalls = 0;
@@ -277,15 +276,14 @@ test("real Reflow restart preserves provider cooldown progress, isolates failure
       brokenCalls++;
       return fixed ? { results: [], failures: [] } : { results: [], failures: [indexerFailure(broken.name, 401, null)] };
     }) };
-    const start = () => createJobExecutionRuntime({ ...f.ctx, execution: undefined }, f.repo.executionDatabasePath(), { retryDelayMs: 1,
-      processJob: (ctx, job) => job.type === "torrent_reuse_backfill" ? processCrossSeedBackfill(ctx, job, adapters) : Promise.resolve("done" as const) });
+    const start = () => testWorker({ ...f.ctx, execution: undefined }, { backfill: adapters });
     const until = async (check: () => boolean | Promise<boolean>) => {
       const deadline = Date.now() + 8000;
       while (!await check()) {
         if (Date.now() > deadline) {
-          const link = f.repo.getJobExecution(request.jobId), execution = link ? await runtime!.engine.getRunStatus(link.run_id) : null;
+          const link = f.repo.getJobExecution(request.jobId), execution = link ? f.repo.operations.get(link.run_id) : null;
           throw new Error("Backfill runtime timed out: " + JSON.stringify({ job: f.repo.getJob(request.jobId), progress: crossSeedBackfillStatus(f.repo, { requestId: id }),
-            tail: execution?.steps.slice(-5).map(step => ({ name: step.name, status: step.status, error: step.error })) }));
+            stage: execution?.stage }));
         }
         await runtime!.reconcile(); await Bun.sleep(10);
       }
@@ -294,7 +292,7 @@ test("real Reflow restart preserves provider cooldown progress, isolates failure
     await until(async () => {
       const link = f.repo.getJobExecution(request.jobId);
       return crossSeedBackfillStatus(f.repo, { requestId: id }).status === "waiting" && !!link &&
-        (await runtime!.engine.getRunStatus(link.run_id))?.run.status === "sleeping";
+        (f.repo.operations.get(link.run_id))?.status === "waiting";
     });
     const link = f.repo.getJobExecution(request.jobId)!;
     expect(brokenCalls).toBe(1);

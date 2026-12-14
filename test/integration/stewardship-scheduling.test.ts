@@ -7,7 +7,7 @@ import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { runWorker } from "../../src/worker";
 import { processJob } from "../../src/worker/dispatcher";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 
 test("normal scheduler dispatches one durable observation per slot, including after restart", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "stewardship-scheduler-"));
@@ -22,11 +22,11 @@ test("normal scheduler dispatches one durable observation per slot, including af
   let stopped = false;
   const ctx = { repo, getSettings: () => repo.getSettings(), shouldStop: () => stopped, onLog() {},
     stewardshipAdapters: { connection: null } };
-  const executionPath = path.join(root, "execution.sqlite");
+
   try {
     for (let iteration = 0; iteration < 2; iteration++) {
       stopped = false;
-      const runtime = await createJobExecutionRuntime(ctx, executionPath, {
+      const runtime = await testWorker(ctx, {
         processJob: (owned, job) => job.type === "torrent_stewardship_collect" ? processJob(owned, job) : Promise.resolve("done"),
       });
       const worker = runWorker(ctx, { runtime });

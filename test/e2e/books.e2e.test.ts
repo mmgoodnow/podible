@@ -14,7 +14,7 @@ import { hashSessionToken } from "../../src/auth";
 import { defaultSettings } from "../../src/settings";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { runWorker } from "../../src/worker";
-import { createJobExecutionRuntime, EXECUTION_JOB_TYPES } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import { startMockRtorrent } from "../mocks/rtorrent";
 import { startMockTorznab } from "../mocks/torznab";
 import { FakeBookTorrentClient, bookTorrentMetainfo } from "../mocks/book-torrent";
@@ -201,7 +201,7 @@ describe("books e2e", () => {
         bookFeedMatcher: async () => [],
         shouldStop: () => stopWorker
       },
-      { databasePath: path.join(tempRoot, "execution.sqlite"), leaseMs: 300 }
+      {}
     );
 
     try {

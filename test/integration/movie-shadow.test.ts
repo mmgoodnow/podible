@@ -14,7 +14,7 @@ import {
 import { RadarrObserver } from "../../src/movies/shadow-radarr";
 import type { ShadowObservation } from "../../src/movies/shadow-types";
 import { fixtureMovie } from "../fixtures/movie-services";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import { createPodibleFetchHandler } from "../../src/http";
 import { hashSessionToken } from "../../src/auth";
 
@@ -146,7 +146,7 @@ test("Radarr base-path redirects fail explicitly without forwarding credentials"
   }
 });
 
-test("shadow jobs execute through Reflow without native movie requests; RPC is admin-only", async () => {
+test("shadow jobs execute through SQLite without native movie requests; RPC is admin-only", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "shadow-execution-"));
   const db = new Database(path.join(root, "app.sqlite"));
   runMigrations(db);
@@ -177,8 +177,7 @@ test("shadow jobs execute through Reflow without native movie requests; RPC is a
         }),
       )
     ).json()) as any;
-  const runtime = await createJobExecutionRuntime(
-    {
+  const runtime = await testWorker({
       repo,
       getSettings: () => repo.getSettings(),
       movieShadowServices: {
@@ -191,9 +190,7 @@ test("shadow jobs execute through Reflow without native movie requests; RPC is a
         },
       },
       onLog() {},
-    },
-    path.join(root, "execution.sqlite"),
-  );
+    });
   try {
     for (const method of ["status", "list", "get", "sync", "retry", "review"])
       expect((await rpc(`movieShadow.${method}`, "reader")).error.code).toBe(

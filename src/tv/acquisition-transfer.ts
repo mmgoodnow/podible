@@ -45,6 +45,8 @@ export function transfer(run: TvRun, packs: ReturnType<typeof search>) {
     // Old executions retain their checkpoint sequence; new work rejects unsupported packaging before any client side effect.
     if (snapshot.metainfoAdmission && tvMetainfoBlockers(metadata).length) {
       reject(offer.key, metadata.infoHash);
+      (intake.unsupported ??= []).push({ key: offer.key, hash: metadata.infoHash });
+      repo.decision(acquisition.id, intake);
       emit(`${attempt}:unsupported-packaging`, "replacing", "Release has no directly playable video; archive extraction is unsupported, trying another release");
       return "retry" as const;
     }

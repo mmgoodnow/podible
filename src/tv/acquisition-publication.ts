@@ -1,13 +1,9 @@
 import { publishWhenVerified } from "../worker/media-completion";
 import { recordPublicationLatency, recordViewLatency, savedCompletionTime } from "../media/acquisition-latency";
-import { promises as fs } from "node:fs";
-import path from "node:path";
 import { durableStep } from "../worker/context";
-import { adoptContentFile } from "../media/content-store";
 import { publishTvVersion, TvPromotionRejected, type TvPublicationGuard } from "./publication";
 import { dispatchVideoCopies } from "../media/reuse-dispatch";
-import { tvImportPlanSchema } from "./agents";
-import { completeTvSource, recordedLegacyTvSource, tvSourceFiles, tvSourceSchema } from "./source-reuse";
+import { completeTvSource, tvSourceFiles, tvSourceSchema } from "./source-reuse";
 import type { TorrentRef } from "../media/torrent-client";
 import { eligibleTvSeasonVersion, type TvSeasonSelection } from "./season-promotion";
 
@@ -106,29 +102,9 @@ export function publication(run: TvRun) {
         await durableStep(ctx, `${facts.attemptKey}:version`, () => recorded.id);
         return publish(facts.attemptKey, recorded.id, source.ref);
       }
+      if (recorded) throw new Error("Cannot prove the recorded TV version's source attempt");
     } else if (repo.versionSources(target.id).some((row) => row.version.acquisitionId === acquisition.id)) {
-      const recorded = await recordedLegacyTvSource(ctx.repo, target.id, acquisition.id);
-      if (!recorded) throw new Error("Cannot prove the recorded legacy TV version's source attempt");
-      active();
-      if (!completeTvSource(recorded.source, await services.client.inspect(recorded.source.ref))) throw new Error("Legacy TV source is no longer complete and owned");
-      const prepared = await tvSourceFiles(recorded.source, services.client, settings.tv.managedRoot);
-      const plan = tvImportPlanSchema.parse((recorded.version.facts as { plan: unknown }).plan);
-      for (const file of recorded.version.files) {
-        const mappings = plan.files.filter((mapping) => mapping.episodeIds.length === file.episodeIds.length && mapping.episodeIds.every((id) => file.episodeIds.includes(id)));
-        const selected = mappings.length === 1 ? prepared.files.find((item) => item.index === mappings[0]!.fileIndex) : null;
-        if (!selected || file.relativePath !== `files/${file.id.slice(0, 2)}/${file.id}${path.extname(selected.path).toLowerCase()}`)
-          throw new Error("Recorded legacy TV file does not match its verified source mapping");
-        const canonical = path.resolve(roots.contentRoot, file.relativePath), stat = await fs.lstat(canonical);
-        if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== file.sizeBytes || await fs.realpath(canonical) !== canonical)
-          throw new Error("Recorded legacy TV canonical file is unavailable");
-        const adopted = await adoptContentFile({ contentRoot: roots.contentRoot, sourceRoot: prepared.sourceRoot, sourcePath: selected.path,
-          fileId: file.id, expectedSize: file.sizeBytes, assertActive: active });
-        const receipt = recorded.adoptions.find((item) => item.fileId === file.id && item.fileIndex === mappings[0]!.fileIndex);
-        if (!receipt || adopted.sha256 !== receipt.sha256)
-          throw new Error("Recorded legacy TV content differs from its original verified digest");
-      }
-      await tvSourceFiles(prepared.source, services.client, settings.tv.managedRoot);
-      return publish(recorded.prefix, recorded.version.id, recorded.source.ref);
+      throw new Error("Cannot prove the recorded legacy TV version's source attempt");
     }
     if (promotion) {
       const selection = promotionSelection();

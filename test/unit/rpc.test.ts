@@ -1,3 +1,4 @@
+import { setJob, seedJob } from "../fixtures/jobs";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -14,7 +15,7 @@ import { CHAPTER_ANALYSIS_ALGORITHM_VERSION } from "../../src/library/chapter-an
 import { handleRpcMethod, handleRpcRequest } from "../../src/rpc";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 import type { TorrentClient } from "../../src/media/torrent-client";
 import { startMockTorznab } from "../mocks/torznab";
@@ -399,14 +400,11 @@ describe("json-rpc handler", () => {
 
     // This unit test supplies the journal projection; real engine transitions
     // are covered by job-api-authority.test.ts.
-    repo.attachJobExecution(recoveryJob.id, "completed-recovery");
-    repo.bindJobJournalReader({
-      read: (ids) => new Map(ids.map((id) => [id, {
+    setJob(repo, recoveryJob.id, {
         status: "succeeded" as const, error: null, attempt_count: 1,
         next_run_at: null, updated_at: recoveryJob.updated_at,
-      }])),
-    });
-    repo.finishJobJournalMigration();
+      });
+
     result = await callRpc(repo, {
       jsonrpc: "2.0",
       id: 3,
@@ -546,9 +544,9 @@ describe("json-rpc handler", () => {
     const repo = new BooksRepo(db);
     repo.ensureSettings();
 
-    const failed = repo.createJob({ type: "acquire", maxAttempts: 1 });
+    const failed = repo.createJob({ type: "metadata_hydration", maxAttempts: 1 });
     let attempts = 0;
-    const runtime = await createJobExecutionRuntime({ repo, getSettings: () => repo.getSettings(), onLog() {} }, ":memory:", {
+    const runtime = await testWorker({ repo, getSettings: () => repo.getSettings(), onLog() {} }, {
       processJob: async (ctx) => {
         await ctx.execution!.run("retryable-work", () => {
           if (++attempts === 1) throw new Error("temporary failure");
@@ -573,7 +571,7 @@ describe("json-rpc handler", () => {
         params: { jobId: failed.id },
       });
       expect(retried.result.job.id).toBe(failed.id);
-      expect(repo.listJobCommands()).toMatchObject([{ job_id: failed.id, kind: "retry" }]);
+      expect(repo.pendingJobs()).toMatchObject([{ id: failed.id }]);
       await until("succeeded");
       expect(attempts).toBe(2);
 
@@ -1524,6 +1522,22 @@ describe("json-rpc handler", () => {
     }
   });
 
+  test("only administrators can delete a shared book; withdrawal affects the caller only", async () => {
+    using db = new Database(":memory:");
+    runMigrations(db);
+    const repo = new BooksRepo(db);
+    const caller = createRpcSession(repo, "user");
+    const other = createRpcSession(repo, "admin");
+    const book = repo.catalog.createBook({ title: "Shared", author: "Test", addedByUserId: other.user_id });
+    const params = { bookId: book.id };
+    const rpc = (method: string) => callRpc(repo, { jsonrpc: "2.0", id: 1, method, params }, "user");
+    repo.catalog.recordRequest(book.id, caller.user_id);
+    expect((await rpc("library.delete")).error).toBeDefined();
+    expect(repo.catalog.claims(repo.catalog.getBook(book.id)!)).toHaveLength(2);
+    expect((await rpc("library.withdraw")).result.withdrawn).toBe(true);
+    expect(repo.catalog.claims(repo.catalog.getBook(book.id)!)).toMatchObject([{userId: other.user_id}]);
+  });
+
   test("library.delete removes library records and durably queues view cleanup without unlinking stored files", async () => {
     const db = new Database(":memory:");
     runMigrations(db);
@@ -1574,7 +1588,7 @@ describe("json-rpc handler", () => {
         method: "library.delete",
         params: { bookId: book.id },
       },
-      "user"
+      "admin"
     );
     expect(result.result.deletedBookId).toBe(book.id);
     expect(result.result.deletedAssetFileCount).toBe(0);

@@ -14,26 +14,38 @@ import { runJobOperation } from "./job-operation";
 import { mediaOperations } from "./media-adapters";
 import { handlers as workload } from "./dispatcher";
 import { feedDecisions } from "./feed-matching";
+import { periodicPrefix } from "./periodic";
 import { z } from "zod";
 import { advanceBackfill } from "./backfill-operation";
 import { stepSeed } from "../media/cross-seed";
 import { advanceChapters } from "./chapter-operation";
-const cooldown = z.object({ v: z.literal(1), retries: z.number().int().nonnegative(), decisions: z.json() }).strict();
+const cooldown = z.object({
+  v: z.literal(1), retries: z.number().int().nonnegative(), decisions: z.json(),
+  feeds: z.record(z.string(), z.union([z.literal("committed"), z.object({
+    status: z.number().int().nullable(), retryAt: z.number().nullable(), previous: z.string().nullable(),
+  }).strict()])).default({}),
+  research: z.record(z.string(), z.json()).default({}),
+}).strict();
+export type SyncReceipts = {
+  feed(key: string): z.infer<typeof cooldown>["feeds"][string] | undefined;
+  recordFeed(key: string, result: z.infer<typeof cooldown>["feeds"][string]): void;
+  research(key: string): unknown;
+  recordResearch(key: string, value: z.infer<ReturnType<typeof z.json>>): void;
+};
 
 type Options = {
   observeDisk?: typeof observeRetentionDisk;
   leaseMs?: number;
+  processJob?: typeof import("./dispatcher").processJob;
   backfill?: Parameters<typeof advanceBackfill>[2];
   chapterDeps?: Parameters<typeof advanceChapters>[2];
   afterBatch?: Parameters<typeof mediaOperations>[1];
 };
 type Handler = (claim: Claim) => Promise<void>;
 
-// Construct only on an isolated application database. Never race a journal
-// reconciler. Each call runs at most one lease; SQLite controls concurrency.
+// Each call runs at most one lease; SQLite controls concurrency.
 export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
   if (ctx.execution) throw new Error("Cannot combine application and journal execution");
-  ctx.repo.useOperationJobs();
   const locks = ctx.activeLocks ??= new Set();
   function run(kind: JobName): Handler {
     return claim => runJobOperation(ctx.repo, claim, kind + "-failed", async (repo, job, active) => {
@@ -44,10 +56,22 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
         state.decisions = next;
         repo.operations.checkpoint(claim, state);
       });
+      const syncReceipts: SyncReceipts = {
+        feed: key => state.feeds[key],
+        recordFeed(key, value) {
+          state.feeds[key] = value;
+          repo.operations.checkpoint(claim, state);
+        },
+        research: key => state.research[key],
+        recordResearch(key, value) {
+          state.research[key] = value;
+          repo.operations.checkpoint(claim, state);
+        },
+      };
       let delay = 0;
       const wait = new Error("Operation waiting");
       try {
-        await workload[kind]({ ...ctx, repo, assertOperationActive: active, feedDecisions: decisions,
+        await (options.processJob ?? workload[kind])({ ...ctx, repo, assertOperationActive: active, feedDecisions: decisions, syncReceipts,
           deferProvider(ms) {
             active();
             delay = Math.max(1000, Math.ceil(ms));
@@ -68,7 +92,7 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
       if (claim.kind !== kind || claim.stage !== jobPolicy[kind].stage || !activeLocks.has("*"))
         throw new Error("Maintenance requires exclusive admission");
       const maintenance = maintenanceReceipts(repo.operations, claim, active);
-      await workload[kind]({ ...ctx, repo, activeLocks, maintenance, assertOperationActive: active }, job);
+      await (options.processJob ?? workload[kind])({ ...ctx, repo, activeLocks, maintenance, assertOperationActive: active }, job);
       return { to: "done" };
     });
   }
@@ -84,7 +108,7 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
     chapter_analysis: claim => advanceChapters(ctx, claim, options.chapterDeps),
   };
   const routes = JOB_TYPES.map(kind => ({
-    kind, handle: isMachineJob(kind) ? machines[kind] : jobPolicy[kind].mode === "maintenance" ? maintain(kind) : run(kind),
+    kind, handle: isMachineJob(kind) && !options.processJob ? machines[kind] : jobPolicy[kind].mode === "maintenance" ? maintain(kind) : run(kind),
   }));
   let position = 0;
   return async () => {
@@ -102,6 +126,15 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
       keys.push("job:" + jobId);
       for (const key of keys) locks.add(key);
       try {
+        if (jobPolicy[kind].periodic && !claim.failures && !claim.state_json && !ctx.repo.jobExecutionGeneration(jobId)) {
+          const job = ctx.repo.getJob(jobId)!;
+          const prefix = periodicPrefix({ ...job, dedupe_key: ctx.repo.jobDedupeKey(jobId) });
+          const latest = prefix && ctx.repo.latestJobByDedupePrefix(job.type, prefix);
+          if (latest && latest.id > jobId && (latest.status === "queued" || latest.status === "succeeded")) {
+            ctx.repo.operations.advance(claim, () => ({ to: "done" }));
+            return true;
+          }
+        }
         // Only defer an unstarted search. Never strand a transfer, import,
         // partial selection or an add awaiting acknowledgement.
         const storageRoot = acquisitionRoot(kind);

@@ -7,7 +7,7 @@ import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { createPodibleFetchHandler } from "../../src/http";
 import { hashSessionToken } from "../../src/auth";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import {
   createFixtureMovieServices,
   fixtureMovie,
@@ -56,15 +56,12 @@ test("user-safe movie RPC shares acquisition, protects opaque offers and reports
       )
     ).json()) as any;
   }
-  const runtime = await createJobExecutionRuntime(
-    {
+  const runtime = await testWorker({
       repo,
       getSettings: () => repo.getSettings(),
       movieServices: fixture.services,
       onLog() {},
-    },
-    path.join(root, "execution.sqlite"),
-  );
+    });
   try {
     const status = await rpc("movies.status", {});
     expect(status.result).not.toHaveProperty("enabled");

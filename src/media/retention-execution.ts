@@ -208,7 +208,7 @@ async function executeEviction(ctx: WorkerContext, eviction: RetentionEviction, 
     if (current?.desiredPresence === "present" && current.revision > eviction.plan.intentRevision) return;
     ctx.repo.retention.assertEviction(eviction.id);
   };
-  // Reflow does not allow nested step.run calls. Capture every original byte proof
+  // Capture every original byte proof
   // before entering the single, globally locked destructive/recovery step.
   const before = await retentionDisk(ctx, `retention:${eviction.id}:disk-before`, async () => {
     proofIntent(); await verifyMount(ctx, eviction, root);

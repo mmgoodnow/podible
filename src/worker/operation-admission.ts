@@ -18,7 +18,7 @@ export function claimJob(repo: BooksRepo, kind: JobName, leaseMs = 90_000, local
     }
     return id => {
       const job = repo.getJob(id);
-      if (local.has("job:" + id) || !job || job.type !== kind || repo.hasJobCommand(id)) return false;
+      if (local.has("job:" + id) || !job || job.type !== kind) return false;
       const keys = resources(repo, job);
       if (keys.includes("*") && busy.length) return false;
       if (!keys.length && jobPolicy[kind].resource !== "none") return false;

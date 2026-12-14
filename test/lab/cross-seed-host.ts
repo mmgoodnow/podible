@@ -11,7 +11,7 @@ import { prepareTransmission } from "../../src/media/managed-transmission";
 import { TransmissionAdapter, TransmissionRpc } from "../../src/media/transmission-client";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import { processCrossSeed, queueCrossSeed, queueSelectedCrossSeeds } from "../../src/media/cross-seed";
 import { rememberSelectedCopies } from "../../src/media/selected-copies";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
@@ -58,7 +58,7 @@ async function docker(...args: string[]) {
 const db = new Database(path.join(base, "app.sqlite")); runMigrations(db);
 const repo = new BooksRepo(db), settings = repo.ensureSettings();
 settings.movies.managedRoot = root; repo.updateSettings(settings);
-let runtime: Awaited<ReturnType<typeof createJobExecutionRuntime>> | undefined;
+let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
 try {
   await docker("run", "--rm", "--detach", "--name", name, "--publish", "127.0.0.1::9091", "--volume", `${base}:${base}`,
     "--entrypoint", "transmission-daemon", process.env.PODIBLE_LAB_IMAGE ?? "podible-ci-lab:verify", "--foreground", "--config-dir", engine);
@@ -105,7 +105,7 @@ try {
   })();
   const command = receipt.command;
   const ctx = { repo, getSettings: () => repo.getSettings(), crossSeedAdapters: { client: () => client, fetchMetainfo: async () => candidate, pollMs: 100, maxPolls: 1200 } };
-  runtime = await createJobExecutionRuntime(ctx, path.join(base, "execution.sqlite"), {
+  runtime = await testWorker(ctx, {
     processJob: (context, job) => job.type === "torrent_reuse" ? processCrossSeed(context, job) : Promise.resolve("done" as const) });
   await runtime.reconcile();
   const deadline = Date.now() + 180_000;

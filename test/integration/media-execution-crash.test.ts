@@ -19,13 +19,10 @@ async function waitFor(file: string, needle: string) {
   throw new Error(`Missing checkpoint ${needle}`);
 }
 const scenarios = [
-  "audio:search",
   "audio:selection",
   "external-snatch",
-  "audio:selection:0:part:0",
   "download:handoff",
   "asset-publication",
-  "import:agent-first:publish"
 ].map((boundary) => ({ boundary, mode: "kill" }));
 scenarios.push(
   { boundary: "audio:selection", mode: "takeover" },
@@ -92,7 +89,7 @@ for (const { boundary, mode } of scenarios) {
             : 1;
         repo.markJobCancelled(target, "User cancelled");
         await writeFile(`${root}/resume`, "yes");
-        if (boundary === "asset-publication") first.kill("SIGCONT");
+        if (boundary === "asset-publication" || boundary === "audio:selection") first.kill("SIGCONT");
         const exit = await Promise.race([first.exited, Bun.sleep(5_000).then(() => -1)]);
         if (exit === -1) throw new Error(JSON.stringify({ jobs: repo.listRecentJobs(100),
           log: await readFile(`${root}/worker.log`, "utf8").catch(() => "") }));

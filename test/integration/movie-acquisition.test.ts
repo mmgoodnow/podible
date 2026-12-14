@@ -8,7 +8,7 @@ import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { acquireMovie } from "../../src/movies/acquisition";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import { crossSeedOffer, queueSelectedCrossSeeds } from "../../src/media/cross-seed";
 import { selectedCopies } from "../../src/media/selected-copies";
 import { readCanonicalDownload } from "../../src/media/canonical-download";
@@ -329,10 +329,10 @@ test("Plex infrastructure failure retains the current version and does not reacq
   }
 });
 
-test("movie Reflow replay after snatch does not exclude its own selected release or add twice", async () => {
+test("movie SQLite replay after snatch does not exclude its own selected release or add twice", async () => {
   const s = await setup();
   let runtime:
-    | Awaited<ReturnType<typeof createJobExecutionRuntime>>
+    | Awaited<ReturnType<typeof testWorker>>
     | undefined;
   try {
     s.fixture.addOffer("resumed", 1280);
@@ -377,10 +377,7 @@ test("movie Reflow replay after snatch does not exclude its own selected release
       s.repo.movies.target(s.request.targetId)!.active_version_id,
     ).not.toBeNull();
     const next = s.enqueue("upgrade");
-    runtime = await createJobExecutionRuntime(
-      s.context,
-      path.join(s.root, "execution.sqlite"),
-    );
+    runtime = await testWorker(s.context);
     await runtime.reconcile();
     const deadline = Date.now() + 5000;
     while (s.repo.getJob(next.job_id!)!.status !== "succeeded") {

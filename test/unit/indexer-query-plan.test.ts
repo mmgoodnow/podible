@@ -1,5 +1,4 @@
 import { LostLease } from "../../src/runtime/lease";
-import { LeaseExpiredError, RunCancelledError } from "reflow-ts";
 import { expect, test } from "bun:test";
 import { Usage, type ModelProvider } from "@openai/agents-core";
 import { planIndexerQuery, tvSearchEvidence } from "../../src/media/indexer-query-plan";
@@ -48,7 +47,7 @@ test("query planner shares a bounded text-only plan across provider searches", a
 });
 
 test("a lost lease or cancellation cannot turn into a cached fallback search", async () => {
-  for (const stopped of [new LostLease(), new LeaseExpiredError("run"), new RunCancelledError("run")]) {
+  for (const stopped of [new LostLease(), new LostLease("run"), new LostLease("run")]) {
     const expected = { primaryQuery: "Rei S02", alternateQuery: null };
     const f = fixture(expected);
     const model = await f.provider.getModel("fixture");

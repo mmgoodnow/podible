@@ -34,6 +34,7 @@ export type WorkerContext = {
   maintenance?: ReturnType<typeof import("./maintenance-operation").maintenanceReceipts>;
   activeLocks?: Set<string>;
   recentWorkMatches?: import("../media/feed-identity").RecentWorkMatches;
+  syncReceipts?: import("./operation-dispatcher").SyncReceipts;
   feedDecisions?: import("./feed-matching").FeedDecisions;
   assertOperationActive?: () => void;
   deferProvider?: (delayMs: number) => never;

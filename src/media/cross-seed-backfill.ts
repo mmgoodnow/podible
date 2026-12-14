@@ -58,7 +58,7 @@ export function startCrossSeedBackfill(repo: BooksRepo, raw: z.input<typeof back
       return backfillSummarySchema.parse(prior);
     }
     const latest = latestCrossSeedBackfill(repo).backfill;
-    if (latest && !repo.isJobCancellationRequested(latest.jobId) && ["queued", "running"].includes(repo.getJobStatus(latest.jobId) ?? "")) return latest;
+    if (latest && ["queued", "running"].includes(repo.getJobStatus(latest.jobId) ?? "")) return latest;
     const job = repo.createJob({ type: "torrent_reuse_backfill", payload: { requestId: input.requestId }, idempotencyKey: key(input.requestId) });
     const now = new Date().toISOString();
     const state: Summary = { ...input, jobId: job.id, status: "queued", scanned: 0, total: 0, queued: 0, skipped: 0, errors: 0, createdAt: now, updatedAt: now };
@@ -88,10 +88,7 @@ export function crossSeedBackfillStatus(repo: BooksRepo, raw: z.input<typeof bac
   const input = backfillStatusParamsSchema.parse(raw), stored = repo.getJsonState<Summary>(key(input.requestId));
   if (!stored) throw new Error("Unknown cross-seed backfill");
   const state = backfillSummarySchema.parse(stored), jobStatus = repo.getJobStatus(state.jobId);
-  if (repo.isJobCancellationRequested(state.jobId)) state.status = "cancelled";
-  else if ((jobStatus === "cancelled" || jobStatus === "failed") && repo.listJobCommands().some(command => command.job_id === state.jobId &&
-    command.generation === repo.jobExecutionGeneration(state.jobId) && ["retry", "enqueue"].includes(command.kind))) state.status = "queued";
-  else if (jobStatus === "cancelled" || jobStatus === "failed") state.status = jobStatus;
+  if (jobStatus === "cancelled" || jobStatus === "failed") state.status = jobStatus;
   else if ((jobStatus === "queued" || jobStatus === "running") && ["failed", "cancelled", "queued"].includes(state.status)) state.status = jobStatus;
   const targets: TargetProgress[] = [];
   for (let index = input.offset; index < Math.min(state.total, input.offset + input.limit); index++) {

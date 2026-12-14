@@ -5,14 +5,12 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
-import { SQLiteStorage } from "reflow-ts/sqlite-bun";
-import type { PersistedValue } from "reflow-ts";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import type { TorrentClient, TorrentSnapshot } from "../../src/media/torrent-client";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
-import { completeTvSource, recordedLegacyTvSource, reusableTvSources, tvSourceFiles, tvSourceSchema } from "../../src/tv/source-reuse";
+import { completeTvSource, reusableTvSources, tvSourceFiles, tvSourceSchema } from "../../src/tv/source-reuse";
 
 async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-source-proof-")));
@@ -86,46 +84,6 @@ test("reusable TV source provenance never chooses failed sibling torrent binding
     expect(await reusableTvSources(f.repo, 999, 999, f.request.episodeIds)).toEqual({ sources: [], consumed: 0 });
     expect(JSON.stringify(sources)).not.toContain("private-passkey");
   } finally { await f.close(); }
-});
-
-test("legacy pack provenance joins only the matching successful version attempt's exact receipts", async () => {
-  const f = await fixture();
-  const storage = new SQLiteStorage(f.repo.executionDatabasePath());
-  try {
-    f.bind("a".repeat(40), "failed-import");
-    const versionId = f.record(false);
-    f.repo.tv.finishAcquisition(f.acquisition.id);
-    await storage.initialize();
-    const runId = randomUUID(), now = Date.now();
-    await storage.createRun({ id: runId, workflow: "media-tv_acquire-v1", input: { jobId: f.acquisition.job_id! }, idempotencyKey: null,
-      status: "completed", createdAt: now, updatedAt: now, startedAt: now, finishedAt: now,
-      output: null, error: null, wakeAt: null, waitingFor: null });
-    f.repo.attachJobExecution(f.acquisition.job_id!, runId);
-    const save = async (name: string, output: PersistedValue) => storage.saveStepResult({ id: randomUUID(), runId, name, status: "completed", output,
-      error: null, attempts: 1, createdAt: now, updatedAt: now, startedAt: now, history: [], kind: "step" });
-    await save("tv:attempt:0:snatch", { clientId: "fixture-client", nativeId: "a".repeat(40) });
-    await save("tv:attempt:0:version", versionId + 100);
-    await save("tv:attempt:1:snatch", f.source.ref);
-    await save("tv:attempt:1:download-intent", f.source.location);
-    await save("tv:attempt:1:metainfo:request:0", { ok: false, delay: 1000 });
-    await save("tv:attempt:1:metainfo:request:1", { ok: true, value: Buffer.from(f.metainfo).toString("base64") });
-    await save("tv:attempt:1:version", versionId);
-    const recovered = await reusableTvSources(f.repo, f.request.targetId, 999, [f.request.episodeIds[1]!]);
-    expect(recovered).toEqual({ sources: [{ source: f.source, skipFileIndexes: [0] }], consumed: 0 });
-    expect(JSON.stringify(recovered)).not.toContain("private-passkey");
-    expect(await recordedLegacyTvSource(f.repo, f.request.targetId, f.acquisition.id)).toBeNull();
-    const sha256 = createHash("sha256").update("a").digest("hex");
-    await save("tv:attempt:1:adopt:0", { id: "verified-0", relativePath: "files/0.mkv", sizeBytes: 1, sha256 });
-    expect((await recordedLegacyTvSource(f.repo, f.request.targetId, f.acquisition.id))?.adoptions)
-      .toEqual([{ fileId: "verified-0", fileIndex: 0, sha256 }]);
-    const generation = f.db.query("UPDATE jobs SET execution_generation=? WHERE id=?");
-    generation.run(1, f.acquisition.job_id!);
-    expect(await recordedLegacyTvSource(f.repo, f.request.targetId, f.acquisition.id)).toBeNull();
-    expect(await reusableTvSources(f.repo, f.request.targetId, 999, f.request.episodeIds)).toEqual({ sources: [], consumed: 0 });
-    generation.run(0, f.acquisition.job_id!);
-    await save("tv:attempt:2:version", versionId);
-    expect(await reusableTvSources(f.repo, f.request.targetId, 999, f.request.episodeIds)).toEqual({ sources: [], consumed: 0 });
-  } finally { await storage.close(); await f.close(); }
 });
 
 test("fully accounted sources are skipped, but missing previously mapped episodes can still be repaired", async () => {

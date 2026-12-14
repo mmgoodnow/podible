@@ -6,7 +6,6 @@ import { isMainThread, parentPort, threadId, workerData } from "node:worker_thre
 import { openDatabase } from "../db";
 import { BooksRepo } from "../repo";
 import { runWorker } from "../worker";
-import { createJobExecutionRuntime } from "../worker/execution";
 import { downloadNetworkProbe } from "../worker/download-network";
 import { queueStaleMetadataHydration } from "../worker/metadata-hydration";
 import { watermarkLegacyGeneratedCovers } from "../library/cover-generation";
@@ -29,7 +28,7 @@ async function startupMaintenance(repo: BooksRepo, stopping: () => boolean) {
 /** Local fixture hooks are functions loaded inside the worker, not serialized job executors. */
 export async function bootBackgroundWorker(options: {
   startupMaintenance?: boolean;
-  execution?: Parameters<typeof createJobExecutionRuntime>[2];
+  execution?: Parameters<typeof createOperationRuntime>[3];
 } = {}): Promise<void> {
   if (isMainThread || !parentPort) throw new Error("Background bootstrap must run in a Bun Worker thread");
   const data = workerData as BackgroundWorkerInput;
@@ -40,7 +39,7 @@ export async function bootBackgroundWorker(options: {
   port.on("message", message => { if (message?.type === "stop") stopping = true; });
   const post = (message: BackgroundWorkerMessage) => port.postMessage(message);
   let db: ReturnType<typeof openDatabase> | undefined;
-  let runtime: ReturnType<typeof createOperationRuntime> | Awaited<ReturnType<typeof createJobExecutionRuntime>> | undefined;
+  let runtime: ReturnType<typeof createOperationRuntime> | undefined;
   let loopOwnsRuntime = false;
   let maintenance: Promise<void> | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -58,12 +57,8 @@ export async function bootBackgroundWorker(options: {
         }, 150);
       },
       onLog: (message: string) => console.log(message), activeLocks: new Set<string>() };
-    const optionsForRuntime = {
-      ...(options.startupMaintenance !== false ? { torrentCompletionDirectory: transmissionCompletionDirectory() } : {}),
-      ...options.execution,
-    };
-    runtime = repo.usesOperationJobs() ? createOperationRuntime(context, optionsForRuntime.torrentCompletionDirectory, optionsForRuntime.plexEventFetcher)
-      : await createJobExecutionRuntime(context, repo.executionDatabasePath(), optionsForRuntime);
+    const directory = options.startupMaintenance === false ? undefined : transmissionCompletionDirectory();
+    runtime = createOperationRuntime(context, directory, undefined, options.execution);
     if (stopping) return;
     post({ type: "ready", pid: process.pid, threadId,
       busyTimeoutMs: (db.query("PRAGMA busy_timeout").get() as { timeout: number }).timeout });

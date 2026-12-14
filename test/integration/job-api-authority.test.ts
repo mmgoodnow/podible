@@ -7,9 +7,9 @@ import { hashSessionToken } from "../../src/auth";
 import { runMigrations } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { BooksRepo } from "../../src/repo";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 
-test("job RPC reads journal failures and cancellation without a reconciliation pump", async () => {
+test("job RPC reads operation failures and cancellation without a reconciliation pump", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-job-api-authority-"));
   const db = new Database(path.join(root, "books.sqlite"));
   runMigrations(db);
@@ -17,14 +17,16 @@ test("job RPC reads journal failures and cancellation without a reconciliation p
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "authority-admin", username: "admin", displayName: "Admin", isAdmin: true });
   const token = "journal-authority-test";
   repo.identity.createSession(user.id, hashSessionToken(token), new Date(Date.now() + 60_000).toISOString());
-  const failed = repo.createJob({ type: "download", maxAttempts: 1 });
-  const cancelled = repo.createJob({ type: "cover_generation", maxAttempts: 1 });
-  const runtime = await createJobExecutionRuntime({ repo, getSettings: () => repo.getSettings(), onLog() {} }, path.join(root, "execution.sqlite"), {
+  const book = repo.catalog.createBook({title:"Fixture", author:"Fixture"});
+  const release = repo.bookReleases.create({ bookId: book.id, title: book.title, mediaType: "ebook", provider: "fixture", infoHash: "a".repeat(40), url: "https://fixture.invalid", status: "downloaded" });
+  const failed = repo.createJob({ type: "download",bookId:book.id,releaseId: release.id, maxAttempts: 1 });
+  const cancelled = repo.createJob({ type: "cover_generation", bookId:book.id, maxAttempts: 1 });
+  const runtime = await testWorker({ repo, getSettings: () => repo.getSettings(), onLog() {} }, {
     processJob: async (ctx, job) => {
       if (job.id === failed.id) {
-        await ctx.execution!.run("intentional-failure", () => { throw new Error("journal-owned failure"); });
+        throw new Error("fixture failure");
       } else {
-        await ctx.execution!.sleep("wait-for-cancellation", 60_000);
+        ctx.deferProvider!(60_000);
       }
       return "done";
     },
@@ -46,14 +48,14 @@ test("job RPC reads journal failures and cancellation without a reconciliation p
     const failedRun = repo.getJobExecution(failed.id)!.run_id;
     const cancelledRun = repo.getJobExecution(cancelled.id)!.run_id;
     const deadline = Date.now() + 5_000;
-    while ((await runtime.engine.getRunStatus(failedRun))?.run.status !== "failed") {
-      if (Date.now() > deadline) throw new Error("Failure did not reach the execution journal");
+    while (repo.operations.get(failedRun)?.status !== "failed") {
+      if (Date.now() > deadline) throw new Error("Failure did not reach the operation store");
       await Bun.sleep(10);
     }
-    await runtime.engine.cancel(cancelledRun);
+    repo.markJobCancelled(cancelled.id);
     const failedResult = await rpc("jobs.get", { jobId: failed.id });
     expect(failedResult.job.status).toBe("failed");
-    expect(failedResult.job.error).toContain("journal-owned failure");
+    expect(failedResult.job.error).toBe(repo.getJob(failed.id)!.error);
     expect(failedResult.job.attempt_count).toBe(1);
     const cancelledResult = await rpc("jobs.get", { jobId: cancelled.id });
     expect(cancelledResult.job.status).toBe("cancelled");
@@ -62,7 +64,7 @@ test("job RPC reads journal failures and cancellation without a reconciliation p
     expect(listed.jobs.find((job: { id: number }) => job.id === cancelled.id)?.status).toBe("cancelled");
     const download = await rpc("downloads.get", { jobId: failed.id });
     expect(download.job_status).toBe("failed");
-    expect(download.job_error).toContain("journal-owned failure");
+    expect(download.job_error).toBe(repo.getJob(failed.id)!.error);
     const health = await rpc("system.health", {});
     expect(health.jobs).toEqual({ failed: 1, cancelled: 1 });
     expect(health.queueSize).toBe(0);

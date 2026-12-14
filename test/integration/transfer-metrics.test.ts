@@ -9,7 +9,7 @@ import { BooksRepo } from "../../src/repo";
 import { collectTransferMetrics } from "../../src/media/transfer-metrics-collect";
 import { crossSeedCommandSchema, crossSeedStateKey } from "../../src/media/cross-seed-state";
 import { prepareReuseLayoutRoot } from "../../src/media/reuse-layout";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import { processJob } from "../../src/worker/dispatcher";
 import { metricsId, observeTransfers } from "../../src/worker/metrics-operation";
 
@@ -180,21 +180,15 @@ test("one durable clock drains old work, honors exclusive maintenance and coales
   } finally { await f.close(); }
 });
 
-test("a pending cancellation is not confirmation that Reflow has drained", async () => {
+test("native cancellation immediately releases the periodic transfer clock", async () => {
   const f = await fixture();
   try {
     const ctx = { repo: f.repo, transferMetricsAdapters: f.adapters };
     const old = f.repo.createJob({ type: "torrent_metrics_collect" });
     f.repo.markJobCancelled(old.id);
-    expect(await observeTransfers(ctx)).toBe(false);
-    expect(f.repo.operations.get(metricsId)).toBeNull();
-    const runtime = await createJobExecutionRuntime({ ...ctx, getSettings: () => f.repo.getSettings() },
-      path.join(f.root, "execution.sqlite"), { processJob });
-    try {
-      await runtime.reconcile();
-      expect(f.repo.getJobStatus(old.id)).toBe("cancelled");
-      expect(await observeTransfers(ctx)).toBe(true);
-    } finally { await runtime.stop(); }
+    expect(f.repo.getJobStatus(old.id)).toBe("cancelled");
+    expect(await observeTransfers(ctx)).toBe(true);
+    expect(f.repo.operations.get(metricsId)).not.toBeNull();
   } finally { await f.close(); }
 });
 
@@ -236,8 +230,7 @@ test("metrics collection executes durably without torrent controls and preserves
   try {
     await f.add(1);
     const job = f.repo.createJob({ type: "torrent_metrics_collect" });
-    const runtime = await createJobExecutionRuntime({ repo: f.repo, getSettings: () => f.repo.getSettings(), transferMetricsAdapters: f.adapters },
-      path.join(f.root, "execution.sqlite"), { processJob });
+    const runtime = await testWorker({ repo: f.repo, getSettings: () => f.repo.getSettings(), transferMetricsAdapters: f.adapters }, { processJob });
     try {
       await runtime.reconcile(); const end = Date.now() + 5000;
       while (!["succeeded", "failed"].includes(f.repo.getJob(job.id)!.status)) {

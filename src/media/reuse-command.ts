@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { inventoryScopeSchema } from "./file-inventory";
 
-export const dispatch = { kind: "dispatch-selected-copies", stage: "enqueue", concurrency: 1, leaseMs: 30_000, limit: 8 };
+export const dispatch = { kind: "dispatch-selected-copies", stage: "enqueue", concurrency: 1, leaseMs: 30_000, limit: 8, accepts: isCopyCommand };
 export const copyInput = z.object({
   scope: inventoryScopeSchema,
   acquisitionId: z.number().int().positive(),

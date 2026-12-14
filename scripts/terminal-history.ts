@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { reason, terminal, terminalHistoryReader } from "../src/db/terminal-history";
 export { terminalHistoryReader } from "../src/db/terminal-history";
-import { jobJournalReader } from "../src/worker/job-journal";
+import { jobJournalReader } from "./offline-journal";
 
 const identity = z.object({ jobId: z.number().int().positive(), generation: z.number().int().nonnegative().default(0) });
 type Link = { id: number; type: string; execution_generation: number; run_id: string };

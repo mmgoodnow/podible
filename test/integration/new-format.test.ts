@@ -1,3 +1,6 @@
+import { MINIMUM_SEED_SECONDS, seedObligation, unusedRegistration } from "@podible/engine/retirement";
+import { dispatchCopies } from "../../src/media/selected-copies";
+import { desiredAvailability } from "@podible/engine/demand";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -10,7 +13,8 @@ import { admitItem, fileClaims } from "@podible/engine/rules";
 import { requesterCount, type Claim } from "@podible/engine/demand";
 import { relievePressure, type PressureSource } from "@podible/engine/retention";
 import { runMigrations } from "../../src/db";
-import { OperationStore } from "../../src/db/operations";
+import { initializeJobs } from "../../src/db/job-store";
+import { OperationStore, type IndependentWork } from "../../src/db/operations";
 import { libraryFormats } from "../../src/media/formats";
 import { withAcquisitionProgress } from "../../src/worker/transfer-wait";
 import { waitForTorrentCompletion } from "../../src/worker/media-completion";
@@ -26,19 +30,32 @@ const schemas = { registration, attachment, inspection };
 type Release = z.output<typeof registration>;
 type Attached = z.output<typeof attachment>;
 
-test("an unregistered format shares transfer wakeups, crash recovery and verified activation", async () => {
+test("a test-only format shares transfer wakeups, crash recovery and verified activation", async () => {
   expect(libraryFormats).not.toContain("music");
   const root = mkdtempSync(join(tmpdir(), "new-format-"));
   const file = join(root, "library.sqlite");
   const hash = "a".repeat(40);
   const client = new Set<string>();
   let searches = 0, adds = 0, probes = 0, observations = 0, complete = false;
-  let now = Date.now(), selected = "original";
+  let now = Date.now(), selected: string | null = null;
+  const original = "b".repeat(40);
+  const work = (kind: string, stages: string[], ids: string[]): IndependentWork => ({
+    kind, concurrency: 1, leaseMs: 1000,
+    accepts: row => ids.includes(row.id) && stages.includes(row.stage) &&
+      registration.safeParse(JSON.parse(row.input_json)).success,
+  });
+  const album = work("album", ["search", "adding", "attached", "observe-transfer", "inspect"], ["original", "upgrade"]);
+  const copies = { ...work("album-copies", ["enqueue"], ["copies"]), limit: 3 };
+  const reuse = work("reuse", ["inspect"], ["reuse:first", "reuse:second"]);
+  const open = (db: Database) => {
+    initializeJobs(db, [album, copies, reuse]);
+    return new OperationStore(db, () => {}, () => now);
+  };
   async function tick() {
-    // New connection and store each time. No adapter state survives in memory.
     using db = new Database(file);
-    const ops = new OperationStore(db, () => {}, () => now);
-    const claim = ops.claim("album", { concurrency: 1, leaseMs: 1000 })!;
+    const ops = open(db);
+    const claim = ops.claimIndependent(album)!;
+    const replacing = claim.id === "upgrade";
     const assertActive = () => {
       if (ops.get(claim.id)?.lease !== claim.lease) throw new Error("Lost album lease");
     };
@@ -50,7 +67,7 @@ test("an unregistered format shares transfer wakeups, crash recovery and verifie
             progress.beforeAdd(release);
             adds++;
             client.add(release.hash);
-            throw new Error("Lost add acknowledgement");
+            if (replacing) throw new Error("Lost add acknowledgement");
           }
           const bound = { ...release, clientId: "fixture" };
           progress.bind(bound);
@@ -62,6 +79,7 @@ test("an unregistered format shares transfer wakeups, crash recovery and verifie
           const result = await waitForTorrentCompletion(waits, "album-transfer", {
             ref, location, async observe() {
               observations++;
+              if (!replacing) complete = true;
               return { ref, location, state: complete ? "seeding" : "downloading", complete,
                 bytesDone: complete ? 200 : 80, sizeBytes: 200, downloadBytesPerSecond: 0,
                 observedAt: new Date(now).toISOString(), message: null };
@@ -76,7 +94,7 @@ test("an unregistered format shares transfer wakeups, crash recovery and verifie
             probes++;
             trackIds.push(track.id);
             progress.save({ ...source, trackIds });
-            if (trackIds.length === 1) throw new Error("Interrupted between tracks");
+            if (replacing && trackIds.length === 1) throw new Error("Interrupted between tracks");
           }
           return trackIds;
         },
@@ -89,7 +107,7 @@ test("an unregistered format shares transfer wakeups, crash recovery and verifie
           return activateVerified({
             assertActive,
             async verify() { return files.join(",") === "11.flac,12.flac"; },
-            promote() { selected = "album"; return "done" as const; },
+            promote() { selected = claim.id; return "done" as const; },
             unverified() { throw new Error("Do not replace the original"); },
           });
         },
@@ -104,26 +122,35 @@ test("an unregistered format shares transfer wakeups, crash recovery and verifie
       return acquire({ ...stages, attempts: [1],
         async select() {
           for (const item of tracks) expect(admitItem({ item, claims, evicted: false },
-            { available: true, allowReplacement: () => true })?.purpose).toBe("replacement");
+            { available: selected !== null, allowReplacement: () => true })?.purpose).toBe(replacing ? "replacement" : "initial");
           searches++;
-          return { hash };
+          return registration.parse(JSON.parse(claim.input_json));
         },
         async exhausted() { throw new Error("No album"); },
       });
     });
     if (next !== "parked") ops.advance(claim, () => next);
-    return ops.get("one")!.status;
+    return ops.get(claim.id)!.status;
   }
   try {
     {
       using db = new Database(file);
       runMigrations(db);
-      new OperationStore(db, () => {}, () => now).enqueue("one", "album", "search", {});
+      open(db).enqueue("original", "album", "search", { hash: original });
+      expect(() => initializeJobs(db)).toThrow("Unconverted");
+    }
+    expect(await tick()).toBe("ready");
+    expect(await tick()).toBe("done");
+    expect(String(selected)).toBe("original");
+    complete = false;
+    {
+      using db = new Database(file);
+      open(db).enqueue("upgrade", "album", "search", { hash });
     }
     await expect(tick()).rejects.toThrow("Lost add acknowledgement");
     now += 1001;
     expect(await tick()).toBe("ready");
-    expect(observations).toBe(0);
+    expect(observations).toBe(1);
     expect(await tick()).toBe("waiting");
     complete = true;
     {
@@ -131,11 +158,70 @@ test("an unregistered format shares transfer wakeups, crash recovery and verifie
       expect(new OperationStore(db, () => {}, () => now).signalTransfers("torrent:" + hash)).toBe(1);
     }
     await expect(tick()).rejects.toThrow("Interrupted between tracks");
-    expect(selected).toBe("original");
+    expect(String(selected)).toBe("original");
     now += 1001;
     expect(await tick()).toBe("done");
-    expect({ selected, searches, probes, observations, adds })
-      .toEqual({ selected: "album", searches: 1, probes: 2, observations: 2, adds: 1 });
+    expect({ selected: String(selected), searches, probes, observations, adds })
+      .toEqual({ selected: "upgrade", searches: 2, probes: 4, observations: 3, adds: 2 });
+    const use = (ok: boolean) => {
+      using db = new Database(file);
+      const ops = open(db);
+      return dispatchCopies(ops,copies, raw => registration.parse(raw),
+        release => release.hash === hash ? ["first","second","first"] : [],
+        (_,key) => {
+          if (!ok && key === "second") throw new Error("Receipt store offline");
+          ops.enqueue("reuse:" + key,"reuse","inspect",{hash});
+        },"copies",() => now);
+    };
+    {
+      using db = new Database(file);
+      const ops = open(db);
+      ops.enqueue("copies",copies.kind,"enqueue",{hash});
+      expect(use(false)).toBe(true);
+      expect(ops.get("upgrade")?.status).toBe("done");
+      expect(ops.get("reuse:first")).toBeNull();
+      expect(use(true)).toBe(false);
+      now += 30_000;
+      expect(use(true)).toBe(true);
+      expect(ops.get("copies")?.status).toBe("done");
+      expect(ops.get("reuse:first")?.status).toBe("ready");
+      expect(ops.get("reuse:second")?.status).toBe("ready");
+      expect(use(true)).toBe(false);
+    }
+    {
+      using db = new Database(file);
+      const ops = open(db);
+      for (const id of ["reuse:first", "reuse:second"]) {
+        const claim = ops.claimIndependent(reuse, id)!;
+        expect(client.has(registration.parse(JSON.parse(claim.input_json)).hash)).toBe(true);
+        ops.advance(claim, () => ({ to: "done" }));
+      }
+      expect(ops.claimIndependent(reuse)).toBeNull();
+    }
+    const remaining = [...claims, {...claims[0]!,userId:9}];
+    remaining.shift();
+    const inventory = (binding = hash) => ({
+      completeInventory: true, bindingDigest: binding, activeConsumers: 0,
+      domainBindings: tracks.filter(item => desiredAvailability({item,claims:remaining,evicted:false}) !== "unrequested").length,
+      activeAcquisitions: 0, activePublications: 0,
+    });
+    expect(unusedRegistration(hash,inventory())).toBe(false);
+    remaining.pop();
+    expect(unusedRegistration(hash,{...inventory(), completeInventory:false})).toBe(false);
+    expect(unusedRegistration(hash,{...inventory(), activeConsumers:1})).toBe(false);
+    expect(unusedRegistration("other",inventory())).toBe(false);
+    expect(unusedRegistration(hash,inventory())).toBe(true);
+    expect(seedObligation(null)).toBe("unknown");
+    expect(seedObligation(MINIMUM_SEED_SECONDS-1)).toBe("protected");
+    expect(seedObligation(MINIMUM_SEED_SECONDS,MINIMUM_SEED_SECONDS+1)).toBe("unknown");
+    const retire = (binding: string, seconds: number) =>
+      unusedRegistration(binding, inventory(binding)) &&
+      seedObligation(seconds) === "minimum-met" && client.delete(binding);
+    expect(retire(original, MINIMUM_SEED_SECONDS)).toBe(true);
+    expect(retire(hash, MINIMUM_SEED_SECONDS - 1)).toBe(false);
+    expect([...client]).toEqual([hash]);
+    expect(retire(hash, MINIMUM_SEED_SECONDS)).toBe(true);
+    expect(client.size).toBe(0);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

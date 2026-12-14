@@ -21,7 +21,7 @@ import { prepareVideoStorage } from "../../src/media/video-storage";
 import { publishTvVersion, tvRoots } from "../../src/tv/publication";
 import { tvSourceFiles } from "../../src/tv/source-reuse";
 import { processJob } from "../../src/worker/dispatcher";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import type { WorkerContext } from "../../src/worker/context";
 
 async function fixture() {
@@ -72,7 +72,7 @@ async function fixture() {
     await publishTvVersion({ repo: repo.tv, targetId, versionId, roots, library: publishLibrary,
       ...(replacement && { guard: { expectedRevision, validate() {}, verifyRoster: async () => true } }) });
     repo.tv.finishAcquisition(acquisition.id);
-    db.query("UPDATE jobs SET status='succeeded' WHERE id=?").run(acquisition.job_id);
+    db.query("UPDATE operations SET status='done' WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run(acquisition.job_id);
     const record = { id: torrentId + 100, hashString: ref.nativeId, downloadDir: directory, labels: ["Podible TV", "Podible Seed Only"],
       status: 6, leftUntilDone: 0, secondsSeeding: MINIMUM_SEED_SECONDS, totalSize: manifest.size, sizeWhenDone: manifest.size,
       haveValid: manifest.size, haveUnchecked: 0, error: 2, trackerStats,
@@ -227,7 +227,7 @@ test("dispatcher discovers an eligible later candidate on a books observation pa
       stewardshipAdapters: { connection: null, retirement: s.adapters, optimistic: { client: null } } };
     for (const index of [0, 1]) {
       const job = index === 0 ? s.job : s.repo.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
-      const runtime = await createJobExecutionRuntime(context, path.join(s.root, "execution.sqlite"), { processJob });
+      const runtime = await testWorker(context, { processJob });
       try {
         const until = Date.now() + 6000;
         while (s.repo.getJob(job.id)?.status !== "succeeded") {

@@ -6,10 +6,10 @@ import path from "node:path";
 import { runMigrations } from "../../src/db";
 import { processCoverGenerationJob } from "../../src/library/cover-generation";
 import { BooksRepo } from "../../src/repo";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 
-test("real Reflow cover retry after reopening reuses the paid image artifact", async () => {
-  const root = await mkdtemp(path.join(os.tmpdir(), "podible-cover-reflow-"));
+test("SQLite cover retry after reopening reuses the paid image artifact", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "podible-cover-sqlite-"));
   const databasePath = path.join(root, "books.sqlite");
   let db = new Database(databasePath);
   runMigrations(db);
@@ -19,11 +19,8 @@ test("real Reflow cover retry after reopening reuses the paid image artifact", a
   const job = repo.createJob({ type: "cover_generation", bookId: book.id, maxAttempts: 1 });
   let requests = 0;
   let watermarkWorks = false;
-  const start = () => createJobExecutionRuntime(
-    { repo, getSettings: () => repo.getSettings(), onLog() {} },
-    path.join(root, "execution.sqlite"),
-    {
-      retryDelayMs: 1,
+  const start = () => testWorker({ repo, getSettings: () => repo.getSettings(), onLog() {} }, {
+
       processJob: (ctx, row) => processCoverGenerationJob(ctx, row, {
         generateImage: async () => { requests++; return Buffer.from("saved image"); },
         watermark: async (bytes) => {
@@ -31,8 +28,7 @@ test("real Reflow cover retry after reopening reuses the paid image artifact", a
           return Buffer.from(bytes);
         },
       }),
-    }
-  );
+    });
   let runtime = await start();
   const untilStatus = async (status: string) => {
     const deadline = Date.now() + 5_000;

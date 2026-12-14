@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { Usage, type ModelProvider } from "@openai/agents-core";
 import { BooksRepo } from "../../src/repo";
 import type { SyncTransactionCallback } from "../../src/db-transaction";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "./native-worker";
 import { connectBookTorrentFixture } from "../mocks/book-torrent";
 
 const [root, boundary = ""] = process.argv.slice(2);
@@ -102,35 +102,42 @@ const modelProvider: ModelProvider = {
     }
   })
 };
-const runtime = await createJobExecutionRuntime(
-  {
+// Observe real commits rather than a second worker's step names.
+const seen = new Set<string>();
+function observe(name:string) {
+  if (seen.has(name)) return;
+  seen.add(name);
+  appendFileSync(`${root}/events`, name + "\n");
+  if (name === boundary && !existsSync(`${root}/resume`)) process.kill(process.pid, "SIGSTOP");
+}
+const { OperationStore } = await import("../../src/db/operations");
+const persist = OperationStore.prototype.checkpoint;
+OperationStore.prototype.checkpoint = function(claim, state, stage) {
+  persist.call(this,claim,state,stage);
+  if (claim.kind === "acquire" && state && typeof state === "object" && "audio" in state && state.audio !== "queued") observe("audio:selection");
+};
+const runtime = await testWorker({
     repo,
     getSettings: () => repo.getSettings(),
     modelProvider,
     bookTorrentClient,
     onLog: (message) => appendFileSync(`${root}/worker.log`, `${message}\n`)
-  },
-  `${root}/execution.sqlite`,
-  {
+  }, {
     leaseMs: 300,
-    onCheckpoint: async (_jobId, stepName) => checkpoint(stepName)
-  }
-);
+  });
 const deadline = Date.now() + 12_000;
 while (Date.now() < deadline) {
   await runtime.reconcile();
   const jobs = repo.listRecentJobs(100);
-  const counts = await runtime.engine.countRuns();
-  if (jobs.length === 1 && jobs[0]!.status === "cancelled" && counts.cancelled === 1) {
+  if (jobs.some(j => j.type === "import")) observe("download:handoff");
+  if (jobs.length === 1 && jobs[0]!.status === "cancelled") {
     await runtime.stop();
     db.close();
     process.exit(0);
   }
   if (
     jobs.length >= 5 &&
-    jobs.every((job) => job.status === "succeeded" || job.status === "cancelled") &&
-    counts.running === 0 &&
-    counts.pending === 0
+    jobs.every((job) => job.status === "succeeded" || job.status === "cancelled")
   ) {
     await runtime.stop();
     db.close();
@@ -139,14 +146,6 @@ while (Date.now() < deadline) {
   await Bun.sleep(30);
 }
 console.error(JSON.stringify(repo.listRecentJobs(100)));
-for (const job of repo.listRecentJobs(100)) {
-  const execution = repo.getJobExecution(job.id);
-  if (execution && job.status !== "succeeded") {
-    const status = await runtime.engine.getRunStatus(execution.run_id);
-    console.error(JSON.stringify({ jobId: job.id, runState: status?.run.status,
-      steps: status?.steps.map(({ name, status, error, attempts }) => ({ name, status, error, attempts })) }));
-  }
-}
 await runtime.stop();
 db.close();
 process.exit(1);

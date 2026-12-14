@@ -1,3 +1,4 @@
+import { setJob, seedJob } from "../fixtures/jobs";
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createPublicKey, verify } from "node:crypto";
@@ -588,8 +589,8 @@ describe("podible http", () => {
       status: "failed",
     });
     repo.bookReleases.setStatus(failedRelease.id, "failed", "boom");
-    const runningJob = repo.createJob({ type: "acquire", bookId: book.id, status: "running" });
-    const failedJob = repo.createJob({ type: "download", bookId: failed.id, status: "failed" });
+    const runningJob = seedJob(repo, { type: "acquire", bookId: book.id, status: "running" });
+    const failedJob = seedJob(repo, { type: "download", bookId: failed.id, status: "failed" });
 
     const fetchHandler = createPodibleFetchHandler(repo, Date.now());
     const userCookie = createBrowserSessionCookie(repo, { username: "reader" });

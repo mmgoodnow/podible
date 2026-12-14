@@ -54,7 +54,7 @@ async function fixture({ untracked = false }: { untracked?: boolean } = {}) {
   const versionId = repo.movies.recordVersion(acquisition.id, facts, [{ id: fileId, relativePath, sizeBytes: 8192, probe: {} }]);
   repo.movies.selectVersion(requested.targetId, versionId, 0);
   repo.movies.finishAcquisition(acquisition.id);
-  db.query("UPDATE jobs SET status='succeeded' WHERE id=?").run(acquisition.job_id);
+  db.query("UPDATE operations SET status='done' WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run(acquisition.job_id);
   const key = { namespace: "movie-target", id: String(requested.targetId) };
   const adapters: RetentionServiceAdapters = { transmission: null };
   return { db, repo, root, contentRoot, settings, user, requested, acquisition, fileId, relativePath, objectPath, versionId, key, adapters,
@@ -265,7 +265,7 @@ describe("retention service conservative storage evidence", () => {
     await fs.link(f.objectPath, objectPath);
     f.repo.movies.recordVersion(acquisition.id, facts, [{ id: fileId, relativePath, sizeBytes: 8192, probe: {} }]);
     f.repo.movies.finishAcquisition(acquisition.id);
-    f.db.query("UPDATE jobs SET status='succeeded' WHERE id=?").run(acquisition.job_id);
+    f.db.query("UPDATE operations SET status='done' WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run(acquisition.job_id);
     const result = await f.service().audit(f.key);
     expect(result.files).toHaveLength(2);
     for (const file of result.files)
@@ -389,10 +389,10 @@ describe("retention service conservative storage evidence", () => {
 
   test("active acquisition and incomplete bounded reference inventory fail conservative", async () => {
     await using f = await fixture();
-    f.db.query("UPDATE jobs SET status='running' WHERE id=?").run(f.acquisition.job_id);
+    f.db.query("UPDATE operations SET status='running',lease='fixture' WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run(f.acquisition.job_id);
     expect(blockerCodes(await f.service().audit(f.key))).toContain("active-acquisitions");
     f.db.exec("CREATE TABLE unknown_file_refs(file_id TEXT)");
-    f.db.exec("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<5001) INSERT INTO unknown_file_refs SELECT 'unknown' FROM n");
+    f.db.query("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<5001) INSERT INTO unknown_file_refs SELECT ? FROM n").run(f.fileId);
     const result = await f.service().audit(f.key);
     expect(result.observation.presence).toBe("unknown");
     expect(result.activeAcquisitions).toBeNull();

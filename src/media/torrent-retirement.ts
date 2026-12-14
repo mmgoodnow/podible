@@ -1,7 +1,7 @@
 import { ownsMaintenance } from "../worker/maintenance-operation";
 import { testItemSchema, type TestItem } from "./torrent-retirement-types";
 import { completeDaemonRecord } from "./torrent-retirement-transmission";
-import { MINIMUM_SEED_SECONDS } from "./torrent-stewardship-types";
+import { seedObligation, unusedRegistration } from "@podible/engine/retirement";
 import { assertWorkerActive } from "../worker/context";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
@@ -37,8 +37,7 @@ export function findBinding(repo: BooksRepo, locator: RetirementLocator): Retire
   return row ? stewardshipBinding(repo, locator.source, { ...row }, locator.clientId) : null;
 }
 function consumersClear(snapshot: RetirementConsumerSnapshot, binding: RetirementBinding) {
-  if (!snapshot.completeInventory || snapshot.domainBindings !== 0 || snapshot.activeConsumers !== 0 ||
-      snapshot.activeAcquisitions !== 0 || snapshot.activePublications !== 0 || snapshot.bindingDigest !== binding.bindingDigest)
+  if (!unusedRegistration(binding.bindingDigest, snapshot))
     throw new Error("Orphan-only consumer inventory is incomplete or not empty");
 }
 function assertSameDaemon(intent: RetirementIntent, snapshot: RetirementDaemonSnapshot) {
@@ -125,7 +124,7 @@ export class TorrentRetirement {
     if (daemon.clientId !== binding.clientId) return { status: "blocked", intent: intent ? view(intent) : null, blockers: ["foreign-daemon"] };
     const now = () => (this.adapters.now ?? Date.now)();
     const inspectConsumers = () => { const snapshot = consumerSchema.parse(fence.inspect(binding)); consumersClear(snapshot, binding); return snapshot; };
-    const originCancelled = (value: RetirementIntent) => this.repo.isJobCancellationRequested(value.jobId) || this.repo.getJob(value.jobId)?.status === "cancelled";
+    const originCancelled = (value: RetirementIntent) => this.repo.getJob(value.jobId)?.status === "cancelled";
     const assertIntent = (value: RetirementIntent) => {
       active(); const current = findBinding(this.repo, input);
       if (!current || current.bindingDigest !== value.bindingDigest) throw new Error("Retirement binding changed");
@@ -152,15 +151,15 @@ export class TorrentRetirement {
       intent = finish(intent, "aborted", "Origin execution cancelled before any remove dispatch.");
       return { status: "aborted", intent: view(intent), blockers: [] };
     }
-    // A pack intent can reconcile absence without trusting stale pack eligibility or the old daemon session.
+    // A dispatched removal can reconcile confirmed absence on the same daemon after a restart.
     // A present record after a session change is never a replay target.
     active();
     if (!packNomination) { await verifyStewardshipDirectory(this.repo, binding); active(); }
     const snapshot = await daemon.read(binding, !!packNomination); active();
     if (intent) {
-      if ((packNomination || testItem) && !snapshot.record && intent.phase !== "planned" &&
+      if (!snapshot.record && intent.phase !== "planned" &&
           snapshot.clientId === intent.clientId && snapshot.identityDigest === intent.daemonIdentityDigest) {
-        intent = finish(intent, "retired", "Exact displaced record is absent after record-only dispatch; files and bindings were retained.");
+        intent = finish(intent, "retired", "Exact record is absent after record-only dispatch; files and bindings were retained.");
         return { status: "retired", intent: view(intent), blockers: [] };
       }
       if (testItem && intent.phase === "planned") {
@@ -175,10 +174,6 @@ export class TorrentRetirement {
         return { status: "aborted", intent: view(intent), blockers: [] };
       }
       assertSameDaemon(intent, snapshot);
-      if (!snapshot.record && intent.phase !== "planned") {
-        intent = finish(intent, "retired", "Exact record absence confirmed after record-only dispatch; files and binding history were retained.");
-        return { status: "retired", intent: view(intent), blockers: [] };
-      }
       if (originCancelled(intent)) return { status: "pending", intent: view(intent), blockers: ["cancelled-dispatch-reconciliation-only"] };
     }
     const evidence = readRetirementEvidence(this.repo, binding.key);
@@ -188,8 +183,8 @@ export class TorrentRetirement {
       evidence?.bindingDigest === binding.bindingDigest ? evidence.actualSeedSeconds ?? 0 : 0) : 0;
     const verifyTest = (current: RetirementDaemonSnapshot) => {
       const record = completeDaemonRecord(binding, current);
-      if (record.secondsSeeding < Math.max(MINIMUM_SEED_SECONDS, observedSeedFloor(this.repo, binding),
-          intent?.testSeedSeconds ?? 0, evidence?.actualSeedSeconds ?? 0)) throw new Error("Test seed time insufficient");
+      if (seedObligation(record.secondsSeeding, Math.max(observedSeedFloor(this.repo, binding),
+          intent?.testSeedSeconds ?? 0, evidence?.actualSeedSeconds ?? 0)) !== "minimum-met") throw new Error("Test seed time insufficient");
       return record;
     };
     if (testItem) {

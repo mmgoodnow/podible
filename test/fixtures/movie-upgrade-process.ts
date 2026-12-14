@@ -5,7 +5,6 @@ import path from "node:path";
 import { runMigrations, finalizeJobJournalMigration } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { BooksRepo } from "../../src/repo";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
 import { createFixtureMovieServices, fixtureFacts } from "./movie-services";
 
 export const upgradeServerViewRoot = "/fixture-plex/movies";
@@ -175,24 +174,6 @@ async function main(root: string) {
     renameSync(`${marker}.tmp`, marker);
     while (!existsSync(`${marker}.continue`)) await Bun.sleep(10);
   };
-  async function pilot() {
-    const { scheduler } = await import("./movie-machine/scheduler");
-    const { cursor, advanceMovie } = await import("./movie-machine/advance");
-    const machine = scheduler(db, repo, {
-      initial: cursor.parse({ stage: "start" }),
-      decode: (s) => cursor.parse(s),
-      leaseMs: 300,
-      advance: (job, state, scoped, guard) =>
-        advanceMovie(fixture.services, job, state, scoped, guard, onCheckpoint),
-      checkpoint: onCheckpoint,
-    });
-    return {
-      async reconcile() {
-        while (await machine.tick()) save();
-      },
-      async stop() {},
-    };
-  }
   async function sqlite() {
     const { operationDispatcher } = await import("../../src/worker/operation-dispatcher");
     const tick = operationDispatcher({ repo, getSettings: () => repo.getSettings(), movieServices: fixture.services },
@@ -206,14 +187,7 @@ async function main(root: string) {
       async stop() {},
     };
   }
-  const runtime =
-    process.argv[3] === "sqlite" ? await sqlite() : process.argv[3] === "pilot"
-      ? await pilot()
-      : await createJobExecutionRuntime(
-          { repo, getSettings: () => repo.getSettings(), movieServices: fixture.services, onLog() {} },
-          path.join(root, "execution.sqlite"),
-          { leaseMs: 300, retryDelayMs: 1, onCheckpoint },
-        );
+  const runtime = await sqlite();
   const handler = createPodibleFetchHandler(repo, Date.now(), null, {
     movieServices: fixture.services,
   });

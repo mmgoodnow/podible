@@ -1,13 +1,13 @@
-import { isCopyCommand } from "../media/reuse-command";
+import { dispatch as copyWork } from "../media/reuse-command";
 import { reuseFailure } from "../media/reuse-failure";
 import { isJobStage, isOperationJob, JOB_TYPES, jobPolicy } from "../job-types";
 import { terminalHistoryReader } from "./terminal-history";
 import { sql } from "kysely";
 import { z } from "zod";
-import { metricsId, type OperationStore } from "./operations";
+import { metricsId, type IndependentWork, type OperationStore } from "./operations";
 import type { Database } from "bun:sqlite";
 import type { JobStatus } from "../app-types";
-import type { JobJournalReader, JobLifecycle } from "../worker/job-journal";
+import type { JobReader, JobLifecycle } from "./job-status";
 import { dbSql, typedAll, typedRun, typedGet } from "./typed";
 
 // A linked operation is the job's lifecycle. It is never also an outbox job.
@@ -28,7 +28,12 @@ export function operationId(kind: string, jobId: number, generation: number) {
 
 // Called inside the same application transaction as the request or retry.
 // Unsupported job types must fail, not silently fall through to a second scheduler.
-export function operationJobs(db: Database, ops: OperationStore) {
+export const metricsWork: IndependentWork = {
+  kind: "torrent_metrics_collect", leaseMs: 90_000, concurrency: jobPolicy.torrent_metrics_collect.concurrency,
+  accepts: row => row.id === metricsId && row.stage === "observe" && row.input_json === '{"v":1}',
+};
+
+export function operationJobs(db: Database, ops: OperationStore, extra: readonly IndependentWork[] = []) {
   const pending = typedGet(db, dbSql.selectFrom("job_commands").select("id").limit(1));
   const archive = db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='terminal_history'").get()
     ? terminalHistoryReader(db) : undefined;
@@ -50,16 +55,19 @@ export function operationJobs(db: Database, ops: OperationStore) {
         OR json_extract(o.input_json, '$.jobId') IS NOT j.id
         OR json_extract(o.input_json, '$.generation') IS NOT j.execution_generation`,
     ])).limit(1));
-  // The timer and selected-copy queue are the only independent operations.
+  // A format can supply independent work, but never take over a job or reserved lane.
   // An allowlist of job kinds would silently ignore unknown pending work.
   const standalone = typedAll(db, dbSql.selectFrom("operations as o")
     .leftJoin("job_executions as e", "o.id", "e.run_id")
     .select(["o.id", "o.kind", "o.stage", "o.input_json"])
     .where("e.job_id", "is", null)
     .where("o.status", "not in", ["done", "cancelled"]));
-  const recognized = standalone.every(row => row.id === metricsId
-    ? row.kind === "torrent_metrics_collect" && row.stage === "observe" && row.input_json === '{"v":1}'
-    : isCopyCommand(row));
+  const registry = new Map([metricsWork, copyWork].map(work => [work.kind, work]));
+  for (const work of extra) {
+    if (registry.has(work.kind) || isOperationJob(work.kind)) throw new Error("Reserved operation kind");
+    registry.set(work.kind, work);
+  }
+  const recognized = standalone.every(row => !row.id.startsWith("job:") && registry.get(row.kind)?.accepts(row));
   // Include failed jobs: retry resumes the stored step, not the first step.
   const stages = typedAll(db, dbSql.selectFrom("operations as o")
     .innerJoin("job_executions as e", "o.id", "e.run_id")
@@ -105,7 +113,7 @@ export function operationJobs(db: Database, ops: OperationStore) {
   return { control, reader: operationJobReader(db, archive) };
 }
 
-function operationJobReader(db: Database, archive?: JobJournalReader): JobJournalReader {
+function operationJobReader(db: Database, archive?: JobReader): JobReader {
   return {
     activityReuseFailure(id) {
       const row = typedGet(db, dbSql.selectFrom("operations").select("failure")
@@ -145,7 +153,7 @@ function operationJobReader(db: Database, archive?: JobJournalReader): JobJourna
           const status = statuses[operationStatus.parse(row.status)];
           records.set(row.id, { status, error: row.failure, attempt_count: row.failures + Number(
             row.status === "running" || row.status === "done" || row.status === "waiting"),
-            next_run_at: status === "queued" ? new Date(row.due_ms).toISOString() : null,
+            next_run_at: status === "queued" && (row.status === "waiting" || row.due_ms > row.updated_ms) ? new Date(row.due_ms).toISOString() : null,
             updated_at: new Date(row.updated_ms).toISOString() });
         }
       }

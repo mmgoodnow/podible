@@ -346,6 +346,7 @@ export function BookDetail({
       },
     }),
   );
+  const withdraw = useMutation(trpc.library.withdraw.mutationOptions({ onSuccess: refresh }));
   const remove = useMutation(
     trpc.library.delete.mutationOptions({
       onSuccess: () => {
@@ -730,10 +731,19 @@ export function BookDetail({
               <p>No releases yet.</p>
             )}
           </details>
-          <details className="panel">
+          {detail.data.requestedByMe && (
+            <div className="panel">
+              <button className="secondary" disabled={withdraw.isPending} onClick={() => withdraw.mutate({ bookId })}>
+                Withdraw my request
+              </button>
+              <p>The book stays in the library.</p>
+              {withdraw.isError && <Failure error={withdraw.error} />}
+            </div>
+          )}
+          {isAdmin && <details className="panel">
             <summary>Manage this book</summary>
             <p>
-              This removes the book from the library. Downloaded files are
+              This removes the book and all requests for everyone. Downloaded files are
               kept so existing torrents can continue seeding.
             </p>
             {confirmDelete ? (
@@ -760,7 +770,7 @@ export function BookDetail({
               </button>
             )}
             {remove.isError && <Failure error={remove.error} />}
-          </details>
+          </details>}
         </aside>
       </div>
       {isAdmin && (

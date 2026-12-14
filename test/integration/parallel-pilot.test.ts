@@ -6,32 +6,13 @@ import path from "node:path";
 import os from "node:os";
 import { BooksRepo } from "../../src/repo";
 import { loadStoredManifestationTranscriptPayload } from "../../src/library/chapter-analysis";
-import { machineReader } from "../fixtures/movie-machine/scheduler";
-import { jobJournalReader } from "../../src/worker/job-journal";
 
-type Engine = "pilot" | "reflow" | "sqlite";
+type Engine = "sqlite";
 type Fault = "adding" | "transfer" | "probes" | "adopt" | "chunks" | "response" | "curation";
 function payload(db: Database, engine: Engine, root: string, run: string) {
   type Size = { rows: number; bytes: number };
-  if (engine === "sqlite") {
     expect(existsSync(path.join(root, "execution.sqlite"))).toBe(false);
     return db.query<Size, [string]>("SELECT 1 AS rows,coalesce(length(CAST(state_json AS BLOB)),0) AS bytes FROM operations WHERE id=?").get(run)!;
-  }
-  if (engine === "reflow") {
-    using exec = new Database(path.join(root, "execution.sqlite"), { readonly: true });
-    return exec
-      .query<
-        Size,
-        [string]
-      >("SELECT count(*) AS rows,sum(length(CAST(output AS BLOB))) AS bytes FROM workflow_steps WHERE run_id=?")
-      .get(run)!;
-  }
-  return db
-    .query<Size, [string, string]>(
-      `SELECT count(*) AS rows,sum(length(CAST(value AS BLOB))) AS bytes FROM
-   (SELECT state AS value FROM pilot_runs WHERE id=? UNION ALL SELECT value FROM pilot_parts WHERE run=?)`,
-    )
-    .get(run, run)!;
 }
 async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner" = false) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "parallel-pilot-")));
@@ -94,10 +75,6 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
     await execute(fault);
     using db = new Database(path.join(root, "app.sqlite"));
     const repo = new BooksRepo(db);
-    if (engine === "sqlite") repo.useOperationJobs();
-    else repo.bindJobJournalReader(
-      engine === "pilot" ? machineReader(db) : jobJournalReader(path.join(root, "execution.sqlite")),
-    );
     const jobId = repo.getJsonState<number>("pilot-job")!;
     const runId = repo.getJobExecution(jobId)!.run_id;
     const job = repo.getJob(jobId)!;
@@ -122,7 +99,6 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
         expect(op).toMatchObject({ stage: "observe-transfer", status: "waiting", lease: null });
         expect(JSON.parse(op.state_json!).saved.progress.lastBytes).toBeGreaterThan(0);
       }
-      if (engine === "pilot") expect(db.query("SELECT count(*) AS n FROM pilot_parts").get()).toEqual({ n: 4 });
       if (changeMember) {
         const member = Array.from(new Bun.Glob("downloads/**/E1.mkv").scanSync({ cwd: root, onlyFiles: false }));
         expect(member).toHaveLength(1);
@@ -150,7 +126,7 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
     expect(repo.getJobStatus(jobId)).toBe("succeeded");
     if (engine === "sqlite") {
       expect(repo.operations.get(runId)?.state_json).toBeNull();
-      expect(repo.listJobCommands()).toEqual([]);
+      expect(repo.listExecutionJobs().every(job => repo.getJobExecution(job.id) !== null)).toBe(true);
     }
     expect(repo.getJobExecution(jobId)?.run_id).toBe(runId);
     const after = events();
@@ -215,7 +191,7 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
     await rm(root, { recursive: true, force: true });
   }
 }
-for (const engine of ["reflow", "pilot", "sqlite"] as const)
+for (const engine of ["sqlite"] as const)
   test(
     engine + " refuses changed TV content after restart",
     async () => {
@@ -239,7 +215,7 @@ test("sqlite refuses a pack transferred to another owner after inspection", asyn
 const rounds = Number(process.env.PODIBLE_PARALLEL_SAMPLES ?? 1);
 if (!Number.isSafeInteger(rounds) || rounds < 1 || rounds > 50) throw new Error("Use 1-50 samples");
 for (const fault of ["probes", "adopt", "chunks", "response", "curation"] as const) {
-  const engines: Engine[] = ["reflow", "pilot", "sqlite"];
+  const engines: Engine[] = ["sqlite"];
   for (const engine of engines)
     test(
       engine + " resumes after SIGKILL: " + fault,

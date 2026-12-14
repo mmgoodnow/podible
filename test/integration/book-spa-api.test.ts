@@ -1,3 +1,4 @@
+import { setJob, seedJob } from "../fixtures/jobs";
 import { expect, spyOn, test } from "bun:test";
 import { createPodibleFetchHandler } from "../../src/http";
 import { appRouter } from "../../src/trpc";
@@ -179,13 +180,10 @@ test("typed book RPC creates ordered manual editions through the private client 
     }
     expect(bookTorrentClient.adds).toHaveLength(2);
     const first = result.results[0]!;
-    data.repo.attachJobExecution(first.jobId!, "finished-download");
-    data.repo.bindJobJournalReader({
-      read: (ids) => new Map(ids.map((id) => [id, {
+    setJob(data.repo, first.jobId!, {
         status: "succeeded" as const, error: null, attempt_count: 1,
         next_run_at: null, updated_at: new Date().toISOString(),
-      }])),
-    });
+      });
     const duplicate = await client.library.createManifestationFromSearch({
       bookId: data.book.id, mediaType: "audio", searchId: search.searchId, indexes: [indexes[0]!],
       manifestation: { label: null, editionNote: null },
@@ -389,25 +387,7 @@ test("a sleeping acquisition exposes its next attempt instead of looking stuck o
   try {
     const job = data.repo.createJob({ type: "acquire", bookId: data.book.id });
     const nextRunAt = new Date(Date.now() + 60_000).toISOString();
-    data.repo.attachJobExecution(job.id, "scheduled-acquisition");
-    data.repo.bindJobJournalReader({
-      read: (ids) =>
-        new Map(
-          ids.map((id) => [
-            id,
-            {
-              status:
-                id === "scheduled-acquisition"
-                  ? ("queued" as const)
-                  : ("failed" as const),
-              error: null,
-              attempt_count: 1,
-              next_run_at: id === "scheduled-acquisition" ? nextRunAt : null,
-              updated_at: job.updated_at,
-            },
-          ]),
-        ),
-    });
+    setJob(data.repo, job.id, {status: "queued", attempt_count: 1, next_run_at: nextRunAt});
     const client = appRouter.createCaller({
       repo: data.repo,
       request: new Request("http://localhost/"),

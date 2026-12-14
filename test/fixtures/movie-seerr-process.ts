@@ -2,7 +2,7 @@ import { appendFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "./native-worker";
 import { createFixtureMovieServices } from "./movie-services";
 import { createFixtureSeerrSource, seerrRequest } from "./seerr";
 
@@ -24,16 +24,13 @@ feed.source.movie = async (id) => {
   return movie(id);
 };
 let paused = false;
-const runtime = await createJobExecutionRuntime(
-  {
+const runtime = await testWorker({
     repo,
     getSettings: () => repo.getSettings(),
     movieServices: fixture.services,
     seerrSource: feed.source,
     onLog() {},
-  },
-  `${root}/execution.sqlite`,
-  {
+  }, {
     leaseMs: 250,
     onCheckpoint: async (jobId, name) => {
       if (name !== stopAt) return;
@@ -41,8 +38,7 @@ const runtime = await createJobExecutionRuntime(
       appendFileSync(`${root}/events`, `${jobId}:${name}\n`);
       await new Promise(() => {});
     },
-  },
-);
+  });
 while (repo.listExecutionJobs().some((job) => job.status !== "cancelled")) {
   if (!paused) await runtime.reconcile();
   await Bun.sleep(20);

@@ -62,7 +62,7 @@ test.each(["manual", "feed"] as const)("SIGKILL during Plex verification resumes
     expect(fresh.stats).toMatchObject({ searches: 0, snatches: 0, probes: 0 });
     expect(repo.movies.target(targetId)!.active_version_id).toBe(version);
     expect(repo.movies.publications()).toHaveLength(0);
-    expect(await Bun.file(repo.executionDatabasePath()).exists()).toBe(false);
+    expect(await Bun.file(path.join(root, "execution.sqlite")).exists()).toBe(false);
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 }, 20000);
 
@@ -192,7 +192,6 @@ test("an aborted movie search holds its lane until the provider actually exits",
     runMigrations(db);
     finalizeJobJournalMigration(db);
     const repo = new BooksRepo(db);
-    repo.useOperationJobs();
     const settings = repo.ensureSettings();
     settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view" };
     repo.updateSettings(settings);
@@ -242,8 +241,6 @@ test("two SQLite workers admit independent movies but serialize the same item an
     finalizeJobJournalMigration(db);
     using second = new Database(file);
     const a = new BooksRepo(db), b = new BooksRepo(second);
-    a.useOperationJobs();
-    b.useOperationJobs();
     const settings = a.ensureSettings();
     const user = a.identity.upsertUser({ provider: "local", providerUserId: "test", username: "test", isAdmin: false });
     function request(tmdbId: number) {
@@ -265,7 +262,7 @@ test("two SQLite workers admit independent movies but serialize the same item an
     expect(claimJob(a, kind)).toBeNull();
     a.operations.advance(running, () => ({ to: "waiting", stage: "acquire", deadline: Date.now() + 60_000 }));
     expect(claimJob(b, kind)?.id).toBe(id(conflict.id));
-    expect(a.listJobCommands()).toEqual([]);
+    expect(a.listExecutionJobs().every(job => a.getJobExecution(job.id) !== null)).toBe(true);
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 
@@ -357,7 +354,6 @@ test("SQLite owns a movie through registration, a database reopen, a torrent wak
       runMigrations(db);
       finalizeJobJournalMigration(db);
       const repo = new BooksRepo(db);
-      repo.useOperationJobs();
       const settings = repo.ensureSettings();
       settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view" };
       repo.updateSettings(settings);
@@ -365,7 +361,7 @@ test("SQLite owns a movie through registration, a database reopen, a torrent wak
       targetId = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy).targetId;
       jobId = queueMovieAcquisition(repo, targetId, "initial").acquisition.job_id!;
       expect(queueMovieAcquisition(repo, targetId, "initial").shared).toBe(true);
-      expect(repo.listJobCommands()).toEqual([]);
+      expect(repo.listExecutionJobs().every(job => repo.getJobExecution(job.id) !== null)).toBe(true);
       id = repo.getJobExecution(jobId)!.run_id;
       const advance = () => advanceMovie({ repo, getSettings: () => repo.getSettings() },
         repo.operations.claim(kind,limits)!, fixture.services);
@@ -377,7 +373,6 @@ test("SQLite owns a movie through registration, a database reopen, a torrent wak
     fixture.clearOffers();
     using db = new Database(filename);
     const repo = new BooksRepo(db);
-    repo.useOperationJobs();
     expect(repo.getJob(jobId)?.next_run_at).not.toBeNull();
     expect(repo.operations.signalTransfers("torrent:" + offer.infoHash)).toBe(1);
     const next = repo.operations.claim(kind,limits)!;
@@ -406,10 +401,10 @@ test("SQLite owns a movie through registration, a database reopen, a torrent wak
     repo.operations.prune(Date.now() + 1);
     expect(repo.getJobStatus(jobId)).toBe("succeeded");
     expect(repo.listActivityJobs()).toEqual([]);
-    expect(repo.listJobCommands()).toEqual([]);
+    expect(repo.listExecutionJobs().every(job => repo.getJobExecution(job.id) !== null)).toBe(true);
     expect(repo.movies.target(targetId)!.active_version_id).not.toBeNull();
     expect(fixture.stats).toMatchObject({ searches: 1, snatches: 1, probes: 1 });
-    expect(await Bun.file(repo.executionDatabasePath()).exists()).toBe(false);
+    expect(await Bun.file(path.join(root, "execution.sqlite")).exists()).toBe(false);
   } finally { await fs.rm(root,{ recursive: true, force: true }); }
 });
 
@@ -420,7 +415,6 @@ test("an indexer wait frees its slot; cancellation fences the old claim and retr
     runMigrations(db);
     finalizeJobJournalMigration(db);
     const repo = new BooksRepo(db);
-    repo.useOperationJobs();
     const settings = repo.ensureSettings();
     settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view" };
     repo.updateSettings(settings);
@@ -451,6 +445,6 @@ test("an indexer wait frees its slot; cancellation fences the old claim and retr
     expect(repo.getJobStatus(jobId)).toBe("failed");
     expect(repo.retryJob(jobId).status).toBe("queued");
     expect(claim()?.id).toBe(next.id);
-    expect(repo.listJobCommands()).toEqual([]);
+    expect(repo.listExecutionJobs().every(job => repo.getJobExecution(job.id) !== null)).toBe(true);
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });

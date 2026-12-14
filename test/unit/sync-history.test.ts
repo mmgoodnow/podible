@@ -8,7 +8,6 @@ function fixture(db: Database) {
   runMigrations(db);
   finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db);
-  repo.useOperationJobs();
   function schedule(key: string, type: JobType = "tv_sync", payload?: object, status = "done") {
     const { id } = repo.createJob({ type, payload, idempotencyKey: key });
     const run = repo.getJobExecution(id)!.run_id;
@@ -51,7 +50,6 @@ test("expire only old, successful, payload-free native syncs in bounded pages", 
     expect(repo.operations.get(run)).toBeNull();
   }
   const fresh = new BooksRepo(db);
-  fresh.useOperationJobs();
   expect(fresh.getJobStatus(retry.id)).toBe("succeeded");
   expect(fresh.getJobStatus(active.id)).toBe("queued");
   expect(keep.map(job => fresh.getJobStatus(job.id))).toEqual(["succeeded","succeeded","failed","succeeded","succeeded"]);

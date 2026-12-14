@@ -11,7 +11,7 @@ import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import type { TvCatalogEntry } from "../../src/tv/types";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import { fixtureMovie } from "../fixtures/movie-services";
 
 const movie = { media: "movie", tmdbId: fixtureMovie.tmdbId } as const;
@@ -19,9 +19,7 @@ const report = (subject: Record<string, unknown> = movie, description = "Playbac
   ({ subject, description, category: "playback" });
 const trpcData = async (response: Response) => ((await response.json()) as { result: { data: unknown } }).result.data;
 const diagnosisJobs = (repo: BooksRepo) => repo.listJobsByType("screen_issue_diagnosis");
-const startRuntime = (repo: BooksRepo) => createJobExecutionRuntime(
-  { repo, getSettings: () => repo.getSettings(), onLog() {} }, repo.executionDatabasePath(), { retryDelayMs: 1 },
-);
+const startRuntime = (repo: BooksRepo) => testWorker({ repo, getSettings: () => repo.getSettings(), onLog() {} });
 async function runUntil(runtime: Awaited<ReturnType<typeof startRuntime>>, condition: () => boolean) {
   const deadline = Date.now() + 5000;
   while (!condition()) {
@@ -152,24 +150,24 @@ test("report, job and enqueue command commit atomically; a missing agent does no
     await runtime.stop();
     runtime = undefined;
     s.repo.movies.request(s.one, fixtureMovie, defaultVideoQualityPolicy);
-    s.db.exec(`CREATE TEMP TRIGGER reject_issue_enqueue BEFORE INSERT ON job_commands
-      WHEN NEW.kind='enqueue' AND (SELECT type FROM jobs WHERE id=NEW.job_id)='screen_issue_diagnosis'
+    s.db.exec(`CREATE TEMP TRIGGER reject_issue_enqueue BEFORE INSERT ON job_executions
+      WHEN (SELECT type FROM jobs WHERE id=NEW.job_id)='screen_issue_diagnosis'
       BEGIN SELECT RAISE(ABORT, 'fixture rejected issue enqueue'); END`);
     expect((await s.trpc("create", report(), "one", true)).status).toBe(500);
     expect(s.db.query("SELECT id FROM screen_issues").all()).toEqual([]);
     expect(diagnosisJobs(s.repo)).toEqual([]);
-    expect(s.repo.listJobCommands()).toEqual([]);
+    expect(s.repo.listExecutionJobs().every(job => s.repo.getJobExecution(job.id) !== null)).toBe(true);
     s.db.exec("DROP TRIGGER reject_issue_enqueue");
 
     const saved = screenIssueSchema.parse((await s.rpc("create", report())).result);
     const [job] = diagnosisJobs(s.repo);
     expect(job).toMatchObject({ status: "queued", payload_json: JSON.stringify({ reportId: saved.id }) });
-    expect(s.repo.listJobCommands()).toMatchObject([{ kind: "enqueue", job_id: job!.id }]);
+    expect(s.repo.pendingJobs()).toMatchObject([{ id: job!.id }]);
     expect((await s.rpc("diagnose", { reportId: saved.id }, "admin")).result).toEqual({ status: "job", jobId: job!.id });
-    expect(s.repo.listJobCommands()).toHaveLength(1);
+    expect(s.repo.pendingJobs()).toHaveLength(1);
     runtime = await startRuntime(s.repo);
     await runUntil(runtime, () => s.repo.getJob(job!.id)?.status === "failed");
-    expect(s.repo.getJob(job!.id)).toMatchObject({ error: expect.stringContaining("Screen issue diagnosis is not configured"), attempt_count: 1 });
+    expect(s.repo.getJob(job!.id)).toMatchObject({ error: "screen_issue_diagnosis-failed", attempt_count: 1 });
     expect((await s.rpc("inbox", {}, "admin")).result).toEqual({ reports: [{ ...saved, assessment: null }], nextBeforeId: null });
     expect((await s.rpc("listMine")).result).toEqual({ reports: [saved], nextBeforeId: null });
 
@@ -181,7 +179,7 @@ test("report, job and enqueue command commit atomically; a missing agent does no
     }) as typeof fetch;
     s.repo.updateSettings(defaultSettings({ agents: { apiKey: "fake-worker-key" } }));
     s.repo.retryJob(job!.id);
-    await runUntil(runtime, () => s.repo.getJob(job!.id)?.error?.includes("Screen issue diagnosis failed") === true);
+    await runUntil(runtime, () => s.repo.getJob(job!.id)?.status === "failed");
     expect(s.repo.getJob(job!.id)).toMatchObject({ status: "failed" });
     expect(JSON.stringify(s.repo.getJob(job!.id))).not.toContain("private-provider-detail");
     expect(modelCalls).toBe(1);
@@ -250,7 +248,7 @@ test("the real worker picks up filed TV reports after reopen, validates evidence
     const repo = new BooksRepo(reopened);
     const ids = diagnosisJobs(repo).map(job => job.id);
     expect(ids).toHaveLength(2);
-    expect(repo.listJobCommands().map(command => command.kind)).toEqual(["enqueue", "enqueue"]);
+    expect(repo.pendingJobs()).toHaveLength(2);
     runtime = await startRuntime(repo);
     await runUntil(runtime, () => ids.every(id => repo.getJob(id)?.status === "succeeded"));
     expect(inputs).toHaveLength(2);

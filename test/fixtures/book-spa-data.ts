@@ -1,3 +1,4 @@
+import { setJob, seedJob } from "./jobs";
 import { Database } from "bun:sqlite";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -177,24 +178,15 @@ export async function createBookSpaData() {
     author: "Peyton Corinne",
   });
   const failed = repo.createJob({ type: "acquire", bookId: failedBook.id });
-  repo.attachJobExecution(failed.id, "book-spa-failed");
-  repo.bindJobJournalReader({
-    read: (ids) =>
-      new Map(
-        ids.map((id) => [
-          id,
-          {
+  setJob(repo, failed.id, {
             status: "failed" as const,
             error:
               "ProwlarrHTTP429 https://provider.invalid/?apikey=NEVER-EXPOSE-THIS&mam_id=PRIVATE",
             attempt_count: 1,
             next_run_at: null,
             updated_at: failed.updated_at,
-          },
-        ]),
-      ),
-  });
-  repo.finishJobJournalMigration();
+          });
+
   for (let index = 1; index <= 50; index++)
     repo.catalog.createBook({
       title: `Shelf story ${String(index).padStart(2, "0")}`,

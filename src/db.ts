@@ -1332,7 +1332,7 @@ export function runMigrations(db: Database): void {
   `));
 }
 
-/** Only called after all old rows have a verified, durable journal copy. */
+/** Finalize an empty schema, or the schema of a staged historical database. */
 export function finalizeJobJournalMigration(db: Database): void {
   if (db.query("SELECT id FROM schema_migrations WHERE id = 34").get()) return;
   db.transaction(() => {

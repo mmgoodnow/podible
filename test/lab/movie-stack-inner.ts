@@ -6,7 +6,7 @@ import { startFixturePeer } from "./fixture-peer";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { createPodibleFetchHandler } from "../../src/http";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import { RtorrentAdapter } from "../../src/media/rtorrent-client";
 import { hashSessionToken } from "../../src/auth";
 import { MovieIndexers } from "../../src/movies/indexers";
@@ -369,15 +369,12 @@ repo.identity.createSession(
   null,
   "browser",
 );
-const runtime = await createJobExecutionRuntime(
-  {
+const runtime = await testWorker({
     repo,
     getSettings: () => repo.getSettings(),
     movieServices: services,
     onLog() {},
-  },
-  `${root}/execution.sqlite`,
-);
+  });
 let pumping = false;
 const interval = setInterval(async () => {
   if (pumping) return;

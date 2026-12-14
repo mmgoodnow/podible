@@ -72,7 +72,7 @@ async function convert(domain: string, journal: string,
     if (rows.length > 1) throw new Error("Unmapped concurrent active work");
     // A rehearsal may exercise a simulated wake. Never ship the result of
     // an experiment, an expired lease or a partially published file change.
-    if (destination && (exercise || rows.length || drainBlocker(db, null)))
+    if (destination && (exercise || rows.length || drainBlocker(db)))
       throw new Error("Drain active work before staging");
     const archive = copyTerminalHistory(db, journal);
     if (archive.count !== inactive) throw new Error("Historical count mismatch");
@@ -128,7 +128,7 @@ async function convert(domain: string, journal: string,
       using reopened = new Database(path);
       const resumed = new OperationStore(reopened, () => {}, () => exercise ? Math.max(now, Date.now()) : now);
       const api = new BooksRepo(reopened);
-      if (!api.usesOperationJobs() || api.getJobStatus(row.id) !== "queued") throw new Error("API handoff failed");
+      if (api.getJobStatus(row.id) !== "queued") throw new Error("API handoff failed");
       const work = resumed.claim(row.type, options);
       if (!work || work.stage !== "providers" || !work.state_json ||
           providerCursor.parse(JSON.parse(work.state_json)).round !== last + 1 ||
@@ -150,7 +150,7 @@ async function convert(domain: string, journal: string,
     const api = new BooksRepo(detached);
     const activity = api.listActivityJobs();
     const failed = terminal.filter(row => row.status === "failed").reduce((sum, row) => sum + row.n, 0);
-    if (!api.usesOperationJobs() || activity.length !== failed + rows.length ||
+    if (activity.length !== failed + rows.length ||
         activity.filter(job => job.status === "failed").length !== failed)
       throw new Error("Activity mismatch");
     const report = { inactive, failed, sources, verified: verifyTerminalHistory(detached, archive, operationJobs(detached, new OperationStore(detached, () => {})).reader), backfills: results };
@@ -172,7 +172,7 @@ async function convert(domain: string, journal: string,
         {
           using staged = new Database(output);
           const reopened = new BooksRepo(staged);
-          if (!reopened.usesOperationJobs() || reopened.listActivityJobs().length !== failed ||
+          if (reopened.listActivityJobs().length !== failed ||
               staged.query<{ integrity_check: string }, []>("PRAGMA integrity_check").get()?.integrity_check !== "ok" ||
               staged.query("PRAGMA foreign_key_check").get() || stamp() !== before)
             throw new Error("Staged database verification failed");

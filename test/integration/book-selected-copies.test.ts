@@ -70,7 +70,7 @@ test("book snatch publishes retained copies atomically before its download job; 
     expect(f.repo.bookReleases.forBook(f.book.id)).toHaveLength(0);
     expect(f.db.query("SELECT key FROM app_state WHERE key LIKE 'book-release-selection:%'").all()).toHaveLength(0);
     f.db.exec("DROP TRIGGER fail_copy_download");
-    // Simulate a non-Reflow/internal caller retrying without its lost in-memory evidence.
+    // Simulate an internal caller retrying without its lost in-memory evidence.
     await runSnatch(f.repo, f.settings, f.request(), { bookTorrentClient: f.client });
     expect(f.repo.assets.listManifestationsByBook(f.book.id)).toHaveLength(1);
     expect(f.client.adds).toHaveLength(1);

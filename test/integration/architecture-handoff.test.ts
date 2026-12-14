@@ -1,3 +1,4 @@
+import { OperationStore } from "../../src/db/operations";
 import { drainBlocker } from "../../src/runtime/drain-blocker";
 import { copyId, dispatch } from "../../src/media/reuse-command";
 import { expect, test } from "bun:test";
@@ -24,10 +25,9 @@ function fixture() {
   const repo = new BooksRepo(db);
   const requestId = crypto.randomUUID();
   const job = repo.createJob({ type: "torrent_reuse_backfill", payload: { requestId } });
-  repo.attachJobExecution(job.id, "sleep");
   const other = repo.createJob({ type: "tv_sync" });
-  repo.attachJobExecution(other.id, "failed");
-  db.exec("DELETE FROM job_commands");
+  db.exec(`DELETE FROM operations; DROP TABLE operation_cutover;
+    UPDATE job_executions SET run_id=CASE job_id WHEN 1 THEN 'sleep' ELSE 'failed' END`);
   const summary = { jobId: job.id, requestId, status: "waiting", total: 1, scanned: 0, errors: 0,
     queued: 2, skipped: 1, createdAt: "", updatedAt: "", limitPerProvider: 50 };
   const scope = { media: "audio", targetId: 5 };
@@ -69,7 +69,7 @@ test("a converted backfill uses its original job and can be cancelled without th
   let passes = 0;
   await rehearseHandoff(f.domain, f.journal, async (db, work, now) => {
     const repo = new BooksRepo(db);
-    expect(repo.usesOperationJobs()).toBe(true);
+
     expect(repo.getJobStatus(1)).toBe("running");
     expect(repo.getJobStatus(2)).toBe("failed");
     expect(repo.getJobExecution(1)?.run_id).toBe(work.id);
@@ -116,7 +116,7 @@ test("the dispatcher reads detached history but only executes a fresh generation
     UPDATE jobs SET type='metadata_hydration' WHERE id=2;
     UPDATE history.workflow_runs SET workflow='media-metadata_hydration-v1' WHERE id='failed'`);
   copyTerminalHistory(db, f.journal);
-  db.exec("DETACH DATABASE history");
+  db.exec("DETACH DATABASE history; CREATE TABLE operation_cutover(version INTEGER PRIMARY KEY); INSERT INTO operation_cutover VALUES(1)");
   const repo = new BooksRepo(db);
   repo.ensureSettings();
   const tick = operationDispatcher({ repo, getSettings: () => repo.getSettings() });
@@ -129,12 +129,11 @@ test("the dispatcher reads detached history but only executes a fresh generation
   expect(repo.getJobStatus(2)).toBe("succeeded");
   expect(db.query("SELECT status,generation FROM terminal_history WHERE job_id=2").get())
     .toEqual({ status: "failed", generation: 0 });
-  expect(repo.listJobCommands()).toEqual([]);
+  expect(repo.listExecutionJobs().every(job => repo.getJobExecution(job.id) !== null)).toBe(true);
   const fresh = new BooksRepo(db);
-  fresh.useOperationJobs();
   expect(fresh.getJobStatus(2)).toBe("succeeded");
   db.exec("UPDATE terminal_history SET generation=99 WHERE job_id=1");
-  expect(() => new BooksRepo(db).useOperationJobs()).toThrow("Unconverted");
+  expect(() => new BooksRepo(db)).toThrow("Unconverted");
 });
 
 test("detached history preserves Activity failure classification and legacy retry counts", () => {
@@ -171,7 +170,7 @@ test("offline staging refuses a sleeper and preserves detached history on a drai
   }
   {
     using db = new Database(f.domain);
-    new BooksRepo(db).operations.enqueue("future", "unknown", "check", {});
+    new OperationStore(db,()=>{}).enqueue("future", "unknown", "check", {});
   }
   const originals = () => [f.domain, f.journal].map(file => Bun.hash(readFileSync(file)));
   const before = originals();
@@ -182,13 +181,13 @@ test("offline staging refuses a sleeper and preserves detached history on a drai
     using db = new Database(f.domain);
     db.exec("DELETE FROM operations WHERE id='future'");
     const input = { scope: { media: "ebook", targetId: 1 }, acquisitionId: 2 };
-    new BooksRepo(db).operations.enqueue(copyId(JSON.stringify(input)), dispatch.kind, dispatch.stage, input);
+    new OperationStore(db,()=>{}).enqueue(copyId(JSON.stringify(input)), dispatch.kind, dispatch.stage, input);
   }
   for (const status of ["ready", "waiting"]) {
     {
       using db = new Database(f.domain);
       db.query("UPDATE operations SET status=? WHERE kind=?").run(status, dispatch.kind);
-      expect(drainBlocker(db, null)).toBe("operations");
+      expect(drainBlocker(db)).toBe("operations");
     }
     await expect(stageHandoff(f.domain, f.journal, output)).rejects.toThrow("Drain");
     expect(existsSync(output)).toBe(false);
@@ -196,23 +195,25 @@ test("offline staging refuses a sleeper and preserves detached history on a drai
   {
     using db = new Database(f.domain);
     db.query("UPDATE operations SET status='done' WHERE kind=?").run(dispatch.kind);
-    expect(drainBlocker(db, null)).toBeNull();
+    expect(drainBlocker(db)).toBeNull();
   }
   const result = await stageHandoff(f.domain, f.journal, output);
   expect(result).toMatchObject({ inactive: 2, verified: 2, failed: 1, backfills: [] });
   await expect(stageHandoff(f.domain, f.journal, output)).rejects.toThrow("exists");
   using original = new Database(f.domain, { readonly: true });
-  expect(new BooksRepo(original).usesOperationJobs()).toBe(false);
+  expect(original.query("SELECT 1 FROM sqlite_schema WHERE name='operation_cutover'").get()).toBeNull();
   using staged = new Database(join(output, "podible.sqlite"));
   expect(staged.query("SELECT rowid AS n FROM torrent_cache").get()).toEqual({ n: 711 });
   const repo = new BooksRepo(staged);
-  expect(repo.usesOperationJobs()).toBe(true);
+
   expect(repo.listActivityJobs().map(j => j.id)).toEqual([2]);
   expect(repo.getJobStatus(1)).toBe("succeeded");
   expect(repo.operations.get("periodic:transfer-metrics")?.status).toBe("waiting");
   expect(repo.retryJob(2).status).toBe("queued");
-  expect(repo.listJobCommands()).toEqual([]);
-  expect(await Bun.file(repo.executionDatabasePath()).exists()).toBe(false);
-  repo.wipeDatabase();
-  expect(repo.listActivityJobs()).toEqual([]);
+  expect(repo.listExecutionJobs().every(job => repo.getJobExecution(job.id) !== null)).toBe(true);
+  expect(await Bun.file(join(output, "execution.sqlite")).exists()).toBe(false);
+  const reopened = new BooksRepo(staged);
+  expect(reopened.getJobStatus(1)).toBe("succeeded");
+  expect(reopened.getJobStatus(2)).toBe("queued");
+  expect(reopened.getJobExecution(2)).toEqual(repo.getJobExecution(2));
 });

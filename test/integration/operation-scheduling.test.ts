@@ -1,10 +1,11 @@
+import { copyId } from "../../src/media/reuse-command";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { runWorker } from "../../src/worker";
 
-test("pending copy checks run even when the old scheduler cannot reconcile", async () => {
+test("pending copy checks run even when job admission is unavailable", async () => {
   using db = new Database(":memory:");
   runMigrations(db);
   const repo = new BooksRepo(db);
@@ -12,11 +13,14 @@ test("pending copy checks run even when the old scheduler cannot reconcile", asy
   const kind = "dispatch-selected-copies";
   const scope = { media: "ebook", targetId: repo.catalog.createBook({ title: "Fixture", author: "Test" }).id };
   // The original asset was removed, so dispatch should settle without a reuse job.
-  for (let i = 0; i < 10; i++) repo.operations.enqueue("work:" + i, kind, "enqueue", { scope, acquisitionId: i + 1 });
+  for (let i = 0; i < 10; i++) {
+    const input = { scope, acquisitionId: i + 1 };
+    repo.operations.enqueue(copyId(JSON.stringify(input)), kind, "enqueue", input);
+  }
   let reconciled = false, stopped = false;
   await runWorker({ repo, getSettings: () => settings, shouldStop: () => reconciled, onLog() {} }, {
     runtime: {
-      async reconcile() { reconciled = true; throw new Error("Old journal unavailable"); },
+      async reconcile() { reconciled = true; throw new Error("Injected dispatcher outage"); },
       async stop() { stopped = true; },
     },
   });

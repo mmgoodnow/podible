@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { recoverVersionSource, tvSourceSchema, tvVersionProofKey } from "../src/tv/source-reuse";
-import { BooksRepo } from "../src/repo";
-import { ownsEvidence } from "../src/worker/job-journal";
+import { SettingsStore } from "../src/db/settings-store";
+import { TvRepo } from "../src/tv/repo";
+import { CrossSeedRepo } from "../src/media/cross-seed-state";
+import { ownsEvidence } from "./offline-journal";
 
 function immutable(file: string) {
   const uri = pathToFileURL(file);
@@ -34,7 +36,9 @@ export function convertTvEvidence(path: string, execution: string) {
   {
     using db = new Database(path);
     using history = immutable(execution);
-    const repo = new BooksRepo(db);
+    const repo = new SettingsStore(db);
+    const tv = new TvRepo(db, () => {}, () => { throw new Error("Offline job lookup"); });
+    const seeds = new CrossSeedRepo(db);
     const run = history.query<{ input: string; workflow: string }, [string]>(
       "SELECT input,workflow FROM workflow_runs WHERE id=?");
     const steps = history.query<{ name: string; output: string }, [string]>(`
@@ -55,7 +59,7 @@ export function convertTvEvidence(path: string, execution: string) {
           throw new Error("Wrong owner");
         const receipts = steps.all(row.runId).map(r => ({ name: r.name, output: JSON.parse(r.output) }));
         if (row.version !== null) {
-          const version = repo.tv.versionSources(row.target).find(v => v.version.id === row.version)!;
+          const version = tv.versionSources(row.target).find(v => v.version.id === row.version)!;
           const proof = recoverVersionSource(version.version, version.downloads, receipts);
           if (!proof) { incomplete++; continue; }
           const key = tvVersionProofKey(row.version, row.job, row.generation);
@@ -66,8 +70,8 @@ export function convertTvEvidence(path: string, execution: string) {
           if (!evidence.length) missing++;
           for (const step of evidence) {
             const source = tvSourceSchema.parse(step.output);
-            repo.crossSeed.saveTvProof(row.acquisition, row.job, step.name.slice(0, -":source-evidence".length), source);
-            const torrent = repo.tv.downloads(row.target).find(d => d.native_id === source.ref.nativeId &&
+            seeds.saveTvProof(row.acquisition, row.job, step.name.slice(0, -":source-evidence".length), source);
+            const torrent = tv.downloads(row.target).find(d => d.native_id === source.ref.nativeId &&
               d.client_id === source.ref.clientId)!;
             downloads.push({ targetId: row.target, torrentId: torrent.id, hash: source.ref.nativeId });
           }
@@ -76,10 +80,10 @@ export function convertTvEvidence(path: string, execution: string) {
     })();
   }
   using reopened = new Database(path, { readonly: true });
-  const restored = new BooksRepo(reopened);
+  const restored = new SettingsStore(reopened);
   for (const key of versions) tvSourceSchema.parse(restored.getJsonState(key));
   for (const { targetId, torrentId, hash } of downloads) {
-    const rows = [...restored.crossSeed.sourceProofs({ media: "tv", targetId }, torrentId)];
+    const rows = [...new CrossSeedRepo(reopened).sourceProofs({ media: "tv", targetId }, torrentId)];
     if (!rows.some(r => r.source_json && tvSourceSchema.parse(JSON.parse(r.source_json)).ref.nativeId === hash))
       throw new Error("Missing source after reopen");
   }

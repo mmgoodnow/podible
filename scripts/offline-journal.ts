@@ -1,12 +1,8 @@
-import type { JobCommand } from "../db/job-links";
-import { reuseFailure, type ReuseFailure } from "../media/reuse-failure";
+import { reuseFailure, type ReuseFailure } from "../src/media/reuse-failure";
 import { Database, constants } from "bun:sqlite";
-import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import type { JobRow, JobStatus } from "../app-types";
+import type { JobRow, JobStatus } from "../src/app-types";
 import { z } from "zod";
-import { SQLiteStorage } from "reflow-ts/sqlite-bun";
-import { existsSync } from "node:fs";
 
 /** Filter terminal history before fetching payloads or aggregating Reflow steps. */
 function activityJobIds(domainPath: string, executionPath: string): number[] {
@@ -30,54 +26,11 @@ export function journalHasUnfinishedWork(filename: string) {
   return !!db.query("SELECT 1 FROM workflow_runs WHERE status IS NULL OR status NOT IN ('completed','failed','cancelled') LIMIT 1").get();
 }
 
-export function legacyAdmissions(db: Database) {
-  return db.query<{ run_id: string; slot: string }, []>(`
-      SELECT r.id AS run_id, s.name AS slot FROM workflow_runs r
-      JOIN workflow_steps s ON s.run_id=r.id
-      WHERE r.status='waiting' AND r.waiting_for='podible-admission' AND r.wake_at IS NULL
-        AND s.kind='wait' AND s.status='waiting' AND s.name GLOB 'podible:admission:*'
-        AND NOT EXISTS (SELECT 1 FROM podible_completion_waits w WHERE w.run_id=r.id AND w.slot=s.name)
-    `).all();
-}
-
-export type EvidenceJournal = Pick<SQLiteStorage, "getRun" | "getStepResults">;
-
 const executionIdentity = z.object({ jobId: z.number().int().positive(), generation: z.number().int().nonnegative().default(0) });
 export function ownsEvidence(run: { workflow: string; input: unknown } | null, jobId: number, generation: number | null, media: string) {
   if (!run || run.workflow !== `media-${media}_acquire-v1`) return false;
   const identity = executionIdentity.safeParse(run.input);
   return identity.success && identity.data.jobId === jobId && identity.data.generation === generation;
-}
-
-/** Older attempts have no application-owned source record. Validate the
- * execution once before admitting receipts, and never mix two generations. */
-export async function completedTvReceipts(journal: EvidenceJournal, runId: string, jobId: number, generation: number | null) {
-  if (!ownsEvidence(await journal.getRun(runId), jobId, generation, "tv")) return null;
-  return (await journal.getStepResults(runId)).filter(step => step.status === "completed")
-    .map(({ name, output }) => ({ name, output }));
-}
-
-export function openEvidenceJournal(filename: string) {
-  return new SQLiteStorage(filename, { readOnly: true });
-}
-
-export function sourceEvidenceReader(filename: string | null) {
-  let journal: Database | undefined;
-  function* read(runId: string | undefined, jobId: number, generation: number | null, media: string): Generator<unknown> {
-    if (!runId || !filename || filename === ":memory:" || !existsSync(filename)) return;
-    journal ??= new Database(filename, { readonly: true });
-    journal.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=2000");
-    const run = journal.query("SELECT workflow,input FROM workflow_runs WHERE id=?").get(runId) as { workflow: string; input: string } | null;
-    if (!run || !ownsEvidence({ workflow: run.workflow, input: JSON.parse(run.input) }, jobId, generation, media)) return;
-    const query = journal.query<{ output: string }, [string, number]>(`SELECT output FROM workflow_steps WHERE run_id=? AND status='completed'
-      AND name LIKE 'tv:%:source-evidence' ORDER BY name LIMIT 32 OFFSET ?`);
-    for (let offset = 0; ; offset += 32) {
-      let count = 0;
-      for (const row of query.iterate(runId, offset)) { count++; yield JSON.parse(row.output); }
-      if (count < 32) return;
-    }
-  }
-  return { read, close: () => journal?.close() };
 }
 
 export type JobLifecycle = Pick<JobRow, "status" | "error" | "attempt_count" | "next_run_at" | "updated_at">;
@@ -233,106 +186,4 @@ export function jobJournalReader(filename: string, options?: { closedSnapshot: t
       }
     }
   };
-}
-
-/** Legacy import never rewrites a linked run or any existing step/history. */
-export async function importLegacyJob(
-  storage: SQLiteStorage,
-  job: JobRow,
-  generation: number,
-  filename: string,
-  unsupported = false
-) {
-  const terminal = ["succeeded", "failed", "cancelled"].includes(job.status);
-  const updatedAt = Date.parse(job.updated_at);
-  const error =
-    unsupported && !terminal
-      ? { stepName: "enqueue", message: `Unsupported job type: ${job.type}`, code: null }
-      : job.error
-        ? { stepName: "legacy-history", message: job.error, code: null }
-        : null;
-  const result = await storage.createRun({
-    id: randomUUID(),
-    workflow: `media-${job.type}-v1`,
-    input: { jobId: job.id, generation },
-    idempotencyKey: `job:${job.id}:${generation}`,
-    status:
-      job.status === "succeeded"
-        ? "completed"
-        : job.status === "failed" || (unsupported && !terminal)
-          ? "failed"
-          : job.status === "cancelled"
-            ? "cancelled"
-            : job.next_run_at
-              ? "sleeping"
-              : "pending",
-    createdAt: Date.parse(job.created_at),
-    updatedAt,
-    startedAt: job.attempt_count ? Date.parse(job.created_at) : null,
-    finishedAt: terminal || unsupported ? updatedAt : null,
-    output: job.status === "succeeded" ? { jobId: job.id } : null,
-    error,
-    wakeAt: terminal || unsupported || !job.next_run_at ? null : Date.parse(job.next_run_at),
-    waitingFor: null
-  });
-  archiveLegacyJob(filename, result.run.id, job);
-  return result.run;
-}
-
-export function archiveLegacyJob(filename: string, runId: string, job: JobRow) {
-  const db = new Database(filename);
-  try {
-    db.exec("PRAGMA busy_timeout = 5000");
-    // Metadata is an event, never a synthetic step: function-workflow replay
-    // orders completed steps and an unvisited archival step can block replay.
-    db.query(
-      "INSERT OR IGNORE INTO workflow_events(id,run_id,event_name,payload,created_at) VALUES (?, ?, 'podible:legacy-job', ?, ?)"
-    ).run(`podible:legacy:${runId}`, runId, JSON.stringify({ legacyJob: job }), Date.parse(job.updated_at));
-  } finally {
-    db.close();
-  }
-}
-
-/** Atomically apply commands and their receipts inside the journal, then ack
- * the app outbox separately. Replaying an unacked command is therefore safe.
- * SQL follows Reflow 0.11's cancel/requeue primitives; no execution polling or
- * alternative retry state lives here. */
-export class JournalCommands {
-  private db: Database;
-  constructor(filename: string) {
-    this.db = new Database(filename);
-    this.db.exec(
-      "PRAGMA busy_timeout = 5000; CREATE TABLE IF NOT EXISTS podible_command_receipts (command_key TEXT PRIMARY KEY, run_id TEXT NOT NULL)"
-    );
-  }
-  apply(commandKey: string, command: JobCommand, runId: string): void {
-    this.db
-      .transaction(() => {
-        if (this.db.query("SELECT 1 FROM podible_command_receipts WHERE command_key = ?").get(commandKey)) return;
-        const now = Date.now();
-        if (command.kind === "retry") {
-          const result = this.db
-            .query(
-              `UPDATE workflow_runs SET status = 'pending', lease_id = NULL, updated_at = ?, finished_at = NULL,
-          output = NULL, error = NULL, wake_at = NULL, waiting_for = NULL WHERE id = ? AND status IN ('failed','cancelled')`
-            )
-            .run(now, runId);
-          if (result.changes)
-            this.db.query("DELETE FROM workflow_steps WHERE run_id = ? AND status IN ('retrying','failed')").run(runId);
-        } else if (command.kind === "cancel") {
-          const reason = command.payload_json ? (JSON.parse(command.payload_json) as { reason?: string }).reason : null;
-          this.db
-            .query(
-              `UPDATE workflow_runs SET status = 'cancelled', lease_id = NULL, wake_at = NULL, waiting_for = NULL,
-          updated_at = ?, finished_at = ?, error = ? WHERE id = ? AND status NOT IN ('completed','failed')`
-            )
-            .run(now, now, reason ? JSON.stringify({ stepName: "cancel", message: reason, code: null }) : null, runId);
-        }
-        this.db.query("INSERT INTO podible_command_receipts VALUES (?, ?)").run(commandKey, runId);
-      })
-      .immediate();
-  }
-  close() {
-    this.db.close();
-  }
 }

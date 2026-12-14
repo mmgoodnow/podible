@@ -95,20 +95,27 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
       ...(inspections && promotion ? [promotion.fingerprint] : []),
     ])).digest("hex");
   };
-  const expected = await durableStep(ctx, "tv:configuration", configuration);
+
   const resumeInspection = inspections?.resume;
   const pending = inspections?.attachment;
   const adding = inspections?.adding;
   const resumed = resumeInspection ?? pending ?? adding;
-  if (resumed && (resumed.acquisitionId !== acquisition.id ||
-      resumed.configuration !== expected || resumed.revision !== target.revision))
+  // A sibling batch increments the series revision when it publishes. Pin
+  // policy and request identity, then recheck the exact episodes below.
+  const scope = () => createHash("sha256").update(JSON.stringify([
+    configuration(), requestId, target.entry_id, repo.target(target.id)?.policy_json,
+  ])).digest("hex");
+  const legacy = resumed && resumed.configuration === configuration();
+  const expected = legacy ? configuration() : scope();
+  if (resumed && (resumed.acquisitionId !== acquisition.id || resumed.configuration !== expected ||
+      ((legacy || promotion) && resumed.revision !== target.revision)))
     throw new Error("TV configuration or request changed while inspecting");
   const active = () => {
     ctx.assertOperationActive?.();
     ctx.execution?.assertActive();
     // Promotion checks intent separately. Scope changes must not prevent view rollback on the original roots.
     if (promotion) return;
-    if (configuration() !== expected) throw new Error("TV configuration changed during acquisition");
+    if ((legacy ? configuration() : scope()) !== expected) throw new Error("TV configuration changed during acquisition");
     if (repo.requestById(requestId)?.withdrawn_at !== null) throw new Error("TV request was withdrawn");
     const retention = ctx.repo.retention.get({ namespace: "tv-target", id: String(target.id) });
     if (retention?.desiredPresence === "evicted") throw new Error("TV target is intentionally evicted");
@@ -119,7 +126,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   };
   const promotionAllowed = () => tvSeasonPackPromotionTargets(ctx.repo).has(target.id);
   const promotionScope = () => {
-    if (!promotion || !promotionAllowed() || configuration() !== expected) return null;
+    if (!promotion || !promotionAllowed() || (legacy ? configuration() : scope()) !== expected) return null;
     const current = readTvSeasonPromotion(ctx.repo, target.id, requestId, promotion.season);
     return current?.intent.fingerprint === promotion.fingerprint ? current : null;
   };
@@ -158,7 +165,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   active();
   const snapshot = await durableStep(ctx, "tv:target-snapshot", async () => {
     const episodeIds = promotion?.episodeIds ?? tvAcquisitionBatch(repo.missingEpisodes(requestId)
-      .filter((episode) => (!intake.batchEpisodeIds || intake.batchEpisodeIds.includes(episode.id)) && episode.airDate && Date.parse(episode.airDate) <= Date.now())).map((episode) => episode.id);
+      .filter((episode) => (!resumed || resumed.episodeIds.includes(episode.id)) && (!intake.batchEpisodeIds || intake.batchEpisodeIds.includes(episode.id)) && episode.airDate && Date.parse(episode.airDate) <= Date.now())).map((episode) => episode.id);
     const reuse = promotion ? { sources: [], consumed: 0 } : await reusableTvSources(ctx.repo, target.id, acquisition.id, episodeIds);
     const retry = promotion ? [] : ctx.repo.contentLoss.retryDownloads({ namespace: "tv-target", id: String(target.id) });
     const rejected = repo.episodeRejections(target.id, episodeIds).filter(row => !retry.some(d => d.native_id === row.native_id));
@@ -185,6 +192,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const excludedHashes = new Set(snapshot.priorHashes ?? []);
 
   const currentFailures: { key: string; hash?: string }[] = [];
+  for (const row of intake.unsupported ?? []) { excluded.add(row.key); excludedHashes.add(row.hash); }
   const stalledPacks: StalledPack[] = [];
   for (const stalled of intake.stalledPacks ?? []) {
     excluded.add(stalled.key);

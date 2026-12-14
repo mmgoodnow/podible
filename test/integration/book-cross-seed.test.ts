@@ -16,7 +16,7 @@ import { rememberSelectedCopies, selectedCopyOffer } from "../../src/media/selec
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { materializeReuseLayout } from "../../src/media/reuse-layout";
 import { inspectMetainfo } from "../../src/media/metainfo";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import { jobLockKeys, lockSetsConflict } from "../../src/worker/locks";
 import type { DownloadLocation, TorrentClient } from "../../src/media/torrent-client";
 import type { WorkerContext } from "../../src/worker/context";
@@ -84,8 +84,8 @@ for (const media of ["audio", "ebook"] as const) test(`${media} reuses owned har
     expect(locks).toContain(`book:${f.book.id}:media:${media}`);
     expect(lockSetsConflict(new Set(locks), [`book:${f.book.id}:media:${media}`])).toBe(true);
     expect(lockSetsConflict(new Set(locks), [`book:${f.book.id}:media:${media === "audio" ? "ebook" : "audio"}`])).toBe(false);
-    const runtime = await createJobExecutionRuntime(f.ctx, path.join(f.root, "execution.sqlite"), {
-      retryDelayMs: 1, processJob: (ctx, job) => processCrossSeed(ctx, job),
+    const runtime = await testWorker(f.ctx, {
+       processJob: (ctx, job) => processCrossSeed(ctx, job),
     });
     try {
       await runtime.reconcile();
@@ -140,8 +140,8 @@ for (const media of ["audio", "ebook"] as const) test(`${media} initial canonica
     f.db.query("UPDATE asset_files SET path=?,source_path=? WHERE asset_id=?").run(canonical, view, f.asset.id);
     expect((await crossSeedPlan(f.repo, f.settings, f.command, f.metainfo)).sources.map(source => source.path)).toEqual([canonical]);
     const receipt = queueCrossSeed(f.repo, f.command);
-    const runtime = await createJobExecutionRuntime(f.ctx, path.join(f.root, "execution.sqlite"), {
-      retryDelayMs: 1, processJob: (ctx, job) => processCrossSeed(ctx, job),
+    const runtime = await testWorker(f.ctx, {
+       processJob: (ctx, job) => processCrossSeed(ctx, job),
     });
     try {
       await runtime.reconcile();

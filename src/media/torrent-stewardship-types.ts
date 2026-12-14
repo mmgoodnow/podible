@@ -1,6 +1,7 @@
 import { z } from "zod";
 
-export const MINIMUM_SEED_SECONDS = 30 * 24 * 60 * 60;
+import { MINIMUM_SEED_SECONDS } from "@podible/engine/retirement";
+export { MINIMUM_SEED_SECONDS };
 export const STEWARDSHIP_INTERVAL_MS = 5 * 60_000;
 export const stewardshipSourceSchema = z.enum(["books", "screen"]);
 export const stewardshipStatusSourceSchema = z.enum(["all", "books", "screen"]);

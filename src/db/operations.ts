@@ -10,6 +10,12 @@ import { dbSql, typedAll, typedGet, typedRun } from "./typed";
 import { immediateTransaction } from "../db-transaction";
 
 type Operation = Selectable<DB["operations"]>;
+export type IndependentWork = {
+  kind: string;
+  concurrency: number;
+  leaseMs: number;
+  accepts(row: Pick<Operation, "id" | "kind" | "stage" | "input_json">): boolean;
+};
 export type Claim = Operation & { lease: string };
 export type Transition =
   | { to: "done" }
@@ -54,7 +60,11 @@ export class OperationStore {
     });
   }
 
-  claim(kind: string, options: { leaseMs: number; concurrency: number; id?: string }): Claim | null {
+  claimIndependent(work: IndependentWork, id?: string) {
+    return this.claim(work.kind, { ...work, id });
+  }
+
+  claim(kind: string, options: { leaseMs: number; concurrency: number; id?: string; accepts?: IndependentWork["accepts"] }): Claim | null {
     const { id, concurrency, leaseMs } = options;
     if (!Number.isSafeInteger(leaseMs) || leaseMs < 1 || !Number.isSafeInteger(concurrency) || concurrency < 1)
       throw new Error("Invalid operation limits");
@@ -65,6 +75,8 @@ export class OperationStore {
       if (id !== undefined) due = due.where("id", "=", id);
       const row = typedGet(this.db, due.orderBy("due_ms").orderBy("id").limit(1));
       if (!row) return null;
+      if (options.accepts && (row.id.startsWith("job:") || !options.accepts(row)))
+        throw new Error("Invalid independent operation");
       const busy = typedGet(this.db, dbSql.selectFrom("operations").select("id")
         .where("kind", "=", kind).where("status", "=", "running").where("due_ms", ">", now)
         .limit(1).offset(concurrency - 1));

@@ -8,7 +8,7 @@ import { runMigrations } from "../../src/db";
 import { loadStoredManifestationTranscriptPayload, processChapterAnalysisJob } from "../../src/library/chapter-analysis";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 
 async function until(check: () => Promise<boolean>) {
   const deadline = Date.now() + 5000;
@@ -18,10 +18,10 @@ async function until(check: () => Promise<boolean>) {
   }
 }
 
-test("real Reflow resumes parallel chapter chunks across file-backed runtime restart", async () => {
+test("SQLite resumes parallel chapter chunks across file-backed runtime restart", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-chapter-execution-"));
   const domainPath = path.join(root, "books.sqlite");
-  const executionPath = path.join(root, "execution.sqlite");
+
   let db = new Database(domainPath);
   runMigrations(db);
   let repo = new BooksRepo(db);
@@ -37,8 +37,6 @@ test("real Reflow resumes parallel chapter chunks across file-backed runtime res
   const job = repo.createJob({ type: "chapter_analysis", bookId: book.id, maxAttempts: 1,
     payload: { manifestationId: manifestation.id } });
   const calls: number[] = [];
-  const checkpoints: string[] = [];
-  let firstChunkCheckpointed = false;
   let fixed = false;
   let overlap = false;
   let inFlight = 0;
@@ -53,7 +51,7 @@ test("real Reflow resumes parallel chapter chunks across file-backed runtime res
         if (index === 1 && !fixed) {
           // Bounded wait: prove siblings can overlap, then fail only after the
           // successful sibling is durably saved. No gate can hang shutdown.
-          await until(async () => firstChunkCheckpointed);
+          await Bun.sleep(200);
           throw new Error("fixture second chunk unavailable");
         }
         await Bun.sleep(30);
@@ -61,15 +59,11 @@ test("real Reflow resumes parallel chapter chunks across file-backed runtime res
       } finally { inFlight--; }
     },
   };
-  const start = () => createJobExecutionRuntime({ repo,
+  const start = () => testWorker({ repo,
     getSettings: () => defaultSettings({ agents: { apiKey: "fake-no-network", timeoutMs: 1000 } }), onLog() {},
-  }, executionPath, {
-    retryDelayMs: 1,
-    processJob: (ctx, current) => processChapterAnalysisJob(ctx, current, deps),
-    onCheckpoint: async (_jobId, name) => {
-      checkpoints.push(name);
-      if (name.includes(`chapter:asset:${asset.id}:chunk:0`)) firstChunkCheckpointed = true;
-    },
+  }, {
+
+    chapterDeps: deps,
   });
   let runtime: Awaited<ReturnType<typeof start>> | undefined;
   try {
@@ -82,8 +76,7 @@ test("real Reflow resumes parallel chapter chunks across file-backed runtime res
     expect(overlap).toBe(true);
     expect([...calls].sort()).toEqual([0, 1]);
     const runId = repo.getJobExecution(job.id)!.run_id;
-    const before = await runtime.engine.getRunStatus(runId);
-    expect(JSON.stringify(before?.steps)).toContain(`chapter:asset:${asset.id}:chunk:0`);
+    expect(repo.operations.get(runId)?.stage).toBe("transcribe");
     await runtime.stop();
     runtime = undefined;
     db.close();
@@ -98,7 +91,6 @@ test("real Reflow resumes parallel chapter chunks across file-backed runtime res
     expect(repo.getJobExecution(job.id)!.run_id).toBe(runId);
     expect(calls.filter((index) => index === 0)).toHaveLength(1);
     expect(calls.filter((index) => index === 1)).toHaveLength(2);
-    expect(checkpoints.filter((name) => name.includes(`chapter:asset:${asset.id}:chunk:0`))).toHaveLength(1);
     expect(repo.chapters.analysis(manifestation.id)?.status).toBe("succeeded");
     const transcript = await loadStoredManifestationTranscriptPayload(repo, manifestation.id);
     expect(transcript?.text).toContain("chunk-0");

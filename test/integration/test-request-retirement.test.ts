@@ -1,3 +1,4 @@
+import { setJob, seedJob } from "../fixtures/jobs";
 import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -110,7 +111,7 @@ for (const kind of ["movie", "tv"] as const) {
         const hash = name.repeat(40);
         const create = () => {
           const job = repo.createJob({ type: "metadata_hydration" });
-          repo.attachJobExecution(job.id, "done:" + job.id);
+          setJob(repo,job.id,{status:"succeeded"});
           return job.id;
         };
         const a = kind === "movie" ? repo.movies.startAcquisition(targetId, "initial", create).acquisition
@@ -122,9 +123,7 @@ for (const kind of ["movie", "tv"] as const) {
         records.set(hash, { ...f.record()!, hashString: hash, downloadDir: dir, labels: ["Podible " + (kind === "movie" ? "Movies" : "TV")],
           secondsSeeding: name === "b" ? minimum : minimum - 1 });
       }
-      repo.bindJobJournalReader({ read: ids => new Map(ids.map(id => [id, {
-        status: "succeeded", error: null, attempt_count: 1, next_run_at: null, updated_at: new Date().toISOString(),
-      }])) });
+
       f.daemon.read = async binding => ({ ...f.identities, clientId: binding.clientId, record: records.get(binding.hash) ?? null });
       f.daemon.removeRecord = async (binding, snapshot, active, validate) => {
         await validate!(snapshot); active(); records.delete(binding.hash);

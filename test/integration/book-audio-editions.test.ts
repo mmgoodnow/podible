@@ -13,7 +13,7 @@ import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { DOWNLOAD_STALL_MS } from "../../src/media/download-lifecycle";
 import { BooksRepo } from "../../src/repo";
 import { appRouter } from "../../src/trpc";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import { bookTorrentMetainfo } from "../mocks/book-torrent";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { startMockTorznab } from "../mocks/torznab";
@@ -68,8 +68,7 @@ async function fixture(reply: (prompt: string) => unknown, options: { stalled?: 
   const caller = appRouter.createCaller({ ...context, session: repo.identity.getSessionByTokenHash(hashSessionToken("edition-reader")) });
   const anonymous = appRouter.createCaller({ ...context, session: null });
   const logs: string[] = [];
-  const runtime = await createJobExecutionRuntime({ ...context, getSettings: () => repo.getSettings(), modelProvider, onLog: (line) => logs.push(line) },
-    path.join(root, "execution.sqlite"), { retryDelayMs: 1 });
+  const runtime = await testWorker({ ...context, getSettings: () => repo.getSettings(), modelProvider, onLog: (line) => logs.push(line) });
 
   async function complete(id: string) {
     const record = torrentClient.records.get(infoHashFromTorrentBytes(torrents[id]!))!;

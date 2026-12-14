@@ -15,7 +15,7 @@ import type { CrossSeedScope } from "../../src/media/cross-seed-state";
 import { TransmissionRpc } from "../../src/media/transmission-client";
 import { rememberSelectedCopies } from "../../src/media/selected-copies";
 import { queueSelectedCrossSeeds, processCrossSeed } from "../../src/media/cross-seed";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 import { inspectMetainfo } from "../../src/media/metainfo";
 
@@ -43,7 +43,7 @@ const bytes = bencode.encode({ announce: endpoint + "/announce", "url-list": [en
   info: { name: `renamed.${bookMedia === "ebook" ? "epub" : bookMedia === "audio" ? "m4b" : "mkv"}`, length: data.length, "piece length": pieceLength, pieces: Buffer.concat(pieces) } });
 const metadata = inspectMetainfo(bytes);
 let daemon: ReturnType<typeof Bun.spawn> | undefined;
-let runtime: Awaited<ReturnType<typeof createJobExecutionRuntime>> | undefined;
+let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
 async function until(predicate: () => Promise<boolean>, message: string) {
   const deadline = Date.now() + 45_000;
   while (!await predicate()) { if (Date.now() > deadline) throw new Error(message); await Bun.sleep(100); }
@@ -98,7 +98,7 @@ try {
   const context = { repo, getSettings: () => repo.getSettings(), crossSeedAdapters: {
     client: () => client, fetchMetainfo: async () => bytes, pollMs: 100, maxPolls: 500,
   } };
-  runtime = await createJobExecutionRuntime(context, path.join(base, "execution.sqlite"), {
+  runtime = await testWorker(context, {
     processJob: (ctx, job) => job.type === "torrent_reuse" ? processCrossSeed(ctx, job) : Promise.resolve("done" as const),
   });
   await runtime.reconcile();

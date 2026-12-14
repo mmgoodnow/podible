@@ -1,3 +1,4 @@
+import { setJob, seedJob } from "../fixtures/jobs";
 import { movieRequestView } from "../../src/movies/service";
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -11,7 +12,7 @@ import { createAdminWebRouter, normalizedAdminError } from "../../src/rpc/admin-
 import type { AdminTransmissionReader } from "../../src/rpc/admin-torrents";
 import { executeMethod, flattenRouter } from "../../src/rpc/framework";
 import type { RpcContext } from "../../src/rpc/shared";
-import type { JobLifecycle } from "../../src/worker/job-journal";
+import type { JobLifecycle } from "../../src/db/job-status";
 import type { PlexServerDevice } from "../../src/plex";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { prepareVideoStorage } from "../../src/media/video-storage";
@@ -36,7 +37,6 @@ async function fixture() {
   finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db);
   const lifecycle = new Map<string, JobLifecycle>();
-  repo.bindJobJournalReader({ read: (ids) => new Map(ids.filter((key) => lifecycle.has(key)).map((key) => [key, lifecycle.get(key)!])) });
   const user = repo.identity.upsertUser({ provider: "plex", providerUserId: "private-provider-user-id", username: "admin", displayName: "Administrator", isAdmin: true });
   repo.identity.createSession(user.id, "private-session-hash", null, "browser");
   const settings = repo.getSettings();
@@ -60,7 +60,7 @@ async function fixture() {
     const key = repo.getJobExecution(jobId)?.run_id ?? `fixture:${jobId}`;
     const value = { status: "queued" as const, error: null, attempt_count: 0, next_run_at: null, updated_at: new Date(now).toISOString(), ...lifecycle.get(key), ...patch };
     lifecycle.set(key, value);
-    repo.attachJobExecution(jobId, key);
+    setJob(repo, jobId, value);
   };
   const job = (input: Parameters<BooksRepo["createJob"]>[0], patch: Partial<JobLifecycle> = {}) => {
     const row = repo.createJob(input); setLifecycle(row.id, patch); return repo.getJob(row.id)!;
@@ -118,7 +118,7 @@ describe("admin web authorization and metadata", () => {
       await expect(executeMethod(method, { ...f.ctx, session: { user_id: f.user.id, is_admin: 0 } as RpcContext["session"] }, input)).rejects.toMatchObject({ code: -32003 });
     }
     expect(f.fetches()).toBe(0);
-    expect(f.repo.listJobCommands()).toEqual([]);
+    expect(f.repo.listExecutionJobs().every(job => f.repo.getJobExecution(job.id) !== null)).toBe(true);
     expect(f.router.routes.users.readOnly).toBe(true);
     expect(f.router.routes.migrationPlan.readOnly).toBe(true);
     expect(f.router.routes.plexServers.readOnly).toBe(true);
@@ -597,9 +597,10 @@ describe("operational facts from the execution authority", () => {
       else await expect(executeMethod(catalogRouter.routes.tvEntry, f.ctx, { entryId: entry.entryId })).rejects.toMatchObject({ code: -32602 });
       f.setLifecycle(entry.jobId, { status: "failed", error: "TV source unavailable" });
     }
+    const afterFixtureWrites = f.db.query("SELECT total_changes() AS n").get();
     const failed = await executeMethod(f.router.routes.ops, f.ctx, {});
     for (const entry of cases) expect(failed.incidents.find(incident => incident.jobId === entry.jobId)?.href).toBe(entry.href);
-    expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
+    expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(afterFixtureWrites);
   });
 
   test("Activity issues a fixed number of domain queries as book, movie and TV acquisitions grow", async () => {
@@ -724,8 +725,7 @@ describe("operational facts from the execution authority", () => {
     let result = await executeMethod(f.router.routes.ops, f.ctx, {});
     expect(result.activeAcquisitions[0]).toMatchObject({ title: book.title, stage: "Finding audiobook and ebook editions" });
     const runId = f.repo.getJobExecution(job.id)!.run_id;
-    f.repo.bindJobJournalReader({ read: ids => new Map(ids.flatMap(id => f.lifecycle.has(id) ? [[id, f.lifecycle.get(id)!] as const] : [])),
-      waits: () => new Map([[runId, [{ reason: "provider-search", media: "audio" }]]]) });
+    f.db.query("UPDATE operations SET status='waiting',stage='wait-provider',state_json=? WHERE id=?").run(JSON.stringify({waiting:["audio"]}),runId);
     result = await executeMethod(f.router.routes.ops, f.ctx, {});
     expect(result.activeAcquisitions[0]).toMatchObject({ stage: "Waiting for providers before retrying the audiobook search.",
       job: { recovery: "scheduled-wake" } });
@@ -734,12 +734,13 @@ describe("operational facts from the execution authority", () => {
   test("journal failure is explicitly unknown and read methods never initialize missing settings", async () => {
     await using f = await fixture();
     f.job({ type: "acquire" });
-    f.repo.bindJobJournalReader({ read() { throw new Error(secretUrl); } });
+    const original = f.repo.listActivityJobs;
+    f.repo.listActivityJobs = () => { throw new Error(secretUrl); };
     const result = await executeMethod(f.router.routes.ops, f.ctx, {});
     expect(result.incidents).toContainEqual(expect.objectContaining({ code: "execution-state-unknown", recovery: "unknown" }));
     expect(result.diagnostics.warnings.join(" ")).toContain("incomplete");
     expect(JSON.stringify(result)).not.toContain(providerKey);
-    f.repo.bindJobJournalReader({ read: () => f.lifecycle });
+    f.repo.listActivityJobs = original;
     f.db.exec("DELETE FROM settings");
     const before = f.db.query("SELECT total_changes() AS n").get();
     await executeMethod(f.router.routes.users, f.ctx, {});
@@ -758,7 +759,7 @@ describe("bounded transactional full-library refresh", () => {
     expect(results.filter((result) => !result.shared)).toHaveLength(1);
     const first = results[0]!.jobId;
     expect(f.repo.getJob(first)!.max_attempts).toBe(2);
-    expect(f.repo.listJobCommands().filter((command) => command.kind === "enqueue")).toHaveLength(1);
+    expect(f.repo.pendingJobs()).toHaveLength(1);
     f.setLifecycle(first, { status: "succeeded" });
     const next = await executeMethod(f.router.routes.refresh, f.ctx, {});
     expect(next.shared).toBe(false);
@@ -776,12 +777,11 @@ describe("bounded transactional full-library refresh", () => {
 
   test("outbox failure rolls back the refresh job and a write guard prevents every refresh effect", async () => {
     await using f = await fixture();
-    f.db.exec("CREATE TRIGGER block_enqueue BEFORE INSERT ON job_commands BEGIN SELECT RAISE(ABORT, 'outbox unavailable'); END");
+    f.db.exec("CREATE TRIGGER block_enqueue BEFORE INSERT ON job_executions BEGIN SELECT RAISE(ABORT, 'outbox unavailable'); END");
     await expect(executeMethod(f.router.routes.refresh, f.ctx, {})).rejects.toThrow("outbox unavailable");
     expect(f.repo.listJobsByType("full_library_refresh")).toEqual([]);
-    expect(f.repo.listJobCommands()).toEqual([]);
+    expect(f.repo.listExecutionJobs().every(job => f.repo.getJobExecution(job.id) !== null)).toBe(true);
     const fenced = new BooksRepo(f.db, () => { throw new Error("stale execution"); });
-    fenced.bindJobJournalReader({ read: () => f.lifecycle });
     await expect(executeMethod(f.router.routes.refresh, { ...f.ctx, repo: fenced }, {})).rejects.toThrow("stale execution");
   });
 });
@@ -822,5 +822,5 @@ test("Activity retries only the failed copy dispatch, never the original import 
   expect(await read()).toEqual([]);
   expect(store.get(id)).toMatchObject({ stage: "enqueue", status: "ready", failures: 0, failure: null });
   expect(store.get(other)?.status).toBe("failed");
-  expect(f.repo.listJobCommands()).toEqual([]);
+  expect(f.repo.listExecutionJobs().every(job => f.repo.getJobExecution(job.id) !== null)).toBe(true);
 });

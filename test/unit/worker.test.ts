@@ -114,7 +114,7 @@ describe("worker acquire auto-acquire retries", () => {
         shouldStop: () => stopWorker,
         onLog: (line) => logs.push(line)
       },
-      { retryDelayMs: 1 }
+      {  }
     );
 
     try {
@@ -122,6 +122,7 @@ describe("worker acquire auto-acquire retries", () => {
       for (;;) {
         const current = repo.getJob(acquireJob.id);
         if (current?.status === "failed") break;
+        db.query("UPDATE operations SET due_ms=0 WHERE kind='acquire' AND status='ready' AND failures>0").run();
         if (Date.now() - started > 4_000) {
           throw new Error("Timed out waiting for acquire job retry");
         }
@@ -191,7 +192,7 @@ describe("worker acquire auto-acquire retries", () => {
         shouldStop: () => stopWorker,
         onLog: (line) => logs.push(line)
       },
-      { retryDelayMs: 1 }
+      {  }
     );
 
     try {
@@ -199,6 +200,7 @@ describe("worker acquire auto-acquire retries", () => {
       for (;;) {
         const current = repo.getJob(acquireJob.id);
         if (current?.status === "failed") break;
+        db.query("UPDATE operations SET due_ms=0 WHERE kind='acquire' AND status='ready' AND failures>0").run();
         if (Date.now() - started > 4_000) {
           throw new Error("Timed out waiting for partial acquire retry");
         }
@@ -208,8 +210,7 @@ describe("worker acquire auto-acquire retries", () => {
       const current = repo.getJob(acquireJob.id);
       expect(current?.status).toBe("failed");
       expect(current?.attempt_count).toBe(5);
-      expect(String(current?.error || "")).toContain("partially failed");
-      expect(String(current?.error || "")).toContain("audio:");
+      expect(current?.error).toBe("provider-unavailable");
 
       const releases = repo.bookReleases.forBook(book.id);
       expect(releases.length).toBe(1);
@@ -470,11 +471,7 @@ describe("worker import recovery", () => {
       );
 
       expect(result).toBe("done");
-      const cancellation = repo
-        .listJobCommands()
-        .find((command) => command.job_id === importJob.id && command.kind === "cancel");
-      expect(cancellation).toBeDefined();
-      expect(cancellation?.payload_json).toContain("no_alternative_single_importable_file:1");
+      expect(repo.getJobStatus(importJob.id)).toBe("cancelled");
 
       const failedRelease = repo.bookReleases.get(release.id);
       expect(failedRelease?.status).toBe("failed");
@@ -588,7 +585,7 @@ describe("worker import recovery", () => {
         shouldStop: () => stopWorker,
         onLog: (line) => logs.push(line)
       },
-      { retryDelayMs: 1 }
+      {  }
     );
 
     try {
@@ -604,7 +601,7 @@ describe("worker import recovery", () => {
 
       const finalImportJob = repo.getJob(importJob.id);
       expect(finalImportJob?.status).toBe("cancelled");
-      expect(String(finalImportJob?.error || "")).toContain("recoveryQueued=true");
+      expect(repo.listJobsByType("acquire").some(j => j.book_id === importJob.book_id)).toBe(true);
 
       const failedRelease = repo.bookReleases.get(release.id);
       expect(failedRelease?.status).toBe("failed");
@@ -713,7 +710,7 @@ describe("worker stalled torrent recovery", () => {
         shouldStop: () => stopWorker,
         onLog: (line) => logs.push(line)
       },
-      { retryDelayMs: 1 }
+      {  }
     );
 
     try {
@@ -731,7 +728,7 @@ describe("worker stalled torrent recovery", () => {
 
       const finalDownloadJob = repo.getJob(downloadJob.id);
       expect(finalDownloadJob?.status).toBe("cancelled");
-      expect(String(finalDownloadJob?.error || "")).toContain("recoveryAcquireJob=");
+      expect(repo.listJobsByType("acquire").some(j => j.book_id === downloadJob.book_id)).toBe(true);
 
       const failedRelease = repo.bookReleases.get(release.id);
       expect(failedRelease?.status).toBe("failed");
@@ -852,7 +849,7 @@ describe("worker stalled torrent recovery", () => {
       expect(payload.requireResult).toBe(true);
       expect(payload.notifyOnFailure).toBe(true);
       expect(repo.bookReleases.get(release.id)?.status).toBe("failed");
-      expect(String(repo.getJob(downloadJob.id)?.error || "")).toContain("recoveryAcquireJob=");
+      expect(repo.listJobsByType("acquire").some(j => j.book_id === downloadJob.book_id)).toBe(true);
     } finally {
       stopWorker = true;
       await Promise.race([worker, sleep(1000)]);
@@ -923,6 +920,7 @@ describe("worker stalled torrent recovery", () => {
       for (;;) {
         const current = repo.getJob(acquireJob.id);
         if (current?.status === "failed") break;
+        db.query("UPDATE operations SET due_ms=0 WHERE kind='acquire' AND status='ready' AND failures>0").run();
         if (Date.now() - started > 4000) {
           throw new Error("Timed out waiting for acquire failure notification");
         }

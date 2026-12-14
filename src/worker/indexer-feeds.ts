@@ -77,6 +77,9 @@ export async function syncIndexerFeeds(
   for (const { source, media } of inventory) {
     const id = feedIdentity(source, media),
       prefix = "feed:" + id + ":boundary-v2";
+    const key = configuration + ":" + id;
+    const receipt = ctx.syncReceipts?.feed(key);
+    if (receipt === "committed") continue;
     const feed = await durableStep(ctx, prefix + ":inventory", () => {
       active();
       const snapshot = ctx.repo.releaseInbox.ensureFeed(
@@ -97,15 +100,14 @@ export async function syncIndexerFeeds(
     let offset = 0;
     let pagesFetched = 0, reportedTotal: number | null = null;
     let stopReason: FeedGapDiagnostics["reason"] = "page-budget-exhausted";
-    let failure: IndexerFailure | null = null;
+    let failure: IndexerFailure | null = receipt && receipt.previous === feed.last_success_at
+      ? indexerFailure(source.name, receipt.status, receipt.retryAt) : null;
     for (
       let pageIndex = 0;
-      pageIndex < (anchors.size ? MAX_PAGES : 1);
+      !failure && pageIndex < (anchors.size ? MAX_PAGES : 1);
       pageIndex++
     ) {
       active();
-      // Expected provider failures must be values before Reflow sees them:
-      // a thrown IndexerError becomes step retries/control/serialized errors.
       const outcome = await durableStep<FeedPageResult | FeedPage>(
         ctx,
         prefix + ":page:" + pageIndex,
@@ -169,6 +171,8 @@ export async function syncIndexerFeeds(
     }
     if (failure) {
       // Discard every buffered page; no watermark or partial batch commits.
+      // A failed SQLite write must not immediately hit a rate-limited provider again.
+      ctx.syncReceipts?.recordFeed(key, { status: failure.status, retryAt: failure.retryAt, previous: feed.last_success_at });
       await durableStep(ctx, prefix + ":failure", () => {
         active();
         ctx.repo.releaseInbox.fail(
@@ -199,6 +203,7 @@ export async function syncIndexerFeeds(
           supportsPagination: source.supportsPagination ?? null, reportedTotal,
         } : null;
         ctx.repo.releaseInbox.succeed(id, head, gap, now, feed.head_key, boundary, feed.boundary_json, diagnostics);
+        ctx.syncReceipts?.recordFeed(key, "committed");
       }),
     );
   }

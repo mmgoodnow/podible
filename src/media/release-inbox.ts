@@ -69,7 +69,7 @@ type FeedBoundarySnapshot = {
   boundary_json: string | null;
 };
 
-/** Feed inventory and domain associations; execution/retry state stays in Reflow. */
+/** Feed inventory and domain associations; execution/retry state belongs to operations. */
 export class ReleaseInboxRepo {
   constructor(
     private db: Database,

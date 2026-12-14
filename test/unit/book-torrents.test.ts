@@ -20,7 +20,7 @@ import {
 } from "../../src/media/managed-transmission";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { processDownloadJob } from "../../src/worker/downloads";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import { processImportJob } from "../../src/worker/imports";
 import { bookContentRoot } from "../../src/library/book-storage";
 import { readCanonicalDownload } from "../../src/media/canonical-download";
@@ -48,7 +48,6 @@ async function fixture(native = false) {
   runMigrations(db);
   if (native) finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db);
-  if (native) repo.useOperationJobs();
   const book = repo.catalog.createBook({ title: "A book", author: "An author" });
   const settings = defaultSettings({ libraryRoot: root });
   const client = new MockBookTorrentClient(
@@ -122,7 +121,7 @@ test.each(["complete", "ordinary stall", "explicit stall"])("application-owned b
     expect(f.repo.listJobsByType("import")[0]?.status).toBe("succeeded");
     expect(f.repo.bookReleases.get(release.id)?.status).toBe("imported");
     expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(1);
-    expect(f.repo.listJobCommands()).toEqual([]);
+    expect(f.repo.listExecutionJobs().every(job => f.repo.getJobExecution(job.id) !== null)).toBe(true);
   } finally { await f.close(); }
 });
 
@@ -615,17 +614,18 @@ test("managed books subscribe before inspecting and confirm completion before on
   const file = path.join(f.root, "execution.sqlite"), events = path.join(f.root, "events");
   const { release, record } = await f.attach();
   record.snapshot.message = "Tracker temporarily unavailable";
-  const runtime = await createJobExecutionRuntime({
+  const runtime = await testWorker({
     repo: f.repo, getSettings: () => f.settings, bookTorrentClient: f.client, onLog() {},
-  }, file, { torrentCompletionDirectory: events });
+  }, { torrentCompletionDirectory: events });
   try {
-    using journal = new Database(file);
     const job = f.repo.createJob({ type: "download", bookId: f.book.id, releaseId: release.id });
     const inspect = f.client.inspect.bind(f.client);
     let subscribed = false;
     f.client.inspect = async ref => {
-      if (!record.snapshot.complete) subscribed = !!journal.query(
-        "SELECT 1 FROM podible_completion_waits WHERE source=?").get("torrent:" + ref.nativeId);
+      if (!record.snapshot.complete) {
+        const current = f.repo.operations.get(f.repo.getJobExecution(job.id)!.run_id);
+        subscribed = current?.stage === "observe-transfer" && !!current.state_json?.includes(ref.nativeId);
+      }
       return inspect(ref);
     };
     await runtime.reconcile();
@@ -637,8 +637,10 @@ test("managed books subscribe before inspecting and confirm completion before on
         await Bun.sleep(10);
       }
     };
-    const waiting = (slot: number) => !!journal.query(
-      "SELECT 1 FROM podible_completion_waits WHERE run_id=? AND slot=?").get(runId, `download:completion:${slot}`);
+    const waiting = (slot: number) => {
+      const run = f.repo.operations.get(runId);
+      return run?.status === "waiting" && run.wake_seq >= slot;
+    };
     await until(() => waiting(0));
     expect(subscribed).toBe(true);
     await fs.writeFile(path.join(events, release.info_hash + ".early.done"), "");
@@ -698,11 +700,7 @@ test("stalled private downloads queue recovery without stopping or deleting the 
       job,
     );
     expect(
-      f.repo
-        .listJobCommands()
-        .some(
-          (command) => command.job_id === job.id && command.kind === "cancel",
-        ),
+      f.repo.getJobStatus(job.id) === "cancelled",
     ).toBe(true);
     const recovery = JSON.parse(
       f.repo.listJobsByType("acquire")[0]!.payload_json!,

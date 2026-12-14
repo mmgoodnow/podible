@@ -68,7 +68,7 @@ export const crossSeedCommandHash = (command: CrossSeedCommand) => createHash("s
 
 export type TvLayoutCoverageCandidate = { operationId: string; torrentId: number; clientId: string; nativeId: string; locationJson: string };
 
-/** Domain intent/results only. Attempts, sleeps and leases remain in Reflow. */
+/** Domain intent/results only. Attempts, sleeps and leases belong to operations. */
 export class CrossSeedRepo {
   constructor(private db: Database, private beforeWrite: () => void = () => {}) {}
   private save(key: string, value: unknown) {

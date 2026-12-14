@@ -5,9 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 
-test("Reflow metadata failures preserve independent book progress and replay completed fetches", async () => {
+test("SQLite metadata failures preserve independent book progress and replay completed fetches", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-metadata-execution-"));
   const db = new Database(path.join(root, "books.sqlite"));
   runMigrations(db);
@@ -34,10 +34,7 @@ test("Reflow metadata failures preserve independent book progress and replay com
     if (url.pathname === "/works/OL456W.json") foundDetails++;
     return Response.json({ description: "Metadata is available." });
   }) as typeof fetch;
-  const start = () => createJobExecutionRuntime(
-    { repo, getSettings: () => repo.getSettings(), onLog() {} }, path.join(root, "execution.sqlite"),
-    { retryDelayMs: 1 }
-  );
+  const start = () => testWorker({ repo, getSettings: () => repo.getSettings(), onLog() {} });
   let runtime = await start();
   const until = async (status: string) => {
     const deadline = Date.now() + 5000;

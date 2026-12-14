@@ -1,6 +1,6 @@
 import { assertPositiveInt } from "../db/positive-id";
 import type { Claim, RequestClaim } from "@podible/engine/demand";
-import { dbSql, typedGet, typedAll } from "../db/typed";
+import { dbSql, typedGet, typedAll, typedRun } from "../db/typed";
 import { sql } from "kysely";
 import { z } from "zod";
 import type { IdentityStore } from "../db/identity-store";
@@ -108,7 +108,8 @@ export class BookCatalog {
     private readonly bookReleases: Pick<BookReleases, "forBook">,
     private readonly assets: Pick<BookAssets, "listManifestationsByBook" | "listAssetsByBook">,
     private readonly identity: Pick<IdentityStore, "getUserById">,
-    private readonly activeWork: (bookId: number) => boolean) {}
+    private readonly activeWork: (bookId: number) => boolean,
+    private readonly retireJobs: (bookId: number) => void) {}
 
   createReleaseSearch(input: CreateReleaseSearchInput): ReleaseSearchRow {
     assertPositiveInt(input.bookId);
@@ -145,6 +146,12 @@ export class BookCatalog {
     this.db.query(`INSERT INTO book_requests(book_id,user_id,source,created_at) VALUES(?,?,'direct',?)
       ON CONFLICT(book_id,user_id) DO UPDATE SET source='direct',created_at=excluded.created_at
       WHERE book_requests.source='adopted'`).run(bookId, userId, now);
+  }
+
+  withdrawRequest(bookId: number, userId: number) {
+    this.beforeWrite();
+    return typedRun(this.db, dbSql.deleteFrom("book_requests")
+      .where("book_id", "=", bookId).where("user_id", "=", userId)).changes === 1;
   }
 
   // Adding a work currently asks for both formats. A library import may have
@@ -349,8 +356,11 @@ export class BookCatalog {
 
   deleteBook(bookId: number): boolean {
     assertPositiveInt(bookId);
-    const result = this.db.query("DELETE FROM books WHERE id = ?").run(bookId);
-    return Number(result.changes) > 0;
+    this.beforeWrite();
+    return this.db.transaction(() => {
+      this.retireJobs(bookId);
+      return typedRun(this.db, dbSql.deleteFrom("books").where("id", "=", bookId)).changes === 1;
+    }).immediate();
   }
 
   private toLibraryBook(row: BookRow): LibraryBook {

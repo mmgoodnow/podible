@@ -21,7 +21,7 @@ export async function runJobOperation(repo: BooksRepo, claim: Claim, reason: str
     const current = ops.get(claim.id);
     const link = repo.getJobExecution(jobId);
     if (controller.signal.aborted || !current || current.lease !== claim.lease || current.due_ms <= Date.now() ||
-        repo.jobExecutionGeneration(jobId) !== generation || link?.run_id !== claim.id || link.owner_token !== null || repo.hasJobCommand(jobId))
+        repo.jobExecutionGeneration(jobId) !== generation || link?.run_id !== claim.id || link.owner_token !== null)
       throw lost;
   }
   active();

@@ -8,7 +8,7 @@ import { admitTorrentUse, assertTorrentDatabaseWritable, assertNoPendingTorrentR
 import { allTrackerRetirementEvidence, qualifiedRetirementEvidence, readRetirementEvidence, recordRetirementEvidence, retirementDigest } from "../../src/media/torrent-retirement-evidence";
 import { privateRetirementDaemon } from "../../src/media/torrent-retirement-transmission";
 import { withTorrentUse } from "../../src/media/torrent-use";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import { createTorrentRetirementRouter } from "../../src/rpc/torrent-retirement-router";
 import { executeMethod } from "../../src/rpc/framework";
 import type { RpcContext } from "../../src/rpc/shared";
@@ -110,7 +110,9 @@ test("durable claim excludes the real producer wrapper and settings writer; safe
     } });
     await expect(service.execute(s.ctx, s.job, { ...s.locator, operationId })).rejects.toThrow("Crash before dispatch");
     expect(service.intent(operationId)?.phase).toBe("planned"); expect(s.removeCount()).toBe(0);
-    s.repo.markJobCancelled(s.job.id, "Fixture cancellation");
+    expect(() => s.repo.markJobCancelled(s.job.id, "Fixture cancellation")).toThrow("reconcile");
+    // A prior release could still have persisted a cancelled maintenance run.
+    s.db.query("UPDATE operations SET status='cancelled' WHERE id=?").run(s.repo.getJobExecution(s.job.id)!.run_id);
     expect(await s.service.execute(s.ctx, s.job, { ...s.locator, operationId })).toMatchObject({ status: "aborted" });
     expect(() => assertTorrentDatabaseWritable(s.db, s.ref)).not.toThrow();
     expect(s.repo.bookTorrents.get(retirementFixtureHash)).not.toBeNull();
@@ -123,6 +125,7 @@ test("lost removal acknowledgement reconciles exact absence after reopening the 
     const operationId = randomUUID(); s.loseAck();
     expect(await s.service.execute(s.ctx, s.job, { ...s.locator, operationId })).toMatchObject({ status: "pending", intent: { phase: "uncertain" } });
     expect(() => assertTorrentDatabaseWritable(s.db, s.ref)).toThrow("retiring");
+    s.identities.sessionDigest = retirementDigest("restarted after removal");
     const reopened = new TorrentRetirement(s.repo, s.adapters);
     expect(await reopened.execute(s.ctx, s.job, { ...s.locator, operationId })).toMatchObject({ status: "retired" });
     expect(s.removeCount()).toBe(1); expect(await fs.readFile(s.retainedFile, "utf8")).toBe("seed data must survive");
@@ -173,7 +176,9 @@ test("crash/cancellation after dispatch intent never opens admission or resends 
     const crashing = new TorrentRetirement(s.repo, { ...s.adapters, afterCheckpoint: async stage => { if (stage === "dispatch-committed") throw new Error("Crash before RPC"); } });
     await expect(crashing.execute(s.ctx, s.job, { ...s.locator, operationId })).rejects.toThrow("Crash before RPC");
     expect(s.removeCount()).toBe(0); expect(crashing.intent(operationId)?.phase).toBe("dispatching");
-    s.repo.markJobCancelled(s.job.id, "Cancel uncertain dispatch");
+    expect(() => s.repo.markJobCancelled(s.job.id, "Cancel uncertain dispatch")).toThrow("reconcile");
+    // A prior release could still have persisted a cancelled maintenance run.
+    s.db.query("UPDATE operations SET status='cancelled' WHERE id=?").run(s.repo.getJobExecution(s.job.id)!.run_id);
     expect(await s.service.execute(s.ctx, s.job, { ...s.locator, operationId })).toMatchObject({ status: "pending" });
     expect(s.removeCount()).toBe(0); expect(() => assertTorrentDatabaseWritable(s.db, s.ref)).toThrow("retiring");
     s.setRecord(null); // A previously issued command may still complete after cancellation.
@@ -213,7 +218,7 @@ test("intent persistence failure rolls back the claim and never performs removal
 test.each([[undefined, "unregistered"], [0, "unregistered"], [0, "live"], [0, "timeout"]] as const)(
   "real default dispatcher/Reflow retirement hook respects frozen seed=%s and backup=%s inside its own global step", async (frozenSeedSeconds, backup) => {
   const s = await retirementFixture({ frozenSeedSeconds });
-  let runtime: Awaited<ReturnType<typeof createJobExecutionRuntime>> | undefined;
+  let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
   try {
     if (frozenSeedSeconds === 0) {
       const evidence = readRetirementEvidence(s.repo, s.binding.key)!;
@@ -224,9 +229,9 @@ test.each([[undefined, "unregistered"], [0, "unregistered"], [0, "live"], [0, "t
     const tracker = (s.record()!.trackerStats as Record<string, any>[])[1]!;
     if (backup === "live") { tracker.lastAnnounceSucceeded = true; tracker.lastAnnounceResult = "Success"; }
     if (backup === "timeout") tracker.lastAnnounceTimedOut = true;
-    const ctx: Parameters<typeof createJobExecutionRuntime>[0] = { repo: s.repo, getSettings: () => s.repo.getSettings(), onLog() {},
+    const ctx: Parameters<typeof testWorker>[0] = { repo: s.repo, getSettings: () => s.repo.getSettings(), onLog() {},
       stewardshipAdapters: { connection: s.connection, now: s.now, retirement: s.adapters } };
-    runtime = await createJobExecutionRuntime(ctx, path.join(s.root, "execution.sqlite"), { retryDelayMs: 1 });
+    runtime = await testWorker(ctx);
     const deadline = Date.now() + 7000;
     while (s.repo.getJob(s.job.id)?.status !== "succeeded") {
       await runtime.reconcile();

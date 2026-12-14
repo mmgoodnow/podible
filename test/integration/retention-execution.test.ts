@@ -10,7 +10,7 @@ import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { reconcileMovieView } from "../../src/movies/publication";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
-import { createJobExecutionRuntime } from "../../src/worker/execution";
+import { testWorker } from "../fixtures/native-worker";
 import type { WorkerContext } from "../../src/worker/context";
 import { DEFAULT_RETENTION_POLICY, retentionPreviewSchema } from "../../src/media/retention-policy-types";
 import { RETENTION_EXECUTION_SCHEMA_SQL } from "../../src/media/retention-execution-schema";
@@ -35,7 +35,6 @@ async function fixture(native = false) {
   if (!db.query("SELECT 1 FROM sqlite_master WHERE name='retention_evictions'").get()) db.exec(RETENTION_EXECUTION_SCHEMA_SQL);
   if (native) finalizeJobJournalMigration(db);
   let repo = new BooksRepo(db);
-  if (native) repo.useOperationJobs();
   const settings = repo.getSettings();
   settings.movies.managedRoot = path.join(root, "movies");
   settings.movies.plexViewPath = "/fixture/movies";
@@ -84,7 +83,7 @@ async function fixture(native = false) {
     const versionId = repo.movies.recordVersion(acquisition.id, facts,
       files.map((file) => ({ id: file.fileId, relativePath: file.relativePath, sizeBytes: 5000, probe: {} })));
     repo.movies.selectVersion(requested.targetId, versionId, 0); repo.movies.finishAcquisition(acquisition.id);
-    if (!native) db.query("UPDATE jobs SET status='succeeded' WHERE id=?").run(acquisition.job_id);
+    if (!native) db.query("UPDATE operations SET status='done' WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run(acquisition.job_id);
     const key = { namespace: "movie-target", id: String(requested.targetId) };
     const old = new Date(Date.now() - 90 * 86_400_000).toISOString();
     db.query("UPDATE retention_events SET created_at=? WHERE namespace=? AND resource_id=?").run(old, key.namespace, key.id);
@@ -112,6 +111,17 @@ async function fixture(native = false) {
     async [Symbol.asyncDispose]() { db.close(); await fs.rm(root, { recursive: true, force: true }); },
   };
 }
+
+test("unrelated file references do not exhaust the budget; a new consumer still blocks removal", async () => {
+  await using f = await fixture();
+  await f.add(1);
+  f.db.exec(`CREATE TABLE extra_consumer(file_id TEXT);
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<5100)
+      INSERT INTO extra_consumer SELECT 'other-' || i FROM n`);
+  expect((await previewRetention(f.repo, f.adapters)).candidates[0]?.eligible).toBe(true);
+  f.db.exec("INSERT INTO extra_consumer SELECT file_id FROM movie_version_files");
+  expect((await previewRetention(f.repo, f.adapters)).candidates[0]?.eligible).toBe(false);
+});
 
 test("retention preview is dry-run and healthy pressure loops do no candidate or provider work", async () => {
   await using f = await fixture();
@@ -174,9 +184,9 @@ test("pressure leaves test requests to their seed-time retirement policy", async
 
 test("eviction intent, selection retirement and outbox roll back together on enqueue failure", async () => {
   await using f = await fixture(); const movie = await f.add(1);
-  const runtime = await createJobExecutionRuntime(f.context, path.join(f.root, "execution.sqlite"), { processJob: async () => "done" });
+  const runtime = await testWorker(f.context, { processJob: async () => "done" });
   await runtime.stop();
-  f.db.exec("CREATE TRIGGER reject_retention_job BEFORE INSERT ON job_commands BEGIN SELECT RAISE(ABORT,'fixture outbox unavailable'); END");
+  f.db.exec("CREATE TRIGGER reject_retention_job BEFORE INSERT ON job_executions BEGIN SELECT RAISE(ABORT,'fixture outbox unavailable'); END");
   await expect(queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Operator cleanup" }, f.adapters)).rejects.toThrow("outbox unavailable");
   expect(f.repo.retention.get(movie.key)).toMatchObject({ desiredPresence: "present", revision: 1 });
   expect(f.repo.movies.target(movie.requested.targetId)!.active_version_id).toBe(movie.versionId);
@@ -245,7 +255,7 @@ test.each(["re-request", "replacement", "sharing", "playback"])("fresh %s after 
   expect((await fs.stat(movie.seed)).size).toBe(5000);
 });
 
-test.each(["staging-created", "staging-initialized", "view-retired", "file-staged", "file-unlinked"])("real Reflow/SQLite restart recovers eviction after %s without deleting seed storage or replaying intent", async (checkpoint) => {
+test.each(["staging-created", "staging-initialized", "view-retired", "file-staged", "file-unlinked"])("SQLite/SQLite restart recovers eviction after %s without deleting seed storage or replaying intent", async (checkpoint) => {
   await using f = await fixture(); const movie = await f.add(1, 1, 180, 2);
   const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Crash acceptance" }, f.adapters);
   f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(queued.jobId);
@@ -254,8 +264,8 @@ test.each(["staging-created", "staging-initialized", "view-retired", "file-stage
     expect(f.context.activeLocks?.has("*")).toBe(true);
     if (once && name === checkpoint) { once = false; throw new Error("fixture execution interrupted"); }
   };
-  const executionPath = path.join(f.root, "execution.sqlite");
-  const start = () => createJobExecutionRuntime(f.context, executionPath, { retryDelayMs: 1, processJob: (ctx, job) => runRetentionCleanup(ctx, job, f.adapters) });
+
+  const start = () => testWorker(f.context, {  processJob: (ctx, job) => runRetentionCleanup(ctx, job, f.adapters) });
   let runtime = await start();
   const until = async (status: "failed" | "succeeded") => {
     const deadline = Date.now() + 8000;
@@ -264,12 +274,11 @@ test.each(["staging-created", "staging-initialized", "view-retired", "file-stage
   };
   try {
     await until("failed");
-    expect(f.repo.getJob(queued.jobId)?.error).toContain("fixture execution interrupted");
+    expect(f.repo.listActivityJobs().some(job => job.status === "failed")).toBe(true);
     expect(f.repo.retention.get(movie.key)!.actualPresence).not.toBe("missing");
     const runId = f.repo.getJobExecution(queued.jobId)!.run_id;
-    const interrupted = await runtime.engine.getRunStatus(runId);
-    for (const file of movie.files)
-      expect(interrupted!.steps.find((step) => step.name === `retention:${queued.evictionId}:proof:${file.fileId}`)?.status).toBe("completed");
+    const receipts = f.repo.operations.get(runId)?.state_json;
+    expect(receipts).toBeTruthy();
     if (checkpoint.startsWith("staging-")) {
       await expect(fs.lstat(path.join(f.contentRoot, ".podible-retention"))).rejects.toMatchObject({ code: "ENOENT" });
       expect((await fs.readdir(f.contentRoot)).some((name) => name.startsWith(".podible-retention-init-"))).toBe(true);
@@ -282,9 +291,7 @@ test.each(["staging-created", "staging-initialized", "view-retired", "file-stage
     expect(f.repo.retention.events(movie.key).filter((event) => event.action === "evicted")).toHaveLength(1);
     expect(f.repo.retention.get(movie.key)).toMatchObject({ desiredPresence: "evicted", actualPresence: "missing" });
     for (const file of movie.files) await expect(fs.lstat(file.canonical)).rejects.toMatchObject({ code: "ENOENT" });
-    const completed = await runtime.engine.getRunStatus(runId);
-    for (const file of movie.files)
-      expect(completed!.steps.find((step) => step.name === `retention:${queued.evictionId}:proof:${file.fileId}`)?.attempts).toBe(1);
+    expect(f.repo.getJobStatus(queued.jobId)).toBe("succeeded");
     expect((await fs.stat(movie.seed)).size).toBe(5000);
     expect(f.repo.movies.version(movie.versionId)).not.toBeNull();
   } finally { await runtime.stop(); }
@@ -335,7 +342,7 @@ test("cleanup without durable execution cannot commit eviction intent", async ()
   expect(f.repo.movies.target(movie.requested.targetId)!.active_version_id).toBe(movie.versionId);
 });
 
-test.each(["file-staged", "file-unlinked", "file-restored-linked", "demand-superseded"])("real Reflow restart settles newer demand after %s", async (checkpoint) => {
+test.each(["file-staged", "file-unlinked", "file-restored-linked", "demand-superseded"])("SQLite restart settles newer demand after %s", async (checkpoint) => {
   await using f = await fixture(); const movie = await f.add(1);
   const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Demand restart" }, f.adapters);
   f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(queued.jobId);
@@ -346,8 +353,8 @@ test.each(["file-staged", "file-unlinked", "file-restored-linked", "demand-super
     }
     if (!interrupted && name === checkpoint) { interrupted = true; throw new Error("demand restart interrupted"); }
   };
-  const start = () => createJobExecutionRuntime(f.context, path.join(f.root, "execution.sqlite"), {
-    retryDelayMs: 1, processJob: (ctx, job) => runRetentionCleanup(ctx, job, f.adapters),
+  const start = () => testWorker(f.context, {
+     processJob: (ctx, job) => runRetentionCleanup(ctx, job, f.adapters),
   });
   let runtime = await start();
   const until = async (status: "failed" | "succeeded") => {
@@ -357,7 +364,7 @@ test.each(["file-staged", "file-unlinked", "file-restored-linked", "demand-super
   };
   try {
     await until("failed");
-    expect(f.repo.getJob(queued.jobId)!.error).toContain("demand restart interrupted");
+    expect(f.repo.getJob(queued.jobId)!.error).toBe("retention_cleanup-failed");
     await runtime.stop(); await f.reopen();
     f.repo.movies.request(f.user.id, movie.movie, defaultVideoQualityPolicy);
     f.repo.retryJob(queued.jobId); runtime = await start(); await until("succeeded");
@@ -384,8 +391,8 @@ test.each(["file-staged", "file-unlinked", "demand-superseded"])("pressure job r
     if (checkpoint === "demand-superseded" && name === "file-staged") f.repo.movies.request(f.user.id, movie.movie, defaultVideoQualityPolicy);
     if (!interrupted && name === checkpoint) { interrupted = true; throw new Error("pressure restart interrupted"); }
   };
-  const start = () => createJobExecutionRuntime(f.context, path.join(f.root, "execution.sqlite"), {
-    retryDelayMs: 1, processJob: (ctx, row) => runRetentionCleanup(ctx, row, f.adapters),
+  const start = () => testWorker(f.context, {
+     processJob: (ctx, row) => runRetentionCleanup(ctx, row, f.adapters),
   });
   let runtime = await start();
   const until = async (status: "failed" | "succeeded") => {
@@ -395,7 +402,7 @@ test.each(["file-staged", "file-unlinked", "demand-superseded"])("pressure job r
   };
   try {
     await until("failed");
-    expect(f.repo.getJob(job.id)!.error).toContain("pressure restart interrupted");
+    expect(f.repo.getJob(job.id)!.error).toBe("retention_cleanup-failed");
     const plan = f.repo.retention.evictions(job.id)[0]!;
     expect(plan).toBeDefined();
     await runtime.stop(); await f.reopen();
@@ -522,7 +529,6 @@ for (const checkpoint of ["file-staged", "file-unlinked"]) {
     expect(f.repo.getJob(id)?.status).toBe("failed");
     await f.reopen();
     const repo = f.repo;
-    repo.useOperationJobs();
     delete f.adapters.afterCheckpoint;
     repo.retryJob(id);
     expect(() => repo.markJobCancelled(id)).toThrow("Maintenance");

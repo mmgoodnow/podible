@@ -29,7 +29,7 @@ async function setup() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "native-tv-"));
   const file = path.join(root, "app.sqlite");
   const db = new Database(file); runMigrations(db); finalizeJobJournalMigration(db); db.exec("PRAGMA foreign_keys=ON");
-  const repo = new BooksRepo(db); repo.bindJobJournalReader({ read: () => new Map() }); repo.ensureSettings();
+  const repo = new BooksRepo(db); repo.ensureSettings();
   for (const username of ["one", "two", "admin"]) {
     const user = repo.identity.upsertUser({ provider: "local", providerUserId: username, username, isAdmin: username === "admin" });
     repo.identity.createSession(user.id, hashSessionToken(username), null, "browser");
@@ -43,7 +43,7 @@ async function setup() {
     return executeMethod(router.routes[method] as RpcMethodDefinition, ctx(token), input);
   }
   function count(table: string) { return (db.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n; }
-  const outbox = () => db.query("SELECT * FROM job_commands WHERE kind='enqueue'").all();
+  const outbox = () => db.query("SELECT * FROM job_executions").all();
   async function close() { db.close(); await fs.rm(root, { recursive: true, force: true }); }
   return { root, file, db, repo, fixture, router, ctx, call, count, outbox, close };
 }
@@ -424,11 +424,11 @@ test("legacy season-zero requests remain readable and cover their existing speci
 test("native outbox failure atomically rolls back catalog identity, requests, retention and jobs", async () => {
   const s = await setup();
   try {
-    s.db.exec(`CREATE TRIGGER fail_native_tv_outbox BEFORE INSERT ON job_commands
-      WHEN NEW.kind='enqueue' AND (SELECT type FROM jobs WHERE id=NEW.job_id)='tv_acquire'
+    s.db.exec(`CREATE TRIGGER fail_native_tv_outbox BEFORE INSERT ON job_executions
+      WHEN (SELECT type FROM jobs WHERE id=NEW.job_id)='tv_acquire'
       BEGIN SELECT RAISE(ABORT,'injected native TV outbox failure'); END`);
     await expect(s.call("request", { tmdbId: 70, seasonNumbers: [1] })).rejects.toThrow("outbox failure");
-    for (const table of ["tv_entries", "tv_episodes", "tv_entry_episodes", "tv_requests", "tv_request_episodes", "tv_targets", "tv_acquisitions", "retention_resources", "jobs", "job_commands"])
+    for (const table of ["tv_entries", "tv_episodes", "tv_entry_episodes", "tv_requests", "tv_request_episodes", "tv_targets", "tv_acquisitions", "retention_resources", "jobs", "job_executions"])
       expect(s.count(table)).toBe(0);
     s.db.exec("DROP TRIGGER fail_native_tv_outbox");
     await s.call("request", { tmdbId: 70, seasonNumbers: [1] });
@@ -461,14 +461,14 @@ test("own request RPC hides other users' scope and diagnostics; withdrawal prese
     expect((await rpc("withdraw", { requestId: second.requestId }, "admin")).error.code).toBe(-32003);
     expect((await rpc("myRequest", { requestId: 99999 })).error.code).toBe(-32003);
     expect((await rpc("withdraw", { requestId: first.requestId })).result.request.withdrawn).toBe(true);
-    expect(s.repo.isJobCancellationRequested(first.acquisitions[0].jobId)).toBe(true);
-    expect(s.db.query("SELECT * FROM job_commands WHERE kind='cancel' AND job_id=?").all(first.acquisitions[0].jobId)).toHaveLength(1);
+    expect(s.repo.getJobStatus(first.acquisitions[0].jobId) === "cancelled").toBe(true);
+    expect(s.db.query("SELECT * FROM job_executions JOIN operations ON operations.id=run_id WHERE status='cancelled' AND job_id=?").all(first.acquisitions[0].jobId)).toHaveLength(1);
     expect(s.repo.getJob(second.acquisitions[0].jobId)!.status).toBe("queued");
     expect(s.repo.tv.activeRequestCount(first.targetId)).toBe(1);
     expect(s.count("tv_episodes")).toBe(5);
     expect(s.repo.retention.get({ namespace: "tv-target", id: String(first.targetId) })?.desiredPresence).toBe("present");
-    const commands = s.count("job_commands");
-    await rpc("withdraw", { requestId: first.requestId }); expect(s.count("job_commands")).toBe(commands);
+    const commands = s.count("job_executions");
+    await rpc("withdraw", { requestId: first.requestId }); expect(s.count("job_executions")).toBe(commands);
     const restored = (await s.call("request", { tmdbId: 70, seasonNumbers: [1] }) as any).request;
     expect(restored.requestId).toBe(first.requestId); expect(restored.withdrawn).toBe(false);
     expect(restored.acquisitions[0].jobId).not.toBe(first.acquisitions[0].jobId);
@@ -697,7 +697,7 @@ test("normal scheduler refreshes active native seasons without Sonarr or Seerr, 
       numbering: [{ scheme: "tvdb:aired", season: 2, episode: 2, absolute: null, source: "verified-catalog" }] });
     s.fixture.setEntry(entry);
     worker = runWorker({ repo: s.repo, getSettings: () => s.repo.getSettings(), shouldStop: () => stop, onLog() {} }, {
-      databasePath: path.join(s.root, "execution.sqlite"), retryDelayMs: 1,
+
       processJob: (ctx, job) => {
         expect(job.type).toBe("tv_sync");
         return syncTvRequests(ctx, job, undefined, s.fixture.catalog);
@@ -730,7 +730,7 @@ test.each(["withdrawn", "unconfigured"] as const)("normal scheduler skips %s nat
     s.repo.updateSettings(settings);
     if (condition === "withdrawn") await s.call("withdraw", { requestId: first.requestId });
     worker = runWorker({ repo: s.repo, getSettings: () => s.repo.getSettings(), shouldStop: () => stop, onLog() {} }, {
-      databasePath: path.join(s.root, "execution.sqlite"), retryDelayMs: 1,
+
       processJob: async (_ctx, job) => { expect(job.type).toBe("tv_shadow_sync"); return "done"; },
     });
     const deadline = Date.now() + 5000;

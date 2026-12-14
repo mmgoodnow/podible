@@ -102,8 +102,7 @@ const iso = (value: string | null | undefined) => value && Number.isFinite(Date.
 const active = (job: JobRow) => jobActive(job.status);
 
 function settingsForRead(repo: BooksRepo): AppSettings {
-  const row = repo.adminDbTablePage("settings", 100, 0).rows.find((row) => row.id === 1);
-  return row ? parseSettings(z.string().parse(row.value_json)) : defaultSettings();
+  return repo.readSettings() ?? defaultSettings();
 }
 
 function labelSanitizer(settings: AppSettings) {
@@ -279,7 +278,7 @@ async function operationalView(repo: BooksRepo, settings: AppSettings, includeJo
     warnings.push(`Current managed torrent activity could not be verified for ${inventory.unknown} bound source(s); recorded observations are not counted as active downloads or actionable torrent errors.`);
   if (inventory.truncated) warnings.push("Managed torrent inventory exceeded the bounded read budget; current download counts are incomplete.");
 
-  let jobWaits = new Map<number, import("../worker/job-journal").JobWait[]>();
+  let jobWaits = new Map<number, import("../db/job-status").JobWait[]>();
   try { jobWaits = repo.jobWaits(jobs.filter(job => active(job) && job.type === "acquire" && job.book_id).slice(0, 100).map(job => job.id)); }
   catch { warnings.push("Some scheduled search reasons could not be read; no provider wait is inferred."); }
   const bookJobs = reads.bookJobs(jobs.filter(job => job.book_id).map(job => job.id));
@@ -490,9 +489,8 @@ export function createAdminWebRouter(deps: AdminWebDependencies = {}) {
       resultSchema: z.object({ jobId: id, shared: z.boolean() }),
       handler(ctx) {
         return ctx.repo.transaction(() => {
-          const pendingRetries = ctx.repo.listJobCommands().filter((command) => command.kind === "retry" && command.generation === ctx.repo.jobExecutionGeneration(command.job_id));
           const existing = ctx.repo.listJobsByType("full_library_refresh").find((job) =>
-            (active(job) || pendingRetries.some((command) => command.job_id === job.id)) && !ctx.repo.isJobCancellationRequested(job.id));
+            active(job));
           if (existing) return { jobId: existing.id, shared: true };
           const job = ctx.repo.createJob({ type: "full_library_refresh", maxAttempts: 2, idempotencyKey: `admin-refresh:${randomUUID()}` });
           return { jobId: job.id, shared: false };

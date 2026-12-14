@@ -109,7 +109,7 @@ const selectionIntentSchema = z.object({
   selected: selectionResultSchema, alternatives: z.array(selectionResultSchema).min(1).max(2000),
 }).strict();
 
-/** Independent of Reflow: internal/manual callers can crash after resume but before release publication. */
+/** Internal/manual callers can crash after resume but before release publication. */
 function retainBookSelectionIntent(repo: BooksRepo, request: SnatchRequest, infoHash: string,
   evidence: SnatchRuntimeOptions["selectedCopies"]) {
   const prefix = `book-selected-intent:${request.bookId}:${request.mediaType}:${infoHash}:`;

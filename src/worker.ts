@@ -1,7 +1,7 @@
 import { createOperationRuntime } from "./worker/operation-runtime";
 import { startOperationWorker } from "./worker/operations";
 import { workerLog, type WorkerContext } from "./worker/context";
-import { createJobExecutionRuntime } from "./worker/execution";
+import { activeFormats } from "./media/formats";
 import { randomUUID, createHash } from "node:crypto";
 import { INDEXER_FEED_INTERVAL_MS } from "./worker/indexer-feeds";
 import { RETENTION_PRESSURE_INTERVAL_MS } from "./media/retention-policy-types";
@@ -15,20 +15,13 @@ export { pollMsForMedia, selectDownloadPollMs } from "./worker/downloads";
 /** Periodic work and secondary operations share a single scheduler lifecycle. */
 export async function runWorker(
   ctx: WorkerContext,
-  options: Parameters<typeof createJobExecutionRuntime>[2] & {
-    databasePath?: string;
+  options: {
     draining?: () => boolean;
-    runtime?: Pick<Awaited<ReturnType<typeof createJobExecutionRuntime>>, "reconcile" | "stop">;
+    runtime?: Pick<ReturnType<typeof createOperationRuntime>, "reconcile" | "stop">;
+    processJob?: typeof import("./worker/dispatcher").processJob;
   } = {},
 ): Promise<void> {
-  const runtime =
-    options.runtime ??
-    (ctx.repo.usesOperationJobs() ? createOperationRuntime(ctx, options.torrentCompletionDirectory, options.plexEventFetcher) :
-    await createJobExecutionRuntime(
-      ctx,
-      options.databasePath ?? ctx.repo.executionDatabasePath(),
-      options,
-    ));
+  const runtime = options.runtime ?? createOperationRuntime(ctx, undefined, undefined, { processJob: options.processJob });
   const stopNotifications = startNotificationDelivery(ctx.repo.notifications.delivery, message => workerLog(ctx, message));
   const stopOperations = startOperationWorker(ctx, message => workerLog(ctx, message), options.draining);
   try {
@@ -66,7 +59,7 @@ export async function runWorker(
         const prowlarr = ctx.getSettings().prowlarr;
         const feedSettings = ctx.getSettings();
         if ((prowlarr.url || feedSettings.torznab.length) &&
-            (ctx.repo.movies.hasTargets() || ctx.repo.tv.hasTargets() || ctx.repo.catalog.hasBooks()) && Date.now() >= nextFeedSync) {
+            activeFormats(ctx.repo).length && Date.now() >= nextFeedSync) {
           const key = createHash("sha256").update(JSON.stringify([prowlarr, feedSettings.torznab])).digest("hex");
           schedule({
             type: "indexer_feed_sync",

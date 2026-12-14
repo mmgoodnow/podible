@@ -28,7 +28,7 @@ import type { queueMovieAcquisition, movieRequestView } from "../src/movies/serv
 import type { acquireMovie } from "../src/movies/acquisition";
 import type { reconcileMovies } from "../src/movies/maintenance";
 import type { WorkerContext } from "../src/worker/context";
-import type { createJobExecutionRuntime } from "../src/worker/execution";
+import type { createOperationRuntime } from "../src/worker/operation-runtime";
 
 // These are the actual implementation types, not copied approximations.
 export type {
@@ -112,7 +112,7 @@ export interface PrivateMovieApi {
     reconcileMovies: typeof reconcileMovies;
   };
   execution: NonNullable<WorkerContext["execution"]>;
-  executionRuntime: Awaited<ReturnType<typeof createJobExecutionRuntime>>;
+  executionRuntime: Awaited<ReturnType<typeof createOperationRuntime>>;
 }
 
 // IMPLEMENTED: private Docker-managed daemon. Supervisor is scripts/container.ts.

@@ -1,4 +1,4 @@
-import { isExecutionInterruption } from "../runtime/execution-control";
+import { dispatchCopies } from "./selected-copies";
 import { copyId, copyInput as input, dispatch } from "./reuse-command";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
@@ -43,28 +43,11 @@ export function dispatchVideoCopies(repo: DispatchRepo, scope: CrossSeedScope, a
 }
 
 export function runCopyDispatch(repo: DispatchRepo, id?: string) {
-  const operations = repo.operations;
-  const claim = operations.claim(dispatch.kind, { ...dispatch, id });
-  if (!claim) return false;
-  try {
-    operations.advance(claim, () => {
-      const { scope, acquisitionId, selectedKey } = input.parse(JSON.parse(claim.input_json));
-      if (isBookCrossSeedScope(scope) && !repo.assets.listAssetsByBook(scope.targetId)
-        .some(asset => asset.source_release_id === acquisitionId)) return { to: "done" };
-      const keys = isBookCrossSeedScope(scope)
-        ? z.array(z.string().min(1)).parse(repo.getJsonState(bookSelectionKey(acquisitionId)) ?? [])
-        : [z.string().min(1).parse(selectedKey)];
-      for (const key of keys) queueSelectedCrossSeeds(repo, scope, acquisitionId, key);
-      return { to: "done" };
-    });
-  } catch (error) {
-    if (isExecutionInterruption(error)) throw error;
-    // The failed transaction rolled back all receipts. The fenced retry must
-    // itself succeed; cancellation or loss of ownership still propagates.
-    const reason = error instanceof z.ZodError ? "invalid-copy-evidence" : "reuse-enqueue-failed";
-    const delay = Math.min(3_600_000, 30_000 * 2 ** claim.failures);
-    operations.advance(claim, () => ({ to: "retry", reason, at: Date.now() + delay, limit: dispatch.limit }));
-    console.warn(`[reuse] ${reason} operation=${claim.id} attempt=${claim.failures + 1}/${dispatch.limit}`);
-  }
-  return true;
+  return dispatchCopies(repo.operations, dispatch, raw => input.parse(raw),
+    ({scope, acquisitionId, selectedKey}) => {
+      if (!isBookCrossSeedScope(scope)) return [z.string().min(1).parse(selectedKey)];
+      if (!repo.assets.listAssetsByBook(scope.targetId).some(asset => asset.source_release_id === acquisitionId)) return [];
+      return z.array(z.string().min(1)).parse(repo.getJsonState(bookSelectionKey(acquisitionId)) ?? []);
+    },
+    ({scope, acquisitionId}, key) => queueSelectedCrossSeeds(repo, scope, acquisitionId, key), id);
 }

@@ -8,7 +8,7 @@ import { retirementDigest } from "../media/torrent-retirement-evidence";
 import { completeDaemonRecord, type RetirementDaemon, type RetirementDaemonSnapshot } from "../media/torrent-retirement-transmission";
 import type { PackRetirementLocator, RetirementBinding } from "../media/torrent-retirement-types";
 import { boundedStewardshipFetch, stewardshipBinding, verifyStewardshipDirectory } from "../media/torrent-stewardship";
-import { MINIMUM_SEED_SECONDS } from "../media/torrent-stewardship-types";
+import { seedObligation } from "@podible/engine/retirement";
 import { assertVideoStorage } from "../media/video-storage";
 import { currentEffects } from "../runtime/execution-effects";
 import { tvPackRetirementSource, type TvPackRetirementNomination } from "./pack-retirement-nominations";
@@ -105,7 +105,7 @@ function exactDaemonSource(source: Source, observed: RetirementDaemonSnapshot) {
 type Pack = ReturnType<typeof inspectTvPackRetirement>;
 export function verifyPackCandidate(pack: Pack, snapshot: RetirementDaemonSnapshot, seedFloor = 0) {
   const row = exactDaemonSource(pack.displaced, snapshot);
-  if (row.secondsSeeding < Math.max(MINIMUM_SEED_SECONDS, seedFloor)) throw new Error("Actual seed time is below the required nonregressing minimum");
+  if (seedObligation(row.secondsSeeding, seedFloor) !== "minimum-met") throw new Error("Actual seed time is below the required nonregressing minimum");
   return row;
 }
 

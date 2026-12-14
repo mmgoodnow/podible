@@ -32,7 +32,7 @@ test("a book-only installation schedules shared RSS once, without per-book searc
         return [];
       },
     },
-    { databasePath: path.join(root, "execution.sqlite"), retryDelayMs: 1 },
+    {  },
   );
   try {
     const deadline = Date.now() + 5000;
