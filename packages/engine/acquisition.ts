@@ -1,4 +1,4 @@
-import { itemKey, type LibraryFormat, type LibraryItemRef } from "./item";
+import { itemKey, type LibraryItemRef } from "./item";
 
 // These are in-memory transitions, not new journal entries. An exception (including
 // a suspended workflow) must escape, never become a reason to try another release.
@@ -6,7 +6,7 @@ type Outcome<T> = Promise<T | "retry" | "done">;
 export type Evidence<F extends (...args: never[]) => unknown> = Exclude<Awaited<ReturnType<F>>, string>;
 
 type Scope = {
-  items: readonly LibraryItemRef<LibraryFormat>[];
+  items: readonly LibraryItemRef[];
   assertActive(): void;
 };
 

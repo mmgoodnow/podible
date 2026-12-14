@@ -1,6 +1,6 @@
 import { providerStep } from "../../src/worker/provider-step";
 import { ProviderFailure } from "../../src/media/provider-failure";
-import { withTransferWait, withVideoWaits } from "../../src/worker/transfer-wait";
+import { withTransferWait, withAcquisitionWaits } from "../../src/worker/transfer-wait";
 import { waitForTorrentCompletion } from "../../src/worker/media-completion";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
@@ -164,7 +164,7 @@ test("provider cooldown parks the job without spending attempts or holding the s
   const claim = f.a.claim(kind, limits)!;
   const start = Date.now();
   let calls = 0;
-  const result = await withVideoWaits(f.a, claim, waits => providerStep(waits, "search", async () => {
+  const result = await withAcquisitionWaits(f.a, claim, waits => providerStep(waits, "search", async () => {
     calls++;
     throw new ProviderFailure("temporary", 90_000, true);
   }));

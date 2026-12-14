@@ -1,4 +1,4 @@
-import { bookFormats } from "@podible/engine/item";
+import { bookFormats } from "../media/formats";
 import { acquire, type Evidence } from "@podible/engine/acquisition";
 import type { BookProgress } from "./book-operation";
 import { bookDemand } from "./book-demand";

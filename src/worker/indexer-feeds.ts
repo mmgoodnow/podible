@@ -1,4 +1,4 @@
-import { bookFormats, libraryFormats } from "@podible/engine/item";
+import { activeFormats, libraryFormats } from "../media/formats";
 import { createHash } from "node:crypto";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { indexerSources } from "../media/indexer-discovery";
@@ -56,13 +56,7 @@ export async function syncIndexerFeeds(
     ? [...libraryFormats]
     : ctx.indexerFeedSources
       ? ["movie"]
-      : [
-          ...(ctx.repo.movies.hasTargets() ? ["movie" as const] : []),
-          ...(ctx.repo.tv.hasTargets() ? ["tv" as const] : []),
-          ...(ctx.repo.catalog.hasBooks()
-            ? bookFormats
-            : []),
-        ];
+      : activeFormats(ctx.repo);
   const inventory: { source: DiscoveredIndexer; media: IndexerMedia }[] = [];
   for (const kind of media) {
     const sources = ctx.indexerFeedMediaSources

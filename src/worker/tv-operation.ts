@@ -3,7 +3,7 @@ import { acquireTv } from "../tv/acquisition";
 import { inspectionSchema, tvAttachment, tvRegistration, type TvInspectionStore } from "../tv/inspection";
 import type { TvServices } from "../tv/runtime";
 import type { WorkerContext } from "./context";
-import { transferAttachment, withVideoWaits } from "./transfer-wait";
+import { transferAttachment, withAcquisitionWaits } from "./transfer-wait";
 import { runJobOperation } from "./job-operation";
 
 export async function advanceTv(ctx: Pick<WorkerContext, "repo" | "modelProvider" | "getSettings" | "onPlexChange" | "downloadNetworkAvailable" | "onAcquisitionChange">,
@@ -13,7 +13,7 @@ export async function advanceTv(ctx: Pick<WorkerContext, "repo" | "modelProvider
     const saved = claim.state_json ? JSON.parse(claim.state_json) : null;
     let attachment = claim.stage === "attached" ? tvAttachment.parse(saved)
       : claim.stage === "observe-transfer" ? tvAttachment.parse(transferAttachment(claim)) : undefined;
-    return withVideoWaits(repo.operations, claim, waits => acquireTv({
+    return withAcquisitionWaits(repo.operations, claim, waits => acquireTv({
       repo, ...waits, modelProvider: ctx.modelProvider, getSettings: ctx.getSettings, tvServices: services, assertOperationActive: active,
       onPlexChange: ctx.onPlexChange, downloadNetworkAvailable: ctx.downloadNetworkAvailable, onAcquisitionChange: ctx.onAcquisitionChange,
     }, job, services, {

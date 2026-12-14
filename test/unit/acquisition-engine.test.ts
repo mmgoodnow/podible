@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { acquire, importVersion, receiveDownload, type Alternatives } from "@podible/engine/acquisition";
-import { formatJobs } from "../../src/media/formats";
-import { libraryFormats, type LibraryFormat } from "@podible/engine/item";
+import { acquisitionRoot, formatJobs, libraryFormats, type LibraryFormat } from "../../src/media/formats";
 import { isMediaJob } from "../../src/worker/media-adapters";
 
 function example(media: LibraryFormat, events: string[]) {
@@ -26,6 +25,8 @@ for (const media of libraryFormats) {
   test(media + ": only a successful inspection can advance to a version", async () => {
     expect(isMediaJob(formatJobs[media].feed)).toBe(true);
     expect(isMediaJob(formatJobs[media].acquire)).toBe(true);
+    expect(acquisitionRoot(formatJobs[media].acquire)).toBe(formatJobs[media].storageRoot);
+    expect(acquisitionRoot(formatJobs[media].feed)).toBeUndefined();
     const events: string[] = [];
     const adapter = example(media, events);
     await acquire({

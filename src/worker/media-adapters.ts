@@ -10,6 +10,10 @@ import { matchMovieFeed } from "../movies/feed";
 import { matchBookFeed } from "./book-feeds";
 import { acquireTv } from "../tv/acquisition";
 import { matchTvFeed } from "../tv/feed";
+import type { Claim } from "../db/operations";
+import { advanceMovie } from "./movie-operation";
+import { advanceTv } from "./tv-operation";
+import { advanceBook, advanceBookDownload } from "./book-operation";
 
 type Route = (typeof formatJobs)[keyof typeof formatJobs];
 type MediaJob = Route["feed" | "acquire"] | typeof bookJobs.download | typeof bookJobs.import;
@@ -31,4 +35,15 @@ export const mediaJobs = {
 
 export function isMediaJob(type: JobType): type is MediaJob {
   return Object.hasOwn(mediaJobs, type);
+}
+
+// Resumable jobs own their checkpoints. Feed and import handlers above
+// run as single steps; the dispatcher supplies their standard retry policy.
+export function mediaOperations(ctx: WorkerContext, afterBatch?: Parameters<typeof advanceTv>[3]) {
+  return {
+    [formatJobs.movie.acquire]: claim => advanceMovie(ctx, claim, ctx.movieServices),
+    [formatJobs.tv.acquire]: claim => advanceTv(ctx, claim, ctx.tvServices, afterBatch),
+    [bookJobs.acquire]: claim => advanceBook(ctx, claim),
+    [bookJobs.download]: claim => advanceBookDownload(ctx, claim),
+  } satisfies Record<Route["acquire"] | typeof bookJobs.download, (claim: Claim) => Promise<void>>;
 }

@@ -7,7 +7,7 @@ import type { MediaType, TorznabSource } from "../app-types";
 import { normalizeInfoHash } from "./torrent";
 import { INDEXER_RETRY_MS, IndexerError, IndexerSearchError, indexerCooldown, indexerFailure, parseIndexerRetryAfter, type IndexerFailure } from "./indexer-errors";
 
-export type IndexerMedia = import("@podible/engine/item").LibraryFormat;
+export type IndexerMedia = import("./formats").LibraryFormat;
 export type SearchResult<TMedia extends string> = {
   title: string;
   provider: string;

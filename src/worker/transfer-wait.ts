@@ -56,7 +56,7 @@ export async function withTransferWait<T>(ops: OperationStore, claim: Claim, run
 
 /** Provider outages are waits, not failed attempts. Release the same slot
  * used for transfer waits and preserve the provider's retry deadline. */
-export async function withVideoWaits(ops: OperationStore, claim: Claim,
+export async function withAcquisitionWaits(ops: OperationStore, claim: Claim,
   run: (waits: { transferWait: TransferWait; deferProvider(delay: number): never }) => Promise<"done">,
   attachment?: () => z.infer<ReturnType<typeof z.json>> | undefined) {
   const deferred = new Error("Provider deferred");

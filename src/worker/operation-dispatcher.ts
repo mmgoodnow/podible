@@ -1,5 +1,6 @@
 import { withAgentUsageAccounting } from "../agent-usage";
 import { underPressure } from "@podible/engine/retention";
+import { acquisitionRoot } from "../media/formats";
 import type { observeRetentionDisk } from "../media/retention-filesystem";
 import { ReuseStepFailure } from "../media/reuse-failure";
 import { maintenanceReceipts } from "./maintenance-operation";
@@ -10,15 +11,13 @@ import type { WorkerContext } from "./context";
 import { jobOperationInput } from "../db/operation-jobs";
 import { claimJob, resources } from "./operation-admission";
 import { runJobOperation } from "./job-operation";
-import { advanceBook, advanceBookDownload } from "./book-operation";
+import { mediaOperations } from "./media-adapters";
 import { handlers as workload } from "./dispatcher";
 import { feedDecisions } from "./feed-matching";
 import { z } from "zod";
 import { advanceBackfill } from "./backfill-operation";
 import { stepSeed } from "../media/cross-seed";
 import { advanceChapters } from "./chapter-operation";
-import { advanceMovie } from "./movie-operation";
-import { advanceTv } from "./tv-operation";
 const cooldown = z.object({ v: z.literal(1), retries: z.number().int().nonnegative(), decisions: z.json() }).strict();
 
 type Options = {
@@ -26,7 +25,7 @@ type Options = {
   leaseMs?: number;
   backfill?: Parameters<typeof advanceBackfill>[2];
   chapterDeps?: Parameters<typeof advanceChapters>[2];
-  afterBatch?: Parameters<typeof advanceTv>[3];
+  afterBatch?: Parameters<typeof mediaOperations>[1];
 };
 type Handler = (claim: Claim) => Promise<void>;
 
@@ -74,10 +73,7 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
     });
   }
   const machines: Record<MachineJob, Handler> = {
-    movie_acquire: claim => advanceMovie(ctx, claim, ctx.movieServices),
-    tv_acquire: claim => advanceTv(ctx, claim, ctx.tvServices, options.afterBatch),
-    acquire: claim => advanceBook(ctx, claim),
-    download: claim => advanceBookDownload(ctx, claim),
+    ...mediaOperations(ctx, options.afterBatch),
     torrent_reuse_backfill: claim => advanceBackfill(ctx, claim, options.backfill),
     torrent_reuse: claim => runJobOperation(ctx.repo, claim,
       error => error instanceof ReuseStepFailure ? error.code : "seed-failed",
@@ -108,11 +104,10 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
       try {
         // Only defer an unstarted search. Never strand a transfer, import,
         // partial selection or an add awaiting acknowledgement.
-        if (options.observeDisk && (kind === "acquire" || kind === "movie_acquire" || kind === "tv_acquire") &&
-            claim.stage === jobPolicy[kind].stage && !claim.failures && claim.state_json === null) {
+        const storageRoot = acquisitionRoot(kind);
+        if (storageRoot && options.observeDisk && claim.stage === jobPolicy[kind].stage && !claim.failures && claim.state_json === null) {
           const settings = ctx.getSettings();
-          const root = kind === "acquire" ? settings.libraryRoot :
-            kind === "movie_acquire" ? settings.movies.managedRoot : settings.tv.managedRoot;
+          const root = storageRoot(settings);
           if (root && settings.retention.minimumFreeBytes > 0) {
             const disk = await options.observeDisk(root);
             if (disk.state === "known" && underPressure(disk.availableBytes, settings.retention.minimumFreeBytes)) {
