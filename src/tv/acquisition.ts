@@ -702,7 +702,11 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const inspect = async (downloaded: Evidence<typeof download>) => {
     const { attempt, prefix, skipFileIndexes, prepared, releaseEvidence, reusable } = downloaded;
     const source = snapshot.sourceReuse
-      ? await durableStep(ctx, `${prefix}:source-evidence`, () => prepared.source)
+      ? await durableStep(ctx, `${prefix}:source-evidence`, () => {
+        active();
+        ctx.repo.crossSeed.saveTvProof(acquisition.id, job.id, prefix, prepared.source);
+        return prepared.source;
+      })
       : prepared.source;
     const { sourceRoot } = await tvSourceFiles(source, services.client, settings.tv.managedRoot);
     const { ref } = source;

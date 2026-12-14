@@ -334,14 +334,39 @@ export class CrossSeedRepo {
       cursor = rows.at(-1)!.id;
     }
   }
+  saveTvProof(acquisitionId: number, jobId: number, attempt: string, source: {
+    ref: TorrentRef; location: DownloadLocation; manifest: { infoHash: string };
+  }) {
+    if (!/^tv:(attempt|reuse):\d+$/.test(attempt) || source.ref.nativeId !== source.manifest.infoHash)
+      throw new Error("Invalid TV source identity");
+    immediateTransaction(this.db, this.beforeWrite, () => {
+      const owner = this.db.query<{ id: number; generation: number }, [number, number, string, string, string]>(`
+        SELECT t.id,j.execution_generation generation FROM jobs j
+        JOIN tv_acquisitions a ON a.job_id=j.id JOIN tv_acquisition_downloads d ON d.acquisition_id=a.id
+        JOIN media_torrents t ON d.torrent_id=t.id WHERE j.id=? AND j.type='tv_acquire' AND a.id=?
+        AND t.client_id=? AND t.native_id=? AND t.ownership_tag='Podible TV'
+        AND json_extract(t.location_json,'$.rootId')='tv' AND json_extract(t.location_json,'$.relativePath')=?`)
+        .get(jobId, acquisitionId, source.ref.clientId, source.ref.nativeId, source.location.relativePath);
+      if (!owner || source.location.rootId !== "tv") throw new Error("TV evidence is not bound to this acquisition");
+      const key = `tv:download-proof:v1:${jobId}:${owner.generation}:${owner.id}:${attempt}`;
+      const encoded = JSON.stringify(source);
+      this.db.query("INSERT OR IGNORE INTO app_state (key,value_json,updated_at) VALUES(?,?,?)")
+        .run(key, encoded, new Date().toISOString());
+      if (!this.db.query("SELECT 1 FROM app_state WHERE key=? AND value_json=?").get(key, encoded))
+        throw new Error("Conflicting TV source evidence");
+    });
+  }
   *sourceProofs(scope: CrossSeedScope, torrentId: number) {
     crossSeedScopeSchema.parse(scope);
     // Only TV records pre-publication file evidence. Movie facts use "source" for WEB/Blu-ray/etc.
     if (scope.media !== "tv") return;
     const query = this.db.query<{ job_id: number | null; source_json: string | null }, [number, number, number]>(`SELECT DISTINCT a.job_id,
-      CASE WHEN json_type(v.facts_json,'$.source')='object' THEN json_extract(v.facts_json,'$.source') END AS source_json
+      CASE WHEN json_type(v.facts_json,'$.source')='object' THEN json_extract(v.facts_json,'$.source') ELSE p.value_json END AS source_json
       FROM tv_acquisition_downloads d JOIN tv_acquisitions a ON a.id=d.acquisition_id
       LEFT JOIN tv_versions v ON v.acquisition_id=a.id
+      LEFT JOIN jobs j ON j.id=a.job_id
+      LEFT JOIN app_state p ON p.key >= 'tv:download-proof:v1:'||j.id||':'||j.execution_generation||':'||d.torrent_id||':'
+        AND p.key < 'tv:download-proof:v1:'||j.id||':'||j.execution_generation||':'||d.torrent_id||';'
       WHERE a.target_id=? AND d.torrent_id=? ORDER BY a.job_id,source_json LIMIT 32 OFFSET ?`);
     for (let offset = 0; ; offset += 32) {
       let count = 0;

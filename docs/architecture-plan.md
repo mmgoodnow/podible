@@ -43,6 +43,7 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 | 12-16 | Periodic metrics | One leased operation replaces per-minute jobs. transfer-metrics.test.ts covers legacy cancellation, revocation during I/O, restart and atomic retry. |
 | 8, 28 | Chapter contracts | Chapter readers share an evidence module. New receipts pin a JSON digest; old ones require matching intervals and counts. workspace-boundaries.test.ts checks static runtime cycles in src, not type-only edges. |
 | 13, 16, 27 | Movie publication | Version, source and publication intent commit together. movie-maintenance.test.ts reopens the database without a journal, rejects changed settings and missing content, then finishes without a second search, snatch or probe. |
+| 5, 8, 16-17 | TV evidence | New pre-publication TV file evidence is pinned to the job generation, acquisition and transfer. The offline converter recovered all 11 historical versions lacking source facts and 33 earlier receipts. Keep the journal reader until converted live rows are verified. |
 | 16-17 | Open | Acquisition, torrent registration, chapter analysis and other jobs still run on Reflow. The two execution pilots below are experiments, not migrated jobs. |
 
 ## Offline rehearsal

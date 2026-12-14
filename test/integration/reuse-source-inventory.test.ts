@@ -17,6 +17,7 @@ import { captureReuseRoot, verifyContentReuse } from "../../src/media/reuse-layo
 import type { TorrentClient } from "../../src/media/torrent-client";
 import type { TvCatalogEntry } from "../../src/tv/types";
 import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
+import { rehearseSources } from "../../scripts/rehearse-tv-sources";
 
 async function fixture(options: { sealed?: boolean; published?: boolean; journal?: boolean; oldTorrents?: number; oldProofs?: number } = {}) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "reuse-source-inventory-")));
@@ -75,7 +76,7 @@ async function fixture(options: { sealed?: boolean; published?: boolean; journal
   const scope = { media: "tv" as const, targetId: requested.targetId };
   const command = crossSeedCommandSchema.parse({ operationId: randomUUID(), scope, releaseId: 1,
     policy: { minimumReuseRatio: 1, maximumExtraBytes: 0 } });
-  return { root, db, repo, contentRoot, downloadRoot, sourceRoot, source, plan, torrentId, metainfo, command, requested, scope,
+  return { root, db, repo, acquisition, contentRoot, downloadRoot, sourceRoot, source, plan, torrentId, metainfo, command, requested, scope,
     inventory: async () => completedCanonicalReuseSources({ repo, scope, root: await captureReuseRoot({ rootPath: contentRoot, markerName: ".podible-content.json" }),
       downloadRoot, sizes: payloads.map(bytes => bytes.length) }),
     close: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
@@ -93,6 +94,38 @@ test("complete canonical pack with only one published episode supplies all membe
     const proof = await verifyContentReuse(plan);
     expect(proof.status).toBe("ready"); expect(proof.summary.verifiedReuseBytes).toBe(15);
     expect(f.repo.crossSeed.files(f.scope, [4, 5, 6])).toHaveLength(1); // Inventory does not publish or adopt.
+  } finally { await f.close(); }
+});
+
+test("unpublished TV source proof belongs to one acquisition, transfer and execution generation", async () => {
+  const f = await fixture({ published: false });
+  try {
+    const { id, job_id: job } = f.acquisition;
+    const save = (source: typeof f.source) => f.repo.crossSeed.saveTvProof(id, job!, "tv:attempt:0", source);
+    expect(() => save({ ...f.source, location: { ...f.source.location, relativePath: "elsewhere" } })).toThrow("bound");
+    expect(() => f.repo.crossSeed.saveTvProof(id, job! + 1, "tv:attempt:0", f.source)).toThrow("bound");
+    save(f.source);
+    save(f.source);
+    expect(() => save({ ...f.source, title: "changed" })).toThrow("Conflicting");
+    expect(await f.inventory()).toHaveLength(3);
+    f.db.query("UPDATE jobs SET execution_generation=execution_generation+1 WHERE id=?").run(job);
+    expect([...f.repo.crossSeed.sourceProofs(f.scope, f.torrentId)].some(row => row.source_json)).toBe(false);
+  } finally { await f.close(); }
+});
+
+test("offline TV evidence migration works on closed copies and rejects another generation", async () => {
+  const f = await fixture({ published: false, journal: true });
+  const domain = path.join(f.root, "domain.backup"), history = path.join(f.root, "history.backup");
+  try {
+    f.db.query("VACUUM INTO ?").run(domain);
+    { using journal = new Database(f.repo.executionDatabasePath()); journal.query("VACUUM INTO ?").run(history); }
+    expect(rehearseSources(domain, history)).toEqual({ versions: 0, evidence: 1, incomplete: 0, withoutReceipts: 0 });
+    {
+      using db = new Database(domain);
+      expect(db.query("SELECT 1 FROM app_state WHERE key GLOB 'tv:download-proof:*'").get()).toBeNull();
+      db.exec("UPDATE jobs SET execution_generation=10");
+    }
+    expect(() => rehearseSources(domain, history)).toThrow("Wrong owner");
   } finally { await f.close(); }
 });
 

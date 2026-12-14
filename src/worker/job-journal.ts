@@ -35,7 +35,7 @@ export function legacyAdmissions(db: Database) {
 export type EvidenceJournal = Pick<SQLiteStorage, "getRun" | "getStepResults">;
 
 const executionIdentity = z.object({ jobId: z.number().int().positive(), generation: z.number().int().nonnegative().default(0) });
-function ownsEvidence(run: { workflow: string; input: unknown } | null, jobId: number, generation: number | null, media: string) {
+export function ownsEvidence(run: { workflow: string; input: unknown } | null, jobId: number, generation: number | null, media: string) {
   if (!run || run.workflow !== `media-${media}_acquire-v1`) return false;
   const identity = executionIdentity.safeParse(run.input);
   return identity.success && identity.data.jobId === jobId && identity.data.generation === generation;

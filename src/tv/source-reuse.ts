@@ -42,6 +42,12 @@ async function legacyVersionSource(repo: BooksRepo, row: VersionSource, journal:
   const steps = await completedTvReceipts(journal, link.run_id, acquisition.job_id, generation);
   if (!steps || repo.getJobExecution(acquisition.job_id)?.run_id !== link.run_id ||
     repo.jobExecutionGeneration(acquisition.job_id) !== generation) return null;
+  return recoverVersionSource(version, downloads, steps);
+}
+
+export function recoverVersionSource<V extends { id: number; facts: unknown }>(
+  version: V, downloads: VersionSource["downloads"], steps: Array<{ name: string; output: unknown }>,
+) {
   const versions = steps.filter((step) => /^tv:attempt:\d+:version$/.test(step.name) && step.output === version.id);
   if (versions.length !== 1) return null;
   const prefix = versions[0]!.name.slice(0, -":version".length);
@@ -105,6 +111,11 @@ export async function reusableTvSources(repo: BooksRepo, targetId: number, acqui
       const facts = z.object({ source: tvSourceSchema }).safeParse(version.facts);
       let source = facts.success ? facts.data.source : null;
       if (!source && labels.safeParse(version.facts).success && acquisition.job_id !== null) {
+        const generation = repo.jobExecutionGeneration(acquisition.job_id);
+        const archived = repo.getJsonState(tvVersionProofKey(version.id, acquisition.job_id, generation));
+        if (archived) source = tvSourceSchema.parse(archived);
+      }
+      if (!source && labels.safeParse(version.facts).success && acquisition.job_id !== null) {
         try {
           if (repo.executionDatabasePath() === ":memory:") continue;
           journal ??= openEvidenceJournal(repo.executionDatabasePath());
@@ -133,6 +144,10 @@ export async function reusableTvSources(repo: BooksRepo, targetId: number, acqui
     else useful.push({ source, skipFileIndexes });
   }
   return { sources: useful, consumed };
+}
+
+export function tvVersionProofKey(versionId: number, jobId: number, generation: number | null) {
+  return `tv:version-proof:v1:${versionId}:${jobId}:${generation}`;
 }
 
 export function completeTvSource(source: TvSource, observation: TorrentSnapshot) {

@@ -30,3 +30,7 @@ The closed pair passed `scripts/rehearse-architecture.ts` in a network-disabled 
 Run `bun scripts/rehearse-handoff.ts APP_BACKUP EXECUTION_BACKUP` alongside the integrity and rollback rehearsal in [the plan](architecture-plan.md). The isolated conversion of the sleeping backfill validated the request, generation, saved inventory and per-provider progress against the completed round. 75 of 141 scanned, 1,570 queued, 141,610 skipped, 66 waiting provider checks. The clock test refused an early claim, reopened SQLite, admitted exactly one owner for round 110 at 2026-12-14 03:13:51.001 UTC and rejected a competing claim. All 323,831 terminal jobs remained inert.
 
 This does not import terminal history into a new format, run a provider search, or grant permission to start a second writer. Reject any other active workload until it has a tested converter or has drained. Recheck on the final frozen pair; never reuse these IDs or counts as migration inputs.
+
+## TV source history
+
+Run `bun scripts/rehearse-tv-sources.ts APP_BACKUP EXECUTION_BACKUP` on closed backups. It writes only to a disposable app copy. Of 184 versions, 173 already carried a source. All 11 remaining versions had a single provable download attempt. Of the 31 other acquisitions linked to downloads but lacking a version, 15 had 33 completed source receipts. The other 16 had none; no proof was synthesized. The copy could read the converted evidence after closing the journal. This checks records, not the presence of files on disk. Live migration still requires the same checks on a frozen pair.
