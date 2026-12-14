@@ -29,7 +29,13 @@ The closed pair passed `scripts/rehearse-architecture.ts` in a network-disabled 
 
 Run `bun scripts/rehearse-handoff.ts APP_BACKUP EXECUTION_BACKUP` alongside the integrity and rollback rehearsal in [the plan](architecture-plan.md). The isolated conversion of the sleeping backfill validated the request, generation, saved inventory and per-provider progress against the completed round. 75 of 141 scanned, 1,570 queued, 141,610 skipped, 66 waiting provider checks. The clock test refused an early claim, reopened SQLite, admitted exactly one owner for round 110 at 2026-12-14 03:13:51.001 UTC and rejected a competing claim. All 323,831 terminal jobs remained inert.
 
-This does not import terminal history into a new format, run a provider search, or grant permission to start a second writer. Reject any other active workload until it has a tested converter or has drained. Recheck on the final frozen pair; never reuse these IDs or counts as migration inputs.
+The same rehearsal copied 323,831 terminal jobs into a separate table in the disposable application copy. All 323,831 matched through the detached reader: identity, execution generation, status, attempts, timestamps, error and reuse failure classification. The check uses 500-row primary-key pages and compares an ordered digest without printing individual outcomes. It does not copy the entire replay log, exercise the live Activity endpoint, run a provider search or grant permission to start a second writer. Reject any other active workload until it has a tested converter or has drained. Recheck on the final frozen pair; never reuse these IDs or counts as migration inputs.
+
+Run `bun scripts/rehearse-backfill.ts APP_BACKUP EXECUTION_BACKUP` for the stricter check with a simulated provider outage. On these same closed snapshots the converted worker reached 66 unavailable checks at the saved deadline and parked for round 111. No external service or old job status was requested. The completed, queued and skipped counts did not change. The simulation ran without network access. It does not exercise live credentials or prove performance under concurrent load.
+
+## First production observation
+
+Normal CD reached 54ab4da, schema 71. The leased collector wrote consecutive samples at 01:21:52, 01:23:03 and 01:24:04 UTC on December 14. No pending job commands, collection error or new per-minute Reflow jobs since startup. This checks the change of scheduling, not the seven-day outcome or the acquisition cutover. The disposable test databases have been removed; take a new matched backup before any switch.
 
 ## TV source history
 

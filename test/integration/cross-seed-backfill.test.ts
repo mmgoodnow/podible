@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { advanceBackfill } from "../../src/worker/backfill-operation";
+import { key, verifyWaitingBackfill } from "../../src/media/backfill-progress";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import type { WorkerContext } from "../../src/worker/context";
@@ -292,3 +294,44 @@ test("real Reflow restart preserves provider cooldown progress, isolates failure
     expect(healthyCalls).toBe(healthyBeforeRetry); expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(1);
   } finally { await runtime?.stop(); await f.close(); }
 }, 15_000);
+
+test.each(["success", "cancel", "cooldown", "lost lease"])("native provider handoff: %s", async scenario => {
+  const f = await fixture();
+  try {
+    f.book("audio"); f.book("ebook");
+    const requestId = randomUUID(), sources = async () => [source];
+    await expect(f.run(requestId, { sources, gateway: gateway(async (_, query, media) =>
+      media === "audio" ? { results: [], failures: [indexerFailure("offline",429,Date.now()-1)] }
+        : { results: [result(media)], failures: [] }) })).rejects.toThrow("Fixture suspended");
+    const { jobId } = crossSeedBackfillStatus(f.repo, { requestId });
+    const generation = f.repo.jobExecutionGeneration(jobId)!;
+    const input = { requestId, jobId, generation, v: 1 as const };
+    expect(verifyWaitingBackfill(name => f.repo.getJsonState(name),input)).toMatchObject({ scanned: 1, waiting: 1 });
+    const id = `backfill:${jobId}:${generation}`, ops = f.repo.operations;
+    ops.enqueue(id, "backfill", "handoff", input);
+    const claim = () => ops.claim("backfill", { id, concurrency: 1, leaseMs: 30_000 })!;
+    ops.advance(claim(), () => ({ to: "ready", stage: "providers", state: { v: 1, round: 1 } }));
+    const calls: string[] = [];
+    const deadline = Date.now() + 60_000;
+    const work = advanceBackfill(f.ctx, claim(), { sources, gateway: gateway(async (_, query, media) => {
+      calls.push(media);
+      if (scenario === "cancel") cancelCrossSeedBackfill(f.repo, requestId);
+      if (scenario === "lost lease") ops.cancel(id);
+      if (scenario === "cooldown") return { results: [], failures: [indexerFailure("offline", 429, deadline)] };
+      return { results: [result(media, "new")], failures: [] };
+    }) });
+    if (scenario === "cancel" || scenario === "lost lease") await expect(work).rejects.toThrow("revoked");
+    else await work;
+    expect(calls).toEqual(["audio"]);
+    expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(scenario === "success" ? 2 : 1);
+    if (scenario === "success") {
+      expect(ops.get(id)?.status).toBe("done");
+      expect(f.repo.getJsonState(key(requestId))).toMatchObject({ status: "completed", scanned: 2, queued: 2 });
+    }
+    if (scenario === "cooldown") {
+      expect(ops.get(id)).toMatchObject({ status: "waiting", due_ms: deadline });
+      expect(JSON.parse(ops.get(id)!.state_json!)).toEqual({ v: 1, round: 2 });
+      expect(claim()).toBeNull();
+    }
+  } finally { await f.close(); }
+});
