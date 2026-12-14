@@ -12,7 +12,7 @@ import { createPodibleFetchHandler } from "../../src/http";
 import { BooksRepo } from "../../src/repo";
 import { hashSessionToken } from "../../src/auth";
 import { defaultSettings } from "../../src/settings";
-import { infoHashFromTorrentBytes } from "../../src/library/torrent";
+import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { runWorker } from "../../src/worker";
 import { createJobExecutionRuntime, EXECUTION_JOB_TYPES } from "../../src/worker/execution";
 import { startMockRtorrent } from "../mocks/rtorrent";

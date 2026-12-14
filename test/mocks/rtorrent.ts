@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 
-import { normalizeInfoHash } from "../../src/library/torrent";
-import { infoHashFromTorrentBytes } from "../../src/library/torrent";
+import { normalizeInfoHash } from "../../src/media/torrent";
+import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 
 type DownloadConfig = {
   name: string;

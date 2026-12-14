@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { readTorrentAnnounces, rewriteTorrentAnnounces } from "../library/torrent";
+import { readTorrentAnnounces, rewriteTorrentAnnounces } from "./torrent";
 import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
 import type { TransmissionRpc } from "./transmission-client";
 import type { AppSettings } from "../app-types";

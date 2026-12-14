@@ -8,7 +8,7 @@ import { selectManualImportPaths, selectSearchCandidates } from "../../src/libra
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings, parseSettings } from "../../src/settings";
-import { torrentCacheKeyFor } from "../../src/library/torrent-cache";
+import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import type { TorznabResult } from "../../src/library/torznab";
 
 function makeMultiFileTorrentBytes(rootName: string, files: Array<{ path: string[]; length: number }>): Uint8Array {

@@ -9,7 +9,7 @@ import { runMigrations } from "../../src/db";
 import { PENDING_AUDIO_EDITION_SCORE, type AudioEdition } from "../../src/library/audio-editions";
 import { streamAudioManifestation } from "../../src/library/media";
 import { bookManualSelectionKey } from "../../src/library/quality-state";
-import { infoHashFromTorrentBytes } from "../../src/library/torrent";
+import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { DOWNLOAD_STALL_MS } from "../../src/media/download-lifecycle";
 import { BooksRepo } from "../../src/repo";
 import { appRouter } from "../../src/trpc";

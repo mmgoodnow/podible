@@ -3,8 +3,8 @@ import { Database } from "bun:sqlite";
 import bencode from "bencode";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { getOrFetchCachedTorrentBytes, torrentCacheKeyFor } from "../../src/library/torrent-cache";
-import { infoHashFromTorrentBytes } from "../../src/library/torrent";
+import { getOrFetchCachedTorrentBytes, torrentCacheKeyFor } from "../../src/media/torrent-cache";
+import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { cachedReleaseMetainfo, MetainfoHttpError } from "../../src/media/offers";
 import { indexerTrafficPrometheus } from "../../src/media/indexer-traffic";
 
@@ -167,4 +167,33 @@ test("metadata, tracker identity and telemetry commit atomically and fail closed
   })).toThrow("rollback");
   expect(repo.registrationCache.get(input.key)).toBeNull();
   expect(db.query("SELECT count(*) n FROM app_state").get()).toEqual(original);
+}));
+
+test("book inspection and reuse share one validated manifest when neither listing pins a hash", async () => fixture(async (repo, calls) => {
+  const offer = { ...identity, key: "fixture", title: "Fixture", sizeBytes: 10, seeders: 1,
+    infoHash: null, attributes: { guid: identity.providerGuid } };
+  const [book, reuse] = await Promise.all([
+    getOrFetchCachedTorrentBytes(repo, identity, { purpose: "inspection" }),
+    cachedReleaseMetainfo(repo, offer, "reuse"),
+  ]);
+  expect(calls).toHaveLength(1);
+  expect(book.bytes).toEqual(reuse);
+  expect(book.metadata.files).toEqual([{ path: "current.mp3", size: 10 }]);
+}));
+
+test("a mutable listing cannot relax a concurrent reuse identity check", async () => fixture(async (repo) => {
+  const infoHash = "a".repeat(40);
+  const offer = { ...identity, key: "fixture", title: "Fixture", sizeBytes: 10, seeders: 1,
+    infoHash, attributes: { guid: identity.providerGuid } };
+  const book = getOrFetchCachedTorrentBytes(repo, { ...identity, infoHash });
+  await expect(cachedReleaseMetainfo(repo, offer, "reuse")).rejects.toThrow("advertised identity");
+  expect((await book).metadata.infoHash).not.toBe(infoHash);
+  await expect(cachedReleaseMetainfo(repo, offer, "acquisition")).rejects.toThrow("advertised identity");
+}));
+
+test("book inspection rejects unsafe paths before caching or returning a manifest", async () => fixture(async (repo) => {
+  await expect(getOrFetchCachedTorrentBytes(repo, identity, {
+    purpose: "inspection", fetchBytes: async () => torrent("../outside.mp3"),
+  })).rejects.toThrow("Unsafe metainfo path");
+  expect(repo.registrationCache.get(torrentCacheKeyFor(identity))).toBeNull();
 }));

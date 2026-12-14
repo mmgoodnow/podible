@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { AppSettings } from "../app-types";
-import { normalizeInfoHash } from "../library/torrent";
+import { normalizeInfoHash } from "./torrent";
 import { RtorrentClient } from "../rtorrent";
 import { inspectMetainfo } from "./metainfo";
 import type {

@@ -19,7 +19,7 @@ import {
   readTransmissionIdentity,
 } from "../../src/media/managed-transmission";
 import { TransmissionRpc } from "../../src/media/transmission-client";
-import { infoHashFromTorrentBytes, rewriteTorrentAnnounces } from "../../src/library/torrent";
+import { infoHashFromTorrentBytes, rewriteTorrentAnnounces } from "../../src/media/torrent";
 const root = await fs.mkdtemp("/tmp/transmission-acceptance-");
 const directory = path.join(root, "engine");
 const identity = prepareTransmission(directory);

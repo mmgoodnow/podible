@@ -12,7 +12,7 @@ import { Usage } from "@openai/agents-core";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
-import { infoHashFromTorrentBytes } from "../../src/library/torrent";
+import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { pollMsForMedia, runWorker, selectDownloadPollMs } from "../../src/worker";
 import { processAcquireJob } from "../../src/worker/acquire";
 import { processDownloadJob } from "../../src/worker/downloads";

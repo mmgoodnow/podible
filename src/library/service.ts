@@ -3,8 +3,8 @@ import { bookFormats } from "@podible/engine/item";
 import { BooksRepo } from "../repo";
 import { ensureBookTorrentAdded } from "../media/book-torrents";
 import type { TorrentClient } from "../media/torrent-client";
-import { getOrFetchCachedTorrentBytes } from "./torrent-cache";
-import { infoHashFromTorrentBytes, normalizeInfoHash } from "./torrent";
+import { getOrFetchCachedTorrentBytes } from "../media/torrent-cache";
+import { normalizeInfoHash } from "../media/torrent";
 import { searchTorznabBatch } from "./torznab";
 import { bookIndexerSources } from "./indexer-discovery";
 import { IndexerError, IndexerSearchError } from "../media/indexer-errors";
@@ -319,7 +319,7 @@ export async function runSnatch(
   const existingByClaimedHash = explicitHash ? repo.findReleaseByInfoHash(explicitHash) : null;
 
   snatchLog(`[snatch] fetch_torrent start`);
-  const { bytes: torrentBytes, cacheHit } = await getOrFetchCachedTorrentBytes(
+  const { bytes: torrentBytes, cacheHit, metadata } = await getOrFetchCachedTorrentBytes(
     repo,
     {
       provider: request.provider,
@@ -334,7 +334,7 @@ export async function runSnatch(
     }
   );
   snatchLog(`[snatch] fetch_torrent ok bytes=${torrentBytes.byteLength} cache_hit=${cacheHit}`);
-  const derivedHash = infoHashFromTorrentBytes(torrentBytes);
+  const derivedHash = metadata.infoHash;
   snatchLog(`[snatch] derived_hash=${derivedHash}`);
 
   if (runtime.audioEditionRequestId !== undefined) {

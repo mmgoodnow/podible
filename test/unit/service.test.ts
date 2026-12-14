@@ -10,8 +10,8 @@ import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { runSearch, runSnatch, runSnatchGroup } from "../../src/library/service";
-import { torrentCacheKeyFor } from "../../src/library/torrent-cache";
-import { infoHashFromTorrentBytes } from "../../src/library/torrent";
+import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
+import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 
 describe("search ranking", () => {
   test("penalizes box-set style matches", async () => {

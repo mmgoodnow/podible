@@ -1,11 +1,11 @@
 import { test, expect } from "bun:test";
 import { Database } from "bun:sqlite";
 import bencode from "bencode";
-import { infoHashFromTorrentBytes, readTorrentAnnounces } from "../../src/library/torrent";
+import { infoHashFromTorrentBytes, readTorrentAnnounces } from "../../src/media/torrent";
 import { rotateTrackerAnnounces } from "../../src/media/tracker-rotation";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { getOrFetchCachedTorrentBytes } from "../../src/library/torrent-cache";
+import { getOrFetchCachedTorrentBytes } from "../../src/media/torrent-cache";
 
 const old = "https://old.invalid/key/announce";
 const primary = "https://new.invalid/new-key/announce";
@@ -102,8 +102,9 @@ test("real fetches trigger durable reconciliation only after independent confirm
   using db = new Database(":memory:");
   runMigrations(db);
   const provider = "automatic";
-  const oldBytes = bencode.encode({ announce: old, info: { name: "first" } });
-  const sample = (name: string) => bencode.encode({ announce: primary, "announce-list": newTiers, info: { name } });
+  const info = (name: string) => ({ name, length: 1, "piece length": 16384, pieces: Buffer.alloc(20) });
+  const oldBytes = bencode.encode({ announce: old, info: info("first") });
+  const sample = (name: string) => bencode.encode({ announce: primary, "announce-list": newTiers, info: info(name) });
   const hash = infoHashFromTorrentBytes(oldBytes);
   const download = async (key: string, bytes: Uint8Array) => {
     const repo = new BooksRepo(db);

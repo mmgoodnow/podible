@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { infoHashFromTorrentBytes, rewriteTorrentAnnounces } from "../library/torrent";
+import { infoHashFromTorrentBytes, rewriteTorrentAnnounces } from "./torrent";
 import { rotateTrackerAnnounces, TrackerRotationError, usableAnnounces } from "./tracker-rotation";
 
 const prefix = "tracker-announces:v1:";

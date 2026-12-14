@@ -15,7 +15,7 @@ import { selectWithIndexerRecovery } from "./indexer-search";
 import { z } from "zod";
 import type { TorznabResult } from "../library/torznab";
 import { audioEditionLabels, audioEditionSchema, markAudioEditionNoMatch, requireAudioEditionRequest, type AudioEdition } from "../library/audio-editions";
-import { normalizeInfoHash } from "../library/torrent";
+import { normalizeInfoHash } from "../media/torrent";
 
 export type AcquirePayload = {
   bookId?: number;

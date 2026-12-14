@@ -1,7 +1,7 @@
 import bencode from "bencode";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { infoHashFromTorrentBytes } from "../library/torrent";
+import { infoHashFromTorrentBytes } from "./torrent";
 
 // Model-facing tool errors must not expose exceptions from credential-bearing requests.
 export const METAINFO_INSPECTION_FAILED = "Could not inspect this release's torrent file.";
@@ -29,7 +29,7 @@ const infoSchema = z
   })
   .passthrough();
 
-export function inspectMetainfo(bytes: Uint8Array) {
+export function inspectMetainfo(bytes: Uint8Array, advertisedHash?: string | null) {
   if (bytes.length > 8 * 1024 * 1024) throw new Error("Metainfo exceeds 8 MiB");
   const raw = z
     .object({ info: z.record(z.string(), z.unknown()) })
@@ -51,6 +51,8 @@ export function inspectMetainfo(bytes: Uint8Array) {
     createHash("sha1").update(bencode.encode(raw.info)).digest("hex") !== hash
   )
     throw new Error("Noncanonical or ambiguous metainfo dictionary");
+  if (advertisedHash && hash !== advertisedHash.toLowerCase())
+    throw new Error("Indexer metainfo hash does not match its advertised identity");
   const name = component(info.name);
   if (info["name.utf-8"] instanceof Uint8Array) component(info["name.utf-8"]);
   const files = info.files?.map((file) => {

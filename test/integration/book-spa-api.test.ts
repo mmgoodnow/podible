@@ -4,7 +4,7 @@ import { appRouter } from "../../src/trpc";
 import { hashSessionToken } from "../../src/auth";
 import { createBookSpaData } from "../fixtures/book-spa-data";
 import { FakeBookTorrentClient, bookTorrentMetainfo } from "../mocks/book-torrent";
-import { infoHashFromTorrentBytes } from "../../src/library/torrent";
+import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { startMockTorznab } from "../mocks/torznab";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";

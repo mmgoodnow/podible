@@ -4,7 +4,7 @@ import { ReleaseIndexerError, fetchAutobrrTorrentBytes, fetchTorrentBytes } from
 export { MetainfoHttpError, ReleaseIndexerError } from "./metainfo-client";
 import { inspectMetainfo } from "./metainfo";
 import type { BooksRepo } from "../repo";
-import { getOrFetchCachedTorrentBytes, torrentCacheKeyFor } from "../library/torrent-cache";
+import { getOrFetchCachedTorrentBytes, torrentCacheKeyFor } from "./torrent-cache";
 import { AUTOBRR_ID_PREFIX } from "./autobrr";
 import type { TrafficPurpose } from "./indexer-traffic";
 import { releaseOfferFromResult, type ReleaseOffer } from "./release-offer";
@@ -43,18 +43,10 @@ export function videoSearchResult(
   };
 }
 
-function validateMetainfo(bytes: Uint8Array, advertisedHash: string | null) {
-  const inspected = inspectMetainfo(bytes);
-  if (advertisedHash && inspected.infoHash !== advertisedHash.toLowerCase())
-    throw new Error(
-      "Indexer metainfo hash does not match its advertised identity",
-    );
-}
-
 export async function fetchReleaseMetainfo(offer: ReleaseOffer): Promise<Uint8Array> {
   const bytes = await (offerGuid(offer)?.startsWith(AUTOBRR_ID_PREFIX)
     ? fetchAutobrrTorrentBytes : fetchTorrentBytes)(offer.url);
-  validateMetainfo(bytes, offer.infoHash);
+  inspectMetainfo(bytes, offer.infoHash);
   return bytes;
 }
 
@@ -81,6 +73,6 @@ export async function cachedReleaseMetainfo(repo: BooksRepo, offer: ReleaseOffer
   const providerGuid = offerGuid(offer);
   return (await getOrFetchCachedTorrentBytes(repo, { provider: offer.provider, providerGuid, url: offer.url, infoHash: offer.infoHash }, {
     purpose,
-    validate: bytes => validateMetainfo(bytes, offer.infoHash),
+    requireAdvertisedHash: true,
   })).bytes;
 }

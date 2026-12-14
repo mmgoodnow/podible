@@ -15,7 +15,7 @@ import { assessBookUpgrade } from "../../src/library/quality-agent";
 import { currentBookQualityBaseline, stageBookUpgrade, finalizeBookUpgrade, bookManualSelectionKey, bookUpgradeKey } from "../../src/library/quality-state";
 import { selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset } from "../../src/library/asset-selection";
 import { inspectMetainfo } from "../../src/media/metainfo";
-import { torrentCacheKeyFor } from "../../src/library/torrent-cache";
+import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { feedIdentity } from "../../src/media/release-inbox";
 import { processAcquireJob } from "../../src/worker/acquire";
 import { processDownloadJob } from "../../src/worker/downloads";

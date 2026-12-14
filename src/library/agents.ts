@@ -10,9 +10,9 @@ import type { BooksRepo } from "../repo";
 import { rankSearchResults } from "./service";
 import { inferLanguageFromReleaseTitles, normalizeLanguageCode } from "@podible/policy/language";
 import type { TorznabResult } from "./torznab";
-import { getOrFetchCachedTorrentBytes, inspectTorrentFiles } from "./torrent-cache";
-import { normalizeInfoHash } from "./torrent";
-import { METAINFO_INSPECTION_FAILED } from "../media/metainfo";
+import { getOrFetchCachedTorrentBytes } from "../media/torrent-cache";
+import { normalizeInfoHash } from "../media/torrent";
+import { type inspectMetainfo, METAINFO_INSPECTION_FAILED } from "../media/metainfo";
 import type { AppSettings, MediaType, ReleaseRow } from "../app-types";
 import type { AudioEdition } from "./audio-editions";
 import { modelEvidencePage, modelEvidenceText, tryAcquisitionDecision, type BookDecisionOptions, type DecisionsTransport } from "./decisions";
@@ -546,7 +546,7 @@ function createSearchAgent(
   audioEdition?: AudioEdition,
 ): Agent {
   let inspections = 0;
-  const manifests = new Map<number, { files: ReturnType<typeof inspectTorrentFiles>; cacheHit: boolean }>();
+  const manifests = new Map<number, { files: ReturnType<typeof inspectMetainfo>["files"]; cacheHit: boolean }>();
   const inspectTool = tool({
     name: "inspect",
     description:
@@ -571,10 +571,10 @@ function createSearchAgent(
       try {
         if (!manifests.has(index)) {
           if (++inspections > 5) return JSON.stringify({ ok: false, error: "Torrent inspection budget exhausted" });
-          const { bytes, cacheHit } = await getOrFetchCachedTorrentBytes(repo, {
+          const { metadata, cacheHit } = await getOrFetchCachedTorrentBytes(repo, {
             provider: candidate.provider, providerGuid: candidate.guid ?? null, url: candidate.url, infoHash: candidate.infoHash ?? null,
           }, { purpose: "inspection" });
-          manifests.set(index, { files: inspectTorrentFiles(bytes), cacheHit });
+          manifests.set(index, { files: metadata.files, cacheHit });
         }
         const manifest = manifests.get(index)!;
         const page = modelEvidencePage(manifest.files, offset, limit, file => ({

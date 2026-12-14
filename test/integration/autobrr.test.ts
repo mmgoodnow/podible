@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { runMigrations } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
-import { fetchAutobrrTorrentBytes } from "../../src/library/torrent-cache";
+import { fetchAutobrrTorrentBytes } from "../../src/media/metainfo-client";
 import { parseAutobrrRelease, readAutobrrConfig, reconcileAutobrrWebhook, refreshAutobrrDownloadOrigins } from "../../src/media/autobrr";
 import { BooksRepo } from "../../src/repo";
 

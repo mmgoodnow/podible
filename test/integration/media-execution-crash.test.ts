@@ -6,7 +6,7 @@ import { expect, test } from "bun:test";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
-import { infoHashFromTorrentBytes } from "../../src/library/torrent";
+import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { FakeBookTorrentClient, bookTorrentMetainfo, startBookTorrentFixture } from "../mocks/book-torrent";
 import { startMockTorznab } from "../mocks/torznab";
 

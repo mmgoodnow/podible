@@ -8,7 +8,7 @@ import { createTRPCClient, httpLink } from "@trpc/client";
 import type { AppRouter } from "../../src/trpc";
 import { FakeBookTorrentClient, bookTorrentMetainfo } from "../mocks/book-torrent";
 import { startMockTorznab } from "../mocks/torznab";
-import { infoHashFromTorrentBytes } from "../../src/library/torrent";
+import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import type { PlexJwk } from "../../src/app-types";
 
 const isolatedDataDir = await mkdtemp(path.join(os.tmpdir(), "podible-http-test-data-"));

@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { isExecutionInterruption } from "../runtime/execution-control";
 
 import type { MediaType, TorznabSource } from "../app-types";
-import { normalizeInfoHash } from "../library/torrent";
+import { normalizeInfoHash } from "./torrent";
 import { INDEXER_RETRY_MS, IndexerError, IndexerSearchError, indexerCooldown, indexerFailure, parseIndexerRetryAfter, type IndexerFailure } from "./indexer-errors";
 
 export type IndexerMedia = import("@podible/engine/item").LibraryFormat;
