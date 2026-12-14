@@ -1,6 +1,6 @@
 import type { TvInspectionStore } from "./inspection";
 import { restoreDownload } from "../worker/attach-download";
-import { acquire, receiveDownload, importVersion, type Evidence } from "@podible/engine/acquisition";
+import { acquire, registerRelease, receiveDownload, importVersion, type Evidence } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import { type WorkerContext } from "../worker/context";
 import { configuredTvServices, type TvServices } from "./runtime";
@@ -55,10 +55,8 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
   if (adding) {
     const plan = resumePlan(adding.attempt);
     if (!plan || adding.clientId !== services.client.id) throw new Error("TV registration changed");
-    const attached = await attach({ ...adding, kind: "new", plan });
-    if (attached === "done") return "done";
-    if (attached === "retry") throw new Error("Cannot reconcile pending TV registration");
-    if (await receiveDownload(stages, attached) === "done") return "done";
+    const result = await registerRelease({ ...stages, attach }, { ...adding, kind: "new" as const, plan }, "reconcile");
+    if (result === "done") return result;
     attempts.splice(0, attempts.indexOf(plan) + 1);
   }
   if (pending) {

@@ -1,92 +1,91 @@
-import { chooseRemoval, underPressure, type RemovalOption } from "@podible/engine/retention";
+import { relievePressure, type PressureGuard, type PressureSource } from "@podible/engine/retention";
 import { requesterCount } from "@podible/engine/demand";
 import { randomUUID } from "node:crypto";
 import { assertWorkerActive, durableStep, type WorkerContext } from "../worker/context";
 import { observeRecoveryMount } from "./recovery-filesystem";
 import { observeRetentionDisk } from "./retention-filesystem";
-import { movieRemoval, previewRetention, type RetentionAdapters } from "./retention-policy";
+import { movieRemoval, movieRetentionPage, retentionConfiguration, type RetentionAdapters } from "./retention-policy";
 import { TvRetentionService } from "./tv-retention";
-import type { TvRetentionAudit } from "./tv-retention-types";
 
-type Movie = { media: "movie"; targetId: number; revision: number };
-type Choice = RemovalOption & (Movie | { media: "tv"; audit: TvRetentionAudit });
-type Guard = (device: string) => Promise<boolean>;
+type RemoveMovie = (movie: { targetId: number; revision: number }, stillNeeded: PressureGuard) => Promise<void>;
 
 function cursor(value: unknown) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
-// Books participate in capacity admission but have no deletion adapter: a
-// reading position alone cannot prove consumption, ownership or seed safety.
-export async function runLibraryPressure(ctx: WorkerContext, movies: RetentionAdapters,
-  removeMovie: (movie: Movie, stillNeeded: Guard) => Promise<void>) {
-  const { repo, tvRetentionAdapters: tv = {} } = ctx;
-  const settings = repo.readSettings();
-  if (!settings) return;
-  const options: Choice[] = [];
-  const active = () => assertWorkerActive(ctx);
-  const unchanged = () => JSON.stringify(repo.readSettings()) === JSON.stringify(settings);
-  const pending = (device: string) => repo.retention.unfinishedOn(device) || repo.tvRetention.unfinishedOn(device);
-  const tvRoot = settings.tv.managedRoot;
-  const pressuredDevice = async (media: Choice["media"]) => {
-    active();
-    if (!unchanged()) return null;
-    if (media === "tv" && observeRecoveryMount(repo, tvRoot, "tv").state !== "verified") return null;
-    const observer = (media === "tv" ? tv : movies).observeDisk ?? observeRetentionDisk;
-    const disk = await observer(media === "tv" ? tvRoot : settings.movies.managedRoot);
-    active();
-    return disk.state === "known" && underPressure(disk.availableBytes, settings.retention.minimumFreeBytes)
-      ? disk.device : null;
-  };
-  const service = new TvRetentionService(repo, tv);
-  if (tvRoot && settings.tv.plexViewPath && settings.tv.plexSectionId && repo.tv.hasTargets()) {
-    const device = await pressuredDevice("tv");
-    if (device && !pending(device)) {
+function seasons(ctx: WorkerContext): PressureSource {
+  const { repo, tvRetentionAdapters: adapters = {} } = ctx;
+  const service = new TvRetentionService(repo, adapters);
+  return {
+    pending: device => repo.tvRetention.unfinishedOn(device),
+    async observe() {
+      const tv = repo.readSettings()?.tv;
+      if (!tv?.managedRoot || !tv.plexViewPath || !tv.plexSectionId || !repo.tv.hasTargets() ||
+          observeRecoveryMount(repo, tv.managedRoot, "tv").state !== "verified") return null;
+      return (adapters.observeDisk ?? observeRetentionDisk)(tv.managedRoot);
+    },
+    async audit(device) {
       const key = "tv-retention-pressure-cursor";
       const after = repo.getJsonState<{ targetId: number; seasonNumber: number }>(key);
       const page = repo.tvRetention.pressureCandidates(cursor(after?.targetId), cursor(after?.seasonNumber));
+      const plans = [];
       for (const scope of page.scopes) {
         if (repo.testRequests.get("tv", scope.targetId)) continue;
         const audit = await service.audit(scope);
-        active();
-        options.push({ media: "tv", audit, key: `tv:${scope.targetId}:${scope.seasonNumber}`, device,
-          eligible: audit.eligible, requests: requesterCount(repo.tv.episodeClaims(scope.targetId, audit.membership.episodeIds)),
-          reclaimableBytes: audit.planReclaimableBytes, history: audit.watch.episodes });
+        assertWorkerActive(ctx);
+        plans.push({
+          key: `tv:${scope.targetId}:${scope.seasonNumber}`, eligible: audit.eligible,
+          requests: requesterCount(repo.tv.episodeClaims(scope.targetId, audit.membership.episodeIds)),
+          reclaimableBytes: audit.planReclaimableBytes, history: audit.watch.episodes,
+          async commit(stillNeeded: PressureGuard) {
+            const operationId = await durableStep(ctx, "tv-pressure:operation", () => ctx.maintenance?.id("pressure") ?? randomUUID());
+            await durableStep(ctx, "tv-pressure:queue", async () => {
+              if (!await stillNeeded(device) || repo.tvRetention.eviction(operationId)) return null;
+              return service.evict({ ...scope, expectedRevision: audit.revision, operationId,
+                reason: "Free disk space by removing a watched season" }, stillNeeded);
+            });
+          },
+        });
       }
       repo.setJsonState(key, page.hasMore ? page.scopes.at(-1)! : null);
-    }
-  }
-  if (settings.movies.managedRoot && settings.movies.plexViewPath && repo.movies.hasTargets()) {
-    const key = "retention-pressure-cursor";
-    const preview = await previewRetention(repo, movies, { afterTargetId: cursor(repo.getJsonState(key)) });
-    active();
-    const device = preview.disk.device;
-    if (device && preview.pressure && !pending(device)) {
-      for (const row of preview.candidates) {
-        if (row.expectedRevision === null || repo.testRequests.get("movie", row.targetId)) continue;
-        options.push({ ...movieRemoval(repo, device, row), revision: row.expectedRevision });
-      }
-      if (preview.nextAfterTargetId !== null) repo.setJsonState(key, preview.nextAfterTargetId);
-    }
-  }
+      return plans;
+    },
+  };
+}
 
-  // One plan per device. Queued work is not free space: require completion
-  // and a new observation before spending that budget again.
-  for (const device of new Set(options.map(option => option.device))) {
-    const chosen = chooseRemoval(device, options);
-    if (!chosen) continue;
-    const stillNeeded: Guard = async actual =>
-      actual === device && await pressuredDevice(chosen.media) === device && unchanged() && !pending(device);
-    if (!await stillNeeded(device)) continue;
-    if (chosen.media === "movie") {
-      await removeMovie(chosen, stillNeeded);
-    } else {
-      const operationId = await durableStep(ctx, "tv-pressure:operation", () => ctx.maintenance?.id("pressure") ?? randomUUID());
-      await durableStep(ctx, "tv-pressure:queue", async () => {
-        if (!await stillNeeded(device) || repo.tvRetention.eviction(operationId)) return null;
-        return service.evict({ ...chosen.audit.season, expectedRevision: chosen.audit.revision, operationId,
-          reason: "Free disk space by removing a watched season" }, stillNeeded);
+function films(ctx: WorkerContext, adapters: RetentionAdapters, remove: RemoveMovie): PressureSource {
+  const { repo } = ctx;
+  return {
+    pending: device => repo.retention.unfinishedOn(device),
+    async observe() {
+      const movies = repo.readSettings()?.movies;
+      if (!movies?.managedRoot || !movies.plexViewPath || !repo.movies.hasTargets()) return null;
+      const { movies: { managedRoot } } = retentionConfiguration(repo);
+      return (adapters.observeDisk ?? observeRetentionDisk)(managedRoot);
+    },
+    async audit(device) {
+      const key = "retention-pressure-cursor";
+      const page = await movieRetentionPage(repo, adapters, device, { afterTargetId: cursor(repo.getJsonState(key)) });
+      assertWorkerActive(ctx);
+      if (page.nextAfterTargetId !== null) repo.setJsonState(key, page.nextAfterTargetId);
+      return page.candidates.flatMap(row => {
+        const revision = row.expectedRevision;
+        if (revision === null || repo.testRequests.get("movie", row.targetId)) return [];
+        return [{ ...movieRemoval(repo, device, row),
+          commit: (guard: PressureGuard) => remove({ targetId: row.targetId, revision }, guard) }];
       });
-    }
-  }
+    },
+  };
+}
+
+// Storage admission does not grant removal rights. Books lack a consumption
+// and seed-safety audit, so they deliberately supply no pressure source.
+export async function runLibraryPressure(ctx: WorkerContext, movies: RetentionAdapters, removeMovie: RemoveMovie) {
+  const settings = ctx.repo.readSettings();
+  if (!settings) return;
+  const snapshot = JSON.stringify(settings);
+  await relievePressure([seasons(ctx), films(ctx, movies, removeMovie)], settings.retention.minimumFreeBytes, () => {
+    assertWorkerActive(ctx);
+    return JSON.stringify(ctx.repo.readSettings()) === snapshot;
+  });
 }

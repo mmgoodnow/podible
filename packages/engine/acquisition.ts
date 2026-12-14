@@ -20,6 +20,8 @@ type Transfer<D, S, I, V> = {
   download(attachment: D): Outcome<S>;
 } & (Import<S, I, V> | { enqueueImport(source: S): Promise<"done"> });
 
+type Registration<R, D, S, I, V> = Scope & { attach(release: R): Outcome<D> } & Transfer<D, S, I, V>;
+
 export type Alternatives<A> = {
   insert(...attempts: A[]): void;
   replace(...attempts: A[]): void;
@@ -32,7 +34,7 @@ export type MediaAdapter<A, R, D, S, I, V> = Scope & {
 } & (
   // A multipart request can submit several independent, durable child jobs.
   { enqueueDownloads(release: R): Outcome<"queued"> } |
-  ({ attach(release: R): Outcome<D> } & Transfer<D, S, I, V>)
+  Registration<R, D, S, I, V>
 );
 
 function checkScope(scope: Scope) {
@@ -68,6 +70,20 @@ export async function receiveDownload<D, S, I, V>(adapter: Scope & Transfer<D, S
   return importVersion(adapter, source);
 }
 
+// An interrupted add may already exist at the client. A refusal to attach
+// cannot authorize a second add until the first has been reconciled.
+export async function registerRelease<R, D, S, I, V>(adapter: Registration<R, D, S, I, V>, release: R,
+  mode: "new" | "reconcile"): Promise<"retry" | "done"> {
+  checkScope(adapter);
+  const attachment = await adapter.attach(release);
+  if (attachment === "done") return "done";
+  if (attachment === "retry") {
+    if (mode === "reconcile") throw new Error("Cannot reconcile pending registration");
+    return "retry";
+  }
+  return receiveDownload(adapter, attachment);
+}
+
 export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S, I, V>): Promise<"done"> {
   checkScope(adapter);
   const queue = [...adapter.attempts];
@@ -80,17 +96,14 @@ export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S
     });
     if (release === "done") return "done";
     if (release === "retry") continue;
-    adapter.assertActive();
     if ("enqueueDownloads" in adapter) {
+      adapter.assertActive();
       const outcome = await adapter.enqueueDownloads(release);
       if (outcome === "done") return "done";
       if (outcome === "queued") queued = true;
       continue;
     }
-    const attachment = await adapter.attach(release);
-    if (attachment === "done") return "done";
-    if (attachment === "retry") continue;
-    if (await receiveDownload(adapter, attachment) === "done") return "done";
+    if (await registerRelease(adapter, release, "new") === "done") return "done";
   }
   adapter.assertActive();
   return queued ? "done" : adapter.exhausted();

@@ -1,5 +1,5 @@
 import { restoreDownload } from "../worker/attach-download";
-import { acquire, receiveDownload, type Evidence } from "@podible/engine/acquisition";
+import { acquire, registerRelease, receiveDownload, type Evidence } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import { durableStep, type WorkerContext } from "../worker/context";
 import type { MovieServices } from "./operations";
@@ -34,9 +34,8 @@ export async function acquireMovie(
     if (adding.jobId !== job.id || adding.acquisitionId !== acquisition.id || adding.targetId !== target.id ||
         adding.clientId !== services.client.id || adding.configuration !== configuration || adding.revision !== target.revision)
       throw new Error("Movie registration no longer matches its request");
-    const attached = await attach({ ...adding, prefix: `movie:attempt:${adding.attempt}` });
-    if (attached === "retry") throw new Error("Cannot reconcile pending movie registration");
-    if (await receiveDownload(stages, attached) === "done") return "done";
+    const result = await registerRelease({ ...stages, attach }, { ...adding, prefix: `movie:attempt:${adding.attempt}` }, "reconcile");
+    if (result === "done") return result;
     excluded.add(adding.offer.key);
   }
   const pending = initial.transfer;

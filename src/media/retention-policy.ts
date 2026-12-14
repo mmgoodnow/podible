@@ -75,14 +75,19 @@ export async function previewRetention(repo: BooksRepo, adapters: RetentionAdapt
   const disk = await (adapters.observeDisk ?? observeRetentionDisk)(configuration.movies.managedRoot);
   const pressure = underPressure(disk.state === "known" ? disk.availableBytes : null, configuration.policy.minimumFreeBytes);
   if (input.targetId === undefined && pressure !== true) return { mode: "pressure-preview", disk, pressure, candidates: [], nextAfterTargetId: null };
+  return { mode: "pressure-preview", disk, pressure, ...await movieRetentionPage(repo, adapters, disk.device ?? "", input) };
+}
+
+export async function movieRetentionPage(repo: BooksRepo, adapters: RetentionAdapters, device: string,
+  input: { targetId?: number; afterTargetId?: number; limit?: number }) {
   const limit = Math.max(1, Math.min(100, input.limit ?? 20));
   const all = repo.movies.targets().filter((target) => target.active_version_id !== null).sort((a, b) => a.id - b.id);
   const after = all.filter((target) => target.id > (input.afterTargetId ?? 0));
   const targets = input.targetId === undefined ? (after.length ? after : all).slice(0, limit) : all.filter((target) => target.id === input.targetId);
   const candidates: RetentionCandidate[] = [];
   for (const target of targets) candidates.push((await inspectRetentionCandidate(repo, target.id, adapters)).candidate);
-  const ordered = rankForRemoval(candidates.map(row => movieRemoval(repo, disk.device ?? "", row)));
-  return { mode: "pressure-preview", disk, pressure, candidates: ordered.map(entry => entry.option.history[0]),
+  const ordered = rankForRemoval(candidates.map(row => movieRemoval(repo, device, row)));
+  return { candidates: ordered.map(entry => entry.option.history[0]),
     nextAfterTargetId: targets.at(-1)?.id ?? null };
 }
 

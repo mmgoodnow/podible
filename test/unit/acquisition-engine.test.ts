@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { acquire, importVersion, receiveDownload, type Alternatives } from "@podible/engine/acquisition";
+import { acquire, importVersion, receiveDownload, registerRelease, type Alternatives } from "@podible/engine/acquisition";
 import { acquisitionRoot, formatJobs, libraryFormats, type LibraryFormat } from "../../src/media/formats";
 import { isMediaJob } from "../../src/worker/media-adapters";
 
@@ -69,6 +69,14 @@ test("a lost request stops before claiming files, not a fallback to a different 
     async inspect(input) { active = false; return adapter.inspect(input); },
   })).rejects.toThrow("withdrawn");
   expect(events).toEqual(["select1", "attach1", "download1", "inspect1"]);
+});
+
+test("only a fresh registration may skip an unattached release", async () => {
+  const events: string[] = [];
+  const adapter = { ...example("movie", events), async attach() { return "retry" as const; } };
+  expect(await registerRelease(adapter, { id: 1 }, "new")).toBe("retry");
+  await expect(registerRelease(adapter, { id: 1 }, "reconcile")).rejects.toThrow("Cannot reconcile pending registration");
+  expect(events).toEqual([]);
 });
 
 test("publication failure propagates without selecting another release", async () => {

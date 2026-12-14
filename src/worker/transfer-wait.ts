@@ -19,6 +19,38 @@ export function transferAttachment(claim: Claim) {
   return subscription.parse(JSON.parse(claim.state_json ?? "null")).attachment;
 }
 
+type AcquisitionWaits = { transferWait: TransferWait; deferProvider(delay: number): never };
+
+// The adapter owns the evidence; the worker owns where to persist it and
+// how to carry the exact attachment through a sleeping transfer.
+export function withAcquisitionProgress<R, A, I>(ops: OperationStore, claim: Claim,
+  schemas: { registration: z.ZodType<R>; attachment: z.ZodType<A>; inspection: z.ZodType<I> },
+  run: (waits: AcquisitionWaits, progress: {
+    adding?: R; attachment?: A; resume?: I;
+    beforeAdd(value: R): void;
+    bind(value: A): void;
+    save(value: I): void;
+  }) => Promise<"done">) {
+  const saved = claim.state_json ? JSON.parse(claim.state_json) : null;
+  let attachment = claim.stage === "attached" ? schemas.attachment.parse(saved)
+    : claim.stage === stage ? schemas.attachment.parse(transferAttachment(claim)) : undefined;
+  return withAcquisitionWaits(ops, claim, waits => run(waits, {
+    adding: claim.stage === "adding" ? schemas.registration.parse(saved) : undefined,
+    get attachment() { return attachment; },
+    resume: claim.stage === "inspect" ? schemas.inspection.parse(saved) : undefined,
+    beforeAdd(value) {
+      ops.checkpoint(claim, z.json().parse(schemas.registration.parse(value)), "adding");
+    },
+    bind(value) {
+      attachment = schemas.attachment.parse(value);
+      ops.checkpoint(claim, z.json().parse(attachment), "attached");
+    },
+    save(value) {
+      ops.checkpoint(claim, z.json().parse(schemas.inspection.parse(value)), "inspect");
+    },
+  }), () => attachment === undefined ? undefined : z.json().parse(attachment));
+}
+
 // Entering a new transfer commits its subscription and yields a runnable
 // operation. The next claim is subscribed before the first client read.
 export async function withTransferWait<T>(ops: OperationStore, claim: Claim, run: (wait: TransferWait) => Promise<T>,
@@ -57,7 +89,7 @@ export async function withTransferWait<T>(ops: OperationStore, claim: Claim, run
 /** Provider outages are waits, not failed attempts. Release the same slot
  * used for transfer waits and preserve the provider's retry deadline. */
 export async function withAcquisitionWaits(ops: OperationStore, claim: Claim,
-  run: (waits: { transferWait: TransferWait; deferProvider(delay: number): never }) => Promise<"done">,
+  run: (waits: AcquisitionWaits) => Promise<"done">,
   attachment?: () => z.infer<ReturnType<typeof z.json>> | undefined) {
   const deferred = new Error("Provider deferred");
   try {

@@ -50,3 +50,42 @@ export function chooseRemoval<T extends RemovalOption>(device: string, options: 
   const first = rankForRemoval(options.filter(option => option.device === device))[0];
   return first?.rank ? first.option : undefined;
 }
+
+export type PressureGuard = (actualDevice: string) => Promise<boolean>;
+type AuditedRemoval = Omit<RemovalOption, "device"> & {
+  // Revalidate the evidence and call the guard with the actual file device
+  // immediately before committing the plan. Never credit estimated savings.
+  commit(stillNeeded: PressureGuard): Promise<void>;
+};
+
+export type PressureSource = {
+  pending(device: string): boolean;
+  observe(): Promise<{ state: "known" | "unknown"; device: string | null; availableBytes: number | null } | null>;
+  audit(device: string): Promise<AuditedRemoval[]>;
+};
+
+/** A source opts into removal only when it can audit and retire a complete
+ * set. All sources sharing a volume share one budget, including pending work. */
+export async function relievePressure(sources: readonly PressureSource[], reserve: number, current: () => boolean) {
+  if (!Number.isSafeInteger(reserve) || reserve <= 0) return;
+  const options: (AuditedRemoval & { device: string; source: PressureSource })[] = [];
+  async function pressuredDevice(source: PressureSource) {
+    if (!current()) return null;
+    const disk = await source.observe();
+    if (!current() || disk?.state !== "known" || !disk.device || !underPressure(disk.availableBytes, reserve)) return null;
+    const { device } = disk;
+    return sources.some(other => other.pending(device)) ? null : device;
+  }
+  for (const source of sources) {
+    const device = await pressuredDevice(source);
+    if (!device) continue;
+    for (const plan of await source.audit(device)) options.push({ ...plan, device, source });
+  }
+  for (const device of new Set(options.map(option => option.device))) {
+    const winner = chooseRemoval(device, options);
+    if (!winner) continue;
+    const stillNeeded: PressureGuard = async actual =>
+      actual === device && await pressuredDevice(winner.source) === device;
+    if (await stillNeeded(device)) await winner.commit(stillNeeded);
+  }
+}
