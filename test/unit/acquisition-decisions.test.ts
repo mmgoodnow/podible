@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { bestReusableVersion } from "../../src/movies/acquisition-publication";
+import { recoveryProbes } from "../../src/tv/acquisition-input";
+import { splitMissingEpisodes } from "../../src/tv/acquisition-search";
 import { Database } from "bun:sqlite";
 import { Usage, type ModelProvider, type ModelRequest } from "@openai/agents-core";
 import { agentUsagePrometheus, withAgentUsageAccounting } from "../../src/agent-usage";
@@ -219,4 +222,21 @@ test("a reviewed managed book import cannot fall through to deterministic publis
     expect(steps).toEqual(["import:source", "import:agent-first:inspect", "import:agent-first:select"]);
   }
   expect(repo.findAssetByImportKey(`import:${job.id}`)).toBeNull();
+});
+
+test("movie reuse requires proven eligibility and ranks tier before preference, then stable ID", () => {
+  const version = (id: number, tier: number, preferenceScore: number) => ({
+    id, quality: { eligibility: "eligible" as const, tier, preferenceScore, reasons: [], breakdown: [] },
+  });
+  const unverified = { id: 1, quality: { ...version(1, 5, 10).quality, eligibility: "needs-verification" as const } };
+  expect(bestReusableVersion([unverified])).toBeNull();
+  expect(bestReusableVersion([unverified, version(2, 1, 100), version(3, 2, 0), version(5, 2, 3), version(4, 2, 3)])).toBe(4);
+});
+
+test("stalled packs probe distinct boundaries and split only still missing requested episodes", () => {
+  expect(recoveryProbes([])).toEqual([]);
+  expect(recoveryProbes([1, 2])).toEqual([1, 2]);
+  expect(recoveryProbes([1, 2, 3, 4, 5])).toEqual([1, 5, 3]);
+  expect(splitMissingEpisodes([3, 4], new Set([1, 4]))).toEqual([]);
+  expect(splitMissingEpisodes([2, 3, 4, 5], new Set([1, 2, 4, 5]))).toEqual([[2, 4], [5]]);
 });

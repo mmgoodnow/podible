@@ -1,0 +1,225 @@
+import type { TvRegistration } from "./inspection";
+import { playableVideoMember } from "@podible/video/containers";
+import { recheckDownload, resumeDownload } from "../media/transfer-controls";
+import { attachDownload, pinRegistration } from "../worker/attach-download";
+import { type Evidence } from "@podible/engine/acquisition";
+import { matchesTorrent } from "../media/download-lifecycle";
+import { finishAttachedDownload } from "../worker/media-completion";
+import path from "node:path";
+import { durableStep } from "../worker/context";
+import { downloadDescriptor } from "../media/release-retrieval";
+import { assertVideoStorage } from "../media/video-storage";
+import { TvPromotionRejected } from "./publication";
+import type { ReleaseOffer } from "../media/offers";
+import { completeTvSource, tvSourceFiles, tvSourceSchema } from "./source-reuse";
+import { recoverMissingTorrentSource } from "../media/recovery-source";
+import { readCanonicalDownload } from "../media/canonical-download";
+import { verifySeasonPackPrefill, retainsSeasonPackPrefill, planSeasonPackPrefill } from "./season-pack-reuse";
+import { tvMetainfoBlockers } from "./metainfo";
+
+import type { TvRun } from "./acquisition-input";
+import type { search } from "./acquisition-search";
+type Attempt = ReturnType<typeof search>["attempts"][number];
+
+export function transfer(run: TvRun, packs: ReturnType<typeof search>) {
+  const { coverPack, observePack, canWaitForPack, waitForPack, stallDeadlineMs } = packs;
+  const {
+    ctx, services, inspections, acquisition, repo, target, entry, intake, promotion, settings,
+    roots, expected, pending, active, emit, promotionAllowed, promotionScope, promotionSelection,
+    stopPromotion, snapshot, episodes, retry, excludedHashes, stalledPacks, reject,
+  } = run;
+  const layout = { rootId: "tv", owner: "Podible TV", contentRoot: roots.contentRoot,
+    downloadRoot: path.join(settings.tv.managedRoot, "downloads") };
+  type Registering = TvRegistration & { kind: "new"; plan: Attempt };
+  const attach = async (release: Evidence<ReturnType<typeof search>["select"]> | Registering) => {
+    if (release.kind === "reuse") return release;
+    const { plan: { prefix, attempt }, offer } = release;
+    const { metainfo, metadata } = await downloadDescriptor(ctx, "tv", prefix, release, current => services.fetchMetainfo(current));
+    active();
+    if (metadata.size > (settings.tv.maximumReleaseBytes ?? Infinity)) {
+      reject(offer.key); emit(`${attempt}:oversize`, "replacing", "Release exceeds the configured size limit; selecting another release"); return "retry" as const;
+    }
+    if (excludedHashes.has(metadata.infoHash)) {
+      reject(offer.key); emit(`${attempt}:retained-source`, "replacing", "Torrent was rejected for these episodes; trying another release"); return "retry" as const;
+    }
+    // Old executions retain their checkpoint sequence; new work rejects unsupported packaging before any client side effect.
+    if (snapshot.metainfoAdmission && tvMetainfoBlockers(metadata).length) {
+      reject(offer.key, metadata.infoHash);
+      emit(`${attempt}:unsupported-packaging`, "replacing", "Release has no directly playable video; archive extraction is unsupported, trying another release");
+      return "retry" as const;
+    }
+    if (promotion) {
+      if (offer.infoHash && offer.infoHash.toLowerCase() !== metadata.infoHash) {
+        reject(offer.key); return "retry" as const;
+      }
+      const playable = metadata.files.filter(file => playableVideoMember(file.path));
+      const covered = "cache" in release || await durableStep(ctx, `${prefix}:promotion-coverage`, async () => {
+        const decider = services.decider(entry);
+        if (!decider.matchPack || !playable.length || playable.length > episodes.length) return false;
+        const ids = await decider.matchPack({ entry, episodes, title: offer.title, files: metadata.files });
+        return ids.length === episodes.length && new Set(ids).size === ids.length && episodes.every(ep => ids.includes(ep.id));
+      });
+      if (!covered) { reject(offer.key); return "retry" as const; }
+      if (!promotionScope()) return stopPromotion("TV season scope changed before download; existing episodes retained");
+    }
+    const assertPrefillActive = () => {
+      active();
+      if (!promotionAllowed()) throw new TvPromotionRejected("TV season promotion was disabled during pack preparation");
+    };
+    const registered = await attachDownload(ctx, {
+      prefix, attempt,
+      client: services.client, records: repo, layout,
+      acquisitionId: acquisition.id, offerKey: offer.key, metainfo, metadata, assertActive: active,
+      checkStorage: () => assertVideoStorage(ctx.repo, roots.contentRoot),
+      currentMetainfo: () => ctx.repo.trackerAnnounces.currentMetainfo(offer.provider, metainfo),
+      requireReuse: promotion ? {
+        eligible: () => Boolean(promotionScope()),
+        mayRejoin: id => repo.acquisitionDownloads(acquisition.id).some(download => download.id === id),
+        assertActive: assertPrefillActive,
+        async plan() {
+          const selection = promotionSelection();
+          if (!selection) return null;
+          return new Map(await planSeasonPackPrefill({ repo: ctx.repo, contentRoot: roots.contentRoot,
+            selection, metadata, active: assertPrefillActive }));
+        },
+      } : undefined,
+      beforeAdd(location) {
+        if (!inspections) return;
+        if (location.rootId !== "tv") throw new Error("Invalid TV registration root");
+        active();
+        pinRegistration(ctx.repo, release, location, metainfo, metadata.infoHash, cache => {
+          inspections.beforeAdd({ v: 1, revision: target.revision, configuration: expected, episodeIds: snapshot.episodeIds,
+            acquisitionId: acquisition.id, attempt, clientId: services.client.id, location: { ...location, rootId: "tv" },
+            offer, reason: release.reason, cache });
+        });
+      },
+      recordPick(ref, location, id) {
+        ctx.repo.releaseInbox.recordPick(offer.inboxId, "tv", target.id, acquisition.reason);
+        const proof = tvSourceSchema.safeParse({ ref, location, offerKey: offer.key, title: offer.title, provider: offer.provider, manifest: metadata });
+        if (proof.success) repo.recordPackEvidence(id, proof.data);
+        if (inspections) {
+          if (!proof.success) throw new Error("Invalid TV transfer evidence");
+          inspections.bind({ v: 1, revision: target.revision, configuration: expected, episodeIds: snapshot.episodeIds,
+            acquisitionId: acquisition.id, downloadId: id, source: proof.data, attempt,
+            shared: repo.hasOtherUnfinishedDownload(id, acquisition.id), reason: release.reason });
+        }
+      },
+    });
+    if ("promotionSkipped" in registered) {
+      reject(offer.key, metadata.infoHash);
+      emit(`${prefix}:prefill-unavailable`, "retained", "Could not safely prefill this season pack; existing episodes retained");
+      return "retry" as const;
+    }
+    if ("noSpace" in registered) {
+      retry.capacityProblem = registered.noSpace;
+      reject(offer.key); emit(`${attempt}:disk-space`, "replacing", registered.noSpace); return "retry" as const;
+    }
+    return { ...release, ...registered, metadata };
+  };
+
+  type Attached = Evidence<typeof attach>;
+  type Resumed = Omit<Extract<Attached, { kind: "new" }>, "offer"> & {
+    offer: Pick<ReleaseOffer, "key" | "title" | "provider">;
+  };
+  const download = async (attachment: Attached | Resumed) => {
+    const { plan: { attempt, prefix, skipFileIndexes } } = attachment;
+    let releaseEvidence: Pick<ReleaseOffer, "key" | "title" | "provider">;
+    let prepared: Awaited<ReturnType<typeof tvSourceFiles>>;
+    if (attachment.kind === "reuse") {
+      const { reusable } = attachment;
+      let observation;
+      try {
+        active();
+        observation = await services.client.inspect(reusable.ref);
+        if (!completeTvSource(reusable, observation)) throw new Error("Retained TV source is not complete and owned");
+        prepared = await tvSourceFiles(reusable, services.client, settings.tv.managedRoot);
+      } catch {
+        active(); emit(`${prefix}:unavailable`, "replacing", "Previously verified pack is no longer safely reusable; searching another release"); return "retry" as const;
+      }
+      active();
+      const id = repo.bindDownload(acquisition.id, reusable.ref, reusable.location, reusable.offerKey);
+      repo.observeDownload(id, observation);
+      releaseEvidence = { key: reusable.offerKey, title: reusable.title, provider: reusable.provider };
+    } else {
+      const { ref, location, sourceRoot, shared, control, metadata, offer, reason } = attachment;
+      releaseEvidence = offer;
+      const observeDownload = async () => {
+        const seen = await services.client.inspect(ref);
+        active();
+        if (!matchesTorrent(seen, ref, location))
+          throw new Error("TV torrent observation changed identity or layout");
+        return seen;
+      };
+      let verified = 0;
+      const resume = async () => {
+        active();
+        const seen = await observeDownload();
+        if (promotion) {
+          if (!verified || !retainsSeasonPackPrefill(seen, metadata.size, verified) || !promotionScope())
+            throw new TvPromotionRejected("TV season pack can no longer resume safely with local reuse");
+          // The client may already have accepted a previous resume.
+          if (seen.state === "downloading" || seen.state === "seeding" || seen.complete) return;
+        }
+        return resumeDownload(services.client, control, seen);
+      };
+      if (promotion) {
+        const canonical = await readCanonicalDownload(roots.contentRoot, sourceRoot);
+        if (!canonical?.ready || canonical.clientId !== ref.clientId || canonical.infoHash !== metadata.infoHash || !promotionScope())
+          return stopPromotion("TV season pack is no longer in scope or lacks a private download layout; existing episodes retained");
+        const priorBytes = pending?.downloadId === control.downloadId ? pending.localBytes : undefined;
+        const interval = services.timing?.pollMs ?? 5000;
+        verified = await verifySeasonPackPrefill({
+          size: metadata.size, priorBytes, allowed: promotionAllowed,
+          observe: step => durableStep(ctx, `${prefix}:${step}`, observeDownload),
+          verifyLocalPieces: () => durableStep(ctx, `${prefix}:prefill-verify`, async () => {
+            if (promotionScope()) await recheckDownload(services.client, control);
+          }),
+          wait: check => ctx.execution
+            ? ctx.execution.sleep(`${prefix}:prefill-wait:${check}`, interval) : Bun.sleep(interval),
+        });
+        if (verified && priorBytes === undefined) inspections?.verifiedPrefill(control.downloadId, verified);
+        if (!promotionScope()) return stopPromotion("TV season pack is no longer in scope; existing episodes retained");
+        if (!verified) {
+          reject(offer.key, ref.nativeId);
+          emit(`${prefix}:prefill-rejected`, "retained", "Transmission could not verify at least half of this season pack locally; download not started");
+          return "retry" as const;
+        }
+        emit(`${prefix}:prefill-verified`, "downloading", `Verified ${verified} of ${metadata.size} bytes locally before downloading missing pieces`);
+      }
+      if (shared && retry.scopedRecovery) {
+        const pack = tvSourceSchema.parse({ ref, location, offerKey: offer.key, title: offer.title, provider: offer.provider, manifest: metadata });
+        const observed = await durableStep(ctx, `${prefix}:shared-observation`, () => observePack(pack));
+        let ready = observed !== null && completeTvSource(pack, observed);
+        if (!ready && observed && canWaitForPack(observed)) {
+          const coverage = await coverPack(`${prefix}:shared-coverage`, pack);
+          if (coverage.length === episodes.length)
+            ready = await waitForPack(`${prefix}:shared-pack`, pack, observed, coverage, reason);
+        }
+        await durableStep(ctx, `${prefix}:shared-wait-clear`, () => {
+          active(); repo.decision(acquisition.id, { ...intake, selection: { title: offer.title, provider: offer.provider, reason: reason }, attempt });
+        });
+        if (!ready) {
+          reject(offer.key, ref.nativeId);
+          emit(`${attempt}:shared-unproven`, "replacing", "An existing torrent is not progressing or its files do not match this batch; trying another release");
+          return "retry" as const;
+        }
+      }
+      if (snapshot.lossRecoveryHashes?.includes(metadata.infoHash))
+        await recoverMissingTorrentSource({ ctx, client: services.client, claim: control, sourceRoot, metadata, prefix });
+      emit(`${attempt}:downloading`, "downloading", `Downloading ${offer.title}`);
+      const complete = await finishAttachedDownload(ctx, prefix, {
+        client: services.client, claim: control, contentRoot: roots.contentRoot, sourceRoot,
+        stallStep: "retain-stalled", stallMs: stallDeadlineMs, pollMs: services.timing?.pollMs,
+        shared, guardedResume: promotion ? resume : undefined,
+      });
+      if (!complete) {
+        stalledPacks.push({ key: offer.key, hash: ref.nativeId });
+        reject(offer.key, ref.nativeId); emit(`${attempt}:stalled`, "replacing", "Retained a stalled TV download and searching another release"); return "retry" as const;
+      }
+      prepared = await tvSourceFiles(tvSourceSchema.parse({ ref, location, offerKey: offer.key, title: offer.title, provider: offer.provider, manifest: metadata }), services.client, settings.tv.managedRoot);
+    }
+    return { attempt, prefix, skipFileIndexes, prepared, releaseEvidence, reusable: attachment.kind === "reuse" };
+  };
+
+  return { layout, attach, download };
+}

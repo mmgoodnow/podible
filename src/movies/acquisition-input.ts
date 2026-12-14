@@ -1,0 +1,131 @@
+import { readMovieIntake } from "./acquisition-state";
+import path from "node:path";
+import { createHash } from "node:crypto";
+import { z } from "zod";
+import type { JobRow } from "../app-types";
+import { durableStep, type WorkerContext } from "../worker/context";
+import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage";
+import { assessVideoUpgrade, evaluateVideoQuality, videoQualityPolicySchema } from "@podible/video/quality";
+import type { MovieServices } from "./operations";
+import { readTransmissionIdentity } from "../media/managed-transmission";
+import { assessConfirmedNukeReplacement } from "../media/release-health";
+
+export const movieAcquisitionPayloadSchema = z.object({
+  acquisitionId: z.number().int().positive(),
+});
+export function movieRoots(root: string, serverViewRoot: string) {
+  if (!path.isAbsolute(root) || !path.isAbsolute(serverViewRoot))
+    throw new Error("Movie roots must be absolute paths");
+  return {
+    contentRoot: path.join(root, "objects"),
+    viewRoot: path.join(root, "views", "plex", "movies"),
+    serverViewRoot,
+  };
+}
+export function movieConfigurationIdentity(ctx: WorkerContext): string {
+  const settings = ctx.getSettings();
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        settings.movies.managedRoot,
+        ctx.movieServices?.client.id ??
+          `transmission:${readTransmissionIdentity().id}`,
+        settings.movies.plexUrl,
+        settings.movies.plexSectionId,
+        settings.movies.plexViewPath,
+      ]),
+    )
+    .digest("hex");
+}
+
+export async function prepareMovie(
+  ctx: WorkerContext,
+  job: JobRow,
+  services: MovieServices,
+) {
+  const payload = movieAcquisitionPayloadSchema.parse(
+    JSON.parse(job.payload_json ?? "{}"),
+  );
+  const repo = ctx.repo.movies;
+  const acquisition = repo.acquisition(payload.acquisitionId);
+  const target = acquisition && repo.target(acquisition.target_id);
+  const movie = target && repo.movie(target.movie_id);
+  if (!acquisition || !target || !movie || acquisition.job_id !== job.id)
+    throw new Error("Invalid movie acquisition identity");
+  const settings = ctx.getSettings();
+  const roots = movieRoots(
+    settings.movies.managedRoot,
+    settings.movies.plexViewPath,
+  );
+  const configuration = await durableStep(ctx, "movie:configuration", () =>
+    movieConfigurationIdentity(ctx),
+  );
+  const active = () => {
+    ctx.assertOperationActive?.();
+    ctx.execution?.assertActive();
+    if (movieConfigurationIdentity(ctx) !== configuration)
+      throw new Error(
+        "Movie storage/client configuration changed; start a new acquisition",
+      );
+    if (!repo.activeRequestCount(target.id))
+      throw new Error("All requests for this target were withdrawn");
+    if (ctx.repo.retention.get({ namespace: "movie-target", id: String(target.id) })?.desiredPresence === "evicted")
+      throw new Error("Movie target is intentionally evicted; only an explicit re-request restores demand");
+  };
+  active();
+  const { adding: savedAdd, transfer: savedTransfer, ...manual } = readMovieIntake(acquisition.decision_json) ?? {};
+  const initial = await durableStep(ctx, "movie:target-snapshot", () => {
+    const retry = new Set(ctx.repo.contentLoss.retryDownloads({ namespace: "movie-target", id: String(target.id) }).map(d => d.offer_key));
+    return {
+    policy: JSON.parse(target.policy_json),
+    // Pin the branch: old runs still visit their original journal checkpoints.
+    resume: manual.publication ?? null,
+    transfer: savedTransfer ?? null,
+    adding: savedAdd ?? null,
+    current: target.active_version_id
+      ? repo.version(target.active_version_id)!.facts
+      : null,
+    currentVersionId: target.active_version_id,
+    priorKeys: repo.downloads(target.id).map((download) => download.offer_key).filter(key => !retry.has(key)),
+    lossRecoveryKeys: [...retry],
+  }; });
+  const policy = videoQualityPolicySchema.parse(initial.policy);
+  const current = initial.current;
+  const replacingNukedCurrent = () => Boolean(current &&
+    ctx.repo.releaseHealth.currentMovieNuke(target.id)?.versionId ===
+      (initial.currentVersionId ?? target.active_version_id));
+  const improvesOrRepairs = (facts: Parameters<typeof evaluateVideoQuality>[1]) => !current ||
+    (replacingNukedCurrent()
+      ? assessConfirmedNukeReplacement(policy, current, facts).allowed
+      : assessVideoUpgrade(policy, current, facts).upgrade);
+  await durableStep(ctx, "movie:storage", async () => {
+    active();
+    await prepareVideoStorage(ctx.repo, roots.contentRoot);
+  });
+  await assertVideoStorage(ctx.repo, roots.contentRoot);
+  const emit = (
+    key: string,
+    stage: Parameters<typeof repo.event>[3],
+    message: string,
+  ) => {
+    active();
+    repo.event(
+      target.id,
+      acquisition.id,
+      `acquisition:${acquisition.id}:${key}`,
+      stage,
+      message,
+    );
+    ctx.onAcquisitionChange?.();
+  };
+  const priorKeys = new Set(initial.priorKeys);
+  const excluded = new Set<string>();
+  const retry: { capacityProblem?: string; feedDownloadFailed: boolean } = { feedDownloadFailed: false };
+  return {
+    ctx, job, services, repo, acquisition, target, movie, settings, roots, configuration,
+    active, manual, initial, policy, current, replacingNukedCurrent, improvesOrRepairs, emit,
+    priorKeys, excluded, retry,
+  };
+}
+
+export type MovieRun = NonNullable<Awaited<ReturnType<typeof prepareMovie>>>;

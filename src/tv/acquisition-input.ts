@@ -1,0 +1,207 @@
+import type { TvInspectionStore } from "./inspection";
+import { formatJobs } from "../media/formats";
+import { createHash, randomUUID } from "node:crypto";
+import type { JobRow } from "../app-types";
+import type { BooksRepo } from "../repo";
+import { durableStep, type WorkerContext } from "../worker/context";
+import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage";
+import { videoQualityPolicySchema } from "@podible/video/quality";
+import { tvRoots } from "./publication";
+import { type TvServices } from "./runtime";
+import type { TvEpisode } from "./types";
+import { tvIntakeSchema } from "./decision";
+import { reusableTvSources } from "./source-reuse";
+import { configuredTvCatalog, TvCatalogError } from "./catalog";
+import { tvSeasonPackPromotionTargets } from "./season-promotion-pilot";
+import { matchesTvSeasonRoster, readTvSeasonPromotion, readTvSeasonSelection, tvSeasonPackHint, tvSeasonPromotionSchema, type TvSeasonSelection } from "./season-promotion";
+
+export function queueTvAcquisition(repo: BooksRepo, requestId: number, reason: "initial" | "recovery" | "upgrade" = "initial", batchEpisodeIds?: number[]) {
+  const request = repo.tv.requestById(requestId);
+  if (!request || request.withdrawn_at) throw new Error("Unknown active TV request");
+  return repo.tv.startAcquisition(request.target_id, reason, (acquisitionId) => repo.createJob({
+    type: formatJobs.tv.acquire, payload: { acquisitionId }, idempotencyKey: `tv-acquire:${acquisitionId}`, maxAttempts: 5,
+  }).id, requestId, batchEpisodeIds);
+}
+type StalledPack = { key: string; hash: string };
+export function queueTvPackFallback(repo: BooksRepo, requestId: number, ids: number[], stalledPacks: StalledPack[]) {
+  const work = queueTvAcquisition(repo, requestId, "recovery", ids);
+  if (!work.shared) repo.tv.decision(work.acquisition.id, { batchEpisodeIds: ids, stalledPacks });
+}
+/** Explicit requests/retries fan out once. A failed season waits for RSS, not a title-search timer. */
+export function queueTvSeasons(repo: BooksRepo, requestId: number, reason: "initial" | "recovery" = "initial", episodeIds?: number[]) {
+  return repo.transaction(() => {
+    const request = repo.tv.requestById(requestId);
+    if (!request || request.withdrawn_at) throw new Error("Unknown active TV request");
+    let remaining = repo.tv.missingEpisodes(requestId).filter(ep => (!episodeIds || episodeIds.includes(ep.id)) && ep.airDate && Date.parse(ep.airDate) <= Date.now());
+    const queued: ReturnType<typeof queueTvAcquisition>[] = [];
+    const searchGroup = randomUUID();
+    for (const acquisition of repo.tv.acquisitions(request.target_id)) {
+      if (acquisition.request_id !== requestId || acquisition.finished_at || !acquisition.job_id ||
+        !["queued", "running"].includes(repo.getJob(acquisition.job_id)?.status ?? "")) continue;
+      const scope = acquisition.decision_json ? JSON.parse(acquisition.decision_json).batchEpisodeIds as number[] | undefined : undefined;
+      if (!scope || remaining.some(ep => scope.includes(ep.id))) queued.push({ acquisition, shared: true });
+      remaining = scope ? remaining.filter(ep => !scope.includes(ep.id)) : [];
+    }
+    while (remaining.length) {
+      const ids = tvAcquisitionBatch(remaining).map(ep => ep.id);
+      const work=queueTvAcquisition(repo, requestId, reason, ids);
+      if(!work.shared) repo.tv.decision(work.acquisition.id,{...JSON.parse(work.acquisition.decision_json!),searchGroup});
+      queued.push(work);
+      const batch = new Set(ids);
+      remaining = remaining.filter(ep => !batch.has(ep.id));
+    }
+    return queued;
+  });
+}
+/** Bound execution, not request intent. Remaining episodes continue after publication. */
+export function tvAcquisitionBatch(episodes: TvEpisode[]): TvEpisode[] {
+  if (!episodes.length) return [];
+  const coordinate = (episode: TvEpisode) => episode.numbering.find(n => n.scheme === "tvdb:aired");
+  const ordered = [...episodes].sort((a, b) => {
+    const left = coordinate(a), right = coordinate(b);
+    return (left?.season ?? Infinity) - (right?.season ?? Infinity) ||
+      (left?.episode ?? Infinity) - (right?.episode ?? Infinity) || a.id - b.id;
+  });
+  const season = coordinate(ordered[0]!)?.season;
+  return ordered.filter(episode => coordinate(episode)?.season === season).slice(0, 64);
+}
+export function recoveryProbes<T>(episodes: T[]) {
+  return [...new Set([episodes[0], episodes.at(-1), episodes[Math.floor(episodes.length / 2)]].filter(ep => ep !== undefined))];
+}
+
+export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvServices,
+  inspections?: TvInspectionStore) {
+  const acquisition = ctx.repo.tv.acquisition(JSON.parse(job.payload_json ?? "{}").acquisitionId);
+  if (!acquisition?.request_id || acquisition.job_id !== job.id) throw new Error("Unknown TV acquisition execution");
+  const repo = ctx.repo.tv;
+  const target = repo.target(acquisition.target_id)!;
+  const entry = repo.entry(target.entry_id)!;
+  const requestId = acquisition.request_id;
+  const intake = tvIntakeSchema.parse(JSON.parse(acquisition.decision_json ?? "{}"));
+  const promotion = intake.seasonPromotion === undefined ? null : tvSeasonPromotionSchema.parse(intake.seasonPromotion);
+  if (promotion && (acquisition.reason !== "upgrade" || !intake.feedOffers?.length ||
+      intake.feedOffers.some(offer => !offer.inboxId || tvSeasonPackHint(offer.title) !== promotion.season) ||
+      JSON.stringify(intake.batchEpisodeIds) !== JSON.stringify(promotion.episodeIds)))
+    throw new Error("Invalid feed season promotion intent");
+  if (acquisition.finished_at && (promotion || intake.splitStalledPack || inspections)) return null;
+  const settings = ctx.getSettings();
+  const configuredRoots = () => tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath);
+  const roots = promotion ? await durableStep(ctx, "tv:promotion-roots", configuredRoots) : configuredRoots();
+  const configuration = () => {
+    const current = ctx.getSettings();
+    return createHash("sha256").update(JSON.stringify([
+      current.tv, current.movies.plexUrl, services.client.id,
+      ...(promotion ? [current.movies.plexToken, current.movies.tmdbAccessToken] : []),
+      ...(inspections && promotion ? [promotion.fingerprint] : []),
+    ])).digest("hex");
+  };
+  const expected = await durableStep(ctx, "tv:configuration", configuration);
+  const resumeInspection = inspections?.resume;
+  const pending = inspections?.attachment;
+  const adding = inspections?.adding;
+  const resumed = resumeInspection ?? pending ?? adding;
+  if (resumed && (resumed.acquisitionId !== acquisition.id ||
+      resumed.configuration !== expected || resumed.revision !== target.revision))
+    throw new Error("TV configuration or request changed while inspecting");
+  const active = () => {
+    ctx.assertOperationActive?.();
+    ctx.execution?.assertActive();
+    // Promotion checks intent separately. Scope changes must not prevent view rollback on the original roots.
+    if (promotion) return;
+    if (configuration() !== expected) throw new Error("TV configuration changed during acquisition");
+    if (repo.requestById(requestId)?.withdrawn_at !== null) throw new Error("TV request was withdrawn");
+    const retention = ctx.repo.retention.get({ namespace: "tv-target", id: String(target.id) });
+    if (retention?.desiredPresence === "evicted") throw new Error("TV target is intentionally evicted");
+  };
+  const emit = (key: string, stage: Parameters<typeof repo.event>[3], message: string) => {
+    active(); repo.event(target.id, acquisition.id, `tv-acquisition:${acquisition.id}:${key}`, stage, message);
+    ctx.onAcquisitionChange?.();
+  };
+  const promotionAllowed = () => tvSeasonPackPromotionTargets(ctx.repo).has(target.id);
+  const promotionScope = () => {
+    if (!promotion || !promotionAllowed() || configuration() !== expected) return null;
+    const current = readTvSeasonPromotion(ctx.repo, target.id, requestId, promotion.season);
+    return current?.intent.fingerprint === promotion.fingerprint ? current : null;
+  };
+  const promotionSelection = () => {
+    const scope = promotionScope();
+    return scope ? readTvSeasonSelection(ctx.repo, target.id, scope) : null;
+  };
+  const stopPromotion = (message: string) => {
+    ctx.repo.transaction(() => {
+      ctx.execution?.assertActive();
+      repo.event(target.id, acquisition.id, `tv-acquisition:${acquisition.id}:promotion-retained`, "retained", message);
+      repo.finishAcquisition(acquisition.id);
+    });
+    ctx.onAcquisitionChange?.();
+    return "done" as const;
+  };
+  const verifyRoster = async (selection: Pick<TvSeasonSelection, "entry" | "episodes" | "intent">) => {
+    try {
+      return await matchesTvSeasonRoster(services.seasonCatalog ?? configuredTvCatalog(settings, { fresh: true }),
+        selection.entry, selection.episodes, selection.intent.season);
+    } catch (error) {
+      if (error instanceof TvCatalogError && error.kind !== "unavailable") return false;
+      throw error;
+    }
+  };
+  const sharedSearch = async (wave: string, scoped = false, queryEpisodes = episodes) => {
+    const key=intake.searchGroup && !scoped ? `tv-search:${intake.searchGroup}:${wave}` : null;
+    const fingerprint=createHash("sha256").update(JSON.stringify([ctx.getSettings(),entry.key,entry.title])).digest("hex");
+    const saved=key ? ctx.repo.getJsonState<{fingerprint:string;capturedAt:number;value:Awaited<ReturnType<TvServices["search"]>>}>(key) : null;
+    if(saved?.fingerprint===fingerprint && Date.now()-saved.capturedAt>=0 && Date.now()-saved.capturedAt<30*60_000) return saved.value;
+    const value=await services.search(entry, undefined, key ? undefined : queryEpisodes);
+    active();
+    if(key) ctx.repo.setJsonState(key,{fingerprint,capturedAt:Date.now(),value});
+    return value;
+  };
+  active();
+  const snapshot = await durableStep(ctx, "tv:target-snapshot", async () => {
+    const episodeIds = promotion?.episodeIds ?? tvAcquisitionBatch(repo.missingEpisodes(requestId)
+      .filter((episode) => (!intake.batchEpisodeIds || intake.batchEpisodeIds.includes(episode.id)) && episode.airDate && Date.parse(episode.airDate) <= Date.now())).map((episode) => episode.id);
+    const reuse = promotion ? { sources: [], consumed: 0 } : await reusableTvSources(ctx.repo, target.id, acquisition.id, episodeIds);
+    const retry = promotion ? [] : ctx.repo.contentLoss.retryDownloads({ namespace: "tv-target", id: String(target.id) });
+    const rejected = repo.episodeRejections(target.id, episodeIds).filter(row => !retry.some(d => d.native_id === row.native_id));
+    return { episodeIds, priorKeys: rejected.map(row => row.offer_key), policy: JSON.parse(target.policy_json),
+      priorHashes: rejected.map(row => row.native_id), sourceReuse: true, scopedRecovery: true, batchAdoption: true, metainfoAdmission: true,
+      lossRecoveryHashes: retry.map(d => d.native_id),
+      reuseSources: reuse.sources.filter(item => !rejected.some(row => row.native_id === item.source.ref.nativeId)), consumedSources: reuse.consumed };
+  });
+  if (resumed && JSON.stringify(snapshot.episodeIds) !== JSON.stringify(resumed.episodeIds))
+    throw new Error("TV episode scope changed during inspection");
+  const episodes = snapshot.episodeIds.map(id => repo.episode(id, entry.id)!);
+  // Multiple episodes from one season would still produce a season-wide ID
+  // query. Probe distinct episode coordinates, while selecting for the group.
+  const packProbes = intake.stalledPacks ? recoveryProbes(episodes) : [];
+  const policy = videoQualityPolicySchema.parse(snapshot.policy);
+  if (!episodes.length && !promotion) {
+    emit("waiting", "retained", repo.missingEpisodes(requestId).length ? "Waiting for requested episodes to air and arrive in indexer feeds" : "All requested episodes are already available");
+    repo.finishAcquisition(acquisition.id); return null;
+  }
+  await durableStep(ctx, "tv:storage", () => { active(); return prepareVideoStorage(ctx.repo, roots.contentRoot); });
+  await assertVideoStorage(ctx.repo, roots.contentRoot);
+  const excluded = new Set(snapshot.priorKeys);
+  const retry: { capacityProblem?: string; scopedRecovery: boolean } = { scopedRecovery: snapshot.scopedRecovery === true };
+  const excludedHashes = new Set(snapshot.priorHashes ?? []);
+
+  const currentFailures: { key: string; hash?: string }[] = [];
+  const stalledPacks: StalledPack[] = [];
+  for (const stalled of intake.stalledPacks ?? []) {
+    excluded.add(stalled.key);
+    excludedHashes.add(stalled.hash);
+  }
+  const reject = (key: string, hash?: string) => {
+    currentFailures.push({ key, hash });
+    excluded.add(key);
+    if (hash) excludedHashes.add(hash);
+  };
+  return {
+    ctx, job, services, inspections, acquisition, repo, target, entry, requestId, intake,
+    promotion, settings, roots, expected, resumeInspection, pending, adding, resumed, active,
+    emit, promotionAllowed, promotionScope, promotionSelection, stopPromotion, verifyRoster,
+    sharedSearch, snapshot, episodes, packProbes, policy, excluded, retry, excludedHashes,
+    currentFailures, stalledPacks, reject,
+  };
+}
+
+export type TvRun = NonNullable<Awaited<ReturnType<typeof prepareTv>>>;

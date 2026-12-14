@@ -52,7 +52,12 @@ test("media workflows share the attempt loop and screen registration checkpoints
     const source = await Bun.file(path.join(src, file)).text();
     expect(source).toContain("acquire({");
     expect(source).not.toContain("registerLibraryDownload(");
-    if (file !== "worker/acquire.ts") expect(source).toContain("attachDownload(ctx,");
+    if (file !== "worker/acquire.ts") {
+      const transfer = await Bun.file(path.join(src, file.replace("acquisition.ts", "acquisition-transfer.ts"))).text();
+      expect(transfer).toContain("attachDownload(ctx,");
+      expect(transfer).toContain("downloadDescriptor(ctx,");
+      expect(transfer).not.toContain("registerLibraryDownload(");
+    }
   }
   expect(await Bun.file(path.join(src, "worker/downloads.ts")).text()).toContain("receiveDownload({");
   expect(await Bun.file(path.join(src, "worker/imports.ts")).text()).toContain("importVersion({");

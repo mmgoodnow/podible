@@ -23,6 +23,7 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 
 | Items | Status | Evidence |
 |---|---|---|
+| Soak 2 | Movie and TV decisions | acquisition.ts coordinates restart and dispatch. Each adapter has separate input, search, transfer, import and publication stages. acquisition-decisions.test.ts exercises movie reuse ranking and TV pack recovery without a worker. |
 | Soak 1 | Shared policies | release-retrieval, indexer-search-execution, cross-seed and retention suites cover refreshed identities, deadlines, seed-only authority and staging ownership at mutation time. |
 | 8-9, 33, 37 | Import recovery | Reconciliation checkpoints IDs, then reads just the current release and its import statuses under the writer lock. The schema 72 partial index avoids scanning unrelated jobs. architecture-rehearsal.test.ts verifies the query plan and byte-identical restoration of a synthetic schema 71 backup. maintenance-execution.test.ts covers a lost checkpoint and a stale one. |
 | 8-9, 28 | Book release records | BookReleases owns inserts, status changes, lookups and recovery queries. Kysely uses the existing transaction. Format and status are checked at runtime. repo.test.ts verifies rollback and lease fencing. media-boundaries.test.ts checks literal SQL and query builder writes. |
