@@ -3,10 +3,12 @@ import { assertWorkerActive } from "../worker/context";
 import { randomUUID } from "node:crypto";
 import type { JobRow } from "../app-types";
 import { durableStep, workerLog, type WorkerContext } from "../worker/context";
-import { stewardshipBindingPage } from "./torrent-stewardship";
-import { privateRetirementDaemon } from "./torrent-retirement-transmission";
-import { TorrentRetirement, type TorrentRetirementAdapters } from "./torrent-retirement";
-import { createOrphanRetirementFence } from "./torrent-retirement-admission";
+import { observedSeedFloor, stewardshipBindingPage, verifyStewardshipDirectory } from "./torrent-stewardship";
+import { completeDaemonRecord, privateRetirementDaemon, type RetirementDaemon } from "./torrent-retirement-transmission";
+import { findBinding, TorrentRetirement, type TorrentRetirementAdapters } from "./torrent-retirement";
+import { createOrphanRetirementFence, idleTorrentUseRevision } from "./torrent-retirement-admission";
+import { MINIMUM_SEED_SECONDS } from "./torrent-stewardship-types";
+import type { TestRequest } from "./test-requests";
 import { nextPackRetirementCandidate } from "../tv/pack-retirement-discovery";
 
 /** Bounded discovery and reconciliation; all claims occur within globally locked durable steps. */
@@ -23,11 +25,23 @@ export async function processTorrentRetirements(ctx: WorkerContext, job: JobRow,
     try {
       await durableStep(ctx, `retirement:reconcile:${pending.operationId}`, () => service.execute(ctx, job, {
         operationId: pending.operationId, source: pending.source, clientId: pending.clientId, infoHash: pending.infoHash,
+        ...(pending.testItem && { testItem: pending.testItem }),
         ...(pending.packNomination && { packNomination: pending.packNomination }),
       }));
     } catch {
       assertWorkerActive(ctx);
       workerLog(ctx, `[stewardship] Retirement ${pending.operationId} could not be reconciled; its admission fence remains closed.`);
+    }
+  }
+  for (const test of ctx.repo.testRequests?.pending() ?? []) {
+    // Age only avoids needless reads; it never authorizes withdrawal.
+    if ((adapters.now ?? Date.now)() - Date.parse(test.createdAt) < MINIMUM_SEED_SECONDS * 1000) continue;
+    try {
+      await durableStep(ctx, `retirement:test:${test.kind}:${test.itemId}`, () =>
+        retireTestRequest(ctx, job, test, service, daemon));
+    } catch {
+      assertWorkerActive(ctx);
+      workerLog(ctx, `[stewardship] Test retirement deferred for ${test.kind} #${test.itemId}.`);
     }
   }
   const pack = await durableStep(ctx, "retirement:pack-discovery", () => {
@@ -63,4 +77,34 @@ export async function processTorrentRetirements(ctx: WorkerContext, job: JobRow,
     }));
     attempts++;
   }
+}
+
+export async function retireTestRequest(ctx: WorkerContext, job: JobRow, test: TestRequest,
+  service: TorrentRetirement, daemon: RetirementDaemon) {
+  if (!ownsMaintenance(ctx) || !ctx.activeLocks?.has("*")) throw new Error("Test retirement requires exclusive maintenance");
+  assertWorkerActive(ctx);
+  const repo = ctx.repo, registrations = repo.testRequests.inventory(test);
+  if (!registrations) return;
+  const source = test.kind === "book" ? "books" : "screen";
+  const testItem = { kind: test.kind, itemId: test.itemId };
+  for (const { clientId, hash } of registrations) {
+    const locator = { source, clientId, infoHash: hash } as const;
+    const binding = findBinding(repo, locator);
+    if (!binding || clientId !== daemon.clientId || binding.media !== ({ book: "books", movie: "movies", tv: "tv" })[test.kind]) return;
+    if (test.phase === "withdrawn") {
+      if (service.retired(binding.key)) continue;
+      const operationId = ctx.maintenance ? ctx.maintenance.reserve("test:" + binding.key, 2) : randomUUID();
+      if (operationId) await service.execute(ctx, job, { ...locator, operationId, testItem });
+      return;
+    }
+    await verifyStewardshipDirectory(repo, binding);
+    const record = completeDaemonRecord(binding, await daemon.read(binding));
+    if (record.secondsSeeding < Math.max(MINIMUM_SEED_SECONDS, observedSeedFloor(repo, binding))) return;
+  }
+  repo.transaction(() => {
+    assertWorkerActive(ctx);
+    if (test.phase === "withdrawn") repo.testRequests.finish(test);
+    else if (registrations.every(r => idleTorrentUseRevision(repo, { clientId: r.clientId, infoHash: r.hash }) !== null))
+      repo.testRequests.withdraw(repo, test, registrations);
+  });
 }

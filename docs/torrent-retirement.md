@@ -1,10 +1,37 @@
 # Automatic Torrent Record Retirement
 
 The continuous stewardship worker can retire a repeatedly unregistered **orphan
-record** or a superseded single-episode TV record from Podible's private
-Transmission daemon. It never deletes seed files,
-canonical content, bindings, releases, history, or other clients' records. There
+record**, a superseded single-episode TV record, or an explicitly marked
+test request's own completed download from Podible's private
+Transmission daemon. Record removal never deletes seed files,
+canonical content, bindings or other clients' records. There
 is no cross-seed action and no direct HTTP removal mutation.
+
+## Operator Test Requests
+
+Use `requestTestItem(repo, adminUserId, item)` from `src/test-request.ts`
+with one of `{kind: "book", openLibraryKey}`, `{kind: "movie", tmdbId}`, or
+`{kind: "tv", tmdbId, season}`. There is no flag on public requests or way
+to retroactively tag an existing title. These are real acquisitions, not
+mock downloads. Check `repo.testRequests.pending()` for the request and phase.
+
+The initial request transaction records the owner, request, item and high-water
+mark for existing torrent registrations. A new explicit request for the same
+item cancels cleanup. A TV catalog refresh does not. The stewardship worker
+waits at least 30 days, then requires **every** bound registration to be new,
+private, fully complete and at or above 30 days of actual Transmission seed
+time. A stalled or shared transfer, unknown counters, changed demand or active
+work defers cleanup. A test with no downloads and no release or version can
+expire without removing any torrent.
+
+Withdrawal removes the test book from the catalog (including its dependent
+release and job rows, as with ordinary book removal) or deselects the test movie
+or episodes, withdraws the screen request and records absent intent. It queues
+normal view reconciliation. Subsequent maintenance passes retire the frozen
+list of exact Transmission records through the same durable removal mechanism,
+rechecking time, ownership and consumers. This is not disk reclamation:
+underlying files, independent cross-seed registrations and non-test items are
+not deleted. Never infer a removable record from a title, label or elapsed time.
 
 ## Admission And Scope
 

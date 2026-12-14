@@ -1,4 +1,7 @@
 import { ownsMaintenance } from "../worker/maintenance-operation";
+import { testItemSchema, type TestItem } from "./torrent-retirement-types";
+import { completeDaemonRecord } from "./torrent-retirement-transmission";
+import { MINIMUM_SEED_SECONDS } from "./torrent-stewardship-types";
 import { assertWorkerActive } from "../worker/context";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
@@ -23,12 +26,13 @@ export type TorrentRetirementAdapters = { fence?: TorrentRetirementFence; daemon
   afterCheckpoint?: (stage: "intent-committed" | "dispatch-committed" | "remove-returned") => Promise<void> };
 export type RetirementLocator = { source: "books" | "screen"; clientId: string; infoHash: string };
 const locatorSchema = z.object({ source: z.enum(["books", "screen"]), clientId: z.string().regex(/^transmission:[a-f0-9-]{36}$/),
-  infoHash: z.string().regex(/^[a-f0-9]{40}$/), operationId: z.string().uuid(), packNomination: packRetirementLocatorSchema.optional() }).strict();
+  infoHash: z.string().regex(/^[a-f0-9]{40}$/), operationId: z.string().uuid(), packNomination: packRetirementLocatorSchema.optional(),
+  testItem: testItemSchema.optional() }).strict().refine(v => !v.testItem || !v.packNomination);
 const consumerSchema = z.object({ completeInventory: z.boolean(), domainBindings: z.number().int().nonnegative(),
   activeConsumers: z.number().int().nonnegative(), activeAcquisitions: z.number().int().nonnegative(), activePublications: z.number().int().nonnegative(),
   bindingDigest: z.string(), configurationDigest: z.string().regex(/^[a-f0-9]{64}$/), revision: z.string().min(1) });
 const view = (intent: RetirementIntent) => retirementIntentViewSchema.parse({ ...intent, recordOnly: true, filesDeleted: false });
-function findBinding(repo: BooksRepo, locator: RetirementLocator): RetirementBinding | null {
+export function findBinding(repo: BooksRepo, locator: RetirementLocator): RetirementBinding | null {
   const row = locator.source === "books" ? repo.bookTorrents.get(locator.infoHash) : repo.movies.torrent(locator.clientId, locator.infoHash);
   return row ? stewardshipBinding(repo, locator.source, { ...row }, locator.clientId) : null;
 }
@@ -44,6 +48,10 @@ function assertSameDaemon(intent: RetirementIntent, snapshot: RetirementDaemonSn
 }
 export class TorrentRetirement {
   constructor(private repo: BooksRepo, private adapters: TorrentRetirementAdapters = {}) {}
+  retired(key: string) {
+    const id = this.repo.getJsonState<string>(activeKey(key));
+    return !!id && this.intent(id)?.phase === "retired";
+  }
   intent(operationId: string) {
     const parsed = retirementIntentSchema.safeParse(this.repo.getJsonState(prefix + operationId));
     return parsed.success ? parsed.data : null;
@@ -88,21 +96,23 @@ export class TorrentRetirement {
       }) });
   }
   /** The concrete default may remove only under owned durable execution and the participating global writer fence. */
-  async execute(ctx: WorkerContext, job: JobRow, raw: RetirementLocator & { operationId: string; packNomination?: PackRetirementLocator }) {
+  async execute(ctx: WorkerContext, job: JobRow, raw: RetirementLocator & { operationId: string; packNomination?: PackRetirementLocator; testItem?: TestItem }) {
     const input = locatorSchema.parse(raw);
     if (!ownsMaintenance(ctx) || ctx.repo !== this.repo || !ctx.activeLocks?.has("*")) throw new Error("Record retirement requires owned durable execution in the global maintenance lane");
     const active = () => assertWorkerActive(ctx); active();
     let intent = this.intent(input.operationId);
-    const packNomination = input.packNomination;
+    const { packNomination, testItem } = input;
+    if (intent && retirementDigest(intent.testItem ?? null) !== retirementDigest(testItem ?? null))
+      throw new Error("Test retirement identity changed");
     if (intent && (intent.clientId !== input.clientId || intent.infoHash !== input.infoHash || intent.source !== input.source ||
       retirementDigest(intent.packNomination ?? null) !== retirementDigest(packNomination ?? null)))
       throw new Error("Retirement operation belongs to another binding");
     if (intent && ["retired", "aborted"].includes(intent.phase)) return { status: intent.phase, intent: view(intent), blockers: [] };
     if (packNomination && (input.source !== "screen" || (intent && !intent.packProof))) throw new Error("Invalid pack retirement intent");
     const concreteFence = createOrphanRetirementFence(this.repo, { globalMaintenanceHeld: () => ctx.activeLocks?.has("*") === true,
-      readIdentityDigest: this.adapters.readIdentityDigest,
+      readIdentityDigest: this.adapters.readIdentityDigest, testItem,
       ...(packNomination && { retainedTvHistory: (binding: RetirementBinding) => inspectTvPackRetirement(this.repo, packNomination, binding) }) });
-    const fence = packNomination ? concreteFence : this.adapters.fence ?? concreteFence;
+    const fence = packNomination || testItem ? concreteFence : this.adapters.fence ?? concreteFence;
     const binding = findBinding(this.repo, input);
     if (!binding || (intent && (intent.bindingKey !== binding.key || intent.bindingDigest !== binding.bindingDigest)))
       return { status: "blocked", intent: intent ? view(intent) : null, blockers: ["binding-or-configuration-changed"] };
@@ -132,7 +142,7 @@ export class TorrentRetirement {
       this.repo.setJsonState(prefix + next.operationId, next); return next;
     });
     const finish = (value: RetirementIntent, phase: "retired" | "aborted", reason: string) => this.repo.transaction(() => {
-      const next = transition(value, phase, reason, !!packNomination);
+      const next = transition(value, phase, reason, !!packNomination || !!testItem);
       fence.finish(binding, next.operationId, { id: next.fenceId, generation: next.fenceGeneration }, phase === "retired" ? "retired" : "aborted-before-dispatch");
       if (phase === "aborted") this.repo.setJsonState(activeKey(binding.key), null);
       this.repo.setJsonState(pendingKey, this.pending().map((value) => value.operationId));
@@ -148,12 +158,17 @@ export class TorrentRetirement {
     if (!packNomination) { await verifyStewardshipDirectory(this.repo, binding); active(); }
     const snapshot = await daemon.read(binding, !!packNomination); active();
     if (intent) {
-      if (packNomination && !snapshot.record && intent.phase !== "planned" &&
+      if ((packNomination || testItem) && !snapshot.record && intent.phase !== "planned" &&
           snapshot.clientId === intent.clientId && snapshot.identityDigest === intent.daemonIdentityDigest) {
         intent = finish(intent, "retired", "Exact displaced record is absent after record-only dispatch; files and bindings were retained.");
         return { status: "retired", intent: view(intent), blockers: [] };
       }
-      if (!packNomination) assertIntent(intent);
+      if (testItem && intent.phase === "planned") {
+        try { assertIntent(intent); } catch {
+          intent = finish(intent, "aborted", "Test request ownership changed before dispatch.");
+          return { status: "aborted", intent: view(intent), blockers: [] };
+        }
+      } else if (!packNomination && !testItem) assertIntent(intent);
       if (intent.phase === "planned" && intent.clientId === snapshot.clientId && intent.daemonIdentityDigest === snapshot.identityDigest &&
           (intent.daemonSessionDigest !== snapshot.sessionDigest || (!!packNomination && snapshot.record?.id !== intent.daemonRecordId))) {
         intent = finish(intent, "aborted", "Private daemon session changed before any remove dispatch; original record and files were not changed.");
@@ -171,7 +186,16 @@ export class TorrentRetirement {
     const packCheck = packNomination && (() => inspectTvPackRetirement(this.repo, packNomination, binding));
     const seedFloor = packCheck ? Math.max(intent?.packProof?.seedSeconds ?? 0, observedSeedFloor(this.repo, binding),
       evidence?.bindingDigest === binding.bindingDigest ? evidence.actualSeedSeconds ?? 0 : 0) : 0;
-    if (packCheck) {
+    const verifyTest = (current: RetirementDaemonSnapshot) => {
+      const record = completeDaemonRecord(binding, current);
+      if (record.secondsSeeding < Math.max(MINIMUM_SEED_SECONDS, observedSeedFloor(this.repo, binding),
+          intent?.testSeedSeconds ?? 0, evidence?.actualSeedSeconds ?? 0)) throw new Error("Test seed time insufficient");
+      return record;
+    };
+    if (testItem) {
+      row = verifyTest(snapshot);
+      consumer = inspectConsumers();
+    } else if (packCheck) {
       try {
         // Check cheap use/seed gates before contacting Plex or inspecting files.
         consumer = inspectConsumers();
@@ -216,8 +240,10 @@ export class TorrentRetirement {
           daemonSessionDigest: snapshot.sessionDigest, daemonIdentityDigest: snapshot.identityDigest, daemonRecordId: row.id,
           proofDigest: retirementDigest([evidence, snapshot, fresh, packProof]), consumerRevision: retirementDigest(fresh.revision), configurationDigest: fresh.configurationDigest,
           fenceId: claim.id, fenceGeneration: claim.generation, jobId: job.id, executionKey: ctx.execution?.key ?? ctx.maintenance!.key,
+          ...(testItem && { testSeedSeconds: row.secondsSeeding }),
           ...(packProof && { packProof }),
-          reason: packProof ? "Exact single episode displaced by a verified selected season pack; files must not be deleted."
+          reason: testItem ? "Withdrawn test request met its seed minimum; record only."
+            : packProof ? "Exact single episode displaced by a verified selected season pack; files must not be deleted."
             : "Durable orphan-only record retirement intent; files must not be deleted." });
         this.repo.setJsonState(prefix + value.operationId, value); this.repo.setJsonState(activeKey(binding.key), value.operationId);
         this.repo.setJsonState(pendingKey, [...pending.map((item) => item.operationId), value.operationId]);
@@ -253,15 +279,15 @@ export class TorrentRetirement {
     } else assertIntent(intent);
     try { await daemon.removeRecord(binding, snapshot, () => {
       assertIntent(intent!);
-      if (packCheck && originCancelled(intent!)) throw new Error("Pack dispatch origin cancelled");
-    }, packCheck ? async fresh => {
+      if ((packCheck || testItem) && originCancelled(intent!)) throw new Error("Dispatch origin cancelled");
+    }, testItem ? fresh => { verifyTest(fresh); } : packCheck ? async fresh => {
       const pack = packCheck();
       verifyPackCandidate(pack, fresh, Math.max(seedFloor, row.secondsSeeding));
       if (await verifyPackAnchor(pack, fresh, daemon, active) !== intent!.packProof!.anchorDigest)
         throw new Error("Pack daemon record changed immediately before dispatch");
     } : undefined); }
     catch {
-      active(); intent = transition(intent, "uncertain", "Remove acknowledgement unavailable; retain the durable fence and reconcile the exact record before replay.", !!packCheck);
+      active(); intent = transition(intent, "uncertain", "Remove acknowledgement unavailable; retain the durable fence and reconcile the exact record before replay.", !!packCheck || !!testItem);
       return { status: "pending", intent: view(intent), blockers: [] };
     }
     await this.adapters.afterCheckpoint?.("remove-returned"); active();

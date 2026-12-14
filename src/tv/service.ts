@@ -44,12 +44,14 @@ function selectedEpisodeKeys(scope: NativeTvScope, seasons: ReturnType<typeof ca
 }
 
 export async function requestTvSelection(repo: BooksRepo, catalog: TvCatalog, userId: number,
-  input: z.input<typeof tvRequestSelectionSchema>) {
+  input: z.input<typeof tvRequestSelectionSchema>, options: { testOnly?: boolean } = {}) {
   const selection = tvRequestSelectionSchema.parse(input);
   const scope = { ...selection, seasonNumbers: selection.seasonNumbers ?? [], specialEpisodeKeys: selection.specialEpisodeKeys ?? [] };
   const { entry, seasons } = canonicalTvSeasons(await catalog.resolve(scope.tmdbId), scope.tmdbId);
   const wanted = selectedEpisodeKeys(scope, seasons);
   return repo.transaction(() => {
+    if (options.testOnly && repo.tv.entries().some(e => e.key === entry.key || e.tmdbId === entry.tmdbId || (entry.tvdbId && e.tvdbId === entry.tvdbId)))
+      throw new Error("Cannot test an existing show");
     const published = repo.tv.publishedEpisodeKeys(wanted);
     if (scope.seasonNumbers.some(season => seasons.get(season)!.every(ep => published.has(ep.key))))
       throw new TvCatalogError("A selected season is already in Plex. Refresh the show and select only seasons with missing episodes.", "unsupported");
@@ -72,6 +74,8 @@ export async function requestTvSelection(repo: BooksRepo, catalog: TvCatalog, us
     const key = { namespace: "tv-target", id: String(request.targetId) };
     if (repo.retention.get(key)?.desiredPresence !== "present")
       ensurePresentIntent(repo, key, "User explicitly requested TV episodes");
+    if (options.testOnly) repo.testRequests.mark("tv", request.targetId, request.requestId, userId);
+    else repo.testRequests.adopt("tv", request.targetId);
     if (repo.tv.missingEpisodes(request.requestId).some(aired)) queueTvSeasons(repo, request.requestId);
     return request;
   });

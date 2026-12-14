@@ -15,19 +15,23 @@ import type { WorkerContext } from "../../src/worker/context";
 export const retirementFixtureSecret = "must-not-persist-private-tracker-passkey";
 export const retirementFixtureClient = "transmission:11111111-1111-4111-8111-111111111111";
 export const retirementFixtureHash = "a".repeat(40);
-export async function retirementFixture(options: { frozenSeedSeconds?: number } = {}) {
+export async function retirementFixture(options: { frozenSeedSeconds?: number; testBook?: boolean } = {}) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "torrent-retirement-")));
   const db = new Database(path.join(root, "domain.sqlite")); runMigrations(db); finalizeJobJournalMigration(db);
-  const repo = new BooksRepo(db); repo.bindJobJournalReader({ read: () => new Map() });
+  const repo = new BooksRepo(db);
+  if (options.testBook) repo.useOperationJobs();
+  else repo.bindJobJournalReader({ read: () => new Map() });
   const settings = repo.ensureSettings(); settings.libraryRoot = root; repo.updateSettings(settings);
-  const book = repo.catalog.createBook({ title: "Deleted source owner", author: "Fixture" });
+  const admin = options.testBook ? repo.identity.upsertUser({ provider: "local", providerUserId: "test", username: "Fixture", isAdmin: true }) : null;
+  const book = repo.catalog.createBook({ title: "Deleted source owner", author: "Fixture", addedByUserId: admin?.id ?? null });
+  if (admin) repo.transaction(() => repo.testRequests.mark("book", book.id, book.id, admin.id));
   const downloadRoot = path.join(root, ".podible", "downloads"), directory = path.join(downloadRoot, retirementFixtureHash);
   const token = randomUUID(); await fs.mkdir(directory, { recursive: true });
   await fs.writeFile(path.join(downloadRoot, ".podible-content.json"), JSON.stringify({ id: token }));
   await fs.writeFile(path.join(directory, ".podible-book-torrent.json"), JSON.stringify({ rootToken: token, clientId: retirementFixtureClient, infoHash: retirementFixtureHash }));
   const retainedFile = path.join(directory, "keep.m4b"); await fs.writeFile(retainedFile, "seed data must survive");
   repo.bookTorrents.reserve({ infoHash: retirementFixtureHash, bookId: book.id, clientId: retirementFixtureClient, rootPath: downloadRoot, rootToken: token });
-  db.query("DELETE FROM books WHERE id=?").run(book.id);
+  if (!admin) db.query("DELETE FROM books WHERE id=?").run(book.id);
   const binding = stewardshipBinding(repo, "books", { ...repo.bookTorrents.get(retirementFixtureHash)! }, retirementFixtureClient)!;
   let now = Date.parse("2026-11-04T12:00:00Z");
   const stats = () => [0, 1].map((index) => ({ id: index + 1, announce: `https://tracker${index}.invalid/${retirementFixtureSecret}/announce`,

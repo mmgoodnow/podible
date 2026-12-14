@@ -21,6 +21,8 @@ export const packRetirementLocatorSchema = z.strictObject({
   targetId: z.number().int().positive().safe(), packVersionId: z.number().int().positive().safe(),
 });
 export type PackRetirementLocator = z.infer<typeof packRetirementLocatorSchema>;
+export const testItemSchema = z.strictObject({ kind: z.enum(["book", "movie", "tv"]), itemId: z.number().int().positive().safe() });
+export type TestItem = z.infer<typeof testItemSchema>;
 export const retirementIntentSchema = z.object({
   operationId: z.string().uuid(), source: z.enum(["books", "screen"]),
   bindingKey: digest, bindingDigest: digest, clientId: z.string(), infoHash: z.string().regex(/^[a-f0-9]{40}$/),
@@ -30,6 +32,8 @@ export const retirementIntentSchema = z.object({
   proofDigest: digest, consumerRevision: z.string(), configurationDigest: digest,
   fenceId: z.string().uuid(), fenceGeneration: count, reason: z.string(),
   jobId: z.number().int().positive().safe(), executionKey: z.string().min(1),
+  testItem: testItemSchema.optional(),
+  testSeedSeconds: count.optional(),
   packNomination: packRetirementLocatorSchema.optional(),
   packProof: z.strictObject({ anchorDigest: digest, seedSeconds: count }).optional(),
 });

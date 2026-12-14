@@ -1,6 +1,7 @@
 import { dbSql, typedGet } from "../db/typed";
 import { releaseOfferSchema } from "../media/release-offer";
 import { claimManagedFile } from "../media/file-inventory";
+import { keepRequestedItem } from "../media/test-requests";
 import type { Database } from "bun:sqlite";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 import { createHash, randomUUID } from "node:crypto";
@@ -144,6 +145,7 @@ export class MovieRepo {
         ON CONFLICT(user_id,target_id) DO UPDATE SET withdrawn_at=NULL RETURNING id`,
         )
         .get(userId, target.id, new Date().toISOString()) as { id: number };
+      keepRequestedItem(this.db, "movie", target.id);
       this.event(
         target.id,
         null,

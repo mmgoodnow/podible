@@ -7,7 +7,7 @@ import { triggerAutoAcquire } from "./service";
 export async function createOrReuseBookFromOpenLibrary(
   repo: BooksRepo,
   openLibraryKey: string,
-  options: { addedByUserId?: number | null } = {}
+  options: { addedByUserId?: number | null; testOnly?: boolean } = {}
 ): Promise<{ bookId: number; acquisitionJobId: number }> {
   const resolved = await resolveOpenLibraryCandidate({ openLibraryKey });
   if (!resolved) {
@@ -20,6 +20,8 @@ export async function createOrReuseBookFromOpenLibrary(
       repo.catalog.findBookByOpenLibraryKey(canonicalKey) ??
       repo.catalog.findBookByTitleAuthor(resolved.title, resolved.author);
 
+    if (existing && options.testOnly) throw new Error("Cannot test an existing book");
+    if (existing) repo.testRequests.adopt("book", existing.id);
     const book =
       existing ??
       repo.catalog.createBook({
@@ -35,6 +37,7 @@ export async function createOrReuseBookFromOpenLibrary(
       series: resolved.series,
     });
 
+    if (options.testOnly) repo.testRequests.mark("book", book.id, book.id, options.addedByUserId ?? 0);
     return book.id;
   });
 

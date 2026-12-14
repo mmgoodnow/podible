@@ -27,6 +27,7 @@ import type { CrossSeedScope } from "./media/cross-seed-state";
 import { BookTorrentsRepo } from "./media/book-torrents";
 import { TvRepo } from "./tv/repo";
 import { RetentionRepo } from "./media/retention-repo";
+import { TestRequests } from "./media/test-requests";
 import { readRecoveryInventory, type RecoveryReadInput } from "./media/recovery-query";
 import { readStewardshipInventory, type StewardshipInventoryInput } from "./media/stewardship-inventory";
 import { readStewardshipTitles, type StewardshipTitleInput } from "./media/stewardship-titles";
@@ -103,6 +104,10 @@ export class BooksRepo {
   get tv() { return new TvRepo(this.db, this.beforeWrite, (id) => this.getJob(id)); }
   get tvShadow() { return new TvShadowRepo(this.db, this.beforeWrite, (id) => this.getJob(id)); }
   get retention() { return new RetentionRepo(this.db, this.beforeWrite); }
+  get testRequests() {
+    return new TestRequests(this.db, id => this.jobRows("WHERE j.book_id=?", [id])
+      .some(job => job.status === "queued" || job.status === "running"));
+  }
   get contentLoss() { return new ContentLossRepo(this.db, this.beforeWrite, (id) => this.getJob(id)); }
   get tvRetention() { return new TvRetentionRepo(this.db, this.beforeWrite, (id) => this.getJob(id)); }
   readTorrentRetirementConsumers(binding: RetirementBinding) { return readConsumerCount(this.db, binding); }

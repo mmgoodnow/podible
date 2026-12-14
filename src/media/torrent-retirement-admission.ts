@@ -86,6 +86,7 @@ function domainBindings(repo: BooksRepo, binding: RetirementBinding) {
 export function createOrphanRetirementFence(repo: BooksRepo, options: {
   globalMaintenanceHeld: () => boolean;
   readIdentityDigest?: () => string;
+  testItem?: import("./torrent-retirement-types").TestItem;
   retainedTvHistory?: (binding: RetirementBinding) => { digest: string; history: NonNullable<RetirementBinding["packHistory"]> };
 }): TorrentRetirementFence {
   const refFor = (binding: RetirementBinding) => ({ clientId: binding.clientId, infoHash: binding.hash });
@@ -106,10 +107,13 @@ export function createOrphanRetirementFence(repo: BooksRepo, options: {
     let identityDigest: string | null = null;
     try { identityDigest = options.readIdentityDigest?.() ?? retirementDigest(readTransmissionIdentity()); } catch { /* Unknown identity never authorizes a claim. */ }
     const configurationDigest = retirementDigest([settings?.libraryRoot, settings?.movies.managedRoot, settings?.tv.managedRoot, identityDigest]);
-    // Only a separately proven TV acquisition link and version provenance can be discounted.
+    // No test marker can excuse another item's links or an active publication.
+    const test = options.testItem;
+    const testHistory = test && repo.testRequests.historicalLinks(test.kind, test.itemId, binding);
+    if (test && domains.count !== testHistory) complete = false;
     const exactHistory = retainedHistory !== undefined && binding.media === "tv" && domains.count === 2;
     return { completeInventory: !!identityDigest && !!actual && complete && (retainedHistory === undefined || exactHistory),
-      domainBindings: exactHistory ? 0 : domains.count, activeConsumers: current.users.length, activeAcquisitions, activePublications: domains.activePublications,
+      domainBindings: exactHistory || test ? 0 : domains.count, activeConsumers: current.users.length, activeAcquisitions, activePublications: domains.activePublications,
       bindingDigest: actual?.bindingDigest ?? "", configurationDigest,
       revision: retirementDigest([actual?.bindingDigest, domains, activeAcquisitions, current.useRevision, configurationDigest, ...(retainedHistory ? [retainedHistory.digest] : [])]) };
   };
