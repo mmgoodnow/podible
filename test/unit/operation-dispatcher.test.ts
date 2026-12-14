@@ -14,6 +14,25 @@ function setup(db: Database) {
   return { repo, ctx };
 }
 
+test("neither an old handle nor the converted repository can reassign a journal owner", () => {
+  using db = new Database(":memory:");
+  const { repo: old } = setup(db);
+  db.exec("CREATE TABLE operation_cutover(version INTEGER PRIMARY KEY); INSERT INTO operation_cutover VALUES (1)");
+  const current = new BooksRepo(db);
+  const job = current.createJob({ type: "metadata_hydration" });
+  const link = current.getJobExecution(job.id)!;
+  for (const repo of [old, current]) {
+    expect(() => repo.ownJobExecution(job.id, link.run_id, "legacy")).toThrow("after cutover");
+    expect(() => repo.attachJobExecution(job.id, "legacy")).toThrow("after cutover");
+    expect(() => repo.acknowledgeJobCommand(1)).toThrow("after cutover");
+    expect(() => repo.finishJobJournalMigration()).toThrow("after cutover");
+  }
+  expect(() => old.createJob({ type: "metadata_hydration" })).toThrow("after cutover");
+  expect(current.listJobCommands()).toEqual([]);
+  expect(current.getJobExecution(job.id)).toEqual({ ...link, owner_token: null });
+  expect(new BooksRepo(db).listActivityJobs().map(row => row.id)).toEqual([job.id]);
+});
+
 test.each(["foreign", "owner", "command", "orphan", "generation", "input"])(
   "refuses application dispatch with %s work before claiming any jobs", fault => {
     using db = new Database(":memory:");

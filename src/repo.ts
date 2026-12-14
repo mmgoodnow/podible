@@ -38,7 +38,8 @@ import { NotificationsRepo } from "./notifications/repo";
 import { nowIso, finalizeJobJournalMigration } from "./db";
 import { immediateTransaction, type SyncTransactionCallback } from "./db-transaction";
 import { randomUUID } from "node:crypto";
-import { jobJournalReader, type JobJournalReader, type JobCommand } from "./worker/job-journal";
+import { JobLinks } from "./db/job-links";
+import { jobJournalReader, type JobJournalReader } from "./worker/job-journal";
 import { pseudoProgressForBook } from "./library/progress";
 import { deriveBookStatus, deriveMediaStatus, MediaStatus, ReleaseStatus } from "./library/status";
 import { defaultSettings, parseSettings } from "./settings";
@@ -319,6 +320,7 @@ export class BooksRepo {
     });
   }
 
+  private get links() { return new JobLinks(this.db, this.beforeWrite, () => this.usesOperationJobs()); }
   usesOperationJobs() { return !!this.journalState.control; }
   useOperationJobs() {
     if (this.journalState.legacy) throw new Error("Job schema not finalized");
@@ -342,49 +344,22 @@ export class BooksRepo {
     return this.journalState.legacy ? (this.db.query("SELECT * FROM jobs ORDER BY id").all() as JobRow[]) : [];
   }
   finishJobJournalMigration(): void {
+    this.links.assertJournal();
     finalizeJobJournalMigration(this.db);
     this.journalState.legacy = false;
   }
   jobJournalNamespace(): string {
+    this.links.assertJournal();
     this.db
       .query("INSERT OR IGNORE INTO app_state (key, value_json, updated_at) VALUES ('job-journal-namespace', ?, ?)")
       .run(JSON.stringify(randomUUID()), nowIso());
     return this.getJsonState<string>("job-journal-namespace")!;
   }
-  listJobCommands(): JobCommand[] {
-    return this.db.query("SELECT * FROM job_commands ORDER BY id").all() as JobCommand[];
-  }
-  acknowledgeJobCommand(id: number): void {
-    this.db.query("DELETE FROM job_commands WHERE id = ?").run(id);
-  }
-  hasJobCommand(jobId: number) {
-    return Boolean(this.db.query("SELECT 1 FROM job_commands WHERE job_id=? LIMIT 1").get(jobId));
-  }
-  isJobCancellationRequested(jobId: number): boolean {
-    return Boolean(
-      this.db
-        .query(
-          `SELECT 1 FROM job_commands c JOIN jobs j ON j.id=c.job_id
-      WHERE c.job_id = ? AND c.kind = 'cancel' AND c.generation=j.execution_generation LIMIT 1`
-        )
-        .get(jobId)
-    );
-  }
-  private command(jobId: number, kind: JobCommand["kind"], payload: unknown = null): void {
-    const generation = this.jobExecutionGeneration(jobId);
-    if (generation === null) throw new Error(`Job ${jobId} not found`);
-    this.db
-      .query(
-        "INSERT INTO job_commands(job_id, kind, generation, run_id, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)"
-      )
-      .run(jobId, kind, generation, this.getJobExecution(jobId)?.run_id ?? null, JSON.stringify(payload), nowIso());
-  }
-  getJobExecution(jobId: number): { run_id: string; owner_token: string | null } | null {
-    return this.db.query("SELECT run_id, owner_token FROM job_executions WHERE job_id = ?").get(jobId) as {
-      run_id: string;
-      owner_token: string | null;
-    } | null;
-  }
+  listJobCommands() { return this.links.commands(); }
+  acknowledgeJobCommand(id: number) { this.links.acknowledge(id); }
+  hasJobCommand(jobId: number) { return this.links.has(jobId); }
+  isJobCancellationRequested(jobId: number) { return this.links.cancelling(jobId); }
+  getJobExecution(jobId: number) { return this.links.link(jobId); }
   jobWaits(jobIds: number[]) {
     const result = new Map<number, import("./worker/job-journal").JobWait[]>();
     if (!jobIds.length || !this.journalState.reader?.waits) return result;
@@ -395,30 +370,14 @@ export class BooksRepo {
     for (const row of rows) if (observed.has(row.run_id)) result.set(row.job_id, observed.get(row.run_id)!);
     return result;
   }
-  jobExecutionGeneration(jobId: number): number | null {
-    const row = this.db.query("SELECT execution_generation FROM jobs WHERE id = ?").get(jobId) as {
-      execution_generation: number;
-    } | null;
-    return row?.execution_generation ?? null;
-  }
+  jobExecutionGeneration(jobId: number) { return this.links.generation(jobId); }
   attachJobExecution(jobId: number, runId: string, generation = 0): void {
-    this.db
-      .query(
-        `INSERT OR IGNORE INTO job_executions (job_id, run_id)
-      SELECT id, ? FROM jobs WHERE id = ? AND execution_generation = ?`
-      )
-      .run(runId, jobId, generation);
+    this.links.attach(jobId, runId, generation);
   }
   ownJobExecution(jobId: number, runId: string, token: string): boolean {
-    return this.transaction(() => {
+    return this.links.own(jobId, runId, token, () => {
       const job = this.getJob(jobId);
-      if (!job || this.isJobCancellationRequested(jobId) || !["queued", "running", "succeeded"].includes(job.status))
-        return false;
-      return Boolean(
-        this.db
-          .query("UPDATE job_executions SET owner_token = ? WHERE job_id = ? AND run_id = ?")
-          .run(token, jobId, runId).changes
-      );
+      return !!job && ["queued", "running", "succeeded"].includes(job.status);
     });
   }
   listExecutionJobs(): JobRow[] {
@@ -1558,13 +1517,13 @@ export class BooksRepo {
       if (
         !legacy &&
         !this.getJobExecution(row.id) &&
-        !this.db.query("SELECT 1 FROM job_commands WHERE job_id = ? AND kind = 'enqueue' LIMIT 1").get(row.id)
+        !this.links.has(row.id, "enqueue")
       )
       {
         if (this.journalState.control) {
           if (input.nextRunAt) throw new Error("Scheduled job not supported");
           this.journalState.control(row.id, "enqueue");
-        } else this.command(row.id, "enqueue", { notBefore: input.nextRunAt ?? null });
+        } else this.links.enqueue(row.id, input.nextRunAt ?? null);
       }
       return this.getJob(row.id)!;
     });
@@ -1673,8 +1632,7 @@ export class BooksRepo {
         this.journalState.control(jobId, "cancel");
         return this.getJob(jobId)!;
       }
-      if (!this.isJobCancellationRequested(jobId)) this.command(jobId, "cancel", { reason: reason ?? null });
-      this.db.query("UPDATE job_executions SET owner_token = NULL WHERE job_id = ?").run(jobId);
+      this.links.cancel(jobId, reason ?? null);
       return this.getJob(jobId)!;
     });
   }
@@ -1687,25 +1645,7 @@ export class BooksRepo {
         this.journalState.control(jobId, "retry");
         return this.getJob(jobId)!;
       }
-      if (
-        !this.isJobCancellationRequested(jobId) &&
-        this.db
-          .query(
-            `SELECT 1 FROM job_commands c JOIN jobs j ON j.id=c.job_id
-             WHERE c.job_id = ? AND c.generation=j.execution_generation
-               AND (c.kind='retry' OR (c.kind='enqueue' AND NOT EXISTS (
-                 SELECT 1 FROM job_executions e WHERE e.job_id=c.job_id
-               ))) LIMIT 1`
-          )
-          .get(jobId)
-      )
-        return job;
-      this.db.query("UPDATE job_executions SET owner_token = NULL WHERE job_id = ?").run(jobId);
-      if (job.status === "cancelled" || this.isJobCancellationRequested(jobId)) {
-        this.db.query("DELETE FROM job_executions WHERE job_id = ?").run(jobId);
-        this.db.query("UPDATE jobs SET execution_generation=execution_generation+1 WHERE id = ?").run(jobId);
-        this.command(jobId, "enqueue");
-      } else this.command(jobId, "retry");
+      this.links.retry(jobId, job.status === "cancelled");
       return this.getJob(jobId)!;
     });
   }

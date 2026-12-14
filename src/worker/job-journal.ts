@@ -1,3 +1,4 @@
+import type { JobCommand } from "../db/job-links";
 import { reuseFailure, type ReuseFailure } from "../media/reuse-failure";
 import { Database, constants } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
@@ -84,16 +85,6 @@ export type JobJournalReader = {
   activityJobIds?(domainFilename: string): number[];
   activityReuseFailure?(runId: string): ReuseFailure | null;
 };
-export type JobCommand = {
-  id: number;
-  job_id: number;
-  kind: "enqueue" | "cancel" | "retry";
-  generation: number;
-  run_id: string | null;
-  payload_json: string | null;
-  created_at: string;
-};
-
 const statusMap: Record<string, JobStatus> = {
   pending: "queued",
   running: "running",
