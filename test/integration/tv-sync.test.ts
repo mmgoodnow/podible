@@ -104,6 +104,45 @@ async function setup() {
   };
 }
 
+test("one missing Sonarr series does not block the cursor; only an exact catalog match recovers after restart", async () => {
+  const s = await setup();
+  try {
+    await s.sync();
+    s.records.set(101, sourceRequest(101));
+    s.records.set(102, sourceRequest(102));
+    const empty = new SonarrCatalog({ url: "https://sonarr.invalid", apiKey: "fixture" }, async () => Response.json([]));
+    s.services.catalog.resolveSeerr = async request => request.id === 101 ? empty.resolveSeerr(request) : catalog(true);
+    s.services.fallbackCatalog = { resolve: async () => ({ ...catalog(true), tvdbId: 42 }) };
+    await s.sync();
+    expect(s.repo.tv.origins(s.instance, 101)).toHaveLength(0);
+    expect(s.repo.tv.origins(s.instance, 102)).not.toHaveLength(0);
+    expect(tvSeerrMappingIssues(s.repo, s.instance).map(issue => issue.requestId)).toEqual([101]);
+    expect(s.repo.getJsonState<{ cursor: string }>(s.feedKey)!.cursor).toBe(s.records.get(102)!.updatedAt);
+    s.reopen();
+    s.services.source.changes = async since => ({ requests: [], through: since });
+    s.services.fallbackCatalog = { resolve: async () => catalog(true) };
+    await s.sync();
+    expect(s.calls.requests).toContain(101);
+    expect(s.repo.tv.origins(s.instance, 101)).not.toHaveLength(0);
+    expect(tvSeerrMappingIssues(s.repo, s.instance)).toEqual([]);
+    expect(s.nativeOutbox()).toEqual([]);
+  } finally { await s.close(); }
+});
+
+test("Sonarr authentication failures are not missing titles", async () => {
+  const s = await setup();
+  try {
+    await s.sync();
+    const before = s.repo.getJsonState<{ cursor: string }>(s.feedKey);
+    s.records.set(101, sourceRequest(101));
+    s.services.catalog.resolveSeerr = async () => { throw new TvUpstreamError("sonarr", "unauthorized", 401); };
+    s.services.fallbackCatalog = { resolve: async () => { throw new Error("unexpected fallback"); } };
+    await expect(s.sync()).rejects.toThrow("unauthorized");
+    expect(s.repo.getJsonState<{ cursor: string }>(s.feedKey)).toEqual(before);
+    expect(tvSeerrMappingIssues(s.repo, s.instance)).toEqual([]);
+  } finally { await s.close(); }
+});
+
 test("TV sync activation never backfills history and future-only approved season intent is retained without acquisition", async () => {
   const s = await setup();
   try {

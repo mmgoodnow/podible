@@ -64,6 +64,10 @@ function episodeKey(episode: EpisodeWire, instance: string): string {
     : `sonarr:${instance}:${episode.id}`;
 }
 
+export class MissingSonarrSeries extends TvUpstreamError {
+  constructor() { super("sonarr", "series not found by external identity"); }
+}
+
 /** Sonarr v3 catalog reads; no search/add/monitor/command endpoint capability. */
 export class SonarrCatalog {
   readonly instance: string;
@@ -167,8 +171,13 @@ export class SonarrCatalog {
     const series = tvWire("sonarr", z.array(seriesSchema).max(10_000),
       await this.#http.get(known(parsed.tvdbId) ? `series?tvdbId=${parsed.tvdbId}` : "series"));
     const candidates = series.filter(matches);
-    if (candidates.length !== 1)
-      throw new TvUpstreamError("sonarr", candidates.length ? "ambiguous external series identity" : "series not found by external identity");
+    if (!candidates.length) {
+      if (series.some(item => (known(parsed.tvdbId) && item.tvdbId === parsed.tvdbId) ||
+          (known(parsed.tmdbId) && item.tmdbId === parsed.tmdbId)))
+        throw new TvUpstreamError("sonarr", "conflicting external series identity");
+      throw new MissingSonarrSeries();
+    }
+    if (candidates.length !== 1) throw new TvUpstreamError("sonarr", "ambiguous external series identity");
     return candidates[0]!;
   }
 

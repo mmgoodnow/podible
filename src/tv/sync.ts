@@ -7,11 +7,11 @@ import { durableStep, workerLog, type WorkerContext } from "../worker/context";
 import { providerStep } from "../worker/provider-step";
 import { queueTvSeasons } from "./acquisition";
 import { enrichAnimeEntry, type AnimeCatalogProjection } from "./anime";
-import { SonarrCatalog } from "./sonarr";
+import { SonarrCatalog, MissingSonarrSeries } from "./sonarr";
 import { approvedSeerrTv, selectedSeerrTvSeasons, SeerrTvClient, TvUpstreamError, type SeerrTvRequest, type SeerrTvSource, type SeerrTvSeason } from "./upstream";
 import type { TvCatalogEntry } from "./types";
 import type { BooksRepo } from "../repo";
-import { configuredTvCatalog, type TvCatalog } from "./catalog";
+import { configuredTvCatalog, canonicalTvSeasons, TvCatalogError, type TvCatalog } from "./catalog";
 import { nativeTvRequestScope, refreshNativeTvRequests } from "./service";
 import { EpisodeMappingError, mapRequestedEpisodes, type EpisodeMappingResearch } from "./episode-crosswalk";
 import { createEpisodeMappingResearch } from "./episode-mapping-agent";
@@ -36,6 +36,7 @@ export function tvSeerrMappingIssues(repo: BooksRepo, instance: string) {
 }
 export type TvSyncServices = {
   source: SeerrTvSource;
+  fallbackCatalog?: Pick<TvCatalog, "resolve">;
   catalog: Pick<SonarrCatalog, "resolveSeerr"> & Partial<Pick<SonarrCatalog, "poster" | "instance">>;
   enrich: (entry: TvCatalogEntry) => Promise<AnimeCatalogProjection>;
   researchEpisodes?: EpisodeMappingResearch;
@@ -79,6 +80,7 @@ export async function hydrateMissingTvArtwork(ctx: WorkerContext, supplied?: TvS
 export function configuredTvSyncServices(ctx: WorkerContext): TvSyncServices {
   const settings = ctx.getSettings();
   return { source: new SeerrTvClient(settings.movies.seerr),
+    fallbackCatalog: settings.movies.tmdbAccessToken ? configuredTvCatalog(settings) : undefined,
     catalog: new SonarrCatalog({ url: settings.tv.sonarrUrl, apiKey: settings.tv.sonarrApiKey }), enrich: enrichAnimeEntry,
     researchEpisodes: createEpisodeMappingResearch(settings) };
 }
@@ -188,8 +190,40 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
       });
       continue;
     }
-    let catalog = await providerStep(ctx, `tv-seerr:catalog:${request.id}`, () => services.catalog.resolveSeerr(request));
     const seasons = new Set(selectedSeerrTvSeasons(request));
+    const defer = (reason: string, title: string, tvdbId: number | null, catalogSeasons: number[]) =>
+      durableStep(ctx, `tv-seerr:mapping-unresolved:${request.id}`, () => ctx.repo.transaction(() => {
+        active();
+        const previous = tvSeerrMappingIssues(ctx.repo, instance), now = new Date().toISOString();
+        const issue = tvSeerrMappingIssueSchema.parse({ requestId: request.id, title, tmdbId: request.media.tmdbId,
+          tvdbId, approvedSeasons: [...seasons], catalogSeasons,
+          firstSeenAt: previous.find(item => item.requestId === request.id)?.firstSeenAt ?? now, lastAttemptAt: now,
+          reason: `${reason} Approval retained; no partial request, ordinal remapping or download performed.` });
+        ctx.repo.setJsonState(tvSeerrMappingKey(instance), [...previous.filter(item => item.requestId !== request.id), issue]);
+        workerLog(ctx, `[tv-seerr] request=${request.id} pending episode mapping`);
+      }));
+    // An approved work need not exist in Sonarr. Never turn an ambiguous
+    // identity, authentication error or provider outage into an alternate match.
+    let catalog = await providerStep(ctx, `tv-seerr:catalog:${request.id}`, async () => {
+      try { return await services.catalog.resolveSeerr(request); }
+      catch (error) {
+        if (!(error instanceof MissingSonarrSeries)) throw error;
+      }
+      const { tmdbId, tvdbId } = request.media;
+      if (!services.fallbackCatalog || !tvdbId) return null;
+      try {
+        const entry = await services.fallbackCatalog.resolve(tmdbId);
+        if (entry.tvdbId !== tvdbId || entry.tmdbId !== tmdbId) return null;
+        return canonicalTvSeasons(entry, tmdbId).entry;
+      } catch (error) {
+        if (!(error instanceof TvCatalogError)) throw error;
+        return null;
+      }
+    });
+    if (!catalog) {
+      await defer("No verified series match in Sonarr or the TV catalog.", `TV request #${request.id}`, request.media.tvdbId ?? null, []);
+      continue;
+    }
     const catalogSeasons = [...new Set(catalog.episodes.flatMap(episode => episode.numbering
       .filter(number => number.scheme === "tvdb:aired" && number.season !== null).map(number => number.season!)))].sort((a, b) => a - b);
     let selectedKeys: string[] | null = null, mappingProblem: string | null = null;
@@ -229,16 +263,7 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
       mappingProblem = "Explicit provider episode mapping is required; season metadata is unavailable.";
     }
     if (mappingProblem) {
-      await durableStep(ctx, `tv-seerr:mapping-unresolved:${request.id}`, () => ctx.repo.transaction(() => {
-        active();
-        const previous = tvSeerrMappingIssues(ctx.repo, instance), now = new Date().toISOString();
-        const issue = tvSeerrMappingIssueSchema.parse({ requestId: request.id, title: catalog.title,
-          tmdbId: request.media.tmdbId, tvdbId: catalog.tvdbId, approvedSeasons: [...seasons], catalogSeasons,
-          firstSeenAt: previous.find(item => item.requestId === request.id)?.firstSeenAt ?? now, lastAttemptAt: now,
-          reason: `${mappingProblem} Approval retained; no partial request, ordinal remapping or download performed.` });
-        ctx.repo.setJsonState(tvSeerrMappingKey(instance), [...previous.filter(item => item.requestId !== request.id), issue]);
-        workerLog(ctx, `[tv-seerr] request=${request.id} title=${JSON.stringify(issue.title)} tmdb=${issue.tmdbId} tvdb=${issue.tvdbId}: ${issue.reason}`);
-      }));
+      await defer(mappingProblem, catalog.title, catalog.tvdbId, catalogSeasons);
       continue;
     }
     const selected = catalog.episodes.filter((episode) => selectedKeys ? selectedKeys.includes(episode.key) : episode.numbering.some((number) =>
