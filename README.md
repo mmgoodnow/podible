@@ -42,6 +42,24 @@ Plex, and point each Plex section at its displayed symlink view, never its
 canonical `objects` directory. Existing installs keep their saved paths;
 changing the root after adding media requires a separate storage migration.
 
+## Repository history
+
+Run `./scripts/history/server.py` from a full checkout and open [the local dashboard](http://127.0.0.1:8765/).
+The first run needs Git, Go, a C compiler, and uv. It builds a pinned copy of
+[Hercules](https://github.com/src-d/hercules) in `~/.cache/podible-history`
+and uses uv to isolate the matching Labours analysis dependencies.
+
+The server watches **local main** every 15 seconds. It reads committed Git
+objects only, including tests and documentation. It never fetches Podible or
+opens its database. New commits trigger a full analysis. Open tabs check
+every five seconds and keep showing the previous graphs until it succeeds.
+Use `./scripts/history/server.py --interval 60 --port 8766` to override the polling
+interval in seconds and the loopback port. Stop with Ctrl-C.
+
+Use the range buttons to zoom the two timelines. Hover or use the arrow
+keys on a graph for exact values. Daily buckets use UTC committer dates.
+The survival curve and file pairs always cover the entire history.
+
 ## Auth
 
 Settings default to Plex browser sign-in.

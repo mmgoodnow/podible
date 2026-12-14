@@ -1,0 +1,151 @@
+#!/usr/bin/env -S uv run --python 3.11 --script
+# /// script
+# requires-python = ">=3.11,<3.13"
+# dependencies = [
+#   "numpy==1.26.4", "scipy==1.13.1", "pandas==2.2.3", "protobuf==3.20.3",
+#   "pyyaml==6.0.4", "tqdm==4.70.1", "lifelines==0.30.0", "matplotlib==3.9.4",
+# ]
+# ///
+"""Local, read-only history dashboard. Run from a full Podible checkout."""
+
+import argparse
+import io
+import json
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+HERE = Path(__file__).resolve().parent
+REVISION = "68bb211faaedeffb53e799ab89e2aa48d8cb0ad3"
+TOOLS = Path.home() / ".cache" / "podible-history" / REVISION
+
+
+def prepare_tools():
+    # Use the matching Python package directly. The upstream CLI pins obsolete
+    # plotting dependencies, and the Homebrew "hercules" is a different program.
+    if not TOOLS.exists():
+        TOOLS.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=TOOLS.parent) as tmp:
+            subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+            subprocess.run(["git", "fetch", "--depth=1", "https://github.com/src-d/hercules.git",
+                            REVISION], cwd=tmp, check=True)
+            subprocess.run(["git", "checkout", "--detach", REVISION], cwd=tmp, check=True)
+            subprocess.run(["go", "generate", "./cmd/hercules"], cwd=tmp, check=True)
+            subprocess.run(["go", "build", "-o", "hercules", "./cmd/hercules"], cwd=tmp, check=True)
+            Path(tmp).rename(TOOLS)
+    sys.path.insert(0, str(TOOLS / "python"))
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], timeout=30).decode().strip()
+
+
+def analyze(sha):
+    from labours.modes.burndown import fit_kaplan_meier
+    from labours.readers import ProtobufReader
+    from scipy.sparse import triu
+
+    # go-git doesn't understand linked worktrees. Pin the exact history even
+    # if main advances or the working copy switches branches during a run.
+    commits = git("rev-list", "--reverse", sha).splitlines()
+    raw = subprocess.check_output([
+        TOOLS / "hercules", "--commits", "-", "--pb", "--burndown",
+        "--sampling", "1", "--granularity", "1", "--devs", "--couples",
+        git("rev-parse", "--path-format=absolute", "--git-common-dir"),
+    ], input=("\n".join(commits) + "\n").encode(), timeout=600)
+    reader = ProtobufReader()
+    reader.read(io.BytesIO(raw))
+    start = datetime.fromtimestamp(reader.get_header()[0], timezone.utc).date()
+    _, matrix = reader.get_project_burndown()
+    _, effort = reader.get_devs()
+
+    # Each row is a day of last edit. Each column is an end-of-day snapshot.
+    # Group rows only, so short-lived spikes and the final day stay exact.
+    cohorts = {}
+    days = []
+    for i, row in enumerate(matrix):
+        date = (start + timedelta(days=i)).isoformat()
+        month = date[:7]
+        cohorts[month] = cohorts.get(month, 0) + row
+        stats = effort.get(i, {}).values()
+        days.append(dict(date=date, added=sum(s.Added for s in stats),
+                         removed=sum(s.Removed for s in stats),
+                         changed=sum(s.Changed for s in stats)))
+
+    fit = fit_kaplan_meier(matrix)
+    survival = [] if fit is None else [
+        [int(day), float(value)] for day, value in fit.survival_function_.iloc[:, 0].items()
+    ]
+    names, counts = reader.get_files_coocc()
+    pairs = triu(counts, k=1, format="coo")
+    ranking = sorted(((int(n), names[a], names[b]) for a, b, n
+                      in zip(pairs.row, pairs.col, pairs.data)), reverse=True)
+    return dict(sha=sha, commits=len(commits), days=days, survival=survival,
+                cohorts={k: v.tolist() for k, v in cohorts.items()}, pairs=ranking[:10])
+
+
+class History:
+    report = None
+    status = "Starting"
+
+    def refresh(self):
+        try:
+            sha = git("rev-parse", "--verify", "refs/heads/main^{commit}")
+            if not self.report or sha != self.report["sha"]:
+                self.status = "Analyzing " + sha[:7]
+                print(self.status, flush=True)
+                self.report = analyze(sha)
+            self.status = "Watching main"
+        except Exception:
+            self.status = "Analysis failed · retrying"
+            traceback.print_exc()
+
+    def poll(self, interval):
+        while True:
+            self.refresh()
+            time.sleep(interval)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_request(self, code="-", size="-"):
+        if code != 200 or self.path != "/data.json":
+            super().log_request(code, size)
+
+    def do_GET(self):
+        if self.path == "/data.json":
+            content_type = "application/json"
+            body = json.dumps(dict(status=history.status, report=history.report)).encode()
+        elif self.path in ("/", "/charts.js"):
+            content_type = "text/html" if self.path == "/" else "text/javascript"
+            body = (HERE / ("index.html" if self.path == "/" else "charts.js")).read_bytes()
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", content_type + "; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--interval", type=int, default=15, help="seconds between local main checks")
+    args = parser.parse_args()
+    if args.interval < 1:
+        parser.error("interval must be positive")
+    if git("rev-parse", "--is-shallow-repository") == "true":
+        parser.error("a full Git checkout is required")
+    history = History()
+    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+        prepare_tools()
+        threading.Thread(target=history.poll, args=(args.interval,), daemon=True).start()
+        print(f"http://127.0.0.1:{server.server_port}", flush=True)
+        server.serve_forever()

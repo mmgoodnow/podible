@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Podible · Repository history</title>
+<link rel="icon" href="data:,">
+<style>
+* { box-sizing:border-box }
+body { margin:0 auto; max-width:1220px; padding:0 4% 32px; color:#202f36; background:#f7f7f2; font:15px/1.5 system-ui,sans-serif; font-variant-numeric:tabular-nums }
+header,.row,nav,.key,.title { display:flex; align-items:center; gap:12px; flex-wrap:wrap }
+header,.row,.title { justify-content:space-between }
+header { padding:23px 0; border-bottom:1px solid #d7ddd9; margin-bottom:24px }
+h1,h2,p { margin:0 }
+h1 { font-size:21px; letter-spacing:-.8px }
+h1 span { color:#677478; font-weight:450 }
+h2 { font:normal 28px/1.2 Georgia,serif; letter-spacing:-.7px }
+#status,code,footer { font:12px/1.4 ui-monospace,monospace; color:#526466 }
+#status::before { content:""; display:inline-block; background:#d99641; width:8px; height:8px; border-radius:50%; margin-right:8px }
+#status.live::before { background:#188473 }
+section { background:white; border:1px solid #dde2df; border-radius:14px; padding:24px 28px; margin-bottom:18px; min-width:0 }
+p { color:#536166; margin:6px 0 14px }
+b { color:#18383b }
+nav { gap:2px; padding:3px; background:#edf1ef; border-radius:9px }
+button { font:600 12px system-ui; color:#576565; padding:6px 10px; background:none; border:0; border-radius:6px; cursor:pointer }
+button[aria-pressed=true] { background:#204b4a; color:white }
+.key { gap:6px 14px; font-size:12px; color:#475b61 }
+.key span::before { content:""; display:inline-block; width:10px; height:10px; background:var(--ink); margin-right:6px; border-radius:2px }
+.plot { position:relative; margin:12px 0; touch-action:pan-y; cursor:crosshair }
+.plot svg { display:block; width:100%; overflow:visible; font:11px ui-monospace,monospace; fill:#627178 }
+output { pointer-events:none; position:absolute; top:0; border-left:1px dashed #204b4a }
+output div { position:absolute; width:max-content; top:4px; left:6px; font-size:12px; background:#192f35f5; color:white; border-radius:8px; padding:10px 12px; white-space:pre; line-height:1.65 }
+output.right div { left:auto; right:6px }
+hr { border:none; border-top:1px solid #e4e8e6; margin:23px 0 16px }
+.grid { display:grid; grid-template-columns: 1fr 1.25fr; gap:18px }
+.pair { display:grid; grid-template-columns:1fr auto; align-items:center; gap:6px; margin-top:13px }
+.pair code { overflow-wrap:anywhere; color:#21383c }
+.bar { height:5px; background:#eaf0ee; border-radius:3px }
+.bar div { height:100%; background:#21847f; border-radius:3px }
+footer { text-align:center }
+@media(max-width:900px) { .grid {display:block} }
+@media(max-width:620px) {
+ section { padding:16px } h2 { font-size:24px } header { margin-bottom:16px; padding:16px 0 }
+ .key { gap:4px 9px; font-size:11px } body { font-size:14px }
+}
+</style>
+<header>
+  <div class="row">
+    <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+      <rect width="32" height="32" rx="8" fill="#204b4a"/>
+      <path d="M6 25V18H12V14H19V6H26V25" fill="#eeb657"/>
+      <path d="M6 25V22H14V18H21V14H26V25" fill="#6fc8bb"/>
+    </svg>
+    <h1>Podible <span>/ History</span></h1>
+  </div>
+  <div class="row"><code id="meta"></code><div id="status" role="status">Connecting</div></div>
+</header>
+<main hidden>
+  <section>
+    <div class="title">
+      <h2>When were today’s lines last edited?</h2>
+      <nav aria-label="Timeline range">
+        <button data-days="0" aria-pressed="true">All time</button>
+        <button data-days="90" aria-pressed="false">90 days</button>
+        <button data-days="30" aria-pressed="false">30 days</button>
+      </nav>
+    </div>
+    <p id="age"></p>
+    <div class="plot" id="growth" tabindex="0" aria-label="Text lines by month of last edit. Use arrow keys to explore."></div>
+    <div id="months" class="key"></div>
+    <hr>
+    <div class="title">
+      <h2>Daily changes</h2>
+      <div class="key"><span style="--ink:#16867f">Added</span><span style="--ink:#d36a47">Removed or modified</span></div>
+    </div>
+    <p id="peak"></p>
+    <div class="plot" id="churn" tabindex="0" aria-label="Daily changes. Use arrow keys to explore."></div>
+  </section>
+  <div class="grid">
+    <section>
+      <h2>How long do lines survive?</h2>
+      <p id="odds"></p>
+      <div class="plot" id="curve" tabindex="0" aria-label="Estimated survival by age. Use arrow keys to explore."></div>
+      <p>Labours uses a Kaplan–Meier estimate. A line survives until it’s edited or deleted. Fewer lines have been observed long enough to estimate survival at older ages.</p>
+    </section>
+    <section>
+      <h2>Files that change together</h2>
+      <p>Shared commits across the full history, ranked by count.</p>
+      <div id="pairs"></div>
+    </section>
+  </div>
+</main>
+<footer>Hercules + Labours · All tracked text, including tests and docs · UTC days</footer>
+<script src="/charts.js"></script>
+</html>
