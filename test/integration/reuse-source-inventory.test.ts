@@ -17,6 +17,7 @@ import { captureReuseRoot, verifyContentReuse } from "../../src/media/reuse-layo
 import type { TorrentClient } from "../../src/media/torrent-client";
 import type { TvCatalogEntry } from "../../src/tv/types";
 import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
+import { copyTerminalHistory } from "../../scripts/terminal-history";
 import { rehearseSources } from "../../scripts/rehearse-tv-sources";
 
 async function fixture(options: { sealed?: boolean; published?: boolean; journal?: boolean; oldTorrents?: number; oldProofs?: number } = {}) {
@@ -126,6 +127,25 @@ test("offline TV evidence migration works on closed copies and rejects another g
       db.exec("UPDATE jobs SET execution_generation=10");
     }
     expect(() => rehearseSources(domain, history)).toThrow("Wrong owner");
+  } finally { await f.close(); }
+});
+
+test("a journal left beside a converted database cannot authorize reuse", async () => {
+  const f = await fixture({ published: false, journal: true });
+  try {
+    expect(await f.inventory()).toHaveLength(3);
+    const history = path.join(f.root, "history.backup");
+    { using journal = new Database(f.repo.executionDatabasePath()); journal.query("VACUUM INTO ?").run(history); }
+    f.db.query("ATTACH DATABASE ? AS history").run(history);
+    expect(copyTerminalHistory(f.db, history).count).toBe(1);
+    f.db.exec("DETACH DATABASE history; DELETE FROM job_commands");
+    f.repo.finishJobJournalMigration();
+    f.repo.useOperationJobs();
+    expect(f.repo.legacyEvidencePath()).toBeNull();
+    expect(await f.inventory()).toHaveLength(0);
+    const { id, job_id } = f.acquisition;
+    f.repo.crossSeed.saveTvProof(id, job_id!, "tv:attempt:999", f.source);
+    expect(await f.inventory()).toHaveLength(3);
   } finally { await f.close(); }
 });
 

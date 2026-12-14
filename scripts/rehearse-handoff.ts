@@ -1,7 +1,7 @@
 import { convertTvEvidence } from "./rehearse-tv-sources";
 import { BooksRepo } from "../src/repo";
 import { Database, constants } from "bun:sqlite";
-import { copyFileSync, existsSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
+import { constants as fsConstants, mkdirSync, renameSync, rmdirSync, copyFileSync, existsSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -15,18 +15,33 @@ import { backfillInput, providerCursor, verifyWaitingBackfill } from "../src/med
 
 // Only the disposable application copy is writable. Never register the converted
 // work in a live worker, even if the caller supplies a production path.
+function snapshotStamp(file: string) {
+  const stats = lstatSync(file, { bigint: true });
+  if (!stats.isFile() || ["-shm","-wal","-journal"].some(s => existsSync(file + s)))
+    throw new Error("Expected closed backups");
+  return [stats.dev, stats.ino, stats.size, stats.ctimeNs, stats.mtimeNs].join(":");
+}
+
+export async function stageHandoff(domain: string, journal: string, destination: string) {
+  if (!destination || existsSync(destination)) throw new Error("Destination already exists");
+  return convert(domain, journal, undefined, destination);
+}
+
 export async function rehearseHandoff(domain: string, journal: string,
   exercise?: (db: Database, work: Claim, now: number) => Promise<void>) {
-  for (const file of [domain, journal]) {
-    if (!lstatSync(file).isFile() || ["-shm","-wal","-journal"].some(s => existsSync(file + s)))
-      throw new Error("Expected closed backups");
-  }
+  return convert(domain, journal, exercise);
+}
+
+async function convert(domain: string, journal: string,
+  exercise?: (db: Database, work: Claim, now: number) => Promise<void>, destination?: string) {
+  const stamp = () => [domain, journal].map(snapshotStamp).join("|");
+  const before = stamp();
   const root = mkdtempSync(join(tmpdir(), "handoff-"));
   try {
     const path = join(root, "app.sqlite");
     copyFileSync(domain, path);
     using db = new Database(path, constants.SQLITE_OPEN_READWRITE | constants.SQLITE_OPEN_URI);
-    db.exec("PRAGMA foreign_keys=ON");
+    db.exec("PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE");
     runMigrations(db);
     const sources = convertTvEvidence(path, journal);
     if (sources.incomplete) throw new Error("Unresolved TV sources");
@@ -54,6 +69,15 @@ export async function rehearseHandoff(domain: string, journal: string,
     const read = db.query<{ value_json: string }, [string]>("SELECT value_json FROM app_state WHERE key=?");
     const results = [];
     if (rows.length > 1) throw new Error("Unmapped concurrent active work");
+    // A rehearsal may exercise a simulated wake. Never ship the result of
+    // an experiment, an expired lease or a partially published file change.
+    if (destination && (exercise || rows.length || db.query(`
+        SELECT 1 FROM operations WHERE status='running'
+        UNION ALL SELECT 1 FROM movie_publications
+        UNION ALL SELECT 1 FROM tv_publications
+        UNION ALL SELECT 1 FROM retention_evictions WHERE finished_at IS NULL
+        UNION ALL SELECT 1 FROM tv_retention_evictions WHERE finished_at IS NULL LIMIT 1`).get()))
+      throw new Error("Drain active work before staging");
     const archive = copyTerminalHistory(db, journal);
     if (archive.count !== inactive) throw new Error("Historical count mismatch");
     // Release old tokens only on the private copy, after checking the linked run.
@@ -133,7 +157,33 @@ export async function rehearseHandoff(domain: string, journal: string,
     if (!api.usesOperationJobs() || activity.length !== failed + rows.length ||
         activity.filter(job => job.status === "failed").length !== failed)
       throw new Error("Activity mismatch");
-    return { inactive, failed, sources, verified: verifyTerminalHistory(detached, archive, operationJobs(detached, new OperationStore(detached, () => {})).reader), backfills: results };
+    const report = { inactive, failed, sources, verified: verifyTerminalHistory(detached, archive, operationJobs(detached, new OperationStore(detached, () => {})).reader), backfills: results };
+    if (stamp() !== before) throw new Error("Backup changed during conversion");
+    if (destination) {
+      // Preserve rowids referenced by registration receipts. VACUUM INTO
+      // can renumber them. Our private main database is not using WAL.
+      snapshotStamp(path);
+      mkdirSync(destination, { mode: 0o700 });
+      const output = join(destination, ".staging.sqlite");
+      try {
+        copyFileSync(path, output, fsConstants.COPYFILE_EXCL);
+        {
+          using staged = new Database(output);
+          const reopened = new BooksRepo(staged);
+          if (!reopened.usesOperationJobs() || reopened.listActivityJobs().length !== failed ||
+              staged.query<{ integrity_check: string }, []>("PRAGMA integrity_check").get()?.integrity_check !== "ok" ||
+              staged.query("PRAGMA foreign_key_check").get() || stamp() !== before)
+            throw new Error("Staged database verification failed");
+        }
+        snapshotStamp(output);
+        renameSync(output, join(destination, "podible.sqlite"));
+      } catch (error) {
+        rmSync(output, { force: true });
+        rmdirSync(destination);
+        throw error;
+      }
+    }
+    return report;
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 

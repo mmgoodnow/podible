@@ -72,10 +72,11 @@ export function recoverVersionSource<V extends { id: number; facts: unknown }>(
 
 export async function recordedLegacyTvSource(repo: BooksRepo, targetId: number, acquisitionId: number) {
   const row = repo.tv.versionSources(targetId).find((row) => row.acquisition.id === acquisitionId);
-  if (!row || repo.executionDatabasePath() === ":memory:") return null;
+  const file = repo.legacyEvidencePath();
+  if (!row || !file) return null;
   let journal: ReturnType<typeof openEvidenceJournal> | undefined;
   try {
-    journal = openEvidenceJournal(repo.executionDatabasePath());
+    journal = openEvidenceJournal(file);
     const proof = await legacyVersionSource(repo, row, journal);
     if (!proof) return null;
     const plan = z.object({ plan: z.object({ files: z.array(z.object({
@@ -117,8 +118,9 @@ export async function reusableTvSources(repo: BooksRepo, targetId: number, acqui
       }
       if (!source && labels.safeParse(version.facts).success && acquisition.job_id !== null) {
         try {
-          if (repo.executionDatabasePath() === ":memory:") continue;
-          journal ??= openEvidenceJournal(repo.executionDatabasePath());
+          const file = repo.legacyEvidencePath();
+          if (!file) continue;
+          journal ??= openEvidenceJournal(file);
           source = (await legacyVersionSource(repo, row, journal))?.source ?? null;
         } catch { continue; }
       }

@@ -14,9 +14,9 @@ The four known bugs have local regression coverage. The shared acquisition rules
 | P3 | Shared acquisition order, recovery constraints, selected-copy dispatch and video provider handling | Reconcile search and feed evidence, finish release retrieval and consolidate retirement rules. |
 | P4 | Engine, policy and video package boundaries; common video file inspection | Extract the rest of the large workflow decisions, narrow service interfaces and break remaining app cycles. |
 | P5 | Scoped Activity retry and bounded successful-operation history | Show the same decision and status in every view, including remaining Reflow workflows. |
-| P6 | Cyprus baseline, migration and restore rehearsal, sleeping job conversion check | Complete the live work converters, freeze and verify the final pair, cut over and soak. |
+| P6 | Cyprus baseline, migration and restore rehearsal, sleeping job conversion check | Drain live work, freeze and verify the final pair, cut over and soak. |
 
-**Next migration: production readiness.** The application database chooses the worker. Ordinary schema upgrades do **not** create the cutover marker. Only the rehearsal creates it, on its temporary copy. Do not hand a production job to a second scheduler to compare outcomes.
+**Next migration: production readiness.** The application database chooses the worker. Ordinary schema upgrades do **not** create the cutover marker. Only the offline converter creates it, on a new copy. Use [the staging procedure](architecture-baseline.md#offline-staging) with a drained queue. Do not hand a production job to a second scheduler to compare outcomes.
 
 ## Implementation ledger
 
@@ -24,6 +24,7 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 
 | Items | Status | Evidence |
 |---|---|---|
+| 17, 37-38 | Offline staging verified | stage-handoff.ts refuses outstanding work, verifies the new database and leaves both inputs intact. All 326,636 jobs matched on the second Cyprus pair. No writer switch. |
 | 1 | Fixed locally | Book import succeeds through a forced reuse queue failure; retry works without replaying import (book-selected-copies.test.ts). |
 | 2-4 | Fixed locally | TV acquisition restart and URL rotation scenarios; Compose supervisor packaging test. |
 | 8, 20, 31 | Partial | Shared release schema and identity-checked inbox refresh; TV Activity and library read the same decision status. |

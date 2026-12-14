@@ -53,10 +53,10 @@ export function openEvidenceJournal(filename: string) {
   return new SQLiteStorage(filename, { readOnly: true });
 }
 
-export function sourceEvidenceReader(filename: string) {
+export function sourceEvidenceReader(filename: string | null) {
   let journal: Database | undefined;
   function* read(runId: string | undefined, jobId: number, generation: number | null, media: string): Generator<unknown> {
-    if (!runId || filename === ":memory:" || !existsSync(filename)) return;
+    if (!runId || !filename || filename === ":memory:" || !existsSync(filename)) return;
     journal ??= new Database(filename, { readonly: true });
     journal.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=2000");
     const run = journal.query("SELECT workflow,input FROM workflow_runs WHERE id=?").get(runId) as { workflow: string; input: string } | null;

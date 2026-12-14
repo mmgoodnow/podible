@@ -474,6 +474,10 @@ export class BooksRepo {
       if (!existing.has(link.run_id)) throw new Error(`Missing execution ${link.run_id} for job ${link.job_id}`);
   }
 
+  legacyEvidencePath() {
+    return this.usesOperationJobs() || this.db.filename === ":memory:" ? null : this.executionDatabasePath();
+  }
+
   executionDatabasePath(): string {
     return this.db.filename === ":memory:" ? ":memory:" : path.join(path.dirname(this.db.filename), "execution.sqlite");
   }

@@ -82,3 +82,31 @@ Do not run this conversion inline inside the worker's 60-second startup
 timeout. Freeze writers first, prepare and verify a separate copy, then
 switch while dispatch remains stopped. A new write to either source invalidates
 the pair. The running application was not switched during these checks.
+
+## Offline staging
+
+Use `bun scripts/stage-handoff.ts APP_BACKUP EXECUTION_BACKUP NEW_DIRECTORY`
+on two closed standalone backups of the same frozen installation. Stop all
+writers (including the API) before capturing the final pair. Never supply
+live database paths. Keep the originals together for rollback. Allow space
+for two additional application copies, one in TMPDIR and one in the new
+directory. The tool cannot establish simultaneous capture from file stamps.
+
+The staging command rejects sidecars, changed inputs, outstanding commands,
+linked or unlinked nonterminal journal work, running operations, pending
+publication and unfinished retention. Drain rather than dropping work. The
+sleeping backfill exercise is available only in rehearsal mode. Staging
+keeps the metrics timer and registration rowids, verifies history and Activity,
+then reopens the standalone file, checks integrity and foreign keys and renames
+it to `podible.sqlite` in the new directory. It never installs it or starts a worker.
+
+Ran this separately on the second pair in the isolated container. The output
+was 4,969,877,504 bytes. A separate read-only check found marker version 1,
+319,225 succeeded, 7,408 failed, 3 cancelled, zero commands and zero journal
+owner tokens. The two existing application operations remained done and
+waiting respectively. The staged file is disposable, **not** a backup for
+a later switch. Before any real switch verify the frozen pair and all
+external effects again. Before enabling writes, rollback means restoring
+both original databases with the matching build. After dispatch resumes,
+stop and reconcile external changes first; restoring a stale pair can
+repeat a download or lose requests.

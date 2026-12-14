@@ -14,7 +14,7 @@ const digest = () => createHash("sha256");
 export function copyTerminalHistory(db: Database, journal: string) {
   const reader = jobJournalReader(journal, { closedSnapshot: true });
   db.exec(`CREATE TABLE terminal_history (
-    job_id INTEGER PRIMARY KEY REFERENCES jobs(id),
+    job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
     generation INTEGER NOT NULL, run_id TEXT NOT NULL UNIQUE, type TEXT NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('succeeded','failed','cancelled')),
     error TEXT, attempt_count INTEGER NOT NULL, updated_at TEXT NOT NULL, failure_json TEXT

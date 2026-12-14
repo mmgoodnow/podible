@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runMigrations, finalizeJobJournalMigration } from "../../src/db";
@@ -10,7 +10,7 @@ import { IndexerError, indexerFailure } from "../../src/media/indexer-errors";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { key, latestKey, targetKey } from "../../src/media/backfill-progress";
 import { copyTerminalHistory, terminalHistoryReader, verifyTerminalHistory } from "../../scripts/terminal-history";
-import { rehearseHandoff } from "../../scripts/rehearse-handoff";
+import { rehearseHandoff, stageHandoff } from "../../scripts/rehearse-handoff";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "handoff-test-"));
@@ -152,4 +152,36 @@ test("detached history preserves Activity failure classification and legacy retr
   expect(reader.activityReuseFailure!("failed")).toEqual({ stage: "metainfo", httpStatus: 429 });
   db.exec("UPDATE terminal_history SET attempt_count=0");
   expect(() => verifyTerminalHistory(db,signature)).toThrow("changed after reopen");
+});
+
+test("offline staging refuses a sleeper and preserves detached history on a drained copy", async () => {
+  using f = fixture();
+  const output = f.domain + ".stage";
+  await expect(stageHandoff(f.domain, f.journal, output)).rejects.toThrow("Drain");
+  expect(existsSync(output)).toBe(false);
+  {
+    using db = new Database(f.domain);
+    using history = new Database(f.journal);
+    history.exec("UPDATE workflow_runs SET status='completed',wake_at=NULL WHERE id='sleep'; UPDATE workflow_steps SET status='completed' WHERE kind='sleep'");
+    db.exec("UPDATE app_state SET value_json=json_set(value_json,'$.status','completed') WHERE json_type(value_json,'$.scanned') IS NOT NULL");
+    db.exec("INSERT INTO torrent_cache(rowid,key,url,torrent_bytes,created_at,updated_at) VALUES(711,'fixture','fixture',x'00','now','now')");
+    db.exec("INSERT INTO operations(id,kind,stage,status,input_json,due_ms,updated_ms) VALUES('periodic:transfer-metrics','torrent_metrics_collect','observe','waiting','{\"v\":1}',0,0)");
+  }
+  const result = await stageHandoff(f.domain, f.journal, output);
+  expect(result).toMatchObject({ inactive: 2, verified: 2, failed: 1, backfills: [] });
+  await expect(stageHandoff(f.domain, f.journal, output)).rejects.toThrow("exists");
+  using original = new Database(f.domain, { readonly: true });
+  expect(new BooksRepo(original).usesOperationJobs()).toBe(false);
+  using staged = new Database(join(output, "podible.sqlite"));
+  expect(staged.query("SELECT rowid AS n FROM torrent_cache").get()).toEqual({ n: 711 });
+  const repo = new BooksRepo(staged);
+  expect(repo.usesOperationJobs()).toBe(true);
+  expect(repo.listActivityJobs().map(j => j.id)).toEqual([2]);
+  expect(repo.getJobStatus(1)).toBe("succeeded");
+  expect(repo.operations.get("periodic:transfer-metrics")?.status).toBe("waiting");
+  expect(repo.retryJob(2).status).toBe("queued");
+  expect(repo.listJobCommands()).toEqual([]);
+  expect(await Bun.file(repo.executionDatabasePath()).exists()).toBe(false);
+  repo.wipeDatabase();
+  expect(repo.listActivityJobs()).toEqual([]);
 });

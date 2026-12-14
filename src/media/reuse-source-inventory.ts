@@ -25,7 +25,7 @@ const safeRelative = (value: string) => !path.isAbsolute(value) && !/[\\\x00-\x1
 
 /** Only exact registered layouts are opened. No directory enumeration or legacy adoption. */
 export async function completedCanonicalReuseSources(input: {
-  repo: Pick<BooksRepo, "executionDatabasePath" | "getJobExecution" | "jobExecutionGeneration"> & {
+  repo: Pick<BooksRepo, "legacyEvidencePath" | "getJobExecution" | "jobExecutionGeneration"> & {
     crossSeed: Pick<BooksRepo["crossSeed"], "sourceDownloadPages" | "sourceProofs">;
     releaseHealth: Pick<BooksRepo["releaseHealth"], "isOfferBlocked" | "isContentFileBlocked">;
   }; scope: CrossSeedScope; root: ReuseRootSnapshot; downloadRoot: string; sizes: number[];
@@ -38,7 +38,7 @@ export async function completedCanonicalReuseSources(input: {
   if (path.resolve(downloadRoot) !== downloadRoot || await fs.realpath(downloadRoot) !== downloadRoot)
     throw new Error("Reuse download root is not canonical");
   const wanted = new Set(input.sizes), sources = new Map<string, ReuseSourceFile>();
-  const journal = sourceEvidenceReader(repo.executionDatabasePath());
+  const journal = sourceEvidenceReader(repo.legacyEvidencePath());
   try {
     for (; !page.done; page = records.next()) for (const record of page.value) {
       const book = isBookCrossSeedScope(scope), rootId = book ? "books" : scope.media === "tv" ? "tv" : "movies";
