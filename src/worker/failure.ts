@@ -1,4 +1,4 @@
-import { explainFailure } from "../job-outcome";
+import { jobFailure } from "../job-outcome";
 import { sendPushoverNotification } from "../notify";
 import type { JobRow } from "../app-types";
 
@@ -49,7 +49,7 @@ async function maybeNotifyAcquireFailure(ctx: FailureContext, job: JobRow, messa
 }
 
 export async function notifyJobFailure(ctx: FailureContext, job: JobRow, error: unknown): Promise<void> {
-  const message = explainFailure((error instanceof Error ? error.message : String(error)) || "operation-failed")!.message;
+  const message = jobFailure(job.type, error instanceof Error ? error.message : String(error)).message;
   await maybeNotifyAcquireFailure(ctx, job, message);
   workerLog(ctx, `[execution] job=${job.id} type=${job.type} failed error=${message}`);
 }

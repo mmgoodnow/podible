@@ -185,13 +185,13 @@ test("a real operation persists only the safe cause and reports the same outcome
 });
 
 test("stale failures do not survive cancellation, completion or a pending retry", () => {
-  const evidence = { error: "HTTP 401", next_run_at: new Date(12000).toISOString() };
+  const evidence = { type: "acquire" as const, error: "HTTP 401", next_run_at: new Date(12000).toISOString() };
   for (const status of ["cancelled", "succeeded"] as const)
     expect(jobOutcome({ ...evidence, status }, 10)).toMatchObject({ error: null, nextWakeAt: null });
   expect(jobOutcome({ ...evidence, status: "failed" }, 10, true)).toEqual({
     error: null, nextWakeAt: null, recovery: "queued", status: "queued",
   });
-  expect(bookOutcome({ status: "queued", error: null, next_run_at: evidence.next_run_at }, true, 10).state).toBe("waiting_provider");
+  expect(bookOutcome({ type: "acquire", status: "queued", error: null, next_run_at: evidence.next_run_at }, true, 10).state).toBe("waiting_provider");
 });
 
 test("a job cannot save a resume step belonging to another machine", () => {

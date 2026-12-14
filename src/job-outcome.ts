@@ -16,6 +16,7 @@ const messages = {
   "tv-acquisition-failed": "The episode request could not finish. Check the affected episodes and retry.",
   "book-acquisition-failed": "The book search could not finish. Retry or select an edition manually.",
   "book-transfer-failed": "The book download could not finish. Check the download client before retrying.",
+  "import-failed": "The book import could not finish. Check the downloaded files before retrying.",
   "chapter-analysis-failed": "Chapter analysis failed. Retry analysis without downloading the book again.",
   "backfill-failed": "The search for more seeds stopped. Check the indexers before retrying.",
 };
@@ -62,7 +63,24 @@ export function jobActive(status: JobStatus | undefined) {
   return status === "queued" || status === "running";
 }
 
-type Observation = Pick<JobRow, "status" | "error" | "next_run_at">;
+type Observation = Pick<JobRow, "type" | "status" | "error" | "next_run_at">;
+
+const fallbackByJob: Partial<Record<JobRow["type"], Code>> = {
+  acquire: "book-acquisition-failed",
+  download: "book-transfer-failed",
+  import: "import-failed",
+  movie_acquire: "movie-acquisition-failed",
+  tv_acquire: "tv-acquisition-failed",
+  chapter_analysis: "chapter-analysis-failed",
+  torrent_reuse_backfill: "backfill-failed",
+};
+
+export function jobFailure(type: JobRow["type"], raw: string | null) {
+  const specific = explainFailure(raw);
+  if (specific && specific.code !== "operation-failed") return specific;
+  const code = fallbackByJob[type] ?? "operation-failed";
+  return { code, message: messages[code] };
+}
 
 export function jobOutcome(job: Observation, now = Date.now(), retryPending = false) {
   const retry = retryPending && (job.status === "failed" || job.status === "cancelled");
@@ -70,7 +88,7 @@ export function jobOutcome(job: Observation, now = Date.now(), retryPending = fa
   const scheduledAt = !retry && status === "queued" && job.next_run_at ? Date.parse(job.next_run_at) : NaN;
   const nextWakeAt = Number.isFinite(scheduledAt) ? new Date(scheduledAt).toISOString() : null;
   const error = retry || status === "cancelled" || status === "succeeded" ? null
-    : explainFailure(job.error || (status === "failed" ? "operation-failed" : null));
+    : status === "failed" || job.error ? jobFailure(job.type, job.error) : null;
   const recovery = status === "running" ? "running" : status === "failed" ? "manual-retry"
     : status === "cancelled" ? "cancelled" : status === "succeeded" ? "complete"
     : scheduledAt > now ? error ? "automatic-retry" : "scheduled-wake" : "queued";
