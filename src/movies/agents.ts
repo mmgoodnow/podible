@@ -14,7 +14,8 @@ import { fetchReleaseMetainfo } from "../media/offers";
 import type { MovieDecider } from "./operations";
 import type { Movie } from "./types";
 import type { ReleaseOffer } from "../media/offers";
-import { modelEvidencePage, modelEvidenceText, routeFeedWithDecisions, tryAcquisitionDecision, type DecisionsTransport } from "../library/decisions";
+import { modelEvidencePage, modelEvidenceText } from "../media/model-evidence";
+import { routeFeedWithDecisions, tryAcquisitionDecision, type DecisionsTransport } from "../media/decisions";
 import { movieDecisionIdentity, screenedVideoFile, screenedVideoOffers, videoFactsEvidence, videoPolicyEvidence, videoProbeEvidence } from "../media/video-decisions";
 
 const page = { offset: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(30).default(20) };

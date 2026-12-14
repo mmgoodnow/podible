@@ -1,6 +1,6 @@
 import type { TvEpisode, TvEntry } from "./types";
 import type { TvFileCandidate } from "./agents";
-import { modelEvidencePage, modelEvidenceText } from "../library/decisions";
+import { modelEvidencePage, modelEvidenceText } from "../media/model-evidence";
 import { videoProbeEvidence } from "../media/video-decisions";
 
 const text = (value: string) => modelEvidenceText(value, 240);

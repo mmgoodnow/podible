@@ -4,7 +4,7 @@ import { Usage, type ModelProvider, type ModelRequest } from "@openai/agents-cor
 import { agentUsagePrometheus, withAgentUsageAccounting } from "../../src/agent-usage";
 import { runMigrations } from "../../src/db";
 import { selectManualImportPaths, selectSearchCandidates } from "../../src/library/agents";
-import type { DecisionsTransport } from "../../src/library/decisions";
+import type { DecisionsTransport } from "../../src/media/decisions";
 import { createMovieDecider } from "../../src/movies/agents";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { BooksRepo } from "../../src/repo";

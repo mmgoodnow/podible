@@ -13,7 +13,8 @@ import { videoFactsSchema, evaluateVideoQuality, type VideoQualityPolicy } from 
 import { factsFromVideoProbe, type VideoProbe } from "@podible/video/probe";
 import type { TvEntry, TvEpisode } from "./types";
 import { compactTvImportEvidence, compactTvImportLegend, evidencePage, inlineTvImportEvidence, tvEpisodeEvidence, tvFileEvidence, tvProbeEvidence, tvWorkEvidence } from "./agent-evidence";
-import { modelEvidenceText, tryAcquisitionDecision, type DecisionsTransport } from "../library/decisions";
+import { modelEvidenceText } from "../media/model-evidence";
+import { tryAcquisitionDecision, type DecisionsTransport } from "../media/decisions";
 import { screenedVideoFile, screenedVideoOffers, tvDecisionIdentity, videoPolicyEvidence } from "../media/video-decisions";
 import { tvMetainfoBlockers } from "./metainfo";
 

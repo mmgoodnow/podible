@@ -1,6 +1,7 @@
 import { playableVideoMember } from "@podible/video/containers";
 import path from "node:path";
-import { DECISION_MAX_CANDIDATES, modelEvidenceText } from "../library/decisions";
+import { modelEvidenceText } from "./model-evidence";
+import { DECISION_MAX_CANDIDATES } from "./decisions";
 import type { ReleaseOffer } from "../media/offers";
 import type { MovieFileCandidate } from "../movies/operations";
 import { factsFromVideoProbe } from "@podible/video/probe";

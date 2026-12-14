@@ -2,7 +2,7 @@ import { resolveReleaseIndexes } from "@podible/engine/rules";
 import { tool } from "@openai/agents";
 import { z } from "zod";
 import type { ReleaseOffer } from "../media/offers";
-import { modelEvidenceText } from "../library/decisions";
+import { modelEvidenceText } from "./model-evidence";
 
 const indexesSchema = z.array(z.number().int().nonnegative().safe()).max(2000);
 export const matchingIndexesSchema = indexesSchema.default([]);

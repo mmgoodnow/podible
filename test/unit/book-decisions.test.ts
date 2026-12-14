@@ -4,7 +4,7 @@ import { Usage, type ModelProvider, type ModelResponse } from "@openai/agents-co
 import { agentUsagePrometheus, withAgentUsageAccounting } from "../../src/agent-usage";
 import { runMigrations } from "../../src/db";
 import { selectSearchCandidates } from "../../src/library/agents";
-import { decideBookRelease } from "../../src/library/decisions";
+import { decideBookRelease } from "../../src/media/decisions";
 import type { TorznabResult } from "../../src/library/torznab";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";

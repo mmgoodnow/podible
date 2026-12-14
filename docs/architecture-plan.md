@@ -24,6 +24,7 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 
 | Items | Status | Evidence |
 |---|---|---|
+| 26, 28, 30 | Adapter boundaries | No direct imports among library, movies and TV, including type imports (workspace-boundaries.test.ts). Shared model evidence and selection policy live in media; the Decisions HTTP client has no application imports. |
 | 20, 25, 35 | One torrent manifest | Book selection, acquisition, video and reuse share media/torrent-cache.ts and the same safe path and piece checks. A book provider's hash is a cache hint; a pinned release requires a match. torrent-cache.test.ts covers concurrent requests under both rules. |
 | 37-38 | Supervised drain | [Operator hold](architecture-baseline.md#drain-before-taking-final-backups) pauses intake, drains existing work and blocks restarts without stopping Transmission. handoff-drain.test.ts runs both server processes in sequence on temporary files. Not activated on Cyprus. |
 | 12, 15-17 | Resume and cancellation | Startup, checkpoints and transitions validate resume steps against job-types.ts. Losing ownership signals cooperative work and holds local resources until it exits. operation-dispatcher.test.ts, movie-maintenance.test.ts and architecture-handoff.test.ts cover cancellation, immediate retry and sleeping backfill recovery. |

@@ -43,8 +43,12 @@ function violations(file: string, source: string) {
     const name = match[1]!;
     const local = name.startsWith(".");
     const dest = local ? path.posix.normalize(path.posix.join(path.posix.dirname(file), name)) : name;
-    const forbidden = file.startsWith("src/tv/") ? "src/movies/" : file.startsWith("src/movies/") ? "src/tv/" : null;
-    if (forbidden && dest.startsWith(forbidden)) errors.push(name);
+    const adapter = /^src\/(tv|movies|library)\//;
+    const from = adapter.exec(file)?.[1], to = adapter.exec(dest)?.[1];
+    if (from && to && from !== to) errors.push(name);
+    if ((file.startsWith("src/integrations/") && local && !dest.startsWith("src/integrations/")) ||
+        (to && /^src\/media\/(decisions|model-evidence|torrent-cache|torrent|metainfo)\.ts$/.test(file)))
+      errors.push(name);
     if (local && (owner || dest.startsWith("packages/")) && (!owner || !dest.startsWith("packages/" + owner + "/")))
       errors.push(name);
     if (owner && !local && !edges[owner]?.some(dep => name === dep || name.startsWith(dep + "/")))
@@ -78,6 +82,10 @@ test("guards reject cross-format, deep relative, undeclared and reverse dependen
   expect(violations("packages/engine/acquisition.ts", 'import "reflow-ts"')).toHaveLength(1);
   expect(violations("src/tv/x.ts", 'import type { X } from "../movies/x"')).toHaveLength(1);
   expect(violations("src/movies/x.ts", 'import("../tv/x")')).toHaveLength(1);
+  expect(violations("src/movies/x.ts", 'import type { X } from "../library/decisions"')).toHaveLength(1);
+  expect(violations("src/library/x.ts", 'import("../tv/example")')).toHaveLength(1);
+  expect(violations("src/integrations/decisions.ts", 'import "../media/decisions"')).toHaveLength(1);
+  expect(violations("src/media/torrent-cache.ts", 'import "../library/torrent"')).toHaveLength(1);
   expect(violations("src/a.ts", 'export * from "../packages/video/probe"')).toHaveLength(1);
   expect(violations("packages/policy/a.ts", 'import "@podible/video/quality"')).toHaveLength(1);
   expect(violations("packages/video/a.ts", 'require("../../src/repo")')).toHaveLength(1);

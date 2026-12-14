@@ -6,7 +6,8 @@ import { TEXT_AGENT_MODEL } from "../ai-models";
 import { meterAgentProvider } from "../agent-usage";
 import { feedEvidenceTable } from "../media/agent-tables";
 import type { IdentityAdapter } from "../media/feed-identity";
-import { modelEvidenceText, routeFeedWithDecisions, type DecisionsTransport } from "./decisions";
+import { modelEvidenceText } from "../media/model-evidence";
+import { routeFeedWithDecisions, type DecisionsTransport } from "../media/decisions";
 import type { TorznabResult } from "./torznab";
 
 export type BookFeedTarget = {

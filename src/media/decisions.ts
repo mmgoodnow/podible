@@ -3,29 +3,13 @@ import { z } from "zod";
 import type { AppSettings } from "../app-types";
 import { recordAcquisitionDecision, recordAgentUsage, recordFeedDecisions, type FeedDecisionReason } from "../agent-usage";
 
-export const BOOK_DECISIONS_MODEL = "gpt-6-luna";
-const endpoint = "https://api.openai.com/v1/decisions";
+import { DECISIONS_MODEL, decisionUsage, requestDecisions, type DecisionClient, type DecisionRequestError, type DecisionsTransport } from "../integrations/decisions";
+import { modelEvidenceText } from "./model-evidence";
+export type { DecisionsTransport };
+
 const abstain = "abstain";
 export const DECISION_MAX_CANDIDATES = 12;
 const maxResponseBytes = 32 * 1024;
-
-const unsafeText = /\b(?:https?|ftp|file):\/\/[^\s"<>]+|\bmagnet:\?[^\s"<>]+|\bsk-[\w-]{8,}|\bbearer\s+[\w.-]{8,}|\b(?:passkey|api[_-]?key|token|password|authorization|secret)\s*[:=]\s*[^\s"<>]+/gi;
-export function modelEvidenceText(value: string, limit = 512): string {
-  return value.replace(unsafeText, "[redacted]").replace(/[\x00-\x1f\x7f]/g, " ").slice(0, limit);
-}
-
-export function modelEvidencePage<T, R>(values: readonly T[], offset: number, limit: number, project: (value: T) => R) {
-  const items: R[] = [];
-  let bytes = 0;
-  for (const value of values.slice(offset, offset + limit)) {
-    const item = project(value), size = Buffer.byteLength(JSON.stringify(item)) + 1;
-    if (size > 12_000) throw new Error("Evidence record exceeds tool response budget; narrow the evidence projection");
-    if (bytes + size > 12_000) break;
-    items.push(item);
-    bytes += size;
-  }
-  return { total: values.length, offset, nextOffset: offset + items.length < values.length ? offset + items.length : null, items };
-}
 
 // Accept bounded display metadata only, never a torrent/indexer record or raw prompt.
 const displayText = z.string().trim().min(1).max(512).refine(value =>
@@ -51,31 +35,21 @@ const instructions = {
 } as const;
 type AcquisitionQuestion = keyof typeof instructions;
 
-export type BookDecisionOptions = {
-  apiKey: string;
-  fetch: (url: string, init: RequestInit) => Promise<Response>;
-  timeoutMs: number;
+export type DecisionOptions = DecisionClient & {
   minConfidence: number;
   minMargin: number;
 };
 
 type Scores = { confidence: number; margin: number };
-type Usage = { input: number; output: number; cached: number; cacheWrite: number };
-export type BookDecision = (
+export type AcquisitionDecision = (
   | ({ kind: "selected"; candidateIndex: number } & Scores)
   | { kind: "abstain"; reason: "no_candidates" | "model_abstained" }
   | ({ kind: "ambiguous"; reason: "low_confidence" | "insufficient_margin" } & Scores)
-  | { kind: "error"; reason: "invalid_input" | "invalid_configuration" | "timeout" | "transport" | "invalid_response" | "refusal" }
-  | { kind: "error"; reason: "http"; status: number }
-) & { usage?: Usage };
+  | { kind: "error"; reason: "invalid_input" | "refusal" }
+  | DecisionRequestError
+) & { usage?: ReturnType<typeof decisionUsage> };
 
 const probability = z.number().min(0).max(1);
-const tokenCount = z.number().int().nonnegative();
-const usageSchema = z.object({
-  input_tokens: tokenCount,
-  output_tokens: tokenCount,
-  input_tokens_details: z.object({ cached_tokens: tokenCount, cache_write_tokens: tokenCount }),
-}).refine(value => value.input_tokens_details.cached_tokens + value.input_tokens_details.cache_write_tokens <= value.input_tokens);
 const responseSchema = z.object({
   model: z.string().regex(/^gpt-6-luna(?:-\d{4}-\d{2}-\d{2})?$/),
   usage: z.unknown().optional(),
@@ -88,14 +62,11 @@ const responseSchema = z.object({
   ])]),
 });
 
-function interpret(raw: unknown, question: string, ids: string[], { minConfidence, minMargin }: Pick<BookDecisionOptions, "minConfidence" | "minMargin">): BookDecision {
+function interpret(raw: unknown, question: string, ids: string[], { minConfidence, minMargin }: Pick<DecisionOptions, "minConfidence" | "minMargin">): AcquisitionDecision {
   const parsed = responseSchema.safeParse(raw);
   if (!parsed.success || parsed.data.answers[0].name !== question) return { kind: "error", reason: "invalid_response" };
-  const tokens = usageSchema.safeParse(parsed.data.usage);
-  const usage = tokens.success ? { usage: {
-    input: tokens.data.input_tokens, output: tokens.data.output_tokens,
-    cached: tokens.data.input_tokens_details.cached_tokens, cacheWrite: tokens.data.input_tokens_details.cache_write_tokens,
-  } } : {};
+  const measured = decisionUsage(parsed.data.usage);
+  const usage = measured ? { usage: measured } : {};
   const [answer] = parsed.data.answers;
   if (answer.type === "refusal") return { kind: "error", reason: "refusal", ...usage };
 
@@ -116,35 +87,12 @@ function interpret(raw: unknown, question: string, ids: string[], { minConfidenc
 }
 
 /** Select one candidate from caller-screened evidence. Every non-selection leaves fallback to the caller. */
-export function decideBookRelease(evidence: BookDecisionEvidence, options: BookDecisionOptions): Promise<BookDecision> {
+export function decideBookRelease(evidence: BookDecisionEvidence, options: DecisionOptions): Promise<AcquisitionDecision> {
   return decide("book_release", evidenceSchema.safeParse(evidence), options);
 }
 
-async function boundedJson(response: Response, signal: AbortSignal, maxBytes: number): Promise<unknown> {
-  if (!response.body) throw new Error("Missing Decisions body");
-  const reader = response.body.getReader(), decoder = new TextDecoder("utf-8", { fatal: true });
-  const cancel = () => { void reader.cancel().catch(() => {}); };
-  signal.addEventListener("abort", cancel, { once: true });
-  let size = 0, text = "";
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) return JSON.parse(text + decoder.decode());
-      size += value.byteLength;
-      if (size > maxBytes) {
-        cancel();
-        throw new Error("Oversized Decisions body");
-      }
-      text += decoder.decode(value, { stream: true });
-    }
-  } finally {
-    signal.removeEventListener("abort", cancel);
-    reader.releaseLock();
-  }
-}
-
 async function decide(question: AcquisitionQuestion, parsed: z.ZodSafeParseResult<z.output<typeof acquisitionEvidenceSchema>>,
-  options: BookDecisionOptions): Promise<BookDecision> {
+  options: DecisionOptions): Promise<AcquisitionDecision> {
   if (!parsed.success) return { kind: "error", reason: "invalid_input" };
   const { target, candidates } = parsed.data;
   if (!candidates.length) return { kind: "abstain", reason: "no_candidates" };
@@ -156,7 +104,7 @@ async function decide(question: AcquisitionQuestion, parsed: z.ZodSafeParseResul
   // Aliases are local to this request and never include provider or database IDs.
   const ids = candidates.map((_, index) => `c${index + 1}`);
   const body = JSON.stringify({
-    model: BOOK_DECISIONS_MODEL,
+    model: DECISIONS_MODEL,
     input: [{ role: "user", content: [{ type: "input_json", data: {
       target,
       candidates: candidates.map((candidate, index) => ({ id: ids[index], ...candidate })),
@@ -171,51 +119,6 @@ async function decide(question: AcquisitionQuestion, parsed: z.ZodSafeParseResul
   const result = await requestDecisions(body, options, maxResponseBytes);
   return result.ok ? interpret(result.raw, question, ids, options) : result.error;
 }
-
-type RequestResult = { ok: true; raw: unknown } | { ok: false; error: Extract<BookDecision, { kind: "error" }> };
-async function requestDecisions(body: string, options: Pick<BookDecisionOptions, "apiKey" | "fetch" | "timeoutMs">,
-  maxBytes: number): Promise<RequestResult> {
-  const key = options.apiKey.trim(), timeoutMs = options.timeoutMs;
-  if (!/^[\x21-\x7e]+$/.test(key) || !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647)
-    return { ok: false, error: { kind: "error", reason: "invalid_configuration" } };
-  const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<RequestResult>(resolve => {
-    timer = setTimeout(() => {
-      resolve({ ok: false, error: { kind: "error", reason: "timeout" } });
-      controller.abort();
-    }, timeoutMs);
-  });
-  const request = async (): Promise<RequestResult> => {
-    let response: Response;
-    try {
-      response = await options.fetch(endpoint, {
-        method: "POST", redirect: "error", signal: controller.signal,
-        headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body,
-      });
-    } catch {
-      return { ok: false, error: { kind: "error", reason: "transport" } };
-    }
-    if (controller.signal.aborted || !response.ok) {
-      // Discard late responses and never read provider error bodies.
-      void response.body?.cancel().catch(() => {});
-      if (controller.signal.aborted) return { ok: false, error: { kind: "error", reason: "timeout" } };
-      return { ok: false, error: { kind: "error", reason: "http", status: response.status } };
-    }
-    try {
-      return { ok: true, raw: await boundedJson(response, controller.signal, maxBytes) };
-    } catch {
-      return { ok: false, error: { kind: "error", reason: "invalid_response" } };
-    }
-  };
-  try {
-    return await Promise.race([timeout, request()]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-export type DecisionsTransport = BookDecisionOptions["fetch"];
 
 const batchEnvelope = responseSchema.omit({ answers: true }).extend({
   answers: z.array(z.object({ name: z.string() }).passthrough()).max(100),
@@ -244,7 +147,7 @@ export async function decideFeedRoutes(
     choices }] : evidence.offers.map((_, index) => ({ type: "choice", name: `release_${index}`,
       instructions: `Classify offer r${index}. ${instructions}`, choices }));
   const body = JSON.stringify({
-    model: BOOK_DECISIONS_MODEL,
+    model: DECISIONS_MODEL,
     input: [{ role: "user", content: [{ type: "input_json", data: evidence }] }],
     questions,
   });
@@ -253,15 +156,9 @@ export async function decideFeedRoutes(
   const result = await requestDecisions(body, { apiKey: settings.agents.apiKey, fetch: transport,
     timeoutMs: Math.min(12_000, settings.agents.timeoutMs) }, 256 * 1024);
   const parsed = result.ok ? batchEnvelope.safeParse(result.raw) : null;
-  const tokens = usageSchema.safeParse(parsed?.data?.usage);
-  recordAgentUsage(feedWorkflows[question], "decisions", BOOK_DECISIONS_MODEL, performance.now() - started, tokens.success ? {
-    input: tokens.data.input_tokens, output: tokens.data.output_tokens,
-    cached: tokens.data.input_tokens_details.cached_tokens, cacheWrite: tokens.data.input_tokens_details.cache_write_tokens,
-  } : undefined);
-  if (!result.ok) {
-    const { reason } = result.error;
-    return unknown(reason === "invalid_input" ? "invalid_configuration" : reason);
-  }
+  recordAgentUsage(feedWorkflows[question], "decisions", DECISIONS_MODEL, performance.now() - started,
+    decisionUsage(parsed?.data?.usage));
+  if (!result.ok) return unknown(result.error.reason);
   if (!parsed?.success) return unknown("invalid_response");
   if (batchNegativeOnly) {
     const [raw] = parsed.data.answers;
@@ -339,8 +236,8 @@ export async function routeFeedWithDecisions<T, O, K extends { releaseIndexes: n
 
 export async function tryAcquisitionDecision(
   settings: AppSettings, question: AcquisitionQuestion, evidence: z.input<typeof acquisitionEvidenceSchema>,
-  transport: DecisionsTransport | undefined, options: Partial<Pick<BookDecisionOptions, "minConfidence" | "minMargin">> & { preferredIndex?: number } = {},
-): Promise<BookDecision | null> {
+  transport: DecisionsTransport | undefined, options: Partial<Pick<DecisionOptions, "minConfidence" | "minMargin">> & { preferredIndex?: number } = {},
+): Promise<AcquisitionDecision | null> {
   if (!transport || !settings.agents.apiKey.trim()) return null;
   const { minConfidence = 0.95, minMargin = 0.5, preferredIndex } = options;
   const started = performance.now();
@@ -349,7 +246,7 @@ export async function tryAcquisitionDecision(
   });
   const workflow = question === "book_release" ? "book-selection" : question === "book_import" ? "book-import" : question.startsWith("tv_") ? "tv" : "movie";
   if (result.kind !== "error" || !["invalid_input", "invalid_configuration"].includes(result.reason)) {
-    recordAgentUsage(workflow, "decisions", BOOK_DECISIONS_MODEL, performance.now() - started, result.usage);
+    recordAgentUsage(workflow, "decisions", DECISIONS_MODEL, performance.now() - started, result.usage);
   }
   const wrongTier = result.kind === "selected" && preferredIndex !== undefined && result.candidateIndex !== preferredIndex;
   recordAcquisitionDecision(question, result.kind === "selected" && !wrongTier ? "accepted" : "escalated");

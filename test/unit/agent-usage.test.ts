@@ -4,7 +4,7 @@ import { Usage, type ModelRequest, type ModelResponse } from "@openai/agents-cor
 import { agentUsagePrometheus, estimateAgentUsageUsd, meterAgentProvider, meterWhisperTranscription, recordAgentUsage, withAgentUsageAccounting } from "../../src/agent-usage";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { decideFeedRoutes } from "../../src/library/decisions";
+import { decideFeedRoutes } from "../../src/media/decisions";
 import { defaultSettings } from "../../src/settings";
 
 test("current TV routing default stays separate from persisted historical Decisions outcomes", () => {

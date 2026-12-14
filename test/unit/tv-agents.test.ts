@@ -1,7 +1,7 @@
 import { tvFeedCases, sparseTvFeedCases } from "../fixtures/tv-feed-eval";
 import { identityByItem, matchUnidentified } from "../../src/media/feed-identity";
 import { seriesIdentity } from "../../src/tv/feed-agent";
-import { DECISION_MAX_CANDIDATES } from "../../src/library/decisions";
+import { DECISION_MAX_CANDIDATES } from "../../src/media/decisions";
 import { expect, test } from "bun:test";
 import { Usage, type ModelProvider, type ModelRequest } from "@openai/agents-core";
 import { createTvDecider, validateTvImportPlan } from "../../src/tv/agents";

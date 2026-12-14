@@ -15,7 +15,8 @@ import { normalizeInfoHash } from "../media/torrent";
 import { type inspectMetainfo, METAINFO_INSPECTION_FAILED } from "../media/metainfo";
 import type { AppSettings, MediaType, ReleaseRow } from "../app-types";
 import type { AudioEdition } from "./audio-editions";
-import { modelEvidencePage, modelEvidenceText, tryAcquisitionDecision, type BookDecisionOptions, type DecisionsTransport } from "./decisions";
+import { modelEvidencePage, modelEvidenceText } from "../media/model-evidence";
+import { tryAcquisitionDecision, type DecisionOptions, type DecisionsTransport } from "../media/decisions";
 
 /**
  * Optional agent decision layer.
@@ -110,7 +111,7 @@ type SearchSelectionRuntime = {
   /** Preserve the worker's agent-first policy independently of an operator override. */
   preferSearchAgent?: boolean;
   /** Opt in only for a complete, ordinary first-acquisition search. */
-  freshAcquisitionDecisions?: Pick<BookDecisionOptions, "fetch" | "minConfidence" | "minMargin">;
+  freshAcquisitionDecisions?: Pick<DecisionOptions, "fetch" | "minConfidence" | "minMargin">;
 };
 
 type ManualImportAgentOutput = {
