@@ -1,7 +1,22 @@
 import { expect, test } from "bun:test";
 import { acquire, importVersion, receiveDownload, registerRelease, type Alternatives } from "@podible/engine/acquisition";
-import { acquisitionRoot, formatJobs, libraryFormats, type LibraryFormat } from "../../src/media/formats";
+import { acquisitionRoot, formatJobs, libraryFormats, managedRoots, type LibraryFormat } from "../../src/media/formats";
 import { isMediaJob } from "../../src/worker/media-adapters";
+import { managedPaths } from "../../src/media/managed-storage";
+
+test("registered formats keep their persisted folders and Transmission labels", () => {
+  const expected = {
+    movie: ["movies", "Podible Movies", "/base/objects", "/base/downloads"],
+    tv: ["tv", "Podible TV", "/base/objects", "/base/downloads"],
+    audio: ["books", "Podible Books", "/base/.podible/content", "/base/.podible/downloads"],
+    ebook: ["books", "Podible Books", "/base/.podible/content", "/base/.podible/downloads"],
+  };
+  for (const media of libraryFormats) {
+    const { rootId } = formatJobs[media];
+    const { contentRoot, downloadRoot } = managedPaths(rootId, "/base");
+    expect([rootId, managedRoots[rootId].label, contentRoot, downloadRoot]).toEqual(expected[media]);
+  }
+});
 
 function example(media: LibraryFormat, events: string[]) {
   const phase = (name: string) => async ({ id }: { id: number }) => {
@@ -25,7 +40,7 @@ for (const media of libraryFormats) {
   test(media + ": only a successful inspection can advance to a version", async () => {
     expect(isMediaJob(formatJobs[media].feed)).toBe(true);
     expect(isMediaJob(formatJobs[media].acquire)).toBe(true);
-    expect(acquisitionRoot(formatJobs[media].acquire)).toBe(formatJobs[media].storageRoot);
+    expect(acquisitionRoot(formatJobs[media].acquire)).toBe(managedRoots[formatJobs[media].rootId].storageRoot);
     expect(acquisitionRoot(formatJobs[media].feed)).toBeUndefined();
     const events: string[] = [];
     const adapter = example(media, events);

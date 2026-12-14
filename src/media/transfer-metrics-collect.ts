@@ -8,6 +8,8 @@ import { assertWorkerActive, durableStep } from "../worker/context";
 import { stewardshipConnection, type StewardshipConnection } from "./torrent-stewardship";
 import { verifyStewardshipDirectory, stewardshipBinding } from "./torrent-stewardship";
 import { captureReuseRoot } from "./reuse-layout";
+import { managedRoots, rootIds } from "./formats";
+import { storagePaths } from "./managed-storage";
 import { advanceTransferCounter, metricDigest, normalizeTrackerHost, type MetricInventory, type MetricRecord } from "./transfer-metrics";
 
 const count = z.number().int().nonnegative().safe();
@@ -47,15 +49,14 @@ async function directory(value: string) {
 async function ownedDirectory(repo: BooksRepo, record: MetricInventory, clientId: string, actual: z.infer<typeof rowSchema>) {
   if (record.client_id !== clientId || actual.hashString.toLowerCase() !== record.native_id || !/^[a-f0-9]{40}$/.test(record.native_id))
     throw new Error("Torrent identity mismatch");
-  const location = z.object({ rootId: z.enum(["books", "movies", "tv"]), relativePath: z.string().min(1) }).strict().parse(JSON.parse(record.location_json));
+  const location = z.object({ rootId: z.enum(rootIds), relativePath: z.string().min(1) }).strict().parse(JSON.parse(record.location_json));
   if (path.isAbsolute(location.relativePath) || /[\\\x00-\x1f]/.test(location.relativePath) ||
     location.relativePath.split("/").some(part => !part || part === "." || part === "..")) throw new Error("Torrent location mismatch");
-  const tag = location.rootId === "books" ? "Podible Books" : location.rootId === "movies" ? "Podible Movies" : "Podible TV";
+  const tag = managedRoots[location.rootId].label;
   if (record.ownership_tag !== tag || !actual.labels.includes(tag)) throw new Error("Torrent ownership mismatch");
   const settings = repo.readSettings();
   if (!settings) throw new Error("Missing settings");
-  const managed = location.rootId === "books" ? path.join(await fs.realpath(settings.libraryRoot), ".podible", "downloads")
-    : path.join(location.rootId === "movies" ? settings.movies.managedRoot : settings.tv.managedRoot, "downloads");
+  const { downloadRoot: managed } = await storagePaths(settings, location.rootId);
   const expected = path.join(managed, location.relativePath);
   if (actual.downloadDir !== expected) throw new Error("Torrent layout mismatch");
   await directory(managed); await directory(expected);

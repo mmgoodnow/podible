@@ -183,7 +183,7 @@ Acquisition and cross-seeding should share almost all of their underlying machin
 | # | Improvement | Resolution |
 |---|---|---|
 | 25 | **Extract the video domain** | Move quality, codecs, HDR, probing, storage and common Plex behavior out of movies. |
-| 26 | **Complete the media adapter abstraction** | Media types provide capabilities and domain-specific decisions. The engine doesn't repeatedly branch on media type. |
+| 26 | **Complete the media adapter abstraction** | [A two-track test adapter](adding-a-format.md) exercises shared acquisition, recovery, activation and disk pressure. Production registrations own job routing and storage. Format-specific inventory, demand persistence, reuse matching and retirement evidence still need explicit implementations. |
 | 27 | **Break apart enormous acquisition functions** | Extract independently testable decisions about eligibility, coverage, reuse and publication. |
 | 28 | **Eliminate circular dependencies** | Enforce one-directional dependencies through package structure and CI. |
 | 29 | **Narrow `WorkerContext`** | Give operations only the dependencies they need instead of access to the entire application. |

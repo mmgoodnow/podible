@@ -5,6 +5,7 @@ import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import { finalizedCanonicalObject, readCanonicalDownload, resolveDownloadMembers } from "./canonical-download";
 import { isBookCrossSeedScope, type CrossSeedScope } from "./cross-seed-state";
+import { formatJobs, managedRoots } from "./formats";
 import { captureReuseFile, captureReuseRoot } from "./reuse-layout";
 import type { ReuseRootSnapshot, ReuseSourceFile } from "./reuse-plan";
 import { reuseDigest } from "./reuse-plan";
@@ -41,8 +42,8 @@ export async function completedCanonicalReuseSources(input: {
   const journal = sourceEvidenceReader(repo.legacyEvidencePath());
   try {
     for (; !page.done; page = records.next()) for (const record of page.value) {
-      const book = isBookCrossSeedScope(scope), rootId = book ? "books" : scope.media === "tv" ? "tv" : "movies";
-      const tag = book ? "Podible Books" : scope.media === "tv" ? "Podible TV" : "Podible Movies";
+      const book = isBookCrossSeedScope(scope), { rootId } = formatJobs[scope.media];
+      const tag = managedRoots[rootId].label;
       if (record.backend !== "transmission" || !/^transmission:[a-f0-9-]{36}$/.test(record.client_id) ||
         record.ownership_tag !== tag || !/^[a-f0-9]{40}$/.test(record.native_id)) continue;
       const location = z.object({ rootId: z.string(), relativePath: z.string() }).parse(JSON.parse(record.location_json));

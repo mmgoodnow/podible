@@ -10,7 +10,9 @@ import type { BooksRepo } from "../repo";
 import type { AppSettings, JobRow } from "../app-types";
 import { durableStep, type WorkerContext } from "../worker/context";
 import { inspectMetainfo } from "./metainfo";
-import { managedTransmission, managedTvTransmission, managedBookTransmission } from "./managed-transmission";
+import { managedClient } from "./managed-transmission";
+import { formatJobs, managedRoots } from "./formats";
+import { storagePaths } from "./managed-storage";
 import { adoptBookContent } from "../library/book-storage";
 import { finalizedCanonicalObject } from "./canonical-download";
 import { cachedReleaseMetainfo, MetainfoHttpError } from "../media/offers";
@@ -39,18 +41,13 @@ export type CrossSeedAdapters = {
   pollMs?: number;
   maxPolls?: number;
 };
-const root = (settings: AppSettings, scope: CrossSeedScope) => path.resolve(isBookCrossSeedScope(scope)
-  ? settings.libraryRoot : scope.media === "tv" ? settings.tv.managedRoot : settings.movies.managedRoot);
-const storageRoots = async (settings: AppSettings, scope: CrossSeedScope) => {
-  if (isBookCrossSeedScope(scope)) {
-    const libraryRoot = await fs.realpath(root(settings, scope));
-    return { contentRoot: path.join(libraryRoot, ".podible", "content"), downloadRoot: path.join(libraryRoot, ".podible", "downloads") };
-  }
-  return { contentRoot: path.join(root(settings, scope), "objects"), downloadRoot: path.join(root(settings, scope), "downloads") };
+const root = (settings: AppSettings, scope: CrossSeedScope) =>
+  path.resolve(managedRoots[formatJobs[scope.media].rootId].storageRoot(settings));
+const storageRoots = (settings: AppSettings, scope: CrossSeedScope) => storagePaths(settings, formatJobs[scope.media].rootId);
+const configuredClient = async (settings: AppSettings, scope: CrossSeedScope) => {
+  const { rootId } = formatJobs[scope.media];
+  return managedClient(rootId, (await storagePaths(settings, rootId)).downloadRoot);
 };
-const configuredClient = async (settings: AppSettings, scope: CrossSeedScope) => isBookCrossSeedScope(scope)
-  ? managedBookTransmission((await storageRoots(settings, scope)).downloadRoot) : scope.media === "tv"
-    ? managedTvTransmission(settings.tv.managedRoot) : managedTransmission(settings.movies.managedRoot);
 const configuration = (settings: AppSettings, scope: CrossSeedScope) => createHash("sha256")
   .update(JSON.stringify([root(settings, scope), settings.prowlarr, settings.torznab])).digest("hex");
 
@@ -358,7 +355,7 @@ async function runSeed(ctx: WorkerContext, job: JobRow, adapters: CrossSeedAdapt
     if (replay.status !== "ready" || replay.dataPath !== staged.dataPath) throw new Error("Optimistic reuse layout changed");
     const dataPath = await fs.realpath(staged.dataPath);
     if (!dataPath.startsWith(destination + path.sep)) throw new Error("Optimistic reuse escaped its pinned root");
-    const location = { rootId: isBookCrossSeedScope(command.scope) ? "books" : command.scope.media === "tv" ? "tv" : "movies",
+    const location = { rootId: formatJobs[command.scope.media].rootId,
       relativePath: path.relative(downloadRoot, dataPath) };
     if (!optimisticRegistrationFits({ planId: plan.id, ref: identity, location, plan }))
       return finish({ kind: "unsupported", reason: "Reuse plan exceeds the 32 MiB ownership record limit", planId: plan.id });

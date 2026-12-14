@@ -6,11 +6,20 @@ type Inventory = {
   tv: { hasTargets(): boolean };
 };
 
+// Root IDs and labels are part of existing torrent ownership records.
+export const managedRoots = {
+  books: { label: "Podible Books", storageRoot: (settings: AppSettings) => settings.libraryRoot, layout: "library" },
+  movies: { label: "Podible Movies", storageRoot: (settings: AppSettings) => settings.movies.managedRoot, layout: "objects" },
+  tv: { label: "Podible TV", storageRoot: (settings: AppSettings) => settings.tv.managedRoot, layout: "objects" },
+} as const;
+export type RootId = keyof typeof managedRoots;
+export const rootIds = Object.freeze(Object.keys(managedRoots) as RootId[]);
+
 type Family = {
   feed: JobType;
   acquire: JobType;
   hasItems(repo: Inventory): boolean;
-  storageRoot(settings: AppSettings): string;
+  rootId: RootId;
 };
 
 export const bookFormats = ["audio", "ebook"] as const;
@@ -20,15 +29,15 @@ export type BookFormat = typeof bookFormats[number];
 export const bookJobs = {
   feed: "book_feed_match", acquire: "acquire", download: "download", import: "import",
   hasItems: repo => repo.catalog.hasBooks(),
-  storageRoot: settings => settings.libraryRoot,
+  rootId: "books",
 } as const satisfies Family & { download: JobType; import: JobType };
 
 // Declaration order is persisted in the feed worker's resume sequence.
 export const formatJobs = {
   movie: { feed: "movie_feed_match", acquire: "movie_acquire",
-    hasItems: repo => repo.movies.hasTargets(), storageRoot: settings => settings.movies.managedRoot },
+    hasItems: repo => repo.movies.hasTargets(), rootId: "movies" },
   tv: { feed: "tv_feed_match", acquire: "tv_acquire",
-    hasItems: repo => repo.tv.hasTargets(), storageRoot: settings => settings.tv.managedRoot },
+    hasItems: repo => repo.tv.hasTargets(), rootId: "tv" },
   audio: bookJobs,
   ebook: bookJobs,
 } as const satisfies Record<string, Family>;
@@ -43,5 +52,5 @@ export function activeFormats(repo: Inventory) {
 }
 
 export function acquisitionRoot(kind: JobType) {
-  for (const family of families) if (family.acquire === kind) return family.storageRoot;
+  for (const family of families) if (family.acquire === kind) return managedRoots[family.rootId].storageRoot;
 }

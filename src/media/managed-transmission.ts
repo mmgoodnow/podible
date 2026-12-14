@@ -11,6 +11,8 @@ import { z } from "zod";
 import { configDir } from "../config";
 import { TransmissionAdapter, TransmissionRpc } from "./transmission-client";
 import { prepareSeedOnlyResumes, seedOnlyIntentDirectory } from "./seed-only-state";
+import { managedRoots, type RootId } from "./formats";
+import { managedPaths } from "./managed-storage";
 const identitySchema = z.object({
   id: z.string().uuid(),
   username: z.string().min(1),
@@ -125,19 +127,17 @@ export function privateTransmissionConnection(directory = path.join(configDir, "
   };
 }
 
-const labels = { movies: "Podible Movies", books: "Podible Books", tv: "Podible TV" } as const;
-
-function managedClient(rootId: keyof typeof labels, downloadsRoot: string, directory = path.join(configDir, "transmission")) {
+export function managedClient(rootId: RootId, downloadsRoot: string, directory = path.join(configDir, "transmission")) {
   return new TransmissionAdapter({
     ...privateTransmissionConnection(directory),
     roots: { [rootId]: downloadsRoot },
-    ownershipTag: labels[rootId],
+    ownershipTag: managedRoots[rootId].label,
     seedOnlyIntentDirectory: seedOnlyIntentDirectory(directory),
   });
 }
 
 export function managedTransmission(root: string, directory?: string) {
-  return managedClient("movies", path.join(root, "downloads"), directory);
+  return managedClient("movies", managedPaths("movies", root).downloadRoot, directory);
 }
 
 export function managedBookTransmission(downloadsRoot: string, directory?: string) {
@@ -145,5 +145,5 @@ export function managedBookTransmission(downloadsRoot: string, directory?: strin
 }
 
 export function managedTvTransmission(root: string, directory?: string) {
-  return managedClient("tv", path.join(root, "downloads"), directory);
+  return managedClient("tv", managedPaths("tv", root).downloadRoot, directory);
 }

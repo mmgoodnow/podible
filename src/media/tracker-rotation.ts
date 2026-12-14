@@ -7,9 +7,9 @@ import { readTorrentAnnounces, rewriteTorrentAnnounces } from "./torrent";
 import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
 import type { TransmissionRpc } from "./transmission-client";
 import type { AppSettings } from "../app-types";
+import { managedRoots, rootIds, type RootId } from "./formats";
+import { managedPaths } from "./managed-storage";
 
-const ownershipTags = { books: "Podible Books", movies: "Podible Movies", tv: "Podible TV" };
-type RootId = keyof typeof ownershipTags;
 type CacheRow = { key: string; provider: string | null; torrent_bytes: Uint8Array; updated_at: string };
 const torrentSchema = z.object({
   id: z.number(), hashString: z.string(), downloadDir: z.string(), labels: z.array(z.string()), trackerList: z.string(),
@@ -41,11 +41,16 @@ export function usableAnnounces(bytes: Uint8Array) {
   return { announces, digest: announceDigest(list), list };
 }
 
-export function trackerRotationRoots({ libraryRoot, movies, tv }: AppSettings) {
-  let books: string | undefined;
-  try { books = path.join(realpathSync(libraryRoot), ".podible", "downloads"); } catch { /* No verified book root. */ }
-  return { books, movies: path.isAbsolute(movies.managedRoot) ? path.join(movies.managedRoot, "downloads") : undefined,
-    tv: path.isAbsolute(tv.managedRoot) ? path.join(tv.managedRoot, "downloads") : undefined };
+export function trackerRotationRoots(settings: AppSettings) {
+  const roots: Partial<Record<RootId, string>> = {};
+  for (const id of rootIds) {
+    const profile = managedRoots[id], root = profile.storageRoot(settings);
+    try {
+      const managed = profile.layout === "library" ? realpathSync(root) : root;
+      if (path.isAbsolute(managed)) roots[id] = managedPaths(id, managed).downloadRoot;
+    } catch { /* No verified root. */ }
+  }
+  return roots;
 }
 
 export async function rotateTrackerAnnounces(input: {
@@ -90,8 +95,8 @@ export async function rotateTrackerAnnounces(input: {
     const record = binding.get(clientId, hash);
     if (record?.backend !== "transmission") return false;
     const { rootId, relativePath } = torrentLocation(JSON.parse(record.location_json));
-    if (!Object.hasOwn(ownershipTags, rootId)) return false;
-    const tag = ownershipTags[rootId as RootId], root = roots[rootId as RootId];
+    if (!Object.hasOwn(managedRoots, rootId)) return false;
+    const tag = managedRoots[rootId as RootId].label, root = roots[rootId as RootId];
     return root !== undefined && path.isAbsolute(root) && (!record.root_path || record.root_path === root) &&
       record.ownership_tag === tag && row.labels.includes(tag) &&
       !/[\\\x00-\x1f]/.test(relativePath) && relativePath.split("/").every(p => p && p !== "." && p !== "..") &&

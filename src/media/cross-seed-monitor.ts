@@ -4,10 +4,12 @@ import path from "node:path";
 import { constants, promises as fs } from "node:fs";
 import { z } from "zod";
 import { durableStep, workerLog, type WorkerContext } from "../worker/context";
-import { managedBookTransmission, managedTransmission, managedTvTransmission } from "./managed-transmission";
+import { managedClient } from "./managed-transmission";
+import { formatJobs, managedRoots } from "./formats";
+import { managedPaths } from "./managed-storage";
 import { seedControls } from "./transfer-controls";
 import type { TorrentClient } from "./torrent-client";
-import { isBookCrossSeedScope, type CrossSeedScope, type OptimisticRegistration } from "./cross-seed-state";
+import type { CrossSeedScope, OptimisticRegistration } from "./cross-seed-state";
 import { captureReuseFile, captureReuseRoot, publishedReuseLayoutCapabilities } from "./reuse-layout";
 import { assertReusePath, reuseDigest } from "./reuse-plan";
 import { withTorrentRegistration } from "./torrent-use";
@@ -99,10 +101,12 @@ export async function reconcileTvCrossSeedCoverage(ctx: WorkerContext) {
 export async function validateSeedLayout(ctx: WorkerContext, registration: OptimisticRegistration) {
   const receipt = ctx.repo.crossSeed.receipt(registration.operationId)!;
   const settings = ctx.getSettings(), scope = receipt.command.scope;
-  const managed = await fs.realpath(isBookCrossSeedScope(scope) ? settings.libraryRoot
-    : scope.media === "tv" ? settings.tv.managedRoot : settings.movies.managedRoot);
-  const downloads = isBookCrossSeedScope(scope) ? path.join(managed, ".podible", "downloads") : path.join(managed, "downloads");
-  const expectedRoot = isBookCrossSeedScope(scope) ? "books" : scope.media === "tv" ? "tv" : "movies";
+  const expectedRoot = formatJobs[scope.media].rootId;
+  const profile = managedRoots[expectedRoot], configured = profile.storageRoot(settings);
+  const managed = await fs.realpath(configured);
+  if (profile.layout === "objects" && managed !== path.resolve(configured))
+    throw new Error("Reuse storage root traverses a symlink");
+  const { downloadRoot: downloads } = managedPaths(expectedRoot, managed);
   if (registration.location.rootId !== expectedRoot || path.isAbsolute(registration.location.relativePath) ||
     registration.location.relativePath.split(/[\\/]/).some(part => !part || part === "." || part === ".."))
     throw new Error("Optimistic registry location is not bounded");
@@ -159,9 +163,8 @@ export async function processOptimisticCrossSeeds(ctx: WorkerContext, adapters: 
         if (!current || !receipt || ["queued", "running"].includes(ctx.repo.getJobStatus(receipt.jobId) ?? "") ||
           !ctx.repo.crossSeed.ownsOptimisticRegistration(registration.operationId)) return;
         try {
-          const downloads = await validateSeedLayout(ctx, current), scope = receipt.command.scope, settings = ctx.getSettings();
-          const client = await (adapters.client?.(scope) ?? (isBookCrossSeedScope(scope) ? managedBookTransmission(downloads)
-            : scope.media === "tv" ? managedTvTransmission(settings.tv.managedRoot) : managedTransmission(settings.movies.managedRoot)));
+          const downloads = await validateSeedLayout(ctx, current), scope = receipt.command.scope;
+          const client = await (adapters.client?.(scope) ?? managedClient(formatJobs[scope.media].rootId, downloads));
           if (client.id !== current.ref.clientId || !client.capabilities.optimisticSeeding || !client.capabilities.readOnlySeeding)
             throw new Error("Optimistic engine identity or capability changed");
           await seedControls(client, ctx.repo.crossSeed, current, active)

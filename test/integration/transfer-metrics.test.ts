@@ -54,6 +54,18 @@ async function fixture() {
     now: () => now, calls: () => calls, close: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 
+test("an unregistered format or mismatched storage root cannot acquire a reuse registration", async () => {
+  const f = await fixture();
+  try {
+    const ref = { clientId: f.adapters.connection.clientId, nativeId: "a".repeat(40) }, operationId = randomUUID();
+    expect(crossSeedCommandSchema.safeParse({ operationId, scope: { media: "music", targetId: 1 }, releaseId: 1 }).success).toBe(false);
+    expect(() => f.repo.reserveReuseTorrent(ref, { rootId: "tv", relativePath: "reuse/data" }, "fixture",
+      { media: "movie", targetId: 1 }, operationId)).toThrow("another media root");
+    expect(f.repo.reuseTorrent(ref)).toBeFalsy();
+    expect(f.repo.crossSeed.registrationOwner(ref)).toBeFalsy();
+  } finally { await f.close(); }
+});
+
 test("collector persists all registered movie/book reuse telemetry, sanitizes trackers, and attributes multi-tracker traffic once", async () => {
   const f = await fixture();
   try {

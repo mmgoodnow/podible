@@ -18,6 +18,7 @@ import { MovieShadowRepo } from "./movies/shadow-repo";
 import { MovieSeerrRepo } from "./movies/seerr-repo";
 import { ReleaseInboxRepo } from "./media/release-inbox";
 import { CrossSeedRepo, crossSeedRegistrationKey } from "./media/cross-seed-state";
+import { formatJobs, managedRoots } from "./media/formats";
 import { TransferMetricsRepo } from "./media/transfer-metrics";
 import { TrackerAnnounceState } from "./media/tracker-announce-state";
 import { ReleaseHealthRepo } from "./media/release-health";
@@ -80,10 +81,12 @@ export class BooksRepo {
   reuseTorrent(ref: TorrentRef) { return new TorrentRecordsRepo(this.db, this.beforeWrite).get(ref.clientId, ref.nativeId); }
   reserveReuseTorrent(ref: TorrentRef, location: DownloadLocation, offerKey: string, scope: CrossSeedScope, operationId: string) {
     return this.transaction(() => {
+      const { rootId } = formatJobs[scope.media];
+      if (rootId !== location.rootId) throw new Error("Reuse location belongs to another media root");
       const owner = this.crossSeed.registrationOwner(ref);
       if (owner && owner !== operationId && this.reuseTorrent(ref)) throw new Error("Reuse registration belongs to another operation");
       const record = new TorrentRecordsRepo(this.db, this.beforeWrite).reserve(ref, location, offerKey,
-        { ownership_tag: scope.media === "tv" ? "Podible TV" : scope.media === "movie" ? "Podible Movies" : "Podible Books" });
+        { ownership_tag: managedRoots[rootId].label });
       this.setJsonState(crossSeedRegistrationKey(ref), { operationId });
       return record;
     });

@@ -5,6 +5,9 @@ successful job means that step finished, **not** that new media is available.
 A release might already be present, the search may have found nothing better,
 or publication may still need verification.
 
+For a worked example of adding another format without another worker, see
+[Adding a media format](adding-a-format.md).
+
 ## Reading progress
 
 [The job outcome module](../src/job-outcome.ts) translates legacy errors and new operation codes into application-owned explanations. A future wake with a failure is an automatic retry, not a stopped download. A failed search has no automatic wake, even when its last error was a provider cooldown. A successful job is not a publication receipt: the movie version or episode coverage still determines availability.

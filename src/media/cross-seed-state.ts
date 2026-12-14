@@ -1,4 +1,5 @@
 import { FileInventory, inventoryScopeSchema } from "./file-inventory";
+import { formatJobs, managedRoots } from "./formats";
 import { createHash } from "node:crypto";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
@@ -150,8 +151,9 @@ export class CrossSeedRepo {
     if (!registration || registration.status === "removed" || this.registrationOwner(registration.ref) !== operationId) return false;
     const row = this.db.query("SELECT * FROM media_torrents WHERE id=?").get(registration.torrentId) as TorrentRecord | null;
     const receipt = this.receipt(operationId);
-    const tag = receipt?.command.scope.media === "tv" ? "Podible TV" : receipt?.command.scope.media === "movie" ? "Podible Movies" : "Podible Books";
-    if (!row || !receipt || row.backend !== "transmission" || row.ownership_tag !== tag ||
+    if (!row || !receipt) return false;
+    const { rootId } = formatJobs[receipt.command.scope.media];
+    if (registration.location.rootId !== rootId || row.backend !== "transmission" || row.ownership_tag !== managedRoots[rootId].label ||
       row.client_id !== registration.ref.clientId || row.native_id !== registration.ref.nativeId ||
       reuseDigest(JSON.parse(row.location_json)) !== reuseDigest(registration.location)) return false;
     return !this.db.query(`SELECT 1 FROM book_torrent_bindings WHERE torrent_id=?
