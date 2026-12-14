@@ -332,6 +332,7 @@ export interface DB {
     "failure": string | null;
     "wake_seq": Generated<number>;
     "lease": string | null;
+    "state_json": string | null;
   };
 
   "plex_login_attempts": {

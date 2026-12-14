@@ -9,6 +9,26 @@ import { OperationStore } from "../../src/db/operations";
 
 const limits = { concurrency: 1, leaseMs: 10 };
 const kind = "fixture";
+test("stage state survives retry and lease loss but never bleeds into another stage", () => {
+  using f = fixture();
+  const first = f.a.claim(kind, limits)!;
+  f.a.advance(first, () => ({ to: "waiting", stage: "search", deadline: 120, state: { v: 1, round: 110 } }));
+  f.tick(20);
+  const stale = f.b.claim(kind, limits)!;
+  f.tick(10);
+  const fresh = f.a.claim(kind, limits)!;
+  expect(() => f.b.advance(stale, () => ({ to: "done" }))).toThrow(LostLease);
+  f.a.advance(fresh, () => ({ to: "retry", reason: "timeout", limit: 2, at: 140 }));
+  f.tick(10);
+  const retry = f.b.claim(kind, limits)!;
+  expect(retry.input_json).toBe(first.input_json);
+  expect(JSON.parse(retry.state_json!)).toEqual({ v: 1, round: 110 });
+  expect(() => f.b.advance(retry, () => ({ to: "ready", stage: "invalid", state: { n: NaN } }))).toThrow();
+  expect(() => f.b.advance(retry, () => ({ to: "waiting", stage: "invalid", deadline: Infinity }))).toThrow();
+  f.b.advance(retry, () => ({ to: "ready", stage: "publish" }));
+  expect(f.a.claim(kind, limits)!.state_json).toBeNull();
+});
+
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "operation-"));
   const file = join(root, "app.sqlite");

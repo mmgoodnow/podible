@@ -13,34 +13,21 @@ import { IndexerError, indexerFailure } from "./indexer-errors";
 import type { DiscoveredIndexer } from "./prowlarr";
 import { feedIdentity } from "./release-inbox";
 import { releaseOfferFromResult } from "./release-offer";
-import { crossSeedScopeSchema, type CrossSeedScope } from "./cross-seed-state";
+import type { CrossSeedScope } from "./cross-seed-state";
 import { queueCrossSeed } from "./cross-seed";
 import { selectedCopyId } from "./selected-copies";
 import { movieQueryEvidence, movieSearchIds, planIndexerQuery, tvSearchEvidence } from "./indexer-query-plan";
 import { recordIndexerTraffic } from "./indexer-traffic";
 
-const prefix = "cross-seed:backfill:";
-const latestKey = prefix + "latest";
-const key = (id: string) => prefix + z.string().uuid().parse(id);
-const targetKey = (id: string, index: number) => `${key(id)}:target:${index}`;
+import { backfillSummarySchema, count, key, latestKey, targetKey, targetSchema, totals, inventorySchema,
+  type Target, type TargetProgress, type Snapshot } from "./backfill-progress";
+export { backfillSummarySchema } from "./backfill-progress";
+
 const safeName = (name: string) => indexerFailure(name, null, null).provider;
-const count = z.number().int().nonnegative();
-const providerSchema = z.object({ key: z.string(), provider: z.string(),
-  status: z.enum(["pending", "waiting", "completed", "error"]), queued: count, skipped: count,
-  error: z.string().nullable(), retryAt: z.number().nullable() });
-const targetSchema = z.object({ scope: crossSeedScopeSchema, title: z.string(), retainedDone: z.boolean(),
-  retainedQueued: count, retainedSkipped: count, providers: z.array(providerSchema) });
-export const backfillSummarySchema = z.object({ requestId: z.string().uuid(), jobId: z.number().int().positive(),
-  status: z.enum(["queued", "running", "waiting", "completed", "cancelled", "failed"]),
-  scanned: count, total: count, queued: count, skipped: count, errors: count,
-  limitPerProvider: z.number().int().min(1).max(150), createdAt: z.string(), updatedAt: z.string() });
 export const backfillStartSchema = z.object({ requestId: z.string().uuid(), limitPerProvider: z.number().int().min(1).max(150).default(50) }).strict();
 export const backfillStatusParamsSchema = z.object({ requestId: z.string().uuid(), offset: count.default(0), limit: z.number().int().min(1).max(100).default(25) }).strict();
 export const backfillStatusSchema = backfillSummarySchema.extend({ targets: z.array(targetSchema), nextOffset: count.nullable() });
 type Summary = z.infer<typeof backfillSummarySchema>;
-type TargetProgress = z.infer<typeof targetSchema>;
-type Target = { scope: CrossSeedScope; title: string; query: string };
-type Snapshot = { targets: Target[]; throughId: number };
 type Provider = { key: string; provider: string };
 export type CrossSeedBackfillAdapters = {
   sources?: (media: IndexerMedia) => Promise<DiscoveredIndexer[]>;
@@ -124,12 +111,6 @@ export function crossSeedBackfillStatus(repo: BooksRepo, raw: z.input<typeof bac
   return { ...state, targets, nextOffset: input.offset + input.limit < state.total ? input.offset + input.limit : null };
 }
 
-function totals(target: TargetProgress) {
-  return { queued: target.retainedQueued + target.providers.reduce((n, p) => n + p.queued, 0),
-    skipped: target.retainedSkipped + target.providers.reduce((n, p) => n + p.skipped, 0),
-    errors: target.providers.filter(p => p.status === "error").length,
-    scanned: Number(target.retainedDone && target.providers.every(p => p.status === "completed" || p.status === "error")) };
-}
 function updateTarget(repo: BooksRepo, id: string, index: number, change: (target: TargetProgress) => void, marker?: string) {
   return repo.transaction(() => {
     const markerKey = marker ? `${key(id)}:record:${createHash("sha256").update(`${index}:${marker}`).digest("hex")}` : null;
@@ -209,7 +190,7 @@ export async function processCrossSeedBackfill(ctx: WorkerContext, job: JobRow, 
   const inventory = await durableStep(ctx, "backfill:snapshot", () => ctx.repo.transaction(() => {
     active();
     const prior = ctx.repo.getJsonState<Snapshot>(`${key(id)}:snapshot`);
-    if (prior) return prior;
+    if (prior) return inventorySchema.parse(prior);
     const captured = snapshot(ctx.repo); ctx.repo.setJsonState(`${key(id)}:snapshot`, captured); return captured;
   }));
   await durableStep(ctx, "backfill:initialize", () => ctx.repo.transaction(() => {

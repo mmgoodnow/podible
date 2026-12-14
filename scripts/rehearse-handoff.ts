@@ -1,0 +1,103 @@
+import { Database, constants } from "bun:sqlite";
+import { copyFileSync, existsSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { z } from "zod";
+import { runMigrations } from "../src/db";
+import { OperationStore } from "../src/db/operations";
+import { jobPolicy } from "../src/job-types";
+import { backfillInput, providerCursor, verifyWaitingBackfill } from "../src/media/backfill-progress";
+
+// Only the disposable application copy is writable. Never register the converted
+// work in a live worker, even if the caller supplies a production path.
+export function rehearseHandoff(domain: string, journal: string) {
+  for (const file of [domain, journal]) {
+    if (!lstatSync(file).isFile() || ["-shm","-wal","-journal"].some(s => existsSync(file + s)))
+      throw new Error("Expected closed backups");
+  }
+  const root = mkdtempSync(join(tmpdir(), "handoff-"));
+  try {
+    const path = join(root, "app.sqlite");
+    copyFileSync(domain, path);
+    using db = new Database(path, constants.SQLITE_OPEN_READWRITE | constants.SQLITE_OPEN_URI);
+    db.exec("PRAGMA foreign_keys=ON");
+    runMigrations(db);
+    const uri = pathToFileURL(journal);
+    uri.search = "?mode=ro&immutable=1";
+    db.query("ATTACH DATABASE ? AS history").run(uri.toString());
+    if (db.query("SELECT 1 FROM job_commands LIMIT 1").get()) throw new Error("Pending commands");
+    if (db.query(`SELECT 1 FROM history.workflow_runs r LEFT JOIN job_executions e ON e.run_id=r.id
+        LEFT JOIN jobs j ON j.id=e.job_id WHERE j.id IS NULL AND
+        (r.status IS NULL OR r.status NOT IN ('completed','failed','cancelled')) LIMIT 1`).get())
+      throw new Error("Unlinked active run");
+    const rows = db.query<{ id: number; type: string; execution_generation: number; run_id: string;
+      status: string; wake_at: number | null; payload_json: string; input: string; workflow: string }, []>(`
+      SELECT j.id,j.type,j.execution_generation,j.payload_json,e.run_id,r.status,r.wake_at,r.input,r.workflow
+      FROM jobs j LEFT JOIN job_executions e ON e.job_id=j.id LEFT JOIN history.workflow_runs r ON r.id=e.run_id
+      WHERE r.status IS NULL OR r.status NOT IN ('completed','failed','cancelled')`).all();
+    const terminal = db.query<{ type: string; status: string; n: number }, []>(`
+      SELECT j.type,r.status,count(*) n FROM jobs j JOIN job_executions e ON e.job_id=j.id
+      JOIN history.workflow_runs r ON r.id=e.run_id WHERE r.status IN ('completed','failed','cancelled')
+      GROUP BY j.type,r.status`).all();
+    if (terminal.some(r => !Object.hasOwn(jobPolicy,r.type))) throw new Error("Unmapped historical type");
+    const inactive = terminal.reduce((sum,r) => sum + r.n, 0);
+    if (inactive + rows.length !== db.query<{ n: number }, []>("SELECT count(*) n FROM jobs").get()!.n)
+      throw new Error("Job count mismatch");
+    const read = db.query<{ value_json: string }, [string]>("SELECT value_json FROM app_state WHERE key=?");
+    const results = rows.map(row => {
+      if (row.type !== "torrent_reuse_backfill" || row.status !== "sleeping" ||
+          row.workflow !== "media-torrent_reuse_backfill-v1" || !row.wake_at || !Number.isSafeInteger(row.wake_at))
+        throw new Error("Unmapped active work");
+      const identity = backfillInput.parse({ v: 1, jobId: row.id, generation: row.execution_generation,
+        requestId: z.object({ requestId: z.string().uuid() }).strict().parse(JSON.parse(row.payload_json)).requestId });
+      const run = JSON.parse(row.input);
+      if (run.jobId !== identity.jobId || (run.generation === undefined ? 0 : run.generation) !== identity.generation)
+        throw new Error("Wrong execution generation");
+      const open = db.query<{ name: string; kind: string; status: string }, [string]>(
+        "SELECT name,kind,status FROM history.workflow_steps WHERE run_id=? AND status IS NOT 'completed'").all(row.run_id);
+      const match = /^backfill:wait:(0|[1-9][0-9]*)$/.exec(open[0]?.name ?? "");
+      if (!match || open.length !== 1 || open[0]!.kind !== "sleep" || open[0]!.status !== "sleeping")
+        throw new Error("Ambiguous backfill sleep");
+      const last = Number(match[1]);
+      const finished = db.query<{ output: string }, [string,string]>(`SELECT output FROM history.workflow_steps
+        WHERE run_id=? AND name=? AND status='completed' AND kind='step'`).get(row.run_id, "backfill:round:" + last + ":finish");
+      const progress = verifyWaitingBackfill(k => JSON.parse(read.get(k)?.value_json ?? "null"), identity);
+      if (!finished) throw new Error("Missing round completion");
+      const receipt = JSON.parse(finished.output);
+      if (receipt?.requestId !== identity.requestId || receipt.jobId !== identity.jobId || receipt.status !== "waiting" ||
+          (["queued","skipped","errors","scanned","total"] as const).some(k => receipt[k] !== progress[k]))
+        throw new Error("Round receipt mismatch");
+      const cursor = providerCursor.parse({ v: 1, round: last + 1 });
+      const id = "backfill:" + identity.jobId + ":" + identity.generation;
+      let now = row.wake_at - 1;
+      const operations = new OperationStore(db, () => {}, () => now);
+      const options = { id, concurrency: 1, leaseMs: 30000 };
+      db.transaction(() => {
+        if (!operations.enqueue(id, "backfill", "handoff", identity)) throw new Error("Already owned");
+        const lease = operations.claim("backfill", options)!;
+        operations.advance(lease, () => ({ to: "waiting", deadline: now + 1, stage: "providers", state: cursor }));
+      })();
+      if (operations.claim("backfill", options)) throw new Error("Early wake");
+      now++;
+      using reopened = new Database(path);
+      const resumed = new OperationStore(reopened, () => {}, () => now);
+      const work = resumed.claim("backfill", options);
+      if (!work || work.stage !== "providers" || !work.state_json ||
+          providerCursor.parse(JSON.parse(work.state_json)).round !== last + 1 ||
+          JSON.stringify(backfillInput.parse(JSON.parse(work.input_json))) !== JSON.stringify(identity) ||
+          operations.claim("backfill", options)) throw new Error("Cannot uniquely resume");
+      return { ...progress, round: cursor.round, wake: new Date(now).toISOString() };
+    });
+    return { inactive, backfills: results };
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+if (import.meta.main) {
+  try { console.log(JSON.stringify(rehearseHandoff(Bun.argv[2]!, Bun.argv[3]!))); }
+  catch (error) {
+    const reason = error instanceof Error ? error.message : "";
+    console.error(/^[A-Za-z ]{1,50}$/.test(reason) ? reason : "Invalid handoff data");
+    process.exitCode = 1;
+  }
+}

@@ -2,6 +2,7 @@ import { LostLease } from "../runtime/lease";
 import { randomUUID } from "node:crypto";
 import type { Database } from "bun:sqlite";
 import type { Selectable } from "kysely";
+import { z } from "zod";
 import type { DB } from "./schema";
 import { dbSql, typedAll, typedGet, typedRun } from "./typed";
 import { immediateTransaction } from "../db-transaction";
@@ -10,8 +11,8 @@ type Operation = Selectable<DB["operations"]>;
 export type Claim = Operation & { lease: string };
 export type Transition =
   | { to: "done" }
-  | { to: "ready"; stage: string }
-  | { to: "waiting"; stage: string; deadline: number }
+  | { to: "ready"; stage: string; state?: z.infer<ReturnType<typeof z.json>> }
+  | { to: "waiting"; stage: string; deadline: number; state?: z.infer<ReturnType<typeof z.json>> }
   | { to: "retry"; reason: string; at: number; limit: number };
 
 const live = ["ready", "waiting", "running"] as const;
@@ -115,7 +116,14 @@ export class OperationStore {
         case "ready": case "done": status = step.to; break;
         default: throw new Error("Invalid operation transition");
       }
+      if (!Number.isSafeInteger(due) || (step.to === "retry" && (!Number.isSafeInteger(step.limit) || step.limit < 1)))
+        throw new Error("Invalid operation timing or retry limit");
+      // Never carry one stage's cursor into a different handler. A retry, in
+      // contrast, must resume the exact input and cursor that failed.
+      const state_json = step.to === "retry" ? current.state_json :
+        step.to === "done" || step.state === undefined ? null : JSON.stringify(z.json().parse(step.state));
       const changed = typedRun(this.db, dbSql.updateTable("operations").set({
+        state_json,
         stage: "stage" in step ? step.stage : current.stage, status, failures,
         failure: step.to === "retry" ? step.reason : null, due_ms: due, updated_ms: now, lease: null,
       }).where("id", "=", claim.id).where("lease", "=", claim.lease).where("due_ms", ">", now));

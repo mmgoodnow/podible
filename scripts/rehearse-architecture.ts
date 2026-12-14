@@ -38,13 +38,13 @@ function inventory(domain: string, execution: string) {
   check(app);
   check(journal);
   const schema = app.query<{ id: number }, []>("SELECT max(id) AS id FROM schema_migrations").get()?.id;
-  if (!schema || schema < 69 || schema > 70 || !app.query("SELECT 1 FROM schema_migrations WHERE id=34").get())
-    throw new Error("Unsupported baseline schema; expected a finalized journal and schema 69 or 70");
+  if (!schema || schema < 69 || schema > 71 || !app.query("SELECT 1 FROM schema_migrations WHERE id=34").get())
+    throw new Error("Unsupported baseline schema; expected a finalized journal and schema 69 through 71");
 
   // Digest rows in deterministic primary key order. Never emit private row contents.
   const digest = createHash("sha256");
   const counts: Record<string, number> = {};
-  const tables = [...protectedTables, ...(schema === 70 ? ["operations"] : [])];
+  const tables = [...protectedTables, ...(schema >= 70 ? ["operations"] : [])];
   for (const table of tables) {
     const columns = app.query<{ name: string }, [string]>(
       "SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk").all(table);
@@ -52,7 +52,8 @@ function inventory(domain: string, execution: string) {
     const order = columns.map(({ name }) => '"' + name.replaceAll('"', '""') + '"').join(",");
     if (table !== "operations") digest.update(table);
     let n = 0;
-    for (const row of app.query(`SELECT * FROM "${table}" ORDER BY ${order}`).iterate()) {
+    const fields = table === "operations" && schema === 70 ? "*, NULL AS state_json" : "*";
+    for (const row of app.query(`SELECT ${fields} FROM "${table}" ORDER BY ${order}`).iterate()) {
       digest.update(JSON.stringify(row) + "\n");
       n++;
     }

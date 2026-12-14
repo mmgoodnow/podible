@@ -1,0 +1,32 @@
+# Cyprus architecture baseline
+
+Captured 2026-12-13 21:31:02 UTC on 3bddd46, schema 70. The seven-day window starts 2026-12-06 21:31:02 UTC. Compare another seven-day window after deployment, not moving averages or lifetime totals. This is **not** a quiesced cutover backup.
+
+| Signal | Observations |
+|---|---|
+| SQLite | Application 4,901,818,368 bytes, execution 56,469,438,464 bytes in closed backups. History dominates storage. |
+| Jobs created | 55,241. 55,197 completed, 43 failed (40 reuse, two TV feed matches, one book acquisition), one cancelled. No current generation above zero in that cohort; that does not measure internal retries. |
+| Routine observations | 9,112 transfer metrics collections completed. Measure continued collection via sample times, not by requiring more jobs in Reflow. |
+| Movies | 7 initial, 1 recovery, 4 upgrade jobs finished. Four initial acquisitions with publication timing receipts. Search completion does not imply a new version. |
+| TV | Three recovery jobs finished with publication receipts. Two measured completion-to-ready intervals. |
+| Books | Two audiobook and one ebook imports, one unsuccessful audiobook snatch. |
+| Completion to Plex | Movies 72.970 s / 4 = 18.24 s mean. TV 36.924 s / 2 = 18.46 s mean. Insufficient sample for a tail claim. |
+| Reuse | 227 intents created. 10 seeding / 187 decided (5.35%), 176 skipped, 1 unsupported, 40 without an outcome. Do not count those 40 as rejections. |
+| AI | 34,367 model calls, $5.1832 estimated, five missing usage reports and zero unpriced. Not an invoice. |
+
+## How to compare
+
+Pin read transactions on both databases using the SQLite backup API. Check the application's data version on one independent connection before and after pinning, and require an empty job outbox. For a real switch also **stop dispatch and drain running leases first**. Use private standalone copies, never live database paths. No media, network or provider credentials are required.
+
+- Group jobs by creation date, type and current linked workflow status. Separately join acquisitions created in the window to acquisition_latency_receipts by media and acquisition ID. Count snatches by format and outcome. Late completions can change these cohorts.
+- Count cross-seed:operation:* keys in app_state by createdAt and outcome.kind. Compare actual registrations, not suggested copies.
+- For Prometheus counters subtract sum at the start from sum at the end, checking resets and changing labels first. No resets observed here. For podible_acquisition_latency_seconds_sum and _count use phase="complete_to_ready" grouped by media. For podible_agent_ use model_calls_total, estimated_cost_usd_total, usage_missing_total, usage_unpriced_total. Do not divide by publication receipts without a completion time.
+- Snapshot-wide: 323,832 linked jobs, 7,179 historical failures, zero pending commands, one sleeping backfill, no other live work. The backfill had 77,936 journal steps, not 77,936 pending actions.
+
+## Offline handoff
+
+The closed pair passed `scripts/rehearse-architecture.ts` in a network-disabled container. Applied schema 70 to 71 twice, then restored schema 70 into a separate directory. Integrity, foreign keys, protected-record digests, links, generation checks and aggregate outcomes matched. 466 media torrents, 1,821 managed files, 27 movie versions and 184 TV versions. 316,650 completed, 7,179 failed, two cancelled, one sleeping. No pending job commands or independent operations. The previous image was not started against this copy.
+
+Run `bun scripts/rehearse-handoff.ts APP_BACKUP EXECUTION_BACKUP` alongside the integrity and rollback rehearsal in [the plan](architecture-plan.md). The isolated conversion of the sleeping backfill validated the request, generation, saved inventory and per-provider progress against the completed round. 75 of 141 scanned, 1,570 queued, 141,610 skipped, 66 waiting provider checks. The clock test refused an early claim, reopened SQLite, admitted exactly one owner for round 110 at 2026-12-14 03:13:51.001 UTC and rejected a competing claim. All 323,831 terminal jobs remained inert.
+
+This does not import terminal history into a new format, run a provider search, or grant permission to start a second writer. Reject any other active workload until it has a tested converter or has drained. Recheck on the final frozen pair; never reuse these IDs or counts as migration inputs.

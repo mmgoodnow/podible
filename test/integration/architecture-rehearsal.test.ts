@@ -15,7 +15,7 @@ function snapshots() {
   using journal = new Database(execution);
   runMigrations(app);
   finalizeJobJournalMigration(app);
-  app.exec("DROP TABLE operations; DELETE FROM schema_migrations WHERE id=70");
+  app.exec("DROP TABLE operations; DELETE FROM schema_migrations WHERE id>=70");
   journal.exec(`CREATE TABLE workflow_runs(id TEXT PRIMARY KEY, status TEXT, workflow TEXT, input TEXT);
     INSERT INTO workflow_runs VALUES ('run', 'waiting', 'media-tv_acquire-v1', '{"jobId":2,"generation":0}')`);
   const repo = new BooksRepo(app);
@@ -32,13 +32,28 @@ test("offline rehearsal migrates a previous snapshot, preserves pending work and
   using f = snapshots();
   const app = readFileSync(f.domain), journal = readFileSync(f.execution);
   const report = rehearse(f.domain, f.execution);
-  expect(report).toMatchObject({ from: 69, to: 70, restored: 69,
+  expect(report).toMatchObject({ from: 69, to: 71, restored: 69,
     executionStates: { waiting: 1 }, commands: { enqueue: 1 },
     statuses: { movie_acquire: { outbox: 1 }, tv_acquire: { queued: 1 } },
     latency: { tv: { complete_to_ready: { sum: 50, count: 2 } } }, cost: { estimatedUsd: 1.1, calls: 5 } });
   expect(JSON.stringify(report)).not.toContain("private");
   expect(readFileSync(f.domain).equals(app)).toBe(true);
   expect(readFileSync(f.execution).equals(journal)).toBe(true);
+});
+
+test("existing dispatches survive the stage cursor migration unchanged", () => {
+  using f = snapshots();
+  {
+    using db = new Database(f.domain);
+    runMigrations(db);
+    db.exec(`ALTER TABLE operations DROP COLUMN state_json;
+      DELETE FROM schema_migrations WHERE id = 71;
+      INSERT INTO operations(id, kind, stage, input_json, status, due_ms, updated_ms)
+      VALUES ('a', 'dispatch-selected-copies', 'enqueue', '{}', 'ready', 100, 90)`);
+  }
+  expect(rehearse(f.domain, f.execution)).toMatchObject({
+    from: 70, to: 71, restored: 70, operations: [{ status: "ready", n: 1 }],
+  });
 });
 
 test("rehearsal fails closed for lost execution links or non-standalone backups", () => {

@@ -1297,6 +1297,10 @@ export function runMigrations(db: Database): void {
     CREATE INDEX operations_due ON operations(kind, status, due_ms);
     CREATE INDEX operations_history ON operations(status, updated_ms);
   `));
+  apply(71, () => db.exec(`
+    ALTER TABLE operations ADD COLUMN state_json TEXT
+      CHECK(state_json IS NULL OR json_valid(state_json));
+  `));
 }
 
 /** Only called after all old rows have a verified, durable journal copy. */
