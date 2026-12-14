@@ -1,0 +1,59 @@
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
+import { BooksRepo } from "../../src/repo";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { claimJob } from "../../src/worker/operation-admission";
+
+function setup(db: Database) {
+  runMigrations(db);
+  finalizeJobJournalMigration(db);
+  const repo = new BooksRepo(db);
+  repo.ensureSettings();
+  const ctx = { repo, getSettings: () => repo.getSettings() };
+  return { repo, ctx };
+}
+
+test.each(["foreign", "owner", "command", "orphan", "generation", "input"])(
+  "refuses application dispatch with %s work before claiming any jobs", fault => {
+    using db = new Database(":memory:");
+    const { repo } = setup(db);
+    repo.useOperationJobs();
+    const job = repo.createJob({ type: "metadata_hydration" });
+    const id = repo.getJobExecution(job.id)!.run_id;
+    if (fault === "foreign") db.exec("UPDATE job_executions SET run_id='reflow'");
+    if (fault === "owner") db.exec("UPDATE job_executions SET owner_token='another-worker'");
+    if (fault === "command") db.exec("INSERT INTO job_commands(job_id,kind,generation,created_at) SELECT id,'cancel',execution_generation,created_at FROM jobs");
+    if (fault === "orphan") db.exec("DELETE FROM jobs");
+    if (fault === "generation") db.exec("UPDATE jobs SET execution_generation=1");
+    if (fault === "input") db.exec("UPDATE operations SET input_json='{}'");
+    const fresh = new BooksRepo(db);
+    expect(() => operationDispatcher({ repo: fresh, getSettings: () => fresh.getSettings() })).toThrow("Unconverted");
+    expect(repo.operations.get(id)?.status).toBe("ready");
+  });
+
+test("dispatch honors exclusive view repairs, rejects unsupported jobs and stops on shutdown", async () => {
+  using db = new Database(":memory:");
+  const { ctx, repo } = setup(db);
+  let stopping = false;
+  const tick = operationDispatcher({ ...ctx, shouldStop: () => stopping });
+  expect(() => repo.createJob({ type: "torrent_reuse" })).toThrow("Unsupported");
+  expect(repo.listExecutionJobs()).toEqual([]);
+  const movie = repo.createJob({ type: "movie_reconcile" });
+  const tv = repo.createJob({ type: "tv_reconcile" });
+  const metadata = repo.createJob({ type: "metadata_hydration" });
+  const first = claimJob(repo, "movie_reconcile")!;
+  expect(await tick()).toBe(false);
+  expect(repo.markJobCancelled(movie.id).status).toBe("cancelled");
+  expect(repo.operations.renew(first, 5000)).toBe(false);
+  expect(repo.retryJob(movie.id).status).toBe("queued");
+  stopping = true;
+  expect(await tick()).toBe(false);
+  stopping = false;
+  for (const job of [movie, tv, metadata]) {
+    expect(await tick()).toBe(true);
+    expect(repo.getJobStatus(job.id)).toBe("succeeded");
+  }
+  expect(repo.listJobCommands()).toEqual([]);
+  expect(await tick()).toBe(false);
+});

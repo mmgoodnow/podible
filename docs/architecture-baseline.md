@@ -53,6 +53,8 @@ snapshot. A real rollback after external writes requires reconciliation first.
 
 Normal CD reached 54ab4da, schema 71. The leased collector wrote consecutive samples at 01:21:52, 01:23:03 and 01:24:04 UTC on December 14. No pending job commands, collection error or new per-minute Reflow jobs since startup. This checks the change of scheduling, not the seven-day outcome or the acquisition cutover. The disposable test databases have been removed; take a new matched backup before any switch.
 
+Of the 40 reuse failures in the baseline, 37 received HTTP 429 through the indexer proxy and three received HTTP 500 fetching metainfo. These are proxy results, not proof of tracker rate limiting. In a later window 67 TV sync failures came from one approved request missing in Sonarr. The regression test now exercises moving past it and retrying after restart, without accepting a conflicting identity. Verify live recovery separately.
+
 ## TV source history
 
 Run `bun scripts/rehearse-tv-sources.ts APP_BACKUP EXECUTION_BACKUP` on closed backups. It writes only to a disposable app copy. Of 184 versions, 173 already carried a source. All 11 remaining versions had a single provable download attempt. Of the 31 other acquisitions linked to downloads but lacking a version, 15 had 33 completed source receipts. The other 16 had none; no proof was synthesized. The copy could read the converted evidence after closing the journal. This checks records, not the presence of files on disk. Live migration still requires the same checks on a frozen pair.

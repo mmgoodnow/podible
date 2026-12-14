@@ -1,3 +1,5 @@
+import { isOperationJob, operationStarts } from "../job-types";
+import { sql } from "kysely";
 import { z } from "zod";
 import type { OperationStore } from "./operations";
 import type { Database } from "bun:sqlite";
@@ -24,6 +26,23 @@ export function operationId(kind: string, jobId: number, generation: number) {
 // Called inside the same application transaction as the request or retry.
 // Unsupported job types must fail, not silently fall through to a second scheduler.
 export function operationJobs(db: Database, ops: OperationStore) {
+  const pending = typedGet(db, dbSql.selectFrom("job_commands").select("id").limit(1));
+  const foreign = typedGet(db, dbSql.selectFrom("jobs as j")
+    .leftJoin("job_executions as e","e.job_id","j.id").leftJoin("operations as o","o.id","e.run_id")
+    .select("j.id").where(eb => eb.or([
+      eb("o.id", "is", null), eb("e.owner_token", "is not", null),
+      eb("o.kind", "not in", Object.keys(operationStarts)), eb("o.kind", "!=", eb.ref("j.type")),
+      sql<boolean>`o.id IS NOT ('job:' || j.type || ':' || j.id || ':' || j.execution_generation)
+        OR json_extract(o.input_json, '$.v') IS NOT 1
+        OR json_extract(o.input_json, '$.jobId') IS NOT j.id
+        OR json_extract(o.input_json, '$.generation') IS NOT j.execution_generation`,
+    ])).limit(1));
+  const unlinked = typedGet(db, dbSql.selectFrom("operations as o")
+    .leftJoin("job_executions as e", "o.id", "e.run_id").select("o.id")
+    .where("o.kind", "in", Object.keys(operationStarts)).where("e.job_id", "is", null)
+    .where("o.status", "not in", ["done", "cancelled"]).limit(1));
+  if (pending || foreign || unlinked) throw new Error("Unconverted jobs or commands prevent SQLite worker startup");
+
   function control(jobId: number, command: "enqueue" | "cancel" | "retry") {
     const job = typedGet(db, dbSql.selectFrom("jobs as j").leftJoin("job_executions as e","e.job_id","j.id")
       .select(["j.type","j.execution_generation","e.run_id","e.owner_token"])
@@ -31,7 +50,7 @@ export function operationJobs(db: Database, ops: OperationStore) {
         eb.selectFrom("job_commands").select("id").where("job_id","=",jobId)))));
     if (!job || job.owner_token !== null) throw new Error("Job has another execution owner");
     const kind = job.type;
-    if (kind !== "movie_acquire" && kind !== "tv_acquire" && kind !== "chapter_analysis") throw new Error("Unsupported operation job");
+    if (!isOperationJob(kind)) throw new Error("Unsupported operation job");
     let generation = job.execution_generation;
     if (command !== "enqueue") {
       const id = operationId(kind, jobId, generation);
@@ -46,7 +65,7 @@ export function operationJobs(db: Database, ops: OperationStore) {
       typedRun(db, dbSql.updateTable("jobs").set({ execution_generation: ++generation }).where("id", "=", jobId));
     } else if (job.run_id !== null) throw new Error("Job already scheduled");
     const id = operationId(kind, jobId, generation);
-    const stage = kind === "chapter_analysis" ? "identify" : "acquire";
+    const { stage } = operationStarts[kind];
     if (!ops.enqueue(id, kind, stage, jobOperationInput.parse({ v: 1, jobId, generation })))
       throw new Error("Job already scheduled");
     typedRun(db, dbSql.insertInto("job_executions").values({ job_id: jobId, run_id: id }));

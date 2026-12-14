@@ -13,7 +13,7 @@ export async function reconcileMovies(ctx: WorkerContext): Promise<"done"> {
     settings.movies.managedRoot,
     settings.movies.plexViewPath,
   );
-  const active = () => ctx.execution?.assertActive();
+  const active = () => { ctx.assertOperationActive?.(); ctx.execution?.assertActive(); };
   await durableStep(ctx, "movies:storage", () =>
     prepareVideoStorage(ctx.repo, roots.contentRoot),
   );
@@ -81,6 +81,7 @@ export async function reconcileMovies(ctx: WorkerContext): Promise<"done"> {
     active();
     await assertVideoStorage(ctx.repo, roots.contentRoot);
     await reconcileMovieView(ctx.repo.movies, roots, active);
+    active();
     await services.library.scan();
   });
   // Source discovery is event-driven via RSS; reconciliation only repairs existing views.

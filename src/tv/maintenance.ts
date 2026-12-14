@@ -9,7 +9,7 @@ export async function reconcileTv(ctx: WorkerContext): Promise<"done"> {
   const settings = ctx.getSettings(), repo = ctx.repo.tv;
   const roots = tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath);
   const services = ctx.tvServices ?? configuredTvServices(settings, ctx.modelProvider, ctx.repo);
-  const active = () => ctx.execution?.assertActive();
+  const active = () => { ctx.assertOperationActive?.(); ctx.execution?.assertActive(); };
   await durableStep(ctx, "tv-maintenance:storage", () => prepareVideoStorage(ctx.repo, roots.contentRoot));
   await assertVideoStorage(ctx.repo, roots.contentRoot);
   for (const publication of repo.publications()) {
@@ -26,7 +26,9 @@ export async function reconcileTv(ctx: WorkerContext): Promise<"done"> {
   }
   await durableStep(ctx, "tv-maintenance:views", async () => {
     active(); await assertVideoStorage(ctx.repo, roots.contentRoot);
-    await reconcileTvView(repo, roots, active); await services.library.scan();
+    await reconcileTvView(repo, roots, active);
+    active();
+    await services.library.scan();
   });
   return "done";
 }

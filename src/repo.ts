@@ -317,7 +317,8 @@ export class BooksRepo {
 
   useOperationJobs() {
     if (this.journalState.legacy) throw new Error("Job schema not finalized");
-    Object.assign(this.journalState, operationJobs(this.db, this.operations));
+    const binding = this.transaction(() => operationJobs(this.db, this.operations));
+    Object.assign(this.journalState, binding);
   }
   bindJobJournalReader(reader: JobJournalReader): void {
     if (this.journalState.control) throw new Error("Cannot replace operation lifecycle");

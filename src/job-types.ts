@@ -51,3 +51,18 @@ export const jobPolicy = {
 
 export type JobName = keyof typeof jobPolicy;
 export const JOB_TYPES = Object.freeze(Object.keys(jobPolicy) as JobName[]);
+
+// Fail closed: only these workloads have application-owned continuations.
+// A full view rebuild must not race another worker changing the same tree.
+export const operationStarts = {
+  movie_acquire: { stage: "acquire" },
+  tv_acquire: { stage: "acquire" },
+  chapter_analysis: { stage: "identify" },
+  movie_reconcile: { stage: "repair", exclusive: true },
+  tv_reconcile: { stage: "repair", exclusive: true },
+  metadata_hydration: { stage: "hydrate" },
+} as const satisfies Partial<Record<JobName, { stage: string; exclusive?: boolean }>>;
+export type OperationJob = keyof typeof operationStarts;
+export function isOperationJob(kind: string): kind is OperationJob {
+  return Object.hasOwn(operationStarts, kind);
+}
