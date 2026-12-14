@@ -31,7 +31,7 @@ export function operationJobs(db: Database, ops: OperationStore) {
         eb.selectFrom("job_commands").select("id").where("job_id","=",jobId)))));
     if (!job || job.owner_token !== null) throw new Error("Job has another execution owner");
     const kind = job.type;
-    if (kind !== "movie_acquire") throw new Error("Unsupported operation job");
+    if (kind !== "movie_acquire" && kind !== "chapter_analysis") throw new Error("Unsupported operation job");
     let generation = job.execution_generation;
     if (command !== "enqueue") {
       const id = operationId(kind, jobId, generation);
@@ -46,7 +46,8 @@ export function operationJobs(db: Database, ops: OperationStore) {
       typedRun(db, dbSql.updateTable("jobs").set({ execution_generation: ++generation }).where("id", "=", jobId));
     } else if (job.run_id !== null) throw new Error("Job already scheduled");
     const id = operationId(kind, jobId, generation);
-    if (!ops.enqueue(id, kind, "acquire", jobOperationInput.parse({ v: 1, jobId, generation })))
+    const stage = kind === "chapter_analysis" ? "identify" : "acquire";
+    if (!ops.enqueue(id, kind, stage, jobOperationInput.parse({ v: 1, jobId, generation })))
       throw new Error("Job already scheduled");
     typedRun(db, dbSql.insertInto("job_executions").values({ job_id: jobId, run_id: id }));
   }

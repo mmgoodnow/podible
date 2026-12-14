@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import path from "node:path";
-import { runMigrations } from "../../../src/db";
+import { runMigrations, finalizeJobJournalMigration } from "../../../src/db";
 import { BooksRepo } from "../../../src/repo";
 import { defaultSettings } from "../../../src/settings";
 import { createJobExecutionRuntime } from "../../../src/worker/execution";
@@ -13,7 +13,7 @@ import { advanceChapters, chapterState, chapterDeps, createChapterJob } from "./
 import { z } from "zod";
 
 const [root, engine, kind, fault] = z
-  .tuple([z.string(), z.enum(["pilot", "reflow"]), z.enum(["tv", "chapter"]), z.string()])
+  .tuple([z.string(), z.enum(["pilot", "reflow", "sqlite"]), z.enum(["tv", "chapter"]), z.string()])
   .parse(process.argv.slice(2));
 if (process.env.CONFIG_DIR !== root || process.env.TMPDIR !== root)
   throw new Error("Expected isolated pilot environment");
@@ -21,6 +21,7 @@ const run = lab(root, fault);
 const db = new Database(path.join(root, "app.sqlite"));
 db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000");
 runMigrations(db);
+if (engine === "sqlite") finalizeJobJournalMigration(db);
 const repo = new BooksRepo(db);
 const services = packServices(run);
 const settings = defaultSettings();
@@ -52,6 +53,16 @@ if (engine === "reflow") {
   });
   tick = () => runtime.reconcile();
   stop = () => runtime.stop();
+} else if (engine === "sqlite") {
+  const { claimJob } = await import("../../../src/worker/operation-admission");
+  const { advanceChapters } = await import("../../../src/worker/chapter-operation");
+  repo.useOperationJobs();
+  tick = async () => {
+    const claim = claimJob(repo, "chapter_analysis", leaseMs);
+    if (!claim) return false;
+    await advanceChapters(ctx, claim, chapterDeps(run));
+    return true;
+  };
 } else {
   const machine = scheduler(db, repo, {
     initial: first,

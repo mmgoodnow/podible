@@ -80,7 +80,7 @@ export function chapterDeps(lab: Lab, parts?: Parts): Deps {
         const results = parts
           ? await parts.map("boundary", pair, (i) => i, 2, boundary, judge)
           : await Promise.all(
-              pair.map((i) => chapterArtifactStep(ctx, "chapter:curation:node:" + i, () => judge(i))),
+              pair.map((i) => chapterArtifactStep(ctx, "chapter:curation:node:" + i, () => judge(i), boundary)),
             );
         chapters.push(...results);
         if (pair[0] === 0) await lab.checkpoint("curation");

@@ -44,6 +44,7 @@ import {
   type ChapterBoundaryJudgeProposal,
   type NodeBoundaryCurationReport,
   type NodeBoundaryDecision,
+  savedNodeDecision,
   type ChapterCurationAgentTrace,
   type SubmitFulcrumJudgmentResult,
   type SubmitFulcrumSplitResult,
@@ -2239,7 +2240,7 @@ export async function runNodeParallelAgenticChapterCurationDetailed(ctx: Chapter
       tracingDisabled: true,
       traceIncludeSensitiveData: false,
     });
-    const audibleNodeSelection = await chapterArtifactStep(ctx, "chapter:curation:audible-nodes", () => classifyAudibleEpubNodes(ctx, runner));
+    const audibleNodeSelection = await chapterArtifactStep(ctx, "chapter:curation:audible-nodes", () => classifyAudibleEpubNodes(ctx, runner), audibleEpubNodeSelectionSchema.nullable());
     const audibleCurationCtx = applyAudibleEpubNodeSelection(ctx, audibleNodeSelection);
     const embeddedCurationCtx = applyEmbeddedAudioChapterNodeScope({
       ...ctx,
@@ -2519,11 +2520,12 @@ export async function runNodeParallelAgenticChapterCurationDetailed(ctx: Chapter
           }
         }
         return null;
-      }),
+      }, savedNodeDecision),
       { maxConcurrency: nodeBoundaryMaxConcurrency, reports: nodeBoundaryReports }
     );
 
     ctx.execution?.assertActive();
+    ctx.assertOperationActive?.();
     if (nodeChapters && nodeChapters.length > 0) {
       const resolvedReports = nodeBoundaryReports.filter((report) => report.outcome === "accepted" || report.outcome === "skipped").length;
       const failedReports = nodeBoundaryReports.filter((report) => report.outcome === "failed").length;

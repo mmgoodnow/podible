@@ -6,15 +6,36 @@ import { isExecutionInterruption } from "../runtime/execution-control";
 import { configDir } from "../config";
 import type { WorkerContext } from "../worker/context";
 
-export type ChapterExecutionContext = Pick<WorkerContext, "execution">;
+export type ChapterExecutionContext = Pick<WorkerContext, "execution" | "assertOperationActive"> & {
+  decisions?: {
+    get(name: string): unknown;
+    save(name: string, value: unknown): void;
+  };
+};
+
+export function assertChapterActive(ctx: ChapterExecutionContext) {
+  ctx.execution?.assertActive();
+  ctx.assertOperationActive?.();
+}
 
 export function rethrowChapterExecutionError(ctx: ChapterExecutionContext, error: unknown): void {
-  ctx.execution?.assertActive();
+  assertChapterActive(ctx);
   if (isExecutionInterruption(error)) throw error;
 }
 
 /** Keep agent traces/transcript evidence in artifacts, not the workflow journal. */
-export async function chapterArtifactStep<T>(ctx: ChapterExecutionContext, name: string, handler: () => Promise<T>): Promise<T> {
+export async function chapterArtifactStep<T>(ctx: ChapterExecutionContext, name: string, handler: () => Promise<T>,
+  schema?: { parse(value: unknown): T }): Promise<T> {
+  assertChapterActive(ctx);
+  if (ctx.decisions && schema) {
+    if (ctx.execution) throw new Error("Conflicting chapter decision stores");
+    const saved = ctx.decisions.get(name);
+    if (saved !== undefined) return schema.parse(saved);
+    const result = schema.parse(await handler());
+    assertChapterActive(ctx);
+    ctx.decisions.save(name, result);
+    return result;
+  }
   if (!ctx.execution) return handler();
   const execution = ctx.execution;
   execution.assertActive();

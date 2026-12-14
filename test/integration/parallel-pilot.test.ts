@@ -9,10 +9,14 @@ import { loadStoredManifestationTranscriptPayload } from "../../src/library/chap
 import { machineReader } from "../fixtures/movie-machine/scheduler";
 import { jobJournalReader } from "../../src/worker/job-journal";
 
-type Engine = "pilot" | "reflow";
+type Engine = "pilot" | "reflow" | "sqlite";
 type Fault = "probes" | "adopt" | "chunks" | "response" | "curation";
 function payload(db: Database, engine: Engine, root: string, run: string) {
   type Size = { rows: number; bytes: number };
+  if (engine === "sqlite") {
+    expect(existsSync(path.join(root, "execution.sqlite"))).toBe(false);
+    return db.query<Size, [string]>("SELECT 1 AS rows,coalesce(length(CAST(state_json AS BLOB)),0) AS bytes FROM operations WHERE id=?").get(run)!;
+  }
   if (engine === "reflow") {
     using exec = new Database(path.join(root, "execution.sqlite"), { readonly: true });
     return exec
@@ -89,7 +93,8 @@ async function run(engine: Engine, fault: Fault, changeMember = false) {
     await execute(fault);
     using db = new Database(path.join(root, "app.sqlite"));
     const repo = new BooksRepo(db);
-    repo.bindJobJournalReader(
+    if (engine === "sqlite") repo.useOperationJobs();
+    else repo.bindJobJournalReader(
       engine === "pilot" ? machineReader(db) : jobJournalReader(path.join(root, "execution.sqlite")),
     );
     const jobId = repo.getJsonState<number>("pilot-job")!;
@@ -129,6 +134,10 @@ async function run(engine: Engine, fault: Fault, changeMember = false) {
     await execute("resume");
     const recovery = Math.round(performance.now() - start);
     expect(repo.getJobStatus(jobId)).toBe("succeeded");
+    if (engine === "sqlite") {
+      expect(repo.operations.get(runId)?.state_json).toBeNull();
+      expect(repo.listJobCommands()).toEqual([]);
+    }
     expect(repo.getJobExecution(jobId)?.run_id).toBe(runId);
     const after = events();
     if (tv) {
@@ -200,7 +209,9 @@ for (const engine of ["reflow", "pilot"] as const)
 const rounds = Number(process.env.PODIBLE_PARALLEL_SAMPLES ?? 1);
 if (!Number.isSafeInteger(rounds) || rounds < 1 || rounds > 50) throw new Error("Use 1-50 samples");
 for (const fault of ["probes", "adopt", "chunks", "response", "curation"] as const) {
-  for (const engine of ["reflow", "pilot"] as const)
+  const engines: Engine[] = ["reflow", "pilot"];
+  if (fault !== "adopt" && fault !== "probes") engines.push("sqlite");
+  for (const engine of engines)
     test(
       engine + " resumes after SIGKILL: " + fault,
       async () => {

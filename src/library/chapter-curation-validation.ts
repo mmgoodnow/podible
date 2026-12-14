@@ -124,6 +124,28 @@ export type SubmitNodeBoundaryResult =
 
 export type NodeBoundaryDecision = Extract<SubmitNodeBoundaryResult, { accepted: true }>;
 
+// Only completed decisions are resumable. The model's intermediate tool
+// messages and scratch state never enter the application operation.
+const interval = z.object({ text: z.string(), startTime: z.number(), endTime: z.number() });
+const id = z.string().nullable();
+export const savedNodeDecision = z.object({
+  accepted: z.literal(true), kind: z.literal("node_boundary"), spanPath: z.string(),
+  epubNodeId: z.string(), epubIndex: z.number().int(), title: z.string(), startTime: z.number(), notes: id,
+  audit: z.object({
+    epubNodeId: id, title: z.string(), startTime: z.number(), transcriptWindow: z.string(),
+    boundaryComparison: z.object({
+      transcriptPrecision: z.enum(["word", "utterance"]), transcriptPrecisionNote: id,
+      previousEpub: z.object({ epubNodeId: id, title: id, tailText: z.string() }),
+      targetEpub: z.object({ epubNodeId: id, title: z.string(), headText: z.string(), bodyHeadText: z.string().optional(),
+        optionalHeadingText: z.string().optional(), headingMayBeUnspoken: z.boolean().optional() }),
+      transcriptBefore: z.string(), transcriptAfter: z.string(),
+      boundaryWords: z.object({ before: interval.array(), after: interval.array(), containing: interval.array(),
+        nearestCleanBoundaryTimes: z.number().array() }).optional(),
+    }),
+    candidates: interval.extend({ afterText: z.string(), quality: z.enum(["none", "weak", "medium", "strong"]) }).array(),
+  }),
+}).nullable() satisfies z.ZodType<NodeBoundaryDecision | null>;
+
 type MergeNodeBoundaryDecision = Pick<NodeBoundaryDecision, "epubNodeId" | "epubIndex" | "title" | "startTime"> & {
   source?: "curated" | "epub_position_estimate";
 };

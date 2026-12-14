@@ -174,6 +174,18 @@ export class OperationStore {
       .where("kind", "=", kind).where("status", "=", "failed").orderBy("updated_ms", "desc").limit(101));
   }
 
+  /** Save work completed by a parallel child without releasing the parent lease. */
+  checkpoint(claim: Claim, state: z.infer<ReturnType<typeof z.json>>) {
+    return immediateTransaction(this.db, this.guard, () => {
+      const state_json = JSON.stringify(z.json().parse(state));
+      const now = this.clock();
+      const result = typedRun(this.db, dbSql.updateTable("operations").set({ state_json, updated_ms: now })
+        .where("id", "=", claim.id).where("stage", "=", claim.stage)
+        .where("lease", "=", claim.lease).where("due_ms", ">", now));
+      if (!result.changes) throw new LostLease("Operation checkpoint lost ownership");
+    });
+  }
+
   retryFailed(kind: string, id: string) {
     return immediateTransaction(this.db, this.guard, () => {
       const now = this.clock();
