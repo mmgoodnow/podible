@@ -57,13 +57,13 @@ export async function verifySeasonPackPrefill(input: {
   priorBytes?: number;
   allowed(): boolean;
   observe(step: string): Promise<TorrentSnapshot>;
-  recheck(): Promise<void>;
+  verifyLocalPieces(): Promise<void>;
   wait(check: number): Promise<void>;
 }) {
   const { size, priorBytes } = input;
   const initial = await input.observe("prefill-initial");
   if (priorBytes === undefined && initial.state === "inactive" && initial.downloadedEver === 0 &&
-      !hasVerifiedLocalSeasonPackPrefill(initial, size)) await input.recheck();
+      !hasVerifiedLocalSeasonPackPrefill(initial, size)) await input.verifyLocalPieces();
   for (let check = 0; check <= 360 && input.allowed(); check++) {
     const seen = await input.observe("prefill-result:" + check);
     if (seen.state !== "checking") {

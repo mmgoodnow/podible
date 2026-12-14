@@ -682,7 +682,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
         verified = await verifySeasonPackPrefill({
           size: metadata.size, priorBytes, allowed: promotionAllowed,
           observe: step => durableStep(ctx, `${prefix}:${step}`, observeDownload),
-          recheck: () => durableStep(ctx, `${prefix}:prefill-verify`, async () => {
+          verifyLocalPieces: () => durableStep(ctx, `${prefix}:prefill-verify`, async () => {
             if (promotionScope()) await recheckDownload(services.client, control);
           }),
           wait: check => ctx.execution

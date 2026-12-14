@@ -11,7 +11,7 @@ const current: TorrentSnapshot = {
 test("a completed pack cannot establish its own pre-download verification", async () => {
   const verify = (priorBytes?: number, change?: Partial<TorrentSnapshot>) => verifySeasonPackPrefill({
     size: 100, priorBytes, allowed: () => true, observe: async () => ({ ...current, ...change }),
-    recheck: async () => { throw new Error("Do not recheck a running transfer"); },
+    verifyLocalPieces: async () => { throw new Error("Do not recheck a running transfer"); },
     wait: async () => { throw new Error("Not checking"); },
   });
   expect(await verify()).toBe(0);
