@@ -1,7 +1,7 @@
 import { ReuseStepFailure } from "../media/reuse-failure";
 import { maintenanceReceipts } from "./maintenance-operation";
 import { jobLockKeys } from "./locks";
-import { operationStarts, type OperationJob } from "../job-types";
+import { JOB_TYPES, isMachineJob, jobPolicy, type JobName, type MachineJob } from "../job-types";
 import type { Claim } from "../db/operations";
 import type { WorkerContext } from "./context";
 import { jobOperationInput } from "../db/operation-jobs";
@@ -33,9 +33,9 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
   if (ctx.execution) throw new Error("Cannot combine application and journal execution");
   ctx.repo.useOperationJobs();
   const locks = ctx.activeLocks ??= new Set();
-  function run(kind: OperationJob): Handler {
+  function run(kind: JobName): Handler {
     return claim => runJobOperation(ctx.repo, claim, kind + "-failed", async (repo, job, active) => {
-      if (claim.stage !== operationStarts[kind].stage || claim.kind !== kind)
+      if (claim.stage !== jobPolicy[kind].stage || claim.kind !== kind)
         throw new Error("Invalid operation stage");
       const state = cooldown.parse(claim.state_json ? JSON.parse(claim.state_json) : { v: 1, retries: 0, decisions: {} });
       const decisions = feedDecisions(state.decisions, next => {
@@ -60,22 +60,21 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
       }
     });
   }
-  function maintain(kind: OperationJob): Handler {
+  function maintain(kind: JobName): Handler {
     return claim => runJobOperation(ctx.repo, claim, kind + "-failed", async (repo, job, active) => {
       const activeLocks = new Set(jobLockKeys(repo, job));
-      if (claim.stage !== "maintain" || claim.kind !== kind || !activeLocks.has("*"))
+      if (claim.kind !== kind || claim.stage !== jobPolicy[kind].stage || claim.kind !== kind || !activeLocks.has("*"))
         throw new Error("Maintenance requires exclusive admission");
       const maintenance = maintenanceReceipts(repo.operations, claim, active);
       await workload[kind]({ ...ctx, repo, activeLocks, maintenance, assertOperationActive: active }, job);
       return { to: "done" };
     });
   }
-  const handlers: Record<OperationJob, Handler> = {
+  const machines: Record<MachineJob, Handler> = {
     movie_acquire: claim => advanceMovie(ctx, claim, ctx.movieServices),
     tv_acquire: claim => advanceTv(ctx, claim, ctx.tvServices, options.afterBatch),
     acquire: claim => advanceBook(ctx, claim),
     download: claim => advanceBookDownload(ctx, claim),
-    import: run("import"),
     torrent_reuse_backfill: claim => advanceBackfill(ctx, claim, options.backfill),
     torrent_reuse: claim => runJobOperation(ctx.repo, claim,
       error => error instanceof ReuseStepFailure ? error.code : "seed-failed",
@@ -84,38 +83,17 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
         return result === "done" ? { to: "done" } : result;
       }),
     chapter_analysis: claim => advanceChapters(ctx, claim, options.chapterDeps),
-    movie_reconcile: run("movie_reconcile"),
-    tv_reconcile: run("tv_reconcile"),
-    reconcile: run("reconcile"),
-    full_library_refresh: run("full_library_refresh"),
-    cover_generation: run("cover_generation"),
-    screen_issue_diagnosis: run("screen_issue_diagnosis"),
-    torrent_metrics_collect: run("torrent_metrics_collect"),
-    tv_sync: run("tv_sync"),
-    movie_dual_write_sync: run("movie_dual_write_sync"),
-    tv_shadow_sync: run("tv_shadow_sync"),
-    movie_shadow_sync: run("movie_shadow_sync"),
-    tv_shadow_evaluate: run("tv_shadow_evaluate"),
-    movie_shadow_evaluate: run("movie_shadow_evaluate"),
-    indexer_feed_sync: run("indexer_feed_sync"),
-    tv_feed_match: run("tv_feed_match"),
-    movie_feed_match: run("movie_feed_match"),
-    book_feed_match: run("book_feed_match"),
-    torrent_reuse_feed: run("torrent_reuse_feed"),
-    retention_cleanup: maintain("retention_cleanup"),
-    tv_retention_cleanup: maintain("tv_retention_cleanup"),
-    tv_retention_pressure: maintain("tv_retention_pressure"),
-    torrent_stewardship_collect: maintain("torrent_stewardship_collect"),
-    metadata_hydration: run("metadata_hydration"),
   };
-  const kinds = Object.keys(handlers) as OperationJob[];
+  const routes = JOB_TYPES.map(kind => ({
+    kind, handle: isMachineJob(kind) ? machines[kind] : jobPolicy[kind].mode === "maintenance" ? maintain(kind) : run(kind),
+  }));
   let position = 0;
   return async () => {
     if (ctx.shouldStop?.()) return false;
     const due = ctx.repo.operations.dueJobs();
-    for (let i = 0; i < kinds.length; i++) {
-      const kind = kinds[position]!;
-      position = (position + 1) % kinds.length;
+    for (let i = 0; i < routes.length; i++) {
+      const { kind, handle } = routes[position]!;
+      position = (position + 1) % routes.length;
       if (!due.has(kind)) continue;
       const claim = claimJob(ctx.repo, kind, options.leaseMs, locks);
       if (!claim) continue;
@@ -126,7 +104,7 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
       for (const key of keys) locks.add(key);
       try {
         await withExecutionEffects({ jobId, runId: claim.id, stepName: claim.stage, signal: new AbortController().signal },
-          () => handlers[kind](claim));
+          () => handle(claim));
       } finally {
         for (const key of keys) locks.delete(key);
         ctx.onAcquisitionChange?.();

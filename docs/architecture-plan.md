@@ -26,6 +26,7 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 |---|---|---|
 | 17, 37-38 | Offline staging verified | stage-handoff.ts refuses outstanding work, verifies the new database and leaves both inputs intact. All 326,636 jobs matched on the second Cyprus pair. No writer switch. |
 | 10, 31-32 | Cross-seed Activity | Both workers distinguish filesystem checks from metadata failures. Only typed HTTP codes become status details. A reopened worker clears the diagnosis on retry (cross-seed.test.ts). |
+| 15, 28, 35 | Job registry | job-types.ts now declares execution mode, starting stage, resource, concurrency, retry and presentation together in dispatch order. The dispatcher derives routes for ordinary and maintenance jobs. Type checking requires a continuation for each multi-stage job. |
 | 1 | Fixed locally | Book import succeeds through a forced reuse queue failure; retry works without replaying import (book-selected-copies.test.ts). |
 | 2-4 | Fixed locally | TV acquisition restart and URL rotation scenarios; Compose supervisor packaging test. |
 | 8, 20, 31 | Partial | Shared release schema and identity-checked inbox refresh; TV Activity and library read the same decision status. |

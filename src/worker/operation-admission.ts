@@ -1,14 +1,13 @@
-import { jobPolicy, isOperationJob, operationStarts, type OperationJob } from "../job-types";
+import { jobPolicy, isOperationJob, type JobName } from "../job-types";
 import type { BooksRepo } from "../repo";
 import { jobAdmissionBlocked, jobLockKeys, lockSetsConflict } from "./locks";
 
 export function resources(repo: BooksRepo, job: NonNullable<ReturnType<BooksRepo["getJob"]>>) {
   if (!isOperationJob(job.type)) throw new Error("Unconverted operation job");
-  const policy = operationStarts[job.type];
-  return "exclusive" in policy && policy.exclusive ? ["*"] : jobLockKeys(repo, job);
+  return jobPolicy[job.type].exclusive ? ["*"] : jobLockKeys(repo, job);
 }
 
-export function claimJob(repo: BooksRepo, kind: OperationJob, leaseMs = 90_000, local = new Set<string>()) {
+export function claimJob(repo: BooksRepo, kind: JobName, leaseMs = 90_000, local = new Set<string>()) {
   const concurrency = jobPolicy[kind].concurrency;
   return repo.operations.claimJob(kind, { concurrency, leaseMs }, busy => {
     const locks = new Set(local);

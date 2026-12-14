@@ -1,5 +1,5 @@
 import { reuseFailure } from "../media/reuse-failure";
-import { isOperationJob, operationStarts } from "../job-types";
+import { isOperationJob, JOB_TYPES, jobPolicy } from "../job-types";
 import { terminalHistoryReader } from "./terminal-history";
 import { sql } from "kysely";
 import { z } from "zod";
@@ -39,7 +39,7 @@ export function operationJobs(db: Database, ops: OperationStore) {
         AND h.run_id=e.run_id AND h.status IN ('succeeded','failed','cancelled')))`))
     .where(eb => eb.or([
       eb("o.id", "is", null), eb("e.owner_token", "is not", null),
-      eb("o.kind", "not in", Object.keys(operationStarts)), eb("o.kind", "!=", eb.ref("j.type")),
+      eb("o.kind", "not in", JOB_TYPES), eb("o.kind", "!=", eb.ref("j.type")),
       sql<boolean>`o.id IS NOT ('job:' || j.type || ':' || j.id || ':' || j.execution_generation)
         OR json_extract(o.input_json, '$.v') IS NOT 1
         OR json_extract(o.input_json, '$.jobId') IS NOT j.id
@@ -47,7 +47,7 @@ export function operationJobs(db: Database, ops: OperationStore) {
     ])).limit(1));
   const unlinked = typedGet(db, dbSql.selectFrom("operations as o")
     .leftJoin("job_executions as e", "o.id", "e.run_id").select("o.id")
-    .where("o.kind", "in", Object.keys(operationStarts)).where("e.job_id", "is", null)
+    .where("o.kind", "in", JOB_TYPES).where("e.job_id", "is", null)
     .where(eb => eb.not(eb.and([
       eb("o.id", "=", metricsId), eb("o.kind", "=", "torrent_metrics_collect"),
       eb("o.stage", "=", "observe"), eb("o.input_json", "=", '{"v":1}'),
@@ -72,7 +72,7 @@ export function operationJobs(db: Database, ops: OperationStore) {
       } else {
         if (job.run_id !== id || ops.get(id)?.kind !== kind) throw new Error("Invalid job owner");
         if (command === "cancel") {
-          if (operationStarts[kind].stage === "maintain")
+          if (jobPolicy[kind].mode === "maintenance")
             throw new Error("Maintenance must reconcile its effects before stopping");
           if (!ops.cancel(id)) throw new Error("Operation not cancellable");
           return;
@@ -84,7 +84,7 @@ export function operationJobs(db: Database, ops: OperationStore) {
       typedRun(db, dbSql.updateTable("jobs").set({ execution_generation: ++generation }).where("id", "=", jobId));
     } else if (job.run_id !== null) throw new Error("Job already scheduled");
     const id = operationId(kind, jobId, generation);
-    const { stage } = operationStarts[kind];
+    const { stage } = jobPolicy[kind];
     if (!ops.enqueue(id, kind, stage, jobOperationInput.parse({ v: 1, jobId, generation })))
       throw new Error("Job already scheduled");
     typedRun(db, dbSql.insertInto("job_executions").values({ job_id: jobId, run_id: id }));
