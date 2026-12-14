@@ -12,9 +12,16 @@ export const inspectionSchema = z.object({
   plan: tvImportPlanSchema.optional(), fileIds: z.record(z.string(), z.string().uuid()),
 }).strict();
 
+export const tvAttachment = inspectionSchema.pick({
+  v: true, revision: true, acquisitionId: true, downloadId: true, configuration: true, episodeIds: true, attempt: true,
+}).extend({ source: tvSourceSchema, shared: z.boolean(), reason: z.string() }).strict();
+export type TvAttachment = z.infer<typeof tvAttachment>;
+
 export type TvInspection = z.infer<typeof inspectionSchema>;
 export type TvInspectionStore = {
   resume?: TvInspection;
+  attachment?: TvAttachment;
+  bind(value: TvAttachment): void;
   save(value: TvInspection): void;
   afterBatch?: (phase: "probes" | "adopt") => Promise<void>;
 };

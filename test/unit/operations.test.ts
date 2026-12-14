@@ -1,4 +1,6 @@
-import { withTransferWait } from "../../src/worker/transfer-wait";
+import { providerStep } from "../../src/worker/provider-step";
+import { ProviderFailure } from "../../src/media/provider-failure";
+import { withTransferWait, withVideoWaits } from "../../src/worker/transfer-wait";
 import { waitForTorrentCompletion } from "../../src/worker/media-completion";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
@@ -19,6 +21,7 @@ test("stage state survives retry and lease loss but never bleeds into another st
   const stale = f.b.claim(kind, limits)!;
   f.tick(10);
   const fresh = f.a.claim(kind, limits)!;
+  expect(() => f.b.checkpoint(stale, { n: 1 }, "other")).toThrow(LostLease);
   expect(() => f.b.advance(stale, () => ({ to: "done" }))).toThrow(LostLease);
   f.a.advance(fresh, () => ({ to: "retry", reason: "timeout", limit: 2, at: 140 }));
   f.tick(10);
@@ -154,4 +157,21 @@ test.each(["movie", "tv", "books"])("SQLite transfer signals survive a race and 
   expect(f.b.get("one")!.due_ms).toBe(now + 1000);
   tick(1000);
   expect(await run()).toMatchObject({ parked: false, result: { complete: false } });
+});
+
+test("provider cooldown parks the job without spending attempts or holding the slot", async () => {
+  using f = fixture();
+  const claim = f.a.claim(kind, limits)!;
+  const start = Date.now();
+  let calls = 0;
+  const result = await withVideoWaits(f.a, claim, waits => providerStep(waits, "search", async () => {
+    calls++;
+    throw new ProviderFailure("temporary", 90_000, true);
+  }));
+  expect(result).toBe("parked");
+  expect(calls).toBe(1);
+  const row = f.b.get(claim.id)!;
+  expect(row).toMatchObject({ stage: "wait-provider", status: "waiting", failures: 0, lease: null });
+  expect(row.due_ms).toBeGreaterThanOrEqual(start + 90_000);
+  expect(f.b.signalTransfers()).toBe(0);
 });

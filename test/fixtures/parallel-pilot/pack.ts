@@ -118,9 +118,9 @@ export function packServices(lab: Lab): TvServices {
         return {
           ref,
           location: location(),
-          state: "seeding",
-          complete: true,
-          bytesDone: metadata.size,
+          state: lab.fault === "transfer" ? "downloading" : "seeding",
+          complete: lab.fault !== "transfer",
+          bytesDone: lab.fault === "transfer" ? Math.floor(metadata.size / 2) : metadata.size,
           sizeBytes: metadata.size,
           downloadBytesPerSecond: 0,
           message: null,

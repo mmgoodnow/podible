@@ -58,11 +58,13 @@ if (engine === "reflow") {
   const { advanceTv } = await import("../../../src/worker/tv-operation");
   const { advanceChapters } = await import("../../../src/worker/chapter-operation");
   repo.useOperationJobs();
+  if (previous) repo.operations.signalTransfers();
   tick = async () => {
     const claim = claimJob(repo, kind === "tv" ? "tv_acquire" : "chapter_analysis", leaseMs);
     if (!claim) return false;
     if (kind === "tv") await advanceTv(ctx, claim, services, run.checkpoint);
     else await advanceChapters(ctx, claim, chapterDeps(run));
+    if (repo.operations.get(claim.id)?.status === "waiting") await run.checkpoint("transfer");
     return true;
   };
 } else {

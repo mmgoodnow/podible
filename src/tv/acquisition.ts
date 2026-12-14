@@ -4,8 +4,8 @@ import { formatJobs } from "../media/formats";
 import { acceptCandidate } from "@podible/engine/rules";
 import { createHash, randomUUID } from "node:crypto";
 import { recheckDownload, resumeDownload } from "../media/transfer-controls";
-import { attachDownload, assertDownloadBinding } from "../worker/attach-download";
-import { acquire, type Alternatives, type Evidence } from "@podible/engine/acquisition";
+import { attachDownload, assertDownloadBinding, restoreDownload } from "../worker/attach-download";
+import { acquire, receiveDownload, importVersion, type Alternatives, type Evidence } from "@podible/engine/acquisition";
 import { matchesTorrent, DOWNLOAD_STALL_MS } from "../media/download-lifecycle";
 import { publishWhenVerified, finishAttachedDownload, waitForTorrentCompletion } from "../worker/media-completion";
 import { recordPublicationLatency, recordViewLatency, savedCompletionTime } from "../media/acquisition-latency";
@@ -117,8 +117,10 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
   };
   const expected = await durableStep(ctx, "tv:configuration", configuration);
   const resumeInspection = inspections?.resume;
-  if (resumeInspection && (resumeInspection.acquisitionId !== acquisition.id ||
-      resumeInspection.configuration !== expected || resumeInspection.revision !== target.revision))
+  const pending = inspections?.attachment;
+  const resumed = resumeInspection ?? pending;
+  if (resumed && (resumed.acquisitionId !== acquisition.id ||
+      resumed.configuration !== expected || resumed.revision !== target.revision))
     throw new Error("TV configuration or request changed while inspecting");
   const active = () => {
     ctx.assertOperationActive?.();
@@ -184,7 +186,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       lossRecoveryHashes: retry.map(d => d.native_id),
       reuseSources: reuse.sources.filter(item => !rejected.some(row => row.native_id === item.source.ref.nativeId)), consumedSources: reuse.consumed };
   });
-  if (resumeInspection && JSON.stringify(snapshot.episodeIds) !== JSON.stringify(resumeInspection.episodeIds))
+  if (resumed && JSON.stringify(snapshot.episodeIds) !== JSON.stringify(resumed.episodeIds))
     throw new Error("TV episode scope changed during inspection");
   const episodes = snapshot.episodeIds.map(id => repo.episode(id, entry.id)!);
   // Multiple episodes from one season would still produce a season-wide ID
@@ -260,7 +262,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const stallDeadlineMs = services.timing?.stallMs ?? DOWNLOAD_STALL_MS;
   const waitForPack = async (name: string, source: TvSource, observation: TorrentSnapshot, coverage: number[], reason: string) => {
     if (completeTvSource(source, observation)) return true;
-    if (!ctx.execution) return false;
+    if (!ctx.execution && !(ctx.transferWait && name.endsWith(":shared-pack"))) return false;
     await durableStep(ctx, `${name}:wait-state`, () => {
       active();
       repo.decision(acquisition.id, { ...intake, selection: { title: source.title, reason },
@@ -436,8 +438,10 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       const deferred = [...search.deferred ?? [], ...selection.deferred ?? []];
       if (selection.offer || !deferred.length) break;
       const retryAt = Math.min(...deferred.map((provider) => Date.parse(provider.retryAt)).filter(Number.isFinite));
+      const delay = Math.max(1000, Math.min(3_600_000, retryAt - Date.now() || 60_000));
+      ctx.deferProvider?.(delay);
       if (!ctx.execution) throw new Error("Deferred TV indexers require durable execution");
-      await ctx.execution.sleep(`${prefix}:indexer-wait:${wave}`, Math.max(1000, Math.min(3_600_000, retryAt - Date.now() || 60_000)));
+      await ctx.execution.sleep(`${prefix}:indexer-wait:${wave}`, delay);
       search = await providerStep(ctx, `${prefix}:search-wave:${wave}`, () => sharedSearch(`${attempt}:retry:${wave}`, attempt > 0, searchEpisodes));
     }
     if (!selection.offer) {
@@ -527,6 +531,8 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     return { kind: "new" as const, plan, offer, reason: selection.reason };
   };
 
+  const layout = { rootId: "tv", owner: "Podible TV", contentRoot: roots.contentRoot,
+    downloadRoot: path.join(settings.tv.managedRoot, "downloads") };
   const attach = async (release: Evidence<typeof select>) => {
     if (release.kind === "reuse") return release;
     const { plan: { prefix, attempt }, offer } = release;
@@ -559,8 +565,6 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       if (!covered) { reject(offer.key); return "retry" as const; }
       if (!promotionScope()) return stopPromotion("TV season scope changed before download; existing episodes retained");
     }
-    const layout = { rootId: "tv", owner: "Podible TV", contentRoot: roots.contentRoot,
-      downloadRoot: path.join(settings.tv.managedRoot, "downloads") };
     const assertPrefillActive = () => {
       active();
       if (!promotionAllowed()) throw new TvPromotionRejected("TV season promotion was disabled during pack preparation");
@@ -586,6 +590,12 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
         ctx.repo.releaseInbox.recordPick(offer.inboxId, "tv", target.id, acquisition.reason);
         const proof = tvSourceSchema.safeParse({ ref, location, offerKey: offer.key, title: offer.title, provider: offer.provider, manifest: metadata });
         if (proof.success) repo.recordPackEvidence(id, proof.data);
+        if (inspections) {
+          if (!proof.success) throw new Error("Invalid TV transfer evidence");
+          inspections.bind({ v: 1, revision: target.revision, configuration: expected, episodeIds: snapshot.episodeIds,
+            acquisitionId: acquisition.id, downloadId: id, source: proof.data, attempt,
+            shared: repo.hasOtherUnfinishedDownload(id, acquisition.id), reason: release.reason });
+        }
       },
     });
     if ("promotionSkipped" in registered) {
@@ -600,7 +610,11 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     return { ...release, ...registered, metadata };
   };
 
-  const download = async (attachment: Evidence<typeof attach>) => {
+  type Attached = Evidence<typeof attach>;
+  type Resumed = Omit<Extract<Attached, { kind: "new" }>, "offer"> & {
+    offer: Pick<ReleaseOffer, "key" | "title" | "provider">;
+  };
+  const download = async (attachment: Attached | Resumed) => {
     const { plan: { attempt, prefix, skipFileIndexes } } = attachment;
     let releaseEvidence: Pick<ReleaseOffer, "key" | "title" | "provider">;
     let prepared: Awaited<ReturnType<typeof tvSourceFiles>>;
@@ -883,6 +897,11 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       linked: () => repo.acquisitionDownloads(state.acquisitionId) });
   }
 
+  const stages = {
+    items: episodes.map(episode => ({ media: "tv" as const, id: episode.id })), assertActive: active,
+    download, inspect, claim, publish: (version: Awaited<ReturnType<typeof claim>>) =>
+      publish(version.prefix, version.versionId, version.ref),
+  };
   if (resumeInspection) {
     checkBinding(resumeInspection);
     const { source, attempt, prefix, skipFileIndexes, reusable } = resumeInspection;
@@ -891,16 +910,25 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     active();
     const prepared = await tvSourceFiles(source, services.client, settings.tv.managedRoot);
     const releaseEvidence = { key: source.offerKey, title: source.title, provider: source.provider };
-    const checked = await inspect({ attempt, prefix, skipFileIndexes, reusable, prepared, releaseEvidence }, resumeInspection);
-    if (checked === "done") return "done";
-    if (checked === "retry") throw new Error("Retained TV selection requires another source");
-    const version = await claim(checked);
-    return publish(prefix, version.versionId, version.ref);
+    const result = await importVersion({ ...stages, inspect: (item: Evidence<typeof download>) =>
+      inspect(item, resumeInspection) }, { attempt, prefix, skipFileIndexes, reusable, prepared, releaseEvidence });
+    if (result === "done") return result;
+    throw new Error("Retained TV selection requires another source");
+  }
+  if (pending) {
+    const { source, attempt, reason } = pending;
+    const plan = attempts.find(p => p.prefix === `tv:attempt:${attempt}`);
+    if (!plan || source.ref.clientId !== services.client.id) throw new Error("TV transfer changed");
+    const attachment = await restoreDownload({
+      records: repo, client: services.client, layout, acquisitionId: acquisition.id, assertActive: active,
+      linked: () => repo.acquisitionDownloads(acquisition.id), downloadId: pending.downloadId,
+      location: source.location, infoHash: source.ref.nativeId, shared: pending.shared,
+    });
+    const offer = { key: source.offerKey, title: source.title, provider: source.provider };
+    const result = await receiveDownload(stages, { kind: "new", plan, ...attachment, offer, reason, metadata: source.manifest });
+    if (result === "done") return result;
+    attempts.splice(0, attempts.indexOf(plan) + 1);
   }
 
-  return acquire({
-    items: episodes.map(episode => ({ media: "tv", id: episode.id })), assertActive: active,
-    attempts, select, attach, download, inspect, claim, exhausted,
-    publish: ({ prefix, versionId, ref }) => publish(prefix, versionId, ref),
-  });
+  return acquire({ ...stages, attempts, select, attach, exhausted });
 }

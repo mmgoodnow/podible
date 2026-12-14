@@ -10,7 +10,7 @@ import { machineReader } from "../fixtures/movie-machine/scheduler";
 import { jobJournalReader } from "../../src/worker/job-journal";
 
 type Engine = "pilot" | "reflow" | "sqlite";
-type Fault = "probes" | "adopt" | "chunks" | "response" | "curation";
+type Fault = "transfer" | "probes" | "adopt" | "chunks" | "response" | "curation";
 function payload(db: Database, engine: Engine, root: string, run: string) {
   type Size = { rows: number; bytes: number };
   if (engine === "sqlite") {
@@ -35,7 +35,7 @@ function payload(db: Database, engine: Engine, root: string, run: string) {
 }
 async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner" = false) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "parallel-pilot-")));
-  const tv = fault === "probes" || fault === "adopt";
+  const tv = fault === "transfer" || fault === "probes" || fault === "adopt";
   const events = () => readFileSync(path.join(root, "calls"), "utf8").trim().split("\n");
   const launch = (at: string) =>
     Bun.spawn(
@@ -109,7 +109,12 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
       expect(repo.tv.activeEpisodes(target)).toHaveLength(0);
       expect(repo.tv.versionSources(target)).toHaveLength(0);
       expect(repo.tv.downloads(target)).toHaveLength(1);
-      expect(before.filter((e) => e.startsWith("probed:"))).toHaveLength(fault === "probes" ? 4 : 9);
+      expect(before.filter((e) => e.startsWith("probed:"))).toHaveLength(fault === "transfer" ? 0 : fault === "probes" ? 4 : 9);
+      if (fault === "transfer") {
+        const op = repo.operations.get(runId)!;
+        expect(op).toMatchObject({ stage: "observe-transfer", status: "waiting", lease: null });
+        expect(JSON.parse(op.state_json!).saved.progress.lastBytes).toBeGreaterThan(0);
+      }
       if (engine === "pilot") expect(db.query("SELECT count(*) AS n FROM pilot_parts").get()).toEqual({ n: 4 });
       if (changeMember) {
         const member = Array.from(new Bun.Glob("downloads/**/E1.mkv").scanSync({ cwd: root, onlyFiles: false }));
@@ -207,6 +212,10 @@ for (const engine of ["reflow", "pilot", "sqlite"] as const)
     },
     40000,
   );
+
+test("sqlite resumes a partially downloaded pack after restart and a completion event", async () => {
+  await run("sqlite", "transfer");
+}, 20000);
 
 test("sqlite refuses a pack transferred to another owner after inspection", async () => {
   await run("sqlite", "probes", "owner");

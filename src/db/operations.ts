@@ -175,12 +175,12 @@ export class OperationStore {
   }
 
   /** Save work completed by a parallel child without releasing the parent lease. */
-  checkpoint(claim: Claim, state: z.infer<ReturnType<typeof z.json>>) {
+  checkpoint(claim: Claim, state: z.infer<ReturnType<typeof z.json>>, stage = claim.stage) {
     return immediateTransaction(this.db, this.guard, () => {
       const state_json = JSON.stringify(z.json().parse(state));
       const now = this.clock();
-      const result = typedRun(this.db, dbSql.updateTable("operations").set({ state_json, updated_ms: now })
-        .where("id", "=", claim.id).where("stage", "=", claim.stage)
+      const result = typedRun(this.db, dbSql.updateTable("operations").set({ state_json, stage, updated_ms: now })
+        .where("id", "=", claim.id)
         .where("lease", "=", claim.lease).where("due_ms", ">", now));
       if (!result.changes) throw new LostLease("Operation checkpoint lost ownership");
     });
