@@ -32,6 +32,9 @@ export type WorkerContext = {
   indexerFeedGateway?: Pick<import("../media/indexer-gateway").IndexerGateway, "page">;
   /** In-process resource lanes; sibling steps share execution ownership. */
   activeLocks?: Set<string>;
+  assertOperationActive?: () => void;
+  deferProvider?: (delayMs: number) => never;
+  transferWait?: import("./media-completion").TransferWait;
   execution?: {
     key: string;
     run<T>(name: string, handler: () => T | Promise<T>, options?: { timeoutMs?: number; retry?: false }): Promise<T>;

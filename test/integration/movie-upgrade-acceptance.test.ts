@@ -4,7 +4,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
-import { runMigrations } from "../../src/db";
+import { runMigrations, finalizeJobJournalMigration } from "../../src/db";
 import {
   movieRequestViewSchema,
   type MovieRequestView,
@@ -33,7 +33,7 @@ async function waitFor<T>(
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-type Engine = "reflow" | "pilot";
+type Engine = "reflow" | "pilot" | "sqlite";
 async function setup(engine: Engine, plexAttempts = 3) {
   const root = await fs.realpath(
     await fs.mkdtemp(path.join(os.tmpdir(), "movie-upgrade-acceptance-")),
@@ -41,7 +41,9 @@ async function setup(engine: Engine, plexAttempts = 3) {
   const db = new Database(path.join(root, "app.sqlite"));
   db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000");
   runMigrations(db);
+  if (engine === "sqlite") finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db);
+  if (engine === "sqlite") repo.useOperationJobs();
   const settings = repo.ensureSettings();
   Object.assign(settings.movies, {
     managedRoot: root,
@@ -107,7 +109,7 @@ async function setup(engine: Engine, plexAttempts = 3) {
         : undefined;
     });
     port = ready.port;
-    repo.bindJobJournalReader(
+    if (engine !== "sqlite") repo.bindJobJournalReader(
       engine === "pilot" ? machineReader(db) : jobJournalReader(path.join(root, "execution.sqlite")),
     );
     return ready.pid;
@@ -235,6 +237,48 @@ async function setup(engine: Engine, plexAttempts = 3) {
       }
     },
   };
+}
+
+if (!process.env.PODIBLE_PREVIOUS_WORKER) {
+  for (const boundary of ["daemon-accepted", "plex-check"]) {
+    test(`SQLite RPC upgrade survives SIGKILL at ${boundary} without replay`, async () => {
+      const s = await setup("sqlite");
+      try {
+        const pid = await s.start();
+        const request = await s.rpc("movies.request", { tmdbId: fixtureMovie.tmdbId });
+        await s.settled(request.id);
+        const old = await s.version(request.targetId);
+        await s.configure({ offers: ["better"], plexVerified: false, pauseAt: [boundary] });
+        const upgrade = await s.rpc("requests.checkUpgrade", { requestId: request.id });
+        expect((await s.paused(boundary)).pid).toBe(pid);
+        await s.oldAvailable(request, old, true);
+        const link = s.repo.getJobExecution(upgrade.job!.id)!;
+        await s.crash();
+        const before = await s.state();
+        expect(before.addCalls).toHaveLength(2);
+        await s.configure({ offers: [], pauseAt: [], plexVerified: true });
+        expect(await s.start()).not.toBe(pid);
+        expect((await s.settled(request.id)).available).toBe(true);
+        expect(s.repo.getJobExecution(upgrade.job!.id)).toEqual(link);
+        expect(s.repo.listJobCommands()).toEqual([]);
+        expect(await Bun.file(path.join(s.root, "execution.sqlite")).exists()).toBe(false);
+        const better = await s.version(request.targetId);
+        expect(better.id).not.toBe(old.id);
+        expect((await s.links()).map(link => link.canonical)).toEqual([better.file]);
+        expect(s.count("movie_versions")).toBe(2);
+        const after = await s.state();
+        expect(after.stats.searches).toBe(before.stats.searches);
+        expect(after.stats.probes).toBe(2);
+        // If the daemon accepted but did not acknowledge, ensureAdded must
+        // reconcile the same hash. Count real adds separately from lookups.
+        expect(after.addCalls).toEqual(boundary === "daemon-accepted"
+          ? [...before.addCalls, before.addCalls[1]!] : before.addCalls);
+        expect(after.stats.snatches).toBe(2);
+        expect(after.downloads).toHaveLength(2);
+        await s.retained(request.targetId, ["original", "better"]);
+      } finally { await s.close(); }
+    }, 25_000);
+  }
 }
 
 const engines: Engine[] = process.env.PODIBLE_PREVIOUS_WORKER ? ["reflow"] : ["reflow","pilot"];

@@ -1,3 +1,5 @@
+import { withTransferWait } from "../../src/worker/transfer-wait";
+import { waitForTorrentCompletion } from "../../src/worker/media-completion";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -105,4 +107,51 @@ test("domain writes roll back with failed or expired advances; retries respect t
   expect(f.a.get("one")).toMatchObject({ status: "failed", failures: 2, failure: "offline" });
   expect(f.b.claim(kind, limits)).toBeNull();
   expect(f.a.prune(200)).toBe(0);
+});
+
+test.each(["movie", "tv", "books"])("SQLite transfer signals survive a race and preserve %s progress", async rootId => {
+  using f = fixture();
+  const ref = { clientId: "managed", nativeId: "a".repeat(40) };
+  const source = "torrent:" + ref.nativeId;
+  const location = { rootId, relativePath: "owned" };
+  let now = 100, reads = 0, bytes = 0, internet = true;
+  const tick = (ms: number) => { now += ms; f.tick(ms); };
+  async function run() {
+    const claim = f.a.claim(kind, limits)!;
+    expect(claim).not.toBeNull();
+    return withTransferWait(f.a, claim, transferWait => waitForTorrentCompletion({
+      transferWait, downloadNetworkAvailable: async () => internet,
+    }, "attempt:0", { ref, location, stallMs: 1000, observe: async () => {
+      if (++reads === 1) {
+        expect(f.b.signalTransfers("torrent:other")).toBe(0);
+        expect(f.b.signalTransfers(source)).toBe(1);
+      }
+      return { ref, location, state: "downloading", complete: false, bytesDone: bytes,
+        sizeBytes: 100, downloadBytesPerSecond: 0, observedAt: new Date(now).toISOString(), message: null };
+    } }), () => now);
+  }
+  expect(await run()).toEqual({ parked: true });
+  expect(reads).toBe(0);
+  expect(await run()).toEqual({ parked: true });
+  expect(f.b.get("one")!.due_ms).toBe(now);
+  expect(await run()).toEqual({ parked: true });
+  tick(700);
+  bytes++;
+  expect(f.b.signalTransfers(source)).toBe(1);
+  await run();
+  expect(f.b.get("one")!.due_ms).toBe(now + 1000);
+  tick(800);
+  f.b.signalTransfers();
+  await run();
+  expect(f.b.get("one")!.due_ms).toBe(now + 200);
+  tick(200);
+  internet = false;
+  await run();
+  expect(f.b.get("one")!.due_ms).toBe(now + 60_000);
+  tick(60_000);
+  internet = true;
+  await run();
+  expect(f.b.get("one")!.due_ms).toBe(now + 1000);
+  tick(1000);
+  expect(await run()).toMatchObject({ parked: false, result: { complete: false } });
 });

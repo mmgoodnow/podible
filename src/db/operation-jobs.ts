@@ -1,0 +1,81 @@
+import { z } from "zod";
+import type { OperationStore } from "./operations";
+import type { Database } from "bun:sqlite";
+import type { JobStatus } from "../app-types";
+import type { JobJournalReader, JobLifecycle } from "../worker/job-journal";
+import { dbSql, typedAll, typedRun, typedGet } from "./typed";
+
+// A linked operation is the job's lifecycle. It is never also an outbox job.
+// Waiting is queued with a deadline, not a worker holding a concurrency slot.
+const statuses = {
+  ready: "queued", waiting: "queued", running: "running", done: "succeeded",
+  cancelled: "cancelled", failed: "failed",
+} as const satisfies Record<string, JobStatus>;
+
+const operationStatus = z.enum(["ready", "waiting", "running", "done", "cancelled", "failed"]);
+export const jobOperationInput = z.object({
+  v: z.literal(1), jobId: z.number().int().positive(), generation: z.number().int().nonnegative(),
+}).strict();
+
+export function operationId(kind: string, jobId: number, generation: number) {
+  return `job:${kind}:${jobId}:${generation}`;
+}
+
+// Called inside the same application transaction as the request or retry.
+// Unsupported job types must fail, not silently fall through to a second scheduler.
+export function operationJobs(db: Database, ops: OperationStore) {
+  function control(jobId: number, command: "enqueue" | "cancel" | "retry") {
+    const job = typedGet(db, dbSql.selectFrom("jobs as j").leftJoin("job_executions as e","e.job_id","j.id")
+      .select(["j.type","j.execution_generation","e.run_id","e.owner_token"])
+      .where("j.id","=",jobId).where(eb => eb.not(eb.exists(
+        eb.selectFrom("job_commands").select("id").where("job_id","=",jobId)))));
+    if (!job || job.owner_token !== null) throw new Error("Job has another execution owner");
+    const kind = job.type;
+    if (kind !== "movie_acquire") throw new Error("Unsupported operation job");
+    let generation = job.execution_generation;
+    if (command !== "enqueue") {
+      const id = operationId(kind, jobId, generation);
+      if (job.run_id !== id || ops.get(id)?.kind !== kind) throw new Error("Invalid job owner");
+      if (command === "cancel") {
+        if (!ops.cancel(id)) throw new Error("Operation not cancellable");
+        return;
+      }
+      if (ops.retryFailed(kind, id)) return;
+      if (ops.get(id)?.status !== "cancelled") throw new Error("Operation not retryable");
+      typedRun(db, dbSql.deleteFrom("job_executions").where("job_id", "=", jobId));
+      typedRun(db, dbSql.updateTable("jobs").set({ execution_generation: ++generation }).where("id", "=", jobId));
+    } else if (job.run_id !== null) throw new Error("Job already scheduled");
+    const id = operationId(kind, jobId, generation);
+    if (!ops.enqueue(id, kind, "acquire", jobOperationInput.parse({ v: 1, jobId, generation })))
+      throw new Error("Job already scheduled");
+    typedRun(db, dbSql.insertInto("job_executions").values({ job_id: jobId, run_id: id }));
+  }
+  return { control, reader: operationJobReader(db) };
+}
+
+function operationJobReader(db: Database): JobJournalReader {
+  return {
+    read(ids) {
+      const records = new Map<string, JobLifecycle>();
+      for (let offset = 0; offset < ids.length; offset += 500) {
+        const rows = typedAll(db, dbSql.selectFrom("operations as o")
+          .innerJoin("job_executions as e", "e.run_id", "o.id")
+          .innerJoin("jobs as j", "j.id", "e.job_id")
+          .select(["o.id","o.kind","o.status","o.failures","o.failure","o.updated_ms","o.due_ms","o.input_json",
+            "j.id as job_id","j.execution_generation"])
+          .whereRef("j.type", "=", "o.kind").where("o.id","in",ids.slice(offset,offset+500)));
+        for (const row of rows) {
+          const input = jobOperationInput.parse(JSON.parse(row.input_json));
+          if (input.jobId !== row.job_id || input.generation !== row.execution_generation ||
+              row.id !== operationId(row.kind, input.jobId, input.generation)) throw new Error("Invalid operation job link");
+          const status = statuses[operationStatus.parse(row.status)];
+          records.set(row.id, { status, error: row.failure, attempt_count: row.failures + Number(
+            row.status === "running" || row.status === "done" || row.status === "waiting"),
+            next_run_at: status === "queued" ? new Date(row.due_ms).toISOString() : null,
+            updated_at: new Date(row.updated_ms).toISOString() });
+        }
+      }
+      return records;
+    },
+  };
+}

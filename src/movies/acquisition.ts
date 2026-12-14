@@ -83,6 +83,7 @@ export async function acquireMovie(
     movieConfigurationIdentity(ctx),
   );
   const active = () => {
+    ctx.assertOperationActive?.();
     ctx.execution?.assertActive();
     if (movieConfigurationIdentity(ctx) !== configuration)
       throw new Error(
@@ -354,6 +355,7 @@ export async function acquireMovie(
             "searching",
             `Waiting for deferred indexers: ${search.deferred.map((source) => source.provider).join(", ")}`,
           );
+          ctx.deferProvider?.(delay);
           if (ctx.execution)
             await ctx.execution.sleep(`${phase}:wait-indexers`, delay);
           else {

@@ -1,6 +1,7 @@
 import { RegistrationCache } from "./db/registration-cache";
 import { ChapterStore } from "./library/chapter-store";
 import { jobPolicy } from "./job-types";
+import { operationJobs } from "./db/operation-jobs";
 import { OperationStore } from "./db/operations";
 import { claimAssetFiles, type AssetFileClaim } from "./media/file-inventory";
 import { Database } from "bun:sqlite";
@@ -288,7 +289,7 @@ export class BooksRepo {
   constructor(
     private readonly db: Database,
     private readonly beforeWrite: () => void = () => {},
-    private readonly journalState: { reader?: JobJournalReader; legacy?: boolean } = {}
+    private readonly journalState: { reader?: JobJournalReader; legacy?: boolean; control?: ReturnType<typeof operationJobs>["control"] } = {}
   ) {
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.journalState.legacy ??= (this.db.query("PRAGMA table_info(jobs)").all() as Array<{ name: string }>).some(
@@ -314,7 +315,12 @@ export class BooksRepo {
     });
   }
 
+  useOperationJobs() {
+    if (this.journalState.legacy) throw new Error("Job schema not finalized");
+    Object.assign(this.journalState, operationJobs(this.db, this.operations));
+  }
   bindJobJournalReader(reader: JobJournalReader): void {
+    if (this.journalState.control) throw new Error("Cannot replace operation lifecycle");
     this.journalState.reader = reader;
   }
   private refreshJobSchema(): void {
@@ -344,6 +350,9 @@ export class BooksRepo {
   }
   acknowledgeJobCommand(id: number): void {
     this.db.query("DELETE FROM job_commands WHERE id = ?").run(id);
+  }
+  hasJobCommand(jobId: number) {
+    return Boolean(this.db.query("SELECT 1 FROM job_commands WHERE job_id=? LIMIT 1").get(jobId));
   }
   isJobCancellationRequested(jobId: number): boolean {
     return Boolean(
@@ -1598,7 +1607,12 @@ export class BooksRepo {
         !this.getJobExecution(row.id) &&
         !this.db.query("SELECT 1 FROM job_commands WHERE job_id = ? AND kind = 'enqueue' LIMIT 1").get(row.id)
       )
-        this.command(row.id, "enqueue", { notBefore: input.nextRunAt ?? null });
+      {
+        if (this.journalState.control) {
+          if (input.nextRunAt) throw new Error("Scheduled job not supported");
+          this.journalState.control(row.id, "enqueue");
+        } else this.command(row.id, "enqueue", { notBefore: input.nextRunAt ?? null });
+      }
       return this.getJob(row.id)!;
     });
   }
@@ -1702,6 +1716,10 @@ export class BooksRepo {
       const job = this.getJob(jobId);
       if (!job) throw new Error(`Job ${jobId} not found`);
       if (["succeeded", "failed", "cancelled"].includes(job.status)) return job;
+      if (this.journalState.control) {
+        this.journalState.control(jobId, "cancel");
+        return this.getJob(jobId)!;
+      }
       if (!this.isJobCancellationRequested(jobId)) this.command(jobId, "cancel", { reason: reason ?? null });
       this.db.query("UPDATE job_executions SET owner_token = NULL WHERE job_id = ?").run(jobId);
       return this.getJob(jobId)!;
@@ -1712,6 +1730,10 @@ export class BooksRepo {
       const job = this.getJob(jobId);
       if (!job) throw new Error(`Job ${jobId} not found`);
       if (!["failed", "cancelled"].includes(job.status) && !this.isJobCancellationRequested(jobId)) return job;
+      if (this.journalState.control) {
+        this.journalState.control(jobId, "retry");
+        return this.getJob(jobId)!;
+      }
       if (
         !this.isJobCancellationRequested(jobId) &&
         this.db

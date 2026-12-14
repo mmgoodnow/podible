@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { runMigrations, finalizeJobJournalMigration } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { BooksRepo } from "../../src/repo";
 import { createJobExecutionRuntime } from "../../src/worker/execution";
@@ -34,6 +34,7 @@ async function main(root: string) {
   const db = new Database(path.join(root, "app.sqlite"));
   db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000");
   runMigrations(db);
+  if (process.argv[3] === "sqlite") finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db);
   const fixture = createFixtureMovieServices(root);
   const offers = [
@@ -151,6 +152,10 @@ async function main(root: string) {
     }
     verifications.push({ accepted, paths });
     save();
+    if (process.argv[3] === "sqlite") {
+      const job = repo.latestJobByType("movie_acquire");
+      if (job) await onCheckpoint(job.id, "plex-check");
+    }
     return accepted;
   };
   fixture.services.timing = {
@@ -188,8 +193,23 @@ async function main(root: string) {
       async stop() {},
     };
   }
+  async function sqlite() {
+    const { advanceMovie } = await import("../../src/worker/movie-operation");
+    repo.useOperationJobs();
+    return {
+      async reconcile() {
+        // The fixture daemon advances on inspection. Model its completion event.
+        repo.operations.signalTransfers();
+        const claim = repo.operations.claim("movie_acquire", { concurrency: 2, leaseMs: 500 });
+        if (!claim) return;
+        await advanceMovie({ repo, getSettings: () => repo.getSettings() }, claim, fixture.services);
+        save();
+      },
+      async stop() {},
+    };
+  }
   const runtime =
-    process.argv[3] === "pilot"
+    process.argv[3] === "sqlite" ? await sqlite() : process.argv[3] === "pilot"
       ? await pilot()
       : await createJobExecutionRuntime(
           { repo, getSettings: () => repo.getSettings(), movieServices: fixture.services, onLog() {} },

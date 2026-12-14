@@ -450,7 +450,10 @@ export async function createJobExecutionRuntime(
   await engine.start(300);
   if (plexSignals) configurePlex();
   const stopTorrentSignals = options.torrentCompletionDirectory && signalsInbox
-    ? watchTorrentCompletions(options.torrentCompletionDirectory, (source, prefix) => signalsInbox.signal(source, prefix),
+    ? watchTorrentCompletions(options.torrentCompletionDirectory, async (source, prefix) => {
+        await signalsInbox.signal(source, prefix);
+        ctx.repo.operations.signalTransfers(prefix ? undefined : source);
+      },
       () => workerLog(ctx, "[execution] Torrent completion inbox unavailable; reopening"))
     : undefined;
   return {

@@ -7,6 +7,12 @@ import { advanceDownloadProgress, downloadComplete, downloadDeadline, DOWNLOAD_S
 import { durableStep, type WorkerContext } from "./context";
 import { effectPhase, effectPhaseReceipt } from "../runtime/execution-effects";
 
+type SavedProgress = { progress: DownloadProgress; offline: boolean };
+export type TransferWait = {
+  begin(name: string, ref: TorrentRef, location: DownloadLocation): SavedProgress | undefined;
+  park(saved: SavedProgress, delay: number): never;
+};
+
 type DownloadWatch = {
   ref: TorrentRef;
   location: DownloadLocation;
@@ -23,19 +29,21 @@ type DownloadWatch = {
   legacyPoll?: (value: unknown) => { seen: TorrentSnapshot; action: "continue" | "recover" } | undefined;
 };
 
-export async function waitForTorrentCompletion(ctx: Pick<WorkerContext, "execution" | "downloadNetworkAvailable">,
+export async function waitForTorrentCompletion(ctx: Pick<WorkerContext, "execution" | "transferWait" | "downloadNetworkAvailable">,
   name: string, watch: DownloadWatch) {
   const { execution } = ctx;
   const events = execution?.armCompletion && watch.ref.clientId !== "legacy-rtorrent";
   const stallMs = watch.stallMs ?? DOWNLOAD_STALL_MS;
-  let progress: DownloadProgress | undefined;
-  let offline = false;
+  if (execution && ctx.transferWait) throw new Error("Conflicting transfer owners");
+  const prior = ctx.transferWait?.begin(name, watch.ref, watch.location);
+  let progress = prior?.progress;
+  let offline = prior?.offline ?? false;
   for (let index = 0; ; index++) {
     const slot = `${name}:completion:${index}`;
     const poll = watch.initial ? `${name}:observe:${index - 1}` : `${name}:poll:${index}`;
     const inspect = events ? `${slot}:inspect` : poll;
     const clear = () => { if (events) execution.clearCompletion!(slot); };
-    const raw = !events && index === 0 && watch.initial ? watch.initial : await durableStep(ctx, inspect, async () => {
+    const raw = !ctx.transferWait && !events && index === 0 && watch.initial ? watch.initial : await durableStep(ctx, inspect, async () => {
       execution?.assertActive();
       if (events) execution.armCompletion!(slot, "torrent:" + watch.ref.nativeId.toLowerCase());
       try {
@@ -77,6 +85,7 @@ export async function waitForTorrentCompletion(ctx: Pick<WorkerContext, "executi
     }
     const start = seen.state === "inactive" ? watch.resume : seen.state === "checking" ? watch.resumeWhenStable : undefined;
     if (start && !offline) await durableStep(ctx, events ? `${slot}:resume` : `${name}:resume:${index}`, start);
+    ctx.transferWait?.park({ progress, offline }, Math.min(60_000, remaining));
     if (events) {
       await execution.waitForCompletion!(slot, Math.min(60_000, remaining));
     } else {
@@ -148,7 +157,7 @@ export async function waitForPlexPublication(ctx: Pick<WorkerContext, "execution
 // An attachment may be shared even when the original add was exclusive.
 // pauseIfUnneeded checks for new consumers under the registration lock.
 export async function finishAttachedDownload(
-  ctx: Pick<WorkerContext, "execution" | "downloadNetworkAvailable" | "onAcquisitionChange">,
+  ctx: Pick<WorkerContext, "execution" | "transferWait" | "downloadNetworkAvailable" | "onAcquisitionChange">,
   prefix: string,
   input: {
     client: TorrentClient;

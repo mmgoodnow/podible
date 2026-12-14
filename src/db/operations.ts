@@ -1,3 +1,4 @@
+import { sql } from "kysely";
 import { LostLease } from "../runtime/lease";
 import { randomUUID } from "node:crypto";
 import type { Database } from "bun:sqlite";
@@ -94,6 +95,18 @@ export class OperationStore {
       }).where("id", "=", id).where("status", "in", live)).changes === 1);
   }
 
+  /** Completion is a hint. Running readers keep their lease and observe the
+   * changed sequence when they try to park; sleepers become immediately due. */
+  signalTransfers(source?: string) {
+    const now = this.clock();
+    let query = dbSql.updateTable("operations").set(eb => ({
+      updated_ms: now, wake_seq: eb("wake_seq", "+", 1),
+      due_ms: eb.case().when("status", "=", "waiting").then(now).else(eb.ref("due_ms")).end(),
+    })).where("stage", "=", "observe-transfer").where("status", "in", ["waiting", "running"]);
+    if (source !== undefined) query = query.where(sql<string>`json_extract(state_json, '$.source')`, "=", source);
+    return immediateTransaction(this.db, this.guard, () => typedRun(this.db, query).changes);
+  }
+
   /** External I/O happens outside this call. Only synchronous domain writes may join the commit. */
   advance(claim: Claim, apply: () => Transition) {
     return immediateTransaction(this.db, this.guard, () => {
@@ -148,6 +161,8 @@ export class OperationStore {
   prune(before: number) {
     return immediateTransaction(this.db, this.guard, () => typedRun(this.db,
       dbSql.deleteFrom("operations").where("id", "in", dbSql.selectFrom("operations").select("id")
+        .where(eb => eb.not(eb.exists(eb.selectFrom("job_executions").select("job_id")
+          .whereRef("job_executions.run_id", "=", "operations.id"))))
         .where("status", "in", terminal).where("updated_ms", "<", before).orderBy("updated_ms").limit(100))).changes);
   }
 }
