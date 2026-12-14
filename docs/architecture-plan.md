@@ -9,14 +9,14 @@ The four known bugs have local regression coverage. The shared acquisition rules
 | Phase | Delivered in the repo | Still needed |
 |---|---|---|
 | P0 | Four regression fixes | Verify real outcomes against the baseline. |
-| P1 | Three private packages, ownership map, typed chapter and operation stores | Split remaining repository responsibilities. Inventory Cyprus-only migration needs before dropping legacy readers. |
-| P2 | Transactional operation store, independent retries and a job policy registry | Persist per-stage inputs, route real acquisitions and remaining jobs, convert live work and remove Reflow. |
+| P1 | Three private packages, ownership map, typed chapter, metadata and operation stores | Split remaining repository responsibilities and delete legacy readers after cutover. |
+| P2 | All 31 job routes and a marker-gated worker on private databases | Verify remaining effect boundaries, convert live work and remove Reflow. |
 | P3 | Shared acquisition order, recovery constraints, selected-copy dispatch and video provider handling | Reconcile search and feed evidence, finish release retrieval and consolidate retirement rules. |
 | P4 | Engine, policy and video package boundaries; common video file inspection | Extract the rest of the large workflow decisions, narrow service interfaces and break remaining app cycles. |
 | P5 | Scoped Activity retry and bounded successful-operation history | Show the same decision and status in every view, including remaining Reflow workflows. |
 | P6 | Cyprus baseline, migration and restore rehearsal, sleeping job conversion check | Complete the live work converters, freeze and verify the final pair, cut over and soak. |
 
-**Next migration: worker lifecycle.** All 31 job types have an isolated dispatcher route. This is not production parity. Test whole-worker startup, delivery of completion hints, concurrency, cancellation, Activity and graceful shutdown. Rehearse the combined conversion at production scale. Do not hand a production job to a second scheduler to compare outcomes.
+**Next migration: production readiness.** The application database chooses the worker. Ordinary schema upgrades do **not** create the cutover marker. Only the rehearsal creates it, on its temporary copy. Do not hand a production job to a second scheduler to compare outcomes.
 
 ## Implementation ledger
 
@@ -57,9 +57,13 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 | 12-17, 23 | Converted dispatcher | The detached reader now serves both archived outcomes and live application operations. A manual retry preserves the original record. Fresh backfills inventory once and converted ones skip directly to their saved provider round. The same dispatcher owns seed-only registration, persists intent before add and observes from a checked layout after restart. See architecture-handoff, cross-seed and cross-seed-backfill integration tests. The previous Cyprus-scale rehearsal tested the components separately, not this combination. |
 | 13, 16, 18-22 | Books and feeds | Per-format selection and queue receipts survive provider cooldowns. Feed jobs retain decisions for the same evidence and batch on retry. Targeted book and feed suites passed (213 and 287 tests respectively). |
 | 13, 16, 24 | Maintenance | Exclusive leases protect movie and TV cleanup. Both resume after staging or unlinking with original proofs and unchanged seed bytes. Pressure intake and stewardship run without a configured client. 275 tests passed including boundaries and retirement. No live cleanup was triggered. |
+| 12, 15-17, 31 | Whole-worker rehearsal | background-worker.test.ts exercises API enqueue, worker startup, the independent metrics timer and restart without creating a replay journal. indexer-search-execution.test.ts shows only the waiting format in Activity. The detached reader filters successful history in SQL. This is not the production switch. |
+| 8-10, 20 | Metadata retrieval | RegistrationCache owns typed reads, writes, tracker identity and telemetry under a single transaction. A 429 pauses new background metadata fetches on that provider and origin, including across worker restarts. Cache hits, other providers and primary acquisition remain available. torrent-cache.test.ts and cross-seed.test.ts exercise rollback, stale leases and recovery. |
 | 16-17 | Open | Acquisition, torrent registration, chapter analysis and other jobs still run on Reflow. The two execution pilots below are experiments, not migrated jobs. |
 
 ## Offline rehearsal
+
+Use `bun scripts/rehearse-handoff.ts APP_BACKUP EXECUTION_BACKUP` to exercise the combined converter. It converts TV evidence while the old execution IDs are still available, verifies historical ownership, accepts no live work except a proven sleeping backfill, checks integrity, opens the API against the copy and compares Activity and terminal records with the source. The output is **not** an installable database. With a sleeping backfill, also run `bun scripts/rehearse-backfill.ts APP_BACKUP EXECUTION_BACKUP` to exercise a new round with external services disabled.
 
 Run `bun run scripts/rehearse-architecture.ts APP_BACKUP EXECUTION_BACKUP` on a **matched pair of closed SQLite backups** taken with dispatch quiesced, never the live files. Allow space for two copies. The script refuses sidecars. It uses a temporary private directory, does not start workers and prints aggregates only.
 

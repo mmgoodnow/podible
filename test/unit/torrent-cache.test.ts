@@ -27,7 +27,7 @@ async function fixture(run: (repo: BooksRepo, calls: string[], db: Database) => 
 
 const identity = { provider: "fixture", providerGuid: "reused", url: "https://fixture.invalid/download" };
 
-test("book, screen and reuse fetches share timeouts, HTTP classification and streamed limits", async () => fixture(async repo => {
+test("book, screen and reuse fetches share timeouts, HTTP classification and streamed limits", async () => fixture(async (repo, _, db) => {
   const offer = { ...identity, key: "fixture", title: "Fixture", sizeBytes: 10, seeders: 1,
     infoHash: null, attributes: { guid: identity.providerGuid } };
   for (const read of [() => getOrFetchCachedTorrentBytes(repo, identity),
@@ -42,6 +42,7 @@ test("book, screen and reuse fetches share timeouts, HTTP classification and str
       expect(failure).toBeInstanceOf(MetainfoHttpError);
       expect(failure).toMatchObject({ status, retryable: status !== 403, retryAfterMs: 120_000 });
       expect(String(failure)).not.toContain("private provider detail");
+      db.exec("DELETE FROM app_state WHERE key LIKE 'metainfo-hold:v1:%'");
     }
     let cancelled = false;
     globalThis.fetch = (async (_url: string) => new Response(new ReadableStream({
@@ -53,24 +54,24 @@ test("book, screen and reuse fetches share timeouts, HTTP classification and str
     }))) as typeof fetch;
     await expect(read()).rejects.toThrow("exceeds 8 MiB");
     expect(cancelled).toBe(true);
-    expect(repo.getTorrentCache(torrentCacheKeyFor(identity))).toBeNull();
+    expect(repo.registrationCache.get(torrentCacheKeyFor(identity))).toBeNull();
   }
 }));
 
 test("old metainfo is kept when pinned by infohash but refreshed when unpinned", async () => fixture(async (repo, calls, db) => {
   const bytes = torrent("current.mp3"), infoHash = infoHashFromTorrentBytes(bytes), key = torrentCacheKeyFor(identity);
-  repo.putTorrentCache({ key, ...identity, infoHash, torrentBytes: bytes });
+  repo.registrationCache.put({ key, ...identity, infoHash, torrentBytes: bytes });
   const fetchedAt = new Date(Date.now() - 25 * 3_600_000).toISOString();
   db.query("UPDATE torrent_cache SET updated_at = ? WHERE key = ?").run(fetchedAt, key);
   expect((await getOrFetchCachedTorrentBytes(repo, { ...identity, infoHash })).cacheHit).toBe(true);
-  expect(repo.getTorrentCache(key)?.updated_at).toBe(fetchedAt);
+  expect(repo.registrationCache.get(key)?.updated_at).toBe(fetchedAt);
   expect((await getOrFetchCachedTorrentBytes(repo, identity)).cacheHit).toBe(false);
   expect(calls).toHaveLength(1);
 }));
 
 test("a verified matching cache hit avoids a network request", async () => fixture(async (repo, calls) => {
   const bytes = torrent("current.mp3");
-  repo.putTorrentCache({ key: torrentCacheKeyFor(identity), ...identity, infoHash: "a".repeat(40), torrentBytes: bytes });
+  repo.registrationCache.put({ key: torrentCacheKeyFor(identity), ...identity, infoHash: "a".repeat(40), torrentBytes: bytes });
   const result = await getOrFetchCachedTorrentBytes(repo, { ...identity, infoHash: infoHashFromTorrentBytes(bytes) });
   expect(result.cacheHit).toBe(true);
   expect(result.bytes).toEqual(bytes);
@@ -80,16 +81,16 @@ test("a verified matching cache hit avoids a network request", async () => fixtu
 test("same GUID with a differing hash bypasses stale bytes even if cached metadata claims that hash", async () => fixture(async (repo, calls) => {
   const current = torrent("current.mp3");
   const hash = infoHashFromTorrentBytes(current);
-  repo.putTorrentCache({ key: torrentCacheKeyFor(identity), ...identity, infoHash: hash, torrentBytes: torrent("old.mp3") });
+  repo.registrationCache.put({ key: torrentCacheKeyFor(identity), ...identity, infoHash: hash, torrentBytes: torrent("old.mp3") });
   const result = await getOrFetchCachedTorrentBytes(repo, { ...identity, infoHash: hash });
   expect(result.cacheHit).toBe(false);
   expect(result.bytes).toEqual(current);
   expect(calls).toHaveLength(1);
-  expect(repo.getTorrentCache(torrentCacheKeyFor(identity))?.info_hash).toBe(hash);
+  expect(repo.registrationCache.get(torrentCacheKeyFor(identity))?.info_hash).toBe(hash);
 }));
 
 test("unknown-hash requests can explicitly revalidate mutable GUID content", async () => fixture(async (repo, calls) => {
-  repo.putTorrentCache({ key: torrentCacheKeyFor(identity), ...identity, torrentBytes: torrent("old.mp3") });
+  repo.registrationCache.put({ key: torrentCacheKeyFor(identity), ...identity, torrentBytes: torrent("old.mp3") });
   const result = await getOrFetchCachedTorrentBytes(repo, identity, { revalidate: true });
   expect(result.cacheHit).toBe(false);
   expect(result.bytes).toEqual(torrent("current.mp3"));
@@ -97,7 +98,7 @@ test("unknown-hash requests can explicitly revalidate mutable GUID content", asy
 }));
 
 test("a refreshed GUID URL is fetched rather than replaced with the previous URL's bytes", async () => fixture(async (repo, calls) => {
-  repo.putTorrentCache({ key: torrentCacheKeyFor(identity), ...identity, torrentBytes: torrent("old.mp3") });
+  repo.registrationCache.put({ key: torrentCacheKeyFor(identity), ...identity, torrentBytes: torrent("old.mp3") });
   const url = "https://fixture.invalid/updated";
   const result = await getOrFetchCachedTorrentBytes(repo, { ...identity, url });
   expect(result.cacheHit).toBe(false);
@@ -106,11 +107,11 @@ test("a refreshed GUID URL is fetched rather than replaced with the previous URL
 
 test("new cache entries persist the hash of fetched bytes, not an unverified supplied hash", async () => fixture(async (repo) => {
   const result = await getOrFetchCachedTorrentBytes(repo, { ...identity, infoHash: "a".repeat(40) });
-  expect(repo.getTorrentCache(result.cacheKey)?.info_hash).toBe(infoHashFromTorrentBytes(result.bytes));
+  expect(repo.registrationCache.get(result.cacheKey)?.info_hash).toBe(infoHashFromTorrentBytes(result.bytes));
 }));
 
 test("corrupt legacy metainfo is refetched rather than treated as a cache hit", async () => fixture(async (repo, calls) => {
-  repo.putTorrentCache({ key: torrentCacheKeyFor(identity), ...identity, torrentBytes: Buffer.from("invalid") });
+  repo.registrationCache.put({ key: torrentCacheKeyFor(identity), ...identity, torrentBytes: Buffer.from("invalid") });
   const result = await getOrFetchCachedTorrentBytes(repo, identity);
   expect(result.cacheHit).toBe(false);
   expect(result.bytes).toEqual(torrent("current.mp3"));
@@ -130,4 +131,40 @@ test("video inspection and acquisition share one fetch, then reuse the persisted
   expect(metrics).toContain('purpose="acquisition",event="metainfo_coalesced"} 1');
   expect(metrics).toContain('purpose="reuse",event="metainfo_cache_hit"} 1');
   expect(metrics).not.toContain(identity.url);
+}));
+
+test("reuse shares 429 holds by provider across workers, never across origins or verified hits", async () => fixture(async (repo, calls, db) => {
+  await getOrFetchCachedTorrentBytes(repo, identity);
+  const other = { ...identity, providerGuid: "second", url: identity.url + "?private=secret" };
+  const blocked = async () => { throw new MetainfoHttpError(429, 60_000); };
+  await expect(getOrFetchCachedTorrentBytes(repo, other, { fetchBytes: blocked })).rejects.toThrow("429");
+  const fresh = new BooksRepo(db);
+  const until = fresh.registrationCache.blockedUntil(other.provider, other.url);
+  fresh.registrationCache.defer(other.provider, other.url, 1000);
+  expect(fresh.registrationCache.blockedUntil(other.provider, other.url)).toBe(until);
+  const reuse = { purpose: "reuse" as const };
+  expect((await getOrFetchCachedTorrentBytes(fresh, identity, reuse)).cacheHit).toBe(true);
+  await expect(getOrFetchCachedTorrentBytes(fresh, other, reuse)).rejects.toThrow("Waiting");
+  expect(calls).toHaveLength(1);
+  expect(indexerTrafficPrometheus(fresh)).toContain('event="metainfo_deferred"} 1');
+  expect(JSON.stringify(db.query("SELECT * FROM app_state WHERE key LIKE 'metainfo-hold:v1:%'").all())).not.toContain("secret");
+  await getOrFetchCachedTorrentBytes(fresh, { ...other, provider: "independent" }, reuse);
+  await getOrFetchCachedTorrentBytes(fresh, { ...other, url: "https://another.invalid/torrent" }, reuse);
+  await getOrFetchCachedTorrentBytes(fresh, other, { purpose: "acquisition" });
+  expect(calls).toHaveLength(4);
+}));
+
+test("metadata, tracker identity and telemetry commit atomically and fail closed on a stale lease", async () => fixture(async (repo, _, db) => {
+  const input = { key: "meta", ...identity, observedFetch: true, torrentBytes: torrent("file.mp3") };
+  const scoped = repo.forExecution(() => { throw new Error("lost ownership"); });
+  expect(() => scoped.registrationCache.put(input)).toThrow("lost ownership");
+  expect(repo.registrationCache.get(input.key)).toBeNull();
+  const original = db.query("SELECT count(*) n FROM app_state").get();
+  expect(() => repo.transaction(() => {
+    repo.registrationCache.put(input);
+    expect(repo.registrationCache.get(input.key)).not.toBeNull();
+    throw new Error("rollback");
+  })).toThrow("rollback");
+  expect(repo.registrationCache.get(input.key)).toBeNull();
+  expect(db.query("SELECT count(*) n FROM app_state").get()).toEqual(original);
 }));

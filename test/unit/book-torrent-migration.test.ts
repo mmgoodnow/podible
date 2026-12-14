@@ -50,7 +50,7 @@ async function fixture(multi = false) {
     bookId: book.id, title: "Book", provider: "fixture", mediaType: "audio",
     infoHash: metadata.infoHash, url: "https://indexer.invalid/SECRET", status: "imported",
   });
-  repo.putTorrentCache({
+  repo.registrationCache.put({
     key: "fixture", provider: "fixture", url: release.url,
     infoHash: metadata.infoHash, torrentBytes: metainfo,
   });

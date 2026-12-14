@@ -1,5 +1,5 @@
 import bencode from "bencode";
-import { fetchAutobrrTorrentBytes, fetchTorrentBytes, MAX_METAINFO_BYTES } from "../media/metainfo-client";
+import { fetchAutobrrTorrentBytes, fetchTorrentBytes, MetainfoHold, MetainfoHttpError, MAX_METAINFO_BYTES } from "../media/metainfo-client";
 export { fetchAutobrrTorrentBytes, fetchTorrentBytes };
 
 import type { BooksRepo } from "../repo";
@@ -102,7 +102,7 @@ export async function getOrFetchCachedTorrentBytes(
     fetchBytes?: (url: string) => Promise<Uint8Array>; validate?: (bytes: Uint8Array) => void } = {}
 ): Promise<{ bytes: Uint8Array; cacheKey: string; cacheHit: boolean }> {
   const cacheKey = torrentCacheKeyFor(identity);
-  const cached = repo.getTorrentCache(cacheKey);
+  const cached = repo.registrationCache.get(cacheKey);
   const age = cached ? Date.now() - Date.parse(cached.updated_at) : Infinity;
   const fresh = identity.infoHash || (age >= 0 && age <= unpinnedMetainfoMaxAgeMs);
   let cachedHash: string | null = null;
@@ -119,7 +119,7 @@ export async function getOrFetchCachedTorrentBytes(
     return { bytes: cached.torrent_bytes, cacheKey, cacheHit: true };
   }
   const purpose = options.purpose ?? "acquisition";
-  const namespace = repo.torrentCacheNamespace();
+  const namespace = repo.registrationCache.namespace;
   let pending = pendingByDatabase.get(namespace);
   if (!pending) pendingByDatabase.set(namespace, pending = new Map());
   const requestKey = JSON.stringify([cacheKey, identity.url, identity.infoHash, Boolean(options.validate)]);
@@ -127,6 +127,14 @@ export async function getOrFetchCachedTorrentBytes(
   if (existing) {
     recordIndexerTraffic(repo, purpose, "metainfo_coalesced");
     return { bytes: await existing, cacheKey, cacheHit: false };
+  }
+  const provider = identity.provider;
+  if (provider && purpose === "reuse") {
+    const delay = repo.registrationCache.blockedUntil(provider, identity.url) - Date.now();
+    if (delay > 0) {
+      recordIndexerTraffic(repo, purpose, "metainfo_deferred");
+      throw new MetainfoHold(delay);
+    }
   }
   options.onLog?.("[torrent_cache] miss");
   const request = (async () => {
@@ -139,10 +147,12 @@ export async function getOrFetchCachedTorrentBytes(
       options.validate?.(bytes);
       infoHash = infoHashFromTorrentBytes(bytes);
     } catch (error) {
+      if (provider && error instanceof MetainfoHttpError && error.status === 429)
+        repo.registrationCache.defer(provider, identity.url, error.retryAfterMs);
       recordIndexerTraffic(repo, purpose, "metainfo_failure");
       throw error;
     }
-    return repo.putTorrentCache({ key: cacheKey, provider: identity.provider, providerGuid: identity.providerGuid,
+    return repo.registrationCache.put({ key: cacheKey, provider: identity.provider, providerGuid: identity.providerGuid,
       url: identity.url, infoHash, torrentBytes: bytes, observedFetch: true }).torrent_bytes!;
   })();
   pending.set(requestKey, request);

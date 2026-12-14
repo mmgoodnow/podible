@@ -73,7 +73,7 @@ export function registrationReference(repo: BooksRepo, offer: ReleaseOffer, torr
   // Injected clients and old checkpoints may not have populated the cache.
   // Never overwrite a newer release that reused the same provider GUID.
   const fallback = JSON.stringify(["registration", provider, infoHash]);
-  repo.putTorrentCache({ key: fallback, provider, providerGuid, url, infoHash, torrentBytes });
+  repo.registrationCache.put({ key: fallback, provider, providerGuid, url, infoHash, torrentBytes });
   return repo.registrationCache.locate(fallback, provider, infoHash);
 }
 

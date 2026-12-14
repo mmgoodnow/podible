@@ -18,7 +18,7 @@ test("metainfo cache learns tracker names automatically and conflicting evidence
   const db = new Database(":memory:"); runMigrations(db); const repo = new BooksRepo(db);
   try {
     const bytes = bencode.encode({ announce: "https://a.example/PRIVATE" });
-    repo.putTorrentCache({ key: "test", provider: "Friendly tracker", url: "https://indexer.example/private", torrentBytes: bytes });
+    repo.registrationCache.put({ key: "test", provider: "Friendly tracker", url: "https://indexer.example/private", torrentBytes: bytes });
     expect(repo.transferMetrics.mappings()).toEqual([
       { host: "a.example", name: "Friendly tracker", source: "inferred" },
     ]);
@@ -49,7 +49,7 @@ test("cached private metainfo assigns the source name to all announce aliases wi
     const bytes = bencode.encode({ announce: "https://reactor.filelist.io/private-secret/announce",
       "announce-list": [["https://reactor.filelist.io/private-secret/announce"], ["https://reactor.thefl.org/other-secret/announce"]],
       info: { private: 1 } });
-    repo.putTorrentCache({ key: "filelist", provider: "FileList", url: "https://indexer.example/private", torrentBytes: bytes });
+    repo.registrationCache.put({ key: "filelist", provider: "FileList", url: "https://indexer.example/private", torrentBytes: bytes });
     db.query("DELETE FROM transfer_tracker_mappings").run();
     repo.transferMetrics.learnCachedTrackers(new Date().toISOString());
     expect(repo.transferMetrics.mappings()).toEqual([

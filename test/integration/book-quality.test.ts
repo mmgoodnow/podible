@@ -211,7 +211,7 @@ test("RSS acquisition stages an ebook upgrade, download/import verifies and prom
     const metadata = inspectMetainfo(torrent);
     const offer = { title: "A complete book Author English Original PDF", provider: "Fixture", guid: "quality-offer", url: "https://fixture.invalid/torrent",
       mediaType: "ebook" as const, sizeBytes: bytes.length, infoHash: metadata.infoHash, seeders: 5, leechers: 0, raw: {} };
-    f.repo.putTorrentCache({ key: torrentCacheKeyFor({ provider: offer.provider, providerGuid: offer.guid, url: offer.url, infoHash: offer.infoHash }),
+    f.repo.registrationCache.put({ key: torrentCacheKeyFor({ provider: offer.provider, providerGuid: offer.guid, url: offer.url, infoHash: offer.infoHash }),
       provider: offer.provider, providerGuid: offer.guid, url: offer.url, infoHash: offer.infoHash, torrentBytes: torrent });
     const feed = feedIdentity({ name: "Fixture", baseUrl: "https://fixture.invalid/api" }, "ebook");
     f.repo.releaseInbox.ensureFeed(feed, "Fixture", "ebook", new Date().toISOString());
@@ -254,7 +254,7 @@ test("user-reported wrong-file repair can replace a held manual edition without 
     const metadata = inspectMetainfo(torrent);
     const offer = { title: "A complete book Author English Correct PDF", provider: "Repair", guid: "repair", url: "https://fixture.invalid/repair",
       mediaType: "ebook" as const, sizeBytes: bytes.length, infoHash: metadata.infoHash, seeders: 5, leechers: 0, raw: {} };
-    f.repo.putTorrentCache({ key: torrentCacheKeyFor({ provider: offer.provider, providerGuid: offer.guid, url: offer.url, infoHash: offer.infoHash }),
+    f.repo.registrationCache.put({ key: torrentCacheKeyFor({ provider: offer.provider, providerGuid: offer.guid, url: offer.url, infoHash: offer.infoHash }),
       provider: offer.provider, providerGuid: offer.guid, url: offer.url, infoHash: offer.infoHash, torrentBytes: torrent });
     search = spyOn(service, "runSearchBatch").mockResolvedValue({ results: [offer], failures: [] });
     const client = new MockBookTorrentClient(path.join(f.root, ".podible", "downloads"));

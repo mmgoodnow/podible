@@ -6,6 +6,12 @@ export class ReleaseIndexerError extends ProviderFailure {
     super(message, retryAfterMs, retryable);
   }
 }
+export class MetainfoHold extends ReleaseIndexerError {
+  constructor(delay: number) {
+    super("Waiting for the indexer to resume torrent metadata downloads", delay);
+  }
+}
+
 export class MetainfoHttpError extends ReleaseIndexerError {
   readonly code: string;
   constructor(readonly status: number, retryAfterMs: number) {

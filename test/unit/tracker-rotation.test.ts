@@ -111,7 +111,7 @@ test("real fetches trigger durable reconciliation only after independent confirm
       { revalidate: true, fetchBytes: async () => bytes })).bytes;
   };
   // An existing cache row from before the feature is also valid baseline evidence.
-  new BooksRepo(db).putTorrentCache({ key: "pg:automatic:original", provider, providerGuid: "original",
+  new BooksRepo(db).registrationCache.put({ key: "pg:automatic:original", provider, providerGuid: "original",
     url: "https://indexer.invalid/original", infoHash: hash, torrentBytes: oldBytes });
   await download("original", sample("first"));
   await download("mirror", sample("first"));

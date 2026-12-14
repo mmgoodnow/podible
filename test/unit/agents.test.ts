@@ -441,7 +441,7 @@ describe("agent decisions", () => {
           { path: [index === 1 ? correctFile : `Another-Book.${media === "audio" ? "epub" : "mp3"}`], length: 900 },
           { path: ["release.nfo"], length: 100 },
         ]);
-        repo.putTorrentCache({
+        repo.registrationCache.put({
           key: torrentCacheKeyFor({ provider: candidate.provider, providerGuid: candidate.guid, url: candidate.url }),
           provider: candidate.provider, providerGuid: candidate.guid, url: candidate.url, torrentBytes,
         });

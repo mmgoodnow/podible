@@ -161,7 +161,7 @@ try {
     const donor = rewriteTorrentAnnounces(metainfo, { primary, tiers: [[primary], [backup]] });
     const independent = bencode.encode({ announce: primary, "announce-list": [[primary], [backup]], info: { name: "independent" } });
     for (const [key, bytes] of [["old", metainfo], ["new", donor], ["independent", independent]] as const)
-      rotationRepo.putTorrentCache({ key, provider: "Loopback", url: "http://127.0.0.1:18080/torrent",
+      rotationRepo.registrationCache.put({ key, provider: "Loopback", url: "http://127.0.0.1:18080/torrent",
         infoHash: infoHashFromTorrentBytes(bytes), torrentBytes: bytes, observedFetch: key !== "old" });
     rotationDb.query(`INSERT INTO media_torrents(client_id,native_id,location_json,offer_key,backend,ownership_tag)
       VALUES(?,?,?,'','transmission','Podible Movies')`)

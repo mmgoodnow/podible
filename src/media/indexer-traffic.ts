@@ -1,7 +1,7 @@
 import type { BooksRepo } from "../repo";
 
 export type TrafficEvent = "search_id" | "search_text" | "metainfo_fetch" | "metainfo_failure" |
-  "metainfo_cache_hit" | "metainfo_coalesced" | "metainfo_prefiltered";
+  "metainfo_cache_hit" | "metainfo_coalesced" | "metainfo_prefiltered" | "metainfo_deferred";
 export type TrafficPurpose = "inspection" | "acquisition" | "reuse" | "preview" | "search";
 const key = "indexer-traffic:counters";
 

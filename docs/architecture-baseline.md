@@ -53,8 +53,32 @@ snapshot. A real rollback after external writes requires reconciliation first.
 
 Normal CD reached 54ab4da, schema 71. The leased collector wrote consecutive samples at 01:21:52, 01:23:03 and 01:24:04 UTC on December 14. No pending job commands, collection error or new per-minute Reflow jobs since startup. This checks the change of scheduling, not the seven-day outcome or the acquisition cutover. The disposable test databases have been removed; take a new matched backup before any switch.
 
-Of the 40 reuse failures in the baseline, 37 received HTTP 429 through the indexer proxy and three received HTTP 500 fetching metainfo. These are proxy results, not proof of tracker rate limiting. In a later window 67 TV sync failures came from one approved request missing in Sonarr. The regression test now exercises moving past it and retrying after restart, without accepting a conflicting identity. Verify live recovery separately.
+Of the 40 reuse failures in the baseline, 37 received HTTP 429 through the indexer proxy and three received HTTP 500 fetching metainfo. These are proxy results, not proof of tracker rate limiting. In a later window 67 TV sync failures came from one approved request missing in Sonarr. The regression test now exercises moving past it and retrying after restart, without accepting a conflicting identity. Normal CD delivered the fix. After the last failure at 03:06:07 UTC on December 14, 156 consecutive TV sync jobs completed between 03:07:07 and 05:44:48. This confirms job recovery, not that every upstream request mapped to a title.
+
+From 03:07 through 05:49 UTC, another 127 reuse jobs stopped at metadata retrieval: 114 HTTP 429 and 13 HTTP 500. The proxy's upstream cause remains unknown. Compare real requests (`metainfo_fetch`), blocked calls (`metainfo_deferred`), and completed registrations after rollout. Never count a hold as a successful reuse. The backfill subsequently finished scanning all 141 items with no scan errors; individual registrations have separate outcomes.
 
 ## TV source history
 
 Run `bun scripts/rehearse-tv-sources.ts APP_BACKUP EXECUTION_BACKUP` on closed backups. It writes only to a disposable app copy. Of 184 versions, 173 already carried a source. All 11 remaining versions had a single provable download attempt. Of the 31 other acquisitions linked to downloads but lacking a version, 15 had 33 completed source receipts. The other 16 had none; no proof was synthesized. The copy could read the converted evidence after closing the journal. This checks records, not the presence of files on disk. Live migration still requires the same checks on a frozen pair.
+
+## Combined rehearsal
+
+At 06:03:29 UTC on December 14, pinned a second pair after the backfill had
+completed. Zero outstanding Reflow runs and zero job commands at capture. The
+application and execution snapshots measured 4,918,722,560 and 56,954,523,648
+bytes, respectively. This is a quiet read snapshot, not an outage or a final
+cutover backup.
+
+Ran the bundled `scripts/rehearse-handoff.ts` from 0dd552e in a network-disabled
+container on Cyprus. Both snapshots were mounted read-only. On one temporary
+copy, the converter recovered the same 11 TV versions and 33 receipts (16
+without receipts), converted all 326,636 linked terminal jobs and activated
+the SQLite reader. Foreign keys, quick check, all 326,636 detached records
+and Activity matched, including 7,408 failures. No backfill was reopened.
+This run exercises an empty queue. The earlier backfill test exercises a
+sleeping queue. Neither proves a running external effect can be moved.
+
+Do not run this conversion inline inside the worker's 60-second startup
+timeout. Freeze writers first, prepare and verify a separate copy, then
+switch while dispatch remains stopped. A new write to either source invalidates
+the pair. The running application was not switched during these checks.

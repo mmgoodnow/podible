@@ -65,7 +65,6 @@ import type {
   SessionWithUserRow,
   SessionKind,
   UserRow,
-  TorrentCacheRow,
   PlexLoginAttemptRow
 } from "./app-types";
 
@@ -238,7 +237,7 @@ export const PLEX_OWNER_DEVICE_STATE = "plex-owner-device";
 
 export class BooksRepo {
   get notifications() { return new NotificationsRepo(this.db, this.beforeWrite); }
-  get registrationCache() { return new RegistrationCache(this.db); }
+  get registrationCache() { return new RegistrationCache(this.db, this.beforeWrite, this.trackerAnnounces, this.transferMetrics); }
   get trackerAnnounces() { return new TrackerAnnounceState(this.db, this.beforeWrite); }
   get activityReads() { return new ActivityReads(this.db); }
   get transferMetrics() {
@@ -784,63 +783,6 @@ export class BooksRepo {
 
   deleteExpiredAuthCodes(beforeIso: string): number {
     return this.db.query("DELETE FROM auth_codes WHERE expires_at < ? OR used_at IS NOT NULL").run(beforeIso).changes;
-  }
-
-  getTorrentCache(key: string): TorrentCacheRow | null {
-    return (this.db.query("SELECT * FROM torrent_cache WHERE key = ?").get(key) as TorrentCacheRow | null) ?? null;
-  }
-
-  torrentCacheNamespace(): object { return this.db; }
-
-  putTorrentCache(input: {
-    key: string;
-    provider?: string | null;
-    providerGuid?: string | null;
-    url: string;
-    infoHash?: string | null;
-    torrentBytes: Uint8Array;
-    observedFetch?: boolean;
-  }): TorrentCacheRow {
-    if (input.observedFetch && input.provider) {
-      const provider = input.provider;
-      return this.transaction(() => {
-        this.trackerAnnounces.initialize(provider, input.torrentBytes);
-        const row = this.putTorrentCache({ ...input, observedFetch: false });
-        this.trackerAnnounces.recordFetch(provider, input.key, input.torrentBytes);
-        const current = this.trackerAnnounces.currentMetainfo(provider, input.torrentBytes);
-        if (current !== input.torrentBytes) {
-          this.db.query("UPDATE torrent_cache SET torrent_bytes=? WHERE key=?").run(current, input.key);
-          return { ...row, torrent_bytes: current };
-        }
-        return row;
-      });
-    }
-    const now = nowIso();
-    const cached = this.db
-      .query(
-        `INSERT INTO torrent_cache (key, provider, provider_guid, url, info_hash, torrent_bytes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET
-           provider = excluded.provider,
-           provider_guid = excluded.provider_guid,
-           url = excluded.url,
-           info_hash = excluded.info_hash,
-           torrent_bytes = excluded.torrent_bytes,
-           updated_at = excluded.updated_at
-         RETURNING *`
-      )
-      .get(
-        input.key,
-        input.provider ?? null,
-        input.providerGuid ?? null,
-        input.url,
-        input.infoHash ?? null,
-        input.torrentBytes,
-        now,
-        now
-      ) as TorrentCacheRow;
-    this.transferMetrics.learnMetainfo(input.torrentBytes, input.provider ?? null, now, input.url);
-    return cached;
   }
 
   createReleaseSearch(input: CreateReleaseSearchInput): ReleaseSearchRow {

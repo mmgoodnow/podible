@@ -1,3 +1,4 @@
+import { MetainfoHold } from "./metainfo-client";
 import path from "node:path";
 import { promises as fs } from "node:fs";
 import bencode from "bencode";
@@ -189,6 +190,7 @@ export async function crossSeedPlan(repo: BooksRepo, settings: AppSettings, comm
 
 const continuation = z.object({
   v: z.literal(1), config: z.string(), offer: z.string(), client: z.string(),
+  attempted: z.boolean().optional(), holds: z.number().int().min(0).max(3).optional(),
   layout: z.string().nullable(), poll: z.number().int().nonnegative(),
 }).strict();
 type Cursor = z.infer<typeof continuation>;
@@ -271,19 +273,33 @@ async function runSeed(ctx: WorkerContext, job: JobRow, adapters: CrossSeedAdapt
   };
   // Keep old successful string checkpoints replayable. A proxy 429 says nothing
   // about the underlying cause. Park this candidate without holding its lane.
-  const first = await durableStep(ctx, "reuse:metainfo", async () => {
+  const attempt = async () => {
     try { return await fetchMetadata(); }
     catch (error) {
+      if (error instanceof MetainfoHold) return { delay: error.retryAfterMs, held: true };
       if (!(error instanceof MetainfoHttpError) || error.status !== 429) throw error;
       return { delay: error.retryAfterMs };
     }
-  });
+  };
+  let first = await durableStep(ctx, "reuse:metainfo", attempt);
+  const attempted = resume?.attempted ?? !!resume;
+  // A different candidate hit the proxy's cooldown. Wait outside the effect
+  // without consuming this candidate's real retry or inventing an HTTP result.
+  for (let i = resume?.holds ?? 0; typeof first !== "string" && first.held; i++) {
+    if (i >= 3 || resume?.layout) throw new MetainfoHold(first.delay);
+    if (native) return { to: "waiting", deadline: Date.now() + first.delay, stage: "cooldown",
+      state: { ...native, attempted, holds: i + 1 } };
+    await ctx.execution!.sleep("reuse:hold:" + i, first.delay);
+    active();
+    first = await durableStep(ctx, "reuse:hold:check:" + i, attempt);
+  }
   let encoded: string;
   if (typeof first === "string") encoded = first;
   else {
     if (native) {
-      if (resume) throw new MetainfoHttpError(429, first.delay);
-      return { to: "waiting", deadline: Date.now() + first.delay, stage: "cooldown", state: native };
+      if (attempted) throw new MetainfoHttpError(429, first.delay);
+      return { to: "waiting", deadline: Date.now() + first.delay, stage: "cooldown",
+        state: { ...native, holds: resume?.holds ?? 0, attempted: true } };
     }
     await ctx.execution!.sleep("reuse:metainfo:cooldown", first.delay);
     active();

@@ -1,3 +1,4 @@
+import { MetainfoHold } from "../../src/media/metainfo-client";
 import { Database } from "bun:sqlite";
 import { test, expect, spyOn } from "bun:test";
 import { promises as fs } from "node:fs";
@@ -97,7 +98,7 @@ async function execute(f: Awaited<ReturnType<typeof fixture>>, receipt = queueCr
   } finally { await runtime.stop(); }
 }
 
-test.each(["lost acknowledgement", "changed client", "cooldown", "revoked"])("isolated reuse: %s", async scenario => {
+test.each(["lost acknowledgement", "changed client", "cooldown", "hold then cooldown", "revoked"])("isolated reuse: %s", async scenario => {
   const f = await fixture(undefined, undefined, "", true);
   try {
     await fs.utimes(f.canonical, 1, 1);
@@ -114,7 +115,9 @@ test.each(["lost acknowledgement", "changed client", "cooldown", "revoked"])("is
       return accepted;
     };
     f.adapters.fetchMetainfo = async () => {
-      if (++calls === 1 && scenario === "cooldown") throw new MetainfoHttpError(429, 60_000);
+      calls++;
+      if (scenario === "hold then cooldown" && calls === 1) throw new MetainfoHold(60_000);
+      if (scenario === "hold then cooldown" && calls === 2 || calls === 1 && scenario === "cooldown") throw new MetainfoHttpError(429, 60_000);
       return f.metainfo;
     };
     const { jobId } = queueCrossSeed(f.repo, f.command);
@@ -122,7 +125,12 @@ test.each(["lost acknowledgement", "changed client", "cooldown", "revoked"])("is
     const tick = () => operationDispatcher({ ...f.ctx, repo: new BooksRepo(f.db) })();
     const expire = () => f.db.query("UPDATE operations SET due_ms=0 WHERE id=?").run(id);
     expect(await tick()).toBe(true);
-    if (scenario === "cooldown") {
+    if (scenario === "hold then cooldown") {
+      expect(f.repo.operations.get(id)).toMatchObject({ stage: "cooldown", failures: 0, lease: null });
+      expire();
+      await tick();
+    }
+    if (scenario.endsWith("cooldown")) {
       expect(f.repo.operations.get(id)?.stage).toBe("cooldown");
       expect(await tick()).toBe(false);
       expire();

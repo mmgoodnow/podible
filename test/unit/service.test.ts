@@ -198,7 +198,7 @@ describe("snatch transport", () => {
     const f = await fixture();
     try {
       const url = "https://fixture.invalid/cached.mp3";
-      f.repo.putTorrentCache({
+      f.repo.registrationCache.put({
         key: torrentCacheKeyFor({ provider: "fixture", providerGuid: "cached", url }),
         provider: "fixture", providerGuid: "cached", url, torrentBytes: makeTorrentBytes("cached.mp3"),
       });
@@ -273,7 +273,7 @@ describe("snatch transport", () => {
     const f = await fixture();
     try {
       const url = "https://fixture.invalid/inspected";
-      f.repo.putTorrentCache({ key: torrentCacheKeyFor({ provider: "fixture", providerGuid: "inspected", url }),
+      f.repo.registrationCache.put({ key: torrentCacheKeyFor({ provider: "fixture", providerGuid: "inspected", url }),
         provider: "fixture", providerGuid: "inspected", url,
         infoHash: infoHashFromTorrentBytes(makeTorrentBytes("stale.mp3")), torrentBytes: makeTorrentBytes("stale.mp3"),
       });
