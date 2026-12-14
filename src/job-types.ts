@@ -81,8 +81,12 @@ export const operationStarts = {
   movie_feed_match: { stage: "match" },
   book_feed_match: { stage: "match" },
   torrent_reuse_feed: { stage: "match" },
+  retention_cleanup: { stage: "maintain", exclusive: true },
+  tv_retention_cleanup: { stage: "maintain", exclusive: true },
+  tv_retention_pressure: { stage: "maintain", exclusive: true },
+  torrent_stewardship_collect: { stage: "maintain", exclusive: true },
   metadata_hydration: { stage: "hydrate" },
-} as const satisfies Partial<Record<JobName, { stage: string; exclusive?: boolean }>>;
+} as const satisfies Record<JobName, { stage: string; exclusive?: boolean }>;
 export type OperationJob = keyof typeof operationStarts;
 export function isOperationJob(kind: string): kind is OperationJob {
   return Object.hasOwn(operationStarts, kind);

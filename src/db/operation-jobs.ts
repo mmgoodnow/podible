@@ -67,6 +67,8 @@ export function operationJobs(db: Database, ops: OperationStore) {
       } else {
         if (job.run_id !== id || ops.get(id)?.kind !== kind) throw new Error("Invalid job owner");
         if (command === "cancel") {
+          if (operationStarts[kind].stage === "maintain")
+            throw new Error("Maintenance must reconcile its effects before stopping");
           if (!ops.cancel(id)) throw new Error("Operation not cancellable");
           return;
         }

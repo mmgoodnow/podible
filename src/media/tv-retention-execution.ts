@@ -1,3 +1,5 @@
+import { ownsMaintenance, retentionProof, retentionDisk } from "../worker/maintenance-operation";
+import { assertWorkerActive } from "../worker/context";
 import { constants, promises as fs, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync, readlinkSync as readFileLink, openSync, fsyncSync, closeSync } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
@@ -82,7 +84,7 @@ function retireView(plan: TvRetentionPlan, root: string, fence: (action: () => v
 
 /** Parent dispatches this job under the same global '*' resource lane as movie retention. */
 export async function runTvRetentionCleanup(ctx: WorkerContext, job: JobRow, adapters: TvRetentionAdapters = {}): Promise<"done"> {
-  if (!ctx.execution) throw new Error("TV retention requires durable execution");
+  if (!ownsMaintenance(ctx)) throw new Error("TV retention requires durable execution");
   const repository = adapters.repository ?? (ctx.repo as WorkerContext["repo"] & { tvRetention?: TvRetentionRepo }).tvRetention;
   if (!repository?.available()) throw new Error("TV retention repository is not integrated");
   const { evictionId } = z.object({ evictionId: z.string().uuid() }).strict().parse(JSON.parse(job.payload_json ?? "{}"));
@@ -92,7 +94,7 @@ export async function runTvRetentionCleanup(ctx: WorkerContext, job: JobRow, ada
   if (!root) throw new Error("TV storage configuration missing");
   const contentRoot = path.join(root, "objects");
   const verifyMount = () => {
-    ctx.execution!.assertActive();
+    assertWorkerActive(ctx);
     if (hash(ctx.repo.readSettings()) !== plan.settingsHash) throw new Error("TV retention configuration changed");
     const mount = observeRecoveryMount(ctx.repo, root, "tv");
     if (mount.state !== "verified" || mount.contentId !== plan.contentId || String(lstatSync(contentRoot, { bigint: true }).dev) !== plan.device)
@@ -116,9 +118,9 @@ export async function runTvRetentionCleanup(ctx: WorkerContext, job: JobRow, ada
     if (entries.length && ["present", "missing"].includes(view.state)) repairRecoveryView(mount, entries, view);
   };
   if (eviction.finishedAt) { verifyMount(); if ((eviction.result as { outcome?: string })?.outcome === "superseded") restoreViews(); return "done"; }
-  const before = await durableStep(ctx, `tv-retention:${plan.id}:disk-before`, async () => { verifyMount(); return observeRetentionDisk(root); });
+  const before = await retentionDisk(ctx, `tv-retention:${plan.id}:disk-before`, async () => { verifyMount(); return observeRetentionDisk(root); });
   for (const file of plan.files) {
-    const proof = await durableStep(ctx, `tv-retention:${plan.id}:proof:${file.id}`, async () => {
+    const proof = await retentionProof(ctx, `tv-retention:${plan.id}:proof:${file.id}`, async () => {
       verifyMount(); if (!superseded()) repository.assert(plan.id);
       const source = await inspectRetentionFile(contentRoot, file);
       if (!source || !matchesRetentionFile(source.stat, file)) throw new Error("TV object changed before durable proof");

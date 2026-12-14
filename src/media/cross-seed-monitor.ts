@@ -1,3 +1,5 @@
+import { ownsMaintenance } from "../worker/maintenance-operation";
+import { assertWorkerActive } from "../worker/context";
 import path from "node:path";
 import { constants, promises as fs } from "node:fs";
 import { z } from "zod";
@@ -73,7 +75,8 @@ export async function readTvCrossSeedLayoutCoverage(managedRoot: string, clientI
 }
 
 export async function reconcileTvCrossSeedCoverage(ctx: WorkerContext) {
-  const active = () => ctx.execution!.assertActive();
+  if (!ownsMaintenance(ctx)) throw new Error("Coverage repair requires durable execution");
+  const active = () => assertWorkerActive(ctx);
   const cursor = ctx.repo.getJsonState<string>(coverageCursorKey) ?? "";
   const limit = 10, candidates = ctx.repo.crossSeed.tvLayoutCoverageCandidates(cursor, limit);
   for (const candidate of candidates) {
@@ -143,13 +146,13 @@ export async function validateSeedLayout(ctx: WorkerContext, registration: Optim
 
 /** Scheduled stewardship invokes this after completed acquisition jobs have left execution. */
 export async function processOptimisticCrossSeeds(ctx: WorkerContext, adapters: CrossSeedMonitorAdapters = {}): Promise<void> {
-  if (!ctx.execution) throw new Error("Optimistic monitoring requires durable execution");
+  if (!ownsMaintenance(ctx)) throw new Error("Optimistic monitoring requires durable execution");
   const cursor = ctx.repo.getJsonState<string>(cursorKey) ?? "";
   const batch = await durableStep(ctx, "optimistic-monitor:batch", () => ctx.repo.crossSeed.optimisticRegistrations(25, cursor));
   for (const registration of batch) {
     await durableStep(ctx, `optimistic-monitor:${registration.operationId}`, () => withTorrentRegistration(ctx.repo,
       { clientId: registration.ref.clientId, infoHash: registration.ref.nativeId }, async () => {
-        const active = () => ctx.execution!.assertActive();
+        const active = () => assertWorkerActive(ctx);
         active();
         const current = ctx.repo.crossSeed.optimisticRegistration(registration.operationId);
         const receipt = ctx.repo.crossSeed.receipt(registration.operationId);
@@ -169,6 +172,6 @@ export async function processOptimisticCrossSeeds(ctx: WorkerContext, adapters: 
       }));
   }
   await durableStep(ctx, "optimistic-monitor:cursor", () => {
-    ctx.execution!.assertActive(); ctx.repo.setJsonState(cursorKey, batch.length === 25 ? batch.at(-1)!.operationId : "");
+    assertWorkerActive(ctx); ctx.repo.setJsonState(cursorKey, batch.length === 25 ? batch.at(-1)!.operationId : "");
   });
 }

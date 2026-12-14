@@ -4,7 +4,8 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { prepareVideoStorage } from "../../src/media/video-storage";
@@ -28,10 +29,12 @@ const catalog = { key: "tvdb:700", tvdbId: 700, tmdbId: 1700, title: "Whole Seas
 const jobWaitMs = 20_000;
 const integrationTimeoutMs = jobWaitMs + 10_000;
 
-async function fixture(options: { identicalMembers?: boolean } = {}) {
+async function fixture(options: { native?: boolean; identicalMembers?: boolean } = {}) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-retention-")));
   const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
+  if (options.native) finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
+  if (options.native) repo.useOperationJobs();
   settings.tv.managedRoot = path.join(root, "tv"); settings.tv.plexViewPath = "/server/tv"; settings.tv.plexSectionId = "3";
   settings.movies.plexUrl = "http://plex.fixture.invalid"; settings.movies.plexToken = "private-plex-token"; repo.updateSettings(settings);
   const roots = tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath); await prepareVideoStorage(repo, roots.contentRoot);
@@ -39,7 +42,7 @@ async function fixture(options: { identicalMembers?: boolean } = {}) {
   const request = repo.tv.request(user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.slice(0, 3).map((episode) => episode.key));
   const key = { namespace: "tv-target", id: String(request.targetId) };
   repo.retention.request(key, { expectedRevision: 0, reason: "Explicit complete season request" });
-  const acquisition = repo.tv.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "metadata_hydration", status: "succeeded" }).id, request.requestId).acquisition;
+  const acquisition = repo.tv.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "metadata_hydration", ...(options.native ? {} : {status: "succeeded" as const}) }).id, request.requestId).acquisition;
   const seedDir = path.join(settings.tv.managedRoot, "downloads", "season-pack"); await fs.mkdir(seedDir, { recursive: true });
   const files: { id: string; relativePath: string; sizeBytes: number; probe: Record<string, unknown>; episodeIds: number[];
     canonical: string; seed: string; name: string; bytes: Buffer<ArrayBuffer> }[] = [];
@@ -305,3 +308,30 @@ test("TV retention router is administrator-only, strict and bounded; preview met
     await expect(executeMethod(router.routes.audit, ctx, { ...f.scope, ...extra })).rejects.toMatchObject({ code: -32602 });
   await expect(executeMethod(router.routes.preview, ctx, { seasons: Array.from({ length: 4 }, (_, i) => ({ ...f.scope, seasonNumber: i })) })).rejects.toMatchObject({ code: -32602 });
 });
+
+for (const checkpoint of ["file-staged", "file-unlinked"]) {
+  test(`application season cleanup resumes after ${checkpoint} without touching seed copies`, async () => {
+    await using f = await fixture({ native: true });
+    const files = f.files;
+    for (const job of f.repo.listJobsByType("metadata_hydration")) f.repo.markJobCancelled(job.id);
+    const queued = await f.queue();
+    const id = queued.jobId!;
+    f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(id);
+    const tick = (repo: BooksRepo) => operationDispatcher({ repo, getSettings: () => repo.getSettings(),
+      tvRetentionAdapters: f.adapters })();
+    f.adapters.afterCheckpoint = async name => { if (name === checkpoint) throw new Error("interrupted"); };
+    await expect(tick(f.repo)).rejects.toThrow("interrupted");
+    expect(f.repo.getJob(id)?.status).toBe("failed");
+    const repo = new BooksRepo(f.db);
+    repo.useOperationJobs();
+    delete f.adapters.afterCheckpoint;
+    repo.retryJob(id);
+    expect(() => repo.markJobCancelled(id)).toThrow("Maintenance");
+    await tick(repo);
+    expect(repo.getJob(id)?.status).toBe("succeeded");
+    for (const file of files) {
+      expect(await Bun.file(file.canonical).exists()).toBe(false);
+      expect(await fs.readFile(file.seed)).toEqual(file.bytes);
+    }
+  });
+}

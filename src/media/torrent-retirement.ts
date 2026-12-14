@@ -1,3 +1,5 @@
+import { ownsMaintenance } from "../worker/maintenance-operation";
+import { assertWorkerActive } from "../worker/context";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import type { JobRow } from "../app-types";
@@ -88,8 +90,8 @@ export class TorrentRetirement {
   /** The concrete default may remove only under owned durable execution and the participating global writer fence. */
   async execute(ctx: WorkerContext, job: JobRow, raw: RetirementLocator & { operationId: string; packNomination?: PackRetirementLocator }) {
     const input = locatorSchema.parse(raw);
-    if (!ctx.execution || ctx.repo !== this.repo || !ctx.activeLocks?.has("*")) throw new Error("Record retirement requires owned durable execution in the global maintenance lane");
-    const active = () => ctx.execution!.assertActive(); active();
+    if (!ownsMaintenance(ctx) || ctx.repo !== this.repo || !ctx.activeLocks?.has("*")) throw new Error("Record retirement requires owned durable execution in the global maintenance lane");
+    const active = () => assertWorkerActive(ctx); active();
     let intent = this.intent(input.operationId);
     const packNomination = input.packNomination;
     if (intent && (intent.clientId !== input.clientId || intent.infoHash !== input.infoHash || intent.source !== input.source ||
@@ -213,7 +215,7 @@ export class TorrentRetirement {
           phase: "planned", createdAt: new Date(now()).toISOString(), updatedAt: new Date(now()).toISOString(),
           daemonSessionDigest: snapshot.sessionDigest, daemonIdentityDigest: snapshot.identityDigest, daemonRecordId: row.id,
           proofDigest: retirementDigest([evidence, snapshot, fresh, packProof]), consumerRevision: retirementDigest(fresh.revision), configurationDigest: fresh.configurationDigest,
-          fenceId: claim.id, fenceGeneration: claim.generation, jobId: job.id, executionKey: ctx.execution!.key,
+          fenceId: claim.id, fenceGeneration: claim.generation, jobId: job.id, executionKey: ctx.execution?.key ?? ctx.maintenance!.key,
           ...(packProof && { packProof }),
           reason: packProof ? "Exact single episode displaced by a verified selected season pack; files must not be deleted."
             : "Durable orphan-only record retirement intent; files must not be deleted." });

@@ -49,7 +49,7 @@ test("dispatch honors exclusive view repairs, rejects unsupported jobs and stops
   const { ctx, repo } = setup(db);
   let stopping = false;
   const tick = operationDispatcher({ ...ctx, shouldStop: () => stopping });
-  expect(() => repo.createJob({ type: "retention_cleanup" })).toThrow("Unsupported");
+  expect(() => repo.createJob({ type: "unknown" as never })).toThrow("Unsupported");
   expect(repo.listExecutionJobs()).toEqual([]);
   const movie = repo.createJob({ type: "movie_reconcile" });
   const tv = repo.createJob({ type: "tv_reconcile" });
@@ -68,4 +68,15 @@ test("dispatch honors exclusive view repairs, rejects unsupported jobs and stops
   }
   expect(repo.listJobCommands()).toEqual([]);
   expect(await tick()).toBe(false);
+});
+
+test("pressure and stewardship finish on an isolated worker with no configured client", async () => {
+  using db = new Database(":memory:");
+  const { repo, ctx } = setup(db);
+  const tick = operationDispatcher({ ...ctx, onLog() {}, stewardshipAdapters: { connection: null, retirement: { daemon: null } } });
+  for (const type of ["tv_retention_pressure", "torrent_stewardship_collect"] as const) {
+    const job = repo.createJob({ type, payload: {} });
+    expect(await tick()).toBe(true);
+    expect(repo.getJob(job.id)?.status).toBe("succeeded");
+  }
 });

@@ -31,6 +31,7 @@ export type WorkerContext = {
   indexerFeedSources?: () => Promise<import("../media/prowlarr").DiscoveredIndexer[]>;
   indexerFeedGateway?: Pick<import("../media/indexer-gateway").IndexerGateway, "page">;
   /** In-process resource lanes; sibling steps share execution ownership. */
+  maintenance?: ReturnType<typeof import("./maintenance-operation").maintenanceReceipts>;
   activeLocks?: Set<string>;
   feedDecisions?: import("./feed-matching").FeedDecisions;
   assertOperationActive?: () => void;

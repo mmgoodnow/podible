@@ -1,3 +1,5 @@
+import { maintenanceReceipts } from "./maintenance-operation";
+import { jobLockKeys } from "./locks";
 import { operationStarts, type OperationJob } from "../job-types";
 import type { Claim } from "../db/operations";
 import type { WorkerContext } from "./context";
@@ -54,6 +56,16 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
       }
     });
   }
+  function maintain(kind: OperationJob): Handler {
+    return claim => runJobOperation(ctx.repo, claim, kind + "-failed", async (repo, job, active) => {
+      const activeLocks = new Set(jobLockKeys(repo, job));
+      if (claim.stage !== "maintain" || claim.kind !== kind || !activeLocks.has("*"))
+        throw new Error("Maintenance requires exclusive admission");
+      const maintenance = maintenanceReceipts(repo.operations, claim, active);
+      await workload[kind]({ ...ctx, repo, activeLocks, maintenance, assertOperationActive: active }, job);
+      return { to: "done" };
+    });
+  }
   const handlers: Record<OperationJob, Handler> = {
     movie_acquire: claim => advanceMovie(ctx, claim, ctx.movieServices),
     tv_acquire: claim => advanceTv(ctx, claim, ctx.tvServices, options.afterBatch),
@@ -84,6 +96,10 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
     movie_feed_match: run("movie_feed_match"),
     book_feed_match: run("book_feed_match"),
     torrent_reuse_feed: run("torrent_reuse_feed"),
+    retention_cleanup: maintain("retention_cleanup"),
+    tv_retention_cleanup: maintain("tv_retention_cleanup"),
+    tv_retention_pressure: maintain("tv_retention_pressure"),
+    torrent_stewardship_collect: maintain("torrent_stewardship_collect"),
     metadata_hydration: run("metadata_hydration"),
   };
   const kinds = Object.keys(handlers) as OperationJob[];

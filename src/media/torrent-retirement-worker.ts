@@ -1,3 +1,5 @@
+import { ownsMaintenance } from "../worker/maintenance-operation";
+import { assertWorkerActive } from "../worker/context";
 import { randomUUID } from "node:crypto";
 import type { JobRow } from "../app-types";
 import { durableStep, workerLog, type WorkerContext } from "../worker/context";
@@ -10,8 +12,8 @@ import { nextPackRetirementCandidate } from "../tv/pack-retirement-discovery";
 /** Bounded discovery and reconciliation; all claims occur within globally locked durable steps. */
 export async function processTorrentRetirements(ctx: WorkerContext, job: JobRow,
   batch: { source: "books" | "screen"; offset: number }, adapters: TorrentRetirementAdapters = {}): Promise<void> {
-  if (!ctx.execution || adapters.daemon === null) return;
-  ctx.execution.assertActive();
+  if (!ownsMaintenance(ctx) || adapters.daemon === null) return;
+  assertWorkerActive(ctx);
   const fence = adapters.fence ?? createOrphanRetirementFence(ctx.repo, { globalMaintenanceHeld: () => ctx.activeLocks?.has("*") === true,
     readIdentityDigest: adapters.readIdentityDigest });
   let daemon;
@@ -24,7 +26,7 @@ export async function processTorrentRetirements(ctx: WorkerContext, job: JobRow,
         ...(pending.packNomination && { packNomination: pending.packNomination }),
       }));
     } catch {
-      ctx.execution.assertActive();
+      assertWorkerActive(ctx);
       workerLog(ctx, `[stewardship] Retirement ${pending.operationId} could not be reconciled; its admission fence remains closed.`);
     }
   }
@@ -32,12 +34,14 @@ export async function processTorrentRetirements(ctx: WorkerContext, job: JobRow,
     const pending = service.pending();
     if (pending.length >= 5 || pending.filter(intent => intent.packNomination).length >= 2) return null;
     const candidate = nextPackRetirementCandidate(ctx.repo, daemon.clientId);
-    return candidate ? { ...candidate, operationId: randomUUID() } : null;
+    if (!candidate) return null;
+    const operationId = ctx.maintenance ? ctx.maintenance.reserve("pack:" + candidate.infoHash, 2) : randomUUID();
+    return operationId ? { ...candidate, operationId } : null;
   });
   if (pack) {
     try { await durableStep(ctx, `retirement:pack-execute:${pack.operationId}`, () => service.execute(ctx, job, pack)); }
     catch {
-      ctx.execution.assertActive();
+      assertWorkerActive(ctx);
       workerLog(ctx, `[stewardship] Pack retirement ${pack.operationId} was deferred; no broader removal will be attempted.`);
     }
   }
@@ -51,7 +55,9 @@ export async function processTorrentRetirements(ctx: WorkerContext, job: JobRow,
   for (const binding of current.bindings) {
     if (attempts >= 2 || service.pending().length >= 5) break;
     if (!eligible.has(binding.key)) continue;
-    const operationId = await durableStep(ctx, `retirement:operation:${binding.key}`, randomUUID);
+    const operationId = await durableStep(ctx, `retirement:operation:${binding.key}`, () =>
+      ctx.maintenance ? ctx.maintenance.reserve("binding:" + binding.key, 2) : randomUUID());
+    if (!operationId) break;
     await durableStep(ctx, `retirement:execute:${binding.key}`, () => service.execute(ctx, job, {
       operationId, source: batch.source, clientId: binding.clientId, infoHash: binding.hash,
     }));

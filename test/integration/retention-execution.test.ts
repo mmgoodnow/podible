@@ -4,7 +4,8 @@ import { promises as fs } from "node:fs";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { reconcileMovieView } from "../../src/movies/publication";
@@ -23,13 +24,15 @@ const clientId = "transmission:11111111-1111-4111-8111-111111111111";
 const facts = { identityVerified: true, cut: "theatrical", source: "web" as const, width: 1920, height: 1080,
   videoCodec: "h264", dynamicRange: "sdr" as const, audioLanguages: ["en"], proper: false };
 
-async function fixture() {
+async function fixture(native = false) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "retention-execution-")));
   const databasePath = path.join(root, "app.sqlite");
   let db = new Database(databasePath);
   runMigrations(db);
   if (!db.query("SELECT 1 FROM sqlite_master WHERE name='retention_evictions'").get()) db.exec(RETENTION_EXECUTION_SCHEMA_SQL);
+  if (native) finalizeJobJournalMigration(db);
   let repo = new BooksRepo(db);
+  if (native) repo.useOperationJobs();
   const settings = repo.getSettings();
   settings.movies.managedRoot = path.join(root, "movies");
   settings.movies.plexViewPath = "/fixture/movies";
@@ -78,7 +81,7 @@ async function fixture() {
     const versionId = repo.movies.recordVersion(acquisition.id, facts,
       files.map((file) => ({ id: file.fileId, relativePath: file.relativePath, sizeBytes: 5000, probe: {} })));
     repo.movies.selectVersion(requested.targetId, versionId, 0); repo.movies.finishAcquisition(acquisition.id);
-    db.query("UPDATE jobs SET status='succeeded' WHERE id=?").run(acquisition.job_id);
+    if (!native) db.query("UPDATE jobs SET status='succeeded' WHERE id=?").run(acquisition.job_id);
     const key = { namespace: "movie-target", id: String(requested.targetId) };
     const old = new Date(Date.now() - 90 * 86_400_000).toISOString();
     db.query("UPDATE retention_events SET created_at=? WHERE namespace=? AND resource_id=?").run(old, key.namespace, key.id);
@@ -460,3 +463,32 @@ test("playback starting during final seed hashing is re-observed before unlink",
     expect((await fs.stat(movie.seed)).size).toBe(5000);
   } finally { hashing.mockRestore(); }
 });
+
+for (const checkpoint of ["file-staged", "file-unlinked"]) {
+  test(`application movie cleanup resumes after ${checkpoint} without touching seed copies`, async () => {
+    await using f = await fixture(true);
+    const movie = await f.add(1);
+    const files = [{ ...movie, bytes: await fs.readFile(movie.seed) }];
+    for (const job of f.repo.listJobsByType("metadata_hydration")) f.repo.markJobCancelled(job.id);
+    const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Restart test" }, f.adapters);
+    const id = queued.jobId!;
+    f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(id);
+    const tick = (repo: BooksRepo) => operationDispatcher({ repo, getSettings: () => repo.getSettings(),
+      retentionAdapters: f.adapters })();
+    f.adapters.afterCheckpoint = async name => { if (name === checkpoint) throw new Error("interrupted"); };
+    await expect(tick(f.repo)).rejects.toThrow("interrupted");
+    expect(f.repo.getJob(id)?.status).toBe("failed");
+    await f.reopen();
+    const repo = f.repo;
+    repo.useOperationJobs();
+    delete f.adapters.afterCheckpoint;
+    repo.retryJob(id);
+    expect(() => repo.markJobCancelled(id)).toThrow("Maintenance");
+    await tick(repo);
+    expect(repo.getJob(id)?.status).toBe("succeeded");
+    for (const file of files) {
+      expect(await Bun.file(file.canonical).exists()).toBe(false);
+      expect(await fs.readFile(file.seed)).toEqual(file.bytes);
+    }
+  });
+}

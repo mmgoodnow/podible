@@ -1,3 +1,5 @@
+import { ownsMaintenance, retentionProof, retentionDisk } from "../worker/maintenance-operation";
+import { assertWorkerActive } from "../worker/context";
 import { constants, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync } from "node:fs";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -57,7 +59,7 @@ const stagedPath = (eviction: RetentionEviction, file: RetentionEviction["plan"]
   `.podible-retention/${eviction.id}-${file.id}${path.extname(file.relativePath)}`;
 
 async function verifyMount(ctx: WorkerContext, eviction: RetentionEviction, root: string) {
-  ctx.execution!.assertActive();
+  assertWorkerActive(ctx);
   await assertVideoStorage(ctx.repo, root);
   if (JSON.parse(await fs.readFile(path.join(root, ".podible-content.json"), "utf8")).id !== eviction.plan.contentId ||
       String((await fs.lstat(root, { bigint: true })).dev) !== eviction.plan.device) throw new Error("Retention mount changed");
@@ -67,7 +69,7 @@ async function restoreSupersededDemand(ctx: WorkerContext, eviction: RetentionEv
   const key = { namespace: "movie-target", id: String(eviction.plan.targetId) }, demand = ctx.repo.retention.get(key);
   if (demand?.desiredPresence !== "present" || demand.revision <= eviction.plan.intentRevision) return null;
   const active = () => {
-    ctx.execution!.assertActive();
+    assertWorkerActive(ctx);
     const current = ctx.repo.retention.get(key);
     if (current?.desiredPresence !== "present" || current.revision !== demand.revision) throw new Error("Recovery demand changed");
   };
@@ -113,28 +115,28 @@ async function restoreSupersededDemand(ctx: WorkerContext, eviction: RetentionEv
   const result = ctx.repo.retention.supersedeEviction(eviction.id, { verifiedPresentObjectIds, verifiedAbsentObjectIds });
   await adapters.afterCheckpoint?.("demand-superseded");
   await reconcileMovieView(ctx.repo.movies, { contentRoot: root, viewRoot: path.join(path.dirname(root), "views", "plex", "movies"),
-    serverViewRoot: retentionConfiguration(ctx.repo).movies.plexViewPath }, () => ctx.execution!.assertActive());
+    serverViewRoot: retentionConfiguration(ctx.repo).movies.plexViewPath }, () => assertWorkerActive(ctx));
   return result;
 }
 
 async function executeEvictionEffects(ctx: WorkerContext, input: RetentionEviction, adapters: RetentionAdapters, before: RetentionDisk, proofs: Proofs) {
   const raw = ctx.repo.retention.eviction(input.id);
   if (!raw) throw new Error("Unknown eviction plan");
-  if (!ctx.execution) throw new Error("Retention deletion requires durable execution");
+  if (!ownsMaintenance(ctx)) throw new Error("Retention deletion requires durable execution");
   const { plan } = raw, repo = ctx.repo, configuration = retentionConfiguration(repo);
   const root = path.join(configuration.movies.managedRoot, "objects");
   const roots = { contentRoot: root, viewRoot: path.join(configuration.movies.managedRoot, "views", "plex", "movies"), serverViewRoot: configuration.movies.plexViewPath };
   if (raw.finishedAt) {
     await verifyMount(ctx, raw, root);
-    await reconcileMovieView(repo.movies, roots, () => ctx.execution!.assertActive());
+    await reconcileMovieView(repo.movies, roots, () => assertWorkerActive(ctx));
     return raw;
   }
-  const active = () => { ctx.execution!.assertActive(); repo.retention.assertEviction(raw.id); };
+  const active = () => { assertWorkerActive(ctx); repo.retention.assertEviction(raw.id); };
   const mount = async () => {
     active(); await verifyMount(ctx, raw, root);
   };
   const fenced = (effect: () => void) => repo.retention.withEvictionFence(raw.id, () => {
-    ctx.execution!.assertActive();
+    assertWorkerActive(ctx);
     const marker = path.join(root, ".podible-content.json"), stat = lstatSync(root, { bigint: true });
     if (!stat.isDirectory() || realpathSync(root) !== root || String(stat.dev) !== plan.device ||
         realpathSync(marker) !== marker || JSON.parse(readFileSync(marker, "utf8")).id !== plan.contentId)
@@ -230,10 +232,10 @@ async function executeEvictionEffects(ctx: WorkerContext, input: RetentionEvicti
 }
 
 async function executeEviction(ctx: WorkerContext, eviction: RetentionEviction, adapters: RetentionAdapters) {
-  if (!ctx.execution) throw new Error("Retention deletion requires durable execution");
+  if (!ownsMaintenance(ctx)) throw new Error("Retention deletion requires durable execution");
   const configuration = retentionConfiguration(ctx.repo), root = path.join(configuration.movies.managedRoot, "objects");
   const proofIntent = () => {
-    ctx.execution!.assertActive();
+    assertWorkerActive(ctx);
     const current = ctx.repo.retention.get({ namespace: "movie-target", id: String(eviction.plan.targetId) });
     // New demand may arrive before proof capture, while every canonical name is
     // still present. Read-only proofs are needed to safely restore that selection.
@@ -242,13 +244,13 @@ async function executeEviction(ctx: WorkerContext, eviction: RetentionEviction, 
   };
   // Reflow does not allow nested step.run calls. Capture every original byte proof
   // before entering the single, globally locked destructive/recovery step.
-  const before = await durableStep(ctx, `retention:${eviction.id}:disk-before`, async () => {
+  const before = await retentionDisk(ctx, `retention:${eviction.id}:disk-before`, async () => {
     proofIntent(); await verifyMount(ctx, eviction, root);
     return (adapters.observeDisk ?? observeRetentionDisk)(configuration.movies.managedRoot);
   });
   const proofs: Proofs = new Map();
   for (const file of eviction.plan.files) {
-    const proof = await durableStep(ctx, `retention:${eviction.id}:proof:${file.id}`, async () => {
+    const proof = await retentionProof(ctx, `retention:${eviction.id}:proof:${file.id}`, async () => {
       proofIntent(); await verifyMount(ctx, eviction, root);
       const source = await inspectRetentionFile(root, file);
       if (!source || !matchesRetentionFile(source.stat, file)) throw new Error("Canonical retention identity changed before proof");
@@ -269,7 +271,7 @@ async function executeEviction(ctx: WorkerContext, eviction: RetentionEviction, 
 }
 
 export async function runRetentionCleanup(ctx: WorkerContext, job: JobRow, adapters: RetentionAdapters = {}): Promise<"done"> {
-  if (!ctx.execution) throw new Error("Retention cleanup requires durable execution");
+  if (!ownsMaintenance(ctx)) throw new Error("Retention cleanup requires durable execution");
   const payload = z.object({ evictionId: z.string().uuid().optional() }).strict().parse(JSON.parse(job.payload_json ?? "{}"));
   if (payload.evictionId) {
     const eviction = ctx.repo.retention.eviction(payload.evictionId);
@@ -279,7 +281,7 @@ export async function runRetentionCleanup(ctx: WorkerContext, job: JobRow, adapt
   const existing = ctx.repo.retention.evictions(job.id);
   for (const eviction of existing) await executeEviction(ctx, eviction, adapters);
   for (let iteration = existing.length; iteration < RETENTION_MAX_TARGETS; iteration++) {
-    ctx.execution?.assertActive();
+    assertWorkerActive(ctx);
     const cursor = ctx.repo.getJsonState<number>("retention-pressure-cursor") ?? 0;
     const preview = await previewRetention(ctx.repo, adapters, { afterTargetId: cursor });
     if (preview.pressure !== true) return "done";
@@ -290,7 +292,7 @@ export async function runRetentionCleanup(ctx: WorkerContext, job: JobRow, adapt
       const plan = await prepareMovieEviction(ctx.repo, { targetId: candidate.targetId, expectedRevision: candidate.expectedRevision!,
         reason: "Automatic disk pressure: oldest low-watch eligible owned movie", mode: "pressure" },
       { ...adapters, watchHistory: adapters.watchHistory ?? freshWatch });
-      ctx.execution?.assertActive();
+      assertWorkerActive(ctx);
       return ctx.repo.retention.queueEviction(plan, () => job.id);
     });
     await adapters.afterCheckpoint?.("intent-committed");

@@ -1,3 +1,5 @@
+import { ownsMaintenance } from "../worker/maintenance-operation";
+import { assertWorkerActive } from "../worker/context";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
@@ -14,9 +16,9 @@ const payloadSchema = z.object({ operationId: z.string().uuid().optional() }).st
 /** Parent registers torrent_stewardship_collect and owns the execution lifecycle. */
 export async function processStewardshipCollection(ctx: WorkerContext, job: JobRow,
   adapters: StewardshipAdapters & { optimistic?: CrossSeedMonitorAdapters } = {}): Promise<"done"> {
-  if (!ctx.execution) throw new Error("Torrent stewardship collection requires durable execution");
+  if (!ownsMaintenance(ctx)) throw new Error("Torrent stewardship collection requires durable execution");
   const payload = payloadSchema.parse(JSON.parse(job.payload_json ?? "{}"));
-  const active = () => { ctx.execution!.assertActive(); adapters.assertActive?.(); };
+  const active = () => { assertWorkerActive(ctx); adapters.assertActive?.(); };
   active();
   if (ctx.repo.trackerAnnounces.pendingProvider()) {
     await durableStep(ctx, "stewardship:rotate-announces", async () => {
@@ -40,7 +42,7 @@ export async function processStewardshipCollection(ctx: WorkerContext, job: JobR
       }
     });
   }
-  const operationId = await durableStep(ctx, "stewardship:operation", () => payload.operationId ?? randomUUID());
+  const operationId = await durableStep(ctx, "stewardship:operation", () => payload.operationId ?? ctx.maintenance?.id("collect") ?? randomUUID());
   active();
   const result = await durableStep(ctx, "stewardship:collect", () =>
     new TorrentStewardship(ctx.repo, { ...adapters, assertActive: active }).collect({ operationId }));
