@@ -12,7 +12,7 @@ Make the shared media engine responsible for shared behavior. Keep one self-host
 | P1 | Three private packages, ownership map, typed chapter, metadata and operation stores | Split remaining repository responsibilities and delete legacy readers after cutover. |
 | P2 | All 31 job routes and a marker-gated worker on private databases | Verify remaining effect boundaries, convert live work and remove Reflow. |
 | P3 | Shared acquisition order, recovery constraints, selected-copy dispatch and video provider handling | Reconcile search and feed evidence, finish release retrieval and consolidate retirement rules. |
-| P4 | Engine, policy and video package boundaries; common video file inspection | Extract the rest of the large workflow decisions, narrow service interfaces and break remaining app cycles. |
+| P4 | Engine, policy and video package boundaries; common video file inspection | Extract the rest of the large workflow decisions, narrow service interfaces and reduce type-level coupling. |
 | P5 | Scoped Activity retry, safe diagnoses and bounded routine sync history | Show the same decision and status in every view, including remaining Reflow workflows. |
 | P6 | Cyprus baseline, migration and restore rehearsal, sleeping job conversion check | Drain live work, freeze and verify the final pair, cut over and soak. |
 
@@ -28,13 +28,14 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 | 10, 31-32 | Cross-seed Activity | Both workers distinguish filesystem checks from metadata failures. Only typed HTTP codes become status details. A reopened worker clears the diagnosis on retry (cross-seed.test.ts). |
 | 15, 28, 35 | Job registry | job-types.ts now declares execution mode, starting stage, resource, concurrency, retry and presentation together in dispatch order. The dispatcher derives routes for ordinary and maintenance jobs. Type checking requires a continuation for each multi-stage job. |
 | 8-9, 17 | Journal ownership | JobLinks owns the typed command outbox and journal ownership writes. A converted repository and an old handle opened before conversion both reject journal ownership, even before a restart (operation-dispatcher.test.ts). |
+| 16, 29, 31 | Dispatch parity | Both workers record model usage, including calls that finish after cancellation. Book selection and transfer receive different dependencies. A requested recovery notification runs only after the final failure is committed and honors dry run. Both regressions reproduced before the fix (operation-dispatcher.test.ts). |
 | 34 | Architecture map | Follow a movie upgrade through the request, claim, transfer, publication, retry and retirement boundaries in [the map](architecture-map.md). |
 | 33 | Native sync history | Keep 30 days of successful, automatic TV and movie request and shadow syncs. Expire at most 20 per transaction. Preserve migrated history, manual jobs, requests, payloads, later generations and failures. sync-history.test.ts covers bounded deletion and rollback on a domain reference. |
 | 1 | Fixed locally | Book import succeeds through a forced reuse queue failure; retry works without replaying import (book-selected-copies.test.ts). |
 | 2-4 | Fixed locally | TV acquisition restart and URL rotation scenarios; Compose supervisor packaging test. |
 | 8, 20, 31 | Partial | Shared release schema and identity-checked inbox refresh; TV Activity and library read the same decision status. |
 | 9, 11-16, 22, 33 | First workload | Migration 70: Kysely OperationStore and independent selected-copy dispatch for books, movies and TV. See operations.test.ts for lease expiry, retry, cancellation, wake races and rollback. Prune completed/cancelled operations after 30 days; keep failures. |
-| 6, 25, 28 | Partial | Private policy and video packages. No TV-to-movie or movie-to-TV imports. workspace-boundaries.test.ts checks direction and package imports. Other app cycles remain. |
+| 6, 25, 28 | Partial | Private policy and video packages. No TV-to-movie or movie-to-TV imports. workspace-boundaries.test.ts checks direction and package imports. The runtime graph test excludes dynamic imports and types. Type-level coupling still needs work. |
 | 15, 31 | Existing worker | job-types.ts controls concurrency, resources, completion events, refresh, periodic coalescing, Activity grouping and default attempt budgets. dispatcher.ts binds handlers exhaustively. Explicit per-request retry budgets still win. |
 | 10, 19-21, 29 | Partial | One narrow providerStep, one video batch policy, explicit inbox refresh on reuse retry. Tests cover durable throttling, rotating URLs and cross-version crash recovery. |
 | 36-37 | Cyprus snapshot | [Seven-day baseline and offline results](architecture-baseline.md). Schema 70 to 71 to 70 passed; the only sleeping backfill could be claimed at its saved deadline. Not a production cutover. |

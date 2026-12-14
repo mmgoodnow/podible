@@ -1,3 +1,4 @@
+import { agentUsagePrometheus, recordAgentUsage } from "../../src/agent-usage";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
@@ -98,4 +99,43 @@ test("pressure and stewardship finish on an isolated worker with no configured c
     expect(await tick()).toBe(true);
     expect(repo.getJob(job.id)?.status).toBe("succeeded");
   }
+});
+
+test("paid calls still count after cancellation and do not leak into unrelated work", async () => {
+  using db = new Database(":memory:");
+  const { repo, ctx } = setup(db);
+  const record = () => recordAgentUsage("book-selection", "responses", "gpt-6-luna", 123, { input: 1000 });
+  const tick = operationDispatcher({ ...ctx, onLog() {
+    repo.markJobCancelled(job.id);
+    record();
+  } });
+  const job = repo.createJob({ type: "metadata_hydration" });
+  await expect(tick()).rejects.toThrow("lease");
+  record();
+  expect(repo.getJobStatus(job.id)).toBe("cancelled");
+  expect(agentUsagePrometheus(new BooksRepo(db))).toContain(
+    'podible_agent_model_calls_total{workflow="book-selection",api="responses",model="gpt-6-luna"} 1\n');
+});
+
+test("requested recovery alerts fire only after terminal failure and honor dry run", async () => {
+  using db = new Database(":memory:");
+  const { repo, ctx } = setup(db);
+  const settings = repo.getSettings();
+  settings.notifications.delivery = "dry-run";
+  settings.notifications.pushover = { lifecycleEnabled: false, enabled: true, apiToken: "test", userKey: "test" };
+  const logs: string[] = [];
+  const tick = operationDispatcher({ ...ctx, getSettings: () => settings, onLog(line) { logs.push(line); } });
+  const book = repo.createBook({ title: "Test", author: "Fixture" });
+  const job = repo.createJob({ type: "acquire", bookId: book.id, maxAttempts: 2,
+    payload: { bookId: book.id + 1, notifyOnFailure: true, media: ["audio"] } });
+  const alerts = () => logs.filter(line => line.includes("skipped reason=dry_run"));
+  await expect(tick()).rejects.toThrow("Book request changed");
+  expect(repo.getJobStatus(job.id)).toBe("queued");
+  expect(alerts()).toHaveLength(0);
+  db.exec("UPDATE operations SET due_ms=0 WHERE status='ready'");
+  await expect(tick()).rejects.toThrow("Book request changed");
+  expect(repo.getJobStatus(job.id)).toBe("failed");
+  expect(await tick()).toBe(false);
+  expect(alerts()).toHaveLength(1);
+  expect(logs.join(" ")).not.toContain("Book request changed");
 });

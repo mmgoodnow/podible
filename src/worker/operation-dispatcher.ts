@@ -1,3 +1,4 @@
+import { withAgentUsageAccounting } from "../agent-usage";
 import { ReuseStepFailure } from "../media/reuse-failure";
 import { maintenanceReceipts } from "./maintenance-operation";
 import { jobLockKeys } from "./locks";
@@ -104,7 +105,8 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
       for (const key of keys) locks.add(key);
       try {
         await withExecutionEffects({ jobId, runId: claim.id, stepName: claim.stage, signal: new AbortController().signal },
-          () => handle(claim));
+          // A model response is billable even if the job loses its lease mid-call.
+          () => withAgentUsageAccounting(ctx.repo, () => handle(claim)));
       } finally {
         for (const key of keys) locks.delete(key);
         ctx.onAcquisitionChange?.();

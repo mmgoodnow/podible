@@ -62,6 +62,12 @@ two completed chapter analyses, with 12 completed and six failed cross-seed
 jobs. Three failures returned HTTP 429 and three HTTP 500. All six preceded
 deployment of the shared proxy cooldown. They are not post-change samples.
 
+At 06:49:50 UTC the running image was still 0dd552e, before the cooldown.
+Lifetime reuse counters were 1,226 fetches, 428 failures, 96 cache hits and
+zero deferrals. Between 06:30 and 06:49 UTC, 19 TV and 19 movie request syncs
+completed; one new reuse attempt was skipped. Use a fresh counter reading at
+deployment to avoid attributing older events to the new code.
+
 ## TV source history
 
 Run `bun scripts/rehearse-tv-sources.ts APP_BACKUP EXECUTION_BACKUP` on closed backups. It writes only to a disposable app copy. Of 184 versions, 173 already carried a source. All 11 remaining versions had a single provable download attempt. Of the 31 other acquisitions linked to downloads but lacking a version, 15 had 33 completed source receipts. The other 16 had none; no proof was synthesized. The copy could read the converted evidence after closing the journal. This checks records, not the presence of files on disk. Live migration still requires the same checks on a frozen pair.

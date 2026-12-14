@@ -6,7 +6,8 @@ import { LostLease } from "../runtime/lease";
 
 type Handler = (scoped: BooksRepo, job: JobRow, active: () => void) => Promise<Transition | "parked">;
 
-export async function runJobOperation(repo: BooksRepo, claim: Claim, reason: string | ((error: unknown) => string), run: Handler) {
+export async function runJobOperation(repo: BooksRepo, claim: Claim, reason: string | ((error: unknown) => string), run: Handler,
+  onFailed?: (job: JobRow, code: string) => Promise<void>) {
   const { jobId, generation } = jobOperationInput.parse(JSON.parse(claim.input_json));
   const ops = repo.operations;
   if (claim.id !== operationId(claim.kind, jobId, generation)) throw new Error("Invalid operation job link");
@@ -36,11 +37,18 @@ export async function runJobOperation(repo: BooksRepo, claim: Claim, reason: str
       return next;
     });
   } catch (error) {
-    if (!(error instanceof LostLease)) ops.advance(claim, () => {
+    if (error instanceof LostLease) throw error;
+    const code = typeof reason === "string" ? reason : reason(error);
+    const status = ops.advance(claim, () => {
       active();
       return { to: "retry", at: Date.now() + Math.min(300_000, 5000 * 2 ** claim.failures),
-        reason: typeof reason === "string" ? reason : reason(error), limit: job.max_attempts };
+        reason: code, limit: job.max_attempts };
     });
+    if (status === "failed" && onFailed) {
+      clearInterval(timer);
+      // Notifications are best effort and cannot replace the original failure.
+      try { await onFailed(job, code); } catch {}
+    }
     throw error;
   } finally {
     clearInterval(timer);

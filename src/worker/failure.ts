@@ -4,7 +4,9 @@ import type { JobRow } from "../app-types";
 import type { AcquirePayload } from "./acquire";
 import { workerLog, type WorkerContext } from "./context";
 
-async function notifyBestEffort(ctx: WorkerContext, title: string, message: string): Promise<boolean> {
+type FailureContext = Pick<WorkerContext, "repo" | "getSettings" | "onLog">;
+
+async function notifyBestEffort(ctx: FailureContext, title: string, message: string): Promise<boolean> {
   try {
     const result = await sendPushoverNotification(ctx.getSettings(), { title, message });
     if (!result.delivered) {
@@ -19,7 +21,7 @@ async function notifyBestEffort(ctx: WorkerContext, title: string, message: stri
   }
 }
 
-async function maybeNotifyAcquireFailure(ctx: WorkerContext, job: JobRow, message: string): Promise<void> {
+async function maybeNotifyAcquireFailure(ctx: FailureContext, job: JobRow, message: string): Promise<void> {
   if (job.type !== "acquire") return;
   const payload = job.payload_json ? (JSON.parse(job.payload_json) as AcquirePayload) : {};
   if (payload.notifyOnFailure !== true) return;
@@ -36,7 +38,7 @@ async function maybeNotifyAcquireFailure(ctx: WorkerContext, job: JobRow, messag
   await notifyBestEffort(ctx, title, body);
 }
 
-export async function notifyJobFailure(ctx: WorkerContext, job: JobRow, error: unknown): Promise<void> {
+export async function notifyJobFailure(ctx: FailureContext, job: JobRow, error: unknown): Promise<void> {
   const message = error instanceof Error ? error.message : String(error);
   await maybeNotifyAcquireFailure(ctx, job, message);
   workerLog(ctx, `[execution] job=${job.id} type=${job.type} failed error=${message}`);

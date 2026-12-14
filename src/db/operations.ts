@@ -175,6 +175,7 @@ export class OperationStore {
         failure: step.to === "retry" ? step.reason : null, due_ms: due, updated_ms: now, lease: null,
       }).where("id", "=", claim.id).where("lease", "=", claim.lease).where("due_ms", ">", now));
       if (!changed.changes) throw new LostLease("Operation lease lost during commit");
+      return status;
     });
   }
 

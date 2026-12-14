@@ -1,3 +1,4 @@
+import { notifyJobFailure } from "./failure";
 import { z } from "zod";
 import type { MediaType } from "../app-types";
 import type { Claim } from "../db/operations";
@@ -36,7 +37,9 @@ export interface BookProgress {
   save(media: MediaType, value: unknown): void;
 }
 
-export function advanceBook(ctx: WorkerContext, claim: Claim) {
+type BookContext = Pick<WorkerContext, "repo" | "getSettings" | "onLog" | "bookTorrentClient">;
+
+export function advanceBook(ctx: BookContext & Pick<WorkerContext, "modelProvider">, claim: Claim) {
   return runJobOperation(ctx.repo, claim, "book-acquisition-failed", async (repo, job, active) => {
     if (!["select","wait-provider"].includes(claim.stage)) throw new Error("Invalid book operation");
     const state = selection.parse(claim.state_json ? JSON.parse(claim.state_json) : { v: 1, book: job.book_id });
@@ -60,7 +63,8 @@ export function advanceBook(ctx: WorkerContext, claim: Claim) {
       },
     };
     try {
-      await processAcquireJob({ ...ctx, repo, assertOperationActive: active }, job, progress);
+      await processAcquireJob({ repo, getSettings: ctx.getSettings, onLog: ctx.onLog, modelProvider: ctx.modelProvider,
+        bookTorrentClient: ctx.bookTorrentClient, assertOperationActive: active }, job, progress);
       return { to: "done" };
     } catch (error) {
       if (!(error instanceof IndexerSearchError) || error.retryAfterMs === null) throw error;
@@ -68,14 +72,16 @@ export function advanceBook(ctx: WorkerContext, claim: Claim) {
       return { to: "waiting", deadline: Date.now() + Math.ceil(Math.max(1000, error.retryAfterMs, ...waits.values())),
         stage: "wait-provider", state: z.json().parse(state) };
     }
-  });
+  }, (job, code) => notifyJobFailure(ctx, job, code));
 }
 
-export function advanceBookDownload(ctx: WorkerContext, claim: Claim) {
+export function advanceBookDownload(ctx: BookContext & Pick<WorkerContext, "downloadNetworkAvailable" | "onAcquisitionChange">, claim: Claim) {
   return runJobOperation(ctx.repo, claim, "book-transfer-failed", async (repo, job, active) => {
     if (!["download","observe-transfer"].includes(claim.stage)) throw new Error("Invalid book transfer");
     const result = await withTransferWait(repo.operations, claim, transferWait =>
-      processDownloadJob({ ...ctx, repo, transferWait, assertOperationActive: active }, job));
+      processDownloadJob({ repo, transferWait, getSettings: ctx.getSettings, onLog: ctx.onLog,
+        bookTorrentClient: ctx.bookTorrentClient, downloadNetworkAvailable: ctx.downloadNetworkAvailable,
+        onAcquisitionChange: ctx.onAcquisitionChange, assertOperationActive: active }, job));
     // Stall recovery atomically cancels this job and may start a different acquisition.
     if (result.parked || ctx.repo.operations.get(claim.id)?.status === "cancelled") return "parked";
     return { to: "done" };
