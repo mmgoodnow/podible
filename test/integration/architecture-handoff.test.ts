@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runMigrations, finalizeJobJournalMigration } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { key, latestKey, targetKey } from "../../src/media/backfill-progress";
 import { copyTerminalHistory, terminalHistoryReader, verifyTerminalHistory } from "../../scripts/terminal-history";
 import { rehearseHandoff } from "../../scripts/rehearse-handoff";
@@ -74,6 +75,35 @@ test("handoff refuses missing progress, a stale generation or another in-flight 
   { using db = new Database(f.domain);
     db.exec("UPDATE app_state SET value_json=json_set(value_json,'$.retainedQueued',1) WHERE key LIKE '%:target:0'"); }
   await expect(f.run()).rejects.toThrow("progress mismatch");
+});
+
+test("the dispatcher reads detached history but only executes a fresh generation on explicit retry", async () => {
+  using f = fixture();
+  using db = new Database(f.domain);
+  db.query("ATTACH DATABASE ? AS history").run(f.journal);
+  db.exec(`UPDATE history.workflow_runs SET status='completed', wake_at=NULL WHERE id='sleep';
+    UPDATE jobs SET type='metadata_hydration' WHERE id=2;
+    UPDATE history.workflow_runs SET workflow='media-metadata_hydration-v1' WHERE id='failed'`);
+  copyTerminalHistory(db, f.journal);
+  db.exec("DETACH DATABASE history");
+  const repo = new BooksRepo(db);
+  repo.ensureSettings();
+  const tick = operationDispatcher({ repo, getSettings: () => repo.getSettings() });
+  expect(await tick()).toBe(false);
+  expect(repo.getJobStatus(1)).toBe("succeeded");
+  expect(repo.getJob(2)).toMatchObject({ status: "failed", attempt_count: 7 });
+  expect(repo.retryJob(2).status).toBe("queued");
+  expect(repo.jobExecutionGeneration(2)).toBe(1);
+  expect(await tick()).toBe(true);
+  expect(repo.getJobStatus(2)).toBe("succeeded");
+  expect(db.query("SELECT status,generation FROM terminal_history WHERE job_id=2").get())
+    .toEqual({ status: "failed", generation: 0 });
+  expect(repo.listJobCommands()).toEqual([]);
+  const fresh = new BooksRepo(db);
+  fresh.useOperationJobs();
+  expect(fresh.getJobStatus(2)).toBe("succeeded");
+  db.exec("UPDATE terminal_history SET generation=99 WHERE job_id=1");
+  expect(() => new BooksRepo(db).useOperationJobs()).toThrow("Unconverted");
 });
 
 test("detached history preserves Activity failure classification and legacy retry counts", () => {

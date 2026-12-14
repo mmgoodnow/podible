@@ -1,4 +1,5 @@
 import { isOperationJob, operationStarts } from "../job-types";
+import { terminalHistoryReader } from "./terminal-history";
 import { sql } from "kysely";
 import { z } from "zod";
 import type { OperationStore } from "./operations";
@@ -27,9 +28,15 @@ export function operationId(kind: string, jobId: number, generation: number) {
 // Unsupported job types must fail, not silently fall through to a second scheduler.
 export function operationJobs(db: Database, ops: OperationStore) {
   const pending = typedGet(db, dbSql.selectFrom("job_commands").select("id").limit(1));
+  const archive = db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='terminal_history'").get()
+    ? terminalHistoryReader(db) : undefined;
   const foreign = typedGet(db, dbSql.selectFrom("jobs as j")
     .leftJoin("job_executions as e","e.job_id","j.id").leftJoin("operations as o","o.id","e.run_id")
-    .select("j.id").where(eb => eb.or([
+    .select("j.id")
+    .$if(!!archive, q => q.where(sql<boolean>`NOT (o.id IS NULL AND e.owner_token IS NULL AND EXISTS (
+      SELECT 1 FROM terminal_history h WHERE h.job_id=j.id AND h.type=j.type AND h.generation=j.execution_generation
+        AND h.run_id=e.run_id AND h.status IN ('succeeded','failed','cancelled')))`))
+    .where(eb => eb.or([
       eb("o.id", "is", null), eb("e.owner_token", "is not", null),
       eb("o.kind", "not in", Object.keys(operationStarts)), eb("o.kind", "!=", eb.ref("j.type")),
       sql<boolean>`o.id IS NOT ('job:' || j.type || ':' || j.id || ':' || j.execution_generation)
@@ -54,13 +61,18 @@ export function operationJobs(db: Database, ops: OperationStore) {
     let generation = job.execution_generation;
     if (command !== "enqueue") {
       const id = operationId(kind, jobId, generation);
-      if (job.run_id !== id || ops.get(id)?.kind !== kind) throw new Error("Invalid job owner");
-      if (command === "cancel") {
-        if (!ops.cancel(id)) throw new Error("Operation not cancellable");
-        return;
+      const historical = job.run_id !== null && archive?.read([job.run_id]).get(job.run_id);
+      if (historical) {
+        if (command !== "retry" || historical.status === "succeeded") throw new Error("History is immutable");
+      } else {
+        if (job.run_id !== id || ops.get(id)?.kind !== kind) throw new Error("Invalid job owner");
+        if (command === "cancel") {
+          if (!ops.cancel(id)) throw new Error("Operation not cancellable");
+          return;
+        }
+        if (ops.retryFailed(kind, id)) return;
+        if (ops.get(id)?.status !== "cancelled") throw new Error("Operation not retryable");
       }
-      if (ops.retryFailed(kind, id)) return;
-      if (ops.get(id)?.status !== "cancelled") throw new Error("Operation not retryable");
       typedRun(db, dbSql.deleteFrom("job_executions").where("job_id", "=", jobId));
       typedRun(db, dbSql.updateTable("jobs").set({ execution_generation: ++generation }).where("id", "=", jobId));
     } else if (job.run_id !== null) throw new Error("Job already scheduled");
@@ -70,11 +82,12 @@ export function operationJobs(db: Database, ops: OperationStore) {
       throw new Error("Job already scheduled");
     typedRun(db, dbSql.insertInto("job_executions").values({ job_id: jobId, run_id: id }));
   }
-  return { control, reader: operationJobReader(db) };
+  return { control, reader: operationJobReader(db, archive) };
 }
 
-function operationJobReader(db: Database): JobJournalReader {
+function operationJobReader(db: Database, archive?: JobJournalReader): JobJournalReader {
   return {
+    activityReuseFailure: archive?.activityReuseFailure,
     read(ids) {
       const records = new Map<string, JobLifecycle>();
       for (let offset = 0; offset < ids.length; offset += 500) {
@@ -94,6 +107,10 @@ function operationJobReader(db: Database): JobJournalReader {
             next_run_at: status === "queued" ? new Date(row.due_ms).toISOString() : null,
             updated_at: new Date(row.updated_ms).toISOString() });
         }
+      }
+      if (archive && records.size < ids.length) {
+        const missing = ids.filter(id => !records.has(id));
+        for (const [id, result] of archive.read(missing)) records.set(id, result);
       }
       return records;
     },
