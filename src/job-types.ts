@@ -1,5 +1,6 @@
 type Resource = "none" | "exclusive" | "stewardship" | "metrics" | "reuse" | "tv" | "movie" | "book" | "release" | "chapters";
 type Options = {
+  resume?: readonly string[];
   exclusive?: boolean;
   periodic?: readonly string[];
   expireRoutineSuccess?: boolean;
@@ -21,14 +22,15 @@ const video = { activity: "acquisition", completionEvents: true, refreshLibrary:
 // The dispatcher supplies exactly one handler for every key.
 // Declaration order is the worker's initial round-robin order.
 export const jobPolicy = {
-  movie_acquire: job("machine", "acquire", 2, "movie", video),
-  tv_acquire: job("machine", "acquire", 2, "tv", video),
-  acquire: job("machine", "select", 1, "book", { activity: "acquisition" }),
-  download: job("machine", "download", 16, "release", { activity: "download", completionEvents: true }),
+  movie_acquire: job("machine", "acquire", 2, "movie", { ...video, resume: ["wait-provider", "observe-transfer"] }),
+  tv_acquire: job("machine", "acquire", 2, "tv", { ...video,
+    resume: ["wait-provider", "adding", "attached", "observe-transfer", "inspect"] }),
+  acquire: job("machine", "select", 1, "book", { resume: ["wait-provider"], activity: "acquisition" }),
+  download: job("machine", "download", 16, "release", { resume: ["observe-transfer"], activity: "download", completionEvents: true }),
   import: job("handler", "import", 2, "release", { activity: "acquisition" }),
-  torrent_reuse_backfill: job("machine", "inventory", 1, "none"),
-  torrent_reuse: job("machine", "plan", 2, "reuse", { refreshLibrary: true }),
-  chapter_analysis: job("machine", "identify", 2, "chapters"),
+  torrent_reuse_backfill: job("machine", "inventory", 1, "none", { resume: ["providers"] }),
+  torrent_reuse: job("machine", "plan", 2, "reuse", { resume: ["cooldown", "register", "observe-seed"], refreshLibrary: true }),
+  chapter_analysis: job("machine", "identify", 2, "chapters", { resume: ["transcribe", "curate"] }),
   movie_reconcile: job("handler", "repair", 1, "none", { exclusive: true, periodic: ["movie-maintenance:"] }),
   tv_reconcile: job("handler", "repair", 1, "none", { exclusive: true, periodic: ["tv-maintenance:"] }),
   reconcile: job("handler", "repair", 16, "exclusive", { periodic: ["book-maintenance:"] }),
@@ -67,4 +69,10 @@ export function isOperationJob(kind: string): kind is JobName {
 
 export function isMachineJob(kind: JobName): kind is MachineJob {
   return jobPolicy[kind].mode === "machine";
+}
+
+export function isJobStage(kind: string, stage: string) {
+  if (!isOperationJob(kind)) return false;
+  const policy = jobPolicy[kind];
+  return policy.stage === stage || policy.resume?.includes(stage) === true;
 }

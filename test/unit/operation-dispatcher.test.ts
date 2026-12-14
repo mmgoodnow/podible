@@ -1,3 +1,5 @@
+import { currentEffects } from "../../src/runtime/execution-effects";
+import { runJobOperation } from "../../src/worker/job-operation";
 import { agentUsagePrometheus, recordAgentUsage } from "../../src/agent-usage";
 import { scheduleBookCopies } from "../../src/media/reuse-dispatch";
 import { Database } from "bun:sqlite";
@@ -35,7 +37,7 @@ test("neither an old handle nor the converted repository can reassign a journal 
   expect(new BooksRepo(db).listActivityJobs().map(row => row.id)).toEqual([job.id]);
 });
 
-test.each(["foreign", "owner", "command", "orphan", "generation", "input", "extended", "boolean"])(
+test.each(["foreign", "owner", "command", "orphan", "generation", "input", "extended", "boolean", "stage"])(
   "refuses application dispatch with %s work before claiming any jobs", fault => {
     using db = new Database(":memory:");
     const { repo } = setup(db);
@@ -49,6 +51,7 @@ test.each(["foreign", "owner", "command", "orphan", "generation", "input", "exte
     if (fault === "generation") db.exec("UPDATE jobs SET execution_generation=1");
     if (fault === "extended") db.exec("UPDATE operations SET input_json=json_set(input_json,'$.extra',0)");
     if (fault === "boolean") db.exec("UPDATE operations SET input_json=json_set(input_json,'$.v',json('true'))");
+    if (fault === "stage") db.exec("UPDATE operations SET stage='observe-transfer'");
     if (fault === "input") db.exec("UPDATE operations SET input_json='{}'");
     const fresh = new BooksRepo(db);
     expect(() => operationDispatcher({ repo: fresh, getSettings: () => fresh.getSettings() })).toThrow("Unconverted");
@@ -156,3 +159,36 @@ test.each(["unknown", "renamed", "wrong-input", "wrong-stage"])(
     expect(() => new BooksRepo(db).useOperationJobs()).toThrow("Unconverted");
     if (fault !== "renamed") expect(repo.operations.get(id)?.status).toBe("ready");
   });
+
+test("a job cannot save a resume step belonging to another machine", () => {
+  using db = new Database(":memory:");
+  const { repo } = setup(db);
+  repo.useOperationJobs();
+  repo.createJob({ type: "metadata_hydration" });
+  const claim = claimJob(repo, "metadata_hydration")!;
+  const ops = repo.operations;
+  expect(() => ops.checkpoint(claim, {}, "inspect")).toThrow("stage");
+  expect(() => ops.advance(claim, () => ({ to: "ready", stage: "inspect" }))).toThrow("stage");
+  expect(ops.get(claim.id)).toEqual(claim);
+});
+
+test("ownership loss aborts cooperative I/O without retrying a cancelled job", async () => {
+  using db = new Database(":memory:");
+  const { repo } = setup(db);
+  repo.useOperationJobs();
+  const job = repo.createJob({ type: "metadata_hydration" });
+  const claim = claimJob(repo, "metadata_hydration", 300)!;
+  let aborted = false;
+  const result = runJobOperation(repo, claim, "unexpected", async () => {
+    const signal = currentEffects()!.signal;
+    repo.markJobCancelled(job.id);
+    await Promise.race([new Promise<void>(resolve => signal.addEventListener("abort", () => {
+      aborted = true;
+      resolve();
+    }, { once: true })), Bun.sleep(1000)]);
+    return { to: "done" };
+  });
+  await expect(result).rejects.toThrow("exclusive ownership");
+  expect(aborted).toBe(true);
+  expect(repo.operations.get(claim.id)).toMatchObject({ status: "cancelled", failures: 0 });
+});

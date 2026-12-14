@@ -1,4 +1,4 @@
-import { JOB_TYPES, jobPolicy } from "../job-types";
+import { isJobStage, JOB_TYPES, jobPolicy } from "../job-types";
 import { sql } from "kysely";
 import { LostLease } from "../runtime/lease";
 import { randomUUID } from "node:crypto";
@@ -21,6 +21,10 @@ export const metricsId = "periodic:transfer-metrics";
 const live = ["ready", "waiting", "running"] as const;
 const terminal = ["done", "cancelled"] as const;
 
+function checkStage(id: string, kind: string, stage: string) {
+  if (id.startsWith("job:") && !isJobStage(kind, stage)) throw new Error("Invalid job stage");
+}
+
 /** due_ms is the next runnable time, including the expiry of an in-flight lease. */
 export class OperationStore {
   constructor(private db: Database, private guard: () => void, private clock = Date.now) {}
@@ -30,6 +34,7 @@ export class OperationStore {
   }
 
   enqueue(id: string, kind: string, stage: string, input: unknown, repeatCompleted = false) {
+    checkStage(id, kind, stage);
     const input_json = JSON.stringify(input);
     return immediateTransaction(this.db, this.guard, () => {
       const now = this.clock();
@@ -148,6 +153,7 @@ export class OperationStore {
       if (!current || current.lease !== claim.lease || current.due_ms <= this.clock())
         throw new LostLease("Operation lease expired or revoked");
       const step = apply();
+      if ("stage" in step) checkStage(current.id, current.kind, step.stage);
       const now = this.clock();
       const failures = step.to === "retry" ? current.failures + 1 : 0;
       let status: string, due = now;
@@ -187,6 +193,7 @@ export class OperationStore {
   /** Save work completed by a parallel child without releasing the parent lease. */
   checkpoint(claim: Claim, state: z.infer<ReturnType<typeof z.json>>, stage = claim.stage) {
     return immediateTransaction(this.db, this.guard, () => {
+      checkStage(claim.id, claim.kind, stage);
       const state_json = JSON.stringify(z.json().parse(state));
       const now = this.clock();
       const result = typedRun(this.db, dbSql.updateTable("operations").set({ state_json, stage, updated_ms: now })

@@ -9,7 +9,7 @@ import { withVideoWaits } from "./transfer-wait";
 type MovieContext = Pick<WorkerContext, "repo" | "modelProvider" | "getSettings" | "downloadNetworkAvailable" | "onAcquisitionChange">;
 
 export async function advanceMovie(ctx: MovieContext, claim: Claim, override?: MovieServices) {
-  if (claim.kind !== "movie_acquire" || !["acquire", "wait-provider", "observe-transfer"].includes(claim.stage))
+  if (claim.kind !== "movie_acquire")
     throw new Error("Invalid movie operation");
   await runJobOperation(ctx.repo, claim, "movie-acquisition-failed", (repo, job, active) => {
     const services = override ?? configuredMovieServices(ctx.getSettings(), ctx.modelProvider, repo);

@@ -6,7 +6,6 @@ import { JOB_TYPES, isMachineJob, jobPolicy, type JobName, type MachineJob } fro
 import type { Claim } from "../db/operations";
 import type { WorkerContext } from "./context";
 import { jobOperationInput } from "../db/operation-jobs";
-import { withExecutionEffects } from "../runtime/execution-effects";
 import { claimJob, resources } from "./operation-admission";
 import { runJobOperation } from "./job-operation";
 import { advanceBook, advanceBookDownload } from "./book-operation";
@@ -64,7 +63,7 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
   function maintain(kind: JobName): Handler {
     return claim => runJobOperation(ctx.repo, claim, kind + "-failed", async (repo, job, active) => {
       const activeLocks = new Set(jobLockKeys(repo, job));
-      if (claim.kind !== kind || claim.stage !== jobPolicy[kind].stage || claim.kind !== kind || !activeLocks.has("*"))
+      if (claim.kind !== kind || claim.stage !== jobPolicy[kind].stage || !activeLocks.has("*"))
         throw new Error("Maintenance requires exclusive admission");
       const maintenance = maintenanceReceipts(repo.operations, claim, active);
       await workload[kind]({ ...ctx, repo, activeLocks, maintenance, assertOperationActive: active }, job);
@@ -104,9 +103,8 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
       keys.push("job:" + jobId);
       for (const key of keys) locks.add(key);
       try {
-        await withExecutionEffects({ jobId, runId: claim.id, stepName: claim.stage, signal: new AbortController().signal },
-          // A model response is billable even if the job loses its lease mid-call.
-          () => withAgentUsageAccounting(ctx.repo, () => handle(claim)));
+        // A model response is billable even if the job loses its lease mid-call.
+        await withAgentUsageAccounting(ctx.repo, () => handle(claim));
       } finally {
         for (const key of keys) locks.delete(key);
         ctx.onAcquisitionChange?.();

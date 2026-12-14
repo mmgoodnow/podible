@@ -41,7 +41,7 @@ type BookContext = Pick<WorkerContext, "repo" | "getSettings" | "onLog" | "bookT
 
 export function advanceBook(ctx: BookContext & Pick<WorkerContext, "modelProvider">, claim: Claim) {
   return runJobOperation(ctx.repo, claim, "book-acquisition-failed", async (repo, job, active) => {
-    if (!["select","wait-provider"].includes(claim.stage)) throw new Error("Invalid book operation");
+    if (claim.kind !== "acquire") throw new Error("Invalid book operation");
     const state = selection.parse(claim.state_json ? JSON.parse(claim.state_json) : { v: 1, book: job.book_id });
     if (state.book !== job.book_id || state.book !== JSON.parse(job.payload_json!).bookId)
       throw new Error("Book request changed");
@@ -77,7 +77,7 @@ export function advanceBook(ctx: BookContext & Pick<WorkerContext, "modelProvide
 
 export function advanceBookDownload(ctx: BookContext & Pick<WorkerContext, "downloadNetworkAvailable" | "onAcquisitionChange">, claim: Claim) {
   return runJobOperation(ctx.repo, claim, "book-transfer-failed", async (repo, job, active) => {
-    if (!["download","observe-transfer"].includes(claim.stage)) throw new Error("Invalid book transfer");
+    if (claim.kind !== "download") throw new Error("Invalid book transfer");
     const result = await withTransferWait(repo.operations, claim, transferWait =>
       processDownloadJob({ repo, transferWait, getSettings: ctx.getSettings, onLog: ctx.onLog,
         bookTorrentClient: ctx.bookTorrentClient, downloadNetworkAvailable: ctx.downloadNetworkAvailable,

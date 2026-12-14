@@ -24,6 +24,7 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 
 | Items | Status | Evidence |
 |---|---|---|
+| 12, 15-17 | Resume and cancellation | Startup, checkpoints and transitions validate resume steps against job-types.ts. Losing ownership signals cooperative work and holds local resources until it exits. operation-dispatcher.test.ts, movie-maintenance.test.ts and architecture-handoff.test.ts cover cancellation, immediate retry and sleeping backfill recovery. |
 | 17, 37-38 | Offline staging verified | stage-handoff.ts refuses outstanding work, verifies the new database and leaves both inputs intact. All 326,636 jobs matched on the second Cyprus pair. No writer switch. |
 | 10, 31-32 | Cross-seed Activity | Both workers distinguish filesystem checks from metadata failures. Only typed HTTP codes become status details. A reopened worker clears the diagnosis on retry (cross-seed.test.ts). |
 | 15, 28, 35 | Job registry | job-types.ts now declares execution mode, starting stage, resource, concurrency, retry and presentation together in dispatch order. The dispatcher derives routes for ordinary and maintenance jobs. Type checking requires a continuation for each multi-stage job. |

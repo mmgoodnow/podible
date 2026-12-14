@@ -120,7 +120,7 @@ async function convert(domain: string, journal: string,
       const operations = new OperationStore(db, () => {}, () => now);
       const options = { id, concurrency: 1, leaseMs: 30000 };
       db.transaction(() => {
-        if (!operations.enqueue(id, row.type, "handoff", input)) throw new Error("Already owned");
+        if (!operations.enqueue(id, row.type, "providers", input)) throw new Error("Already owned");
         if (db.query("UPDATE job_executions SET owner_token=NULL,run_id=? WHERE job_id=? AND run_id=?")
             .run(id,row.id,row.run_id).changes !== 1) throw new Error("Backfill owner changed");
         const lease = operations.claim(row.type, options)!;

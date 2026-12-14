@@ -1,6 +1,6 @@
 import { isCopyCommand } from "../media/reuse-command";
 import { reuseFailure } from "../media/reuse-failure";
-import { isOperationJob, JOB_TYPES, jobPolicy } from "../job-types";
+import { isJobStage, isOperationJob, JOB_TYPES, jobPolicy } from "../job-types";
 import { terminalHistoryReader } from "./terminal-history";
 import { sql } from "kysely";
 import { z } from "zod";
@@ -60,7 +60,12 @@ export function operationJobs(db: Database, ops: OperationStore) {
   const recognized = standalone.every(row => row.id === metricsId
     ? row.kind === "torrent_metrics_collect" && row.stage === "observe" && row.input_json === '{"v":1}'
     : isCopyCommand(row));
-  if (pending || foreign || !recognized) throw new Error("Unconverted jobs or commands prevent SQLite worker startup");
+  // Include failed jobs: retry resumes the stored step, not the first step.
+  const stages = typedAll(db, dbSql.selectFrom("operations as o")
+    .innerJoin("job_executions as e", "o.id", "e.run_id")
+    .select(["o.kind", "o.stage"]).distinct().where("o.status", "not in", ["done", "cancelled"]));
+  if (pending || foreign || !recognized || stages.some(row => !isJobStage(row.kind, row.stage)))
+    throw new Error("Unconverted jobs or commands prevent SQLite worker startup");
 
   function control(jobId: number, command: "enqueue" | "cancel" | "retry") {
     const job = typedGet(db, dbSql.selectFrom("jobs as j").leftJoin("job_executions as e","e.job_id","j.id")

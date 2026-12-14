@@ -1,3 +1,5 @@
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { currentEffects } from "../../src/runtime/execution-effects";
 import { claimJob } from "../../src/worker/operation-admission";
 import { advanceMovie } from "../../src/worker/movie-operation";
 import { expect, test } from "bun:test";
@@ -180,6 +182,53 @@ test("a fresh worker resumes an imported movie from SQLite alone, without search
     expect(repo.movies.target(targetId)!.active_version_id).toBe(version);
     expect(repo.movies.acquisition(acquisitionId)!.finished_at).not.toBeNull();
     expect(fixture.stats).toMatchObject({ searches: before.searches, snatches: before.snatches, probes: before.probes });
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test("an aborted movie search holds its lane until the provider actually exits", async () => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "movie-abort-")));
+  try {
+    using db = new Database(":memory:");
+    runMigrations(db);
+    finalizeJobJournalMigration(db);
+    const repo = new BooksRepo(db);
+    repo.useOperationJobs();
+    const settings = repo.ensureSettings();
+    settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view" };
+    repo.updateSettings(settings);
+    const user = repo.upsertUser({ provider: "local", providerUserId: "abort", username: "test", isAdmin: false });
+    const target = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy).targetId;
+    const id = queueMovieAcquisition(repo, target, "initial").acquisition.job_id!;
+    const started = Promise.withResolvers<void>();
+    const aborted = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let searches = 0;
+    const tick = operationDispatcher({ repo, getSettings: () => settings, movieServices: {
+      ...createFixtureMovieServices(root).services,
+      async search() {
+        if (++searches === 1) {
+          const signal = currentEffects()!.signal;
+          signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+          started.resolve();
+          await release.promise;
+          signal.throwIfAborted();
+        }
+        return { offers: [], warnings: [], deferred: [{ provider: "test", retryAt: new Date(Date.now()+60_000).toISOString() }] };
+      },
+    } }, { leaseMs: 600 });
+    const first = tick();
+    await started.promise;
+    repo.markJobCancelled(id);
+    repo.retryJob(id);
+    await aborted.promise;
+    try {
+      expect(await tick()).toBe(false);
+      expect(searches).toBe(1);
+    } finally { release.resolve(); }
+    await expect(first).rejects.toThrow("exclusive ownership");
+    expect(await tick()).toBe(true);
+    expect(searches).toBe(2);
+    expect(repo.getJobStatus(id)).toBe("queued");
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 

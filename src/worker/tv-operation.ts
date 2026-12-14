@@ -8,7 +8,7 @@ import { runJobOperation } from "./job-operation";
 
 export async function advanceTv(ctx: Pick<WorkerContext, "repo" | "modelProvider" | "getSettings" | "downloadNetworkAvailable" | "onAcquisitionChange">,
   claim: Claim, services?: TvServices, afterBatch?: TvInspectionStore["afterBatch"]) {
-  if (claim.kind !== "tv_acquire" || !["acquire", "adding", "attached", "observe-transfer", "inspect", "wait-provider"].includes(claim.stage)) throw new Error("Invalid TV operation");
+  if (claim.kind !== "tv_acquire") throw new Error("Invalid TV operation");
   await runJobOperation(ctx.repo, claim, "tv-acquisition-failed", async (repo, job, active) => {
     const saved = claim.state_json ? JSON.parse(claim.state_json) : null;
     let attachment = claim.stage === "attached" ? tvAttachment.parse(saved)

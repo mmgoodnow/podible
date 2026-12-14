@@ -12,7 +12,7 @@ const cursor = z.object({
 
 export async function advanceChapters(ctx: Pick<WorkerContext, "repo" | "getSettings" | "onLog" | "modelProvider">,
   claim: Claim, deps?: Parameters<typeof processChapterAnalysisJob>[2]) {
-  if (claim.kind !== "chapter_analysis" || !["identify", "transcribe", "curate"].includes(claim.stage))
+  if (claim.kind !== "chapter_analysis")
     throw new Error("Invalid chapter operation");
   await runJobOperation(ctx.repo, claim, "chapter-analysis-failed", async (repo, job, active) => {
     const { manifestationId, ebookAssetId } = payload.parse(JSON.parse(job.payload_json ?? "null"));
