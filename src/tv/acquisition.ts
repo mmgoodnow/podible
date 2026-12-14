@@ -35,7 +35,7 @@ import type { TorrentRef, TorrentSnapshot } from "../media/torrent-client";
 import { finalizeCanonicalDownloadFile, readCanonicalDownload, resolveDownloadFile, sealCanonicalDownload } from "../media/canonical-download";
 import { configuredTvCatalog, TvCatalogError } from "./catalog";
 import { tvSeasonPackPromotionTargets } from "./season-promotion-pilot";
-import { hasVerifiedLocalSeasonPackPrefill, hasVerifiedSeasonPackReuse, planSeasonPackPrefill } from "./season-pack-reuse";
+import { verifySeasonPackPrefill, retainsSeasonPackPrefill, planSeasonPackPrefill } from "./season-pack-reuse";
 import { tvMetainfoBlockers } from "./metainfo";
 import { eligibleTvSeasonPlan, eligibleTvSeasonVersion, matchesTvSeasonRoster,
   readTvSeasonPromotion, readTvSeasonSelection, tvSeasonPackHint, tvSeasonPromotionSchema, type TvSeasonSelection } from "./season-promotion";
@@ -113,6 +113,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     return createHash("sha256").update(JSON.stringify([
       current.tv, current.movies.plexUrl, services.client.id,
       ...(promotion ? [current.movies.plexToken, current.movies.tmdbAccessToken] : []),
+      ...(inspections && promotion ? [promotion.fingerprint] : []),
     ])).digest("hex");
   };
   const expected = await durableStep(ctx, "tv:configuration", configuration);
@@ -313,7 +314,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     const publishAttempt = async (scan?: boolean, pendingIsExpected = false) => {
       try {
         return await publishTvVersion({ repo, roots, library: services.library, targetId: target.id, versionId,
-          assertActive: guard ? () => ctx.execution?.assertActive() : active, scan, pendingIsExpected, onReconcile, guard });
+          assertActive: active, scan, pendingIsExpected, onReconcile, guard });
       } catch (error) {
         if (!guard || !(error instanceof TvPromotionRejected)) throw error;
         stopPromotion(error.message);
@@ -388,7 +389,9 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
   }
   if (promotion) {
     const selection = promotionSelection();
-    if (!selection || !await durableStep(ctx, "tv:promotion-roster", () => verifyRoster(selection)) || !promotionScope())
+    // Resumed operations already passed admission for the pinned roster.
+    // Publication independently checks the live catalog and local selection.
+    if (!selection || (!resumed && !await durableStep(ctx, "tv:promotion-roster", () => verifyRoster(selection))) || !promotionScope())
       return stopPromotion("Complete authoritative TV season scope could not be verified; existing episodes retained");
   }
   const attempts = [
@@ -663,9 +666,9 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
         active();
         const seen = await observeDownload();
         if (promotion) {
-          if (!verified || !hasVerifiedSeasonPackReuse(seen, metadata.size) || !promotionScope())
+          if (!verified || !retainsSeasonPackPrefill(seen, metadata.size, verified) || !promotionScope())
             throw new TvPromotionRejected("TV season pack can no longer resume safely with local reuse");
-          // The daemon can accept the start before Reflow persists its acknowledgement.
+          // The client may already have accepted a previous resume.
           if (seen.state === "downloading" || seen.state === "seeding" || seen.complete) return;
         }
         return resumeDownload(services.client, control, seen);
@@ -674,26 +677,18 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
         const canonical = await readCanonicalDownload(roots.contentRoot, sourceRoot);
         if (!canonical?.ready || canonical.clientId !== ref.clientId || canonical.infoHash !== metadata.infoHash || !promotionScope())
           return stopPromotion("TV season pack is no longer in scope or lacks a private download layout; existing episodes retained");
-        const initial = await durableStep(ctx, `${prefix}:prefill-initial`, observeDownload);
-        if (initial.state === "inactive" && initial.downloadedEver === 0 && !hasVerifiedLocalSeasonPackPrefill(initial, metadata.size)) {
-          await durableStep(ctx, `${prefix}:prefill-verify`, async () => {
-            if (promotionScope()) await recheckDownload(services.client, control);
-          });
-        }
-        // The daemon reports verification separately from download completion. Wait only while it is checking.
+        const priorBytes = pending?.downloadId === control.downloadId ? pending.localBytes : undefined;
         const interval = services.timing?.pollMs ?? 5000;
-        for (let check = 0; check <= 360; check++) {
-          if (!promotionAllowed()) break;
-          const seen = await durableStep(ctx, `${prefix}:prefill-result:${check}`, observeDownload);
-          if (seen.state !== "checking") {
-            if (hasVerifiedLocalSeasonPackPrefill(seen, metadata.size))
-              verified = seen.verifiedBytes!;
-            break;
-          }
-          if (check === 360) break;
-          if (ctx.execution) await ctx.execution.sleep(`${prefix}:prefill-wait:${check}`, interval);
-          else await Bun.sleep(interval);
-        }
+        verified = await verifySeasonPackPrefill({
+          size: metadata.size, priorBytes, allowed: promotionAllowed,
+          observe: step => durableStep(ctx, `${prefix}:${step}`, observeDownload),
+          recheck: () => durableStep(ctx, `${prefix}:prefill-verify`, async () => {
+            if (promotionScope()) await recheckDownload(services.client, control);
+          }),
+          wait: check => ctx.execution
+            ? ctx.execution.sleep(`${prefix}:prefill-wait:${check}`, interval) : Bun.sleep(interval),
+        });
+        if (verified && priorBytes === undefined) inspections?.verifiedPrefill(control.downloadId, verified);
         if (!promotionScope()) return stopPromotion("TV season pack is no longer in scope; existing episodes retained");
         if (!verified) {
           reject(offer.key, ref.nativeId);

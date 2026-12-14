@@ -34,7 +34,7 @@ export async function planSeasonPackPrefill(input: {
   return plan.files.flatMap(file => file.source ? [[file.candidatePath, file.source] as [string, ReuseSourceFile]] : []);
 }
 
-export function hasVerifiedSeasonPackReuse(seen: TorrentSnapshot, size: number) {
+function hasVerifiedSeasonPackReuse(seen: TorrentSnapshot, size: number) {
   return size > 0 && seen.sizeBytes === size && seen.uncheckedBytes === 0 &&
     Number.isSafeInteger(seen.verifiedBytes) && seen.verifiedBytes! <= size && seen.verifiedBytes! >= Math.ceil(size * minReuseRatio) &&
     !seen.seedOnly && !seen.integrityError && (!seen.errorKind || seen.errorKind === "tracker") && seen.state !== "checking";
@@ -42,4 +42,35 @@ export function hasVerifiedSeasonPackReuse(seen: TorrentSnapshot, size: number) 
 
 export function hasVerifiedLocalSeasonPackPrefill(seen: TorrentSnapshot, size: number) {
   return seen.state === "inactive" && seen.downloadedEver === 0 && hasVerifiedSeasonPackReuse(seen, size);
+}
+
+/** A completed download cannot prove which bytes were present before we started. */
+export function retainsSeasonPackPrefill(seen: TorrentSnapshot, size: number, localBytes: number) {
+  return Number.isSafeInteger(localBytes) && localBytes >= Math.ceil(size * minReuseRatio) &&
+    hasVerifiedSeasonPackReuse(seen, size) && seen.verifiedBytes! >= localBytes;
+}
+
+/** Check local bytes before authorizing any network download. After a restart
+ * validate the saved lower bound, not a new estimate from downloaded bytes. */
+export async function verifySeasonPackPrefill(input: {
+  size: number;
+  priorBytes?: number;
+  allowed(): boolean;
+  observe(step: string): Promise<TorrentSnapshot>;
+  recheck(): Promise<void>;
+  wait(check: number): Promise<void>;
+}) {
+  const { size, priorBytes } = input;
+  const initial = await input.observe("prefill-initial");
+  if (priorBytes === undefined && initial.state === "inactive" && initial.downloadedEver === 0 &&
+      !hasVerifiedLocalSeasonPackPrefill(initial, size)) await input.recheck();
+  for (let check = 0; check <= 360 && input.allowed(); check++) {
+    const seen = await input.observe("prefill-result:" + check);
+    if (seen.state !== "checking") {
+      if (priorBytes !== undefined) return retainsSeasonPackPrefill(seen, size, priorBytes) ? priorBytes : 0;
+      return hasVerifiedLocalSeasonPackPrefill(seen, size) ? seen.verifiedBytes! : 0;
+    }
+    if (check < 360) await input.wait(check);
+  }
+  return 0;
 }

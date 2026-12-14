@@ -25,6 +25,12 @@ export async function advanceTv(ctx: Pick<WorkerContext, "repo" | "modelProvider
         attachment = tvAttachment.parse(value);
         repo.operations.checkpoint(claim, attachment, "attached");
       },
+      verifiedPrefill(downloadId, localBytes) {
+        if (!attachment || attachment.downloadId !== downloadId || attachment.shared)
+          throw new Error("Season pack prefill requires a private attachment");
+        // begin() persists this attachment before the first possible resume.
+        attachment = tvAttachment.parse({ ...attachment, localBytes });
+      },
       save(value) { repo.operations.checkpoint(claim, inspectionSchema.parse(value), "inspect"); },
       afterBatch,
     }), () => attachment);

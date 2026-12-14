@@ -5,6 +5,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
@@ -420,10 +421,10 @@ test("TV uses verified byte requirements, rejecting a pack that cannot fit befor
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(1);
   } finally { await s.close(); }
 });
-async function until(runtime: Runtime, predicate: () => boolean, description: () => string, timeoutMs = 8000) {
+async function until(runtime: Pick<Runtime, "reconcile">, predicate: () => boolean, description: () => string, timeoutMs = 8000) {
   const deadline = Date.now() + timeoutMs;
   while (!predicate()) {
-    if (Date.now() > deadline) throw new Error(`TV Reflow did not finish: ${description()}`);
+    if (Date.now() > deadline) throw new Error(`TV job did not finish: ${description()}`);
     await runtime.reconcile();
     await Bun.sleep(15);
   }
@@ -661,17 +662,32 @@ if (process.env.PODIBLE_BENCH_TV_ADOPTION === "1") test("benchmark serial and gr
   }
 });
 
+for (const engine of ["journal", "sqlite"] as const)
 for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch", "revoked-during-plex", "equivalent", "better",
   "lower-quality", "partial-coverage", "partial-reuse", "lost-resume-ack", "previously-downloaded", "unmatched-layout", "unmatched-content", "below-half-reuse", "unchecked-content", "roster-race"] as const) {
-  test(`TV feed season-pack promotion: ${variant}`, async () => {
+  test(`TV feed season-pack promotion: ${engine} ${variant}`, async () => {
     const entry = { ...seasonCatalog(2), key: "tvdb:307375", tmdbId: 4294 };
     const s = await setup(entry.episodes.map(episode => episode.key), entry, 2);
-    let runtime: Runtime | undefined;
+    let runtime: Pick<Runtime, "reconcile" | "stop"> | undefined;
     let concurrent: Database | undefined;
     try {
       // Distinct sizes allow the reuse planner to match opaque canonical filenames; file 1 ends on a piece boundary.
       const singleBytes = [Buffer.alloc(2 * fixturePieceBytes, 0x31), Buffer.alloc(fixturePieceBytes, 0x32)];
-      runtime = await createJobExecutionRuntime(s.context, path.join(s.root, "execution.sqlite"), { retryDelayMs: 1 });
+      if (engine === "sqlite") {
+        s.repo.finishJobJournalMigration();
+        const tick = operationDispatcher(s.context);
+        runtime = {
+          async reconcile() {
+            s.repo.operations.signalTransfers();
+            try { await tick(); }
+            catch (error) {
+              if (variant !== "lost-resume-ack" || !(error instanceof Error) ||
+                error.message !== "Transmission started the pack but the acknowledgement was lost") throw error;
+            }
+          },
+          async stop() {},
+        };
+      } else runtime = await createJobExecutionRuntime(s.context, path.join(s.root, "execution.sqlite"), { retryDelayMs: 1 });
       for (const [i, episode] of entry.episodes.entries()) {
         s.fixture.clearOffers();
         s.fixture.addPack(`selected-single-${i}`, [episode.key], { bytes: [singleBytes[i]!] });
