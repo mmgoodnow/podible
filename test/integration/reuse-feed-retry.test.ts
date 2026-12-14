@@ -1,3 +1,5 @@
+import { RecentWorkMatches } from "../../src/media/feed-identity";
+import { matchRetainedItem } from "../../src/media/reuse-matching";
 import { feedDecisions } from "../../src/worker/feed-matching";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
@@ -82,6 +84,29 @@ test("reuse matcher outages outlive the job retry budget, back off durably, and 
     expect(calls).toBe(9);
     expect(f.repo.crossSeed.receipts()).toHaveLength(1);
     expect(f.repo.crossSeed.receipts()[0]!.command.releaseId).toBe(f.releaseIds[0]);
+  } finally { await f.close(); }
+});
+
+for (const media of ["movie", "tv", "ebook"] as const) test(media + ": backfill reuses RSS work identity, not its batch positions", async () => {
+  let calls = 0;
+  const f = await fixture(() => { calls++; }, media);
+  try {
+    const ctx = { ...f.ctx, recentWorkMatches: new RecentWorkMatches() };
+    await discoverCrossSeeds(ctx, f.job);
+    const scope = f.repo.crossSeed.receipts()[0]!.command.scope;
+    const [entry] = f.repo.releaseInbox.entries(f.releaseIds);
+    const rotated = { ...entry!, result: { ...entry!.result, url: "https://fixture.invalid/new" } };
+    const check = (...entries: typeof rotated[]) => matchRetainedItem(ctx, scope, entries);
+    expect(await check(rotated)).toEqual([0]);
+    expect(calls).toBe(1);
+    const other = { ...rotated, id: 600, result: { ...rotated.result, title: "Another release" } };
+    const third = { ...other, id: 601 };
+    expect(await check(other, rotated, third)).toEqual([0, 1]);
+    expect(await check(third, rotated, other)).toEqual([1, 2]);
+    expect(calls).toBe(2);
+    expect(await check({ ...rotated, result: { ...rotated.result, sizeBytes: 77 } })).toEqual([0]);
+    expect(calls).toBe(3);
+    expect(f.repo.crossSeed.receipts()).toHaveLength(1);
   } finally { await f.close(); }
 });
 

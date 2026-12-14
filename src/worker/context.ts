@@ -33,6 +33,7 @@ export type WorkerContext = {
   /** In-process resource lanes; sibling steps share execution ownership. */
   maintenance?: ReturnType<typeof import("./maintenance-operation").maintenanceReceipts>;
   activeLocks?: Set<string>;
+  recentWorkMatches?: import("../media/feed-identity").RecentWorkMatches;
   feedDecisions?: import("./feed-matching").FeedDecisions;
   assertOperationActive?: () => void;
   deferProvider?: (delayMs: number) => never;

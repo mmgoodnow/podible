@@ -87,3 +87,56 @@ export async function matchUnidentified<T, M extends FeedMatch>(
   validateMatches(adapter, pending, entries, fresh);
   return [...fresh, ...known];
 }
+
+// This cache belongs to one worker. Only work identity can be reused, never
+// acquisition routing, file coverage, ownership, or permission to download.
+export class RecentWorkMatches {
+  private readonly rows = new Map<string, { matched: boolean; expires: number }>();
+  constructor(private readonly capacity = 50_000, private readonly now = Date.now) {}
+
+  async identify<T, M extends FeedMatch, E extends FeedEntry & {
+    result: { infoHash: string | null; sizeBytes: number | null };
+  }>(items: T[], entries: E[], adapter: IdentityAdapter<T, M>, match: (subset: E[]) => Promise<M[]>) {
+    const keys = items.map(item => fingerprint(adapter, item));
+    const matches = items.map(() => new Set<number>());
+    const pending: number[] = [];
+    const now = this.now();
+    const releases = entries.map(({ id, result: r }) => digest([
+      "reuse-v1", r.infoHash?.toLowerCase() || id, r.mediaType, r.title, r.provider, r.sizeBytes, r.raw.attr,
+    ]));
+    // Keep one model batch: omit a release only when every item has an answer.
+    for (const [index, release] of releases.entries()) {
+      const seen = keys.map(key => this.rows.get(key + release));
+      if (seen.some(row => !row || row.expires <= now)) pending.push(index);
+      else seen.forEach((row, i) => { if (row!.matched) matches[i].add(index); });
+    }
+    if (pending.length) {
+      const subset = pending.map(index => entries[index]);
+      const fresh = await match(subset);
+      validateMatches(adapter, items, subset, fresh);
+      const positions = new Map(items.map((item, i) => [itemKey(adapter.reference(item)), i]));
+      for (const row of fresh) {
+        const item = positions.get(itemKey(adapter.reference(row)))!;
+        for (const index of row.releaseIndexes) matches[item].add(pending[index]);
+      }
+      for (const index of pending) {
+        for (const [i, key] of keys.entries()) {
+          const id = key + releases[index];
+          const matched = matches[i].has(index);
+          this.rows.delete(id);
+          this.rows.set(id, { matched, expires: now + (matched ? 60 : 5) * 60_000 });
+          if (this.rows.size > this.capacity) {
+            // Avoid restarting a Map iterator for every pair in a full cache.
+            let remaining = Math.max(1, Math.floor(this.capacity / 10));
+            for (const oldest of this.rows.keys()) {
+              this.rows.delete(oldest);
+              if (--remaining === 0) break;
+            }
+          }
+        }
+      }
+    }
+    return items.flatMap((item, i) => matches[i].size
+      ? [adapter.restore(item, [...matches[i]].sort((a, b) => a - b))] : []);
+  }
+}

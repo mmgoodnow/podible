@@ -1,3 +1,4 @@
+import { RecentWorkMatches } from "../media/feed-identity";
 import { dirname } from "node:path";
 import { handoffFence } from "./handoff";
 import { createOperationRuntime } from "../worker/operation-runtime";
@@ -48,7 +49,7 @@ export async function bootBackgroundWorker(options: {
     db = openDatabase(data.databasePath);
     const repo = new BooksRepo(db);
     repo.ensureSettings();
-    const context = { repo, getSettings: () => repo.getSettings(), shouldStop: () => stopping,
+    const context = { repo, recentWorkMatches: new RecentWorkMatches(), getSettings: () => repo.getSettings(), shouldStop: () => stopping,
       downloadNetworkAvailable: downloadNetworkProbe(),
       onAcquisitionChange: () => {
         acquisitionUpdate ??= setTimeout(() => {

@@ -11,7 +11,7 @@ import type { IndexerMedia, SearchResult } from "./indexer-gateway";
 import { releaseOfferFromResult } from "./release-offer";
 
 export type ReuseMatching = Pick<WorkerContext, "repo" | "getSettings" | "modelProvider" |
-  "bookFeedMatcher" | "movieFeedMatcher" | "tvFeedMatcher" | "feedDecisions">;
+  "bookFeedMatcher" | "movieFeedMatcher" | "tvFeedMatcher" | "feedDecisions" | "recentWorkMatches">;
 type Entry = { id: number; result: SearchResult<IndexerMedia> };
 
 export function canReuse(repo: Pick<BooksRepo, "crossSeed" | "getBookRow" | "retention">, scope: CrossSeedScope) {
@@ -23,19 +23,22 @@ export function canReuse(repo: Pick<BooksRepo, "crossSeed" | "getBookRow" | "ret
 // Reuse receipts identify a work only. Neither a cached match nor a feed
 // decision can establish file coverage, byte reuse or download authority.
 function identify<T, M extends FeedMatch>(ctx: ReuseMatching, entries: Entry[], items: T[],
-  adapter: IdentityAdapter<T, M>, receipt: IdentityReceipt | undefined, match: (pending: T[]) => Promise<M[]>) {
+  adapter: IdentityAdapter<T, M>, receipt: IdentityReceipt | undefined, match: (pending: T[], subset: Entry[]) => Promise<M[]>) {
   return matchUnidentified(items, adapter, receipt, entries, pending =>
-    rememberFeedMatch(ctx.feedDecisions, "reuse:v1", entries, pending, adapter, () => match(pending)));
+    rememberFeedMatch(ctx.feedDecisions, "reuse:v1", entries, pending, adapter, () => ctx.recentWorkMatches
+      ? ctx.recentWorkMatches.identify(pending, entries, adapter, subset => match(pending, subset))
+      : match(pending, entries)));
 }
 
 export function matchRetainedBooks(ctx: ReuseMatching, media: MediaType, targets: BookFeedTarget[],
   entries: Entry[], receipt?: IdentityReceipt) {
-  const releases = entries.map(({ result }) => {
-    if (result.mediaType !== media) throw new Error("Mixed reuse feed media");
-    return { ...result, mediaType: media };
+  return identify(ctx, entries, targets, bookIdentity, receipt, (pending, subset) => {
+    const releases = subset.map(({ result }) => {
+      if (result.mediaType !== media) throw new Error("Mixed reuse feed media");
+      return { ...result, mediaType: media };
+    });
+    return (ctx.bookFeedMatcher ?? createBookFeedMatcher(ctx.getSettings(), ctx.modelProvider))({ targets: pending, releases });
   });
-  return identify(ctx, entries, targets, bookIdentity, receipt, pending =>
-    (ctx.bookFeedMatcher ?? createBookFeedMatcher(ctx.getSettings(), ctx.modelProvider))({ targets: pending, releases }));
 }
 
 export function matchRetainedVideo(ctx: ReuseMatching, media: "movie" | "tv", scopes: CrossSeedScope[],
@@ -47,18 +50,18 @@ export function matchRetainedVideo(ctx: ReuseMatching, media: "movie" | "tv", sc
       const row = ctx.repo.movies.target(targetId)!;
       return { targetId, movie: ctx.repo.movies.movie(row.movie_id)! };
     });
-    return identify(ctx, entries, targets, filmIdentity, receipt, pending =>
+    return identify(ctx, entries, targets, filmIdentity, receipt, (pending, subset) =>
       (ctx.movieFeedMatcher ?? createMovieFeedMatcher(ctx.getSettings(), ctx.modelProvider))({
-        targets: pending, offers: entries.map(e => ({ ...releaseOfferFromResult(e.result), inboxId: e.id })),
+        targets: pending, offers: subset.map(e => ({ ...releaseOfferFromResult(e.result), inboxId: e.id })),
       }));
   }
   const targets = scopes.map(({ targetId }) => {
     const row = ctx.repo.tv.target(targetId)!, entry = ctx.repo.tv.entry(row.entry_id)!;
     return { targetId, entry: { ...entry, episodes: [] }, episodes: [] };
   });
-  return identify(ctx, entries, targets, seriesIdentity, receipt, pending =>
+  return identify(ctx, entries, targets, seriesIdentity, receipt, (pending, subset) =>
     (ctx.tvFeedMatcher ?? createTvFeedMatcher(ctx.getSettings(), ctx.modelProvider, "reuse"))({
-      targets: pending, offers: entries.map(({ result: { title, provider, sizeBytes, seeders } }) =>
+      targets: pending, offers: subset.map(({ result: { title, provider, sizeBytes, seeders } }) =>
         ({ title, provider, sizeBytes, seeders, attributes: [] })),
     }));
 }

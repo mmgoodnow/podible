@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { itemKey } from "@podible/engine/item";
 import { bookIdentity } from "../../src/library/feed-matcher";
 import {
-  feedEvidence, identityByItem, identityReceipt, matchUnidentified, validateMatches,
+  RecentWorkMatches, feedEvidence, identityByItem, identityReceipt, matchUnidentified, validateMatches,
   type IdentityAdapter,
 } from "../../src/media/feed-identity";
 
@@ -55,4 +55,26 @@ test("overlapping catalogs with different order and batch sizes match every pair
   const pairs = (rows: Match[]) => rows.map(row => [row.album, row.releaseIndexes]).sort();
   expect(pairs(reuse)).toEqual(pairs(baseline(retained)));
   expect(checked.sort((a, b) => a - b)).toEqual(catalog.map(t => t.album));
+});
+
+test("work identity cache respects failure, catalog correction, capacity and expiry", async () => {
+  let now = 0, calls = 0;
+  const cache = new RecentWorkMatches(1, () => now);
+  const entries = [{ id: 5, result: { mediaType: "album", title: "LP", provider: "fixture", raw: {}, infoHash: null, sizeBytes: 2 } }];
+  const identify = (title: string) => cache.identify([{ album: 1, title }], entries, adapter, async () => {
+    if (++calls === 1) throw new Error("unavailable");
+    if (calls === 2) return [{ album: 1, releaseIndexes: [2], reason: "invalid" }];
+    return [];
+  });
+  await expect(identify("First")).rejects.toThrow("unavailable");
+  await expect(identify("First")).rejects.toThrow("unknown scope");
+  await identify("First");
+  await identify("First");
+  expect(calls).toBe(3);
+  now += 300_000;
+  await identify("First");
+  expect(calls).toBe(4);
+  await identify("Correction");
+  await identify("First");
+  expect(calls).toBe(6);
 });

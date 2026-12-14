@@ -5,7 +5,7 @@ import { backfillSummarySchema, inventorySchema, key, latestKey, providerCursor 
 import { prepareBackfill, providerRound, type CrossSeedBackfillAdapters } from "../media/cross-seed-backfill";
 import type { WorkerContext } from "./context";
 
-type Context = Pick<WorkerContext, "repo" | "getSettings" | "modelProvider" | "bookFeedMatcher" | "movieFeedMatcher" | "tvFeedMatcher">;
+type Context = Pick<WorkerContext, "repo" | "recentWorkMatches" | "getSettings" | "modelProvider" | "bookFeedMatcher" | "movieFeedMatcher" | "tvFeedMatcher">;
 
 export async function advanceBackfill(ctx: Context, claim: Claim, adapters: CrossSeedBackfillAdapters = {}, now = Date.now) {
   if (claim.kind !== "torrent_reuse_backfill") throw new Error("Invalid backfill job");
