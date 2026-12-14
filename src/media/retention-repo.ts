@@ -3,7 +3,8 @@ import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { parseSettings } from "../settings";
-import { RETENTION_REQUEST_GRACE_MS, retentionEvictionPlanSchema, type RetentionEviction, type RetentionEvictionPlan } from "./retention-policy-types";
+import { pastRequestGrace } from "@podible/engine/retention";
+import { retentionEvictionPlanSchema, type RetentionEviction, type RetentionEvictionPlan } from "./retention-policy-types";
 import { dbSql, typedAll, typedGet } from "../db/typed";
 import {
   validateResourceKey,
@@ -116,6 +117,11 @@ export class RetentionRepo implements TransactionalRepository {
   /** Withdrawal records history; it does not imply eviction, missing files, or loss of demand. */
   withdraw(key: ResourceKey, change: RetentionChange): RetentionResource {
     return this.change(key, change, "withdrawn");
+  }
+
+  unfinishedOn(device: string) {
+    return !!this.db.query(`SELECT 1 FROM retention_evictions
+      WHERE finished_at IS NULL AND json_extract(plan_json, '$.device')=? LIMIT 1`).get(device);
   }
 
   eviction(id: string): RetentionEviction | null {
@@ -266,8 +272,7 @@ export class RetentionRepo implements TransactionalRepository {
   }
 
   private guardMovieReferences(plan: RetentionEvictionPlan) {
-    const requestedAt = Date.parse(this.lastRequestAt(plan.targetId) ?? "");
-    if (!Number.isFinite(requestedAt) || Date.now() - requestedAt < RETENTION_REQUEST_GRACE_MS) throw new Error("Fresh or unknown movie demand protects this resource");
+    if (!pastRequestGrace([this.lastRequestAt(plan.targetId)], Date.now())) throw new Error("Fresh or unknown movie demand protects this resource");
     if (this.db.query("SELECT 1 FROM movie_acquisitions WHERE target_id=? AND finished_at IS NULL LIMIT 1").get(plan.targetId) ||
         this.db.query("SELECT 1 FROM movie_publications WHERE target_id=? LIMIT 1").get(plan.targetId))
       throw new Error("Movie acquisition or publication is still pending");

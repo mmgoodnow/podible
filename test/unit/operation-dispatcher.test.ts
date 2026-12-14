@@ -124,6 +124,26 @@ test("paid calls still count after cancellation and do not leak into unrelated w
     'podible_agent_model_calls_total{workflow="book-selection",api="responses",model="gpt-6-luna"} 1\n');
 });
 
+test("new acquisitions wait under pressure without spending retries, then resume on fresh evidence", async () => {
+  using db = new Database(":memory:");
+  const { repo, ctx } = setup(db);
+  let free = 1;
+  const tick = operationDispatcher(ctx, { observeDisk: async () => ({ state: "known", device: "1", filesystem: "fixture",
+    availableBytes: free, totalBytes: 100 * 1024 ** 3, observedAt: new Date().toISOString(), reason: "test" }) });
+  const book = repo.catalog.createBook({ title: "Test", author: "Fixture" });
+  const job = repo.createJob({ type: "acquire", bookId: book.id, maxAttempts: 1, payload: { bookId: book.id + 1 } });
+  const id = repo.getJobExecution(job.id)!.run_id;
+  for (let i = 0; i < 2; i++) {
+    expect(await tick()).toBe(true);
+    expect(repo.operations.get(id)).toMatchObject({ status: "waiting", stage: "select", failures: 0 });
+    expect(await tick()).toBe(false);
+    db.exec("UPDATE operations SET due_ms=0 WHERE status='waiting'");
+  }
+  free = repo.getSettings().retention.minimumFreeBytes;
+  await expect(tick()).rejects.toThrow("Book request changed");
+  expect(repo.getJobStatus(job.id)).toBe("failed");
+});
+
 test("requested recovery alerts fire only after terminal failure and honor dry run", async () => {
   using db = new Database(":memory:");
   const { repo, ctx } = setup(db);

@@ -1,4 +1,6 @@
 import { withAgentUsageAccounting } from "../agent-usage";
+import { underPressure } from "@podible/engine/retention";
+import type { observeRetentionDisk } from "../media/retention-filesystem";
 import { ReuseStepFailure } from "../media/reuse-failure";
 import { maintenanceReceipts } from "./maintenance-operation";
 import { jobLockKeys } from "./locks";
@@ -20,6 +22,7 @@ import { advanceTv } from "./tv-operation";
 const cooldown = z.object({ v: z.literal(1), retries: z.number().int().nonnegative(), decisions: z.json() }).strict();
 
 type Options = {
+  observeDisk?: typeof observeRetentionDisk;
   leaseMs?: number;
   backfill?: Parameters<typeof advanceBackfill>[2];
   chapterDeps?: Parameters<typeof advanceChapters>[2];
@@ -103,6 +106,21 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
       keys.push("job:" + jobId);
       for (const key of keys) locks.add(key);
       try {
+        // Only defer an unstarted search. Never strand a transfer, import,
+        // partial selection or an add awaiting acknowledgement.
+        if (options.observeDisk && (kind === "acquire" || kind === "movie_acquire" || kind === "tv_acquire") &&
+            claim.stage === jobPolicy[kind].stage && !claim.failures && claim.state_json === null) {
+          const settings = ctx.getSettings();
+          const root = kind === "acquire" ? settings.libraryRoot :
+            kind === "movie_acquire" ? settings.movies.managedRoot : settings.tv.managedRoot;
+          if (root && settings.retention.minimumFreeBytes > 0) {
+            const disk = await options.observeDisk(root);
+            if (disk.state === "known" && underPressure(disk.availableBytes, settings.retention.minimumFreeBytes)) {
+              ctx.repo.operations.advance(claim, () => ({ to: "waiting", stage: claim.stage, deadline: Date.now() + 60_000 }));
+              return true;
+            }
+          }
+        }
         // A model response is billable even if the job loses its lease mid-call.
         await withAgentUsageAccounting(ctx.repo, () => handle(claim));
       } finally {

@@ -1,30 +1,41 @@
 # Retention and Recovery
 
-Retention now includes a bounded disk-pressure cleanup loop for Podible-owned canonical movie
-objects. The original lifecycle repository and pure audit remain reusable foundations; neither
-deletes by itself. Only the durable movie execution path below performs deletion. TV objects,
-books, torrent registrations, and download/seed stores are outside its destructive scope.
+## How the library makes space
 
-## Automatic Movie Cleanup
+Demand is not a permanent pin. A request records interest, retention records
+whether Podible should keep a copy available, and a file audit decides what
+can safely be removed. An eviction preserves the request. A fresh explicit
+request restores desired availability; a periodic feed match cannot.
 
-The scheduler queues one global `retention_cleanup` job per five-minute slot when movie storage
-is configured. It observes the movie filesystem first. Healthy or unknown space is a no-op:
-no per-title Plex history lookup, provider search, seed inspection, intent change, or deletion.
-This is not a periodic release-search/upgrade loop.
+The [policy](../packages/engine/retention.ts) is independent of Plex, SQLite
+and the filesystem. The [allocator](../src/media/library-pressure.ts) compares
+audited plans. Movie and [TV](tv-retention.md) executors still own the final
+checks, file operations and recovery. Removing a Plex view or a torrent
+registration is not evidence of free space.
 
-`AppSettings.retention` configures the free-space reserve:
+1. Every five minutes, one exclusive job checks the configured movie and TV
+   roots. Known available space below `retention.minimumFreeBytes` (default
+   20 GiB) triggers inspection. Unknown capacity never authorizes removal.
+2. On affected volumes, rotate through up to 20 movies and three single-season
+   TV requests. This ranks a bounded sample, not the entire unseen catalog.
+   Exclude test requests: their independent retirement clocks count actual seed
+   time, not days since the request.
+3. Compare safe options on the **same device**. Prefer fewer outstanding
+   requests, then fewer plays per episode or movie, then the oldest most recent
+   viewing, then more verified reclaimable bytes. The stable key breaks ties.
+   A season watched once counts like a movie watched once.
+4. Recheck space, identity and settings before committing intent. Start at most
+   one removal per device per pass. Do not start another while a plan for
+   that device is unfinished. Observe free space again, never credit promised
+   bytes. A committed plan resumes after interruption even if pressure eases.
+5. In the application operations runtime, new book, movie and TV searches on
+   a low volume wait and recheck in one minute without consuming retries.
+   This is admission control, not a reservation for simultaneous downloads.
+   Imports, transfer observations and partial recovery continue. Activity
+   reports low space. Book deletion is not enabled: reading progress alone
+   does not establish independent seed copies or exclusive ownership.
 
-```ts
-{ minimumFreeBytes: 20 * 1024 ** 3 }
-```
-
-When available space is below the reserve, inspect at most 20 selected targets per pass by
-default, rank the eligible inspected candidates by lowest global play count, then oldest last
-viewing, then stable target ID. A persisted scan cursor lets later passes inspect other targets;
-this is not a claim to have globally ranked unseen history. Execute at most three whole-target
-plans per job and measure space again after each. Stop as soon as the observed reserve is met,
-space becomes unknown, no inspected candidate is eligible, or the target budget is exhausted.
-The loop never treats expected file bytes as newly available space.
+## Movie safety checks
 
 Both automatic and explicit operator eviction require all of these conditions:
 
@@ -89,7 +100,7 @@ job stores each plan under its already durable job. Movie/request/version/file D
 survive; explicit re-request can restore desired presence and acquire or reuse bytes normally.
 Eviction intent alone never sets actual presence to missing and never proves space was freed.
 
-Reflow captures original per-object SHA receipts before the destructive execution step. The
+The maintenance operation captures original per-object SHA receipts before the destructive execution step. The
 global filesystem lane covers execution, while `withEvictionFence` additionally obtains an
 immediate application SQLite writer transaction around only short synchronous guarded
 rename/unlink effects. HTTP request/settings writes cannot land between the intent check and

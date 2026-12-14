@@ -12,8 +12,9 @@ import { reconcileMovieView } from "../movies/publication";
 import { createPlexWatchHistoryReader } from "./plex-watch-history";
 import { RetentionService } from "./retention-service";
 import { inspectRetentionFile, matchesRetentionFile, observeRetentionDisk, retentionDigest } from "./retention-filesystem";
-import { previewRetention, prepareMovieEviction, retentionAdapters, retentionConfiguration, type RetentionAdapters } from "./retention-policy";
-import { RETENTION_MAX_TARGETS, type RetentionDisk, type RetentionEviction } from "./retention-policy-types";
+import { prepareMovieEviction, retentionAdapters, retentionConfiguration, type RetentionAdapters } from "./retention-policy";
+import type { RetentionDisk, RetentionEviction } from "./retention-policy-types";
+import { runLibraryPressure } from "./library-pressure";
 
 const freshWatch = createPlexWatchHistoryReader({ cacheTtlMs: 0 });
 
@@ -245,23 +246,18 @@ export async function runRetentionCleanup(ctx: WorkerContext, job: JobRow, adapt
   }
   const existing = ctx.repo.retention.evictions(job.id);
   for (const eviction of existing) await executeEviction(ctx, eviction, adapters);
-  for (let iteration = existing.length; iteration < RETENTION_MAX_TARGETS; iteration++) {
-    assertWorkerActive(ctx);
-    const cursor = ctx.repo.getJsonState<number>("retention-pressure-cursor") ?? 0;
-    const preview = await previewRetention(ctx.repo, adapters, { afterTargetId: cursor });
-    if (preview.pressure !== true) return "done";
-    if (preview.nextAfterTargetId !== null) ctx.repo.setJsonState("retention-pressure-cursor", preview.nextAfterTargetId);
-    const candidate = preview.candidates.find((candidate) => candidate.eligible);
-    if (!candidate || candidate.expectedRevision === null) return "done";
-    const eviction = await durableStep(ctx, `retention:plan:${iteration}`, async () => {
-      const plan = await prepareMovieEviction(ctx.repo, { targetId: candidate.targetId, expectedRevision: candidate.expectedRevision!,
-        reason: "Automatic disk pressure: oldest low-watch eligible owned movie", mode: "pressure" },
+  if (existing.length) return "done";
+  await runLibraryPressure(ctx, adapters, async (candidate, stillNeeded) => {
+    const eviction = await durableStep(ctx, "retention:plan:0", async () => {
+      const plan = await prepareMovieEviction(ctx.repo, { targetId: candidate.targetId, expectedRevision: candidate.revision,
+        reason: "Free disk space by removing a watched movie", mode: "pressure" },
       { ...adapters, watchHistory: adapters.watchHistory ?? freshWatch });
-      assertWorkerActive(ctx);
+      if (!await stillNeeded(plan.device)) return null;
       return ctx.repo.retention.queueEviction(plan, () => job.id);
     });
+    if (!eviction) return;
     await adapters.afterCheckpoint?.("intent-committed");
     await executeEviction(ctx, eviction, adapters);
-  }
+  });
   return "done";
 }

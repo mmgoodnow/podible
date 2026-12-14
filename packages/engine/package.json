@@ -5,6 +5,7 @@
   "exports": {
     "./item": "./item.ts",
     "./rules": "./rules.ts",
+    "./retention": "./retention.ts",
     "./acquisition": "./acquisition.ts",
     "./activation": "./activation.ts"
   }

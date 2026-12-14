@@ -19,6 +19,9 @@ import { observeRetentionDisk } from "../../src/media/retention-filesystem";
 import { runRetentionCleanup } from "../../src/media/retention-execution";
 import { RetentionRepo } from "../../src/media/retention-repo";
 import { RetentionService } from "../../src/media/retention-service";
+import { TvRetentionService } from "../../src/media/tv-retention";
+import { pressureSeason } from "../fixtures/pressure-season";
+import type { TvRetentionAudit } from "../../src/media/tv-retention-types";
 
 const clientId = "transmission:11111111-1111-4111-8111-111111111111";
 const facts = { identityVerified: true, cut: "theatrical", source: "web" as const, width: 1920, height: 1080,
@@ -128,6 +131,44 @@ test("retention preview is dry-run and healthy pressure loops do no candidate or
   expect(f.repo.retention.evictions(job.id)).toEqual([]);
   expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(changes);
   expect(await fs.readFile(movie.canonical)).toEqual(await fs.readFile(movie.seed));
+});
+
+test.each(["movie", "tv"])("shared disk chooses only the less popular %s and leaves the other format alone", async winner => {
+  await using f = await fixture();
+  const movie = await f.add(1, 2, 120);
+  const settings = f.repo.getSettings();
+  settings.tv.managedRoot = path.join(f.root, "tv");
+  settings.tv.plexViewPath = "/fixture/tv";
+  settings.tv.plexSectionId = "3";
+  f.repo.updateSettings(settings);
+  await prepareVideoStorage(f.repo, path.join(settings.tv.managedRoot, "objects"));
+  const scope = pressureSeason(f.repo, f.user, 7);
+  const audit = spyOn(TvRetentionService.prototype, "audit").mockResolvedValue({
+    season: scope, eligible: true, planReclaimableBytes: 8192, revision: "b".repeat(64),
+    watch: { episodes: Array.from({ length: 10 }, () => ({ playCount: winner === "tv" ? 1 : 3, lastViewedAt: "2020-01-01" })) },
+  } as unknown as TvRetentionAudit);
+  const evict = spyOn(TvRetentionService.prototype, "evict").mockResolvedValue({ status: "queued", evictionId: randomUUID(), jobId: 99, blockers: [] });
+  try {
+    const job = f.repo.createJob({ type: "retention_cleanup" });
+    await runRetentionCleanup({ ...f.context, execution: f.execution, tvRetentionAdapters: { observeDisk: f.adapters.observeDisk } }, job, f.adapters);
+    expect(audit).toHaveBeenCalledTimes(1);
+    expect(evict).toHaveBeenCalledTimes(winner === "tv" ? 1 : 0);
+    expect(f.repo.retention.evictions(job.id)).toHaveLength(winner === "movie" ? 1 : 0);
+    expect(f.repo.retention.get(movie.key)?.desiredPresence).toBe(winner === "tv" ? "present" : "evicted");
+  } finally {
+    audit.mockRestore();
+    evict.mockRestore();
+  }
+});
+
+test("pressure leaves test requests to their seed-time retirement policy", async () => {
+  await using f = await fixture();
+  const movie = await f.add(1);
+  f.repo.transaction(() => f.repo.testRequests.mark("movie", movie.requested.targetId, movie.requested.requestId, f.user.id));
+  const job = f.repo.createJob({ type: "retention_cleanup" });
+  await runRetentionCleanup({ ...f.context, execution: f.execution }, job, f.adapters);
+  expect(f.repo.retention.evictions(job.id)).toEqual([]);
+  expect(f.repo.retention.get(movie.key)?.desiredPresence).toBe("present");
 });
 
 test("eviction intent, selection retirement and outbox roll back together on enqueue failure", async () => {

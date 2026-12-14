@@ -9,7 +9,7 @@ import { observeRecoveryFile, observeRecoveryMount, observeRecoveryView } from "
 import { ext4ReclaimableAllocation, freezeRetentionFile, inspectRetentionFile } from "./retention-filesystem";
 import type { PhysicalFile } from "./retention-service";
 import { auditDeletion } from "./retention";
-import { RETENTION_REQUEST_GRACE_MS } from "./retention-policy-types";
+import { pastRequestGrace } from "@podible/engine/retention";
 import { createTvRetentionPlexReader, unknownTvRetentionWatch, type TvRetentionWatchInput, type TvRetentionWatch } from "./tv-retention-plex";
 import { observeTvRetentionSeeds, type TvRetentionTransmission } from "./tv-retention-seeds";
 import {
@@ -141,8 +141,8 @@ export class TvRetentionService {
       const requested = new Set(activeRequests.filter((request) => request.targetId === season.targetId).flatMap((request) => request.episodeIds));
       result.membership.wholeSeasonRequested = members.size > 0 && [...members].every((id) => requested.has(id));
       if (!result.membership.wholeSeasonRequested) block("partial-or-absent-season-demand", "Active original requests do not cover the entire season for this target.");
-      const dates = [...activeRequests.map((request) => request.createdAt), ...(inventory.lastRequestedAt ? [inventory.lastRequestedAt] : [])].map(Date.parse);
-      if (!dates.length || dates.some((date) => !Number.isFinite(date)) || now - Math.max(...dates) < RETENTION_REQUEST_GRACE_MS)
+      const dates = [...activeRequests.map((request) => request.createdAt), ...(inventory.lastRequestedAt ? [inventory.lastRequestedAt] : [])];
+      if (!pastRequestGrace(dates, now))
         block("fresh-or-unknown-request", "Fresh/unknown demand for any season episode or policy target protects the entire season for 30 days.");
       if ([...members].some((id) => !inventory!.selectedEpisodeIds.includes(id))) block("partial-season-selection", "Not every canonical season episode has selected owned content.");
       if (inventory.publications.length) block("active-publication", "A TV publication for this work is pending.");
@@ -236,7 +236,7 @@ export class TvRetentionService {
     return result;
   }
 
-  async evict(input: z.input<typeof tvRetentionEvictParamsSchema>) {
+  async evict(input: z.input<typeof tvRetentionEvictParamsSchema>, stillNeeded?: (device: string) => Promise<boolean>) {
     const params = tvRetentionEvictParamsSchema.parse(input), repository = this.repository();
     const commandHash = hash(params);
     if (!repository?.available()) return { status: "blocked" as const, evictionId: null, jobId: null, blockers: executionBlockers };
@@ -271,6 +271,7 @@ export class TvRetentionService {
       files.push(await freezeRetentionFile(mount.contentRoot, file, device));
       await this.adapters.afterCheckpoint?.("queue-file-inspected");
     }
+    if (stillNeeded && !await stillNeeded(device)) return stale();
     if (!unchanged()) return stale();
     const plan = tvRetentionPlanSchema.parse({ id: params.operationId, commandHash, scope, reason: params.reason, settingsHash: hash(settings),
       demandHash: tvRetentionDemandHash(frozen.inventory), expectedTargetRevision: frozen.targetRevision, retiredRevision: frozen.targetRevision + 1,

@@ -91,7 +91,7 @@ whole-target intent. The operation UUID binds the exact command; repeated input
 returns the same job, while changed input conflicts. Outbox failure rolls all
 domain changes and the plan back together.
 
-Real Reflow checkpoints every original canonical SHA-256 proof before entering a
+The maintenance worker checkpoints every original canonical SHA-256 proof before entering a
 single globally locked destructive/recovery step. Only exact owned view symlinks
 are retired. Content is moved into a same-filesystem, content-marker-owned staging
 directory and fsynced before unlink. Unmarked/wrong-owner staging and foreign
@@ -139,14 +139,11 @@ repository/execution integration.
 
 ## Bounded TV Pressure
 
-The parent-owned `tv-retention-pressure.ts` / `tv_retention_pressure` path runs
-every five minutes under the same global storage lane. It first observes fresh
-disk and pinned mount state: healthy disk, unknown disk, or unavailable mount is
-a no-op. Under pressure it considers at most three supported single-season
-targets, performs these same whole-season audits, ranks eligible low-play/older
-last-watch candidates, and calls the same revision-fenced `service.evict` to
-queue the durable executor. The shared threshold is
-`retention.minimumFreeBytes`.
+The [library allocator](retention.md#how-the-library-makes-space) considers up
+to three supported seasons per pass alongside movies. It rechecks the pressured
+device after the whole-season proof and before queueing the existing executor.
+Old `tv_retention_pressure` jobs drain through this allocator; the scheduler
+no longer creates a second competing cleanup loop.
 There is no pressure bypass for complete membership, watch/playback, seed
 proofs or whole-target scope. This does not introduce periodic title searches or
 partial-season/multi-season removal.

@@ -26,6 +26,10 @@ export class TvRetentionRepo {
 
   available(): boolean { return !!this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tv_retention_evictions'").get(); }
   inventory(scope: TvRetentionPlan["scope"]) { return readTvRetentionInventory(this.db, scope); }
+  unfinishedOn(device: string) {
+    return !!this.db.query(`SELECT 1 FROM tv_retention_evictions
+      WHERE finished_at IS NULL AND json_extract(plan_json, '$.device')=? LIMIT 1`).get(device);
+  }
   pressureCandidates(afterTargetId: number) {
     const rows = this.db.query(`SELECT t.id AS targetId,MIN(n.season) AS seasonNumber FROM tv_targets t
       JOIN tv_active_episodes a ON a.target_id=t.id JOIN tv_episode_numbering n

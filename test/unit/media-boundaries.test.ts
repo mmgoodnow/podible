@@ -17,7 +17,7 @@ test("engine decisions do not import format workflows or application storage", a
     "transfer-controls", "transfer-manager", "file-inventory", "publication"];
   for (const file of [
     ...units.map(unit => "media/" + unit + ".ts"),
-    ...["acquisition", "item", "activation", "rules"].map(unit => "../packages/engine/" + unit + ".ts"),
+    ...["acquisition", "item", "activation", "rules", "retention"].map(unit => "../packages/engine/" + unit + ".ts"),
   ]) {
     const source = await Bun.file(path.join(src, file)).text();
     const dependencies = [...source.matchAll(/(?:from\s+|import\s*\(\s*|import\s+)["']([^"']+)["']/g)]

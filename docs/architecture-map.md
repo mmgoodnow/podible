@@ -21,6 +21,14 @@ or publication may still need verification.
 | What can we keep or remove? | [Retirement admission](../src/media/torrent-retirement-admission.ts), [maintenance](../src/worker/maintenance-operation.ts) | A replacement version is not permission to remove files. Recheck ownership, other users and seeding obligations independently. |
 | What if another tracker can use it? | [Selected-copy dispatch](../src/media/reuse-dispatch.ts) | Queue reuse independently. Retry that operation, not the successful import. |
 
+## Why is this still on disk?
+
+Start with [the retention decision](retention.md#how-the-library-makes-space).
+A request can survive eviction. An evicted movie should not automatically be
+downloaded again. A superseded copy might still back a torrent, and removing
+a torrent record does not reclaim its bytes. The worker compares complete
+removal plans, not names, file sizes or counts of registrations.
+
 ## Follow one movie upgrade
 
 1. The request transaction records a job. On a converted database the [job binding](../src/db/operation-jobs.ts) links it to an operation by kind, job ID and generation. Retrying a failed native operation reuses its checkpoint. Retrying a cancelled or archived job starts a new generation. Ordinary unconverted installations still use journal commands.

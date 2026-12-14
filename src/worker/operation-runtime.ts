@@ -3,6 +3,7 @@ import { executionDiagnostics } from "../runtime/execution-effects";
 import { watchTorrentCompletions } from "../runtime/completion-signals";
 import { workerLog, type WorkerContext } from "./context";
 import { operationDispatcher } from "./operation-dispatcher";
+import { observeRetentionDisk } from "../media/retention-filesystem";
 
 // runWorker owns periodic enqueue, notification delivery and transfer samples.
 // This runtime owns only application jobs. It never opens a replay journal.
@@ -13,7 +14,7 @@ export function createOperationRuntime(ctx: WorkerContext, directory?: string, p
     return { url: plexUrl, token: plexToken };
   }, () => workerLog(ctx, "[operations] Plex notifications disconnected; verification continues"), plexEventFetcher);
   ctx.activeLocks ??= new Set();
-  const tick = operationDispatcher({ ...ctx, onPlexChange: plex.subscribe });
+  const tick = operationDispatcher({ ...ctx, onPlexChange: plex.subscribe }, { observeDisk: observeRetentionDisk });
   const inFlight = new Set<Promise<void>>();
   let stopping = false;
   const stopSignals = directory ? watchTorrentCompletions(directory, async (source, prefix) => {

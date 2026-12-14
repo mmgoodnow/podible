@@ -8,9 +8,16 @@ import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { TvRetentionService } from "../../src/media/tv-retention";
-import { runTvRetentionPressure } from "../../src/media/tv-retention-pressure";
+import { runRetentionCleanup } from "../../src/media/retention-execution";
+import type { WorkerContext } from "../../src/worker/context";
+import { pressureSeason } from "../fixtures/pressure-season";
 import type { TvRetentionAudit } from "../../src/media/tv-retention-types";
 import type { RetentionDisk } from "../../src/media/retention-policy-types";
+
+function runTvRetentionPressure(ctx: WorkerContext, job: Parameters<typeof runRetentionCleanup>[1],
+  tvRetentionAdapters: WorkerContext["tvRetentionAdapters"]) {
+  return runRetentionCleanup({ ...ctx, tvRetentionAdapters }, job);
+}
 
 async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-pressure-")));
@@ -20,12 +27,7 @@ async function fixture() {
   repo.updateSettings(settings); await prepareVideoStorage(repo, path.join(root, "objects"));
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "pressure", username: "pressure", isAdmin: true });
   for (let number = 1; number <= 4; number++) {
-    const requested = repo.tv.request(user.id, { key: `tvdb:${number}`, title: `Season ${number}`, tvdbId: number, tmdbId: number,
-      aliases: [], year: 2020, anime: false, relations: [], episodes: [{ key: `tvdb:${number}001`, title: "Episode", airDate: "2020-01-01",
-        runtimeMinutes: 20, numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: null }] }] }, settings.movies.qualityPolicy, [`tvdb:${number}001`]);
-    const a = repo.tv.startAcquisition(requested.targetId, "initial", () => repo.createJob({ type: "metadata_hydration", status: "succeeded" }).id, requested.requestId).acquisition;
-    const id = randomUUID(), version = repo.tv.recordVersion(a.id, { identityVerified: true }, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 1, probe: {}, episodeIds: requested.episodeIds }]);
-    repo.tv.stagePublication(requested.targetId, version, 0); repo.tv.promotePublication(requested.targetId, version, 0); repo.tv.clearPublication(requested.targetId, version); repo.tv.finishAcquisition(a.id);
+    pressureSeason(repo, user, number);
   }
   const ctx = { repo, getSettings: () => repo.getSettings(), execution: { key: "pressure-test", assertActive() {},
     async run<T>(_name: string, action: () => T | Promise<T>) { return action(); }, async sleep() {} } };
@@ -52,7 +54,7 @@ test("TV pressure scans bounded whole targets, ranks low plays/old watch, and re
   await using f = await fixture();
   // Evidence and destructive execution are covered by the real whole-season suite; this tests intake/ranking only.
   const audit = spyOn(TvRetentionService.prototype, "audit").mockImplementation(async scope => ({ season: scope,
-    eligible: true, revision: "a".repeat(64), watch: { episodes: [{ playCount: scope.targetId === 3 ? 1 : 5, lastViewedAt: "2020-01-01" }] },
+    eligible: true, planReclaimableBytes: 4096, revision: "a".repeat(64), watch: { episodes: [{ playCount: scope.targetId === 3 ? 1 : 5, lastViewedAt: "2020-01-01" }] },
   } as unknown as TvRetentionAudit));
   const evict = spyOn(TvRetentionService.prototype, "evict").mockResolvedValue({ status: "queued", evictionId: randomUUID(), jobId: 99, blockers: [] });
   try {

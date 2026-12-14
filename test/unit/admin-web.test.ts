@@ -40,6 +40,7 @@ async function fixture() {
   const user = repo.identity.upsertUser({ provider: "plex", providerUserId: "private-provider-user-id", username: "admin", displayName: "Administrator", isAdmin: true });
   repo.identity.createSession(user.id, "private-session-hash", null, "browser");
   const settings = repo.getSettings();
+  settings.retention.minimumFreeBytes = 0;
   settings.auth.plex.ownerToken = ownerToken;
   settings.auth.plex.machineId = "server-a";
   settings.prowlarr = { url: "https://private.invalid", apiKey: providerKey };
@@ -651,6 +652,16 @@ describe("operational facts from the execution authority", () => {
     expect(result.activeAcquisitions).toEqual([]);
     expect(result.incidents).toEqual([]);
     expect(result.summary.nextWakeAt).toBeNull();
+  });
+
+  test("pressure on a shared volume produces one actionable warning, not an alert per format", async () => {
+    await using f = await fixture();
+    f.settings.retention.minimumFreeBytes = Number.MAX_SAFE_INTEGER;
+    f.repo.updateSettings(f.settings);
+    const warnings = (await executeMethod(f.router.routes.ops, f.ctx, {})).incidents.filter(i => i.code === "storage-capacity");
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]!.detail).toContain("books, movies");
+    expect(warnings[0]!.detail).not.toContain("TV");
   });
 
   test("storage separates capacity from mount identity, unknown/missing paths never become success", async () => {

@@ -6,6 +6,16 @@ Make the shared media engine responsible for shared behavior. Keep one self-host
 
 [How a request works](architecture-map.md) describes ownership and failure boundaries. Cyprus switched to application operations on schema 72. [Cutover evidence](architecture-baseline.md#production-handoff) is separate from the seven-day comparison. Do not dispatch the old journal in parallel.
 
+## Follow-up: demand, availability and ownership
+
+| Work | Evidence or exit condition |
+|---|---|
+| Separate demand from local availability | Shared admission rejects deliberate eviction. Request history survives; new demand restores availability. See media-acquisition and retention-execution tests. |
+| Compare storage tradeoffs across formats | [Shared policy](retention.md#how-the-library-makes-space), one scheduler and one new plan per pressured device. Mixed movie/season fixtures check both winners. The operation dispatcher and Activity tests cover a low-space wait and recovery. |
+| Close interrupted handoffs | Book creation and enqueue commit together. The native download transition and import enqueue commit together. A download add keeps its identity across stages, and acknowledgement joins the binding transaction. See http, book-torrents and torrent-use-recovery tests. |
+| Next: expand the audited inventory | Before enabling automated book or partial-show removal, prove consumption, membership, demand, all shared paths and surviving seed obligations. Cover standalone book cross-seeds and prevent a future-season subscription from reviving an intentionally absent season. |
+| Next: separate retention preference from evidence gaps | No implicit pin, inferred requester-level watch completion, tracker value or replacement-cost estimate. Add these only with reliable evidence and comparison cases. Keep test retirement separate until the general path proves equivalent seed and adoption safety. |
+
 ## During the soak
 
 All four changes are implemented. See the ledger for verification; deployment and the production comparison are separate checks.

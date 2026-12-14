@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
+import { underPressure, rankForRemoval, pastRequestGrace } from "@podible/engine/retention";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { BooksRepo } from "../repo";
 import { createPlexWatchHistoryReader, readPlexWatchHistory } from "./plex-watch-history";
 import { RetentionService, type RetentionServiceAdapters, type RetentionResourceDetail } from "./retention-service";
 import { ext4ReclaimableAllocation, freezeRetentionFile, observeRetentionDisk } from "./retention-filesystem";
-import { RETENTION_REQUEST_GRACE_MS, retentionEvictionPlanSchema, type RetentionDisk, type RetentionEvictionPlan } from "./retention-policy-types";
+import { retentionEvictionPlanSchema, type RetentionDisk, type RetentionEvictionPlan } from "./retention-policy-types";
 
 export type RetentionAdapters = RetentionServiceAdapters & {
   observeDisk?: typeof observeRetentionDisk;
@@ -43,8 +44,7 @@ export async function inspectRetentionCandidate(repo: BooksRepo, targetId: numbe
   const blockers: string[] = [];
   if (!intent) blockers.push("untracked-resource");
   const requested = repo.retention.lastRequestAt(targetId);
-  const now = adapters.now?.() ?? Date.now(), requestedAt = requested ? Date.parse(requested) : NaN;
-  if (!Number.isFinite(requestedAt) || now - requestedAt < RETENTION_REQUEST_GRACE_MS) blockers.push("fresh-or-unknown-request");
+  if (!pastRequestGrace([requested], adapters.now?.() ?? Date.now())) blockers.push("fresh-or-unknown-request");
   if (target.active_version_id === null) blockers.push("no-selected-version");
   const title = repo.movies.movie(target.movie_id)?.title ?? `Movie target ${targetId}`;
   const base: RetentionCandidate = { targetId, title, eligible: false, blockers, expectedRevision: intent?.revision ?? null,
@@ -63,11 +63,17 @@ export async function inspectRetentionCandidate(repo: BooksRepo, targetId: numbe
     reclaimableBytes: detail.verifiedReclaimableBytes, playCount: detail.watch.playCount, lastViewedAt: detail.watch.lastViewedAt }, detail };
 }
 
+export function movieRemoval(repo: Pick<BooksRepo, "movies">, device: string, row: RetentionCandidate) {
+  return { media: "movie" as const, key: "movie:" + row.targetId, device, targetId: row.targetId,
+    eligible: row.eligible, requests: repo.movies.activeRequestCount(row.targetId),
+    reclaimableBytes: row.reclaimableBytes, history: [row] as const };
+}
+
 export async function previewRetention(repo: BooksRepo, adapters: RetentionAdapters = {},
   input: { targetId?: number; afterTargetId?: number; limit?: number } = {}): Promise<RetentionPreview> {
   const configuration = retentionConfiguration(repo);
   const disk = await (adapters.observeDisk ?? observeRetentionDisk)(configuration.movies.managedRoot);
-  const pressure = disk.state === "known" && disk.availableBytes !== null ? disk.availableBytes < configuration.policy.minimumFreeBytes : null;
+  const pressure = underPressure(disk.state === "known" ? disk.availableBytes : null, configuration.policy.minimumFreeBytes);
   if (input.targetId === undefined && pressure !== true) return { mode: "pressure-preview", disk, pressure, candidates: [], nextAfterTargetId: null };
   const limit = Math.max(1, Math.min(100, input.limit ?? 20));
   const all = repo.movies.targets().filter((target) => target.active_version_id !== null).sort((a, b) => a.id - b.id);
@@ -75,9 +81,9 @@ export async function previewRetention(repo: BooksRepo, adapters: RetentionAdapt
   const targets = input.targetId === undefined ? (after.length ? after : all).slice(0, limit) : all.filter((target) => target.id === input.targetId);
   const candidates: RetentionCandidate[] = [];
   for (const target of targets) candidates.push((await inspectRetentionCandidate(repo, target.id, adapters)).candidate);
-  candidates.sort((a, b) => Number(b.eligible) - Number(a.eligible) || (a.playCount ?? Infinity) - (b.playCount ?? Infinity) ||
-    Date.parse(a.lastViewedAt ?? "9999-01-01") - Date.parse(b.lastViewedAt ?? "9999-01-01") || a.targetId - b.targetId);
-  return { mode: "pressure-preview", disk, pressure, candidates, nextAfterTargetId: targets.at(-1)?.id ?? null };
+  const ordered = rankForRemoval(candidates.map(row => movieRemoval(repo, disk.device ?? "", row)));
+  return { mode: "pressure-preview", disk, pressure, candidates: ordered.map(entry => entry.option.history[0]),
+    nextAfterTargetId: targets.at(-1)?.id ?? null };
 }
 
 export async function prepareMovieEviction(repo: BooksRepo, input: { targetId: number; expectedRevision: number; reason: string; mode: "operator" | "pressure" },

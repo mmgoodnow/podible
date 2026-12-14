@@ -413,7 +413,7 @@ export function StorageSettings({ form }: { form: SettingsForm }) {
       </dl>
     </SettingsGroup>
     <SettingsGroup title="Retention policy" note="When free space runs low, Podible can remove eligible movie and TV library copies.">
-      <NumberField label="Minimum free space (GiB)" field={retention.field("minimumFreeBytes")} scale={GiB} min={0} help="The free-space threshold for automatic cleanup." />
+      <NumberField label="Minimum free space (GiB)" field={retention.field("minimumFreeBytes")} scale={GiB} min={0} help="Below this reserve, new requests wait while Podible looks for watched movies or complete seasons it can safely remove. Books are kept." />
     </SettingsGroup>
   </>;
 }

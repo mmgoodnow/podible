@@ -1,4 +1,5 @@
 import { itemKey, type LibraryItemRef } from "./item";
+import { desiredAvailability } from "./retention";
 
 type Demand = {
   requested: boolean;
@@ -10,7 +11,7 @@ type Demand = {
 // Presence alone is not demand. A saved version may still be available to
 // seed even when no acquisition is allowed. Re-evaluate at dispatch.
 export function admitItem(item: LibraryItemRef, demand: Demand) {
-  if (!demand.requested || demand.evicted) return null;
+  if (desiredAvailability(demand) !== "present") return null;
   if (!demand.available) return { item, purpose: "initial" as const };
   return demand.allowReplacement() ? { item, purpose: "replacement" as const } : null;
 }

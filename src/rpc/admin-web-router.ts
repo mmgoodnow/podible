@@ -1,6 +1,7 @@
 import { explainFailure as normalizedAdminError, jobActive, jobOutcome } from "../job-outcome";
 export { normalizedAdminError };
 import { jobPolicy } from "../job-types";
+import { underPressure } from "@podible/engine/retention";
 import { movieProgress } from "../movies/acquisition-state";
 import { tvDecisionProgress, waitingPackSchema } from "../tv/decision";
 import { createHash, randomUUID } from "node:crypto";
@@ -376,7 +377,16 @@ async function operationalView(repo: BooksRepo, settings: AppSettings, includeJo
     });
   } catch { warnings.push("Provider feed observations are unavailable; provider health is unknown."); }
   const storage = await storageView(repo, settings);
-  for (const store of storage) if (store.identityState === "mismatch" || store.capacityState === "known" && store.availableBytes === 0)
+  const low = storage.filter(store => store.capacityState === "known" && store.identityState !== "mismatch" &&
+    underPressure(store.availableBytes, settings.retention.minimumFreeBytes));
+  if (low.length) {
+    const labels = { book: "books", tv: "TV", movie: "movies" };
+    incidents.unshift({ key: "storage:reserve", title: "Low disk space",
+      detail: "New requests for " + low.map(store => labels[store.media]).join(", ") +
+        " will wait for free space. Podible checks again every minute. If cleanup cannot safely make room, free up space on the disk.",
+      code: "storage-capacity", jobId: null, href: "/retention", recovery: "scheduled-wake", nextWakeAt: null });
+  }
+  for (const store of storage) if (store.identityState === "mismatch" || store.capacityState === "known" && store.availableBytes === 0 && !low.includes(store))
     incidents.push({ key: `storage:${store.media}`, title: `${store.media} storage`, detail: store.reason,
       code: store.identityState === "mismatch" ? "storage-identity" : "storage-capacity", jobId: null, href: "/retention", recovery: "manual-retry", nextWakeAt: null });
   let recentJobs: PublicJob[] = [];
