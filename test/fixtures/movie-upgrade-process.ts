@@ -195,12 +195,13 @@ async function main(root: string) {
   }
   async function sqlite() {
     const { advanceMovie } = await import("../../src/worker/movie-operation");
+    const { claimJob } = await import("../../src/worker/operation-admission");
     repo.useOperationJobs();
     return {
       async reconcile() {
         // The fixture daemon advances on inspection. Model its completion event.
         repo.operations.signalTransfers();
-        const claim = repo.operations.claim("movie_acquire", { concurrency: 2, leaseMs: 500 });
+        const claim = claimJob(repo, "movie_acquire", 500);
         if (!claim) return;
         await advanceMovie({ repo, getSettings: () => repo.getSettings() }, claim, fixture.services);
         save();

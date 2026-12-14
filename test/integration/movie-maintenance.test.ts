@@ -1,3 +1,4 @@
+import { claimJob } from "../../src/worker/operation-admission";
 import { advanceMovie } from "../../src/worker/movie-operation";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -179,6 +180,43 @@ test("a fresh worker resumes an imported movie from SQLite alone, without search
     expect(repo.movies.target(targetId)!.active_version_id).toBe(version);
     expect(repo.movies.acquisition(acquisitionId)!.finished_at).not.toBeNull();
     expect(fixture.stats).toMatchObject({ searches: before.searches, snatches: before.snatches, probes: before.probes });
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test("two SQLite workers admit independent movies but serialize the same item and respect the policy limit", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "movie-admission-"));
+  try {
+    const file = path.join(root, "app.sqlite");
+    using db = new Database(file);
+    db.exec("PRAGMA journal_mode=WAL");
+    runMigrations(db);
+    finalizeJobJournalMigration(db);
+    using second = new Database(file);
+    const a = new BooksRepo(db), b = new BooksRepo(second);
+    a.useOperationJobs();
+    b.useOperationJobs();
+    const settings = a.ensureSettings();
+    const user = a.upsertUser({ provider: "local", providerUserId: "test", username: "test", isAdmin: false });
+    function request(tmdbId: number) {
+      const movie = { ...fixtureMovie, tmdbId };
+      const item = a.movies.request(user.id, movie, settings.movies.qualityPolicy).targetId;
+      return queueMovieAcquisition(a, item, "initial").acquisition;
+    }
+    const first = request(101);
+    const kind = "movie_acquire";
+    const id = (jobId: number) => a.getJobExecution(jobId)!.run_id;
+    const running = claimJob(a, kind)!;
+    expect(running.id).toBe(id(first.job_id!));
+    // An independently queued job references the same acquisition.
+    const conflict = b.createJob({ type: kind, payload: { acquisitionId: first.id } });
+    expect(claimJob(b, kind)).toBeNull();
+    const other = request(102);
+    expect(claimJob(b, kind)?.id).toBe(id(other.job_id!));
+    request(103);
+    expect(claimJob(a, kind)).toBeNull();
+    a.operations.advance(running, () => ({ to: "waiting", stage: "acquire", deadline: Date.now() + 60_000 }));
+    expect(claimJob(b, kind)?.id).toBe(id(conflict.id));
+    expect(a.listJobCommands()).toEqual([]);
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 

@@ -16,7 +16,7 @@ The four known bugs have local regression coverage. The shared acquisition rules
 | P5 | Scoped Activity retry and bounded successful-operation history | Show the same decision and status in every view, including remaining Reflow workflows. |
 | P6 | Cyprus baseline, migration and restore rehearsal, sleeping job conversion check | Complete the live work converters, freeze and verify the final pair, cut over and soak. |
 
-**Next migration: movies.** Publication now resumes after process death using the application database alone. Tests cover manual picks, feed offers, upgrades, stalled transfers, withdrawal, missing files and delayed Plex verification. The isolated SQLite worker now wakes on completion and persists last progress, offline state and provider deadlines. Verify multi-worker admission and other job types before routing new jobs. Use the existing acceptance harness against both implementations in isolation. Do not hand a production job to a second scheduler to compare outcomes.
+**Next migration: movies.** Publication now resumes after process death using the application database alone. Tests cover manual picks, feed offers, upgrades, stalled transfers, withdrawal, missing files and delayed Plex verification. The isolated SQLite worker now wakes on completion and persists last progress, offline state and provider deadlines. Two SQLite connections now share the same admission policy. Verify all competing job types and reconcile abandoned publications before routing new jobs. Use the existing acceptance harness against both implementations in isolation. Do not hand a production job to a second scheduler to compare outcomes.
 
 ## Implementation ledger
 
@@ -50,6 +50,7 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 | 13, 16, 23 | Movie transfer | After registration the application stores the exact attachment, manifest and import file identity. Restart tests cover reattachment with no indexer, changed ownership and location, withdrawal and replacement after a stall. Lost add acknowledgement reuses the saved cache reference and checks the client by hash; changed cache metadata blocks recovery. The production scheduler still uses Reflow. |
 | 31-32 | Movie progress | Library and Activity share explicit waiting-state rules. A blocked search is not a wait, an additional request cannot reset an active transfer, and a fresh upgrade does not report a previous download's bytes. |
 | 11-16, 23 | SQLite movie worker | The normal request and retry paths create a single operation on a finalized schema in isolation. Tests cover cancellation, failed retry, duplicate requests, disconnection, lease loss, a racing wake, reopening SQLite, and killing the HTTP worker during add and Plex verification. No second database. Production still dispatches movie jobs through Reflow. |
+| 12, 15, 26 | Worker admission | The SQLite RPC harness uses claimJob. A two-connection WAL test shows same-item conflict, independent progress past a blocked queue head, global per-kind limits, and slot release on wait. The lock set covers linked application jobs only. |
 | 16-17 | Open | Acquisition, torrent registration, chapter analysis and other jobs still run on Reflow. The two execution pilots below are experiments, not migrated jobs. |
 
 ## Offline rehearsal

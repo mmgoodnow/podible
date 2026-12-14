@@ -68,6 +68,31 @@ export class OperationStore {
     });
   }
 
+  /** Admission and lease acquisition share the writer transaction. Read only
+   * live links, not historical jobs or the external execution journal. */
+  claimJob(kind: string, options: { leaseMs: number; concurrency: number },
+    admission: (busy: number[]) => (jobId: number) => boolean) {
+    return immediateTransaction(this.db, this.guard, () => {
+      const now = this.clock();
+      const linked = dbSql.selectFrom("operations as o")
+        .innerJoin("job_executions as e", "o.id", "e.run_id")
+        .select(["o.id", "e.job_id", "o.kind", "e.owner_token"]);
+      const busy = typedAll(this.db, linked.where("o.status", "=", "running").where("o.due_ms", ">", now));
+      if (busy.filter(row => row.kind === kind).length >= options.concurrency) return null;
+      const canClaim = admission(busy.map(row => row.job_id));
+      const due = linked.where("o.kind", "=", kind).where("o.status", "in", live)
+        .where("o.due_ms", "<=", now).orderBy("o.due_ms").orderBy("o.id").limit(64);
+      for (let offset = 0; ; offset += 64) {
+        const batch = typedAll(this.db, due.offset(offset));
+        for (const row of batch) {
+          if (row.owner_token === null && canClaim(row.job_id))
+            return this.claim(kind, { ...options, id: row.id });
+        }
+        if (batch.length < 64) return null;
+      }
+    });
+  }
+
   renew(claim: Claim, leaseMs: number) {
     if (!Number.isSafeInteger(leaseMs) || leaseMs < 1) throw new Error("Invalid lease");
     return immediateTransaction(this.db, this.guard, () => {
