@@ -1,3 +1,4 @@
+import type { MovieStage } from "./movies/types";
 import type { Database } from "bun:sqlite";
 
 type AcquisitionRow = {
@@ -5,7 +6,7 @@ type AcquisitionRow = {
   latest: number; finished_at: string | null; stage: string | null;
   active_request: number; evicted: number; decision_json: string | null;
 };
-type MovieActivity = AcquisitionRow & { tmdb_id: number | null; available: number; target_stage: string | null };
+type MovieActivity = AcquisitionRow & { tmdb_id: number | null; available: number; stage: MovieStage | null };
 type TvActivity = AcquisitionRow & {
   entry_id: number; request_user_id: number | null; request_id: number | null; available: number;
   missing_dates: string; publishing_acquisition: number | null;
@@ -49,8 +50,7 @@ export class ActivityReads {
       t.active_version_id IS NOT NULL AS available, a.id=latest.id AS latest,
       EXISTS(SELECT 1 FROM movie_requests r WHERE r.target_id=t.id AND r.withdrawn_at IS NULL) AS active_request,
       COALESCE(rr.desired_presence='evicted',0) AS evicted,
-      (SELECT e.stage FROM movie_events e WHERE e.target_id=t.id AND e.acquisition_id=a.id ORDER BY e.id DESC LIMIT 1) AS stage,
-      (SELECT e.stage FROM movie_events e WHERE e.target_id=t.id ORDER BY e.id DESC LIMIT 1) AS target_stage
+      (SELECT e.stage FROM movie_events e WHERE e.target_id=t.id AND e.acquisition_id=a.id ORDER BY e.id DESC LIMIT 1) AS stage
       FROM movie_targets t JOIN movie_acquisitions latest ON latest.id=(
         SELECT id FROM movie_acquisitions WHERE target_id=t.id ORDER BY id DESC LIMIT 1
       )

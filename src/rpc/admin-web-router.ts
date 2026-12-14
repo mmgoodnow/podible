@@ -1,4 +1,5 @@
 import { jobPolicy } from "../job-types";
+import { movieProgress } from "../movies/acquisition-state";
 import { tvDecisionProgress, waitingPackSchema } from "../tv/decision";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -254,10 +255,11 @@ async function operationalView(repo: BooksRepo, settings: AppSettings, includeJo
     const batches: Parameters<typeof reads.tvBatchScopes>[0] = [];
     for (const row of reads.movieAcquisitions(relevantIds)) {
       const suppressed = !row.latest || row.available || !row.active_request || row.evicted;
-      if (!suppressed && row.finished_at && row.target_stage === "waiting") waitIds.add(row.job_id);
+      const progress = movieProgress(row.stage, Boolean(row.finished_at));
+      if (!suppressed && progress.waiting) waitIds.add(row.job_id);
       if (byId.has(row.job_id)) contexts.set(row.job_id, {
         key: `movie:${row.id}`, title: label(row.title ?? `Movie target ${row.target_id}`), media: "movie", targetId: row.target_id,
-        href: row.tmdb_id ? `/movies/${row.tmdb_id}` : null, stage: row.stage, suppressIncident: Boolean(suppressed),
+        href: row.tmdb_id ? `/movies/${row.tmdb_id}` : null, stage: progress.stage, suppressIncident: Boolean(suppressed),
       });
     }
     for (const row of reads.tvAcquisitions(relevantIds)) {

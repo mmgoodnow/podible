@@ -1,3 +1,4 @@
+import { movieRequestView } from "../../src/movies/service";
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
@@ -321,6 +322,28 @@ describe("operational facts from the execution authority", () => {
     expect(JSON.stringify(result)).not.toContain("payload_json");
     expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
     expect((f.db.query("PRAGMA table_info(jobs)").all() as { name: string }[]).map((column) => column.name)).not.toContain("status");
+  });
+
+  test("a second request does not reset the shared movie download", async () => {
+    await using f = await fixture();
+    const first = movieAcquisition(f, 208, "running");
+    f.repo.movies.event(first.targetId, first.acquisition.id, "downloading", "downloading", "Downloading");
+    const second = f.repo.upsertUser({ provider: "local", providerUserId: "other", username: "other", isAdmin: false });
+    const request = f.repo.movies.request(second.id, f.repo.movies.movie(first.movieId)!, defaultVideoQualityPolicy);
+    expect(request.targetId).toBe(first.targetId);
+    for (const id of [first.requestId, request.requestId])
+      expect(movieRequestView(f.repo, id)).toMatchObject({ state: "running", stage: "downloading" });
+    expect((await executeMethod(f.router.routes.ops, f.ctx, {})).activeAcquisitions[0]?.stage).toBe("downloading");
+  });
+
+  test("a missing selection cannot hide a capacity block in the library or inflate Activity waits", async () => {
+    await using f = await fixture();
+    const blocked = movieAcquisition(f, 207, "succeeded");
+    f.repo.movies.decision(blocked.acquisition.id, { selection: { offerKey: null } });
+    f.repo.movies.event(blocked.targetId, blocked.acquisition.id, "capacity", "blocked", "Not enough space");
+    f.repo.movies.finishAcquisition(blocked.acquisition.id);
+    expect(movieRequestView(f.repo, blocked.requestId)).toMatchObject({ state: "blocked", stage: "blocked", download: null });
+    expect((await executeMethod(f.router.routes.ops, f.ctx, {})).summary.waiting).toBe(0);
   });
 
   test("available movies, completed no-match waits, withdrawals and superseded failures are not incidents", async () => {

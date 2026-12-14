@@ -1,3 +1,4 @@
+import type { MovieStage } from "./types";
 import { registrationCacheRef } from "../db/registration-cache";
 import { videoFactsSchema } from "@podible/video/quality";
 import { z } from "zod";
@@ -46,6 +47,7 @@ const intake = z.object({
 }).refine(row => [row.adding, row.transfer, row.publication].filter(Boolean).length <= 1)
   .refine(row => !(row.manualOffer && row.feedOffers));
 const outcome = z.object({
+  transfer: z.object({ downloadId: id }).optional(),
   selection: z.object({ offerKey: z.string().nullable().optional(), reason: z.string().optional() }).optional(),
   importDecision: z.object({ reason: z.string().optional() }).optional(),
 });
@@ -61,4 +63,27 @@ export function movieOutcome(json: string | null | undefined) {
   if (!json) return null;
   try { return outcome.parse(JSON.parse(json)); }
   catch { return null; }
+}
+
+// A failed match can also mean no disk space or exhausted attempts. Only
+// an explicit wait event means the request will watch the feed for a copy.
+export function movieProgress(stage: MovieStage | null, finished: boolean) {
+  return {
+    stage: stage ?? "requested" as const,
+    waiting: finished && stage === "waiting",
+    showTransfer: !finished && stage === "downloading",
+  };
+}
+
+const observation = z.object({
+  bytesDone: z.number().nonnegative().nullable(), sizeBytes: z.number().nonnegative().nullable(),
+  downloadBytesPerSecond: z.number().nonnegative().nullable(),
+});
+
+export function movieDownload(json?: string | null) {
+  if (!json) return null;
+  try {
+    const { bytesDone, sizeBytes, downloadBytesPerSecond } = observation.parse(JSON.parse(json));
+    return { bytesDone, sizeBytes, bytesPerSecond: downloadBytesPerSecond };
+  } catch { return null; }
 }

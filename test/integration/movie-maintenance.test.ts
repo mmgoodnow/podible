@@ -27,7 +27,7 @@ test.each(["manual", "feed"] as const)("SIGKILL during Plex verification resumes
     settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view" };
     repo.updateSettings(settings);
     const user = repo.upsertUser({ provider: "local", providerUserId: mode, username: "test", isAdmin: false });
-    const { targetId } = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
+    const { targetId, requestId } = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
     const fixture = createFixtureMovieServices(root);
     const ctx = { repo, getSettings: () => repo.getSettings(), movieServices: fixture.services };
     fixture.addOffer("original", 1280);
@@ -37,6 +37,7 @@ test.each(["manual", "feed"] as const)("SIGKILL during Plex verification resumes
     const offer = fixture.addOffer("upgrade", 1920);
     const upgrade = queueMovieAcquisition(repo, targetId, "upgrade",
       mode === "manual" ? offer : undefined, mode === "feed" ? [offer] : undefined).acquisition;
+    expect(movieRequestView(repo, requestId).download).toBeNull();
     const marker = path.join(root, "verifying");
     const child = Bun.spawn([process.execPath, path.resolve(import.meta.dir, "../fixtures/movie-sqlite-publication.ts"),
       root, String(upgrade.job_id), offer.key], { stdout: "ignore", stderr: "inherit" });
