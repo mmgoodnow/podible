@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { type FunctionToolResult, type ToolsToFinalOutputResult } from "@openai/agents";
 
-import type { EpubChapterEntry } from "./chapter-analysis";
+import type { EpubChapterEntry } from "./chapter-evidence";
 import { rethrowChapterExecutionError } from "./chapter-execution";
 import {
   type AudioOnlyInterval,

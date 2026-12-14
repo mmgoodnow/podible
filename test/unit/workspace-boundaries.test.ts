@@ -2,6 +2,33 @@ import { expect, test } from "bun:test";
 import path from "node:path";
 
 const root = path.resolve(import.meta.dir, "../..");
+
+test("runtime modules form an acyclic graph after TypeScript erasure", async () => {
+  const ts = new Bun.Transpiler({ loader: "ts", target: "bun" });
+  const files = new Set([...new Bun.Glob("src/**/*.ts").scanSync(root)].filter(f => !f.endsWith(".d.ts")));
+  const graph = new Map<string, string[]>();
+  for (const file of files) {
+    const js = ts.transformSync(await Bun.file(path.join(root, file)).text());
+    graph.set(file, ts.scanImports(js).flatMap(edge => {
+      if (!edge.path.startsWith(".") || edge.kind === "dynamic-import") return [];
+      const stem = path.posix.join(path.posix.dirname(file), edge.path);
+      const child = [stem, stem + ".ts", stem + "/index.ts"].find(candidate => files.has(candidate));
+      return child ? [child] : [];
+    }));
+  }
+  expect(graph.get("src/worker.ts")).toContain("src/worker/operations.ts");
+  const visited = new Set<string>(), stack: string[] = [];
+  function visit(file: string) {
+    const at = stack.indexOf(file);
+    if (at >= 0) throw new Error("Runtime cycle: " + [...stack.slice(at), file].join(" -> "));
+    if (visited.has(file)) return;
+    stack.push(file);
+    for (const child of graph.get(file)!) visit(child);
+    stack.pop();
+    visited.add(file);
+  }
+  for (const file of files) visit(file);
+});
 const edges: Record<string, string[]> = {
   engine: [],
   policy: [],

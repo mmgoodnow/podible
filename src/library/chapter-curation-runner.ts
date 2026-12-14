@@ -12,7 +12,7 @@ import { z } from "zod";
 
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import { meterAgentProvider } from "../agent-usage";
-import type { EpubChapterEntry } from "./chapter-analysis";
+import type { EpubChapterEntry } from "./chapter-evidence";
 import { chapterArtifactStep } from "./chapter-execution";
 import {
   type ChapterCurationContext,

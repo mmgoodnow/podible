@@ -1,4 +1,4 @@
-import type { EpubChapterEntry } from "./chapter-analysis";
+import type { EpubChapterEntry } from "./chapter-evidence";
 
 export type TranscriptUtterance = {
   startMs: number;

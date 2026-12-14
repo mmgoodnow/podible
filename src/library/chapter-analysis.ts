@@ -1,3 +1,7 @@
+import { checkChunk, chunkDigest, type EpubChapterEntry, type EpubTextKind, type EpubWord, type StoredTranscriptPayload,
+  type StoredTranscriptUtterance, type TranscriptChunkPlan, type TranscriptSegment, type TranscriptWord,
+  type PersistedTranscriptChunk, type TranscribedChunk } from "./chapter-evidence";
+export type { EpubChapterEntry } from "./chapter-evidence";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createReadStream, readFileSync } from "node:fs";
@@ -199,93 +203,6 @@ const GLOSSARY_ARTIFACT_WORDS = new Set([
   "title",
   "xhtml",
 ]);
-
-type StoredTranscriptWord = {
-  startMs: number;
-  endMs: number;
-  text: string;
-  token: string;
-};
-
-type StoredTranscriptUtterance = {
-  startMs: number;
-  endMs: number;
-  text: string;
-};
-
-type StoredTranscriptChunk = {
-  index: number;
-  startMs: number;
-  durationMs: number;
-  trimStartMs: number;
-  trimEndMs: number;
-  wordStartIndex: number;
-  wordEndIndex: number;
-  text: string;
-};
-
-type StoredTranscriptPayload = {
-  version: string;
-  text: string;
-  words: StoredTranscriptWord[];
-  utterances?: StoredTranscriptUtterance[];
-  chunks?: StoredTranscriptChunk[];
-  rawText?: string;
-  rawWords?: StoredTranscriptWord[];
-};
-
-type EpubTextKind = "heading" | "body";
-
-type EpubWord = {
-  text: string;
-  token: string;
-  kind?: EpubTextKind;
-};
-
-export type EpubChapterEntry = {
-  id: string;
-  title: string;
-  href: string;
-  text: string;
-  words: EpubWord[];
-  tokens: string[];
-  wordCount: number;
-  cumulativeWords: number;
-  cumulativeRatio: number;
-};
-
-type TranscriptWord = {
-  startMs: number;
-  endMs: number;
-  token: string;
-  raw: string;
-};
-
-type TranscriptSegment = {
-  startMs: number;
-  endMs: number;
-  text: string;
-};
-
-type TranscribedChunk = {
-  words: TranscriptWord[];
-  segments: TranscriptSegment[];
-};
-
-type TranscriptChunkPlan = {
-  index: number;
-  startMs: number;
-  durationMs: number;
-  trimStartMs: number;
-  trimEndMs: number;
-};
-
-type PersistedTranscriptChunk = TranscriptChunkPlan & {
-  path: string;
-  wordCount: number;
-  segmentCount: number;
-  source: "cache" | "new";
-};
 
 type GlossaryTermStats = {
   display: string;
@@ -1009,20 +926,14 @@ async function persistTranscriptChunk(
   await mkdir(outputDir, { recursive: true });
   const chunkPath = transcriptChunkCachePath(outputDir, chunk);
   const tmpPath = `${chunkPath}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(tmpPath, JSON.stringify({ ...chunk, words: transcribed.words, segments: transcribed.segments }));
+  const json = JSON.stringify({ ...chunk, words: transcribed.words, segments: transcribed.segments });
+  await writeFile(tmpPath, json);
   await rename(tmpPath, chunkPath);
-  return { ...chunk, path: chunkPath, wordCount: transcribed.words.length, segmentCount: transcribed.segments.length, source: "new" };
+  return { ...chunk, path: chunkPath, digest: chunkDigest(json), wordCount: transcribed.words.length, segmentCount: transcribed.segments.length, source: "new" };
 }
 
 async function readPersistedTranscriptChunk(chunk: PersistedTranscriptChunk): Promise<TranscribedChunk> {
-  const parsed = JSON.parse(await Bun.file(chunk.path).text()) as TranscriptChunkPlan & {
-    words?: TranscriptWord[];
-    segments?: TranscriptSegment[];
-  };
-  return {
-    words: Array.isArray(parsed.words) ? parsed.words : [],
-    segments: Array.isArray(parsed.segments) ? parsed.segments : [],
-  };
+  return checkChunk(await Bun.file(chunk.path).text(), chunk);
 }
 
 function safeArtifactSegment(value: string): string {
@@ -1050,24 +961,12 @@ function transcriptChunkCachePath(cacheDir: string, chunk: TranscriptChunkPlan):
 async function loadCachedTranscriptChunk(cacheDir: string, chunk: TranscriptChunkPlan): Promise<PersistedTranscriptChunk | null> {
   const chunkPath = transcriptChunkCachePath(cacheDir, chunk);
   try {
-    const parsed = JSON.parse(await Bun.file(chunkPath).text()) as TranscriptChunkPlan & {
-      words?: TranscriptWord[];
-      segments?: TranscriptSegment[];
-    };
-    if (
-      parsed.index !== chunk.index ||
-      parsed.startMs !== chunk.startMs ||
-      parsed.durationMs !== chunk.durationMs ||
-      parsed.trimStartMs !== chunk.trimStartMs ||
-      parsed.trimEndMs !== chunk.trimEndMs ||
-      !Array.isArray(parsed.words) ||
-      !Array.isArray(parsed.segments)
-    ) {
-      return null;
-    }
+    const json = await Bun.file(chunkPath).text();
+    const parsed = checkChunk(json, chunk);
     return {
       ...chunk,
       path: chunkPath,
+      digest: chunkDigest(json),
       wordCount: parsed.words.length,
       segmentCount: parsed.segments.length,
       source: "cache",

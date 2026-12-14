@@ -9,7 +9,7 @@ import { z } from "zod";
 
 import type { AppSettings, AssetFileRow, AssetRow, BookRow, ManifestationRow } from "../app-types";
 import type { ChapterExecutionContext } from "./chapter-execution";
-import type { EpubChapterEntry, StoredTranscriptPayload, StoredTranscriptUtterance } from "./chapter-analysis";
+import type { EpubChapterEntry, StoredTranscriptPayload, StoredTranscriptUtterance } from "./chapter-evidence";
 
 export type ChapterCurationTiming = {
   id: string;
