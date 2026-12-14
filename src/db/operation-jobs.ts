@@ -2,7 +2,7 @@ import { isOperationJob, operationStarts } from "../job-types";
 import { terminalHistoryReader } from "./terminal-history";
 import { sql } from "kysely";
 import { z } from "zod";
-import type { OperationStore } from "./operations";
+import { metricsId, type OperationStore } from "./operations";
 import type { Database } from "bun:sqlite";
 import type { JobStatus } from "../app-types";
 import type { JobJournalReader, JobLifecycle } from "../worker/job-journal";
@@ -47,6 +47,10 @@ export function operationJobs(db: Database, ops: OperationStore) {
   const unlinked = typedGet(db, dbSql.selectFrom("operations as o")
     .leftJoin("job_executions as e", "o.id", "e.run_id").select("o.id")
     .where("o.kind", "in", Object.keys(operationStarts)).where("e.job_id", "is", null)
+    .where(eb => eb.not(eb.and([
+      eb("o.id", "=", metricsId), eb("o.kind", "=", "torrent_metrics_collect"),
+      eb("o.stage", "=", "observe"), eb("o.input_json", "=", '{"v":1}'),
+    ])))
     .where("o.status", "not in", ["done", "cancelled"]).limit(1));
   if (pending || foreign || unlinked) throw new Error("Unconverted jobs or commands prevent SQLite worker startup");
 
@@ -90,6 +94,23 @@ export function operationJobs(db: Database, ops: OperationStore) {
 function operationJobReader(db: Database, archive?: JobJournalReader): JobJournalReader {
   return {
     activityReuseFailure: archive?.activityReuseFailure,
+    activityJobIds() {
+      // Never hydrate successful jobs or their payloads just to build Activity.
+      const history = archive ? `UNION ALL SELECT h.job_id FROM terminal_history h
+        JOIN job_executions e ON e.job_id=h.job_id AND e.run_id=h.run_id WHERE h.status='failed'` : "";
+      return db.query<{job_id: number}, []>(`SELECT e.job_id FROM operations o
+        JOIN job_executions e ON e.run_id=o.id WHERE o.status IN ('failed','ready','waiting','running')
+        ${history} ORDER BY job_id`).all().map(row => row.job_id);
+    },
+    waits(ids) {
+      const rows = db.query<{id: string; formats: string}, [string]>(`
+        SELECT o.id,json_extract(o.state_json,'$.waiting') formats FROM json_each(?) ids
+        CROSS JOIN operations o ON o.id=ids.value
+        WHERE o.kind='acquire' AND o.status='waiting' AND o.stage='wait-provider'
+          AND json_type(o.state_json,'$.waiting')='array'`).all(JSON.stringify(ids));
+      return new Map(rows.map(row => [row.id, z.array(z.enum(["audio","ebook"])).max(2)
+        .parse(JSON.parse(row.formats)).map(media => ({ reason: "provider-search" as const, media }))]));
+    },
     read(ids) {
       const records = new Map<string, JobLifecycle>();
       for (let offset = 0; offset < ids.length; offset += 500) {

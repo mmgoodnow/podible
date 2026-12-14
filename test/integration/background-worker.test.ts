@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { openDatabase } from "../../src/db";
+import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { BackgroundWorker } from "../../src/runtime/background-worker";
 import { createPodibleFetchHandler } from "../../src/http";
@@ -263,3 +263,32 @@ test("HTTP bind failure cleans up the already-ready worker instead of leaving an
     expect(stdout).not.toContain("Podible backend listening");
   } finally { child.kill("SIGKILL"); await child.exited; await occupied.stop(true); await rm(root, { recursive: true, force: true }); }
 }, 10_000);
+
+test("converted API and worker restart without a journal even with the periodic transfer clock", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "podible-operation-worker-"));
+  const databasePath = path.join(root, "app.sqlite"), db = openDatabase(databasePath);
+  const worker = new BackgroundWorker({ databasePath, entrypoint });
+  try {
+    finalizeJobJournalMigration(db);
+    db.exec("CREATE TABLE operation_cutover(version INTEGER PRIMARY KEY); INSERT INTO operation_cutover VALUES (1)");
+    const repo = new BooksRepo(db);
+    repo.ensureSettings();
+    const job = repo.createJob({ type: "metadata_hydration" });
+    expect(repo.listJobCommands()).toEqual([]);
+    await worker.start();
+    await until(() => repo.getJobStatus(job.id) === "succeeded");
+    await until(() => !!repo.operations.get("periodic:transfer-metrics"));
+    await worker.restart();
+    const second = new BooksRepo(db);
+    const pressure = second.createJob({ type: "tv_retention_pressure" });
+    await until(() => repo.getJobStatus(pressure.id) === "succeeded");
+    expect(second.getJobStatus(job.id)).toBe("succeeded");
+    await worker.stop();
+    const waiting = second.createJob({ type: "metadata_hydration" });
+    expect(repo.listActivityJobs().map(row => row.id)).toEqual([waiting.id]);
+    expect(repo.listJobCommands()).toEqual([]);
+    expect(await Bun.file(repo.executionDatabasePath()).exists()).toBe(false);
+    db.exec("DELETE FROM operation_cutover");
+    expect(() => new BooksRepo(db)).toThrow("Invalid operation cutover");
+  } finally { await worker.stop(); db.close(); await rm(root, { recursive: true, force: true }); }
+}, 20000);

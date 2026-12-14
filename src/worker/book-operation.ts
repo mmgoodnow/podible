@@ -27,9 +27,11 @@ const offer = z.object({
 });
 const format = z.union([offer, z.literal("queued")]);
 const selection = z.object({ v: z.literal(1), book: z.number().int().positive(),
+  waiting: z.array(z.enum(["audio","ebook"])).max(2).optional(),
   audio: format.optional(), ebook: format.optional() }).strict();
 
 export interface BookProgress {
+  failed(media: MediaType, reason: unknown): void;
   read(media: MediaType): z.infer<typeof format> | undefined;
   save(media: MediaType, value: unknown): void;
 }
@@ -40,7 +42,13 @@ export function advanceBook(ctx: WorkerContext, claim: Claim) {
     const state = selection.parse(claim.state_json ? JSON.parse(claim.state_json) : { v: 1, book: job.book_id });
     if (state.book !== job.book_id || state.book !== JSON.parse(job.payload_json!).bookId)
       throw new Error("Book request changed");
+    delete state.waiting;
+    const waits = new Map<MediaType, number>();
     const progress: BookProgress = {
+      failed(media, reason) {
+        if (!(reason instanceof IndexerSearchError) || reason.retryAfterMs === null) throw reason;
+        waits.set(media, reason.retryAfterMs);
+      },
       read: media => state[media],
       save(media, value) {
         active();
@@ -56,7 +64,8 @@ export function advanceBook(ctx: WorkerContext, claim: Claim) {
       return { to: "done" };
     } catch (error) {
       if (!(error instanceof IndexerSearchError) || error.retryAfterMs === null) throw error;
-      return { to: "waiting", deadline: Date.now() + Math.max(1000, error.retryAfterMs),
+      state.waiting = [...waits.keys()];
+      return { to: "waiting", deadline: Date.now() + Math.ceil(Math.max(1000, error.retryAfterMs, ...waits.values())),
         stage: "wait-provider", state: z.json().parse(state) };
     }
   });

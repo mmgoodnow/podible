@@ -275,7 +275,12 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
     });
   // Do not release the operation lease on a sibling's provider error while
   // another format can still be committing its transfer.
-  if (progress) await Promise.allSettled(pending);
+  if (progress) {
+    const results = await Promise.allSettled(pending);
+    results.forEach((result, i) => {
+      if (result.status === "rejected") progress.failed(mediaList[i]!, result.reason);
+    });
+  }
   const mediaResults = await Promise.all(pending);
 
   const snatchErrors = mediaResults.flatMap((result) => (result.snatchError ? [result.snatchError] : []));

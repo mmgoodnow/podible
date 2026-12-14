@@ -1,3 +1,4 @@
+import { createOperationRuntime } from "../worker/operation-runtime";
 import { isMainThread, parentPort, threadId, workerData } from "node:worker_threads";
 import { openDatabase } from "../db";
 import { BooksRepo } from "../repo";
@@ -36,7 +37,7 @@ export async function bootBackgroundWorker(options: {
   port.on("message", message => { if (message?.type === "stop") stopping = true; });
   const post = (message: BackgroundWorkerMessage) => port.postMessage(message);
   let db: ReturnType<typeof openDatabase> | undefined;
-  let runtime: Awaited<ReturnType<typeof createJobExecutionRuntime>> | undefined;
+  let runtime: ReturnType<typeof createOperationRuntime> | Awaited<ReturnType<typeof createJobExecutionRuntime>> | undefined;
   let loopOwnsRuntime = false;
   let maintenance: Promise<void> | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -54,10 +55,12 @@ export async function bootBackgroundWorker(options: {
         }, 150);
       },
       onLog: (message: string) => console.log(message), activeLocks: new Set<string>() };
-    runtime = await createJobExecutionRuntime(context, repo.executionDatabasePath(), {
+    const optionsForRuntime = {
       ...(options.startupMaintenance !== false ? { torrentCompletionDirectory: transmissionCompletionDirectory() } : {}),
       ...options.execution,
-    });
+    };
+    runtime = repo.usesOperationJobs() ? createOperationRuntime(context, optionsForRuntime.torrentCompletionDirectory)
+      : await createJobExecutionRuntime(context, repo.executionDatabasePath(), optionsForRuntime);
     if (stopping) return;
     post({ type: "ready", pid: process.pid, threadId,
       busyTimeoutMs: (db.query("PRAGMA busy_timeout").get() as { timeout: number }).timeout });

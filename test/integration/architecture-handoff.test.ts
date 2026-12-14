@@ -54,7 +54,8 @@ function fixture() {
 test("only the sleeping backfill gets a cursor; source work and terminal failures stay untouched", async () => {
   using f = fixture();
   const report = await f.run();
-  expect(report).toEqual({ inactive: 1, verified: 1, backfills: [{ scanned: 0, total: 1, queued: 2, skipped: 1,
+  expect(report).toEqual({ inactive: 1, verified: 1, failed: 1,
+    sources: { versions: 0, evidence: 0, incomplete: 0, withoutReceipts: 0 }, backfills: [{ scanned: 0, total: 1, queued: 2, skipped: 1,
     errors: 0, waiting: 1, round: 110, wake: "1970-01-01T00:00:02.000Z" }] });
   expect(await f.run()).toEqual(report);
   using db = new Database(f.domain, { readonly: true });
@@ -66,7 +67,7 @@ test("a converted backfill uses its original job and can be cancelled without th
   let passes = 0;
   await rehearseHandoff(f.domain, f.journal, async (db, work, now) => {
     const repo = new BooksRepo(db);
-    repo.useOperationJobs();
+    expect(repo.usesOperationJobs()).toBe(true);
     expect(repo.getJobStatus(1)).toBe("running");
     expect(repo.getJobStatus(2)).toBe("failed");
     expect(repo.getJobExecution(1)?.run_id).toBe(work.id);

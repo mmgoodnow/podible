@@ -1,3 +1,4 @@
+import { metricsId } from "../db/operations";
 import { LostLease } from "../runtime/lease";
 import { collectTransferMetrics } from "../media/transfer-metrics-collect";
 import { TRANSFER_METRICS_INTERVAL_MS } from "../media/transfer-metrics-types";
@@ -8,7 +9,7 @@ import type { WorkerContext } from "./context";
 const kind = "torrent_metrics_collect";
 const policy = jobPolicy[kind];
 const leaseMs = 90_000;
-export const metricsId = "periodic:transfer-metrics";
+export { metricsId };
 type Context = Pick<WorkerContext, "repo" | "transferMetricsAdapters" | "activeLocks" | "shouldStop">;
 
 /** One durable clock, not a job per missed minute. Legacy calls still take the

@@ -16,6 +16,7 @@ export type Transition =
   | { to: "waiting"; stage: string; deadline: number; state?: z.infer<ReturnType<typeof z.json>> }
   | { to: "retry"; reason: string; at: number; limit: number };
 
+export const metricsId = "periodic:transfer-metrics";
 const live = ["ready", "waiting", "running"] as const;
 const terminal = ["done", "cancelled"] as const;
 
@@ -66,6 +67,13 @@ export class OperationStore {
       }).where("id", "=", row.id));
       return claimed;
     });
+  }
+
+  // The hint can go stale. Eligibility is checked again under the writer lock.
+  dueJobs() {
+    return new Set(typedAll(this.db, dbSql.selectFrom("operations").select("kind").distinct()
+      .where("status", "in", live).where("due_ms", "<=", this.clock())
+      .where("id", "like", "job:%")).map(row => row.kind));
   }
 
   /** Admission and lease acquisition share the writer transaction. Read only

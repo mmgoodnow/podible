@@ -10,7 +10,7 @@ const forbidden = (): never => { unexpected++; throw new Error("External service
 try {
   const report = await rehearseHandoff(Bun.argv[2]!, Bun.argv[3]!, async (db, work, now) => {
     const repo = new BooksRepo(db);
-    repo.useOperationJobs();
+    if (!repo.usesOperationJobs()) throw new Error("Missing activation marker");
     await advanceBackfill({ repo, getSettings: forbidden, movieFeedMatcher: forbidden,
       tvFeedMatcher: forbidden, bookFeedMatcher: forbidden }, work, {
       async sources() {

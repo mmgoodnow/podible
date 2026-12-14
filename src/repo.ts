@@ -295,7 +295,12 @@ export class BooksRepo {
     this.journalState.legacy ??= (this.db.query("PRAGMA table_info(jobs)").all() as Array<{ name: string }>).some(
       (column) => column.name === "status"
     );
-    if (!this.journalState.legacy && !this.journalState.reader && this.db.filename !== ":memory:") {
+    if (!this.journalState.reader && this.db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='operation_cutover'").get()) {
+      const rows = this.db.query("SELECT version FROM operation_cutover").all();
+      if (rows.length !== 1 || (rows[0] as { version: number }).version !== 1)
+        throw new Error("Invalid operation cutover");
+      this.useOperationJobs();
+    } else if (!this.journalState.legacy && !this.journalState.reader && this.db.filename !== ":memory:") {
       this.journalState.reader = jobJournalReader(this.executionDatabasePath());
     }
   }
@@ -315,6 +320,7 @@ export class BooksRepo {
     });
   }
 
+  usesOperationJobs() { return !!this.journalState.control; }
   useOperationJobs() {
     if (this.journalState.legacy) throw new Error("Job schema not finalized");
     const binding = this.transaction(() => operationJobs(this.db, this.operations));

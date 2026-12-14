@@ -1,3 +1,4 @@
+import { createOperationRuntime } from "./worker/operation-runtime";
 import { startOperationWorker } from "./worker/operations";
 import { workerLog, type WorkerContext } from "./worker/context";
 import { createJobExecutionRuntime } from "./worker/execution";
@@ -11,7 +12,7 @@ import { startNotificationDelivery } from "./notifications/delivery";
 
 export { pollMsForMedia, selectDownloadPollMs } from "./worker/downloads";
 
-/** Bridge the public job outbox to Reflow. No job claiming or startup resets. */
+/** Periodic work and secondary operations share a single scheduler lifecycle. */
 export async function runWorker(
   ctx: WorkerContext,
   options: Parameters<typeof createJobExecutionRuntime>[2] & {
@@ -21,7 +22,8 @@ export async function runWorker(
 ): Promise<void> {
   const runtime =
     options.runtime ??
-    (await createJobExecutionRuntime(
+    (ctx.repo.usesOperationJobs() ? createOperationRuntime(ctx, options.torrentCompletionDirectory) :
+    await createJobExecutionRuntime(
       ctx,
       options.databasePath ?? ctx.repo.executionDatabasePath(),
       options,
@@ -130,7 +132,7 @@ export async function runWorker(
       } catch (error) {
         workerLog(
           ctx,
-          `[execution] outbox reconciliation failed: ${String(error)}`,
+          `[execution] worker reconciliation failed: ${String(error)}`,
         );
       }
       await Bun.sleep(100);

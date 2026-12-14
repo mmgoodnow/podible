@@ -72,6 +72,7 @@ test.each(["Reflow", "SQLite"])("a queued ebook outage survives %s restart while
       const id = f.repo.getJobExecution(job.id)!.run_id;
       expect(await operationDispatcher(f.context)()).toBe(true);
       expect(f.repo.operations.get(id)).toMatchObject({ stage: "wait-provider", status: "waiting", failures: 0 });
+      expect(f.repo.jobWaits([job.id]).get(job.id)).toEqual([{ reason: "provider-search", media: "ebook" }]);
       expect(calls).toEqual({ audio: 1, ebook: 1, torrents: 1 });
       const reopened = new BooksRepo(f.db);
       recovered = true;
@@ -82,6 +83,7 @@ test.each(["Reflow", "SQLite"])("a queued ebook outage survives %s restart while
       expect(reopened.getJobStatus(job.id)).toBe("succeeded");
       expect(calls).toEqual({ audio: 1, ebook: 2, torrents: 2 });
       expect(reopened.listJobsByType("download")).toHaveLength(2);
+      expect(reopened.jobWaits([job.id]).size).toBe(0);
       expect(reopened.listJobCommands()).toEqual([]);
       expect(new Set(f.bookTorrentClient.adds).size).toBe(2);
       return;

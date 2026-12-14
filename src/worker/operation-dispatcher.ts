@@ -3,7 +3,9 @@ import { jobLockKeys } from "./locks";
 import { operationStarts, type OperationJob } from "../job-types";
 import type { Claim } from "../db/operations";
 import type { WorkerContext } from "./context";
-import { claimJob } from "./operation-admission";
+import { jobOperationInput } from "../db/operation-jobs";
+import { withExecutionEffects } from "../runtime/execution-effects";
+import { claimJob, resources } from "./operation-admission";
 import { runJobOperation } from "./job-operation";
 import { advanceBook, advanceBookDownload } from "./book-operation";
 import { handlers as workload } from "./dispatcher";
@@ -29,6 +31,7 @@ type Handler = (claim: Claim) => Promise<void>;
 export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
   if (ctx.execution) throw new Error("Cannot combine application and journal execution");
   ctx.repo.useOperationJobs();
+  const locks = ctx.activeLocks ??= new Set();
   function run(kind: OperationJob): Handler {
     return claim => runJobOperation(ctx.repo, claim, kind + "-failed", async (repo, job, active) => {
       if (claim.stage !== operationStarts[kind].stage || claim.kind !== kind)
@@ -106,12 +109,25 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
   let position = 0;
   return async () => {
     if (ctx.shouldStop?.()) return false;
+    const due = ctx.repo.operations.dueJobs();
     for (let i = 0; i < kinds.length; i++) {
       const kind = kinds[position]!;
       position = (position + 1) % kinds.length;
-      const claim = claimJob(ctx.repo, kind, options.leaseMs);
+      if (!due.has(kind)) continue;
+      const claim = claimJob(ctx.repo, kind, options.leaseMs, locks);
       if (!claim) continue;
-      await handlers[kind](claim);
+      const { jobId } = jobOperationInput.parse(JSON.parse(claim.input_json));
+      const keys = resources(ctx.repo, ctx.repo.getJob(jobId)!);
+      // Even a cancelled lease cannot release local resources until its I/O exits.
+      keys.push("job:" + jobId);
+      for (const key of keys) locks.add(key);
+      try {
+        await withExecutionEffects({ jobId, runId: claim.id, stepName: claim.stage, signal: new AbortController().signal },
+          () => handlers[kind](claim));
+      } finally {
+        for (const key of keys) locks.delete(key);
+        ctx.onAcquisitionChange?.();
+      }
       return true;
     }
     return false;

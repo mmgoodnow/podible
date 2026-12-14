@@ -59,6 +59,7 @@ export async function createJobExecutionRuntime(
     plexEventFetcher?: typeof fetch;
   } = {}
 ) {
+  if (ctx.repo.usesOperationJobs()) throw new Error("Journal disabled after operation cutover");
   const leaseMs = options.leaseMs ?? 30_000;
   let stopping = false;
   const activeLocks = (ctx.activeLocks ??= new Set<string>());

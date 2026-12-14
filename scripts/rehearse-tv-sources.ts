@@ -22,63 +22,68 @@ export function rehearseSources(domain: string, execution: string) {
   try {
     const path = join(root, "application.sqlite");
     copyFileSync(domain, path);
-    const versions: string[] = [];
-    const downloads: { targetId: number; torrentId: number; hash: string }[] = [];
-    let missing = 0, incomplete = 0;
-    {
-      using db = new Database(path);
-      using history = immutable(execution);
-      const repo = new BooksRepo(db);
-      const run = history.query<{ input: string; workflow: string }, [string]>(
-        "SELECT input,workflow FROM workflow_runs WHERE id=?");
-      const steps = history.query<{ name: string; output: string }, [string]>(`
-        SELECT name,output FROM workflow_steps WHERE run_id=? AND status='completed'
-        AND (name LIKE 'tv:%:source-evidence' OR name LIKE 'tv:attempt:%:version' OR name LIKE 'tv:attempt:%:snatch'
-          OR name LIKE 'tv:attempt:%:download-intent' OR name LIKE 'tv:attempt:%:metainfo:request:%')`);
-      const jobs = db.query<{ job: number; acquisition: number; target: number; generation: number;
-        runId: string; version: number | null }, []>(`
-        SELECT a.job_id job,a.id acquisition,a.target_id target,j.execution_generation generation,e.run_id runId,v.id version
-        FROM tv_acquisitions a LEFT JOIN jobs j ON j.id=a.job_id LEFT JOIN job_executions e ON e.job_id=j.id
-        LEFT JOIN tv_versions v ON v.acquisition_id=a.id
-        WHERE json_type(v.facts_json,'$.source') IS NOT 'object' AND (v.id IS NOT NULL OR
-          EXISTS (SELECT 1 FROM tv_acquisition_downloads d WHERE d.acquisition_id=a.id))`).all();
-      db.transaction(() => {
-        for (const row of jobs) {
-          const owner = run.get(row.runId);
-          if (!owner || !ownsEvidence({ ...owner, input: JSON.parse(owner.input) }, row.job, row.generation, "tv"))
-            throw new Error("Wrong owner");
-          const receipts = steps.all(row.runId).map(r => ({ name: r.name, output: JSON.parse(r.output) }));
-          if (row.version !== null) {
-            const version = repo.tv.versionSources(row.target).find(v => v.version.id === row.version)!;
-            const proof = recoverVersionSource(version.version, version.downloads, receipts);
-            if (!proof) { incomplete++; continue; }
-            const key = tvVersionProofKey(row.version, row.job, row.generation);
-            repo.setJsonState(key, proof.source);
-            versions.push(key);
-          } else {
-            const evidence = receipts.filter(r => r.name.endsWith(":source-evidence"));
-            if (!evidence.length) missing++;
-            for (const step of evidence) {
-              const source = tvSourceSchema.parse(step.output);
-              repo.crossSeed.saveTvProof(row.acquisition, row.job, step.name.slice(0, -":source-evidence".length), source);
-              const torrent = repo.tv.downloads(row.target).find(d => d.native_id === source.ref.nativeId &&
-                d.client_id === source.ref.clientId)!;
-              downloads.push({ targetId: row.target, torrentId: torrent.id, hash: source.ref.nativeId });
-            }
+    return convertTvEvidence(path, execution);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+// Call only on a disposable application copy, before changing any execution IDs.
+export function convertTvEvidence(path: string, execution: string) {
+  const versions: string[] = [];
+  const downloads: { targetId: number; torrentId: number; hash: string }[] = [];
+  let missing = 0, incomplete = 0;
+  {
+    using db = new Database(path);
+    using history = immutable(execution);
+    const repo = new BooksRepo(db);
+    const run = history.query<{ input: string; workflow: string }, [string]>(
+      "SELECT input,workflow FROM workflow_runs WHERE id=?");
+    const steps = history.query<{ name: string; output: string }, [string]>(`
+      SELECT name,output FROM workflow_steps WHERE run_id=? AND status='completed'
+      AND (name LIKE 'tv:%:source-evidence' OR name LIKE 'tv:attempt:%:version' OR name LIKE 'tv:attempt:%:snatch'
+        OR name LIKE 'tv:attempt:%:download-intent' OR name LIKE 'tv:attempt:%:metainfo:request:%')`);
+    const jobs = db.query<{ job: number; acquisition: number; target: number; generation: number;
+      runId: string; version: number | null }, []>(`
+      SELECT a.job_id job,a.id acquisition,a.target_id target,j.execution_generation generation,e.run_id runId,v.id version
+      FROM tv_acquisitions a LEFT JOIN jobs j ON j.id=a.job_id LEFT JOIN job_executions e ON e.job_id=j.id
+      LEFT JOIN tv_versions v ON v.acquisition_id=a.id
+      WHERE json_type(v.facts_json,'$.source') IS NOT 'object' AND (v.id IS NOT NULL OR
+        EXISTS (SELECT 1 FROM tv_acquisition_downloads d WHERE d.acquisition_id=a.id))`).all();
+    db.transaction(() => {
+      for (const row of jobs) {
+        const owner = run.get(row.runId);
+        if (!owner || !ownsEvidence({ ...owner, input: JSON.parse(owner.input) }, row.job, row.generation, "tv"))
+          throw new Error("Wrong owner");
+        const receipts = steps.all(row.runId).map(r => ({ name: r.name, output: JSON.parse(r.output) }));
+        if (row.version !== null) {
+          const version = repo.tv.versionSources(row.target).find(v => v.version.id === row.version)!;
+          const proof = recoverVersionSource(version.version, version.downloads, receipts);
+          if (!proof) { incomplete++; continue; }
+          const key = tvVersionProofKey(row.version, row.job, row.generation);
+          repo.setJsonState(key, proof.source);
+          versions.push(key);
+        } else {
+          const evidence = receipts.filter(r => r.name.endsWith(":source-evidence"));
+          if (!evidence.length) missing++;
+          for (const step of evidence) {
+            const source = tvSourceSchema.parse(step.output);
+            repo.crossSeed.saveTvProof(row.acquisition, row.job, step.name.slice(0, -":source-evidence".length), source);
+            const torrent = repo.tv.downloads(row.target).find(d => d.native_id === source.ref.nativeId &&
+              d.client_id === source.ref.clientId)!;
+            downloads.push({ targetId: row.target, torrentId: torrent.id, hash: source.ref.nativeId });
           }
         }
-      })();
-    }
-    using reopened = new Database(path, { readonly: true });
-    const restored = new BooksRepo(reopened);
-    for (const key of versions) tvSourceSchema.parse(restored.getJsonState(key));
-    for (const { targetId, torrentId, hash } of downloads) {
-      const rows = [...restored.crossSeed.sourceProofs({ media: "tv", targetId }, torrentId)];
-      if (!rows.some(r => r.source_json && tvSourceSchema.parse(JSON.parse(r.source_json)).ref.nativeId === hash))
-        throw new Error("Missing source after reopen");
-    }
-    return { versions: versions.length, evidence: downloads.length, incomplete, withoutReceipts: missing };
-  } finally { rmSync(root, { recursive: true, force: true }); }
+      }
+    })();
+  }
+  using reopened = new Database(path, { readonly: true });
+  const restored = new BooksRepo(reopened);
+  for (const key of versions) tvSourceSchema.parse(restored.getJsonState(key));
+  for (const { targetId, torrentId, hash } of downloads) {
+    const rows = [...restored.crossSeed.sourceProofs({ media: "tv", targetId }, torrentId)];
+    if (!rows.some(r => r.source_json && tvSourceSchema.parse(JSON.parse(r.source_json)).ref.nativeId === hash))
+      throw new Error("Missing source after reopen");
+  }
+  return { versions: versions.length, evidence: downloads.length, incomplete, withoutReceipts: missing };
 }
 
 if (import.meta.main) {

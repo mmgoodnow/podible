@@ -1,3 +1,5 @@
+import { convertTvEvidence } from "./rehearse-tv-sources";
+import { BooksRepo } from "../src/repo";
 import { Database, constants } from "bun:sqlite";
 import { copyFileSync, existsSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -26,6 +28,8 @@ export async function rehearseHandoff(domain: string, journal: string,
     using db = new Database(path, constants.SQLITE_OPEN_READWRITE | constants.SQLITE_OPEN_URI);
     db.exec("PRAGMA foreign_keys=ON");
     runMigrations(db);
+    const sources = convertTvEvidence(path, journal);
+    if (sources.incomplete) throw new Error("Unresolved TV sources");
     const uri = pathToFileURL(journal);
     uri.search = "?mode=ro&immutable=1";
     db.query("ATTACH DATABASE ? AS history").run(uri.toString());
@@ -54,6 +58,14 @@ export async function rehearseHandoff(domain: string, journal: string,
     if (archive.count !== inactive) throw new Error("Historical count mismatch");
     // Release old tokens only on the private copy, after checking the linked run.
     db.exec("UPDATE job_executions SET owner_token=NULL WHERE run_id IN (SELECT run_id FROM terminal_history)");
+    function bindApplication() {
+      operationJobs(db, new OperationStore(db, () => {}));
+      if (db.query("PRAGMA foreign_key_check").get() ||
+          db.query<{quick_check:string}, []>("PRAGMA main.quick_check").get()?.quick_check !== "ok")
+        throw new Error("Converted database integrity failure");
+      db.exec("CREATE TABLE operation_cutover(version INTEGER PRIMARY KEY) STRICT; INSERT INTO operation_cutover VALUES (1)");
+    }
+    if (!rows.length) bindApplication();
     for (const row of rows) {
       if (row.type !== "torrent_reuse_backfill" || row.status !== "sleeping" ||
           row.workflow !== "media-torrent_reuse_backfill-v1" || !row.wake_at || !Number.isSafeInteger(row.wake_at))
@@ -92,9 +104,11 @@ export async function rehearseHandoff(domain: string, journal: string,
       })();
       if (operations.claim(row.type, options)) throw new Error("Early wake");
       now++;
+      bindApplication();
       using reopened = new Database(path);
       const resumed = new OperationStore(reopened, () => {}, () => exercise ? Math.max(now, Date.now()) : now);
-      operationJobs(reopened, resumed);
+      const api = new BooksRepo(reopened);
+      if (!api.usesOperationJobs() || api.getJobStatus(row.id) !== "queued") throw new Error("API handoff failed");
       const work = resumed.claim(row.type, options);
       if (!work || work.stage !== "providers" || !work.state_json ||
           providerCursor.parse(JSON.parse(work.state_json)).round !== last + 1 ||
@@ -111,8 +125,15 @@ export async function rehearseHandoff(domain: string, journal: string,
       }
       results.push({ ...progress, round: cursor.round, wake: new Date(now).toISOString() });
     }
-    using detached = new Database(path, { readonly: true });
-    return { inactive, verified: verifyTerminalHistory(detached, archive, operationJobs(detached, new OperationStore(detached, () => {})).reader), backfills: results };
+    db.exec("DETACH DATABASE history");
+    using detached = new Database(path);
+    const api = new BooksRepo(detached);
+    const activity = api.listActivityJobs();
+    const failed = terminal.filter(row => row.status === "failed").reduce((sum, row) => sum + row.n, 0);
+    if (!api.usesOperationJobs() || activity.length !== failed + rows.length ||
+        activity.filter(job => job.status === "failed").length !== failed)
+      throw new Error("Activity mismatch");
+    return { inactive, failed, sources, verified: verifyTerminalHistory(detached, archive, operationJobs(detached, new OperationStore(detached, () => {})).reader), backfills: results };
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
