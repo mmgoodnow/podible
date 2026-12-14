@@ -87,6 +87,7 @@ type SnatchRuntimeOptions = {
   onLog?: (message: string) => void;
   preferAgentImport?: boolean;
   execution?: WorkerContext["execution"];
+  assertActive?: () => void;
   operationKey?: string;
   stepPrefix?: string;
   bookTorrentClient?: TorrentClient;
@@ -372,7 +373,7 @@ export async function runSnatch(
     await ensureBookTorrentAdded(repo, settings, request.bookId, torrentBytes, {
       currentMetainfo: () => repo.trackerAnnounces.currentMetainfo(request.provider, torrentBytes),
       bookTorrentClient: runtime.bookTorrentClient,
-      assertActive: () => runtime.execution?.assertActive(),
+      assertActive: runtime.assertActive ?? (() => runtime.execution?.assertActive()),
     });
     snatchLog(`[snatch] private Transmission add ok`);
   } catch (error) {

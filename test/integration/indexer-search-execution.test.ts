@@ -3,7 +3,8 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { processAcquireJob } from "../../src/worker/acquire";
@@ -23,10 +24,11 @@ function torrent(name: string) {
   return bencode.encode({ info: { name, length: 10, "piece length": 16384, pieces: Buffer.alloc(20, 1) } });
 }
 
-async function fixture() {
+async function fixture(native = false) {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-indexer-execution-"));
   const db = new Database(path.join(root, "books.sqlite"));
   runMigrations(db);
+  if (native) finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db);
   const logs: string[] = [];
   const libraryRoot = path.join(root, "library");
@@ -36,11 +38,12 @@ async function fixture() {
     retryDelayMs: 1,
     processJob: (ctx, job) => job.type === "acquire" ? processAcquireJob(ctx, job) : Promise.resolve("done" as const),
   });
-  return { repo, context, bookTorrentClient, logs, start, async close() { db.close(); await rm(root, { recursive: true, force: true }); } };
+  return { db, repo, context, bookTorrentClient, logs, start, async close() { db.close(); await rm(root, { recursive: true, force: true }); } };
 }
 
-test("a queued ebook outage survives Reflow restart while completed audio work is preserved", async () => {
-  const f = await fixture();
+test.each(["Reflow", "SQLite"])("a queued ebook outage survives %s restart while completed audio work is preserved", async engine => {
+  const native = engine === "SQLite";
+  const f = await fixture(native);
   const calls = { audio: 0, ebook: 0, torrents: 0 };
   let recovered = false;
   const server = Bun.serve({ port: 0, fetch(request) {
@@ -61,9 +64,28 @@ test("a queued ebook outage survives Reflow restart while completed audio work i
     f.repo.updateSettings(defaultSettings({
       torznab: [{ name: "MAM", baseUrl: server.url.origin, apiKey: "private-key", categories: { audio: "3030", ebook: "7020" } }],
     }));
-    runtime = await f.start();
+    if (native) f.repo.useOperationJobs();
+    else runtime = await f.start();
     const book = f.repo.createBook({ title: "Dune", author: "Frank Herbert" });
     const job = f.repo.createJob({ type: "acquire", bookId: book.id, maxAttempts: 5, payload: { bookId: book.id, media: ["audio", "ebook"], requireResult: true } });
+    if (!runtime) {
+      const id = f.repo.getJobExecution(job.id)!.run_id;
+      expect(await operationDispatcher(f.context)()).toBe(true);
+      expect(f.repo.operations.get(id)).toMatchObject({ stage: "wait-provider", status: "waiting", failures: 0 });
+      expect(calls).toEqual({ audio: 1, ebook: 1, torrents: 1 });
+      const reopened = new BooksRepo(f.db);
+      recovered = true;
+      const realNow = Date.now.bind(Date);
+      clock = spyOn(Date, "now").mockImplementation(() => realNow() + 61_000);
+      const next = operationDispatcher({ ...f.context, repo: reopened });
+      expect(await next()).toBe(true);
+      expect(reopened.getJobStatus(job.id)).toBe("succeeded");
+      expect(calls).toEqual({ audio: 1, ebook: 2, torrents: 2 });
+      expect(reopened.listJobsByType("download")).toHaveLength(2);
+      expect(reopened.listJobCommands()).toEqual([]);
+      expect(new Set(f.bookTorrentClient.adds).size).toBe(2);
+      return;
+    }
     await runtime.reconcile();
     await until(async () => {
       const link = f.repo.getJobExecution(job.id);

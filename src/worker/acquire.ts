@@ -1,5 +1,6 @@
 import { bookFormats } from "@podible/engine/item";
 import { acquire, type Evidence } from "@podible/engine/acquisition";
+import type { BookProgress } from "./book-operation";
 import { bookDemand } from "./book-demand";
 import { acceptCandidate } from "@podible/engine/rules";
 import { selectSearchCandidates } from "../library/agents";
@@ -58,7 +59,7 @@ function selectionNote(media: MediaType, decision: { mode: string; trigger: stri
   return `${prefix} this ${media} manifestation (confidence ${decision.confidence.toFixed(2)}, trigger ${decision.trigger}): ${decision.reason}`;
 }
 
-export async function processAcquireJob(ctx: WorkerContext, job: JobRow): Promise<"done"> {
+export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progress?: BookProgress): Promise<"done"> {
   const settings = ctx.getSettings();
   const payload = job.payload_json ? (JSON.parse(job.payload_json) as AcquirePayload) : {};
   const audioEdition = payload.audioEdition === undefined ? undefined : audioEditionSchema.parse(payload.audioEdition);
@@ -81,8 +82,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow): Promis
     return "done";
   }
   const mediaList: MediaType[] = payload.media && payload.media.length > 0 ? payload.media : [...bookFormats];
-  const mediaResults = await Promise.all(
-    mediaList.map(async (media) => {
+  const pending = mediaList.map(async (media) => {
       const result: {
         snatchSucceeded: boolean;
         snatchError: string | null;
@@ -93,6 +93,8 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow): Promis
         noResultReason: null,
       };
 
+      const saved = progress?.read(media);
+      if (saved === "queued") return { ...result, snatchSucceeded: true };
       const feedEligible = payload.feedCandidateIds
         ? await durableStep(ctx, `${media}:feed-eligibility`, () => feedNeedsBook(ctx, book.id, media, payload.considerUpgrade))
         : true;
@@ -129,7 +131,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow): Promis
           freshAcquisitionDecisions: tryDecisions ? { fetch, minConfidence: 0.95, minMargin: 0.5 } : undefined,
         });
       };
-      const feedSelection = payload.feedCandidateIds
+      const feedSelection = saved?.partIds ? { partIds: saved.partIds, decision: saved.decision } : payload.feedCandidateIds
         ? await durableStep(ctx, `${media}:feed-selection`, async () => {
             const candidates = currentFeedCandidates(ctx, payload.feedCandidateIds!, media);
             const decision = await select(candidates.map((candidate) => candidate.result));
@@ -141,10 +143,12 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow): Promis
             return { decision, partIds };
           })
         : null;
-      const decision = feedSelection?.decision ?? await selectWithIndexerRecovery(
+      const decision = saved?.decision ?? feedSelection?.decision ?? await selectWithIndexerRecovery(
         ctx, { query, media, jobId: job.id, bookId: book.id },
         (results, stepName, completeFreshBatch) => durableStep(ctx, stepName, () => select(results, completeFreshBatch)),
       );
+      if (progress && !saved && decision.selections.length)
+        progress.save(media, { decision, partIds: feedSelection?.partIds ?? null });
       if (decision.error) {
         workerLog(
           ctx,
@@ -235,6 +239,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow): Promis
               preferAgentImport: !audioEdition && decision.mode === "agent",
               bookTorrentClient: ctx.bookTorrentClient,
               execution: ctx.execution,
+              assertActive: ctx.assertOperationActive,
               operationKey: `acquire:${audioEdition ? job.id : ctx.execution?.key ?? job.id}:${media}:${selectionIndex}`,
               stepPrefix: `${media}:selection:${selectionIndex}`,
               feedReleaseIdsByPart: feedSelection?.partIds[selectionIndex],
@@ -250,11 +255,12 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow): Promis
               `[acquire] job=${job.id} book=${book.id} media=${media} selection=${selectionIndex} part=${partIndex} manifestation=${group.manifestationId ?? "auto"} snatch_release=${snatch.release.id} download_job=${snatch.jobId} idempotent=${snatch.idempotent}`
             );
           }
+          progress?.save(media, "queued");
           result.snatchSucceeded = true;
           return "queued" as const;
         };
         await acquire({
-          items: [{ media, id: book.id }], assertActive: () => ctx.execution?.assertActive(),
+          items: [{ media, id: book.id }], assertActive: ctx.assertOperationActive ?? (() => ctx.execution?.assertActive()),
           attempts: decision.selections.map((_, index) => index),
           select: selectGroup, enqueueDownloads, exhausted: async () => "done" as const,
         });
@@ -266,8 +272,11 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow): Promis
         return result;
       }
       return result;
-    })
-  );
+    });
+  // Do not release the operation lease on a sibling's provider error while
+  // another format can still be committing its transfer.
+  if (progress) await Promise.allSettled(pending);
+  const mediaResults = await Promise.all(pending);
 
   const snatchErrors = mediaResults.flatMap((result) => (result.snatchError ? [result.snatchError] : []));
   const noResultReasons = mediaResults.flatMap((result) => (result.noResultReason ? [result.noResultReason] : []));

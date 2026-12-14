@@ -332,7 +332,7 @@ export async function processImportJob(ctx: WorkerContext, job: JobRow): Promise
   }
   const outcome = await importVersion({
     items: [{ media: release.media_type, id: release.book_id }],
-    assertActive: () => ctx.execution?.assertActive(),
+    assertActive: ctx.assertOperationActive ?? (() => ctx.execution?.assertActive()),
     inspect: source => inspectBookSource(ctx, job, payload, source),
     async claim(inspection) {
       await importBook(ctx, job, inspection);
@@ -346,7 +346,7 @@ export async function processImportJob(ctx: WorkerContext, job: JobRow): Promise
         await durableStep(ctx, "import:audio-edition:publish", () => finalizeAudioEdition(ctx.repo, requestId, manifestationId));
       } else await durableStep(ctx, "import:quality:review", () =>
         finalizeBookUpgrade(ctx.repo, ctx.getSettings(), manifestationId, ctx.modelProvider,
-          () => ctx.execution?.assertActive()));
+          ctx.assertOperationActive ?? (() => ctx.execution?.assertActive())));
       return "done";
     },
   }, release);

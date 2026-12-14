@@ -3,6 +3,8 @@ import type { Claim } from "../db/operations";
 import type { WorkerContext } from "./context";
 import { claimJob } from "./operation-admission";
 import { runJobOperation } from "./job-operation";
+import { advanceBook, advanceBookDownload } from "./book-operation";
+import { processImportJob } from "./imports";
 import { advanceBackfill } from "./backfill-operation";
 import { stepSeed } from "../media/cross-seed";
 import { advanceChapters } from "./chapter-operation";
@@ -36,6 +38,9 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
   const handlers: Record<OperationJob, Handler> = {
     movie_acquire: claim => advanceMovie(ctx, claim, ctx.movieServices),
     tv_acquire: claim => advanceTv(ctx, claim, ctx.tvServices, options.afterBatch),
+    acquire: claim => advanceBook(ctx, claim),
+    download: claim => advanceBookDownload(ctx, claim),
+    import: reconcile("import", processImportJob),
     torrent_reuse_backfill: claim => advanceBackfill(ctx, claim, options.backfill),
     torrent_reuse: claim => runJobOperation(ctx.repo, claim, "seed-failed", async (repo, job, active) => {
       const result = await stepSeed({ ...ctx, repo, assertOperationActive: active }, job, claim.stage, claim.state_json);

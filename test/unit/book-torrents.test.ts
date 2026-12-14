@@ -4,7 +4,8 @@ import bencode from "bencode";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { RtorrentClient } from "../../src/rtorrent";
@@ -38,14 +39,16 @@ const metainfo = (name = "book.mp3") =>
     },
   });
 
-async function fixture() {
+async function fixture(native = false) {
   const root = await fs.realpath(
     await fs.mkdtemp(path.join(os.tmpdir(), "book-transport-")),
   );
   const db = new Database(":memory:");
   db.exec("PRAGMA foreign_keys = ON");
   runMigrations(db);
+  if (native) finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db);
+  if (native) repo.useOperationJobs();
   const book = repo.createBook({ title: "A book", author: "An author" });
   const settings = defaultSettings({ libraryRoot: root });
   const client = new MockBookTorrentClient(
@@ -87,6 +90,41 @@ async function fixture() {
     },
   };
 }
+
+test.each(["complete", "ordinary stall", "explicit stall"])("application-owned book transfer: %s", async scenario => {
+  const f = await fixture(true);
+  try {
+    const { release, record } = await f.attach();
+    const job = f.repo.createJob({ type: "download", releaseId: release.id, bookId: f.book.id,
+      payload: scenario === "complete" ? {} : {
+        telemetry: { stagnantSince: new Date(Date.now() - 11 * 60_000).toISOString() },
+        ...(scenario === "explicit stall" ? { audioEditionRequestId: 42 } : {}),
+      } });
+    const ctx = { getSettings: () => f.settings, bookTorrentClient: f.client, onLog() {},
+      downloadNetworkAvailable: async () => true };
+    const step = () => operationDispatcher({ ...ctx, repo: new BooksRepo(f.db) })();
+    expect(await step()).toBe(true);
+    expect(await step()).toBe(true);
+    if (scenario !== "complete") {
+      expect(f.repo.getJobStatus(job.id)).toBe("cancelled");
+      expect(f.repo.listJobsByType("acquire")).toHaveLength(scenario === "explicit stall" ? 0 : 1);
+      expect(f.client.controls).toHaveLength(0);
+      return;
+    }
+    expect(f.repo.listJobsByType("import")).toHaveLength(0);
+    await fs.writeFile(record.files[0]!.path, "0123456789");
+    Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: 10 });
+    expect(f.repo.operations.signalTransfers("torrent:" + release.info_hash)).toBe(1);
+    expect(await step()).toBe(true);
+    expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
+    expect(f.repo.listJobsByType("import")).toHaveLength(1);
+    expect(await step()).toBe(true);
+    expect(f.repo.listJobsByType("import")[0]?.status).toBe("succeeded");
+    expect(f.repo.getRelease(release.id)?.status).toBe("imported");
+    expect(f.repo.listAssetsByBook(f.book.id)).toHaveLength(1);
+    expect(f.repo.listJobCommands()).toEqual([]);
+  } finally { await f.close(); }
+});
 
 test("new managed book torrents reserve canonical bytes before add and import without a hardlink copy", async () => {
   const f = await fixture();

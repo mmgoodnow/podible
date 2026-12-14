@@ -66,13 +66,14 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow): Promi
   const payload = job.payload_json ? (JSON.parse(job.payload_json) as DownloadJobPayload) : {};
   const client = bookDownloadClient(ctx.repo, settings, ctx.bookTorrentClient);
 
+  const active = ctx.assertOperationActive ?? (() => ctx.execution?.assertActive());
   const hash = release.info_hash;
   const outcome = await receiveDownload({
     items: [{ media: release.media_type, id: release.book_id }],
-    assertActive: () => ctx.execution?.assertActive(),
+    assertActive: active,
     async download(binding) {
       const stagnantSince = Date.parse(payload.telemetry?.stagnantSince ?? "");
-      const resume = () => client.resumeDownload(hash, () => ctx.execution?.assertActive());
+      const resume = () => client.resumeDownload(hash, active);
       const { complete, seen: state } = await waitForTorrentCompletion(ctx, "download", {
         ref: { clientId: binding?.client_id ?? "legacy-rtorrent", nativeId: binding?.info_hash ?? hash },
         location: { rootId: binding?.root_id ?? "legacy", relativePath: binding?.relative_path ?? hash },

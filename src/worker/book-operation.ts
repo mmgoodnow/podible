@@ -1,0 +1,74 @@
+import { z } from "zod";
+import type { MediaType } from "../app-types";
+import type { Claim } from "../db/operations";
+import { IndexerSearchError } from "../media/indexer-errors";
+import { processAcquireJob } from "./acquire";
+import type { WorkerContext } from "./context";
+import { runJobOperation } from "./job-operation";
+import { processDownloadJob } from "./downloads";
+import { withTransferWait } from "./transfer-wait";
+
+const part = z.object({
+  mediaType: z.enum(["audio","ebook"]), title: z.string(), provider: z.string(),
+  url: z.string(), guid: z.string().nullable(), infoHash: z.string().nullable(),
+  sizeBytes: z.number().nullable(), seeders: z.number().nullable(), leechers: z.number().nullable(),
+  raw: z.record(z.string(), z.json()),
+});
+const offer = z.object({
+  partIds: z.array(z.array(z.number().int().positive())).nullable(),
+  decision: z.object({
+    mode: z.enum(["deterministic","agent"]), trigger: z.enum(["none","forced","prior_failure","low_confidence"]),
+    confidence: z.number(), reason: z.string(), error: z.string().nullable(),
+    selections: z.array(z.object({
+      manifestation: z.object({ label: z.string().nullable(), editionNote: z.string().nullable(), language: z.string().nullable() }),
+      parts: z.array(part).min(1), matchingCopies: z.array(z.array(part)).optional(),
+    })),
+  }),
+});
+const format = z.union([offer, z.literal("queued")]);
+const selection = z.object({ v: z.literal(1), book: z.number().int().positive(),
+  audio: format.optional(), ebook: format.optional() }).strict();
+
+export interface BookProgress {
+  read(media: MediaType): z.infer<typeof format> | undefined;
+  save(media: MediaType, value: unknown): void;
+}
+
+export function advanceBook(ctx: WorkerContext, claim: Claim) {
+  return runJobOperation(ctx.repo, claim, "book-acquisition-failed", async (repo, job, active) => {
+    if (!["select","wait-provider"].includes(claim.stage)) throw new Error("Invalid book operation");
+    const state = selection.parse(claim.state_json ? JSON.parse(claim.state_json) : { v: 1, book: job.book_id });
+    if (state.book !== job.book_id || state.book !== JSON.parse(job.payload_json!).bookId)
+      throw new Error("Book request changed");
+    const progress: BookProgress = {
+      read: media => state[media],
+      save(media, value) {
+        active();
+        const selected = format.parse(value);
+        if (selected !== "queued" && selected.decision.selections.some(group =>
+          group.parts.some(p => p.mediaType !== media))) throw new Error("Wrong format selected");
+        state[media] = selected;
+        repo.operations.checkpoint(claim, z.json().parse(state), "select");
+      },
+    };
+    try {
+      await processAcquireJob({ ...ctx, repo, assertOperationActive: active }, job, progress);
+      return { to: "done" };
+    } catch (error) {
+      if (!(error instanceof IndexerSearchError) || error.retryAfterMs === null) throw error;
+      return { to: "waiting", deadline: Date.now() + Math.max(1000, error.retryAfterMs),
+        stage: "wait-provider", state: z.json().parse(state) };
+    }
+  });
+}
+
+export function advanceBookDownload(ctx: WorkerContext, claim: Claim) {
+  return runJobOperation(ctx.repo, claim, "book-transfer-failed", async (repo, job, active) => {
+    if (!["download","observe-transfer"].includes(claim.stage)) throw new Error("Invalid book transfer");
+    const result = await withTransferWait(repo.operations, claim, transferWait =>
+      processDownloadJob({ ...ctx, repo, transferWait, assertOperationActive: active }, job));
+    // Stall recovery atomically cancels this job and may start a different acquisition.
+    if (result.parked || ctx.repo.operations.get(claim.id)?.status === "cancelled") return "parked";
+    return { to: "done" };
+  });
+}
