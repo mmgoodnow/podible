@@ -29,7 +29,7 @@ function schedule(repo: DispatchRepo, scope: CrossSeedScope, acquisitionId: numb
   const id = copyId(JSON.stringify(payload));
   // A later import can make more files available for the same selected release.
   // Each actual reuse receipt remains keyed by copy and content revision.
-  repo.operations.enqueue(id, dispatch.kind, dispatch.stage, payload, true);
+  repo.operations.enqueue(id, dispatch.kind, dispatch.stage, payload, { repeatCompleted: true });
   return id;
 }
 

@@ -33,8 +33,10 @@ export class OperationStore {
     return typedGet(this.db, dbSql.selectFrom("operations").selectAll().where("id", "=", id));
   }
 
-  enqueue(id: string, kind: string, stage: string, input: unknown, repeatCompleted = false) {
+  enqueue(id: string, kind: string, stage: string, input: unknown,
+    { repeatCompleted, notBefore }: { repeatCompleted?: boolean; notBefore?: number } = {}) {
     checkStage(id, kind, stage);
+    if (notBefore !== undefined && !Number.isSafeInteger(notBefore)) throw new Error("Invalid operation schedule");
     const input_json = JSON.stringify(input);
     return immediateTransaction(this.db, this.guard, () => {
       const now = this.clock();
@@ -45,7 +47,8 @@ export class OperationStore {
         typedRun(this.db, dbSql.deleteFrom("operations").where("id", "=", id));
       }
       typedRun(this.db, dbSql.insertInto("operations").values({
-        id, kind, stage, input_json, status: "ready", due_ms: now, updated_ms: now,
+        // Scheduled starts are not subscriptions. A wake must not bypass the minimum start time.
+        id, kind, stage, input_json, status: "ready", due_ms: Math.max(notBefore ?? now, now), updated_ms: now,
       }));
       return true;
     });

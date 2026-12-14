@@ -1,3 +1,4 @@
+import { drainBlocker } from "../../src/runtime/drain-blocker";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { join } from "node:path";
@@ -5,7 +6,7 @@ import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { handoffFence, drainedExit, drainBlocker } from "../../src/runtime/handoff";
+import { handoffFence, drainedExit } from "../../src/runtime/handoff";
 import { stageHandoff } from "../../scripts/rehearse-handoff";
 
 function fixture() {
@@ -95,7 +96,7 @@ test("hold intake, finish sleeping work, stage a closed pair and start only the 
     using db = openDatabase(staged);
     const repo = new BooksRepo(db);
     expect(repo.getJobStatus(jobId)).toBe("succeeded");
-    next = repo.createJob({ type: "metadata_hydration" }).id;
+    next = repo.createJob({ type: "metadata_hydration", nextRunAt: new Date(Date.now() + 2500).toISOString() }).id;
     expect(drainBlocker(db, null)).toBe("operations");
   }
   await run(destination, async () => { native.begin(); });

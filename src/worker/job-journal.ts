@@ -24,6 +24,12 @@ function activityJobIds(domainPath: string, executionPath: string): number[] {
     ORDER BY j.id`).all().map(row => row.id);
 }
 
+/** Includes unlinked and sleeping runs. Never infer quiescence from Activity. */
+export function journalHasUnfinishedWork(filename: string) {
+  using db = new Database(filename, { readonly: true });
+  return !!db.query("SELECT 1 FROM workflow_runs WHERE status IS NULL OR status NOT IN ('completed','failed','cancelled') LIMIT 1").get();
+}
+
 export function legacyAdmissions(db: Database) {
   return db.query<{ run_id: string; slot: string }, []>(`
       SELECT r.id AS run_id, s.name AS slot FROM workflow_runs r

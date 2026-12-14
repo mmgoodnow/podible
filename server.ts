@@ -1,4 +1,5 @@
-import { drainBlocker, drainedExit, handoffFence } from "./src/runtime/handoff";
+import { drainBlocker } from "./src/runtime/drain-blocker";
+import { drainedExit, handoffFence } from "./src/runtime/handoff";
 import { configDir, ensureConfigDir, booksDbPath, port } from "./src/config";
 import { openDatabase } from "./src/db";
 import { createPodibleFetchHandler } from "./src/http";

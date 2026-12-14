@@ -1521,8 +1521,7 @@ export class BooksRepo {
       )
       {
         if (this.journalState.control) {
-          if (input.nextRunAt) throw new Error("Scheduled job not supported");
-          this.journalState.control(row.id, "enqueue");
+          this.journalState.control(row.id, "enqueue", input.nextRunAt);
         } else this.links.enqueue(row.id, input.nextRunAt ?? null);
       }
       return this.getJob(row.id)!;

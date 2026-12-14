@@ -192,3 +192,26 @@ test("ownership loss aborts cooperative I/O without retrying a cancelled job", a
   expect(aborted).toBe(true);
   expect(repo.operations.get(claim.id)).toMatchObject({ status: "cancelled", failures: 0 });
 });
+
+test("a scheduled start survives reopen, duplicate enqueue and unrelated wakes", async () => {
+  using db = new Database(":memory:");
+  const { repo } = setup(db);
+  repo.useOperationJobs();
+  const nextRunAt = new Date(Date.now() + 60_000).toISOString();
+  const request = { type: "metadata_hydration", idempotencyKey: "scheduled" } as const;
+  const job = repo.createJob({ ...request, nextRunAt });
+  expect(job.next_run_at).toBe(nextRunAt);
+  const reopened = new BooksRepo(db);
+  const tick = operationDispatcher({ repo: reopened, getSettings: () => reopened.getSettings() });
+  expect(reopened.createJob(request).id).toBe(job.id);
+  const id = reopened.getJobExecution(job.id)!.run_id;
+  reopened.operations.wake(id);
+  expect(await tick()).toBe(false);
+  expect(reopened.getJob(job.id)?.next_run_at).toBe(nextRunAt);
+  db.query("UPDATE operations SET due_ms=? WHERE id=?").run(Date.now(), id);
+  expect(await tick()).toBe(true);
+  expect(reopened.getJobStatus(job.id)).toBe("succeeded");
+  expect(reopened.listJobCommands()).toEqual([]);
+  expect(() => reopened.createJob({ type: "metadata_hydration", nextRunAt: "never" })).toThrow("schedule");
+  expect(db.query("SELECT id FROM jobs").all()).toEqual([{ id: job.id }]);
+});

@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { lstatSync, mkdirSync, rmdirSync } from "node:fs";
 import { join } from "node:path";
 
@@ -36,21 +35,4 @@ export function handoffFence(directory: string) {
       rmdirSync(request);
     },
   };
-}
-
-// Advisory while workers run. Check again after the last writer exits, and
-// independently validate the frozen backups in the offline converter.
-export function drainBlocker(db: Database, journal: string | null) {
-  if (db.query("SELECT 1 FROM job_commands LIMIT 1").get()) return "commands";
-  if (db.query("SELECT 1 FROM operations WHERE status='running' OR (id LIKE 'job:%' AND status IN ('waiting','ready')) LIMIT 1").get())
-    return "operations";
-  if (db.query(`SELECT 1 FROM movie_publications UNION ALL SELECT 1 FROM tv_publications
-    UNION ALL SELECT 1 FROM retention_evictions WHERE finished_at IS NULL
-    UNION ALL SELECT 1 FROM tv_retention_evictions WHERE finished_at IS NULL LIMIT 1`).get()) return "publication or cleanup";
-  if (journal) {
-    using history = new Database(journal, { readonly: true });
-    if (history.query("SELECT 1 FROM workflow_runs WHERE status IS NULL OR status NOT IN ('completed','failed','cancelled') LIMIT 1").get())
-      return "journal";
-  }
-  return null;
 }

@@ -67,7 +67,7 @@ export function operationJobs(db: Database, ops: OperationStore) {
   if (pending || foreign || !recognized || stages.some(row => !isJobStage(row.kind, row.stage)))
     throw new Error("Unconverted jobs or commands prevent SQLite worker startup");
 
-  function control(jobId: number, command: "enqueue" | "cancel" | "retry") {
+  function control(jobId: number, command: "enqueue" | "cancel" | "retry", nextRunAt?: string | null) {
     const job = typedGet(db, dbSql.selectFrom("jobs as j").leftJoin("job_executions as e","e.job_id","j.id")
       .select(["j.type","j.execution_generation","e.run_id","e.owner_token"])
       .where("j.id","=",jobId).where(eb => eb.not(eb.exists(
@@ -97,7 +97,8 @@ export function operationJobs(db: Database, ops: OperationStore) {
     } else if (job.run_id !== null) throw new Error("Job already scheduled");
     const id = operationId(kind, jobId, generation);
     const { stage } = jobPolicy[kind];
-    if (!ops.enqueue(id, kind, stage, jobOperationInput.parse({ v: 1, jobId, generation })))
+    const notBefore = nextRunAt == null ? undefined : Date.parse(nextRunAt);
+    if (!ops.enqueue(id, kind, stage, jobOperationInput.parse({ v: 1, jobId, generation }), { notBefore }))
       throw new Error("Job already scheduled");
     typedRun(db, dbSql.insertInto("job_executions").values({ job_id: jobId, run_id: id }));
   }

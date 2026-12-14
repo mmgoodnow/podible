@@ -24,6 +24,7 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 
 | Items | Status | Evidence |
 |---|---|---|
+| 12, 16, 38 | Scheduled jobs | Both schedulers finish delayed work before closure. Future starts in SQLite survive a restart, duplicate enqueue and early wakes. The journal adapter is the only runtime code that reads the old workflow tables. |
 | 26, 28, 30 | Adapter boundaries | No direct imports among library, movies and TV, including type imports (workspace-boundaries.test.ts). Shared model evidence and selection policy live in media; the Decisions HTTP client has no application imports. |
 | 20, 25, 35 | One torrent manifest | Book selection, acquisition, video and reuse share media/torrent-cache.ts and the same safe path and piece checks. A book provider's hash is a cache hint; a pinned release requires a match. torrent-cache.test.ts covers concurrent requests under both rules. |
 | 37-38 | Supervised drain | [Operator hold](architecture-baseline.md#drain-before-taking-final-backups) pauses intake, drains existing work and blocks restarts without stopping Transmission. handoff-drain.test.ts runs both server processes in sequence on temporary files. Not activated on Cyprus. |
