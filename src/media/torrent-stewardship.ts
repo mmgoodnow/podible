@@ -1,3 +1,4 @@
+import { captureReuseRoot, publishedReuseLayoutCapabilities } from "./reuse-layout";
 import { constants } from "node:fs";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -132,6 +133,14 @@ export async function verifyStewardshipDirectory(repo: BooksRepo, target: Bindin
   if (target.media === "books") {
     const library = await fs.realpath(repo.readSettings()!.libraryRoot);
     if (target.root !== path.join(library, ".podible", "downloads")) throw new Error("Book root changed");
+    if (target.rootToken === null) {
+      const reuse = await captureReuseRoot({ rootPath: path.join(target.root, "reuse"),
+        markerName: ".podible-reuse-root.json", ownerId: target.clientId });
+      const id = /^\.podible-reuse-([a-f0-9]{64})-/.exec(path.basename(path.dirname(target.directory)))?.[1];
+      if (!id || !await publishedReuseLayoutCapabilities(reuse, { id }, target.directory))
+        throw new Error("Book cross-seed ownership changed");
+      return;
+    }
     const root = await marker(path.join(target.root, ".podible-content.json"));
     const owned = await marker(path.join(target.directory, ".podible-book-torrent.json"));
     if (root.id !== target.rootToken || owned.rootToken !== target.rootToken ||

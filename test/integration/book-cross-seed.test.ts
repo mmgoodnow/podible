@@ -7,6 +7,7 @@ import bencode from "bencode";
 import { createHash, randomUUID } from "node:crypto";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
+import { stewardshipBindingPage, TorrentStewardship, verifyStewardshipDirectory } from "../../src/media/torrent-stewardship";
 import { adoptBookContent, bookContentRoot } from "../../src/library/book-storage";
 import { prepareCanonicalDownload, sealCanonicalDownload, finalizeCanonicalDownloadFile } from "../../src/media/canonical-download";
 import { crossSeedCommandSchema } from "../../src/media/cross-seed-state";
@@ -101,6 +102,15 @@ for (const media of ["audio", "ebook"] as const) test(`${media} reuses owned har
     const record = f.repo.reuseTorrent({ clientId: f.client.id, nativeId: f.metadata.infoHash })!;
     expect(record.ownership_tag).toBe("Podible Books");
     expect(JSON.parse(record.location_json).rootId).toBe("books");
+    const page = stewardshipBindingPage(f.repo, "books", 0, 50, f.client.id);
+    expect(page.bindings).toHaveLength(1);
+    const binding = page.bindings[0]!;
+    expect(binding).toMatchObject({ media: "books", label: "Book cross-seed", hash: f.metadata.infoHash });
+    await verifyStewardshipDirectory(f.repo, binding);
+    const status = new TorrentStewardship(f.repo, { connection: { clientId: f.client.id,
+      async get() { throw new Error("Status must not poll Transmission"); } } });
+    expect(status.status({ view: "attention" }).items).toMatchObject([{ key: binding.key, retirementAllowed: false }]);
+    expect(status.status({ source: "screen" }).sourceRows).toBe(0);
     const linked = (await f.client.files({ clientId: f.client.id, nativeId: f.metadata.infoHash }))[0]!.path;
     expect((await fs.lstat(linked)).isSymbolicLink()).toBe(true);
     expect(await fs.readlink(linked)).toBe(f.canonical);
@@ -109,6 +119,8 @@ for (const media of ["audio", "ebook"] as const) test(`${media} reuses owned har
     expect(f.repo.assets.getAssetFiles(f.asset.id)).toEqual(before);
     expect(f.repo.assets.listManifestationsByBook(f.book.id)).toEqual(manifests);
     expect(queueCrossSeed(f.repo, f.command)).toMatchObject({ jobId: receipt.jobId });
+    await fs.unlink(path.join(path.dirname(binding.directory), ".podible-reuse-layout.json"));
+    await expect(verifyStewardshipDirectory(f.repo, binding)).rejects.toThrow();
   } finally { await f.close(); }
 });
 

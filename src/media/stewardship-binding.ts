@@ -20,7 +20,14 @@ export function stewardshipBindingFromSettings(settings: AppSettings | null, sou
   const hash = source === "books" ? row.info_hash : row.native_id;
   if (!hashSchema.safeParse(hash).success) return null;
   let media: Binding["media"], root: string, directory: string, rootToken: string | null = null, label: string;
-  if (source === "books") {
+  if (source === "books" && row.reuse === 1) {
+    if (row.root_id !== "books" || !path.isAbsolute(settings.libraryRoot) ||
+        typeof row.relative_path !== "string" || !/^reuse\/\.podible-reuse-[0-9a-f]{64}-[0-9a-f-]{36}\/data$/.test(row.relative_path)) return null;
+    media = "books";
+    root = path.join(settings.libraryRoot, ".podible", "downloads");
+    directory = path.join(root, row.relative_path);
+    label = "Book cross-seed";
+  } else if (source === "books") {
     if (row.backend !== "transmission" || row.root_id !== "books" || row.relative_path !== hash ||
         typeof row.root_path !== "string" || !path.isAbsolute(row.root_path) || !z.string().uuid().safeParse(row.root_token).success) return null;
     media = "books"; root = row.root_path; directory = path.join(root, String(hash)); rootToken = String(row.root_token);

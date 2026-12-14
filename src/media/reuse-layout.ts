@@ -295,7 +295,9 @@ function isCloneUnsupported(error: unknown) {
 }
 
 /** Recover a published mode after a lost journal checkpoint; materialization still fully validates it. */
-export async function publishedReuseLayoutCapabilities(root: ReuseRootSnapshot, plan: ReusePlan): Promise<ReuseLayoutCapabilities | null> {
+export async function publishedReuseLayoutCapabilities(root: ReuseRootSnapshot, plan: Pick<ReusePlan, "id">,
+  expectedDataPath?: string): Promise<ReuseLayoutCapabilities | null> {
+  if (!/^[a-f0-9]{64}$/.test(plan.id)) throw new Error("Invalid reuse plan id");
   await assertRoot(root);
   const pointer = path.join(root.path, plan.id);
   if (!await maybeStat(pointer)) return null;
@@ -303,6 +305,8 @@ export async function publishedReuseLayoutCapabilities(root: ReuseRootSnapshot, 
   if (!new RegExp(`^\\.podible-reuse-${plan.id}-[a-f0-9-]{36}$`).test(target))
     throw new Error("Reuse layout collision: foreign generation");
   const generation = path.join(root.path, target);
+  if (expectedDataPath && path.join(generation, "data") !== expectedDataPath)
+    throw new Error("Reuse generation differs from registered path");
   const stat = await directory(generation);
   const receipt = (await readOwnedJson(path.join(generation, LAYOUT_MARKER), 32 * 1024 * 1024)).value as LayoutReceipt;
   if (receipt.version !== 1 || receipt.planId !== plan.id ||
