@@ -1,8 +1,8 @@
-import { publicationIntent, readMovieIntake } from "./acquisition-state";
+import { publicationIntent, readMovieIntake, transferIntent } from "./acquisition-state";
 import { fileClaims, acceptCandidate } from "@podible/engine/rules";
 import path from "node:path";
-import { attachDownload } from "../worker/attach-download";
-import { acquire, type Evidence } from "@podible/engine/acquisition";
+import { attachDownload, restoreDownload } from "../worker/attach-download";
+import { acquire, receiveDownload, type Evidence } from "@podible/engine/acquisition";
 import { promises as fs } from "node:fs";
 import { randomUUID, createHash } from "node:crypto";
 import { z } from "zod";
@@ -94,13 +94,14 @@ export async function acquireMovie(
       throw new Error("Movie target is intentionally evicted; only an explicit re-request restores demand");
   };
   active();
-  const manual = readMovieIntake(acquisition.decision_json);
+  const { transfer: savedTransfer, ...manual } = readMovieIntake(acquisition.decision_json) ?? {};
   const initial = await durableStep(ctx, "movie:target-snapshot", () => {
     const retry = new Set(ctx.repo.contentLoss.retryDownloads({ namespace: "movie-target", id: String(target.id) }).map(d => d.offer_key));
     return {
     policy: JSON.parse(target.policy_json),
     // Pin the branch: old runs still visit their original journal checkpoints.
-    resume: manual?.publication ?? null,
+    resume: manual.publication ?? null,
+    transfer: savedTransfer ?? null,
     current: target.active_version_id
       ? repo.version(target.active_version_id)!.facts
       : null,
@@ -200,7 +201,7 @@ export async function acquireMovie(
       { clientId: download.client_id, nativeId: download.native_id });
   }
   const reusable = await durableStep(ctx, "movie:existing-version", () => {
-    if (current || manual?.manualOffer || manual?.feedOffers) return null;
+    if (initial.transfer || current || manual?.manualOffer || manual?.feedOffers) return null;
     const candidates = repo.publishedVersionsForMovie(movie.id).map(version => ({
       id: version.id, quality: evaluateVideoQuality(policy, version.facts),
     })).filter(candidate => candidate.quality.eligibility === "eligible");
@@ -397,6 +398,8 @@ export async function acquireMovie(
     return { attempt, prefix, offer, selection };
   };
 
+  const layout = { rootId: "movies", owner: "Podible Movies", contentRoot: roots.contentRoot,
+    downloadRoot: path.join(settings.movies.managedRoot, "downloads") };
   const attach = async (release: Evidence<typeof select>) => {
     const { attempt, prefix, offer } = release;
     const encoded = await providerStep(
@@ -420,14 +423,19 @@ export async function acquireMovie(
       emit(`${attempt}:oversize`, "replacing", "Release exceeds the configured size limit; trying another release");
       return "retry" as const;
     }
-    const layout = { rootId: "movies", owner: "Podible Movies", contentRoot: roots.contentRoot,
-      downloadRoot: path.join(settings.movies.managedRoot, "downloads") };
     const registered = await attachDownload(ctx, {
       prefix, attempt, client: services.client, records: repo, layout,
       acquisitionId: acquisition.id, offerKey: offer.key, metainfo, metadata, assertActive: active,
       checkStorage: () => assertVideoStorage(ctx.repo, roots.contentRoot),
       currentMetainfo: () => ctx.repo.trackerAnnounces.currentMetainfo(offer.provider, metainfo),
-      recordPick: () => ctx.repo.releaseInbox.recordPick(offer.inboxId, "movie", target.id, acquisition.reason),
+      recordPick: (_ref, location, downloadId) => {
+        ctx.repo.releaseInbox.recordPick(offer.inboxId, "movie", target.id, acquisition.reason);
+        const transfer = transferIntent.parse({ v: 1, jobId: job.id, acquisitionId: acquisition.id,
+          targetId: target.id, downloadId, configuration, revision: target.revision, attempt, fileId: randomUUID(),
+          shared: repo.hasOtherUnfinishedDownload(downloadId, acquisition.id), location, offer,
+          selection: release.selection, metadata });
+        repo.decision(acquisition.id, { ...manual, attempt, selection: release.selection, transfer });
+      },
     });
     if ("promotionSkipped" in registered) throw new Error("Unexpected reuse requirement for a movie download");
     if ("noSpace" in registered) {
@@ -439,7 +447,8 @@ export async function acquireMovie(
     return { ...release, ...registered, metadata };
   };
 
-  const download = async (attachment: Evidence<typeof attach>) => {
+  type Attachment = Omit<Evidence<typeof attach>, "offer"> & { offer: { key: string; title: string } };
+  const download = async (attachment: Attachment) => {
     const { offer, attempt, prefix, sourceRoot, control, metadata } = attachment;
     if (initial.lossRecoveryKeys?.includes(offer.key))
       await recoverMissingTorrentSource({ ctx, client: services.client, claim: control, sourceRoot, metadata, prefix });
@@ -505,6 +514,7 @@ export async function acquireMovie(
       repo.decision(acquisition.id, {
         ...manual,
         selection,
+        transfer: readMovieIntake(repo.acquisition(acquisition.id)!.decision_json)?.transfer,
         importDecision: result,
         attempt,
       });
@@ -544,9 +554,10 @@ export async function acquireMovie(
 
   const claim = async (inspection: Evidence<typeof inspect>) => {
     const { prefix, attempt, ref, sourceRoot, chosen, facts, offer, downloadId } = inspection;
-    const fileIdentity = await durableStep(ctx, `${prefix}:file-identity`, () =>
-      randomUUID(),
-    );
+    const fileIdentity = await durableStep(ctx, `${prefix}:file-identity`, () => {
+      const receipt = readMovieIntake(repo.acquisition(acquisition.id)!.decision_json)?.transfer;
+      return receipt?.downloadId === downloadId ? receipt.fileId : randomUUID();
+    });
     const content = await durableStep(ctx, `${prefix}:adopt`, async () => {
       active();
       await assertVideoStorage(ctx.repo, roots.contentRoot);
@@ -575,17 +586,40 @@ export async function acquireMovie(
         const publication = publicationIntent.parse({ v: 1, jobId: job.id, acquisitionId: acquisition.id,
           targetId: target.id, versionId, downloadId, offerKey: offer.key, configuration, attempt, revision: target.revision });
         const decision = repo.acquisition(acquisition.id)!.decision_json;
-        repo.decision(acquisition.id, { ...JSON.parse(decision ?? "{}"), publication });
+        repo.decision(acquisition.id, { ...JSON.parse(decision ?? "{}"), transfer: undefined, publication });
         return versionId;
       });
     });
     return { prefix, attempt, ref, versionId, offer };
   };
 
+  const stages = {
+    items: [{ media: "movie" as const, id: movie.id }], assertActive: active, download, inspect, claim,
+    publish: ({ attempt, ref, versionId, offer }: Evidence<typeof claim>) => publishImport(versionId, attempt, offer.key, ref),
+  };
+  const pending = initial.transfer;
+  if (pending) {
+    if (pending.configuration !== configuration || pending.revision !== target.revision ||
+        pending.jobId !== job.id || pending.acquisitionId !== acquisition.id || pending.targetId !== target.id)
+      throw new Error("Movie transfer no longer matches its request");
+    const { attempt, metadata, selection, offer } = pending;
+    const attachment = await restoreDownload({
+      records: repo, client: services.client, layout, acquisitionId: acquisition.id, assertActive: active,
+      linked: () => repo.downloads(target.id, acquisition.id), downloadId: pending.downloadId,
+      location: pending.location, infoHash: metadata.infoHash, shared: pending.shared,
+    });
+    if (!ctx.repo.releaseHealth.isOfferBlocked({ key: offer.key, infoHash: metadata.infoHash })) {
+      const outcome = await receiveDownload(stages, {
+        ...attachment, attempt, metadata, selection, offer, prefix: `movie:attempt:${attempt}`,
+      });
+      if (outcome === "done") return "done";
+    }
+    excluded.add(offer.key);
+  }
+
   return acquire({
-    items: [{ media: "movie", id: movie.id }], assertActive: active,
-    attempts: [0, 1, 2], select, attach, download, inspect, claim,
-    publish: ({ attempt, ref, versionId, offer }) => publishImport(versionId, attempt, offer.key, ref),
+    ...stages,
+    attempts: [0, 1, 2].slice(pending ? pending.attempt + 1 : 0), select, attach,
     async exhausted() {
       emit(
         "blocked",

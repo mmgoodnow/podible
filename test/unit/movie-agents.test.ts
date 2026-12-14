@@ -196,12 +196,6 @@ test("import agent checks real policy in its tool loop without escalating irrele
     offer: {
       key: "test",
       title: "A Fixture Film",
-      provider: "fixture",
-      sizeBytes: null,
-      seeders: null,
-      url: "",
-      infoHash: null,
-      attributes: {},
     },
     selection: { offerKey: "test", facts: fixtureFacts(), reason: "Selected" },
     files: [

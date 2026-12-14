@@ -1,3 +1,5 @@
+import { realpath } from "node:fs/promises";
+import { torrentLocation, type TorrentRecord } from "../media/torrent-records-schema";
 import { downloadDirectory, registerLibraryDownload } from "../media/transfer-manager";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
 import type { DownloadClaim } from "../media/transfer-controls";
@@ -40,4 +42,31 @@ export async function attachDownload(ctx: Pick<WorkerContext, "execution"> & {
   if (!row) throw new Error("Attached download no longer has a library binding");
   const control = { ref, location, assertActive, records, owner: layout.owner, downloadId: row.id, acquisitionId };
   return { ref, location, sourceRoot, control, shared: "ref" in receipt && receipt.shared };
+}
+
+/** A saved attachment authorizes observation only after both the acquisition
+ * link and current binding agree. Never turn a passive attachment into an
+ * exclusive one just because another consumer finished during downtime. */
+export async function restoreDownload(input: Pick<Attachment, "records" | "client" | "layout" | "acquisitionId" | "assertActive"> & {
+  linked: () => TorrentRecord[]; downloadId: number; location: DownloadLocation; infoHash: string; shared: boolean;
+}) {
+  const { records, client, layout, acquisitionId, assertActive, downloadId } = input;
+  const binding = () => {
+    assertActive();
+    const row = records.torrent(client.id, input.infoHash);
+    const location = row && torrentLocation(JSON.parse(row.location_json));
+    if (!row || row.id !== downloadId || !input.linked().some(d => d.id === downloadId) ||
+        row.ownership_tag !== layout.owner || row.client_id !== client.id || row.native_id !== input.infoHash ||
+        !location || location.rootId !== input.location.rootId || location.relativePath !== input.location.relativePath)
+      throw new Error("Transfer no longer matches its saved binding");
+    return location;
+  };
+  const location = binding();
+  const sourceRoot = downloadDirectory(layout, location);
+  if (await realpath(sourceRoot) !== sourceRoot) throw new Error("Transfer directory changed");
+  binding();
+  const ref = { clientId: client.id, nativeId: input.infoHash };
+  const control = { ref, location, records, owner: layout.owner, assertActive, acquisitionId, downloadId };
+  return { ref, sourceRoot, control, location,
+    shared: input.shared || records.hasOtherUnfinishedDownload(downloadId, acquisitionId) };
 }

@@ -1,7 +1,23 @@
+import { videoFactsSchema } from "@podible/video/quality";
 import { z } from "zod";
 import { releaseOfferSchema } from "../media/release-offer";
 
 const id = z.number().int().positive();
+// The client has accepted the transfer. Restart from a manifest and an owned
+// binding, not a second search or a serialized tracker URL.
+export const transferIntent = z.object({
+  v: z.literal(1), jobId: id, acquisitionId: id, targetId: id, downloadId: id,
+  configuration: z.string().length(64), revision: z.number().int().nonnegative(),
+  attempt: z.number().int().min(0).max(2), fileId: z.string().uuid(), shared: z.boolean(),
+  location: z.object({ rootId: z.literal("movies"), relativePath: z.string().min(1) }),
+  offer: releaseOfferSchema.pick({ key: true, title: true }),
+  selection: z.object({ offerKey: z.string(), facts: videoFactsSchema, reason: z.string() }),
+  metadata: z.object({
+    infoHash: z.string().regex(/^[a-f0-9]{40}$/), name: z.string(), size: z.number().int().nonnegative(),
+    files: z.array(z.object({ path: z.string(), size: z.number().int().nonnegative() })).min(1),
+  }),
+}).strict().refine(row => row.selection.offerKey === row.offer.key);
+
 export const publicationIntent = z.object({
   v: z.literal(1), jobId: id, acquisitionId: id, targetId: id,
   versionId: id, downloadId: id, offerKey: z.string().min(1),
@@ -15,6 +31,7 @@ const intake = z.object({
   manualOffer: releaseOfferSchema.optional(),
   feedOffers: z.array(releaseOfferSchema).optional(),
   publication: publicationIntent.optional(),
+  transfer: transferIntent.optional(),
 }).refine(row => !(row.manualOffer && row.feedOffers));
 const outcome = z.object({
   selection: z.object({ offerKey: z.string().nullable().optional(), reason: z.string().optional() }).optional(),

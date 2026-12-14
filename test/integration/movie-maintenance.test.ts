@@ -61,6 +61,65 @@ test.each(["manual", "feed"] as const)("SIGKILL during Plex verification resumes
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 }, 20000);
 
+test.each(["resume", "withdrawn", "changed ownership", "changed client location", "stalled"])(
+  "restart at first movie observation without a journal: %s", async scenario => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "movie-transfer-")));
+    try {
+      const filename = path.join(root, "app.sqlite");
+      const fixture = createFixtureMovieServices(root);
+      fixture.addOffer("selected", 1280, scenario === "stalled");
+      const { services, stats } = fixture;
+      const inspect = services.client.inspect;
+      const run = (repo: BooksRepo, id: number) => acquireMovie({
+        repo, getSettings: () => repo.getSettings(), movieServices: services,
+      }, repo.getJob(id)!, services);
+      let jobId: number, targetId: number, requestId: number;
+      {
+        using db = new Database(filename);
+        runMigrations(db);
+        const repo = new BooksRepo(db);
+        const settings = repo.ensureSettings();
+        settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view" };
+        repo.updateSettings(settings);
+        const user = repo.upsertUser({ provider: "local", providerUserId: "transfer", username: "test", isAdmin: false });
+        ({ targetId, requestId } = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy));
+        const acquisition = queueMovieAcquisition(repo, targetId, "initial").acquisition;
+        jobId = acquisition.job_id!;
+        services.client.inspect = async () => { throw new Error("Interrupted before observation"); };
+        await expect(run(repo,jobId)).rejects.toThrow("Interrupted before observation");
+        const saved = JSON.parse(repo.movies.acquisition(acquisition.id)!.decision_json!);
+        expect(saved.transfer.offer).toEqual({ key: "selected", title: "A Fixture Film selected" });
+        expect(stats.snatches).toBe(1);
+      }
+      fixture.clearOffers();
+      if (scenario === "stalled") fixture.addOffer("replacement", 1920);
+      else services.fetchMetainfo = async () => { throw new Error("Unexpected metadata fetch"); };
+      using db = new Database(filename);
+      const repo = new BooksRepo(db);
+      let reads = 0;
+      services.client.inspect = async ref => {
+        reads++;
+        const observation = await inspect(ref);
+        if (scenario === "changed client location") observation.location = { rootId: "movies", relativePath: "foreign" };
+        return observation;
+      };
+      if (scenario === "withdrawn") repo.movies.withdrawRequest(requestId);
+      if (scenario === "changed ownership") db.exec("UPDATE media_torrents SET ownership_tag='Podible TV'");
+      if (scenario === "resume" || scenario === "stalled") {
+        await run(repo,jobId);
+        expect(repo.movies.target(targetId)!.active_version_id).not.toBeNull();
+        expect(stats.snatches).toBe(scenario === "resume" ? 1 : 2);
+        expect(stats.searches).toBe(stats.snatches);
+      } else {
+        await expect(run(repo,jobId)).rejects.toThrow();
+        expect(reads).toBe(scenario === "changed client location" ? 1 : 0);
+        expect(repo.movies.target(targetId)!.active_version_id).toBeNull();
+        expect(stats).toMatchObject({ searches: 1, snatches: 1, probes: 0, quiesces: 0 });
+      }
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  },
+);
+
 test("a fresh worker resumes an imported movie from SQLite alone, without searching or probing again", async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "movie-resume-")));
   const filename = path.join(root, "app.sqlite");

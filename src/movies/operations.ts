@@ -29,7 +29,7 @@ export interface MovieDecider {
   inspect(input: {
     movie: Movie;
     policy: VideoQualityPolicy;
-    offer: ReleaseOffer;
+    offer: Pick<ReleaseOffer, "key" | "title">;
     files: MovieFileCandidate[];
     selection: MovieSelection;
     allowDecisions?: boolean;
