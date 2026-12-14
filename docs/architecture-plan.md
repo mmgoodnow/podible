@@ -2,7 +2,25 @@
 
 Make the shared media engine responsible for shared behavior. Keep one self-hosted service. Replace replay with small, explicit operations in the application database, without sacrificing crash recovery or seeding obligations.
 
-## Where we are
+## Active plan: one lifecycle, one worker
+
+This sequence supersedes the historical priority lists below. The goal is to add
+a format by supplying its catalog, selection, inspection and publication rules,
+not another scheduler or another implementation of transfer and deletion safety.
+
+| Order | Outcome | Acceptance check |
+|---|---|---|
+| 1 | Retire replay | Fresh and converted installations run the same native worker on the application database. Refuse unconverted active work. Preserve terminal history and rehearse rollback outside the service. |
+| 2 | Finish the shared lifecycle | Run demand, recovery, import, reuse and retirement through common decisions. A secondary failure cannot undo publication. Shared demand, unknown ownership or outstanding seed obligations block retirement. |
+| 3 | Restrict persistence and worker dependencies | Move job, settings and administrative access out of the media gateway. Give handlers scoped capabilities, preserve the transaction and lease, and enforce the boundary in tests. Use typed queries for new storage, not a wholesale SQL rewrite. |
+| 4 | Prove extensibility | A test-only album must run from request through upgrade, reuse, withdrawal and safe retirement, with interruption and negative cases. No music in the product or music branches in the engine. |
+| 5 | Independent review | Check the resulting implementation against these outcomes, fix demonstrated defects and record remaining limits. Distinguish local evidence from production observation. |
+
+Keep the old binary and its matching snapshots outside the running app. Do not
+make a failed migration look successful by starting an empty queue. Do not
+enable automatic book deletion without proof of consumption and seed safety.
+
+## Historical implementation record
 
 [How a request works](architecture-map.md) describes ownership and failure boundaries. Cyprus switched to application operations on schema 72. [Cutover evidence](architecture-baseline.md#production-handoff) is separate from the seven-day comparison. Do not dispatch the old journal in parallel.
 
@@ -30,7 +48,7 @@ All four changes are implemented. See the ledger for verification; deployment an
 | 3 | Repository and typed storage | Split unrelated responsibilities into focused stores. Validate stored data and test rollback and lease fencing. |
 | 4 | Status and explanations | Share outcomes, safe reasons and retry guidance across views. Test disagreement and redaction cases. |
 
-After the soak, compare equivalent windows for real acquisitions, reuse, cost and Plex latency. Keep the rollback pair and Reflow until outcomes have been reviewed; then retire obsolete paths and repeat the architecture assessment independently.
+Compare equivalent windows for real acquisitions, reuse, cost and Plex latency. Retain the rollback pair independently of the new worker.
 
 ## Implementation ledger
 
