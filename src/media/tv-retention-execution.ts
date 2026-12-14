@@ -15,7 +15,7 @@ import { tvRetentionDigest, observeTvRetentionSeeds } from "./tv-retention-seeds
 import { createTvRetentionPlexReader } from "./tv-retention-plex";
 import type { TvRetentionPlan } from "./tv-retention-types";
 import { TV_RETENTION_DEFAULT_HASH_BYTES, TV_RETENTION_DEFAULT_TIMEOUT_MS } from "./tv-retention-types";
-import type { TvRetentionRepo } from "./tv-retention-repo";
+import { tvEvictionKey, type TvRetentionRepo } from "./tv-retention-repo";
 import { tvRoots, tvViewEntries } from "../tv/publication";
 
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -75,7 +75,7 @@ export async function runTvRetentionCleanup(ctx: WorkerContext, job: JobRow, ada
     deadline: performance.now() + Math.max(1, Math.min(120_000, adapters.timeoutMs ?? TV_RETENTION_DEFAULT_TIMEOUT_MS)), onBytesRead: adapters.onHashBytes });
   const proofs = new Map<string, string>();
   const superseded = () => {
-    const intent = ctx.repo.retention.get({ namespace: "tv-target", id: String(plan.scope.targetId) });
+    const intent = ctx.repo.retention.get(tvEvictionKey(plan));
     return intent?.desiredPresence === "present" && intent.revision > plan.intentRevision;
   };
   const restoreViews = () => {

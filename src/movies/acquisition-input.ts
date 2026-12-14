@@ -67,9 +67,10 @@ export async function prepareMovie(
       throw new Error(
         "Movie storage/client configuration changed; start a new acquisition",
       );
-    if (!repo.activeRequestCount(target.id))
+    const demand = repo.demand(target);
+    if (!demand.claims.length)
       throw new Error("All requests for this target were withdrawn");
-    if (ctx.repo.retention.get({ namespace: "movie-target", id: String(target.id) })?.desiredPresence === "evicted")
+    if (demand.evicted)
       throw new Error("Movie target is intentionally evicted; only an explicit re-request restores demand");
   };
   active();

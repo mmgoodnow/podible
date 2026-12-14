@@ -64,6 +64,19 @@ test("a second item's binding blocks retirement even after 30 seed days", async 
   } finally { await f.close(); }
 });
 
+test("an independent book claim blocks test retirement even if the test marker remains", async () => {
+  const f = await retirementFixture({ testBook: true });
+  try {
+    const book = f.repo.testRequests.pending()[0]!;
+    const reader = f.repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "Reader", isAdmin: false });
+    f.repo.catalog.recordRequest(book.itemId, reader.id);
+    await retireTestRequest(f.ctx, f.job, book, f.service, f.daemon);
+    expect(f.repo.catalog.getBookRow(book.itemId)).not.toBeNull();
+    expect(f.readCount()).toBe(0);
+    expect(f.removeCount()).toBe(0);
+  } finally { await f.close(); }
+});
+
 test("ordinary book adoption during client read cancels test cleanup", async () => {
   const f = await retirementFixture({ testBook: true });
   try {

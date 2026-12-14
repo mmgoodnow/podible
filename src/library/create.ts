@@ -21,7 +21,10 @@ export async function createOrReuseBookFromOpenLibrary(
       repo.catalog.findBookByTitleAuthor(resolved.title, resolved.author);
 
     if (existing && options.testOnly) throw new Error("Cannot test an existing book");
-    if (existing) repo.testRequests.adopt("book", existing.id);
+    if (existing) {
+      repo.testRequests.adopt("book", existing.id);
+      if (options.addedByUserId != null) repo.catalog.recordRequest(existing.id, options.addedByUserId);
+    }
     const book =
       existing ??
       repo.catalog.createBook({

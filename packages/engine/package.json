@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     "./item": "./item.ts",
+    "./demand": "./demand.ts",
     "./rules": "./rules.ts",
     "./retention": "./retention.ts",
     "./acquisition": "./acquisition.ts",

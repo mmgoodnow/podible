@@ -1,3 +1,4 @@
+import { wantedTvEpisodes } from "../media/tv-demand";
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { immediateTransaction } from "../db-transaction";
@@ -61,7 +62,7 @@ export class NotificationsRepo {
     if (entries.length !== 1) return null;
     const entryId = entries[0]!.id;
     const episodes = this.db.query<{ id: number }, [number]>(`SELECT DISTINCT m.episode_id AS id
-      FROM tv_targets t JOIN tv_requests r ON r.target_id=t.id JOIN tv_request_episodes m ON m.request_id=r.id AND m.entry_id=t.entry_id
+      FROM tv_targets t JOIN tv_requests r ON r.target_id=t.id JOIN ${wantedTvEpisodes} m ON m.request_id=r.id AND m.entry_id=t.entry_id
       JOIN tv_episode_numbering n ON n.entry_id=m.entry_id AND n.episode_id=m.episode_id AND n.scheme='tvdb:aired'
       LEFT JOIN retention_resources p ON p.namespace='tv-target' AND p.resource_id=CAST(t.id AS TEXT)
       WHERE t.entry_id=? AND r.withdrawn_at IS NULL AND p.desired_presence IS NOT 'evicted'
@@ -115,7 +116,7 @@ export class NotificationsRepo {
       WHERE n.entry_id=? AND n.scheme='tvdb:aired' AND n.season IS NOT NULL AND n.episode IS NOT NULL
     `).all(ids, entry.id);
     const owners = this.db.query<{ userId: number; episodeId: number }, [number, string]>(`SELECT DISTINCT r.user_id AS userId,m.episode_id AS episodeId
-      FROM tv_requests r JOIN tv_request_episodes m ON m.request_id=r.id
+      FROM tv_requests r JOIN ${wantedTvEpisodes} m ON m.request_id=r.id
       WHERE r.target_id=? AND r.withdrawn_at IS NULL AND r.request_key GLOB 'native-seasons:*'
       AND m.episode_id IN (SELECT value FROM json_each(?))`).all(targetId, ids);
     const byId = new Map(episodes.map(ep => {

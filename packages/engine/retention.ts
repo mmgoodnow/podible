@@ -1,8 +1,3 @@
-/** A request survives deliberate eviction. Only new demand clears that decision. */
-export function desiredAvailability(input: { requested: boolean; evicted?: boolean }) {
-  return !input.requested ? "unrequested" : input.evicted ? "evicted" : "present";
-}
-
 export function underPressure(available: number | null, reserve: number) {
   return available === null || !Number.isSafeInteger(available) || available < 0 ? null : available < reserve;
 }

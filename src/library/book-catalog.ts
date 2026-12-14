@@ -1,4 +1,5 @@
 import { assertPositiveInt } from "../db/positive-id";
+import type { Claim, RequestClaim } from "@podible/engine/demand";
 import { dbSql, typedGet, typedAll } from "../db/typed";
 import { sql } from "kysely";
 import { z } from "zod";
@@ -129,12 +130,29 @@ export class BookCatalog {
   }
 
   createBook(input: CreateBookInput): BookRow {
-    const now = nowIso();
-    const row = typedGet(this.db, dbSql.insertInto("books").values({
-      title: input.title, author: input.author, added_by_user_id: input.addedByUserId ?? null, added_at: now, updated_at: now,
-    }).returningAll());
-    if (!row) throw new Error("Book insert returned no row");
-    return row;
+    return this.db.transaction(() => {
+      const now = nowIso();
+      const row = typedGet(this.db, dbSql.insertInto("books").values({
+        title: input.title, author: input.author, added_by_user_id: input.addedByUserId ?? null, added_at: now, updated_at: now,
+      }).returningAll());
+      if (!row) throw new Error("Book insert returned no row");
+      if (input.addedByUserId != null) this.recordRequest(row.id, input.addedByUserId, now);
+      return row;
+    })();
+  }
+
+  recordRequest(bookId: number, userId: number, now = nowIso()) {
+    this.db.query(`INSERT INTO book_requests(book_id,user_id,source,created_at) VALUES(?,?,'direct',?)
+      ON CONFLICT(book_id,user_id) DO UPDATE SET source='direct',created_at=excluded.created_at
+      WHERE book_requests.source='adopted'`).run(bookId, userId, now);
+  }
+
+  // Adding a work currently asks for both formats. A library import may have
+  // no known requester; never interpret that as permission to drop the work.
+  claims(book: Pick<LibraryBook, "id" | "addedAt">): Claim[] {
+    const requests = this.db.query<RequestClaim, [number]>(`SELECT id AS requestId,user_id AS userId,created_at AS createdAt,source
+      FROM book_requests WHERE book_id=? ORDER BY id`).all(book.id);
+    return requests.length ? requests : [{ source: "library", userId: null, createdAt: book.addedAt }];
   }
 
   findBookByTitleAuthor(title: string, author: string): BookRow | null {

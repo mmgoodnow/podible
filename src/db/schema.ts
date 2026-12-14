@@ -67,6 +67,14 @@ export interface DB {
     "created_at": string;
   };
 
+  "book_requests": {
+    "id": Generated<number>;
+    "book_id": number;
+    "user_id": number;
+    "source": string;
+    "created_at": string;
+  };
+
   "book_torrent_bindings": {
     "torrent_id": Generated<number>;
     "book_id": number;
@@ -556,6 +564,12 @@ export interface DB {
     "title": string;
     "relation": string;
     "source": string;
+  };
+
+  "tv_episode_absences": {
+    "target_id": number;
+    "episode_id": number;
+    "eviction_id": string;
   };
 
   "tv_episode_numbering": {

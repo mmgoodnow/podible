@@ -1,4 +1,5 @@
 import { admitItem } from "@podible/engine/rules";
+import type { RequestClaim } from "@podible/engine/demand";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
@@ -72,7 +73,8 @@ function acquisitionBatches(target: Scope) {
   });
 }
 
-function scope(ctx: TvFeedContext, target: TvTarget, demand: TvFeedDemand, packSeasons: readonly number[]): Scope | null {
+type FeedClaim = TvFeedDemand[number] & RequestClaim;
+function scope(ctx: TvFeedContext, target: TvTarget, demand: FeedClaim[], packSeasons: readonly number[]): Scope | null {
   const targetId = target.id;
   if (!demand.length) return null;
   const retention = ctx.repo.retention.get({ namespace: "tv-target", id: String(targetId) });
@@ -80,8 +82,8 @@ function scope(ctx: TvFeedContext, target: TvTarget, demand: TvFeedDemand, packS
   const active = new Map(ctx.repo.tv.activeEpisodes(targetId).map(row => [row.episode_id, row]));
   const missing = demand.map(request => ({
     requestId: request.requestId,
-    episodeIds: request.episodeIds.filter(id => admitItem({ media: "tv", id }, {
-      requested: true, available: active.has(id), allowReplacement: () => false,
+    episodeIds: request.episodeIds.filter(id => admitItem({ item: { media: "tv", id }, claims: [request], evicted: false }, {
+      available: active.has(id), allowReplacement: () => false,
     })),
   }));
   if (!packSeasons.length && !missing.some(request => request.episodeIds.length)) return null;

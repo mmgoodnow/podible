@@ -13,7 +13,7 @@ import { pastRequestGrace } from "@podible/engine/retention";
 import { createTvRetentionPlexReader, unknownTvRetentionWatch, type TvRetentionWatchInput, type TvRetentionWatch } from "./tv-retention-plex";
 import { observeTvRetentionSeeds, type TvRetentionTransmission } from "./tv-retention-seeds";
 import {
-  tvRetentionSeasonSchema, tvRetentionPreviewParamsSchema, TV_RETENTION_MAX_EPISODES, TV_RETENTION_MAX_FILES,
+  tvSeasonKey, tvRetentionSeasonSchema, tvRetentionPreviewParamsSchema, TV_RETENTION_MAX_EPISODES, TV_RETENTION_MAX_FILES,
   tvRetentionEvictParamsSchema, tvRetentionPlanSchema, type TvRetentionSeason, type TvRetentionInventory, type TvRetentionAudit,
   type TvRetentionSeedProof, TV_RETENTION_DEFAULT_HASH_BYTES, TV_RETENTION_DEFAULT_TIMEOUT_MS,
 } from "./tv-retention-types";
@@ -36,8 +36,8 @@ export type TvRetentionAdapters = {
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const readPlex = createTvRetentionPlexReader();
 const executionBlockers = [
-  { code: "durable-repository-unsupported", message: "The single-season whole-target retention repository/schema is unavailable. Removal is disabled." },
-  { code: "season-eviction-executor-unsupported", message: "The supported whole-target executor requires atomic coverage retirement, durable receipts and replay fences. No files or requests will be changed without that integration." },
+  { code: "durable-repository-unsupported", message: "Season cleanup storage is unavailable. Removal is disabled." },
+  { code: "season-eviction-executor-unsupported", message: "Podible cannot safely resume season cleanup after an interruption. No files or requests will be changed." },
 ];
 
 /** Explicit, bounded read-only audit. Passing evidence is never represented as removal permission. */
@@ -86,7 +86,7 @@ export class TvRetentionService {
   async audit(input: z.input<typeof tvRetentionSeasonSchema>): Promise<TvRetentionAudit> {
     const season = tvRetentionSeasonSchema.parse(input), now = this.adapters.now?.() ?? Date.now();
     const settings = this.repo.readSettings();
-    const key = { namespace: "tv-season" as const, id: `${season.targetId}:${season.scheme}:${season.seasonNumber}` };
+    const key = tvSeasonKey(season);
     const mount = observeRecoveryMount(this.repo, settings?.tv.managedRoot ?? "", "tv");
     const result: TvRetentionAudit = {
       key, season, title: `TV target ${season.targetId}`, workKey: null, mode: "audit-only", removalSupported: false, eligible: false,
@@ -109,7 +109,7 @@ export class TvRetentionService {
       result.title = inventory.work.title; result.workKey = inventory.work.key; result.targetRevision = inventory.target.revision;
       const targetKey = { namespace: "tv-target", id: String(season.targetId) };
       const targetIntent = this.repo.retention.get(targetKey), seasonIntent = this.repo.retention.get(key);
-      const selectedAtAudit = this.repository()?.selected(season.targetId) ?? [];
+      const selectedAtAudit = this.repository()?.selected(season.targetId, inventory.episodes) ?? [];
       result.desiredPresence = seasonIntent?.desiredPresence ?? targetIntent?.desiredPresence ?? "unknown";
       baseline = hash([inventory, settings, targetIntent, seasonIntent, mount.evidence]);
       if (!targetIntent) block("intent-unknown", "No retained target intent; missing files do not establish season demand.");
@@ -131,10 +131,7 @@ export class TvRetentionService {
           block("season-not-fully-aired", "Future or unknown air dates protect the whole season.");
       } catch { block("season-membership-unknown", "Fresh authoritative whole-season membership is unavailable; persisted requested episodes alone are not completeness proof."); }
       result.membership.episodeIds = episodes.map((episode) => episode.id);
-      const singleSeason = inventory.allSelectedEpisodeIds.length > 0 && inventory.allRequestedEpisodeIds.length > 0 &&
-        [...inventory.allSelectedEpisodeIds, ...inventory.allRequestedEpisodeIds].every((id) => members.has(id));
-      if (!singleSeason) result.executionBlockers = [{ code: "multi-season-target-unsupported", message: "All selected and requested episodes must belong to this one complete season. Multi-season targets remain protected until season-level intent gates exist." }];
-      else if (this.repository()?.available() && inventory.acquisitions.length <= 20 && inventory.requests.length <= 20) {
+      if (this.repository()?.available() && inventory.acquisitions.length <= 20 && inventory.requests.length <= 20) {
         result.removalSupported = true; result.executionBlockers = [];
       }
       const activeRequests = inventory.requests.filter((request) => request.withdrawnAt === null);
@@ -223,7 +220,7 @@ export class TvRetentionService {
       result.planReclaimableBytes = result.safetyEligible ? audit.reclaimableBytes : 0;
       if (result.eligible && targetIntent && inventory.target) this.auditContexts.set(result, {
         baseline, inventory, settingsHash: hash(settings), mountHash: hash(mount.evidence), targetRevision: inventory.target.revision,
-        intentRevision: targetIntent.revision, selected: selectedAtAudit, seedProofs,
+        intentRevision: seasonIntent?.revision ?? 0, selected: selectedAtAudit, seedProofs,
       });
     } catch {
       block("inventory-or-evidence-unverified", "Bounded season inventory, ownership, stable evidence, or required repository capability could not be verified; no removal is supported.");
@@ -254,15 +251,17 @@ export class TvRetentionService {
     if (!frozen) throw new Error("TV eviction audit context is unavailable");
     await this.adapters.afterCheckpoint?.("audit-complete");
     const settings = this.repo.readSettings()!, inventory = this.inventory(scope), mount = observeRecoveryMount(this.repo, settings.tv.managedRoot, "tv");
-    const target = this.repo.tv.target(scope.targetId)!, intent = this.repo.retention.get({ namespace: "tv-target", id: String(scope.targetId) })!;
+    const target = this.repo.tv.target(scope.targetId)!, intent = this.repo.retention.get(audit.key);
     const stale = () => ({ status: "blocked" as const, evictionId: null, jobId: null,
       blockers: [{ code: "stale-revision", message: "Demand, selection, storage or evidence changed after the audited snapshot; no eviction was queued." }] });
     const unchanged = () => hash([this.inventory(scope), this.repo.readSettings(), this.repo.retention.get({ namespace: "tv-target", id: String(scope.targetId) }),
       this.repo.retention.get(audit.key), observeRecoveryMount(this.repo, settings.tv.managedRoot, "tv").evidence]) === frozen.baseline;
-    if (!unchanged() || target.revision !== frozen.targetRevision || intent.revision !== frozen.intentRevision || hash(settings) !== frozen.settingsHash || hash(mount.evidence) !== frozen.mountHash)
+    if (!unchanged() || target.revision !== frozen.targetRevision || (intent?.revision ?? 0) !== frozen.intentRevision || hash(settings) !== frozen.settingsHash || hash(mount.evidence) !== frozen.mountHash)
       return stale();
+    const paths = new Set(audit.files.map(file => file.relativePath));
     const rendered = tvViewEntries(this.repo.tv, tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath),
-      { targetId: target.id, includeStaged: false });
+      { targetId: target.id, includeStaged: false }).filter(entry => paths.has(path.relative(mount.contentRoot, entry.contentPath)));
+    if (new Set(rendered.map(entry => entry.contentPath)).size !== paths.size) throw new Error("TV season view is incomplete");
     const view = observeRecoveryView(mount, rendered);
     if (!["present", "missing"].includes(view.state) || rendered.length > 20) throw new Error("TV view ownership is unverified");
     const device = String((await lstat(mount.contentRoot, { bigint: true })).dev);
@@ -273,7 +272,7 @@ export class TvRetentionService {
     }
     if (stillNeeded && !await stillNeeded(device)) return stale();
     if (!unchanged()) return stale();
-    const plan = tvRetentionPlanSchema.parse({ id: params.operationId, commandHash, scope, reason: params.reason, settingsHash: hash(settings),
+    const plan = tvRetentionPlanSchema.parse({ id: params.operationId, commandHash, scope, seasonOnly: true, reason: params.reason, settingsHash: hash(settings),
       demandHash: tvRetentionDemandHash(frozen.inventory), expectedTargetRevision: frozen.targetRevision, retiredRevision: frozen.targetRevision + 1,
       expectedIntentRevision: frozen.intentRevision, intentRevision: frozen.intentRevision + 1, contentId: mount.contentId,
       device, createdAt: new Date(this.adapters.now?.() ?? Date.now()).toISOString(), work: inventory.work,

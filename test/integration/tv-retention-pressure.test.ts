@@ -54,6 +54,7 @@ test("TV pressure scans bounded whole targets, ranks low plays/old watch, and re
   await using f = await fixture();
   // Evidence and destructive execution are covered by the real whole-season suite; this tests intake/ranking only.
   const audit = spyOn(TvRetentionService.prototype, "audit").mockImplementation(async scope => ({ season: scope,
+    membership: { episodeIds: f.repo.tv.activeEpisodes(scope.targetId).map(row => row.episode_id) },
     eligible: true, planReclaimableBytes: 4096, revision: "a".repeat(64), watch: { episodes: [{ playCount: scope.targetId === 3 ? 1 : 5, lastViewedAt: "2020-01-01" }] },
   } as unknown as TvRetentionAudit));
   const evict = spyOn(TvRetentionService.prototype, "evict").mockResolvedValue({ status: "queued", evictionId: randomUUID(), jobId: 99, blockers: [] });
@@ -61,7 +62,7 @@ test("TV pressure scans bounded whole targets, ranks low plays/old watch, and re
     await runTvRetentionPressure(f.ctx, f.job, { observeDisk: async () => f.disk(1) });
     expect(audit.mock.calls.map(([scope]) => scope.targetId)).toEqual([1, 2, 3]);
     expect(evict.mock.calls[0]![0].targetId).toBe(3);
-    expect(f.repo.getJsonState<number>("tv-retention-pressure-cursor")).toBe(3);
+    expect(f.repo.getJsonState("tv-retention-pressure-cursor")).toMatchObject({ targetId: 3 });
     evict.mockClear(); f.repo.setJsonState("tv-retention-pressure-cursor", 0);
     let reads = 0;
     await runTvRetentionPressure(f.ctx, f.job, { observeDisk: async () => f.disk(++reads === 3 ? 100 * 1024 ** 3 : 1) });

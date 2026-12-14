@@ -1,19 +1,18 @@
 import { itemKey, type LibraryItemRef } from "./item";
-import { desiredAvailability } from "./retention";
+import { desiredAvailability, type ItemDemand } from "./demand";
 
-type Demand = {
-  requested: boolean;
-  evicted?: boolean;
+type Fulfillment = {
   available: boolean;
   allowReplacement: () => boolean;
 };
 
 // Presence alone is not demand. A saved version may still be available to
 // seed even when no acquisition is allowed. Re-evaluate at dispatch.
-export function admitItem(item: LibraryItemRef, demand: Demand) {
+export function admitItem(demand: ItemDemand, fulfillment: Fulfillment) {
   if (desiredAvailability(demand) !== "present") return null;
-  if (!demand.available) return { item, purpose: "initial" as const };
-  return demand.allowReplacement() ? { item, purpose: "replacement" as const } : null;
+  const { item } = demand;
+  if (!fulfillment.available) return { item, purpose: "initial" as const };
+  return fulfillment.allowReplacement() ? { item, purpose: "replacement" as const } : null;
 }
 
 export function acceptCandidate(phase: "release" | "imported", evidence: {

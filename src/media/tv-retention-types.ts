@@ -13,6 +13,8 @@ export const tvRetentionSeasonSchema = z.object({
   seasonNumber: count,
 }).strict();
 export type TvRetentionSeason = z.output<typeof tvRetentionSeasonSchema>;
+export const tvSeasonKey = (scope: TvRetentionSeason) =>
+  ({ namespace: "tv-season" as const, id: `${scope.targetId}:${scope.scheme}:${scope.seasonNumber}` });
 export const tvRetentionPreviewParamsSchema = z.object({
   seasons: z.array(tvRetentionSeasonSchema).min(1).max(TV_RETENTION_MAX_SEASONS).refine((seasons) =>
     new Set(seasons.map((season) => `${season.targetId}:${season.scheme}:${season.seasonNumber}`)).size === seasons.length, "Duplicate season"),
@@ -81,6 +83,8 @@ export const tvRetentionPlanSchema = z.object({
   id: z.string().uuid(), commandHash: z.string().regex(/^[a-f0-9]{64}$/), scope: tvRetentionSeasonSchema,
   reason: z.string().min(1).max(500), settingsHash: z.string().regex(/^[a-f0-9]{64}$/), demandHash: z.string().regex(/^[a-f0-9]{64}$/),
   expectedTargetRevision: count, retiredRevision: count, expectedIntentRevision: count, intentRevision: count,
+  // Absent only on whole-show jobs queued before season-scoped retention.
+  seasonOnly: z.literal(true).optional(),
   contentId: z.string().uuid(), device: z.string(), createdAt: z.string(),
   work: z.object({ key: z.string(), title: z.string(), tmdbId: id.nullable(), tvdbId: id.nullable() }).strict(),
   episodes: z.array(z.object({ id, key: z.string(), airDate: z.string().nullable() }).strict()).min(1).max(TV_RETENTION_MAX_EPISODES),

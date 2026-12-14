@@ -32,9 +32,7 @@ export async function matchMovieFeed(
     inboxId: entry.id,
   }));
   const demand = (row: { id: number; movie_id: number; active_version_id: number | null }) =>
-    admitItem({ media: "movie", id: row.movie_id }, {
-      requested: ctx.repo.movies.activeRequestCount(row.id) > 0,
-      evicted: ctx.repo.retention.get({ namespace: "movie-target", id: String(row.id) })?.desiredPresence === "evicted",
+    admitItem(ctx.repo.movies.demand(row), {
       available: row.active_version_id !== null, allowReplacement: () => true,
     });
   const targets = await durableStep(ctx, "rss:targets", () =>

@@ -1,3 +1,4 @@
+import { wantedTvEpisodes } from "./tv-demand";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { tvPosterUrlSchema } from "../tv/types";
@@ -63,7 +64,7 @@ export function readHomeRecent(db: Database, input: HomeRecentInput = {}): z.inf
       json_extract(e.metadata_json,'$.title') AS title,json_extract(ep.metadata_json,'$.title') AS episodeTitle,
       json_extract(e.metadata_json,'$.posterUrl') AS posterUrl,substr(json_extract(ep.metadata_json,'$.airDate'),1,10) AS date
     FROM tv_requests r JOIN tv_targets t ON t.id=r.target_id JOIN tv_entries e ON e.id=t.entry_id
-    JOIN tv_request_episodes re ON re.request_id=r.id JOIN tv_episodes ep ON ep.id=re.episode_id
+    JOIN ${wantedTvEpisodes} re ON re.request_id=r.id JOIN tv_episodes ep ON ep.id=re.episode_id
     WHERE r.user_id=? AND r.withdrawn_at IS NULL AND NOT EXISTS (
       SELECT 1 FROM tv_active_episodes a WHERE a.entry_id=e.id AND a.episode_id=ep.id)
     UNION ALL

@@ -30,7 +30,7 @@ function requestView(ctx: RpcContext, requestId: number, userSafe = false, detai
   if (!request) throw new RpcError(-32602, "TV request not found");
   const target = repo.target(request.target_id)!;
   const entry = repo.entry(target.entry_id)!;
-  const requestedIds = new Set(repo.requestedEpisodeIds(requestId));
+  const requestedIds = new Set(repo.wantedEpisodeIds(requestId));
   const episodes = entry.episodes.filter(episode=>requestedIds.has(episode.id));
   const active = new Set(repo.activeEpisodes(target.id).map((episode) => episode.episode_id));
   const acquisitions = repo.acquisitions(target.id).filter((acquisition) => !userSafe || acquisition.request_id === requestId);
@@ -51,7 +51,7 @@ function requestView(ctx: RpcContext, requestId: number, userSafe = false, detai
     specialEpisodeKeys: scope?.specialEpisodeKeys ?? [],
     seasonNumbers: nativeTvRequestSeasonNumbers(scope) ?? [...new Set(episodes.flatMap((ep) => ep.numbering
       .filter((n) => n.scheme === "tvdb:aired" && n.season !== null).map((n) => n.season!)))].sort((a, b) => a - b),
-    intentionallyAbsent: ctx.repo.retention.get({ namespace: "tv-target", id: String(target.id) })?.desiredPresence === "evicted",
+    intentionallyAbsent: !requestedIds.size || ctx.repo.retention.get({ namespace: "tv-target", id: String(target.id) })?.desiredPresence === "evicted",
     acquisitions: acquisitions.map((acquisition) => {
       const job = acquisition.job_id ? jobs.get(acquisition.job_id) : null;
       return { id: acquisition.id, jobId: acquisition.job_id, status: job?.status ?? "unknown", reason: acquisition.reason,
@@ -160,6 +160,7 @@ export function createTvRouter(services: { catalog?: TvCatalog } = {}) {
       const request = owned(ctx, p.requestId);
       if (request.withdrawn_at) throw new RpcError(-32602, "This request has been withdrawn");
       return ctx.repo.transaction(() => {
+        ctx.repo.tvRetention.restoreDemand(request.target_id, p.episodeId === undefined ? ctx.repo.tv.requestedEpisodeIds(p.requestId) : [p.episodeId]);
         if (p.episodeId !== undefined && !ctx.repo.tv.missingEpisodes(p.requestId).some(ep =>
           ep.id === p.episodeId && ep.airDate && Date.parse(ep.airDate) <= Date.now())) {
           throw new RpcError(-32602, "Only missing, aired episodes in this request can be searched");
@@ -198,6 +199,7 @@ export function createTvRouter(services: { catalog?: TvCatalog } = {}) {
       const request = ctx.repo.tv.requestById(p.requestId);
       if (!request || request.withdrawn_at) throw new RpcError(-32602, "Active TV request not found");
       return ctx.repo.transaction(() => {
+        ctx.repo.tvRetention.restoreDemand(request.target_id, ctx.repo.tv.requestedEpisodeIds(p.requestId));
         ensurePresentIntent(ctx.repo, { namespace: "tv-target", id: String(request.target_id) }, "Administrator explicitly re-requested TV seasons");
         const queued = queueTvSeasons(ctx.repo, p.requestId, "recovery");
         if (!queued.length) throw new RpcError(-32602, "All aired requested episodes are already available");

@@ -1,4 +1,5 @@
 import { chooseRemoval, underPressure, type RemovalOption } from "@podible/engine/retention";
+import { requesterCount } from "@podible/engine/demand";
 import { randomUUID } from "node:crypto";
 import { assertWorkerActive, durableStep, type WorkerContext } from "../worker/context";
 import { observeRecoveryMount } from "./recovery-filesystem";
@@ -42,16 +43,17 @@ export async function runLibraryPressure(ctx: WorkerContext, movies: RetentionAd
     const device = await pressuredDevice("tv");
     if (device && !pending(device)) {
       const key = "tv-retention-pressure-cursor";
-      const page = repo.tvRetention.pressureCandidates(cursor(repo.getJsonState(key)));
+      const after = repo.getJsonState<{ targetId: number; seasonNumber: number }>(key);
+      const page = repo.tvRetention.pressureCandidates(cursor(after?.targetId), cursor(after?.seasonNumber));
       for (const scope of page.scopes) {
         if (repo.testRequests.get("tv", scope.targetId)) continue;
         const audit = await service.audit(scope);
         active();
-        options.push({ media: "tv", audit, key: "tv:" + scope.targetId, device,
-          eligible: audit.eligible, requests: repo.tv.activeRequestCount(scope.targetId),
+        options.push({ media: "tv", audit, key: `tv:${scope.targetId}:${scope.seasonNumber}`, device,
+          eligible: audit.eligible, requests: requesterCount(repo.tv.episodeClaims(scope.targetId, audit.membership.episodeIds)),
           reclaimableBytes: audit.planReclaimableBytes, history: audit.watch.episodes });
       }
-      repo.setJsonState(key, page.hasMore ? page.scopes.at(-1)!.targetId : 0);
+      repo.setJsonState(key, page.hasMore ? page.scopes.at(-1)! : null);
     }
   }
   if (settings.movies.managedRoot && settings.movies.plexViewPath && repo.movies.hasTargets()) {

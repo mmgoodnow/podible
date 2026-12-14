@@ -471,7 +471,6 @@ export class BooksRepo {
       this.db.query("DELETE FROM plex_login_attempts").run();
       this.db.query("DELETE FROM release_searches").run();
       this.db.query("DELETE FROM sessions").run();
-      this.db.query("DELETE FROM users").run();
       this.db.query("DELETE FROM app_state").run();
       this.db.query("DELETE FROM manifestation_transcripts").run();
       this.db.query("DELETE FROM chapter_analysis").run();
@@ -482,6 +481,7 @@ export class BooksRepo {
       this.db.query("DELETE FROM assets").run();
       this.db.query("DELETE FROM releases").run();
       this.db.query("DELETE FROM books").run();
+      this.db.query("DELETE FROM users").run();
       this.db
         .query(
           "DELETE FROM sqlite_sequence WHERE name IN ('books', 'releases', 'assets', 'asset_files', 'chapter_analysis', 'users', 'sessions')"

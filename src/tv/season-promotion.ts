@@ -81,7 +81,7 @@ export function readTvSeasonPromotion(repo: BooksRepo, targetId: number, request
   if (!target || !request || request.target_id !== targetId || request.withdrawn_at) return null;
   const entry = repo.tv.entry(target.entry_id);
   if (!entry) return null;
-  return captureTvSeasonScope(repo, target, entry, [{ requestId, episodeIds: repo.tv.requestedEpisodeIds(requestId) }],
+  return captureTvSeasonScope(repo, target, entry, [{ requestId, episodeIds: repo.tv.wantedEpisodeIds(requestId) }],
     new Map(repo.tv.activeEpisodes(targetId).map(row => [row.episode_id, row])), season,
     repo.retention.get({ namespace: "tv-target", id: String(targetId) }));
 }

@@ -72,6 +72,7 @@ export async function requestTvSelection(repo: BooksRepo, catalog: TvCatalog, us
     const policy = prior ? JSON.parse(repo.tv.target(prior.target_id)!.policy_json) : repo.getSettings().movies.qualityPolicy;
     const request = repo.tv.requestNativeSelection(userId, entry, policy, scope.seasonNumbers, scope.specialEpisodeKeys, [...wanted]);
     const key = { namespace: "tv-target", id: String(request.targetId) };
+    repo.tvRetention.restoreDemand(request.targetId, request.episodeIds);
     if (repo.retention.get(key)?.desiredPresence !== "present")
       ensurePresentIntent(repo, key, "User explicitly requested TV episodes");
     if (options.testOnly) repo.testRequests.mark("tv", request.targetId, request.requestId, userId);

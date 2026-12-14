@@ -32,7 +32,7 @@ export function inspectTvPackRetirement(repo: BooksRepo, locator: PackRetirement
       tv.publicationAcquisitionId(targetId) !== null) throw new Error("Pack nomination or current publication is unavailable");
   const { pack, superseded, season, episodeIds, requestId } = nomination;
   const candidates = superseded.filter(item => item.clientId === binding.clientId && item.infoHash === binding.hash);
-  const request = tv.requestById(requestId), requested = new Set(tv.requestedEpisodeIds(requestId));
+  const request = tv.requestById(requestId), requested = new Set(tv.wantedEpisodeIds(requestId));
   const targetIntent = repo.retention.get({ namespace: "tv-target", id: String(targetId) });
   const seasonIntent = repo.retention.get({ namespace: "tv-season", id: `${targetId}:tvdb:aired:${season}` });
   if (candidates.length !== 1 || pack.clientId !== binding.clientId || pack.infoHash === binding.hash || episodeIds.length < 2 ||

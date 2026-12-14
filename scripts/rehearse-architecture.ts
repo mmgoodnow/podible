@@ -38,8 +38,8 @@ function inventory(domain: string, execution: string) {
   check(app);
   check(journal);
   const schema = app.query<{ id: number }, []>("SELECT max(id) AS id FROM schema_migrations").get()?.id;
-  if (!schema || schema < 69 || schema > 72 || !app.query("SELECT 1 FROM schema_migrations WHERE id=34").get())
-    throw new Error("Unsupported baseline schema; expected a finalized journal and schema 69 through 72");
+  if (!schema || schema < 69 || schema > 73 || !app.query("SELECT 1 FROM schema_migrations WHERE id=34").get())
+    throw new Error("Unsupported baseline schema; expected a finalized journal and schema 69 through 73");
 
   // Digest rows in deterministic primary key order. Never emit private row contents.
   const digest = createHash("sha256");
@@ -58,6 +58,24 @@ function inventory(domain: string, execution: string) {
       n++;
     }
     if (table !== "operations" || n) counts[table] = n;
+  }
+
+  // Compare the expected claims before upgrading with the actual rows afterward.
+  const claims = schema >= 73
+    ? "SELECT book_id,user_id,source,created_at FROM book_requests ORDER BY book_id,user_id"
+    : `SELECT b.id AS book_id, u.id AS user_id,
+        CASE WHEN original.id IS NULL THEN 'adopted' ELSE 'direct' END AS source,b.added_at AS created_at
+      FROM books b LEFT JOIN users original ON original.id=b.added_by_user_id JOIN users u ON u.id=COALESCE(original.id,
+        (SELECT MIN(id) FROM users WHERE is_admin=1 HAVING COUNT(*)=1)) ORDER BY b.id,u.id`;
+  counts.book_requests = 0;
+  for (const row of app.query(claims).iterate()) {
+    digest.update(JSON.stringify(row) + "\n");
+    counts.book_requests++;
+  }
+  counts.tv_episode_absences = 0;
+  if (schema >= 73) for (const row of app.query("SELECT * FROM tv_episode_absences ORDER BY target_id,episode_id").iterate()) {
+    digest.update(JSON.stringify(row) + "\n");
+    counts.tv_episode_absences++;
   }
 
   const reader = jobJournalReader(execution);

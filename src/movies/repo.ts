@@ -1,4 +1,5 @@
 import { dbSql, typedGet } from "../db/typed";
+import type { ItemDemand, RequestClaim } from "@podible/engine/demand";
 import { releaseOfferSchema } from "../media/release-offer";
 import { claimManagedFile } from "../media/file-inventory";
 import { keepRequestedItem } from "../media/test-requests";
@@ -193,6 +194,16 @@ export class MovieRepo {
       created_at: string;
     } | null;
   }
+  demand(target: { id: number; movie_id: number }): ItemDemand {
+    const claims = this.db.query<RequestClaim, [number]>(`
+      SELECT r.id AS requestId,r.user_id AS userId,r.created_at AS createdAt,
+        CASE WHEN EXISTS (SELECT 1 FROM movie_request_origins o WHERE o.request_id=r.id)
+          THEN 'seerr' ELSE 'direct' END AS source
+      FROM movie_requests r WHERE r.target_id=? AND r.withdrawn_at IS NULL ORDER BY r.id`).all(target.id);
+    const evicted = !!this.db.query("SELECT 1 FROM retention_resources WHERE namespace='movie-target' AND resource_id=? AND desired_presence='evicted'").get(String(target.id));
+    return { item: { media: "movie", id: target.movie_id }, claims, evicted };
+  }
+
   activeRequestCount(targetId: number): number {
     return (
       this.db

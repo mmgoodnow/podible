@@ -5,7 +5,10 @@ import { createHash } from "node:crypto";
 import { parseSettings } from "../settings";
 import { RetentionRepo } from "./retention-repo";
 import { readTvRetentionInventory, tvRetentionDemandHash } from "./tv-retention-query";
-import { tvRetentionPlanSchema, type TvRetentionPlan, type TvRetentionEviction } from "./tv-retention-types";
+import { tvRetentionPlanSchema, tvSeasonKey, type TvRetentionPlan, type TvRetentionEviction } from "./tv-retention-types";
+
+export const tvEvictionKey = (plan: TvRetentionPlan) => plan.seasonOnly ? tvSeasonKey(plan.scope)
+  : { namespace: "tv-target", id: String(plan.scope.targetId) };
 
 export const TV_RETENTION_SCHEMA_SQL = `
 CREATE TABLE tv_retention_evictions (
@@ -30,17 +33,37 @@ export class TvRetentionRepo {
     return !!this.db.query(`SELECT 1 FROM tv_retention_evictions
       WHERE finished_at IS NULL AND json_extract(plan_json, '$.device')=? LIMIT 1`).get(device);
   }
-  pressureCandidates(afterTargetId: number) {
-    const rows = this.db.query(`SELECT t.id AS targetId,MIN(n.season) AS seasonNumber FROM tv_targets t
+  pressureCandidates(afterTargetId: number, afterSeason: number) {
+    const rows = this.db.query(`SELECT DISTINCT t.id AS targetId,n.season AS seasonNumber FROM tv_targets t
       JOIN tv_active_episodes a ON a.target_id=t.id JOIN tv_episode_numbering n
         ON n.entry_id=t.entry_id AND n.episode_id=a.episode_id AND n.scheme='tvdb:aired'
-      WHERE t.id>? AND n.season IS NOT NULL GROUP BY t.id HAVING COUNT(DISTINCT n.season)=1
-      ORDER BY t.id LIMIT 4`).all(afterTargetId) as { targetId: number; seasonNumber: number }[];
+      WHERE (t.id,n.season)>(?,?) AND n.season IS NOT NULL
+      ORDER BY t.id,n.season LIMIT 4`).all(afterTargetId, afterSeason) as { targetId: number; seasonNumber: number }[];
     return { scopes: rows.slice(0, 3).map(row => ({ ...row, scheme: "tvdb:aired" })), hasMore: rows.length > 3 };
   }
-  selected(targetId: number) {
-    return this.db.query("SELECT episode_id AS episodeId,version_id AS versionId FROM tv_active_episodes WHERE target_id=? ORDER BY episode_id LIMIT 51")
-      .all(targetId) as TvRetentionPlan["selected"];
+  selected(targetId: number, episodes: TvRetentionPlan["episodes"]) {
+    return this.db.query(`SELECT episode_id AS episodeId,version_id AS versionId FROM tv_active_episodes WHERE target_id=?
+      AND episode_id IN (SELECT value FROM json_each(?)) ORDER BY episode_id LIMIT 51`)
+      .all(targetId, JSON.stringify(episodes.map(e => e.id))) as TvRetentionPlan["selected"];
+  }
+
+  // Only explicit requests may resume a retired season. Catalog refresh and
+  // Seerr reconciliation reuse the original request without calling this.
+  restoreDemand(targetId: number, episodeIds: readonly number[]) {
+    return this.db.transaction(() => {
+      this.beforeWrite();
+      const rows = this.db.query<{ id: string }, [number, string]>(`SELECT DISTINCT eviction_id AS id FROM tv_episode_absences
+        WHERE target_id=? AND episode_id IN (SELECT value FROM json_each(?))`).all(targetId, JSON.stringify(episodeIds));
+      const retention = new RetentionRepo(this.db, this.beforeWrite);
+      for (const { id } of rows) {
+        const plan = this.eviction(id)?.plan;
+        if (!plan?.seasonOnly || plan.scope.targetId !== targetId) throw new Error("Unknown TV season eviction");
+        const key = tvSeasonKey(plan.scope), intent = retention.get(key);
+        if (intent?.desiredPresence !== "evicted") throw new Error("Inconsistent TV season intent");
+        retention.request(key, { expectedRevision: intent.revision, reason: "Explicitly requested this season again" });
+        this.db.query("DELETE FROM tv_episode_absences WHERE eviction_id=?").run(id);
+      }
+    }).immediate();
   }
   eviction(id: string): TvRetentionEviction | null {
     const row = this.db.query("SELECT * FROM tv_retention_evictions WHERE id=?").get(id) as { plan_json: string; job_id: number; finished_at: string | null; result_json: string | null } | null;
@@ -50,13 +73,22 @@ export class TvRetentionRepo {
 
   private check(plan: TvRetentionPlan, retired: boolean) {
     const inventory = this.inventory(plan.scope), retention = new RetentionRepo(this.db, this.beforeWrite);
-    const intent = retention.get({ namespace: "tv-target", id: String(plan.scope.targetId) });
+    const intent = retention.get(tvEvictionKey(plan));
+    if (plan.seasonOnly) {
+      if (retention.get({ namespace: "tv-target", id: String(plan.scope.targetId) })?.desiredPresence !== "present")
+        throw new Error("TV series intent changed");
+      const absent = this.db.query<{ episode_id: number }, [string]>("SELECT episode_id FROM tv_episode_absences WHERE eviction_id=?").all(plan.id);
+      if (retired && (absent.length !== plan.episodes.length || absent.some(row => !plan.episodes.some(ep => ep.id === row.episode_id))))
+        throw new Error("TV episode intent changed");
+    }
     if (inventory.overflow || inventory.target?.revision !== (retired ? plan.retiredRevision : plan.expectedTargetRevision) ||
-        intent?.revision !== (retired ? plan.intentRevision : plan.expectedIntentRevision) || intent.desiredPresence !== (retired ? "evicted" : "present"))
+        (intent?.revision ?? 0) !== (retired ? plan.intentRevision : plan.expectedIntentRevision) ||
+        (intent?.desiredPresence ?? "present") !== (retired ? "evicted" : "present"))
       throw new Error("TV retention intent or selection changed");
-    if (tvRetentionDemandHash(inventory) !== plan.demandHash || inventory.allRequestedEpisodeIds.some((id) => !plan.episodes.some((episode) => episode.id === id)))
-      throw new Error("TV whole-season demand changed or another season was requested");
-    const selected = this.selected(plan.scope.targetId);
+    if (tvRetentionDemandHash(inventory) !== plan.demandHash || JSON.stringify(inventory.episodes) !== JSON.stringify(plan.episodes) ||
+        (!plan.seasonOnly && [...inventory.allRequestedEpisodeIds, ...inventory.allSelectedEpisodeIds].some(id => !plan.episodes.some(ep => ep.id === id))))
+      throw new Error("TV whole-season demand changed");
+    const selected = this.selected(plan.scope.targetId, plan.episodes);
     if (retired ? selected.length > 0 : JSON.stringify(selected) !== JSON.stringify(plan.selected)) throw new Error("TV season selection changed");
     if (inventory.publications.length || inventory.acquisitions.length > 20 || inventory.acquisitions.some((a) => {
       const job = a.jobId === null ? null : this.getJob(a.jobId);
@@ -112,13 +144,20 @@ export class TvRetentionRepo {
       this.check(plan, false);
       if (plan.retiredRevision !== plan.expectedTargetRevision + 1 || plan.intentRevision !== plan.expectedIntentRevision + 1)
         throw new Error("Invalid TV eviction revision plan");
-      new RetentionRepo(this.db, this.beforeWrite).evict({ namespace: "tv-target", id: String(plan.scope.targetId) },
+      if (this.db.query("SELECT 1 FROM tv_retention_evictions WHERE target_id=? AND finished_at IS NULL").get(plan.scope.targetId))
+        throw new Error("TV cleanup already pending for this show");
+      new RetentionRepo(this.db, this.beforeWrite).evict(tvEvictionKey(plan),
         { expectedRevision: plan.expectedIntentRevision, reason: plan.reason });
-      this.db.query("DELETE FROM tv_active_episodes WHERE target_id=?").run(plan.scope.targetId);
+      for (const { episodeId, versionId } of plan.selected) {
+        if (this.db.query("DELETE FROM tv_active_episodes WHERE target_id=? AND episode_id=? AND version_id=?")
+          .run(plan.scope.targetId, episodeId, versionId).changes !== 1) throw new Error("TV season selection changed");
+      }
       this.db.query("UPDATE tv_targets SET revision=revision+1 WHERE id=? AND revision=?").run(plan.scope.targetId, plan.expectedTargetRevision);
       const jobId = enqueue(plan.id);
       this.db.query("INSERT INTO tv_retention_evictions(id,target_id,command_hash,plan_json,job_id,created_at) VALUES(?,?,?,?,?,?)")
         .run(plan.id, plan.scope.targetId, plan.commandHash, JSON.stringify(plan), jobId, plan.createdAt);
+      if (plan.seasonOnly) for (const { id } of plan.episodes)
+        this.db.query("INSERT INTO tv_episode_absences(target_id,episode_id,eviction_id) VALUES(?,?,?)").run(plan.scope.targetId, id, plan.id);
       return this.eviction(plan.id)!;
     }).immediate();
   }
@@ -143,8 +182,8 @@ export class TvRetentionRepo {
       this.beforeWrite(); const prior = this.eviction(id);
       if (prior?.finishedAt) return prior;
       const eviction = this.assert(id), retention = new RetentionRepo(this.db, this.beforeWrite);
-      retention.observe({ namespace: "tv-target", id: String(eviction.plan.scope.targetId) }, { expectedRevision: eviction.plan.intentRevision,
-        actualPresence: "missing", reason: "Entire selected single-season target verified absent; owned seed store retained" });
+      retention.observe(tvEvictionKey(eviction.plan), { expectedRevision: eviction.plan.intentRevision,
+        actualPresence: "missing", reason: "Selected season verified absent; owned seed store retained" });
       this.db.query("UPDATE tv_retention_evictions SET finished_at=?,result_json=? WHERE id=? AND finished_at IS NULL")
         .run(new Date().toISOString(), JSON.stringify(result), id);
       return this.eviction(id)!;
@@ -154,12 +193,12 @@ export class TvRetentionRepo {
     return this.db.transaction(() => {
       this.beforeWrite(); const eviction = this.eviction(id);
       if (!eviction || eviction.finishedAt) return eviction;
-      const plan = eviction.plan, key = { namespace: "tv-target", id: String(plan.scope.targetId) };
+      const plan = eviction.plan, key = tvEvictionKey(plan);
       const retention = new RetentionRepo(this.db, this.beforeWrite), intent = retention.get(key);
       if (intent?.desiredPresence !== "present" || intent.revision <= plan.intentRevision) throw new Error("No superseding TV demand");
       const target = this.db.query("SELECT entry_id,revision FROM tv_targets WHERE id=?").get(plan.scope.targetId) as { entry_id: number; revision: number };
       const restoredEpisodeIds: number[] = [];
-      if (target.revision === plan.retiredRevision && !this.selected(plan.scope.targetId).length) {
+      if (target.revision === plan.retiredRevision && !this.selected(plan.scope.targetId, plan.episodes).length) {
         const restorable = plan.selected.filter((selected) => {
           const files = this.db.query("SELECT file_id FROM tv_version_file_episodes WHERE version_id=? AND episode_id=? LIMIT 21")
             .all(selected.versionId, selected.episodeId) as { file_id: string }[];

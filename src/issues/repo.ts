@@ -1,3 +1,4 @@
+import { wantedTvEpisodes } from "../media/tv-demand";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import type { JobRow } from "../app-types";
 import { immediateTransaction } from "../db-transaction";
@@ -155,7 +156,7 @@ export class ScreenIssuesRepo {
           LIMIT 1`).get(titleId, userId)
       : this.db.query(`SELECT 1 FROM tv_targets t JOIN media_content_losses l ON l.namespace='tv-target' AND l.target_id=t.id
           WHERE t.entry_id=? AND EXISTS (
-            SELECT 1 FROM tv_requests r JOIN tv_request_episodes ep ON ep.request_id=r.id AND ep.entry_id=t.entry_id
+            SELECT 1 FROM tv_requests r JOIN ${wantedTvEpisodes} ep ON ep.request_id=r.id AND ep.entry_id=t.entry_id
             WHERE r.target_id=t.id AND r.user_id=? AND r.withdrawn_at IS NULL AND (? IS NULL OR ep.episode_id=?)
               AND EXISTS (SELECT 1 FROM tv_versions v JOIN tv_version_file_episodes f ON f.version_id=v.id
                 WHERE v.target_id=t.id AND f.file_id=l.file_id AND f.episode_id=ep.episode_id))

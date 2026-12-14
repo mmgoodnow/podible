@@ -56,6 +56,7 @@ export class TestRequests {
     if (type === "book") {
       if (done ? exists("SELECT 1 FROM books WHERE id=?", itemId) :
         !exists("SELECT 1 FROM books WHERE id=? AND added_by_user_id=?", itemId, userId)) return null;
+      if (exists("SELECT 1 FROM book_requests WHERE book_id=? AND user_id<>?", itemId, userId)) return null;
       if (this.busy(itemId)) return null;
     } else {
       const parent = type === "movie" ? "movie_id" : "entry_id";

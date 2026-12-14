@@ -7,6 +7,18 @@ whether Podible should keep a copy available, and a file audit decides what
 can safely be removed. An eviction preserves the request. A fresh explicit
 request restores desired availability; a periodic feed match cannot.
 
+[Item demand](../packages/engine/demand.ts) combines the item, its active
+claims, and any decision to keep it off disk. Availability and file ownership
+are separate. A direct request and a Seerr request from the same account
+are two reasons to keep a season, but only one person when ranking it.
+
+Adding a book requests both formats. Schema 73 records one request per
+book and person, including subsequent additions of an existing work. Known
+adders keep the original date. The sole admin adopts previously unattributed
+books without rewriting who added them. With no unique admin, those books
+remain library entries without an attributed requester. Access logs and reading
+progress are not proof of an add. Backfill does not start downloads.
+
 The [policy](../packages/engine/retention.ts) is independent of Plex, SQLite
 and the filesystem. The [allocator](../src/media/library-pressure.ts) compares
 audited plans. Movie and [TV](tv-retention.md) executors still own the final
@@ -16,12 +28,12 @@ registration is not evidence of free space.
 1. Every five minutes, one exclusive job checks the configured movie and TV
    roots. Known available space below `retention.minimumFreeBytes` (default
    20 GiB) triggers inspection. Unknown capacity never authorizes removal.
-2. On affected volumes, rotate through up to 20 movies and three single-season
-   TV requests. This ranks a bounded sample, not the entire unseen catalog.
+2. On affected volumes, rotate through up to 20 movies and three TV seasons,
+   including individual seasons of a longer series. This ranks a bounded sample.
    Exclude test requests: their independent retirement clocks count actual seed
    time, not days since the request.
-3. Compare safe options on the **same device**. Prefer fewer outstanding
-   requests, then fewer plays per episode or movie, then the oldest most recent
+3. Compare safe options on the **same device**. Prefer fewer distinct
+   requesters, then fewer plays per episode or movie, then the oldest most recent
    viewing, then more verified reclaimable bytes. The stable key breaks ties.
    A season watched once counts like a movie watched once.
 4. Recheck space, identity and settings before committing intent. Start at most

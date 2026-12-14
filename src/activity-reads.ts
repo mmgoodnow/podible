@@ -1,3 +1,4 @@
+import { wantedTvEpisodes } from "./media/tv-demand";
 import type { MovieStage } from "./movies/types";
 import type { Database } from "bun:sqlite";
 
@@ -71,7 +72,7 @@ export class ActivityReads {
       COALESCE(rr.desired_presence='evicted',0) AS evicted, v.acquisition_id AS publishing_acquisition,
       (SELECT evt.stage FROM tv_events evt WHERE evt.target_id=t.id AND evt.acquisition_id=a.id ORDER BY evt.id DESC LIMIT 1) AS stage,
       (SELECT json_group_array(DISTINCT json_extract(ep.metadata_json,'$.airDate'))
-        FROM tv_requests live JOIN tv_request_episodes re ON re.request_id=live.id JOIN tv_episodes ep ON ep.id=re.episode_id
+        FROM tv_requests live JOIN ${wantedTvEpisodes} re ON re.request_id=live.id JOIN tv_episodes ep ON ep.id=re.episode_id
         WHERE live.target_id=t.id AND live.withdrawn_at IS NULL AND NOT EXISTS (
           SELECT 1 FROM tv_active_episodes active WHERE active.target_id=t.id AND active.episode_id=re.episode_id
         )) AS missing_dates

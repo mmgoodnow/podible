@@ -1304,6 +1304,32 @@ export function runMigrations(db: Database): void {
   apply(72, () => db.exec(`
     CREATE INDEX jobs_by_release ON jobs(release_id, type) WHERE release_id IS NOT NULL;
   `));
+  apply(73, () => db.exec(`
+    CREATE TABLE tv_episode_absences (
+      target_id INTEGER NOT NULL REFERENCES tv_targets(id),
+      episode_id INTEGER NOT NULL REFERENCES tv_episodes(id),
+      eviction_id TEXT NOT NULL REFERENCES tv_retention_evictions(id),
+      PRIMARY KEY(target_id,episode_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX tv_absences_by_eviction ON tv_episode_absences(eviction_id);
+
+    CREATE TABLE book_requests (
+      id INTEGER PRIMARY KEY,
+      book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      source TEXT NOT NULL CHECK(source IN ('direct','adopted')),
+      created_at TEXT NOT NULL,
+      UNIQUE(book_id,user_id)
+    );
+    INSERT INTO book_requests(book_id,user_id,source,created_at)
+      SELECT b.id,u.id,'direct',b.added_at FROM books b JOIN users u ON u.id=b.added_by_user_id;
+    -- Only an unambiguous owner can adopt unattributed library entries.
+    -- Preserve the date of library intake; this is not a fresh download request.
+    INSERT INTO book_requests(book_id,user_id,source,created_at)
+      SELECT b.id,owner.id,'adopted',b.added_at FROM books b
+      CROSS JOIN (SELECT MIN(id) AS id FROM users WHERE is_admin=1 HAVING COUNT(*)=1) owner
+      WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.id=b.added_by_user_id);
+  `));
 }
 
 /** Only called after all old rows have a verified, durable journal copy. */

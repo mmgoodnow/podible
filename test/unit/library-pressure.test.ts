@@ -1,5 +1,6 @@
 import { test, expect } from "bun:test";
-import { chooseRemoval, desiredAvailability, pastRequestGrace, underPressure, type RemovalOption } from "@podible/engine/retention";
+import { chooseRemoval, pastRequestGrace, underPressure, type RemovalOption } from "@podible/engine/retention";
+import { desiredAvailability, requesterCount, type ItemDemand } from "@podible/engine/demand";
 
 const watched = { playCount: 1, lastViewedAt: "2020-01-01" };
 const movie: RemovalOption = { key: "movie:1", eligible: true, requests: 1, history: [watched], device: "1", reclaimableBytes: 4096 };
@@ -28,7 +29,12 @@ test("requests are not permanent pins, and new demand restarts protection", () =
   expect(pastRequestGrace(["2026-03-01"], now)).toBe(true);
   for (const latest of [null, "invalid", "2026-03-02", "2026-04-01"])
     expect(pastRequestGrace(["2026-03-01", latest], now)).toBe(false);
-  expect(desiredAvailability({ requested: true, evicted: true })).toBe("evicted");
-  expect(desiredAvailability({ requested: true, evicted: false })).toBe("present");
-  expect(desiredAvailability({ requested: false })).toBe("unrequested");
+  const demand: ItemDemand = { item: { media: "tv", id: 23 }, evicted: true, claims: [
+    { source: "direct", requestId: 1, userId: 17, createdAt: "2026-01-01" },
+    { source: "seerr", requestId: 2, userId: 17, createdAt: "2026-02-01" },
+  ] };
+  expect(requesterCount(demand.claims)).toBe(1);
+  expect(desiredAvailability(demand)).toBe("evicted");
+  expect(desiredAvailability({ ...demand, evicted: false })).toBe("present");
+  expect(desiredAvailability({ ...demand, claims: [] })).toBe("unrequested");
 });

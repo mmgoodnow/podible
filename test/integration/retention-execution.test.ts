@@ -145,6 +145,7 @@ test.each(["movie", "tv"])("shared disk chooses only the less popular %s and lea
   const scope = pressureSeason(f.repo, f.user, 7);
   const audit = spyOn(TvRetentionService.prototype, "audit").mockResolvedValue({
     season: scope, eligible: true, planReclaimableBytes: 8192, revision: "b".repeat(64),
+    membership: { episodeIds: f.repo.tv.activeEpisodes(scope.targetId).map(row => row.episode_id) },
     watch: { episodes: Array.from({ length: 10 }, () => ({ playCount: winner === "tv" ? 1 : 3, lastViewedAt: "2020-01-01" })) },
   } as unknown as TvRetentionAudit);
   const evict = spyOn(TvRetentionService.prototype, "evict").mockResolvedValue({ status: "queued", evictionId: randomUUID(), jobId: 99, blockers: [] });

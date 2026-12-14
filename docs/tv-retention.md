@@ -1,9 +1,9 @@
 # Whole-Season TV Retention
 
-This slice supports **explicit durable eviction of a complete single-season TV
-target**. Every selected and originally requested episode for that target must
-belong to the same complete canonical season. It does not remove a watched subset
-of a season or one season from a multi-season target. Movie retention is unchanged.
+Podible can remove **one complete watched season** without canceling a
+subscription. If one request covers seasons 1 and 2, cleaning up season 1
+leaves season 2 available. New episodes can still arrive. Podible does not
+pick individual episodes within a season to free space.
 
 ## Integration And API
 
@@ -48,9 +48,8 @@ claim that the season has already been removed.
 - Whole-season membership is resolved against a fresh authoritative catalog and
   compared by stable work/episode keys, not titles or ordinal equality. Unknown,
   future, ephemeral, duplicate or partial membership blocks the entire season.
-- The complete season must be requested and selected. Every selected/requested
-  episode for the **whole target** must be within that season. Another season,
-  including an unselected/future request, blocks whole-target retirement.
+- The complete season must be requested and selected. Other seasons can share
+  a request, version or seed store, but cannot share a file being removed.
 - Fresh or unknown demand for any member/policy target protects the whole season
   for the existing 30-day grace period. Original request IDs are never deleted or
   withdrawn by retention.
@@ -84,10 +83,14 @@ does **not** bless new demand. The context is compared again before and after fi
 inspection, and queueing checks the frozen revisions inside an immediate SQLite
 transaction. Re-request or another-season races leave intent/selection untouched.
 
-Queueing atomically records the existing `tv-target` eviction intent, retires its
-exact whole-target selected episode mappings, inserts the eviction plan and
-creates the existing job/outbox command. Acquisition/RSS already honor this
-whole-target intent. The operation UUID binds the exact command; repeated input
+Queueing atomically records `tv-season` intent, retires only the audited episode
+and version pairs, inserts the plan and job, and stores the exact episode IDs
+in `tv_episode_absences`. The original request stays intact. Acquisition,
+feeds, activity and recovery use [effective demand](../src/media/tv-demand.ts)
+instead. Replaying a request or changing metadata cannot clear these records.
+An explicit request for a retired season restores its demand in the request
+transaction. Old queued plans still check their original whole-show scope.
+The operation UUID binds the exact command; repeated input
 returns the same job, while changed input conflicts. Outbox failure rolls all
 domain changes and the plan back together.
 
@@ -132,7 +135,7 @@ still checking whole-season demand/membership/playback. Multiple relevant source
 bindings must each pass. Budget/deadline exhaustion blocks safely and may require
 operator review on slow/large storage.
 
-Unsupported scopes remain explicitly blocked: multi-season targets, incomplete
+Unsupported scopes remain explicitly blocked: cross-season files, incomplete
 seasons, missing/lost/foreign/shared bytes, unknown actual reclaimability,
 unverified global history/playback or seed independence, and absent durable
 repository/execution integration.
@@ -145,8 +148,8 @@ device after the whole-season proof and before queueing the existing executor.
 Old `tv_retention_pressure` jobs drain through this allocator; the scheduler
 no longer creates a second competing cleanup loop.
 There is no pressure bypass for complete membership, watch/playback, seed
-proofs or whole-target scope. This does not introduce periodic title searches or
-partial-season/multi-season removal.
+proofs or whole-season scope. This does not introduce periodic title searches or
+partial-season removal.
 
 ## Verification
 

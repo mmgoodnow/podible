@@ -7,7 +7,9 @@ test("compare the former feed admission rules across presence, demand and manual
   for (const requested of bits) for (const evicted of bits) for (const available of bits) {
     for (const media of ["tv", "movie"]) {
       const item = { media, id: 1 };
-      const admitted = admitItem(item, { requested, evicted, available, allowReplacement: () => media === "movie" });
+      const admitted = admitItem({ item, evicted,
+        claims: requested ? [{ source: "direct", requestId: 1, userId: 2, createdAt: "2026-01-01" }] : [],
+      }, { available, allowReplacement: () => media === "movie" });
       const previous = requested && !evicted && (media === "movie" || !available);
       expect(!!admitted).toBe(previous);
       if (admitted) expect(admitted.item).toEqual(item);
@@ -16,11 +18,13 @@ test("compare the former feed admission rules across presence, demand and manual
   for (const media of ["audio", "ebook"] as const) for (const manual of bits)
     for (const canReview of bits) for (const imported of bits) {
       const book = {
+        addedByUserId: null, addedAt: "2026-01-01",
         id: 1,
         audioStatus: media === "audio" && imported ? "imported" : "wanted",
         ebookStatus: media === "ebook" && imported ? "imported" : "wanted",
       } as const;
-      const admitted = bookDemand({ getJsonState: <T>() => manual ? 1 as T : null }, book, media, canReview);
+      const admitted = bookDemand({ getJsonState: <T>() => manual ? 1 as T : null,
+        catalog: { claims: () => [{ source: "library", userId: null, createdAt: book.addedAt }] } }, book, media, canReview);
       expect(!!admitted).toBe(!imported || (canReview && !manual));
     }
 });

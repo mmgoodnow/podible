@@ -306,6 +306,7 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
         const native = ctx.repo.tv.requestApproved({ userId: user.id, entry, policy, episodeKeys,
           origin: { instance, externalRequestId: request.id, source: { request, warnings: projection.warnings } } });
         // Replaying an origin is not a new user re-request after intentional eviction.
+        if (!origins.length && !input.backfillRequestIds) ctx.repo.tvRetention.restoreDemand(native.targetId, native.episodeIds);
         const key = { namespace: "tv-target", id: String(native.targetId) };
         if (!ctx.repo.retention.get(key)) ensurePresentIntent(ctx.repo, key, "Approved Seerr TV request");
         if (ctx.repo.retention.get(key)?.desiredPresence === "evicted") continue;
