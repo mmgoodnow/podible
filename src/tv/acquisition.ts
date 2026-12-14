@@ -1,10 +1,10 @@
-import type { TvInspection, TvInspectionStore } from "./inspection";
+import type { TvInspection, TvInspectionStore, TvRegistration } from "./inspection";
 import { playableVideoMember } from "@podible/video/containers";
 import { formatJobs } from "../media/formats";
 import { acceptCandidate } from "@podible/engine/rules";
 import { createHash, randomUUID } from "node:crypto";
 import { recheckDownload, resumeDownload } from "../media/transfer-controls";
-import { attachDownload, assertDownloadBinding, restoreDownload } from "../worker/attach-download";
+import { attachDownload, pinRegistration, assertDownloadBinding, restoreDownload } from "../worker/attach-download";
 import { acquire, receiveDownload, importVersion, type Alternatives, type Evidence } from "@podible/engine/acquisition";
 import { matchesTorrent, DOWNLOAD_STALL_MS } from "../media/download-lifecycle";
 import { publishWhenVerified, finishAttachedDownload, waitForTorrentCompletion } from "../worker/media-completion";
@@ -118,7 +118,8 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const expected = await durableStep(ctx, "tv:configuration", configuration);
   const resumeInspection = inspections?.resume;
   const pending = inspections?.attachment;
-  const resumed = resumeInspection ?? pending;
+  const adding = inspections?.adding;
+  const resumed = resumeInspection ?? pending ?? adding;
   if (resumed && (resumed.acquisitionId !== acquisition.id ||
       resumed.configuration !== expected || resumed.revision !== target.revision))
     throw new Error("TV configuration or request changed while inspecting");
@@ -533,11 +534,15 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
 
   const layout = { rootId: "tv", owner: "Podible TV", contentRoot: roots.contentRoot,
     downloadRoot: path.join(settings.tv.managedRoot, "downloads") };
-  const attach = async (release: Evidence<typeof select>) => {
+  type Registering = TvRegistration & { kind: "new"; plan: Attempt };
+  const attach = async (release: Evidence<typeof select> | Registering) => {
     if (release.kind === "reuse") return release;
     const { plan: { prefix, attempt }, offer } = release;
-    const encoded = await providerStep(ctx, `${prefix}:metainfo`, async () => Buffer.from(await services.fetchMetainfo(refreshFeedOffer(ctx.repo, "tv", offer))).toString("base64"));
-    const metainfo = Buffer.from(encoded, "base64"), metadata = inspectMetainfo(metainfo);
+    const metainfo = "cache" in release
+      ? ctx.repo.registrationCache.resolve(release.cache, offer.provider)
+      : Buffer.from(await providerStep(ctx, `${prefix}:metainfo`, async () =>
+          Buffer.from(await services.fetchMetainfo(refreshFeedOffer(ctx.repo, "tv", release.offer))).toString("base64")), "base64");
+    const metadata = inspectMetainfo(metainfo);
     active();
     if (metadata.size > (settings.tv.maximumReleaseBytes ?? Infinity)) {
       reject(offer.key); emit(`${attempt}:oversize`, "replacing", "Release exceeds the configured size limit; selecting another release"); return "retry" as const;
@@ -556,7 +561,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
         reject(offer.key); return "retry" as const;
       }
       const playable = metadata.files.filter(file => playableVideoMember(file.path));
-      const covered = await durableStep(ctx, `${prefix}:promotion-coverage`, async () => {
+      const covered = "cache" in release || await durableStep(ctx, `${prefix}:promotion-coverage`, async () => {
         const decider = services.decider(entry);
         if (!decider.matchPack || !playable.length || playable.length > episodes.length) return false;
         const ids = await decider.matchPack({ entry, episodes, title: offer.title, files: metadata.files });
@@ -586,6 +591,16 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
             selection, metadata, active: assertPrefillActive }));
         },
       } : undefined,
+      beforeAdd(location) {
+        if (!inspections) return;
+        if (location.rootId !== "tv") throw new Error("Invalid TV registration root");
+        active();
+        pinRegistration(ctx.repo, release, location, metainfo, metadata.infoHash, cache => {
+          inspections.beforeAdd({ v: 1, revision: target.revision, configuration: expected, episodeIds: snapshot.episodeIds,
+            acquisitionId: acquisition.id, attempt, clientId: services.client.id, location: { ...location, rootId: "tv" },
+            offer, reason: release.reason, cache });
+        });
+      },
       recordPick(ref, location, id) {
         ctx.repo.releaseInbox.recordPick(offer.inboxId, "tv", target.id, acquisition.reason);
         const proof = tvSourceSchema.safeParse({ ref, location, offerKey: offer.key, title: offer.title, provider: offer.provider, manifest: metadata });
@@ -915,9 +930,25 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     if (result === "done") return result;
     throw new Error("Retained TV selection requires another source");
   }
+  function resumePlan(attempt: number) {
+    if (attempt === 3) {
+      // The final scoped search was appended only after the initial attempts failed.
+      attempts.splice(0, attempts.length, { source: null, skipFileIndexes: [], attempt, prefix: "tv:attempt:3" });
+    }
+    return attempts.find(p => p.prefix === `tv:attempt:${attempt}`);
+  }
+  if (adding) {
+    const plan = resumePlan(adding.attempt);
+    if (!plan || adding.clientId !== services.client.id) throw new Error("TV registration changed");
+    const attached = await attach({ ...adding, kind: "new", plan });
+    if (attached === "done") return "done";
+    if (attached === "retry") throw new Error("Cannot reconcile pending TV registration");
+    if (await receiveDownload(stages, attached) === "done") return "done";
+    attempts.splice(0, attempts.indexOf(plan) + 1);
+  }
   if (pending) {
     const { source, attempt, reason } = pending;
-    const plan = attempts.find(p => p.prefix === `tv:attempt:${attempt}`);
+    const plan = resumePlan(attempt);
     if (!plan || source.ref.clientId !== services.client.id) throw new Error("TV transfer changed");
     const attachment = await restoreDownload({
       records: repo, client: services.client, layout, acquisitionId: acquisition.id, assertActive: active,

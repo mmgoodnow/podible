@@ -64,7 +64,7 @@ function offerGuid(offer: ReleaseOffer) {
     ? guid["#text"] : null;
 }
 
-export function registrationReference(repo: BooksRepo, offer: ReleaseOffer, torrentBytes: Uint8Array, infoHash: string) {
+export function registrationReference(repo: Pick<BooksRepo, "registrationCache">, offer: ReleaseOffer, torrentBytes: Uint8Array, infoHash: string) {
   const { provider, url } = offer;
   const providerGuid = offerGuid(offer);
   const key = torrentCacheKeyFor({ provider, providerGuid, url, infoHash });

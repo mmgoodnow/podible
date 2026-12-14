@@ -1,3 +1,5 @@
+import { registrationReference, type ReleaseOffer } from "../media/offers";
+import type { BooksRepo } from "../repo";
 import { realpath } from "node:fs/promises";
 import { torrentLocation, type TorrentRecord } from "../media/torrent-records-schema";
 import { downloadDirectory, registerLibraryDownload } from "../media/transfer-manager";
@@ -13,6 +15,24 @@ type Attachment = Omit<Registration, "intent" | "records"> & {
 };
 type Receipt = TorrentRef | { ref: TorrentRef; location: DownloadLocation; shared?: boolean }
   | { noSpace: string } | { promotionSkipped: true };
+
+// A daemon may accept an add even when its reply never reaches us. Pin the
+// exact metadata and destination before the call, not a renewable provider URL.
+export function pinRegistration(repo: Pick<BooksRepo, "registrationCache" | "transaction">,
+  release: { offer: ReleaseOffer } | { cache: unknown; location: DownloadLocation },
+  location: DownloadLocation, metainfo: Uint8Array, infoHash: string,
+  save: (cache: NonNullable<ReturnType<typeof registrationReference>>) => void) {
+  if ("cache" in release) {
+    if (location.rootId !== release.location.rootId || location.relativePath !== release.location.relativePath)
+      throw new Error("Registration moved before reconciliation");
+    return;
+  }
+  repo.transaction(() => {
+    const cache = registrationReference(repo, release.offer, metainfo, infoHash);
+    if (!cache) throw new Error("Cannot pin registration metadata");
+    save(cache);
+  });
+}
 
 export async function attachDownload(ctx: Pick<WorkerContext, "execution"> & {
   repo: Parameters<typeof registerLibraryDownload>[0];

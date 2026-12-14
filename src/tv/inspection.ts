@@ -1,3 +1,5 @@
+import { registrationCacheRef } from "../db/registration-cache";
+import { releaseOfferSchema } from "../media/release-offer";
 import { z } from "zod";
 import { videoProbeSchema } from "@podible/video/probe";
 import { tvImportPlanSchema } from "./agents";
@@ -17,10 +19,21 @@ export const tvAttachment = inspectionSchema.pick({
 }).extend({ source: tvSourceSchema, shared: z.boolean(), reason: z.string() }).strict();
 export type TvAttachment = z.infer<typeof tvAttachment>;
 
+export const tvRegistration = tvAttachment.pick({
+  v: true, revision: true, acquisitionId: true, configuration: true, episodeIds: true, attempt: true, reason: true,
+}).extend({
+  clientId: z.string().min(1), cache: registrationCacheRef,
+  location: z.object({ rootId: z.literal("tv"), relativePath: z.string().min(1) }),
+  offer: releaseOfferSchema.pick({ key: true, title: true, provider: true, inboxId: true, infoHash: true }),
+}).strict();
+export type TvRegistration = z.infer<typeof tvRegistration>;
+
 export type TvInspection = z.infer<typeof inspectionSchema>;
 export type TvInspectionStore = {
   resume?: TvInspection;
   attachment?: TvAttachment;
+  adding?: TvRegistration;
+  beforeAdd(value: TvRegistration): void;
   bind(value: TvAttachment): void;
   save(value: TvInspection): void;
   afterBatch?: (phase: "probes" | "adopt") => Promise<void>;

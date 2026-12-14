@@ -1,7 +1,7 @@
 import { addIntent, publicationIntent, readMovieIntake, transferIntent } from "./acquisition-state";
 import { fileClaims, acceptCandidate } from "@podible/engine/rules";
 import path from "node:path";
-import { attachDownload, restoreDownload } from "../worker/attach-download";
+import { attachDownload, pinRegistration, restoreDownload } from "../worker/attach-download";
 import { acquire, receiveDownload, type Evidence } from "@podible/engine/acquisition";
 import { promises as fs } from "node:fs";
 import { randomUUID, createHash } from "node:crypto";
@@ -20,7 +20,7 @@ import {
 } from "@podible/video/quality";
 import { factsFromVideoProbe } from "@podible/video/probe";
 import { publishMovieVersion } from "./publication";
-import { registrationReference, type ReleaseSearch } from "../media/offers";
+import type { ReleaseSearch } from "../media/offers";
 import type { MovieServices, MovieFileCandidate } from "./operations";
 import { readTransmissionIdentity } from "../media/managed-transmission";
 import { providerStep } from "../worker/provider-step";
@@ -431,14 +431,8 @@ export async function acquireMovie(
       checkStorage: () => assertVideoStorage(ctx.repo, roots.contentRoot),
       currentMetainfo: () => ctx.repo.trackerAnnounces.currentMetainfo(offer.provider, metainfo),
       beforeAdd: location => {
-        if ("cache" in release) {
-          if (location.rootId !== release.location.rootId || location.relativePath !== release.location.relativePath)
-            throw new Error("Movie registration moved before reconciliation");
-          return;
-        }
         active();
-        ctx.repo.transaction(() => {
-          const cache = registrationReference(ctx.repo, release.offer, metainfo, metadata.infoHash);
+        pinRegistration(ctx.repo, release, location, metainfo, metadata.infoHash, cache => {
           const adding = addIntent.parse({ v: 1, jobId: job.id, acquisitionId: acquisition.id, targetId: target.id,
             revision: target.revision, configuration, clientId: services.client.id, location, cache,
             attempt, offer, selection: release.selection });

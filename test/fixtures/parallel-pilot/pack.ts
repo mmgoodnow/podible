@@ -95,21 +95,26 @@ export function packServices(lab: Lab): TvServices {
       trace("search");
       return { offers: [offer], warnings: [] };
     },
-    fetchMetainfo: async () => metainfo,
+    fetchMetainfo: async () => {
+      trace("metainfo");
+      return metainfo;
+    },
     client: {
       ...client,
       capabilities: { ...client.capabilities, canonicalDownloads: true },
       async ensureAdded(input) {
         if (input.seedOnly || inspectMetainfo(input.metainfo).infoHash !== metadata.infoHash)
           throw new Error("Invalid add");
-        trace("add");
+        trace("ensure");
         if (!existsSync(binding)) {
+          trace("add");
           writeFileSync(binding, JSON.stringify(input.location));
           for (const file of files()) {
             await mkdir(path.dirname(file.path), { recursive: true });
             await writeFile(file.path, bytes[file.index]!);
           }
         }
+        await lab.checkpoint("adding");
         if (location().relativePath !== input.location.relativePath) throw new Error("Duplicate layout");
         return { clientId: client.id, nativeId: metadata.infoHash };
       },
