@@ -4,7 +4,7 @@ import path from "node:path";
 import type { BooksRepo } from "../repo";
 import { createPlexWatchHistoryReader, readPlexWatchHistory } from "./plex-watch-history";
 import { RetentionService, type RetentionServiceAdapters, type RetentionResourceDetail } from "./retention-service";
-import { ext4ReclaimableAllocation, inspectRetentionFile, observeRetentionDisk } from "./retention-filesystem";
+import { ext4ReclaimableAllocation, freezeRetentionFile, observeRetentionDisk } from "./retention-filesystem";
 import { RETENTION_REQUEST_GRACE_MS, retentionEvictionPlanSchema, type RetentionDisk, type RetentionEvictionPlan } from "./retention-policy-types";
 
 export type RetentionAdapters = RetentionServiceAdapters & {
@@ -92,13 +92,7 @@ export async function prepareMovieEviction(repo: BooksRepo, input: { targetId: n
   if (disk.state !== "known" || !disk.device) throw new Error("Movie filesystem is unknown");
   const files: RetentionEvictionPlan["files"] = [];
   for (const file of detail.files) {
-    const current = await inspectRetentionFile(root, file);
-    if (!current || `${current.stat.dev}:${current.stat.ino}` !== file.physicalId || current.stat.nlink !== 1n ||
-        String(current.stat.mtimeNs) !== file.mtimeNs || String(current.stat.ctimeNs) !== file.ctimeNs ||
-        current.stat.blocks * 512n !== BigInt(file.allocatedBytes ?? -1) || String(current.stat.dev) !== disk.device)
-      throw new Error("Canonical movie object changed after preview");
-    files.push({ id: file.id, relativePath: file.relativePath, sizeBytes: Number(current.stat.size), device: String(current.stat.dev), inode: String(current.stat.ino),
-      mtimeNs: String(current.stat.mtimeNs), ctimeNs: String(current.stat.ctimeNs), allocatedBytes: file.allocatedBytes!, reclaimableBytes: file.verifiedReclaimableBytes! });
+    files.push(await freezeRetentionFile(root, file, disk.device));
   }
   if (retentionConfiguration(repo).hash !== configuration.hash) throw new Error("Retention configuration changed during preview");
   const target = repo.movies.target(input.targetId)!;

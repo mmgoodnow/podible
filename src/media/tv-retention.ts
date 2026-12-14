@@ -1,3 +1,4 @@
+import { lstat } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import type { z } from "zod";
 import type { BooksRepo } from "../repo";
@@ -5,7 +6,7 @@ import path from "node:path";
 import { tvViewEntries, tvRoots } from "../tv/publication";
 import { configuredTvCatalog, type TvCatalog } from "../tv/catalog";
 import { observeRecoveryFile, observeRecoveryMount, observeRecoveryView } from "./recovery-filesystem";
-import { ext4ReclaimableAllocation, inspectRetentionFile } from "./retention-filesystem";
+import { ext4ReclaimableAllocation, freezeRetentionFile, inspectRetentionFile } from "./retention-filesystem";
 import type { PhysicalFile } from "./retention-service";
 import { auditDeletion } from "./retention";
 import { RETENTION_REQUEST_GRACE_MS } from "./retention-policy-types";
@@ -264,21 +265,17 @@ export class TvRetentionService {
       { targetId: target.id, includeStaged: false });
     const view = observeRecoveryView(mount, rendered);
     if (!["present", "missing"].includes(view.state) || rendered.length > 20) throw new Error("TV view ownership is unverified");
+    const device = String((await lstat(mount.contentRoot, { bigint: true })).dev);
     const files = [];
     for (const file of audit.files) {
-      const found = await inspectRetentionFile(mount.contentRoot, { relativePath: file.relativePath });
-      if (!found || `${found.stat.dev}:${found.stat.ino}` !== file.physicalId || found.stat.nlink !== 1n ||
-          String(found.stat.mtimeNs) !== file.mtimeNs || String(found.stat.ctimeNs) !== file.ctimeNs ||
-          Number(found.stat.blocks * 512n) !== file.allocatedBytes) throw new Error("TV canonical identity changed before queue");
-      files.push({ id: file.id, relativePath: file.relativePath, sizeBytes: Number(found.stat.size), device: String(found.stat.dev), inode: String(found.stat.ino),
-        mtimeNs: String(found.stat.mtimeNs), ctimeNs: String(found.stat.ctimeNs), allocatedBytes: file.allocatedBytes!, reclaimableBytes: file.verifiedReclaimableBytes! });
+      files.push(await freezeRetentionFile(mount.contentRoot, file, device));
       await this.adapters.afterCheckpoint?.("queue-file-inspected");
     }
     if (!unchanged()) return stale();
     const plan = tvRetentionPlanSchema.parse({ id: params.operationId, commandHash, scope, reason: params.reason, settingsHash: hash(settings),
       demandHash: tvRetentionDemandHash(frozen.inventory), expectedTargetRevision: frozen.targetRevision, retiredRevision: frozen.targetRevision + 1,
       expectedIntentRevision: frozen.intentRevision, intentRevision: frozen.intentRevision + 1, contentId: mount.contentId,
-      device: files[0]!.device, createdAt: new Date(this.adapters.now?.() ?? Date.now()).toISOString(), work: inventory.work,
+      device, createdAt: new Date(this.adapters.now?.() ?? Date.now()).toISOString(), work: inventory.work,
       episodes: frozen.inventory.episodes, selected: frozen.selected, files, downloads: frozen.inventory.downloads, seedProofs: frozen.seedProofs,
       views: rendered.map((entry) => ({ relativePath: entry.relativePath, contentRelativePath: path.relative(mount.contentRoot, entry.contentPath) })),
     });

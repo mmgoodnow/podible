@@ -60,6 +60,31 @@ export async function inspectRetentionFile(root: string, file: Pick<RetentionFil
   } finally { await handle.close(); }
 }
 
+type AuditedObject = {
+  id: string; relativePath: string; physicalId: string | null;
+  presence: string; ownership: string; references: string; linkCount: number | null;
+  mtimeNs: string | null; ctimeNs: string | null;
+  allocatedBytes: number | null; verifiedReclaimableBytes: number | null;
+};
+
+// A preview is not an eviction permit. Freeze the same physical proof for a
+// movie or each file in a TV season; execution verifies it again before moving.
+export async function freezeRetentionFile(root: string, file: AuditedObject, device: string): Promise<RetentionFilePlan> {
+  const found = await inspectRetentionFile(root, file);
+  const { allocatedBytes, verifiedReclaimableBytes: reclaimableBytes, mtimeNs, ctimeNs } = file;
+  if (!found || file.presence !== "present" || file.ownership !== "verified-owned" ||
+      file.references !== "verified-unshared" || file.linkCount !== 1 ||
+      file.physicalId !== `${device}:${found.stat.ino}` || !safe(found.stat.size) ||
+      !mtimeNs || !ctimeNs || allocatedBytes === null || !Number.isSafeInteger(allocatedBytes) ||
+      reclaimableBytes === null || !Number.isSafeInteger(reclaimableBytes) ||
+      reclaimableBytes < 0 || reclaimableBytes > allocatedBytes)
+    throw new Error("Unverified or shared retention object");
+  const plan = { id: file.id, relativePath: file.relativePath, sizeBytes: Number(found.stat.size),
+    device, inode: String(found.stat.ino), mtimeNs, ctimeNs, allocatedBytes, reclaimableBytes };
+  if (!matchesRetentionFile(found.stat, plan)) throw new Error("Retention object changed after preview");
+  return plan;
+}
+
 export function matchesRetentionFile(stat: BigIntStats, file: RetentionFilePlan, moved = false) {
   return String(stat.dev) === file.device && String(stat.ino) === file.inode && stat.size === BigInt(file.sizeBytes) &&
     stat.nlink === 1n && String(stat.mtimeNs) === file.mtimeNs && (moved || String(stat.ctimeNs) === file.ctimeNs) &&
