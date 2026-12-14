@@ -1,3 +1,5 @@
+import { drainBlocker } from "../../src/runtime/drain-blocker";
+import { copyId, dispatch } from "../../src/media/reuse-command";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -179,6 +181,22 @@ test("offline staging refuses a sleeper and preserves detached history on a drai
   {
     using db = new Database(f.domain);
     db.exec("DELETE FROM operations WHERE id='future'");
+    const input = { scope: { media: "ebook", targetId: 1 }, acquisitionId: 2 };
+    new BooksRepo(db).operations.enqueue(copyId(JSON.stringify(input)), dispatch.kind, dispatch.stage, input);
+  }
+  for (const status of ["ready", "waiting"]) {
+    {
+      using db = new Database(f.domain);
+      db.query("UPDATE operations SET status=? WHERE kind=?").run(status, dispatch.kind);
+      expect(drainBlocker(db, null)).toBe("operations");
+    }
+    await expect(stageHandoff(f.domain, f.journal, output)).rejects.toThrow("Drain");
+    expect(existsSync(output)).toBe(false);
+  }
+  {
+    using db = new Database(f.domain);
+    db.query("UPDATE operations SET status='done' WHERE kind=?").run(dispatch.kind);
+    expect(drainBlocker(db, null)).toBeNull();
   }
   const result = await stageHandoff(f.domain, f.journal, output);
   expect(result).toMatchObject({ inactive: 2, verified: 2, failed: 1, backfills: [] });

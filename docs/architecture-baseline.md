@@ -121,6 +121,12 @@ the pair. The running application was not switched during these checks.
 
 ## Drain before taking final backups
 
+At 08:02:53 UTC on December 14, Cyprus was running 23e6f3b on schema
+71 after normal CD. The drain fence reported open, the cutover marker
+was absent, transfer sampling had resumed and four newly created journal
+jobs had completed since 08:02:07. This was not a scheduler cutover.
+The schema 72 index migration was rehearsed separately on fixtures.
+
 This is an **outage**, not a health check. Run only in an approved window,
 with a single supervisor, no external writers or simultaneous CD update, and
 a known-good image to resume. Use the running container's CONFIG_DIR.
@@ -164,7 +170,8 @@ for two additional application copies, one in TMPDIR and one in the new
 directory. The tool cannot establish simultaneous capture from file stamps.
 
 The staging command rejects sidecars, changed inputs, outstanding commands,
-linked or unlinked nonterminal journal work, running operations, pending
+linked or unlinked nonterminal journal work, running operations, scheduled
+or waiting selected-copy dispatch, pending
 publication and unfinished retention. Drain rather than dropping work. The
 sleeping backfill exercise is available only in rehearsal mode. Staging
 keeps the metrics timer and registration rowids, verifies history and Activity,

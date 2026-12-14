@@ -1,3 +1,4 @@
+import { drainBlocker } from "../src/runtime/drain-blocker";
 import { convertTvEvidence } from "./rehearse-tv-sources";
 import { BooksRepo } from "../src/repo";
 import { Database, constants } from "bun:sqlite";
@@ -71,12 +72,7 @@ async function convert(domain: string, journal: string,
     if (rows.length > 1) throw new Error("Unmapped concurrent active work");
     // A rehearsal may exercise a simulated wake. Never ship the result of
     // an experiment, an expired lease or a partially published file change.
-    if (destination && (exercise || rows.length || db.query(`
-        SELECT 1 FROM operations WHERE status='running'
-        UNION ALL SELECT 1 FROM movie_publications
-        UNION ALL SELECT 1 FROM tv_publications
-        UNION ALL SELECT 1 FROM retention_evictions WHERE finished_at IS NULL
-        UNION ALL SELECT 1 FROM tv_retention_evictions WHERE finished_at IS NULL LIMIT 1`).get()))
+    if (destination && (exercise || rows.length || drainBlocker(db, null)))
       throw new Error("Drain active work before staging");
     const archive = copyTerminalHistory(db, journal);
     if (archive.count !== inactive) throw new Error("Historical count mismatch");
