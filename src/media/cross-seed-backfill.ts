@@ -192,6 +192,22 @@ export async function processCrossSeedBackfill(ctx: WorkerContext, job: JobRow, 
   if (state.jobId !== job.id) throw new Error("Backfill execution does not own its intent");
   const generation = ctx.repo.jobExecutionGeneration(job.id);
   const active = () => ctx.execution!.assertActive();
+  const inventory = await prepareBackfill(ctx, id, active);
+  for (let round = 0; ; round++) {
+    const waits = await providerRound(ctx, state, inventory, generation, round, active, adapters);
+    let fresh = false;
+    const summary = await durableStep(ctx, `backfill:round:${round}:finish`, () => {
+      fresh = true; active(); const current = backfillSummarySchema.parse(ctx.repo.getJsonState(key(id)));
+      current.status = waits.length ? "waiting" : current.errors ? "failed" : "completed";
+      current.updatedAt = new Date().toISOString(); ctx.repo.setJsonState(key(id), current); return current;
+    });
+    if (summary.status === "completed") return "done";
+    if (!waits.length && fresh) throw new Error(`Cross-seed backfill has ${summary.errors} provider errors; retry after fixing indexer configuration`);
+    if (waits.length) await ctx.execution.sleep(`backfill:wait:${round}`, Math.max(1, Math.min(...waits) - Date.now()));
+  }
+}
+
+export async function prepareBackfill(ctx: BackfillContext, id: string, active: () => void) {
   const inventory = await durableStep(ctx, "backfill:snapshot", () => ctx.repo.transaction(() => {
     active();
     const prior = ctx.repo.getJsonState<Snapshot>(`${key(id)}:snapshot`);
@@ -226,18 +242,7 @@ export async function processCrossSeedBackfill(ctx: WorkerContext, job: JobRow, 
         });
       }
   }
-  for (let round = 0; ; round++) {
-    const waits = await providerRound(ctx, state, inventory, generation, round, active, adapters);
-    let fresh = false;
-    const summary = await durableStep(ctx, `backfill:round:${round}:finish`, () => {
-      fresh = true; active(); const current = backfillSummarySchema.parse(ctx.repo.getJsonState(key(id)));
-      current.status = waits.length ? "waiting" : current.errors ? "failed" : "completed";
-      current.updatedAt = new Date().toISOString(); ctx.repo.setJsonState(key(id), current); return current;
-    });
-    if (summary.status === "completed") return "done";
-    if (!waits.length && fresh) throw new Error(`Cross-seed backfill has ${summary.errors} provider errors; retry after fixing indexer configuration`);
-    if (waits.length) await ctx.execution.sleep(`backfill:wait:${round}`, Math.max(1, Math.min(...waits) - Date.now()));
-  }
+  return inventory;
 }
 
 /** One provider pass. Never repeat inventory or retained matching after handoff. */

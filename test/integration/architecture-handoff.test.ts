@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runMigrations, finalizeJobJournalMigration } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
+import { advanceBackfill } from "../../src/worker/backfill-operation";
+import { IndexerError, indexerFailure } from "../../src/media/indexer-errors";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { key, latestKey, targetKey } from "../../src/media/backfill-progress";
 import { copyTerminalHistory, terminalHistoryReader, verifyTerminalHistory } from "../../scripts/terminal-history";
@@ -57,6 +59,32 @@ test("only the sleeping backfill gets a cursor; source work and terminal failure
   expect(await f.run()).toEqual(report);
   using db = new Database(f.domain, { readonly: true });
   expect(db.query("select * from operations").all()).toEqual([]);
+});
+
+test("a converted backfill uses its original job and can be cancelled without the journal", async () => {
+  using f = fixture();
+  let passes = 0;
+  await rehearseHandoff(f.domain, f.journal, async (db, work, now) => {
+    const repo = new BooksRepo(db);
+    repo.useOperationJobs();
+    expect(repo.getJobStatus(1)).toBe("running");
+    expect(repo.getJobStatus(2)).toBe("failed");
+    expect(repo.getJobExecution(1)?.run_id).toBe(work.id);
+    await advanceBackfill({ repo, getSettings: () => { throw new Error("unexpected settings read"); } }, work, {
+      sources: async () => {
+        passes++;
+        throw new IndexerError(indexerFailure("Unavailable", 429, now + 60_000));
+      }
+    }, () => now);
+    expect(repo.getJobStatus(1)).toBe("queued");
+    expect(repo.operations.get(work.id)?.stage).toBe("providers");
+    // Exercise cancellation without changing the snapshot the harness verifies.
+    db.exec("SAVEPOINT stop");
+    expect(repo.markJobCancelled(1).status).toBe("cancelled");
+    expect(repo.operations.get(work.id)?.status).toBe("cancelled");
+    db.exec("ROLLBACK TO stop; RELEASE stop");
+  });
+  expect(passes).toBe(1);
 });
 
 test("handoff refuses missing progress, a stale generation or another in-flight effect", async () => {

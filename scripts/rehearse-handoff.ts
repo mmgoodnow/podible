@@ -7,6 +7,7 @@ import { z } from "zod";
 import { copyTerminalHistory, verifyTerminalHistory } from "./terminal-history";
 import { runMigrations } from "../src/db";
 import { OperationStore, type Claim } from "../src/db/operations";
+import { jobOperationInput, operationId, operationJobs } from "../src/db/operation-jobs";
 import { jobPolicy } from "../src/job-types";
 import { backfillInput, providerCursor, verifyWaitingBackfill } from "../src/media/backfill-progress";
 
@@ -48,6 +49,11 @@ export async function rehearseHandoff(domain: string, journal: string,
       throw new Error("Job count mismatch");
     const read = db.query<{ value_json: string }, [string]>("SELECT value_json FROM app_state WHERE key=?");
     const results = [];
+    if (rows.length > 1) throw new Error("Unmapped concurrent active work");
+    const archive = copyTerminalHistory(db, journal);
+    if (archive.count !== inactive) throw new Error("Historical count mismatch");
+    // Release old tokens only on the private copy, after checking the linked run.
+    db.exec("UPDATE job_executions SET owner_token=NULL WHERE run_id IN (SELECT run_id FROM terminal_history)");
     for (const row of rows) {
       if (row.type !== "torrent_reuse_backfill" || row.status !== "sleeping" ||
           row.workflow !== "media-torrent_reuse_backfill-v1" || !row.wake_at || !Number.isSafeInteger(row.wake_at))
@@ -72,24 +78,28 @@ export async function rehearseHandoff(domain: string, journal: string,
           (["queued","skipped","errors","scanned","total"] as const).some(k => receipt[k] !== progress[k]))
         throw new Error("Round receipt mismatch");
       const cursor = providerCursor.parse({ v: 1, round: last + 1 });
-      const id = "backfill:" + identity.jobId + ":" + identity.generation;
+      const id = operationId(row.type, identity.jobId, identity.generation);
+      const input = jobOperationInput.parse({ v: 1, jobId: identity.jobId, generation: identity.generation });
       let now = row.wake_at - 1;
       const operations = new OperationStore(db, () => {}, () => now);
       const options = { id, concurrency: 1, leaseMs: 30000 };
       db.transaction(() => {
-        if (!operations.enqueue(id, "backfill", "handoff", identity)) throw new Error("Already owned");
-        const lease = operations.claim("backfill", options)!;
+        if (!operations.enqueue(id, row.type, "handoff", input)) throw new Error("Already owned");
+        if (db.query("UPDATE job_executions SET owner_token=NULL,run_id=? WHERE job_id=? AND run_id=?")
+            .run(id,row.id,row.run_id).changes !== 1) throw new Error("Backfill owner changed");
+        const lease = operations.claim(row.type, options)!;
         operations.advance(lease, () => ({ to: "waiting", deadline: now + 1, stage: "providers", state: cursor }));
       })();
-      if (operations.claim("backfill", options)) throw new Error("Early wake");
+      if (operations.claim(row.type, options)) throw new Error("Early wake");
       now++;
       using reopened = new Database(path);
-      const resumed = new OperationStore(reopened, () => {}, () => now);
-      const work = resumed.claim("backfill", options);
+      const resumed = new OperationStore(reopened, () => {}, () => exercise ? Math.max(now, Date.now()) : now);
+      operationJobs(reopened, resumed);
+      const work = resumed.claim(row.type, options);
       if (!work || work.stage !== "providers" || !work.state_json ||
           providerCursor.parse(JSON.parse(work.state_json)).round !== last + 1 ||
-          JSON.stringify(backfillInput.parse(JSON.parse(work.input_json))) !== JSON.stringify(identity) ||
-          operations.claim("backfill", options)) throw new Error("Cannot uniquely resume");
+          JSON.stringify(jobOperationInput.parse(JSON.parse(work.input_json))) !== JSON.stringify(input) ||
+          operations.claim(row.type, options)) throw new Error("Cannot uniquely resume");
       if (exercise) {
         await exercise(reopened, work, now);
         const next = resumed.get(id);
@@ -101,10 +111,8 @@ export async function rehearseHandoff(domain: string, journal: string,
       }
       results.push({ ...progress, round: cursor.round, wake: new Date(now).toISOString() });
     }
-    const archive = copyTerminalHistory(db, journal);
-    if (archive.count !== inactive) throw new Error("Historical count mismatch");
     using detached = new Database(path, { readonly: true });
-    return { inactive, verified: verifyTerminalHistory(detached, archive), backfills: results };
+    return { inactive, verified: verifyTerminalHistory(detached, archive, operationJobs(detached, new OperationStore(detached, () => {})).reader), backfills: results };
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 

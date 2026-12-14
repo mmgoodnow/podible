@@ -51,8 +51,7 @@ export function copyTerminalHistory(db: Database, journal: string) {
   return { count, hash: source.digest("hex") };
 }
 
-export function verifyTerminalHistory(db: Database, expected: ReturnType<typeof copyTerminalHistory>) {
-  const reader = terminalHistoryReader(db);
+export function verifyTerminalHistory(db: Database, expected: ReturnType<typeof copyTerminalHistory>, reader = terminalHistoryReader(db)) {
   const page = db.query<{ job_id: number; run_id: string; type: string }, [number]>(
     "SELECT job_id,run_id,type FROM terminal_history WHERE job_id>? ORDER BY job_id LIMIT 500");
   const target = digest();

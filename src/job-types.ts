@@ -60,6 +60,7 @@ export const operationStarts = {
   chapter_analysis: { stage: "identify" },
   movie_reconcile: { stage: "repair", exclusive: true },
   tv_reconcile: { stage: "repair", exclusive: true },
+  torrent_reuse_backfill: { stage: "inventory" },
   torrent_reuse: { stage: "plan" },
   metadata_hydration: { stage: "hydrate" },
 } as const satisfies Partial<Record<JobName, { stage: string; exclusive?: boolean }>>;

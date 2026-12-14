@@ -3,6 +3,7 @@ import type { Claim } from "../db/operations";
 import type { WorkerContext } from "./context";
 import { claimJob } from "./operation-admission";
 import { runJobOperation } from "./job-operation";
+import { advanceBackfill } from "./backfill-operation";
 import { stepSeed } from "../media/cross-seed";
 import { advanceChapters } from "./chapter-operation";
 import { advanceMovie } from "./movie-operation";
@@ -13,6 +14,7 @@ import { processMetadataHydrationJob } from "./metadata-hydration";
 
 type Options = {
   leaseMs?: number;
+  backfill?: Parameters<typeof advanceBackfill>[2];
   chapterDeps?: Parameters<typeof advanceChapters>[2];
   afterBatch?: Parameters<typeof advanceTv>[3];
 };
@@ -34,6 +36,7 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
   const handlers: Record<OperationJob, Handler> = {
     movie_acquire: claim => advanceMovie(ctx, claim, ctx.movieServices),
     tv_acquire: claim => advanceTv(ctx, claim, ctx.tvServices, options.afterBatch),
+    torrent_reuse_backfill: claim => advanceBackfill(ctx, claim, options.backfill),
     torrent_reuse: claim => runJobOperation(ctx.repo, claim, "seed-failed", async (repo, job, active) => {
       const result = await stepSeed({ ...ctx, repo, assertOperationActive: active }, job, claim.stage, claim.state_json);
       return result === "done" ? { to: "done" } : result;

@@ -5,7 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { advanceBackfill } from "../../src/worker/backfill-operation";
 import { key, verifyWaitingBackfill } from "../../src/media/backfill-progress";
-import { openDatabase } from "../../src/db";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import type { WorkerContext } from "../../src/worker/context";
 import { createJobExecutionRuntime } from "../../src/worker/execution";
@@ -28,9 +29,11 @@ function result(media: IndexerMedia, guid = "candidate"): SearchResult<IndexerMe
 function gateway(handler: (sources: { name: string }[], query: string, media: IndexerMedia, limit: number) => Promise<{ results: SearchResult<IndexerMedia>[]; failures: IndexerFailure[] }>): Pick<IndexerGateway, "search"> {
   return { search: ((sources, query, media, options) => handler(sources, query, media, options?.limit ?? 0)) as IndexerGateway["search"] };
 }
-async function fixture() {
+async function fixture(native = false) {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-backfill-")), db = openDatabase(path.join(root, "app.sqlite"));
+  if (native) finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db); repo.ensureSettings();
+  if (native) repo.useOperationJobs();
   const user = repo.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
   const book = (media: "audio" | "ebook", title = "Retained work") => {
     const book = repo.createBook({ title, author: "Fixture Author" });
@@ -296,21 +299,22 @@ test("real Reflow restart preserves provider cooldown progress, isolates failure
 }, 15_000);
 
 test.each(["success", "cancel", "cooldown", "lost lease"])("native provider handoff: %s", async scenario => {
-  const f = await fixture();
+  const f = await fixture(true);
   try {
     f.book("audio"); f.book("ebook");
     const requestId = randomUUID(), sources = async () => [source];
-    await expect(f.run(requestId, { sources, gateway: gateway(async (_, query, media) =>
-      media === "audio" ? { results: [], failures: [indexerFailure("offline",429,Date.now()-1)] }
-        : { results: [result(media)], failures: [] }) })).rejects.toThrow("Fixture suspended");
-    const { jobId } = crossSeedBackfillStatus(f.repo, { requestId });
+    const { jobId } = startCrossSeedBackfill(f.repo, { requestId });
+    const tick = operationDispatcher({ ...f.ctx, execution: undefined }, { backfill: {
+      sources, gateway: gateway(async (_, query, media) =>
+        media === "audio" ? { results: [], failures: [indexerFailure("offline",429,Date.now()-1)] }
+          : { results: [result(media)], failures: [] }) } });
+    expect(await tick()).toBe(true);
+    expect(await tick()).toBe(true);
     const generation = f.repo.jobExecutionGeneration(jobId)!;
     const input = { requestId, jobId, generation, v: 1 as const };
     expect(verifyWaitingBackfill(name => f.repo.getJsonState(name),input)).toMatchObject({ scanned: 1, waiting: 1 });
-    const id = `backfill:${jobId}:${generation}`, ops = f.repo.operations;
-    ops.enqueue(id, "backfill", "handoff", input);
-    const claim = () => ops.claim("backfill", { id, concurrency: 1, leaseMs: 30_000 })!;
-    ops.advance(claim(), () => ({ to: "ready", stage: "providers", state: { v: 1, round: 1 } }));
+    const id = f.repo.getJobExecution(jobId)!.run_id, ops = f.repo.operations;
+    const claim = () => ops.claim("torrent_reuse_backfill", { id, concurrency: 1, leaseMs: 30_000 })!;
     const calls: string[] = [];
     const deadline = Date.now() + 60_000;
     const work = advanceBackfill(f.ctx, claim(), { sources, gateway: gateway(async (_, query, media) => {
@@ -320,7 +324,7 @@ test.each(["success", "cancel", "cooldown", "lost lease"])("native provider hand
       if (scenario === "cooldown") return { results: [], failures: [indexerFailure("offline", 429, deadline)] };
       return { results: [result(media, "new")], failures: [] };
     }) });
-    if (scenario === "cancel" || scenario === "lost lease") await expect(work).rejects.toThrow("revoked");
+    if (scenario === "cancel" || scenario === "lost lease") await expect(work).rejects.toThrow("ownership");
     else await work;
     expect(calls).toEqual(["audio"]);
     expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(scenario === "success" ? 2 : 1);
@@ -330,7 +334,7 @@ test.each(["success", "cancel", "cooldown", "lost lease"])("native provider hand
     }
     if (scenario === "cooldown") {
       expect(ops.get(id)).toMatchObject({ status: "waiting", due_ms: deadline });
-      expect(JSON.parse(ops.get(id)!.state_json!)).toEqual({ v: 1, round: 2 });
+      expect(JSON.parse(ops.get(id)!.state_json!)).toEqual({ v: 1, round: 3 });
       expect(claim()).toBeNull();
     }
   } finally { await f.close(); }
