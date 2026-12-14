@@ -33,7 +33,7 @@ function payload(db: Database, engine: Engine, root: string, run: string) {
     )
     .get(run, run)!;
 }
-async function run(engine: Engine, fault: Fault, changeMember = false) {
+async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner" = false) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "parallel-pilot-")));
   const tv = fault === "probes" || fault === "adopt";
   const events = () => readFileSync(path.join(root, "calls"), "utf8").trim().split("\n");
@@ -79,7 +79,8 @@ async function run(engine: Engine, fault: Fault, changeMember = false) {
       }
       if (changeMember && at === "resume") {
         expect(await child.exited).not.toBe(0);
-        expect(await errors).toContain("Previously verified video source file changed");
+        expect(await errors).toContain(changeMember === "owner"
+          ? "Transfer no longer matches its saved binding" : "Previously verified video source file changed");
         return;
       }
       if (at !== "resume" || (await child.exited) !== 0)
@@ -113,7 +114,8 @@ async function run(engine: Engine, fault: Fault, changeMember = false) {
       if (changeMember) {
         const member = Array.from(new Bun.Glob("downloads/**/E1.mkv").scanSync({ cwd: root, onlyFiles: false }));
         expect(member).toHaveLength(1);
-        await utimes(path.join(root, member[0]!), 1, 1);
+        if (changeMember === "owner") db.exec("UPDATE media_torrents SET ownership_tag='other'");
+        else await utimes(path.join(root, member[0]!), 1, 1);
         await execute("resume");
         expect(repo.getJobStatus(jobId)).toBe("failed");
         expect(repo.tv.activeEpisodes(target)).toHaveLength(0);
@@ -197,7 +199,7 @@ async function run(engine: Engine, fault: Fault, changeMember = false) {
     await rm(root, { recursive: true, force: true });
   }
 }
-for (const engine of ["reflow", "pilot"] as const)
+for (const engine of ["reflow", "pilot", "sqlite"] as const)
   test(
     engine + " refuses changed TV content after restart",
     async () => {
@@ -206,11 +208,14 @@ for (const engine of ["reflow", "pilot"] as const)
     40000,
   );
 
+test("sqlite refuses a pack transferred to another owner after inspection", async () => {
+  await run("sqlite", "probes", "owner");
+}, 20000);
+
 const rounds = Number(process.env.PODIBLE_PARALLEL_SAMPLES ?? 1);
 if (!Number.isSafeInteger(rounds) || rounds < 1 || rounds > 50) throw new Error("Use 1-50 samples");
 for (const fault of ["probes", "adopt", "chunks", "response", "curation"] as const) {
-  const engines: Engine[] = ["reflow", "pilot"];
-  if (fault !== "adopt" && fault !== "probes") engines.push("sqlite");
+  const engines: Engine[] = ["reflow", "pilot", "sqlite"];
   for (const engine of engines)
     test(
       engine + " resumes after SIGKILL: " + fault,

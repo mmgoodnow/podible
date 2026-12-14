@@ -31,7 +31,7 @@ export function operationJobs(db: Database, ops: OperationStore) {
         eb.selectFrom("job_commands").select("id").where("job_id","=",jobId)))));
     if (!job || job.owner_token !== null) throw new Error("Job has another execution owner");
     const kind = job.type;
-    if (kind !== "movie_acquire" && kind !== "chapter_analysis") throw new Error("Unsupported operation job");
+    if (kind !== "movie_acquire" && kind !== "tv_acquire" && kind !== "chapter_analysis") throw new Error("Unsupported operation job");
     let generation = job.execution_generation;
     if (command !== "enqueue") {
       const id = operationId(kind, jobId, generation);

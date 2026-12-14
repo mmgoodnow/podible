@@ -1,9 +1,10 @@
+import type { TvInspection, TvInspectionStore } from "./inspection";
 import { playableVideoMember } from "@podible/video/containers";
 import { formatJobs } from "../media/formats";
 import { acceptCandidate } from "@podible/engine/rules";
 import { createHash, randomUUID } from "node:crypto";
 import { recheckDownload, resumeDownload } from "../media/transfer-controls";
-import { attachDownload } from "../worker/attach-download";
+import { attachDownload, assertDownloadBinding } from "../worker/attach-download";
 import { acquire, type Alternatives, type Evidence } from "@podible/engine/acquisition";
 import { matchesTorrent, DOWNLOAD_STALL_MS } from "../media/download-lifecycle";
 import { publishWhenVerified, finishAttachedDownload, waitForTorrentCompletion } from "../worker/media-completion";
@@ -89,7 +90,8 @@ export function tvAcquisitionBatch(episodes: TvEpisode[]): TvEpisode[] {
   const season = coordinate(ordered[0]!)?.season;
   return ordered.filter(episode => coordinate(episode)?.season === season).slice(0, 64);
 }
-export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvServices = ctx.tvServices ?? configuredTvServices(ctx.getSettings(), ctx.modelProvider, ctx.repo)): Promise<"done"> {
+export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvServices = ctx.tvServices ?? configuredTvServices(ctx.getSettings(), ctx.modelProvider, ctx.repo),
+  inspections?: TvInspectionStore): Promise<"done"> {
   const acquisition = ctx.repo.tv.acquisition(JSON.parse(job.payload_json ?? "{}").acquisitionId);
   if (!acquisition?.request_id || acquisition.job_id !== job.id) throw new Error("Unknown TV acquisition execution");
   const repo = ctx.repo.tv;
@@ -102,7 +104,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       intake.feedOffers.some(offer => !offer.inboxId || tvSeasonPackHint(offer.title) !== promotion.season) ||
       JSON.stringify(intake.batchEpisodeIds) !== JSON.stringify(promotion.episodeIds)))
     throw new Error("Invalid feed season promotion intent");
-  if (acquisition.finished_at && (promotion || intake.splitStalledPack)) return "done";
+  if (acquisition.finished_at && (promotion || intake.splitStalledPack || inspections)) return "done";
   const settings = ctx.getSettings();
   const configuredRoots = () => tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath);
   const roots = promotion ? await durableStep(ctx, "tv:promotion-roots", configuredRoots) : configuredRoots();
@@ -114,7 +116,12 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     ])).digest("hex");
   };
   const expected = await durableStep(ctx, "tv:configuration", configuration);
+  const resumeInspection = inspections?.resume;
+  if (resumeInspection && (resumeInspection.acquisitionId !== acquisition.id ||
+      resumeInspection.configuration !== expected || resumeInspection.revision !== target.revision))
+    throw new Error("TV configuration or request changed while inspecting");
   const active = () => {
+    ctx.assertOperationActive?.();
     ctx.execution?.assertActive();
     // Promotion checks intent separately. Scope changes must not prevent view rollback on the original roots.
     if (promotion) return;
@@ -177,6 +184,8 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       lossRecoveryHashes: retry.map(d => d.native_id),
       reuseSources: reuse.sources.filter(item => !rejected.some(row => row.native_id === item.source.ref.nativeId)), consumedSources: reuse.consumed };
   });
+  if (resumeInspection && JSON.stringify(snapshot.episodeIds) !== JSON.stringify(resumeInspection.episodeIds))
+    throw new Error("TV episode scope changed during inspection");
   const episodes = snapshot.episodeIds.map(id => repo.episode(id, entry.id)!);
   // Multiple episodes from one season would still produce a season-wide ID
   // query. Probe distinct episode coordinates, while selecting for the group.
@@ -699,7 +708,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     return { attempt, prefix, skipFileIndexes, prepared, releaseEvidence, reusable: attachment.kind === "reuse" };
   };
 
-  const inspect = async (downloaded: Evidence<typeof download>) => {
+  const inspect = async (downloaded: Evidence<typeof download>, prior?: TvInspection) => {
     const { attempt, prefix, skipFileIndexes, prepared, releaseEvidence, reusable } = downloaded;
     const source = snapshot.sourceReuse
       ? await durableStep(ctx, `${prefix}:source-evidence`, () => {
@@ -710,6 +719,15 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       : prepared.source;
     const { sourceRoot } = await tvSourceFiles(source, services.client, settings.tv.managedRoot);
     const { ref } = source;
+    const state: TvInspection | undefined = inspections && (prior ?? {
+      acquisitionId: acquisition.id, downloadId: repo.torrent(ref.clientId, ref.nativeId)?.id ?? 0,
+      v: 1, revision: target.revision, configuration: expected, source, episodeIds: snapshot.episodeIds,
+      attempt, prefix, reusable, skipFileIndexes, probes: {}, fileIds: {},
+    });
+    if (state) {
+      checkBinding(state);
+      if (!prior) inspections!.save(state);
+    }
     emit(`${attempt}:verifying`, "verifying", "Checking playable streams and exact episode coverage");
     const files: TvFileCandidate[] = [];
     let incompleteProbe = false;
@@ -717,11 +735,13 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     async function probeCandidate(file: typeof candidates[number]) {
       active();
       const probeFile = async () => {
+        if (state && Object.hasOwn(state.probes, file.index)) return state.probes[file.index];
         try { return await services.probe(file.path); } catch { return null; }
       };
       // Legacy receipts have no captured file identities. Preserve their names, not their authority over current bytes.
       const probe = snapshot.sourceReuse ? await durableStep(ctx, `${prefix}:probe:${file.index}`, probeFile) : await probeFile();
       if (!snapshot.sourceReuse) await durableStep(ctx, `${prefix}:probe:${file.index}`, () => probe);
+      if (state) state.probes[file.index] = probe ?? null;
       const expectedFile = source.manifest.files[file.index]!;
       return probe ? { index: file.index, name: expectedFile.path, sizeBytes: expectedFile.size, probe } : null;
     }
@@ -734,12 +754,22 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
         if (result.value) files.push(result.value);
         else incompleteProbe = true;
       }
+      if (state) {
+        inspections!.save(state);
+        await inspections!.afterBatch?.("probes");
+      }
     }
     const inspectFiles = async () => {
+      if (state?.plan) return validateTvImportPlan(state.plan, files, episodes, entry);
       const result = validateTvImportPlan(await services.decider(entry).inspect({ entry, episodes, policy, offer: releaseEvidence, files,
         allowDecisions: snapshot.sourceReuse && !promotion && !reusable && attempt === 0 && !incompleteProbe &&
           source.manifest.files.filter(file => playableVideoMember(file.path)).length === 1 }), files, episodes, entry);
-      active(); repo.decision(acquisition.id, { ...intake, releaseTitle: releaseEvidence.title, provider: releaseEvidence.provider, plan: result, attempt }); return result;
+      active();
+      ctx.repo.transaction(() => {
+        repo.decision(acquisition.id, { ...intake, releaseTitle: releaseEvidence.title, provider: releaseEvidence.provider, plan: result, attempt });
+        if (state) { state.plan = result; inspections!.save(state); }
+      });
+      return result;
     };
     const plan = snapshot.sourceReuse ? await durableStep(ctx, `${prefix}:inspect`, inspectFiles) : await inspectFiles();
     if (!snapshot.sourceReuse) await durableStep(ctx, `${prefix}:inspect`, () => plan);
@@ -769,11 +799,12 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
         repo.recordEpisodeRejection(acquisition.id, prefix, torrent.id, releaseEvidence.key, snapshot.episodeIds);
       reject(releaseEvidence.key, ref.nativeId); emit(`${prefix}:invalid`, "replacing", plan.reason); return "retry" as const;
     }
-    return { source, sourceRoot, ref, prefix, files, eligible, plan, releaseEvidence, prepared };
+    return { source, sourceRoot, ref, prefix, files, eligible, plan, releaseEvidence, prepared, state };
   };
 
   const claim = async (inspection: Evidence<typeof inspect>) => {
     const { source, sourceRoot, ref, prefix, files, eligible, plan, releaseEvidence, prepared } = inspection;
+    if (inspection.state) checkBinding(inspection.state);
     const adoptionSource = await tvSourceFiles(source, services.client, settings.tv.managedRoot);
     const sourceByIndex = new Map(adoptionSource.files.map(file => [file.index, file]));
     const content: TvContentFile[] = [];
@@ -810,10 +841,16 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
           return settled.map(result => { if (result.status === "rejected") throw result.reason; return result.value; });
         });
         content.push(...results);
+        await inspections?.afterBatch?.("adopt");
       }
     } else for (const mapping of eligible) {
       const candidate = files.find((file) => file.index === mapping.fileIndex)!;
-      const id = await durableStep(ctx, `${prefix}:file-id:${mapping.fileIndex}`, randomUUID);
+      const id = inspection.state?.fileIds[mapping.fileIndex] ??
+        await durableStep(ctx, `${prefix}:file-id:${mapping.fileIndex}`, randomUUID);
+      if (inspection.state && !inspection.state.fileIds[mapping.fileIndex]) {
+        inspection.state.fileIds[mapping.fileIndex] = id;
+        inspections!.save(inspection.state);
+      }
       const stored = await durableStep(ctx, `${prefix}:adopt:${mapping.fileIndex}`, async () => {
         active(); await assertVideoStorage(ctx.repo, roots.contentRoot);
         return adoptContentFile({ contentRoot: roots.contentRoot, sourceRoot, sourcePath: await verifiedPath(mapping.fileIndex),
@@ -828,6 +865,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       content.push({ ...stored, probe: candidate.probe, episodeIds: mapping.episodeIds });
     }
     await tvSourceFiles(source, services.client, settings.tv.managedRoot);
+    if (inspection.state) checkBinding(inspection.state);
     const facts = {
       identityVerified: true, plan, provider: releaseEvidence.provider, releaseTitle: releaseEvidence.title, selectedOfferKey: releaseEvidence.key,
       ...(snapshot.sourceReuse ? { source, attemptKey: prefix } : {}),
@@ -836,6 +874,29 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     if (!snapshot.sourceReuse) { active(); if (repo.recordVersion(acquisition.id, facts, content) !== versionId) throw new Error("Legacy TV version differs from fresh verification"); }
     return { prefix, versionId, ref };
   };
+
+  function checkBinding(state: TvInspection) {
+    active();
+    if (state.source.ref.clientId !== services.client.id) throw new Error("TV client changed");
+    assertDownloadBinding({ records: repo, client: services.client, owner: "Podible TV",
+      downloadId: state.downloadId, location: state.source.location, infoHash: state.source.ref.nativeId,
+      linked: () => repo.acquisitionDownloads(state.acquisitionId) });
+  }
+
+  if (resumeInspection) {
+    checkBinding(resumeInspection);
+    const { source, attempt, prefix, skipFileIndexes, reusable } = resumeInspection;
+    if (!completeTvSource(source, await services.client.inspect(source.ref)))
+      throw new Error("TV source no longer belongs to this acquisition");
+    active();
+    const prepared = await tvSourceFiles(source, services.client, settings.tv.managedRoot);
+    const releaseEvidence = { key: source.offerKey, title: source.title, provider: source.provider };
+    const checked = await inspect({ attempt, prefix, skipFileIndexes, reusable, prepared, releaseEvidence }, resumeInspection);
+    if (checked === "done") return "done";
+    if (checked === "retry") throw new Error("Retained TV selection requires another source");
+    const version = await claim(checked);
+    return publish(prefix, version.versionId, version.ref);
+  }
 
   return acquire({
     items: episodes.map(episode => ({ media: "tv", id: episode.id })), assertActive: active,

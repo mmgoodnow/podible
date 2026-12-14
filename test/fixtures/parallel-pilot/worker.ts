@@ -55,12 +55,14 @@ if (engine === "reflow") {
   stop = () => runtime.stop();
 } else if (engine === "sqlite") {
   const { claimJob } = await import("../../../src/worker/operation-admission");
+  const { advanceTv } = await import("../../../src/worker/tv-operation");
   const { advanceChapters } = await import("../../../src/worker/chapter-operation");
   repo.useOperationJobs();
   tick = async () => {
-    const claim = claimJob(repo, "chapter_analysis", leaseMs);
+    const claim = claimJob(repo, kind === "tv" ? "tv_acquire" : "chapter_analysis", leaseMs);
     if (!claim) return false;
-    await advanceChapters(ctx, claim, chapterDeps(run));
+    if (kind === "tv") await advanceTv(ctx, claim, services, run.checkpoint);
+    else await advanceChapters(ctx, claim, chapterDeps(run));
     return true;
   };
 } else {

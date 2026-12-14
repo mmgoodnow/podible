@@ -44,6 +44,19 @@ export async function attachDownload(ctx: Pick<WorkerContext, "execution"> & {
   return { ref, location, sourceRoot, control, shared: "ref" in receipt && receipt.shared };
 }
 
+export function assertDownloadBinding(input: {
+  records: Pick<Attachment["records"], "torrent">; client: Attachment["client"]; owner: string;
+  linked: () => TorrentRecord[]; downloadId: number; location: DownloadLocation; infoHash: string;
+}) {
+  const row = input.records.torrent(input.client.id, input.infoHash);
+  const location = row && torrentLocation(JSON.parse(row.location_json));
+  if (!row || row.id !== input.downloadId || !input.linked().some(d => d.id === input.downloadId) ||
+      row.ownership_tag !== input.owner || row.client_id !== input.client.id || row.native_id !== input.infoHash ||
+      !location || location.rootId !== input.location.rootId || location.relativePath !== input.location.relativePath)
+    throw new Error("Transfer no longer matches its saved binding");
+  return location;
+}
+
 /** A saved attachment authorizes observation only after both the acquisition
  * link and current binding agree. Never turn a passive attachment into an
  * exclusive one just because another consumer finished during downtime. */
@@ -53,13 +66,7 @@ export async function restoreDownload(input: Pick<Attachment, "records" | "clien
   const { records, client, layout, acquisitionId, assertActive, downloadId } = input;
   const binding = () => {
     assertActive();
-    const row = records.torrent(client.id, input.infoHash);
-    const location = row && torrentLocation(JSON.parse(row.location_json));
-    if (!row || row.id !== downloadId || !input.linked().some(d => d.id === downloadId) ||
-        row.ownership_tag !== layout.owner || row.client_id !== client.id || row.native_id !== input.infoHash ||
-        !location || location.rootId !== input.location.rootId || location.relativePath !== input.location.relativePath)
-      throw new Error("Transfer no longer matches its saved binding");
-    return location;
+    return assertDownloadBinding({ ...input, owner: layout.owner });
   };
   const location = binding();
   const sourceRoot = downloadDirectory(layout, location);
