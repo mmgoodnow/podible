@@ -34,13 +34,13 @@ async function waitFor<T>(
 }
 
 type Engine = "reflow" | "pilot" | "sqlite";
-async function setup(engine: Engine, plexAttempts = 3) {
+async function setup(engine: Engine, plexAttempts = 3, initialize: typeof runMigrations = runMigrations) {
   const root = await fs.realpath(
     await fs.mkdtemp(path.join(os.tmpdir(), "movie-upgrade-acceptance-")),
   );
   const db = new Database(path.join(root, "app.sqlite"));
   db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000");
-  runMigrations(db);
+  initialize(db);
   if (engine === "sqlite") finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db);
   if (engine === "sqlite") repo.useOperationJobs();
@@ -238,6 +238,83 @@ async function setup(engine: Engine, plexAttempts = 3) {
     },
   };
 }
+
+const rollbackWorker = process.env.PODIBLE_ROLLBACK_WORKER;
+if (rollbackWorker) test("restore the baseline pair and resume a pending upgrade with the baseline worker", async () => {
+  const baseline = await import(path.join(rollbackWorker, "src/db.ts"));
+  const s = await setup("reflow", 3, baseline.runMigrations);
+  const schema = (db: Database) => db.query("SELECT max(id) AS id FROM schema_migrations").get();
+  try {
+    expect(schema(s.db)).toEqual({ id: 70 });
+    await s.start(rollbackWorker);
+    const request = await s.rpc("movies.request", { tmdbId: fixtureMovie.tmdbId });
+    await s.settled(request.id);
+    const old = await s.version(request.targetId);
+    const boundary = "movie:attempt:0:publish:0";
+    await s.configure({ offers: ["better"], plexVerified: false, pauseAt: [boundary] });
+    const upgrade = await s.rpc("requests.checkUpgrade", { requestId: request.id });
+    await s.paused(boundary);
+    await s.crash();
+    const before = await s.state();
+    const link = s.repo.getJobExecution(upgrade.job!.id)!;
+    expect(s.repo.listJobCommands()).toEqual([]);
+    s.db.close();
+
+    // No worker is running. VACUUM INTO includes committed WAL frames.
+    // Migrate in isolation, then replace both files, not just the app DB.
+    const files = ["app.sqlite", "execution.sqlite"].map(name => path.join(s.root, name));
+    for (const file of files) {
+      using db = new Database(file, { create: false });
+      db.query("VACUUM INTO ?").run(file + ".backup");
+    }
+    for (const file of files) {
+      using db = new Database(file, { create: false });
+      if (file === files[0]) {
+        runMigrations(db);
+        expect(schema(db)).toEqual({ id: 71 });
+      }
+      db.exec("CREATE TABLE after_snapshot (id INTEGER)");
+      expect(db.query("PRAGMA wal_checkpoint(TRUNCATE)").get()).toMatchObject({ busy: 0 });
+      expect(db.query("PRAGMA journal_mode=DELETE").get()).toEqual({ journal_mode: "delete" });
+    }
+    // SQLite can retain an empty WAL and a shared-memory file even when
+    // checkpointed. Quarantine each old family, never mix it with a backup.
+    const quarantine = path.join(s.root, "migrated");
+    await fs.mkdir(quarantine);
+    for (const file of files) {
+      for (const suffix of ["", "-shm", "-wal", "-journal"]) {
+        const name = file + suffix;
+        if (await Bun.file(name).exists())
+          await fs.rename(name, path.join(quarantine, path.basename(name)));
+      }
+    }
+    for (const file of files) {
+      for (const suffix of ["", "-shm", "-wal", "-journal"])
+        expect(await Bun.file(file + suffix).exists()).toBe(false);
+      await fs.rename(file + ".backup", file);
+      using db = new Database(file, { create: false });
+      expect(db.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+      expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+      expect(db.query("SELECT name FROM sqlite_master WHERE name='after_snapshot'").get()).toBeNull();
+      if (file === files[0]) expect(schema(db)).toEqual({ id: 70 });
+    }
+    await s.configure({ offers: [], pauseAt: [], plexVerified: true });
+    await s.start(rollbackWorker);
+    const result = await s.settled(request.id);
+    expect(result.available).toBe(true);
+    expect(result.job?.id).toBe(upgrade.job!.id);
+    const after = await s.state();
+    expect(after.addCalls).toEqual(before.addCalls);
+    expect(after.stats.searches).toBe(before.stats.searches);
+    expect(after.stats.probes).toBe(before.stats.probes);
+    using restored = new Database(files[0]!, { readonly: true });
+    const repo = new BooksRepo(restored);
+    expect(repo.getJobExecution(upgrade.job!.id)?.run_id).toBe(link.run_id);
+    expect(repo.movies.target(request.targetId)!.active_version_id).toBeGreaterThan(old.id);
+    expect(after.verifications.at(-1)?.accepted).toBe(true);
+    expect(await fs.readFile(old.file)).toEqual(old.bytes);
+  } finally { await s.close(); }
+}, 30_000);
 
 if (!process.env.PODIBLE_PREVIOUS_WORKER) {
   for (const boundary of ["daemon-accepted", "plex-check"]) {

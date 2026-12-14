@@ -33,6 +33,22 @@ The same rehearsal copied 323,831 terminal jobs into a separate table in the dis
 
 Run `bun scripts/rehearse-backfill.ts APP_BACKUP EXECUTION_BACKUP` for the stricter check with a simulated provider outage. On these same closed snapshots the converted worker reached 66 unavailable checks at the saved deadline and parked for round 111. No external service or old job status was requested. The completed, queued and skipped counts did not change. The simulation ran without network access. It does not exercise live credentials or prove performance under concurrent load.
 
+## Baseline worker rollback
+
+Run `bun scripts/check-worker-rollback.ts` from a checkout containing revision
+`3bddd46`. This is a separate local test with synthetic files and services.
+It starts the baseline worker on schema 70, interrupts a pending upgrade at
+Plex verification, and takes standalone backups of both stopped databases.
+It applies current migrations, marks both databases, checkpoints the WAL,
+quarantines both file families (including sidecars), and restores both backups.
+Integrity, foreign keys, version and absence of the markers must agree before
+the baseline worker can restart. The run retained its identity, made no extra
+search, add or probe, and promoted the upgrade after verification.
+
+This tests the baseline source with the installed dependencies, not a rollback of
+the deployed container. No new worker performed external effects after the
+snapshot. A real rollback after external writes requires reconciliation first.
+
 ## First production observation
 
 Normal CD reached 54ab4da, schema 71. The leased collector wrote consecutive samples at 01:21:52, 01:23:03 and 01:24:04 UTC on December 14. No pending job commands, collection error or new per-minute Reflow jobs since startup. This checks the change of scheduling, not the seven-day outcome or the acquisition cutover. The disposable test databases have been removed; take a new matched backup before any switch.

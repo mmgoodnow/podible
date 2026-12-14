@@ -48,6 +48,10 @@ jobs:
         run: |
           git fetch --no-tags --depth=1 origin bbd1eaef64e3a1275664ae0ad16ab0123423195e
           bun run scripts/check-worker-upgrade.ts
+      - name: Restore a matched database pair with the Cyprus baseline worker
+        run: |
+          git fetch --no-tags --depth=1 origin 3bddd46e3060dfab16b2bcf2ef388e088bc7c47e
+          bun run scripts/check-worker-rollback.ts
 
   build:
     name: Types and Frontend Build
