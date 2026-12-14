@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import type { JobRow } from "../app-types";
 import { seerrInstance } from "../media/seerr";
 import { ensurePresentIntent } from "../media/retention-service";
-import { durableStep, workerLog, type WorkerContext } from "../worker/context";
+import { assertWorkerActive, durableStep, workerLog, type WorkerContext } from "../worker/context";
 import { providerStep } from "../worker/provider-step";
 import { queueTvSeasons } from "./acquisition";
 import { enrichAnimeEntry, type AnimeCatalogProjection } from "./anime";
@@ -52,7 +52,7 @@ export async function hydrateMissingTvArtwork(ctx: WorkerContext, supplied?: TvS
   if (!catalog.poster || !catalog.instance) return;
   const configuration = JSON.stringify([settings.tv.sonarrUrl, settings.tv.sonarrApiKey]);
   const active = () => {
-    ctx.execution?.assertActive();
+    assertWorkerActive(ctx);
     const current = ctx.getSettings();
     if (JSON.stringify([current.tv.sonarrUrl, current.tv.sonarrApiKey]) !== configuration)
       throw new Error("TV artwork connection changed during refresh");
@@ -96,7 +96,7 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
     ]);
     const expected = nativeConfiguration();
     const assertActive = () => {
-      ctx.execution?.assertActive();
+      assertWorkerActive(ctx);
       if (nativeConfiguration() !== expected) throw new Error("Native TV metadata configuration changed; start a new sync");
     };
     const result = await durableStep(ctx, "tv-native:metadata-refresh", () =>
@@ -116,7 +116,7 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
   const configuration = createHash("sha256").update(JSON.stringify([settings.tv, settings.movies.seerr, settings.movies.qualityPolicy])).digest("hex");
   const expectedConfiguration = await durableStep(ctx, "tv-seerr:configuration", () => configuration);
   const active = () => {
-    ctx.execution?.assertActive();
+    assertWorkerActive(ctx);
     const now = ctx.getSettings();
     if (createHash("sha256").update(JSON.stringify([now.tv, now.movies.seerr, now.movies.qualityPolicy])).digest("hex") !== expectedConfiguration)
       throw new Error("TV request configuration changed; start a new sync");

@@ -5,7 +5,7 @@ import type { JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
 import { releaseOfferFromResult, type ReleaseOffer } from "../media/release-offer";
 import { refreshFeedOffers } from "../media/feed-offers";
-import { durableStep, type WorkerContext } from "../worker/context";
+import { assertWorkerActive, durableStep, type WorkerContext } from "../worker/context";
 import { queueTvAcquisition, tvAcquisitionBatch } from "./acquisition";
 import type { TvEntry, TvEpisode, TvTarget } from "./types";
 import { createTvFeedMatcher, seriesIdentity } from "./feed-agent";
@@ -155,7 +155,7 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
         ({ targetId, entry, episodes, ...(promotionSeasons ? { promotionSeasons } : {}) }))),
       offers: structuredClone(projectedOffers),
     }));
-    ctx.execution?.assertActive();
+    assertWorkerActive(ctx);
     return validateMatches(matches, batch, entries.length);
   };
   // Complete and validate all semantic calls before dispatching anything; provider failure is not no-match.
@@ -183,7 +183,7 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
   for (let wave = 0; pending.length; wave++) {
     const busy: number[] = [];
     for (const targetId of pending) {
-      ctx.execution?.assertActive();
+      assertWorkerActive(ctx);
       const current = currentScope(targetId);
       if (!current) continue;
       const original = targets.find(t => t.targetId === targetId)!;
@@ -207,7 +207,7 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
       });
       if (unfinished) { busy.push(targetId); continue; }
       await durableStep(ctx, `tv-rss:dispatch:${releaseRevision}:${targetId}:${current.revision}`, () => ctx.repo.transaction(() => {
-        ctx.execution?.assertActive();
+        assertWorkerActive(ctx);
         const latest = currentScope(targetId);
         if (!latest) return;
         if (latest.revision !== current.revision) throw new Error("TV target changed while dispatching RSS candidates");
@@ -247,6 +247,7 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
       }));
     }
     if (!busy.length) break;
+    ctx.deferProvider?.(60_000);
     if (!ctx.execution) throw new Error("Waiting for an active TV acquisition requires durable execution");
     await ctx.execution.sleep(`tv-rss:wait-for-targets:${releaseRevision}:${wave}`, 60_000);
     pending = busy;

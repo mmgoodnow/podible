@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { JobRow } from "../app-types";
 import type { WorkerContext } from "../worker/context";
-import { durableStep } from "../worker/context";
+import { assertWorkerActive, durableStep } from "../worker/context";
 import {
   SeerrClient,
   seerrInstance,
@@ -37,7 +37,7 @@ export async function syncSeerrRequests(
     policy: ctx.getSettings().movies.qualityPolicy,
   }));
   const active = () => {
-    ctx.execution?.assertActive();
+    assertWorkerActive(ctx);
     if (snapshot.instance !== seerrInstance(ctx.getSettings().movies.seerr.url))
       throw new Error("Seerr connection changed; start a new sync");
   };

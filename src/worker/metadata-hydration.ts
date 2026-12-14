@@ -6,7 +6,7 @@ import {
 } from "../library/hydration";
 import type { BooksRepo } from "../repo";
 
-import { durableStep, workerLog, type WorkerContext } from "./context";
+import { assertWorkerActive, durableStep, workerLog, type WorkerContext } from "./context";
 
 export function queueStaleMetadataHydration(repo: BooksRepo): JobRow | null {
   const stale = repo.listBooksWithStaleOpenLibraryMetadata(CURRENT_OPENLIBRARY_METADATA_VERSION);
@@ -41,7 +41,7 @@ export async function processMetadataHydrationJob(ctx: WorkerContext, job: JobRo
       }
     } catch (error) {
       if (isExecutionInterruption(error)) throw error;
-      ctx.execution?.assertActive();
+      assertWorkerActive(ctx);
       fatalStepError ??= error;
       failed.push(row.id);
       workerLog(ctx, `[metadata-hydration] book=${row.id} error=${String(error)}`);

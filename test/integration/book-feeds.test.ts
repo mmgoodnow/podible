@@ -5,7 +5,8 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
-import { runMigrations } from "../../src/db";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import type { MediaType } from "../../src/app-types";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
@@ -57,10 +58,12 @@ function release(
     raw: {},
   };
 }
-function setup() {
+function setup(native = false) {
   const db = new Database(":memory:");
   runMigrations(db);
+  if (native) finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db);
+  if (native) repo.useOperationJobs();
   repo.ensureSettings();
   const ctx: BookFeedContext & IndexerFeedContext = {
     repo,
@@ -372,6 +375,33 @@ test("same-revision receipts deduplicate a new matching job, while a new prefere
   } finally {
     f.close();
   }
+});
+
+test("SQLite feed dispatch preserves a paid decision while another acquisition is busy", async () => {
+  const f = setup(true);
+  try {
+    const book = f.book();
+    const releaseIds = f.ingest([release("one")]);
+    const busy = f.repo.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id, media: ["audio"] } });
+    f.db.query("UPDATE operations SET due_ms=? WHERE id=?").run(Date.now() + 60_000, f.repo.getJobExecution(busy.id)!.run_id);
+    const feed = f.repo.createJob({ type: "book_feed_match", payload: { releaseIds, shareIdentity: 1 } });
+    const id = f.repo.getJobExecution(feed.id)!.run_id;
+    const matcher = f.ctx.bookFeedMatcher!;
+    let calls = 0;
+    const step = () => operationDispatcher({ ...f.ctx, repo: new BooksRepo(f.db),
+      bookFeedMatcher: async input => { calls++; return matcher(input); } })();
+    expect(await step()).toBe(true);
+    expect(f.repo.operations.get(id)).toMatchObject({ status: "waiting", failures: 0 });
+    expect(f.repo.listJobsByType("torrent_reuse_feed")).toHaveLength(1);
+    f.repo.markJobCancelled(busy.id);
+    f.repo.operations.wake(id);
+    expect(await step()).toBe(true);
+    expect(f.repo.getJobStatus(feed.id)).toBe("succeeded");
+    expect(calls).toBe(1);
+    expect(f.repo.listJobsByType("acquire")).toHaveLength(2);
+    expect(f.repo.listJobsByType("torrent_reuse_feed")).toHaveLength(1);
+    expect(f.repo.listJobCommands()).toEqual([]);
+  } finally { f.close(); }
 });
 
 test("busy book acquisition waits durably and then dispatches, rather than losing feed offers", async () => {

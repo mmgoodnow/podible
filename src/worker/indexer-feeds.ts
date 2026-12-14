@@ -11,7 +11,7 @@ import type { DiscoveredIndexer } from "../media/prowlarr";
 import { IndexerError, indexerFailure, type IndexerFailure } from "../media/indexer-errors";
 import { boundedFeedBoundary, feedIdentity, feedReleaseKey } from "../media/release-inbox";
 import { enqueueReleaseMatches } from "../media/enqueue-release-matches";
-import { durableStep, type WorkerContext } from "./context";
+import { assertWorkerActive, durableStep, type WorkerContext } from "./context";
 import type { FeedGapDiagnostics } from "../media/feed-gap";
 
 export const INDEXER_FEED_INTERVAL_MS = 15 * 60_000;
@@ -45,7 +45,7 @@ export async function syncIndexerFeeds(
     settingsKey,
   );
   const active = () => {
-    ctx.execution?.assertActive();
+    assertWorkerActive(ctx);
     if (settingsKey() !== configuration)
       throw new Error("Indexer configuration changed; start a new feed sync");
   };

@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 
 import type { BookRow, JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
-import { durableStep, type WorkerContext } from "../worker/context";
+import { assertWorkerActive, durableStep, type WorkerContext } from "../worker/context";
 import { htmlToPlainText } from "../utils/strings";
 
 import { coverDirectoryForBook } from "./covers";
@@ -93,7 +93,7 @@ export async function generateCoverForBook(
   const writeArtifact = async (target: string, bytes: Uint8Array) => {
     const temporary = `${target}.tmp`;
     await writeFile(temporary, bytes);
-    options?.ctx.execution?.assertActive();
+    assertWorkerActive(options?.ctx);
     await rename(temporary, target);
     return target;
   };
@@ -106,7 +106,7 @@ export async function generateCoverForBook(
     }
   };
   await run("cover-generate", async () => {
-    options?.ctx.execution?.assertActive();
+    assertWorkerActive(options?.ctx);
     if (!(await hasArtifact(rawPath))) {
       const bytes = await (options?.deps?.generateImage ?? generateImage)(book, apiKey, repo);
       await writeArtifact(rawPath, bytes);
@@ -123,19 +123,19 @@ export async function generateCoverForBook(
   const publicationDirectory = path.join(coverDir, ".generated-covers", identity);
   const coverPath = path.join(publicationDirectory, GENERATED_COVER_FILENAME);
   return run("cover-publish", async () => {
-    options?.ctx.execution?.assertActive();
+    assertWorkerActive(options?.ctx);
     const current = repo.getBookRow(bookId);
     if (!current) throw new Error(`Book ${bookId} no longer exists`);
     if (current.cover_path) return current.cover_path;
     const bytes = await readFile(markedPath);
     // Publication never overwrites an image another execution has already selected.
-    options?.ctx.execution?.assertActive();
+    assertWorkerActive(options?.ctx);
     const latest = repo.getBookRow(bookId);
     if (latest?.cover_path) return latest.cover_path;
     await mkdir(publicationDirectory, { recursive: true });
     await writeArtifact(coverPath, bytes);
     repo.transaction(() => {
-      options?.ctx.execution?.assertActive();
+      assertWorkerActive(options?.ctx);
       if (!repo.getBookRow(bookId)?.cover_path) repo.updateBookMetadata(bookId, { coverPath });
     });
     return repo.getBookRow(bookId)?.cover_path ?? coverPath;
@@ -291,7 +291,7 @@ export function queueMissingCoverGeneration(repo: BooksRepo, bookId: number): Jo
 }
 
 export async function processCoverGenerationJob(ctx: WorkerContext, job: JobRow, deps?: CoverGenerationDeps): Promise<"done"> {
-  ctx.execution?.assertActive();
+  assertWorkerActive(ctx);
   if (!job.book_id) {
     return "done";
   }

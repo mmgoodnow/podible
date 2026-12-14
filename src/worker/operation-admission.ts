@@ -21,6 +21,7 @@ export function claimJob(repo: BooksRepo, kind: OperationJob, leaseMs = 90_000) 
       const job = repo.getJob(id);
       if (!job || job.type !== kind || repo.hasJobCommand(id)) return false;
       const keys = resources(repo, job);
+      if (keys.includes("*") && busy.length) return false;
       if (!keys.length && jobPolicy[kind].resource !== "none") return false;
       return !jobAdmissionBlocked(repo, job) && !lockSetsConflict(locks, keys);
     };

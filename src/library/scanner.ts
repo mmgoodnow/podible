@@ -1,3 +1,4 @@
+import { assertWorkerActive } from "../worker/context";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
@@ -97,7 +98,7 @@ export async function scanLibraryRoot(repo: BooksRepo, libraryRoot: string, ctx?
         continue;
       }
       const discovered = await run(`${sourcePrefix}:book`, () => repo.transaction(() => {
-        ctx?.execution?.assertActive();
+        assertWorkerActive(ctx);
         const existing = repo.findBookByTitleAuthor(title, author);
         return { id: (existing ?? repo.createBook({ title, author })).id, created: !existing };
       }));
@@ -112,7 +113,7 @@ export async function scanLibraryRoot(repo: BooksRepo, libraryRoot: string, ctx?
       const hasCover = files.find((file) => [".jpg", ".jpeg", ".png"].includes(file.ext));
       if (hasCover) {
         await run(`${sourcePrefix}:cover`, () => {
-          ctx?.execution?.assertActive();
+          assertWorkerActive(ctx);
           repo.updateBookMetadata(discovered.id, { coverPath: hasCover.path });
         });
       }
@@ -128,7 +129,7 @@ export async function scanLibraryRoot(repo: BooksRepo, libraryRoot: string, ctx?
         ]));
       });
       assetsCreated += await run(`${sourcePrefix}:audio`, () => repo.transaction(() => {
-        ctx?.execution?.assertActive();
+        assertWorkerActive(ctx);
         const m4 = files.filter((file) => [".m4b", ".m4a", ".mp4"].includes(file.ext));
         if (m4.length > 0) {
           const chosen = [...m4].sort((a, b) => b.size - a.size)[0];
@@ -208,13 +209,13 @@ export async function scanLibraryRoot(repo: BooksRepo, libraryRoot: string, ctx?
         await run(`${sourcePrefix}:word-count`, async () => {
           const wordCount = await computeEpubWordCount(epub.path).catch(() => null);
           if (wordCount !== null) {
-            ctx?.execution?.assertActive();
+            assertWorkerActive(ctx);
             repo.updateBookMetadata(discovered.id, { wordCount });
           }
         });
       }
       assetsCreated += await run(`${sourcePrefix}:ebook`, () => repo.transaction(() => {
-        ctx?.execution?.assertActive();
+        assertWorkerActive(ctx);
         if (ebook && !repo.hasAssetFilePath(ebook.path)) {
           const manifestation = repo.addManifestation({
             bookId: discovered.id,
@@ -244,12 +245,12 @@ export async function scanLibraryRoot(repo: BooksRepo, libraryRoot: string, ctx?
         }
         return 0;
       }));
-      const storage = await reconcileBookStorage(repo, libraryRoot, () => ctx?.execution?.assertActive(), book.id);
+      const storage = await reconcileBookStorage(repo, libraryRoot, () => assertWorkerActive(ctx), book.id);
       if (storage.failures.length) throw new Error(`Book storage adoption failed: ${JSON.stringify(storage.failures)}`);
     }
   }
 
-  const storage = await reconcileBookStorage(repo, libraryRoot, () => ctx?.execution?.assertActive());
+  const storage = await reconcileBookStorage(repo, libraryRoot, () => assertWorkerActive(ctx));
   if (storage.failures.length) throw new Error(`Book storage adoption failed: ${JSON.stringify(storage.failures)}`);
   return { booksCreated, assetsCreated };
 }

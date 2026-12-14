@@ -3,19 +3,19 @@ import { scanLibraryRoot } from "../library/scanner";
 import { reconcileBookStorage } from "../library/book-publication";
 import { reconcileBookView } from "../library/book-storage";
 import type { JobRow } from "../app-types";
-import { durableStep, type WorkerContext } from "./context";
+import { assertWorkerActive, durableStep, type WorkerContext } from "./context";
 
 export async function processReconcileJob(ctx: WorkerContext, job: JobRow): Promise<"done"> {
   if (JSON.parse(job.payload_json ?? "null")?.bookViewOnly === true) {
-    await durableStep(ctx, "reconcile-book-view", () => reconcileBookView(ctx.repo, ctx.getSettings().libraryRoot, () => ctx.execution?.assertActive()));
+    await durableStep(ctx, "reconcile-book-view", () => reconcileBookView(ctx.repo, ctx.getSettings().libraryRoot, () => assertWorkerActive(ctx)));
     return "done";
   }
-  const storage = await reconcileBookStorage(ctx.repo, ctx.getSettings().libraryRoot, () => ctx.execution?.assertActive());
+  const storage = await reconcileBookStorage(ctx.repo, ctx.getSettings().libraryRoot, () => assertWorkerActive(ctx));
   if (storage.failures.length) throw new Error(`Book storage adoption failed: ${JSON.stringify(storage.failures)}`);
   const releases = await durableStep(ctx, "reconcile-targets", () => ctx.repo.findReleasesDownloadedWithoutAssets());
   for (const release of releases) {
     await durableStep(ctx, `reconcile-import:${release.id}`, () => ctx.repo.transaction(() => {
-      ctx.execution?.assertActive();
+      assertWorkerActive(ctx);
       if (!ctx.repo.findReleasesDownloadedWithoutAssets().some((current) => current.id === release.id)) return;
       const existingImportJobs = ctx.repo
         .listJobsByType("import")
@@ -41,7 +41,7 @@ export async function processFullLibraryRefreshJob(ctx: WorkerContext, job: JobR
   const books = await durableStep(ctx, "refresh-cover-targets", () => ctx.repo.listAllBooks().map((book) => book.id));
   for (const bookId of books) {
     await durableStep(ctx, `refresh-cover:${bookId}`, () => ctx.repo.transaction(() => {
-      ctx.execution?.assertActive();
+      assertWorkerActive(ctx);
       queueMissingCoverGeneration(ctx.repo, bookId);
     }));
   }

@@ -2,7 +2,7 @@ import type { AppSettings, JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import { observedFiles } from "../media/observed-files";
-import { durableStep, type WorkerContext } from "../worker/context";
+import { assertWorkerActive, durableStep, type WorkerContext } from "../worker/context";
 import { factsFromVideoProbe, videoProbeSchema, probeVideo } from "@podible/video/probe";
 import { evaluateVideoQuality } from "@podible/video/quality";
 import { createTvDecider, validateTvImportPlan, type TvDecider } from "./agents";
@@ -96,7 +96,7 @@ export async function syncTvShadow(ctx: Context, services = ctx.tvShadowServices
   const catalogs = new Map<string, { snapshot: string; entry: TvEntry }>();
   let created = 0;
   for (const raw of observations) {
-    ctx.execution?.assertActive();
+    assertWorkerActive(ctx);
     if (created >= settings.tv.maxCasesPerSync) break;
     const parsed = tvShadowObservationSchema.safeParse(raw);
     if (!parsed.success) throw new Error("TV observation has malformed episode metadata");
@@ -140,7 +140,7 @@ export async function evaluateTvShadow(ctx: Context, job: JobRow, services = ctx
   if (!await unchanged(input, settings)) result.reason = changedReason;
   else if (input.files.length) {
     for (const [index, file] of input.files.entries()) {
-      ctx.execution?.assertActive();
+      assertWorkerActive(ctx);
       if (!await unchanged(input, settings)) { result.reason = changedReason; break; }
       try {
         const raw = await durableStep(ctx, `tv-shadow:probe:${index}`, () => services.probe(file.path));
@@ -151,7 +151,7 @@ export async function evaluateTvShadow(ctx: Context, job: JobRow, services = ctx
           throw new Error("Missing playable stream or duration evidence");
         result.probes.push({ index, name: file.name, probe });
       } catch {
-        ctx.execution?.assertActive();
+        assertWorkerActive(ctx);
         result.probeErrors.push({ name: file.name, message: "Candidate probe is unavailable, incomplete or timed out" });
       }
     }
@@ -166,7 +166,7 @@ export async function evaluateTvShadow(ctx: Context, job: JobRow, services = ctx
           offer: { key: "tv-shadow-candidate", title: input.observation.releaseTitle, provider: "Read-only TV evidence" }, files: candidates,
         })), candidates, episodes, input.entry);
       } catch {
-        ctx.execution?.assertActive();
+        assertWorkerActive(ctx);
         throw new Error("TV audit inspection failed or returned an invalid episode mapping; no decision was recorded");
       }
       result.reason = plan.reason;
@@ -187,7 +187,7 @@ export async function evaluateTvShadow(ctx: Context, job: JobRow, services = ctx
   }
   // A resumed checkpoint never authorizes a decision about changed source bytes.
   if (!await unchanged(input, settings)) { result.decision = "unobservable"; result.reason = changedReason; }
-  ctx.execution?.assertActive();
+  assertWorkerActive(ctx);
   ctx.repo.tvShadow.finish(caseId!, job.id, tvShadowResultSchema.parse(redactTvShadow(result, settings)));
   return "done" as const;
 }

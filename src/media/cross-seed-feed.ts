@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { feedBatch, feedEvidence, identityReceipt, matchUnidentified, type IdentityReceipt } from "./feed-identity";
 import { matchWithRetry } from "../worker/feed-matching";
 import type { JobRow } from "../app-types";
-import { durableStep, type WorkerContext } from "../worker/context";
+import { assertWorkerActive, durableStep, type WorkerContext } from "../worker/context";
 import { createMovieFeedMatcher, filmIdentity } from "../movies/agents";
 import { createTvFeedMatcher, seriesIdentity } from "../tv/feed-agent";
 import { releaseOfferFromResult } from "./release-offer";
@@ -67,7 +67,7 @@ export async function discoverCrossSeeds(ctx: WorkerContext, job: JobRow): Promi
         // Queue every match durably; the shared execution lane bounds transfers.
         const scope = { media, targetId: match.targetId };
         await durableStep(ctx, `reuse-feed:queue:${scope.targetId}:${entries[index]!.id}`, () => {
-          ctx.execution?.assertActive();
+          assertWorkerActive(ctx);
           if (!eligible(scope)) return;
           queueCrossSeed(ctx.repo, { operationId: operationId(`${media}:${scope.targetId}:${entries[index]!.id}:v1`),
             scope, releaseId: entries[index]!.id }, feedOrigin(entries[index]!.feed_id));
@@ -98,7 +98,7 @@ async function discoverBookCrossSeeds(ctx: WorkerContext, entries: { id: number;
         throw new Error("Book reuse matcher returned an unknown scope/release");
       for (const index of new Set(match.releaseIndexes)) {
         await durableStep(ctx, `reuse-feed:queue:${match.bookId}:${entries[index]!.id}`, () => {
-          ctx.execution?.assertActive();
+          assertWorkerActive(ctx);
           if (!eligible(match.bookId)) return;
           queueCrossSeed(ctx.repo, { operationId: operationId(`${media}:${match.bookId}:${entries[index]!.id}:v1`),
             scope: { media, targetId: match.bookId }, releaseId: entries[index]!.id }, feedOrigin(entries[index]!.feed_id));

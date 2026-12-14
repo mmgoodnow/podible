@@ -32,6 +32,7 @@ export type WorkerContext = {
   indexerFeedGateway?: Pick<import("../media/indexer-gateway").IndexerGateway, "page">;
   /** In-process resource lanes; sibling steps share execution ownership. */
   activeLocks?: Set<string>;
+  feedDecisions?: import("./feed-matching").FeedDecisions;
   assertOperationActive?: () => void;
   deferProvider?: (delayMs: number) => never;
   transferWait?: import("./media-completion").TransferWait;
@@ -45,6 +46,11 @@ export type WorkerContext = {
     assertActive(): void;
   };
 };
+
+export function assertWorkerActive(ctx?: Pick<WorkerContext, "execution" | "assertOperationActive">) {
+  ctx?.execution?.assertActive();
+  ctx?.assertOperationActive?.();
+}
 
 export function durableStep<T>(ctx: Pick<WorkerContext, "execution">, name: string, handler: () => T | Promise<T>): Promise<T> {
   return ctx.execution ? ctx.execution.run(name, handler) : Promise.resolve().then(handler);

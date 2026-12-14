@@ -12,7 +12,7 @@ import {
   type BookFeedTarget,
 } from "../library/feed-matcher";
 import type { TorznabResult } from "../library/torznab";
-import { durableStep, type WorkerContext } from "./context";
+import { assertWorkerActive, durableStep, type WorkerContext } from "./context";
 import { bookDemand } from "./book-demand";
 
 export type BookFeedContext = WorkerContext & {
@@ -150,7 +150,7 @@ export async function matchBookFeed(
   for (let wave = 0; pending.length; wave++) {
     const busy: typeof pending = [];
     for (const target of pending) {
-      ctx.execution?.assertActive();
+      assertWorkerActive(ctx);
       const revision = bookFeedRevision(ctx, target.bookId, target.media);
       if (revision === null) continue;
       const matching = matches.filter(
@@ -184,7 +184,7 @@ export async function matchBookFeed(
         "book-rss:dispatch:" + key(target.bookId, target.media),
         () =>
           ctx.repo.transaction(() => {
-            ctx.execution?.assertActive();
+            assertWorkerActive(ctx);
             if (bookFeedRevision(ctx, target.bookId, target.media) !== revision)
               throw new Error(
                 "Book state or edition preferences changed while dispatching RSS candidates",
@@ -255,6 +255,7 @@ export async function matchBookFeed(
       );
     }
     if (!busy.length) break;
+    ctx.deferProvider?.(60_000);
     if (!ctx.execution)
       throw new Error(
         "Waiting for an active book acquisition requires durable execution",

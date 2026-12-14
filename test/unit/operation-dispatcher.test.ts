@@ -32,6 +32,18 @@ test.each(["foreign", "owner", "command", "orphan", "generation", "input"])(
     expect(repo.operations.get(id)?.status).toBe("ready");
   });
 
+test("maintenance waits for jobs without named resources too", () => {
+  using db = new Database(":memory:");
+  const { repo } = setup(db);
+  repo.useOperationJobs();
+  const job = repo.createJob({ type: "metadata_hydration" });
+  expect(claimJob(repo, "metadata_hydration")).not.toBeNull();
+  repo.createJob({ type: "tv_reconcile" });
+  expect(claimJob(repo, "tv_reconcile")).toBeNull();
+  repo.markJobCancelled(job.id);
+  expect(claimJob(repo, "tv_reconcile")).not.toBeNull();
+});
+
 test("dispatch honors exclusive view repairs, rejects unsupported jobs and stops on shutdown", async () => {
   using db = new Database(":memory:");
   const { ctx, repo } = setup(db);

@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { feedBatch } from "../media/feed-identity";
 import { matchFeedItems } from "../worker/feed-matching";
 import type { JobRow } from "../app-types";
-import { durableStep, type WorkerContext } from "../worker/context";
+import { assertWorkerActive, durableStep, type WorkerContext } from "../worker/context";
 import { createMovieFeedMatcher, filmIdentity } from "./agents";
 import { releaseOfferFromResult } from "../media/offers";
 import { queueMovieAcquisition } from "./service";
@@ -55,7 +55,7 @@ export async function matchMovieFeed(
   for (let wave = 0; pending.length; wave++) {
     const busy: number[] = [];
     for (const targetId of pending) {
-      ctx.execution?.assertActive();
+      assertWorkerActive(ctx);
       const target = ctx.repo.movies.target(targetId);
       const nuke = ctx.repo.releaseHealth.currentMovieNuke(targetId);
       if (!target || !demand(target)) continue;
@@ -96,7 +96,7 @@ export async function matchMovieFeed(
       if (!unseen.length) continue;
       await durableStep(ctx, "rss:dispatch:" + targetId, () =>
         ctx.repo.transaction(() => {
-          ctx.execution?.assertActive();
+          assertWorkerActive(ctx);
           const current = ctx.repo.movies.target(targetId);
           const currentNuke = ctx.repo.releaseHealth.currentMovieNuke(targetId);
           if (!current) return;
@@ -139,6 +139,7 @@ export async function matchMovieFeed(
       );
     }
     if (!busy.length) break;
+    ctx.deferProvider?.(60_000);
     if (!ctx.execution)
       throw new Error(
         "Waiting for an active movie acquisition requires durable execution",
