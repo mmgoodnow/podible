@@ -22,7 +22,7 @@ import type { TorrentClient } from "./torrent-client";
 import { withTorrentRegistration } from "./torrent-use";
 import { registerTransfer } from "./transfer-manager";
 import { crossSeedCommandSchema, crossSeedCommandHash, crossSeedStateKey, isBookCrossSeedScope, optimisticRegistrationFits,
-  type CrossSeedCommand, type CrossSeedReceipt, type CrossSeedScope, type CrossSeedOutcome, type CrossSeedOrigin } from "./cross-seed-state";
+  type OptimisticRegistration, type CrossSeedCommand, type CrossSeedReceipt, type CrossSeedScope, type CrossSeedOutcome, type CrossSeedOrigin } from "./cross-seed-state";
 import { planContentReuse, reuseDigest, type ReuseCandidateManifest, type ReusePlan, type ReuseSourceFile } from "./reuse-plan";
 import { captureReuseFile, captureReuseRoot, materializeReuseLayout, prepareReuseLayoutRoot, publishedReuseLayoutCapabilities } from "./reuse-layout";
 import { selectedCopies, selectedCopyOffer, selectedCopyId } from "./selected-copies";
@@ -187,16 +187,40 @@ export async function crossSeedPlan(repo: BooksRepo, settings: AppSettings, comm
     minReuseRatio: command.policy.minimumReuseRatio, maxExtraDownloadBytes: command.policy.maximumExtraBytes } }));
 }
 
+const continuation = z.object({
+  v: z.literal(1), config: z.string(), offer: z.string(), client: z.string(),
+  layout: z.string().nullable(), poll: z.number().int().nonnegative(),
+}).strict();
+type Cursor = z.infer<typeof continuation>;
+type Result = "done" | { to: "waiting"; stage: string; deadline: number; state: Cursor };
+
 export async function processCrossSeed(ctx: WorkerContext, job: JobRow,
   adapters: CrossSeedAdapters = ctx.crossSeedAdapters ?? {}): Promise<"done"> {
   if (!ctx.execution) throw new Error("Torrent reuse requires durable execution");
+  const result = await runSeed(ctx, job, adapters);
+  if (result !== "done") throw new Error("Unexpected application continuation");
+  return result;
+}
+
+export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, state: string | null) {
+  if (ctx.execution || !ctx.assertOperationActive) throw new Error("Missing application ownership");
+  const cursor = state === null ? undefined : continuation.parse(JSON.parse(state));
+  if (stage !== (!cursor ? "plan" : !cursor.layout ? "cooldown" : cursor.poll ? "observe-seed" : "register"))
+    throw new Error("Invalid seed continuation");
+  return runSeed(ctx, job, ctx.crossSeedAdapters ?? {}, cursor);
+}
+
+async function runSeed(ctx: WorkerContext, job: JobRow, adapters: CrossSeedAdapters, resume?: Cursor): Promise<Result> {
   const { operationId } = z.object({ operationId: z.string().uuid() }).strict().parse(JSON.parse(job.payload_json ?? "{}"));
   const receipt = ctx.repo.crossSeed.receipt(operationId);
   if (!receipt || receipt.jobId !== job.id) throw new Error("Unknown reuse execution");
   if (receipt.outcome) return "done";
   const { command } = receipt, settings = ctx.getSettings();
   const expected = await durableStep(ctx, "reuse:configuration", () => configuration(settings, command.scope));
-  const active = () => { ctx.execution!.assertActive(); assertCrossSeedDemand(ctx.repo, command.scope);
+  const active = () => {
+    if (ctx.execution) ctx.execution.assertActive();
+    else ctx.assertOperationActive!();
+    assertCrossSeedDemand(ctx.repo, command.scope);
     if (configuration(ctx.getSettings(), command.scope) !== expected) throw new Error("Reuse configuration changed"); };
   const finish = async (outcome: Omit<CrossSeedOutcome, "at">, sourceIds: string[] = []) => {
     await durableStep(ctx, "reuse:outcome", () => {
@@ -208,6 +232,22 @@ export async function processCrossSeed(ctx: WorkerContext, job: JobRow,
   const services = command.scope.media === "movie" ? ctx.movieServices : command.scope.media === "tv" ? ctx.tvServices : undefined;
   const offer = crossSeedOffer(ctx.repo, command);
   const client = adapters.client?.(command.scope) ?? services?.client ?? await configuredClient(settings, command.scope);
+  const native: Cursor | undefined = ctx.execution ? undefined : {
+    v: 1, config: expected, client: client.id, offer: reuseDigest([offer.key, receipt.commandHash]), layout: null, poll: 0,
+  };
+  if (resume && (native?.config !== resume.config || native.client !== resume.client || native.offer !== resume.offer))
+    throw new Error("Seed configuration or offer changed");
+  const signatureOf = ({ ref, location, planId }: Pick<OptimisticRegistration, "ref" | "location" | "planId">) =>
+    reuseDigest([ref.clientId, ref.nativeId, location.rootId, location.relativePath, planId]);
+  const registered = native && ctx.repo.crossSeed.optimisticRegistration(operationId);
+  if (registered) {
+    if (registered.status !== "monitoring" || resume?.layout !== signatureOf(registered))
+      throw new Error("Seed registration no longer matches its intent");
+    const validate = () => validateSeedLayout(ctx, registered);
+    await validate();
+    return observe(registered, validate);
+  }
+  if (resume?.poll) throw new Error("Missing seed registration");
   const advertisedHash = /^[a-f0-9]{40}$/i.test(offer.infoHash ?? "") ? offer.infoHash!.toLowerCase() : null;
   const prefetchedSkip = ctx.repo.releaseHealth.isOfferBlocked(offer) ? "Candidate is a confirmed nuked release" :
     advertisedHash && ctx.repo.crossSeed.owns(command.scope, client.id, advertisedHash) ? "Target already owns this torrent identity" :
@@ -241,9 +281,13 @@ export async function processCrossSeed(ctx: WorkerContext, job: JobRow,
   let encoded: string;
   if (typeof first === "string") encoded = first;
   else {
-    await ctx.execution.sleep("reuse:metainfo:cooldown", first.delay);
+    if (native) {
+      if (resume) throw new MetainfoHttpError(429, first.delay);
+      return { to: "waiting", deadline: Date.now() + first.delay, stage: "cooldown", state: native };
+    }
+    await ctx.execution!.sleep("reuse:metainfo:cooldown", first.delay);
     active();
-    encoded = await ctx.execution.run("reuse:metainfo:retry", fetchMetadata, { retry: false });
+    encoded = await ctx.execution!.run("reuse:metainfo:retry", fetchMetadata, { retry: false });
   }
   const bytes = Buffer.from(encoded, "base64"), metadata = inspectMetainfo(bytes);
   active();
@@ -304,12 +348,27 @@ export async function processCrossSeed(ctx: WorkerContext, job: JobRow,
     }
     const wait = Math.ceil(latestMtime / 1000) * 1000 + 1000 - Date.now();
     if (wait > 60_000) return finish({ kind: "unsupported", reason: "Source modification time is in the future; refused a bulk client check" });
-    if (wait > 0) await ctx.execution.sleep("reuse:optimistic:older-files", wait);
+    if (native) {
+      const layout = signatureOf({ ref: identity, location, planId: plan.id });
+      if (resume?.layout && resume.layout !== layout) throw new Error("Seed identity or layout changed before registration");
+      if (!resume?.layout || wait > 0) {
+        // Commit the exact intent before calling the client. A lost acknowledgement
+        // can then use the same idempotent, seed-only add, never a replacement.
+        return { to: "waiting", stage: "register", deadline: Date.now() + Math.max(0, wait), state: { ...native, layout } };
+      }
+    }
+    if (wait > 0) await ctx.execution!.sleep("reuse:optimistic:older-files", wait);
     const ref = await durableStep(ctx, "reuse:optimistic:add", () => withTorrentRegistration(ctx.repo, { clientId: client.id, infoHash: metadata.infoHash }, async () => {
       active();
       if (ctx.repo.crossSeed.isIncompatible(metadata.infoHash, plan.id) || sourceBlocked()) throw new Error("Optimistic reuse source is no longer eligible");
       const owner = ctx.repo.crossSeed.registrationOwner(identity);
       if (ctx.repo.reuseTorrent(identity) && owner !== operationId) return { skipped: true as const };
+      if (native && owner === operationId && ctx.repo.reuseTorrent(identity)) {
+        const observed = await client.inspect(identity);
+        if (!matchesTorrent(observed, identity, location) || !observed.seedOnly || observed.sizeBytes !== metadata.size)
+          throw new Error("Reserved seed lost its layout or download protection");
+        return identity;
+      }
       const result = await registerTransfer(client, {
         mode: "seed-only", infoHash: metadata.infoHash,
         metainfo: ctx.repo.trackerAnnounces.currentMetainfo(crossSeedOffer(ctx.repo, command).provider, bytes),
@@ -319,9 +378,20 @@ export async function processCrossSeed(ctx: WorkerContext, job: JobRow,
       return result;
     }));
     if ("skipped" in ref) return finish({ kind: "skipped", reason: "Torrent identity already belongs to another registered operation", infoHash: metadata.infoHash });
-    const torrent = ctx.repo.reuseTorrent(ref)!;
     ctx.repo.crossSeed.recordOptimistic(operationId, { planId: plan.id, ref, location, plan });
-    const registration = ctx.repo.crossSeed.optimisticRegistration(operationId)!;
+    return observe(ctx.repo.crossSeed.optimisticRegistration(operationId)!, materializeOptimistic);
+
+  }
+  return finish({ kind: "unsupported", reason: "Client does not support optimistic seed-only admission; no bulk hash scan was requested" });
+
+  async function observe(registration: OptimisticRegistration, materializeOptimistic: () => Promise<unknown>): Promise<Result> {
+    const { ref, location, plan } = registration, signature = signatureOf(registration);
+    const metadata = { infoHash: ref.nativeId, size: plan.summary.totalBytes };
+    const torrent = ctx.repo.reuseTorrent(ref);
+    if (!torrent || torrent.id !== registration.torrentId || plan.id !== registration.planId ||
+        ref.clientId !== client.id || plan.candidate.identity.v1 !== ref.nativeId)
+      throw new Error("Seed registration changed");
+    const sourceBlocked = () => plan.files.some(file => file.source && ctx.repo.releaseHealth.isContentFileBlocked(file.source.id));
     const controls = seedControls(client, ctx.repo.crossSeed, registration, active);
     const check = async (requireSeedOnly = true) => {
       active();
@@ -334,7 +404,7 @@ export async function processCrossSeed(ctx: WorkerContext, job: JobRow,
       return observation;
     };
     try {
-      for (let poll = 0; poll < (adapters.maxPolls ?? 1200); poll++) {
+      for (let poll = resume?.poll ?? 0; poll < (adapters.maxPolls ?? 1200); poll++) {
         const observed = await check();
         if (observed.integrityError === "piece-mismatch") {
           await durableStep(ctx, "reuse:optimistic:incompatible", () => withTorrentRegistration(ctx.repo, { clientId: ref.clientId, infoHash: ref.nativeId }, async () => {
@@ -361,7 +431,9 @@ export async function processCrossSeed(ctx: WorkerContext, job: JobRow,
           return finish({ kind: "stalled", reason: "Local engine error while admitting optimistic seed; registration paused",
             infoHash: metadata.infoHash, torrentId: torrent.id, planId: plan.id, verification: "assumed" });
         }
-        await ctx.execution.sleep(`reuse:optimistic:wait:${poll}`, adapters.pollMs ?? 500);
+        if (native) return { to: "waiting", stage: "observe-seed", deadline: Date.now() + (adapters.pollMs ?? 500),
+          state: { ...native, layout: signature, poll: poll + 1 } };
+        await ctx.execution!.sleep(`reuse:optimistic:wait:${poll}`, adapters.pollMs ?? 500);
       }
       await controls.pause(await check());
       return finish({ kind: "stalled", reason: "Client did not admit the optimistic seed within its bounded window",
@@ -371,6 +443,5 @@ export async function processCrossSeed(ctx: WorkerContext, job: JobRow,
       throw error;
     }
   }
-  return finish({ kind: "unsupported", reason: "Client does not support optimistic seed-only admission; no bulk hash scan was requested" });
 }
 

@@ -5,7 +5,8 @@ import path from "node:path";
 import os from "node:os";
 import bencode from "bencode";
 import { createHash, randomUUID } from "node:crypto";
-import { runMigrations } from "../../src/db";
+import { runMigrations, finalizeJobJournalMigration } from "../../src/db";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { MetainfoHttpError } from "../../src/media/offers";
@@ -26,10 +27,12 @@ import type { WorkerContext } from "../../src/worker/context";
 import { materializeReuseLayout } from "../../src/media/reuse-layout";
 import { publishTvVersion, tvRoots, tvViewEntries } from "../../src/tv/publication";
 
-async function fixture(original = "abcdefgh", desired = "abcdefgh", sidecar = "") {
+async function fixture(original = "abcdefgh", desired = "abcdefgh", sidecar = "", native = false) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "podible-cross-seed-")));
   const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
+  if (native) finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
+  if (native) repo.useOperationJobs();
   settings.movies.managedRoot = root; repo.updateSettings(settings);
   const user = repo.upsertUser({ provider: "local", providerUserId: "reuse", username: "reuse", isAdmin: true });
   const request = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
@@ -41,6 +44,7 @@ async function fixture(original = "abcdefgh", desired = "abcdefgh", sidecar = ""
   const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id: fileId, relativePath, sizeBytes: original.length, probe: {} }]);
   repo.movies.selectVersion(request.targetId, version, repo.movies.target(request.targetId)!.revision);
   repo.movies.finishAcquisition(acquisition.id);
+  if (native) repo.markJobCancelled(acquisition.job_id!);
   const files = [{ path: "Pack/renamed.mkv", bytes: Buffer.from(desired) }, ...(sidecar ? [{ path: "Pack/tracker.nfo", bytes: Buffer.from(sidecar) }] : [])];
   const data = Buffer.concat(files.map(file => file.bytes)), pieces: Buffer[] = [];
   for (let i = 0; i < data.length; i += 4) pieces.push(createHash("sha1").update(data.subarray(i, i + 4)).digest());
@@ -92,6 +96,67 @@ async function execute(f: Awaited<ReturnType<typeof fixture>>, receipt = queueCr
     return f.repo.crossSeed.receipt(f.command.operationId)!;
   } finally { await runtime.stop(); }
 }
+
+test.each(["lost acknowledgement", "changed client", "cooldown", "revoked"])("isolated reuse: %s", async scenario => {
+  const f = await fixture(undefined, undefined, "", true);
+  try {
+    await fs.utimes(f.canonical, 1, 1);
+    const client = f.adapters.client!(f.command.scope);
+    let accepted: TorrentRef | undefined;
+    let calls = 0;
+    const add = client.ensureAdded.bind(client);
+    client.ensureAdded = async input => {
+      expect(input.seedOnly).toBe(true);
+      if (!accepted) {
+        accepted = await add(input);
+        if (scenario === "lost acknowledgement") throw new Error("Lost acknowledgement");
+      }
+      return accepted;
+    };
+    f.adapters.fetchMetainfo = async () => {
+      if (++calls === 1 && scenario === "cooldown") throw new MetainfoHttpError(429, 60_000);
+      return f.metainfo;
+    };
+    const { jobId } = queueCrossSeed(f.repo, f.command);
+    const id = f.repo.getJobExecution(jobId)!.run_id;
+    const tick = () => operationDispatcher({ ...f.ctx, repo: new BooksRepo(f.db) })();
+    const expire = () => f.db.query("UPDATE operations SET due_ms=0 WHERE id=?").run(id);
+    expect(await tick()).toBe(true);
+    if (scenario === "cooldown") {
+      expect(f.repo.operations.get(id)?.stage).toBe("cooldown");
+      expect(await tick()).toBe(false);
+      expire();
+      expect(await tick()).toBe(true);
+    }
+    expect(f.repo.operations.get(id)?.stage).toBe("register");
+    expect(f.counts().adds).toBe(0);
+    if (scenario === "revoked") {
+      f.repo.markJobCancelled(jobId);
+      expect(await tick()).toBe(false);
+      expect(f.counts().adds).toBe(0);
+      return;
+    }
+    if (scenario === "changed client") {
+      f.adapters.client = () => ({ ...client, id: "different" });
+      await expect(tick()).rejects.toThrow("changed");
+      expect(f.counts().adds).toBe(0);
+      return;
+    }
+    if (scenario === "lost acknowledgement") {
+      await expect(tick()).rejects.toThrow("Lost acknowledgement");
+      expect(f.repo.operations.get(id)?.stage).toBe("register");
+      expire();
+    }
+    expect(await tick()).toBe(true);
+    expect(f.repo.operations.get(id)?.stage).toBe("observe-seed");
+    f.adapters.fetchMetainfo = async () => { throw new Error("Must reuse the registered layout"); };
+    expire();
+    expect(await tick()).toBe(true);
+    expect(f.repo.getJobStatus(jobId)).toBe("succeeded");
+    expect(f.counts()).toMatchObject({ adds: 1, resumes: 1 });
+    expect(f.repo.crossSeed.receipt(f.command.operationId)?.outcome).toMatchObject({ kind: "seeding", downloadedBytes: 0 });
+  } finally { await f.cleanup(); }
+});
 
 test.each([false, true])("a proxy 429 parks reuse before one new attempt; recovered=%s", async recovered => {
   const f = await fixture("abcdefgh", "different");

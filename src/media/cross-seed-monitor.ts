@@ -118,7 +118,8 @@ export async function validateSeedLayout(ctx: WorkerContext, registration: Optim
     layout.definitionDigest !== reuseDigest({ id: registration.planId, root, capabilities }) ||
     layout.files.length !== registration.plan.files.length) throw new Error("Optimistic layout receipt changed");
   for (const [index, file] of registration.plan.files.entries()) {
-    ctx.execution!.assertActive();
+    if (ctx.assertOperationActive) ctx.assertOperationActive();
+    else ctx.execution!.assertActive();
     if (!file.source || file.size !== file.source.size) throw new Error("Optimistic member is not fully mapped");
     const current = await captureReuseFile({ root: file.source.root, sourceId: file.source.id, sourcePath: file.source.path,
       sourceTorrentId: file.source.sourceTorrentId, sha256: file.source.identity.sha256, hash: false });

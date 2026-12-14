@@ -37,7 +37,7 @@ test("dispatch honors exclusive view repairs, rejects unsupported jobs and stops
   const { ctx, repo } = setup(db);
   let stopping = false;
   const tick = operationDispatcher({ ...ctx, shouldStop: () => stopping });
-  expect(() => repo.createJob({ type: "torrent_reuse" })).toThrow("Unsupported");
+  expect(() => repo.createJob({ type: "import" })).toThrow("Unsupported");
   expect(repo.listExecutionJobs()).toEqual([]);
   const movie = repo.createJob({ type: "movie_reconcile" });
   const tv = repo.createJob({ type: "tv_reconcile" });
