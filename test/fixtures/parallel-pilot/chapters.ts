@@ -17,14 +17,14 @@ import type { Transition } from "../movie-machine/scheduler";
 import type { Lab, Parts } from "./lab";
 
 export function createChapterJob(repo: BooksRepo, root: string) {
-  const book = repo.createBook({ title: "Parallel experiment", author: "Fixture" });
-  const audio = repo.addManifestation({ bookId: book.id, kind: "audio" });
-  const ebook = repo.addManifestation({ bookId: book.id, kind: "ebook" });
+  const book = repo.catalog.createBook({ title: "Parallel experiment", author: "Fixture" });
+  const audio = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+  const ebook = repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });
   const durationMs = 165 * 60_000;
   function asset(id: number, file: string, mime: string, durationMs: number) {
     const local = path.join(root, file);
     writeFileSync(local, "synthetic");
-    return repo.addAsset({
+    return repo.assets.addAsset({
       bookId: book.id,
       manifestationId: id,
       kind: "single",
@@ -109,7 +109,7 @@ export async function advanceChapters(
   guard: () => void,
 ): Promise<Transition<z.infer<typeof chapterState>>> {
   const { manifestationId } = z.object({ manifestationId: z.number() }).parse(JSON.parse(job.payload_json!));
-  const data = ctx.repo.getManifestationWithContainers(manifestationId)!;
+  const data = ctx.repo.assets.getManifestationWithContainers(manifestationId)!;
   if (data.containers.length !== 1 || state.stage === "done")
     throw new Error("Expected one pilot audio container");
   const fingerprint = await computeManifestationFingerprint(data.containers);
@@ -124,7 +124,7 @@ export async function advanceChapters(
       ctx,
       asset,
       files,
-      ctx.repo.getBookRow(job.book_id!)!,
+      ctx.repo.catalog.getBookRow(job.book_id!)!,
       data.manifestation,
       ctx.getSettings(),
       deps,

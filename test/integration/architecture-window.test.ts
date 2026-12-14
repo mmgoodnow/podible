@@ -32,13 +32,13 @@ test("soak counters use deltas, pending is not rejection and the end is exclusiv
     using db = new Database(f.b);
     const repo = new BooksRepo(db);
     repo.ensureSettings();
-    const user = repo.upsertUser({ provider: "local", providerUserId: "fixture", username: "private", isAdmin: true });
+    const user = repo.identity.upsertUser({ provider: "local", providerUserId: "fixture", username: "private", isAdmin: true });
     const request = repo.movies.request(user.id, fixtureMovie, repo.getSettings().movies.qualityPolicy);
     const acquisition = repo.movies.startAcquisition(request.targetId, "initial", () =>
       repo.createJob({ type: "movie_acquire" }).id).acquisition;
     repo.claimAcquisitionLatency("movie", acquisition.id);
     db.query("UPDATE movie_acquisitions SET created_at=?,finished_at=?").run(start, start);
-    const book = repo.createBook({ title: "private", author: "private" });
+    const book = repo.catalog.createBook({ title: "private", author: "private" });
     repo.bookReleases.create({ bookId: book.id, provider: "fixture", title: "private", mediaType: "audio",
       infoHash: "a".repeat(40), url: "https://fixture.invalid", status: "imported" });
     db.query("UPDATE releases SET snatched_at=?").run(start);

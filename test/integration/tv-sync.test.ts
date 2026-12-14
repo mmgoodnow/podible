@@ -415,7 +415,7 @@ test("normal TV sync hydrates three old unmodified origins per pass, persists it
   try {
     const connection = { url: s.repo.getSettings().tv.sonarrUrl, apiKey: s.repo.getSettings().tv.sonarrApiKey };
     const instance = sonarrInstance(connection.url);
-    const user = s.repo.upsertUser({ provider: "local", providerUserId: "old-artwork", username: "Old viewer", isAdmin: false });
+    const user = s.repo.identity.upsertUser({ provider: "local", providerUserId: "old-artwork", username: "Old viewer", isAdmin: false });
     const ids: number[] = [];
     for (let number = 1; number <= 4; number++) {
       const entry = { ...catalog(), key: `tvdb:${1000 + number}`, tvdbId: 1000 + number, tmdbId: 2000 + number,
@@ -548,7 +548,7 @@ test("selected TVDB seasons fan out to separate anime origins with stable IDs an
 test("Seerr principal mapping uses exact Plex ID, never a matching display name or requester privileges", async () => {
   const s = await setup();
   try {
-    const owner = s.repo.upsertUser({ provider: "plex", providerUserId: "12345", username: "owner", isAdmin: true });
+    const owner = s.repo.identity.upsertUser({ provider: "plex", providerUserId: "12345", username: "owner", isAdmin: true });
     await s.sync();
     s.records.set(101, sourceRequest(101, { requestedBy: { id: 10, plexId: 12345, displayName: "Not owner" } }));
     s.records.set(102, sourceRequest(102, { requestedBy: { id: 11, plexId: 88888, displayName: "owner", username: "owner" } }));
@@ -556,12 +556,12 @@ test("Seerr principal mapping uses exact Plex ID, never a matching display name 
     const linked = s.repo.tv.origins(s.instance, 101)[0]!;
     const unlinked = s.repo.tv.origins(s.instance, 102)[0]!;
     expect(s.repo.tv.requestById(linked.requestId)!.user_id).toBe(owner.id);
-    const fallback = s.repo.getUserById(s.repo.tv.requestById(unlinked.requestId)!.user_id)!;
+    const fallback = s.repo.identity.getUserById(s.repo.tv.requestById(unlinked.requestId)!.user_id)!;
     expect(fallback.id).not.toBe(owner.id);
     expect(fallback.provider).toBe("local");
     expect(fallback.provider_user_id).toBe(`seerr:${s.instance}:11`);
     expect(fallback.is_admin).toBe(0);
-    expect(s.repo.getUserById(owner.id)!.is_admin).toBe(1);
+    expect(s.repo.identity.getUserById(owner.id)!.is_admin).toBe(1);
     expect(s.count("sessions")).toBe(0);
   } finally { await s.close(); }
 });
@@ -890,8 +890,8 @@ test("TV JSON-RPC and tRPC are admin-only, reject episode-level scope and omit u
   try {
     await s.sync({ backfillRequestIds: [100] });
     for (const [token, isAdmin] of [["admin", true], ["viewer", false]] as const) {
-      const user = s.repo.upsertUser({ provider: "local", providerUserId: token, username: token, isAdmin });
-      s.repo.createSession(user.id, hashSessionToken(token), null, "browser");
+      const user = s.repo.identity.upsertUser({ provider: "local", providerUserId: token, username: token, isAdmin });
+      s.repo.identity.createSession(user.id, hashSessionToken(token), null, "browser");
     }
     const handler = createPodibleFetchHandler(s.repo, Date.now(), null);
     type RpcReply = { result?: Record<string, any>; error?: { code: number; message: string } };

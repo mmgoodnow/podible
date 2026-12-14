@@ -20,10 +20,10 @@ test("movie transfer samples stay scoped to an owned active download, dedupe sub
   const repo = new BooksRepo(db), root = await realpath(await mkdtemp(join(tmpdir(), "podible-transfer-")));
   const abort = new AbortController();
   try {
-    const owner = repo.upsertUser({ provider: "local", providerUserId: "transfer-owner", username: "Owner" });
-    const other = repo.upsertUser({ provider: "local", providerUserId: "transfer-other", username: "Other", isAdmin: true });
-    repo.createSession(owner.id, hashSessionToken("transfer-owner"), null, "app");
-    repo.createSession(other.id, hashSessionToken("transfer-other"), null, "app");
+    const owner = repo.identity.upsertUser({ provider: "local", providerUserId: "transfer-owner", username: "Owner" });
+    const other = repo.identity.upsertUser({ provider: "local", providerUserId: "transfer-other", username: "Other", isAdmin: true });
+    repo.identity.createSession(owner.id, hashSessionToken("transfer-owner"), null, "app");
+    repo.identity.createSession(other.id, hashSessionToken("transfer-other"), null, "app");
     const settings = repo.ensureSettings();
     settings.movies.managedRoot = root;
     repo.updateSettings(settings);
@@ -52,7 +52,7 @@ test("movie transfer samples stay scoped to an owned active download, dedupe sub
       expect(await response.text()).toContain(error);
     }
     expect(calls).toBe(0);
-    const alive = () => !!repo.getSessionByTokenHash(hashSessionToken("transfer-owner"));
+    const alive = () => !!repo.identity.getSessionByTokenHash(hashSessionToken("transfer-owner"));
     const stream = transferSamples(repo, scope, alive, abort.signal, reader);
     const second = transferSamples(repo, scope, alive, abort.signal, reader);
     const zero = { sample: { bytesDone: 0, sizeBytes: 100, bytesPerSecond: 0, etaSeconds: null } };

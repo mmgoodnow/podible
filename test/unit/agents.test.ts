@@ -519,7 +519,7 @@ describe("agent decisions", () => {
     const db = new Database(":memory:");
     runMigrations(db);
     const repo = new BooksRepo(db);
-    const book = repo.createBook({ title: "Foundation", author: "Isaac Asimov" });
+    const book = repo.catalog.createBook({ title: "Foundation", author: "Isaac Asimov" });
     const url = "https://example.invalid/mutable.torrent";
     const failed = repo.bookReleases.create({
       bookId: book.id, provider: "mock", providerGuid: "mutable", title: "Foundation old content",

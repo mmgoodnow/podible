@@ -21,8 +21,8 @@ try {
   runMigrations(db);
   const repo = new BooksRepo(db);
   for (const name of ["requester", "watcher"]) {
-    const user = repo.upsertUser({ provider: "local", providerUserId: name, username: name, isAdmin: false });
-    repo.createSession(user.id, hashSessionToken(`browser-notifications-${name}`), null, "browser");
+    const user = repo.identity.upsertUser({ provider: "local", providerUserId: name, username: name, isAdmin: false });
+    repo.identity.createSession(user.id, hashSessionToken(`browser-notifications-${name}`), null, "browser");
     if (name === "requester") repo.movies.request(user.id, { tmdbId: 902, title: "Availability Fixture", originalTitle: "Availability Fixture",
       year: 2025, overview: "", originalLanguage: "en", posterUrl: null, imdbId: null }, defaultVideoQualityPolicy);
   }

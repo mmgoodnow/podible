@@ -143,7 +143,7 @@ describe("snatch transport", () => {
     const db = new Database(":memory:");
     runMigrations(db);
     const repo = new BooksRepo(db);
-    const book = repo.createBook({ title: "Red Rising", author: "Pierce Brown" });
+    const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
     const settings = defaultSettings({ libraryRoot: root, rtorrent: { url: "http://never-legacy.invalid/RPC2" } });
     const client = new MockBookTorrentClient(path.join(root, ".podible", "downloads"));
     const originalFetch = globalThis.fetch;
@@ -319,7 +319,7 @@ describe("snatch transport", () => {
     const f = await fixture();
     try {
       const first = await f.snatch({ providerGuid: "shared-guid" });
-      const other = f.repo.createBook({ title: "Other book", author: "Other" });
+      const other = f.repo.catalog.createBook({ title: "Other book", author: "Other" });
       await expect(f.snatch({ bookId: other.id, providerGuid: "shared-guid", infoHash: "a".repeat(40) }))
         .rejects.toThrow("Infohash already linked to book " + f.book.id);
       expect(f.repo.bookTorrents.get(first.release.info_hash)?.book_id).toBe(f.book.id);
@@ -342,7 +342,7 @@ describe("snatch transport", () => {
       }, { bookTorrentClient: f.client });
       expect(result.results).toHaveLength(2);
       expect(f.client.adds).toHaveLength(2);
-      expect(f.repo.getManifestation(result.manifestationId!)?.selection_note).toBe("Both ordered parts.");
+      expect(f.repo.assets.getManifestation(result.manifestationId!)?.selection_note).toBe("Both ordered parts.");
       const payloads = f.repo.listJobsByType("download").map(job => JSON.parse(job.payload_json!))
         .sort((a, b) => a.sequenceInManifestation - b.sequenceInManifestation);
       expect(payloads.map(p => p.manifestationId)).toEqual([result.manifestationId, result.manifestationId]);
@@ -357,7 +357,7 @@ describe("snatch transport", () => {
       await expect(f.snatch()).rejects.toThrow("fixture publication failure");
       const hash = f.client.adds[0]!;
       expect(f.repo.bookReleases.forBook(f.book.id)).toHaveLength(0);
-      expect(f.repo.listManifestationsByBook(f.book.id)).toHaveLength(0);
+      expect(f.repo.assets.listManifestationsByBook(f.book.id)).toHaveLength(0);
       expect(f.repo.bookTorrents.get(hash)?.release_id).toBeNull();
       f.db.exec("DROP TRIGGER fail_download");
       const result = await f.snatch();
@@ -382,7 +382,7 @@ describe("snatch transport", () => {
       expect(result.results[0]?.idempotent).toBe(true);
       expect(result.manifestationId).toBeNull();
       expect(f.repo.bookTorrents.get(release.info_hash)).toBeNull();
-      expect(f.repo.listManifestationsByBook(f.book.id)).toHaveLength(0);
+      expect(f.repo.assets.listManifestationsByBook(f.book.id)).toHaveLength(0);
       expect(f.client.adds).toHaveLength(0);
       expect(f.requests()).toBe(1);
     } finally { await f.close(); }

@@ -83,7 +83,7 @@ describe("importer path collisions", () => {
     await createMinimalEpub(sourceA, "First ebook content");
     await createMinimalEpub(sourceB, "Second ebook content");
 
-    const book = repo.createBook({ title: "Twilight", author: "Stephenie Meyer" });
+    const book = repo.catalog.createBook({ title: "Twilight", author: "Stephenie Meyer" });
     const release1 = repo.bookReleases.create({
       bookId: book.id,
       provider: "test",
@@ -112,12 +112,12 @@ describe("importer path collisions", () => {
     expect(import1.linkedFiles[0]).toContain(`${path.sep}.podible${path.sep}content${path.sep}`);
     expect(import2.linkedFiles[0]).toContain(`${path.sep}.podible${path.sep}content${path.sep}`);
 
-    const assets = repo.listAssetsByBook(book.id);
+    const assets = repo.assets.listAssetsByBook(book.id);
     expect(assets).toHaveLength(2);
     const asset1 = assets.find((asset) => asset.source_release_id === release1.id);
     const asset2 = assets.find((asset) => asset.source_release_id === release2.id);
-    const files1 = repo.getAssetFiles(asset1!.id);
-    const files2 = repo.getAssetFiles(asset2!.id);
+    const files1 = repo.assets.getAssetFiles(asset1!.id);
+    const files2 = repo.assets.getAssetFiles(asset2!.id);
     expect(files1[0]?.path).toBe(import1.linkedFiles[0]);
     expect(files2[0]?.path).toBe(import2.linkedFiles[0]);
     expect(files1[0]?.path).not.toBe(files2[0]?.path);
@@ -144,8 +144,8 @@ describe("importer path collisions", () => {
     const source = path.join(src, "book.epub");
     await createMinimalEpub(source, "Manifestation ebook content");
 
-    const book = repo.createBook({ title: "New Moon", author: "Stephenie Meyer" });
-    const manifestation = repo.addManifestation({ bookId: book.id, kind: "ebook", label: "Annotated EPUB" });
+    const book = repo.catalog.createBook({ title: "New Moon", author: "Stephenie Meyer" });
+    const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "ebook", label: "Annotated EPUB" });
     const release = repo.bookReleases.create({
       bookId: book.id,
       provider: "test",
@@ -162,7 +162,7 @@ describe("importer path collisions", () => {
       importNote: "Agent selected the EPUB file.",
     });
 
-    const asset = repo.listAssetsByManifestation(manifestation.id)[0];
+    const asset = repo.assets.listAssetsByManifestation(manifestation.id)[0];
     expect(asset?.source_release_id).toBe(release.id);
     expect(asset?.manifestation_id).toBe(manifestation.id);
     expect(asset?.sequence_in_manifestation).toBe(2);

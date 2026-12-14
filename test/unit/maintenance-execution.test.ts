@@ -37,7 +37,7 @@ test("cover resumes from generated artifact without another paid request", async
   runMigrations(db);
   const repo = new BooksRepo(db);
   repo.updateSettings({ ...repo.getSettings(), libraryRoot: root });
-  const book = repo.createBook({ title: "Book", author: "Author" });
+  const book = repo.catalog.createBook({ title: "Book", author: "Author" });
   const job = repo.createJob({ type: "cover_generation", bookId: book.id });
   const results = new Map<string, unknown>();
   let requests = 0;
@@ -47,10 +47,10 @@ test("cover resumes from generated artifact without another paid request", async
   };
   try {
     await expect(processCoverGenerationJob(journalContext(repo, results, "cover-generate"), job, deps)).rejects.toThrow("interruption");
-    expect(repo.getBookRow(book.id)?.cover_path).toBeNull();
+    expect(repo.catalog.getBookRow(book.id)?.cover_path).toBeNull();
     await processCoverGenerationJob(journalContext(repo, results), job, deps);
     expect(requests).toBe(1);
-    expect(await readFile(repo.getBookRow(book.id)!.cover_path!, "utf8")).toBe("image");
+    expect(await readFile(repo.catalog.getBookRow(book.id)!.cover_path!, "utf8")).toBe("image");
     expect(repo.getJob(job.id)?.status).toBe("queued");
   } finally {
     db.close();
@@ -64,26 +64,26 @@ test("cover publication preserves a user-selected cover and fences cancelled exe
   runMigrations(db);
   const repo = new BooksRepo(db);
   repo.updateSettings({ ...repo.getSettings(), libraryRoot: root });
-  const book = repo.createBook({ title: "Book", author: "Author" });
+  const book = repo.catalog.createBook({ title: "Book", author: "Author" });
   const job = repo.createJob({ type: "cover_generation", bookId: book.id });
   const ctx = journalContext(repo, new Map());
   try {
     await processCoverGenerationJob(ctx, job, {
       generateImage: async () => {
-        repo.updateBookMetadata(book.id, { coverPath: "/user/cover.jpg" });
+        repo.catalog.updateBookMetadata(book.id, { coverPath: "/user/cover.jpg" });
         return Buffer.from("image");
       },
       watermark: async (bytes) => Buffer.from(bytes),
     });
-    expect(repo.getBookRow(book.id)?.cover_path).toBe("/user/cover.jpg");
-    const cancelledBook = repo.createBook({ title: "Cancelled", author: "Author" });
+    expect(repo.catalog.getBookRow(book.id)?.cover_path).toBe("/user/cover.jpg");
+    const cancelledBook = repo.catalog.createBook({ title: "Cancelled", author: "Author" });
     const cancelledJob = repo.createJob({ type: "cover_generation", bookId: cancelledBook.id });
     ctx.execution!.assertActive = () => { throw new Error("cancelled"); };
     await expect(processCoverGenerationJob(ctx, cancelledJob, {
       generateImage: async () => Buffer.from("image"),
       watermark: async (bytes) => Buffer.from(bytes),
     })).rejects.toThrow("cancelled");
-    expect(repo.getBookRow(cancelledBook.id)?.cover_path).toBeNull();
+    expect(repo.catalog.getBookRow(cancelledBook.id)?.cover_path).toBeNull();
   } finally {
     db.close();
     await rm(root, { recursive: true, force: true });
@@ -94,8 +94,8 @@ test("metadata resumes a saved fetch without refetching after interruption", asy
   const db = new Database(":memory:");
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const book = repo.createBook({ title: "Book", author: "Author" });
-  repo.updateBookMetadata(book.id, { identifiers: { openlibrary: "/works/OL123W" } });
+  const book = repo.catalog.createBook({ title: "Book", author: "Author" });
+  repo.catalog.updateBookMetadata(book.id, { identifiers: { openlibrary: "/works/OL123W" } });
   const job = repo.createJob({ type: "metadata_hydration" });
   const results = new Map<string, unknown>();
   const originalFetch = globalThis.fetch;
@@ -113,7 +113,7 @@ test("metadata resumes a saved fetch without refetching after interruption", asy
     expect(firstRequests).toBeGreaterThan(0);
     await processMetadataHydrationJob(journalContext(repo, results), job);
     expect(requests).toBe(firstRequests);
-    expect(repo.getBookRow(book.id)?.description).toBe("Saved description.");
+    expect(repo.catalog.getBookRow(book.id)?.description).toBe("Saved description.");
   } finally {
     globalThis.fetch = originalFetch;
     db.close();
@@ -124,7 +124,7 @@ test("reconciliation retry after a lost checkpoint does not duplicate its import
   const db = new Database(":memory:");
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const book = repo.createBook({ title: "Book", author: "Author" });
+  const book = repo.catalog.createBook({ title: "Book", author: "Author" });
   const release = repo.bookReleases.create({
     bookId: book.id, mediaType: "ebook", provider: "fixture", title: "Book",
     url: "https://unused.invalid", infoHash: "c".repeat(40), status: "downloaded",
@@ -155,9 +155,9 @@ test("one missing metadata result does not prevent later books from hydrating", 
   const db = new Database(":memory:");
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const missing = repo.createBook({ title: "Missing", author: "Author" });
-  const found = repo.createBook({ title: "Found", author: "Author" });
-  repo.updateBookMetadata(found.id, { identifiers: { openlibrary: "/works/OL123W" } });
+  const missing = repo.catalog.createBook({ title: "Missing", author: "Author" });
+  const found = repo.catalog.createBook({ title: "Found", author: "Author" });
+  repo.catalog.updateBookMetadata(found.id, { identifiers: { openlibrary: "/works/OL123W" } });
   const job = repo.createJob({ type: "metadata_hydration" });
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async (input: unknown) => {
@@ -171,8 +171,8 @@ test("one missing metadata result does not prevent later books from hydrating", 
   }) as typeof fetch;
   try {
     await expect(processMetadataHydrationJob(journalContext(repo, new Map()), job)).rejects.toThrow(String(missing.id));
-    expect(repo.getBookRow(found.id)?.description).toBe("Found metadata.");
-    expect(repo.getBookRow(missing.id)?.openlibrary_hydrated_at).toBeNull();
+    expect(repo.catalog.getBookRow(found.id)?.description).toBe("Found metadata.");
+    expect(repo.catalog.getBookRow(missing.id)?.openlibrary_hydrated_at).toBeNull();
   } finally {
     globalThis.fetch = originalFetch;
     db.close();

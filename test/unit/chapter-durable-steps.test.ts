@@ -41,19 +41,19 @@ async function fixture() {
   const db = new Database(dbPath);
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const book = repo.createBook({ title: "Durable Chapters", author: "Test" });
-  const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
+  const book = repo.catalog.createBook({ title: "Durable Chapters", author: "Test" });
+  const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
   for (let i = 0; i < 2; i++) {
     const audioPath = path.join(root, `audio-${i}.mp3`);
     await writeFile(audioPath, `audio-${i}`);
-    repo.addAsset({ bookId: book.id, manifestationId: manifestation.id, sequenceInManifestation: i,
+    repo.assets.addAsset({ bookId: book.id, manifestationId: manifestation.id, sequenceInManifestation: i,
       kind: "single", mime: "audio/mpeg", totalSize: 7, durationMs: 60_000,
       files: [{ path: audioPath, size: 7, start: 0, end: 6, durationMs: 60_000 }] });
   }
   const epubPath = path.join(root, "book.epub");
   await writeFile(epubPath, "test epub");
-  const ebookManifestation = repo.addManifestation({ bookId: book.id, kind: "ebook" });
-  const ebook = repo.addAsset({ bookId: book.id, manifestationId: ebookManifestation.id,
+  const ebookManifestation = repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });
+  const ebook = repo.assets.addAsset({ bookId: book.id, manifestationId: ebookManifestation.id,
     kind: "single", mime: "application/epub+zip", totalSize: 9,
     files: [{ path: epubPath, size: 9, start: 0, end: 8, durationMs: 0 }] });
   const job = repo.createJob({ type: "chapter_analysis", bookId: book.id,

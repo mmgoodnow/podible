@@ -118,9 +118,9 @@ describe("chapter analysis", () => {
   test("queues one transcript job for preferred audio without requiring an epub", async () => {
     const { db, repo } = setupRepo();
     try {
-      const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-      const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-      repo.addAsset({
+      const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
+      const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+      repo.assets.addAsset({
         bookId: book.id,
         kind: "single",
         mime: "audio/mpeg",
@@ -152,9 +152,9 @@ describe("chapter analysis", () => {
   test("queues one transcript job per preferred manifestation (not per container)", async () => {
     const { db, repo } = setupRepo();
     try {
-      const book = repo.createBook({ title: "Red Rising", author: "Pierce Brown" });
-      const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio", label: "GraphicAudio dramatization" });
-      repo.addAsset({
+      const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
+      const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio", label: "GraphicAudio dramatization" });
+      repo.assets.addAsset({
         bookId: book.id,
         kind: "single",
         mime: "audio/mpeg",
@@ -164,7 +164,7 @@ describe("chapter analysis", () => {
         sequenceInManifestation: 0,
         files: [{ path: "/tmp/red-rising-1.mp3", size: 100, start: 0, end: 99, durationMs: 1000, title: "Part 1" }],
       });
-      repo.addAsset({
+      repo.assets.addAsset({
         bookId: book.id,
         kind: "single",
         mime: "audio/mpeg",
@@ -311,11 +311,11 @@ describe("chapter analysis", () => {
       await mkdir(root, { recursive: true });
       const audioPath = path.join(root, "audio.mp3");
       await writeFile(audioPath, "fake audio bytes");
-      const book = repo.updateBookMetadata(repo.createBook({ title: "Dune", author: "Frank Herbert" }).id, {
+      const book = repo.catalog.updateBookMetadata(repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" }).id, {
         language: "eng",
       });
-      const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-      const asset = repo.addAsset({
+      const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+      const asset = repo.assets.addAsset({
         bookId: book.id,
         kind: "single",
         mime: "audio/mpeg",
@@ -375,7 +375,7 @@ describe("chapter analysis", () => {
       ]);
       expect(transcript?.chunks?.length).toBe(1);
       expect(repo.chapters.analysis(manifestation.id)?.chapters_json).toBeNull();
-      expect(await buildChapters(repo, asset, repo.getAssetFiles(asset.id))).toBeNull();
+      expect(await buildChapters(repo, asset, repo.assets.getAssetFiles(asset.id))).toBeNull();
     } finally {
       db.close();
       await rm(root, { recursive: true, force: true });
@@ -389,9 +389,9 @@ describe("chapter analysis", () => {
       await mkdir(root, { recursive: true });
       const audioPath = path.join(root, "audio.mp3");
       await writeFile(audioPath, "fake audio bytes");
-      const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-      const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-      const asset = repo.addAsset({
+      const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
+      const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+      const asset = repo.assets.addAsset({
         bookId: book.id,
         kind: "single",
         mime: "audio/mpeg",
@@ -471,9 +471,9 @@ describe("chapter analysis", () => {
       await mkdir(root, { recursive: true });
       const audioPath = path.join(root, "audio.mp3");
       await writeFile(audioPath, "fake audio bytes");
-      const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-      const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-      const asset = repo.addAsset({
+      const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
+      const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+      const asset = repo.assets.addAsset({
         bookId: book.id,
         kind: "single",
         mime: "audio/mpeg",
@@ -547,9 +547,9 @@ describe("chapter analysis", () => {
       await mkdir(root, { recursive: true });
       const audioPath = path.join(root, "audio.mp3");
       await writeFile(audioPath, "fake audio bytes");
-      const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-      const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-      repo.addAsset({
+      const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
+      const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+      repo.assets.addAsset({
         bookId: book.id,
         kind: "single",
         mime: "audio/mpeg",
@@ -588,10 +588,10 @@ describe("chapter analysis", () => {
       await writeFile(audioPath, "fake audio bytes");
       await createMinimalEpub(epubPath);
 
-      const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-      const audioManifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-      const ebookManifestation = repo.addManifestation({ bookId: book.id, kind: "ebook" });
-      const asset = repo.addAsset({
+      const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
+      const audioManifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+      const ebookManifestation = repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });
+      const asset = repo.assets.addAsset({
         bookId: book.id,
         kind: "single",
         mime: "audio/mpeg",
@@ -600,7 +600,7 @@ describe("chapter analysis", () => {
         manifestationId: audioManifestation.id,
         files: [{ path: audioPath, size: 16, start: 0, end: 15, durationMs: 90_000, title: "Audio" }],
       });
-      const ebookAsset = repo.addAsset({
+      const ebookAsset = repo.assets.addAsset({
         bookId: book.id,
         kind: "single",
         mime: "application/epub+zip",
@@ -677,10 +677,10 @@ describe("chapter analysis", () => {
       await writeFile(audioPath, "fake audio bytes");
       await createMinimalEpub(epubPath);
 
-      const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-      const audioManifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-      const ebookManifestation = repo.addManifestation({ bookId: book.id, kind: "ebook" });
-      repo.addAsset({
+      const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
+      const audioManifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+      const ebookManifestation = repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });
+      repo.assets.addAsset({
         bookId: book.id,
         kind: "single",
         mime: "audio/mpeg",
@@ -689,7 +689,7 @@ describe("chapter analysis", () => {
         manifestationId: audioManifestation.id,
         files: [{ path: audioPath, size: 16, start: 0, end: 15, durationMs: 90_000, title: "Audio" }],
       });
-      const ebookAsset = repo.addAsset({
+      const ebookAsset = repo.assets.addAsset({
         bookId: book.id,
         kind: "single",
         mime: "application/epub+zip",
@@ -791,9 +791,9 @@ describe("chapter analysis", () => {
       const audioPath = path.join(root, "audio.mp3");
       await writeFile(audioPath, "fake audio bytes");
 
-      const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-      const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-      const asset = repo.addAsset({
+      const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
+      const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+      const asset = repo.assets.addAsset({
         bookId: book.id,
         kind: "single",
         mime: "audio/mpeg",
@@ -841,7 +841,7 @@ describe("chapter analysis", () => {
   test("requestBookTranscription returns missing_audio when no audio asset", async () => {
     const { db, repo } = setupRepo();
     try {
-      const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+      const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
       const result = await requestBookTranscription(repo, book.id, { apiKeyConfigured: true });
       expect(result.status).toBe("missing_audio");
       expect(result.jobId).toBeNull();

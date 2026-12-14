@@ -276,7 +276,7 @@ export async function runSnatch(
       runtime.onLog(message);
     }
   };
-  const book = repo.getBookRow(request.bookId);
+  const book = repo.catalog.getBookRow(request.bookId);
   if (!book) {
     throw new Error(`Book ${request.bookId} not found`);
   }
@@ -302,7 +302,7 @@ export async function runSnatch(
     throw new Error("sequenceInManifestation must be a nonnegative integer");
   }
   if (manifestationId !== null) {
-    const manifestation = repo.getManifestation(manifestationId);
+    const manifestation = repo.assets.getManifestation(manifestationId);
     if (!manifestation || manifestation.book_id !== request.bookId) {
       throw new Error(`Manifestation ${manifestationId} not found for book ${request.bookId}`);
     }
@@ -362,7 +362,7 @@ export async function runSnatch(
       checkEditionReplay(existingByDerived);
       retainManualChoice();
       for (const evidence of retainedEvidence) retainBookSelectedCopies(repo, existingByDerived, evidence);
-      if (repo.listAssetsByBook(existingByDerived.book_id).some(asset => asset.source_release_id === existingByDerived.id))
+      if (repo.assets.listAssetsByBook(existingByDerived.book_id).some(asset => asset.source_release_id === existingByDerived.id))
         scheduleBookCopies(repo, existingByDerived);
       return idempotentResult(repo, existingByDerived);
     });
@@ -388,12 +388,12 @@ export async function runSnatch(
       if (existing.book_id !== request.bookId) throw new Error(`Infohash already linked to book ${existing.book_id}`);
       checkEditionReplay(existing);
       for (const evidence of retainedEvidence) retainBookSelectedCopies(repo, existing, evidence);
-      if (repo.listAssetsByBook(existing.book_id).some(asset => asset.source_release_id === existing.id))
+      if (repo.assets.listAssetsByBook(existing.book_id).some(asset => asset.source_release_id === existing.id))
         scheduleBookCopies(repo, existing);
       return idempotentResult(repo, existing);
     }
     if (manifestationId === null) {
-      manifestationId = repo.addManifestation({
+      manifestationId = repo.assets.addManifestation({
         bookId: request.bookId,
         kind: request.mediaType === "ebook" ? "ebook" : "audio",
         selectionNote: request.selectionNote ?? null,
@@ -479,8 +479,8 @@ export async function runSnatchGroup(
         runtime.bookUpgrade || runtime.bookRepair ? -1 : 0
     };
     const id = runtime.operationKey
-      ? repo.ensureManifestation(runtime.operationKey, input).id
-      : repo.addManifestation(input).id;
+      ? repo.assets.ensureManifestation(runtime.operationKey, input).id
+      : repo.assets.addManifestation(input).id;
     if (runtime.audioEditionRequestId !== undefined) stageAudioEdition(repo, runtime.audioEditionRequestId, id, request.parts.length);
     return id;
   });
@@ -525,14 +525,14 @@ export async function runSnatchGroup(
       results.push(await (runtime.execution ? runtime.execution.run(`${prefix}:part:${index}`, snatch) : snatch()));
     }
   } finally {
-    if (runtime.audioEditionRequestId === undefined && !runtime.execution && manifestationId !== null && repo.pruneEmptyManifestationIfUnreferenced(manifestationId)) {
+    if (runtime.audioEditionRequestId === undefined && !runtime.execution && manifestationId !== null && repo.assets.pruneEmptyManifestationIfUnreferenced(manifestationId)) {
       manifestationId = null;
     }
   }
   if (runtime.audioEditionRequestId === undefined && runtime.execution && manifestationId !== null) {
     const id = manifestationId;
     manifestationId = await runtime.execution.run(`${prefix}:cleanup`, () =>
-      repo.pruneEmptyManifestationIfUnreferenced(id) ? null : id
+      repo.assets.pruneEmptyManifestationIfUnreferenced(id) ? null : id
     );
   }
   return { manifestationId, results };

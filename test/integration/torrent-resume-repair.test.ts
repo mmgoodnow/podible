@@ -20,7 +20,7 @@ async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "resume-repair-")));
   const db = new Database(path.join(root, "app.sqlite")); runMigrations(db); const repo = new BooksRepo(db);
   const settings = defaultSettings(); settings.tv.managedRoot = path.join(root, "tv"); repo.updateSettings(settings);
-  const user = repo.upsertUser({ provider: "local", providerUserId: "repair", username: "operator", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "repair", username: "operator", isAdmin: true });
   const request = repo.tv.request(user.id, { key: "tvdb:81797", tvdbId: 81797, tmdbId: 37854,
     title: "One Piece fixture", aliases: [], anime: true, year: 1999, relations: [], episodes: [{ key: "tvdb:1", title: "Fixture",
       airDate: "2000-01-01", runtimeMinutes: 25, numbering: [{ scheme: "tvdb:aired", season: 2, episode: 1, absolute: 9 }] }] },

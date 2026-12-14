@@ -31,13 +31,13 @@ async function setup() {
   const db = new Database(file); runMigrations(db); finalizeJobJournalMigration(db); db.exec("PRAGMA foreign_keys=ON");
   const repo = new BooksRepo(db); repo.bindJobJournalReader({ read: () => new Map() }); repo.ensureSettings();
   for (const username of ["one", "two", "admin"]) {
-    const user = repo.upsertUser({ provider: "local", providerUserId: username, username, isAdmin: username === "admin" });
-    repo.createSession(user.id, hashSessionToken(username), null, "browser");
+    const user = repo.identity.upsertUser({ provider: "local", providerUserId: username, username, isAdmin: username === "admin" });
+    repo.identity.createSession(user.id, hashSessionToken(username), null, "browser");
   }
   const fixture = fixtureTvCatalog();
   const router = createTvRouter({ catalog: fixture.catalog });
   function ctx(token = "one"): RpcContext {
-    return { repo, startTime: Date.now(), request: new Request("http://localhost/rpc"), session: repo.getSessionByTokenHash(hashSessionToken(token)) };
+    return { repo, startTime: Date.now(), request: new Request("http://localhost/rpc"), session: repo.identity.getSessionByTokenHash(hashSessionToken(token)) };
   }
   async function call<K extends keyof typeof router.routes>(method: K, input: Record<string, unknown> = {}, token = "one") {
     return executeMethod(router.routes[method] as RpcMethodDefinition, ctx(token), input);

@@ -357,13 +357,13 @@ if (process.env.POC_LIVE_AGENT === "1") {
     relay,
   );
 }
-const user = repo.upsertUser({
+const user = repo.identity.upsertUser({
   provider: "local",
   providerUserId: "lab",
   username: "lab-reader",
   isAdmin: false,
 });
-repo.createSession(
+repo.identity.createSession(
   user.id,
   hashSessionToken("movie-stack-fixture"),
   null,

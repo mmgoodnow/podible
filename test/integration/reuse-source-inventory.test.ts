@@ -25,7 +25,7 @@ async function fixture(options: { sealed?: boolean; published?: boolean; journal
   const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.tv.managedRoot = root; repo.updateSettings(settings);
-  const user = repo.upsertUser({ provider: "local", providerUserId: "inventory", username: "inventory", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "inventory", username: "inventory", isAdmin: true });
   const entry: TvCatalogEntry = { key: "tvdb:123", tvdbId: 123, tmdbId: 456, title: "Complete Pack", aliases: [],
     year: 2020, anime: false, source: "fixture", relations: [], episodes: [1, 2, 3].map(i => ({
       key: `tvdb:${i}`, title: `Chapter ${i}`, airDate: "2020-01-01", runtimeMinutes: 20,
@@ -178,7 +178,7 @@ test("published movie WEB quality is not parsed as a torrent file proof", async 
   const f = await fixture();
   try {
     const settings = f.repo.getSettings();
-    const user = f.repo.upsertUser({ provider: "local", providerUserId: "movie-inventory", username: "movie", isAdmin: true });
+    const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: "movie-inventory", username: "movie", isAdmin: true });
     const { targetId } = f.repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
     const scope = { media: "movie" as const, targetId };
     const acquisition = f.repo.movies.startAcquisition(targetId, "initial", () => f.repo.createJob({ type: "movie_acquire" }).id).acquisition;

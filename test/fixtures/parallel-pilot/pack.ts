@@ -45,7 +45,7 @@ const entry: TvCatalogEntry = {
   })),
 };
 export function createPackJob(repo: BooksRepo) {
-  const user = repo.upsertUser({ provider: "local", providerUserId: "pilot", username: "pilot", isAdmin: false });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "pilot", username: "pilot", isAdmin: false });
   const request = repo.tv.request(
     user.id,
     entry,

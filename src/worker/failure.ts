@@ -27,7 +27,7 @@ async function maybeNotifyAcquireFailure(ctx: FailureContext, job: JobRow, messa
   if (payload.notifyOnFailure !== true) return;
 
   const media = payload.media && payload.media.length > 0 ? payload.media.join(",") : "audio,ebook";
-  const book = job.book_id ? ctx.repo.getBookRow(job.book_id) : null;
+  const book = job.book_id ? ctx.repo.catalog.getBookRow(job.book_id) : null;
   const title = "Podible recovery failed";
   const body = [
     `Book: ${book ? `${book.title} by ${book.author}` : `book ${job.book_id ?? "unknown"}`}`,

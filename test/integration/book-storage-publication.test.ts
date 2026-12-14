@@ -23,12 +23,12 @@ test("legacy books become rebuildable views without changing IDs, bytes, or paid
     const bytes = Buffer.from("synthetic audiobook bytes");
     await fs.writeFile(oldPath, bytes);
     const originalStat = await fs.stat(oldPath);
-    const book = repo.createBook({ title: "Original", author: "Writer" });
-    const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-    const asset = repo.addAsset({ bookId: book.id, manifestationId: manifestation.id,
+    const book = repo.catalog.createBook({ title: "Original", author: "Writer" });
+    const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+    const asset = repo.assets.addAsset({ bookId: book.id, manifestationId: manifestation.id,
       kind: "single", mime: "audio/mp4", totalSize: bytes.length, durationMs: 10000,
       files: [{ path: oldPath, size: bytes.length, start: 0, end: bytes.length - 1, durationMs: 10000 }] });
-    const originalFile = repo.getAssetFiles(asset.id)[0]!;
+    const originalFile = repo.assets.getAssetFiles(asset.id)[0]!;
     const options = { apiKeyConfigured: true, manifestationId: manifestation.id };
     const before = await getBookTranscriptStatus(repo, book.id, options);
     const fingerprint = before.currentFingerprint!;
@@ -40,11 +40,11 @@ test("legacy books become rebuildable views without changing IDs, bytes, or paid
     const result = await reconcileBookStorage(repo, library);
     expect(result.failures).toEqual([]);
     expect(result.adopted).toBe(1);
-    const file = repo.getAssetFiles(asset.id)[0]!;
+    const file = repo.assets.getAssetFiles(asset.id)[0]!;
     expect(file.id).toBe(originalFile.id);
     expect(file.identity_path).toBe(oldPath);
     expect(file.updated_at).toBe(originalFile.updated_at);
-    expect(repo.getAsset(asset.id)).toEqual(asset);
+    expect(repo.assets.getAsset(asset.id)).toEqual(asset);
     expect(await fs.stat(file.path).then((stat) => stat.ino)).toBe(originalStat.ino);
     expect((await fs.lstat(file.path)).isSymbolicLink()).toBe(false);
     expect((await getBookTranscriptStatus(repo, book.id, options)).status).toBe("current");
@@ -61,11 +61,11 @@ test("legacy books become rebuildable views without changing IDs, bytes, or paid
     await fs.unlink(path.join(library, renamedView.relativePath));
     await reconcileBookStorage(repo, library);
     expect(await fs.readFile(path.join(library, renamedView.relativePath))).toEqual(bytes);
-    expect(repo.getAssetFiles(asset.id)[0]?.path).toBe(file.path);
+    expect(repo.assets.getAssetFiles(asset.id)[0]?.path).toBe(file.path);
     expect((await getBookTranscriptStatus(repo, book.id, options)).currentFingerprint).toBe(fingerprint);
     expect(repo.listJobsByType("chapter_analysis")).toHaveLength(0);
     const response = await streamAudioManifestation(new Request("http://fixture/stream/m/1.m4a"), repo, manifestation,
-      [{ asset, files: repo.getAssetFiles(asset.id) }]);
+      [{ asset, files: repo.assets.getAssetFiles(asset.id) }]);
     expect(Buffer.from(await response.arrayBuffer())).toEqual(bytes);
   } finally {
     await fs.rm(root, { recursive: true, force: true });

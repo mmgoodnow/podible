@@ -23,11 +23,11 @@ async function fixture(beforeMatch: () => void = () => {}, media: "movie" | "tv"
   const root = await mkdtemp(path.join(os.tmpdir(), "reuse-feed-retry-"));
   const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
   const repo = new BooksRepo(db); repo.ensureSettings();
-  const book = repo.createBook({ title: "Retained work", author: "Fixture Author" });
-  const manifestation = repo.addManifestation({ bookId: book.id, kind: "ebook" });
-  repo.addAsset({ bookId: book.id, manifestationId: manifestation.id, kind: "single", mime: "application/epub+zip", totalSize: 8,
+  const book = repo.catalog.createBook({ title: "Retained work", author: "Fixture Author" });
+  const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });
+  repo.assets.addAsset({ bookId: book.id, manifestationId: manifestation.id, kind: "single", mime: "application/epub+zip", totalSize: 8,
     files: [{ path: "/fixture/book.epub", size: 8, start: 0, end: 8, durationMs: 0 }] });
-  const user = repo.upsertUser({ provider: "local", providerUserId: "fixture", username: "fixture", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "fixture", username: "fixture", isAdmin: true });
   const id = randomUUID(), file = { id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 8, probe: {} };
   if (media === "movie") {
     const request = repo.movies.request(user.id, fixtureMovie, repo.getSettings().movies.qualityPolicy);
@@ -132,7 +132,7 @@ for (const change of ["url", "release", "catalog"] as const) test(`shared negati
     expect(jobs).toHaveLength(1);
     expect(jobs[0]!.payload_json).not.toContain("SECRET_PROVIDER_BODY");
     expect(jobs[0]!.payload_json).not.toContain("fixture.invalid");
-    if (change === "catalog") f.repo.updateBookMetadata(f.book.id, { language: "de" });
+    if (change === "catalog") f.repo.catalog.updateBookMetadata(f.book.id, { language: "de" });
     else {
       const entry = f.repo.releaseInbox.entries(f.releaseIds)[0]!;
       const result = { ...entry.result, url: "https://fixture.invalid/rotated" };

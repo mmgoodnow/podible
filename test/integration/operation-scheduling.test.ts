@@ -10,7 +10,7 @@ test("pending copy checks run even when the old scheduler cannot reconcile", asy
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
   const kind = "dispatch-selected-copies";
-  const scope = { media: "ebook", targetId: repo.createBook({ title: "Fixture", author: "Test" }).id };
+  const scope = { media: "ebook", targetId: repo.catalog.createBook({ title: "Fixture", author: "Test" }).id };
   // The original asset was removed, so dispatch should settle without a reuse job.
   for (let i = 0; i < 10; i++) repo.operations.enqueue("work:" + i, kind, "enqueue", { scope, acquisitionId: i + 1 });
   let reconciled = false, stopped = false;

@@ -25,15 +25,15 @@ describe("generated cover art", () => {
   test("prompt includes rich book metadata and forbids cover text", () => {
     const { db, repo } = setupRepo();
     try {
-      const book = repo.createBook({ title: "Hyperion", author: "Dan Simmons" });
-      repo.updateBookMetadata(book.id, {
+      const book = repo.catalog.createBook({ title: "Hyperion", author: "Dan Simmons" });
+      repo.catalog.updateBookMetadata(book.id, {
         publishedAt: "1989",
         language: "eng",
         descriptionHtml: "<p>A pilgrimage across a distant world to face the Shrike.</p>",
         identifiers: { openlibrary: "/works/OL45804W" },
       });
 
-      const prompt = buildGeneratedCoverPrompt(repo.getBookRow(book.id)!, "Kindling");
+      const prompt = buildGeneratedCoverPrompt(repo.catalog.getBookRow(book.id)!, "Kindling");
 
       expect(prompt).toContain("Title: Hyperion");
       expect(prompt).toContain("Author: Dan Simmons");
@@ -49,7 +49,7 @@ describe("generated cover art", () => {
   test("queues one missing-cover generation job only when OpenAI is configured", () => {
     const { db, repo } = setupRepo();
     try {
-      const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+      const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
 
       expect(queueMissingCoverGeneration(repo, book.id)).toBeNull();
 
@@ -67,7 +67,7 @@ describe("generated cover art", () => {
       expect(second?.id).toBe(first?.id);
       expect(repo.listJobsByType("cover_generation")).toHaveLength(1);
 
-      repo.updateBookMetadata(book.id, { coverPath: "/tmp/cover.jpg" });
+      repo.catalog.updateBookMetadata(book.id, { coverPath: "/tmp/cover.jpg" });
       expect(queueMissingCoverGeneration(repo, book.id)).toBeNull();
     } finally {
       db.close();
@@ -89,14 +89,14 @@ describe("generated cover art", () => {
     const root = await mkdtemp(path.join(tmpdir(), "podible-cover-watermark-test-"));
     const { db, repo } = setupRepo();
     try {
-      const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+      const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
       const legacyPath = path.join(root, "cover.generated.jpg");
       await writeFile(legacyPath, createSolidPpm(320, 480));
-      repo.updateBookMetadata(book.id, { coverPath: legacyPath });
+      repo.catalog.updateBookMetadata(book.id, { coverPath: legacyPath });
 
       expect(await watermarkLegacyGeneratedCovers(repo)).toEqual({ updated: 1, failed: 0 });
 
-      const updatedPath = repo.getBookRow(book.id)?.cover_path;
+      const updatedPath = repo.catalog.getBookRow(book.id)?.cover_path;
       expect(path.basename(updatedPath ?? "")).toBe("cover.generated.ai.jpg");
       expect((await readFile(updatedPath!)).subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))).toBe(true);
       await expect(stat(legacyPath)).rejects.toThrow();

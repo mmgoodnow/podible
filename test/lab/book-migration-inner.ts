@@ -39,15 +39,15 @@ for (const [index, tag] of ["Podible", "LazyLibrarian", "Podible", ...Array<stri
   const source = path.join(root, "raw", name);
   await fs.mkdir(source, { recursive: true });
   for (const [i, file] of files.entries()) await fs.writeFile(path.join(source, file), index === 2 ? Buffer.alloc(contents[i]!.length, 0) : contents[i]!);
-  const book = repo.createBook({ title: `Legacy ${index}`, author: "Synthetic" });
+  const book = repo.catalog.createBook({ title: `Legacy ${index}`, author: "Synthetic" });
   const release = repo.bookReleases.create({ bookId: book.id, provider: "Fixture", title: book.title,
     mediaType: "ebook", infoHash: metadata.infoHash, url: `https://fixture.invalid/${index}`, status: "imported" });
   repo.registrationCache.put({ key: metadata.infoHash, infoHash: metadata.infoHash, url: release.url, torrentBytes: torrent });
-  const manifestation = repo.addManifestation({ bookId: book.id, kind: "ebook" });
+  const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });
   const view = path.join(library, "Synthetic", book.title, "book.pdf");
   await fs.mkdir(path.dirname(view), { recursive: true });
   await fs.link(path.join(source, files[0]!), view);
-  const asset = repo.addAsset({ bookId: book.id, manifestationId: manifestation.id,
+  const asset = repo.assets.addAsset({ bookId: book.id, manifestationId: manifestation.id,
     sourceReleaseId: release.id, kind: "single", mime: "application/pdf", totalSize: contents[0]!.length,
     files: [{ path: view, sourcePath: path.join(source, files[0]!), size: contents[0]!.length, start: 0, end: contents[0]!.length - 1, durationMs: 0 }] });
   fixtures.push({ tag, name, source, files, metadata, release, asset, contents });
@@ -61,7 +61,7 @@ const legacy = startMockRtorrent({ preloaded: fixtures.map((entry) => entry.meta
 repo.updateSettings({ ...repo.ensureSettings(), libraryRoot: library,
   rtorrent: { ...repo.getSettings().rtorrent, url: legacy.url } });
 await reconcileBookStorage(repo, library);
-const stableFiles = fixtures.map((entry) => repo.getAssetFiles(entry.asset.id)[0]!);
+const stableFiles = fixtures.map((entry) => repo.assets.getAssetFiles(entry.asset.id)[0]!);
 let daemon: ReturnType<typeof Bun.spawn> | undefined;
 async function start() {
   daemon = Bun.spawn(["transmission-daemon", "--foreground", "--config-dir", engine], { stdout: "ignore", stderr: "ignore" });
@@ -79,7 +79,7 @@ try {
   for (const entry of fixtures.slice(0, 2)) {
     if (await runMigrationCli([...args, "--apply", "--workers-stopped", "--report", report, "--hash", entry.metadata.infoHash]) !== 0)
       throw new Error("Verified migration failed");
-    const row = repo.getAssetFiles(entry.asset.id)[0]!;
+    const row = repo.assets.getAssetFiles(entry.asset.id)[0]!;
     const original = stableFiles[fixtures.indexOf(entry)]!;
     const target = path.join(library, ".podible", "downloads", entry.metadata.infoHash, entry.name, "book.pdf");
     if (row.path !== original.path || row.id !== original.id || row.identity_path !== original.identity_path || row.source_path !== target)

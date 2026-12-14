@@ -17,18 +17,18 @@ export async function createOrReuseBookFromOpenLibrary(
   const canonicalKey = resolved.identifiers.openlibrary ?? openLibraryKey.trim();
   const bookId = repo.transaction(() => {
     const existing =
-      repo.findBookByOpenLibraryKey(canonicalKey) ??
-      repo.findBookByTitleAuthor(resolved.title, resolved.author);
+      repo.catalog.findBookByOpenLibraryKey(canonicalKey) ??
+      repo.catalog.findBookByTitleAuthor(resolved.title, resolved.author);
 
     const book =
       existing ??
-      repo.createBook({
+      repo.catalog.createBook({
         title: resolved.title,
         author: resolved.author,
         addedByUserId: options.addedByUserId ?? null,
       });
 
-    repo.updateBookMetadata(book.id, {
+    repo.catalog.updateBookMetadata(book.id, {
       publishedAt: resolved.publishedAt ?? null,
       language: resolved.language ?? null,
       identifiers: resolved.identifiers,
@@ -38,7 +38,7 @@ export async function createOrReuseBookFromOpenLibrary(
     return book.id;
   });
 
-  const hydrated = repo.getBook(bookId);
+  const hydrated = repo.catalog.getBook(bookId);
   if (hydrated) {
     await hydrateBookFromOpenLibrary(repo, hydrated);
   }

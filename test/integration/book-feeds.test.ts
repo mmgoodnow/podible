@@ -87,7 +87,7 @@ function setup(native = false) {
       }),
   };
   const book = (title = "Foundation") =>
-    repo.createBook({ title, author: "Isaac Asimov" });
+    repo.catalog.createBook({ title, author: "Isaac Asimov" });
   const ingest = (items: SearchResult<MediaType>[]) => {
     const feed = feedIdentity(source, items[0].mediaType);
     repo.releaseInbox.ensureFeed(
@@ -101,12 +101,12 @@ function setup(native = false) {
   const job = (releaseIds: number[]) =>
     repo.createJob({ type: "book_feed_match", payload: { releaseIds } });
   const ready = (bookId: number, media: MediaType) => {
-    const manifestation = repo.addManifestation({
+    const manifestation = repo.assets.addManifestation({
       bookId,
       kind: media,
       label: "Existing edition",
     });
-    const asset = repo.addAsset({
+    const asset = repo.assets.addAsset({
       bookId,
       manifestationId: manifestation.id,
       kind: "single",
@@ -262,10 +262,10 @@ test("book RSS without a quality reviewer only dispatches missing media and pres
       { bookId: a.id, media: ["ebook"] },
       { bookId: b.id, media: ["audio"] },
     ]);
-    expect(f.repo.getManifestation(existing.manifestation.id)?.label).toBe(
+    expect(f.repo.assets.getManifestation(existing.manifestation.id)?.label).toBe(
       "Existing edition",
     );
-    expect(f.repo.listAssetsByBook(a.id)).toEqual([{ ...existing.asset, manifestation_preferred_score: 0 }]);
+    expect(f.repo.assets.listAssetsByBook(a.id)).toEqual([{ ...existing.asset, manifestation_preferred_score: 0 }]);
     expect(hasWantedBookMedia(f.repo)).toBe(true);
     f.ready(a.id, "ebook");
     f.ready(b.id, "audio");
@@ -784,7 +784,7 @@ test("later RSS parts reuse earlier incomplete candidates and preserve agent par
     expect(picks.map(item => item.id)).toEqual([secondIds[0], firstIds[0]]);
     expect(picks.every(item => item.actions.some(action =>
       action.status === "picked" && action.purpose === "initial" && action.href === `/book/${book.id}`))).toBe(true);
-    const manifestations = f.repo.listManifestationsByBook(book.id);
+    const manifestations = f.repo.assets.listManifestationsByBook(book.id);
     expect(manifestations).toHaveLength(1);
     expect(manifestations[0].label).toBe("Two-part narration");
     const downloads = f.repo
@@ -961,7 +961,7 @@ test("multipart RSS replay completes remaining parts after its first part has al
     );
     const firstDownload = f.repo.listJobsByType("download")[0];
     const firstPayload = JSON.parse(firstDownload.payload_json!);
-    f.repo.addAsset({
+    f.repo.assets.addAsset({
       bookId: book.id,
       sourceReleaseId: firstDownload.release_id!,
       manifestationId: firstPayload.manifestationId,
@@ -979,12 +979,12 @@ test("multipart RSS replay completes remaining parts after its first part has al
       ],
     });
     f.repo.bookReleases.setStatus(firstDownload.release_id!, "imported");
-    expect(f.repo.getBook(book.id)?.audioStatus).toBe("imported");
+    expect(f.repo.catalog.getBook(book.id)?.audioStatus).toBe("imported");
     failSecond = false;
     await processAcquireJob(f.ctx, acquire);
     expect(attempts).toEqual([hashes[0], hashes[1], hashes[1]]);
     expect(selections).toBe(1);
-    expect(f.repo.listManifestationsByBook(book.id)).toHaveLength(1);
+    expect(f.repo.assets.listManifestationsByBook(book.id)).toHaveLength(1);
     const downloads = f.repo.listJobsByType("download").reverse();
     expect(downloads).toHaveLength(2);
     expect(
@@ -1029,13 +1029,13 @@ test("feed evidence rejects unrelated releases without a per-title search, and a
     const acquire = f.repo.listJobsByType("acquire")[0];
     await processAcquireJob(f.ctx, acquire);
     expect(f.repo.bookReleases.forBook(book.id)).toHaveLength(0);
-    expect(f.repo.listManifestationsByBook(book.id)).toHaveLength(0);
+    expect(f.repo.assets.listManifestationsByBook(book.id)).toHaveLength(0);
     f.ready(book.id, "audio");
     f.ctx.modelProvider = model(() => {
       throw new Error("Ready media must not invoke model");
     });
     await processAcquireJob(f.ctx, acquire);
-    expect(f.repo.listManifestationsByBook(book.id)).toHaveLength(1);
+    expect(f.repo.assets.listManifestationsByBook(book.id)).toHaveLength(1);
   } finally {
     f.close();
   }
@@ -1212,16 +1212,16 @@ test("RSS ebook proceeds through selection, private-client snatch and import wit
     expect(importing).toBeDefined();
     await processImportJob(f.ctx, importing);
     f.finish(importing.id);
-    expect(f.repo.getBook(book.id)?.ebookStatus).toBe("imported");
-    const asset = f.repo.listAssetsByBook(book.id)[0];
-    expect(await fs.readFile(f.repo.getAssetFiles(asset.id)[0].path)).toEqual(
+    expect(f.repo.catalog.getBook(book.id)?.ebookStatus).toBe("imported");
+    const asset = f.repo.assets.listAssetsByBook(book.id)[0];
+    expect(await fs.readFile(f.repo.assets.getAssetFiles(asset.id)[0].path)).toEqual(
       bytes,
     );
     expect(
-      f.repo.listManifestationsByBook(book.id)[0].selection_note,
+      f.repo.assets.listManifestationsByBook(book.id)[0].selection_note,
     ).toContain("Title and author are plausible");
     expect(
-      f.repo.listManifestationsByBook(book.id)[0].selection_note,
+      f.repo.assets.listManifestationsByBook(book.id)[0].selection_note,
     ).toContain("Correct title and author");
     expect(added).toEqual([hash]);
     expect({ searches, expiredFetches, freshFetches }).toEqual({

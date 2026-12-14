@@ -12,9 +12,9 @@ import { createRequestContextMiddleware, requireAuthenticatedRequest, type HttpE
 function fixture(db = new Database(":memory:")) {
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const user = repo.upsertUser({ provider: "local", providerUserId: "activity-test", username: "reader", isAdmin: false });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "activity-test", username: "reader", isAdmin: false });
   const token = "activity-test-session";
-  const session = repo.createSession(user.id, hashSessionToken(token), new Date(Date.now() + 60_000).toISOString());
+  const session = repo.identity.createSession(user.id, hashSessionToken(token), new Date(Date.now() + 60_000).toISOString());
   const app = new Hono<HttpEnv>();
   app.use("*", createRequestContextMiddleware(repo));
   app.get("/", requireAuthenticatedRequest, (c) => c.json({ ok: true }));
@@ -33,8 +33,8 @@ test("retiring device pairing clears viewer credentials without signing out brow
   // Recreate the old tables with the original migrations before simulating the upgrade.
   db.exec("DELETE FROM schema_migrations WHERE id IN (64, 65, 67)");
   runMigrations(db);
-  const tv = repo.createSession(session.user_id, hashSessionToken("paired"), null, "app");
-  const reader = repo.createSession(session.user_id, hashSessionToken("reader"), null, "app");
+  const tv = repo.identity.createSession(session.user_id, hashSessionToken("paired"), null, "app");
+  const reader = repo.identity.createSession(session.user_id, hashSessionToken("reader"), null, "app");
   db.query("INSERT INTO session_plex_access VALUES (?, 'machine', 'viewer')").run(tv.id);
   db.exec("INSERT INTO device_login_grants(id,verifier_hash,confirmation_code,expires_at) VALUES ('pending','hash','','2099')");
   db.query("INSERT INTO device_login_plex_access VALUES ('pending', ?, 'machine', 'staged')").run(session.id);
@@ -49,8 +49,8 @@ test("retiring device pairing clears viewer credentials without signing out brow
 test("a page's authenticated image/API burst updates activity at most once per minute", async () => {
   using f = fixture();
   let touches = 0;
-  const touch = f.repo.touchSession.bind(f.repo);
-  f.repo.touchSession = (id) => { touches++; return touch(id); };
+  const touch = f.repo.identity.touchSession.bind(f.repo.identity);
+  f.repo.identity.touchSession = (id) => { touches++; return touch(id); };
   expect((await f.request()).status).toBe(200);
   expect(touches).toBe(0);
   f.age();
@@ -62,7 +62,7 @@ test("busy activity writes cannot turn authenticated reads into HTTP 500s", asyn
   using f = fixture();
   f.age();
   let attempts = 0;
-  f.repo.touchSession = () => {
+  f.repo.identity.touchSession = () => {
     attempts++;
     throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
   };
@@ -71,7 +71,7 @@ test("busy activity writes cannot turn authenticated reads into HTTP 500s", asyn
   expect(response.headers.get("set-cookie")).toContain("podible_session=");
   for (let i = 0; i < 5; i++) expect((await f.request()).status).toBe(200);
   expect(attempts).toBe(1);
-  f.repo.deleteSession(f.session.id);
+  f.repo.identity.deleteSession(f.session.id);
   expect((await f.request()).status).toBe(401);
 });
 
@@ -86,7 +86,7 @@ test("unexpected activity storage failures are not hidden as lock contention", a
   using f = fixture();
   f.db.exec("PRAGMA busy_timeout=2000");
   f.age();
-  f.repo.touchSession = () => { throw Object.assign(new Error("unexpected activity failure"), { code: "SQLITE_CORRUPT" }); };
+  f.repo.identity.touchSession = () => { throw Object.assign(new Error("unexpected activity failure"), { code: "SQLITE_CORRUPT" }); };
   expect((await f.request()).status).toBe(500);
   expect(f.db.query("PRAGMA busy_timeout").get()).toEqual({ timeout: 2000 });
 });
@@ -108,13 +108,13 @@ test("optional activity never waits on an independent WAL writer or changes the 
       console.log(JSON.stringify({ scenario: "authenticated read during independent WAL write", elapsedMs: Math.round(elapsedMs) }));
       expect(elapsedMs).toBeLessThan(500);
       expect(f.db.query("PRAGMA busy_timeout").get()).toEqual({ timeout: 2000 });
-      const lastSeen = f.repo.getSessionByTokenHash(hashSessionToken("activity-test-session"))!.last_seen_at;
+      const lastSeen = f.repo.identity.getSessionByTokenHash(hashSessionToken("activity-test-session"))!.last_seen_at;
       expect(Date.parse(lastSeen)).toBeLessThan(Date.now() - 60_000);
     } finally { writer.exec("ROLLBACK"); }
     expect((await f.request()).status).toBe(200);
-    expect(f.repo.touchSessionWithoutWaiting(f.session.id)?.id).toBe(f.session.id);
+    expect(f.repo.identity.touchSessionWithoutWaiting(f.session.id)?.id).toBe(f.session.id);
     expect(f.db.query("PRAGMA busy_timeout").get()).toEqual({ timeout: 2000 });
-    f.repo.deleteSession(f.session.id);
+    f.repo.identity.deleteSession(f.session.id);
     expect((await f.request()).status).toBe(401);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

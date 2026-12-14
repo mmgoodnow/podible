@@ -82,11 +82,11 @@ if (process.env.ADMIN_FIXTURE) {
       { headers: { "Content-Type": "application/xml" } });
     throw new Error("Admin fixture forbids provider network access");
   }, { preconnect: realFetch.preconnect });
-  const viewer = repo.upsertUser({ provider: "local", providerUserId: "admin-browser-reader", username: "Fixture reader", displayName: "Actual Reader", isAdmin: false });
-  repo.createSession(viewer.id, hashSessionToken("admin-reader-fixture"), null, "browser");
-  const activeBook = repo.createBook({ title: "Fixture Active Book", author: "Operational author" });
+  const viewer = repo.identity.upsertUser({ provider: "local", providerUserId: "admin-browser-reader", username: "Fixture reader", displayName: "Actual Reader", isAdmin: false });
+  repo.identity.createSession(viewer.id, hashSessionToken("admin-reader-fixture"), null, "browser");
+  const activeBook = repo.catalog.createBook({ title: "Fixture Active Book", author: "Operational author" });
   repo.createJob({ type: "acquire", bookId: activeBook.id, payload: { media: ["audio"] }, status: "queued", nextRunAt: new Date(Date.now() + 600_000).toISOString() });
-  const downloadBook = repo.createBook({ title: "Fixture Active Download", author: "Operational author" });
+  const downloadBook = repo.catalog.createBook({ title: "Fixture Active Download", author: "Operational author" });
   const release = repo.bookReleases.create({ bookId: downloadBook.id, provider: "Fixture provider", title: "Fixture audiobook", mediaType: "audio",
     infoHash: "a".repeat(40), url: "https://provider.invalid/private-torrent", status: "downloading" });
   repo.createJob({ type: "download", bookId: downloadBook.id, releaseId: release.id, status: "queued", nextRunAt: new Date(Date.now() + 600_000).toISOString() });
@@ -95,10 +95,10 @@ if (process.env.ADMIN_FIXTURE) {
     { scope: { media: "audio", targetId: downloadBook.id }, acquisitionId: release.id });
   const claim = repo.operations.claim(dispatch, { leaseMs: 30000, concurrency: 1 })!;
   repo.operations.advance(claim, () => ({ to: "retry", at: Date.now(), reason: "reuse-enqueue-failed", limit: 1 }));
-  const failedBook = repo.createBook({ title: "Fixture Import Failure", author: "Operational author" });
+  const failedBook = repo.catalog.createBook({ title: "Fixture Import Failure", author: "Operational author" });
   const failed = repo.createJob({ type: "import", bookId: failedBook.id, status: "failed", maxAttempts: 1 });
   db.query("UPDATE jobs SET error=?,attempt_count=1 WHERE id=?").run("Invalid import from https://provider.invalid/?token=admin-fixture-provider-secret", failed.id);
-  const delayedBook = repo.createBook({ title: "Fixture Automatic Retry", author: "Operational author" });
+  const delayedBook = repo.catalog.createBook({ title: "Fixture Automatic Retry", author: "Operational author" });
   const delayed = repo.createJob({ type: "acquire", bookId: delayedBook.id, nextRunAt: new Date(Date.now() + 300_000).toISOString(), payload: { media: ["audio"] } });
   db.query("UPDATE jobs SET error=?,attempt_count=1 WHERE id=?").run("HTTP 429 cooldown from https://provider.invalid/?token=admin-fixture-provider-secret", delayed.id);
   const waiting = repo.movies.request(viewer.id, { ...fixtureMovie, tmdbId: 202, title: "Fixture Waiting For Offers" }, settings.movies.qualityPolicy);
@@ -156,8 +156,8 @@ if (process.env.TV_FIXTURE) {
   repo.updateSettings(settings);
   const now = new Date().toISOString(), instance = seerrInstance(settings.movies.seerr.url);
   repo.setJsonState(tvSeerrFeedKey(instance), { baselineId: 726, cursor: now });
-  const owner = repo.upsertUser({ provider: "local", providerUserId: "tv-fixture-viewer", username: "TV viewer", isAdmin: false });
-  repo.createSession(owner.id, hashSessionToken("tv-reader-fixture"), null, "browser");
+  const owner = repo.identity.upsertUser({ provider: "local", providerUserId: "tv-fixture-viewer", username: "TV viewer", isAdmin: false });
+  repo.identity.createSession(owner.id, hashSessionToken("tv-reader-fixture"), null, "browser");
   const catalog: TvCatalogEntry = {
     key: "anidb:200", tvdbId: 100, tmdbId: null, title: "Fixture Sequel", aliases: ["Fixture Aggregate Series"], anime: true, year: 2020,
     source: "fixture:explicit-anime-map", refs: [],
@@ -251,13 +251,13 @@ const interval = setInterval(async () => {
     pumping = false;
   }
 }, 30);
-const user = repo.upsertUser({
+const user = repo.identity.upsertUser({
   provider: "local",
   providerUserId: "spa-fixture",
   username: "reader",
   isAdmin: Boolean(process.env.SHADOW_FIXTURE || process.env.TV_FIXTURE || process.env.ADMIN_FIXTURE),
 });
-repo.createSession(
+repo.identity.createSession(
   user.id,
   hashSessionToken("spa-browser-fixture"),
   null,
@@ -268,7 +268,7 @@ for (const [title, author] of [
   ["Piranesi", "Susanna Clarke"],
   ["The Odyssey", "Homer"],
 ])
-  repo.createBook({ title: title!, author: author! });
+  repo.catalog.createBook({ title: title!, author: author! });
 const createHandler = () => createPodibleFetchHandler(repo, Date.now(), null, {
   movieServices: fixture.services,
   acquisitionEvents,
@@ -320,7 +320,7 @@ const server = Bun.serve({
         const headers = new Headers({ Location: `/login/plex/result?${params}`, "Cache-Control": "no-store" });
         if (mode === "success") {
           const token = createSessionToken();
-          repo.createSession(user.id, hashSessionToken(token), null, "browser");
+          repo.identity.createSession(user.id, hashSessionToken(token), null, "browser");
           headers.append("Set-Cookie", buildSessionCookie(token, request));
         }
         return new Response(null, { status: 303, headers });

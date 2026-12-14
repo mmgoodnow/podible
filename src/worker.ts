@@ -56,7 +56,7 @@ export async function runWorker(
             });
           nextStewardship = Date.now() + STEWARDSHIP_INTERVAL_MS;
         }
-        if (ctx.repo.hasBooks() && Date.now() >= nextBookMaintenance) {
+        if (ctx.repo.catalog.hasBooks() && Date.now() >= nextBookMaintenance) {
           schedule({
             type: "reconcile",
             idempotencyKey: `book-maintenance:${boot}:${Math.floor(Date.now() / 3_600_000)}`,
@@ -67,7 +67,7 @@ export async function runWorker(
         const prowlarr = ctx.getSettings().prowlarr;
         const feedSettings = ctx.getSettings();
         if ((prowlarr.url || feedSettings.torznab.length) &&
-            (ctx.repo.movies.hasTargets() || ctx.repo.tv.hasTargets() || ctx.repo.hasBooks()) && Date.now() >= nextFeedSync) {
+            (ctx.repo.movies.hasTargets() || ctx.repo.tv.hasTargets() || ctx.repo.catalog.hasBooks()) && Date.now() >= nextFeedSync) {
           const key = createHash("sha256").update(JSON.stringify([prowlarr, feedSettings.torznab])).digest("hex");
           schedule({
             type: "indexer_feed_sync",

@@ -48,9 +48,9 @@ async function fixture(media: MediaType = "audio") {
   const repo = new BooksRepo(db), settings = defaultSettings({ libraryRoot: root });
   settings.agents.apiKey = "fake";
   repo.ensureSettings(); repo.updateSettings(settings);
-  const book = repo.createBook({ title: "A complete book", author: "Author" });
+  const book = repo.catalog.createBook({ title: "A complete book", author: "Author" });
   let n = 0;
-  const manifestation = () => repo.addManifestation({ bookId: book.id, kind: media, label: "English original edition", language: "en" });
+  const manifestation = () => repo.assets.addManifestation({ bookId: book.id, kind: media, label: "English original edition", language: "en" });
   async function add(id: number, mime: string, sequence = 0) {
     const ext = mime === "audio/mp4" ? ".m4b" : mime === "audio/mpeg" ? ".mp3" : mime === "application/pdf" ? ".pdf" : ".epub";
     const source = path.join(root, `source-${++n}${ext}`);
@@ -59,7 +59,7 @@ async function fixture(media: MediaType = "audio") {
     const size = (await fs.stat(file)).size;
     const release = repo.bookReleases.create({ bookId: book.id, mediaType: media, title: `A complete book English original narrator Unabridged ${ext}`,
       provider: "fixture", url: `https://fixture.invalid/${n}`, infoHash: n.toString(16).padStart(40, "0"), status: "imported" });
-    return repo.addAsset({ bookId: book.id, manifestationId: id, sequenceInManifestation: sequence, kind: "single", mime,
+    return repo.assets.addAsset({ bookId: book.id, manifestationId: id, sequenceInManifestation: sequence, kind: "single", mime,
       totalSize: size, durationMs: media === "audio" ? 120000 : null, sourceReleaseId: release.id,
       files: [{ path: file, sourcePath: source, size, start: 0, end: size - 1, durationMs: media === "audio" ? 120000 : 0 }] });
   }
@@ -69,8 +69,8 @@ async function fixture(media: MediaType = "audio") {
     stageBookUpgrade(repo, { bookId: book.id, media, baseline, candidateId: candidate.id, parts, preflight });
     return candidate;
   }
-  function chosen() { return media === "ebook" ? selectPreferredDownloadableEbookAsset(repo.listAssetsByBook(book.id))?.manifestation_id :
-    selectPreferredAudioManifestation(repo.listManifestationsByBook(book.id).map(manifestation => ({ manifestation, containers: repo.listAssetsByManifestation(manifestation.id) })))?.manifestation.id; }
+  function chosen() { return media === "ebook" ? selectPreferredDownloadableEbookAsset(repo.assets.listAssetsByBook(book.id))?.manifestation_id :
+    selectPreferredAudioManifestation(repo.assets.listManifestationsByBook(book.id).map(manifestation => ({ manifestation, containers: repo.assets.listAssetsByManifestation(manifestation.id) })))?.manifestation.id; }
   return { root, db, repo, settings, book, manifestation, add, stage, chosen, async close() { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 
@@ -98,7 +98,7 @@ test("staged multipart audio is invisible until every verified part passes the a
     expect(f.chosen()).toBe(old.id);
     expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("active");
     expect(f.chosen()).toBe(candidate.id);
-    expect(f.repo.listAssetsByManifestation(old.id)).toHaveLength(1);
+    expect(f.repo.assets.listAssetsByManifestation(old.id)).toHaveLength(1);
     expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("active");
     expect(review.calls).toHaveLength(1);
     expect(JSON.stringify(review.calls[0])).toContain("translation/translator");
@@ -117,7 +117,7 @@ test("visual ebook PDF can beat EPUB, but only a verified compatible judgment pr
     expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("active");
     expect(f.chosen()).toBe(candidate.id);
     expect(JSON.stringify(review.calls[0])).toContain("visual cookbook");
-    expect(f.repo.listAssetsByManifestation(old.id)).toHaveLength(1);
+    expect(f.repo.assets.listAssetsByManifestation(old.id)).toHaveLength(1);
   } finally { await f.close(); }
 });
 
@@ -136,7 +136,7 @@ test("manual choices and concurrent incumbent changes fence both staging and pro
   try {
     const old = g.manifestation(); await g.add(old.id, "audio/mpeg");
     const candidate = await g.stage(); await g.add(candidate.id, "audio/mp4");
-    const review = model(() => { g.repo.setManifestationPreference(old.id, 5); return good; });
+    const review = model(() => { g.repo.assets.setManifestationPreference(old.id, 5); return good; });
     expect(await finalizeBookUpgrade(g.repo, g.settings, candidate.id, review.provider)).toBe("retained");
     expect(g.chosen()).toBe(old.id);
   } finally { await g.close(); }
@@ -147,7 +147,7 @@ test("bad file sizes never invoke the reviewer or activate a candidate", async (
   try {
     const old = f.manifestation(); await f.add(old.id, "audio/mpeg");
     const candidate = await f.stage(); const asset = await f.add(candidate.id, "audio/mp4");
-    const file = f.repo.getAssetFiles(asset.id)[0]!;
+    const file = f.repo.assets.getAssetFiles(asset.id)[0]!;
     await fs.truncate(file.path, 1);
     const review = model([good]);
     expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("retained");
@@ -160,7 +160,7 @@ test("same-size canonical replacement during the awaited reviewer cannot activat
   try {
     const old = f.manifestation(); await f.add(old.id, "audio/mpeg");
     const candidate = await f.stage(); const asset = await f.add(candidate.id, "audio/mp4");
-    const file = f.repo.getAssetFiles(asset.id)[0]!;
+    const file = f.repo.assets.getAssetFiles(asset.id)[0]!;
     const review = model(() => {
       writeFileSync(file.path + ".replacement", Buffer.alloc(file.size, 120));
       renameSync(file.path + ".replacement", file.path);
@@ -177,7 +177,7 @@ test("missing imported files retain the staged candidate rather than promoting o
   try {
     const old = f.manifestation(); await f.add(old.id, "application/pdf");
     const candidate = await f.stage(); const asset = await f.add(candidate.id, "application/epub+zip");
-    await fs.unlink(f.repo.getAssetFiles(asset.id)[0]!.path);
+    await fs.unlink(f.repo.assets.getAssetFiles(asset.id)[0]!.path);
     const review = model([good]);
     expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("retained");
     expect(f.chosen()).toBe(old.id); expect(review.calls).toHaveLength(0);
@@ -195,7 +195,7 @@ test("an invalid preferred ebook does not hide the remaining valid upgrade basel
   try {
     const valid = f.manifestation(); await f.add(valid.id, "application/pdf");
     const invalid = f.manifestation(), invalidAsset = await f.add(invalid.id, "application/epub+zip");
-    f.repo.setManifestationPreference(invalid.id, 10);
+    f.repo.assets.setManifestationPreference(invalid.id, 10);
     f.repo.bookReleases.setStatus(invalidAsset.source_release_id!, "failed", "Wrong imported ebook");
     expect(currentBookQualityBaseline(f.repo, f.book.id, "ebook")?.id).toBe(valid.id);
   } finally { await f.close(); }
@@ -205,7 +205,7 @@ test("RSS acquisition stages an ebook upgrade, download/import verifies and prom
   const f = await fixture("ebook");
   try {
     const old = f.manifestation(); await f.add(old.id, "application/epub+zip");
-    const audio = f.repo.addManifestation({ bookId: f.book.id, kind: "audio" });
+    const audio = f.repo.assets.addManifestation({ bookId: f.book.id, kind: "audio" });
     const bytes = Buffer.from("%PDF-1.4\nSame visual edition, intact pages.");
     const torrent = bencode.encode({ info: { name: "illustrated.pdf", length: bytes.length, "piece length": 16384, pieces: Buffer.alloc(20) } });
     const metadata = inspectMetainfo(torrent);
@@ -229,8 +229,8 @@ test("RSS acquisition stages an ebook upgrade, download/import verifies and prom
     await processDownloadJob(ctx, f.repo.listJobsByType("download")[0]!);
     await processImportJob(ctx, f.repo.listJobsByType("import")[0]!);
     expect(f.chosen()).not.toBe(old.id);
-    expect(f.repo.listAssetsByManifestation(old.id)).toHaveLength(1);
-    expect(f.repo.getManifestation(audio.id)?.preferred_score).toBe(0);
+    expect(f.repo.assets.listAssetsByManifestation(old.id)).toHaveLength(1);
+    expect(f.repo.assets.getManifestation(audio.id)?.preferred_score).toBe(0);
     expect(review.calls).toHaveLength(4);
   } finally { await f.close(); }
 });
@@ -243,7 +243,7 @@ test("user-reported wrong-file repair can replace a held manual edition without 
     f.db.query("UPDATE manifestations SET edition_note='Wrong translator and wrong language' WHERE id=?").run(old.id);
     const hold = { selectedAt: "original-manual-choice" };
     f.repo.setJsonState(bookManualSelectionKey(f.book.id, "ebook"), hold);
-    const file = f.repo.getAssetFiles(oldAsset.id)[0]!;
+    const file = f.repo.assets.getAssetFiles(oldAsset.id)[0]!;
     legacy = spyOn(RtorrentClient.prototype, "getImportSource").mockResolvedValue({ basePath: file.source_path!, selectedPaths: [file.source_path!] });
     const report = await libraryRouter.routes.reportImportIssue.handler({ repo: f.repo, startTime: 0,
       request: new Request("http://fixture.invalid"), session: null }, {
@@ -274,7 +274,7 @@ test("user-reported wrong-file repair can replace a held manual edition without 
     const imported = f.repo.listJobsByType("import").find(job => job.id !== report.jobId)!;
     await processImportJob(ctx, imported);
     expect(f.chosen()).not.toBe(old.id);
-    expect(f.repo.listAssetsByManifestation(old.id)).toHaveLength(1);
+    expect(f.repo.assets.listAssetsByManifestation(old.id)).toHaveLength(1);
     expect(await fs.readFile(file.path, "utf8")).toContain("Verified fixture bytes");
     expect(f.repo.getJsonState<unknown>(bookManualSelectionKey(f.book.id, "ebook"))).toEqual(hold);
     expect(review.calls).toHaveLength(3); // Query plan, selection and import, never invalid-incumbent equivalence.
@@ -303,11 +303,11 @@ test("replaying a pre-staging wrong-file publication reuses its asset without cr
     await processImportJob({ repo: f.repo, getSettings: () => f.settings, modelProvider: review.provider, onLog() {},
       execution: { key: "old-review", assertActive() {}, async sleep() {},
         async run<T>(name: string, handler: () => T | Promise<T>): Promise<T> {
-          if (name === "import:review:publish") return { assetId: asset.id, linkedFiles: f.repo.getAssetFiles(asset.id).map(file => file.path) } as T;
+          if (name === "import:review:publish") return { assetId: asset.id, linkedFiles: f.repo.assets.getAssetFiles(asset.id).map(file => file.path) } as T;
           return handler();
         } } }, job);
-    expect(f.repo.listManifestationsByBook(f.book.id)).toHaveLength(1);
-    expect(f.repo.findAssetByImportKey(`import:${job.id}`)?.manifestation_id).toBe(old.id);
-    expect(f.repo.getManifestation(old.id)?.preferred_score).toBe(0);
+    expect(f.repo.assets.listManifestationsByBook(f.book.id)).toHaveLength(1);
+    expect(f.repo.assets.findAssetByImportKey(`import:${job.id}`)?.manifestation_id).toBe(old.id);
+    expect(f.repo.assets.getManifestation(old.id)?.preferred_score).toBe(0);
   } finally { source?.mockRestore(); await f.close(); }
 });

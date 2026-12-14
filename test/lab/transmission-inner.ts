@@ -237,7 +237,7 @@ try {
   const settings = bookRepo.ensureSettings();
   settings.libraryRoot = libraryRoot;
   bookRepo.updateSettings(settings);
-  const book = bookRepo.createBook({
+  const book = bookRepo.catalog.createBook({
     title: "Transmission fixture",
     author: "Synthetic",
   });
@@ -284,8 +284,8 @@ try {
     },
     importJob,
   );
-  const asset = bookRepo.listAssetsByBook(book.id)[0]!;
-  const imported = bookRepo.getAssetFiles(asset.id)[0]!;
+  const asset = bookRepo.assets.listAssetsByBook(book.id)[0]!;
+  const imported = bookRepo.assets.getAssetFiles(asset.id)[0]!;
   const bookSource = (
     await downloadClient.getImportSource(snatch.release.info_hash)
   ).selectedPaths[0]!;

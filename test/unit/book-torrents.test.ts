@@ -49,7 +49,7 @@ async function fixture(native = false) {
   if (native) finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db);
   if (native) repo.useOperationJobs();
-  const book = repo.createBook({ title: "A book", author: "An author" });
+  const book = repo.catalog.createBook({ title: "A book", author: "An author" });
   const settings = defaultSettings({ libraryRoot: root });
   const client = new MockBookTorrentClient(
     path.join(root, ".podible", "downloads"),
@@ -121,7 +121,7 @@ test.each(["complete", "ordinary stall", "explicit stall"])("application-owned b
     expect(await step()).toBe(true);
     expect(f.repo.listJobsByType("import")[0]?.status).toBe("succeeded");
     expect(f.repo.bookReleases.get(release.id)?.status).toBe("imported");
-    expect(f.repo.listAssetsByBook(f.book.id)).toHaveLength(1);
+    expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(1);
     expect(f.repo.listJobCommands()).toEqual([]);
   } finally { await f.close(); }
 });
@@ -146,7 +146,7 @@ test("new managed book torrents reserve canonical bytes before add and import wi
     record.snapshot.complete = true; record.snapshot.bytesDone = 10; record.snapshot.state = "seeding";
     const source = await bookDownloadClient(f.repo, f.settings, f.client).getImportSource(binding.info_hash);
     expect(source.selectedPaths).toEqual([file]); expect(sealed).toBe(1);
-    const manifestation = f.repo.addManifestation({ bookId: f.book.id, kind: "audio" });
+    const manifestation = f.repo.assets.addManifestation({ bookId: f.book.id, kind: "audio" });
     const { importReleaseFromPath } = await import("../../src/library/importer");
     const imported = await importReleaseFromPath(f.repo, release, source.basePath!, f.root, { selectedPaths: source.selectedPaths, manifestationId: manifestation.id });
     expect(imported.linkedFiles).toEqual([canonical]);
@@ -226,7 +226,7 @@ test("ownership rejects cross-book or changed-client retries before touching the
   const f = await fixture();
   try {
     await f.reserve();
-    const other = f.repo.createBook({
+    const other = f.repo.catalog.createBook({
       title: "Different book",
       author: "Other",
     });
@@ -258,7 +258,7 @@ test("book deletion retains an ownership tombstone and never removes a seeding t
     const { release, binding, record } = await f.attach();
     record.snapshot.complete = true;
     record.snapshot.state = "seeding";
-    expect(f.repo.deleteBook(f.book.id)).toBe(true);
+    expect(f.repo.catalog.deleteBook(f.book.id)).toBe(true);
     expect(f.repo.bookReleases.get(release.id)).toBeNull();
     expect(f.repo.bookTorrents.get(binding.info_hash)).toMatchObject({
       book_id: f.book.id,
@@ -308,8 +308,8 @@ test("delete and re-add reclaims only an orphaned owned torrent without another 
       bytesDone: 10,
     });
     await fs.writeFile(record.files[0]!.path, "ID3fixture");
-    f.repo.deleteBook(f.book.id);
-    const book = f.repo.createBook({
+    f.repo.catalog.deleteBook(f.book.id);
+    const book = f.repo.catalog.createBook({
       title: f.book.title,
       author: f.book.author,
     });
@@ -359,8 +359,8 @@ test("orphan reclamation refuses a missing torrent and does not create a replace
   const f = await fixture();
   try {
     const { binding } = await f.attach();
-    f.repo.deleteBook(f.book.id);
-    const book = f.repo.createBook({ title: "Readded", author: "Same" });
+    f.repo.catalog.deleteBook(f.book.id);
+    const book = f.repo.catalog.createBook({ title: "Readded", author: "Same" });
     f.client.records.clear();
     await expect(
       ensureBookTorrentAdded(f.repo, f.settings, book.id, metainfo(), {
@@ -576,7 +576,7 @@ test("managed progress reaches both download and library views", async () => {
       fraction: 0.4,
       percent: 40,
     });
-    const book = f.repo.getBook(f.book.id)!;
+    const book = f.repo.catalog.getBook(f.book.id)!;
     const enriched = await enrichLibraryBookProgress(f.repo, book, client);
     expect(enriched.fullPseudoProgress).toBeGreaterThan(
       book.fullPseudoProgress,
@@ -720,8 +720,8 @@ test("managed reimport ignores stale payload paths and hardlinks only current ow
       job,
     );
     expect(f.repo.bookReleases.get(release.id)?.status).toBe("imported");
-    const asset = f.repo.listAssetsByBook(f.book.id)[0]!;
-    const file = f.repo.getAssetFiles(asset.id)[0]!;
+    const asset = f.repo.assets.listAssetsByBook(f.book.id)[0]!;
+    const file = f.repo.assets.getAssetFiles(asset.id)[0]!;
     expect(file.source_path).toBe(source);
     expect((await fs.stat(file.path)).ino).toBe((await fs.stat(source)).ino);
     expect(record.snapshot.state).toBe("seeding");

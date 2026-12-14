@@ -17,7 +17,7 @@ async function fixture() {
   const repo = new BooksRepo(db), settings = repo.getSettings();
   settings.movies.managedRoot = root; settings.movies.plexViewPath = "/fixture/movies"; repo.updateSettings(settings);
   const contentRoot = path.join(root, "objects"); await prepareVideoStorage(repo, contentRoot);
-  const user = repo.upsertUser({ provider: "local", providerUserId: "fence", username: "viewer", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "fence", username: "viewer", isAdmin: true });
   const movie = { tmdbId: 1, title: "Owned movie", originalTitle: "Owned movie", year: 2020, overview: "Fixture",
     originalLanguage: "en", posterUrl: null, imdbId: null };
   const request = repo.movies.request(user.id, movie, defaultVideoQualityPolicy);

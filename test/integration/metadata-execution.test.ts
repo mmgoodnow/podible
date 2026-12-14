@@ -12,10 +12,10 @@ test("Reflow metadata failures preserve independent book progress and replay com
   const db = new Database(path.join(root, "books.sqlite"));
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const missing = repo.createBook({ title: "Missing", author: "Author" });
-  const secondMissing = repo.createBook({ title: "Missing Two", author: "Author" });
-  const found = repo.createBook({ title: "Found", author: "Author" });
-  repo.updateBookMetadata(found.id, { identifiers: { openlibrary: "/works/OL456W" } });
+  const missing = repo.catalog.createBook({ title: "Missing", author: "Author" });
+  const secondMissing = repo.catalog.createBook({ title: "Missing Two", author: "Author" });
+  const found = repo.catalog.createBook({ title: "Found", author: "Author" });
+  repo.catalog.updateBookMetadata(found.id, { identifiers: { openlibrary: "/works/OL456W" } });
   const job = repo.createJob({ type: "metadata_hydration", maxAttempts: 1 });
   const originalFetch = globalThis.fetch;
   let fixed = false;
@@ -49,9 +49,9 @@ test("Reflow metadata failures preserve independent book progress and replay com
   };
   try {
     await until("failed");
-    expect(repo.getBookRow(found.id)?.description).toBe("Metadata is available.");
-    expect(repo.getBookRow(missing.id)?.openlibrary_hydrated_at).toBeNull();
-    expect(repo.getBookRow(secondMissing.id)?.openlibrary_hydrated_at).toBeNull();
+    expect(repo.catalog.getBookRow(found.id)?.description).toBe("Metadata is available.");
+    expect(repo.catalog.getBookRow(missing.id)?.openlibrary_hydrated_at).toBeNull();
+    expect(repo.catalog.getBookRow(secondMissing.id)?.openlibrary_hydrated_at).toBeNull();
     const callsBeforeRetry = foundDetails;
     expect(callsBeforeRetry).toBeGreaterThan(0);
     const runId = repo.getJobExecution(job.id)!.run_id;
@@ -60,8 +60,8 @@ test("Reflow metadata failures preserve independent book progress and replay com
     repo.retryJob(job.id);
     runtime = await start();
     await until("succeeded");
-    expect(repo.getBookRow(missing.id)?.description).toBe("Metadata is available.");
-    expect(repo.getBookRow(secondMissing.id)?.description).toBe("Metadata is available.");
+    expect(repo.catalog.getBookRow(missing.id)?.description).toBe("Metadata is available.");
+    expect(repo.catalog.getBookRow(secondMissing.id)?.description).toBe("Metadata is available.");
     expect(repo.getJobExecution(job.id)?.run_id).toBe(runId);
     expect(foundDetails).toBe(callsBeforeRetry);
   } finally {

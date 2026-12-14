@@ -16,7 +16,7 @@ async function producerFixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "torrent-use-")));
   const db = new Database(":memory:"); runMigrations(db);
   const repo = new BooksRepo(db), settings = repo.ensureSettings(); settings.libraryRoot = root; repo.updateSettings(settings);
-  const book = repo.createBook({ title: "Admission", author: "Fixture" });
+  const book = repo.catalog.createBook({ title: "Admission", author: "Fixture" });
   const client = new MockBookTorrentClient(path.join(root, ".podible", "downloads"), "transmission:11111111-1111-4111-8111-111111111111");
   const metainfo = bencode.encode({ info: { name: "book.mp3", length: 4, "piece length": 16384, pieces: Buffer.alloc(20) } });
   const states = () => (db.query("SELECT value_json FROM app_state WHERE key LIKE 'torrent-retirement:admission:v1:%'").all() as { value_json: string }[])
@@ -44,7 +44,7 @@ test("ambiguous private book invocation retains its independent admission after 
     const row = await s.add(s.book.id);
     expect(s.states()[0]!.users).toEqual([ambiguous]);
     expect(s.states()[0]!.useRevision).toBeGreaterThan(1);
-    expect(s.repo.deleteBook(s.book.id)).toBe(true);
+    expect(s.repo.catalog.deleteBook(s.book.id)).toBe(true);
     const binding = s.binding(row.info_hash), snapshot = s.fence.inspect(binding);
     expect(snapshot).toMatchObject({ completeInventory: true, domainBindings: 0, activeConsumers: 1 });
     expect(() => s.fence.claim(binding, randomUUID(), snapshot)).toThrow("zero-use proof");
@@ -78,7 +78,7 @@ test("overlapping same-book invocations keep retirement blocked after A succeeds
     gateA.resolve(); await a;
     expect(bFinished).toBe(false);
     expect(s.states()[0]!.users).toEqual([userB]);
-    expect(s.repo.deleteBook(s.book.id)).toBe(true);
+    expect(s.repo.catalog.deleteBook(s.book.id)).toBe(true);
     const binding = s.binding(row.info_hash), before = s.fence.inspect(binding);
     expect(before).toMatchObject({ completeInventory: true, domainBindings: 0, activeConsumers: 1 });
     expect(() => s.fence.claim(binding, randomUUID(), before)).toThrow("zero-use proof");
@@ -88,7 +88,7 @@ test("overlapping same-book invocations keep retirement blocked after A succeeds
     const after = s.fence.inspect(binding), operation = randomUUID();
     expect(after).toMatchObject({ completeInventory: true, domainBindings: 0, activeConsumers: 0 });
     const claim = s.fence.claim(binding, operation, after);
-    const next = s.repo.createBook({ title: "New demand", author: "Fixture" });
+    const next = s.repo.catalog.createBook({ title: "New demand", author: "Fixture" });
     await expect(s.add(next.id)).rejects.toThrow(/retir/i);
     expect(() => s.repo.updateSettings(s.settings)).toThrow("unresolved");
     s.fence.finish(binding, operation, claim, "retired");

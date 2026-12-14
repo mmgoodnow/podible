@@ -398,8 +398,8 @@ describe("mapped source boundaries and admin read model", () => {
     const sessions = new Map<boolean, NonNullable<RpcContext["session"]>>();
     const session = (isAdmin: boolean) => {
       if (sessions.has(isAdmin)) return sessions.get(isAdmin)!;
-      const user = f.repo.upsertUser({ provider: "local", providerUserId: isAdmin ? "admin" : "reader", username: "Fixture", isAdmin });
-      const value = f.repo.createSession(user.id, isAdmin ? "admin-token-hash" : "reader-token-hash", null);
+      const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: isAdmin ? "admin" : "reader", username: "Fixture", isAdmin });
+      const value = f.repo.identity.createSession(user.id, isAdmin ? "admin-token-hash" : "reader-token-hash", null);
       sessions.set(isAdmin, value);
       return value;
     };

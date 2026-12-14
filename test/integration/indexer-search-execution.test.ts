@@ -66,7 +66,7 @@ test.each(["Reflow", "SQLite"])("a queued ebook outage survives %s restart while
     }));
     if (native) f.repo.useOperationJobs();
     else runtime = await f.start();
-    const book = f.repo.createBook({ title: "Dune", author: "Frank Herbert" });
+    const book = f.repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
     const job = f.repo.createJob({ type: "acquire", bookId: book.id, maxAttempts: 5, payload: { bookId: book.id, media: ["audio", "ebook"], requireResult: true } });
     if (!runtime) {
       const id = f.repo.getJobExecution(job.id)!.run_id;
@@ -124,7 +124,7 @@ test.each(["Reflow", "SQLite"])("a queued ebook outage survives %s restart while
     expect(f.bookTorrentClient.adds).toHaveLength(2);
     expect(new Set(f.bookTorrentClient.adds).size).toBe(2);
     expect(f.repo.bookReleases.forBook(book.id)).toHaveLength(2);
-    expect(f.repo.listManifestationsByBook(book.id)).toHaveLength(2);
+    expect(f.repo.assets.listManifestationsByBook(book.id)).toHaveLength(2);
     expect(f.repo.listJobsByType("download")).toHaveLength(2);
     expect(after!.steps.find((step) => step.name === "ebook:search:retry:1")!.attempts).toBe(1);
     expect(Array.isArray(after!.steps.find((step) => step.name === "ebook:search:retry:1")!.output)).toBe(true);
@@ -146,7 +146,7 @@ test("only-provider downtime queues both media with one upstream request, and re
   try {
     f.repo.updateSettings(defaultSettings({ torznab: [{ name: "MAM", baseUrl: server.url.origin, apiKey: "secret" }] }));
     runtime = await f.start();
-    const book = f.repo.createBook({ title: "Unloved", author: "Peyton Corinne" });
+    const book = f.repo.catalog.createBook({ title: "Unloved", author: "Peyton Corinne" });
     const job = f.repo.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id, requireResult: true } });
     await runtime.reconcile();
     await until(async () => {
@@ -185,7 +185,7 @@ test("configuration failures avoid generic retries and explicit retry probes aga
   try {
     f.repo.updateSettings(defaultSettings({ torznab: [{ name: "MAM", baseUrl: server.url.origin, apiKey: "private-key" }] }));
     runtime = await f.start();
-    const book = f.repo.createBook({ title: "Unloved", author: "Peyton Corinne" });
+    const book = f.repo.catalog.createBook({ title: "Unloved", author: "Peyton Corinne" });
     const job = f.repo.createJob({ type: "acquire", bookId: book.id, maxAttempts: 5, payload: { bookId: book.id, media: ["audio"] } });
     await runtime.reconcile();
     await until(() => f.repo.getJob(job.id)?.status === "failed");

@@ -14,9 +14,9 @@ export type ReuseMatching = Pick<WorkerContext, "repo" | "getSettings" | "modelP
   "bookFeedMatcher" | "movieFeedMatcher" | "tvFeedMatcher" | "feedDecisions" | "recentWorkMatches">;
 type Entry = { id: number; result: SearchResult<IndexerMedia> };
 
-export function canReuse(repo: Pick<BooksRepo, "crossSeed" | "getBookRow" | "retention">, scope: CrossSeedScope) {
+export function canReuse(repo: Pick<BooksRepo, "crossSeed" | "retention"> & { catalog: Pick<BooksRepo["catalog"], "getBookRow"> }, scope: CrossSeedScope) {
   if (!repo.crossSeed.hasFiles(scope)) return false;
-  if (scope.media === "audio" || scope.media === "ebook") return !!repo.getBookRow(scope.targetId);
+  if (scope.media === "audio" || scope.media === "ebook") return !!repo.catalog.getBookRow(scope.targetId);
   return repo.retention.get({ namespace: `${scope.media}-target`, id: String(scope.targetId) })?.desiredPresence !== "evicted";
 }
 
@@ -73,7 +73,7 @@ export async function matchRetainedItem(ctx: ReuseMatching, scope: CrossSeedScop
     const matches = await matchRetainedVideo(ctx, media, [scope], entries);
     return [...new Set(matches.flatMap(row => row.releaseIndexes))];
   }
-  const { title, author, language } = ctx.repo.getBookRow(targetId)!;
+  const { title, author, language } = ctx.repo.catalog.getBookRow(targetId)!;
   const matches = await matchRetainedBooks(ctx, media, [{ bookId: targetId, media, title, author, language }], entries);
   return [...new Set(matches.flatMap(row => row.releaseIndexes))];
 }

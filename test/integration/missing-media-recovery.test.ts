@@ -17,7 +17,7 @@ for (const loseSeed of [false, true]) test(`real Reflow restores a lost selected
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.movies.managedRoot = root; settings.movies.plexViewPath = "/fixture/movies";
   repo.updateSettings(settings);
-  const user = repo.upsertUser({ provider: "local", providerUserId: "loss", username: "loss", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "loss", username: "loss", isAdmin: true });
   const requested = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
   const fixture = createFixtureMovieServices(root); fixture.addOffer("only-release", 1280);
   const runtime = await createJobExecutionRuntime({ repo, getSettings: () => repo.getSettings(), movieServices: fixture.services, onLog() {} },

@@ -79,7 +79,7 @@ export async function generateCoverForBook(
   apiKey: string,
   options?: { ctx: WorkerContext; deps?: CoverGenerationDeps }
 ): Promise<string> {
-  const book = repo.getBookRow(bookId);
+  const book = repo.catalog.getBookRow(bookId);
   if (!book) throw new Error(`Book ${bookId} not found`);
   if (book.cover_path) return book.cover_path;
   const run = <T>(stage: string, handler: () => T | Promise<T>): Promise<T> =>
@@ -124,21 +124,21 @@ export async function generateCoverForBook(
   const coverPath = path.join(publicationDirectory, GENERATED_COVER_FILENAME);
   return run("cover-publish", async () => {
     assertWorkerActive(options?.ctx);
-    const current = repo.getBookRow(bookId);
+    const current = repo.catalog.getBookRow(bookId);
     if (!current) throw new Error(`Book ${bookId} no longer exists`);
     if (current.cover_path) return current.cover_path;
     const bytes = await readFile(markedPath);
     // Publication never overwrites an image another execution has already selected.
     assertWorkerActive(options?.ctx);
-    const latest = repo.getBookRow(bookId);
+    const latest = repo.catalog.getBookRow(bookId);
     if (latest?.cover_path) return latest.cover_path;
     await mkdir(publicationDirectory, { recursive: true });
     await writeArtifact(coverPath, bytes);
     repo.transaction(() => {
       assertWorkerActive(options?.ctx);
-      if (!repo.getBookRow(bookId)?.cover_path) repo.updateBookMetadata(bookId, { coverPath });
+      if (!repo.catalog.getBookRow(bookId)?.cover_path) repo.catalog.updateBookMetadata(bookId, { coverPath });
     });
-    return repo.getBookRow(bookId)?.cover_path ?? coverPath;
+    return repo.catalog.getBookRow(bookId)?.cover_path ?? coverPath;
   });
 }
 
@@ -183,8 +183,8 @@ export async function watermarkLegacyGeneratedCovers(
   let updated = 0;
   let failed = 0;
 
-  for (const book of repo.listAllBooks()) {
-    const row = repo.getBookRow(book.id);
+  for (const book of repo.catalog.listAllBooks()) {
+    const row = repo.catalog.getBookRow(book.id);
     if (!row?.cover_path || path.basename(row.cover_path) !== LEGACY_GENERATED_COVER_FILENAME) continue;
 
     try {
@@ -193,7 +193,7 @@ export async function watermarkLegacyGeneratedCovers(
       const watermarked = await watermarkGeneratedCover(await readFile(row.cover_path));
       await writeFile(temporaryTargetPath, watermarked);
       await rename(temporaryTargetPath, targetPath);
-      repo.updateBookMetadata(row.id, { coverPath: targetPath });
+      repo.catalog.updateBookMetadata(row.id, { coverPath: targetPath });
       await rm(row.cover_path, { force: true });
       updated += 1;
     } catch (error) {
@@ -274,7 +274,7 @@ async function runFfmpeg(args: string[]): Promise<void> {
 }
 
 export function queueMissingCoverGeneration(repo: BooksRepo, bookId: number): JobRow | null {
-  const book = repo.getBookRow(bookId);
+  const book = repo.catalog.getBookRow(bookId);
   if (!book || book.cover_path) return null;
   if (!repo.getSettings().agents.apiKey.trim()) return null;
   const existing = repo.listJobsByType("cover_generation").find((job) => {
@@ -296,7 +296,7 @@ export async function processCoverGenerationJob(ctx: WorkerContext, job: JobRow,
     return "done";
   }
   const settings = ctx.getSettings();
-  const book = ctx.repo.getBookRow(job.book_id);
+  const book = ctx.repo.catalog.getBookRow(job.book_id);
   if (!book || book.cover_path) {
     return "done";
   }

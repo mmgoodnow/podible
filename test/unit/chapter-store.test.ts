@@ -7,8 +7,8 @@ test("cancellation fences chapter and transcript writes even when the store was 
   using db = new Database(":memory:");
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const book = repo.createBook({ title: "Fixture", author: "Example" });
-  const edition = repo.addManifestation({ bookId: book.id, kind: "audio" });
+  const book = repo.catalog.createBook({ title: "Fixture", author: "Example" });
+  const edition = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
   const input = { manifestationId: edition.id, status: "succeeded" as const,
     algorithmVersion: "1", fingerprint: "saved", source: "fixture" };
   let cancelled = false;

@@ -155,13 +155,13 @@ test("shadow jobs execute through Reflow without native movie requests; RPC is a
   settings.movies.shadow.enabled = true;
   repo.updateSettings(settings);
   for (const role of ["admin", "reader"]) {
-    const user = repo.upsertUser({
+    const user = repo.identity.upsertUser({
       provider: "local",
       providerUserId: role,
       username: role,
       isAdmin: role === "admin",
     });
-    repo.createSession(user.id, hashSessionToken(role), null, "browser");
+    repo.identity.createSession(user.id, hashSessionToken(role), null, "browser");
   }
   const handler = createPodibleFetchHandler(repo, Date.now());
   const rpc = async (method: string, token: string, params = {}) =>

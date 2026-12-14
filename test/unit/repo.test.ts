@@ -14,10 +14,36 @@ function setupRepo(): { db: Database; repo: BooksRepo } {
 }
 
 describe("books repo", () => {
+  test("identity, catalog and assets roll back together and captured stores respect lease revocation", () => {
+    const { db, repo } = setupRepo();
+    try {
+      let owned = true;
+      const { identity, catalog, assets } = repo.forExecution(() => { if (!owned) throw new Error("lease lost"); });
+      const person = { provider: "local" as const, providerUserId: "fixture", username: "fixture" };
+      const title = { title: "Test", author: "Author" };
+      const book = catalog.createBook(title);
+      const edition = { bookId: book.id, kind: "audio" as const };
+      expect(() => repo.transaction(() => {
+        identity.upsertUser(person);
+        catalog.updateBookMetadata(book.id, { description: "uncommitted" });
+        assets.addManifestation(edition);
+        throw new Error("rollback");
+      })).toThrow("rollback");
+      expect(identity.listUsers()).toHaveLength(0);
+      expect(catalog.getBookRow(book.id)?.description).toBeNull();
+      expect(assets.listManifestationsByBook(book.id)).toHaveLength(0);
+      owned = false;
+      expect(() => identity.upsertUser(person)).toThrow("lease lost");
+      expect(() => catalog.deleteBook(book.id)).toThrow("lease lost");
+      expect(() => assets.addManifestation(edition)).toThrow("lease lost");
+      expect(repo.catalog.getBookRow(book.id)).not.toBeNull();
+    } finally { db.close(); }
+  });
+
   test("book releases use the caller's transaction and check ownership on every write", () => {
     const { db, repo } = setupRepo();
     try {
-      const book = repo.createBook({ title: "Work", author: "Author" });
+      const book = repo.catalog.createBook({ title: "Work", author: "Author" });
       let owned = true;
       const releases = repo.forExecution(() => { if (!owned) throw new Error("lease lost"); }).bookReleases;
       const input = { bookId: book.id, provider: "source", providerGuid: "guid", title: "Work",
@@ -90,7 +116,7 @@ describe("books repo", () => {
 
   test("creates users and resolves sessions by token hash", () => {
     const { db, repo } = setupRepo();
-    const user = repo.upsertUser({
+    const user = repo.identity.upsertUser({
       provider: "plex",
       providerUserId: "plex-123",
       username: "andy",
@@ -98,8 +124,8 @@ describe("books repo", () => {
       isAdmin: true
     });
     const tokenHash = randomBytes(16).toString("hex");
-    repo.createSession(user.id, tokenHash, new Date(Date.now() + 60_000).toISOString());
-    const session = repo.getSessionByTokenHash(tokenHash);
+    repo.identity.createSession(user.id, tokenHash, new Date(Date.now() + 60_000).toISOString());
+    const session = repo.identity.getSessionByTokenHash(tokenHash);
     expect(session?.user_id).toBe(user.id);
     expect(session?.username).toBe("andy");
     expect(session?.is_admin).toBe(1);
@@ -109,15 +135,15 @@ describe("books repo", () => {
 
   test("creates durable sessions by default while preserving explicit expirations", () => {
     const { db, repo } = setupRepo();
-    const user = repo.upsertUser({
+    const user = repo.identity.upsertUser({
       provider: "plex",
       providerUserId: "plex-durable",
       username: "durable",
       isAdmin: false
     });
 
-    const durable = repo.createSession(user.id, "durable-token-hash");
-    const expiring = repo.createSession(user.id, "expiring-token-hash", "2000-01-01T00:00:00.000Z");
+    const durable = repo.identity.createSession(user.id, "durable-token-hash");
+    const expiring = repo.identity.createSession(user.id, "expiring-token-hash", "2000-01-01T00:00:00.000Z");
 
     expect(durable.expires_at).toBeNull();
     expect(expiring.expires_at).toBe("2000-01-01T00:00:00.000Z");
@@ -126,25 +152,25 @@ describe("books repo", () => {
 
   test("stores word count on books", () => {
     const { db, repo } = setupRepo();
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-    repo.updateBookMetadata(book.id, { wordCount: 188_000 });
-    const hydrated = repo.getBook(book.id);
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
+    repo.catalog.updateBookMetadata(book.id, { wordCount: 188_000 });
+    const hydrated = repo.catalog.getBook(book.id);
     expect(hydrated?.wordCount).toBe(188_000);
     db.close();
   });
 
   test("stores series memberships and lists books in series order", () => {
     const { db, repo } = setupRepo();
-    const second = repo.createBook({ title: "Book Two", author: "Author" });
-    const first = repo.createBook({ title: "Book One", author: "Author" });
-    const unrelated = repo.createBook({ title: "Other", author: "Author" });
+    const second = repo.catalog.createBook({ title: "Book Two", author: "Author" });
+    const first = repo.catalog.createBook({ title: "Book One", author: "Author" });
+    const unrelated = repo.catalog.createBook({ title: "Other", author: "Author" });
 
-    repo.updateBookMetadata(second.id, { series: [{ key: "OL1L", name: "Example Series", position: "2" }] });
-    repo.updateBookMetadata(first.id, { series: [{ key: "OL1L", name: "Example Series", position: "1" }] });
-    repo.updateBookMetadata(unrelated.id, { series: [{ key: "OL2L", name: "Other Series", position: "1" }] });
+    repo.catalog.updateBookMetadata(second.id, { series: [{ key: "OL1L", name: "Example Series", position: "2" }] });
+    repo.catalog.updateBookMetadata(first.id, { series: [{ key: "OL1L", name: "Example Series", position: "1" }] });
+    repo.catalog.updateBookMetadata(unrelated.id, { series: [{ key: "OL2L", name: "Other Series", position: "1" }] });
 
-    expect(repo.getBook(first.id)?.series).toEqual([{ key: "OL1L", name: "Example Series", position: "1" }]);
-    expect(repo.listBooksBySeries({ seriesKey: "OL1L" }).map((book) => book.title)).toEqual(["Book One", "Book Two"]);
+    expect(repo.catalog.getBook(first.id)?.series).toEqual([{ key: "OL1L", name: "Example Series", position: "1" }]);
+    expect(repo.catalog.listBooksBySeries({ seriesKey: "OL1L" }).map((book) => book.title)).toEqual(["Book One", "Book Two"]);
     db.close();
   });
 
@@ -185,19 +211,19 @@ describe("books repo", () => {
   test("pending manifestations are not ready until playable or downloadable assets exist", () => {
     const { db, repo } = setupRepo();
     try {
-      const book = repo.createBook({ title: "Pending book", author: "Author" });
-      const audio = repo.addManifestation({ bookId: book.id, kind: "audio" });
-      const ebook = repo.addManifestation({ bookId: book.id, kind: "ebook" });
+      const book = repo.catalog.createBook({ title: "Pending book", author: "Author" });
+      const audio = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+      const ebook = repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });
       const request = new Request("http://localhost/rpc");
-      expect(repo.getBook(book.id)?.audioStatus).toBe("wanted");
-      expect(repo.getBook(book.id)?.ebookStatus).toBe("wanted");
+      expect(repo.catalog.getBook(book.id)?.audioStatus).toBe("wanted");
+      expect(repo.catalog.getBook(book.id)?.ebookStatus).toBe("wanted");
       expect(buildLibraryPlayback(repo, request, book.id)).toEqual({
         audio: null,
         audioOptions: [],
         ebook: null,
       });
 
-      const ebookAsset = repo.addAsset({
+      const ebookAsset = repo.assets.addAsset({
         bookId: book.id,
         manifestationId: ebook.id,
         kind: "single",
@@ -205,8 +231,8 @@ describe("books repo", () => {
         totalSize: 123,
         files: [{ path: "/tmp/pending.pdf", size: 123, start: 0, end: 122, durationMs: 0 }]
       });
-      expect(repo.getBook(book.id)?.ebookStatus).toBe("imported");
-      expect(repo.getBook(book.id)?.audioStatus).toBe("wanted");
+      expect(repo.catalog.getBook(book.id)?.ebookStatus).toBe("imported");
+      expect(repo.catalog.getBook(book.id)?.audioStatus).toBe("wanted");
       expect(buildLibraryPlayback(repo, request, book.id)).toEqual({
         audio: null,
         audioOptions: [],
@@ -218,7 +244,7 @@ describe("books repo", () => {
         },
       });
 
-      repo.addAsset({
+      repo.assets.addAsset({
         bookId: book.id,
         manifestationId: audio.id,
         kind: "single",
@@ -227,8 +253,8 @@ describe("books repo", () => {
         durationMs: 1_000,
         files: [{ path: "/tmp/pending.mp3", size: 100, start: 0, end: 99, durationMs: 1_000 }]
       });
-      expect(repo.getBook(book.id)?.audioStatus).toBe("imported");
-      expect(repo.getBook(book.id)?.status).toBe("imported");
+      expect(repo.catalog.getBook(book.id)?.audioStatus).toBe("imported");
+      expect(repo.catalog.getBook(book.id)?.status).toBe("imported");
       const playback = buildLibraryPlayback(repo, request, book.id);
       expect(playback.audio).toMatchObject({
         manifestationId: audio.id,
@@ -245,7 +271,7 @@ describe("books repo", () => {
   test("derives partial status across media", () => {
     const { db, repo } = setupRepo();
 
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
     repo.bookReleases.create({
       bookId: book.id,
       provider: "test",
@@ -255,8 +281,8 @@ describe("books repo", () => {
       url: "https://example.com/dune-audio.torrent",
       status: "downloaded"
     });
-    const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-    repo.addAsset({
+    const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+    repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mpeg",
@@ -275,7 +301,7 @@ describe("books repo", () => {
       ]
     });
 
-    const hydrated = repo.getBook(book.id);
+    const hydrated = repo.catalog.getBook(book.id);
     expect(hydrated?.audioStatus).toBe("imported");
     expect(hydrated?.ebookStatus).toBe("wanted");
     expect(hydrated?.status).toBe("partial");
@@ -286,8 +312,8 @@ describe("books repo", () => {
   test("deletes book with cascade and only selects exclusive artifacts", () => {
     const { db, repo } = setupRepo();
 
-    const book1 = repo.createBook({ title: "Book One", author: "Author" });
-    const book2 = repo.createBook({ title: "Book Two", author: "Author" });
+    const book1 = repo.catalog.createBook({ title: "Book One", author: "Author" });
+    const book2 = repo.catalog.createBook({ title: "Book Two", author: "Author" });
     const release = repo.bookReleases.create({
       bookId: book1.id,
       provider: "test",
@@ -298,8 +324,8 @@ describe("books repo", () => {
       status: "downloaded"
     });
 
-    const bookOneManifestation = repo.addManifestation({ bookId: book1.id, kind: "audio" });
-    repo.addAsset({
+    const bookOneManifestation = repo.assets.addManifestation({ bookId: book1.id, kind: "audio" });
+    repo.assets.addAsset({
       bookId: book1.id,
       kind: "single",
       mime: "audio/mpeg",
@@ -325,8 +351,8 @@ describe("books repo", () => {
         }
       ]
     });
-    const bookTwoManifestation = repo.addManifestation({ bookId: book2.id, kind: "audio" });
-    repo.addAsset({
+    const bookTwoManifestation = repo.assets.addManifestation({ bookId: book2.id, kind: "audio" });
+    repo.assets.addAsset({
       bookId: book2.id,
       kind: "single",
       mime: "audio/mpeg",
@@ -343,52 +369,52 @@ describe("books repo", () => {
         }
       ]
     });
-    repo.updateBookMetadata(book1.id, { coverPath: "/tmp/cover-shared.jpg" });
-    repo.updateBookMetadata(book2.id, { coverPath: "/tmp/cover-shared.jpg" });
+    repo.catalog.updateBookMetadata(book1.id, { coverPath: "/tmp/cover-shared.jpg" });
+    repo.catalog.updateBookMetadata(book2.id, { coverPath: "/tmp/cover-shared.jpg" });
     const linkedJob = repo.createJob({ type: "download", releaseId: release.id, bookId: book1.id });
 
-    const artifacts = repo.getBookDeleteArtifacts(book1.id);
+    const artifacts = repo.catalog.getBookDeleteArtifacts(book1.id);
     expect(artifacts.assetPaths).toContain("/tmp/book-one-only.mp3");
     expect(artifacts.assetPaths).not.toContain("/tmp/shared.mp3");
     expect(artifacts.transcriptPaths).toEqual([]);
     expect(artifacts.coverPath).toBeNull();
 
-    const deleted = repo.deleteBook(book1.id);
+    const deleted = repo.catalog.deleteBook(book1.id);
     expect(deleted).toBe(true);
-    expect(repo.getBook(book1.id)).toBeNull();
+    expect(repo.catalog.getBook(book1.id)).toBeNull();
     expect(repo.bookReleases.get(release.id)).toBeNull();
     expect(repo.getJob(linkedJob.id)).toBeNull();
-    expect(repo.listAssetsByBook(book1.id)).toEqual([]);
+    expect(repo.assets.listAssetsByBook(book1.id)).toEqual([]);
 
     db.close();
   });
 
   test("addAsset requires an explicit manifestation", () => {
     const { db, repo } = setupRepo();
-    const book = repo.createBook({ title: "Solo Book", author: "A" });
+    const book = repo.catalog.createBook({ title: "Solo Book", author: "A" });
     expect(() =>
-      repo.addAsset({
+      repo.assets.addAsset({
         bookId: book.id,
         kind: "single",
         mime: "audio/mp4",
         totalSize: 1234,
         durationMs: 5000,
         files: [{ path: "/tmp/solo.m4b", size: 1234, start: 0, end: 1233, durationMs: 5000 }]
-      } as Parameters<typeof repo.addAsset>[0])
+      } as Parameters<typeof repo.assets.addAsset>[0])
     ).toThrow("Asset requires an explicit manifestation");
     db.close();
   });
 
   test("addAsset attaches to an existing manifestation when manifestationId is provided", () => {
     const { db, repo } = setupRepo();
-    const book = repo.createBook({ title: "Multi-part Book", author: "A" });
-    const manifestation = repo.addManifestation({
+    const book = repo.catalog.createBook({ title: "Multi-part Book", author: "A" });
+    const manifestation = repo.assets.addManifestation({
       bookId: book.id,
       kind: "audio",
       label: "GraphicAudio dramatization",
       editionNote: "full cast"
     });
-    const part1 = repo.addAsset({
+    const part1 = repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mpeg",
@@ -398,7 +424,7 @@ describe("books repo", () => {
       sequenceInManifestation: 0,
       files: [{ path: "/tmp/p1.mp3", size: 1000, start: 0, end: 999, durationMs: 30 * 60_000 }]
     });
-    const part2 = repo.addAsset({
+    const part2 = repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mpeg",
@@ -413,15 +439,15 @@ describe("books repo", () => {
     expect(part1.sequence_in_manifestation).toBe(0);
     expect(part2.sequence_in_manifestation).toBe(1);
 
-    const containers = repo.listAssetsByManifestation(manifestation.id);
+    const containers = repo.assets.listAssetsByManifestation(manifestation.id);
     expect(containers.map((c) => c.id)).toEqual([part1.id, part2.id]);
 
     // Aggregate fields recompute on second container.
-    const refreshed = repo.getManifestation(manifestation.id);
+    const refreshed = repo.assets.getManifestation(manifestation.id);
     expect(refreshed?.duration_ms).toBe(75 * 60_000);
     expect(refreshed?.total_size).toBe(3000);
 
-    const bundle = repo.getManifestationWithContainers(manifestation.id);
+    const bundle = repo.assets.getManifestationWithContainers(manifestation.id);
     expect(bundle?.containers.length).toBe(2);
     expect(bundle?.containers[0]!.files.length).toBe(1);
     db.close();
@@ -429,9 +455,9 @@ describe("books repo", () => {
 
   test("deleteAsset removes an empty manifestation", () => {
     const { db, repo } = setupRepo();
-    const book = repo.createBook({ title: "Delete Me", author: "A" });
-    const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-    const asset = repo.addAsset({
+    const book = repo.catalog.createBook({ title: "Delete Me", author: "A" });
+    const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+    const asset = repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mp4",
@@ -442,19 +468,19 @@ describe("books repo", () => {
     });
     expect(asset.manifestation_id).not.toBeNull();
 
-    expect(repo.deleteAsset(asset.id)).toBe(true);
+    expect(repo.assets.deleteAsset(asset.id)).toBe(true);
 
-    expect(repo.getAsset(asset.id)).toBeNull();
-    expect(repo.getManifestation(asset.manifestation_id!)).toBeNull();
-    expect(repo.listManifestationsByBook(book.id)).toEqual([]);
+    expect(repo.assets.getAsset(asset.id)).toBeNull();
+    expect(repo.assets.getManifestation(asset.manifestation_id!)).toBeNull();
+    expect(repo.assets.listManifestationsByBook(book.id)).toEqual([]);
     db.close();
   });
 
   test("deleteAsset recomputes non-empty manifestation aggregates", () => {
     const { db, repo } = setupRepo();
-    const book = repo.createBook({ title: "Multi-part Book", author: "A" });
-    const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio", label: "Two parts" });
-    const part1 = repo.addAsset({
+    const book = repo.catalog.createBook({ title: "Multi-part Book", author: "A" });
+    const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio", label: "Two parts" });
+    const part1 = repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mpeg",
@@ -464,7 +490,7 @@ describe("books repo", () => {
       sequenceInManifestation: 0,
       files: [{ path: "/tmp/two-parts-1.mp3", size: 1000, start: 0, end: 999, durationMs: 30 * 60_000 }]
     });
-    const part2 = repo.addAsset({
+    const part2 = repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mpeg",
@@ -475,19 +501,19 @@ describe("books repo", () => {
       files: [{ path: "/tmp/two-parts-2.mp3", size: 2000, start: 0, end: 1999, durationMs: 45 * 60_000 }]
     });
 
-    expect(repo.deleteAsset(part1.id)).toBe(true);
+    expect(repo.assets.deleteAsset(part1.id)).toBe(true);
 
-    const refreshed = repo.getManifestation(manifestation.id);
+    const refreshed = repo.assets.getManifestation(manifestation.id);
     expect(refreshed).not.toBeNull();
     expect(refreshed?.duration_ms).toBe(45 * 60_000);
     expect(refreshed?.total_size).toBe(2000);
-    expect(repo.listAssetsByManifestation(manifestation.id).map((asset) => asset.id)).toEqual([part2.id]);
+    expect(repo.assets.listAssetsByManifestation(manifestation.id).map((asset) => asset.id)).toEqual([part2.id]);
     db.close();
   });
 
   test("deleteAsset keeps empty manifestations referenced by active jobs", () => {
     const { db, repo } = setupRepo();
-    const book = repo.createBook({ title: "Pending Import", author: "A" });
+    const book = repo.catalog.createBook({ title: "Pending Import", author: "A" });
     const release = repo.bookReleases.create({
       bookId: book.id,
       provider: "mock",
@@ -498,8 +524,8 @@ describe("books repo", () => {
       url: "https://example.com/pending.torrent",
       status: "downloaded"
     });
-    const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio", label: "Pending grouped edition" });
-    const asset = repo.addAsset({
+    const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio", label: "Pending grouped edition" });
+    const asset = repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mpeg",
@@ -516,23 +542,23 @@ describe("books repo", () => {
       payload: { manifestationId: manifestation.id, sequenceInManifestation: 0 }
     });
 
-    expect(repo.deleteAsset(asset.id)).toBe(true);
+    expect(repo.assets.deleteAsset(asset.id)).toBe(true);
 
-    const refreshed = repo.getManifestation(manifestation.id);
+    const refreshed = repo.assets.getManifestation(manifestation.id);
     expect(refreshed).not.toBeNull();
     expect(refreshed?.duration_ms).toBeNull();
     expect(refreshed?.total_size).toBe(0);
-    expect(repo.listAssetsByManifestation(manifestation.id)).toEqual([]);
+    expect(repo.assets.listAssetsByManifestation(manifestation.id)).toEqual([]);
     db.close();
   });
 
   test("listManifestationsByBook orders by preferred_score then created_at desc", () => {
     const { db, repo } = setupRepo();
-    const book = repo.createBook({ title: "C", author: "A" });
-    const low = repo.addManifestation({ bookId: book.id, kind: "audio", preferredScore: 1 });
-    const high = repo.addManifestation({ bookId: book.id, kind: "audio", preferredScore: 10 });
-    const mid = repo.addManifestation({ bookId: book.id, kind: "audio", preferredScore: 5 });
-    const ordered = repo.listManifestationsByBook(book.id).map((m) => m.id);
+    const book = repo.catalog.createBook({ title: "C", author: "A" });
+    const low = repo.assets.addManifestation({ bookId: book.id, kind: "audio", preferredScore: 1 });
+    const high = repo.assets.addManifestation({ bookId: book.id, kind: "audio", preferredScore: 10 });
+    const mid = repo.assets.addManifestation({ bookId: book.id, kind: "audio", preferredScore: 5 });
+    const ordered = repo.assets.listManifestationsByBook(book.id).map((m) => m.id);
     expect(ordered).toEqual([high.id, mid.id, low.id]);
     db.close();
   });

@@ -37,7 +37,7 @@ export function createRequestContextMiddleware(repo: BooksRepo): MiddlewareHandl
     const startedAt = Date.now();
     c.set("logSuffix", "");
 
-    let session = resolveSessionFromRequest(c.req.raw, (tokenHash) => repo.getSessionByTokenHash(tokenHash));
+    let session = resolveSessionFromRequest(c.req.raw, (tokenHash) => repo.identity.getSessionByTokenHash(tokenHash));
     const now = Date.now();
     const lastSeen = session ? Date.parse(session.last_seen_at) : now;
     if (session && (!Number.isFinite(lastSeen) || now - lastSeen >= SESSION_ACTIVITY_INTERVAL_MS) &&
@@ -45,7 +45,7 @@ export function createRequestContextMiddleware(repo: BooksRepo): MiddlewareHandl
       // Expiry/revocation were checked above. Activity bookkeeping is best-effort,
       // not a reason to fail an otherwise authenticated read during worker writes.
       try {
-        session = repo.touchSessionWithoutWaiting(session.id) ?? session;
+        session = repo.identity.touchSessionWithoutWaiting(session.id) ?? session;
       } catch (error) {
         if (!isWriteContention(error)) throw error;
       }

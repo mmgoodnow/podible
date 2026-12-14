@@ -93,13 +93,13 @@ test("Seerr activation never backfills history; later approvals of new pending r
     expect(s.count("movie_acquisitions")).toBe(1);
     expect(s.repo.listJobsByType("movie_acquire")).toHaveLength(1);
     expect(s.feed.calls.movies).toHaveLength(1);
-    const user = s.repo.listUsers()[0]!;
+    const user = s.repo.identity.listUsers()[0]!;
     expect(user).toMatchObject({
       provider: "local",
       provider_user_id: `seerr:${s.instance}:42`,
       is_admin: 0,
     });
-    expect(s.repo.listUsers("plex")).toHaveLength(0);
+    expect(s.repo.identity.listUsers("plex")).toHaveLength(0);
     expect(s.count("sessions")).toBe(0);
   } finally {
     await s.close();
@@ -109,7 +109,7 @@ test("Seerr activation never backfills history; later approvals of new pending r
 test("explicit backfill is bounded, validates all IDs, and preserves existing Plex owner privileges", async () => {
   const s = await setup();
   try {
-    const owner = s.repo.upsertUser({
+    const owner = s.repo.identity.upsertUser({
       provider: "plex",
       providerUserId: "10332114",
       username: "owner",
@@ -137,7 +137,7 @@ test("explicit backfill is bounded, validates all IDs, and preserves existing Pl
     expect(s.count("movie_acquisitions")).toBe(1);
     const origin = s.repo.movieSeerr.origin(s.instance, 98)!;
     expect(s.repo.movies.requestById(origin.requestId)?.user_id).toBe(owner.id);
-    expect(s.repo.getUserById(owner.id)?.is_admin).toBe(1);
+    expect(s.repo.identity.getUserById(owner.id)?.is_admin).toBe(1);
     expect(s.count("sessions")).toBe(0);
     expect(s.feed.calls.requests).not.toContain(1);
   } finally {
@@ -352,13 +352,13 @@ test("Seerr control/status/progress RPCs are admin-only and omit source credenti
       ["admin", true],
       ["viewer", false],
     ] as const) {
-      const user = s.repo.upsertUser({
+      const user = s.repo.identity.upsertUser({
         provider: "local",
         providerUserId: token,
         username: token,
         isAdmin,
       });
-      s.repo.createSession(user.id, hashSessionToken(token), null, "browser");
+      s.repo.identity.createSession(user.id, hashSessionToken(token), null, "browser");
     }
     const syncJob = await s.sync({ backfillRequestIds: [100] });
     const handler = createPodibleFetchHandler(s.repo, Date.now(), null, {

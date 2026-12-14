@@ -40,7 +40,7 @@ export async function hydrateBookFromOpenLibrary(
     ...(metadata.identifiers ?? {}),
   };
 
-  const currentRow = repo.getBookRow(book.id);
+  const currentRow = repo.catalog.getBookRow(book.id);
   let coverPath = currentRow?.cover_path ?? null;
   if (!coverPath && metadata.coverUrl) {
     const filename = options?.ctx.execution
@@ -54,9 +54,9 @@ export async function hydrateBookFromOpenLibrary(
 
   await run("publish", () => repo.transaction(() => {
     options?.ctx.execution?.assertActive();
-    const latest = repo.getBookRow(book.id);
+    const latest = repo.catalog.getBookRow(book.id);
     if (!latest) return;
-    repo.updateBookMetadata(book.id, {
+    repo.catalog.updateBookMetadata(book.id, {
       coverPath: latest.cover_path ?? coverPath ?? null,
       publishedAt: metadata.publishedAt ?? book.publishedAt ?? null,
       description: metadata.description ?? book.description ?? null,

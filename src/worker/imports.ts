@@ -89,7 +89,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
       if (importableFiles.length <= 1) {
         agentDecisionReason = `deterministic:no_alternative_single_importable_file:${importableFiles.length}`;
       } else {
-        const book = ctx.repo.getBookRow(release.book_id);
+        const book = ctx.repo.catalog.getBookRow(release.book_id);
         const decision = await durableStep(ctx, "import:review:select", () =>
           selectManualImportPaths(
             settings,
@@ -110,13 +110,13 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
         if (decision.selectedPaths.length > 0) {
           const repaired = await durableStep(ctx, "import:review:manifestation", () => {
             // A pre-staging publish checkpoint may already own this import identity.
-            const published = ctx.repo.findAssetByImportKey(`import:${job.id}`);
+            const published = ctx.repo.assets.findAssetByImportKey(`import:${job.id}`);
             if (published) {
               if (published.book_id !== release.book_id || published.source_release_id !== release.id || !published.manifestation_id)
                 throw new Error("Repair publication belongs to another book or release");
               return published.manifestation_id;
             }
-            const candidate = ctx.repo.ensureManifestation(`book-repair:${job.id}`, {
+            const candidate = ctx.repo.assets.ensureManifestation(`book-repair:${job.id}`, {
               bookId: release.book_id, kind: release.media_type, preferredScore: -1,
               selectionNote: importNote("wrong_file_review", decision),
             });
@@ -185,7 +185,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
     const requireReviewedSelection = importSource.freshDecisionReview === true;
     try {
       const files = await durableStep(ctx, "import:agent-first:inspect", () => inspectImportPath(basePath, settings.libraryRoot));
-      const book = ctx.repo.getBookRow(release.book_id);
+      const book = ctx.repo.catalog.getBookRow(release.book_id);
       const ownedPaths = new Set(importSource.selectedPaths);
       const input = { mediaType: release.media_type, files: requireReviewedSelection ? files.filter(file => ownedPaths.has(file.sourcePath)) : files,
         releaseTitle: release.title, forceAgent: true, priorFailure: false,
@@ -252,7 +252,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
     let agentDecisionError: string | null = null;
     try {
       const files = await durableStep(ctx, "import:recovery:inspect", () => inspectImportPath(basePath, settings.libraryRoot));
-      const book = ctx.repo.getBookRow(release.book_id);
+      const book = ctx.repo.catalog.getBookRow(release.book_id);
       const decision = await durableStep(ctx, "import:recovery:select", () =>
         selectManualImportPaths(
           settings,
@@ -337,7 +337,7 @@ export async function processImportJob(ctx: WorkerContext, job: JobRow): Promise
     async claim(inspection) {
       await importBook(ctx, job, inspection);
       if (ctx.repo.bookReleases.get(release.id)?.status !== "imported") return "done" as const;
-      const asset = ctx.repo.findAssetByImportKey(`import:${job.id}`);
+      const asset = ctx.repo.assets.findAssetByImportKey(`import:${job.id}`);
       return asset?.manifestation_id ? { manifestationId: asset.manifestation_id } : "done" as const;
     },
     async publish({ manifestationId }) {

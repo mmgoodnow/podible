@@ -91,7 +91,7 @@ test("orphan checks reject attached books, admitted async producers, source-file
     await expect(s.service.execute(s.ctx, s.job, { ...s.locator, operationId: randomUUID() })).rejects.toThrow("consumer inventory");
     finishTorrentUse(s.repo, ref, token);
     expect(s.service.preview().items[0]!.eligible).toBe(true);
-    const book = s.repo.createBook({ title: "Current owner", author: "Fixture" });
+    const book = s.repo.catalog.createBook({ title: "Current owner", author: "Fixture" });
     s.db.query("UPDATE book_torrent_bindings SET book_id=?").run(book.id);
     expect(s.service.preview().items[0]!.eligible).toBe(false);
     expect(s.removeCount()).toBe(0);
@@ -255,9 +255,9 @@ test("admin retirement inspection is read-only and does not expose a direct HTTP
     await expect(executeMethod(router.routes.preview, context, {})).rejects.toMatchObject({ code: -32001 });
     expect(s.readCount()).toBe(0); expect(s.removeCount()).toBe(0);
     const before = s.db.query("SELECT * FROM app_state ORDER BY key").all();
-    const admin = s.repo.upsertUser({ provider: "local", providerUserId: "retirement-admin", username: "admin", isAdmin: true });
-    s.repo.createSession(admin.id, hashSessionToken("retirement-admin"), null, "browser");
-    context.session = s.repo.getSessionByTokenHash(hashSessionToken("retirement-admin"));
+    const admin = s.repo.identity.upsertUser({ provider: "local", providerUserId: "retirement-admin", username: "admin", isAdmin: true });
+    s.repo.identity.createSession(admin.id, hashSessionToken("retirement-admin"), null, "browser");
+    context.session = s.repo.identity.getSessionByTokenHash(hashSessionToken("retirement-admin"));
     // No injected fence or held maintenance lane: the real RPC factory must install its own read-only fence.
     expect(await executeMethod(router.routes.preview, context, {})).toMatchObject({
       automaticConfigured: true, items: [{ evidenceQualified: true, eligible: true }],
@@ -271,7 +271,7 @@ test("targeted orphan consumer SQL ignores more than 2000 unrelated links/assets
   const s = await retirementFixture();
   try {
     const settings = s.repo.getSettings(); settings.movies.managedRoot = path.join(s.root, "movies"); s.repo.updateSettings(settings);
-    const owner = s.repo.createBook({ title: "Unrelated live book", author: "Fixture" });
+    const owner = s.repo.catalog.createBook({ title: "Unrelated live book", author: "Fixture" });
     const stamp = new Date(s.now()).toISOString();
     const asset = s.db.query("INSERT INTO assets(book_id,kind,mime,total_size,created_at,updated_at) VALUES(?,'single','audio/mp4',1,?,?) RETURNING id")
       .get(owner.id, stamp, stamp) as { id: number };

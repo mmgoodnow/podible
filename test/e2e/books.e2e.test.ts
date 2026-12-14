@@ -70,7 +70,7 @@ async function eventually<T>(fn: () => T | Promise<T>, predicate: (value: T) => 
 }
 
 function createBrowserSessionCookie(repo: BooksRepo, username = "admin", isAdmin = true): string {
-  const user = repo.upsertUser({
+  const user = repo.identity.upsertUser({
     provider: "plex",
     providerUserId: `plex-${username}`,
     username,
@@ -78,7 +78,7 @@ function createBrowserSessionCookie(repo: BooksRepo, username = "admin", isAdmin
     isAdmin
   });
   const token = `${username}-session-token`;
-  repo.createSession(user.id, hashSessionToken(token), new Date(Date.now() + 60_000).toISOString());
+  repo.identity.createSession(user.id, hashSessionToken(token), new Date(Date.now() + 60_000).toISOString());
   return `podible_session=${token}`;
 }
 
@@ -205,7 +205,7 @@ describe("books e2e", () => {
     );
 
     try {
-      const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+      const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
 
       const audioSearch = await rpc(fetchHandler, "search.run", { query: "Dune Frank Herbert", media: "audio" }, 1, {
         cookie: adminCookie
@@ -277,7 +277,7 @@ describe("books e2e", () => {
 
       const isEbookMime = (mime: string) => mime === "application/epub+zip" || mime === "application/pdf";
       await eventually(
-        () => repo.listAssetsByBook(book.id),
+        () => repo.assets.listAssetsByBook(book.id),
         (assets) => assets.some((asset) => !isEbookMime(asset.mime)) && assets.some((asset) => isEbookMime(asset.mime)),
         "audio+ebook assets"
       );
@@ -319,11 +319,11 @@ describe("books e2e", () => {
       );
       expect(feedRes.status).toBe(200);
       const feedXml = await feedRes.text();
-      const manifestation = repo.listManifestationsByBook(book.id).find((row) => row.kind === "audio");
+      const manifestation = repo.assets.listManifestationsByBook(book.id).find((row) => row.kind === "audio");
       expect(manifestation).toBeTruthy();
       expect(feedXml.includes(`/stream/m/${manifestation!.id}.`)).toBe(true);
 
-      const book2 = repo.createBook({ title: "Dune 2", author: "Frank Herbert" });
+      const book2 = repo.catalog.createBook({ title: "Dune 2", author: "Frank Herbert" });
       repo.bookReleases.create({
         bookId: book2.id,
         provider: "mock",
@@ -341,7 +341,7 @@ describe("books e2e", () => {
       expect(reconcileRes.result.jobId).toBeGreaterThan(0);
 
       await eventually(
-        () => repo.listAssetsByBook(book2.id),
+        () => repo.assets.listAssetsByBook(book2.id),
         (assets) => assets.some((asset) => isEbookMime(asset.mime)),
         "reconcile import"
       );

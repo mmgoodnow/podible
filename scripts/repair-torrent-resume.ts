@@ -38,7 +38,7 @@ export async function repairResumeCli(args: string[]) {
       build: process.env.GIT_COMMIT_SHA ?? "", requiredBuild: values["require-build"],
       async retryOriginalJob() {
         const request = repo.tv.requestById(onePieceResumeScope.requestId)!;
-        const token = createSessionToken(), auth = repo.createSession(request.user_id, hashSessionToken(token), null, "browser");
+        const token = createSessionToken(), auth = repo.identity.createSession(request.user_id, hashSessionToken(token), null, "browser");
         const origin = `http://127.0.0.1:${process.env.PORT ?? "80"}`;
         try {
           const response = await fetch(origin + "/rpc", { method: "POST", headers: { Origin: origin,
@@ -46,7 +46,7 @@ export async function repairResumeCli(args: string[]) {
             body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "jobs.retry", params: { jobId: onePieceResumeScope.jobId } }) });
           const result = await response.json() as { result?: { job?: { id: number } }; error?: unknown };
           if (!response.ok || result.error || result.result?.job?.id !== onePieceResumeScope.jobId) throw new Error("Original job retry was not acknowledged");
-        } finally { repo.deleteSession(auth.id); }
+        } finally { repo.identity.deleteSession(auth.id); }
       },
     }, values.apply ?? false);
     console.log(JSON.stringify(result, null, 2));

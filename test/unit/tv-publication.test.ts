@@ -31,7 +31,7 @@ async function setup() {
   const db = new Database(path.join(root, "app.sqlite"));
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const user = repo.upsertUser({ provider: "local", providerUserId: "tv-publication", username: "viewer", isAdmin: false });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "tv-publication", username: "viewer", isAdmin: false });
   const request = repo.tv.request(user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.map((ep) => ep.key));
   const roots = tvRoots(root, "/data/views/plex/tv");
   await prepareVideoStorage(repo, roots.contentRoot);

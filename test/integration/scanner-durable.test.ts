@@ -67,14 +67,14 @@ test("scanner resume reuses completed directory stages and stable discovery", as
       return value;
     });
     await expect(scanLibraryRoot(repo, root, ctx)).rejects.toThrow("interrupted");
-    expect(repo.listAssetsByBook(repo.findBookByTitleAuthor("A", "Author")!.id)).toHaveLength(1);
+    expect(repo.assets.listAssetsByBook(repo.catalog.findBookByTitleAuthor("A", "Author")!.id)).toHaveLength(1);
     const completed = [...executed];
     // A disappears between activations; replay must use its saved results.
     await rm(firstDir, { recursive: true });
     const result = await scanLibraryRoot(repo, root, ctx);
     expect(result).toEqual({ booksCreated: 2, assetsCreated: 2 });
     for (const name of completed) expect(executed.filter((value) => value === name)).toHaveLength(1);
-    expect(repo.listAssetsByBook(repo.findBookByTitleAuthor("B", "Author")!.id)).toHaveLength(1);
+    expect(repo.assets.listAssetsByBook(repo.catalog.findBookByTitleAuthor("B", "Author")!.id)).toHaveLength(1);
   });
 });
 
@@ -92,9 +92,9 @@ test("scanner retries publication after a lost checkpoint without duplicate asse
     });
     await expect(scanLibraryRoot(repo, root, ctx)).rejects.toThrow("checkpoint not persisted");
     await scanLibraryRoot(repo, root, ctx);
-    const book = repo.findBookByTitleAuthor("Book", "Author")!;
-    expect(repo.listAssetsByBook(book.id)).toHaveLength(1);
-    expect(repo.listManifestationsByBook(book.id)).toHaveLength(1);
+    const book = repo.catalog.findBookByTitleAuthor("Book", "Author")!;
+    expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(1);
+    expect(repo.assets.listManifestationsByBook(book.id)).toHaveLength(1);
   });
 });
 
@@ -103,15 +103,15 @@ test.each(["book.pdf", "book.mp3", "book.m4b"])("scanner rolls back %s manifesta
     const dir = path.join(root, "Author", "Book");
     await mkdir(dir, { recursive: true });
     await writeFile(path.join(dir, filename), "fixture");
-    const addAsset = repo.addAsset.bind(repo);
-    repo.addAsset = (input) => { addAsset(input); throw new Error("publication failed"); };
+    const addAsset = repo.assets.addAsset.bind(repo.assets);
+    repo.assets.addAsset = (input) => { addAsset(input); throw new Error("publication failed"); };
     await expect(scanLibraryRoot(repo, root)).rejects.toThrow("publication failed");
-    const book = repo.findBookByTitleAuthor("Book", "Author")!;
-    expect(repo.listManifestationsByBook(book.id)).toHaveLength(0);
-    expect(repo.listAssetsByBook(book.id)).toHaveLength(0);
-    repo.addAsset = addAsset;
+    const book = repo.catalog.findBookByTitleAuthor("Book", "Author")!;
+    expect(repo.assets.listManifestationsByBook(book.id)).toHaveLength(0);
+    expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(0);
+    repo.assets.addAsset = addAsset;
     await scanLibraryRoot(repo, root);
-    expect(repo.listAssetsByBook(book.id)).toHaveLength(1);
+    expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(1);
   });
 });
 
@@ -125,8 +125,8 @@ test("scanner uses the context repository ownership guard before publication", a
       return handler();
     });
     await expect(scanLibraryRoot(repo, root, ctx)).rejects.toThrow("lost ownership");
-    const book = repo.findBookByTitleAuthor("Book", "Author")!;
-    expect(repo.listAssetsByBook(book.id)).toHaveLength(0);
-    expect(repo.listManifestationsByBook(book.id)).toHaveLength(0);
+    const book = repo.catalog.findBookByTitleAuthor("Book", "Author")!;
+    expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(0);
+    expect(repo.assets.listManifestationsByBook(book.id)).toHaveLength(0);
   });
 });

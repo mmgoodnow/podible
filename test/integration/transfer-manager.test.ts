@@ -17,7 +17,7 @@ async function fixture() {
   runMigrations(db);
   const repo = new BooksRepo(db);
   repo.ensureSettings();
-  const user = repo.upsertUser({ provider: "local", providerUserId: "1", username: "fixture", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "1", username: "fixture", isAdmin: true });
   const request = repo.movies.request(user.id, fixtureMovie, repo.getSettings().movies.qualityPolicy);
   const { acquisition } = repo.movies.startAcquisition(request.targetId, "initial",
     () => repo.createJob({ type: "movie_acquire" }).id);
@@ -168,7 +168,7 @@ test("withdrawal cannot stop a movie requested again during inspection", async (
   const records = f.repo.movies;
   const downloadId = records.torrent(ref.clientId, ref.nativeId)!.id;
   const claim = { ref, location, downloadId, owner: f.input.layout.owner, records, assertActive() {} };
-  const user = f.repo.upsertUser({ provider: "local", providerUserId: "2", username: "second", isAdmin: false });
+  const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: "2", username: "second", isAdmin: false });
   let pauses = 0, inspections = 0;
   const client = {
     id: ref.clientId,

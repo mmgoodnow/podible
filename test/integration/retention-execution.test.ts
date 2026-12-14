@@ -43,7 +43,7 @@ async function fixture(native = false) {
   const contentRoot = path.join(settings.movies.managedRoot, "objects");
   await prepareVideoStorage(repo, contentRoot);
   const roots = { contentRoot, viewRoot: path.join(settings.movies.managedRoot, "views", "plex", "movies"), serverViewRoot: settings.movies.plexViewPath };
-  const user = repo.upsertUser({ provider: "local", providerUserId: "retention-test", username: "viewer", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "retention-test", username: "viewer", isAdmin: true });
   const watches = new Map<number, { state: "watched" | "unwatched" | "unknown"; coverage: "global-all-users" | "unknown";
     playCount: number | null; lastViewedAt: string | null; activePlayback: "active" | "none" | "unknown" }>();
   const torrents = new Map<string, Record<string, unknown>>();

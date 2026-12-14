@@ -37,8 +37,8 @@ async function fixture() {
   const repo = new BooksRepo(db);
   const lifecycle = new Map<string, JobLifecycle>();
   repo.bindJobJournalReader({ read: (ids) => new Map(ids.filter((key) => lifecycle.has(key)).map((key) => [key, lifecycle.get(key)!])) });
-  const user = repo.upsertUser({ provider: "plex", providerUserId: "private-provider-user-id", username: "admin", displayName: "Administrator", isAdmin: true });
-  repo.createSession(user.id, "private-session-hash", null, "browser");
+  const user = repo.identity.upsertUser({ provider: "plex", providerUserId: "private-provider-user-id", username: "admin", displayName: "Administrator", isAdmin: true });
+  repo.identity.createSession(user.id, "private-session-hash", null, "browser");
   const settings = repo.getSettings();
   settings.auth.plex.ownerToken = ownerToken;
   settings.auth.plex.machineId = "server-a";
@@ -293,7 +293,7 @@ describe("operational facts from the execution authority", () => {
 
   test("Ops leads real active work and failures without treating saved torrent observations as current downloads", async () => {
     await using f = await fixture();
-    const book = f.repo.createBook({ title: "Book in flight", author: "Writer" });
+    const book = f.repo.catalog.createBook({ title: "Book in flight", author: "Writer" });
     const wake = new Date(NOW + 60_000).toISOString();
     f.job({ type: "acquire", bookId: book.id }, { status: "running" });
     const download = f.job({ type: "download", bookId: book.id }, { next_run_at: wake });
@@ -328,7 +328,7 @@ describe("operational facts from the execution authority", () => {
     await using f = await fixture();
     const first = movieAcquisition(f, 208, "running");
     f.repo.movies.event(first.targetId, first.acquisition.id, "downloading", "downloading", "Downloading");
-    const second = f.repo.upsertUser({ provider: "local", providerUserId: "other", username: "other", isAdmin: false });
+    const second = f.repo.identity.upsertUser({ provider: "local", providerUserId: "other", username: "other", isAdmin: false });
     const request = f.repo.movies.request(second.id, f.repo.movies.movie(first.movieId)!, defaultVideoQualityPolicy);
     expect(request.targetId).toBe(first.targetId);
     for (const id of [first.requestId, request.requestId])
@@ -566,7 +566,7 @@ describe("operational facts from the execution authority", () => {
 
   test("TV activity links open the same show for owners and viewers of published episodes, never a private foreign show", async () => {
     await using f = await fixture();
-    const foreign = f.repo.upsertUser({ provider: "local", providerUserId: "activity-foreign", username: "Other viewer", isAdmin: false });
+    const foreign = f.repo.identity.upsertUser({ provider: "local", providerUserId: "activity-foreign", username: "Other viewer", isAdmin: false });
     const cases: { jobId: number; href: string | null; requestId: number; entryId: number; owner: boolean; published: boolean }[] = [];
     for (const [index, [owner, published]] of [[true, false], [true, true], [false, false], [false, true]].entries()) {
       const number = 900 + index;
@@ -604,7 +604,7 @@ describe("operational facts from the execution authority", () => {
   test("Activity issues a fixed number of domain queries as book, movie and TV acquisitions grow", async () => {
     await using f = await fixture();
     const seed = (n: number) => {
-      const book = f.repo.createBook({ title: `Activity book ${n}`, author: "Writer" });
+      const book = f.repo.catalog.createBook({ title: `Activity book ${n}`, author: "Writer" });
       f.job({ type: "acquire", bookId: book.id }, { status: "running" });
       movieAcquisition(f, n);
       const episodes = [1, 2].map(episode => ({
@@ -704,7 +704,7 @@ describe("operational facts from the execution authority", () => {
 
   test("scheduled book cards retain the action and use exact saved provider waits when available", async () => {
     await using f = await fixture();
-    const book = f.repo.createBook({ title: "Salt, Fat, Acid, Heat", author: "Samin Nosrat" });
+    const book = f.repo.catalog.createBook({ title: "Salt, Fat, Acid, Heat", author: "Samin Nosrat" });
     const job = f.job({ type: "acquire", bookId: book.id, payload: { media: ["audio", "ebook"] } },
       { next_run_at: new Date(NOW + 60_000).toISOString() });
     let result = await executeMethod(f.router.routes.ops, f.ctx, {});
@@ -784,7 +784,7 @@ test("normalized errors never return raw messages or misclassify credential-bear
 
 test("Activity retries only the failed copy dispatch, never the original import or unrelated operations", async () => {
   await using f = await fixture();
-  const book = f.repo.createBook({ title: "Example", author: "Writer" });
+  const book = f.repo.catalog.createBook({ title: "Example", author: "Writer" });
   const store = f.repo.operations;
   const kind = "dispatch-selected-copies", id = kind + ":" + "a".repeat(64);
   const stop = (key: string, type: string) => {

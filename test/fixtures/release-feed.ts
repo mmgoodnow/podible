@@ -4,7 +4,7 @@ import { crossSeedCommandHash, crossSeedCommandSchema, crossSeedStateKey } from 
 
 export function makeReleaseFeedFixture(repo: BooksRepo) {
   const stamp = "2026-11-14T20:00:00.000Z";
-  const book = repo.createBook({ title: "Picked Fixture Book", author: "Fixture Author" }).id;
+  const book = repo.catalog.createBook({ title: "Picked Fixture Book", author: "Fixture Author" }).id;
   const feedId = "autobrr:release-feed-ordinals";
   repo.releaseInbox.ensureFeed(feedId, "Fixture Indexer", "audio", stamp);
   const [first, , , second, pending, picked, ignored] = repo.releaseInbox.ingest(feedId,

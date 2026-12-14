@@ -52,7 +52,7 @@ async function resolvePlexLoginStatus(
   | { kind: "error"; settings: AppSettings; error: string; redirectTo: string }
   | { kind: "success"; settings: AppSettings; redirectTo: string; sessionToken: string }
 > {
-  const attempt = repo.getPlexLoginAttempt(pinId);
+  const attempt = repo.identity.getPlexLoginAttempt(pinId);
   if (!attempt) {
     return {
       kind: "error",
@@ -63,7 +63,7 @@ async function resolvePlexLoginStatus(
   }
   const ageMs = Date.now() - Date.parse(attempt.created_at);
   if (!Number.isFinite(ageMs) || ageMs > 15 * 60_000) {
-    repo.deletePlexLoginAttempt(pinId);
+    repo.identity.deletePlexLoginAttempt(pinId);
     return {
       kind: "error",
       settings,
@@ -115,7 +115,7 @@ async function resolvePlexLoginStatus(
   try {
     const plexUser = await fetchPlexUser(settings, plexToken, attempt.client_identifier);
     console.log(`[plex] fetched user id=${plexUser.id} username=${plexUser.username}`);
-    const existingPlexUsers = repo.listUsers("plex");
+    const existingPlexUsers = repo.identity.listUsers("plex");
     const existingPlexUser = existingPlexUsers.find((user) => user.provider_user_id === plexUser.id) ?? null;
     const isBootstrap = existingPlexUsers.length === 0;
     let allowed = false;
@@ -150,7 +150,7 @@ async function resolvePlexLoginStatus(
     }
 
     if (!allowed) {
-      repo.deletePlexLoginAttempt(pinId);
+      repo.identity.deletePlexLoginAttempt(pinId);
       return {
         kind: "error",
         settings,
@@ -167,7 +167,7 @@ async function resolvePlexLoginStatus(
       console.log(`[plex] ${hadOwnerToken ? "refreshed" : "captured"} owner token from user id=${plexUser.id} clientId=${attempt.client_identifier}`);
     }
 
-    const user = repo.upsertUser({
+    const user = repo.identity.upsertUser({
       provider: "plex",
       providerUserId: plexUser.id,
       username: plexUser.username,
@@ -176,8 +176,8 @@ async function resolvePlexLoginStatus(
       isAdmin,
     });
     const sessionToken = createSessionToken();
-    repo.createSession(user.id, hashSessionToken(sessionToken));
-    repo.deletePlexLoginAttempt(pinId);
+    repo.identity.createSession(user.id, hashSessionToken(sessionToken));
+    repo.identity.deletePlexLoginAttempt(pinId);
     return {
       kind: "success",
       settings,
@@ -187,7 +187,7 @@ async function resolvePlexLoginStatus(
   } catch (error) {
     const message = (error as Error).message || "Plex sign-in failed.";
     console.log(`[plex] login failed pinId=${pinId} error=${message || "unknown"}`);
-    repo.deletePlexLoginAttempt(pinId);
+    repo.identity.deletePlexLoginAttempt(pinId);
     return {
       kind: "error",
       settings,

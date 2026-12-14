@@ -34,7 +34,7 @@ export async function processReconcileJob(ctx: WorkerContext, job: JobRow): Prom
 export async function processFullLibraryRefreshJob(ctx: WorkerContext, job: JobRow): Promise<"done"> {
   const settings = ctx.getSettings();
   await scanLibraryRoot(ctx.repo, settings.libraryRoot, ctx);
-  const books = await durableStep(ctx, "refresh-cover-targets", () => ctx.repo.listAllBooks().map((book) => book.id));
+  const books = await durableStep(ctx, "refresh-cover-targets", () => ctx.repo.catalog.listAllBooks().map((book) => book.id));
   for (const bookId of books) {
     await durableStep(ctx, `refresh-cover:${bookId}`, () => ctx.repo.transaction(() => {
       assertWorkerActive(ctx);

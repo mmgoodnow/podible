@@ -85,7 +85,7 @@ export const appRouter = t.router({
     transfer: procedure.input(transferScope).subscription(({ ctx, input, signal }) => {
       const session = ctx.session;
       if (!session) throw new TRPCError({ code: "UNAUTHORIZED" });
-      const authorized = () => Boolean(ctx.repo.getSessionByTokenHash(session.token_hash)) &&
+      const authorized = () => Boolean(ctx.repo.identity.getSessionByTokenHash(session.token_hash)) &&
         canWatchTransfer(ctx.repo, session.user_id, input);
       if (!authorized()) throw new TRPCError({ code: "FORBIDDEN" });
       return transferSamples(ctx.repo, input, authorized, signal ?? ctx.request.signal, ctx.acquisitionTransmission);

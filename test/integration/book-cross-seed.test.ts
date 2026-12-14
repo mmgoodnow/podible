@@ -25,16 +25,16 @@ async function fixture(media: "audio" | "ebook") {
   const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.libraryRoot = path.join(root, "library"); repo.updateSettings(settings);
-  const book = repo.createBook({ title: "Reusable book", author: "Writer" });
+  const book = repo.catalog.createBook({ title: "Reusable book", author: "Writer" });
   const source = path.join(root, media === "audio" ? "original.mp3" : "original.epub");
   await fs.writeFile(source, "abcdefgh");
   const canonical = await adoptBookContent(settings.libraryRoot, source);
-  const manifestation = repo.addManifestation({ bookId: book.id, kind: media });
-  const asset = repo.addAsset({ bookId: book.id, manifestationId: manifestation.id,
+  const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: media });
+  const asset = repo.assets.addAsset({ bookId: book.id, manifestationId: manifestation.id,
     kind: "single", mime: media === "audio" ? "audio/mpeg" : "application/epub+zip",
     totalSize: 8, files: [{ path: canonical, sourcePath: source, size: 8, start: 0, end: 7, durationMs: 1000 }] });
-  const other = repo.addManifestation({ bookId: book.id, kind: media === "audio" ? "ebook" : "audio" });
-  repo.addAsset({ bookId: book.id, manifestationId: other.id, kind: "single", mime: "application/octet-stream",
+  const other = repo.assets.addManifestation({ bookId: book.id, kind: media === "audio" ? "ebook" : "audio" });
+  repo.assets.addAsset({ bookId: book.id, manifestationId: other.id, kind: "single", mime: "application/octet-stream",
     totalSize: 8, files: [{ path: "/foreign/same-sized-file", size: 8, start: 0, end: 7, durationMs: 0 }] });
   const bytes = Buffer.from("abcdefgh"), name = media === "audio" ? "renamed.mp3" : "renamed.epub";
   const metainfo = new Uint8Array(bencode.encode({ info: { name, length: 8, "piece length": 4,
@@ -72,7 +72,7 @@ async function fixture(media: "audio" | "ebook") {
 for (const media of ["audio", "ebook"] as const) test(`${media} reuses owned hardlinked book content through the durable shared executor`, async () => {
   const f = await fixture(media);
   try {
-    const before = f.repo.getAssetFiles(f.asset.id), manifests = f.repo.listManifestationsByBook(f.book.id);
+    const before = f.repo.assets.getAssetFiles(f.asset.id), manifests = f.repo.assets.listManifestationsByBook(f.book.id);
     expect((await fs.lstat(f.canonical)).nlink).toBe(2);
     expect(f.repo.crossSeed.hasFiles(f.scope)).toBe(true);
     expect(f.repo.crossSeed.files(f.scope, [8])).toEqual([expect.objectContaining({ relative_path: f.canonical, size_bytes: 8 })]);
@@ -106,8 +106,8 @@ for (const media of ["audio", "ebook"] as const) test(`${media} reuses owned har
     expect(await fs.readlink(linked)).toBe(f.canonical);
     expect(await fs.readFile(f.source, "utf8")).toBe("abcdefgh");
     expect(await fs.readFile(f.canonical, "utf8")).toBe("abcdefgh");
-    expect(f.repo.getAssetFiles(f.asset.id)).toEqual(before);
-    expect(f.repo.listManifestationsByBook(f.book.id)).toEqual(manifests);
+    expect(f.repo.assets.getAssetFiles(f.asset.id)).toEqual(before);
+    expect(f.repo.assets.listManifestationsByBook(f.book.id)).toEqual(manifests);
     expect(queueCrossSeed(f.repo, f.command)).toMatchObject({ jobId: receipt.jobId });
   } finally { await f.close(); }
 });

@@ -22,16 +22,16 @@ async function fixture() {
   repo.updateSettings(settings);
   const roots = { books: path.join(settings.libraryRoot, ".podible/content"), movies: path.join(settings.movies.managedRoot, "objects"), tv: path.join(settings.tv.managedRoot, "objects") };
   await Promise.all(Object.values(roots).map(root => fs.mkdir(root, { recursive: true })));
-  const user = repo.upsertUser({ provider: "local", providerUserId: "inventory", username: "Inventory", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "inventory", username: "Inventory", isAdmin: true });
   const file = async (domain: keyof typeof roots, bytes: number, from?: string) => {
     const name = `${randomUUID()}.media`, destination = path.join(roots[domain], name);
     if (from) await fs.link(from, destination); else await fs.writeFile(destination, Buffer.alloc(bytes, 42));
     return { path: destination, size: bytes, relativePath: name };
   };
   const book = (kind: "audio" | "ebook", files: { path: string; size: number }[], bookId?: number, score = 0) => {
-    const id = bookId ?? repo.createBook({ title: randomUUID(), author: "Inventory author" }).id;
-    const manifestation = repo.addManifestation({ bookId: id, kind, preferredScore: score });
-    const asset = repo.addAsset({ bookId: id, manifestationId: manifestation.id, kind: files.length > 1 ? "multi" : "single",
+    const id = bookId ?? repo.catalog.createBook({ title: randomUUID(), author: "Inventory author" }).id;
+    const manifestation = repo.assets.addManifestation({ bookId: id, kind, preferredScore: score });
+    const asset = repo.assets.addAsset({ bookId: id, manifestationId: manifestation.id, kind: files.length > 1 ? "multi" : "single",
       mime: kind === "audio" ? "audio/mp4" : "application/epub+zip", totalSize: files.reduce((n, f) => n + f.size, 0),
       files: files.map(f => ({ ...f, start: 0, end: 1, durationMs: 1000 })) });
     return { id, manifestation, asset };
@@ -55,8 +55,8 @@ test("library inventory counts only available publications, rolls up formats, an
     f.book("audio", [audio], first.id);
     f.book("ebook", [ebook], first.id); // A second edition references the same physical object.
     f.book("ebook", [await f.file("books", 1024, ebook.path)]);
-    const requested = f.repo.createBook({ title: "Requested only", author: "Nobody" });
-    f.repo.addManifestation({ bookId: requested.id, kind: "audio" });
+    const requested = f.repo.catalog.createBook({ title: "Requested only", author: "Nobody" });
+    f.repo.assets.addManifestation({ bookId: requested.id, kind: "audio" });
     f.book("ebook", [await f.file("books", 3000)], undefined, -1); // Staged upgrade is not available.
     f.movie([await f.file("movies", 1024, ebook.path)]);
     f.movie([await f.file("movies", 4096)], false); // Retained but unselected version.
@@ -165,9 +165,9 @@ test("configured root aliases are allowed without following internal directory s
 test("inventory endpoint is admin-only on JSON RPC and tRPC, rejects extra parameters, and queues no work", async () => {
   const f = await fixture();
   try {
-    const viewer = f.repo.upsertUser({ provider: "local", providerUserId: "inventory-reader", username: "Reader", isAdmin: false });
-    f.repo.createSession(f.user.id, hashSessionToken("inventory-admin"), null, "app");
-    f.repo.createSession(viewer.id, hashSessionToken("inventory-reader"), null, "app");
+    const viewer = f.repo.identity.upsertUser({ provider: "local", providerUserId: "inventory-reader", username: "Reader", isAdmin: false });
+    f.repo.identity.createSession(f.user.id, hashSessionToken("inventory-admin"), null, "app");
+    f.repo.identity.createSession(viewer.id, hashSessionToken("inventory-reader"), null, "app");
     const fetch = createPodibleFetchHandler(f.repo, Date.now());
     for (const [token, expected] of [[null, -32001], ["inventory-reader", -32003], ["inventory-admin", null]] as const) {
       const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};

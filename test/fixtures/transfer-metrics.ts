@@ -10,8 +10,8 @@ export function seedTransferMetricsFixture(repo: BooksRepo, bookId: number) {
   for (const [kind, size, extension, mime] of [["ebook", 1024, "epub", "application/epub+zip"], ["audio", 2048, "m4b", "audio/mp4"]] as const) {
     const file = path.join(content, `inventory-fixture.${extension}`);
     fs.writeFileSync(file, Buffer.alloc(size));
-    const manifestation = repo.addManifestation({ bookId, kind });
-    repo.addAsset({ bookId, manifestationId: manifestation.id, kind: "single", mime, totalSize: size,
+    const manifestation = repo.assets.addManifestation({ bookId, kind });
+    repo.assets.addAsset({ bookId, manifestationId: manifestation.id, kind: "single", mime, totalSize: size,
       files: [{ path: file, size, start: 0, end: size, durationMs: kind === "audio" ? 1000 : 0 }] });
   }
   const clientId = "transmission:11111111-1111-4111-8111-111111111111";

@@ -11,10 +11,7 @@ import { selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsse
 import { assessBookQuality, bookQualityAssessmentSchema, type BookQualityAssessment } from "./quality";
 import { assessBookUpgrade } from "./quality-agent";
 
-type BookQualityStore = Pick<BooksRepo,
-  "getJob" | "bookReleases" | "transaction" | "getJsonState" |
-  "getManifestation" | "setManifestationPreference" | "setJsonState" | "listAssetsByManifestation" |
-  "getAssetFiles" | "listManifestationsByBook" | "listAssetsByBook" | "getBookRow">;
+type BookQualityStore = Pick<BooksRepo, "getJob" | "bookReleases" | "transaction" | "getJsonState" | "setJsonState"> & { assets: Pick<BooksRepo["assets"], "getManifestation" | "setManifestationPreference" | "listAssetsByManifestation" | "getAssetFiles" | "listManifestationsByBook" | "listAssetsByBook"> } & { catalog: Pick<BooksRepo["catalog"], "getBookRow"> };
 
 export const bookManualSelectionKey = (bookId: number, media: MediaType) => `book-quality-manual:${bookId}:${media}`;
 export const bookUpgradeKey = (id: number) => `book-quality-upgrade:${id}`;
@@ -49,10 +46,10 @@ export function stageBookRepair(repo: BookQualityStore, input: {
         prior.reviewJobId !== input.reviewJobId) throw new Error("Book repair intent changed");
       return;
     }
-    const candidate = repo.getManifestation(input.candidateId);
+    const candidate = repo.assets.getManifestation(input.candidateId);
     if (!candidate || candidate.book_id !== input.bookId || candidate.kind !== input.media)
       throw new Error("Book repair candidate changed identity");
-    repo.setManifestationPreference(candidate.id, -1);
+    repo.assets.setManifestationPreference(candidate.id, -1);
     repo.setJsonState(key, repairSchema.parse({ ...input, status: "staged", reason: null,
       manualStamp: JSON.stringify(repo.getJsonState(bookManualSelectionKey(input.bookId, input.media))) }));
   });
@@ -68,8 +65,8 @@ const intentSchema = z.object({
 export type BookUpgradeBaseline = z.infer<typeof baselineSchema>;
 
 function assetsFor(repo: BookQualityStore, manifestation: ManifestationRow) {
-  return repo.listAssetsByManifestation(manifestation.id).map(asset => ({
-    ...asset, files: repo.getAssetFiles(asset.id),
+  return repo.assets.listAssetsByManifestation(manifestation.id).map(asset => ({
+    ...asset, files: repo.assets.getAssetFiles(asset.id),
     release: asset.source_release_id === null ? null : repo.bookReleases.get(asset.source_release_id),
   }));
 }
@@ -96,12 +93,12 @@ function fingerprint(repo: BookQualityStore, manifestation: ManifestationRow) {
 }
 
 export function currentBookQualityBaseline(repo: BookQualityStore, bookId: number, media: MediaType): BookUpgradeBaseline | null {
-  const manifestations = repo.listManifestationsByBook(bookId).filter(row => row.kind === media &&
+  const manifestations = repo.assets.listManifestationsByBook(bookId).filter(row => row.kind === media &&
     assetsFor(repo, row).some(asset => !asset.release || asset.release.status !== "failed"));
   const eligible = new Set(manifestations.map(row => row.id));
   const id = media === "audio"
-    ? selectPreferredAudioManifestation(manifestations.map(manifestation => ({ manifestation, containers: repo.listAssetsByManifestation(manifestation.id) })))?.manifestation.id
-    : selectPreferredDownloadableEbookAsset(repo.listAssetsByBook(bookId).filter(asset =>
+    ? selectPreferredAudioManifestation(manifestations.map(manifestation => ({ manifestation, containers: repo.assets.listAssetsByManifestation(manifestation.id) })))?.manifestation.id
+    : selectPreferredDownloadableEbookAsset(repo.assets.listAssetsByBook(bookId).filter(asset =>
       asset.manifestation_id !== null && eligible.has(asset.manifestation_id)))?.manifestation_id;
   const manifestation = manifestations.find(row => row.id === id);
   return manifestation ? { id: manifestation.id, fingerprint: fingerprint(repo, manifestation), facts: factsFor(repo, manifestation) } : null;
@@ -124,12 +121,12 @@ export function stageBookUpgrade(repo: BookQualityStore, input: {
       return;
     }
     const baseline = currentBookQualityBaseline(repo, input.bookId, input.media);
-    const candidate = repo.getManifestation(input.candidateId);
+    const candidate = repo.assets.getManifestation(input.candidateId);
     if (!bookAutomaticUpgradeAllowed(repo, input.bookId, input.media) || !baseline ||
       baseline.fingerprint !== input.baseline.fingerprint || !candidate || candidate.book_id !== input.bookId ||
       candidate.kind !== input.media || candidate.id === baseline.id || !assessBookQuality(input.preflight).upgrade)
       throw new Error("Book upgrade baseline, manual choice or compatibility changed");
-    repo.setManifestationPreference(candidate.id, -1);
+    repo.assets.setManifestationPreference(candidate.id, -1);
     repo.setJsonState(bookUpgradeKey(candidate.id), intentSchema.parse({ ...input, version: 1,
       status: "staged", reason: null, assessment: null }));
   });
@@ -150,7 +147,7 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
   if (!raw) return "ordinary";
   const intent = intentSchema.parse(raw);
   if (intent.status !== "staged") return intent.status;
-  const candidate = repo.getManifestation(manifestationId);
+  const candidate = repo.assets.getManifestation(manifestationId);
   if (!candidate || candidate.book_id !== intent.bookId || candidate.kind !== intent.media)
     throw new Error("Book upgrade candidate changed identity");
   const assets = assetsFor(repo, candidate);
@@ -167,7 +164,7 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
   const physicalProof = () => physicalFileProof(assets.flatMap(asset => asset.files));
   const proof = await physicalProof();
   if (proof === null) return retain("Imported file identity or size is not verified");
-  const book = repo.getBookRow(intent.bookId);
+  const book = repo.catalog.getBookRow(intent.bookId);
   if (!book) return retain("Book no longer exists");
   const candidateFingerprint = fingerprint(repo, candidate);
   const assessment = await assessBookUpgrade(settings, {
@@ -183,12 +180,12 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
     promote: () => repo.transaction(() => {
       assertActive();
       const latest = currentBookQualityBaseline(repo, intent.bookId, intent.media);
-      const staged = repo.getManifestation(candidate.id);
+      const staged = repo.assets.getManifestation(candidate.id);
       if (!latest || latest.fingerprint !== intent.baseline.fingerprint || !staged ||
         fingerprint(repo, staged) !== candidateFingerprint || !bookAutomaticUpgradeAllowed(repo, intent.bookId, intent.media))
         return retain("Selection changed while reviewing imported upgrade", assessment);
-      const score = Math.max(0, ...repo.listManifestationsByBook(intent.bookId).filter(row => row.kind === intent.media).map(row => row.preferred_score)) + 1;
-      repo.setManifestationPreference(candidate.id, score);
+      const score = Math.max(0, ...repo.assets.listManifestationsByBook(intent.bookId).filter(row => row.kind === intent.media).map(row => row.preferred_score)) + 1;
+      repo.assets.setManifestationPreference(candidate.id, score);
       repo.setJsonState(bookUpgradeKey(candidate.id), { ...intent, status: "active", reason: assessment.reason, assessment });
       return "active";
     }),
@@ -198,7 +195,7 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
 async function finalizeBookRepair(repo: BookQualityStore, intent: z.infer<typeof repairSchema>, assertActive: () => void) {
   if (intent.status !== "staged") return intent.status;
   validateBookRepair(repo, intent.bookId, intent.media, intent.reviewJobId);
-  const candidate = repo.getManifestation(intent.candidateId);
+  const candidate = repo.assets.getManifestation(intent.candidateId);
   if (!candidate || candidate.book_id !== intent.bookId || candidate.kind !== intent.media)
     throw new Error("Book repair candidate changed identity");
   const assets = assetsFor(repo, candidate);
@@ -214,11 +211,11 @@ async function finalizeBookRepair(repo: BookQualityStore, intent: z.infer<typeof
     unverified: () => repo.transaction(retain),
     promote: () => repo.transaction(() => {
       assertActive();
-      const staged = repo.getManifestation(candidate.id);
+      const staged = repo.assets.getManifestation(candidate.id);
       if (!staged || fingerprint(repo, staged) !== original || !orderedParts(assetsFor(repo, staged), intent) ||
         intent.manualStamp !== JSON.stringify(repo.getJsonState(bookManualSelectionKey(intent.bookId, intent.media)))) return retain();
-      const score = Math.max(0, ...repo.listManifestationsByBook(intent.bookId).filter(row => row.kind === intent.media).map(row => row.preferred_score)) + 1;
-      repo.setManifestationPreference(candidate.id, score);
+      const score = Math.max(0, ...repo.assets.listManifestationsByBook(intent.bookId).filter(row => row.kind === intent.media).map(row => row.preferred_score)) + 1;
+      repo.assets.setManifestationPreference(candidate.id, score);
       repo.setJsonState(bookRepairKey(intent.candidateId), { ...intent, status: "active", reason: "Verified replacement of a user-reported invalid edition; original bytes retained" });
       return "active";
     }),

@@ -636,15 +636,15 @@ export async function streamAudioManifestation(
 }
 
 export function preferredAudioForBooks(repo: BooksRepo): PreferredAudio[] {
-  const books = repo.listAllBooks();
+  const books = repo.catalog.listAllBooks();
   const out: PreferredAudio[] = [];
 
   for (const book of books) {
-    const allAssets = repo.listAssetsByBook(book.id);
+    const allAssets = repo.assets.listAssetsByBook(book.id);
     const chosen = selectPreferredAudioAsset(allAssets);
     if (!chosen) continue;
-    const files = repo.getAssetFiles(chosen.id);
-    const bookRow = repo.getBookRow(book.id);
+    const files = repo.assets.getAssetFiles(chosen.id);
+    const bookRow = repo.catalog.getBookRow(book.id);
     if (!bookRow) continue;
     out.push({
       book,
@@ -663,24 +663,24 @@ export function preferredAudioForBooks(repo: BooksRepo): PreferredAudio[] {
 // each manifestation has exactly one container; the difference becomes
 // visible once multi-container manifestations exist.
 export function preferredAudioManifestationsForBooks(repo: BooksRepo): PreferredManifestation[] {
-  const books = repo.listAllBooks();
+  const books = repo.catalog.listAllBooks();
   const out: PreferredManifestation[] = [];
 
   for (const book of books) {
-    const manifestations = repo.listManifestationsByBook(book.id);
+    const manifestations = repo.assets.listManifestationsByBook(book.id);
     const candidates = manifestations.map((manifestation) => ({
       manifestation,
-      containers: repo.listAssetsByManifestation(manifestation.id),
+      containers: repo.assets.listAssetsByManifestation(manifestation.id),
     }));
     const chosen = selectPreferredAudioManifestation(candidates);
     if (!chosen) continue;
-    const bookRow = repo.getBookRow(book.id);
+    const bookRow = repo.catalog.getBookRow(book.id);
     if (!bookRow) continue;
     out.push({
       book,
       bookRow,
       manifestation: chosen.manifestation,
-      containers: chosen.containers.map((asset) => ({ asset, files: repo.getAssetFiles(asset.id) })),
+      containers: chosen.containers.map((asset) => ({ asset, files: repo.assets.getAssetFiles(asset.id) })),
     });
   }
 

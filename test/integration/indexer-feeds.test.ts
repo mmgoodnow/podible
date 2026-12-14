@@ -95,7 +95,7 @@ async function setup() {
     targetedSearches++;
     throw new Error("Feed acquisition must not perform targeted searches");
   };
-  const user = repo.upsertUser({
+  const user = repo.identity.upsertUser({
     provider: "local",
     providerUserId: "feeds",
     username: "feeds",

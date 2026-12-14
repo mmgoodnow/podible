@@ -38,7 +38,7 @@ async function fixture(options: { native?: boolean; identicalMembers?: boolean }
   settings.tv.managedRoot = path.join(root, "tv"); settings.tv.plexViewPath = "/server/tv"; settings.tv.plexSectionId = "3";
   settings.movies.plexUrl = "http://plex.fixture.invalid"; settings.movies.plexToken = "private-plex-token"; repo.updateSettings(settings);
   const roots = tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath); await prepareVideoStorage(repo, roots.contentRoot);
-  const user = repo.upsertUser({ provider: "local", providerUserId: "tv-retention", username: "admin", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "tv-retention", username: "admin", isAdmin: true });
   const request = repo.tv.request(user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.slice(0, 3).map((episode) => episode.key));
   const key = { namespace: "tv-target", id: String(request.targetId) };
   repo.retention.request(key, { expectedRevision: 0, reason: "Explicit complete season request" });

@@ -45,7 +45,7 @@ async function fixture(multi = false) {
   db.exec("PRAGMA foreign_keys = ON");
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const book = repo.createBook({ title: "Book", author: "Author" });
+  const book = repo.catalog.createBook({ title: "Book", author: "Author" });
   const release = repo.bookReleases.create({
     bookId: book.id, title: "Book", provider: "fixture", mediaType: "audio",
     infoHash: metadata.infoHash, url: "https://indexer.invalid/SECRET", status: "imported",

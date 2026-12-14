@@ -25,8 +25,8 @@ async function setup(policy: VideoQualityPolicy = defaultVideoQualityPolicy) {
   const settings = defaultSettings();
   Object.assign(settings.movies, { managedRoot: root, plexViewPath: "/data/views/plex/movies" });
   repo.updateSettings(settings);
-  const admin = repo.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
-  const user = repo.upsertUser({ provider: "local", providerUserId: "reader", username: "reader", isAdmin: false });
+  const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "reader", isAdmin: false });
   const request = repo.movies.request(user.id, fixtureMovie, policy);
   const fixture = createFixtureMovieServices(root);
   const context = { repo, getSettings: () => repo.getSettings(), onLog: () => {}, movieServices: fixture.services };

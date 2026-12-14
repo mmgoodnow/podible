@@ -26,7 +26,7 @@ async function fixture() {
   const db = new Database(database);
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const user = (name: string, isAdmin = false) => repo.upsertUser({ provider: "local", providerUserId: name, username: name, isAdmin });
+  const user = (name: string, isAdmin = false) => repo.identity.upsertUser({ provider: "local", providerUserId: name, username: name, isAdmin });
   const roots = { contentRoot: path.join(root, "objects"), viewRoot: path.join(root, "movies"), serverViewRoot: "/plex/movies" };
   await initializeManagedContent(roots.contentRoot);
   const file = async () => {
@@ -76,7 +76,7 @@ test("notification destinations are admin-only and survive a legacy settings upd
   try {
     const admin = f.user("admin", true), user = f.user("user");
     configureDelivery(f.repo, [user]);
-    for (const account of [admin, user]) f.repo.createSession(account.id, hashSessionToken(`notify-${account.username}`), null, "browser");
+    for (const account of [admin, user]) f.repo.identity.createSession(account.id, hashSessionToken(`notify-${account.username}`), null, "browser");
     const handler = createPodibleFetchHandler(f.repo, Date.now(), null);
     const rpc = async (method: string, params: object, username: string) => {
       const response = await handler(new Request("http://localhost/rpc", { method: "POST",
@@ -105,7 +105,7 @@ test("movie publication atomically queues email and Pushover once, including a w
     const owner = f.user("owner"), watcher = f.user("watcher"), stranger = f.user("stranger", true);
     const withdrawn = f.user("withdrawn"), imported = f.user("imported");
     configureDelivery(repo, [owner, watcher, stranger, withdrawn, imported]);
-    for (const user of [owner, watcher, stranger]) repo.createSession(user.id, hashSessionToken(`notify-${user.username}`), null, "browser");
+    for (const user of [owner, watcher, stranger]) repo.identity.createSession(user.id, hashSessionToken(`notify-${user.username}`), null, "browser");
     const handler = createPodibleFetchHandler(repo, Date.now(), null);
     const rpc = async (method: string, params: object, username?: string) => {
       const response = await handler(new Request("http://localhost/rpc", { method: "POST",

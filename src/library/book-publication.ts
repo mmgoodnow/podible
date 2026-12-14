@@ -10,8 +10,8 @@ export async function reconcileBookStorage(
   assertActive: () => void = () => {},
   bookId?: number,
 ) {
-  const books = repo.listAllBooks().filter((book) => bookId === undefined || book.id === bookId);
-  const hasFiles = books.some((book) => repo.listAssetsByBook(book.id).some((asset) => repo.getAssetFiles(asset.id).length));
+  const books = repo.catalog.listAllBooks().filter((book) => bookId === undefined || book.id === bookId);
+  const hasFiles = books.some((book) => repo.assets.listAssetsByBook(book.id).some((asset) => repo.assets.getAssetFiles(asset.id).length));
   if (!hasFiles && !(await fs.lstat(path.join(libraryRoot, ".podible", "content", ".podible-content.json")).catch((error) => {
     if (error.code === "ENOENT") return null;
     throw error;
@@ -23,8 +23,8 @@ export async function reconcileBookStorage(
   const failures: Array<{ fileId: number; error: string }> = [];
   let adopted = 0;
   for (const book of books) {
-    for (const asset of repo.listAssetsByBook(book.id)) {
-      for (const file of repo.getAssetFiles(asset.id)) {
+    for (const asset of repo.assets.listAssetsByBook(book.id)) {
+      for (const file of repo.assets.getAssetFiles(asset.id)) {
         if (file.path.startsWith(contentRoot + path.sep)) continue;
         try {
           assertActive();
@@ -39,7 +39,7 @@ export async function reconcileBookStorage(
           if (current.dev !== source.dev || current.ino !== source.ino || current.size !== source.size)
             throw new Error("Book file changed during canonical adoption");
           assertActive();
-          repo.relocateAssetFile(file.id, file.path, canonicalPath);
+          repo.assets.relocateAssetFile(file.id, file.path, canonicalPath);
           adopted++;
         } catch (error) {
           // Cancellation/fencing errors must not turn into successful maintenance.

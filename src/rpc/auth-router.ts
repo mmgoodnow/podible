@@ -74,12 +74,12 @@ export const authRouter = defineRouter({
         throw new RpcError(-32602, "redirectUri is not allowed");
       }
       const now = Date.now();
-      ctx.repo.deleteExpiredAppLoginAttempts(new Date(now).toISOString());
-      ctx.repo.deleteExpiredAuthCodes(new Date(now).toISOString());
+      ctx.repo.identity.deleteExpiredAppLoginAttempts(new Date(now).toISOString());
+      ctx.repo.identity.deleteExpiredAuthCodes(new Date(now).toISOString());
       const attemptId = randomBytes(24).toString("base64url");
       const state = randomBytes(24).toString("base64url");
       const expiresAt = new Date(now + 10 * 60_000).toISOString();
-      ctx.repo.createAppLoginAttempt({
+      ctx.repo.identity.createAppLoginAttempt({
         id: attemptId,
         redirectUri,
         state,
@@ -107,14 +107,14 @@ export const authRouter = defineRouter({
       user: userProfileSchema,
     }),
     async handler(ctx, params) {
-      const consumed = ctx.repo.consumeAuthCode(hashSessionToken(params.code.trim()));
+      const consumed = ctx.repo.identity.consumeAuthCode(hashSessionToken(params.code.trim()));
       if (!consumed) {
         throw new RpcError(-32000, "Auth code is invalid or expired", { error: "not_found" });
       }
-      ctx.repo.deleteAppLoginAttempt(consumed.attempt_id);
-      ctx.repo.deleteExpiredAuthCodes(new Date().toISOString());
+      ctx.repo.identity.deleteAppLoginAttempt(consumed.attempt_id);
+      ctx.repo.identity.deleteExpiredAuthCodes(new Date().toISOString());
       const accessToken = createSessionToken();
-      const session = ctx.repo.createSession(consumed.user.id, hashSessionToken(accessToken), null, "app");
+      const session = ctx.repo.identity.createSession(consumed.user.id, hashSessionToken(accessToken), null, "app");
       return {
         accessToken,
         expiresAt: session.expires_at,
@@ -171,7 +171,7 @@ export const authRouter = defineRouter({
       if (!session) {
         throw new RpcError(-32001, "Unauthorized");
       }
-      ctx.repo.deleteSession(session.id);
+      ctx.repo.identity.deleteSession(session.id);
       return { ok: true };
     },
   }),

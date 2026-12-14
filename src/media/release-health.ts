@@ -155,7 +155,7 @@ export class ReleaseHealthRepo {
 /** The caller supplies the authenticated actor, never an actor ID from RPC parameters. */
 export function reportConfirmedReleaseNuke(repo: BooksRepo, raw: ConfirmedReleaseNuke, actorUserId: number) {
   const command = confirmedReleaseNukeSchema.parse(raw);
-  if (!repo.getUserById(actorUserId)?.is_admin) throw new Error("Only administrators may confirm a release nuke");
+  if (!repo.identity.getUserById(actorUserId)?.is_admin) throw new Error("Only administrators may confirm a release nuke");
   const commandHash = createHash("sha256").update(JSON.stringify([command, actorUserId])).digest("hex");
   return repo.transaction(() => {
     const previous = repo.getJsonState<ReleaseNukeReceipt>(reportKey(command.reportId));

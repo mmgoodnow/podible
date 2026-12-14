@@ -20,7 +20,7 @@ async function fixture(mode: "optimistic" | "verified" | "clone" = "optimistic")
   const app = path.join(root, "app.sqlite"), journal = path.join(root, "execution.sqlite");
   let db = new Database(app); runMigrations(db); let repo = new BooksRepo(db);
   const settings = repo.ensureSettings(); settings.movies.managedRoot = root; repo.updateSettings(settings);
-  const user = repo.upsertUser({ provider: "local", providerUserId: "monitor", username: "monitor", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "monitor", username: "monitor", isAdmin: true });
   const request = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
   await prepareVideoStorage(repo, path.join(root, "objects"));
   const source = path.join(root, "objects", "source.mkv"), bytes = Buffer.from("synthetic media");

@@ -10,7 +10,7 @@ function fixture() {
   const db = new Database(":memory:");
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const user = repo.upsertUser({ provider: "local", providerUserId: "reader", username: "reader" });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "reader" });
   const outbox = repo.notifications.delivery;
   const live = defaultSettings({ notifications: {
     delivery: "live",

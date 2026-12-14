@@ -12,9 +12,9 @@ test("shared local catalog is user-safe, published-only, bounded and independent
   const db = new Database(":memory:");
   runMigrations(db);
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
-  const owner = repo.upsertUser({ provider: "local", providerUserId: "catalog-owner", username: "Private owner", isAdmin: false });
-  const reader = repo.upsertUser({ provider: "local", providerUserId: "catalog-reader", username: "Reader", isAdmin: false });
-  repo.createSession(reader.id, hashSessionToken("catalog-reader"), null, "browser");
+  const owner = repo.identity.upsertUser({ provider: "local", providerUserId: "catalog-owner", username: "Private owner", isAdmin: false });
+  const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "catalog-reader", username: "Reader", isAdmin: false });
+  repo.identity.createSession(reader.id, hashSessionToken("catalog-reader"), null, "browser");
   const addMovie = (tmdbId: number, title: string, publish: boolean) => {
     const requested = repo.movies.request(owner.id, { ...fixtureMovie, tmdbId, title }, settings.movies.qualityPolicy);
     if (publish) {

@@ -131,7 +131,7 @@ test("requested recovery alerts fire only after terminal failure and honor dry r
   settings.notifications.pushover = { lifecycleEnabled: false, enabled: true, apiToken: "test", userKey: "test" };
   const logs: string[] = [];
   const tick = operationDispatcher({ ...ctx, getSettings: () => settings, onLog(line) { logs.push(line); } });
-  const book = repo.createBook({ title: "Test", author: "Fixture" });
+  const book = repo.catalog.createBook({ title: "Test", author: "Fixture" });
   const job = repo.createJob({ type: "acquire", bookId: book.id, maxAttempts: 2,
     payload: { bookId: book.id + 1, notifyOnFailure: true, media: ["audio"] } });
   const alerts = () => logs.filter(line => line.includes("skipped reason=dry_run"));

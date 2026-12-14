@@ -29,7 +29,7 @@ async function fixture({ untracked = false }: { untracked?: boolean } = {}) {
   const db = new Database(":memory:");
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const user = repo.upsertUser({ provider: "local", providerUserId: "retention", username: "retention", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "retention", username: "retention", isAdmin: true });
   const settings = repo.getSettings();
   settings.movies.managedRoot = path.join(root, "movies");
   settings.movies.plexUrl = "https://plex.invalid";

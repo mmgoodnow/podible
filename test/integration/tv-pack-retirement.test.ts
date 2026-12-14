@@ -34,7 +34,7 @@ async function fixture() {
   repo.updateSettings(settings);
   const roots = tvRoots(root, settings.tv.plexViewPath);
   await prepareVideoStorage(repo, roots.contentRoot);
-  const user = repo.upsertUser({ provider: "local", providerUserId: "pack-retirement", username: "viewer", isAdmin: false });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "pack-retirement", username: "viewer", isAdmin: false });
   const entry = { key: "tvdb:100", tvdbId: 100, tmdbId: 200, title: "Fixture", aliases: [], year: 2020, anime: false, relations: [],
     episodes: [301, 302].map((id, index) => ({ key: `tvdb:${id}`, title: `Episode ${index + 1}`, airDate: "2020-01-01", runtimeMinutes: 42,
       numbering: [{ scheme: "tvdb:aired", season: 1, episode: index + 1, absolute: index + 1 }] })) };

@@ -42,7 +42,7 @@ const libraryPageSchema = z.object({
   items: z.array(libraryBookWithPlaybackSchema), nextCursor: positiveIntSchema.optional(),
 });
 function readLibraryPage(ctx: RpcContext, params: z.output<typeof libraryListParamsSchema>): z.output<typeof libraryPageSchema> {
-  const result = ctx.repo.listBooks(params.limit ?? 50, params.cursor, params.q);
+  const result = ctx.repo.catalog.listBooks(params.limit ?? 50, params.cursor, params.q);
   return { ...result, items: result.items.map((book) => enrichLibraryBookPlayback(ctx.repo, ctx.request, book)) };
 }
 
@@ -125,7 +125,7 @@ export const libraryRouter = defineRouter({
       assets: z.array(assetRowSchema),
     }),
     async handler(ctx, params) {
-      const book = ctx.repo.getBook(params.bookId);
+      const book = ctx.repo.catalog.getBook(params.bookId);
       if (!book) {
         throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
       }
@@ -137,7 +137,7 @@ export const libraryRouter = defineRouter({
       return {
         book: enrichLibraryBookPlayback(ctx.repo, ctx.request, enrichedBook),
         releases: ctx.repo.bookReleases.forBook(params.bookId),
-        assets: ctx.repo.listAssetsByBook(params.bookId),
+        assets: ctx.repo.assets.listAssetsByBook(params.bookId),
       };
     },
   }),
@@ -163,7 +163,7 @@ export const libraryRouter = defineRouter({
     async handler(ctx, params) {
       const seriesKey = normalizeSeriesKey(params.seriesKey ?? null);
       const seriesName = params.seriesName?.trim() || null;
-      const localBooks = ctx.repo.listBooksBySeries({ seriesKey, seriesName });
+      const localBooks = ctx.repo.catalog.listBooksBySeries({ seriesKey, seriesName });
       const openLibraryBooks = await searchOpenLibrarySeries({ seriesKey, seriesName }, params.limit ?? 50);
       const matchedSeries =
         localBooks.flatMap((book) => book.series).find((candidate) => {
@@ -208,7 +208,7 @@ export const libraryRouter = defineRouter({
     }),
     async handler(ctx, params) {
       const authorName = params.authorName.trim();
-      const localBooks = ctx.repo.listBooksByAuthor(authorName);
+      const localBooks = ctx.repo.catalog.listBooksByAuthor(authorName);
       const openLibraryBooks = await searchOpenLibraryAuthor(authorName, params.limit ?? 50);
       return {
         author: localBooks[0]?.author ?? authorName,
@@ -229,7 +229,7 @@ export const libraryRouter = defineRouter({
       items: z.array(libraryBookWithPlaybackSchema),
     }),
     async handler(ctx, params) {
-      const items = ctx.repo.listInProgressBooks(params.bookIds);
+      const items = ctx.repo.catalog.listInProgressBooks(params.bookIds);
       const hasDownloading = items.some((book) => book.audioStatus === "downloading" || book.ebookStatus === "downloading");
       const client = hasDownloading ? bookDownloadClient(ctx.repo, ctx.repo.getSettings(), ctx.bookTorrentClient) : null;
       return {
@@ -264,7 +264,7 @@ export const libraryRouter = defineRouter({
       }
       return {
         book: (() => {
-          const book = ctx.repo.getBook(result.bookId);
+          const book = ctx.repo.catalog.getBook(result.bookId);
           return book ? enrichLibraryBookPlayback(ctx.repo, ctx.request, book) : null;
         })(),
         acquisition_job_id: result.acquisitionJobId,
@@ -294,7 +294,7 @@ export const libraryRouter = defineRouter({
       rejectedInfoHashes: z.array(z.string()),
     }),
     async handler(ctx, params) {
-      const book = ctx.repo.getBookRow(params.bookId);
+      const book = ctx.repo.catalog.getBookRow(params.bookId);
       if (!book) {
         throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
       }
@@ -333,7 +333,7 @@ export const libraryRouter = defineRouter({
       results: z.array(releaseSearchResultSchema),
     }),
     async handler(ctx, params) {
-      const book = ctx.repo.getBookRow(params.bookId);
+      const book = ctx.repo.catalog.getBookRow(params.bookId);
       if (!book) {
         throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
       }
@@ -345,8 +345,8 @@ export const libraryRouter = defineRouter({
       const limit = params.limit ?? 50;
       const results = (await runSearch(ctx.repo.getSettings(), { query, media: params.mediaType })).slice(0, limit);
       const expiresAt = new Date(Date.now() + RELEASE_SEARCH_TTL_MS).toISOString();
-      ctx.repo.deleteExpiredReleaseSearches(new Date().toISOString());
-      const search = ctx.repo.createReleaseSearch({
+      ctx.repo.catalog.deleteExpiredReleaseSearches(new Date().toISOString());
+      const search = ctx.repo.catalog.createReleaseSearch({
         id: randomUUID(),
         userId: ctx.session?.user_id ?? null,
         bookId: book.id,
@@ -390,12 +390,12 @@ export const libraryRouter = defineRouter({
       ),
     }),
     async handler(ctx, params) {
-      const book = ctx.repo.getBookRow(params.bookId);
+      const book = ctx.repo.catalog.getBookRow(params.bookId);
       if (!book) {
         throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
       }
-      ctx.repo.deleteExpiredReleaseSearches(new Date().toISOString());
-      const search = ctx.repo.getReleaseSearch(params.searchId);
+      ctx.repo.catalog.deleteExpiredReleaseSearches(new Date().toISOString());
+      const search = ctx.repo.catalog.getReleaseSearch(params.searchId);
       if (!search || search.expires_at <= new Date().toISOString()) {
         throw new RpcError(-32000, "Release search expired or not found", {
           error: "not_found",
@@ -491,12 +491,12 @@ export const libraryRouter = defineRouter({
       deletedAssetPaths: z.array(z.string()),
     }),
     async handler(ctx, params) {
-      const book = ctx.repo.getBookRow(params.bookId);
+      const book = ctx.repo.catalog.getBookRow(params.bookId);
       if (!book) {
         throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
       }
       if (params.manifestationId !== undefined) {
-        const manifestation = ctx.repo.getManifestation(params.manifestationId);
+        const manifestation = ctx.repo.assets.getManifestation(params.manifestationId);
         const expectedKind = params.mediaType === "ebook" ? "ebook" : "audio";
         if (!manifestation || manifestation.book_id !== params.bookId || manifestation.kind !== expectedKind) {
           throw new RpcError(-32000, "Manifestation not found for media", {
@@ -509,7 +509,7 @@ export const libraryRouter = defineRouter({
       }
 
       const releases = ctx.repo.bookReleases.forBook(params.bookId).filter((release) => release.media_type === params.mediaType);
-      const assets = ctx.repo.listAssetsByBook(params.bookId);
+      const assets = ctx.repo.assets.listAssetsByBook(params.bookId);
       const release = (() => {
         if (params.releaseId !== undefined) {
           return releases.find((candidate) => candidate.id === params.releaseId) ?? null;
@@ -542,7 +542,7 @@ export const libraryRouter = defineRouter({
       const wrongAssets = assets.filter((asset) => asset.source_release_id === release.id).filter((asset) =>
         params.mediaType === "ebook" ? isEbookMime(asset.mime) : !isEbookMime(asset.mime)
       ).filter((asset) => params.manifestationId === undefined || asset.manifestation_id === params.manifestationId);
-      const wrongAssetFiles = wrongAssets.flatMap((asset) => ctx.repo.getAssetFiles(asset.id));
+      const wrongAssetFiles = wrongAssets.flatMap((asset) => ctx.repo.assets.getAssetFiles(asset.id));
       const rejectedSourcePaths = wrongAssetFiles.map((file) => file.source_path ?? file.path);
 
       const importJob = ctx.repo.createJob({
@@ -580,7 +580,7 @@ export const libraryRouter = defineRouter({
       updatedBookIds: z.array(positiveIntSchema),
     }),
     async handler(ctx, params) {
-      const books = params.bookId === undefined ? ctx.repo.listAllBooks() : [ctx.repo.getBook(params.bookId)];
+      const books = params.bookId === undefined ? ctx.repo.catalog.listAllBooks() : [ctx.repo.catalog.getBook(params.bookId)];
       const resolved = books.filter((book): book is NonNullable<typeof book> => Boolean(book));
       if (params.bookId !== undefined && resolved.length === 0) {
         throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
@@ -616,12 +616,12 @@ export const libraryRouter = defineRouter({
       error: z.string().nullable(),
     }),
     async handler(ctx, params) {
-      const book = ctx.repo.getBookRow(params.bookId);
+      const book = ctx.repo.catalog.getBookRow(params.bookId);
       if (!book) {
         throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
       }
       if (params.manifestationId !== undefined) {
-        const manifestation = ctx.repo.getManifestation(params.manifestationId);
+        const manifestation = ctx.repo.assets.getManifestation(params.manifestationId);
         if (!manifestation || manifestation.book_id !== params.bookId || manifestation.kind !== "audio") {
           throw new RpcError(-32000, "Audio manifestation not found", {
             error: "not_found",
@@ -651,12 +651,12 @@ export const libraryRouter = defineRouter({
       error: z.string().nullable(),
     }),
     async handler(ctx, params) {
-      const book = ctx.repo.getBookRow(params.bookId);
+      const book = ctx.repo.catalog.getBookRow(params.bookId);
       if (!book) {
         throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
       }
       if (params.manifestationId !== undefined) {
-        const manifestation = ctx.repo.getManifestation(params.manifestationId);
+        const manifestation = ctx.repo.assets.getManifestation(params.manifestationId);
         if (!manifestation || manifestation.book_id !== params.bookId || manifestation.kind !== "audio") {
           throw new RpcError(-32000, "Audio manifestation not found", {
             error: "not_found",
@@ -690,7 +690,7 @@ export const libraryRouter = defineRouter({
     }),
     handler(ctx, params) {
       ctx.repo.transaction(() => {
-        if (!ctx.repo.deleteBook(params.bookId)) {
+        if (!ctx.repo.catalog.deleteBook(params.bookId)) {
           throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
         }
         ctx.repo.createJob({ type: "reconcile", payload: { bookViewOnly: true } });

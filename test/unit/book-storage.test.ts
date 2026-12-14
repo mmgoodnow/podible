@@ -28,18 +28,20 @@ async function fixture() {
   return { root, libraryRoot, source };
 }
 
-type Book = ReturnType<BookStorageRepo["listAllBooks"]>[number];
-type Asset = ReturnType<BookStorageRepo["listAssetsByBook"]>[number];
-type File = ReturnType<BookStorageRepo["getAssetFiles"]>[number];
+type Book = ReturnType<BookStorageRepo["catalog"]["listAllBooks"]>[number];
+type Asset = ReturnType<BookStorageRepo["assets"]["listAssetsByBook"]>[number];
+type File = ReturnType<BookStorageRepo["assets"]["getAssetFiles"]>[number];
 
 function fakeRepo(files: File[], asset: Asset = { id: 7, manifestation_id: 3 }) {
   const books: Book[] = [{ id: 1, author: "Test Author", title: "Test Book" }];
   const assets = new Map<number, Asset[]>([[1, [asset]]]);
   const assetFiles = new Map<number, File[]>([[asset.id, files]]);
   const repo: BookStorageRepo = {
-    listAllBooks: () => books,
-    listAssetsByBook: (id) => assets.get(id) ?? [],
-    getAssetFiles: (id) => assetFiles.get(id) ?? [],
+    catalog: { listAllBooks: () => books },
+    assets: {
+      listAssetsByBook: (id) => assets.get(id) ?? [],
+      getAssetFiles: (id) => assetFiles.get(id) ?? [],
+    },
   };
   return { repo, books, assets, assetFiles };
 }
@@ -305,7 +307,7 @@ describe("book view reconciliation", () => {
     expect(await exists(oldRealPath)).toBe(false);
     expect(await fs.readFile(canonical, "utf8")).toBe("legacy finalized bytes");
     expect((await reconcileBookView(repo, alias)).unchanged).toBe(1);
-    expect(repo.getAssetFiles(7)[0]!.identity_path).toBe(identity);
+    expect(repo.assets.getAssetFiles(7)[0]!.identity_path).toBe(identity);
   });
 
   test("missing original paths are retry-safe and outside/private identities are not retired", async () => {

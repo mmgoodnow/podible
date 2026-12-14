@@ -158,7 +158,7 @@ export async function enrichDownload(
 
 export function enrichJob(ctx: RpcContext, job: JobRow): JobRow {
   if (job.book_id == null) return job;
-  const book = ctx.repo.getBookRow(job.book_id);
+  const book = ctx.repo.catalog.getBookRow(job.book_id);
   return {
     ...job,
     book_title: book?.title ?? null,
@@ -238,19 +238,19 @@ function requestOrigin(request: Request): string {
 
 export function buildLibraryPlayback(repo: BooksRepo, request: Request, bookId: number): LibraryPlayback {
   const origin = requestOrigin(request);
-  const manifestations = repo.listManifestationsByBook(bookId);
+  const manifestations = repo.assets.listManifestationsByBook(bookId);
   const audioCandidates = manifestations.map((manifestation) => ({
     manifestation,
-    containers: repo.listAssetsByManifestation(manifestation.id),
+    containers: repo.assets.listAssetsByManifestation(manifestation.id),
   }));
   const audioChoice = selectPreferredAudioManifestation(audioCandidates);
   const audioContainers = audioChoice
-    ? audioChoice.containers.map((asset) => ({ asset, files: repo.getAssetFiles(asset.id) }))
+    ? audioChoice.containers.map((asset) => ({ asset, files: repo.assets.getAssetFiles(asset.id) }))
     : [];
   const buildAudioOption = (candidate: (typeof audioCandidates)[number]): LibraryPlaybackAudio | null => {
     if (candidate.manifestation.kind !== "audio" || candidate.manifestation.preferred_score === PENDING_AUDIO_EDITION_SCORE ||
         candidate.containers.length === 0) return null;
-    const containers = candidate.containers.map((asset) => ({ asset, files: repo.getAssetFiles(asset.id) }));
+    const containers = candidate.containers.map((asset) => ({ asset, files: repo.assets.getAssetFiles(asset.id) }));
     const primaryAudio = containers[0]?.asset ?? null;
     if (!primaryAudio) return null;
     return {
@@ -270,7 +270,7 @@ export function buildLibraryPlayback(repo: BooksRepo, request: Request, bookId: 
   const audioOptions = audioCandidates.map(buildAudioOption).filter((option): option is LibraryPlaybackAudio => option !== null);
   const audio = audioChoice ? (audioOptions.find((option) => option.manifestationId === audioChoice.manifestation.id) ?? null) : null;
 
-  const ebookAsset = selectPreferredDownloadableEbookAsset(repo.listAssetsByBook(bookId));
+  const ebookAsset = selectPreferredDownloadableEbookAsset(repo.assets.listAssetsByBook(bookId));
   const ebook = ebookAsset
     ? {
         assetId: ebookAsset.id,

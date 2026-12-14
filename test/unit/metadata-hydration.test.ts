@@ -25,7 +25,7 @@ describe("Open Library metadata hydration", () => {
   });
 
   test("deduplicates startup jobs and skips the queue once all books are current", () => {
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
     expect(openLibraryMetadataStatus(book)).toBe("never_hydrated");
 
     const first = queueStaleMetadataHydration(repo);
@@ -33,18 +33,18 @@ describe("Open Library metadata hydration", () => {
     expect(first?.id).toBe(second?.id);
     expect(repo.listJobsByType("metadata_hydration")).toHaveLength(1);
 
-    repo.updateBookMetadata(book.id, {
+    repo.catalog.updateBookMetadata(book.id, {
       openLibraryMetadataVersion: CURRENT_OPENLIBRARY_METADATA_VERSION,
       openLibraryHydratedAt: new Date().toISOString()
     });
     expect(queueStaleMetadataHydration(repo)).toBeNull();
-    expect(openLibraryMetadataStatus(repo.getBookRow(book.id)!)).toBe("current");
+    expect(openLibraryMetadataStatus(repo.catalog.getBookRow(book.id)!)).toBe("current");
   });
 
   test("hydrates successful books independently and reports unresolved work without owning execution state", async () => {
-    const first = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-    const second = repo.createBook({ title: "Unknown Book", author: "Unknown Author" });
-    repo.updateBookMetadata(first.id, { language: "spa" });
+    const first = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
+    const second = repo.catalog.createBook({ title: "Unknown Book", author: "Unknown Author" });
+    repo.catalog.updateBookMetadata(first.id, { language: "spa" });
     globalThis.fetch = (async (input: unknown) => {
       const url = new URL(String(input));
       if (url.pathname === "/search.json") {
@@ -75,20 +75,20 @@ describe("Open Library metadata hydration", () => {
     }
     expect(failure).toBeInstanceOf(Error);
 
-    const hydrated = repo.getBookRow(first.id)!;
+    const hydrated = repo.catalog.getBookRow(first.id)!;
     expect(hydrated.openlibrary_metadata_version).toBe(CURRENT_OPENLIBRARY_METADATA_VERSION);
     expect(hydrated.openlibrary_hydrated_at).not.toBeNull();
     expect(hydrated.language).toBeNull();
     expect(JSON.parse(hydrated.series_json ?? "[]")).toEqual([]);
     expect(openLibraryMetadataStatus(hydrated)).toBe("current");
-    expect(openLibraryMetadataStatus(repo.getBookRow(second.id)!)).toBe("never_hydrated");
+    expect(openLibraryMetadataStatus(repo.catalog.getBookRow(second.id)!)).toBe("never_hydrated");
     expect(repo.getJob(queued.id)?.status).toBe("queued");
     expect((failure as Error).message).toContain(String(second.id));
   });
 
   test("does not derive work series from a single unrelated edition", async () => {
-    const book = repo.createBook({ title: "Wool", author: "Hugh Howey" });
-    repo.updateBookMetadata(book.id, {
+    const book = repo.catalog.createBook({ title: "Wool", author: "Hugh Howey" });
+    repo.catalog.updateBookMetadata(book.id, {
       identifiers: { openlibrary: "/works/OL16800608W" },
       series: [{ key: null, name: "InfiniTime", position: "006" }],
       language: "spa"
@@ -131,14 +131,14 @@ describe("Open Library metadata hydration", () => {
     const job = queueStaleMetadataHydration(repo)!;
     await processMetadataHydrationJob({ repo, getSettings: () => defaultSettings() }, repo.getJob(job.id)!);
 
-    expect(repo.getBook(book.id)?.series).toEqual([]);
-    expect(repo.getBookRow(book.id)?.language).toBe("eng");
-    expect(repo.getBookRow(book.id)?.openlibrary_metadata_version).toBe(CURRENT_OPENLIBRARY_METADATA_VERSION);
+    expect(repo.catalog.getBook(book.id)?.series).toEqual([]);
+    expect(repo.catalog.getBookRow(book.id)?.language).toBe("eng");
+    expect(repo.catalog.getBookRow(book.id)?.openlibrary_metadata_version).toBe(CURRENT_OPENLIBRARY_METADATA_VERSION);
   });
 
   test("derives series name and position when editions independently agree", async () => {
-    const book = repo.createBook({ title: "The Gate of the Feral Gods", author: "Matt Dinniman" });
-    repo.updateBookMetadata(book.id, { identifiers: { openlibrary: "/works/OL24848267W" } });
+    const book = repo.catalog.createBook({ title: "The Gate of the Feral Gods", author: "Matt Dinniman" });
+    repo.catalog.updateBookMetadata(book.id, { identifiers: { openlibrary: "/works/OL24848267W" } });
     globalThis.fetch = (async (input: unknown) => {
       const url = new URL(String(input));
       if (url.pathname === "/search.json") {
@@ -175,12 +175,12 @@ describe("Open Library metadata hydration", () => {
     const job = queueStaleMetadataHydration(repo)!;
     await processMetadataHydrationJob({ repo, getSettings: () => defaultSettings() }, repo.getJob(job.id)!);
 
-    expect(repo.getBook(book.id)?.series).toEqual([{ key: null, name: "Dungeon Crawler Carl", position: "4" }]);
+    expect(repo.catalog.getBook(book.id)?.series).toEqual([{ key: null, name: "Dungeon Crawler Carl", position: "4" }]);
   });
 
   test("keeps a corroborated series name but drops conflicting edition positions", async () => {
-    const book = repo.createBook({ title: "Example", author: "Author" });
-    repo.updateBookMetadata(book.id, { identifiers: { openlibrary: "/works/OL999W" } });
+    const book = repo.catalog.createBook({ title: "Example", author: "Author" });
+    repo.catalog.updateBookMetadata(book.id, { identifiers: { openlibrary: "/works/OL999W" } });
     globalThis.fetch = (async (input: unknown) => {
       const url = new URL(String(input));
       if (url.pathname === "/search.json") {
@@ -205,12 +205,12 @@ describe("Open Library metadata hydration", () => {
     const job = queueStaleMetadataHydration(repo)!;
     await processMetadataHydrationJob({ repo, getSettings: () => defaultSettings() }, repo.getJob(job.id)!);
 
-    expect(repo.getBook(book.id)?.series).toEqual([{ key: null, name: "Example Series", position: null }]);
+    expect(repo.catalog.getBook(book.id)?.series).toEqual([{ key: null, name: "Example Series", position: null }]);
   });
 
   test("follows a redirected Open Library work before hydrating metadata", async () => {
-    const book = repo.createBook({ title: "Sunrise on the Reaping", author: "Suzanne Collins" });
-    repo.updateBookMetadata(book.id, {
+    const book = repo.catalog.createBook({ title: "Sunrise on the Reaping", author: "Suzanne Collins" });
+    repo.catalog.updateBookMetadata(book.id, {
       identifiers: { openlibrary: "/works/OL42360848W" },
       language: "ger"
     });
@@ -244,7 +244,7 @@ describe("Open Library metadata hydration", () => {
     const job = queueStaleMetadataHydration(repo)!;
     await processMetadataHydrationJob({ repo, getSettings: () => defaultSettings() }, repo.getJob(job.id)!);
 
-    expect(repo.getBookRow(book.id)?.language).toBe("eng");
-    expect(repo.getBook(book.id)?.identifiers.openlibrary).toBe("/works/OL43426400W");
+    expect(repo.catalog.getBookRow(book.id)?.language).toBe("eng");
+    expect(repo.catalog.getBook(book.id)?.identifiers.openlibrary).toBe("/works/OL43426400W");
   });
 });

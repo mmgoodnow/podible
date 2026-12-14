@@ -203,23 +203,23 @@ function chooseFilesForMedia(
  */
 export async function importReleaseFromPath(
   repo: BookStorageRepo & Parameters<typeof scheduleBookCopies>[0] &
-    Pick<BooksRepo, "findAssetByImportKey" | "addManifestation" | "addAsset" | "updateBookMetadata">,
+    { assets: Pick<BooksRepo["assets"], "findAssetByImportKey" | "addManifestation" | "addAsset"> } & { catalog: Pick<BooksRepo["catalog"], "updateBookMetadata"> },
   release: ReleaseRow,
   basePath: string,
   libraryRoot: string,
   options: ImportReleaseOptions = {}
 ): Promise<ImportResult> {
-  const book = repo.getBookRow(release.book_id);
+  const book = repo.catalog.getBookRow(release.book_id);
   if (!book) {
     throw new Error(`Book ${release.book_id} not found`);
   }
-  const existing = options.importKey ? repo.findAssetByImportKey(options.importKey) : null;
+  const existing = options.importKey ? repo.assets.findAssetByImportKey(options.importKey) : null;
   if (existing) {
     if (existing.book_id !== release.book_id || existing.source_release_id !== release.id)
       throw new Error("Import replay belongs to another book or release");
     await reconcileBookView(repo, libraryRoot);
     runCopyDispatch(repo, scheduleBookCopies(repo, release));
-    return { assetId: existing.id, linkedFiles: repo.getAssetFiles(existing.id).map((file) => file.path) };
+    return { assetId: existing.id, linkedFiles: repo.assets.getAssetFiles(existing.id).map((file) => file.path) };
   }
 
   const baseStat = await fs.stat(basePath);
@@ -287,16 +287,16 @@ export async function importReleaseFromPath(
     verify: async () => await physicalFileProof(assetFiles) !== null,
     unverified() { throw new Error("Book files changed before import"); },
     promote: () => repo.transaction(() => {
-      const published = options.importKey ? repo.findAssetByImportKey(options.importKey) : null;
+      const published = options.importKey ? repo.assets.findAssetByImportKey(options.importKey) : null;
       if (published) return { asset: published, dispatchId: scheduleBookCopies(repo, release) };
       const manifestationId =
         options.manifestationId ??
-        repo.addManifestation({
+        repo.assets.addManifestation({
           bookId: book.id,
           kind: release.media_type === "ebook" ? "ebook" : "audio",
           language: inferLanguageFromReleaseTitles([release.title])
         }).id;
-      const asset = repo.addAsset({
+      const asset = repo.assets.addAsset({
         bookId: book.id,
         kind: selected.kind,
         mime: selected.mime,
@@ -309,9 +309,9 @@ export async function importReleaseFromPath(
         importKey: options.importKey,
         files: assetFiles
       });
-      if (existingCover) repo.updateBookMetadata(book.id, { coverPath: path.join(coverRoot, existingCover.name) });
+      if (existingCover) repo.catalog.updateBookMetadata(book.id, { coverPath: path.join(coverRoot, existingCover.name) });
       if (wordCount !== null) {
-        repo.updateBookMetadata(book.id, { wordCount });
+        repo.catalog.updateBookMetadata(book.id, { wordCount });
       }
       return { asset, dispatchId: scheduleBookCopies(repo, release) };
     }),

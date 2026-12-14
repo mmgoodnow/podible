@@ -29,7 +29,7 @@ test("movie upgrade keeps the old playable view until verified and recovers a cr
   const db = new Database(":memory:");
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const user = repo.upsertUser({
+  const user = repo.identity.upsertUser({
     provider: "local",
     providerUserId: "publication",
     username: "tester",

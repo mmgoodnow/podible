@@ -40,7 +40,7 @@ export const agentRouter = defineRouter({
           params.bookId === undefined
             ? null
             : (() => {
-                const row = ctx.repo.getBookRow(params.bookId);
+                const row = ctx.repo.catalog.getBookRow(params.bookId);
                 if (!row) {
                   throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
                 }
@@ -95,7 +95,7 @@ export const agentRouter = defineRouter({
           params.bookId === undefined
             ? null
             : (() => {
-                const row = ctx.repo.getBookRow(params.bookId);
+                const row = ctx.repo.catalog.getBookRow(params.bookId);
                 if (!row) {
                   throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
                 }

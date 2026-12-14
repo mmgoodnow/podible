@@ -66,7 +66,7 @@ export const importRouter = defineRouter({
     async handler(ctx, params) {
       const sourcePath = params.path.trim();
       const title = params.title?.trim() || path.basename(sourcePath);
-      const book = ctx.repo.getBookRow(params.bookId);
+      const book = ctx.repo.catalog.getBookRow(params.bookId);
       if (!book) {
         throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
       }

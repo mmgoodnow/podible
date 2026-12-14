@@ -16,9 +16,9 @@ export async function advanceChapters(ctx: Pick<WorkerContext, "repo" | "getSett
     throw new Error("Invalid chapter operation");
   await runJobOperation(ctx.repo, claim, "chapter-analysis-failed", async (repo, job, active) => {
     const { manifestationId, ebookAssetId } = payload.parse(JSON.parse(job.payload_json ?? "null"));
-    const audio = repo.getManifestationWithContainers(manifestationId);
+    const audio = repo.assets.getManifestationWithContainers(manifestationId);
     if (!audio?.containers.length) return { to: "done" };
-    const text = ebookAssetId ? repo.getAssetWithFiles(ebookAssetId) : null;
+    const text = ebookAssetId ? repo.assets.getAssetWithFiles(ebookAssetId) : null;
     if (audio.containers.some(c => c.asset.book_id !== job.book_id) ||
         (ebookAssetId && text?.asset.book_id !== job.book_id)) throw new Error("Chapter input ownership changed");
     const fingerprint = await computeManifestationFingerprint(audio.containers);

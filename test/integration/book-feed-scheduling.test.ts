@@ -17,7 +17,7 @@ test("a book-only installation schedules shared RSS once, without per-book searc
     { name: "Book feed", baseUrl: "https://fixture.invalid/api" },
   ];
   repo.updateSettings(settings);
-  repo.createBook({ title: "A wanted book", author: "Synthetic Author" });
+  repo.catalog.createBook({ title: "A wanted book", author: "Synthetic Author" });
   expect(repo.movies.hasTargets()).toBe(false);
   let stop = false;
   const seen: string[] = [];

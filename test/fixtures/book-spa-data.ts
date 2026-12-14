@@ -15,36 +15,36 @@ export async function createBookSpaData() {
   settings.libraryRoot = root;
   settings.agents.apiKey = "fixture-only-not-a-real-key";
   repo.updateSettings(settings);
-  const admin = repo.upsertUser({
+  const admin = repo.identity.upsertUser({
     provider: "local",
     providerUserId: "book-spa-admin",
     username: "librarian",
     isAdmin: true,
   });
-  const reader = repo.upsertUser({
+  const reader = repo.identity.upsertUser({
     provider: "local",
     providerUserId: "book-spa-reader",
     username: "reader",
     isAdmin: false,
   });
-  repo.createSession(
+  repo.identity.createSession(
     admin.id,
     hashSessionToken("book-spa-admin"),
     null,
     "browser",
   );
-  repo.createSession(
+  repo.identity.createSession(
     reader.id,
     hashSessionToken("book-spa-reader"),
     null,
     "browser",
   );
-  const book = repo.createBook({
+  const book = repo.catalog.createBook({
     title: "Piranesi",
     author: "Susanna Clarke",
     addedByUserId: admin.id,
   });
-  repo.updateBookMetadata(book.id, {
+  repo.catalog.updateBookMetadata(book.id, {
     description:
       "The House is a world of infinite halls, a labyrinth of statues and tides. A story about the things we remember, and the worlds we make our home.",
     identifiers: { openlibrary: "/works/OL100W" },
@@ -81,12 +81,12 @@ export async function createBookSpaData() {
       url: "https://fixture.invalid/audio",
       status: "imported",
     });
-    const manifestation = repo.addManifestation({
+    const manifestation = repo.assets.addManifestation({
       bookId: book.id,
       kind: "audio",
       label,
     });
-    repo.addAsset({
+    repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mpeg",
@@ -148,12 +148,12 @@ export async function createBookSpaData() {
       url: "https://fixture.invalid/ebook",
       status: "imported",
     });
-    const manifestation = repo.addManifestation({
+    const manifestation = repo.assets.addManifestation({
       bookId: book.id,
       kind: "ebook",
       label: `${format.toUpperCase()} edition`,
     });
-    repo.addAsset({
+    repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime,
@@ -172,7 +172,7 @@ export async function createBookSpaData() {
       ],
     });
   }
-  const failedBook = repo.createBook({
+  const failedBook = repo.catalog.createBook({
     title: "Unloved",
     author: "Peyton Corinne",
   });
@@ -196,7 +196,7 @@ export async function createBookSpaData() {
   });
   repo.finishJobJournalMigration();
   for (let index = 1; index <= 50; index++)
-    repo.createBook({
+    repo.catalog.createBook({
       title: `Shelf story ${String(index).padStart(2, "0")}`,
       author: "The collection",
     });

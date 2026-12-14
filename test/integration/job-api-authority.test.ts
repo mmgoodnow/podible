@@ -14,9 +14,9 @@ test("job RPC reads journal failures and cancellation without a reconciliation p
   const db = new Database(path.join(root, "books.sqlite"));
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const user = repo.upsertUser({ provider: "local", providerUserId: "authority-admin", username: "admin", displayName: "Admin", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "authority-admin", username: "admin", displayName: "Admin", isAdmin: true });
   const token = "journal-authority-test";
-  repo.createSession(user.id, hashSessionToken(token), new Date(Date.now() + 60_000).toISOString());
+  repo.identity.createSession(user.id, hashSessionToken(token), new Date(Date.now() + 60_000).toISOString());
   const failed = repo.createJob({ type: "download", maxAttempts: 1 });
   const cancelled = repo.createJob({ type: "cover_generation", maxAttempts: 1 });
   const runtime = await createJobExecutionRuntime({ repo, getSettings: () => repo.getSettings(), onLog() {} }, path.join(root, "execution.sqlite"), {

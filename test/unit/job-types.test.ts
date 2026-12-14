@@ -12,8 +12,8 @@ test("every execution job type is accepted and visible through the admin jobs AP
   using db = new Database(":memory:");
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const admin = repo.upsertUser({ provider: "local", providerUserId: "job-types", username: "admin", isAdmin: true });
-  const session = repo.createSession(admin.id, "job-types-session");
+  const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "job-types", username: "admin", isAdmin: true });
+  const session = repo.identity.createSession(admin.id, "job-types-session");
   const ctx = { repo, session, startTime: Date.now(), request: new Request("http://localhost/rpc") };
   for (const type of JOB_TYPES) {
     expect(jobTypeSchema.parse(type)).toBe(type);

@@ -32,10 +32,10 @@ export function createLoginRoutes(repo: BooksRepo): Hono<HttpEnv> {
       return c.json({ error: "Plex sign-in is not enabled." }, 403);
     }
     try {
-      repo.deleteExpiredPlexLoginAttempts(new Date(Date.now() - 15 * 60_000).toISOString());
+      repo.identity.deleteExpiredPlexLoginAttempts(new Date(Date.now() - 15 * 60_000).toISOString());
       const identity = createEphemeralPlexIdentity(settings.auth.plex.productName);
       const pin = await createPlexPin(identity);
-      repo.createPlexLoginAttempt({
+      repo.identity.createPlexLoginAttempt({
         pinId: pin.id,
         clientIdentifier: identity.clientIdentifier,
         publicJwkJson: JSON.stringify(identity.publicJwk),
@@ -89,7 +89,7 @@ export function createLogoutRoutes(repo: BooksRepo): Hono<HttpEnv> {
   app.post("/", (c) => {
     const currentSession = getCurrentSession(c);
     if (currentSession) {
-      repo.deleteSession(currentSession.id);
+      repo.identity.deleteSession(currentSession.id);
     }
     const response = c.redirect("/login?notice=Signed%20out.", 303);
     response.headers.append("Set-Cookie", clearSessionCookie(c.req.raw));
@@ -111,12 +111,12 @@ export function createAppAuthRoutes(repo: BooksRepo): Hono<HttpEnv> {
 }
 
 function handleAppLogin(repo: BooksRepo, c: Context<HttpEnv>, isComplete: boolean): Response {
-  repo.deleteExpiredAppLoginAttempts(new Date().toISOString());
+  repo.identity.deleteExpiredAppLoginAttempts(new Date().toISOString());
   const attemptId = c.req.param("attemptId");
   if (!attemptId) {
     return c.redirect(`/login?error=${encodeURIComponent("This app sign-in attempt is missing or has expired.")}`, 303);
   }
-  const attempt = repo.getAppLoginAttempt(attemptId);
+  const attempt = repo.identity.getAppLoginAttempt(attemptId);
   if (!attempt) {
     return c.redirect(`/login?error=${encodeURIComponent("This app sign-in attempt is missing or has expired.")}`, 303);
   }
@@ -129,7 +129,7 @@ function handleAppLogin(repo: BooksRepo, c: Context<HttpEnv>, isComplete: boolea
   }
   if (isComplete) {
     const code = createSessionToken();
-    repo.createAuthCode({
+    repo.identity.createAuthCode({
       codeHash: hashSessionToken(code),
       userId: currentSession.user_id,
       attemptId: attempt.id,

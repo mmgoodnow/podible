@@ -20,7 +20,7 @@ export async function retirementFixture(options: { frozenSeedSeconds?: number } 
   const db = new Database(path.join(root, "domain.sqlite")); runMigrations(db); finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db); repo.bindJobJournalReader({ read: () => new Map() });
   const settings = repo.ensureSettings(); settings.libraryRoot = root; repo.updateSettings(settings);
-  const book = repo.createBook({ title: "Deleted source owner", author: "Fixture" });
+  const book = repo.catalog.createBook({ title: "Deleted source owner", author: "Fixture" });
   const downloadRoot = path.join(root, ".podible", "downloads"), directory = path.join(downloadRoot, retirementFixtureHash);
   const token = randomUUID(); await fs.mkdir(directory, { recursive: true });
   await fs.writeFile(path.join(downloadRoot, ".podible-content.json"), JSON.stringify({ id: token }));

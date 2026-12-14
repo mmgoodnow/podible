@@ -28,7 +28,7 @@ function createBrowserSessionCookie(
 ): string {
   const provider = options.provider ?? "plex";
   const username = options.username ?? (options.isAdmin ? "admin" : "user");
-  const user = repo.upsertUser({
+  const user = repo.identity.upsertUser({
     provider,
     providerUserId: `${provider}-${username}`,
     username,
@@ -36,7 +36,7 @@ function createBrowserSessionCookie(
     isAdmin: options.isAdmin ?? false,
   });
   const token = `${username}-session-token`;
-  repo.createSession(user.id, hashSessionToken(token), new Date(Date.now() + 60_000).toISOString());
+  repo.identity.createSession(user.id, hashSessionToken(token), new Date(Date.now() + 60_000).toISOString());
   return `podible_session=${token}`;
 }
 
@@ -97,7 +97,7 @@ describe("podible http", () => {
       repo.updateSettings(settings);
       const bookTorrentClient = new FakeBookTorrentClient(settings.libraryRoot);
       const handler = createPodibleFetchHandler(repo, Date.now(), null, { bookTorrentClient });
-      const book = repo.createBook({ title: "Piranesi", author: "Susanna Clarke" });
+      const book = repo.catalog.createBook({ title: "Piranesi", author: "Susanna Clarke" });
       const params = {
         bookId: book.id, provider: "fixture", title: "Piranesi MP3", mediaType: "audio",
         url: `${torznab.baseUrl}/torrent/piranesi.torrent`, infoHash: hash, sizeBytes: 10,
@@ -115,7 +115,7 @@ describe("podible http", () => {
         book_id: book.id, release_id: result.result.release.id, client_id: bookTorrentClient.id,
       });
       expect(repo.bookReleases.forBook(book.id)).toHaveLength(1);
-      expect(repo.listManifestationsByBook(book.id)).toHaveLength(1);
+      expect(repo.assets.listManifestationsByBook(book.id)).toHaveLength(1);
       const binding = repo.bookTorrents.get(hash)!;
       expect((await bookTorrentClient.files({ clientId: bookTorrentClient.id, nativeId: hash }))[0]!.path)
         .toStartWith(path.join(binding.root_path, hash) + path.sep);
@@ -203,11 +203,11 @@ describe("podible http", () => {
     runMigrations(db);
     const repo = new BooksRepo(db);
     repo.ensureSettings();
-    const book = repo.createBook({ title: "Carl's Doomsday Scenario", author: "Matt Dinniman" });
-    const manifestation = repo.addManifestation({ bookId: book.id, kind: "ebook" });
+    const book = repo.catalog.createBook({ title: "Carl's Doomsday Scenario", author: "Matt Dinniman" });
+    const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });
     const ebookPath = path.join(isolatedDataDir, "Carl’s Doomsday Scenario.epub");
     await writeFile(ebookPath, "epub bytes");
-    const asset = repo.addAsset({
+    const asset = repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "application/epub+zip",
@@ -338,7 +338,7 @@ describe("podible http", () => {
         );
         expect(response.status).toBe(404);
       }
-      expect(repo.listBooks(10).items).toHaveLength(1);
+      expect(repo.catalog.listBooks(10).items).toHaveLength(1);
       expect(repo.listJobsByType("acquire")).toHaveLength(1);
 
       db.close();
@@ -358,7 +358,7 @@ describe("podible http", () => {
       torznab: [],
     });
 
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
     const standardRelease = repo.bookReleases.create({
       bookId: book.id,
       provider: "mock",
@@ -369,8 +369,8 @@ describe("podible http", () => {
       url: "https://example.com/dune-standard.torrent",
       status: "imported",
     });
-    const standardManifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-    const standardAudio = repo.addAsset({
+    const standardManifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+    const standardAudio = repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mp4",
@@ -399,13 +399,13 @@ describe("podible http", () => {
       fingerprint: "test",
       transcriptPath,
     });
-    const graphicAudio = repo.addManifestation({
+    const graphicAudio = repo.assets.addManifestation({
       bookId: book.id,
       kind: "audio",
       label: "GraphicAudio dramatization",
       editionNote: "full cast",
     });
-    const graphicAsset = repo.addAsset({
+    const graphicAsset = repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mpeg",
@@ -425,10 +425,10 @@ describe("podible http", () => {
       ],
     });
 
-    const ebookManifestation = repo.addManifestation({ bookId: book.id, kind: "ebook" });
+    const ebookManifestation = repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });
     const ebookPath = path.join(isolatedDataDir, "dune.pdf");
     await writeFile(ebookPath, "pdf bytes");
-    const ebookAsset = repo.addAsset({
+    const ebookAsset = repo.assets.addAsset({
       bookId: book.id,
       manifestationId: ebookManifestation.id,
       kind: "single",
@@ -494,8 +494,8 @@ describe("podible http", () => {
       torznab: [],
     });
 
-    const dune = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-    const hyperion = repo.createBook({ title: "Hyperion", author: "Dan Simmons" });
+    const dune = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
+    const hyperion = repo.catalog.createBook({ title: "Hyperion", author: "Dan Simmons" });
 
     const fetchHandler = createPodibleFetchHandler(repo, Date.now());
     const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
@@ -523,7 +523,7 @@ describe("podible http", () => {
       torznab: [],
     });
 
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
     const fetchHandler = createPodibleFetchHandler(repo, Date.now());
     const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
 
@@ -557,9 +557,9 @@ describe("podible http", () => {
       torznab: [],
     });
 
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-    const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-    repo.addAsset({
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
+    const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+    repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mpeg",
@@ -577,7 +577,7 @@ describe("podible http", () => {
         },
       ],
     });
-    const failed = repo.createBook({ title: "Broken Book", author: "Someone" });
+    const failed = repo.catalog.createBook({ title: "Broken Book", author: "Someone" });
     const failedRelease = repo.bookReleases.create({
       bookId: failed.id,
       provider: "test",
@@ -791,10 +791,10 @@ describe("podible http", () => {
         openLibraryKey: found.result.results[0].openLibraryKey,
       }, 2, { cookie: userCookie });
       expect(created.error).toBeUndefined();
-      const alice = repo.listUsers().find((user) => user.username === "alice");
+      const alice = repo.identity.listUsers().find((user) => user.username === "alice");
       expect(alice).toBeDefined();
       const bookId = created.result.book.id;
-      expect(repo.getBookRow(bookId)?.added_by_user_id).toBe(alice!.id);
+      expect(repo.catalog.getBookRow(bookId)?.added_by_user_id).toBe(alice!.id);
       expect(repo.getJob(created.result.acquisition_job_id)).toMatchObject({ book_id: bookId, type: "acquire", status: "queued" });
 
       const detail = await rpc(fetchHandler, "library.get", { bookId }, 3, { cookie: userCookie });
@@ -823,9 +823,9 @@ describe("podible http", () => {
       torznab: [],
     });
 
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-    const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-    repo.addAsset({
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
+    const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+    repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mpeg",
@@ -860,8 +860,8 @@ describe("podible http", () => {
       displayName: "Alice",
     });
     const sessionHash = hashSessionToken(cookieHeader.slice("podible_session=".length));
-    const initialSession = repo.getSessionByTokenHash(sessionHash)!;
-    repo.createSession(initialSession.user_id, hashSessionToken("expired-browser-token"), "2000-01-01T00:00:00.000Z");
+    const initialSession = repo.identity.getSessionByTokenHash(sessionHash)!;
+    repo.identity.createSession(initialSession.user_id, hashSessionToken("expired-browser-token"), "2000-01-01T00:00:00.000Z");
     const expired = await fetchHandler(new Request("http://app.test/rpc/auth/me", {
       headers: { cookie: "podible_session=expired-browser-token" },
     }));
@@ -884,7 +884,7 @@ describe("podible http", () => {
     const meBody = await me.json() as any;
     expect(meBody.result.user).toMatchObject({ username: "alice", displayName: "Alice" });
     expect(meBody.result.session.kind).toBe("browser");
-    expect(repo.getSessionByTokenHash(sessionHash)?.expires_at).toBe(initialSession.expires_at);
+    expect(repo.identity.getSessionByTokenHash(sessionHash)?.expires_at).toBe(initialSession.expires_at);
 
     const logout = await fetchHandler(
       new Request("http://app.test/logout", {
@@ -894,7 +894,7 @@ describe("podible http", () => {
     );
     expect(logout.status).toBe(303);
     expect(logout.headers.get("set-cookie")).toContain("Max-Age=0");
-    expect(repo.getSessionByTokenHash(sessionHash)).toBeNull();
+    expect(repo.identity.getSessionByTokenHash(sessionHash)).toBeNull();
     const afterLogout = await rpc(fetchHandler, "library.list", {}, 2, { cookie: cookieHeader });
     expect(afterLogout.error.code).toBe(-32001);
 
@@ -936,7 +936,7 @@ describe("podible http", () => {
     expect(unauthenticatedComplete.status).toBe(303);
     expect(unauthenticatedComplete.headers.get("location")).toBe(authorize.headers.get("location"));
     expect(db.query("SELECT COUNT(*) AS n FROM auth_codes").get()).toEqual({ n: 0 });
-    expect(repo.getAppLoginAttempt(begin.result.attemptId)).not.toBeNull();
+    expect(repo.identity.getAppLoginAttempt(begin.result.attemptId)).not.toBeNull();
     const browserCookie = createBrowserSessionCookie(repo, {
       username: "kindling",
       displayName: "Kindling",
@@ -965,7 +965,7 @@ describe("podible http", () => {
     const exchange = await rpc(fetchHandler, "auth.exchange", { code }, 2);
     expect(typeof exchange.result.accessToken).toBe("string");
     expect(exchange.result.user.username).toBe("kindling");
-    expect(repo.getAppLoginAttempt(begin.result.attemptId)).toBeNull();
+    expect(repo.identity.getAppLoginAttempt(begin.result.attemptId)).toBeNull();
     const replayedExchange = await rpc(fetchHandler, "auth.exchange", { code }, 4);
     expect(replayedExchange.error.code).toBe(-32000);
 
@@ -1003,14 +1003,14 @@ describe("podible http", () => {
         expect(result.searchParams.get("error")).toBe("Missing or invalid Plex PIN id.");
         expect(response.headers.get("set-cookie")).toBeNull();
       }
-      repo.createPlexLoginAttempt({ pinId: 321, clientIdentifier: "expired-fixture", publicJwkJson: "{}", privateKeyPkcs8: "not-used-for-expired-attempt" });
+      repo.identity.createPlexLoginAttempt({ pinId: 321, clientIdentifier: "expired-fixture", publicJwkJson: "{}", privateKeyPkcs8: "not-used-for-expired-attempt" });
       db.query("UPDATE plex_login_attempts SET created_at=? WHERE pin_id=?").run("2000-01-01T00:00:00.000Z", 321);
       const expiredPlex = await handler(new Request("http://app.test/login/plex/complete?pinId=321"));
       const expiredResult = await plexResultLocation(expiredPlex, false);
       expect(expiredResult.searchParams.get("error")).toContain("has expired");
       expect(expiredPlex.headers.get("set-cookie")).toBeNull();
-      expect(repo.getPlexLoginAttempt(321)).toBeNull();
-      repo.createAppLoginAttempt({ id: "expired-app", redirectUri: "kindling://auth/podible", state: "expired-state", expiresAt: "2000-01-01T00:00:00.000Z" });
+      expect(repo.identity.getPlexLoginAttempt(321)).toBeNull();
+      repo.identity.createAppLoginAttempt({ id: "expired-app", redirectUri: "kindling://auth/podible", state: "expired-state", expiresAt: "2000-01-01T00:00:00.000Z" });
       for (const attempt of ["missing-app", "expired-app"]) for (const suffix of ["", "/complete"]) {
         const response = await handler(new Request(`http://app.test/auth/app/${attempt}${suffix}`));
         expect(response.status).toBe(303);
@@ -1022,7 +1022,7 @@ describe("podible http", () => {
         expect(await response.text()).toBe("");
         expect(response.headers.get("set-cookie")).toBeNull();
       }
-      expect(repo.getAppLoginAttempt("expired-app")).toBeNull();
+      expect(repo.identity.getAppLoginAttempt("expired-app")).toBeNull();
       expect(db.query("SELECT COUNT(*) AS n FROM sessions").get()).toEqual({ n: 0 });
       expect(db.query("SELECT COUNT(*) AS n FROM auth_codes").get()).toEqual({ n: 0 });
     } finally { db.close(); }
@@ -1077,9 +1077,9 @@ describe("podible http", () => {
         auth: { ...settings.auth, mode: "plex" },
       });
 
-      const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-      const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-      repo.addAsset({
+      const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
+      const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+      repo.assets.addAsset({
         bookId: book.id,
         kind: "single",
         mime: "audio/mpeg",
@@ -1138,14 +1138,14 @@ describe("podible http", () => {
       const me = await rpc(fetchHandler, "auth.me", {}, 2, { cookie: cookieHeader });
       expect(me.result.user).toMatchObject({ username: "alice", displayName: "Alice", isAdmin: true });
       expect(me.result.session.kind).toBe("browser");
-      expect(repo.listUsers("plex")[0]?.is_admin).toBe(1);
+      expect(repo.identity.listUsers("plex")[0]?.is_admin).toBe(1);
       expect(repo.getSettings().auth.plex.ownerToken).toBe("plex-jwt-token");
-      expect(repo.getPlexLoginAttempt(123)).toBeNull();
+      expect(repo.identity.getPlexLoginAttempt(123)).toBeNull();
       const consumedAttempt = await fetchHandler(new Request(forwardUrl.toString()));
       const consumedResult = await plexResultLocation(consumedAttempt, false);
       expect(consumedResult.searchParams.get("error")).toContain("missing or has expired");
       expect(consumedAttempt.headers.get("set-cookie")).toBeNull();
-      expect(repo.listUsers("plex")).toHaveLength(1);
+      expect(repo.identity.listUsers("plex")).toHaveLength(1);
 
       db.close();
     } finally {
@@ -1194,7 +1194,7 @@ describe("podible http", () => {
         auth: { ...settings.auth, mode: "plex" },
       });
 
-      repo.upsertUser({
+      repo.identity.upsertUser({
         provider: "local",
         providerUserId: "dev:michael",
         username: "michael",
@@ -1217,7 +1217,7 @@ describe("podible http", () => {
       await plexResultLocation(complete, true);
       expect(complete.headers.get("set-cookie")).toContain("podible_session=");
 
-      expect(repo.listUsers("plex")).toHaveLength(1);
+      expect(repo.identity.listUsers("plex")).toHaveLength(1);
       expect(repo.getSettings().auth.plex.ownerToken).toBe("plex-jwt-token");
 
       db.close();
@@ -1262,14 +1262,14 @@ describe("podible http", () => {
           },
         },
       });
-      const adminUser = repo.upsertUser({
+      const adminUser = repo.identity.upsertUser({
         provider: "plex",
         providerUserId: "owner",
         username: "owner",
         displayName: "Owner",
         isAdmin: true,
       });
-      repo.createSession(adminUser.id, hashSessionToken("admin-session"), new Date(Date.now() + 60_000).toISOString());
+      repo.identity.createSession(adminUser.id, hashSessionToken("admin-session"), new Date(Date.now() + 60_000).toISOString());
 
       const fetchHandler = createPodibleFetchHandler(repo, Date.now());
       const adminCookie = "podible_session=admin-session";
@@ -1394,7 +1394,7 @@ describe("podible http", () => {
           },
         },
       });
-      repo.upsertUser({
+      repo.identity.upsertUser({
         provider: "plex",
         providerUserId: "owner-user",
         username: "owner",
@@ -1410,8 +1410,8 @@ describe("podible http", () => {
       const resultLocation = await plexResultLocation(complete, false);
       expect(complete.headers.get("set-cookie")).toBeNull();
       expect(resultLocation.searchParams.get("error")).toBe("This Plex user is not allowed on this Podible instance.");
-      expect(repo.listUsers("plex")).toHaveLength(1);
-      expect(repo.getPlexLoginAttempt(123)).toBeNull();
+      expect(repo.identity.listUsers("plex")).toHaveLength(1);
+      expect(repo.identity.getPlexLoginAttempt(123)).toBeNull();
 
       db.close();
     } finally {
@@ -1465,8 +1465,8 @@ describe("podible http", () => {
           plex: { ...settings.auth.plex, ownerToken: expiredJwt, machineId: "family-server" },
         },
       });
-      repo.upsertUser({ provider: "plex", providerUserId: "owner-user", username: "owner", displayName: "Owner", isAdmin: true });
-      repo.upsertUser({ provider: "plex", providerUserId: "existing-non-admin", username: "alice", displayName: "Alice", isAdmin: false });
+      repo.identity.upsertUser({ provider: "plex", providerUserId: "owner-user", username: "owner", displayName: "Owner", isAdmin: true });
+      repo.identity.upsertUser({ provider: "plex", providerUserId: "existing-non-admin", username: "alice", displayName: "Alice", isAdmin: false });
 
       const fetchHandler = createPodibleFetchHandler(repo, Date.now());
       const start = await fetchHandler(new Request("http://app.test/login/plex/start", { method: "POST" }));
@@ -1561,7 +1561,7 @@ describe("podible http", () => {
           plex: { ...settings.auth.plex, ownerToken: expiredJwt, machineId: "family-server" },
         },
       });
-      repo.upsertUser({ provider: "plex", providerUserId: "owner-user", username: "owner", displayName: "Owner", isAdmin: true });
+      repo.identity.upsertUser({ provider: "plex", providerUserId: "owner-user", username: "owner", displayName: "Owner", isAdmin: true });
 
       const fetchHandler = createPodibleFetchHandler(repo, Date.now());
       const login = async () => {
@@ -1577,8 +1577,8 @@ describe("podible http", () => {
       expect(resultLocation.searchParams.get("error")).toContain("owner token has expired");
       expect(resultLocation.searchParams.get("error")).toContain("admin needs to re-link");
       expect(resultLocation.href).not.toContain("new-user-token");
-      expect(repo.listUsers("plex")).toHaveLength(1); // only admin, new user not added
-      expect(repo.getPlexLoginAttempt(123)).toBeNull();
+      expect(repo.identity.listUsers("plex")).toHaveLength(1); // only admin, new user not added
+      expect(repo.identity.getPlexLoginAttempt(123)).toBeNull();
 
       ownerSigningIn = true;
       const relink = await login();
@@ -1600,10 +1600,10 @@ describe("podible http", () => {
       ownerSigningIn = false;
       sharedServer = "different-server";
       await plexResultLocation(await login(), false);
-      expect(repo.listUsers("plex")).toHaveLength(1);
+      expect(repo.identity.listUsers("plex")).toHaveLength(1);
       sharedServer = "family-server";
       await plexResultLocation(await login(), true);
-      expect(repo.listUsers("plex")).toHaveLength(2);
+      expect(repo.identity.listUsers("plex")).toHaveLength(2);
       expect(repo.getSettings().auth.plex.ownerToken).toBe(renewedJwt);
 
       ownerSigningIn = true;
@@ -1632,14 +1632,14 @@ describe("podible http", () => {
       auth: { ...settings.auth, mode: "plex" },
     });
 
-    const user = repo.upsertUser({
+    const user = repo.identity.upsertUser({
       provider: "plex",
       providerUserId: "plex-user-2",
       username: "bob",
       displayName: "Bob",
       isAdmin: false,
     });
-    repo.createSession(user.id, hashSessionToken("session-token"), new Date(Date.now() + 60_000).toISOString());
+    repo.identity.createSession(user.id, hashSessionToken("session-token"), new Date(Date.now() + 60_000).toISOString());
 
     const fetchHandler = createPodibleFetchHandler(repo, Date.now());
     const cookieHeader = "podible_session=session-token";
@@ -1833,7 +1833,7 @@ describe("podible http", () => {
 
       const fetchHandler = createPodibleFetchHandler(repo, Date.now());
       const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
-      const reader = repo.listUsers().find((user) => user.username === "reader");
+      const reader = repo.identity.listUsers().find((user) => user.username === "reader");
       const created = await rpc(fetchHandler, "library.create", { openLibraryKey: "/works/OL82563W" }, 1, {
         cookie: userCookie,
       });
@@ -1908,7 +1908,7 @@ describe("podible http", () => {
       });
 
       expect(first.result.book.id).toBe(second.result.book.id);
-      expect(repo.listAllBooks().map((book: any) => book.title)).toEqual(["Tough Guy"]);
+      expect(repo.catalog.listAllBooks().map((book: any) => book.title)).toEqual(["Tough Guy"]);
       expect(repo.listJobsByType("acquire").filter((job) => job.book_id === first.result.book.id).length).toBe(2);
 
       db.close();
@@ -1927,8 +1927,8 @@ describe("podible http", () => {
       auth: { ...settings.auth, mode: "plex" },
       torznab: [],
     });
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-    repo.updateBookMetadata(book.id, { wordCount: 188_000 });
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
+    repo.catalog.updateBookMetadata(book.id, { wordCount: 188_000 });
 
     const fetchHandler = createPodibleFetchHandler(repo, Date.now());
     const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
@@ -2011,7 +2011,7 @@ describe("podible http", () => {
         torznab: [],
         libraryRoot,
       });
-      const book = repo.createBook({ title: "Neuromancer", author: "William Gibson" });
+      const book = repo.catalog.createBook({ title: "Neuromancer", author: "William Gibson" });
       const fetchHandler = createPodibleFetchHandler(repo, Date.now());
       const adminCookie = createBrowserSessionCookie(repo, { isAdmin: true, username: "admin" });
 
@@ -2021,7 +2021,7 @@ describe("podible http", () => {
       expect(hydrated.result.attempted).toBe(1);
       expect(hydrated.result.updatedBookIds).toEqual([book.id]);
 
-      const fetched = repo.getBook(book.id);
+      const fetched = repo.catalog.getBook(book.id);
       expect(fetched?.identifiers.openlibrary).toBe("/works/OL45754W");
       expect(fetched?.description).toBe("A seminal cyberpunk novel.");
       expect(fetched?.descriptionHtml).toContain("<p>");
@@ -2123,8 +2123,8 @@ describe("podible http", () => {
         torznab: [],
         libraryRoot,
       });
-      const book = repo.createBook({ title: "A Court of Thorns and Roses", author: "Sarah J. Maas" });
-      repo.updateBookMetadata(book.id, { identifiers: { openlibrary: "/works/OL17352669W" } });
+      const book = repo.catalog.createBook({ title: "A Court of Thorns and Roses", author: "Sarah J. Maas" });
+      repo.catalog.updateBookMetadata(book.id, { identifiers: { openlibrary: "/works/OL17352669W" } });
       const fetchHandler = createPodibleFetchHandler(repo, Date.now());
       const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
 
@@ -2171,7 +2171,7 @@ describe("podible http", () => {
       auth: { ...settings.auth, mode: "plex" },
       torznab: [],
     });
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
     const fetchHandler = createPodibleFetchHandler(repo, Date.now());
     const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
 
@@ -2200,9 +2200,9 @@ describe("podible http", () => {
       torznab: [],
     });
 
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-    const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-    repo.addAsset({
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
+    const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+    repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mpeg",
@@ -2275,9 +2275,9 @@ describe("podible http", () => {
       torznab: [],
     });
 
-    const book = repo.createBook({ title: "Red Rising", author: "Pierce Brown" });
-    const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio", label: "GraphicAudio dramatization" });
-    const partOne = repo.addAsset({
+    const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
+    const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio", label: "GraphicAudio dramatization" });
+    const partOne = repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mp4",
@@ -2296,7 +2296,7 @@ describe("podible http", () => {
         },
       ],
     });
-    const partTwo = repo.addAsset({
+    const partTwo = repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mp4",
@@ -2376,9 +2376,9 @@ describe("podible http", () => {
       torznab: [],
     });
 
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-    const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-    repo.addAsset({
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
+    const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+    repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mpeg",

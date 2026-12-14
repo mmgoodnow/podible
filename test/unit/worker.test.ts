@@ -97,7 +97,7 @@ describe("worker acquire auto-acquire retries", () => {
       })
     );
 
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
     const acquireJob = repo.createJob({
       type: "acquire",
       bookId: book.id,
@@ -174,7 +174,7 @@ describe("worker acquire auto-acquire retries", () => {
       })
     );
 
-    const book = repo.createBook({ title: "Eclipse", author: "Stephenie Meyer" });
+    const book = repo.catalog.createBook({ title: "Eclipse", author: "Stephenie Meyer" });
     const acquireJob = repo.createJob({
       type: "acquire",
       bookId: book.id,
@@ -261,7 +261,7 @@ describe("worker acquire auto-acquire retries", () => {
       })
     );
 
-    const book = repo.createBook({ title: "Red Rising", author: "Pierce Brown" });
+    const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
     const acquireJob = repo.createJob({
       type: "acquire",
       bookId: book.id,
@@ -297,7 +297,7 @@ describe("worker acquire auto-acquire retries", () => {
         acquireJob
       );
 
-      const manifestations = repo.listManifestationsByBook(book.id);
+      const manifestations = repo.assets.listManifestationsByBook(book.id);
       expect(manifestations).toHaveLength(1);
       expect(manifestations[0]?.label).toBe("GraphicAudio dramatization");
       expect(manifestations[0]?.edition_note).toBe("full cast");
@@ -356,8 +356,8 @@ describe("worker import recovery", () => {
       })
     );
 
-    const book = repo.createBook({ title: "Red Rising", author: "Pierce Brown" });
-    const manifestation = repo.addManifestation({
+    const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
+    const manifestation = repo.assets.addManifestation({
       bookId: book.id,
       kind: "audio",
       label: "GraphicAudio dramatization"
@@ -431,7 +431,7 @@ describe("worker import recovery", () => {
       })
     );
 
-    const book = repo.createBook({ title: "Red Rising", author: "Pierce Brown" });
+    const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
     const release = repo.bookReleases.create({
       bookId: book.id,
       provider: "mock",
@@ -526,7 +526,7 @@ describe("worker import recovery", () => {
       })
     );
 
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
     const release = repo.bookReleases.create({
       bookId: book.id,
       provider: "mock",
@@ -653,7 +653,7 @@ describe("worker stalled torrent recovery", () => {
       })
     );
 
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
     const release = repo.bookReleases.create({
       bookId: book.id,
       provider: "mock",
@@ -776,7 +776,7 @@ describe("worker stalled torrent recovery", () => {
       })
     );
 
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
     const release = repo.bookReleases.create({
       bookId: book.id,
       provider: "mock",
@@ -882,7 +882,7 @@ describe("worker stalled torrent recovery", () => {
       })
     );
 
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
     const acquireJob = repo.createJob({
       type: "acquire",
       bookId: book.id,

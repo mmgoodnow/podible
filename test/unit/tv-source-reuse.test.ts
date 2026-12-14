@@ -19,7 +19,7 @@ async function fixture() {
   const db = new Database(path.join(root, "app.sqlite"));
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const user = repo.upsertUser({ provider: "local", providerUserId: "source-proof", username: "reader", isAdmin: false });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "source-proof", username: "reader", isAdmin: false });
   const request = repo.tv.request(user.id, {
     key: "tvdb:1", title: "Fixture season", tvdbId: 1, tmdbId: null, year: 2020, aliases: [], anime: false, relations: [],
     episodes: [1, 2].map((episode) => ({ key: `tvdb:${episode}`, title: `Episode ${episode}`, airDate: "2020-01-01", runtimeMinutes: 24,

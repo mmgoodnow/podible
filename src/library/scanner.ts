@@ -99,13 +99,13 @@ export async function scanLibraryRoot(repo: BooksRepo, libraryRoot: string, ctx?
       }
       const discovered = await run(`${sourcePrefix}:book`, () => repo.transaction(() => {
         assertWorkerActive(ctx);
-        const existing = repo.findBookByTitleAuthor(title, author);
-        return { id: (existing ?? repo.createBook({ title, author })).id, created: !existing };
+        const existing = repo.catalog.findBookByTitleAuthor(title, author);
+        return { id: (existing ?? repo.catalog.createBook({ title, author })).id, created: !existing };
       }));
       booksCreated += Number(discovered.created);
-      const book = repo.getBookRow(discovered.id);
+      const book = repo.catalog.getBookRow(discovered.id);
       if (!book) throw new Error(`Scanned book ${discovered.id} was removed during refresh`);
-      const hydrated = repo.getBook(book.id);
+      const hydrated = repo.catalog.getBook(book.id);
       if (hydrated) {
         await hydrateBookFromOpenLibrary(repo, hydrated, ctx ? { ctx, stepPrefix: `${sourcePrefix}:hydrate` } : undefined);
       }
@@ -114,7 +114,7 @@ export async function scanLibraryRoot(repo: BooksRepo, libraryRoot: string, ctx?
       if (hasCover) {
         await run(`${sourcePrefix}:cover`, () => {
           assertWorkerActive(ctx);
-          repo.updateBookMetadata(discovered.id, { coverPath: hasCover.path });
+          repo.catalog.updateBookMetadata(discovered.id, { coverPath: hasCover.path });
         });
       }
 
@@ -124,7 +124,7 @@ export async function scanLibraryRoot(repo: BooksRepo, libraryRoot: string, ctx?
         const selected = m4.length
           ? [...m4].sort((a, b) => b.size - a.size).slice(0, 1)
           : files.filter((file) => file.ext === ".mp3");
-        return Object.fromEntries(selected.filter((file) => !repo.hasAssetFilePath(file.path)).map((file) => [
+        return Object.fromEntries(selected.filter((file) => !repo.assets.hasAssetFilePath(file.path)).map((file) => [
           file.path, Math.round((getDurationSeconds(file.path, file.mtimeMs) ?? 0) * 1000),
         ]));
       });
@@ -133,13 +133,13 @@ export async function scanLibraryRoot(repo: BooksRepo, libraryRoot: string, ctx?
         const m4 = files.filter((file) => [".m4b", ".m4a", ".mp4"].includes(file.ext));
         if (m4.length > 0) {
           const chosen = [...m4].sort((a, b) => b.size - a.size)[0];
-          if (chosen && !repo.hasAssetFilePath(chosen.path)) {
+          if (chosen && !repo.assets.hasAssetFilePath(chosen.path)) {
             const durationMs = audioDurations[chosen.path] ?? 0;
-            const manifestation = repo.addManifestation({
+            const manifestation = repo.assets.addManifestation({
               bookId: discovered.id,
               kind: "audio",
             });
-            repo.addAsset({
+            repo.assets.addAsset({
               bookId: discovered.id,
               kind: "single",
               mime: chosen.ext === ".m4b" || chosen.ext === ".m4a" || chosen.ext === ".mp4" ? "audio/mp4" : "audio/mpeg",
@@ -163,7 +163,7 @@ export async function scanLibraryRoot(repo: BooksRepo, libraryRoot: string, ctx?
           }
         } else {
           const mp3 = files.filter((file) => file.ext === ".mp3").sort((a, b) => a.name.localeCompare(b.name));
-          if (mp3.length > 0 && mp3.every((file) => !repo.hasAssetFilePath(file.path))) {
+          if (mp3.length > 0 && mp3.every((file) => !repo.assets.hasAssetFilePath(file.path))) {
             let cursor = 0;
             let durationMsTotal = 0;
             const assetFiles = mp3.map((file, index) => {
@@ -181,11 +181,11 @@ export async function scanLibraryRoot(repo: BooksRepo, libraryRoot: string, ctx?
               return row;
             });
 
-            const manifestation = repo.addManifestation({
+            const manifestation = repo.assets.addManifestation({
               bookId: discovered.id,
               kind: "audio",
             });
-            repo.addAsset({
+            repo.assets.addAsset({
               bookId: discovered.id,
               kind: mp3.length > 1 ? "multi" : "single",
               mime: "audio/mpeg",
@@ -210,18 +210,18 @@ export async function scanLibraryRoot(repo: BooksRepo, libraryRoot: string, ctx?
           const wordCount = await computeEpubWordCount(epub.path).catch(() => null);
           if (wordCount !== null) {
             assertWorkerActive(ctx);
-            repo.updateBookMetadata(discovered.id, { wordCount });
+            repo.catalog.updateBookMetadata(discovered.id, { wordCount });
           }
         });
       }
       assetsCreated += await run(`${sourcePrefix}:ebook`, () => repo.transaction(() => {
         assertWorkerActive(ctx);
-        if (ebook && !repo.hasAssetFilePath(ebook.path)) {
-          const manifestation = repo.addManifestation({
+        if (ebook && !repo.assets.hasAssetFilePath(ebook.path)) {
+          const manifestation = repo.assets.addManifestation({
             bookId: discovered.id,
             kind: "ebook",
           });
-          repo.addAsset({
+          repo.assets.addAsset({
             bookId: discovered.id,
             kind: "single",
             mime: ebook.ext === ".pdf" ? "application/pdf" : "application/epub+zip",

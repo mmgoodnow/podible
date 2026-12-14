@@ -6,7 +6,7 @@ import { createBookSpaData } from "../fixtures/book-spa-data";
 test("Library bootstrap returns one authenticated actor and the exact first page without exposing credentials", async () => {
   const f = await createBookSpaData();
   try {
-    f.repo.updateBookMetadata(f.book.id, { coverPath: `${f.root}/cover.jpg` });
+    f.repo.catalog.updateBookMetadata(f.book.id, { coverPath: `${f.root}/cover.jpg` });
     const handler = createPodibleFetchHandler(f.repo, Date.now(), null);
     const read = async (method: string, token: string | null, input = {}) => {
       const response = await handler(new Request(`http://localhost/api/trpc/${method}?input=${encodeURIComponent(JSON.stringify(input))}`, {
@@ -52,7 +52,7 @@ test("missing, expired or revoked actors cannot bootstrap or execute Library rea
   const f = await createBookSpaData();
   try {
     const handler = createPodibleFetchHandler(f.repo, Date.now(), null);
-    const books = spyOn(f.repo, "listBooks");
+    const books = spyOn(f.repo.catalog, "listBooks");
     const read = (token: string | null, params = {}) => handler(new Request(
       `http://localhost/api/trpc/library.bootstrap?input=${encodeURIComponent(JSON.stringify(params))}`,
       { headers: token ? { cookie: `podible_session=${token}` } : {} },
@@ -63,10 +63,10 @@ test("missing, expired or revoked actors cannot bootstrap or execute Library rea
       expect(result.headers.get("cache-control")).toBe("no-store");
       expect(JSON.stringify(await result.json())).not.toContain("Piranesi");
     }
-    const session = f.repo.getSessionByTokenHash(hashSessionToken("book-spa-reader"))!;
+    const session = f.repo.identity.getSessionByTokenHash(hashSessionToken("book-spa-reader"))!;
     f.db.query("UPDATE sessions SET expires_at=? WHERE id=?").run(new Date(Date.now() - 1000).toISOString(), session.id);
     expect((await read("book-spa-reader")).status).toBe(401);
-    f.repo.deleteSession(session.id);
+    f.repo.identity.deleteSession(session.id);
     expect((await read("book-spa-reader")).status).toBe(401);
     expect(books).not.toHaveBeenCalled();
     for (const input of [{ limit: 0 }, { limit: 201 }, { cursor: 1 }, { includeSecrets: true }])

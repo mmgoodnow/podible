@@ -649,7 +649,7 @@ export async function selectSearchCandidates(
     candidate.mediaType === input.media && agreesWithAdvertisedPartOrder([candidate]) &&
     (input.media !== "audio" || !input.editionPreference?.trim()) &&
     plainBookName(candidate.title, input.book, input.media === "ebook" ? ["epub", "pdf"] : ["audiobook m4b"]) &&
-    !runtime.repo.listManifestationsByBook(input.book.id).some(row => row.kind === input.media)
+    !runtime.repo.assets.listManifestationsByBook(input.book.id).some(row => row.kind === input.media)
     ? { candidate, book: input.book, pilot } : null;
   if (trigger === "none" && !fastPath) {
     return deterministic;

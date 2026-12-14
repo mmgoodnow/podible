@@ -14,7 +14,7 @@ function fixture() {
   settings.libraryRoot = "/fixture/books"; settings.movies.managedRoot = "/fixture/movies"; settings.tv.managedRoot = "/fixture/tv"; repo.updateSettings(settings);
   const service = new TorrentStewardship(repo, { now: () => now, connection: { clientId, async get() { throw new Error("Read-only status must never contact daemon"); } } });
   function book(n: number, override: Partial<StewardshipObservation> = {}) {
-    const book = repo.createBook({ title: `Real book ${n}`, author: "Author" }), hash = n.toString(16).padStart(40, "0");
+    const book = repo.catalog.createBook({ title: `Real book ${n}`, author: "Author" }), hash = n.toString(16).padStart(40, "0");
     const row = repo.bookTorrents.reserve({ infoHash: hash, bookId: book.id, clientId, rootPath: "/fixture/books/.podible/downloads", rootToken: token });
     const binding = stewardshipBinding(repo, "books", { ...row }, clientId)!;
     const observation: StewardshipObservation = { observedAt: new Date(now).toISOString(), bindingDigest: binding.bindingDigest,

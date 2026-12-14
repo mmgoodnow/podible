@@ -32,7 +32,7 @@ export type CrossSeedBackfillAdapters = {
 
 function snapshot(repo: BooksRepo): Snapshot {
   const targets: Target[] = [];
-  for (const book of repo.listAllBooks()) for (const media of ["audio", "ebook"] as const) {
+  for (const book of repo.catalog.listAllBooks()) for (const media of ["audio", "ebook"] as const) {
     const scope = { media, targetId: book.id };
     if (canReuse(repo, scope)) targets.push({ scope, title: book.title, query: `${book.title} ${book.author}`.trim() });
   }
@@ -258,7 +258,7 @@ export async function providerRound(ctx: BackfillContext, state: Summary, invent
         const movie = movieTarget ? ctx.repo.movies.movie(movieTarget.movie_id) : null;
         const tvTarget = media === "tv" ? ctx.repo.tv.target(targetId) : null;
         const entry = tvTarget ? ctx.repo.tv.entry(tvTarget.entry_id) : null;
-        const book = media === "audio" || media === "ebook" ? ctx.repo.getBookRow(targetId) : null;
+        const book = media === "audio" || media === "ebook" ? ctx.repo.catalog.getBookRow(targetId) : null;
         const owned = new Set(entry ? ctx.repo.tv.activeEpisodes(targetId).map(ep => ep.episode_id) : []);
         const tv = entry ? tvSearchEvidence(entry, entry.episodes.filter(ep => owned.has(ep.id))) : null;
         const evidence = movie ? movieQueryEvidence(movie) : tv?.evidence ??

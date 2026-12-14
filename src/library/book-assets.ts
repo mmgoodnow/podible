@@ -1,0 +1,275 @@
+import { assertPositiveInt } from "../db/positive-id";
+import { dbSql, typedGet, typedAll } from "../db/typed";
+import { z } from "zod";
+import { claimAssetFiles, type AssetFileClaim } from "../media/file-inventory";
+import { Database } from "bun:sqlite";
+import path from "node:path";
+import { nowIso } from "../db";
+import { immediateTransaction } from "../db-transaction";
+import type { AssetFileRow, AssetRow, ManifestationKind, ManifestationRow } from "../app-types";
+
+type AddAssetInput = {
+  bookId: number;
+  kind: "single" | "multi";
+  mime: string;
+  totalSize: number;
+  durationMs?: number | null;
+  sourceReleaseId?: number | null;
+  // Assets are containers inside a manifestation. Callers must create or
+  // choose the manifestation explicitly before inserting an asset; otherwise
+  // a lost handoff silently creates poisoned edition state.
+  manifestationId: number;
+  sequenceInManifestation?: number;
+  importNote?: string | null;
+  importKey?: string;
+  files: AssetFileClaim[];
+};
+
+type AddManifestationInput = {
+  bookId: number;
+  kind: ManifestationKind;
+  label?: string | null;
+  editionNote?: string | null;
+  selectionNote?: string | null;
+  language?: string | null;
+  durationMs?: number | null;
+  totalSize?: number;
+  preferredScore?: number;
+};
+
+function assetRow(row: Omit<AssetRow, "kind" | "manifestation_preferred_score"> & {
+  kind: string; manifestation_preferred_score?: number | null;
+}): AssetRow {
+  const { manifestation_preferred_score, ...rest } = row;
+  return { ...rest, kind: z.enum(["single", "multi"]).parse(row.kind),
+    ...(manifestation_preferred_score == null ? {} : { manifestation_preferred_score }) };
+}
+
+function edition(row: Omit<ManifestationRow, "kind"> & { kind: string }): ManifestationRow {
+  return { ...row, kind: z.enum(["audio", "ebook"]).parse(row.kind) };
+}
+
+export class BookAssets {
+  constructor(private readonly db: Database, private readonly beforeWrite: () => void,
+    private readonly hasActiveWork: (id: number) => boolean) {}
+
+  addAsset(input: AddAssetInput): AssetRow {
+    this.beforeWrite();
+    assertPositiveInt(input.bookId);
+    if (input.files.length === 0) {
+      throw new Error("Asset requires at least one file");
+    }
+    const now = nowIso();
+    return this.db.transaction(() => {
+      if (input.importKey) {
+        const existing = this.findAssetByImportKey(input.importKey);
+        if (existing) {
+          if (
+            existing.book_id !== input.bookId ||
+            existing.source_release_id !== (input.sourceReleaseId ?? null) ||
+            existing.manifestation_id !== input.manifestationId
+          )
+            throw new Error("Import identity reused for another container");
+          return existing;
+        }
+      }
+      const rawManifestationId = input.manifestationId;
+      if (rawManifestationId == null) {
+        throw new Error("Asset requires an explicit manifestation");
+      }
+      const manifestationId = rawManifestationId;
+      assertPositiveInt(manifestationId);
+      const manifestation = this.getManifestation(manifestationId);
+      if (!manifestation || manifestation.book_id !== input.bookId) {
+        throw new Error(`Asset requires a manifestation for book ${input.bookId}`);
+      }
+      const sequence = input.sequenceInManifestation ?? 0;
+
+      const row = typedGet(this.db, dbSql.insertInto("assets").values({
+        book_id: input.bookId, kind: input.kind, mime: input.mime, total_size: input.totalSize, duration_ms: input.durationMs ?? null,
+        source_release_id: input.sourceReleaseId ?? null, manifestation_id: manifestationId, sequence_in_manifestation: sequence,
+        import_note: input.importNote?.trim() || null, created_at: now, updated_at: now, import_key: input.importKey ?? null,
+      }).returningAll());
+      if (!row) throw new Error("Asset insert returned no row");
+      const asset = assetRow(row);
+
+      claimAssetFiles(this.db, asset.id, input.files, now);
+
+      this.db
+        .query("UPDATE books SET updated_at = ?, duration_ms = COALESCE(?, duration_ms) WHERE id = ?")
+        .run(now, input.durationMs ?? null, input.bookId);
+
+      // Refresh aggregate manifestation stats. For a brand-new manifestation
+      // this is a no-op since the seed values already match. For an existing
+      // one (when a caller attaches a new container to it later), this picks
+      // up the new container's contribution.
+      this.recomputeManifestationAggregates(manifestationId);
+
+      return asset;
+    })();
+  }
+
+  addManifestation(input: AddManifestationInput): ManifestationRow {
+    this.beforeWrite();
+    assertPositiveInt(input.bookId);
+    const now = nowIso();
+    const language = input.language?.trim().toLowerCase() || null;
+    const row = typedGet(this.db, dbSql.insertInto("manifestations").values({
+      book_id: input.bookId, kind: input.kind, label: input.label ?? null, edition_note: input.editionNote ?? null,
+      selection_note: input.selectionNote?.trim() || null, language, duration_ms: input.durationMs ?? null,
+      total_size: input.totalSize ?? 0, preferred_score: input.preferredScore ?? 0, created_at: now, updated_at: now,
+    }).returningAll());
+    if (!row) throw new Error("Manifestation insert returned no row");
+    return edition(row);
+  }
+
+  findAssetByImportKey(key: string): AssetRow | null {
+    const row = typedGet(this.db, dbSql.selectFrom("assets").selectAll().where("import_key", "=", key));
+    return row && assetRow(row);
+  }
+
+  getManifestation(manifestationId: number): ManifestationRow | null {
+    assertPositiveInt(manifestationId);
+    const row = typedGet(this.db, dbSql.selectFrom("manifestations").selectAll().where("id", "=", manifestationId));
+    return row && edition(row);
+  }
+
+  setManifestationPreference(manifestationId: number, score: number): void {
+    this.beforeWrite();
+    assertPositiveInt(manifestationId);
+    if (!Number.isSafeInteger(score)) throw new Error("Invalid manifestation preference");
+    if (!this.getManifestation(manifestationId)) throw new Error("Manifestation not found");
+    this.db.query("UPDATE manifestations SET preferred_score = ?, updated_at = ? WHERE id = ?")
+      .run(score, nowIso(), manifestationId);
+  }
+
+  ensureManifestation(key: string, input: AddManifestationInput): ManifestationRow {
+    return immediateTransaction(this.db, this.beforeWrite, () => {
+      const saved = typedGet(this.db, dbSql.selectFrom("manifestations").selectAll().where("acquisition_key", "=", key));
+      const existing = saved && edition(saved);
+      if (existing) {
+        if (existing.book_id !== input.bookId || existing.kind !== input.kind)
+          throw new Error("Acquisition identity reused for another manifestation");
+        return existing;
+      }
+      const manifestation = this.addManifestation(input);
+      this.db.query("UPDATE manifestations SET acquisition_key = ? WHERE id = ?").run(key, manifestation.id);
+      return manifestation;
+    });
+  }
+
+  listManifestationsByBook(bookId: number): ManifestationRow[] {
+    assertPositiveInt(bookId);
+    return typedAll(this.db, dbSql.selectFrom("manifestations").selectAll().where("book_id", "=", bookId)
+      .orderBy("preferred_score", "desc").orderBy("created_at", "desc").orderBy("id", "desc")).map(edition);
+  }
+
+  listAssetsByManifestation(manifestationId: number): AssetRow[] {
+    assertPositiveInt(manifestationId);
+    return typedAll(this.db, dbSql.selectFrom("assets").selectAll().where("manifestation_id", "=", manifestationId)
+      .orderBy("sequence_in_manifestation").orderBy("id")).map(assetRow);
+  }
+
+  getManifestationWithContainers(
+    manifestationId: number
+  ): { manifestation: ManifestationRow; containers: Array<{ asset: AssetRow; files: AssetFileRow[] }> } | null {
+    const manifestation = this.getManifestation(manifestationId);
+    if (!manifestation) return null;
+    const assets = this.listAssetsByManifestation(manifestationId);
+    const containers = assets.map((asset) => ({ asset, files: this.getAssetFiles(asset.id) }));
+    return { manifestation, containers };
+  }
+
+  // Sums duration / size across the manifestation's containers and writes
+  // them back. Called whenever a container is added/removed/changed.
+  private recomputeManifestationAggregates(manifestationId: number): void {
+    const row = this.db
+      .query(
+        `SELECT
+           COALESCE(SUM(duration_ms), 0) AS duration_ms,
+           COALESCE(SUM(total_size), 0) AS total_size,
+           COUNT(*) AS container_count
+         FROM assets WHERE manifestation_id = ?`
+      )
+      .get(manifestationId) as { duration_ms: number; total_size: number; container_count: number };
+    const durationMs = row.container_count > 0 && row.duration_ms > 0 ? row.duration_ms : null;
+    this.db
+      .query("UPDATE manifestations SET duration_ms = ?, total_size = ?, updated_at = ? WHERE id = ?")
+      .run(durationMs, row.total_size, nowIso(), manifestationId);
+  }
+
+  pruneEmptyManifestationIfUnreferenced(manifestationId: number): boolean {
+    this.beforeWrite();
+    assertPositiveInt(manifestationId);
+    const row = this.db
+      .query("SELECT COUNT(*) AS container_count FROM assets WHERE manifestation_id = ?")
+      .get(manifestationId) as { container_count: number };
+    if (row.container_count > 0) {
+      this.recomputeManifestationAggregates(manifestationId);
+      return false;
+    }
+    if (this.hasActiveWork(manifestationId)) {
+      this.recomputeManifestationAggregates(manifestationId);
+      return false;
+    }
+    return Number(this.db.query("DELETE FROM manifestations WHERE id = ?").run(manifestationId).changes) > 0;
+  }
+
+  getAsset(assetId: number): AssetRow | null {
+    assertPositiveInt(assetId);
+    const row = typedGet(this.db, dbSql.selectFrom("assets").selectAll().where("id", "=", assetId));
+    return row && assetRow(row);
+  }
+
+  deleteAsset(assetId: number): boolean {
+    assertPositiveInt(assetId);
+    return this.db.transaction(() => {
+      const asset = this.getAsset(assetId);
+      if (!asset) return false;
+      const result = this.db.query("DELETE FROM assets WHERE id = ?").run(assetId);
+      if (asset.manifestation_id !== null) {
+        this.pruneEmptyManifestationIfUnreferenced(asset.manifestation_id);
+      }
+      return Number(result.changes) > 0;
+    })();
+  }
+
+  getAssetWithFiles(assetId: number): { asset: AssetRow; files: AssetFileRow[] } | null {
+    const asset = this.getAsset(assetId);
+    if (!asset) return null;
+    const files = this.getAssetFiles(assetId);
+    return { asset, files };
+  }
+
+  listAssetsByBook(bookId: number): AssetRow[] {
+    assertPositiveInt(bookId);
+    return typedAll(this.db, dbSql.selectFrom("assets as a").leftJoin("manifestations as m", "m.id", "a.manifestation_id")
+      .selectAll("a").select("m.preferred_score as manifestation_preferred_score")
+      .where("a.book_id", "=", bookId).orderBy("a.created_at", "desc").orderBy("a.id", "desc")).map(assetRow);
+  }
+
+  getAssetFiles(assetId: number): AssetFileRow[] {
+    assertPositiveInt(assetId);
+    return typedAll(this.db, dbSql.selectFrom("asset_files").selectAll().where("asset_id", "=", assetId)
+      .orderBy("start").orderBy("id"));
+  }
+
+  relocateAssetFile(fileId: number, expectedPath: string, canonicalPath: string): void {
+    this.beforeWrite();
+    assertPositiveInt(fileId);
+    const result = this.db.query(
+      "UPDATE asset_files SET identity_path = COALESCE(identity_path, path), path = ? WHERE id = ? AND path = ?"
+    ).run(canonicalPath, fileId, expectedPath);
+    if (!result.changes) {
+      const current = this.db.query("SELECT path FROM asset_files WHERE id = ?").get(fileId) as { path: string } | null;
+      if (current?.path !== canonicalPath) throw new Error("Book file changed during canonical adoption");
+    }
+  }
+
+  hasAssetFilePath(filePath: string): boolean {
+    const row = this.db.query("SELECT id FROM asset_files WHERE path = ? LIMIT 1").get(filePath) as {
+      id: number;
+    } | null;
+    return Boolean(row);
+  }
+}

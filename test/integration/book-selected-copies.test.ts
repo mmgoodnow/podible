@@ -20,7 +20,7 @@ import { MockBookTorrentClient } from "../mocks/book-torrents";
 async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "book-copies-")));
   const db = new Database(":memory:"); runMigrations(db);
-  const repo = new BooksRepo(db), book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+  const repo = new BooksRepo(db), book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
   const settings = defaultSettings({ libraryRoot: path.join(root, "library"),
     torznab: [{ name: "fixture", baseUrl: "https://fixture.invalid/api" }], agents: { apiKey: "test-key" } });
   repo.ensureSettings(); repo.updateSettings(settings);
@@ -72,7 +72,7 @@ test("book snatch publishes retained copies atomically before its download job; 
     f.db.exec("DROP TRIGGER fail_copy_download");
     // Simulate a non-Reflow/internal caller retrying without its lost in-memory evidence.
     await runSnatch(f.repo, f.settings, f.request(), { bookTorrentClient: f.client });
-    expect(f.repo.listManifestationsByBook(f.book.id)).toHaveLength(1);
+    expect(f.repo.assets.listManifestationsByBook(f.book.id)).toHaveLength(1);
     expect(f.client.adds).toHaveLength(1);
     expect(f.repo.listJobsByType("download")).toHaveLength(1);
     inspected.mockRestore();
@@ -91,7 +91,7 @@ test("a failed reuse enqueue cannot invalidate a canonical book import or its re
     const first = await publish();
     expect(await publish()).toEqual(first);
     expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(0);
-    expect(f.repo.listAssetsByBook(f.book.id)).toHaveLength(1);
+    expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(1);
     expect(f.db.query("SELECT status, failures, failure FROM operations").get())
       .toEqual({ status: "ready", failures: 1, failure: "reuse-enqueue-failed" });
     expect(runCopyDispatch(f.repo)).toBe(false);
@@ -100,7 +100,7 @@ test("a failed reuse enqueue cannot invalidate a canonical book import or its re
     expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(1);
     const imported = await importReleaseFromPath(f.repo, snatch.release, source, f.settings.libraryRoot, { importKey: "book-copy-import" });
     await importReleaseFromPath(f.repo, snatch.release, source, f.settings.libraryRoot, { importKey: "book-copy-import" });
-    expect(f.repo.listAssetsByBook(f.book.id)).toHaveLength(1);
+    expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(1);
     expect(f.repo.crossSeed.receipts()).toHaveLength(1);
     expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(1);
     expect(f.repo.crossSeed.receipts()[0]!.command.scope).toEqual({ media: "ebook", targetId: f.book.id });

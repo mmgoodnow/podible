@@ -19,8 +19,8 @@ settings.storageRoot = managed;
 settings.movies.shadow.radarrUrl = "https://arr.fixture.invalid/radarr";
 settings.movies.shadow.radarrApiKey = "fixture-only-secret";
 repo.updateSettings(settings);
-const admin = repo.upsertUser({provider:"local",providerUserId:"migration-admin",username:"admin",displayName:"Admin",isAdmin:true});
-repo.createSession(admin.id,hashSessionToken("migration-browser-fixture"),null,"browser");
+const admin = repo.identity.upsertUser({provider:"local",providerUserId:"migration-admin",username:"admin",displayName:"Admin",isAdmin:true});
+repo.identity.createSession(admin.id,hashSessionToken("migration-browser-fixture"),null,"browser");
 const realFetch = globalThis.fetch;
 globalThis.fetch = Object.assign(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
   const url = new URL(input instanceof Request ? input.url : String(input));

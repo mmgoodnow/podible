@@ -61,11 +61,11 @@ async function fixture(reply: (prompt: string) => unknown, options: { stalled?: 
     }, async *getStreamedResponse() { throw new Error("Unexpected streaming"); },
   }) };
   const torrentClient = new MockBookTorrentClient(path.join(settings.libraryRoot, ".podible", "downloads"));
-  const book = repo.createBook({ title: "Piranesi", author: "Susanna Clarke" });
-  const reader = repo.upsertUser({ provider: "local", providerUserId: "edition-reader", username: "edition-reader", isAdmin: false });
-  repo.createSession(reader.id, hashSessionToken("edition-reader"), null, "browser");
+  const book = repo.catalog.createBook({ title: "Piranesi", author: "Susanna Clarke" });
+  const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "edition-reader", username: "edition-reader", isAdmin: false });
+  repo.identity.createSession(reader.id, hashSessionToken("edition-reader"), null, "browser");
   const context = { repo, request: new Request("http://localhost/"), startTime: Date.now(), bookTorrentClient: torrentClient };
-  const caller = appRouter.createCaller({ ...context, session: repo.getSessionByTokenHash(hashSessionToken("edition-reader")) });
+  const caller = appRouter.createCaller({ ...context, session: repo.identity.getSessionByTokenHash(hashSessionToken("edition-reader")) });
   const anonymous = appRouter.createCaller({ ...context, session: null });
   const logs: string[] = [];
   const runtime = await createJobExecutionRuntime({ ...context, getSettings: () => repo.getSettings(), modelProvider, onLog: (line) => logs.push(line) },
@@ -118,23 +118,23 @@ test("reader requests both performances, publishes ordered parts, and preserves 
     await f.until(async () => (await f.status("narrated")).status === "ready");
     const current = (await f.playback()).audio!;
     expect(current.label).toBe("Narrated audiobook");
-    f.repo.setManifestationPreference(current.manifestationId, 7);
+    f.repo.assets.setManifestationPreference(current.manifestationId, 7);
     const hold = bookManualSelectionKey(f.book.id, "audio");
     f.repo.setJsonState(hold, { selectedAt: "manual fixture" });
 
     const [drama, repeat] = await Promise.all([f.queue("dramatized"), f.queue("dramatized")]);
     expect(repeat.jobId).toBe(drama.jobId);
     await f.until(() => f.repo.getJobStatus(drama.jobId!) === "succeeded");
-    const staged = f.repo.listManifestationsByBook(f.book.id).find((row) => row.preferred_score === PENDING_AUDIO_EDITION_SCORE)!;
+    const staged = f.repo.assets.listManifestationsByBook(f.book.id).find((row) => row.preferred_score === PENDING_AUDIO_EDITION_SCORE)!;
     expect(staged.label).toBe("Dramatized / GraphicAudio");
     await f.complete("drama2");
-    await f.until(() => f.repo.listAssetsByManifestation(staged.id).length === 1);
+    await f.until(() => f.repo.assets.listAssetsByManifestation(staged.id).length === 1);
     expect((await f.status("dramatized")).status).toBe("importing");
     expect((await f.queue("dramatized")).jobId).toBe(drama.jobId);
     expect((await f.playback()).audioOptions.map((row) => row.manifestationId)).toEqual([current.manifestationId]);
     expect((await f.caller.book.editions(f.params)).audio).toHaveLength(1);
     await expect(f.caller.book.chapters({ ...f.params, manifestationId: staged.id })).rejects.toMatchObject({ code: "NOT_FOUND" });
-    const pending = f.repo.getManifestationWithContainers(staged.id)!;
+    const pending = f.repo.assets.getManifestationWithContainers(staged.id)!;
     const stream = new Request(`http://localhost/stream/m/${staged.id}.mp3`, { headers: { range: "bytes=0-31" } });
     expect((await streamAudioManifestation(stream, f.repo, pending.manifestation, pending.containers)).status).toBe(404);
 
@@ -143,10 +143,10 @@ test("reader requests both performances, publishes ordered parts, and preserves 
     const playback = await f.playback();
     expect(playback.audio).toEqual(current);
     expect(playback.audioOptions.map((row) => row.manifestationId)).toEqual([current.manifestationId, staged.id]);
-    expect(f.repo.getManifestation(current.manifestationId)?.preferred_score).toBe(7);
+    expect(f.repo.assets.getManifestation(current.manifestationId)?.preferred_score).toBe(7);
     expect(f.repo.getJsonState<{ selectedAt: string }>(hold)).toEqual({ selectedAt: "manual fixture" });
-    expect(f.repo.listAssetsByManifestation(staged.id).map((asset) => asset.sequence_in_manifestation)).toEqual([0, 1]);
-    const ready = f.repo.getManifestationWithContainers(staged.id)!;
+    expect(f.repo.assets.listAssetsByManifestation(staged.id).map((asset) => asset.sequence_in_manifestation)).toEqual([0, 1]);
+    const ready = f.repo.assets.getManifestationWithContainers(staged.id)!;
     const range = await streamAudioManifestation(stream, f.repo, ready.manifestation, ready.containers);
     expect(range.status).toBe(206);
     expect((await range.arrayBuffer()).byteLength).toBe(32);
@@ -182,7 +182,7 @@ test("only the fixed authenticated edition request is accepted; uncertain or mis
     await f.queue("dramatized");
     await f.until(async () => (await f.status("dramatized")).status === "no_match");
     expect(f.torrentClient.adds).toEqual([]);
-    expect(f.repo.listManifestationsByBook(f.book.id)).toEqual([]);
+    expect(f.repo.assets.listManifestationsByBook(f.book.id)).toEqual([]);
   } finally { await f.close(); }
 }, 15_000);
 

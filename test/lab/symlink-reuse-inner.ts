@@ -65,20 +65,20 @@ try {
     const source = path.join(base, `source.${bookMedia === "audio" ? "m4b" : "epub"}`);
     await fs.writeFile(source, data);
     canonical = await adoptBookContent(root, source);
-    const book = repo.createBook({ title: "Synthetic Book", author: "Synthetic Author" });
+    const book = repo.catalog.createBook({ title: "Synthetic Book", author: "Synthetic Author" });
     const release = repo.bookReleases.create({ bookId: book.id, provider: "First", title: book.title,
       mediaType: bookMedia, infoHash: "a".repeat(40), url: "https://fixture.invalid/original", status: "imported" });
-    const manifestation = repo.addManifestation({ bookId: book.id, kind: bookMedia });
-    repo.addAsset({ bookId: book.id, manifestationId: manifestation.id, sourceReleaseId: release.id, kind: "single",
+    const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: bookMedia });
+    repo.assets.addAsset({ bookId: book.id, manifestationId: manifestation.id, sourceReleaseId: release.id, kind: "single",
       mime: bookMedia === "audio" ? "audio/mp4" : "application/epub+zip", totalSize: data.length,
       files: [{ path: canonical, size: data.length, start: 0, end: data.length, durationMs: 1000 }] });
     await reconcileBookView(repo, root);
-    const before = JSON.stringify(repo.listManifestationsByBook(book.id));
+    const before = JSON.stringify(repo.assets.listManifestationsByBook(book.id));
     scope = { media: bookMedia, targetId: book.id }; associationId = release.id;
-    assertSelection = () => assert.equal(JSON.stringify(repo.listManifestationsByBook(book.id)), before);
+    assertSelection = () => assert.equal(JSON.stringify(repo.assets.listManifestationsByBook(book.id)), before);
   } else {
     await prepareVideoStorage(repo, path.join(root, "objects"));
-    const user = repo.upsertUser({ provider: "local", providerUserId: "symlink", username: "symlink", isAdmin: true });
+    const user = repo.identity.upsertUser({ provider: "local", providerUserId: "symlink", username: "symlink", isAdmin: true });
     const request = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
     const acquisition = repo.movies.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "movie_acquire" }).id).acquisition;
     const fileId = randomUUID(), relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`;

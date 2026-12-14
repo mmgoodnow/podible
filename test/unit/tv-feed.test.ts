@@ -37,7 +37,7 @@ function setup() {
   db.exec("PRAGMA foreign_keys=ON");
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
-  const users = ["first", "second"].map(username => repo.upsertUser({ provider: "local",
+  const users = ["first", "second"].map(username => repo.identity.upsertUser({ provider: "local",
     providerUserId: username, username, isAdmin: false }));
   const input = catalog();
   const requested = repo.tv.request(users[0]!.id, input, settings.movies.qualityPolicy,

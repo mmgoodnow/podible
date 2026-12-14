@@ -15,7 +15,7 @@ test("real Reflow cover retry after reopening reuses the paid image artifact", a
   runMigrations(db);
   let repo = new BooksRepo(db);
   repo.updateSettings({ ...repo.getSettings(), libraryRoot: path.join(root, "library") });
-  const book = repo.createBook({ title: "Cover recovery", author: "Fixture" });
+  const book = repo.catalog.createBook({ title: "Cover recovery", author: "Fixture" });
   const job = repo.createJob({ type: "cover_generation", bookId: book.id, maxAttempts: 1 });
   let requests = 0;
   let watermarkWorks = false;
@@ -45,7 +45,7 @@ test("real Reflow cover retry after reopening reuses the paid image artifact", a
   try {
     await untilStatus("failed");
     expect(requests).toBe(1);
-    expect(repo.getBookRow(book.id)?.cover_path).toBeNull();
+    expect(repo.catalog.getBookRow(book.id)?.cover_path).toBeNull();
     const runId = repo.getJobExecution(job.id)!.run_id;
     await runtime.stop();
     db.close();
@@ -57,7 +57,7 @@ test("real Reflow cover retry after reopening reuses the paid image artifact", a
     await untilStatus("succeeded");
     expect(repo.getJobExecution(job.id)?.run_id).toBe(runId);
     expect(requests).toBe(1);
-    expect(await readFile(repo.getBookRow(book.id)!.cover_path!, "utf8")).toBe("saved image");
+    expect(await readFile(repo.catalog.getBookRow(book.id)!.cover_path!, "utf8")).toBe("saved image");
   } finally {
     await runtime.stop();
     db.close();

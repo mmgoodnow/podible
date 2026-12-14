@@ -6,7 +6,7 @@ import type { ReleaseRow } from "../app-types";
 import { isBookCrossSeedScope, type CrossSeedScope } from "./cross-seed-state";
 import { queueSelectedCrossSeeds, type ReuseQueue } from "./cross-seed";
 
-type DispatchRepo = ReuseQueue & Pick<BooksRepo, "operations" | "listAssetsByBook">;
+type DispatchRepo = ReuseQueue & Pick<BooksRepo, "operations"> & { assets: Pick<BooksRepo["assets"], "listAssetsByBook"> };
 export const bookSelectionKey = (releaseId: number) => `book-release-selection:${releaseId}`;
 
 export const copyDispatchId = z.string().regex(/^dispatch-selected-copies:[a-f0-9]{64}$/);
@@ -49,7 +49,7 @@ export function runCopyDispatch(repo: DispatchRepo, id?: string) {
   try {
     operations.advance(claim, () => {
       const { scope, acquisitionId, selectedKey } = input.parse(JSON.parse(claim.input_json));
-      if (isBookCrossSeedScope(scope) && !repo.listAssetsByBook(scope.targetId)
+      if (isBookCrossSeedScope(scope) && !repo.assets.listAssetsByBook(scope.targetId)
         .some(asset => asset.source_release_id === acquisitionId)) return { to: "done" };
       const keys = isBookCrossSeedScope(scope)
         ? z.array(z.string().min(1)).parse(repo.getJsonState(bookSelectionKey(acquisitionId)) ?? [])

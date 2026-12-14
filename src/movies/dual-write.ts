@@ -72,7 +72,7 @@ export async function syncSeerrRequests(
         const actor = request.requestedBy;
         const plex = actor.plexId
           ? ctx.repo
-              .listUsers("plex")
+              .identity.listUsers("plex")
               .find((u) => u.provider_user_id === String(actor.plexId))
           : undefined;
         // External requesters are not provisioned as Plex logins or given sessions.
@@ -80,9 +80,9 @@ export async function syncSeerrRequests(
         const user =
           plex ??
           ctx.repo
-            .listUsers("local")
+            .identity.listUsers("local")
             .find((u) => u.provider_user_id === principalId) ??
-          ctx.repo.upsertUser({
+          ctx.repo.identity.upsertUser({
             provider: "local",
             providerUserId: principalId,
             username: `Seerr: ${actor.displayName ?? actor.username ?? actor.id}`,

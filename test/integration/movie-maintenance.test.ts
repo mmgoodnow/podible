@@ -30,7 +30,7 @@ test.each(["manual", "feed"] as const)("SIGKILL during Plex verification resumes
     const settings = repo.ensureSettings();
     settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view" };
     repo.updateSettings(settings);
-    const user = repo.upsertUser({ provider: "local", providerUserId: mode, username: "test", isAdmin: false });
+    const user = repo.identity.upsertUser({ provider: "local", providerUserId: mode, username: "test", isAdmin: false });
     const { targetId, requestId } = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
     const fixture = createFixtureMovieServices(root);
     const ctx = { repo, getSettings: () => repo.getSettings(), movieServices: fixture.services };
@@ -88,7 +88,7 @@ test.each(["lost acknowledgement", "changed cache", "resume", "withdrawn", "chan
         const settings = repo.ensureSettings();
         settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view" };
         repo.updateSettings(settings);
-        const user = repo.upsertUser({ provider: "local", providerUserId: "transfer", username: "test", isAdmin: false });
+        const user = repo.identity.upsertUser({ provider: "local", providerUserId: "transfer", username: "test", isAdmin: false });
         ({ targetId, requestId } = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy));
         const acquisition = queueMovieAcquisition(repo, targetId, "initial").acquisition;
         jobId = acquisition.job_id!;
@@ -155,7 +155,7 @@ test("a fresh worker resumes an imported movie from SQLite alone, without search
       const settings = repo.ensureSettings();
       settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view" };
       repo.updateSettings(settings);
-      const user = repo.upsertUser({ provider: "local", providerUserId: "resume", username: "test", isAdmin: false });
+      const user = repo.identity.upsertUser({ provider: "local", providerUserId: "resume", username: "test", isAdmin: false });
       targetId = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy).targetId;
       const acquisition = queueMovieAcquisition(repo, targetId, "initial").acquisition;
       acquisitionId = acquisition.id;
@@ -196,7 +196,7 @@ test("an aborted movie search holds its lane until the provider actually exits",
     const settings = repo.ensureSettings();
     settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view" };
     repo.updateSettings(settings);
-    const user = repo.upsertUser({ provider: "local", providerUserId: "abort", username: "test", isAdmin: false });
+    const user = repo.identity.upsertUser({ provider: "local", providerUserId: "abort", username: "test", isAdmin: false });
     const target = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy).targetId;
     const id = queueMovieAcquisition(repo, target, "initial").acquisition.job_id!;
     const started = Promise.withResolvers<void>();
@@ -245,7 +245,7 @@ test("two SQLite workers admit independent movies but serialize the same item an
     a.useOperationJobs();
     b.useOperationJobs();
     const settings = a.ensureSettings();
-    const user = a.upsertUser({ provider: "local", providerUserId: "test", username: "test", isAdmin: false });
+    const user = a.identity.upsertUser({ provider: "local", providerUserId: "test", username: "test", isAdmin: false });
     function request(tmdbId: number) {
       const movie = { ...fixtureMovie, tmdbId };
       const item = a.movies.request(user.id, movie, settings.movies.qualityPolicy).targetId;
@@ -283,7 +283,7 @@ test("reconciliation does not search; explicit recovery and upgrades preserve cu
     plexViewPath: "/view",
   };
   repo.updateSettings(settings);
-  const user = repo.upsertUser({
+  const user = repo.identity.upsertUser({
     provider: "local",
     providerUserId: "maintenance",
     username: "test",
@@ -361,7 +361,7 @@ test("SQLite owns a movie through registration, a database reopen, a torrent wak
       const settings = repo.ensureSettings();
       settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view" };
       repo.updateSettings(settings);
-      const user = repo.upsertUser({ provider: "local", providerUserId: "native", username: "test", isAdmin: false });
+      const user = repo.identity.upsertUser({ provider: "local", providerUserId: "native", username: "test", isAdmin: false });
       targetId = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy).targetId;
       jobId = queueMovieAcquisition(repo, targetId, "initial").acquisition.job_id!;
       expect(queueMovieAcquisition(repo, targetId, "initial").shared).toBe(true);
@@ -425,7 +425,7 @@ test("an indexer wait frees its slot; cancellation fences the old claim and retr
     settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view" };
     repo.updateSettings(settings);
     const ctx = { repo, getSettings: () => repo.getSettings() };
-    const user = repo.upsertUser({ provider: "local", providerUserId: "defer", username: "test", isAdmin: false });
+    const user = repo.identity.upsertUser({ provider: "local", providerUserId: "defer", username: "test", isAdmin: false });
     const target = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy).targetId;
     const jobId = queueMovieAcquisition(repo, target, "initial").acquisition.job_id!;
     const limits = { leaseMs: 30_000, concurrency: 1 };

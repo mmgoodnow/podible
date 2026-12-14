@@ -49,7 +49,7 @@ function currentFeedCandidates(ctx: WorkerContext, ids: number[], media: MediaTy
 }
 
 function feedNeedsBook(ctx: WorkerContext, bookId: number, media: MediaType, considerUpgrade = false) {
-  const book = ctx.repo.getBook(bookId);
+  const book = ctx.repo.catalog.getBook(bookId);
   return !!book && !!bookDemand(ctx.repo, book, media, considerUpgrade &&
     (!!ctx.modelProvider || !!ctx.getSettings().agents.apiKey.trim()));
 }
@@ -77,7 +77,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
   if (!payload.bookId) {
     return "done";
   }
-  const book = await durableStep(ctx, "book", () => ctx.repo.getBookRow(payload.bookId!));
+  const book = await durableStep(ctx, "book", () => ctx.repo.catalog.getBookRow(payload.bookId!));
   if (!book) {
     return "done";
   }
@@ -185,7 +185,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
 
           let bookUpgrade;
           if (baseline) {
-            const currentReleases = ctx.repo.listAssetsByManifestation(baseline.id)
+            const currentReleases = ctx.repo.assets.listAssetsByManifestation(baseline.id)
               .flatMap(asset => asset.source_release_id === null ? [] : [ctx.repo.bookReleases.get(asset.source_release_id)])
               .filter(release => release !== null);
             if (parts.some(part => currentReleases.some(release =>

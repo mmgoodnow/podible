@@ -20,7 +20,7 @@ export function reuseItem(repo: BooksRepo, scope: CrossSeedScope, label: (value:
     work = movie?.title;
     if (movie) href = `/movies/${movie.tmdbId}`;
   } else {
-    const book = repo.getBook(scope.targetId);
+    const book = repo.catalog.getBook(scope.targetId);
     work = book?.title;
     if (book) href = `/book/${scope.targetId}`;
   }

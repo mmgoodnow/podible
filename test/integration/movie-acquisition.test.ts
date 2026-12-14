@@ -31,7 +31,7 @@ async function setup(requestedPolicy = policy) {
     plexViewPath: "/data/views/plex/movies",
   };
   repo.updateSettings(settings);
-  const user = repo.upsertUser({
+  const user = repo.identity.upsertUser({
     provider: "local",
     providerUserId: "movie",
     username: "requester",

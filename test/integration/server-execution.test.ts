@@ -17,8 +17,8 @@ test("server starts durable media execution, serves its published asset, and dra
   runMigrations(db);
   const repo = new BooksRepo(db);
   repo.updateSettings(defaultSettings({ libraryRoot: path.join(root, "library") }));
-  const book = repo.createBook({ title: "Acceptance PDF", author: "Fixture" });
-  repo.updateBookMetadata(book.id, { openLibraryMetadataVersion: CURRENT_OPENLIBRARY_METADATA_VERSION });
+  const book = repo.catalog.createBook({ title: "Acceptance PDF", author: "Fixture" });
+  repo.catalog.updateBookMetadata(book.id, { openLibraryMetadataVersion: CURRENT_OPENLIBRARY_METADATA_VERSION });
   const release = repo.bookReleases.create({
     bookId: book.id,
     provider: "fixture",
@@ -32,8 +32,8 @@ test("server starts durable media execution, serves its published asset, and dra
   const bytes = "%PDF-1.4\nfixture\n%%EOF\n";
   await writeFile(source, bytes);
   const job = repo.createJob({ type: "import", bookId: book.id, releaseId: release.id, payload: { basePath: source } });
-  const user = repo.upsertUser({ provider: "plex", providerUserId: "fixture", username: "fixture", isAdmin: true });
-  repo.createSession(user.id, hashSessionToken("fixture-token"), new Date(Date.now() + 60_000).toISOString());
+  const user = repo.identity.upsertUser({ provider: "plex", providerUserId: "fixture", username: "fixture", isAdmin: true });
+  repo.identity.createSession(user.id, hashSessionToken("fixture-token"), new Date(Date.now() + 60_000).toISOString());
   const child = Bun.spawn([process.execPath, "run", "server.ts"], {
     cwd: path.resolve(import.meta.dir, "../.."),
     env: { ...process.env, CONFIG_DIR: root, PORT: "0", NODE_ENV: "test" },
@@ -56,11 +56,11 @@ test("server starts durable media execution, serves its published asset, and dra
     expect(repo.getJob(job.id)?.status).toBe("succeeded");
     const base = /listening on (http:\/\/localhost:\d+)/.exec(output)?.[1];
     expect(base).toBeDefined();
-    const asset = repo.listAssetsByBook(book.id)[0]!;
+    const asset = repo.assets.listAssetsByBook(book.id)[0]!;
     const response = await fetch(`${base}/ebook/${asset.id}`, { headers: { cookie: "podible_session=fixture-token" } });
     expect(response.status).toBe(200);
     expect(await response.text()).toBe(bytes);
-    expect(await readFile(repo.getAssetFiles(asset.id)[0]!.path, "utf8")).toBe(bytes);
+    expect(await readFile(repo.assets.getAssetFiles(asset.id)[0]!.path, "utf8")).toBe(bytes);
     child.kill("SIGTERM");
     const exit = await Promise.race([child.exited, Bun.sleep(5_000).then(() => -1)]);
     expect(exit).toBe(0);

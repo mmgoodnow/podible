@@ -37,8 +37,8 @@ async function setup() {
   const db = openDatabase(file);
   const repo = new BooksRepo(db);
   const user = (name: string, isAdmin = false) => {
-    const row = repo.upsertUser({ provider: "local", providerUserId: name, username: name, isAdmin });
-    repo.createSession(row.id, hashSessionToken(name), null, "browser");
+    const row = repo.identity.upsertUser({ provider: "local", providerUserId: name, username: name, isAdmin });
+    repo.identity.createSession(row.id, hashSessionToken(name), null, "browser");
     return row.id;
   };
   const one = user("one"), two = user("two"), admin = user("admin", true);

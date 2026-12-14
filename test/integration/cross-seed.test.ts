@@ -35,7 +35,7 @@ async function fixture(original = "abcdefgh", desired = "abcdefgh", sidecar = ""
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   if (native) repo.useOperationJobs();
   settings.movies.managedRoot = root; repo.updateSettings(settings);
-  const user = repo.upsertUser({ provider: "local", providerUserId: "reuse", username: "reuse", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "reuse", username: "reuse", isAdmin: true });
   const request = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
   const acquisition = repo.movies.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "movie_acquire" }).id).acquisition;
   await prepareVideoStorage(repo, path.join(root, "objects"));
@@ -604,7 +604,7 @@ test("TV publication advances selection while same-target reuse proofs remain se
   try {
     const settings = f.repo.getSettings(); settings.tv.managedRoot = f.root; settings.tv.plexViewPath = "/server/tv";
     f.repo.updateSettings(settings);
-    const user = f.repo.upsertUser({ provider: "local", providerUserId: "reuse", username: "reuse", isAdmin: true });
+    const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: "reuse", username: "reuse", isAdmin: true });
     const request = f.repo.tv.request(user.id, { key: "tvdb:701", tvdbId: 701, tmdbId: null, title: "Concurrent publication",
       aliases: [], year: 2020, anime: false, relations: [], episodes: [{ key: "tvdb:70101", title: "Episode one",
         airDate: "2020-01-01", runtimeMinutes: 24, refs: [{ provider: "tvdb", id: "70101", source: "fixture" }],
@@ -685,7 +685,7 @@ test("parallel targets with the same torrent hash cannot overwrite the winning a
   let runtime: Awaited<ReturnType<typeof createJobExecutionRuntime>> | undefined;
   try {
     const settings = f.repo.getSettings();
-    const user = f.repo.upsertUser({ provider: "local", providerUserId: "reuse", username: "reuse", isAdmin: true });
+    const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: "reuse", username: "reuse", isAdmin: true });
     const request = f.repo.movies.request(user.id, { ...fixtureMovie, tmdbId: 102 }, settings.movies.qualityPolicy);
     const acquisition = f.repo.movies.startAcquisition(request.targetId, "initial", () => f.repo.createJob({ type: "movie_acquire" }).id).acquisition;
     const fileId = randomUUID(), relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`;
@@ -769,8 +769,8 @@ test("reuse RPC is admin-only, accepts only retained release IDs, and reads stat
   const f = await fixture();
   try {
     for (const name of ["admin", "reader"]) {
-      const user = f.repo.upsertUser({ provider: "local", providerUserId: name, username: name, isAdmin: name === "admin" });
-      f.repo.createSession(user.id, hashSessionToken(name), null, "browser");
+      const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: name, username: name, isAdmin: name === "admin" });
+      f.repo.identity.createSession(user.id, hashSessionToken(name), null, "browser");
     }
     const handler = createPodibleFetchHandler(f.repo, Date.now());
     const rpc = async (method: string, token: string, params: unknown = {}) => {
@@ -813,7 +813,7 @@ test("TV reuse reads its own canonical pool and leaves episode publication uncha
   const f = await fixture();
   try {
     const settings = f.repo.getSettings(); settings.tv.managedRoot = f.root; f.repo.updateSettings(settings);
-    const user = f.repo.upsertUser({ provider: "local", providerUserId: "tv-reuse", username: "tv-reuse", isAdmin: true });
+    const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: "tv-reuse", username: "tv-reuse", isAdmin: true });
     const request = f.repo.tv.request(user.id, { key: "tvdb:123", tvdbId: 123, tmdbId: null, title: "Fixture TV", year: 2020,
       aliases: [], anime: false, relations: [], episodes: [{ key: "tvdb:1234", title: "Pilot", airDate: "2020-01-01", runtimeMinutes: 24,
         numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: 1 }] }] }, settings.movies.qualityPolicy, ["tvdb:1234"]);
@@ -890,7 +890,7 @@ test("an old operation receipt does not permanently own a registry identity afte
 test("feed replay keeps its matched scope snapshot while live eviction only fences that target", async () => {
   const f = await fixture();
   try {
-    const user = f.repo.upsertUser({ provider: "local", providerUserId: "second", username: "second", isAdmin: true });
+    const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: "second", username: "second", isAdmin: true });
     const second = f.repo.movies.request(user.id, { ...fixtureMovie, tmdbId: 999 }, f.repo.getSettings().movies.qualityPolicy);
     const acquisition = f.repo.movies.startAcquisition(second.targetId, "initial", () => f.repo.createJob({ type: "movie_acquire" }).id).acquisition;
     const id = randomUUID(), relativePath = `files/${id.slice(0, 2)}/${id}.mkv`;

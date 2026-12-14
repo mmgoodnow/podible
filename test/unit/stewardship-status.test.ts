@@ -20,7 +20,7 @@ function fixture() {
 }
 
 test("combined raw pagination crosses producers once without duplicate or skipped binding keys past 25/50", () => {
-  const f = fixture(); const book = f.repo.createBook({ title: "Actual book title", author: "Author" });
+  const f = fixture(); const book = f.repo.catalog.createBook({ title: "Actual book title", author: "Author" });
   try {
     for (let n = 1; n <= 27; n++) f.repo.bookTorrents.reserve({ infoHash: n.toString(16).padStart(40, "0"), bookId: book.id,
       clientId, rootPath: "/fixture/books/.podible/downloads", rootToken: "11111111-1111-4111-8111-111111111111" });
@@ -47,8 +47,8 @@ test("combined raw pagination crosses producers once without duplicate or skippe
 test("title projection resolves book/movie/TV names with two bounded queries, not per-row catalog hydration", () => {
   const f = fixture();
   try {
-    const user = f.repo.upsertUser({ provider: "local", providerUserId: "titles", username: "Reader", isAdmin: true });
-    const book = f.repo.createBook({ title: "A named book", author: "Author" });
+    const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: "titles", username: "Reader", isAdmin: true });
+    const book = f.repo.catalog.createBook({ title: "A named book", author: "Author" });
     const movie = f.repo.movies.request(user.id, { ...fixtureMovie, title: "A named movie" }, f.settings.movies.qualityPolicy);
     const a = f.repo.movies.startAcquisition(movie.targetId, "initial", () => f.repo.createJob({ type: "metadata_hydration" }).id).acquisition;
     const movieTorrent = f.repo.movies.bindDownload(a.id, { clientId, nativeId: "a".repeat(40) }, { rootId: "movies", relativePath: "movie" }, "fixture");

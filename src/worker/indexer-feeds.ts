@@ -59,7 +59,7 @@ export async function syncIndexerFeeds(
       : [
           ...(ctx.repo.movies.hasTargets() ? ["movie" as const] : []),
           ...(ctx.repo.tv.hasTargets() ? ["tv" as const] : []),
-          ...(ctx.repo.hasBooks()
+          ...(ctx.repo.catalog.hasBooks()
             ? bookFormats
             : []),
         ];

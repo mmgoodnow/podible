@@ -90,9 +90,9 @@ try {
   repo.ensureSettings();
   const provider = "local" as AuthProvider;
   const providerUserId = stableLocalProviderUserId(options.user);
-  const existing = repo.listUsers(provider).find((user) => user.provider_user_id === providerUserId) ?? null;
+  const existing = repo.identity.listUsers(provider).find((user) => user.provider_user_id === providerUserId) ?? null;
   const username = slugify(options.user) || "dev-user";
-  const user = repo.upsertUser({
+  const user = repo.identity.upsertUser({
     provider,
     providerUserId,
     username,
@@ -101,7 +101,7 @@ try {
   });
 
   const token = createSessionToken();
-  const session = repo.createSession(user.id, hashSessionToken(token), null, "browser");
+  const session = repo.identity.createSession(user.id, hashSessionToken(token), null, "browser");
   const loginUrl = `${options.origin}/`;
 
   console.log(`Dev login created for ${options.user}`);

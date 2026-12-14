@@ -24,13 +24,13 @@ test("RSS controls and coverage are admin-only and never expose feed credentials
   };
   repo.updateSettings(settings);
   for (const name of ["admin", "reader"]) {
-    const u = repo.upsertUser({
+    const u = repo.identity.upsertUser({
       provider: "local",
       providerUserId: name,
       username: name,
       isAdmin: name === "admin",
     });
-    repo.createSession(u.id, hashSessionToken(name), null, "browser");
+    repo.identity.createSession(u.id, hashSessionToken(name), null, "browser");
   }
   const now = new Date().toISOString();
   repo.releaseInbox.ensureFeed("opaque", "Fixture", "movie", now);
@@ -93,10 +93,10 @@ test("release feed reads are admin-only and expose only safe display fields and 
   const repo = new BooksRepo(db);
   const handler = createPodibleFetchHandler(repo, Date.now());
   for (const name of ["admin", "reader"]) {
-    const user = repo.upsertUser({
+    const user = repo.identity.upsertUser({
       provider: "local", providerUserId: name, username: name, isAdmin: name === "admin",
     });
-    repo.createSession(user.id, hashSessionToken(name), null, "browser");
+    repo.identity.createSession(user.id, hashSessionToken(name), null, "browser");
   }
   async function trpc(token: string, input: object = {}) {
     return handler(new Request(
@@ -135,7 +135,7 @@ test("release feed reads are admin-only and expose only safe display fields and 
       raw: { attr: [{ name: "private-attribute", value: "private-attribute-value" }] },
     },
   ], now);
-  const book = repo.createBook({ title: "Fixture Book", author: "Author" });
+  const book = repo.catalog.createBook({ title: "Fixture Book", author: "Author" });
   for (const revision of ["v1", "v2"]) {
     const job = repo.createJob({ type: "acquire", payload: { secret: "private-job-payload", considerUpgrade: true } });
     repo.releaseInbox.consider(routed!, "book:audio", book.id, revision, job.id, "private-matcher-note");
@@ -244,7 +244,7 @@ test("release history migration recovers only bound older picks and cross-seeds 
   repo.setJsonState(`cross-seed:optimistic:${receipt.command.operationId}`, {
     torrentId: 51, plan: { files: [{ role: "content", source: { id: "known-file" } }, { role: "sidecar", source: { id: "sidecar" } }] },
   });
-  const user = repo.upsertUser({ provider: "local", providerUserId: "release-feed", username: "release-feed", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "release-feed", username: "release-feed", isAdmin: true });
   const settings = repo.getSettings();
   const target = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy).targetId;
   const acquired = repo.movies.startAcquisition(target, "upgrade", (id) =>

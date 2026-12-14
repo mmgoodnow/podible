@@ -7,7 +7,7 @@ test("mutable provider GUID migration preserves legacy releases and keeps infoha
   using db = new Database(":memory:");
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const book = repo.createBook({
+  const book = repo.catalog.createBook({
     title: "A library work",
     author: "Synthetic Author",
   });
@@ -46,5 +46,5 @@ test("mutable provider GUID migration preserves legacy releases and keeps infoha
   ).toThrow();
   runMigrations(db);
   expect(repo.bookReleases.forBook(book.id)).toHaveLength(2);
-  expect(repo.getBookRow(book.id)).toEqual(book);
+  expect(repo.catalog.getBookRow(book.id)).toEqual(book);
 });

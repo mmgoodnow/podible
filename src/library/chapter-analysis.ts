@@ -479,20 +479,20 @@ export async function computeEpubWordCount(epubPath: string): Promise<number | n
 }
 
 function selectPreferredAudioAssetsForBook(repo: BooksRepo, bookId: number): AssetRow[] {
-  const manifestations = repo.listManifestationsByBook(bookId);
+  const manifestations = repo.assets.listManifestationsByBook(bookId);
   if (manifestations.length === 0) return [];
   const candidates = manifestations.map((manifestation) => ({
     manifestation,
-    containers: repo.listAssetsByManifestation(manifestation.id),
+    containers: repo.assets.listAssetsByManifestation(manifestation.id),
   }));
   const chosen = selectPreferredAudioManifestation(candidates);
   return chosen?.containers ?? [];
 }
 
 function selectAudioAssetsForManifestation(repo: BooksRepo, bookId: number, manifestationId: number): AssetRow[] {
-  const manifestation = repo.getManifestation(manifestationId);
+  const manifestation = repo.assets.getManifestation(manifestationId);
   if (!manifestation || manifestation.book_id !== bookId || manifestation.kind !== "audio") return [];
-  return repo.listAssetsByManifestation(manifestationId);
+  return repo.assets.listAssetsByManifestation(manifestationId);
 }
 
 export function selectPreferredEpubAsset(assets: AssetRow[]): AssetRow | null {
@@ -1362,8 +1362,8 @@ async function transcribeAssetWithDeps(
 }
 
 export async function queueChapterAnalysisForBook(repo: BooksRepo, bookId: number): Promise<JobRow | null> {
-  const manifestations = repo.listManifestationsByBook(bookId);
-  const candidates = manifestations.map((m) => ({ manifestation: m, containers: repo.listAssetsByManifestation(m.id) }));
+  const manifestations = repo.assets.listManifestationsByBook(bookId);
+  const candidates = manifestations.map((m) => ({ manifestation: m, containers: repo.assets.listAssetsByManifestation(m.id) }));
   const chosen = selectPreferredAudioManifestation(candidates);
   if (!chosen) return null;
   return queueChapterAnalysisForManifestationRow(repo, bookId, chosen.manifestation.id);
@@ -1382,7 +1382,7 @@ export async function queueChapterAnalysisForManifestation(
 async function queueChapterAnalysisForManifestationRow(repo: BooksRepo, bookId: number, manifestationId: number): Promise<JobRow | null> {
   const existing = repo.findQueuedOrRunningJobByManifestation("chapter_analysis", manifestationId);
   if (existing) return existing;
-  const epubAsset = selectPreferredEpubAsset(repo.listAssetsByBook(bookId));
+  const epubAsset = selectPreferredEpubAsset(repo.assets.listAssetsByBook(bookId));
   return repo.createJob({
     type: "chapter_analysis",
     bookId,
@@ -1436,7 +1436,7 @@ async function buildTranscriptStatus(
     options.manifestationId == null
       ? selectPreferredAudioAssetsForBook(repo, bookId)
       : selectAudioAssetsForManifestation(repo, bookId, options.manifestationId);
-  const epubAsset = selectPreferredEpubAsset(repo.listAssetsByBook(bookId));
+  const epubAsset = selectPreferredEpubAsset(repo.assets.listAssetsByBook(bookId));
   if (audioAssets.length === 0) {
     return {
       hasAudio: false,
@@ -1450,7 +1450,7 @@ async function buildTranscriptStatus(
   const analysisRow = repo.chapters.analysis(manifestationId);
 
   // Compute the live combined fingerprint (one stat() per file, all containers in parallel).
-  const containers = audioAssets.map((asset) => ({ asset, files: repo.getAssetFiles(asset.id) }));
+  const containers = audioAssets.map((asset) => ({ asset, files: repo.assets.getAssetFiles(asset.id) }));
   let currentFingerprint: string | null;
   try {
     currentFingerprint = await computeManifestationFingerprint(containers);
@@ -1590,12 +1590,12 @@ async function tryAgenticCuration(
   if (!payload.ebookAssetId) return null;
   if (audioContainers.length === 0) return null;
 
-  const ebookAsset = ctx.repo.getAssetWithFiles(payload.ebookAssetId);
+  const ebookAsset = ctx.repo.assets.getAssetWithFiles(payload.ebookAssetId);
   const ebookFile = ebookAsset?.files[0];
   if (!ebookFile) return null;
 
   const bookId = audioContainers[0]!.asset.book_id;
-  const book = ctx.repo.getBookRow(bookId);
+  const book = ctx.repo.catalog.getBookRow(bookId);
   if (!book) return null;
 
   let epubEntries: EpubChapterEntry[];
@@ -1697,7 +1697,7 @@ export async function processChapterAnalysisJob(
   }
 
   const manifestationId = payload.manifestationId;
-  const manifestationData = ctx.repo.getManifestationWithContainers(manifestationId);
+  const manifestationData = ctx.repo.assets.getManifestationWithContainers(manifestationId);
   if (!manifestationData) {
     return "done";
   }
@@ -1714,7 +1714,7 @@ export async function processChapterAnalysisJob(
   }
 
   const bookId = audioContainers[0]!.asset.book_id;
-  const book = ctx.repo.getBookRow(bookId);
+  const book = ctx.repo.catalog.getBookRow(bookId);
   if (!book) {
     return "done";
   }
@@ -1761,7 +1761,7 @@ export async function processChapterAnalysisJob(
   }
 
   // Load the epub once for glossary building.
-  const ebookAsset = payload.ebookAssetId ? ctx.repo.getAssetWithFiles(payload.ebookAssetId) : null;
+  const ebookAsset = payload.ebookAssetId ? ctx.repo.assets.getAssetWithFiles(payload.ebookAssetId) : null;
   const ebookFile = ebookAsset?.asset.mime === "application/epub+zip" ? ebookAsset.files[0] : null;
   const glossary = allCached ? [] : await durableStep(ctx, "chapter:glossary", () => loadGlossary(ctx, resolvedDeps, ebookFile?.path ?? null));
 

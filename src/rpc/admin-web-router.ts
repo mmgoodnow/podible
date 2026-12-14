@@ -450,7 +450,7 @@ export function createAdminWebRouter(deps: AdminWebDependencies = {}) {
     users: defineMethod({ auth: "admin", readOnly: true, summary: "Read user account metadata, never sessions or credentials.", paramsSchema: empty, resultSchema: adminWebUsersSchema,
       handler(ctx) {
         const label = labelSanitizer(settingsForRead(ctx.repo));
-        return { users: ctx.repo.listUsers().map((user) => ({ id: user.id, provider: user.provider, username: label(user.username),
+        return { users: ctx.repo.identity.listUsers().map((user) => ({ id: user.id, provider: user.provider, username: label(user.username),
           displayName: user.display_name === null ? null : label(user.display_name), isAdmin: user.is_admin === 1, createdAt: user.created_at, updatedAt: user.updated_at })) };
       } }),
     plexServers: defineMethod({ auth: "admin", readOnly: true, summary: "Read Plex access-control server metadata with token-scoped cache freshness.", paramsSchema: empty, resultSchema: adminWebPlexServersSchema,

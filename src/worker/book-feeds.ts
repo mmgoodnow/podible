@@ -23,7 +23,7 @@ export type BookFeedContext = WorkerContext & {
 export function hasWantedBookMedia(repo: BooksRepo): boolean {
   const canReview = !!repo.getSettings().agents.apiKey.trim();
   return repo
-    .listAllBooks()
+    .catalog.listAllBooks()
     .some(
       (book) =>
         bookFormats.some(media => bookDemand(repo, book, media, canReview)),
@@ -35,7 +35,7 @@ export function bookFeedRevision(
   bookId: number,
   media: MediaType,
 ): string | null {
-  const book = ctx.repo.getBook(bookId);
+  const book = ctx.repo.catalog.getBook(bookId);
   if (!book || !bookDemand(ctx.repo, book, media, !!ctx.modelProvider || !!ctx.getSettings().agents.apiKey.trim()))
     return null;
   return createHash("sha256")
@@ -52,7 +52,7 @@ export function bookFeedRevision(
           .filter((release) => release.media_type === media)
           .map((release) => [release.id, release.status, release.info_hash]),
         manifestations: ctx.repo
-          .listManifestationsByBook(bookId)
+          .assets.listManifestationsByBook(bookId)
           .filter((manifestation) => manifestation.kind === media)
           .map((manifestation) => [
             manifestation.id,
@@ -119,7 +119,7 @@ export async function matchBookFeed(
   const media = new Set(releases.map((release) => release.mediaType));
   if (shareIdentity && media.size !== 1) throw new Error("Mixed book identity batch");
   const targets = await durableStep(ctx, "book-rss:targets", () =>
-    ctx.repo.listAllBooks().flatMap((book) =>
+    ctx.repo.catalog.listAllBooks().flatMap((book) =>
       [...media].flatMap((kind): BookFeedTarget[] =>
         !bookDemand(ctx.repo, book, kind, !!ctx.modelProvider || !!ctx.getSettings().agents.apiKey.trim())
           ? []
@@ -225,7 +225,7 @@ export async function matchBookFeed(
                 feedCandidateIds: poolIds,
                 feedRoutingNote: note,
                 considerUpgrade: (target.media === "audio"
-                  ? ctx.repo.getBook(target.bookId)?.audioStatus : ctx.repo.getBook(target.bookId)?.ebookStatus) === "imported",
+                  ? ctx.repo.catalog.getBook(target.bookId)?.audioStatus : ctx.repo.catalog.getBook(target.bookId)?.ebookStatus) === "imported",
                 forceAgent: true,
                 rejectedUrls: rejected.map((release) => release.url),
                 rejectedGuids: rejected.flatMap((release) =>

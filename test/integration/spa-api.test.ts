@@ -18,8 +18,8 @@ test("typed mutation clients handle TLS proxy origins and decode cross-origin re
   runMigrations(db);
   const repo = new BooksRepo(db);
   repo.ensureSettings();
-  const admin = repo.upsertUser({ provider: "local", providerUserId: "proxy-admin", username: "admin", isAdmin: true });
-  repo.createSession(admin.id, hashSessionToken("proxy-admin"), null, "browser");
+  const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "proxy-admin", username: "admin", isAdmin: true });
+  repo.identity.createSession(admin.id, hashSessionToken("proxy-admin"), null, "browser");
   const handler = createPodibleFetchHandler(repo, Date.now());
   const client = (headers: Record<string, string>, link: typeof httpBatchLink | typeof httpLink = httpBatchLink) => createTRPCClient<AppRouter>({
     links: [link({ url: "http://podible.example/api/trpc", fetch: async (input, init) => {
@@ -67,14 +67,14 @@ test("typed API shares JSON-RPC results, validates inputs and preserves session 
   runMigrations(db);
   const repo = new BooksRepo(db);
   repo.ensureSettings();
-  const user = repo.upsertUser({
+  const user = repo.identity.upsertUser({
     provider: "local",
     providerUserId: "spa-test",
     username: "reader",
     isAdmin: false,
   });
-  repo.createSession(user.id, hashSessionToken("test-token"), null, "browser");
-  repo.createBook({ title: "A good story", author: "An author" });
+  repo.identity.createSession(user.id, hashSessionToken("test-token"), null, "browser");
+  repo.catalog.createBook({ title: "A good story", author: "An author" });
   const handler = createPodibleFetchHandler(repo, Date.now());
   const client = (authenticated: boolean) =>
     createTRPCClient<AppRouter>({
@@ -240,8 +240,8 @@ test("the tRPC acquisition stream requires a session and only sends invalidation
     runMigrations(db);
     const repo = new BooksRepo(db);
     repo.ensureSettings();
-    const user = repo.upsertUser({ provider: "local", providerUserId: "sse-reader", username: "reader", isAdmin: false });
-    repo.createSession(user.id, hashSessionToken("sse-token"), null, "browser");
+    const user = repo.identity.upsertUser({ provider: "local", providerUserId: "sse-reader", username: "reader", isAdmin: false });
+    repo.identity.createSession(user.id, hashSessionToken("sse-token"), null, "browser");
     const handler = createPodibleFetchHandler(repo, Date.now(), null, { acquisitionEvents: events });
     const url = "http://localhost" + acquisitionEventsPath;
     expect(await (await handler(new Request(url))).text()).toContain('"code":"UNAUTHORIZED"');

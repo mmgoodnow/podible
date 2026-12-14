@@ -33,7 +33,7 @@ async function fixture() {
   const db = new Database(dbPath);
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const user = repo.upsertUser({ provider: "local", providerUserId: "tv-pack-nomination", username: "viewer", isAdmin: false });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "tv-pack-nomination", username: "viewer", isAdmin: false });
   const request = repo.tv.request(user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.map(ep => ep.key));
   const { targetId, requestId, episodeIds } = request;
   const roots = tvRoots(root, "/data/views/plex/tv");

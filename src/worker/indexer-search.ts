@@ -24,7 +24,7 @@ export async function selectWithIndexerRecovery<T extends { selections: unknown[
     const checkpoint = await durableStep<SearchCheckpoint>(ctx, `${request.media}:search${suffix}`, async () => {
       searched = true;
       const settings = ctx.getSettings();
-      const book = ctx.repo.getBookRow(request.bookId);
+      const book = ctx.repo.catalog.getBookRow(request.bookId);
       const plan = await planIndexerQuery(settings, { media: request.media, query: request.query, title: book?.title, author: book?.author }, ctx.modelProvider);
       const batch = await runSearchBatch(settings, { ...request, query: plan.primaryQuery }, { alternateQuery: plan.alternateQuery,
         onRequest: () => recordIndexerTraffic(ctx.repo, "acquisition", "search_text") });

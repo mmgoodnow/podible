@@ -70,7 +70,7 @@ try {
   }
   const client = new TransmissionAdapter({ clientId: `transmission:${identity.id}`, roots: { movies: path.join(root, "downloads") }, ownershipTag: "Podible Movies", rpc });
   await prepareVideoStorage(repo, path.join(root, "objects"));
-  const user = repo.upsertUser({ provider: "local", providerUserId: "lab", username: "lab", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "lab", username: "lab", isAdmin: true });
   const request = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
   const acquisition = repo.movies.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "movie_acquire" }).id).acquisition;
   const fileId = randomUUID(), relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`, canonical = path.join(root, "objects", relativePath);

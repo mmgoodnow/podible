@@ -87,7 +87,7 @@ describe("library scanner metadata hydration", () => {
       expect(result.booksCreated).toBe(1);
       expect(result.assetsCreated).toBe(1);
 
-      const scanned = repo.findBookByTitleAuthor(title, author);
+      const scanned = repo.catalog.findBookByTitleAuthor(title, author);
       expect(scanned).toBeTruthy();
       expect(scanned?.language).toBe("eng");
       expect(scanned?.published_at).toBe("1965-01-01T00:00:00.000Z");
@@ -144,9 +144,9 @@ describe("library scanner metadata hydration", () => {
       expect(result.booksCreated).toBe(1);
       expect(result.assetsCreated).toBe(1);
 
-      expect(repo.findBookByTitleAuthor("Dune", "Frank Herbert")).toBeTruthy();
-      expect(repo.findBookByTitleAuthor("dataSources", ".idea")).toBeNull();
-      expect(repo.findBookByTitleAuthor("Contents", "Forecast.app")).toBeNull();
+      expect(repo.catalog.findBookByTitleAuthor("Dune", "Frank Herbert")).toBeTruthy();
+      expect(repo.catalog.findBookByTitleAuthor("dataSources", ".idea")).toBeNull();
+      expect(repo.catalog.findBookByTitleAuthor("Contents", "Forecast.app")).toBeNull();
     } finally {
       globalThis.fetch = originalFetch;
       db.close();
@@ -190,17 +190,17 @@ describe("library scanner metadata hydration", () => {
       expect(result.booksCreated).toBe(1);
       expect(result.assetsCreated).toBe(1);
 
-      const book = repo.findBookByTitleAuthor("Normal People", "Sally Rooney");
+      const book = repo.catalog.findBookByTitleAuthor("Normal People", "Sally Rooney");
       expect(book).toBeTruthy();
-      const assets = book ? repo.listAssetsByBook(book.id) : [];
+      const assets = book ? repo.assets.listAssetsByBook(book.id) : [];
       expect(assets.length).toBe(1);
-      const assetFiles = assets[0] ? repo.getAssetFiles(assets[0].id) : [];
+      const assetFiles = assets[0] ? repo.assets.getAssetFiles(assets[0].id) : [];
       expect(assetFiles.length).toBe(1);
       expect(assetFiles[0]?.identity_path).toBe(path.join(bookDir, "Normal People.epub"));
       expect(assetFiles[0]?.path).toContain(`${path.sep}.podible${path.sep}content${path.sep}`);
       const rescan = await scanLibraryRoot(repo, tmpRoot);
       expect(rescan.assetsCreated).toBe(0);
-      expect(repo.listAssetsByBook(book!.id)).toHaveLength(1);
+      expect(repo.assets.listAssetsByBook(book!.id)).toHaveLength(1);
     } finally {
       globalThis.fetch = originalFetch;
       db.close();

@@ -23,7 +23,7 @@ test.each(["replay", "legacy restart", "restart"])("parallel TV probes share the
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "tv-probe-wake-"));
   const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
-  const user = repo.upsertUser({ provider: "local", providerUserId: "probe", username: "probe", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "probe", username: "probe", isAdmin: true });
   const request = repo.tv.request(user.id, { key: "tvdb:703", tvdbId: 703, tmdbId: null, title: "Parallel", aliases: [],
     year: 2020, anime: false, relations: [], episodes: [{ key: "tvdb:70301", title: "Pilot", airDate: "2020-01-01",
       runtimeMinutes: 24, numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: 1 }] }]
@@ -93,7 +93,7 @@ test.each([[false, false, false], [true, false, false], [false, true, false], [t
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.tv.managedRoot = root; settings.tv.plexViewPath = "/server/tv"; repo.updateSettings(settings);
   const roots = tvRoots(root, settings.tv.plexViewPath); await prepareVideoStorage(repo, roots.contentRoot);
-  const user = repo.upsertUser({ provider: "local", providerUserId: "admission", username: "admission", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "admission", username: "admission", isAdmin: true });
   const catalog = { key: "tvdb:701", tvdbId: 701, tmdbId: null, title: "Admission fixture", aliases: [], year: 2020,
     anime: false, relations: [], episodes: [1, 2, 3].map(id => ({ key: `tvdb:${70100 + id}`, title: `Episode ${id}`,
       airDate: "2020-01-01", runtimeMinutes: 24, refs: [{ provider: "tvdb" as const, id: String(70100 + id), source: "fixture" }],
@@ -185,7 +185,7 @@ test.each([false, true])("unfenced reconciliation clears an abandoned publicatio
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.tv.managedRoot = root; settings.tv.plexViewPath = "/server/tv"; repo.updateSettings(settings);
   const roots = tvRoots(root, settings.tv.plexViewPath); await prepareVideoStorage(repo, roots.contentRoot);
-  const user = repo.upsertUser({ provider: "local", providerUserId: "abandoned", username: "abandoned", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "abandoned", username: "abandoned", isAdmin: true });
   const catalog = { key: "tvdb:702", tvdbId: 702, tmdbId: null, title: "Abandoned fixture", aliases: [], year: 2020,
     anime: false, relations: [], episodes: [1, 2].map(id => ({ key: `tvdb:${70200 + id}`, title: `Episode ${id}`,
       airDate: "2020-01-01", runtimeMinutes: 24,

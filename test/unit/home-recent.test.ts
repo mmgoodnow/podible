@@ -10,21 +10,21 @@ import { fixtureTvEntry } from "../fixtures/tv-catalog";
 test("recent rails use real publication dates, bounded SQL and no private pending data or writes", () => {
   using db = new Database(":memory:"); runMigrations(db);
   const repo = new BooksRepo(db); repo.ensureSettings();
-  const user = repo.upsertUser({ provider: "local", providerUserId: "rails", username: "Reader", isAdmin: false });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "rails", username: "Reader", isAdmin: false });
   const newest = publishRailMovie(repo, db, user.id, 400, "Newly published", "2026-11-02T00:00:00Z");
   publishRailMovie(repo, db, user.id, 401, "Higher ID but older", "2025-01-01T00:00:00Z");
   const future = publishRailMovie(repo, db, user.id, 402, "Future event", "2099-01-01T00:00:00Z");
   db.query("UPDATE movies SET updated_at='2099-01-01' WHERE tmdb_id=401").run();
   db.query("UPDATE movies SET metadata_json=json_set(metadata_json,'$.posterUrl','https://private-sonarr.invalid/art?apikey=secret') WHERE tmdb_id=400").run();
   repo.movies.event(newest.request.targetId, null, `published:${newest.request.targetId}:upgrade`, "available", "Upgrade");
-  const book = repo.createBook({ title: "Imported book", author: "Author" });
-  const manifestation = repo.addManifestation({ bookId: book.id, kind: "ebook", label: "Imported edition" });
-  repo.addAsset({ bookId: book.id, kind: "single", mime: "application/epub+zip", totalSize: 10, durationMs: null, sourceReleaseId: null,
+  const book = repo.catalog.createBook({ title: "Imported book", author: "Author" });
+  const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "ebook", label: "Imported edition" });
+  repo.assets.addAsset({ bookId: book.id, kind: "single", mime: "application/epub+zip", totalSize: 10, durationMs: null, sourceReleaseId: null,
     manifestationId: manifestation.id,
     files: [{ path: "/fixture/book.epub", size: 10, start: 0, end: 9, durationMs: 0, title: "Book" }] });
   db.query("UPDATE books SET added_at='2099-01-01',published_at='1900-01-01'").run();
   db.query("UPDATE assets SET created_at='2026-10-30T12:00:00Z'").run();
-  repo.createBook({ title: "Someone else's pending book", author: "Private" });
+  repo.catalog.createBook({ title: "Someone else's pending book", author: "Private" });
   const before = db.query("SELECT total_changes() AS n").get();
   const queries = spyOn(db, "query");
   const result = readHomeRecent(db, { now: "2026-11-04T00:00:00Z", limit: 1 });
@@ -42,7 +42,7 @@ test("recent rails use real publication dates, bounded SQL and no private pendin
 
 test("aired rail requires recent real dates and exact healthy selected episode coverage", () => {
   using db = new Database(":memory:"); runMigrations(db); const repo = new BooksRepo(db); repo.ensureSettings();
-  const user = repo.upsertUser({ provider: "local", providerUserId: "tv-rails", username: "Reader", isAdmin: false });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "tv-rails", username: "Reader", isAdmin: false });
   const selected = publishRailTv(repo, db, user.id, 800, "Recent selected episode", "2026-10-30T00:00:00Z", "2026-11-01");
   publishRailTv(repo, db, user.id, 801, "Future", "2026-10-30T00:00:00Z", "2099-01-01");
   publishRailTv(repo, db, user.id, 802, "Undated", "2026-10-30T00:00:00Z", null);
@@ -59,8 +59,8 @@ test("aired rail requires recent real dates and exact healthy selected episode c
 test("upcoming rail shows only the viewer's dated, unfulfilled requests in the next two weeks", () => {
   using db = new Database(":memory:"); runMigrations(db);
   const repo = new BooksRepo(db); repo.ensureSettings();
-  const viewer = repo.upsertUser({ provider: "local", providerUserId: "viewer", username: "Viewer", isAdmin: false });
-  const other = repo.upsertUser({ provider: "local", providerUserId: "other", username: "Other", isAdmin: false });
+  const viewer = repo.identity.upsertUser({ provider: "local", providerUserId: "viewer", username: "Viewer", isAdmin: false });
+  const other = repo.identity.upsertUser({ provider: "local", providerUserId: "other", username: "Other", isAdmin: false });
   const policy = repo.getSettings().movies.qualityPolicy;
   const movie = { ...fixtureMovie, releaseDate: "2026-11-06" };
   repo.movies.request(viewer.id, { ...movie, tmdbId: 101, title: "Upcoming movie" }, policy);

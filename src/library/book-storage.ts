@@ -18,12 +18,14 @@ type ViewFile = {
   start?: number;
 };
 export type BookStorageRepo = {
-  listAllBooks(): readonly { id: number; title: string; author: string }[];
-  listAssetsByBook(bookId: number): readonly {
-    id: number;
-    manifestation_id: number | null;
-  }[];
-  getAssetFiles(assetId: number): readonly ViewFile[];
+  catalog: { listAllBooks(): readonly { id: number; title: string; author: string }[] };
+  assets: {
+    listAssetsByBook(bookId: number): readonly {
+      id: number;
+      manifestation_id: number | null;
+    }[];
+    getAssetFiles(assetId: number): readonly ViewFile[];
+  };
 };
 
 const markerName = ".podible-content.json";
@@ -262,10 +264,10 @@ function comparePath(a: LibraryViewEntry, b: LibraryViewEntry) {
 export function bookViewEntries(repo: BookStorageRepo, libraryRoot: string): LibraryViewEntry[] {
   const contentRoot = bookContentRoot(libraryRoot);
   const entries: LibraryViewEntry[] = [];
-  for (const book of repo.listAllBooks()) {
+  for (const book of repo.catalog.listAllBooks()) {
     const folder = bookViewDirectory(book);
-    for (const asset of repo.listAssetsByBook(book.id)) {
-      const files = [...repo.getAssetFiles(asset.id)].sort((a, b) => (a.start ?? 0) - (b.start ?? 0) || a.id - b.id);
+    for (const asset of repo.assets.listAssetsByBook(book.id)) {
+      const files = [...repo.assets.getAssetFiles(asset.id)].sort((a, b) => (a.start ?? 0) - (b.start ?? 0) || a.id - b.id);
       for (const [index, file] of files.entries()) {
         if (!canonicalFile(file, contentRoot)) continue;
         const original = path.basename(file.identity_path || file.source_path || file.path);
@@ -285,9 +287,9 @@ function regularFilesToAdopt(repo: BookStorageRepo, libraryRoot: string): Librar
   const contentRoot = bookContentRoot(libraryRoot);
   const entries = new Map<string, LibraryViewEntry>();
   const aliases = [...roots.entries()].sort(([a], [b]) => b.length - a.length);
-  for (const book of repo.listAllBooks()) {
-    for (const asset of repo.listAssetsByBook(book.id)) {
-      for (const file of repo.getAssetFiles(asset.id)) {
+  for (const book of repo.catalog.listAllBooks()) {
+    for (const asset of repo.assets.listAssetsByBook(book.id)) {
+      for (const file of repo.assets.getAssetFiles(asset.id)) {
         if (!canonicalFile(file, contentRoot) || !file.identity_path || !path.isAbsolute(file.identity_path)) continue;
         let original = path.resolve(file.identity_path);
         // Translate only roots explicitly resolved during preparation, never arbitrary symlinks.

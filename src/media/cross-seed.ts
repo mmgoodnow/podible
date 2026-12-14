@@ -54,7 +54,7 @@ const configuredClient = async (settings: AppSettings, scope: CrossSeedScope) =>
 const configuration = (settings: AppSettings, scope: CrossSeedScope) => createHash("sha256")
   .update(JSON.stringify([root(settings, scope), settings.prowlarr, settings.torznab])).digest("hex");
 
-type ReuseDemand = Pick<BooksRepo, "getBookRow"> & {
+type ReuseDemand = { catalog: Pick<BooksRepo["catalog"], "getBookRow"> } & {
   movies: Pick<BooksRepo["movies"], "target">;
   tv: Pick<BooksRepo["tv"], "target">;
   retention: Pick<BooksRepo["retention"], "get">;
@@ -68,7 +68,7 @@ export type ReuseQueue = ReuseDemand & ReuseOffers & Pick<BooksRepo, "transactio
 
 export function assertCrossSeedDemand(repo: ReuseDemand, scope: CrossSeedScope) {
   if (isBookCrossSeedScope(scope)) {
-    if (!repo.getBookRow(scope.targetId)) throw new Error("Reuse book is missing");
+    if (!repo.catalog.getBookRow(scope.targetId)) throw new Error("Reuse book is missing");
     return;
   }
   const intent = repo.retention.get({ namespace: scope.media === "tv" ? "tv-target" : "movie-target", id: String(scope.targetId) });

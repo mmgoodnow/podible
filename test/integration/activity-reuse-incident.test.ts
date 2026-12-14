@@ -22,7 +22,7 @@ test("Activity identifies a reuse metainfo failure without exposing or guessing 
     const repo = new BooksRepo(db), settings = repo.getSettings();
     settings.prowlarr = { url: "http://prowlarr.invalid:9696", apiKey: "settings-secret" };
     repo.updateSettings(settings);
-    const user = repo.upsertUser({ provider: "local", providerUserId: "reuse-fixture", username: "Admin", isAdmin: true });
+    const user = repo.identity.upsertUser({ provider: "local", providerUserId: "reuse-fixture", username: "Admin", isAdmin: true });
     const catalog = { ...fixtureTvEntry(), title: "Sense8" };
     const request = repo.tv.request(user.id, catalog, {}, [catalog.episodes[0]!.key]);
     const now = Date.now(), at = new Date(now).toISOString();

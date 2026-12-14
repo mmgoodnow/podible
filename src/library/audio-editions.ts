@@ -44,8 +44,8 @@ export function readAudioEditionStatus(repo: BooksRepo, bookId: number, edition:
   if (jobId === null) return status("idle");
   const request = getRequest(repo, jobId);
   const candidate = request.candidate;
-  if (candidate?.ready && repo.getManifestation(candidate.id) &&
-      repo.listAssetsByManifestation(candidate.id).length === candidate.count) return status("ready", candidate.id);
+  if (candidate?.ready && repo.assets.getManifestation(candidate.id) &&
+      repo.assets.listAssetsByManifestation(candidate.id).length === candidate.count) return status("ready", candidate.id);
   const parent = repo.getJobStatus(jobId);
   if (parent === "queued") return status("queued");
   if (parent === "running") return status(candidate ? "importing" : "searching");
@@ -78,7 +78,7 @@ export function markAudioEditionNoMatch(repo: BooksRepo, jobId: number): void {
 
 export function stageAudioEdition(repo: BooksRepo, jobId: number, id: number, count: number): void {
   const request = getRequest(repo, jobId);
-  const manifestation = repo.getManifestation(id);
+  const manifestation = repo.assets.getManifestation(id);
   if (manifestation?.book_id !== request.bookId || manifestation.kind !== "audio")
     throw new Error("Audiobook edition manifestation does not belong to the request");
   if (request.candidate && (request.candidate.id !== id || request.candidate.count !== count))
@@ -106,23 +106,23 @@ export function finalizeAudioEdition(repo: BooksRepo, jobId: number, manifestati
   repo.transaction(() => {
     const request = getRequest(repo, jobId);
     const candidate = request.candidate;
-    const manifestation = repo.getManifestation(manifestationId);
+    const manifestation = repo.assets.getManifestation(manifestationId);
     if (!candidate || candidate.id !== manifestationId || manifestation?.book_id !== request.bookId || manifestation.kind !== "audio")
       throw new Error("Audiobook edition changed identity before publication");
     if (candidate.ready || repo.getJsonState(latestKey(request.bookId, request.edition)) !== jobId) return;
-    const assets = repo.listAssetsByManifestation(manifestationId);
+    const assets = repo.assets.listAssetsByManifestation(manifestationId);
     if (assets.length < candidate.count) return;
     if (assets.length !== candidate.count || assets.some((asset, index) => {
       const releaseId = asset.source_release_id;
-      const files = repo.getAssetFiles(asset.id);
+      const files = repo.assets.getAssetFiles(asset.id);
       return asset.sequence_in_manifestation !== index || releaseId === null || releaseId !== candidate.parts[index]?.releaseId ||
         !asset.mime.startsWith("audio/") || files.length === 0 || files.some((file) => file.size <= 0 || file.duration_ms <= 0);
     })) throw new Error("Requested audiobook does not contain playable audio for all ordered parts");
     if (assets.some((asset) => repo.bookReleases.get(asset.source_release_id!)?.status !== "imported")) return;
-    const incumbent = selectPreferredAudioManifestation(repo.listManifestationsByBook(request.bookId)
+    const incumbent = selectPreferredAudioManifestation(repo.assets.listManifestationsByBook(request.bookId)
       .filter((row) => row.id !== manifestationId && row.kind === "audio" && row.preferred_score >= 0)
-      .map((row) => ({ manifestation: row, containers: repo.listAssetsByManifestation(row.id) })));
-    repo.setManifestationPreference(manifestationId, incumbent ? -1 : 0);
+      .map((row) => ({ manifestation: row, containers: repo.assets.listAssetsByManifestation(row.id) })));
+    repo.assets.setManifestationPreference(manifestationId, incumbent ? -1 : 0);
     candidate.ready = true;
     repo.setJsonState(requestKey(jobId), request);
   });

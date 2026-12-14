@@ -35,12 +35,12 @@ export async function readLibraryInventory(repo: BooksRepo): Promise<LibraryInve
     unit.alternatives.push(...alternatives); unit.references.push(...references); units.set(id, unit);
   };
   const bookRoot = settings.libraryRoot ? path.join(path.resolve(settings.libraryRoot), ".podible", "content") : "";
-  for (const book of repo.listAllBooks()) {
-    for (const manifestation of repo.listManifestationsByBook(book.id)) {
+  for (const book of repo.catalog.listAllBooks()) {
+    for (const manifestation of repo.assets.listManifestationsByBook(book.id)) {
       if (manifestation.preferred_score < 0) continue; // Staged, not approved for playback.
-      const containers = repo.listAssetsByManifestation(manifestation.id);
+      const containers = repo.assets.listAssetsByManifestation(manifestation.id);
       if (!containers.length) continue;
-      const members = containers.flatMap(asset => repo.getAssetFiles(asset.id));
+      const members = containers.flatMap(asset => repo.assets.getAssetFiles(asset.id));
       const refs = members.map(file => addFile(bookRoot, file.path, file.size));
       // An empty member container must not make a multipart manifestation look complete.
       const alternatives = containers.every(asset => members.some(file => file.asset_id === asset.id)) ? [refs] : [[]];

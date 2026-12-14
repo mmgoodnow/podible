@@ -22,7 +22,7 @@ test("independent 1080p and 4K movie targets publish together; compatible reques
   settings.movies.managedRoot = root;
   settings.movies.plexViewPath = "/data/view";
   repo.updateSettings(settings);
-  const user = repo.upsertUser({ provider: "local", providerUserId: "versions", username: "requester", isAdmin: false });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "versions", username: "requester", isAdmin: false });
   const fixture = createFixtureMovieServices(root);
   fixture.addOffer("1080p", 1920);
   fixture.addOffer("4k", 3840);

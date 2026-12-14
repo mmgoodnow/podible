@@ -64,7 +64,7 @@ for (const { boundary, mode } of scenarios) {
         polling: { rtorrentMs: 50 }
       })
     );
-    const book = repo.createBook({ title: "Red Rising", author: "Pierce Brown" });
+    const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
     repo.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id, media: ["audio"] } });
     const launch = (stop: string) =>
       Bun.spawn([process.execPath, "run", "test/fixtures/media-execution-process.ts", root, stop], {
@@ -88,7 +88,7 @@ for (const { boundary, mode } of scenarios) {
           boundary === "asset-publication"
             ? repo
                 .listJobsByType("import")
-                .find((job) => job.release_id === repo.listAssetsByBook(book.id)[0]!.source_release_id)!.id
+                .find((job) => job.release_id === repo.assets.listAssetsByBook(book.id)[0]!.source_release_id)!.id
             : 1;
         repo.markJobCancelled(target, "User cancelled");
         await writeFile(`${root}/resume`, "yes");
@@ -100,7 +100,7 @@ for (const { boundary, mode } of scenarios) {
         expect(repo.getJob(target)?.status).toBe("cancelled");
         if (boundary !== "asset-publication") {
           expect(repo.bookReleases.forBook(book.id)).toHaveLength(0);
-          expect(repo.listAssetsByBook(book.id)).toHaveLength(0);
+          expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(0);
           expect(bookTorrentClient.adds).toHaveLength(0);
         }
         if (mode === "cancel") return;
@@ -133,13 +133,13 @@ for (const { boundary, mode } of scenarios) {
         expect(files[0]!.path).toStartWith(path.join(binding!.root_path, hash) + path.sep);
       }
       expect(repo.bookReleases.forBook(book.id)).toHaveLength(2);
-      const manifestations = repo.listManifestationsByBook(book.id);
+      const manifestations = repo.assets.listManifestationsByBook(book.id);
       expect(manifestations).toHaveLength(1);
       expect(
-        repo.listAssetsByManifestation(manifestations[0]!.id).map((asset) => asset.sequence_in_manifestation)
+        repo.assets.listAssetsByManifestation(manifestations[0]!.id).map((asset) => asset.sequence_in_manifestation)
       ).toEqual([0, 1]);
       expect(
-        repo.listAssetsByManifestation(manifestations[0]!.id)
+        repo.assets.listAssetsByManifestation(manifestations[0]!.id)
           .map((asset) => repo.bookReleases.get(asset.source_release_id!)!.info_hash)
       ).toEqual(hashes);
       expect(repo.listJobsByType("import")).toHaveLength(2);

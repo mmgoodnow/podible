@@ -43,7 +43,7 @@ async function fixture() {
   settings.movies.plexToken = "private-plex-key";
   repo.updateSettings(settings);
   for (const kind of ["movies", "tv"] as const) await prepareVideoStorage(repo, path.join(settings[kind].managedRoot, "objects"));
-  const user = repo.upsertUser({ provider: "local", providerUserId: "recovery", username: "recovery", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "recovery", username: "recovery", isAdmin: true });
   const requestedMovie = repo.movies.request(user.id, movie, defaultVideoQualityPolicy);
   const requestedTv = repo.tv.request(user.id, tv, defaultVideoQualityPolicy, tv.episodes.map((episode) => episode.key));
   const keys: RecoveryKey[] = [

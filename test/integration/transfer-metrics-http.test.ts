@@ -14,10 +14,10 @@ import { transferMetricsStatusSchema } from "../../src/media/transfer-metrics-ty
 test("metrics use admin authentication, expose no tracker editor, and reads have no daemon side effects", async () => {
   const db = new Database(":memory:"); runMigrations(db); const repo = new BooksRepo(db); repo.ensureSettings();
   try {
-    const admin = repo.upsertUser({ provider: "local", providerUserId: "metrics-admin", username: "Administrator", isAdmin: true });
-    const reader = repo.upsertUser({ provider: "local", providerUserId: "metrics-reader", username: "Reader", isAdmin: false });
-    repo.createSession(admin.id, hashSessionToken("metrics-admin-token"), null, "app");
-    repo.createSession(reader.id, hashSessionToken("metrics-reader-token"), null, "app");
+    const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "metrics-admin", username: "Administrator", isAdmin: true });
+    const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "metrics-reader", username: "Reader", isAdmin: false });
+    repo.identity.createSession(admin.id, hashSessionToken("metrics-admin-token"), null, "app");
+    repo.identity.createSession(reader.id, hashSessionToken("metrics-reader-token"), null, "app");
     const fetch = createPodibleFetchHandler(repo, Date.now());
     const request = (pathname: string, token?: string, body?: unknown) => fetch(new Request(`http://fixture.invalid${pathname}`, {
       method: body ? "POST" : "GET", headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body ? { "Content-Type": "application/json" } : {}) },
@@ -41,7 +41,7 @@ test("metrics use admin authentication, expose no tracker editor, and reads have
     }
     const call = async (method: string, params: unknown) => (await (await request("/rpc", "metrics-admin-token", { jsonrpc: "2.0", id: 1, method, params })).json()) as any;
     expect((await call("transferMetrics.status", {})).result.summary).toBeNull();
-    repo.createBook({ title: "Wanted book", author: "Reader" });
+    repo.catalog.createBook({ title: "Wanted book", author: "Reader" });
     expect((await call("transferMetrics.published", {})).result).toEqual({
       books: 0, ebooks: 0, audiobooks: 0, movies: 0, shows: 0, seasons: 0, episodes: 0,
     });

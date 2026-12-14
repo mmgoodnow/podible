@@ -173,7 +173,7 @@ const singletonAnswer = { ...answer, confidence: 0.98, probabilities: [{ value: 
 function searchFixture(db: Database) {
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+  const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
   const input = { query: "Dune Frank Herbert", media: "ebook" as const, book, results: [offer] };
   return { repo, book, input };
 }
@@ -249,7 +249,7 @@ test("opt-in leaves deterministic and Responses behavior intact outside the coho
     });
     expect(result.selections[0]?.parts).toEqual([offer]);
   }
-  repo.addManifestation({ bookId: book.id, kind: "ebook" });
+  repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });
   expect((await selectSearchCandidates(settings, input, runtime)).mode).toBe("deterministic");
   expect(responses.turns()).toBe(1);
   expect(singletonResponses.turns()).toBe(3);

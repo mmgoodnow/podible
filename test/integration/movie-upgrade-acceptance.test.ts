@@ -51,10 +51,10 @@ async function setup(engine: Engine, plexAttempts = 3, initialize: typeof runMig
   });
   repo.updateSettings(settings);
   for (const token of ["owner", "stranger"]) {
-    const user = repo.upsertUser({
+    const user = repo.identity.upsertUser({
       provider: "local", providerUserId: token, username: token, isAdmin: false,
     });
-    repo.createSession(user.id, hashSessionToken(token), null, "browser");
+    repo.identity.createSession(user.id, hashSessionToken(token), null, "browser");
   }
   let control: UpgradeControl = {
     offers: ["original"], plexVerified: true, pauseAt: [],

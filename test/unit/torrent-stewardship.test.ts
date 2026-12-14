@@ -33,7 +33,7 @@ async function setup() {
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.libraryRoot = path.join(root, "library"); settings.movies.managedRoot = path.join(root, "movies"); settings.tv.managedRoot = path.join(root, "tv");
   repo.updateSettings(settings);
-  const book = repo.createBook({ title: "A book", author: "Author" });
+  const book = repo.catalog.createBook({ title: "A book", author: "Author" });
   const bookRoot = path.join(settings.libraryRoot, ".podible", "downloads"), token = randomUUID();
   await fs.mkdir(path.join(bookRoot, hashes.books), { recursive: true });
   await fs.writeFile(path.join(bookRoot, ".podible-content.json"), JSON.stringify({ id: token }));
@@ -245,11 +245,11 @@ test("ADMIN API enforces auth before all I/O, exposes read-only status and expli
   const s = await setup();
   try {
     for (const name of ["user", "admin"]) {
-      const user = s.repo.upsertUser({ provider: "local", providerUserId: name, username: name, isAdmin: name === "admin" });
-      s.repo.createSession(user.id, hashSessionToken(name), null, "browser");
+      const user = s.repo.identity.upsertUser({ provider: "local", providerUserId: name, username: name, isAdmin: name === "admin" });
+      s.repo.identity.createSession(user.id, hashSessionToken(name), null, "browser");
     }
     const ctx = (token: string): RpcContext => ({ repo: s.repo, startTime: 0, request: new Request("http://localhost/rpc"),
-      session: s.repo.getSessionByTokenHash(hashSessionToken(token)) });
+      session: s.repo.identity.getSessionByTokenHash(hashSessionToken(token)) });
     const router = createStewardshipRouter({ connection: s.engine, now: s.now });
     expect(Object.keys(router.routes)).toEqual(["status", "collect"]);
     expect(router.routes.status.readOnly).toBe(true); expect(router.routes.collect.readOnly).toBe(false);
@@ -374,7 +374,7 @@ test("scheduler eligibility retains orphaned book seed bindings instead of depen
   const s = await setup();
   try {
     s.db.query("DELETE FROM books").run(); s.db.query("DELETE FROM media_torrents WHERE id NOT IN (SELECT torrent_id FROM book_torrent_bindings)").run();
-    expect(s.repo.hasBooks()).toBe(false); expect(s.repo.movies.hasTargets()).toBe(false); expect(s.repo.tv.hasTargets()).toBe(false);
+    expect(s.repo.catalog.hasBooks()).toBe(false); expect(s.repo.movies.hasTargets()).toBe(false); expect(s.repo.tv.hasTargets()).toBe(false);
     expect(hasTorrentStewardshipBindings(s.repo)).toBe(true);
     s.db.query("DELETE FROM book_torrent_bindings").run();
     expect(hasTorrentStewardshipBindings(s.repo)).toBe(false);

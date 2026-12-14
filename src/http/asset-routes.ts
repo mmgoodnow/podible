@@ -25,9 +25,9 @@ export function createAssetsIndexRoutes(repo: BooksRepo): Hono<HttpEnv> {
   app.use("*", requireAuthenticatedRequest);
   app.get("/", (c) => {
     const bookId = parseId(c.req.query("bookId") ?? "");
-    const assets = repo.listAssetsByBook(bookId).map((asset) => ({
+    const assets = repo.assets.listAssetsByBook(bookId).map((asset) => ({
       ...asset,
-      files: repo.getAssetFiles(asset.id),
+      files: repo.assets.getAssetFiles(asset.id),
       stream_ext: streamExtension(asset),
     }));
     return c.json({ assets });
@@ -40,11 +40,11 @@ export function createStreamRoutes(repo: BooksRepo): Hono<HttpEnv> {
   app.use("*", requireAuthenticatedRequest);
   app.get("/m/:idPart", async (c) => {
     const manifestationId = parseId(c.req.param("idPart").split(".")[0] ?? "");
-    const target = repo.getManifestationWithContainers(manifestationId);
+    const target = repo.assets.getManifestationWithContainers(manifestationId);
     if (!target) {
       return c.notFound();
     }
-    const book = repo.getBookRow(target.manifestation.book_id);
+    const book = repo.catalog.getBookRow(target.manifestation.book_id);
     return streamAudioManifestation(c.req.raw, repo, target.manifestation, target.containers, book?.cover_path);
   });
   return app;
@@ -55,7 +55,7 @@ export function createChaptersRoutes(repo: BooksRepo): Hono<HttpEnv> {
   app.use("*", requireAuthenticatedRequest);
   app.get("/m/:idPart", async (c) => {
     const manifestationId = parseId(c.req.param("idPart").replace(/\.json$/i, ""));
-    const target = repo.getManifestationWithContainers(manifestationId);
+    const target = repo.assets.getManifestationWithContainers(manifestationId);
     if (!target) {
       return c.json({ error: "not_found" }, 404);
     }
@@ -73,7 +73,7 @@ export function createTranscriptsRoutes(repo: BooksRepo): Hono<HttpEnv> {
   app.use("*", requireAuthenticatedRequest);
   app.get("/m/:idPart", async (c) => {
     const manifestationId = parseId(c.req.param("idPart").replace(/\.json$/i, ""));
-    if (!repo.getManifestationWithContainers(manifestationId)) {
+    if (!repo.assets.getManifestationWithContainers(manifestationId)) {
       return c.json({ error: "not_found" }, 404);
     }
     const row = repo.chapters.transcript(manifestationId);
@@ -103,7 +103,7 @@ export function createCoverRoutes(repo: BooksRepo): Hono<HttpEnv> {
   app.use("*", requireAuthenticatedRequest);
   app.get("/:idPart", async (c) => {
     const bookId = parseId(c.req.param("idPart").replace(/\.jpg$/i, ""));
-    const book = repo.getBookRow(bookId);
+    const book = repo.catalog.getBookRow(bookId);
     if (!book?.cover_path) {
       return c.notFound();
     }
@@ -146,7 +146,7 @@ export function createEbookRoutes(repo: BooksRepo): Hono<HttpEnv> {
   app.use("*", requireAuthenticatedRequest);
   app.get("/:assetId", async (c) => {
     const assetId = parseId(c.req.param("assetId"));
-    const target = repo.getAssetWithFiles(assetId);
+    const target = repo.assets.getAssetWithFiles(assetId);
     if (!target || (target.asset.mime !== "application/epub+zip" && target.asset.mime !== "application/pdf")) {
       return c.notFound();
     }

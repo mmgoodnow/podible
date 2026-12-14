@@ -89,7 +89,7 @@ const noMetainfo = async () => { throw new Error("Unexpected torrent inspection"
 test("all six acquisition questions accept a screened local candidate without running Responses", async () => {
   using db = new Database(":memory:");
   runMigrations(db);
-  const repo = new BooksRepo(db), book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+  const repo = new BooksRepo(db), book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
   const mock = decisions();
   const audioOffer = { ...offer, title: "Dune Frank Herbert Audiobook M4B", mediaType: "audio" as const, guid: "private-evidence", leechers: 0, raw: {} };
   await withAgentUsageAccounting(repo, async () => {
@@ -204,7 +204,7 @@ test("the bounded video cohort accepts twelve screened choices, but not thirteen
 test("a reviewed managed book import cannot fall through to deterministic publish or replay an unowned path", async () => {
   using db = new Database(":memory:");
   runMigrations(db);
-  const repo = new BooksRepo(db), book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+  const repo = new BooksRepo(db), book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
   const release = repo.bookReleases.create({ bookId: book.id, provider: "fixture", title: "Dune Frank Herbert EPUB", mediaType: "ebook",
     url: offer.url, infoHash: "a".repeat(40) });
   const job = repo.createJob({ type: "import", bookId: book.id, releaseId: release.id, payload: { preferAgentFirst: true } });
@@ -221,7 +221,7 @@ test("a reviewed managed book import cannot fall through to deterministic publis
     } }, job)).rejects.toThrow(reason);
     expect(steps).toEqual(["import:source", "import:agent-first:inspect", "import:agent-first:select"]);
   }
-  expect(repo.findAssetByImportKey(`import:${job.id}`)).toBeNull();
+  expect(repo.assets.findAssetByImportKey(`import:${job.id}`)).toBeNull();
 });
 
 test("movie reuse requires proven eligibility and ranks tier before preference, then stable ID", () => {

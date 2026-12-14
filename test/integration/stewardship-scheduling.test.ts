@@ -15,7 +15,7 @@ test("normal scheduler dispatches one durable observation per slot, including af
   runMigrations(db);
   const repo = new BooksRepo(db);
   repo.ensureSettings();
-  const book = repo.createBook({ title: "Owned library", author: "Fixture" });
+  const book = repo.catalog.createBook({ title: "Owned library", author: "Fixture" });
   repo.bookTorrents.reserve({ infoHash: "a".repeat(40), bookId: book.id,
     clientId: "transmission:11111111-1111-4111-8111-111111111111", rootPath: root,
     rootToken: "22222222-2222-4222-8222-222222222222" });

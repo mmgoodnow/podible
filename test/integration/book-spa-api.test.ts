@@ -62,7 +62,7 @@ test("opaque tRPC cover URLs immediately change version after cover selection wh
   try {
     const oldPath = path.join(data.root, "first-cover.jpg");
     await writeFile(oldPath, "first-cover");
-    data.repo.updateBookMetadata(data.book.id, { coverPath: oldPath });
+    data.repo.catalog.updateBookMetadata(data.book.id, { coverPath: oldPath });
     data.db.query("UPDATE books SET updated_at=? WHERE id=?").run("2026-01-01T00:00:00.000Z", data.book.id);
     const handler = createPodibleFetchHandler(data.repo, Date.now());
     const request = (url: string, headers: Record<string, string> = {}) => handler(new Request(new URL(url, "http://localhost").href, {
@@ -154,7 +154,7 @@ test("typed book RPC creates ordered manual editions through the private client 
     const bookTorrentClient = new FakeBookTorrentClient(settings.libraryRoot);
     const client = appRouter.createCaller({
       repo: data.repo, request: new Request("http://localhost/"), startTime: Date.now(), bookTorrentClient,
-      session: data.repo.getSessionByTokenHash(hashSessionToken("book-spa-reader")),
+      session: data.repo.identity.getSessionByTokenHash(hashSessionToken("book-spa-reader")),
     });
     const search = await client.library.searchReleases({ bookId: data.book.id, mediaType: "audio", query: "" });
     expect(search.results).toHaveLength(2);
@@ -206,7 +206,7 @@ test("book adapters keep media URLs opaque, editions scoped, failures safe, and 
       repo: data.repo,
       request: new Request("http://localhost/book/1"),
       startTime: Date.now(),
-      session: data.repo.getSessionByTokenHash(
+      session: data.repo.identity.getSessionByTokenHash(
         hashSessionToken("book-spa-reader"),
       ),
     };
@@ -251,7 +251,7 @@ test("book adapters keep media URLs opaque, editions scoped, failures safe, and 
       manifestationId: data.manifestations[1]!.id,
     });
     expect(report.action).toBe("wrong_file_review_queued");
-    expect(data.repo.listAssetsByBook(data.book.id)).toHaveLength(4);
+    expect(data.repo.assets.listAssetsByBook(data.book.id)).toHaveLength(4);
     const payload = JSON.parse(data.repo.getJob(report.jobId)!.payload_json!);
     expect(payload.rejectedManifestationId).toBe(data.manifestations[1]!.id);
     const queued = await client.library.requestTranscription({
@@ -342,7 +342,7 @@ test("manifestation diagnostics preserve the admin tree and bound curation debug
       repo: data.repo,
       request: new Request("http://localhost/book/1"),
       startTime: Date.now(),
-      session: data.repo.getSessionByTokenHash(hashSessionToken("book-spa-admin")),
+      session: data.repo.identity.getSessionByTokenHash(hashSessionToken("book-spa-admin")),
     };
     const client = appRouter.createCaller(context);
     const manifestation = data.manifestations[1]!;
@@ -360,7 +360,7 @@ test("manifestation diagnostics preserve the admin tree and bound curation debug
         },
       }),
     });
-    const empty = data.repo.addManifestation({ bookId: data.book.id, kind: "audio", label: "Pending edition" });
+    const empty = data.repo.assets.addManifestation({ bookId: data.book.id, kind: "audio", label: "Pending edition" });
     const result = await client.book.diagnostics({ bookId: data.book.id });
     expect(result.manifestations).toHaveLength(5);
     expect(result.manifestations.find((item) => item.id === empty.id)?.containers).toEqual([]);
@@ -374,7 +374,7 @@ test("manifestation diagnostics preserve the admin tree and bound curation debug
     expect(JSON.stringify(result)).not.toContain("NEVER-EXPOSE-DEBUG");
     expect(JSON.stringify(result)).not.toContain("https://fixture.invalid");
     await expect(client.book.diagnostics({ bookId: 999999 })).rejects.toMatchObject({ code: "NOT_FOUND" });
-    const reader = appRouter.createCaller({ ...context, session: data.repo.getSessionByTokenHash(hashSessionToken("book-spa-reader")) });
+    const reader = appRouter.createCaller({ ...context, session: data.repo.identity.getSessionByTokenHash(hashSessionToken("book-spa-reader")) });
     await expect(reader.book.diagnostics({ bookId: data.book.id })).rejects.toMatchObject({ code: "FORBIDDEN" });
     await expect(appRouter.createCaller({ ...context, session: null }).book.diagnostics({ bookId: data.book.id })).rejects.toMatchObject({ code: "UNAUTHORIZED" });
     data.db.query("UPDATE chapter_analysis SET debug_json=? WHERE manifestation_id=?").run("{unfinished", manifestation.id);
@@ -412,7 +412,7 @@ test("a sleeping acquisition exposes its next attempt instead of looking stuck o
       repo: data.repo,
       request: new Request("http://localhost/"),
       startTime: Date.now(),
-      session: data.repo.getSessionByTokenHash(
+      session: data.repo.identity.getSessionByTokenHash(
         hashSessionToken("book-spa-reader"),
       ),
     });

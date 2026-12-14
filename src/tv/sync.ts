@@ -281,9 +281,9 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
       active();
       const actor = request.requestedBy;
       const principalId = `seerr:${instance}:${actor.id}`;
-      const user = (actor.plexId ? ctx.repo.listUsers("plex").find((u) => u.provider_user_id === String(actor.plexId)) : null)
-        ?? ctx.repo.listUsers("local").find((u) => u.provider_user_id === principalId)
-        ?? ctx.repo.upsertUser({ provider: "local", providerUserId: principalId,
+      const user = (actor.plexId ? ctx.repo.identity.listUsers("plex").find((u) => u.provider_user_id === String(actor.plexId)) : null)
+        ?? ctx.repo.identity.listUsers("local").find((u) => u.provider_user_id === principalId)
+        ?? ctx.repo.identity.upsertUser({ provider: "local", providerUserId: principalId,
           username: `Seerr: ${actor.displayName ?? actor.username ?? actor.id}`, isAdmin: false });
       const base = settings.movies.qualityPolicy;
       const defaultPolicy = request.is4k ? { ...base, tiers: base.tiers.some((tier) => tier.resolution === 2160)

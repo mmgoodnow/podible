@@ -30,13 +30,13 @@ test("user-safe movie RPC shares acquisition, protects opaque offers and reports
   const fixture = createFixtureMovieServices(root);
   fixture.addOffer("rpc-fixture", 1280);
   const users = ["one", "two"].map((username) => {
-    const user = repo.upsertUser({
+    const user = repo.identity.upsertUser({
       provider: "local",
       providerUserId: username,
       username,
       isAdmin: false,
     });
-    repo.createSession(user.id, hashSessionToken(username), null, "browser");
+    repo.identity.createSession(user.id, hashSessionToken(username), null, "browser");
     return user;
   });
   const handler = createPodibleFetchHandler(repo, Date.now(), null, {

@@ -30,7 +30,7 @@ async function fixture() {
     if (book) await prepareReuseLayoutRoot({ rootPath: path.join(downloads, "reuse"), ownerId: clientId }).catch(async () => {
       await fs.writeFile(path.join(downloads, "reuse", ".podible-reuse-root.json"), JSON.stringify({ version: 1, id: clientId }));
     });
-    const bookRow = book ? repo.createBook({ title: "Owned audiobook", author: "Writer" }) : null;
+    const bookRow = book ? repo.catalog.createBook({ title: "Owned audiobook", author: "Writer" }) : null;
     const scope = { media: book ? "audio" as const : "movie" as const, targetId: bookRow?.id ?? n };
     const ref = { clientId, nativeId: hash }, location = { rootId: book ? "books" : "movies", relativePath };
     const operationId = randomUUID();

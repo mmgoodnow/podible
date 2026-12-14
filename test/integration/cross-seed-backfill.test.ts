@@ -34,11 +34,11 @@ async function fixture(native = false) {
   if (native) finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db); repo.ensureSettings();
   if (native) repo.useOperationJobs();
-  const user = repo.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
   const book = (media: "audio" | "ebook", title = "Retained work") => {
-    const book = repo.createBook({ title, author: "Fixture Author" });
-    const manifestation = repo.addManifestation({ bookId: book.id, kind: media });
-    repo.addAsset({ bookId: book.id, manifestationId: manifestation.id, kind: "single", mime: media === "audio" ? "audio/mp4" : "application/epub+zip", totalSize: 8,
+    const book = repo.catalog.createBook({ title, author: "Fixture Author" });
+    const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: media });
+    repo.assets.addAsset({ bookId: book.id, manifestationId: manifestation.id, kind: "single", mime: media === "audio" ? "audio/mp4" : "application/epub+zip", totalSize: 8,
       files: [{ path: `/fixture/${book.id}/${media}`, size: 8, start: 0, end: 8, durationMs: media === "audio" ? 1000 : 0 }] });
     return book;
   };
@@ -142,7 +142,7 @@ test("entire library beyond 100 targets is included with paginated progress", as
   const f = await fixture();
   try {
     for (let i = 0; i < 103; i++) f.book("audio", `Book ${i}`);
-    f.repo.createBook({ title: "No completed files", author: "Fixture" });
+    f.repo.catalog.createBook({ title: "No completed files", author: "Fixture" });
     const id = randomUUID();
     await f.run(id, { sources: async () => [source], gateway: gateway(async () => ({ results: [], failures: [] })) });
     const first = crossSeedBackfillStatus(f.repo, { requestId: id, limit: 100 });
@@ -244,9 +244,9 @@ test("cancel/retry keeps the original scope snapshot and refreshes failed search
 test("backfill RPCs require admin and never accept client-authored download URLs", async () => {
   const f = await fixture();
   try {
-    f.repo.createSession(f.user.id, hashSessionToken("admin"), null, "browser");
-    const reader = f.repo.upsertUser({ provider: "local", providerUserId: "reader", username: "reader", isAdmin: false });
-    f.repo.createSession(reader.id, hashSessionToken("reader"), null, "browser");
+    f.repo.identity.createSession(f.user.id, hashSessionToken("admin"), null, "browser");
+    const reader = f.repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "reader", isAdmin: false });
+    f.repo.identity.createSession(reader.id, hashSessionToken("reader"), null, "browser");
     const handler = createPodibleFetchHandler(f.repo, Date.now());
     const rpc = async (method: string, token: string, params: unknown = {}) => {
       const response = await handler(new Request("http://localhost/rpc", { method: "POST", headers: { cookie: `podible_session=${token}`, "content-type": "application/json" },

@@ -22,14 +22,14 @@ import { startMockTorznab } from "../mocks/torznab";
 type RpcCallerAuth = "none" | "user" | "admin";
 
 function createRpcSession(repo: BooksRepo, role: Exclude<RpcCallerAuth, "none">) {
-  const user = repo.upsertUser({
+  const user = repo.identity.upsertUser({
     provider: "plex",
     providerUserId: role,
     username: role,
     displayName: role,
     isAdmin: role === "admin",
   });
-  return repo.createSession(
+  return repo.identity.createSession(
     user.id,
     hashSessionToken(`rpc-${role}-token-${randomBytes(8).toString("hex")}`),
     new Date(Date.now() + 60_000).toISOString()
@@ -123,7 +123,7 @@ describe("json-rpc handler", () => {
     });
     expect(Array.isArray(listed.result.items)).toBe(true);
 
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
     const acquire = await callRpc(repo, {
       jsonrpc: "2.0",
       id: 22,
@@ -201,9 +201,9 @@ describe("json-rpc handler", () => {
     const repo = new BooksRepo(db);
     repo.ensureSettings();
 
-    const wanted = repo.createBook({ title: "Wanted Book", author: "Author" });
+    const wanted = repo.catalog.createBook({ title: "Wanted Book", author: "Author" });
 
-    const partial = repo.createBook({ title: "Partial Book", author: "Author" });
+    const partial = repo.catalog.createBook({ title: "Partial Book", author: "Author" });
     const partialAudio = repo.bookReleases.create({
       bookId: partial.id,
       provider: "test",
@@ -213,8 +213,8 @@ describe("json-rpc handler", () => {
       url: "https://example.com/partial-audio.torrent",
       status: "imported",
     });
-    const partialManifestation = repo.addManifestation({ bookId: partial.id, kind: "audio" });
-    repo.addAsset({
+    const partialManifestation = repo.assets.addManifestation({ bookId: partial.id, kind: "audio" });
+    repo.assets.addAsset({
       bookId: partial.id,
       kind: "single",
       mime: "audio/mpeg",
@@ -233,7 +233,7 @@ describe("json-rpc handler", () => {
       ],
     });
 
-    const imported = repo.createBook({ title: "Imported Book", author: "Author" });
+    const imported = repo.catalog.createBook({ title: "Imported Book", author: "Author" });
     const importedAudio = repo.bookReleases.create({
       bookId: imported.id,
       provider: "test",
@@ -243,8 +243,8 @@ describe("json-rpc handler", () => {
       url: "https://example.com/imported-audio.torrent",
       status: "imported",
     });
-    const importedAudioManifestation = repo.addManifestation({ bookId: imported.id, kind: "audio" });
-    repo.addAsset({
+    const importedAudioManifestation = repo.assets.addManifestation({ bookId: imported.id, kind: "audio" });
+    repo.assets.addAsset({
       bookId: imported.id,
       kind: "single",
       mime: "audio/mpeg",
@@ -271,8 +271,8 @@ describe("json-rpc handler", () => {
       url: "https://example.com/imported-ebook.torrent",
       status: "imported",
     });
-    const importedEbookManifestation = repo.addManifestation({ bookId: imported.id, kind: "ebook" });
-    repo.addAsset({
+    const importedEbookManifestation = repo.assets.addManifestation({ bookId: imported.id, kind: "ebook" });
+    repo.assets.addAsset({
       bookId: imported.id,
       kind: "single",
       mime: "application/epub+zip",
@@ -291,7 +291,7 @@ describe("json-rpc handler", () => {
       ],
     });
 
-    const errored = repo.createBook({ title: "Errored Book", author: "Author" });
+    const errored = repo.catalog.createBook({ title: "Errored Book", author: "Author" });
     repo.bookReleases.create({
       bookId: errored.id,
       provider: "test",
@@ -350,7 +350,7 @@ describe("json-rpc handler", () => {
     const repo = new BooksRepo(db);
     repo.ensureSettings();
 
-    const book = repo.createBook({ title: "Twilight", author: "Stephenie Meyer" });
+    const book = repo.catalog.createBook({ title: "Twilight", author: "Stephenie Meyer" });
     repo.bookReleases.create({
       bookId: book.id,
       provider: "test",
@@ -370,7 +370,7 @@ describe("json-rpc handler", () => {
       status: "failed",
     });
 
-    const errored = repo.getBook(book.id);
+    const errored = repo.catalog.getBook(book.id);
     expect(errored?.status).toBe("error");
 
     let result = await callRpc(repo, {
@@ -437,8 +437,8 @@ describe("json-rpc handler", () => {
     const audioPath = path.join(root, "library", "Dune.mp3");
     await writeFile(audioPath, Buffer.from("audio"));
 
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-    repo.updateBookMetadata(book.id, { coverPath });
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
+    repo.catalog.updateBookMetadata(book.id, { coverPath });
     const release = repo.bookReleases.create({
       bookId: book.id,
       provider: "manual",
@@ -449,8 +449,8 @@ describe("json-rpc handler", () => {
       url: "/tmp/Dune.epub",
       status: "imported",
     });
-    const ebookManifestation = repo.addManifestation({ bookId: book.id, kind: "ebook" });
-    repo.addAsset({
+    const ebookManifestation = repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });
+    repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "application/epub+zip",
@@ -468,8 +468,8 @@ describe("json-rpc handler", () => {
         },
       ],
     });
-    const audioManifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-    const audioAsset = repo.addAsset({
+    const audioManifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+    const audioAsset = repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mpeg",
@@ -647,7 +647,7 @@ describe("json-rpc handler", () => {
         })
       );
 
-      const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+      const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
       const release = repo.bookReleases.create({
         bookId: book.id,
         provider: "mock",
@@ -658,8 +658,8 @@ describe("json-rpc handler", () => {
         url: "https://example.com/wrong-audio.torrent",
         status: "imported",
       });
-      const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-      const asset = repo.addAsset({
+      const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+      const asset = repo.assets.addAsset({
         bookId: book.id,
         kind: "single",
         mime: "audio/mpeg",
@@ -735,7 +735,7 @@ describe("json-rpc handler", () => {
 
       const failedRelease = repo.bookReleases.get(release.id);
       expect(failedRelease?.status).toBe("imported");
-      expect(repo.getAsset(asset.id)).not.toBeNull();
+      expect(repo.assets.getAsset(asset.id)).not.toBeNull();
       expect(await Bun.file(importedPath).exists()).toBe(true);
 
       const reviewJob = repo.getJob(result.result.jobId);
@@ -774,7 +774,7 @@ describe("json-rpc handler", () => {
         })
       );
 
-      const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+      const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
       const importedRelease = repo.bookReleases.create({
         bookId: book.id,
         provider: "mock",
@@ -788,8 +788,8 @@ describe("json-rpc handler", () => {
       const root = await mkdtemp(path.join(os.tmpdir(), "books-report-issue-target-"));
       const importedPath = path.join(root, "Dune.mp3");
       await writeFile(importedPath, Buffer.from("wrong import"));
-      const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-      repo.addAsset({
+      const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+      repo.assets.addAsset({
         bookId: book.id,
         kind: "single",
         mime: "audio/mpeg",
@@ -842,7 +842,7 @@ describe("json-rpc handler", () => {
       expect(failedImported?.status).toBe("imported");
       const untouchedNewer = repo.bookReleases.get(newerRelease.id);
       expect(untouchedNewer?.status).toBe("snatched");
-      expect(repo.listAssetsByBook(book.id)).toHaveLength(1);
+      expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(1);
       expect(await Bun.file(importedPath).exists()).toBe(true);
 
       const reviewJob = repo.getJob(result.result.jobId);
@@ -863,7 +863,7 @@ describe("json-rpc handler", () => {
     const repo = new BooksRepo(db);
     repo.updateSettings(defaultSettings({ auth: { mode: "plex" } }));
 
-    const book = repo.createBook({ title: "Red Rising", author: "Pierce Brown" });
+    const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
     const release = repo.bookReleases.create({
       bookId: book.id,
       provider: "mock",
@@ -874,9 +874,9 @@ describe("json-rpc handler", () => {
       url: "https://example.com/red-rising.torrent",
       status: "imported",
     });
-    const oldManifestation = repo.addManifestation({ bookId: book.id, kind: "audio", label: "Old narration" });
-    const newManifestation = repo.addManifestation({ bookId: book.id, kind: "audio", label: "New narration" });
-    const oldAsset = repo.addAsset({
+    const oldManifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio", label: "Old narration" });
+    const newManifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio", label: "New narration" });
+    const oldAsset = repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mp4",
@@ -885,7 +885,7 @@ describe("json-rpc handler", () => {
       sourceReleaseId: release.id,
       files: [{ path: "/tmp/red-old.m4b", sourcePath: "/raw/red-old.m4b", size: 100, start: 0, end: 99, durationMs: 1000 }],
     });
-    const newAsset = repo.addAsset({
+    const newAsset = repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mp4",
@@ -913,8 +913,8 @@ describe("json-rpc handler", () => {
 
     expect(result.result.rejectedSourcePathsCount).toBe(1);
     expect(result.result.deletedAssetCount).toBe(0);
-    expect(repo.getAsset(oldAsset.id)).not.toBeNull();
-    expect(repo.getAsset(newAsset.id)).not.toBeNull();
+    expect(repo.assets.getAsset(oldAsset.id)).not.toBeNull();
+    expect(repo.assets.getAsset(newAsset.id)).not.toBeNull();
 
     const reviewJob = repo.getJob(result.result.jobId);
     const payload = JSON.parse(reviewJob?.payload_json ?? "{}");
@@ -939,10 +939,10 @@ describe("json-rpc handler", () => {
       })
     );
 
-    const book = repo.createBook({ title: "Red Rising", author: "Pierce Brown" });
-    const preferred = repo.addManifestation({ bookId: book.id, kind: "audio", label: "Standard", preferredScore: 100 });
-    const alternate = repo.addManifestation({ bookId: book.id, kind: "audio", label: "GraphicAudio dramatization" });
-    const preferredAsset = repo.addAsset({
+    const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
+    const preferred = repo.assets.addManifestation({ bookId: book.id, kind: "audio", label: "Standard", preferredScore: 100 });
+    const alternate = repo.assets.addManifestation({ bookId: book.id, kind: "audio", label: "GraphicAudio dramatization" });
+    const preferredAsset = repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mp4",
@@ -952,7 +952,7 @@ describe("json-rpc handler", () => {
       sequenceInManifestation: 0,
       files: [{ path: "/tmp/preferred.m4b", size: 100, start: 0, end: 99, durationMs: 1000 }],
     });
-    const alternateAsset = repo.addAsset({
+    const alternateAsset = repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mp4",
@@ -1020,9 +1020,9 @@ describe("json-rpc handler", () => {
 
       const audioPath = path.join(root, "current.m4b");
       await writeFile(audioPath, "current audio bytes");
-      const book = repo.createBook({ title: "Current Book", author: "A. Writer" });
-      const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-      repo.addAsset({
+      const book = repo.catalog.createBook({ title: "Current Book", author: "A. Writer" });
+      const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+      repo.assets.addAsset({
         bookId: book.id,
         kind: "single",
         mime: "audio/mp4",
@@ -1169,7 +1169,7 @@ describe("json-rpc handler", () => {
     });
     expect(missingBook.error.code).toBe(-32000);
 
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
     const invalidMedia = await callRpc(repo, {
       jsonrpc: "2.0",
       id: 2,
@@ -1199,7 +1199,7 @@ describe("json-rpc handler", () => {
       })
     );
 
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
     const result = await callRpc(
       repo,
       {
@@ -1222,7 +1222,7 @@ describe("json-rpc handler", () => {
       expect(release.raw).toBeUndefined();
     }
 
-    const search = repo.getReleaseSearch(result.result.searchId);
+    const search = repo.catalog.getReleaseSearch(result.result.searchId);
     expect(search?.book_id).toBe(book.id);
     expect(search?.media_type).toBe("audio");
     expect(JSON.parse(search?.results_json ?? "[]")[0].url).toContain("/torrent/dune-audio.torrent");
@@ -1256,7 +1256,7 @@ describe("json-rpc handler", () => {
       })
     );
 
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
     const search = await callRpc(
       repo,
       {
@@ -1286,7 +1286,7 @@ describe("json-rpc handler", () => {
 
     expect(created.result.manifestationId).toBeGreaterThan(0);
     expect(created.result.results).toHaveLength(1);
-    const manifestation = repo.getManifestation(created.result.manifestationId);
+    const manifestation = repo.assets.getManifestation(created.result.manifestationId);
     expect(manifestation?.book_id).toBe(book.id);
     expect(manifestation?.kind).toBe("audio");
     expect(manifestation?.selection_note).toContain("Manual selection from library release search");
@@ -1371,10 +1371,10 @@ describe("json-rpc handler", () => {
       const db = new Database(":memory:");
       runMigrations(db);
       const repo = new BooksRepo(db);
-      const second = repo.createBook({ title: "Harry Potter and the Chamber of Secrets", author: "J. K. Rowling" });
-      const first = repo.createBook({ title: "Harry Potter and the Philosopher's Stone", author: "J. K. Rowling" });
-      repo.updateBookMetadata(second.id, { series: [{ key: "OL326110L", name: "Harry Potter", position: "2" }] });
-      repo.updateBookMetadata(first.id, { series: [{ key: "OL326110L", name: "Harry Potter", position: "1" }] });
+      const second = repo.catalog.createBook({ title: "Harry Potter and the Chamber of Secrets", author: "J. K. Rowling" });
+      const first = repo.catalog.createBook({ title: "Harry Potter and the Philosopher's Stone", author: "J. K. Rowling" });
+      repo.catalog.updateBookMetadata(second.id, { series: [{ key: "OL326110L", name: "Harry Potter", position: "2" }] });
+      repo.catalog.updateBookMetadata(first.id, { series: [{ key: "OL326110L", name: "Harry Potter", position: "1" }] });
 
       const result = await callRpc(
         repo,
@@ -1443,11 +1443,11 @@ describe("json-rpc handler", () => {
       const db = new Database(":memory:");
       runMigrations(db);
       const repo = new BooksRepo(db);
-      const wool = repo.createBook({ title: "Wool", author: "Hugh Howey" });
-      repo.updateBookMetadata(wool.id, {
+      const wool = repo.catalog.createBook({ title: "Wool", author: "Hugh Howey" });
+      repo.catalog.updateBookMetadata(wool.id, {
         identifiers: { openlibrary: "/works/OL16800608W" },
       });
-      repo.createBook({ title: "Unrelated", author: "Another Writer" });
+      repo.catalog.createBook({ title: "Unrelated", author: "Another Writer" });
 
       const result = await callRpc(
         repo,
@@ -1501,8 +1501,8 @@ describe("json-rpc handler", () => {
       const db = new Database(":memory:");
       runMigrations(db);
       const repo = new BooksRepo(db);
-      const book = repo.createBook({ title: "Harry Potter and the Philosopher's Stone", author: "J. K. Rowling" });
-      repo.updateBookMetadata(book.id, { identifiers: { openlibrary: "/works/OL82563W" } });
+      const book = repo.catalog.createBook({ title: "Harry Potter and the Philosopher's Stone", author: "J. K. Rowling" });
+      repo.catalog.updateBookMetadata(book.id, { identifiers: { openlibrary: "/works/OL82563W" } });
 
       const result = await callRpc(
         repo,
@@ -1517,7 +1517,7 @@ describe("json-rpc handler", () => {
 
       expect(result.error).toBeUndefined();
       expect(result.result.updatedBookIds).toEqual([book.id]);
-      expect(repo.getBook(book.id)?.series).toEqual([{ key: "OL326110L", name: "Harry Potter", position: "1" }]);
+      expect(repo.catalog.getBook(book.id)?.series).toEqual([{ key: "OL326110L", name: "Harry Potter", position: "1" }]);
       db.close();
     } finally {
       globalThis.fetch = originalFetch;
@@ -1535,8 +1535,8 @@ describe("json-rpc handler", () => {
     await writeFile(assetPath, Buffer.from("test-audio"));
     await writeFile(coverPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
 
-    const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
-    repo.updateBookMetadata(book.id, { coverPath });
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
+    repo.catalog.updateBookMetadata(book.id, { coverPath });
     const release = repo.bookReleases.create({
       bookId: book.id,
       provider: "test",
@@ -1546,8 +1546,8 @@ describe("json-rpc handler", () => {
       url: "https://example.com/dune-audio.torrent",
       status: "downloaded",
     });
-    const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-    repo.addAsset({
+    const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+    repo.assets.addAsset({
       bookId: book.id,
       kind: "single",
       mime: "audio/mpeg",
@@ -1578,9 +1578,9 @@ describe("json-rpc handler", () => {
     );
     expect(result.result.deletedBookId).toBe(book.id);
     expect(result.result.deletedAssetFileCount).toBe(0);
-    expect(repo.getBook(book.id)).toBeNull();
+    expect(repo.catalog.getBook(book.id)).toBeNull();
     expect(repo.bookReleases.forBook(book.id)).toEqual([]);
-    expect(repo.listAssetsByBook(book.id)).toEqual([]);
+    expect(repo.assets.listAssetsByBook(book.id)).toEqual([]);
 
     expect(JSON.parse(repo.latestJobByType("reconcile")!.payload_json!)).toEqual({ bookViewOnly: true });
     expect(await Bun.file(assetPath).text()).toBe("test-audio");
@@ -1641,7 +1641,7 @@ describe("json-rpc handler", () => {
         })
       );
 
-      const book = repo.createBook({ title: "Dune", author: "Frank Herbert" });
+      const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
       const release = repo.bookReleases.create({
         bookId: book.id,
         provider: "test",
@@ -1724,7 +1724,7 @@ describe("json-rpc handler", () => {
         })
       );
 
-      const book = repo.createBook({ title: "Twilight", author: "Stephenie Meyer" });
+      const book = repo.catalog.createBook({ title: "Twilight", author: "Stephenie Meyer" });
       repo.bookReleases.create({
         bookId: book.id,
         provider: "test",
@@ -1743,8 +1743,8 @@ describe("json-rpc handler", () => {
         url: "https://example.com/twilight-ebook.torrent",
         status: "imported",
       });
-      const manifestation = repo.addManifestation({ bookId: book.id, kind: "ebook" });
-      repo.addAsset({
+      const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });
+      repo.assets.addAsset({
         bookId: book.id,
         kind: "single",
         mime: "application/epub+zip",
@@ -1763,7 +1763,7 @@ describe("json-rpc handler", () => {
         ],
       });
 
-      const baseline = repo.getBook(book.id);
+      const baseline = repo.catalog.getBook(book.id);
       expect(baseline?.status).toBe("partial");
       expect(baseline?.audioStatus).toBe("downloading");
       expect(baseline?.ebookStatus).toBe("imported");
@@ -1816,7 +1816,7 @@ describe("json-rpc handler", () => {
       })
     );
 
-    const book = repo.createBook({ title: "Twilight", author: "Stephenie Meyer" });
+    const book = repo.catalog.createBook({ title: "Twilight", author: "Stephenie Meyer" });
     const result = await callRpc(repo, {
       jsonrpc: "2.0",
       id: 1,
@@ -1832,9 +1832,9 @@ describe("json-rpc handler", () => {
     expect(result.result.release.status).toBe("imported");
     expect(result.result.assetId).toBeGreaterThan(0);
 
-    const assets = repo.listAssetsByBook(book.id);
+    const assets = repo.assets.listAssetsByBook(book.id);
     expect(assets.length).toBe(1);
-    const files = repo.getAssetFiles(assets[0].id);
+    const files = repo.assets.getAssetFiles(assets[0].id);
     expect(files.length).toBe(1);
     expect(await Bun.file(files[0].path).exists()).toBe(true);
 
@@ -1906,7 +1906,7 @@ describe("json-rpc handler", () => {
     const ebookFiles = inspect.result.files.filter((file: any) => file.supportedEbook);
     expect(ebookFiles.length).toBe(2);
 
-    const book = repo.createBook({ title: "Box Set", author: "Example Author" });
+    const book = repo.catalog.createBook({ title: "Box Set", author: "Example Author" });
     const imported = await callRpc(repo, {
       jsonrpc: "2.0",
       id: 2,
@@ -1920,10 +1920,10 @@ describe("json-rpc handler", () => {
     });
 
     expect(imported.result.release.status).toBe("imported");
-    const assets = repo.listAssetsByBook(book.id);
+    const assets = repo.assets.listAssetsByBook(book.id);
     expect(assets.length).toBe(1);
     expect(assets[0].kind).toBe("single");
-    const files = repo.getAssetFiles(assets[0].id);
+    const files = repo.assets.getAssetFiles(assets[0].id);
     expect(files.length).toBe(1);
     expect(files[0].path).toContain(`${path.sep}.podible${path.sep}content${path.sep}`);
     expect(files[0].source_path).toBe(part2);
@@ -1976,7 +1976,7 @@ describe("json-rpc handler", () => {
       expect(saved.movies.managedRoot).toBe("/mnt/library/movies");
       expect(saved.movies.plexViewPath).toBe("/mnt/library/movies/views/plex/movies");
       expect(saved.tv.plexViewPath).toBe("/mnt/library/tv/views/plex/tv");
-      repo.createBook({ title: "Dune", author: "Frank Herbert" });
+      repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
       expect((await update("/mnt/other")).error.code).toBe(-32602);
       expect((await update("")).error.code).toBe(-32602);
       expect(repo.getSettings()).toEqual(saved);
@@ -2059,14 +2059,14 @@ describe("json-rpc handler", () => {
     expect(beginPayload.result.authorizeUrl).toContain("/auth/app/");
     expect(beginPayload.result.state).toBeTruthy();
 
-    const user = repo.upsertUser({
+    const user = repo.identity.upsertUser({
       provider: "plex",
       providerUserId: "plex-user-1",
       username: "reader",
       displayName: "Reader",
       isAdmin: false,
     });
-    repo.createAuthCode({
+    repo.identity.createAuthCode({
       codeHash: hashSessionToken("one-time-code"),
       userId: user.id,
       attemptId: beginPayload.result.attemptId,
@@ -2087,7 +2087,7 @@ describe("json-rpc handler", () => {
     const appRequest = new Request("http://localhost/rpc", {
       headers: { Authorization: `Bearer ${exchangePayload.result.accessToken}` },
     });
-    const appSession = repo.getSessionByTokenHash(hashSessionToken(exchangePayload.result.accessToken));
+    const appSession = repo.identity.getSessionByTokenHash(hashSessionToken(exchangePayload.result.accessToken));
     const me = await handleRpcMethod("auth.me", {}, { repo, startTime: Date.now() - 1000, request: appRequest, session: appSession });
     const mePayload = (await me.json()) as any;
     expect(mePayload.result.session.kind).toBe("app");

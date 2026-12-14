@@ -25,11 +25,11 @@ test("real Reflow resumes parallel chapter chunks across file-backed runtime res
   let db = new Database(domainPath);
   runMigrations(db);
   let repo = new BooksRepo(db);
-  const book = repo.createBook({ title: "Chapter execution integration", author: "Fixture" });
-  const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
+  const book = repo.catalog.createBook({ title: "Chapter execution integration", author: "Fixture" });
+  const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
   const audioPath = path.join(root, "audio.mp3");
   await writeFile(audioPath, "fixture audio");
-  const asset = repo.addAsset({
+  const asset = repo.assets.addAsset({
     bookId: book.id, manifestationId: manifestation.id, kind: "multi", mime: "audio/mpeg",
     totalSize: 13, durationMs: 31 * 60_000,
     files: [{ path: audioPath, size: 13, start: 0, end: 12, durationMs: 31 * 60_000 }],

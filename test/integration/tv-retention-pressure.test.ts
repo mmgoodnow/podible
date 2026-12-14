@@ -18,7 +18,7 @@ async function fixture() {
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.tv.managedRoot = root; settings.tv.plexViewPath = "/fixture/tv"; settings.tv.plexSectionId = "3";
   repo.updateSettings(settings); await prepareVideoStorage(repo, path.join(root, "objects"));
-  const user = repo.upsertUser({ provider: "local", providerUserId: "pressure", username: "pressure", isAdmin: true });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "pressure", username: "pressure", isAdmin: true });
   for (let number = 1; number <= 4; number++) {
     const requested = repo.tv.request(user.id, { key: `tvdb:${number}`, title: `Season ${number}`, tvdbId: number, tmdbId: number,
       aliases: [], year: 2020, anime: false, relations: [], episodes: [{ key: `tvdb:${number}001`, title: "Episode", airDate: "2020-01-01",

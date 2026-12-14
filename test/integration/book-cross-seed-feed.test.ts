@@ -15,10 +15,10 @@ import { AUTOBRR_ID_PREFIX } from "../../src/media/autobrr";
 function fixture() {
   const db = new Database(":memory:"); runMigrations(db);
   const repo = new BooksRepo(db); repo.ensureSettings();
-  const book = repo.createBook({ title: "A retained book", author: "Synthetic Author" });
+  const book = repo.catalog.createBook({ title: "A retained book", author: "Synthetic Author" });
   for (const media of ["audio", "ebook"] as const) {
-    const manifestation = repo.addManifestation({ bookId: book.id, kind: media });
-    repo.addAsset({ bookId: book.id, manifestationId: manifestation.id, kind: "single",
+    const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: media });
+    repo.assets.addAsset({ bookId: book.id, manifestationId: manifestation.id, kind: "single",
       mime: media === "ebook" ? "application/epub+zip" : "audio/mp4", totalSize: 8,
       files: [{ path: `/fixture/${media}`, size: 8, start: 0, end: 8, durationMs: 1000 }] });
   }
@@ -34,7 +34,7 @@ function fixture() {
 test("fully imported books continue polling category feeds and dispatch reuse without starting title searches", async () => {
   const f = fixture();
   try {
-    expect(f.repo.getBook(f.book.id)).toMatchObject({ audioStatus: "imported", ebookStatus: "imported" });
+    expect(f.repo.catalog.getBook(f.book.id)).toMatchObject({ audioStatus: "imported", ebookStatus: "imported" });
     const settings = f.repo.getSettings(); settings.torznab = [{ name: "Synthetic indexer", baseUrl: "https://fixture.invalid/api" }];
     f.repo.updateSettings(settings);
     const categories: string[] = [];
@@ -65,9 +65,9 @@ for (const media of ["audio", "ebook"] as const) test(`${media} shares identity,
     const settings = f.repo.getSettings();
     settings.agents.apiKey = "fixture";
     f.repo.updateSettings(settings);
-    const retained = f.repo.createBook({ title: "Retained only", author: "Another" });
-    const manifestation = f.repo.addManifestation({ bookId: retained.id, kind: media });
-    f.repo.addAsset({ bookId: retained.id, manifestationId: manifestation.id, kind: "single",
+    const retained = f.repo.catalog.createBook({ title: "Retained only", author: "Another" });
+    const manifestation = f.repo.assets.addManifestation({ bookId: retained.id, kind: media });
+    f.repo.assets.addAsset({ bookId: retained.id, manifestationId: manifestation.id, kind: "single",
       mime: media === "ebook" ? "application/epub+zip" : "audio/mp4", totalSize: 8,
       files: [{ path: "/fixture/retained", size: 8, start: 0, end: 8, durationMs: 1000 }] });
     f.repo.setJsonState(bookManualSelectionKey(retained.id, media), { selected: true });
@@ -104,7 +104,7 @@ test("book reuse routes audio and ebook independently for already-imported books
     expect(f.repo.crossSeed.receipts().map(receipt => [receipt.command.scope.media, receipt.origin]).sort())
       .toEqual([["audio", "autobrr"], ["ebook", "rss"]]);
     expect(f.repo.listJobsByType("acquire")).toHaveLength(0);
-    expect(f.repo.listManifestationsByBook(f.book.id)).toHaveLength(2);
+    expect(f.repo.assets.listManifestationsByBook(f.book.id)).toHaveLength(2);
   } finally { f.db.close(); }
 });
 

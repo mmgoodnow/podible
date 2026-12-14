@@ -197,7 +197,7 @@ export function legacyBookSnapshot(state: RtorrentDownloadState, hash: string): 
   };
 }
 
-type BookRepo = Pick<BooksRepo, "bookReleases" | "getBookRow"> & {
+type BookRepo = Pick<BooksRepo, "bookReleases"> & { catalog: Pick<BooksRepo["catalog"], "getBookRow"> } & {
   readonly bookTorrents: BookTorrentsRepo;
 };
 const locationFor = (binding: BookTorrentBinding): DownloadLocation => ({
@@ -415,7 +415,7 @@ export async function ensureBookTorrentAdded(
   const reclaim = binding.book_id !== bookId;
   if (
     reclaim &&
-    (binding.release_id !== null || repo.getBookRow(binding.book_id))
+    (binding.release_id !== null || repo.catalog.getBookRow(binding.book_id))
   )
     throw new Error(
       `Torrent intent already belongs to book ${binding.book_id}`,

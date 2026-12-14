@@ -53,7 +53,7 @@ try {
   repo.reserveReuseTorrent(tvRef, tvLocation, "tv-offer", { media: "tv", targetId: 1 }, randomUUID());
   await movie.resume(movieRef); await tv.resume(tvRef);
   metainfo("fixture.pdf", 30);
-  const bookRow = repo.createBook({ title: "Telemetry fixture", author: "Synthetic" });
+  const bookRow = repo.catalog.createBook({ title: "Telemetry fixture", author: "Synthetic" });
   const snatch = await runSnatch(repo, settings, { bookId: bookRow.id, provider: "Local fixture", title: "Telemetry fixture PDF", mediaType: "ebook",
     url: `http://127.0.0.1:${webseed.port}/torrents/fixture.pdf`, sizeBytes: 65536 }, { bookTorrentClient: book });
   const bookRef = { clientId: movieRef.clientId, nativeId: snatch.release.info_hash };

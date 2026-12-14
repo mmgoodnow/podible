@@ -18,10 +18,10 @@ const clientId = `transmission:${identity.id}`, db = new Database(":memory:"); r
 const repo = new BooksRepo(db);
 const settings = repo.ensureSettings(); settings.libraryRoot = path.join(root, "library");
 settings.movies.managedRoot = path.join(root, "movies"); settings.tv.managedRoot = path.join(root, "tv"); repo.updateSettings(settings);
-const admin = repo.upsertUser({ provider: "local", providerUserId: "steward-admin", username: "Librarian", isAdmin: true });
-const member = repo.upsertUser({ provider: "local", providerUserId: "steward-member", username: "Reader", isAdmin: false });
-repo.createSession(admin.id, hashSessionToken("steward-admin"), null, "browser");
-repo.createSession(member.id, hashSessionToken("steward-member"), null, "browser");
+const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "steward-admin", username: "Librarian", isAdmin: true });
+const member = repo.identity.upsertUser({ provider: "local", providerUserId: "steward-member", username: "Reader", isAdmin: false });
+repo.identity.createSession(admin.id, hashSessionToken("steward-admin"), null, "browser");
+repo.identity.createSession(member.id, hashSessionToken("steward-member"), null, "browser");
 const now = Date.now(), rows: Record<string, unknown>[] = [], privateSecret = "fixture-private-passkey-never-show";
 function daemonRow(hash: string, directory: string, media: string, override = {}) {
   return { hashString: hash, downloadDir: directory, labels: [`Podible ${media}`], status: 6, leftUntilDone: 0, secondsSeeding: 86400, error: 0,
@@ -32,7 +32,7 @@ const bookRoot = path.join(settings.libraryRoot, ".podible", "downloads"), token
 await fs.mkdir(bookRoot, { recursive: true }); await fs.writeFile(path.join(bookRoot, ".podible-content.json"), JSON.stringify({ id: token }));
 const bookTitles = ["Healthy library book", ...Array.from({ length: 30 }, (_, index) => `Routine healthy book ${index + 1}`), "The Fifth Season", "The Unseen Archive", "Old saved report"];
 for (const [index, title] of bookTitles.entries()) {
-  const book = repo.createBook({ title, author: "Fixture Author" }), hash = (index + 1).toString(16).padStart(40, "0");
+  const book = repo.catalog.createBook({ title, author: "Fixture Author" }), hash = (index + 1).toString(16).padStart(40, "0");
   const directory = path.join(bookRoot, hash); await fs.mkdir(directory);
   await fs.writeFile(path.join(directory, ".podible-book-torrent.json"), JSON.stringify({ rootToken: token, clientId, infoHash: hash }));
   repo.bookTorrents.reserve({ infoHash: hash, bookId: book.id, clientId, rootPath: bookRoot, rootToken: token });

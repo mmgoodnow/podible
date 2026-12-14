@@ -196,7 +196,7 @@ test("all registered job types use checkpointed execution without claiming or re
 
 test("restart replays completed input and effects without admission while a competitor holds their lane", async () => {
   const f = await fixture(), journalPath = path.join(f.root, "execution.sqlite");
-  const book = f.repo.createBook({ title: "Cached lane replay", author: "Fixture" });
+  const book = f.repo.catalog.createBook({ title: "Cached lane replay", author: "Fixture" });
   const original = f.repo.createJob({ type: "chapter_analysis", bookId: book.id, payload: { manifestationId: 1 } });
   let effects = 0, replayed = false, fresh = false, competitorEntered = false, release!: () => void;
   const hold = new Promise<void>(resolve => { release = resolve; });
@@ -301,7 +301,7 @@ test.each([[false, "sleep"], [true, "sleep"], [false, null]] as const)("retained
 
 test("long cached lane histories yield to filesystem completion before exhausting historical waits", async () => {
   const f = await fixture(), journalPath = path.join(f.root, "execution.sqlite");
-  const book = f.repo.createBook({ title: "Fair lane replay", author: "Fixture" });
+  const book = f.repo.catalog.createBook({ title: "Fair lane replay", author: "Fixture" });
   const original = f.repo.createJob({ type: "chapter_analysis", bookId: book.id, payload: { manifestationId: 1 } });
   let competitorId = 0, competitorEntered = false, resumed = false, ioFinished = false, fresh = false, release!: () => void;
   let ioTask: Promise<void> | undefined;
@@ -349,7 +349,7 @@ test("long cached lane histories yield to filesystem completion before exhaustin
 
 test("lock-blocked maintenance parks durably instead of starving unrelated foreground work", async () => {
   const f = await fixture();
-  const book = f.repo.createBook({ title: "Active work", author: "Fixture" });
+  const book = f.repo.catalog.createBook({ title: "Active work", author: "Fixture" });
   const held = f.repo.createJob({ type: "chapter_analysis", bookId: book.id, payload: { manifestationId: 1 } });
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
@@ -524,7 +524,7 @@ test("terminal-run cleanup never releases an entered handler's global lane befor
 
 test.each(["full_library_refresh", "reconcile", "retention_cleanup"] as const)("same execution parallel steps overlap, conflicting jobs and %s do not", async (maintenanceType) => {
   const f = await fixture();
-  const book = f.repo.createBook({ title: "Parallel", author: "Fixture" });
+  const book = f.repo.catalog.createBook({ title: "Parallel", author: "Fixture" });
   const entered: string[] = [];
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
@@ -622,8 +622,8 @@ for (const type of ["cover_generation", "metadata_hydration", "reconcile"] as co
   test(`real ${type} handler resumes its domain checkpoint after SIGKILL`, async () => {
     const f = await fixture();
     f.repo.updateSettings({ ...f.repo.getSettings(), libraryRoot: f.root });
-    const book = f.repo.createBook({ title: "Fixture", author: "Author" });
-    f.repo.updateBookMetadata(book.id, { identifiers: { openlibrary: "/works/OL123W" } });
+    const book = f.repo.catalog.createBook({ title: "Fixture", author: "Author" });
+    f.repo.catalog.updateBookMetadata(book.id, { identifiers: { openlibrary: "/works/OL123W" } });
     const job = f.repo.createJob({ type, bookId: book.id });
     const phase =
       type === "cover_generation"
@@ -653,9 +653,9 @@ for (const type of ["cover_generation", "metadata_hydration", "reconcile"] as co
       expect(f.repo.getJob(job.id)?.status).toBe("succeeded");
       expect(f.db.query("SELECT COUNT(*) AS n FROM fixture_attempts").get()).toEqual(calls);
       if (type === "cover_generation")
-        expect(await readFile(f.repo.getBookRow(book.id)!.cover_path!, "utf8")).toBe("fixture-image");
+        expect(await readFile(f.repo.catalog.getBookRow(book.id)!.cover_path!, "utf8")).toBe("fixture-image");
       if (type === "metadata_hydration")
-        expect(f.repo.getBookRow(book.id)?.description).toBe("Saved domain description.");
+        expect(f.repo.catalog.getBookRow(book.id)?.description).toBe("Saved domain description.");
     } finally {
       first.kill();
       second?.kill();
@@ -679,8 +679,8 @@ const crashPolicies = [
 for (const policy of crashPolicies) {
   test(`${policy.name} survives real process death after a saved step`, async () => {
     const f = await fixture();
-    const book = f.repo.createBook({ title: "Policy fixture", author: "Fixture" });
-    const manifestation = f.repo.addManifestation({ bookId: book.id, kind: "audio" });
+    const book = f.repo.catalog.createBook({ title: "Policy fixture", author: "Fixture" });
+    const manifestation = f.repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
     const release = f.repo.bookReleases.create({ bookId: book.id, mediaType: "audio", provider: "Fixture", title: "Policy fixture",
       infoHash: "a".repeat(40), url: "https://fixture.invalid/unused" });
     const job = f.repo.createJob({ type: policy.type, bookId: book.id, maxAttempts: policy.maxAttempts,
@@ -803,7 +803,7 @@ for (const [type, limit] of [
 
 test("shutdown revokes publication before waiting for in-flight callbacks to unwind", async () => {
   const f = await fixture();
-  const book = f.repo.createBook({ title: "Original", author: "Fixture" });
+  const book = f.repo.catalog.createBook({ title: "Original", author: "Fixture" });
   f.repo.createJob({ type: "metadata_hydration", bookId: book.id });
   let entered = false;
   let release!: () => void;
@@ -817,7 +817,7 @@ test("shutdown revokes publication before waiting for in-flight callbacks to unw
         entered = true;
         await gate;
         try {
-          ctx.repo.updateBookMetadata(book.id, { description: "must not publish" });
+          ctx.repo.catalog.updateBookMetadata(book.id, { description: "must not publish" });
         } catch (error) {
           fenced = true;
           throw error;
@@ -833,7 +833,7 @@ test("shutdown revokes publication before waiting for in-flight callbacks to unw
     release();
     await stopped;
     expect(fenced).toBe(true);
-    expect(f.repo.getBookRow(book.id)?.description).toBeNull();
+    expect(f.repo.catalog.getBookRow(book.id)?.description).toBeNull();
   } finally {
     release();
     f.db.close();

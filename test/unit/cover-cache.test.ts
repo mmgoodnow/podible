@@ -17,12 +17,12 @@ async function fixture() {
   const db = new Database(":memory:");
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const user = repo.upsertUser({ provider: "local", providerUserId: "covers", username: "covers", isAdmin: false });
-  repo.createSession(user.id, hashSessionToken("cover-cache-session"), null, "browser");
-  const book = repo.createBook({ title: "Cached cover", author: "Fixture", addedByUserId: user.id });
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "covers", username: "covers", isAdmin: false });
+  repo.identity.createSession(user.id, hashSessionToken("cover-cache-session"), null, "browser");
+  const book = repo.catalog.createBook({ title: "Cached cover", author: "Fixture", addedByUserId: user.id });
   const coverPath = path.join(root, "cover.jpg");
   await fs.writeFile(coverPath, "first-cover");
-  repo.updateBookMetadata(book.id, { coverPath });
+  repo.catalog.updateBookMetadata(book.id, { coverPath });
   db.query("UPDATE books SET updated_at=? WHERE id=?").run(version, book.id);
   const app = new Hono<HttpEnv>();
   app.use("*", createRequestContextMiddleware(repo));
@@ -124,7 +124,7 @@ describe("authenticated cover HTTP cache", () => {
     await changed();
     const nextPath = path.join(f.root, "another.png");
     await fs.copyFile(f.coverPath, nextPath);
-    f.repo.updateBookMetadata(f.book.id, { coverPath: nextPath });
+    f.repo.catalog.updateBookMetadata(f.book.id, { coverPath: nextPath });
     f.db.query("UPDATE books SET updated_at=? WHERE id=?").run(version, f.book.id);
     await changed();
     expect(response.headers.get("content-type")).toBe("image/png");

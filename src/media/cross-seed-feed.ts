@@ -26,7 +26,7 @@ export async function discoverCrossSeeds(ctx: Context, job: JobRow): Promise<"do
   if (entries.some(entry => entry.result.mediaType !== media)) throw new Error("Mixed reuse feed media");
   const eligible = (targetId: number) => canReuse(ctx.repo, { media, targetId });
   if (media === "audio" || media === "ebook") {
-    const books = await durableStep(ctx, "reuse-feed:scopes", () => ctx.repo.listAllBooks()
+    const books = await durableStep(ctx, "reuse-feed:scopes", () => ctx.repo.catalog.listAllBooks()
       .filter(book => eligible(book.id))
       .map(book => ({ bookId: book.id, media, title: book.title, author: book.author, language: book.language })));
     return queueMatches(ctx, media, entries, books, batch => matchRetainedBooks(ctx, media, batch, entries, receipt),

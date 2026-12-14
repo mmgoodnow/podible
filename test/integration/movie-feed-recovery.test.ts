@@ -29,7 +29,7 @@ test("an actual failed RSS download can trigger bounded recovery search, never a
     plexViewPath: "/fixture/movies",
   });
   repo.updateSettings(settings);
-  const user = repo.upsertUser({
+  const user = repo.identity.upsertUser({
     provider: "local",
     providerUserId: "fixture",
     username: "fixture",

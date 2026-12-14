@@ -306,9 +306,9 @@ describe("manifestation media", () => {
   test("builds chapter boundaries across multiple containers", async () => {
     const { db, repo } = setupRepo();
     try {
-      const book = repo.createBook({ title: "Red Rising", author: "Pierce Brown" });
-      const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio", label: "GraphicAudio dramatization" });
-      repo.addAsset({
+      const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
+      const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio", label: "GraphicAudio dramatization" });
+      repo.assets.addAsset({
         bookId: book.id,
         kind: "multi",
         mime: "audio/mpeg",
@@ -318,7 +318,7 @@ describe("manifestation media", () => {
         sequenceInManifestation: 0,
         files: [{ path: "/tmp/part-one.mp3", size: 10, start: 0, end: 9, durationMs: 1500, title: "Part One" }],
       });
-      repo.addAsset({
+      repo.assets.addAsset({
         bookId: book.id,
         kind: "multi",
         mime: "audio/mpeg",
@@ -329,7 +329,7 @@ describe("manifestation media", () => {
         files: [{ path: "/tmp/part-two.mp3", size: 20, start: 0, end: 19, durationMs: 2500, title: "Part Two" }],
       });
 
-      const target = repo.getManifestationWithContainers(manifestation.id);
+      const target = repo.assets.getManifestationWithContainers(manifestation.id);
       expect(target).toBeTruthy();
       const chapters = await buildManifestationChapters(repo, target!.manifestation, target!.containers);
 
@@ -345,9 +345,9 @@ describe("manifestation media", () => {
   test("uses chapter filenames when imported file titles are generic parts", async () => {
     const { db, repo } = setupRepo();
     try {
-      const book = repo.createBook({ title: "Project Hail Mary", author: "Andy Weir" });
-      const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-      repo.addAsset({
+      const book = repo.catalog.createBook({ title: "Project Hail Mary", author: "Andy Weir" });
+      const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+      repo.assets.addAsset({
         bookId: book.id,
         kind: "multi",
         mime: "audio/mpeg",
@@ -360,7 +360,7 @@ describe("manifestation media", () => {
         ],
       });
 
-      const target = repo.getManifestationWithContainers(manifestation.id);
+      const target = repo.assets.getManifestationWithContainers(manifestation.id);
       expect(target).toBeTruthy();
       const chapters = await buildManifestationChapters(repo, target!.manifestation, target!.containers);
 
@@ -376,9 +376,9 @@ describe("manifestation media", () => {
   test("uses stored chapters_json from chapter_analysis to build manifestation chapters", async () => {
     const { db, repo } = setupRepo();
     try {
-      const book = repo.createBook({ title: "A Darker Shade of Magic", author: "V. E. Schwab" });
-      const audioManifestation = repo.addManifestation({ bookId: book.id, kind: "audio" });
-      const audio = repo.addAsset({
+      const book = repo.catalog.createBook({ title: "A Darker Shade of Magic", author: "V. E. Schwab" });
+      const audioManifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+      const audio = repo.assets.addAsset({
         bookId: book.id,
         kind: "multi",
         mime: "audio/mpeg",
@@ -410,7 +410,7 @@ describe("manifestation media", () => {
         error: null,
       });
 
-      const target = repo.getManifestationWithContainers(audioManifestation.id);
+      const target = repo.assets.getManifestationWithContainers(audioManifestation.id);
       const chapters = await buildManifestationChapters(repo, target!.manifestation, target!.containers);
 
       expect(chapters?.chapters).toEqual([
@@ -434,9 +434,9 @@ describe("manifestation media", () => {
       await writeFile(partOnePath, "PARTONE");
       await writeFile(partTwoPath, "PARTTWO");
 
-      const book = repo.createBook({ title: "Red Rising", author: "Pierce Brown" });
-      const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio", label: "GraphicAudio dramatization" });
-      repo.addAsset({
+      const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
+      const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio", label: "GraphicAudio dramatization" });
+      repo.assets.addAsset({
         bookId: book.id,
         kind: "multi",
         mime: "audio/mpeg",
@@ -446,7 +446,7 @@ describe("manifestation media", () => {
         sequenceInManifestation: 0,
         files: [{ path: partOnePath, size: 7, start: 0, end: 6, durationMs: 1000, title: "Part One" }],
       });
-      repo.addAsset({
+      repo.assets.addAsset({
         bookId: book.id,
         kind: "multi",
         mime: "audio/mpeg",
@@ -457,7 +457,7 @@ describe("manifestation media", () => {
         files: [{ path: partTwoPath, size: 7, start: 0, end: 6, durationMs: 1000, title: "Part Two" }],
       });
 
-      const target = repo.getManifestationWithContainers(manifestation.id);
+      const target = repo.assets.getManifestationWithContainers(manifestation.id);
       expect(target).toBeTruthy();
       const response = await streamAudioManifestation(new Request("http://localhost/stream"), repo, target!.manifestation, target!.containers);
       const text = new TextDecoder().decode(await response.arrayBuffer());
@@ -508,9 +508,9 @@ describe("manifestation media", () => {
       const partOneSize = (await stat(partOnePath)).size;
       const partTwoSize = (await stat(partTwoPath)).size;
 
-      const book = repo.createBook({ title: "Red Rising", author: "Pierce Brown" });
-      const manifestation = repo.addManifestation({ bookId: book.id, kind: "audio", label: "Two-part M4B" });
-      repo.addAsset({
+      const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
+      const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio", label: "Two-part M4B" });
+      repo.assets.addAsset({
         bookId: book.id,
         kind: "single",
         mime: "audio/mp4",
@@ -520,7 +520,7 @@ describe("manifestation media", () => {
         sequenceInManifestation: 0,
         files: [{ path: partOnePath, size: partOneSize, start: 0, end: partOneSize - 1, durationMs: 100, title: "Part One" }],
       });
-      repo.addAsset({
+      repo.assets.addAsset({
         bookId: book.id,
         kind: "single",
         mime: "audio/mp4",
@@ -531,7 +531,7 @@ describe("manifestation media", () => {
         files: [{ path: partTwoPath, size: partTwoSize, start: 0, end: partTwoSize - 1, durationMs: 100, title: "Part Two" }],
       });
 
-      const target = repo.getManifestationWithContainers(manifestation.id);
+      const target = repo.assets.getManifestationWithContainers(manifestation.id);
       expect(target).toBeTruthy();
       const response = await streamAudioManifestation(new Request("http://localhost/stream/m/1.m4a"), repo, target!.manifestation, target!.containers);
       const bytes = new Uint8Array(await response.arrayBuffer());

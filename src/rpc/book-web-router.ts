@@ -83,7 +83,7 @@ export const bookWebRouter = defineRouter({
     paramsSchema: bookParams.strict(),
     resultSchema: z.object({ enabled: z.boolean(), requests: z.array(audioEditionStatusSchema) }),
     handler(ctx, { bookId }) {
-      if (!ctx.repo.getBookRow(bookId)) throw new RpcError(-32000, "Book not found", { error: "not_found" });
+      if (!ctx.repo.catalog.getBookRow(bookId)) throw new RpcError(-32000, "Book not found", { error: "not_found" });
       return {
         enabled: Boolean(ctx.repo.readSettings()?.agents.apiKey.trim()),
         requests: audioEditionSchema.options.map((edition) => readAudioEditionStatus(ctx.repo, bookId, edition)),
@@ -96,7 +96,7 @@ export const bookWebRouter = defineRouter({
     paramsSchema: bookParams.extend({ edition: audioEditionSchema }).strict(),
     resultSchema: audioEditionStatusSchema,
     handler(ctx, { bookId, edition }) {
-      if (!ctx.repo.getBookRow(bookId)) throw new RpcError(-32000, "Book not found", { error: "not_found" });
+      if (!ctx.repo.catalog.getBookRow(bookId)) throw new RpcError(-32000, "Book not found", { error: "not_found" });
       if (!ctx.repo.readSettings()?.agents.apiKey.trim())
         throw new RpcError(-32602, "Targeted audiobook search is not configured");
       return queueAudioEditionRequest(ctx.repo, bookId, edition);
@@ -142,10 +142,10 @@ export const bookWebRouter = defineRouter({
       })),
     }),
     handler(ctx, { bookId }) {
-      if (!ctx.repo.getBookRow(bookId))
+      if (!ctx.repo.catalog.getBookRow(bookId))
         throw new RpcError(-32000, "Book not found", { error: "not_found" });
       return {
-        manifestations: ctx.repo.listManifestationsByBook(bookId).map((edition) => ({
+        manifestations: ctx.repo.assets.listManifestationsByBook(bookId).map((edition) => ({
           id: edition.id,
           kind: edition.kind,
           label: edition.label,
@@ -156,7 +156,7 @@ export const bookWebRouter = defineRouter({
           sizeBytes: edition.total_size,
           preferredScore: edition.preferred_score,
           analysis: analysisSummary(ctx.repo.chapters.analysis(edition.id)),
-          containers: ctx.repo.listAssetsByManifestation(edition.id).map((asset) => {
+          containers: ctx.repo.assets.listAssetsByManifestation(edition.id).map((asset) => {
             const release = asset.source_release_id ? ctx.repo.bookReleases.get(asset.source_release_id) : null;
             return {
               id: asset.id,
@@ -165,7 +165,7 @@ export const bookWebRouter = defineRouter({
               sequence: asset.sequence_in_manifestation,
               importNote: asset.import_note,
               release: release ? { id: release.id, title: release.title, provider: release.provider, status: release.status } : null,
-              files: ctx.repo.getAssetFiles(asset.id).map((file) => ({
+              files: ctx.repo.assets.getAssetFiles(asset.id).map((file) => ({
                 id: file.id,
                 path: file.path,
                 sourcePath: file.source_path,
@@ -214,7 +214,7 @@ export const bookWebRouter = defineRouter({
       ),
     }),
     handler(ctx, { bookId }) {
-      if (!ctx.repo.getBookRow(bookId))
+      if (!ctx.repo.catalog.getBookRow(bookId))
         throw new RpcError(-32000, "Book not found", { error: "not_found" });
       const { jobs, activeAcquisition } = ctx.repo.readBookActivity(bookId);
       return {
@@ -293,18 +293,18 @@ export const bookWebRouter = defineRouter({
       ),
     }),
     handler(ctx, { bookId }) {
-      if (!ctx.repo.getBookRow(bookId))
+      if (!ctx.repo.catalog.getBookRow(bookId))
         throw new RpcError(-32000, "Book not found", { error: "not_found" });
       return {
         audio: ctx.repo
-          .listManifestationsByBook(bookId)
+          .assets.listManifestationsByBook(bookId)
           .filter((edition) => edition.kind === "audio" && edition.preferred_score !== PENDING_AUDIO_EDITION_SCORE)
           .map((edition) => ({
             manifestationId: edition.id,
             releaseIds: Array.from(
               new Set(
                 ctx.repo
-                  .listAssetsByManifestation(edition.id)
+                  .assets.listAssetsByManifestation(edition.id)
                   .flatMap((asset) =>
                     asset.source_release_id ? [asset.source_release_id] : [],
                   ),
@@ -312,7 +312,7 @@ export const bookWebRouter = defineRouter({
             ),
           })),
         ebooks: ctx.repo
-          .listAssetsByBook(bookId)
+          .assets.listAssetsByBook(bookId)
           .filter(
             (asset) =>
               asset.mime === "application/epub+zip" ||
@@ -320,7 +320,7 @@ export const bookWebRouter = defineRouter({
           )
           .map((asset) => {
             const manifestation = asset.manifestation_id
-              ? ctx.repo.getManifestation(asset.manifestation_id)
+              ? ctx.repo.assets.getManifestation(asset.manifestation_id)
               : null;
             return {
               assetId: asset.id,
@@ -351,7 +351,7 @@ export const bookWebRouter = defineRouter({
       chapters: z.array(z.object({ startTime: z.number(), title: z.string() })),
     }),
     async handler(ctx, { bookId, manifestationId }) {
-      const target = ctx.repo.getManifestationWithContainers(manifestationId);
+      const target = ctx.repo.assets.getManifestationWithContainers(manifestationId);
       if (
         !target ||
         target.manifestation.book_id !== bookId ||

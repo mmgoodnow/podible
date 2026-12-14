@@ -13,12 +13,12 @@ test("job handoffs and manifestations have stable retry identities", () => {
   const db = new Database(":memory:");
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const book = repo.createBook({ title: "Acceptance", author: "Test" });
+  const book = repo.catalog.createBook({ title: "Acceptance", author: "Test" });
   const makeJob = () => repo.createJob({ type: "import", bookId: book.id, idempotencyKey: "download:1:import" });
   expect(makeJob().id).toBe(makeJob().id);
-  const makeManifestation = () => repo.ensureManifestation("acquire:1:audio:0", { bookId: book.id, kind: "audio" });
+  const makeManifestation = () => repo.assets.ensureManifestation("acquire:1:audio:0", { bookId: book.id, kind: "audio" });
   expect(makeManifestation().id).toBe(makeManifestation().id);
-  expect(repo.listManifestationsByBook(book.id)).toHaveLength(1);
+  expect(repo.assets.listManifestationsByBook(book.id)).toHaveLength(1);
   db.close();
 });
 
@@ -26,7 +26,7 @@ test("superseded execution cannot publish or complete after cancellation", () =>
   const db = new Database(":memory:");
   runMigrations(db);
   const repo = new BooksRepo(db);
-  const book = repo.createBook({ title: "Acceptance", author: "Test" });
+  const book = repo.catalog.createBook({ title: "Acceptance", author: "Test" });
   const job = repo.createJob({ type: "acquire", bookId: book.id });
   repo.attachJobExecution(job.id, "run");
   expect(repo.ownJobExecution(job.id, "run", "old")).toBe(true);
@@ -36,9 +36,9 @@ test("superseded execution cannot publish or complete after cancellation", () =>
     }
   });
   expect(repo.ownJobExecution(job.id, "run", "new")).toBe(true);
-  expect(() => fenced.addManifestation({ bookId: book.id, kind: "audio" })).toThrow("lost ownership");
+  expect(() => fenced.assets.addManifestation({ bookId: book.id, kind: "audio" })).toThrow("lost ownership");
   expect(() => fenced.createJob({ type: "import" })).toThrow("lost ownership");
-  expect(repo.listManifestationsByBook(book.id)).toHaveLength(0);
+  expect(repo.assets.listManifestationsByBook(book.id)).toHaveLength(0);
   repo.markJobCancelled(job.id);
   expect(repo.isJobCancellationRequested(job.id)).toBe(true);
   expect(repo.ownJobExecution(job.id, "run", "third")).toBe(false);
@@ -51,7 +51,7 @@ test("durable import respects the filesystem-refresh lane", async () => {
   runMigrations(db);
   const repo = new BooksRepo(db);
   repo.updateSettings(defaultSettings({ libraryRoot: path.join(root, "library") }));
-  const book = repo.createBook({ title: "Lane fixture", author: "Test" });
+  const book = repo.catalog.createBook({ title: "Lane fixture", author: "Test" });
   const source = path.join(root, "source.pdf");
   await writeFile(source, "%PDF-fixture");
   const release = repo.bookReleases.create({
@@ -73,11 +73,11 @@ test("durable import respects the filesystem-refresh lane", async () => {
     await runtime.reconcile();
     await Bun.sleep(100);
     expect(repo.getJob(job.id)?.status).toBe("queued"); // Durable lane wait releases the engine slot.
-    expect(repo.listAssetsByBook(book.id)).toHaveLength(0);
+    expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(0);
     activeLocks.clear();
     const deadline = Date.now() + 3_000;
     while (repo.getJob(job.id)?.status !== "succeeded" && Date.now() < deadline) await Bun.sleep(30);
-    expect(repo.listAssetsByBook(book.id)).toHaveLength(1);
+    expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(1);
     expect(repo.getJob(job.id)?.status).toBe("succeeded");
   } finally {
     activeLocks.clear();

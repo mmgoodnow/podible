@@ -21,7 +21,7 @@ function setup() {
   const repo = new BooksRepo(db);
   repo.bindJobJournalReader({ read: () => new Map() });
   const users = [1, 2].map((n) =>
-    repo.upsertUser({
+    repo.identity.upsertUser({
       provider: "plex",
       providerUserId: String(n),
       username: `test${n}`,
