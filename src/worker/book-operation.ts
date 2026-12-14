@@ -78,12 +78,16 @@ export function advanceBook(ctx: BookContext & Pick<WorkerContext, "modelProvide
 export function advanceBookDownload(ctx: BookContext & Pick<WorkerContext, "downloadNetworkAvailable" | "onAcquisitionChange">, claim: Claim) {
   return runJobOperation(ctx.repo, claim, "book-transfer-failed", async (repo, job, active) => {
     if (claim.kind !== "download") throw new Error("Invalid book transfer");
+    let handoff: (() => void) | undefined;
     const result = await withTransferWait(repo.operations, claim, transferWait =>
       processDownloadJob({ repo, transferWait, getSettings: ctx.getSettings, onLog: ctx.onLog,
         bookTorrentClient: ctx.bookTorrentClient, downloadNetworkAvailable: ctx.downloadNetworkAvailable,
-        onAcquisitionChange: ctx.onAcquisitionChange, assertOperationActive: active }, job));
+        onAcquisitionChange: ctx.onAcquisitionChange, assertOperationActive: active }, job, commit => { handoff = commit; }));
     // Stall recovery atomically cancels this job and may start a different acquisition.
     if (result.parked || ctx.repo.operations.get(claim.id)?.status === "cancelled") return "parked";
-    return { to: "done" };
+    // Publish the child only inside the parent's final lease-checked transaction.
+    if (!handoff) throw new Error("Completed download lost its import handoff");
+    const commit = handoff;
+    return () => { commit(); return { to: "done" }; };
   });
 }

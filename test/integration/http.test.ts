@@ -1776,6 +1776,12 @@ describe("podible http", () => {
       expect(found.result.results.length).toBe(1);
       expect(found.result.results[0].openLibraryKey).toBe("/works/OL45804W");
 
+      db.exec(`CREATE TRIGGER reject_acquisition BEFORE INSERT ON jobs WHEN NEW.type='acquire'
+        BEGIN SELECT RAISE(ABORT,'acquisition unavailable'); END`);
+      const rejected = await rpc(fetchHandler, "library.create", { openLibraryKey: "/works/OL45804W" }, 2, { cookie: userCookie });
+      expect(rejected.error).toBeDefined();
+      expect(repo.catalog.hasBooks()).toBe(false);
+      db.exec("DROP TRIGGER reject_acquisition");
       const created = await rpc(fetchHandler, "library.create", { openLibraryKey: "/works/OL45804W" }, 2, {
         cookie: userCookie,
       });

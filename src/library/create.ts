@@ -15,7 +15,7 @@ export async function createOrReuseBookFromOpenLibrary(
   }
 
   const canonicalKey = resolved.identifiers.openlibrary ?? openLibraryKey.trim();
-  const bookId = repo.transaction(() => {
+  const request = repo.transaction(() => {
     const existing =
       repo.catalog.findBookByOpenLibraryKey(canonicalKey) ??
       repo.catalog.findBookByTitleAuthor(resolved.title, resolved.author);
@@ -38,14 +38,13 @@ export async function createOrReuseBookFromOpenLibrary(
     });
 
     if (options.testOnly) repo.testRequests.mark("book", book.id, book.id, options.addedByUserId ?? 0);
-    return book.id;
+    return { bookId: book.id, acquisitionJobId: triggerAutoAcquire(repo, book.id) };
   });
 
-  const hydrated = repo.catalog.getBook(bookId);
+  // Enrichment is optional. The stale metadata worker can retry it independently.
+  const hydrated = repo.catalog.getBook(request.bookId);
   if (hydrated) {
-    await hydrateBookFromOpenLibrary(repo, hydrated);
+    await hydrateBookFromOpenLibrary(repo, hydrated).catch(() => false);
   }
-
-  const acquisitionJobId = await triggerAutoAcquire(repo, bookId);
-  return { bookId, acquisitionJobId };
+  return request;
 }

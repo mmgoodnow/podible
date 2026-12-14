@@ -43,7 +43,17 @@ export function effectPhaseReceipt() {
 export function effectOperationId(namespace: string): string | undefined {
   const effects = scope.getStore();
   if (!effects) return;
-  const digest = createHash("sha256").update(JSON.stringify([effects.runId, effects.stepName, namespace, effects.sequence++])).digest("hex");
+  return effectId([effects.runId, effects.stepName, namespace, effects.sequence++]);
+}
+
+/** A named effect that spans more than one checkpoint in the same generation. */
+export function runEffectId(identity: readonly (string | number)[]): string | undefined {
+  const effects = scope.getStore();
+  return effects && effectId([effects.runId, identity]);
+}
+
+function effectId(parts: unknown[]) {
+  const digest = createHash("sha256").update(JSON.stringify(parts)).digest("hex");
   return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
 }
 

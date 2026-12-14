@@ -53,7 +53,8 @@ export function pollMsForMedia(mediaType: MediaType, configuredPollMs: number): 
   return normalized;
 }
 
-export async function processDownloadJob(ctx: WorkerContext, job: JobRow): Promise<"done"> {
+export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
+  onCommit?: (handoff: () => void) => void): Promise<"done"> {
   if (!job.release_id) {
     throw new Error("Download job missing release_id");
   }
@@ -142,9 +143,10 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow): Promi
         ctx,
         `[download] job=${job.id} release=${release.id} hash=${release.info_hash} complete=1 bytes_done=${state.bytesDone ?? "null"} size_bytes=${state.sizeBytes ?? "null"} base_path=${JSON.stringify(importSource.basePath)} selected_paths=${importSource.selectedPaths.length}`
       );
-      await durableStep(ctx, "download:handoff", () =>
-        ctx.repo.transaction(() => {
-          ctx.repo.bookReleases.setStatus(release.id, "downloaded", null);
+      const handoff = () => ctx.repo.transaction(() => {
+          // A pre-cutover child may already have advanced the release.
+          if (ctx.repo.bookReleases.get(release.id)?.status !== "imported")
+            ctx.repo.bookReleases.setStatus(release.id, "downloaded", null);
           const importJob = ctx.repo.createJob({
             type: bookJobs.import,
             releaseId: release.id,
@@ -164,8 +166,9 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow): Promi
           if (payload.audioEditionRequestId !== undefined)
             recordAudioEditionPart(ctx.repo, payload.audioEditionRequestId, payload.manifestationId ?? null,
               payload.sequenceInManifestation ?? null, { releaseId: release.id, downloadJobId: job.id, importJobId: importJob.id });
-        })
-      );
+        });
+      if (onCommit) onCommit(handoff);
+      else await durableStep(ctx, "download:handoff", handoff);
       return "done";
     },
   }, ctx.repo.bookTorrents.get(hash));

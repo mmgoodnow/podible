@@ -538,12 +538,12 @@ export async function runSnatchGroup(
   return { manifestationId, results };
 }
 
-export async function triggerAutoAcquire(
+export function triggerAutoAcquire(
   repo: BooksRepo,
   bookId: number,
   media: MediaType[] = [...bookFormats],
   options: AutoAcquireOptions = {}
-): Promise<number> {
+): number {
   const mediaList = media.length > 0 ? Array.from(new Set(media)) : [...bookFormats];
   const acquireJob = repo.createJob({
     type: bookJobs.acquire,

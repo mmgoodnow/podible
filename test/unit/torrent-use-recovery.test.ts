@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { withTorrentRegistration, withTorrentUse } from "../../src/media/torrent-use";
+import { beginDownloadAdd, withTorrentRegistration, withTorrentUse } from "../../src/media/torrent-use";
 import { withExecutionEffects } from "../../src/runtime/execution-effects";
 
 function fixture() {
@@ -24,6 +24,23 @@ test("durable retries and a new repository instance reconcile the original admis
       expect(f.users()).toHaveLength(1);
     }
     await withExecutionEffects(f.scope, () => withTorrentUse(f.repo, f.ref, async () => "reconciled"));
+    expect(f.users()).toEqual([]);
+  } finally { f.db.close(); }
+});
+
+test("an add can reconcile across checkpoints; a rolled-back binding or another generation cannot clear it", async () => {
+  const f = fixture();
+  try {
+    const begin = () => beginDownloadAdd(f.repo, f.ref, "TV", 17, "acquisition-17-1");
+    await withExecutionEffects(f.scope, begin);
+    await withExecutionEffects({ ...f.scope, runId: randomUUID() }, () => begin()());
+    expect(f.users()).toHaveLength(1);
+    await withExecutionEffects({ ...f.scope, stepName: "adding" }, () => {
+      const acknowledge = begin();
+      expect(() => f.repo.transaction(() => { acknowledge(); throw new Error("rollback"); })).toThrow("rollback");
+      expect(f.users()).toHaveLength(1);
+      f.repo.transaction(acknowledge);
+    });
     expect(f.users()).toEqual([]);
   } finally { f.db.close(); }
 });

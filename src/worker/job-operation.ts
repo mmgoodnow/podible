@@ -7,7 +7,8 @@ import { jobOperationInput, operationId } from "../db/operation-jobs";
 import type { Claim, Transition } from "../db/operations";
 import { LostLease } from "../runtime/lease";
 
-type Handler = (scoped: BooksRepo, job: JobRow, active: () => void) => Promise<Transition | "parked">;
+type Handler = (scoped: BooksRepo, job: JobRow, active: () => void) =>
+  Promise<Transition | "parked" | (() => Transition)>;
 
 export async function runJobOperation(repo: BooksRepo, claim: Claim, reason: string | ((error: unknown) => string), run: Handler,
   onFailed?: (job: JobRow, code: string) => Promise<void>) {
@@ -48,7 +49,7 @@ export async function runJobOperation(repo: BooksRepo, claim: Claim, reason: str
       () => run(repo.forExecution(active), job, active));
     if (next !== "parked") ops.advance(claim, () => {
       active();
-      return next;
+      return typeof next === "function" ? next() : next;
     });
   } catch (error) {
     if (controller.signal.aborted) throw lost;

@@ -6,7 +6,7 @@ import { inspectMetainfo } from "./metainfo";
 import type { ReuseSourceFile } from "./reuse-plan";
 import type { DownloadLocation, TorrentClient, TorrentRef } from "./torrent-client";
 import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
-import { withTorrentRegistration } from "./torrent-use";
+import { beginDownloadAdd, checkDownloadAdmission, withRegistrationLock } from "./torrent-use";
 
 type Client = Pick<TorrentClient, "id" | "ensureAdded">;
 type Registration = {
@@ -71,13 +71,14 @@ type Registered = { ref: TorrentRef; location: DownloadLocation; existingId: num
 
 /** Serialize the ownership check, layout, daemon add and binding, never the transfer itself. */
 export function registerLibraryDownload(
-  store: Parameters<typeof withTorrentRegistration>[0],
+  store: Parameters<typeof beginDownloadAdd>[0],
   input: Download,
 ): Promise<Registered | { noSpace: string } | { skipped: true }> {
   const { client, records, intent, layout, requireReuse, assertActive } = input;
   const { infoHash, files } = input.metadata;
-  return withTorrentRegistration(store, { clientId: client.id, infoHash }, async () => {
+  return withRegistrationLock({ clientId: client.id, infoHash }, async () => {
     assertActive();
+    checkDownloadAdmission(store, { clientId: client.id, infoHash });
     await input.checkStorage();
     assertActive();
     // The saved intent may predate another request registering this same torrent.
@@ -113,6 +114,8 @@ export function registerLibraryDownload(
     assertActive();
     if (requireReuse && !requireReuse.eligible()) return { skipped: true } as const;
     input.beforeAdd?.(location);
+    const acknowledge = beginDownloadAdd(store, { clientId: client.id, infoHash }, layout.owner,
+      input.acquisitionId, location.relativePath);
     const ref = await registerTransfer(client, {
       mode: "download", infoHash, location, metainfo: input.currentMetainfo(),
     });
@@ -120,6 +123,7 @@ export function registerLibraryDownload(
     store.transaction(() => {
       const id = records.bindDownload(input.acquisitionId, ref, location, input.offerKey);
       input.recordPick(ref, location, id);
+      acknowledge();
     });
     return { ref, location, existingId: existing?.id ?? null };
   });

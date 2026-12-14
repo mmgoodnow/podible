@@ -2,8 +2,8 @@ import type { Database } from "bun:sqlite";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 import { randomUUID } from "node:crypto";
 import { withKeyedMutex } from "../runtime/keyed-mutex";
-import { effectCheckpoint, effectOperationId } from "../runtime/execution-effects";
-import { admitTorrentUse, assertTorrentDatabaseWritable, finishTorrentUse, type TorrentRecordRef } from "./torrent-retirement-admission";
+import { effectCheckpoint, effectOperationId, runEffectId } from "../runtime/execution-effects";
+import { admitTorrentUse, assertTorrentBindingWritable, assertTorrentDatabaseWritable, finishTorrentUse, type TorrentRecordRef } from "./torrent-retirement-admission";
 
 function store(db: Database, beforeWrite: () => void) {
   return {
@@ -25,6 +25,24 @@ const privateRef = (ref: TorrentRecordRef) => /^transmission:[a-f0-9-]{36}$/.tes
 /** Repository guard; called inside the same transaction as publishing a new binding. */
 export function assertTorrentUseWritable(db: Database, ref: TorrentRecordRef) {
   if (privateRef(ref)) assertTorrentDatabaseWritable(db, ref);
+}
+
+export function checkDownloadAdmission(repo: Parameters<typeof admitTorrentUse>[0], ref: TorrentRecordRef) {
+  if (privateRef(ref)) assertTorrentBindingWritable(repo, ref);
+}
+
+/** Caller holds the registration mutex. Only the matching successful binding
+ * transaction can release an add whose daemon acknowledgement may be lost. */
+export function beginDownloadAdd(repo: Parameters<typeof admitTorrentUse>[0], ref: TorrentRecordRef,
+  owner: string, acquisitionId: number, location: string) {
+  if (!privateRef(ref)) return () => {};
+  effectCheckpoint();
+  const id = runEffectId(["download-add", owner, acquisitionId, ref.clientId, ref.infoHash, location]);
+  const token = admitTorrentUse(repo, ref, id ?? randomUUID());
+  return () => {
+    effectCheckpoint();
+    finishTorrentUse(repo, ref, token);
+  };
 }
 
 /** Hold durable admission across async daemon I/O and binding acknowledgement. Unknown outcomes retain the token. */

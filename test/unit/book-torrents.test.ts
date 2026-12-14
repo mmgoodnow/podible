@@ -126,6 +126,30 @@ test.each(["complete", "ordinary stall", "explicit stall"])("application-owned b
   } finally { await f.close(); }
 });
 
+test("interrupted parent completion rolls back the import and release status together", async () => {
+  const f = await fixture(true);
+  try {
+    const { release, record } = await f.attach();
+    f.repo.createJob({ type: "download", releaseId: release.id, bookId: f.book.id, payload: {} });
+    const step = operationDispatcher({ repo: f.repo, getSettings: () => f.settings, bookTorrentClient: f.client, onLog() {} });
+    await step();
+    await fs.writeFile(record.files[0]!.path, "0123456789");
+    Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: 10 });
+    f.db.exec(`CREATE TRIGGER interrupt BEFORE UPDATE ON operations WHEN NEW.kind='download' AND NEW.status='done'
+      BEGIN SELECT RAISE(ABORT,'interrupted completion'); END`);
+    const prior = f.repo.bookReleases.get(release.id)?.status;
+    await expect(step()).rejects.toThrow("interrupted completion");
+    expect(f.repo.listJobsByType("import")).toHaveLength(0);
+    expect(f.repo.bookReleases.get(release.id)?.status).toBe(prior);
+    f.db.exec("DROP TRIGGER interrupt");
+    f.db.exec("UPDATE operations SET due_ms=0 WHERE kind='download'");
+    await step();
+    await step();
+    expect(f.repo.listJobsByType("import")).toHaveLength(1);
+    expect(f.repo.bookReleases.get(release.id)?.status).toBe("imported");
+  } finally { await f.close(); }
+});
+
 test("new managed book torrents reserve canonical bytes before add and import without a hardlink copy", async () => {
   const f = await fixture();
   try {
