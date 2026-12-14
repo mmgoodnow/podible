@@ -1,3 +1,4 @@
+import { failureMessage } from "../job-outcome";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { defineMethod, defineRouter } from "./framework";
@@ -54,7 +55,7 @@ function requestView(ctx: RpcContext, requestId: number, userSafe = false, detai
     acquisitions: acquisitions.map((acquisition) => {
       const job = acquisition.job_id ? jobs.get(acquisition.job_id) : null;
       return { id: acquisition.id, jobId: acquisition.job_id, status: job?.status ?? "unknown", reason: acquisition.reason,
-        error: job?.error ? "TV acquisition failed; inspect server diagnostics" : null,
+        error: job ? failureMessage(job) : null,
         decision: !userSafe && acquisition.decision_json ? JSON.parse(acquisition.decision_json) as unknown : null };
     }), events: events.filter((event) => !userSafe || (event.acquisitionId !== null && acquisitionIds.has(event.acquisitionId)))
       .map((event) => ({ stage: event.stage, message: userSafe ? `TV acquisition: ${event.stage}` : event.message, createdAt: event.createdAt })),

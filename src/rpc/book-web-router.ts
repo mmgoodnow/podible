@@ -1,3 +1,4 @@
+import { bookOutcome, jobActive } from "../job-outcome";
 import { z } from "zod";
 import type { ChapterAnalysisRow } from "../app-types";
 import { buildManifestationChapters } from "../library/media";
@@ -217,50 +218,15 @@ export const bookWebRouter = defineRouter({
       if (!ctx.repo.catalog.getBookRow(bookId))
         throw new RpcError(-32000, "Book not found", { error: "not_found" });
       const { jobs, activeAcquisition } = ctx.repo.readBookActivity(bookId);
+      const waits = ctx.repo.jobWaits(jobs.filter(job => job.type === "acquire" && jobActive(job.status)).map(job => job.id));
       return {
         activeAcquisition,
         jobs: jobs.map((job) => {
-          const unavailable =
-            /429|rate.?limit|too many requests|temporarily unavailable/i.test(
-              job.error ?? "",
-            );
-          const providerAuth =
-            /401|403|credential|unauthorized|forbidden/i.test(job.error ?? "");
-          const blocked = job.status === "failed" || job.status === "queued";
-          const scheduled =
-            job.status === "queued" &&
-            job.next_run_at !== null &&
-            Date.parse(job.next_run_at) > Date.now();
-          const state =
-            blocked && unavailable
-              ? ("waiting_provider" as const)
-              : blocked && providerAuth
-                ? ("needs_attention" as const)
-                : scheduled
-                  ? ("scheduled" as const)
-                  : job.status;
           return {
             id: job.id,
             type: job.type,
             status: job.status,
-            state,
-            message:
-              state === "waiting_provider"
-                ? "The search provider is unavailable or rejecting requests. An administrator may need to check its health and credentials before retrying."
-                : state === "scheduled"
-                  ? "Waiting before the next scheduled attempt. No need to start another acquisition."
-                  : state === "needs_attention"
-                    ? "The provider could not authorize this request. An administrator may need to refresh its credentials."
-                    : job.status === "failed"
-                      ? "This step could not finish. You can retry acquisition or ask an administrator to inspect the job."
-                      : job.status === "queued"
-                        ? "Queued for processing."
-                        : job.status === "running"
-                          ? "Working on your editions."
-                          : job.status === "succeeded"
-                            ? "This step completed."
-                            : "This step was cancelled.",
-            nextRunAt: job.next_run_at,
+            ...bookOutcome(job, Boolean(waits.get(job.id)?.length)),
             updatedAt: job.updated_at,
           };
         }),

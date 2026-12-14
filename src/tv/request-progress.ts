@@ -1,3 +1,4 @@
+import { jobActive } from "../job-outcome";
 import { tvDecisionProgress } from "./decision";
 import { z } from "zod";
 import type { JobStatus } from "../app-types";
@@ -65,7 +66,7 @@ function prepareWork({ episodes, available, events, acquisitions, jobStatuses }:
     const last = latestEvents.get(a.id);
     const scoped = tvDecisionProgress(a.decision_json, last?.stage);
     const ids = scoped.batchEpisodeIds ?? legacyScope;
-    const current = !a.finished_at && (status === "queued" || status === "running");
+    const current = !a.finished_at && jobActive(status);
     const runningStage = scoped.waitingForSources ? "pack-pending" : last?.stage === "downloading" || last?.stage === "verifying" || last?.stage === "publishing"
       ? last.stage : last?.stage === "searching" || last?.stage === "selecting" || last?.stage === "replacing" ? "searching" : "queued";
     return { id: a.id, ids: new Set(ids), current, last, unscoped: !scoped.batchEpisodeIds,

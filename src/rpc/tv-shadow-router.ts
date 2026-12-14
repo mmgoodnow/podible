@@ -1,3 +1,4 @@
+import { failureMessage } from "../job-outcome";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { defineMethod, defineRouter } from "./framework";
@@ -19,7 +20,7 @@ export const tvShadowRouter = defineRouter({
         agentConfigured: !!settings.agents.apiKey.trim(), pathMappingCount: tv.pathMappings.length,
         pollIntervalMinutes: tv.pollIntervalMinutes, lookbackDays: tv.lookbackDays, maxCasesPerSync: tv.maxCasesPerSync,
         lastSync: job ? { jobId: job.id, status: job.status, createdAt: job.created_at,
-          error: job.error ? "TV observation failed; check the configured connection and server diagnostics" : null } : null,
+          error: failureMessage(job) } : null,
       };
     },
   }),

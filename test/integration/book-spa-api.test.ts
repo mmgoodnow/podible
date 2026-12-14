@@ -229,7 +229,7 @@ test("book adapters keep media URLs opaque, editions scoped, failures safe, and 
       }),
     ).rejects.toThrow();
     const status = await client.book.activity({ bookId: data.failedBook.id });
-    expect(status.jobs[0]!.state).toBe("waiting_provider");
+    expect(status.jobs[0]!.state).toBe("needs_attention");
     expect(status.activeAcquisition).toBe(false);
     expect(JSON.stringify(status)).not.toContain("NEVER-EXPOSE");
     expect(JSON.stringify(status)).not.toContain("provider.invalid");

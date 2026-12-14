@@ -1,3 +1,4 @@
+import { failureMessage, jobActive } from "../job-outcome";
 import { movieDownload, movieProgress } from "./acquisition-state";
 import { formatJobs } from "../media/formats";
 import type { BooksRepo } from "../repo";
@@ -84,7 +85,7 @@ export function movieRequestView(repo: BooksRepo, requestId: number) {
     : available
       ? ("available" as const)
       : !acquisition?.finished_at &&
-          (job?.status === "queued" || job?.status === "running")
+          jobActive(job?.status)
         ? job.status === "running"
           ? ("running" as const)
           : ("queued" as const)
@@ -99,7 +100,7 @@ export function movieRequestView(repo: BooksRepo, requestId: number) {
             ? ("running" as const)
             : ("queued" as const);
   const bindings = acquisition && progress.showTransfer && state !== "withdrawn" &&
-    (job?.status === "running" || job?.status === "queued") ? repo.movies.downloads(target.id, acquisition.id) : [];
+    jobActive(job?.status) ? repo.movies.downloads(target.id, acquisition.id) : [];
   const binding = bindings.find(row => progress.acceptsDownload(row.id));
   return {
     id: request.id,
@@ -113,7 +114,7 @@ export function movieRequestView(repo: BooksRepo, requestId: number) {
       available &&
       Boolean(
         job &&
-        ["running", "queued"].includes(job.status) &&
+        jobActive(job.status) &&
         !acquisition?.finished_at,
       ),
     stage:
@@ -128,10 +129,7 @@ export function movieRequestView(repo: BooksRepo, requestId: number) {
       ? {
           id: job.id,
           status: job.status,
-          error:
-            job.status === "failed"
-              ? "Acquisition failed. Retry or select a release manually; administrators can inspect the operation log."
-              : null,
+          error: failureMessage(job),
         }
       : null,
     quality,

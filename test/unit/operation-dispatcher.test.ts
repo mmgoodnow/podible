@@ -1,3 +1,4 @@
+import { bookOutcome, failureMessage, jobOutcome } from "../../src/job-outcome";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import { runJobOperation } from "../../src/worker/job-operation";
 import { agentUsagePrometheus, recordAgentUsage } from "../../src/agent-usage";
@@ -159,6 +160,39 @@ test.each(["unknown", "renamed", "wrong-input", "wrong-stage"])(
     expect(() => new BooksRepo(db).useOperationJobs()).toThrow("Unconverted");
     if (fault !== "renamed") expect(repo.operations.get(id)?.status).toBe("ready");
   });
+
+test("a real operation persists only the safe cause and reports the same outcome across surfaces", async () => {
+  using db = new Database(":memory:");
+  const { repo } = setup(db);
+  repo.useOperationJobs();
+  const job = repo.createJob({ type: "metadata_hydration", maxAttempts: 2 });
+  for (const terminal of [false, true]) {
+    const claim = claimJob(repo, "metadata_hydration")!;
+    await expect(runJobOperation(repo, claim, "metadata_hydration-failed", async () => {
+      throw new Error("HTTP 429 https://fixture.invalid/?key=private");
+    })).rejects.toThrow("HTTP 429");
+    const row = repo.getJob(job.id)!;
+    expect(row.error).toBe("provider-cooldown");
+    const activity = jobOutcome(row);
+    expect(activity.recovery).toBe(terminal ? "manual-retry" : "automatic-retry");
+    const book = bookOutcome(row, false);
+    expect(book.state).toBe(terminal ? "needs_attention" : "waiting_provider");
+    expect(failureMessage(row)).toBe(terminal ? activity.error!.message : null);
+    if (terminal) expect(book.message).toBe(failureMessage(row)!);
+    expect(JSON.stringify([activity, book])).not.toContain("private");
+    db.exec("UPDATE operations SET due_ms=0 WHERE status='ready'");
+  }
+});
+
+test("stale failures do not survive cancellation, completion or a pending retry", () => {
+  const evidence = { error: "HTTP 401", next_run_at: new Date(12000).toISOString() };
+  for (const status of ["cancelled", "succeeded"] as const)
+    expect(jobOutcome({ ...evidence, status }, 10)).toMatchObject({ error: null, nextWakeAt: null });
+  expect(jobOutcome({ ...evidence, status: "failed" }, 10, true)).toEqual({
+    error: null, nextWakeAt: null, recovery: "queued", status: "queued",
+  });
+  expect(bookOutcome({ status: "queued", error: null, next_run_at: evidence.next_run_at }, true, 10).state).toBe("waiting_provider");
+});
 
 test("a job cannot save a resume step belonging to another machine", () => {
   using db = new Database(":memory:");

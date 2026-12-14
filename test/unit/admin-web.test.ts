@@ -644,7 +644,10 @@ describe("operational facts from the execution authority", () => {
     await using f = await fixture();
     const job = f.job({ type: "acquire" }, { next_run_at: new Date(NOW + 60_000).toISOString(), error: "Old retry error" });
     f.repo.markJobCancelled(job.id, "Operator cancelled");
-    const result = await executeMethod(f.router.routes.ops, f.ctx, {});
+    const result = await executeMethod(f.router.routes.ops, f.ctx, { includeJobs: true });
+    expect(result.diagnostics.recentJobs.find(item => item.id === job.id)).toMatchObject({
+      status: "cancelled", recovery: "cancelled", error: null, nextWakeAt: null,
+    });
     expect(result.activeAcquisitions).toEqual([]);
     expect(result.incidents).toEqual([]);
     expect(result.summary.nextWakeAt).toBeNull();

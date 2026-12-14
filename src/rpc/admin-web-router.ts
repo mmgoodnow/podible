@@ -1,3 +1,5 @@
+import { explainFailure as normalizedAdminError, jobActive, jobOutcome } from "../job-outcome";
+export { normalizedAdminError };
 import { jobPolicy } from "../job-types";
 import { movieProgress } from "../movies/acquisition-state";
 import { tvDecisionProgress, waitingPackSchema } from "../tv/decision";
@@ -96,7 +98,7 @@ const CACHE_TTL = 5 * 60_000;
 const cacheSchema = z.object({ ownerTokenHash: z.string(), fetchedAtMs: count, servers: z.array(serverSchema) });
 const tokenHash = (token: string) => createHash("sha256").update(token).digest("hex");
 const iso = (value: string | null | undefined) => value && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null;
-const active = (job: JobRow) => job.status === "queued" || job.status === "running";
+const active = (job: JobRow) => jobActive(job.status);
 
 function settingsForRead(repo: BooksRepo): AppSettings {
   const row = repo.adminDbTablePage("settings", 100, 0).rows.find((row) => row.id === 1);
@@ -120,40 +122,10 @@ function labelSanitizer(settings: AppSettings) {
   };
 }
 
-/** Categorize errors without returning upstream text, URLs, payloads, or credentials. */
-export function normalizedAdminError(raw: string | null): z.infer<typeof safeErrorSchema> | null {
-  if (!raw) return null;
-  const signal = raw.replace(/https?:\/\/\S+/gi, "[URL]");
-  if (/\bSeerr request [1-9]\d* has no explicitly mapped episodes in its approved seasons\b/i.test(signal))
-    return { code: "tv-season-mapping", message: "The seasons approved in Seerr do not match Sonarr's episode numbering. Check the show's season mapping in both services before retrying. Existing downloads and Plex content are unchanged." };
-  if (/(?:client|version).*(?:not (?:on (?:the )?)?(?:white|allow)[ -]?list|not allowed|not permitted|banned|unsupported|unapproved)|(?:white|allow)[ -]?list.*(?:client|version)/i.test(signal))
-    return { code: "tracker-client-not-allowed", message: "A tracker rejected the torrent client or version. Check that tracker's allowed client/version list and the managed client's tracker status before retrying." };
-  if (/\b(?:401|403)\b|HTTP (?:400|404|405|422)\b|authentication.*(?:fail|reject)|invalid (?:provider )?(?:credential|api.?key|token)|unauthori[sz]ed|forbidden/i.test(signal))
-    return { code: "provider-configuration", message: "A provider rejected access; check its configured credentials and permissions." };
-  if (/\b429\b|cooldown|rate.?limit/i.test(signal))
-    return { code: "provider-cooldown", message: "A provider is in cooldown; upstream health or credentials may need attention." };
-  if (/ENOSPC|insufficient.*(?:disk|space)|no space/i.test(signal))
-    return { code: "storage-capacity", message: "Storage capacity prevented the operation; inspect free space." };
-  if (/mount|symlink|ownership|root.*identity/i.test(signal))
-    return { code: "storage-identity", message: "Storage ownership or mount identity could not be verified." };
-  if (/timeout|timed out|unavailable|ECONN|HTTP 5\d\d|network|fetch failed/i.test(signal))
-    return { code: "provider-unavailable", message: "An upstream service is unavailable; inspect its health and the recorded retry state." };
-  if (/plex|publication|publishing|indexing/i.test(signal))
-    return { code: "publication-failed", message: "Publication or library verification failed; existing content is retained." };
-  return { code: "operation-failed", message: "The operation failed; inspect its diagnostics or retry after resolving the cause." };
-}
-
 function publicJob(job: JobRow, now: number, retryPending = false): PublicJob {
-  const nextWakeAt = iso(job.next_run_at);
-  const error = normalizedAdminError(job.error);
   return {
-    id: job.id, type: job.type, status: job.status, bookId: job.book_id, releaseId: job.release_id,
-    attempts: job.attempt_count, maxAttempts: job.max_attempts, nextWakeAt, error,
-    recovery: retryPending && ["failed", "cancelled"].includes(job.status) ? "queued"
-      : job.status === "running" ? "running" : job.status === "failed" ? "manual-retry"
-      : job.status === "cancelled" ? "cancelled" : job.status === "succeeded" ? "complete"
-      : error && nextWakeAt && Date.parse(nextWakeAt) > now ? "automatic-retry"
-      : nextWakeAt ? "scheduled-wake" : "queued",
+    id: job.id, type: job.type, bookId: job.book_id, releaseId: job.release_id,
+    attempts: job.attempt_count, maxAttempts: job.max_attempts, ...jobOutcome(job, now, retryPending),
   };
 }
 
@@ -373,7 +345,7 @@ async function operationalView(repo: BooksRepo, settings: AppSettings, includeJo
         incidents.push({ key: `torrent:${torrent.id}`, title: work.title, detail: problem.message, code: problem.code,
           jobId: job.id, href: work.href, recovery: view.recovery, nextWakeAt: view.nextWakeAt });
     }
-    if (!mayHaveIncident || suppressIncident || superseded) continue;
+    if (!mayHaveIncident || suppressIncident || superseded || retryPending.has(job.id)) continue;
     const comparison = job.type === "tv_shadow_evaluate" || job.type === "movie_shadow_evaluate";
     const error = comparison ? { code: "comparison-failed", message: job.type === "tv_shadow_evaluate"
       ? "The independent Sonarr comparison could not finish inspecting episode mappings. This comparison does not change downloads or your Plex library."
@@ -409,7 +381,7 @@ async function operationalView(repo: BooksRepo, settings: AppSettings, includeJo
       code: store.identityState === "mismatch" ? "storage-identity" : "storage-capacity", jobId: null, href: "/retention", recovery: "manual-retry", nextWakeAt: null });
   let recentJobs: PublicJob[] = [];
   if (includeJobs) {
-    try { recentJobs = repo.listRecentJobs(30).map((job) => publicJob(job, now, retryPending.has(job.id))); }
+    try { recentJobs = repo.listRecentJobs(30).map((job) => publicJob(canceled.has(job.id) ? { ...job, status: "cancelled" } : job, now, !canceled.has(job.id) && retryPending.has(job.id))); }
     catch { warnings.push("Recent execution diagnostics could not be read."); }
   }
   const wakes = jobs.filter((job) => active(job) && !canceled.has(job.id))

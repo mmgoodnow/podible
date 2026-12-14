@@ -5,6 +5,10 @@ successful job means that step finished, **not** that new media is available.
 A release might already be present, the search may have found nothing better,
 or publication may still need verification.
 
+## Reading progress
+
+[The job outcome module](../src/job-outcome.ts) translates legacy errors and new operation codes into application-owned explanations. A future wake with a failure is an automatic retry, not a stopped download. A failed search has no automatic wake, even when its last error was a provider cooldown. A successful job is not a publication receipt: the movie version or episode coverage still determines availability.
+
 ## Who decides what?
 
 | Question | Start here | Rule |
@@ -21,8 +25,12 @@ or publication may still need verification.
 
 1. The request transaction records a job. On a converted database the [job binding](../src/db/operation-jobs.ts) links it to an operation by kind, job ID and generation. Retrying a failed native operation reuses its checkpoint. Retrying a cancelled or archived job starts a new generation. Ordinary unconverted installations still use journal commands.
 2. [Job policy](../src/job-types.ts) specifies the initial stage, resource and retry rules. [Admission](../src/worker/operation-admission.ts) checks competing work. [Dispatch](../src/worker/operation-dispatcher.ts) hands a lease to the [movie handler](../src/worker/movie-operation.ts).
-3. [Movie acquisition](../src/movies/acquisition.ts) persists the intended registration before contacting the torrent client. A crash after client acceptance can leave the receipt missing. Reconcile the same registration rather than picking a different release. A provider or transfer wait releases the worker slot.
+3. [Movie acquisition](../src/movies/acquisition.ts) coordinates the stages. [Transfer](../src/movies/acquisition-transfer.ts) persists the intended registration before contacting the torrent client. A crash after client acceptance can leave the receipt missing. Reconcile the same registration rather than picking a different release. A provider or transfer wait releases the worker slot.
 4. Inspect the completed files against the saved selection. Keep the existing version until the replacement passes the publication checks. Verify the exact Plex file, not just a successful scan request. Test both workers with [movie upgrade acceptance](../test/integration/movie-upgrade-acceptance.test.ts).
+
+## Storage ownership
+
+The repository wires [identity](../src/db/identity-store.ts), [book metadata](../src/library/book-catalog.ts) and [book editions and assets](../src/library/book-assets.ts) to the same SQLite connection. Do not open another connection inside a store. Worker-scoped handles keep checking the current lease even if a caller holds a store across an await.
 
 ## Failure boundaries
 

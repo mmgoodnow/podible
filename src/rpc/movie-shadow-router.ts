@@ -1,3 +1,4 @@
+import { failureMessage } from "../job-outcome";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { defineMethod, defineRouter } from "./framework";
@@ -42,7 +43,7 @@ export const movieShadowRouter = defineRouter({
           ? {
               jobId: job.id,
               status: job.status,
-              error: job.error,
+              error: failureMessage(job),
               createdAt: job.created_at,
             }
           : null,

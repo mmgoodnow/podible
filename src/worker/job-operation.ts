@@ -1,3 +1,4 @@
+import { operationFailure } from "../job-outcome";
 import { isJobStage } from "../job-types";
 import { withExecutionEffects } from "../runtime/execution-effects";
 import type { BooksRepo } from "../repo";
@@ -52,7 +53,7 @@ export async function runJobOperation(repo: BooksRepo, claim: Claim, reason: str
   } catch (error) {
     if (controller.signal.aborted) throw lost;
     if (error instanceof LostLease) throw error;
-    const code = typeof reason === "string" ? reason : reason(error);
+    const code = typeof reason === "string" ? operationFailure(error, reason) : reason(error);
     const status = ops.advance(claim, () => {
       active();
       return { to: "retry", at: Date.now() + Math.min(300_000, 5000 * 2 ** claim.failures),

@@ -23,6 +23,7 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 
 | Items | Status | Evidence |
 |---|---|---|
+| Soak 4 | Shared outcomes | job-outcome.ts owns safe failure codes, wake and retry semantics for Activity, requests and recovery messages. operation-dispatcher.test.ts runs a provider failure through automatic retry and terminal failure, checking redaction and agreement. |
 | Soak 3 | Repository scopes | IdentityStore, BookCatalog and BookAssets own account, book and edition records. Kysely compiles against the generated schema on the original connection. repo.test.ts exercises shared rollback and revoked handles. |
 | Soak 2 | Movie and TV decisions | acquisition.ts coordinates restart and dispatch. Each adapter has separate input, search, transfer, import and publication stages. acquisition-decisions.test.ts exercises movie reuse ranking and TV pack recovery without a worker. |
 | Soak 1 | Shared policies | release-retrieval, indexer-search-execution, cross-seed and retention suites cover refreshed identities, deadlines, seed-only authority and staging ownership at mutation time. |

@@ -450,7 +450,7 @@ try {
 
   await page.goto(new URL(`/book/${fixture.failedBookId}`, fixture.url).href);
   await page
-    .getByRole("heading", { name: "Waiting for the provider.", exact: true })
+    .getByRole("heading", { name: "Provider needs attention.", exact: true })
     .waitFor();
   assert.equal(
     (await page.locator("body").innerText()).includes("NEVER-EXPOSE"),
