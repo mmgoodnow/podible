@@ -66,6 +66,11 @@ export interface DB {
     "created_at": string;
   };
 
+  "book_import_outputs": {
+    "job_id": Generated<number>;
+    "asset_id": number;
+  };
+
   "book_offers": {
     "id": Generated<number>;
     "book_id": number;

@@ -53,7 +53,7 @@ async function inspectBookSource(ctx: WorkerContext, job: JobRow, payload: Impor
         payload.userReportedIssue || payload.repairReviewJobId !== undefined)
       throw new Error("Import does not belong to the requested audiobook edition");
   }
-  if (ctx.repo.assets.findAssetByImportKey(`import:${job.id}`))
+  if (ctx.repo.assets.findAssetByProducer(job.id))
     return { release, payload, settings, basePath: null, importSource: null };
   // Reject known bad bytes before touching storage. Publication still
   // rechecks every contribution in case a report arrives during import.
@@ -96,7 +96,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
   assertWanted?: () => void): Promise<"done" | RejectedRelease> {
   const { release, payload, settings, importSource, basePath } = inspection;
   const identity = {
-    importKey: `import:${job.id}`, manifestationId: payload.manifestationId, assertWanted,
+    producerJobId: job.id, manifestationId: payload.manifestationId, assertWanted,
     sequenceInManifestation: payload.sequenceInManifestation, assertActive: () => assertWorkerActive(ctx),
     canResumeFailed: () => {
       const current = ctx.repo.getJob(job.id);
@@ -298,7 +298,7 @@ export function bookImportStages(ctx: WorkerContext, job: JobRow, release: Relea
       const result = await importBook(ctx, job, inspection, assertWanted);
       if (result instanceof RejectedRelease) return result;
       if (ctx.repo.bookReleases.get(release.id)?.status !== "imported") return "done" as const;
-      const asset = ctx.repo.assets.findAssetByImportKey(`import:${job.id}`);
+      const asset = ctx.repo.assets.findAssetByProducer(job.id);
       return asset?.manifestation_id ? { manifestationId: asset.manifestation_id } : "done" as const;
     },
     async publish({ manifestationId }: { manifestationId: number }) {

@@ -1,3 +1,6 @@
+import { activateVerified } from "@podible/engine/activation";
+import { physicalFileProof } from "../media/file-inventory";
+import { bookPartWriters } from "./book-parts";
 import { bookJobs } from "../media/formats";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
@@ -8,9 +11,6 @@ export const audioEditionLabels: Record<AudioEdition, string> = {
   dramatized: "Dramatized / GraphicAudio",
   narrated: "Narrated audiobook",
 };
-
-// Unlike -1 (a selectable alternate), pending parts must not appear in playback options.
-export const PENDING_AUDIO_EDITION_SCORE = -2;
 
 const latestKey = (bookId: number, edition: AudioEdition) => `book-audio-edition:${bookId}:${edition}`;
 const requestKey = (jobId: number) => `book-audio-edition-request:${jobId}`;
@@ -45,7 +45,7 @@ export function readAudioEditionStatus(repo: BooksRepo, bookId: number, edition:
   const candidate = request.candidate;
   if (candidate?.ready) {
     const option = repo.assets.editions(bookId).options.find(entry => entry.manifestation.id === candidate.id);
-    return option?.manifestation.kind === "audio" && option.manifestation.preferred_score !== PENDING_AUDIO_EDITION_SCORE &&
+    return option?.manifestation.kind === "audio" &&
       option.containers.length === candidate.count ? status("ready", candidate.id) : status("failed");
   }
   const parent = repo.getJobStatus(jobId);
@@ -104,28 +104,51 @@ export function recordAudioEditionPart(repo: BooksRepo, jobId: number, id: numbe
   repo.setJsonState(requestKey(jobId), state.request);
 }
 
-export function finalizeAudioEdition(repo: BooksRepo, jobId: number, manifestationId: number, assertWanted?: () => void): void {
-  repo.transaction(() => {
+export async function finalizeAudioEdition(repo: BooksRepo, jobId: number, manifestationId: number, assertWanted?: () => void) {
+  function read() {
     const request = getRequest(repo, jobId);
     const candidate = request.candidate;
     const manifestation = repo.assets.getManifestation(manifestationId);
     if (!candidate || candidate.id !== manifestationId || manifestation?.book_id !== request.bookId || manifestation.kind !== "audio")
       throw new Error("Audiobook edition changed identity before publication");
-    if (candidate.ready || repo.getJsonState(latestKey(request.bookId, request.edition)) !== jobId) return;
+    if (candidate.ready || repo.getJsonState(latestKey(request.bookId, request.edition)) !== jobId ||
+        repo.assets.isManifestationBlocked(manifestationId)) return;
     const assets = repo.assets.listAssetsByManifestation(manifestationId);
     if (assets.length < candidate.count) return;
-    if (assets.length !== candidate.count || assets.some((asset, index) => {
-      const releaseId = asset.source_release_id;
-      const files = repo.assets.getAssetFiles(asset.id);
-      return asset.sequence_in_manifestation !== index || releaseId === null || releaseId !== candidate.parts[index]?.releaseId ||
-        !asset.mime.startsWith("audio/") || files.length === 0 || files.some((file) => file.size <= 0 || file.duration_ms <= 0);
+    const parts = bookPartWriters(repo, {bookId:request.bookId, candidateId:manifestationId, parts:candidate.count}, assets);
+    const files = assets.map(asset => repo.assets.getAssetFiles(asset.id));
+    if (parts.kind === "mismatch" || assets.length !== candidate.count || assets.some((asset, index) => {
+      const expected = candidate.parts[index];
+      return !expected || asset.sequence_in_manifestation !== index || asset.source_release_id !== expected.releaseId ||
+        (parts.kind === "mapped" && parts.writers[index]!.id !== (expected.importJobId ?? expected.downloadJobId)) ||
+        !asset.mime.startsWith("audio/") || !files[index]!.length ||
+        files[index]!.some(file => file.size <= 0 || file.duration_ms <= 0);
     })) throw new Error("Requested audiobook does not contain playable audio for all ordered parts");
-    if (assets.some((asset) => repo.bookReleases.get(asset.source_release_id!)?.status !== "imported")) return;
-    if (repo.assets.isManifestationBlocked(manifestationId)) return;
-    assertWanted?.();
-    const incumbent = repo.assets.editions(request.bookId).audio;
-    repo.assets.setManifestationPreference(manifestationId, incumbent ? -1 : 0);
-    candidate.ready = true;
-    repo.setJsonState(requestKey(jobId), request);
+    if (assets.some(asset => repo.bookReleases.get(asset.source_release_id!)?.status !== "imported")) return;
+    return {request, candidate, files:files.flat(), identity:JSON.stringify([
+      request, parts.kind === "mapped" ? parts.choice : null, assets.map(asset => asset.id),
+      files.map(group => group.map(file => [file.id,file.path,file.size,file.duration_ms])),
+    ])};
+  }
+
+  const selected = read();
+  if (!selected) return;
+  const itemId = "audio:" + selected.request.bookId;
+  await activateVerified({
+    batch:{scope:[itemId]},
+    transaction:commit => repo.transaction(commit),
+    assertActive:assertWanted,
+    bindings() {
+      const current = read();
+      return current ? [{itemId,identity:current.identity}] : [];
+    },
+    verify:async () => await physicalFileProof(selected.files) !== null,
+    unverified() { throw new Error("Requested audiobook files could not be verified"); },
+    promote() {
+      const incumbent = repo.assets.editions(selected.request.bookId).audio;
+      repo.assets.setManifestationPreference(manifestationId, incumbent ? -1 : 0);
+      selected.candidate.ready = true;
+      repo.setJsonState(requestKey(jobId), selected.request);
+    },
   });
 }

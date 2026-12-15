@@ -5,7 +5,7 @@ import { rejectionReasons } from "@podible/engine/acquisition";
 import { z } from "zod";
 import { resolveReleaseIndexes } from "@podible/engine/rules";
 import type { ItemJobs } from "../db/lifecycle/item-jobs";
-import { choiceParts, releaseChoice, selection, type ItemCommand, type ItemScope, type ItemServices, type ItemFamily,
+import { choiceParts, orderedChoice, releaseChoice, selection, type ItemCommand, type ItemScope, type ItemServices, type ItemFamily,
   type ReleaseChoice } from "../media/item-family";
 
 export const baseline = z.array(z.strictObject({
@@ -27,14 +27,10 @@ const decision = z.object({
   rankingId:rankingId.optional(), position:z.number().int().nonnegative().optional(),
 }).extend(rejection.partial().shape);
 // Keep the ordered receipt in the hashed ranking, not the mutable part offset.
-// Array-only contexts predate ordered slots and finish under the original checks.
+// Array-only contexts predate ordered slots and are imported at upgrade.
 const plans = rankings(releaseChoice,z.union([
   baseline,z.strictObject({baseline,choiceId:z.string()}),z.strictObject({baseline,rejection}),
 ]));
-
-export function orderedChoice(writer:number, position:number) {
-  return {id:"choice:"+writer+":"+position,writer};
-}
 
 export function saveItemPlan(repo:BooksRepo, acquisitionId:string, plan:Plan, rejected?:ItemRejection) {
   const context = rejected ? {baseline:plan.baseline,rejection:rejected} :
@@ -127,6 +123,7 @@ export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemComman
     throw new Error("Mismatched selection checkpoint");
   if (plan.part !== undefined && (discovering || !parts[plan.part])) throw new Error("Mismatched selection checkpoint");
   if (!discovering) {
+    if (parts.length > 1) plan.ordered ??= orderedChoice(jobId,position);
     const registering = claim.stage === "register" || claim.stage === "settle-add";
     jobs.assertPartPrefix(command.id,parts,registering ? plan.part ?? 0 : parts.length - 1,plan.ordered);
   }

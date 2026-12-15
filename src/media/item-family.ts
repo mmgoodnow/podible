@@ -17,6 +17,9 @@ export type ReleaseChoice = z.infer<typeof releaseChoice>;
 export function choiceParts({release,transfer,additional}: ReleaseChoice): Selection[] {
   return [{release,transfer}, ...additional ?? []];
 }
+export function orderedChoice(writer:number, position:number) {
+  return {id:"choice:"+writer+":"+position,writer};
+}
 export const itemCommand = z.strictObject({
   v: z.literal(1), workId: key, id: z.string().uuid(), action: z.enum(["initial","upgrade","reuse","retire"]),
 });

@@ -6,7 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { runMigrations } from "../../src/db";
-import { PENDING_AUDIO_EDITION_SCORE, type AudioEdition } from "../../src/library/audio-editions";
+import { PENDING_EDITION_SCORE } from "../../src/library/asset-selection";
+import type { AudioEdition } from "../../src/library/audio-editions";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { streamAudioManifestation } from "../../src/library/media";
 import { bookManualSelectionKey } from "../../src/library/quality-state";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
@@ -34,7 +36,7 @@ function matching(prompt: string, edition: AudioEdition, titles: string[], copie
     confidence: 0.99, reason: "Fixture performance evidence" };
 }
 
-async function fixture(reply: (prompt: string) => unknown, options: { stalled?: string; badImport?: string; copies?: string[] } = {}) {
+async function fixture(reply: (prompt: string) => unknown, options: { stalled?: string; badImport?: string; copies?: string[]; converted?: boolean } = {}) {
   const audio = Bun.spawnSync(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=220:duration=0.3",
     "-c:a", "libmp3lame", "-f", "mp3", "pipe:1"]);
   if (audio.exitCode !== 0) throw new Error(`Fixture audio encoding failed: ${audio.stderr}`);
@@ -42,6 +44,7 @@ async function fixture(reply: (prompt: string) => unknown, options: { stalled?: 
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "book-audio-editions-")));
   const db = new Database(path.join(root, "domain.sqlite"));
   runMigrations(db);
+  if (options.converted) convertApplication(db);
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
   settings.libraryRoot = path.join(root, "library");
@@ -130,7 +133,7 @@ test("reader requests both performances, publishes ordered parts, and preserves 
     const [drama, repeat] = await Promise.all([f.queue("dramatized"), f.queue("dramatized")]);
     expect(repeat.jobId).toBe(drama.jobId);
     await f.until(() => f.repo.getJobStatus(drama.jobId!) === "succeeded");
-    const staged = f.repo.assets.listManifestationsByBook(f.book.id).find((row) => row.preferred_score === PENDING_AUDIO_EDITION_SCORE)!;
+    const staged = f.repo.assets.listManifestationsByBook(f.book.id).find((row) => row.preferred_score === PENDING_EDITION_SCORE)!;
     expect(staged.label).toBe("Dramatized / GraphicAudio");
     await f.complete("drama2");
     await f.until(() => f.repo.assets.listAssetsByManifestation(staged.id).length === 1);
@@ -139,9 +142,10 @@ test("reader requests both performances, publishes ordered parts, and preserves 
     expect((await f.playback()).audioOptions.map((row) => row.manifestationId)).toEqual([current.manifestationId]);
     expect((await f.caller.book.editions(f.params)).audio).toHaveLength(1);
     await expect(f.caller.book.chapters({ ...f.params, manifestationId: staged.id })).rejects.toMatchObject({ code: "NOT_FOUND" });
-    const pending = f.repo.assets.getManifestationWithContainers(staged.id)!;
+    expect(f.repo.assets.getManifestationWithContainers(staged.id)).toBeNull();
     const stream = new Request(`http://localhost/stream/m/${staged.id}.mp3`, { headers: { range: "bytes=0-31" } });
-    expect((await streamAudioManifestation(stream, f.repo, pending.manifestation, pending.containers)).status).toBe(404);
+    const pending = f.repo.assets.listAssetsByManifestation(staged.id).map(asset => ({asset,files:f.repo.assets.getAssetFiles(asset.id)}));
+    expect((await streamAudioManifestation(stream, f.repo, staged, pending)).status).toBe(404);
 
     await f.complete("drama1");
     await f.until(async () => (await f.status("dramatized")).status === "ready");
@@ -163,6 +167,30 @@ test("reader requests both performances, publishes ordered parts, and preserves 
     f.repo.bookReleases.setStatus(ready.containers[0]!.asset.source_release_id!, "failed", "Incorrect part");
     expect((await f.status("dramatized")).status).toBe("failed");
     expect((await f.queue("dramatized")).jobId).not.toBe(drama.jobId);
+  } finally { await f.close(); }
+}, 15_000);
+
+test.each(["intact","missing"])("converted requested audio verifies the first file when the second arrives (%s)", async state => {
+  const f = await fixture(prompt => matching(prompt, "dramatized", releases.slice(0, 2).map(r => r.title)), {converted:true});
+  try {
+    const request = await f.queue("dramatized");
+    await f.until(() => f.repo.getJobStatus(request.jobId!) === "succeeded");
+    await f.complete("drama1");
+    await f.until(() => f.repo.assets.listAssetsByBook(f.book.id).length === 1);
+    const first = f.repo.assets.listAssetsByBook(f.book.id)[0]!;
+    expect((await f.playback()).audioOptions).toEqual([]);
+    if (state === "missing") await rm(f.repo.assets.getAssetFiles(first.id)[0]!.path);
+    await f.complete("drama2");
+    await f.until(() => f.repo.assets.listAssetsByBook(f.book.id).length === 2);
+    if (state === "intact") {
+      await f.until(async () => (await f.status("dramatized")).status === "ready");
+      expect((await f.playback()).audioOptions).toHaveLength(1);
+    } else {
+      await f.until(async () => (await f.status("dramatized")).status === "failed");
+      expect((await f.playback()).audioOptions).toEqual([]);
+    }
+    expect(f.torrentClient.adds).toHaveLength(2);
+    expect(f.repo.listJobsByType("acquire")).toHaveLength(1);
   } finally { await f.close(); }
 }, 15_000);
 

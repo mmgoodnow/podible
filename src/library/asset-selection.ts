@@ -1,5 +1,8 @@
 import type { AssetRow, ManifestationRow } from "../app-types";
 
+// Unlike a verified alternate (-1), staged parts are not reader options.
+export const PENDING_EDITION_SCORE = -2;
+
 export function selectPreferredDownloadableEbookAsset(assets: AssetRow[]): AssetRow | null {
   const ebooks = assets.filter(
     (asset) => (asset.manifestation_preferred_score ?? 0) >= 0 &&

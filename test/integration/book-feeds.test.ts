@@ -32,6 +32,7 @@ import {
   type BookFeedContext,
 } from "../../src/worker/book-feeds";
 import { processAcquireJob } from "../../src/worker/acquire";
+import { finalizeBookUpgrade } from "../../src/library/quality-state";
 import { processDownloadJob } from "../../src/worker/downloads";
 import { testWorker } from "../fixtures/native-worker";
 import { ProwlarrDiscovery } from "../../src/media/prowlarr";
@@ -951,25 +952,22 @@ test("multipart RSS replay completes remaining parts after its first part has al
     );
     const firstDownload = f.repo.listJobsByType("download")[0];
     const firstPayload = JSON.parse(firstDownload.payload_json!);
-    f.repo.assets.addAsset({
-      bookId: book.id,
-      sourceReleaseId: firstDownload.release_id!,
-      manifestationId: firstPayload.manifestationId,
-      kind: "single",
-      mime: "audio/mp4",
-      totalSize: 100,
-      files: [
-        {
-          path: path.join(root, "part-1.m4b"),
-          size: 100,
-          start: 0,
-          end: 100,
-          durationMs: 1000,
-        },
-      ],
-    });
-    f.repo.bookReleases.setStatus(firstDownload.release_id!, "imported");
-    expect(f.repo.catalog.getBook(book.id)?.audioStatus).toBe("imported");
+    const finishPart = async (job: typeof firstDownload) => {
+      const {manifestationId, sequenceInManifestation} = JSON.parse(job.payload_json!);
+      expect(manifestationId).toBe(firstPayload.manifestationId);
+      const file = path.join(root, `part-${sequenceInManifestation}.m4b`);
+      await fs.writeFile(file, Buffer.alloc(100));
+      f.repo.assets.addAsset({
+        bookId: book.id, sourceReleaseId: job.release_id!, producerJobId: job.id,
+        manifestationId, sequenceInManifestation, kind: "single", mime: "audio/mp4", totalSize: 100,
+        files: [{path:file,size:100,start:0,end:99,durationMs:1000}],
+      });
+      f.repo.bookReleases.setStatus(job.release_id!, "imported");
+      return finalizeBookUpgrade(f.repo, f.repo.getSettings(), manifestationId);
+    };
+    expect(await finishPart(firstDownload)).toBe("waiting");
+    expect(f.repo.catalog.getBook(book.id)?.audioStatus).toBe("wanted");
+    expect(f.repo.assets.editions(book.id).options).toHaveLength(0);
     failSecond = false;
     await processAcquireJob(f.ctx, acquire);
     expect(attempts).toEqual([hashes[0], hashes[1], hashes[1]]);
@@ -982,6 +980,8 @@ test("multipart RSS replay completes remaining parts after its first part has al
         (job) => JSON.parse(job.payload_json!).sequenceInManifestation,
       ),
     ).toEqual([0, 1]);
+    expect(await finishPart(downloads[1]!)).toBe("active");
+    expect(f.repo.catalog.getBook(book.id)?.audioStatus).toBe("imported");
     expect(
       f.repo
         .bookReleases.forBook(book.id)

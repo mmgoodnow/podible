@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { AssetRow, ManifestationRow } from "../../app-types";
-import { selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset,
+import { PENDING_EDITION_SCORE, selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset,
   type ManifestationWithContainers } from "../../library/asset-selection";
 import { usesLifecycle } from "./installation";
 import { blockedFile } from "./release-evidence";
@@ -32,6 +32,23 @@ export function editionKeys(db: Database) {
   return usesLifecycle(db) ? "manifestation_keys" : "manifestations";
 }
 
+// Older writers used the alternate score for both complete editions and
+// upgrades still receiving parts. Only reclassify an exact, staged intent.
+export function hidePendingEditions(db:Database) {
+  if (!db.inTransaction) throw new Error("Pending edition upgrade requires a transaction");
+  db.run(`UPDATE manifestation_keys AS m SET preferred_score=?
+    WHERE preferred_score=-1 AND NOT EXISTS (
+      SELECT 1 FROM lifecycle_publications p WHERE p.version_id=m.version_id AND p.status='active'
+    ) AND EXISTS (
+      SELECT 1 FROM app_state WHERE key IN ('book-quality-upgrade:' || m.id,'book-quality-repair:' || m.id)
+        AND CASE WHEN json_valid(value_json) THEN
+          value_json ->> '$.status'='staged' AND value_json ->> '$.candidateId'=m.id
+          AND value_json ->> '$.bookId'=m.book_id AND value_json ->> '$.media'=m.kind
+          AND json_type(value_json,'$.parts')='integer' AND value_json ->> '$.parts'>1
+        END
+    )`,[PENDING_EDITION_SCORE]);
+}
+
 // A container without files can survive a failed import. A replacement at the
 // same position repairs it; a different part of a recording does not.
 function availableEditions(shared: boolean) {
@@ -43,7 +60,8 @@ function availableEditions(shared: boolean) {
     m.duration_ms,m.total_size,m.preferred_score,m.updated_at,${shared ? "v" : "m"}.created_at,
     ${shared ? "p.version_id IS NOT NULL AND " : ""}m.preferred_score>=0 AS published
     FROM ${source}
-    WHERE EXISTS (SELECT 1 FROM assets a JOIN ${files} f ON f.asset_id=a.id
+    WHERE m.preferred_score<>${PENDING_EDITION_SCORE}
+    AND EXISTS (SELECT 1 FROM assets a JOIN ${files} f ON f.asset_id=a.id
       WHERE a.manifestation_id=m.id AND a.book_id=m.book_id
         AND (m.kind='audio' OR a.mime IN ('application/epub+zip','application/pdf')))
     AND NOT EXISTS (SELECT 1 FROM assets a JOIN ${files} f ON f.asset_id=a.id

@@ -13,8 +13,10 @@ import { installCatalogSuspensions } from "./catalog";
 import { backfillFileProofs, importPendingSources } from "./file-proofs";
 import { revision, usesLifecycle } from "./installation";
 import { bindPublishers, upgradeBatches } from "./publications";
-import { invalidActiveEditions } from "./book-editions";
+import { hidePendingEditions, invalidActiveEditions } from "./book-editions";
 import { BookVersions } from "./book-versions";
+import { installHandoffs } from "./job-links";
+import { importInlineChoices } from "./import-inline-choices";
 
 // Revision 5 had a snapshot column. Leave it untouched but never consult
 // it. Only already-converted installations may receive this online upgrade.
@@ -61,6 +63,11 @@ export function upgradeInstallation(db: Database) {
       DROP VIEW IF EXISTS tv_version_files;
       DROP VIEW IF EXISTS movie_version_files;`);
     if (row.revision < 26) restoreUnsettledDiscovery(db);
+    if (row.revision < 27) {
+      installHandoffs(db,true);
+      importInlineChoices(db);
+      hidePendingEditions(db);
+    }
     db.run("UPDATE lifecycle_installation SET revision=? WHERE revision=?",[revision,row.revision]);
     if (!usesLifecycle(db)) throw new Error("Incomplete lifecycle installation");
   }).immediate();

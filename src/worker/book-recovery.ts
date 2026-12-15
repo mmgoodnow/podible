@@ -44,7 +44,7 @@ export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRo
           (owner.status !== "queued" && owner.status !== "running"))
         throw new Error("Book recovery no longer owns this release");
       if ((current.status === "imported" && reason !== "wrong-file") ||
-          (reason === "stalled" && current.status === "downloaded") || repo.assets.findAssetByImportKey(`import:${job.id}`))
+          (reason === "stalled" && current.status === "downloaded") || repo.assets.findAssetByProducer(job.id))
         throw new Error("Book release already advanced during recovery");
       if (owner.payload_json !== job.payload_json) throw new Error("Book recovery changed parts");
       repo.recordTransferRejection(owner,release.media_type+":"+release.book_id,reason,action);

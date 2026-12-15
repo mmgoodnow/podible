@@ -22,7 +22,8 @@ import { bookSelectionKey, scheduleBookCopies } from "../media/reuse-dispatch";
 import { z } from "zod";
 import { bookAutomaticUpgradeAllowed, bookManualSelectionKey, pendingBookReview, stageBookUpgrade, stageBookRepair, type BookUpgradeBaseline } from "./quality-state";
 import type { BookQualityAssessment } from "./quality";
-import { audioEditionPart, PENDING_AUDIO_EDITION_SCORE, recordAudioEditionPart, stageAudioEdition } from "./audio-editions";
+import { audioEditionPart, recordAudioEditionPart, stageAudioEdition } from "./audio-editions";
+import { PENDING_EDITION_SCORE } from "./asset-selection";
 
 type SearchRequest = {
   query: string;
@@ -538,7 +539,7 @@ function returningEdition(repo: BooksRepo, request: SnatchGroupRequest, runtime:
       id = saved.manifestationId;
     }
     if (release.status === "imported") {
-      const asset = repo.assets.findAssetByImportKey(`import:${job.id}`);
+      const asset = repo.assets.findAssetByProducer(job.id);
       if (job.status !== "succeeded" || asset?.manifestation_id !== id || asset.book_id !== bookId || asset.source_release_id !== release.id ||
           asset.sequence_in_manifestation !== index) return;
       imports.add(asset.id);
@@ -550,7 +551,7 @@ function returningEdition(repo: BooksRepo, request: SnatchGroupRequest, runtime:
   if (!id || (!imports.size && !choice) || imports.size === parts.length) return;
   const edition = repo.assets.getManifestation(id);
   const intent = pendingBookReview(repo,bookId,mediaType,id);
-  if (edition?.book_id !== bookId || edition.kind !== mediaType || edition.preferred_score !== PENDING_AUDIO_EDITION_SCORE ||
+  if (edition?.book_id !== bookId || edition.kind !== mediaType || edition.preferred_score !== PENDING_EDITION_SCORE ||
       !intent || intent.baseline !== null || intent.parts !== parts.length) return;
   if (intent.selection && (!current || intent.selection.offers.some((key,i) => key !== current.offers[i]))) return;
   if (unqueued) {
@@ -615,7 +616,7 @@ export async function runSnatchGroup(
   const language =
     normalizeLanguageCode(request.manifestation.language) ??
     inferLanguageFromReleaseTitles(request.parts.map((part) => part.title));
-  const initialParts = runtime.registration && request.parts.length > 1 &&
+  const initialParts = request.parts.length > 1 &&
     runtime.audioEditionRequestId === undefined && !runtime.bookUpgrade && !runtime.bookRepair;
   const returning = initialParts && runtime.requiresDemand ? repo.transaction(() => returningEdition(repo, request, runtime)) : undefined;
   const verified = returning && await verifyReturningParts(repo, request, runtime, returning);
@@ -627,7 +628,7 @@ export async function runSnatchGroup(
       editionNote: request.manifestation.editionNote,
       selectionNote: request.manifestation.selectionNote ?? null,
       language,
-      preferredScore: runtime.audioEditionRequestId !== undefined || initialParts ? PENDING_AUDIO_EDITION_SCORE :
+      preferredScore: runtime.audioEditionRequestId !== undefined || request.parts.length > 1 ? PENDING_EDITION_SCORE :
         runtime.bookUpgrade || runtime.bookRepair ? -1 : 0
     };
     if (returning) {
@@ -651,7 +652,7 @@ export async function runSnatchGroup(
       repo.recoveries.coordinate("book:"+id,registration.previousJobId,registration.remainingChoices);
     if (initialParts && !returning) stageBookUpgrade(repo, { bookId: request.bookId, media: request.mediaType,
       candidateId: id, parts: request.parts.length, baseline: null, preflight: null,
-      selection:choices ? undefined : orderedSelection(runtime) });
+      manual: runtime.automatic ? undefined : true, selection:choices ? undefined : orderedSelection(runtime) });
     return id;
   });
   const prefix = runtime.stepPrefix ?? "snatch";

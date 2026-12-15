@@ -46,8 +46,15 @@ try {
       for (const mediaType of ["audio","ebook"]) {
         const release = repo.bookReleases.create({bookId:book.id,provider:"fixture",title:mediaType,
           infoHash:mediaType[0].repeat(40),mediaType,status:"snatched",url:"fixture"});
-        repo.createJob({type:"download",bookId:book.id,releaseId:release.id,
+        const download = repo.createJob({type:"download",bookId:book.id,releaseId:release.id,
           payload:mediaType === "audio" ? {requiresDemand:true} : {}});
+        const producer = mediaType === "audio" ? download :
+          repo.createJob({type:"import",bookId:book.id,releaseId:release.id});
+        const edition = repo.assets.addManifestation({bookId:book.id,kind:mediaType,preferredScore:-1});
+        repo.assets.addAsset({bookId:book.id,manifestationId:edition.id,sourceReleaseId:release.id,
+          importKey:"import:"+producer.id,kind:"single",mime:mediaType === "audio" ? "audio/mpeg" : "application/pdf",
+          totalSize:10,files:[{path:mediaType,size:10,start:0,end:9,durationMs:0}]});
+        repo.bookReleases.setStatus(release.id,"imported");
       }
     })();
     assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[18]]);
@@ -64,6 +71,12 @@ try {
     using db = openDatabase(candidate);
     assert.deepEqual(db.query("SELECT authority FROM lifecycle_acquisitions WHERE id GLOB 'book:*' ORDER BY id").values(),
       [["request"],["unknown"]]);
+    const repo = new BooksRepo(db);
+    for (const [assetId,type] of [[1,"download"],[2,"import"]] as const) {
+      const producer = repo.assets.producerForAsset(assetId)!;
+      assert.equal(repo.getJob(producer)?.type,type);
+      assert.equal(repo.assets.findAssetByProducer(producer)?.id,assetId);
+    }
     assert.deepEqual(db.query("SELECT * FROM lifecycle_transfer_files").values(),[["torrent:1","managed:known"]]);
     assert.deepEqual(db.query("SELECT pending_file FROM lifecycle_seed_files WHERE pending_file IS NOT NULL").values(),
       [["managed:later"]]);
@@ -81,7 +94,7 @@ try {
 
 // Last workers with version, file, release, publication or transfer views. All three
 // families deliberately share numeric IDs at the upgrade boundary.
-async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25, commit: string) {
+async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25 | 26, commit: string) {
   await using scratch = await mkdtempDisposable(path.join(os.tmpdir(), "podible-versions-"));
   const video = scratch.path;
   await $`git archive ${commit} src packages test/fixtures package.json bun.lock tsconfig.json | tar -x -C ${video}`;
@@ -134,7 +147,9 @@ async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25, commit: 
     else {
       assert.deepEqual(repo.movies.downloads(1,1).map(t => [t.client_id,t.native_id,t.offer_key]),
         [["fixture","a".repeat(40),"fixture:film"]]);
-      assert.deepEqual(db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_job_handoffs'").all(),[]);
+      if (${baseline} === 25)
+        assert.deepEqual(db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_job_handoffs'").all(),[]);
+      assert.deepEqual(db.query("SELECT 1 FROM sqlite_schema WHERE name='book_import_outputs'").all(),[]);
     }
     if (${baseline} <= 23) {
       assert.deepEqual(db.query("SELECT active_version_id,revision FROM movie_targets").values(),[[null,0]]);
@@ -165,6 +180,7 @@ async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25, commit: 
     assert.deepEqual(repo.movies.downloads(1,1).map(t => [t.client_id,t.native_id,t.offer_key]),
       [["fixture","a".repeat(40),"fixture:film"]]);
     assert.equal(repo.bookReleases.get(1)?.status,"imported");
+    assert.equal(repo.assets.producerForAsset(1),null);
     const file = repo.assets.getAssetFiles(1)[0]!;
     assert.deepEqual([file.path,file.identity_path,file.size],["book.mp3","original.mp3",12]);
     repo.assets.relocateAssetFile(file.id,"book.mp3","new.mp3");
@@ -196,3 +212,4 @@ await checkMixedLibrary(22,"d9939eb1228b4ad8c62a29a6650c40247f963c3f");
 await checkMixedLibrary(23,"f01f7f3b7c94a9a52cbb9beffa5b14a005952f53");
 await checkMixedLibrary(24,"8b83534d9c59deecb5982a3bf0f96d12b73d4e23");
 await checkMixedLibrary(25,"0070ead4e581cceaeab2e21e96021cfbdd92c2e0");
+await checkMixedLibrary(26,"45301b1d03bd40ececdb7ab43e191e0861c6e317");

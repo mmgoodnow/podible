@@ -12,7 +12,6 @@ import path from "node:path";
 import { initEpubFile } from "@lingo-reader/epub-parser";
 import OpenAI from "openai";
 import { z } from "zod";
-import { PENDING_AUDIO_EDITION_SCORE } from "./audio-editions";
 import type { TranscriptionVerbose } from "openai/resources/audio/transcriptions";
 
 import { promises as fsPromises } from "node:fs";
@@ -485,8 +484,7 @@ function selectPreferredAudioAssetsForBook(repo: BooksRepo, bookId: number): Ass
 
 function selectAudioAssetsForManifestation(repo: BooksRepo, bookId: number, manifestationId: number): AssetRow[] {
   return repo.assets.editions(bookId).options.find(entry =>
-    entry.manifestation.id === manifestationId && entry.manifestation.kind === "audio" &&
-    entry.manifestation.preferred_score !== PENDING_AUDIO_EDITION_SCORE)?.containers ?? [];
+    entry.manifestation.id === manifestationId && entry.manifestation.kind === "audio")?.containers ?? [];
 }
 
 export function selectPreferredEpubAsset(assets: AssetRow[]): AssetRow | null {
@@ -1391,8 +1389,7 @@ const chapterPayload = z.object({
 export function chapterInputs(repo: BooksRepo, job: JobRow) {
   const input = chapterPayload.parse(JSON.parse(job.payload_json ?? "null"));
   const audio = repo.assets.getManifestationWithContainers(input.manifestationId);
-  if (!audio?.containers.length || audio.manifestation.kind !== "audio" ||
-      audio.manifestation.preferred_score === PENDING_AUDIO_EDITION_SCORE) return null;
+  if (!audio?.containers.length || audio.manifestation.kind !== "audio") return null;
   if (audio.manifestation.book_id !== job.book_id || audio.containers.some(c => c.asset.book_id !== job.book_id))
     throw new Error("Chapter input ownership changed");
   if (input.ebookAssetId) {

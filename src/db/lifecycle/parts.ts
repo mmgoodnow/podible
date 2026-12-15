@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { completeParts, type PartOutput } from "@podible/engine/parts";
 import { cancelledExecution, executionJoin } from "../execution-link";
 
 // Planned slots are reservations, not proof that files exist. The latter
@@ -66,6 +67,23 @@ export class AcquisitionParts {
     if (slots.length !== choice.parts || slots.some((slot,i) => slot.position !== i || !slot.valid))
       throw new Error("Incomplete ordered choice ownership");
     return {id,owner:choice.owner,version:choice.version,slots};
+  }
+
+  proof(version:string, role:"inline"|"delegate", outputs:readonly PartOutput[]) {
+    const row = this.db.query<{id:string},[string,number]>(`
+      SELECT id FROM lifecycle_choices c WHERE version_id=?1 AND parts=?2
+        AND (SELECT count(*) FROM lifecycle_version_transfers WHERE version_id=?1)=?2
+        AND (SELECT count(*) FROM lifecycle_version_releases WHERE version_id=?1)=?2`).get(version,outputs.length);
+    const choice = row && this.get(row.id);
+    if (!choice || choice.version !== version) return null;
+    const origins = this.db.query<{file:string;release:string|null;transfer:string|null},[string]>(`
+      SELECT f.file_id AS file,r.release_id AS release,t.transfer_id AS transfer
+      FROM lifecycle_version_files f
+      LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
+      LEFT JOIN lifecycle_version_transfers t USING(version_id,acquisition_id)
+      LEFT JOIN lifecycle_version_releases r USING(version_id,acquisition_id)
+      WHERE f.version_id=?`).all(version);
+    return completeParts(choice,role,outputs,origins) ? choice : null;
   }
 
   delegate(input:Omit<Binding,"transfer">) {
@@ -146,8 +164,8 @@ export class AcquisitionParts {
     const group = this.get(id);
     if (!group || group.owner !== writer || group.slots.length !== parts.length || !Number.isSafeInteger(through) ||
         through < 0 || through >= parts.length || group.slots.some((slot,i) => slot.offer !== parts[i]!.release ||
-          (i <= through ? slot.writer !== writer || slot.release !== parts[i]!.release ||
-            slot.transfer !== parts[i]!.transfer : slot.writer !== null)))
+          (i <= through ? slot.role !== "inline" || slot.writer !== writer || slot.release !== parts[i]!.release ||
+            slot.transfer !== parts[i]!.transfer : slot.writer !== null || slot.role !== null)))
       throw new Error("Mismatched selection checkpoint");
   }
 }

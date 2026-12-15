@@ -8,6 +8,7 @@ import type { PublicationWait } from "./publication-wait";
 import { baseline, checkBaseline, incumbents } from "./item-selection";
 
 const publication = z.union([
+  z.strictObject({ v:z.literal(4),versionId:z.string(),baseline,seal:z.string().length(64) }),
   z.strictObject({ v:z.literal(3),versionId:z.string(),baseline,seal:z.string().length(64) }),
   z.strictObject({ v:z.literal(2),versionId:z.string(),baseline }),
   z.strictObject({ v:z.literal(1),versionId:z.string(),baseline:baseline.optional(),
@@ -28,19 +29,24 @@ function freezeCoverage(coverage: Coverage) {
 
 // Keep one seal for the full staged version, including members temporarily
 // withdrawn. A change in demand can shrink the projection, not rewrite files.
-export function publicationSnapshot(jobs:BooksRepo["itemJobs"], acquisition:string, version:string, items:readonly string[]) {
+export function publicationSnapshot(repo:BooksRepo, writer:number, acquisition:string, version:string, items:readonly string[]) {
+  const jobs = repo.itemJobs;
   const sources = jobs.store.versionSources(version,acquisition);
   const source = sources[0]!.source;
   const coverage = jobs.versionFiles(version,items);
   if (coverage.some(row => !row.files.length)) throw new Error("Incomplete staged publication");
-  // Preserve v3 receipts issued before multipart staging.
-  const seal = fingerprint([version,sources.length === 1 ? source : sources,coverage]);
-  return { source, sources, coverage, seal };
+  const prior = fingerprint([version,sources.length === 1 ? source : sources,coverage]);
+  if (sources.length === 1) return { source, sources, coverage, seal:prior, prior };
+  const choice = repo.acquisitionParts!.proof(version,"inline",sources.map(({source,fileIds}) => ({
+    writer, release:source.key, transfer:source.transferId, files:fileIds,
+  })));
+  if (!choice) throw new Error("Publication changed: incomplete ordered choice");
+  return { source, sources, coverage, seal:fingerprint([prior,choice.id,writer]), prior };
 }
 
 // The staged version is the durable intent. Only the publisher can say
 // which writes took effect before a crash; its search index can lag both ways.
-export async function reconcilePublication(repo: BooksRepo, command: ItemCommand, services: ItemServices,
+export async function reconcilePublication(repo: BooksRepo, writer:number, command: ItemCommand, services: ItemServices,
   claim: JobClaim, active: () => void, wait: PublicationWait) {
   const jobs = repo.itemJobs;
   const scope = jobs.scope(command,"reconcile");
@@ -73,9 +79,12 @@ export async function reconcilePublication(repo: BooksRepo, command: ItemCommand
     bindings() {
       // Legacy receipts identify the version, not the order accepted before
       // a repair. They can still authorize withdrawal cleanup, never promotion.
-      if (receipt.v !== 3) throw new Error("Publication changed: missing staging seal");
-      const staged = publicationSnapshot(jobs,command.id,versionId,items);
-      if (staged.seal !== receipt.seal) throw new Error("Publication changed since staging");
+      if (receipt.v !== 3 && receipt.v !== 4) throw new Error("Publication changed: missing staging seal");
+      const staged = publicationSnapshot(repo,writer,command.id,versionId,items);
+      // Older seals cover only file origins. They still need a full choice,
+      // and the in-memory binding pins its identity across verification.
+      if ((receipt.v === 3 ? staged.prior : staged.seal) !== receipt.seal)
+        throw new Error("Publication changed since staging");
       const coverage = staged.coverage.filter(row => wanted.has(row.itemId));
       projection ??= {...staged,coverage:freezeCoverage(coverage)};
       return coverage.map(row => ({itemId:row.itemId,identity:staged.seal}));

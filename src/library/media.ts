@@ -9,7 +9,7 @@ import { loadStoredManifestationTranscriptPayload } from "./chapter-analysis";
 import type { StoredTranscriptUtterance } from "./chapter-analysis";
 import { wordsToTranscriptUtterances } from "./chapter-markers";
 import { readFfprobeChapters } from "../media/probe-cache";
-import { PENDING_AUDIO_EDITION_SCORE } from "./audio-editions";
+import { PENDING_EDITION_SCORE } from "./asset-selection";
 import { configDir } from "../config";
 
 import type { BooksRepo } from "../repo";
@@ -325,7 +325,7 @@ export async function buildManifestationChapters(
   manifestation: ManifestationRow,
   containers: Array<{ asset: AssetRow; files: AssetFileRow[] }>
 ): Promise<{ version: string; chapters: ServedChapter[] } | null> {
-  if (manifestation.preferred_score === PENDING_AUDIO_EDITION_SCORE) return null;
+  if (manifestation.preferred_score === PENDING_EDITION_SCORE) return null;
   const timings = await buildManifestationChapterTimings(repo, manifestation, containers);
   if (!timings || timings.length === 0) return null;
   return {
@@ -602,7 +602,7 @@ export async function streamAudioManifestation(
   containers: Array<{ asset: AssetRow; files: AssetFileRow[] }>,
   coverPath?: string | null
 ): Promise<Response> {
-  if (manifestation.kind !== "audio" || manifestation.preferred_score === PENDING_AUDIO_EDITION_SCORE)
+  if (manifestation.kind !== "audio" || manifestation.preferred_score === PENDING_EDITION_SCORE)
     return new Response("Not found", { status: 404 });
   const audioContainers = containers;
   if (audioContainers.length === 0) return new Response("Not found", { status: 404 });

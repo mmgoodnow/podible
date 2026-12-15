@@ -59,7 +59,7 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
     sequenceInManifestation: payload.sequenceInManifestation, repairReviewJobId: payload.repairReviewJobId,
     audioEditionRequestId: payload.audioEditionRequestId,
   },progress?.cancelled,assertWanted);
-  const committed = ctx.repo.assets.findAssetByImportKey(`import:${job.id}`);
+  const committed = ctx.repo.assets.findAssetByProducer(job.id);
   if (!committed && progress) assertWanted();
   const source = {key:String(release.id),infoHash:hash};
   await continueTransfer({

@@ -1,6 +1,7 @@
 import { assertPositiveInt } from "../db/positive-id";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { BookVersions, editionRows } from "../db/lifecycle/book-versions";
+import { bookOutput, bookProducer, recordBookOutput } from "../db/lifecycle/book-outputs";
 import { bookPublicationGuard, editionKeys, isBookEditionBlocked, readBookEditions } from "../db/lifecycle/book-editions";
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { dbSql, preCutoverSql, typedGet, typedAll } from "../db/typed";
@@ -26,6 +27,7 @@ type AddAssetInput = {
   sequenceInManifestation?: number;
   importNote?: string | null;
   importKey?: string;
+  producerJobId?: number;
   files: AssetFileClaim[];
 };
 
@@ -76,13 +78,18 @@ export class BookAssets {
     }
     const now = nowIso();
     return this.db.transaction(() => {
-      if (input.importKey) {
-        const existing = this.findAssetByImportKey(input.importKey);
+      const producer = input.producerJobId;
+      const importKey = producer === undefined ? input.importKey : `import:${producer}`;
+      if (input.importKey !== undefined && input.importKey !== importKey)
+        throw new Error("Import key does not match its producer");
+      if (importKey) {
+        const existing = this.findAssetByImportKey(importKey);
         if (existing) {
           if (
             existing.book_id !== input.bookId ||
             existing.source_release_id !== (input.sourceReleaseId ?? null) ||
-            existing.manifestation_id !== input.manifestationId
+            existing.manifestation_id !== input.manifestationId ||
+            (producer !== undefined && this.findAssetByProducer(producer)?.id !== existing.id)
           )
             throw new Error("Import identity reused for another container");
           return existing;
@@ -107,10 +114,11 @@ export class BookAssets {
       const row = typedGet(this.db, dbSql.insertInto("assets").values({
         book_id: input.bookId, kind: input.kind, mime: input.mime, total_size: input.totalSize, duration_ms: input.durationMs ?? null,
         source_release_id: input.sourceReleaseId ?? null, manifestation_id: manifestationId, sequence_in_manifestation: sequence,
-        import_note: input.importNote?.trim() || null, created_at: now, updated_at: now, import_key: input.importKey ?? null,
+        import_note: input.importNote?.trim() || null, created_at: now, updated_at: now, import_key: importKey ?? null,
       }).returningAll());
       if (!row) throw new Error("Asset insert returned no row");
       const asset = assetRow(row);
+      if (versions && producer !== undefined) recordBookOutput(this.db, producer, asset.id);
 
       claimAssetFiles(this.db, asset.id, input.files, now);
 
@@ -151,6 +159,18 @@ export class BookAssets {
   findAssetByImportKey(key: string): AssetRow | null {
     const row = typedGet(this.db, dbSql.selectFrom("assets").selectAll().where("import_key", "=", key));
     return row && assetRow(row);
+  }
+
+  findAssetByProducer(jobId: number): AssetRow | null {
+    assertPositiveInt(jobId);
+    if (!usesLifecycle(this.db)) return this.findAssetByImportKey(`import:${jobId}`);
+    const row = bookOutput(this.db, jobId);
+    return row && assetRow(row);
+  }
+
+  producerForAsset(assetId: number): number | null {
+    assertPositiveInt(assetId);
+    return usesLifecycle(this.db) ? bookProducer(this.db, assetId) : null;
   }
 
   getManifestation(manifestationId: number): ManifestationRow | null {

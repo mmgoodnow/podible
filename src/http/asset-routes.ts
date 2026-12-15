@@ -147,7 +147,9 @@ export function createEbookRoutes(repo: BooksRepo): Hono<HttpEnv> {
   app.get("/:assetId", async (c) => {
     const assetId = parseId(c.req.param("assetId"));
     const target = repo.assets.getAssetWithFiles(assetId);
-    if (!target || (target.asset.mime !== "application/epub+zip" && target.asset.mime !== "application/pdf")) {
+    if (!target || (target.asset.mime !== "application/epub+zip" && target.asset.mime !== "application/pdf") ||
+        !repo.assets.editions(target.asset.book_id).options.some(option => option.manifestation.kind === "ebook" &&
+          option.containers.some(asset => asset.id === assetId))) {
       return c.notFound();
     }
     const first = target.files[0];

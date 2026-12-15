@@ -180,7 +180,7 @@ test("wrong-file review follows the asset producer across jobs on the same acqui
   const producer = repo.createJob({...input,type:"download",previousJobId:search.id});
   const asset = repo.assets.addAsset({bookId,kind:"single",mime:"application/pdf",totalSize:1,
     manifestationId:repo.assets.addManifestation({bookId,kind:"ebook"}).id,
-    sourceReleaseId:release.id,importKey:"import:"+producer.id,files:[{path:"example.pdf",size:1,start:0,end:0,durationMs:0}]});
+    sourceReleaseId:release.id,producerJobId:producer.id,files:[{path:"example.pdf",size:1,start:0,end:0,durationMs:0}]});
   repo.createJob({...input,type:"download"});
   const review = repo.createJob({...input,type:"import",reviewAssetIds:[asset.id]});
   const ambiguous = repo.createJob({...input,type:"import",reviewAssetIds:[asset.id,9999]});

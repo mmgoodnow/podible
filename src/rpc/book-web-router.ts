@@ -2,7 +2,7 @@ import { bookOutcome, jobActive } from "../job-outcome";
 import { z } from "zod";
 import type { ChapterAnalysisRow } from "../app-types";
 import { buildManifestationChapters } from "../library/media";
-import { audioEditionSchema, audioEditionStatusSchema, PENDING_AUDIO_EDITION_SCORE, queueAudioEditionRequest, readAudioEditionStatus } from "../library/audio-editions";
+import { audioEditionSchema, audioEditionStatusSchema, queueAudioEditionRequest, readAudioEditionStatus } from "../library/audio-editions";
 import { defineMethod, defineRouter } from "./framework";
 import { positiveIntSchema } from "./schemas";
 import { RpcError } from "./shared";
@@ -264,7 +264,7 @@ export const bookWebRouter = defineRouter({
       const { options } = ctx.repo.assets.editions(bookId);
       return {
         audio: options
-          .filter(({ manifestation }) => manifestation.kind === "audio" && manifestation.preferred_score !== PENDING_AUDIO_EDITION_SCORE)
+          .filter(({ manifestation }) => manifestation.kind === "audio")
           .map(({ manifestation: edition, containers }) => ({
             manifestationId: edition.id,
             releaseIds: Array.from(
@@ -318,8 +318,7 @@ export const bookWebRouter = defineRouter({
       if (
         !target ||
         target.manifestation.book_id !== bookId ||
-        target.manifestation.kind !== "audio" ||
-        target.manifestation.preferred_score === PENDING_AUDIO_EDITION_SCORE
+        target.manifestation.kind !== "audio"
       ) {
         throw new RpcError(-32000, "Audio edition not found", {
           error: "not_found",

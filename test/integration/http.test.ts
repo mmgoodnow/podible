@@ -226,6 +226,11 @@ describe("podible http", () => {
     expect(response.headers.get("content-disposition")).toContain("filename*=");
     expect(response.headers.get("content-disposition")).toContain("Carl%E2%80%99s%20Doomsday%20Scenario.epub");
     expect(await response.text()).toBe("epub bytes");
+    repo.assets.setManifestationPreference(manifestation.id,-2);
+    const download = () => fetchHandler(new Request(`http://localhost/ebook/${asset.id}`, { headers: { cookie } }));
+    expect((await download()).status).toBe(404);
+    repo.assets.setManifestationPreference(manifestation.id,-1);
+    expect((await download()).status).toBe(200);
     db.close();
   });
 

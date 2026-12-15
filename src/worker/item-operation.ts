@@ -7,14 +7,14 @@ import { withRegistrationLock } from "../media/torrent-use";
 import { jobKey, type ItemJobs } from "../db/lifecycle/item-jobs";
 import type { Transition } from "../db/operations";
 import {
-  choiceParts, familyFor, itemCommand, type ReleaseChoice, type Coverage, type ItemCommand,
+  choiceParts, orderedChoice, familyFor, itemCommand, type ReleaseChoice, type Coverage, type ItemCommand,
   type ItemServices, type Registration, type Selection,
 } from "../media/item-family";
 import type { JobRow } from "../app-types";
 import type { WorkerContext } from "./context";
 import type { AcquisitionAdapter } from "./acquisition-operation";
 import { transferAttachment, transferStage } from "./transfer-wait";
-import { checkBaseline, orderedChoice, restorePlan, saveItemPlan, selectionPlan, type ItemRejection } from "./item-selection";
+import { checkBaseline, restorePlan, saveItemPlan, selectionPlan, type ItemRejection } from "./item-selection";
 import { publicationSnapshot, reconcilePublication } from "./item-publication";
 import { verificationStage } from "../media/publication-cursor";
 
@@ -89,7 +89,7 @@ export const itemAcquisition: AcquisitionAdapter = {
     const { jobs,command,family,services } = authorize(ctx,job);
     if (command.action === "retire") return retire(jobs,command,services,active);
     if (claim.stage === "verify" || claim.stage === verificationStage)
-      return reconcilePublication(repo,command,services,claim,active,waits.publicationWait);
+      return reconcilePublication(repo,job.id,command,services,claim,active,waits.publicationWait);
     const scope = jobs.scope(command);
     const items = scope.items.map(item => item.id);
     const store = jobs.store;
@@ -251,8 +251,8 @@ export const itemAcquisition: AcquisitionAdapter = {
             repo.releaseHealth.assertEligible(release.id,transfer.nativeId);
           store.stage({acquisitionId,versionId,...evidence});
           if (plan.ordered) repo.acquisitionParts!.linkVersion(plan.ordered.id,job.id,versionId);
-          const {seal} = publicationSnapshot(jobs,acquisitionId,versionId,items);
-          return {to:"ready",stage:"verify",state:{v:3,versionId,baseline:plan.baseline,seal}};
+          const {seal} = publicationSnapshot(repo,job.id,acquisitionId,versionId,items);
+          return {to:"ready",stage:"verify",state:{v:4,versionId,baseline:plan.baseline,seal}};
         };
         return "done" as const;
       },

@@ -6,6 +6,7 @@ import { importVersions } from "./versions";
 import { migrateVideoVersions, videoVersionHistory } from "./video-versions";
 import { videoMembers } from "./video-members";
 import { migrateBookVersions } from "./book-versions";
+import { hidePendingEditions } from "./book-editions";
 import { preparePublications, pendingPublications } from "./publications";
 import { publicationReads } from "./publication-reads";
 import { migrateFiles } from "./files";
@@ -123,5 +124,7 @@ export function convertApplication(db: Database) {
         throw new Error("Lifecycle conversion mismatch: " + name);
       db.exec(`DROP TABLE temp.${old}`);
     }
+    // Apply the new visibility policy only after proving lossless conversion.
+    hidePendingEditions(db);
   });
 }

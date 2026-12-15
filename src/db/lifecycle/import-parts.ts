@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { cancelledExecution, executionJoin, liveExecution } from "../execution-link";
+import { bookTransferIntent } from "../../media/book-search";
 import { AcquisitionParts } from "./parts";
 
 const limit = 256;
@@ -18,16 +19,144 @@ const staged = z.object({
 type Part = {
   edition: number; book: number; media: string; position: number | null;
   writer: number; live: number | null; release: string; transfer: string | null;
+  payload: string; directed: number; status: string;
 };
+
+const positive = z.number().int().positive();
+const audio = z.object({
+  bookId: positive, edition: z.enum(["narrated","dramatized"]), noMatch: z.never().optional(),
+  candidate: z.object({ id: positive, count: positive, ready: z.never().optional(),
+    parts: z.record(z.string(), z.object({ releaseId: positive, downloadJobId: positive, importJobId: positive.optional() })),
+  }),
+});
+const repair = staged.pick({bookId:true, media:true, candidateId:true, parts:true, status:true})
+  .extend({reviewJobId:positive, manualStamp:z.string(), reason:z.null()});
+
+function parse(value: string | undefined): unknown {
+  try { return value && JSON.parse(value); } catch { return undefined; }
+}
+
+function directedProof(db: Database, status: string) {
+  const state = db.query<{value_json:string},[string]>("SELECT value_json FROM app_state WHERE key=?");
+  const read = (key:string) => parse(state.get(key)?.value_json);
+  const request = db.query(`SELECT 1 FROM jobs j JOIN lifecycle_acquisition_items a USING(acquisition_id)
+    WHERE j.id=?1 AND j.type='acquire' AND j.book_id=?2 AND j.acquisition_id='discovery:' || j.id
+      AND a.item_id='audio:' || ?2 AND j.payload_json ->> '$.bookId'=?2
+      AND json_extract(j.payload_json,'$.media')='["audio"]' AND j.payload_json ->> '$.audioEdition'=?3
+      AND json_type(j.payload_json,'$.repairReviewJobId') IS NULL`);
+  const report = db.query(`SELECT 1 FROM jobs j JOIN book_offers b ON b.id=j.release_id
+    WHERE j.id=?1 AND j.type='import' AND (j.book_id IS NULL OR j.book_id=?2)
+      AND j.acquisition_id='book:' || b.id AND b.book_id=?2 AND b.media_type=?3
+      AND json_type(j.payload_json,'$.userReportedIssue')='true'`);
+  const children = db.query<{id:number; payload:string; live:number|null; status:string; exact:number},[number,string,number]>(`
+    SELECT j.id,j.payload_json AS payload,${liveExecution(db)} AS live,${status} AS status,
+      (j.type='import' AND j.dedupe_key='download:' || ?1 || ':import' AND j.id>?1 AND j.book_id=?3
+        AND j.acquisition_id=?2 AND 'book:' || j.release_id=?2
+        AND json_type(j.payload_json,'$.userReportedIssue') IS NULL) AS exact
+    FROM jobs j ${executionJoin}
+    WHERE j.dedupe_key='download:' || ?1 || ':import'
+       OR (j.type='import' AND j.acquisition_id=?2) LIMIT 2`);
+  const conflict = db.query(`SELECT 1 FROM lifecycle_choice_parts WHERE writer_job_id=?1
+    UNION ALL SELECT 1 FROM lifecycle_choice_parts WHERE release_id=?2 AND role='delegate'
+    UNION ALL SELECT 1 WHERE (SELECT count(*) FROM lifecycle_acquisition_transfers WHERE acquisition_id=?2)<>1`);
+  const existing = db.query("SELECT 1 FROM lifecycle_choices WHERE id=?1 OR version_id=?1");
+  const outputs = db.query<{writer:number|null; position:number; release:string},[number]>(`
+    SELECT o.job_id AS writer,a.sequence_in_manifestation AS position,'book:' || a.source_release_id AS release
+    FROM assets a LEFT JOIN book_import_outputs o ON o.asset_id=a.id WHERE a.manifestation_id=?`);
+
+  return (parts:Part[]) => {
+    const {book,edition,media} = parts[0]!;
+    if (parts.length < 2 || existing.get("book:"+edition)) return;
+    const first = bookTransferIntent.safeParse(parse(parts[0]!.payload)).data;
+    if (!first) return;
+    const { audioEditionRequestId:audioId, repairReviewJobId:reviewId } = first;
+    if ((audioId === undefined) === (reviewId === undefined)) return;
+    const repairKey = "book-quality-repair:" + edition;
+    const target = audioId === undefined ? undefined : audio.safeParse(read("book-audio-edition-request:" + audioId)).data;
+    if (audioId !== undefined) {
+      if (!target || media !== "audio" || target.bookId !== book || target.candidate.id !== edition ||
+          target.candidate.count !== parts.length || Object.keys(target.candidate.parts).length !== parts.length ||
+          read("book-audio-edition:" + book + ":" + target.edition) !== audioId || state.get(repairKey) ||
+          !request.get(audioId,book,target.edition)) return;
+    } else {
+      const intent = repair.safeParse(read(repairKey)).data;
+      if (!intent || intent.bookId !== book || intent.media !== media || intent.candidateId !== edition ||
+          intent.parts !== parts.length || intent.reviewJobId !== reviewId || !report.get(reviewId,book,media)) return;
+    }
+    const writers: Part[] = [];
+    for (const [i,part] of parts.entries()) {
+      const payload = bookTransferIntent.safeParse(parse(part.payload)).data;
+      if (!payload || payload.audioEditionRequestId !== audioId || payload.repairReviewJobId !== reviewId ||
+          payload.remainingChoices !== first.remainingChoices || part.writer <= (audioId ?? reviewId!) ||
+          conflict.get(part.writer,part.release)) return;
+      const imports = children.all(part.writer,part.release,book);
+      const child = imports[0];
+      if (target) {
+        const slot = target.candidate.parts[i];
+        if (!slot || slot.downloadJobId !== part.writer || "book:"+slot.releaseId !== part.release ||
+            slot.importJobId !== child?.id) return;
+      }
+      // The legacy worker atomically handed publication to an import job.
+      // The release alone cannot distinguish that job from a later review.
+      if (child) {
+        const input = bookTransferIntent.safeParse(parse(child.payload)).data;
+        if (part.status !== "done" || imports.length !== 1 || !child.exact || child.live === null ||
+            !input || input.infoHash !== payload.infoHash || input.manifestationId !== edition ||
+            input.sequenceInManifestation !== i || input.audioEditionRequestId !== audioId ||
+            input.repairReviewJobId !== reviewId || conflict.get(child.id,part.release)) return;
+        writers.push({...part,writer:child.id,live:child.live,status:child.status});
+      } else writers.push(part);
+    }
+    // A retry keeps the writer's job ID, even when its execution was archived.
+    // Failure can precede or follow the output transaction; cancellation cannot authorize either.
+    const resumable = (p:Part) => p.live || p.status === "failed";
+    if (!writers.some(resumable)) return;
+    const produced = new Set<number>();
+    for (const row of outputs.iterate(edition)) {
+      const writer = writers[row.position];
+      if (!writer || writer.writer !== row.writer || writer.release !== row.release || produced.has(row.position)) return;
+      produced.add(row.position);
+    }
+    if (writers.some((p,i) => !resumable(p) && (p.status !== "done" || !produced.has(i)))) return;
+    return {writers,owner:audioId ?? null};
+  };
+}
 
 // One pass at installation. Keep invalid siblings in the group: filtering one
 // out could turn a damaged selection into a seemingly complete shorter one.
 export function importParts(db: Database) {
+  importGroups(db, false);
+}
+
+// Revision 26 already imported ordinary acquisitions. Never replay those
+// mappings, or interpret later deletion of a slot as a request to repair it.
+export function importDirectedParts(db: Database): string[] {
+  return importGroups(db, true);
+}
+
+function importGroups(db: Database, directedOnly:boolean) {
   if (!db.inTransaction) throw new Error("Ordered choice import requires a transaction");
   const choices = new AcquisitionParts(db, () => {});
+  const created: string[] = [];
+  const archived = db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='terminal_history'").get();
+  const status = archived ? `coalesce(o.status,(SELECT CASE h.status WHEN 'succeeded' THEN 'done' ELSE h.status END
+    FROM terminal_history h WHERE h.run_id=e.run_id AND h.job_id=j.id
+      AND h.generation=j.execution_generation AND h.type=j.type))` : "o.status";
+  const prove = directedProof(db,status);
+  // A missing request ID on every writer must not downgrade a directed
+  // candidate to an ordinary group. Count conflicting audio claims too.
+  const audioClaims = new Map<number,number>();
+  for (const {edition} of db.query<{edition:number},[]>(`
+    SELECT CASE WHEN json_valid(value_json) THEN value_json ->> '$.candidate.id' END AS edition
+    FROM app_state WHERE key GLOB 'book-audio-edition-request:*'`).iterate())
+    if (Number.isSafeInteger(edition)) audioClaims.set(edition,(audioClaims.get(edition) ?? 0)+1);
+  const repairClaim = db.query("SELECT 1 FROM app_state WHERE key='book-quality-repair:' || ?");
   const rows = db.query<Part,[]>(`
     SELECT m.id AS edition,m.book_id AS book,m.kind AS media,j.id AS writer,
       j.acquisition_id AS release,${liveExecution(db)} AS live,
+      j.payload_json AS payload,(json_type(j.payload_json,'$.audioEditionRequestId') IS NOT NULL
+        OR json_type(j.payload_json,'$.repairReviewJobId') IS NOT NULL) AS directed,
+      ${status} AS status,
       CASE WHEN json_type(j.payload_json,'$.sequenceInManifestation')='integer'
         THEN j.payload_json ->> '$.sequenceInManifestation' END AS position,
       (SELECT t.id FROM book_offers b
@@ -41,8 +170,6 @@ export function importParts(db: Database) {
         WHERE b.id=j.release_id AND j.acquisition_id='book:' || b.id AND j.book_id=m.book_id
           AND b.book_id=m.book_id AND b.media_type=m.kind AND b.info_hash=(j.payload_json ->> '$.infoHash')
           AND length(b.info_hash)=40 AND b.info_hash NOT GLOB '*[^0-9a-f]*'
-          AND json_type(j.payload_json,'$.audioEditionRequestId') IS NULL
-          AND json_type(j.payload_json,'$.repairReviewJobId') IS NULL
           AND NOT EXISTS (SELECT 1 FROM jobs other WHERE other.acquisition_id=j.acquisition_id
             AND other.type='download' AND other.id<>j.id AND (other.id>j.id OR NOT EXISTS (
               SELECT 1 FROM jobs j ${executionJoin} WHERE j.id=other.id AND ${cancelledExecution(db)})))) AS transfer
@@ -67,10 +194,17 @@ export function importParts(db: Database) {
     const id = "book:" + edition;
     const raw = state.get(edition);
     let selection: z.infer<typeof staged>["selection"];
-    if (raw) {
-      let value: unknown;
-      try { value = JSON.parse(raw.value_json); } catch { return; }
-      const intent = staged.safeParse(value).data;
+    let owner: number | null = null;
+    const claims = (audioClaims.get(edition) ?? 0) + (repairClaim.get(edition) ? 1 : 0);
+    if (claims || parts.some(p => p.directed)) {
+      if (raw || claims !== 1) return;
+      const proven = prove(parts);
+      if (!proven) return;
+      parts = proven.writers;
+      owner = proven.owner;
+    } else if (directedOnly) return;
+    else if (raw) {
+      const intent = staged.safeParse(parse(raw.value_json)).data;
       if (!intent || intent.candidateId !== edition || intent.bookId !== book || intent.media !== media ||
           parts.length > intent.parts) return;
       selection = intent.selection;
@@ -84,9 +218,10 @@ export function importParts(db: Database) {
     // A direct handoff proves sibling jobs, not the offer keys of a future search.
     const offers = selection?.offers ?? parts.map(p =>
       "legacy:" + createHash("sha256").update(id + ":" + p.writer).digest("hex"));
-    choices.start({ id, version:id, owner:selection?.jobId ?? null, offers });
+    choices.start({ id, version:id, owner:selection?.jobId ?? owner, offers });
     parts.forEach(({writer,release,transfer},position) =>
       choices.bind({id,position,offer:offers[position]!,writer,release,transfer:transfer!}));
+    if (directedOnly) created.push(id);
   }
 
   let group: Part[] = [];
@@ -98,4 +233,5 @@ export function importParts(db: Database) {
     if (group.length <= limit) group.push(row);
   }
   importGroup(group);
+  return created;
 }

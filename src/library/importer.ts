@@ -56,6 +56,7 @@ type ImportReleaseOptions = {
   sequenceInManifestation?: number | null;
   importNote?: string | null;
   importKey?: string;
+  producerJobId?: number;
 };
 
 async function walkFiles(root: string, allowDeclaredLinks = false): Promise<string[]> {
@@ -194,7 +195,7 @@ function chooseFilesForMedia(
 export async function importReleaseFromPath(
   repo: {
     bookReleases: Pick<BooksRepo["bookReleases"], "get" | "setStatus">;
-    assets: Pick<BooksRepo["assets"], "getAssetFiles" | "findAssetByImportKey" | "addManifestation" | "addAsset">;
+    assets: Pick<BooksRepo["assets"], "getAssetFiles" | "findAssetByImportKey" | "findAssetByProducer" | "addManifestation" | "addAsset">;
     catalog: Pick<BooksRepo["catalog"], "updateBookMetadata">;
   } & BookStorageRepo & Parameters<typeof scheduleBookCopies>[0],
   release: ReleaseRow,
@@ -208,7 +209,8 @@ export async function importReleaseFromPath(
   }
   const assertActive = options.assertActive ?? (() => {});
   const committed = () => {
-    const asset = options.importKey ? repo.assets.findAssetByImportKey(options.importKey) : null;
+    const asset = options.producerJobId !== undefined ? repo.assets.findAssetByProducer(options.producerJobId)
+      : options.importKey ? repo.assets.findAssetByImportKey(options.importKey) : null;
     if (asset && (!asset.manifestation_id || asset.book_id !== release.book_id || asset.source_release_id !== release.id ||
       (options.manifestationId != null && asset.manifestation_id !== options.manifestationId) ||
       (options.sequenceInManifestation != null && asset.sequence_in_manifestation !== options.sequenceInManifestation)))
@@ -353,6 +355,7 @@ export async function importReleaseFromPath(
         sequenceInManifestation: options.sequenceInManifestation ?? undefined,
         importNote: options.importNote ?? null,
         importKey: options.importKey,
+        producerJobId: options.producerJobId,
         files: assetFiles
       });
       if (existingCover) repo.catalog.updateBookMetadata(book.id, { coverPath: path.join(coverRoot, existingCover.name) });

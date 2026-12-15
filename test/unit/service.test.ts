@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 
-import { runMigrations } from "../../src/db";
+import { openDatabase, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { installHandoffs } from "../../src/db/lifecycle/job-links";
 import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
@@ -16,7 +16,8 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { importReleaseFromPath } from "../../src/library/importer";
-import { bookUpgradeKey, stageBookUpgrade } from "../../src/library/quality-state";
+import { bookManualSelectionKey, bookUpgradeKey, stageBookUpgrade } from "../../src/library/quality-state";
+import { PENDING_EDITION_SCORE } from "../../src/library/asset-selection";
 import { runSearch, runSnatch, runSnatchGroup, triggerAutoAcquire } from "../../src/library/service";
 import * as service from "../../src/library/service";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
@@ -147,10 +148,10 @@ function makeTorrentBytes(name: string): Uint8Array {
 }
 
 describe("snatch transport", () => {
-  async function fixture(clientId?:string) {
+  async function fixture(clientId?:string, fresh = false) {
     const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "book-snatch-")));
-    const db = new Database(":memory:");
-    runMigrations(db);
+    const db = fresh ? openDatabase(":memory:") : new Database(":memory:");
+    if (!fresh) runMigrations(db);
     const repo = new BooksRepo(db);
     const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
     const settings = defaultSettings({ libraryRoot: root, rtorrent: { url: "http://never-legacy.invalid/RPC2" } });
@@ -239,11 +240,11 @@ describe("snatch transport", () => {
       const reader = repo.identity.upsertUser({provider:"local",providerUserId:"one",username:"one"});
       repo.catalog.recordRequest(book.id,reader.id);
       const {results,manifestationId} = await runSnatchGroup(repo,settings,{
-        bookId:book.id,mediaType:"ebook",manifestation:{label:null,editionNote:null},
-        parts:[1,2].map(i => ({provider:"fixture",title:book.title,url:"https://fixture.invalid/book-"+i+".pdf"})),
+        bookId:book.id,mediaType:"ebook",manifestation:{label:null,editionNote:null},forceManifestation:true,
+        parts:(staged ? [1,2] : [1]).map(i => ({provider:"fixture",title:book.title,url:"https://fixture.invalid/book-"+i+".pdf"})),
       },{automatic:true,requiresDemand:true,bookTorrentClient:client});
-      if (staged) stageBookUpgrade(repo,{bookId:book.id,media:"ebook",candidateId:manifestationId!,
-        parts:2,baseline:null,preflight:null});
+      if (staged) expect(repo.getJsonState(bookUpgradeKey(manifestationId!))).toMatchObject({status:"staged",parts:2});
+      else expect(repo.getJsonState(bookUpgradeKey(manifestationId!))).toBeNull();
       const ids = [];
       for (const [index,{release,jobId}] of results.entries()) {
         const source = client.records.get(release.info_hash)!.files[0]!.path;
@@ -252,7 +253,7 @@ describe("snatch transport", () => {
         f.db.run("UPDATE operations SET stage='inspect',state_json=? WHERE id=?",
           [JSON.stringify({v:1,release:release.id,hash:release.info_hash}),repo.getJobExecution(jobId!)!.run_id]);
         const asset = await importReleaseFromPath(repo,release,source,settings.libraryRoot,{
-          importKey:"import:"+jobId,manifestationId,sequenceInManifestation:index,
+          producerJobId:jobId!,manifestationId,sequenceInManifestation:index,
         });
         ids.push(asset.assetId);
       }
@@ -265,7 +266,7 @@ describe("snatch transport", () => {
       for (const [index,{release,jobId}] of results.entries()) {
         expect(repo.getJobStatus(jobId!)).toBe("succeeded");
         expect(repo.bookReleases.get(release.id)?.status).toBe("imported");
-        expect(repo.assets.findAssetByImportKey("import:"+jobId)?.id).toBe(ids[index]);
+        expect(repo.assets.findAssetByProducer(jobId!)?.id).toBe(ids[index]);
       }
       expect(Boolean(repo.assets.editions(book.id).ebook)).toBe(!staged);
       if (staged) {
@@ -913,6 +914,54 @@ describe("snatch transport", () => {
       expect(f.client.controls).toHaveLength(0);
     } finally { await f.close(); }
   });
+
+  for (const storage of ["fresh", "converted"]) {
+    test.each(["empty", "incumbent"])(`manual multipart waits for both imports (${storage}, %s)`, async scenario => {
+      const f = await fixture(undefined, storage === "fresh");
+      try {
+        if (storage === "converted") convertApplication(f.db);
+        const { repo, book, settings, client } = f;
+        const selected = () => repo.assets.editions(book.id).ebook?.manifestation.id;
+        async function complete(part: Awaited<ReturnType<typeof runSnatch>>) {
+          const record = client.records.get(part.release.info_hash)!;
+          await fs.writeFile(record.files[0]!.path, "%PDF-1.4\n%");
+          Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: 10 });
+          const tick = operationDispatcher({ repo: new BooksRepo(f.db), getSettings: () => settings,
+            bookTorrentClient: client, downloadNetworkAvailable: async () => true, onLog() {} });
+          repo.operations.signalTransfers("torrent:" + part.release.info_hash);
+          for (let i = 0; i < 6 && repo.getJobStatus(part.jobId!) !== "succeeded"; i++)
+            expect(await tick()).toBe(true);
+          expect(repo.getJobStatus(part.jobId!)).toBe("succeeded");
+          expect(repo.bookReleases.get(part.release.id)?.status).toBe("imported");
+        }
+        if (scenario === "incumbent") {
+          await complete(await f.snatch({ mediaType: "ebook", url: "https://fixture.invalid/old.pdf" }));
+          expect(selected()).toBeDefined();
+        }
+        const before = selected();
+        const group = await runSnatchGroup(repo, settings, {
+          bookId: book.id, mediaType: "ebook", manifestation: { label: "Two volumes", editionNote: null },
+          parts: [1, 2].map(i => ({ provider: "fixture", title: "Volume " + i,
+            url: "https://fixture.invalid/volume-" + i + ".pdf" })),
+        }, { bookTorrentClient: client });
+        const id = group.manifestationId!;
+        const hold = bookManualSelectionKey(book.id, "ebook");
+        const manual = repo.getJsonState<{ releaseTitle: string; selectedAt: string }>(hold);
+        expect(manual).toMatchObject({ releaseTitle: "Volume 2" });
+        await complete(group.results[0]!);
+        expect(selected()).toBe(before);
+        expect(repo.assets.getManifestation(id)?.preferred_score).toBe(PENDING_EDITION_SCORE);
+        expect(repo.assets.editions(book.id).options.some(row => row.manifestation.id === id)).toBe(false);
+        expect(repo.getJsonState(bookUpgradeKey(id))).toMatchObject({ status: "staged", parts: 2 });
+        await complete(group.results[1]!);
+        expect(selected()).toBe(before ?? id);
+        const edition = repo.assets.editions(book.id).options.find(row => row.manifestation.id === id)!;
+        expect(edition.manifestation.preferred_score).toBe(scenario === "incumbent" ? -1 : 0);
+        expect(edition.containers.map(row => row.source_release_id)).toEqual(group.results.map(part => part.release.id));
+        expect(repo.getJsonState<unknown>(hold)).toEqual(manual);
+      } finally { await f.close(); }
+    });
+  }
 
   test("carries ordered manifestation attachment metadata through group snatches", async () => {
     const f = await fixture();

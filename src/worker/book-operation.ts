@@ -150,7 +150,7 @@ export const bookDownload: AcquisitionAdapter = {
     const release = job.release_id && repo.bookReleases.get(job.release_id);
     if (!release) throw new Error("Missing book transfer");
     const receipt = { release: release.id, hash: release.info_hash };
-    const committed = () => repo.assets.findAssetByImportKey(`import:${job.id}`);
+    const committed = () => repo.assets.findAssetByProducer(job.id);
     const inspecting = claim.stage === "inspect";
     const identityOf = (row: BookTorrentBinding | null) => {
       if (!row) return null;

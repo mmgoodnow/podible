@@ -12,7 +12,8 @@ import { acceptCandidate } from "@podible/engine/rules";
 import { rejectedBookOffer, selectSearchCandidates } from "../library/agents";
 import { retainedRegistration } from "../library/book-releases";
 import { rejectedSnatch, runSnatchGroup } from "../library/service";
-import { currentBookQualityBaseline, bookAutomaticUpgradeAllowed, bookPartWriters, pendingBookReview, finalizeBookUpgrade, validateBookRepair } from "../library/quality-state";
+import { currentBookQualityBaseline, bookAutomaticUpgradeAllowed, pendingBookReview, finalizeBookUpgrade, validateBookRepair } from "../library/quality-state";
+import { bookPartWriters } from "../library/book-parts";
 import { assessBookUpgrade } from "../library/quality-agent";
 import { assessBookQuality, type BookQualityAssessment } from "../library/quality";
 import type { JobRow, MediaType } from "../app-types";
@@ -70,9 +71,12 @@ async function resumeBookReview(ctx: WorkerContext, bookId: number, media: Media
       if (!parts.writers.every(writer => writer.status === "succeeded" && repo.requiresRequest(writer))) continue;
     } else if (!assets.every((asset,index) => {
       if (!asset.source_release_id || asset.sequence_in_manifestation !== index) return false;
-      const [owner] = repo.listReleaseDownloadJobs(asset.source_release_id);
-      if (owner?.status !== "succeeded" || owner.book_id !== bookId || !repo.requiresRequest(owner) ||
-          repo.assets.findAssetByImportKey("import:"+owner.id)?.id !== asset.id) return false;
+      const producer = repo.assets.producerForAsset(asset.id);
+      const owner = repo.acquisitionParts ? producer && repo.getJob(producer) :
+        repo.listReleaseDownloadJobs(asset.source_release_id)[0];
+      if (!owner || owner.type !== "download" || owner.status !== "succeeded" ||
+          owner.book_id !== bookId || !repo.requiresRequest(owner) ||
+          repo.assets.findAssetByProducer(owner.id)?.id !== asset.id) return false;
       const part = bookTransferIntent.parse(JSON.parse(owner.payload_json ?? "{}"));
       return part.manifestationId === edition.id && part.sequenceInManifestation === index &&
         part.audioEditionRequestId === undefined && part.repairReviewJobId === undefined;

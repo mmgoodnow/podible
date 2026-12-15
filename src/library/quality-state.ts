@@ -6,13 +6,14 @@ import { activateVerified } from "@podible/engine/activation";
 import { physicalFileProof } from "../media/file-inventory";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import type { AppSettings, AssetRow, JobRow, MediaType, ManifestationRow } from "../app-types";
+import type { AppSettings, MediaType, ManifestationRow } from "../app-types";
 import type { ModelProvider } from "@openai/agents-core";
 import { assessBookQuality, bookQualityAssessmentSchema, type BookQualityAssessment } from "./quality";
 import { assessBookUpgrade } from "./quality-agent";
-import { PENDING_AUDIO_EDITION_SCORE } from "./audio-editions";
+import { bookPartWriters } from "./book-parts";
+import { PENDING_EDITION_SCORE } from "./asset-selection";
 
-type BookQualityStore = Pick<BooksRepo, "getJob" | "acquisitionParts" | "bookReleases" | "transaction" | "getJsonState" | "setJsonState"> & { assets: Pick<BooksRepo["assets"], "getManifestation" | "setManifestationPreference" | "listAssetsByManifestation" | "findAssetByImportKey" | "getAssetFiles" | "listManifestationsByBook" | "editions" | "isManifestationBlocked"> } & { catalog: Pick<BooksRepo["catalog"], "getBookRow"> };
+type BookQualityStore = Pick<BooksRepo, "getJob" | "acquisitionParts" | "bookReleases" | "transaction" | "getJsonState" | "setJsonState"> & { assets: Pick<BooksRepo["assets"], "getManifestation" | "setManifestationPreference" | "listAssetsByManifestation" | "producerForAsset" | "getAssetFiles" | "listManifestationsByBook" | "editions" | "isManifestationBlocked"> } & { catalog: Pick<BooksRepo["catalog"], "getBookRow"> };
 
 export const bookManualSelectionKey = (bookId: number, media: MediaType) => `book-quality-manual:${bookId}:${media}`;
 export const bookUpgradeKey = (id: number) => `book-quality-upgrade:${id}`;
@@ -50,7 +51,7 @@ export function stageBookRepair(repo: BookQualityStore, input: {
     const candidate = repo.assets.getManifestation(input.candidateId);
     if (!candidate || candidate.book_id !== input.bookId || candidate.kind !== input.media)
       throw new Error("Book repair candidate changed identity");
-    repo.assets.setManifestationPreference(candidate.id, -1);
+    repo.assets.setManifestationPreference(candidate.id, input.parts > 1 ? PENDING_EDITION_SCORE : -1);
     repo.setJsonState(key, repairSchema.parse({ ...input, status: "staged", reason: null,
       manualStamp: JSON.stringify(repo.getJsonState(bookManualSelectionKey(input.bookId, input.media))) }));
   });
@@ -68,7 +69,7 @@ const publication = z.object({
 const intentSchema = z.union([
   publication.extend({ baseline: baselineSchema, preflight: bookQualityAssessmentSchema, assessment: bookQualityAssessmentSchema.nullable() }),
   publication.extend({ baseline: z.null(), preflight: z.null(), assessment: z.null(), parts: z.number().int().min(2),
-    selection: selection.optional() }).refine(intent => !intent.selection || intent.selection.offers.length === intent.parts),
+    manual: z.literal(true).optional(), selection: selection.optional() }).refine(intent => !intent.selection || intent.selection.offers.length === intent.parts),
 ]);
 export type BookUpgradeBaseline = z.infer<typeof baselineSchema>;
 
@@ -126,52 +127,29 @@ export function bookAutomaticUpgradeAllowed(repo: Pick<BookQualityStore, "getJso
 export function stageBookUpgrade(repo: BookQualityStore, input: {
   bookId: number; media: MediaType; candidateId: number; parts: number;
 } & ({ baseline: BookUpgradeBaseline; preflight: BookQualityAssessment } |
-  { baseline: null; preflight: null; selection?: z.infer<typeof selection> })) {
+  { baseline: null; preflight: null; manual?: true; selection?: z.infer<typeof selection> })) {
   return repo.transaction(() => {
     const existing = repo.getJsonState(bookUpgradeKey(input.candidateId));
     if (existing) {
       const intent = intentSchema.parse(existing);
       if (intent.bookId !== input.bookId || intent.media !== input.media || intent.parts !== input.parts ||
         intent.baseline?.fingerprint !== input.baseline?.fingerprint ||
-        (intent.baseline === null && input.baseline === null && intent.selection &&
-          !isDeepStrictEqual(intent.selection.offers,input.selection?.offers))) throw new Error("Book upgrade intent changed");
+        (intent.baseline === null && input.baseline === null && (intent.manual !== input.manual ||
+          (intent.selection && !isDeepStrictEqual(intent.selection.offers,input.selection?.offers))))) throw new Error("Book upgrade intent changed");
       return;
     }
     const baseline = currentBookQualityBaseline(repo, input.bookId, input.media);
     const candidate = repo.assets.getManifestation(input.candidateId);
-    if (!bookAutomaticUpgradeAllowed(repo, input.bookId, input.media) ||
-      baseline?.fingerprint !== input.baseline?.fingerprint || !candidate || candidate.book_id !== input.bookId ||
+    const manual = input.baseline === null && input.manual;
+    if ((!manual && (!bookAutomaticUpgradeAllowed(repo, input.bookId, input.media) ||
+      baseline?.fingerprint !== input.baseline?.fingerprint)) || !candidate || candidate.book_id !== input.bookId ||
       candidate.kind !== input.media || candidate.id === baseline?.id || (input.preflight && !assessBookQuality(input.preflight).upgrade))
       throw new Error("Book upgrade baseline, manual choice or compatibility changed");
-    const pendingScore = input.baseline ? -1 : PENDING_AUDIO_EDITION_SCORE;
+    const pendingScore = input.parts > 1 ? PENDING_EDITION_SCORE : -1;
     if (candidate.preferred_score !== pendingScore) repo.assets.setManifestationPreference(candidate.id, pendingScore);
     repo.setJsonState(bookUpgradeKey(candidate.id), intentSchema.parse({ ...input, version: 1,
       status: "staged", reason: null, assessment: null }));
   });
-}
-
-// Only an absent mapping permits legacy recovery. A reservation must match
-// the asset actually imported by its writer, even if the release was retried.
-export function bookPartWriters(repo: BookQualityStore, intent: { candidateId: number; bookId: number; parts: number },
-  assets: readonly AssetRow[]) {
-  const id = "book:" + intent.candidateId;
-  const choice = repo.acquisitionParts?.get(id);
-  if (!choice) return { kind: "unmapped" } as const;
-  if (choice.version !== id || choice.slots.length !== intent.parts || assets.length !== intent.parts)
-    return { kind: "mismatch" } as const;
-  const writers: JobRow[] = [];
-  for (const [index, slot] of choice.slots.entries()) {
-    const asset = assets[index]!;
-    if (slot.role !== "delegate" || slot.writer === null || asset.manifestation_id !== intent.candidateId || asset.book_id !== intent.bookId ||
-        asset.sequence_in_manifestation !== index || !asset.source_release_id || slot.release !== "book:" + asset.source_release_id)
-      return { kind: "mismatch" } as const;
-    const writer = repo.getJob(slot.writer);
-    if (writer?.type !== "download" || writer.book_id !== intent.bookId || writer.release_id !== asset.source_release_id ||
-        repo.assets.findAssetByImportKey("import:" + writer.id)?.id !== asset.id)
-      return { kind: "mismatch" } as const;
-    writers.push(writer);
-  }
-  return { kind: "mapped", writers } as const;
 }
 
 function orderedParts(assets: Assets, intent: { parts: number; bookId: number; media: MediaType }) {
@@ -221,9 +199,9 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
         if (intent.manualStamp !== JSON.stringify(repo.getJsonState(bookManualSelectionKey(bookId, media)))) rejection = changed;
       } else if (intent.baseline === null) {
         // A verified initial edition may become an alternate, never replace a concurrent selection.
-        if (repo.assets.editions(bookId)[media] || !bookAutomaticUpgradeAllowed(repo, bookId, media)) {
+        if (repo.assets.editions(bookId)[media] || (!intent.manual && !bookAutomaticUpgradeAllowed(repo, bookId, media))) {
           repo.assets.setManifestationPreference(candidateId, -1);
-          rejection = changed;
+          rejection = intent.manual ? "Verified manual alternate" : changed;
         }
       } else if (currentBookQualityBaseline(repo, bookId, media)?.fingerprint !== intent.baseline.fingerprint ||
           !bookAutomaticUpgradeAllowed(repo, bookId, media)) rejection = changed;
@@ -253,7 +231,7 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
       // The proof and review use the very same rows as the first binding.
       evidence ??= { assets, facts, ordered };
       return [{ itemId: media + ":" + bookId, identity: JSON.stringify([
-        fingerprint(row, assets, facts), ordered, parts.kind === "mapped" ? parts.writers.map(job => job.id) : parts.kind,
+        fingerprint(row, assets, facts), ordered, parts.kind === "mapped" ? parts.choice : parts.kind,
         assets.map(a => [a.id, a.sequence_in_manifestation, a.source_release_id]),
       ]) }];
     },

@@ -55,6 +55,45 @@ export async function observeParts<P, R extends {complete:boolean}>(group: {
   return "waiting";
 }
 
+export type PartOutput = {
+  writer:number|null; release:string; transfer?:string; files:readonly string[];
+};
+type Reservation = {
+  owner:number|null;
+  slots:readonly {
+    writer:number|null; offer:string; release:string|null; transfer:string|null;
+    role:"inline"|"delegate"|"replaced"|null;
+  }[];
+};
+type Origin = {file:string; release:string|null; transfer:string|null};
+
+// The reservation says who should supply each part. The output says who
+// actually did, and the file inventory must independently agree with both.
+export function completeParts(choice:Reservation, role:"inline"|"delegate", outputs:readonly PartOutput[],
+  origins:readonly Origin[]) {
+  if (outputs.length < 2 || choice.slots.length !== outputs.length) return false;
+  const expected = new Map<string,Reservation["slots"][number]>();
+  for (const [i,output] of outputs.entries()) {
+    const slot = choice.slots[i]!;
+    if (!output.files.length || output.writer === null || output.writer !== slot.writer ||
+        slot.role !== role || !slot.transfer || slot.release !== output.release ||
+        (role === "inline" ? slot.writer !== choice.owner || slot.offer !== output.release ||
+          slot.transfer !== output.transfer : slot.writer === choice.owner)) return false;
+    for (const file of output.files) {
+      if (expected.has(file)) return false;
+      expected.set(file,slot);
+    }
+  }
+  // Several items can reference the same file, but only one part supplied it.
+  const seen = new Set<string>();
+  for (const {file,release,transfer} of origins) {
+    const slot = expected.get(file);
+    if (!slot || slot.release !== release || slot.transfer !== transfer) return false;
+    seen.add(file);
+  }
+  return seen.size === expected.size;
+}
+
 export type RecoveryOwner = "parent" | "child" | "stop";
 
 // Inline transfers already have a single writer: the operation lease. If

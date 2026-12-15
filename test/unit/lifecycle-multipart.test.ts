@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { AttemptStore, VersionStore } from "@podible/lifecycle/store";
 import { openDatabase } from "../../src/db";
 import type { ItemServices, Selection } from "../../src/media/item-family";
+import { linkJob } from "../../src/db/lifecycle/job-links";
 import { BooksRepo } from "../../src/repo";
 import { publicationSnapshot, reconcilePublication } from "../../src/worker/item-publication";
 import { incumbents } from "../../src/worker/item-selection";
@@ -22,7 +23,25 @@ const sources = parts.map(({release,transfer},i) => ({
   transferId:transfer.id,releaseId:release.id,fileIds:i ? ["a"] : ["z2","z1"],
 }));
 const stage = {acquisitionId,versionId,items,transferId:"transfer:z",releaseId:"release:z",sources};
-const snapshot = (repo:BooksRepo) => publicationSnapshot(repo.itemJobs,acquisitionId,versionId,["track"]);
+const writer = 1;
+const snapshot = (repo:BooksRepo) => publicationSnapshot(repo,writer,acquisitionId,versionId,["track"]);
+
+function stageChoice(db:Database) {
+  const repo = new BooksRepo(db);
+  repo.transaction(() => {
+    const job = repo.createJob({type:"item_lifecycle",payload:command});
+    expect(job.id).toBe(writer);
+    linkJob(db,writer,acquisitionId);
+    const id = "choice:1:0";
+    const choice = repo.acquisitionParts!;
+    choice.start({id,owner:writer,offers:parts.map(p => p.release.id)});
+    parts.forEach(({release,transfer},position) => choice.bind({
+      id,writer,position,offer:release.id,release:release.id,transfer:transfer.id,
+    }));
+    repo.itemJobs.store.stage(stage);
+    choice.linkVersion(id,writer,versionId);
+  });
+}
 
 function fixture(through = 1) {
   const db = openDatabase(":memory:");
@@ -61,7 +80,7 @@ test.each([0,1])("an attached alternative cannot donate its release to part %i",
   expect(store.item("track").staged).toBeNull();
   expect(store.lastDecision(acquisitionId)).toBeUndefined();
   expect(store.history("track").filter(event => event.event === "source-pair")).toHaveLength(3);
-  store.stage(stage);
+  stageChoice(db);
 });
 
 test("staging requires a complete disjoint file partition and rolls back all contributors on failure", () => {
@@ -78,7 +97,7 @@ test("staging requires a complete disjoint file partition and rolls back all con
   expect(db.query("SELECT id FROM lifecycle_files").values()).toEqual([]);
   expect(store.item("track").staged).toBeNull();
   db.exec("DROP TRIGGER interrupt");
-  store.stage(stage);
+  stageChoice(db);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
@@ -94,7 +113,7 @@ test("singleton checkpoints keep the original source object and seal", () => {
 test("lost pairing evidence after staging blocks multipart recovery and activation", async () => {
   using db = fixture();
   const repo = new BooksRepo(db);
-  repo.itemJobs.store.stage(stage);
+  stageChoice(db);
   const {seal} = snapshot(repo);
   expect(db.run("DELETE FROM lifecycle_events WHERE event='source-pair' AND reference=?",
     [JSON.stringify([acquisitionId,"transfer:a","release:a"])]).changes).toBe(1);
@@ -104,16 +123,16 @@ test("lost pairing evidence after staging blocks multipart recovery and activati
 
 function resume(repo:BooksRepo, seal:string | null, services:Partial<ItemServices>) {
   const baseline = incumbents(repo.itemJobs.scope(command,"reconcile"));
-  const receipt = seal === null ? {v:2,versionId,baseline} : {v:3,versionId,baseline,seal};
+  const receipt = seal === null ? {v:2,versionId,baseline} : {v:4,versionId,baseline,seal};
   const claim = {stage:"verify",state_json:JSON.stringify(receipt)} as JobClaim;
   const wait = publicationWait({checkpoint() {},wake:() => true},claim,() => {throw new Error("Unexpected wait");});
-  return reconcilePublication(repo,command,services as ItemServices,claim,() => {},wait);
+  return reconcilePublication(repo,writer,command,services as ItemServices,claim,() => {},wait);
 }
 
 test.each(["publish", "verify"])("in-place file mutation during %s cannot change the verified bindings", async phase => {
   using db = fixture();
   const repo = new BooksRepo(db);
-  repo.itemJobs.store.stage(stage);
+  stageChoice(db);
   const {seal} = snapshot(repo);
   let accepted = false;
   const run = async () => {
@@ -163,7 +182,7 @@ test("an unsealed v2 receipt cannot reuse a submission after a same-version reor
 test("restart verifies ordered files against both pinned origins without resubmitting", async () => {
   using db = fixture();
   const repo = new BooksRepo(db);
-  repo.itemJobs.store.stage(stage);
+  stageChoice(db);
   const {seal} = snapshot(repo);
   using reopened = Database.deserialize(db.serialize());
   reopened.exec("PRAGMA foreign_keys=ON");
@@ -186,7 +205,7 @@ test("restart verifies ordered files against both pinned origins without resubmi
 test("a different second transfer identity cannot inherit an earlier publication seal", async () => {
   using db = fixture();
   const repo = new BooksRepo(db);
-  repo.itemJobs.store.stage(stage);
+  stageChoice(db);
   const {seal} = snapshot(repo);
   db.run("UPDATE lifecycle_transfers SET native_id='replacement' WHERE id='transfer:a'");
   await expect(resume(repo,seal,{async submitted() { return ["track"]; }})).rejects.toThrow("Publication changed");
@@ -195,7 +214,7 @@ test("a different second transfer identity cannot inherit an earlier publication
 test.each(["before submit","on resume","during verification"])("a defective second part blocks activation %s", async phase => {
   using db = fixture();
   const repo = new BooksRepo(db);
-  repo.itemJobs.store.stage(stage);
+  stageChoice(db);
   const {seal} = snapshot(repo);
   const block = () => repo.setJsonState("release-health:torrent:1", {
     version:1,status:"confirmed-nuked",source:{id:1,clientId:"test",nativeId:"a",offerKey:""},
@@ -230,7 +249,7 @@ test("an attached alternative is not an origin and cannot supply an extra unboun
   const alternative = {release:{id:"other",provider:"test",externalId:"other"},
     transfer:{id:"other",clientId:"test",nativeId:"other"}};
   store.attach({acquisitionId,...alternative});
-  store.stage(stage);
+  stageChoice(db);
   expect(snapshot(repo).sources).toHaveLength(2);
   const attempts = new AttemptStore(db);
   const at = new Date().toISOString();
@@ -245,7 +264,7 @@ test("an attached alternative is not an origin and cannot supply an extra unboun
 test("a truncated file list cannot inherit an intact seal from surviving parts", () => {
   using db = fixture();
   const repo = new BooksRepo(db);
-  repo.itemJobs.store.stage(stage);
+  stageChoice(db);
   db.run("DELETE FROM lifecycle_version_files WHERE file_id='z1'");
   expect(() => repo.itemJobs.store.versionSources(versionId,acquisitionId)).toThrow("staged source");
 });
@@ -254,7 +273,7 @@ test("a contributor cannot claim a second item with no matching files even with 
   using db = fixture();
   const repo = new BooksRepo(db);
   const store = repo.itemJobs.store;
-  store.stage(stage);
+  stageChoice(db);
   store.request({id:"another",userId:1,workId:"album",family:"album",
     items:[{id:"other",format:"audio",policyKey:"standard"}]});
   const owner = db.query<{id:string},[]>("SELECT id FROM lifecycle_acquisitions WHERE reason='item-part'").get()!;
