@@ -115,7 +115,7 @@ export function search(run: TvRun) {
     const saved = choices.restoreChoice(attempt);
     if (saved === "skip" || (saved && (excluded.has(saved.offer.key) ||
         (saved.offer.infoHash && excludedHashes.has(saved.offer.infoHash.toLowerCase()))))) return "retry" as const;
-    if (saved) return {kind:"new" as const,plan,offer:saved.offer,reason:saved.review.reason};
+    if (saved) return {kind:"new" as const,plan,offer:saved.offer,reason:saved.review.reason,restored:true};
     const searchEpisodes = probe ? [probe] : episodes;
     emit(`${attempt}:searching`, "searching", `Searching releases for ${entry.title}`);
     const selection = await discover({

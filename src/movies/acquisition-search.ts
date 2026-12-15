@@ -180,7 +180,7 @@ export function search(run: MovieRun) {
       );
       return new RejectedRelease("not-improved",offer.key,selectedInfoHash ?? undefined);
     }
-    return { attempt, prefix, offer, selection };
+    return { attempt, prefix, offer, selection, restored:!!saved };
   };
 
   return { select };

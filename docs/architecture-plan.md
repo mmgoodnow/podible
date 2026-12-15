@@ -361,7 +361,10 @@ kill, takeover and cancellation cases passed on the two layouts, including
 cancellation just after approval. Independent review flagged a separate
 gap after a book client accepts an add but before the release is bound:
 reconcile that intent before a health or admission change permits another
-choice. Ordinary search URLs can expire; refresh by exact identity only.
+choice. A resumed automatic video search can recover a 403/404/410 by
+refreshing just the URL of the exact listing. The expired-link test
+recovers without a new review and refuses a changed torrent hash. Pinned
+registrations always use their saved descriptor, never a refreshed listing.
 
 **Discovery (local):** books, movies and TV use the [same search loop](../packages/engine/choices.ts).
 A partial result can win. A miss waits for deferred sources, including

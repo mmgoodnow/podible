@@ -22,7 +22,8 @@ export function transfer(run: MovieRun) {
   type Resuming = z.infer<typeof addIntent> & { prefix: string };
   const attach = async (release: Evidence<ReturnType<typeof search>["select"]> | Resuming) => {
     const { attempt, prefix, offer } = release;
-    const { metainfo, metadata } = await downloadDescriptor(ctx, "movie", prefix, release, current => services.fetchMetainfo(current));
+    const { metainfo, metadata } = await downloadDescriptor(ctx, "movie", prefix, release,
+      current => services.fetchMetainfo(current), manual.manualOffer ? undefined : () => services.search(run.movie));
     active();
     if (!("cache" in release)) {
       const previous = run.excluded.find(offer.key,metadata.infoHash);

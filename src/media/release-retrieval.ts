@@ -1,7 +1,8 @@
 import type { WorkerContext } from "../worker/context";
 import { providerStep } from "../worker/provider-step";
 import { refreshFeedOffer } from "./feed-offers";
-import type { MetainfoFetcher, ReleaseOffer } from "./offers";
+import type { MetainfoFetcher, ReleaseOffer, ReleaseSearch } from "./offers";
+import { MetainfoHttpError } from "./metainfo-client";
 import { inspectMetainfo } from "./metainfo";
 import type { RegistrationCache } from "../db/registration-cache";
 
@@ -21,14 +22,30 @@ export function readRelease(encoded: string | Uint8Array, expected?: string | nu
 export async function downloadDescriptor(
   ctx: Pick<WorkerContext, "repo" | "execution" | "assertOperationActive" | "deferProvider">,
   media: "movie" | "tv", prefix: string,
-  release: { offer: ReleaseOffer } | { cache: Parameters<RegistrationCache["resolve"]>[0]; offer: Pick<ReleaseOffer, "provider"> },
+  release: { offer: ReleaseOffer; restored?: boolean } | { cache: Parameters<RegistrationCache["resolve"]>[0]; offer: Pick<ReleaseOffer, "provider"> },
   fetch: MetainfoFetcher,
+  rediscover?: () => Promise<ReleaseSearch>,
 ) {
   if ("cache" in release) {
     return readRelease(ctx.repo.registrationCache.resolve(release.cache, release.offer.provider), release.cache.infoHash);
   }
   const { offer } = release;
-  const bytes = await providerStep(ctx, `${prefix}:metainfo`, () =>
-    retrieveRelease(offer, () => refreshFeedOffer(ctx.repo, media, offer), fetch));
+  const bytes = await providerStep(ctx, `${prefix}:metainfo`, async () => {
+    try {
+      return await retrieveRelease(offer, () => refreshFeedOffer(ctx.repo, media, offer), fetch);
+    } catch (error) {
+      // Only the transport URL can change. Never substitute another release
+      // or mistake a rate limit for an expired link.
+      if (!release.restored || !rediscover || offer.inboxId !== undefined ||
+          !(error instanceof MetainfoHttpError) || ![403, 404, 410].includes(error.status)) throw error;
+      ctx.assertOperationActive?.();
+      const { offers } = await rediscover();
+      const fresh = offers.find(o => o.key === offer.key && o.provider === offer.provider &&
+        o.infoHash === offer.infoHash && o.sizeBytes === offer.sizeBytes && o.title === offer.title && o.url !== offer.url);
+      if (!fresh) throw error;
+      ctx.assertOperationActive?.();
+      return retrieveRelease(offer, () => ({...offer, url:fresh.url}), fetch);
+    }
+  });
   return readRelease(bytes);
 }

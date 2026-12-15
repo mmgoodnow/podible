@@ -39,7 +39,8 @@ export function transfer(run: TvRun, packs: ReturnType<typeof search>) {
     const { plan: { prefix, attempt }, offer } = release;
     if (!("cache" in release) && ctx.repo.releaseHealth.isOfferBlocked(offer))
       return new RejectedRelease("blocked", offer.key, offer.infoHash ?? undefined);
-    const { metainfo, metadata } = await downloadDescriptor(ctx, "tv", prefix, release, current => services.fetchMetainfo(current));
+    const { metainfo, metadata } = await downloadDescriptor(ctx, "tv", prefix, release,
+      current => services.fetchMetainfo(current), () => services.search(entry, undefined, episodes));
     active();
     if (!("cache" in release) && ctx.repo.releaseHealth.isOfferBlocked({ key: offer.key, infoHash: metadata.infoHash }))
       return new RejectedRelease("blocked", offer.key, metadata.infoHash);

@@ -13,6 +13,7 @@ import { acquireMovie } from "../../src/movies/acquisition";
 import { testWorker } from "../fixtures/native-worker";
 import { crossSeedOffer, queueSelectedCrossSeeds } from "../../src/media/cross-seed";
 import { selectedCopies } from "../../src/media/selected-copies";
+import { MetainfoHttpError } from "../../src/media/metainfo-client";
 import { readCanonicalDownload } from "../../src/media/canonical-download";
 import {
   createFixtureMovieServices,
@@ -203,6 +204,34 @@ for (const issue of ["missing", "duplicated"] as const) {
     } finally { await s.close(); }
   });
 }
+for (const same of [true,false]) test(`a saved movie link can only refresh from the same listing (same: ${same})`, async () => {
+  const s = await setup();
+  try {
+    convertApplication(s.db);
+    const { services, addOffer } = s.fixture;
+    const offer = addOffer("chosen", 1920);
+    const acquisition = s.enqueue();
+    const fetch = services.fetchMetainfo;
+    services.fetchMetainfo = async () => { throw new Error("Interrupted before fetch"); };
+    await expect(operationDispatcher(s.context)()).rejects.toThrow("Interrupted before fetch");
+    const fresh = {...offer, url:offer.url + "?fresh", infoHash:same ? offer.infoHash : "f".repeat(40)};
+    services.search = async () => ({offers:[fresh], warnings:[]});
+    services.decider.select = async () => { throw new Error("Unexpected second review"); };
+    const requests: string[] = [];
+    services.fetchMetainfo = async current => {
+      requests.push(current.url);
+      if (current.url === offer.url) throw new MetainfoHttpError(410, 0);
+      return fetch(current);
+    };
+    s.repo.retryJob(acquisition.job_id!);
+    const tick = operationDispatcher(s.context);
+    if (same) expect(await tick()).toBe(true);
+    else await expect(tick()).rejects.toThrow("HTTP 410");
+    expect(requests).toEqual(same ? [offer.url, fresh.url] : [offer.url]);
+    expect(s.fixture.stats.snatches).toBe(same ? 1 : 0);
+  } finally { await s.close(); }
+});
+
 for (const change of ["review", "limit"] as const) {
   test(`a movie restart rechecks the saved ${change} before using a selection`, async () => {
     const s = await setup();
