@@ -1,7 +1,7 @@
 import { isVideoExtension } from "@podible/video/containers";
 import path from "node:path";
 import { measurePublicationPhase, measureView } from "../media/acquisition-latency";
-import { publishToPlex, withPublicationLock } from "../media/publication";
+import { publishToPlex, withPublicationLock, type PublicationRecovery } from "../media/publication";
 import { effectPhase } from "../runtime/execution-effects";
 import { reconcileLibraryView, type LibraryViewEntry } from "../media/library-view";
 import type { TvRepo } from "./repo";
@@ -85,7 +85,7 @@ export class TvPromotionRejected extends Error {}
 export class TvDemandChanged extends Error {}
 export type TvPublicationGuard = { expectedRevision: number; validate(): void; verifyRoster(): Promise<boolean> };
 
-export async function publishTvVersion(input: { repo: TvPublicationStore; roots: TvRoots; library: TvLibrary; targetId: number; versionId: number; assertActive?: () => void; scan?: boolean; pendingIsExpected?: boolean; onReconcile?: (ms: number) => void; guard?: TvPublicationGuard; wanted?: () => number[] | undefined }) {
+export async function publishTvVersion(input: { repo: TvPublicationStore; roots: TvRoots; library: TvLibrary; targetId: number; versionId: number; assertActive?: () => void; scan?: boolean; pendingIsExpected?: boolean; onReconcile?: (ms: number) => void; guard?: TvPublicationGuard; wanted?: () => number[] | undefined; recovery?: PublicationRecovery }) {
   const { repo, roots, targetId, versionId, library, guard } = input;
   const active = input.assertActive ?? (() => {});
   let recheckUnchangedPaths: ReadonlySet<string> | undefined;
@@ -116,7 +116,10 @@ export async function publishTvVersion(input: { repo: TvPublicationStore; roots:
     catch (error) { fenceFailed = true; throw error; }
   };
   return publishToPlex({
-    media: "tv", viewRoot: roots.viewRoot, assertActive: active, reconcile,
+    media: "tv", viewRoot: roots.viewRoot, assertActive: active, reconcile, recovery: input.recovery,
+    validateRecovery() {
+      if (!original || !matches(original)) throw new Error("Staged episodes changed during verification");
+    },
     stage() {
       let alreadyPromoted = false;
       if (guard) guarded(() => {

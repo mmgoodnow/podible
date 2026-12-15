@@ -32,7 +32,7 @@ export function publication(run: MovieRun) {
       async attempt(scan, pendingIsExpected) {
         await assertVideoStorage(ctx.repo, roots.contentRoot);
         return publishMovieVersion({ repo, roots, library: services.library, targetId: target.id, versionId,
-          assertActive: active, scan, pendingIsExpected, onReconcile });
+          publisherId: acquisition.id, assertActive: active, scan, pendingIsExpected, onReconcile });
       },
     });
     recordPublicationLatency(ctx.repo, { media: "movie", acquisitionId: acquisition.id, queuedAt: acquisition.created_at,

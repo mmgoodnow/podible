@@ -42,15 +42,6 @@ export function queueMovieAcquisition(
         repo.movies.decision(queued.acquisition.id, { manualOffer });
       else if (feedOffers)
         repo.movies.decision(queued.acquisition.id, { feedOffers });
-      for (const publication of repo.movies
-        .publications()
-        .filter((entry) => entry.target_id === targetId)) {
-        if (
-          repo.movies.target(targetId)?.active_version_id !==
-          publication.version_id
-        )
-          repo.movies.abortPublication(targetId, publication.version_id);
-      }
     }
     return queued;
   });

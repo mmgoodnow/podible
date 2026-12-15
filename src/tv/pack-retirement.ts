@@ -29,7 +29,7 @@ export function inspectTvPackRetirement(repo: BooksRepo, locator: PackRetirement
   const nomination = tv.packRetirementNomination(targetId, packVersionId);
   const settings = repo.readSettings(), target = tv.target(targetId);
   if (!nomination || !settings || !target || binding.media !== "tv" || target.revision < nomination.publishedRevision ||
-      tv.publicationAcquisitionId(targetId) !== null) throw new Error("Pack nomination or current publication is unavailable");
+      tv.publicationAcquisitionId(targetId) !== undefined) throw new Error("Pack nomination or current publication is unavailable");
   const { pack, superseded, season, episodeIds, requestId } = nomination;
   const candidates = superseded.filter(item => item.clientId === binding.clientId && item.infoHash === binding.hash);
   const request = tv.requestById(requestId), requested = new Set(tv.wantedEpisodeIds(requestId));

@@ -4,7 +4,7 @@ import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import type { RequestClaim } from "@podible/engine/demand";
 import type { Database } from "bun:sqlite";
 import { requests } from "../db/lifecycle/demand";
-import { pendingPublications, promoteEpisodes, publicationScope, stagePublication, clearPublication, stagedEpisodes } from "../db/lifecycle/publications";
+import { pendingPublications, promoteEpisodes, publicationScope, stagePublication, clearPublication, stagedEpisodes, publicationOwner, publicationRecovery, type PendingPublication } from "../db/lifecycle/publications";
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { recordTvVersion } from "../db/lifecycle/video-versions";
 import { recordTvRejectionRelease, recordTvVersionReleases } from "../db/lifecycle/releases";
@@ -880,10 +880,12 @@ export class TvRepo {
     `).all(targetId ?? null, includeStaged ? 1 : 0);
   }
 
-  publicationAcquisitionId(targetId: number): number | null {
-    const row = this.db.query(`SELECT v.acquisition_id FROM ${pendingPublications(this.db,"tv")} p
-      JOIN tv_versions v ON v.id=p.version_id WHERE p.target_id=?`).get(targetId) as { acquisition_id: number } | null;
-    return row?.acquisition_id ?? null;
+  publicationAcquisitionId(targetId: number) {
+    return publicationOwner(this.db,"tv",targetId);
+  }
+
+  publicationRecovery(row: PendingPublication) {
+    return publicationRecovery(this.db,"tv",row);
   }
 
   private ownedVersion(targetId: number, versionId: number): { target: TvTarget; version: TvVersion } {
@@ -918,7 +920,7 @@ export class TvRepo {
       }
       const revision = expectedRevision ?? target.revision;
       if (target.revision !== revision) throw new Error("TV target changed during publication");
-      stagePublication(this.db, "tv", targetId, versionId, revision, selected?.map(id => `tv:${targetId}:${id}`));
+      stagePublication(this.db, "tv", targetId, versionId, revision, selected?.map(id => `tv:${targetId}:${id}`), version.acquisitionId);
     });
   }
 

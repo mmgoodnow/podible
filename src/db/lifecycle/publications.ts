@@ -1,9 +1,101 @@
 import type { Database } from "bun:sqlite";
-import { VersionStore } from "@podible/lifecycle/store";
+import { IncompletePublication, VersionStore } from "@podible/lifecycle/store";
+import { executionJoin, liveExecution } from "../execution-link";
 import { publicationBatches, publicationScopeColumn } from "@podible/lifecycle/schema";
 import { usesLifecycle } from "./installation";
 
 type Family = "movie" | "tv";
+
+function publisherExecution(db: Database, family: Family, owner: number, shared: boolean) {
+  const link = shared ? "j.acquisition_id=?" : `j.id=(SELECT job_id FROM ${family}_acquisitions WHERE id=?)`;
+  const jobs = db.query<{live:number|null},[string,number,string|number]>(`
+    SELECT CASE WHEN j.type=? AND json_extract(j.payload_json,'$.acquisitionId') IS ?
+      THEN ${liveExecution(db)} END AS live FROM jobs j ${executionJoin}
+    WHERE ${link} LIMIT 2`).all(family + "_acquire",owner,shared ? family + ":" + owner : owner);
+  return jobs.length === 1 ? jobs[0]!.live : null;
+}
+
+// A version can be reused by a different policy. Its original download
+// is not the job publishing it there. Only old intents lack this binding.
+function previousPublisher(db: Database, family: Family, target: number, version: number, converted: boolean) {
+  const table = family + (converted ? "_attempt_keys" : "_acquisitions");
+  const rows = db.query<{id:number},[number,number]>(`
+    SELECT a.id FROM ${table} a JOIN ${family}_versions v ON v.id=?1
+    WHERE a.target_id=?2 AND (a.id=v.acquisition_id OR
+      CASE WHEN json_valid(a.decision_json) THEN json_extract(a.decision_json,'$.reusedVersionId') END=v.id)`).all(version,target);
+  if (rows.length < 2) return rows[0]?.id ?? null;
+  // A cancelled reuse can be followed by another attempt at the very same
+  // version. Don't prefer an attempt just because it has the largest ID.
+  let owner: number | null = null;
+  for (const {id} of rows) {
+    const live = publisherExecution(db,family,id,converted);
+    if (live === null || (live && owner !== null)) return "ambiguous";
+    if (live) owner = id;
+  }
+  return owner;
+}
+
+export function bindPublishers(db: Database, converted: boolean) {
+  for (const family of ["movie","tv"] as const) {
+    const rows = db.query<{target:number; version:number},[]>(converted ? `
+      SELECT t.id AS target,v.id AS version FROM lifecycle_publication_intents f
+      JOIN ${family}_target_keys t ON t.scope=f.scope
+      JOIN ${family}_version_keys v ON v.version_id=f.version_id WHERE f.publisher_id IS NULL`
+      : `SELECT target_id AS target,version_id AS version FROM ${family}_publications`).all();
+    for (const {target,version} of rows) {
+      const owner = previousPublisher(db,family,target,version,converted);
+      if (typeof owner === "number") db.run("UPDATE lifecycle_publication_intents SET publisher_id=? WHERE scope=?",
+        [family + ":" + owner,family + ":" + target]);
+    }
+  }
+}
+
+export function publicationOwner(db: Database, family: Family, target: number) {
+  const shared = usesLifecycle(db);
+  const scope = family + ":" + target;
+  if (shared) {
+    const row = db.query<{publisher_id:string|null; id:number|null},[number,string]>(`
+      SELECT f.publisher_id,k.id FROM lifecycle_publication_intents f
+      LEFT JOIN ${family}_attempt_keys k ON '${family}:' || k.id=+f.publisher_id AND k.target_id=?
+      WHERE f.scope=?`).get(target,scope);
+    if (!row) return undefined;
+    if (row.publisher_id !== null) {
+      if (row.id === null) throw new IncompletePublication(scope);
+      return row.id;
+    }
+  }
+  // Never let one unbound historical intent prevent other titles starting.
+  const row = db.query<{version_id:number},[number]>(
+    `SELECT version_id FROM ${pendingPublications(db,family)} WHERE target_id=?`).get(target);
+  if (!row && shared) throw new IncompletePublication(scope);
+  if (!row) return undefined;
+  const owner = previousPublisher(db,family,target,row.version_id,shared);
+  if (owner === "ambiguous") throw new IncompletePublication(scope);
+  return owner;
+}
+
+export type PendingPublication = { target_id:number; version_id:number; expected_revision:number };
+
+// Re-read the fence and its exact execution together, including retries.
+// Never infer abandonment from a timestamp or an unrelated queued job.
+export function publicationRecovery(db: Database, family: Family, row: PendingPublication) {
+  const {target_id:target,version_id:version,expected_revision:revision} = row;
+  const scope = family + ":" + target;
+  if (!db.query(`SELECT 1 FROM ${pendingPublications(db,family)}
+      WHERE target_id=? AND version_id=? AND expected_revision=?`).get(target,version,revision)) return "gone";
+  const owner = publicationOwner(db,family,target);
+  const shared = usesLifecycle(db);
+  if (owner != null) {
+    const live = publisherExecution(db,family,owner,shared);
+    if (live === null) throw new IncompletePublication(scope);
+    if (live) return "wait";
+  }
+  if (shared) return new VersionStore(db).recovery(scope,family + ":" + version);
+  const selected = family === "movie"
+    ? "SELECT 1 FROM movie_targets WHERE id=? AND active_version_id=?"
+    : "SELECT 1 FROM tv_active_episodes WHERE target_id=? AND version_id=?";
+  return db.query(selected).get(target,version) ? "verify" : "abort";
+}
 
 // Keep the optimistic concurrency fence for the whole operation, even
 // when a season pack has one staged publication per episode.
@@ -48,7 +140,7 @@ function bindBatches(db: Database) {
         AND NOT EXISTS(SELECT 1 FROM pending_members m WHERE m.item_id=p.item_id)
       LIMIT 1`).get()) throw new Error("Incomplete or ambiguous pending publication");
   db.exec(`
-    INSERT INTO lifecycle_publication_intents
+    INSERT INTO lifecycle_publication_intents(scope,expected_revision,created_at,version_id,item_count)
       SELECT scope,expected_revision,created_at,version_id,count(*)
       FROM previous_publication_intents JOIN pending_members USING(scope)
       GROUP BY scope,expected_revision,created_at,version_id;
@@ -128,9 +220,13 @@ function publicationItems(db: Database, family: Family, target: number, version:
 }
 
 export function stagePublication(db: Database, family: Family, target: number, id: number, revision: number,
-  selected?: readonly string[]) {
+  selected?: readonly string[], publisherId?: number) {
   const at = new Date().toISOString();
-  if (!usesLifecycle(db)) {
+  const shared = usesLifecycle(db);
+  const table = family + (shared ? "_attempt_keys" : "_acquisitions");
+  if (publisherId !== undefined && !db.query(`SELECT 1 FROM ${table} WHERE id=? AND target_id=?`).get(publisherId,target))
+    throw new Error("Publisher does not own this scope");
+  if (!shared) {
     db.run(`INSERT INTO ${family}_publications(target_id,version_id,expected_revision,created_at) VALUES(?,?,?,?)`,
       [target,id,revision,at]);
     return;
@@ -139,7 +235,11 @@ export function stagePublication(db: Database, family: Family, target: number, i
   const version = family + ":" + id;
   const store = new VersionStore(db);
   if (family === "movie") coverMovie(db,version,scope);
-  store.begin(scope,revision,at,version,selected ?? publicationItems(db,family,target,version));
+  const owner = publisherId ?? db.query<{id:number},[number,number]>(`
+    SELECT a.id FROM ${table} a JOIN ${family}_versions v ON v.acquisition_id=a.id
+    WHERE v.id=? AND a.target_id=?`).get(id,target)?.id;
+  store.begin(scope,revision,at,version,selected ?? publicationItems(db,family,target,version),
+    owner === undefined ? null : family + ":" + owner);
 }
 
 export function stagedEpisodes(db: Database, version: number) {

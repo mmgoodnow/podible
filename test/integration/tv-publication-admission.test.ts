@@ -4,7 +4,8 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { publishTvVersion, tvRoots } from "../../src/tv/publication";
@@ -18,9 +19,14 @@ async function until(check: () => boolean | Promise<boolean>) {
   while (!await check()) { if (Date.now() > end) throw new Error("Publication admission timed out"); await Bun.sleep(10); }
 }
 
-test.each([false, true])("unfenced reconciliation clears an abandoned publication; selected=%s", async selected => {
+for (const converted of [false,true])
+test.each([false, true])(`reconciliation clears an abandoned publication; converted=${converted}, selected=%s`, async selected => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-abandoned-publication-")));
   const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
+  if (converted) {
+    finalizeJobJournalMigration(db);
+    convertApplication(db);
+  }
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.tv.managedRoot = root; settings.tv.plexViewPath = "/server/tv"; repo.updateSettings(settings);
   const roots = tvRoots(root, settings.tv.plexViewPath); await prepareVideoStorage(repo, roots.contentRoot);
@@ -35,11 +41,12 @@ test.each([false, true])("unfenced reconciliation clears an abandoned publicatio
   }).id, request.requestId, [episodeId]).acquisition;
   const fixture = createFixtureMovieServices(root);
   let scans = 0, verifications = 0, entered = false;
-  const runtime = await testWorker({ repo, getSettings: () => repo.getSettings(), onLog() {}, tvServices: {
+  const start = () => testWorker({ repo, getSettings: () => repo.getSettings(), onLog() {}, tvServices: {
     ...fixture.services, search: async () => { throw new Error("Reconciliation must not search"); },
     decider: () => { throw new Error("Reconciliation must not invoke an agent"); },
     library: { scan: async () => { scans++; }, verify: async () => { verifications++; return true; } }
   } });
+  let runtime: Awaited<ReturnType<typeof start>> | undefined;
   try {
     const owner = enqueue(request.episodeIds[0]!);
     const id = randomUUID(), relativePath = `files/${id.slice(0, 2)}/${id}.mkv`;
@@ -49,8 +56,24 @@ test.each([false, true])("unfenced reconciliation clears an abandoned publicatio
       probe: {}, episodeIds: [request.episodeIds[0]!] }]);
     repo.tv.stagePublication(request.targetId, versionId);
     if (selected) repo.tv.promotePublication(request.targetId, versionId, 0);
+    expect(repo.tv.publicationAcquisitionId(request.targetId)).toBe(owner.id);
+    expect(repo.tv.transaction(() => repo.tv.publicationRecovery(repo.tv.publications()[0]!))).toBe("wait");
     repo.markJobCancelled(owner.job_id!);
+    if (selected && converted) {
+      await reconcileTv({repo,getSettings:() => settings,tvServices:{
+        ...fixture.services,search:async () => { throw new Error("Unexpected search"); },
+        decider:() => { throw new Error("Unexpected agent"); },
+        library:{scan:async () => {},verify:async () => {
+          expect(repo.retryJob(owner.job_id!).status).toBe("queued");
+          return true;
+        }},
+      }});
+      expect(repo.tv.publicationAcquisitionId(request.targetId)).toBe(owner.id);
+      expect(repo.getJobStatus(owner.job_id!)).toBe("queued");
+      repo.markJobCancelled(owner.job_id!);
+    }
     const contender = enqueue(request.episodeIds[1]!);
+    runtime = await start();
     await runtime.reconcile();
     expect(jobAdmissionBlocked(repo, repo.getJob(contender.job_id!)!)).toBe(true);
     const maintenance = repo.createJob({ type: "tv_reconcile" });
@@ -62,5 +85,5 @@ test.each([false, true])("unfenced reconciliation clears an abandoned publicatio
     expect(scans).toBeGreaterThan(0); expect(verifications).toBe(selected ? 1 : 0);
     expect(repo.tv.activeEpisodes(request.targetId)).toEqual(selected ? [{ episode_id: request.episodeIds[0]!, version_id: versionId }] : []);
     expect(await fs.readFile(path.join(roots.contentRoot, relativePath), "utf8")).toBe("episode");
-  } finally { await runtime.stop(); db.close(); await fs.rm(root, { recursive: true, force: true }); }
+  } finally { await runtime?.stop(); db.close(); await fs.rm(root, { recursive: true, force: true }); }
 }, 15000);

@@ -163,6 +163,31 @@ explicit alternate transcription and an EPUB replacement between enqueue
 and execution, with fake transcription. Browser checks cover range playback
 and PDF download. None of this verifies a live conversion.
 
+**Shared revision 14 (local):** the job publishing a version may not be
+the job that downloaded it. A second movie quality policy can use the
+first policy's file. The [batch](../packages/lifecycle/versions.ts) now
+records the publishing acquisition separately. [Admission](../src/worker/locks.ts)
+gives it priority for movies and TV. Enqueuing a replacement never
+discards another job's work.
+
+[One recovery path](../src/worker/video-maintenance.ts) leaves live jobs
+alone, clears abandoned unselected batches before contacting Plex, and
+rechecks selected paths without selecting again. The final ownership check
+and acknowledgement share one write transaction. Broken links, incomplete
+packs and ambiguous old publishers hold the affected scope. For older
+records, [conversion](../src/db/lifecycle/publications.ts) distinguishes
+cancelled reuse attempts from a single remaining live publisher. It does
+not guess from the most recent attempt. Only unbound or pre-cutover records
+need historical lookup. No automatic conversion of a pre-cutover database.
+
+Independent review found repeated reuse could block startup and admission,
+a retry could race cleanup, and Plex failure could strand unrelated
+aborts. [Movie](../test/integration/movie-maintenance.test.ts),
+[TV](../test/integration/tv-publication-admission.test.ts) and
+[batch](../test/unit/lifecycle-video-versions.test.ts) regressions cover
+those cases locally. Book publication does not use Plex. Removing the
+old writers and sharing the rest of publication across consumers remain open.
+
 **Shared revision 11:** a pending publication names its version, item count
 and expected revision. Each staged movie or episode belongs to that batch.
 Activity, cleanup and recovery read the pending intent, not an inference
@@ -188,8 +213,8 @@ unrelated batches and scans the library before reporting damaged scopes.
 The [retirement gate](../test/unit/lifecycle-retirement.test.ts) keeps the
 source and sibling seeds while a batch references their version, even if
 the staged rows are gone or another policy requested publication. The
-external publishers and recovery paths are not
-yet one implementation. These are local checks, not live migration evidence.
+Plex recovery paths were subsequently unified in revision 14.
+These are local checks, not live migration evidence.
 
 **Shared revision 10:** book, movie and TV request history and TV episode
 membership now read [shared requests](../src/db/lifecycle/request-reads.ts)

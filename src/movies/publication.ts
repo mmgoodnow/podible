@@ -3,7 +3,7 @@ import path from "node:path";
 import { measureView } from "../media/acquisition-latency";
 import type { MovieRepo } from "./repo";
 import type { Movie } from "./types";
-import { publishToPlex, withPublicationLock } from "../media/publication";
+import { publishToPlex, withPublicationLock, type PublicationRecovery } from "../media/publication";
 import {
   reconcileLibraryView,
   type LibraryViewEntry,
@@ -94,6 +94,8 @@ export async function publishMovieVersion(input: {
   library: MovieLibrary;
   targetId: number;
   versionId: number;
+  publisherId?: number;
+  recovery?: PublicationRecovery;
   assertActive?: () => void;
   afterPromotion?: () => void | Promise<void>;
   scan?: boolean;
@@ -103,10 +105,10 @@ export async function publishMovieVersion(input: {
   const { repo, roots, library, targetId, versionId } = input;
   const active = input.assertActive ?? (() => {});
   return publishToPlex({
-    media: "movie", viewRoot: roots.viewRoot, assertActive: active,
+    media: "movie", viewRoot: roots.viewRoot, assertActive: active, recovery: input.recovery,
     stage() {
       active();
-      repo.stagePublication(targetId, versionId);
+      repo.stagePublication(targetId, versionId, input.publisherId);
       return repo.publications().find(entry => entry.target_id === targetId)!.expected_revision;
     },
     reconcile: () => measureView(() => reconcileLibraryView({

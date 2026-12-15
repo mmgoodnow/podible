@@ -2,7 +2,7 @@ import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import { canInterruptDownload, canPauseWithdrawnVideo, videoTransfers, withdrawalCandidates } from "../db/lifecycle/transfer-links";
 import { dbSql, typedGet } from "../db/typed";
 import { requests } from "../db/lifecycle/demand";
-import { pendingPublications, publicationScope, selectMovie, stagePublication, clearPublication } from "../db/lifecycle/publications";
+import { pendingPublications, publicationScope, selectMovie, stagePublication, clearPublication, publicationOwner, publicationRecovery, type PendingPublication } from "../db/lifecycle/publications";
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { recordMovieVersion } from "../db/lifecycle/video-versions";
 import { refreshProofs } from "../db/lifecycle/file-proofs";
@@ -486,7 +486,13 @@ export class MovieRepo {
       expected_revision: number;
     }[];
   }
-  stagePublication(targetId: number, versionId: number): void {
+  publicationAcquisitionId(targetId: number) {
+    return publicationOwner(this.db,"movie",targetId);
+  }
+  publicationRecovery(row: PendingPublication) {
+    return publicationRecovery(this.db,"movie",row);
+  }
+  stagePublication(targetId: number, versionId: number, publisherId?: number): void {
     this.transaction(() => {
       assertVersionContentAvailable(this.db, "movie", versionId);
       const target = this.target(targetId);
@@ -512,10 +518,11 @@ export class MovieRepo {
       const prior = this.publications().find(
         (entry) => entry.target_id === targetId,
       );
-      if (prior && prior.version_id !== versionId)
+      if (prior && (prior.version_id !== versionId ||
+          (publisherId !== undefined && this.publicationAcquisitionId(targetId) !== publisherId)))
         throw new Error("Another publication is pending");
       if (!prior)
-        stagePublication(this.db, "movie", targetId, versionId, target.revision);
+        stagePublication(this.db, "movie", targetId, versionId, target.revision, undefined, publisherId);
     });
   }
   clearPublication(targetId: number, versionId: number): void {

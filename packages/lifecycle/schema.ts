@@ -153,12 +153,14 @@ export function installVersionReleases(db: Database) {
 }
 
 export const publicationScopeColumn = "scope TEXT REFERENCES lifecycle_publication_intents(scope) CHECK(scope IS NULL OR status='staged')";
+export const publisherColumn = "publisher_id TEXT REFERENCES lifecycle_acquisitions";
 export const publicationBatches = `
     CREATE TABLE lifecycle_publication_intents(
       scope TEXT PRIMARY KEY REFERENCES lifecycle_publication_scopes,
       expected_revision INTEGER NOT NULL CHECK(expected_revision>=0), created_at TEXT NOT NULL,
       version_id TEXT NOT NULL REFERENCES lifecycle_versions,
-      item_count INTEGER NOT NULL CHECK(item_count>0)
+      item_count INTEGER NOT NULL CHECK(item_count>0),
+      ${publisherColumn}
     ) STRICT;
     CREATE INDEX lifecycle_staged_scope ON lifecycle_publications(scope) WHERE scope IS NOT NULL;`;
 

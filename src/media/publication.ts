@@ -11,25 +11,41 @@ export function withPublicationLock<T>(root: string, action: () => Promise<T>): 
 
 // A damaged batch is a hold on its scope, not on recovery of every other
 // title. Never catch cancellation, lost leases, storage or provider errors.
-export async function recoverPublications<T>(pending: readonly T[], recover: (row:T) => Promise<void>,
+export async function recoverPublications<T>(pending: readonly T[], recover: (row:T) => Promise<void | (() => Promise<unknown>)>,
   reconcile: () => Promise<void>) {
   const held: IncompletePublication[] = [];
-  for (const row of pending) {
-    try { await recover(row); }
+  const checks: Array<() => Promise<unknown>> = [];
+  const attempt = async (action: () => Promise<unknown>) => {
+    try { await action(); }
     catch (error) {
       if (!(error instanceof IncompletePublication)) throw error;
       held.push(error);
     }
-  }
+  };
+  // Release every abandoned fence before a slow or unavailable Plex can
+  // interrupt re-verification of an already selected version.
+  for (const row of pending) await attempt(async () => {
+    const verify = await recover(row);
+    if (verify) checks.push(verify);
+  });
+  for (const check of checks) await attempt(check);
   await reconcile();
   if (held.length) throw new AggregateError(held, "Incomplete staged publications: " + held.map(e => e.scope).join(", "));
 }
+
+type Stage = () => number | "already-promoted";
+export type PublicationRecovery = {
+  stage(action: Stage): ReturnType<Stage> | false;
+  finish(validate?: () => void): boolean;
+};
 
 export function publishToPlex<E>(input: {
   media: "movie" | "tv";
   viewRoot: string;
   assertActive(): void;
-  stage(): number | "already-promoted";
+  recovery?: PublicationRecovery;
+  validateRecovery?: () => void;
+  stage: Stage;
   reconcile(): Promise<unknown>;
   evidence(): E;
   scan?: (evidence: E) => Promise<void>;
@@ -47,7 +63,8 @@ export function publishToPlex<E>(input: {
     recordPublicationPhase(media, "lock_wait", performance.now() - queued);
     try {
       effectPhase("publication:stage");
-      const revision = input.stage();
+      const revision = input.recovery ? input.recovery.stage(input.stage) : input.stage();
+      if (revision === false) return false;
       if (revision !== "already-promoted") {
         effectPhase("publication:reconcile");
         await input.reconcile();
@@ -64,6 +81,8 @@ export function publishToPlex<E>(input: {
             throw new Error(input.failure);
           },
           async promote() {
+            // Recovery acknowledges a previous promotion; it must never select again.
+            if (input.recovery) return input.recovery.finish(input.validateRecovery);
             effectPhase("publication:promote");
             await input.promote(revision,evidence);
             return true;

@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { VersionStore } from "@podible/lifecycle/store";
+import { recoverPublications } from "../../src/media/publication";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { MovieRepo } from "../../src/movies/repo";
@@ -18,6 +19,18 @@ const pack = [
   { ...file("double"), episodeIds: [11, 12] },
   { ...file("part-two"), episodeIds: [12] },
 ];
+
+test("unavailable Plex cannot leave a later abandoned publication blocking new work", async () => {
+  const actions: string[] = [];
+  await expect(recoverPublications(["selected","abandoned"],async state => {
+    if (state === "selected") return async () => {
+      actions.push("verify");
+      throw new Error("Plex unavailable");
+    };
+    actions.push("abort");
+  },async () => {})).rejects.toThrow("Plex unavailable");
+  expect(actions).toEqual(["abort","verify"]);
+});
 
 function setup(db: Database) {
   db.exec("PRAGMA foreign_keys=ON");
@@ -71,6 +84,7 @@ test("conversion preserves numeric references, shared movie files and overlappin
   expect(movies.version(movie)?.files).toEqual([file("film")]);
   expect(tv.version(show)?.files).toEqual(pack);
   expect(tv.activeEpisodes(8)).toEqual([{ episode_id: 11, version_id: show }]);
+  expect(() => db.transaction(() => new VersionStore(db).recovery("tv:8","tv:" + show))()).toThrow("Incomplete staged publication");
   expect(db.query("SELECT item_id FROM lifecycle_publications WHERE status='staged' ORDER BY 1").values())
     .toEqual([["movie:3"], ["tv:8:11"], ["tv:8:12"]]);
   expect(movies.recordVersion(6, facts, [file("upgrade")])).toBe(81);

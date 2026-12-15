@@ -1,4 +1,5 @@
 import { jobPolicy } from "../job-types";
+import { IncompletePublication } from "@podible/lifecycle/store";
 import { itemCommand } from "../media/item-family";
 import { bookLockKey, reusePolicy, videoLockKey } from "../media/reuse-policy";
 import type { JobRow, MediaType } from "../app-types";
@@ -36,13 +37,20 @@ function releaseLockKeys(repo: BooksRepo, releaseId: number | null | undefined):
 
 /** A staged publisher gets the next target admission, not an interrupt of active effects. */
 export function jobAdmissionBlocked(repo: BooksRepo, job: JobRow): boolean {
-  if (jobPolicy[job.type]?.resource !== "tv") return false;
+  const resource = jobPolicy[job.type]?.resource;
+  if (resource !== "movie" && resource !== "tv") return false;
+  const records = resource === "movie" ? repo.movies : repo.tv;
   const payload = parseJson<{ acquisitionId?: number }>(job.payload_json);
-  const acquisition = payload?.acquisitionId ? repo.tv.acquisition(payload.acquisitionId) : null;
+  const acquisition = payload?.acquisitionId ? records.acquisition(payload.acquisitionId) : null;
   if (!acquisition) return false;
-  const owner = repo.tv.publicationAcquisitionId(acquisition.target_id);
-  // Maintenance does not use this fence and can reconcile abandoned staged rows.
-  return owner !== null && owner !== acquisition.id;
+  try {
+    const owner = records.publicationAcquisitionId(acquisition.target_id);
+    // Maintenance does not use this fence and can reconcile abandoned staged rows.
+    return owner !== undefined && owner !== acquisition.id;
+  } catch (error) {
+    if (error instanceof IncompletePublication) return true;
+    throw error;
+  }
 }
 
 export function jobLockKeys(repo: BooksRepo, job: JobRow, stepName?: string): string[] {
@@ -61,14 +69,10 @@ export function jobLockKeys(repo: BooksRepo, job: JobRow, stepName?: string): st
     const scope = payload?.operationId ? repo.crossSeed.receipt(payload.operationId)?.command.scope : null;
     return scope ? [reusePolicy[scope.media].lockKey(scope.targetId)] : [GLOBAL_LOCK_KEY];
   }
-  if (resource === "tv") {
+  if (resource === "tv" || resource === "movie") {
+    const records = resource === "movie" ? repo.movies : repo.tv;
     const payload = parseJson<{ acquisitionId?: number }>(job.payload_json);
-    const acquisition = payload?.acquisitionId ? repo.tv.acquisition(payload.acquisitionId) : null;
-    return acquisition ? [videoLockKey(resource, acquisition.target_id)] : [];
-  }
-  if (resource === "movie") {
-    const payload = parseJson<{ acquisitionId?: number }>(job.payload_json);
-    const acquisition = payload?.acquisitionId ? repo.movies.acquisition(payload.acquisitionId) : null;
+    const acquisition = payload?.acquisitionId ? records.acquisition(payload.acquisitionId) : null;
     return acquisition ? [videoLockKey(resource, acquisition.target_id)] : [];
   }
   if (resource === "exclusive" || resource === "stewardship") {

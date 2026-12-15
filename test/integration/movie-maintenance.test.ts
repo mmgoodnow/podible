@@ -16,11 +16,83 @@ import {
 import { acquireMovie } from "../../src/movies/acquisition";
 import { reconcileMovies } from "../../src/movies/maintenance";
 import { convertApplication } from "../../src/db/lifecycle/application";
+import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
+import { jobAdmissionBlocked } from "../../src/worker/locks";
 import { readConsumerCount } from "../../src/media/torrent-retirement-query";
 import {
   createFixtureMovieServices,
   fixtureMovie,
 } from "../fixtures/movie-services";
+
+test.each([false,true])("a reused movie belongs to its publisher, not the original downloader or a queued replacement; converted=%s", async converted => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"movie-publisher-")));
+  try {
+    using db = new Database(":memory:");
+    runMigrations(db);
+    finalizeJobJournalMigration(db);
+    const repo = new BooksRepo(db);
+    const settings = repo.ensureSettings();
+    settings.movies = { ...settings.movies, managedRoot:root, plexViewPath:"/view" };
+    repo.updateSettings(settings);
+    if (converted) convertApplication(db);
+    const user = repo.identity.upsertUser({provider:"local",providerUserId:"publisher",username:"test"});
+    const policy = settings.movies.qualityPolicy;
+    const first = repo.movies.request(user.id,fixtureMovie,policy);
+    const fixture = createFixtureMovieServices(root);
+    const ctx = {repo,getSettings:() => settings,movieServices:fixture.services};
+    fixture.addOffer("original",1280);
+    const initial = queueMovieAcquisition(repo,first.targetId,"initial").acquisition;
+    await acquireMovie(ctx,repo.getJob(initial.job_id!)!,fixture.services);
+    const version = repo.movies.target(first.targetId)!.active_version_id!;
+    const {targetId} = repo.movies.request(user.id,fixtureMovie,{...policy,minimumPreferenceGain:policy.minimumPreferenceGain+1});
+    const earlier = queueMovieAcquisition(repo,targetId,"initial").acquisition;
+    repo.movies.decision(earlier.id,{reusedVersionId:version});
+    repo.movies.stagePublication(targetId,version,earlier.id);
+    repo.markJobCancelled(earlier.job_id!);
+    repo.movies.abortPublication(targetId,version);
+    const publisher = queueMovieAcquisition(repo,targetId,"initial").acquisition;
+    const job = repo.getJob(publisher.job_id!)!;
+    const {library} = fixture.services;
+    await expect(acquireMovie(ctx,job,{...fixture.services,library:{...library,
+      verify:async () => { throw new Error("Plex interrupted"); },
+    }})).rejects.toThrow("Plex did not verify the published movie");
+    expect(repo.movies.publicationAcquisitionId(targetId)).toBe(publisher.id);
+    expect(() => repo.movies.stagePublication(targetId,version,initial.id)).toThrow("Another publication");
+    repo.retryJob(earlier.job_id!);
+    if (converted) {
+      db.exec("ALTER TABLE lifecycle_publication_intents DROP COLUMN publisher_id; UPDATE lifecycle_installation SET revision=13");
+      upgradeInstallation(db);
+    }
+    expect(jobAdmissionBlocked(repo,job)).toBe(true);
+    expect(jobAdmissionBlocked(repo,repo.getJob(initial.job_id!)!)).toBe(false);
+    await expect(reconcileMovies(ctx)).rejects.toThrow("Incomplete staged publications");
+    repo.markJobCancelled(earlier.job_id!);
+    if (converted) {
+      db.exec("ALTER TABLE lifecycle_publication_intents DROP COLUMN publisher_id; UPDATE lifecycle_installation SET revision=13");
+      upgradeInstallation(db);
+    } else convertApplication(db);
+    expect(repo.movies.publicationAcquisitionId(targetId)).toBe(publisher.id);
+    expect(db.query("SELECT publisher_id FROM lifecycle_publication_intents").values()).toEqual([["movie:" + publisher.id]]);
+    expect(jobAdmissionBlocked(repo,job)).toBe(false);
+    await reconcileMovies(ctx);
+    expect(repo.movies.publications()).toHaveLength(1);
+    repo.markJobCancelled(job.id);
+    const next = queueMovieAcquisition(repo,targetId,"recovery").acquisition;
+    const contender = repo.getJob(next.job_id!)!;
+    expect(jobAdmissionBlocked(repo,contender)).toBe(true);
+    db.run("UPDATE jobs SET acquisition_id=NULL WHERE id=?",[job.id]);
+    await expect(reconcileMovies(ctx)).rejects.toThrow("Incomplete staged publications");
+    expect(jobAdmissionBlocked(repo,contender)).toBe(true);
+    db.run("UPDATE jobs SET acquisition_id=? WHERE id=?",["movie:" + publisher.id,job.id]);
+    await reconcileMovies(ctx);
+    expect(jobAdmissionBlocked(repo,contender)).toBe(false);
+    expect(repo.movies.publications()).toEqual([]);
+    expect(repo.movies.target(first.targetId)?.active_version_id).toBe(version);
+    expect(repo.movies.target(targetId)?.active_version_id).toBeNull();
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  } finally { await fs.rm(root,{recursive:true,force:true}); }
+});
+
 test("a damaged sibling policy holds the original torrent without stopping other recovery", async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"movie-policy-")));
   try {

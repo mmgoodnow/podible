@@ -22,11 +22,11 @@ export class VersionStore {
 
   // One fence per independently publishable group, not per file. A stale
   // worker must not promote even part of a group after eviction or repair.
-  begin(scope: string, revision: number, at: string, version: string, items: readonly string[]) {
+  begin(scope: string, revision: number, at: string, version: string, items: readonly string[], publisher: string | null = null) {
     if (!items.length) throw new Error("Missing publication coverage");
     if (!this.db.run(`INSERT INTO lifecycle_publication_intents
-      SELECT id,revision,?,?,? FROM lifecycle_publication_scopes WHERE id=? AND revision=?`,
-      [at,version,items.length,scope,revision]).changes) throw new Error("Stale publication revision");
+      SELECT id,revision,?,?,?,? FROM lifecycle_publication_scopes WHERE id=? AND revision=?`,
+      [at,version,items.length,publisher,scope,revision]).changes) throw new Error("Stale publication revision");
     for (const item of items) this.stage(item,version,scope);
   }
 
@@ -45,6 +45,18 @@ export class VersionStore {
     if (rows.length !== intent.item_count || rows.some(row => row.version_id !== version))
       throw new IncompletePublication(scope);
     return { revision:intent.expected_revision, items:rows.map(row => row.item_id) };
+  }
+
+  recovery(scope: string, version: string) {
+    const batch = this.batch(scope,version);
+    if (!batch) return "gone";
+    const selected = this.db.query<{n:number},[string]>(`
+      SELECT count(*) AS n FROM lifecycle_publications p JOIN lifecycle_publications active
+        ON active.item_id=p.item_id AND active.version_id=p.version_id AND active.status='active'
+      WHERE p.scope=?`).get(scope)!.n;
+    if (!selected) return "abort";
+    if (selected !== batch.items.length) throw new IncompletePublication(scope);
+    return "verify";
   }
 
   clear(scope: string, version: string) {

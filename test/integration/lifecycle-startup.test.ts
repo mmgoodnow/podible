@@ -261,7 +261,7 @@ test("revision 5 upgrades atomically and stale eviction snapshots never override
   expect(store.item("first").evicted).toBe(false);
   expect(store.item("second").evicted).toBe(true);
   using worker = openDatabase(f.file);
-  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[13]]);
+  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[14]]);
   expect(worker.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 

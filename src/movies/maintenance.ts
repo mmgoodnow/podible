@@ -1,70 +1,19 @@
-import { reconcileWithdrawals } from "../media/transfer-controls";
-import { durableStep, type WorkerContext } from "../worker/context";
-import { movieRoots } from "./acquisition";
+import type { WorkerContext } from "../worker/context";
+import { reconcileVideoLibrary } from "../worker/video-maintenance";
 import { configuredMovieServices } from "./runtime";
-import { prepareVideoStorage, assertVideoStorage } from "../media/video-storage";
+import { movieRoots } from "./acquisition";
 import { publishMovieVersion, reconcileMovieView } from "./publication";
-import { recoverPublications } from "../media/publication";
 
 export async function reconcileMovies(ctx: WorkerContext): Promise<"done"> {
+  const repo = ctx.repo.movies;
+  if (!repo.hasTargets()) return "done";
   const settings = ctx.getSettings();
-  if (!ctx.repo.movies.hasTargets()) return "done";
-  const roots = movieRoots(
-    settings.movies.managedRoot,
-    settings.movies.plexViewPath,
-  );
-  const active = () => { ctx.assertOperationActive?.(); ctx.execution?.assertActive(); };
-  await durableStep(ctx, "movies:storage", () =>
-    prepareVideoStorage(ctx.repo, roots.contentRoot),
-  );
-  await assertVideoStorage(ctx.repo, roots.contentRoot);
-  const services =
-    ctx.movieServices ?? configuredMovieServices(settings, ctx.modelProvider, ctx.repo);
-  await reconcileWithdrawals(services.client, "Podible Movies", ctx.repo.movies, active);
-  const pending = await durableStep(ctx, "movies:pending", () =>
-    ctx.repo.movies.publications(),
-  );
-  await recoverPublications(pending, async publication => {
-    const target = ctx.repo.movies.target(publication.target_id)!;
-    const owners = ctx.repo.movies.acquisitions(target.id);
-    const activeOwner = owners.some(
-      (entry) =>
-        !entry.finished_at &&
-        entry.job_id &&
-        ["queued", "running"].includes(
-          ctx.repo.getJob(entry.job_id)?.status ?? "",
-        ),
-    );
-    if (activeOwner && target.active_version_id !== publication.version_id)
-      return;
-    await durableStep(
-      ctx,
-      `movies:recover-publication:${target.id}`,
-      async () => {
-        active();
-        if (
-          ctx.repo.movies.target(target.id)?.active_version_id ===
-          publication.version_id
-        ) {
-          await publishMovieVersion({
-            repo: ctx.repo.movies,
-            roots,
-            library: services.library,
-            targetId: target.id,
-            versionId: publication.version_id,
-            assertActive: active,
-          });
-        } else
-          ctx.repo.movies.abortPublication(target.id, publication.version_id);
-      },
-    );
-  }, () => durableStep(ctx, "movies:views", async () => {
-    active();
-    await assertVideoStorage(ctx.repo, roots.contentRoot);
-    await reconcileMovieView(ctx.repo.movies, roots, active);
-    active();
-    await services.library.scan();
-  }));
-  // Source discovery is event-driven via RSS; reconciliation only repairs existing views.
-  return "done";
+  const roots = movieRoots(settings.movies.managedRoot, settings.movies.plexViewPath);
+  const { client, library } = ctx.movieServices ?? configuredMovieServices(settings, ctx.modelProvider, ctx.repo);
+  return reconcileVideoLibrary(ctx, {
+    repo, roots, client, owner: "Podible Movies",
+    verify: input => publishMovieVersion({ repo, roots, library, ...input }),
+    reconcile: active => reconcileMovieView(repo, roots, active),
+    scan: () => library.scan(),
+  });
 }
