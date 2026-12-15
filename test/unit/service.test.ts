@@ -492,11 +492,17 @@ describe("snatch transport", () => {
           // A stale pre-conversion payload cannot revoke an explicit grant.
           f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.requiresDemand',json('true')) WHERE id=?",[child.id]);
         }
+        const owner = () => repo.operations.get(repo.getJobExecution(first.jobId!)!.run_id);
+        const before = owner();
         repo.catalog.withdrawRequest(book.id,reader.id);
-        expect(await tick()).toBe(true);
-        if (scenario === "multipart-manual") expect(await tick()).toBe(true);
-        if (scenario === "explicit") {
+        if (scenario !== "explicit") expect(await tick()).toBe(true);
+        if (scenario === "explicit" || scenario === "multipart-manual") {
+          expect(owner()).toEqual(before);
+          expect(repo.operations.signalTransfers("torrent:" + hash)).toBe(1);
+          expect(await tick()).toBe(true);
           expect(repo.getJobStatus(first.jobId!)).toBe("queued");
+        }
+        if (scenario === "explicit") {
           expect(client.controls).toEqual([]);
           return;
         }
@@ -549,8 +555,12 @@ describe("snatch transport", () => {
         expect(client.controls).toEqual([]);
         return;
       }
+      const owner = () => repo.operations.get(repo.getJobExecution(b.jobId!)!.run_id);
+      const before = owner();
       repo.catalog.withdrawRequest(book.id,reader.id);
-      for (let i=0;i<2;i++) expect(await tick()).toBe(true);
+      expect(await tick()).toBe(true);
+      if (explicit) expect(owner()).toEqual(before);
+      else expect(await tick()).toBe(true);
       expect(repo.getJobStatus(a.jobId!)).toBe("cancelled");
       expect(repo.getJobStatus(b.jobId!)).toBe(explicit ? "queued" : "cancelled");
       expect(client.controls).toEqual(explicit ? [] : ["quiesce"]);

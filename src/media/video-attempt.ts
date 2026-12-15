@@ -1,3 +1,7 @@
+import { z } from "zod";
+
+export const videoAcquisitionCommand = z.object({ acquisitionId: z.int().positive() });
+
 /** Catalog ids stay numeric at the video API boundary. An episode request
  * identifies the original requester, not everyone who can share a batch. */
 export type VideoAttempt<K extends "movie" | "tv"> = {

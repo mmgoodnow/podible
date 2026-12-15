@@ -1173,6 +1173,26 @@ test("a changed incumbent invalidates an upgrade across restart without publishi
   expect(f.published.size).toBe(1);
 });
 
+test("an unbound album job blocks withdrawal and grace scheduling until ownership is restored", async () => {
+  using f = fixture("fresh");
+  const { db, command, rpc, repo, operation, expectTracks } = f.app;
+  const { requestId, jobId } = await command("first");
+  const before = operation(jobId!);
+  const { acquisition_id } = db.query<{acquisition_id:string},[number]>(
+    "SELECT acquisition_id FROM jobs WHERE id=?").get(jobId!)!;
+  db.run("UPDATE jobs SET acquisition_id=NULL WHERE id=?", [jobId]);
+  expect((await rpc("first","withdraw",{requestId})).error).toBeDefined();
+  expectTracks(1,null);
+  expect(operation(jobId!)).toEqual(before);
+  expect(repo.listJobsByType("item_lifecycle")).toHaveLength(1);
+  db.run("UPDATE jobs SET acquisition_id=? WHERE id=?", [acquisition_id,jobId]);
+  const app = f.restart();
+  const retire = await app.command("first","withdraw",{requestId});
+  expect(app.operation(jobId!).status).toBe("cancelled");
+  expect(app.operation(retire.jobId!).due_ms).toBeGreaterThan(Date.now() + 29 * day * 1000);
+  app.expectTracks(0,null);
+});
+
 test("only the last withdrawal cancels a staged upgrade and neither unpublishes the disc", async () => {
   using f = fixture();
   const { command, db, repo, run, expectTracks } = f.app;

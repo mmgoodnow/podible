@@ -139,6 +139,17 @@ test("movie RPC shares work across claims and publishes an acquisition and upgra
   expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 }, 15_000);
 
+test("withdrawal cannot cancel a writer whose command names a different acquisition", async () => {
+  await using f = await setup();
+  const { id, job } = await f.request();
+  const before = f.claims();
+  f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.acquisitionId',999) WHERE id=?", [job!.id]);
+  expect(() => withdrawMediaRequest(f.repo,"movies",id)).toThrow("Invalid withdrawal writer");
+  expect(f.claims()).toEqual(before);
+  expect(f.repo.getJobStatus(job!.id)).toBe("queued");
+  expect(f.repo.listJobsByType("movie_reconcile")).toHaveLength(0);
+});
+
 test("last movie withdrawal commits demand, cancellation and reconciliation together", async () => {
   await using f = await setup();
   const { id: requestId, targetId, job } = await f.request();

@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { reservationAction, type Resume } from "@podible/engine/demand";
+import { reservationAction, type Resume, type WithdrawalPlan } from "@podible/engine/demand";
 import { AttemptStore } from "@podible/lifecycle/store";
 import { assertPositiveInt } from "./positive-id";
 import { dbSql, typedGet, typedRun } from "./typed";
@@ -7,6 +7,7 @@ import { operationId, operationJobs } from "./operation-jobs";
 import { z } from "zod";
 import { handoff, linkJob, pendingRegistration } from "./lifecycle/job-links";
 import { AcquisitionParts } from "./lifecycle/parts";
+import { applyWithdrawal, type WithdrawalService } from "./lifecycle/withdrawal";
 import { ChoiceRecovery } from "./lifecycle/recovery";
 import { bookReleaseRows, reviewProducer } from "./lifecycle/book-attempts";
 import { assertDiscovery, bookChoice, bookWriters, linkDiscovery, retryReservation } from "./lifecycle/discovery";
@@ -379,6 +380,11 @@ export class JobStore {
           throw new Error("Invalid reservation state");
       } else throw new Error("Reservation writer changed during admission");
     }
+  }
+
+  withdrawWork(plan: WithdrawalPlan, service: WithdrawalService) {
+    this.beforeWrite();
+    return applyWithdrawal(this.db,this,plan,service);
   }
 
   cancelAcquisition(jobId: number, decision?: string | null) {

@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { chooseRemoval, pastRequestGrace, underPressure, type RemovalOption } from "@podible/engine/retention";
-import { desiredAvailability, requesterCount, withdrawalPlan, registrationGraceEnd,
+import { desiredAvailability, requesterCount, withdrawalCommands, withdrawalPlan, registrationGraceEnd,
   type ItemDemand, type Reservation } from "@podible/engine/demand";
 
 const watched = { playCount: 1, lastViewedAt: "2020-01-01" };
@@ -21,6 +21,21 @@ test("withdrawal stops only request-owned jobs, keeping the publisher for partia
   expect(plan.cancel).toEqual(new Set(["last"]));
   expect(plan.reconcile).toEqual(new Set(["partial","complete"]));
   expect(plan.reviewAt).toBeNull();
+});
+
+test("withdrawal resumes every staged writer and refuses conflicting or unavailable owners", () => {
+  const staged: Reservation = {id:"a",authority:"request",wanted:true,stagedWrites:true,uncertain:false};
+  const plan = withdrawalPlan([], [staged,{...staged,id:"b",wanted:false}]);
+  const binding = (id: number) => ({control:"exclusive" as const,writer:{
+    id, state:id === 1 ? "live" as const : "failed" as const, outstanding:true,
+  }});
+  expect(withdrawalCommands(plan,id => binding(id === "a" ? 1 : 2))).toEqual({
+    resume:[{id:1,action:"wake"},{id:2,action:"retry"}], cancel:[], close:[], repair:false,reviewAt:null,
+  });
+  expect(() => withdrawalCommands(plan,() => binding(1))).toThrow("Conflicting withdrawal writers");
+  expect(() => withdrawalCommands(plan,() => ({
+    control:"exclusive", writer:{id:1,state:"archived",outstanding:false},
+  }))).toThrow("Cannot resume publication owner");
 });
 
 test("review the first eligible item, but protect each shared transfer through its last consumer", () => {

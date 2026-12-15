@@ -110,15 +110,25 @@ const registrationOwners = `SELECT j.id AS writer,a.id AS attempt,o.state_json
   WHERE j.type='acquire' AND a.status='open' AND a.id='discovery:' || j.id
     AND ${validExecutionLink(false)} AND o.state_json ->> '$.v'=1 AND o.state_json ->> '$.book'=j.book_id`;
 
-// The withdrawal plan has already applied reservationAction to the whole
-// attempt. Only the original operation can observe its per-format pins.
-export function withdrawnBookAdds(db: Database, bookId: number, cancel: ReadonlySet<string>) {
-  if (!db.inTransaction) throw new Error("Expected withdrawal transaction");
-  if (!cancel.size) return [];
+// Discovery owns unresolved adds. A handed-off transfer has its own
+// observer; never signal other jobs that happen to watch the same hash.
+export function bookWithdrawalOwners(db: Database, bookId: number, attempt: string) {
   const failed = db.query<{writer:number; state_json:string},[number,string]>(`${registrationOwners}
-    AND j.book_id=?1 AND a.id IN (SELECT value FROM json_each(?2)) AND o.status='failed'`)
-    .all(bookId,JSON.stringify([...cancel]));
-  return failed.filter(row => hasPendingBookAdd(row.state_json)).map(row => row.writer);
+    AND j.book_id=? AND a.id=? AND o.status='failed'`).all(bookId,attempt);
+  return {
+    observers: bookTransferObservers(db,bookId,attempt),
+    failedAdds: failed.filter(row => hasPendingBookAdd(row.state_json)).map(row => row.writer),
+  };
+}
+
+export function bookTransferObservers(db: Database, bookId: number, attempt?: string) {
+  return db.query<{id:number},[number,string|null]>(`
+    SELECT j.id FROM jobs j JOIN job_executions e ON e.job_id=j.id JOIN operations o ON o.id=e.run_id
+    JOIN book_offers b ON b.id=j.release_id AND b.book_id=j.book_id
+    JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id AND a.status='open' AND a.authority='request'
+    WHERE j.book_id=?1 AND (?2 IS NULL OR j.acquisition_id=?2) AND j.acquisition_id='book:' || b.id
+      AND j.type='download' AND o.stage='observe-transfer' AND o.status IN ('waiting','running')
+      AND ${validExecutionLink(false)}`).all(bookId,attempt ?? null).map(row => row.id);
 }
 
 // Withdrawal and the last failed daemon call can commit in either order.

@@ -25,7 +25,7 @@ No score substitutes for authorization or a successful restore.
 | Acceptance area | Weight | Estimate | What still needs to be true |
 |---|---:|---:|---|
 | One model | 20% | 75% | Fresh and converted databases have none of the 24 old relations. After a separately approved conversion, remove old writers, readers and layout switches from the application. |
-| One engine | 30% | 65% | Ordered submission and resumption, lost add replies, publisher waits, recovery of committed files, withdrawal decisions and client removal share behavior. Unify remaining child dispatch, withdrawal execution and retirement intent storage. Keep only format and service rules in the families. |
+| One engine | 30% | 65% | Ordered submission and resumption, lost add replies, publisher waits, recovery of committed files, withdrawal commands and client removal share behavior. Unify remaining child dispatch and retirement intent storage. Keep only format and service rules in the families. |
 | Ownership and safety | 15% | 80% | Require the same explicit file origins and holds everywhere, including repairs and reuse. An operation receipt must not substitute for ownership. |
 | Durable operations | 10% | 90% | Leases, waits, stalls and restart are shared. Prove the remaining publisher and cleanup effects end to end under interruption. |
 | Fourth family | 15% | 70% | The album uses the real RPC, dispatcher and verification gate. Eliminate the separate recovery and retirement paths before treating this as the recipe for a fourth family. |
@@ -41,7 +41,7 @@ replays the same situation across families. Delete the old decision paths.
 |---|---|---|
 | A choice needs multiple transfers | [Ordered submission, resumption and readiness](../packages/engine/parts.ts), [part ownership](../src/db/lifecycle/parts.ts), [settling lost replies](../src/worker/settle-add.ts) and [whether to try another choice](../packages/engine/acquisition.ts) are shared. [Books](../src/worker/book-operation.ts) still dispatch child jobs, while the [item worker](../src/worker/item-operation.ts) observes the group under one lease. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
 | A job restarts during publication | The [engine](../packages/engine/activation.ts) verifies accepted writes and repairs committed output. Shared installations use an [explicit producer](../src/db/lifecycle/book-outputs.ts) for imported book assets. Finding the right stage still differs for books, finished video acquisitions and item checkpoints. The durable publication should identify the responsible job and outstanding work without parsing a family decision. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
-| The last requester leaves, or returns | [One decision](../packages/engine/demand.ts) identifies jobs to stop and staged writes to reconcile. [Video](../src/media/request-lifecycle.ts) still schedules its own reconciliation, [books](../src/worker/book-operation.ts) wake a child job, and [item jobs](../src/db/lifecycle/item-jobs.ts) schedule a grace review. Move those commands to one owner. | A request can cover one format, a whole season or an exact performance. Withdrawal does not authorize file deletion. |
+| The last requester leaves, or returns | [The engine](../packages/engine/demand.ts) plans stops, observer wakes, publisher recovery and review. [One transaction](../src/db/lifecycle/withdrawal.ts) applies the commands. Replace the distinction between delegated and inline observation when the worker paths converge. Reconcile views promptly; evaluate retirement only after grace. | A request can cover one format, a whole season or an exact performance. Withdrawal does not authorize file deletion. |
 | Cleanup is interrupted | [Movies and TV share file removal and restoration](../packages/engine/eviction.ts). [Registration retirement](../packages/engine/retirement.ts) now orders pending work, gates removal and confirms absence. The maintenance and item adapters still discover candidates separately and record different intent shapes in the registration journal. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. Removing a torrent registration is not deleting files. |
 
 ### Implementation evidence
@@ -49,7 +49,7 @@ replays the same situation across families. Delete the old decision paths.
 | Owner | What it owns | Current evidence / remaining gate |
 |---|---|---|
 | [Lifecycle storage](../packages/lifecycle/schema.ts) | Work, item, demand, release, attempt, transfer, file, version, publication and the links between them | Fresh and [converted application databases](../src/db/lifecycle/application.ts) use all nine shared records. Catalog keys preserve numeric IDs. None of the 24 old relations remain as tables or views on these installations. **Startup does not convert production.** |
-| Engine | Shared selection loop and lifecycle decisions. A request is not ownership, and an eviction is not a withdrawal. | All three families use the same [request](../packages/lifecycle/demand.ts) and [acquisition](../packages/lifecycle/attempts.ts) writers on converted databases. The engine bounds discovery and recovery. Withdrawal uses the actual reservation, not a count of requests for the work. Execution and cleanup still have separate owners. |
+| Engine | Shared selection loop and lifecycle decisions. A request is not ownership, and an eviction is not a withdrawal. | All three families use the same [request](../packages/lifecycle/demand.ts) and [acquisition](../packages/lifecycle/attempts.ts) writers on converted databases. The engine bounds discovery and recovery. Withdrawal acts on the actual reservation, not a count of requests for the work. Cleanup inventories still have separate owners. |
 | [Operations](../packages/operations/store.ts) | Fair admission, leases, cancellation, progress, checkpoints, retry and recovery | Shared transitions run through the app's typed SQLite adapter. Cooperative inactivity abort keeps the lease until the handler settles. Stall count, current stalls and runnable queue age are exported. |
 | Transfer and storage | One registration per client identity, provenance, physical safety, publication and retirement | [Shared inventory](../packages/lifecycle/inventory.ts) records [version origins](../src/db/lifecycle/origins.ts) separately from seed obligations. The same seed records supply release-feed ordering and block unsafe retirement. Cross-seed jobs still have separate operation receipts; defective release handling still needs shared recovery. |
 | Discovery, policy and families | Catalog identity, release interpretation, coverage, quality, inspection and presentation | Adapters must expose typed capabilities. Derive routing from the static composition root. Keep provider clients independent of lifecycle decisions. |
@@ -1456,8 +1456,28 @@ entrypoints, eight interruption cases and eight isolated previous-worker
 restores. Independent review of the new scheduling and dispatch rules is
 pending; these runs did not access production.
 
-**Next behavior gate:** Eliminate the separate child dispatch policy and
-move withdrawal commands to one owner. Converge the two intent formats and
+**Withdrawal commands (local):** The engine distinguishes jobs that can
+stop immediately from observers that must check the client under their own
+lease. It wakes or retries every staged publisher, not just the first job
+that could satisfy a new request. The request transaction applies those
+commands, closes cancelled acquisitions, and schedules any view repair or
+grace review together. The item worker uses a dated review. Existing
+maintenance still checks book and video retirement periodically.
+
+[Book tests](../test/integration/shared-demand-books.test.ts) reproduced
+an unnecessary wake when a second reader remained and a wake of unrelated
+jobs on renewal. Both now address the actual transfer writer, not a torrent
+hash. A [movie test](../test/integration/shared-demand-movies.test.ts)
+reproduced cancellation with a mismatched command. The transaction now
+rejects that mismatch and an [album job](../test/integration/album-lifecycle.test.ts)
+missing its acquisition link. Manual downloads keep their prior deadlines.
+The pre-conversion layout still lacks those job bindings. Local acceptance:
+3,054 tests across 279 files, typecheck, web build, generated database types,
+runtime entrypoints, eight interruption cases and eight isolated restores.
+Independent review is pending; no production verification.
+
+**Next behavior gate:** Eliminate the separate child dispatch policy.
+Converge the two intent formats and
 candidate inventories without losing existing claims. Remove fallbacks
 for unmapped historical imports only after proving ownership.
 

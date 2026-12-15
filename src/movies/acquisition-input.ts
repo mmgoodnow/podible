@@ -1,7 +1,7 @@
 import { readMovieIntake } from "./acquisition-state";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { z } from "zod";
+import { videoAcquisitionCommand } from "../media/video-attempt";
 import type { JobRow } from "../app-types";
 import { durableStep, type WorkerContext } from "../worker/context";
 import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage";
@@ -11,9 +11,6 @@ import { assessConfirmedNukeReplacement } from "../media/release-health";
 import { reconcileMovieView } from "./publication";
 import { pendingProjection, recoverPublishedView } from "../worker/media-completion";
 
-export const movieAcquisitionPayloadSchema = z.object({
-  acquisitionId: z.number().int().positive(),
-});
 export function movieRoots(root: string, serverViewRoot: string) {
   if (!path.isAbsolute(root) || !path.isAbsolute(serverViewRoot))
     throw new Error("Movie roots must be absolute paths");
@@ -43,7 +40,7 @@ export async function prepareMovie(
   job: JobRow,
   services: MovieServices,
 ) {
-  const payload = movieAcquisitionPayloadSchema.parse(
+  const payload = videoAcquisitionCommand.parse(
     JSON.parse(job.payload_json ?? "{}"),
   );
   const repo = ctx.repo.movies;

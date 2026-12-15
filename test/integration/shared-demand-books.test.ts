@@ -140,6 +140,38 @@ test("books keep other readers' demand, stop after the last withdrawal and can b
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
+test("withdrawal wakes only the last reader's transfer writer, not other observers of the torrent", () => {
+  using db = new Database(":memory:");
+  const { repo, reader } = fixture(db);
+  const other = repo.identity.upsertUser({ provider: "local", providerUserId: "other", username: "other" });
+  const bookId = repo.catalog.createBook({ title: "Shared", author: "A. Writer", addedByUserId: reader.id }).id;
+  repo.catalog.recordRequest(bookId, other.id);
+  const infoHash = "b".repeat(40);
+  const release = repo.bookReleases.create({ bookId, provider: "fixture", title: "Shared", mediaType: "audio",
+    infoHash, url: "fixture", status: "downloading" });
+  const download = repo.createJob({ type: "download", bookId, releaseId: release.id, authorization: "request" });
+  const observer = repo.createJob({ type: "item_lifecycle" });
+  const park = (job: typeof download) => {
+    const id = repo.getJobExecution(job.id)!.run_id;
+    const claim = repo.operations.claim(job.type, { id, concurrency: 1, leaseMs: 30_000 })!;
+    repo.operations.advance(claim, () => ({ to: "waiting", stage: "observe-transfer",
+      deadline: Date.now() + 60_000, state: { source: "torrent:" + infoHash } }));
+    return () => repo.operations.get(id)!;
+  };
+  const owner = park(download), unrelated = park(observer);
+  const before = owner(), untouched = unrelated();
+  expect(repo.catalog.withdrawRequest(bookId, reader.id)).toBe(true);
+  expect(owner()).toEqual(before);
+  expect(repo.catalog.withdrawRequest(bookId, other.id)).toBe(true);
+  expect(owner().wake_seq).toBe(before.wake_seq + 1);
+  expect(owner().due_ms).toBeLessThanOrEqual(Date.now());
+  expect(unrelated()).toEqual(untouched);
+  expect(repo.getJobStatus(download.id)).toBe("queued");
+  repo.catalog.recordRequest(bookId,reader.id);
+  expect(owner().wake_seq).toBe(before.wake_seq + 2);
+  expect(unrelated()).toEqual(untouched);
+});
+
 test("a requested book keeps both format claims through download and ebook import", async () => {
   using db = new Database(":memory:");
   const { repo, reader } = fixture(db);

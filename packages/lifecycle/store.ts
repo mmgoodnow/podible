@@ -91,8 +91,6 @@ export class LifecycleStore {
     return this.transaction(at => {
       const plan = new DemandStore(this.db).withdraw(requestId,userId,at);
       if (!plan) throw new Error("No active request for this user");
-      const attempts = new AttemptStore(this.db);
-      for (const attempt of plan.cancel) attempts.finish(attempt,at,"cancelled");
       return plan;
     });
   }

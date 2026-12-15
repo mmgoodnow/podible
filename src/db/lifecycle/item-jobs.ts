@@ -7,8 +7,9 @@ import type { RetentionRepo } from "../../media/retention-repo";
 import { usesLifecycle } from "./installation";
 import { linkJob, reservationWriter, reservedJobs } from "./job-links";
 import type { FileRecord, ItemCommand, ItemScope, Selection, Work } from "../../media/item-family";
+import { itemCommand } from "../../media/item-family";
 
-type Jobs = Pick<JobStore,"transaction" | "createJob" | "cancelAcquisition" | "resumeWriters" | "acquisitionParts">;
+type Jobs = Pick<JobStore,"transaction" | "createJob" | "withdrawWork" | "resumeWriters" | "acquisitionParts">;
 type OrderedChoice = {id:string; writer:number};
 type Action = ItemCommand["action"];
 export const jobKey = (id: string) => "item-job:" + id;
@@ -119,16 +120,21 @@ export class ItemJobs {
   change(requestId: string, userId: number, action: "upgrade" | "reuse" | "withdraw") {
     return this.jobs.transaction(() => {
       const { workId,itemIds } = this.owned(requestId,userId);
-      const open = this.open(itemIds);
       if (action !== "withdraw") {
-        const { needed, joined } = this.admit(open.filter(row => row.reason === action),itemIds);
+        const { needed, joined } = this.admit(this.open(itemIds).filter(row => row.reason === action),itemIds);
         return { requestId,jobId: needed.length ? this.enqueue(workId,action,needed) : joined[0]! };
       }
       const plan = this.store.withdraw(requestId,userId);
-      this.admit(open.filter(row => plan.reconcile.has(row.attempt)),[]);
-      for (const [jobId,attempt] of new Map(open.map(row => [row.jobId,row.attempt])))
-        if (plan.cancel.has(attempt)) this.jobs.cancelAcquisition(jobId);
-      const jobId = plan.reviewAt === null ? null : this.enqueue(workId,"retire",[],plan.reviewAt);
+      const jobId = this.jobs.withdrawWork(plan,{
+        ownership: {
+          job: "item_lifecycle",
+          matches(id,payload,reason,key) {
+            const command = itemCommand.parse(payload);
+            return command.id === id && command.workId === workId && command.action === reason && key === jobKey(id);
+          },
+        },
+        review: at => this.enqueue(workId,"retire",[],at),
+      });
       return { requestId,jobId };
     });
   }

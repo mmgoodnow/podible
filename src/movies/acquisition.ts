@@ -11,7 +11,7 @@ import { search } from "./acquisition-search";
 import { transfer } from "./acquisition-transfer";
 import { importStages } from "./acquisition-import";
 
-export { movieRoots, movieAcquisitionPayloadSchema, movieConfigurationIdentity } from "./acquisition-input";
+export { movieRoots, movieConfigurationIdentity } from "./acquisition-input";
 
 export async function acquireMovie(
   ctx: WorkerContext,

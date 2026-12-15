@@ -1,6 +1,8 @@
 import { assertPositiveInt } from "../db/positive-id";
 import { requests } from "../db/lifecycle/demand";
-import { withdrawnBookAdds } from "../db/lifecycle/discovery";
+import { bookTransferObservers, bookWithdrawalOwners } from "../db/lifecycle/discovery";
+import { usesLifecycle } from "../db/lifecycle/installation";
+import type { JobStore } from "../db/job-store";
 import { keepRequestedItem } from "../media/test-requests";
 import { editionKeys } from "../db/lifecycle/book-editions";
 import { bookPathClaims } from "../db/lifecycle/files";
@@ -117,7 +119,7 @@ export class BookCatalog {
     private readonly activeWork: (bookId: number) => boolean,
     private readonly retireJobs: (bookId: number) => void,
     private readonly wakeTransfers: (hash: string) => void,
-    private readonly cancelAcquisition: (jobId: number) => void) {}
+    private readonly jobs: Pick<JobStore,"withdrawWork" | "resumeWriters">) {}
 
   createReleaseSearch(input: CreateReleaseSearchInput): ReleaseSearchRow {
     assertPositiveInt(input.bookId);
@@ -155,7 +157,9 @@ export class BookCatalog {
     immediateTransaction(this.db, this.beforeWrite, () => {
       keepRequestedItem(this.db, "book", bookId);
       this.writeRequest(bookId, userId, now);
-      this.wakeBookTransfers(bookId);
+      if (usesLifecycle(this.db))
+        this.jobs.resumeWriters(bookTransferObservers(this.db,bookId).map(id => ({id,action:"wake"})));
+      else this.wakeLegacyTransfers(bookId);
     });
   }
 
@@ -163,9 +167,7 @@ export class BookCatalog {
     requests(this.db).request({ family: "books", scopeId: bookId, userId, source: "direct", at: now });
   }
 
-  // The worker must observe both withdrawal and returning demand. Only
-  // the owner under its lease may decide whether to pause or resume.
-  private wakeBookTransfers(bookId: number) {
+  private wakeLegacyTransfers(bookId: number) {
     const transfers = this.bookReleases.forBook(bookId)
       .filter(row => row.status === "snatched" || row.status === "downloading")
       .map(row => row.info_hash);
@@ -180,10 +182,10 @@ export class BookCatalog {
       if (!request) return false;
       const plan = shared.withdraw("books", request.id, nowIso());
       if (!plan) return false;
-      if (plan !== true) {
-        for (const writer of withdrawnBookAdds(this.db, bookId, plan.cancel)) this.cancelAcquisition(writer);
-      }
-      this.wakeBookTransfers(bookId);
+      if (plan === true) this.wakeLegacyTransfers(bookId);
+      else this.jobs.withdrawWork(plan,{
+        ownership: { cooperative: attempt => bookWithdrawalOwners(this.db,bookId,attempt) },
+      });
       return true;
     });
   }

@@ -1,5 +1,6 @@
 import type { TvInspectionStore } from "./inspection";
 import { formatJobs } from "../media/formats";
+import { videoAcquisitionCommand } from "../media/video-attempt";
 import { createHash, randomUUID } from "node:crypto";
 import type { JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
@@ -88,7 +89,8 @@ export function assertTvRegistration(ctx: Pick<WorkerContext,"repo"|"getSettings
 
 export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvServices,
   inspections?: TvInspectionStore) {
-  const acquisition = ctx.repo.tv.acquisition(JSON.parse(job.payload_json ?? "{}").acquisitionId);
+  const { acquisitionId } = videoAcquisitionCommand.parse(JSON.parse(job.payload_json ?? "{}"));
+  const acquisition = ctx.repo.tv.acquisition(acquisitionId);
   if (!acquisition?.request_id || acquisition.job_id !== job.id) throw new Error("Unknown TV acquisition execution");
   const repo = ctx.repo.tv;
   const target = repo.target(acquisition.target_id)!;
