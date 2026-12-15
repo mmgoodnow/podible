@@ -1,8 +1,29 @@
 import { expect, test } from "bun:test";
+import { discover } from "@podible/engine/choices";
 import { acquire, importVersion, receiveDownload, registerRelease, ReconciledBlock, RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
 import { acquisitionRoot, formatJobs, libraryFormats, managedRoots, type LibraryFormat } from "../../src/media/formats";
 import { isMediaJob } from "../../src/worker/media-adapters";
 import { managedPaths } from "../../src/media/managed-storage";
+
+test("a choice can end an incomplete search, but a negative decision waits for missing providers", async () => {
+  const events: string[] = [];
+  const result = await discover({
+    async search(wave) {
+      events.push("search:" + wave);
+      return {offers: wave === 0 ? [] : [wave], deferred:["index"]};
+    },
+    async review(batch) {
+      events.push("review:" + batch.offers[0]);
+      return {result:batch.offers[0], picked:batch.offers[0] === 2, deferred:["alias"]};
+    },
+    async wait(missing, wave) {
+      if (wave >= 2) throw new Error("Should not wait for other providers after a pick");
+      events.push("wait:" + missing.join(","));
+    },
+  });
+  expect(result).toBe(2);
+  expect(events).toEqual(["search:0","wait:index","search:1","review:1","wait:index,alias","search:2","review:2"]);
+});
 
 test("registered formats keep their persisted folders and Transmission labels", () => {
   const expected = {

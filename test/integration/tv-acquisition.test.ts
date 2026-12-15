@@ -377,6 +377,32 @@ test.each(["queued","verifying"])("shared TV batch publishes only wanted episode
   } finally { await s.close(); }
 },publicationTestTimeoutMs);
 
+test("a shared TV search retries after cooldown without reviewing or replaying an empty partial response", async () => {
+  const s = await setup(["tvdb:201","tvdb:202"]);
+  try {
+    convertApplication(s.db);
+    const [pack] = queueTvSeasons(s.repo,s.request.requestId);
+    const run = s.repo.getJobExecution(pack!.acquisition.job_id!)!.run_id;
+    s.fixture.addPack("recovered", ["tvdb:201","tvdb:202"]);
+    const search = s.fixture.services.search;
+    let searches = 0;
+    s.fixture.services.search = async (...args) => ++searches === 1 ? {
+      offers:[], warnings:["Unavailable"],
+      deferred:[{provider:"fixture", retryAt:new Date(Date.now() + 1000).toISOString()}],
+    } : search(...args);
+    await operationDispatcher(s.context)();
+    expect(s.repo.operations.get(run)).toMatchObject({stage:"wait-provider", failures:0});
+    const reviewsBeforeRecovery = s.fixture.selections.length;
+    s.reopen();
+    s.db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run]);
+    await operationDispatcher(s.context)();
+    expect(searches).toBe(2);
+    expect(reviewsBeforeRecovery).toBe(0);
+    expect(s.fixture.selections).toHaveLength(1);
+    expect(s.fixture.sourceAdds).toBe(1);
+  } finally { await s.close(); }
+});
+
 test("a late viewer does not join a narrowed search for other episodes", async () => {
   const s = await setup(["tvdb:201","tvdb:202","tvdb:203"]);
   try {

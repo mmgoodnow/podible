@@ -500,6 +500,9 @@ test("partial provider deferrals survive replay and do not consume acquisition a
   const s = await setup();
   try {
     s.fixture.addOffer("deferred-provider", 1280);
+    const select = s.fixture.services.decider.select;
+    let reviews = 0;
+    s.fixture.services.decider.select = input => { reviews++; return select(input); };
     const search = s.fixture.services.search;
     let calls = 0;
     s.fixture.services.search = async (...args) => {
@@ -557,7 +560,8 @@ test("partial provider deferrals survive replay and do not consume acquisition a
       s.repo.movies.target(s.request.targetId)?.active_version_id,
     ).not.toBeNull();
     expect(checkpoints.has("movie:attempt:0:search:request:0")).toBe(true);
-    expect(checkpoints.has("movie:attempt:0:select")).toBe(true);
+    expect(reviews).toBe(1);
+    expect(checkpoints.has("movie:attempt:0:indexer-wave:5:select")).toBe(true);
     expect(
       checkpoints.has("movie:attempt:0:indexer-wave:5:search:request:0"),
     ).toBe(true);

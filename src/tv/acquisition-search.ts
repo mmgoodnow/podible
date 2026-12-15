@@ -1,5 +1,5 @@
 import { type Alternatives } from "@podible/engine/acquisition";
-import { searchPositions } from "@podible/engine/choices";
+import { discover, searchPositions } from "@podible/engine/choices";
 import { z } from "zod";
 import { matchesTorrent, DOWNLOAD_STALL_MS } from "../media/download-lifecycle";
 import { waitForTorrentCompletion } from "../worker/media-completion";
@@ -118,38 +118,39 @@ export function search(run: TvRun) {
     if (saved) return {kind:"new" as const,plan,offer:saved.offer,reason:saved.review.reason};
     const searchEpisodes = probe ? [probe] : episodes;
     emit(`${attempt}:searching`, "searching", `Searching releases for ${entry.title}`);
-    let search = await providerStep(ctx, `${prefix}:search`, () => promotion || (attempt === 0 && intake.feedOffers?.length)
-      ? Promise.resolve({ offers: refreshFeedOffers(ctx.repo, "tv", intake.feedOffers!), warnings: [] })
-      : sharedSearch(`${attempt}:initial`, attempt > 0, searchEpisodes));
-    let selection: Awaited<ReturnType<TvDecider["select"]>>;
-    for (let wave = 0; ; wave++) {
-      selection = await durableStep(ctx, `${prefix}:select:${wave}`, async () => {
-        const offers = search.offers.filter(offer => !history.find(offer.key,offer.infoHash) && !ctx.repo.releaseHealth.isOfferBlocked(offer));
-        const result: Awaited<ReturnType<TvDecider["select"]>> = promotion
-          ? { offer: offers.find(offer => !excluded.has(offer.key) && (offer.sizeBytes ?? 0) <= (settings.tv.maximumReleaseBytes ?? Infinity)) ?? null,
-            reason: "Checking season pack from the release inbox" }
-          : await services.decider(entry).select({ entry, episodes, policy, excludedOfferKeys: [...excluded],
-            excludedHashes: [...excludedHashes],
-            maximumReleaseBytes: settings.tv.maximumReleaseBytes ?? undefined, offers,
-            allowDecisions: attempt === 0 && wave === 0 && !intake.feedOffers?.length && !search.deferred?.length && !search.warnings.length });
-        if (result.offer && excluded.has(result.offer.key)) throw new Error("TV selector repeated a retained failed release");
-        ctx.repo.transaction(() => {
-          active();
-          if (result.offer) {
-            const copies = promotion ? [] : (result.matchingOffers ?? []).filter(copy =>
-              !excluded.has(copy.key) && !history.find(copy.key,copy.infoHash) && !ctx.repo.releaseHealth.isOfferBlocked(copy) &&
-              (copy.sizeBytes === null || copy.sizeBytes <= (settings.tv.maximumReleaseBytes ?? Infinity)));
-            choices.save(attempt,result.offer,result,copies);
-          }
-          repo.decision(acquisition.id, { ...intake, selection: { title: result.offer?.title ?? null, provider: result.offer?.provider ?? null, reason: result.reason }, attempt });
+    const selection = await discover({
+      search: wave => wave
+        ? providerStep(ctx, `${prefix}:search-wave:${wave-1}`, () => sharedSearch(`${attempt}:retry:${wave-1}`, attempt > 0, searchEpisodes))
+        : providerStep(ctx, `${prefix}:search`, () => promotion || (attempt === 0 && intake.feedOffers?.length)
+          ? Promise.resolve({ offers: refreshFeedOffers(ctx.repo, "tv", intake.feedOffers!), warnings: [] })
+          : sharedSearch(`${attempt}:initial`, attempt > 0, searchEpisodes)),
+      async review(search, wave) {
+        const selection = await durableStep(ctx, `${prefix}:select:${wave}`, async () => {
+          const offers = search.offers.filter(offer => !history.find(offer.key,offer.infoHash) && !ctx.repo.releaseHealth.isOfferBlocked(offer));
+          const result: Awaited<ReturnType<TvDecider["select"]>> = promotion
+            ? { offer: offers.find(offer => !excluded.has(offer.key) && (offer.sizeBytes ?? 0) <= (settings.tv.maximumReleaseBytes ?? Infinity)) ?? null,
+              reason: "Checking season pack from the release inbox" }
+            : await services.decider(entry).select({ entry, episodes, policy, excludedOfferKeys: [...excluded],
+              excludedHashes: [...excludedHashes],
+              maximumReleaseBytes: settings.tv.maximumReleaseBytes ?? undefined, offers,
+              allowDecisions: attempt === 0 && wave === 0 && !intake.feedOffers?.length && !search.deferred?.length && !search.warnings.length });
+          if (result.offer && excluded.has(result.offer.key)) throw new Error("TV selector repeated a retained failed release");
+          ctx.repo.transaction(() => {
+            active();
+            if (result.offer) {
+              const copies = promotion ? [] : (result.matchingOffers ?? []).filter(copy =>
+                !excluded.has(copy.key) && !history.find(copy.key,copy.infoHash) && !ctx.repo.releaseHealth.isOfferBlocked(copy) &&
+                (copy.sizeBytes === null || copy.sizeBytes <= (settings.tv.maximumReleaseBytes ?? Infinity)));
+              choices.save(attempt,result.offer,result,copies);
+            }
+            repo.decision(acquisition.id, { ...intake, selection: { title: result.offer?.title ?? null, provider: result.offer?.provider ?? null, reason: result.reason }, attempt });
+          });
+          return result;
         });
-        return result;
-      });
-      const deferred = [...search.deferred ?? [], ...selection.deferred ?? []];
-      if (selection.offer || !deferred.length) break;
-      await waitForIndexers(ctx, `${prefix}:indexer-wait:${wave}`, deferred, wave);
-      search = await providerStep(ctx, `${prefix}:search-wave:${wave}`, () => sharedSearch(`${attempt}:retry:${wave}`, attempt > 0, searchEpisodes));
-    }
+        return {result:selection, picked:!!selection.offer, deferred:selection.deferred};
+      },
+      wait: (deferred, wave) => waitForIndexers(ctx, `${prefix}:indexer-wait:${wave}`, deferred, wave),
+    });
     if (!selection.offer) {
       if (promotion) return stopPromotion("No complete non-regressing TV season pack found in this feed batch");
       const followSource = (source: TvSource, skipFileIndexes: number[] = []) => {

@@ -166,10 +166,11 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
     const key=intake.searchGroup && !scoped ? `tv-search:${intake.searchGroup}:${wave}` : null;
     const fingerprint=createHash("sha256").update(JSON.stringify([ctx.getSettings(),entry.key,entry.title])).digest("hex");
     const saved=key ? ctx.repo.getJsonState<{fingerprint:string;capturedAt:number;value:Awaited<ReturnType<TvServices["search"]>>}>(key) : null;
-    if(saved?.fingerprint===fingerprint && Date.now()-saved.capturedAt>=0 && Date.now()-saved.capturedAt<30*60_000) return saved.value;
+    if(saved?.fingerprint===fingerprint && !saved.value.deferred?.length &&
+        Date.now()-saved.capturedAt>=0 && Date.now()-saved.capturedAt<30*60_000) return saved.value;
     const value=await services.search(entry, undefined, key ? undefined : queryEpisodes);
     active();
-    if(key) ctx.repo.setJsonState(key,{fingerprint,capturedAt:Date.now(),value});
+    if(key && !value.deferred?.length) ctx.repo.setJsonState(key,{fingerprint,capturedAt:Date.now(),value});
     return value;
   };
   active();

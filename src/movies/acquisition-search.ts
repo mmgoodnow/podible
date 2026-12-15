@@ -1,4 +1,5 @@
 import { acceptCandidate } from "@podible/engine/rules";
+import { discover } from "@podible/engine/choices";
 import { durableStep } from "../worker/context";
 import { evaluateVideoQuality, videoFactsSchema } from "@podible/video/quality";
 import { z } from "zod";
@@ -45,108 +46,111 @@ export function search(run: MovieRun) {
       if (saved) return {
         offer:saved.offer,selection:{...saved.review,offerKey:saved.offer.key},selectedInfoHash:saved.offer.infoHash,
       };
-      for (let wave = 0; ; wave++) {
-        const phase = wave ? `${prefix}:indexer-wave:${wave}` : prefix;
-        const search = await providerStep<ReleaseSearch>(
+      const phaseFor = (wave: number) => wave ? `${prefix}:indexer-wave:${wave}` : prefix;
+      return discover({
+        search: wave => providerStep<ReleaseSearch>(
           ctx,
-          `${phase}:search`,
+          `${phaseFor(wave)}:search`,
           async () =>
             useFeed && manual?.feedOffers
               ? { offers: manual.feedOffers, warnings: [] }
               : attempt === 0 && manual?.manualOffer
                 ? { offers: [manual.manualOffer], warnings: [] }
                 : services.search(movie),
-        );
-        const candidates = search.offers
-          .map((offer) => refreshFeedOffer(ctx.repo, "movie", offer))
-          .filter(
-            (offer) =>
-              !excluded.find(offer.key,offer.infoHash) &&
-              !ctx.repo.releaseHealth.isOfferBlocked(offer) &&
-              !alreadyTried(offer.key),
+        ),
+        async review(search, wave) {
+          const phase = phaseFor(wave);
+          const candidates = search.offers
+            .map((offer) => refreshFeedOffer(ctx.repo, "movie", offer))
+            .filter(
+              (offer) =>
+                !excluded.find(offer.key,offer.infoHash) &&
+                !ctx.repo.releaseHealth.isOfferBlocked(offer) &&
+                !alreadyTried(offer.key),
+            )
+            .filter(
+              (offer) =>
+                offer.sizeBytes === null ||
+                offer.sizeBytes <= (settings.movies.maximumReleaseBytes ?? Infinity),
+            );
+          if (
+            attempt === 0 &&
+            manual?.manualOffer &&
+            !excluded.find(manual.manualOffer.key,manual.manualOffer.infoHash) &&
+            !ctx.repo.releaseHealth.isOfferBlocked(manual.manualOffer) &&
+            !candidates.some((offer) => offer.key === manual.manualOffer!.key)
           )
-          .filter(
-            (offer) =>
-              offer.sizeBytes === null ||
-              offer.sizeBytes <= (settings.movies.maximumReleaseBytes ?? Infinity),
+            candidates.push(manual.manualOffer);
+          emit(
+            `${attempt}:select`,
+            "selecting",
+            "Checking movie identity, cut and quality",
           );
-        if (
-          attempt === 0 &&
-          manual?.manualOffer &&
-          !excluded.find(manual.manualOffer.key,manual.manualOffer.infoHash) &&
-          !ctx.repo.releaseHealth.isOfferBlocked(manual.manualOffer) &&
-          !candidates.some((offer) => offer.key === manual.manualOffer!.key)
-        )
-          candidates.push(manual.manualOffer);
-        emit(
-          `${attempt}:select`,
-          "selecting",
-          "Checking movie identity, cut and quality",
-        );
-        const repairVersion = replacingNukedCurrent()
-          ? (initial.currentVersionId ?? target.active_version_id) : null;
-        const selection = await durableStep(
-          ctx,
-          `${phase}:select${repairVersion === null ? "" : `:nuke:${repairVersion}`}`,
-          async () => {
-            const selected = await services.decider.select({
-              movie,
-              policy,
-              offers: candidates.map((offer) =>
-                refreshFeedOffer(ctx.repo, "movie", offer),
-              ),
-              // Equal quality may repair a trusted nuke; local gates still prohibit downgrades.
-              current: repairVersion === null ? current : null,
-              allowDecisions: attempt === 0 && wave === 0 && repairVersion === null && !useFeed && !manual?.manualOffer &&
-                candidates.length === search.offers.length && !search.deferred?.length && !search.warnings.length,
-            });
-            if (
-              manual?.manualOffer &&
-              attempt === 0 &&
-              selected.offerKey !== manual.manualOffer.key
-            )
-              throw new Error(
-                "The selected manual release did not pass semantic review",
-              );
-            if (
-              selected.offerKey &&
-              !candidates.some((offer) => offer.key === selected.offerKey)
-            )
-              throw new Error("Selection references an unknown release");
-            ctx.repo.transaction(() => {
-              active();
-              if (selected.offerKey) {
-                const selectedOffer = candidates.find(offer => offer.key === selected.offerKey)!;
-                const copies = (selected.matchingOffers ?? []).map(copy => {
-                  const known = candidates.find(offer => offer.key === copy.key);
-                  if (!known) throw new Error("Selection copy references an unknown release");
-                  return known;
-                });
-                choices.save(attempt,selectedOffer,selected,copies);
-              }
-              repo.decision(acquisition.id, { ...manual,selection:selected,attempt });
-            });
-            return selected;
-          },
-        );
-        // A report arriving during selection invalidates the old "no upgrade" decision.
-        if (!selection.offerKey && repairVersion === null && replacingNukedCurrent())
-          continue;
-        const offer = candidates.find(
-          (entry) => entry.key === selection.offerKey,
-        );
-        if (!offer && search.deferred?.length) {
+          const repairVersion = replacingNukedCurrent()
+            ? (initial.currentVersionId ?? target.active_version_id) : null;
+          const selection = await durableStep(
+            ctx,
+            `${phase}:select${repairVersion === null ? "" : `:nuke:${repairVersion}`}`,
+            async () => {
+              const selected = await services.decider.select({
+                movie,
+                policy,
+                offers: candidates.map((offer) =>
+                  refreshFeedOffer(ctx.repo, "movie", offer),
+                ),
+                // Equal quality may repair a trusted nuke; local gates still prohibit downgrades.
+                current: repairVersion === null ? current : null,
+                allowDecisions: attempt === 0 && wave === 0 && repairVersion === null && !useFeed && !manual?.manualOffer &&
+                  candidates.length === search.offers.length && !search.deferred?.length && !search.warnings.length,
+              });
+              if (
+                manual?.manualOffer &&
+                attempt === 0 &&
+                selected.offerKey !== manual.manualOffer.key
+              )
+                throw new Error(
+                  "The selected manual release did not pass semantic review",
+                );
+              if (
+                selected.offerKey &&
+                !candidates.some((offer) => offer.key === selected.offerKey)
+              )
+                throw new Error("Selection references an unknown release");
+              ctx.repo.transaction(() => {
+                active();
+                if (selected.offerKey) {
+                  const selectedOffer = candidates.find(offer => offer.key === selected.offerKey)!;
+                  const copies = (selected.matchingOffers ?? []).map(copy => {
+                    const known = candidates.find(offer => offer.key === copy.key);
+                    if (!known) throw new Error("Selection copy references an unknown release");
+                    return known;
+                  });
+                  choices.save(attempt,selectedOffer,selected,copies);
+                }
+                repo.decision(acquisition.id, { ...manual,selection:selected,attempt });
+              });
+              return selected;
+            },
+          );
+          // A report arriving during selection invalidates the old "no upgrade" decision.
+          const invalidated = !selection.offerKey && repairVersion === null && replacingNukedCurrent();
+          const offer = candidates.find(
+            (entry) => entry.key === selection.offerKey,
+          );
+          return { picked:!!offer, invalidated, result:{
+            offer, selection, selectedInfoHash:search.offers.find(entry => entry.key === selection.offerKey)?.infoHash ?? offer?.infoHash ?? null,
+          } };
+        },
+        async wait(deferred, wave) {
           active();
           emit(
             `${attempt}:waiting-indexers:${wave}`,
             "searching",
-            `Waiting for deferred indexers: ${search.deferred.map((source) => source.provider).join(", ")}`,
+            `Waiting for deferred indexers: ${deferred.map((source) => source.provider).join(", ")}`,
           );
-          await waitForIndexers(ctx, `${phase}:wait-indexers`, search.deferred, wave);
-          continue;
-        }
-        return { offer, selection, selectedInfoHash: search.offers.find((entry) => entry.key === selection.offerKey)?.infoHash ?? offer?.infoHash ?? null };
-      }
+          await waitForIndexers(ctx, `${phaseFor(wave)}:wait-indexers`, deferred, wave);
+        },
+      });
     })();
     if (selection.offerKey && ctx.repo.releaseHealth.isOfferBlocked({ key: selection.offerKey, infoHash: selectedInfoHash })) {
       emit(`${attempt}:nuked-selection`, "replacing", "Confirmed defective release excluded; looking for another source");

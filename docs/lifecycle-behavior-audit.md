@@ -9,6 +9,7 @@ An old test of a job count is not evidence that the user needs that many jobs.
 
 | Same situation | Previously | Common behavior |
 | --- | --- | --- |
+| No results yet and an indexer is unavailable | Books waited, video could review nothing, and TV could cache the outage | [Wait for missing results](../packages/engine/choices.ts) without spending a review on an empty batch. Accept a good result without waiting for every indexer. |
 | No completion events, 90 seconds left, 5 second poll setting | Ebook checked every second, audiobook every two, video every five | [Use remaining bytes and speed](../src/worker/media-completion.ts) for all: two seconds. Event-driven waits are unaffected. |
 | Download finished | Books scheduled a separate import, video continued | [Checkpoint inspection](../src/worker/downloads.ts) and continue. If the worker dies, resume without another transfer. Keep the requested edition and part order. |
 | A confirmed bad release | Individual handlers chose whether to search again | [One replacement rule](../packages/engine/acquisition.ts). A fixed selection cannot silently become a different release. A storage outage is not a rejection. |

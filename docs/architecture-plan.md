@@ -363,6 +363,13 @@ gap after a book client accepts an add but before the release is bound:
 reconcile that intent before a health or admission change permits another
 choice. Ordinary search URLs can expire; refresh by exact identity only.
 
+**Discovery (local):** books, movies and TV use the [same search loop](../packages/engine/choices.ts).
+A partial result can win. A miss waits for deferred sources, including
+additional searches during review. Don't review an empty incomplete batch
+or share it as a completed TV search. The movie outage fixture went from
+six selector calls to one; the TV dispatcher made a fresh search when it
+woke instead of reusing the cooldown for up to 30 minutes.
+
 This is not yet a common ranked queue: real video searches still regenerate
 alternatives and book download recovery can start another acquisition.
 The old layout has no shared decision history. Keep the explicit conversion

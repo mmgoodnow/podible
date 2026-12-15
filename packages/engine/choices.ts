@@ -2,6 +2,30 @@ import type { RejectedRelease } from "./acquisition";
 
 export const searchPositions = [0,1,2] as const;
 
+// A provider cooldown is not a failed acquisition attempt. A usable choice
+// can end a partial search, but a negative decision needs the missing sources.
+export async function discover<Batch extends { offers: readonly unknown[] }, Failure, Result>(input: {
+  search(wave: number): Promise<Batch & { deferred?: Failure[] }>;
+  review(batch: Batch, wave: number): Promise<{
+    result: Result; picked: boolean; deferred?: Failure[]; invalidated?: boolean;
+  }>;
+  wait(failures: Failure[], wave: number, batch: Batch): Promise<void>;
+}) {
+  for (let wave = 0; ; wave++) {
+    const batch = await input.search(wave);
+    const missing = batch.deferred ?? [];
+    if (!batch.offers.length && missing.length) {
+      await input.wait(missing, wave, batch);
+      continue;
+    }
+    const review = await input.review(batch, wave);
+    if (review.invalidated) continue;
+    const deferred = missing.concat(review.deferred ?? []);
+    if (review.picked || !deferred.length) return review.result;
+    await input.wait(deferred, wave, batch);
+  }
+}
+
 export type Choice = { key: string; position: number; baseline: string; cursor: string };
 type Records = {
   select(choice: Choice): void;
