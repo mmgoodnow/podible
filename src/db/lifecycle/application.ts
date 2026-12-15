@@ -11,7 +11,8 @@ import { migrateFiles } from "./files";
 import { migrateTransfers } from "./transfers";
 import { importTransferFiles } from "./file-proofs";
 import { migrateBindings } from "./bindings";
-import { migrateBookAttempts } from "./book-attempts";
+import { bookReleaseRows, migrateBookAttempts } from "./book-attempts";
+import { dbSql } from "../typed";
 import { migrateVideoAttemptKeys } from "./job-links";
 import { markInstalled } from "./installation";
 import { videoHistory } from "./video-attempts";
@@ -83,7 +84,12 @@ export function convertApplication(db: Database) {
     migrateBindings(db);
     markInstalled(db);
     const history = requestReads(db);
+    const offers = dbSql.selectFrom(bookReleaseRows(db)).selectAll().compile();
+    if (offers.parameters.length) throw new Error("Conversion requires a complete book release inventory");
     const replacements = new Map<string,string>([
+      ["releases",`(${offers.sql})`],
+      ["managed_content_files",`(SELECT k.id,f.path AS relative_path,f.size_bytes,k.probe_json,k.created_at
+        FROM managed_content_file_keys k JOIN lifecycle_files f ON f.id=k.inventory_id)`],
       ["asset_files",`(SELECT k.id,k.asset_id,f.path,k.source_path,f.size_bytes AS size,k.start,k.end,
         k.duration_ms,k.title,k.updated_at,k.identity_path FROM asset_file_keys k JOIN lifecycle_files f ON f.id=k.inventory_id)`],
       ["movie_version_files",`(SELECT DISTINCT version_id,file_id,sequence FROM ${videoMembers(db,"movie")})`],

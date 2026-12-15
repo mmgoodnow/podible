@@ -1,4 +1,5 @@
 import { pendingPublications } from "./db/lifecycle/publications";
+import { bookOfferKeys } from "./db/lifecycle/book-attempts";
 import { publishedBooks } from "./db/lifecycle/book-editions";
 import { videoTransfers } from "./db/lifecycle/transfer-links";
 import { requestReads } from "./db/lifecycle/request-reads";
@@ -45,7 +46,7 @@ export class ActivityReads {
       EXISTS(SELECT 1 FROM published WHERE book_id=b.id AND kind='ebook') AS ebook_ready
       FROM json_each(?) ids JOIN jobs j ON j.id=ids.value
       LEFT JOIN job_executions e ON e.job_id=j.id LEFT JOIN operations o ON o.id=e.run_id
-      LEFT JOIN books b ON b.id=j.book_id LEFT JOIN releases r ON r.id=j.release_id`).all(JSON.stringify(jobIds));
+      LEFT JOIN books b ON b.id=j.book_id LEFT JOIN ${bookOfferKeys(this.db)} r ON r.id=j.release_id`).all(JSON.stringify(jobIds));
     return new Map(rows.map(row => [row.job_id, row]));
   }
 

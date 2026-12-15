@@ -79,9 +79,9 @@ try {
   await rm(prior,{recursive:true,force:true});
 }
 
-// Last workers with video and book file views, respectively. All three
+// Last workers with video, book file, and release/inventory views. All three
 // families deliberately share numeric IDs at the upgrade boundary.
-async function checkMixedLibrary(baseline: 20 | 21, commit: string) {
+async function checkMixedLibrary(baseline: 20 | 21 | 22, commit: string) {
   await using scratch = await mkdtempDisposable(path.join(os.tmpdir(), "podible-versions-"));
   const video = scratch.path;
   await $`git archive ${commit} src packages test/fixtures package.json bun.lock tsconfig.json | tar -x -C ${video}`;
@@ -120,7 +120,10 @@ async function checkMixedLibrary(baseline: 20 | 21, commit: string) {
         [{ ...file("pack"),episodeIds:tv.episodeIds }]));
     }
     assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[${baseline}]]);
-    assert.deepEqual(db.query("SELECT path,identity_path,size FROM asset_files").values(),[["book.mp3","original.mp3",12]]);
+    const file = repo.assets.getAssetFiles(1)[0];
+    assert.deepEqual([file.path,file.identity_path,file.size],["book.mp3","original.mp3",12]);
+    assert.deepEqual(db.query("SELECT relative_path,size_bytes FROM managed_content_files ORDER BY id").values(),[["film.mkv",100],["pack.mkv",100]]);
+    assert.deepEqual(db.query("SELECT provider,status FROM releases").values(),[["test","imported"]]);
     assert.equal(repo.bookReleases.get(1).status,"imported");
     for (const family of ["movie","tv"]) {
       if (${baseline} === 20) assert.deepEqual(db.query("SELECT id,acquisition_id FROM " + family + "_versions").values(),[[1,1]]);
@@ -136,7 +139,7 @@ async function checkMixedLibrary(baseline: 20 | 21, commit: string) {
   {
     using db = openDatabase(candidate);
     const repo = new BooksRepo(db);
-    assert.deepEqual(db.query("SELECT name FROM sqlite_schema WHERE name IN ('movie_versions','tv_versions','asset_files')").all(),[]);
+    assert.deepEqual(db.query("SELECT name FROM sqlite_schema WHERE name IN ('movie_versions','tv_versions','asset_files','releases','managed_content_files')").all(),[]);
     assert.equal(repo.bookReleases.get(1)?.status,"imported");
     const file = repo.assets.getAssetFiles(1)[0]!;
     assert.deepEqual([file.path,file.identity_path,file.size],["book.mp3","original.mp3",12]);
@@ -163,3 +166,4 @@ async function checkMixedLibrary(baseline: 20 | 21, commit: string) {
 
 await checkMixedLibrary(20,"4647daf99baefb9a0bb267c5450d498977df5ae9");
 await checkMixedLibrary(21,"e776cb1a3e8db982681d6f9f5eb677f46017024a");
+await checkMixedLibrary(22,"d9939eb1228b4ad8c62a29a6650c40247f963c3f");

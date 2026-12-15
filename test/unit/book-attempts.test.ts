@@ -43,7 +43,7 @@ test("converted releases project shared progress and preserve the offer key", ()
   });
   expect(db.query(`SELECT "table" FROM pragma_foreign_key_list('assets') WHERE "from"='source_release_id'`).get())
     .toEqual({ table: "book_offers" });
-  expect(() => db.exec("UPDATE releases SET error=NULL")).toThrow();
+  expect(db.query("SELECT name FROM sqlite_schema WHERE name='releases'").get()).toBeNull();
   expect(releases.setStatus(first.id, "downloaded").error).toBeNull();
   expect(releases.downloadedWithoutAssets()).toEqual([{ id: first.id }]);
   expect(db.query("SELECT status,finished_at FROM lifecycle_acquisitions").get())

@@ -1,4 +1,5 @@
 import { retentionInventory } from "./db/retention-inventory";
+import { usesLifecycle } from "./db/lifecycle/installation";
 import { BookCatalog } from "./library/book-catalog";
 import { BookAssets } from "./library/book-assets";
 import { IdentityStore } from "./db/identity-store";
@@ -196,14 +197,11 @@ export class BooksRepo extends JobStore {
   getHealthSummary(): { jobs: Record<string, number>; releases: Record<string, number>; queueSize: number } {
     const jobs: Record<string, number> = {};
     for (const job of this.jobRows()) jobs[job.status] = (jobs[job.status] ?? 0) + 1;
-    const releases = Object.fromEntries(
-      (
-        this.db.query("SELECT status,COUNT(*) AS c FROM releases GROUP BY status").all() as Array<{
-          status: string;
-          c: number;
-        }>
-      ).map((row) => [row.status, row.c])
-    );
+    const counts = this.db.query<{ status: string; c: number }, []>(usesLifecycle(this.db)
+      ? `SELECT a.phase AS status,COUNT(*) AS c FROM book_offers o
+         JOIN lifecycle_acquisitions a ON a.id='book:' || o.id GROUP BY a.phase`
+      : "SELECT status,COUNT(*) AS c FROM releases GROUP BY status").all();
+    const releases = Object.fromEntries(counts.map(row => [row.status, row.c]));
     return { jobs, releases, queueSize: jobs.queued ?? 0 };
   }
 

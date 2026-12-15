@@ -1,4 +1,4 @@
-import { videoMembers } from "../db/lifecycle/video-members";
+import { videoFileMembers, videoMembers } from "../db/lifecycle/video-members";
 import { pendingPublications } from "../db/lifecycle/publications";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { videoVersionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
@@ -49,8 +49,8 @@ function queryRecoveryInventory(db: Database, input: RecoveryReadInput) {
     FROM ${keys} v JOIN ${versionHistory} h ON v.id=h.version_id ${scope} ORDER BY v.id LIMIT ${historyLimit}`, id);
   const links = all(`SELECT DISTINCT f.version_id,f.file_id,f.sequence${movie ? '' : ',f.entry_id'}
     FROM ${members} f ${memberScope} ORDER BY f.version_id,f.sequence LIMIT ${fileLimit}`, id);
-  const files = all(`SELECT DISTINCT c.* FROM managed_content_files c JOIN ${members} f ON f.file_id=c.id
-    ${memberScope} ORDER BY c.id LIMIT ${fileLimit}`, id);
+  const files = all(`SELECT DISTINCT f.file_id AS id,f.relative_path,f.size_bytes,f.probe_json,f.created_at
+    FROM ${videoFileMembers(db,prefix)} f ${memberScope} ORDER BY f.file_id LIMIT ${fileLimit}`, id);
   const history = requestReads(db);
   const requests = all(`SELECT * FROM ${history[prefix]} WHERE target_id=? ORDER BY id LIMIT 21`, id);
   const acquisitions = all(`SELECT * FROM ${attempts.attempts} WHERE target_id=? ORDER BY id DESC LIMIT ${historyLimit}`, id);

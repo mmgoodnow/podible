@@ -1,4 +1,5 @@
-import { videoMembers } from "../db/lifecycle/video-members";
+import { videoFileMembers } from "../db/lifecycle/video-members";
+import { bookOfferKeys } from "../db/lifecycle/book-attempts";
 import { bookConsumers, videoTransfers, hasOtherOwner } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { videoVersionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
@@ -284,11 +285,10 @@ export class CrossSeedRepo {
           AND (json_extract(op.value_json,'$.outcome.kind') IS NULL
             OR (json_extract(op.value_json,'$.outcome.kind')='seeding' AND t.id IS NOT NULL))
       ), show_files AS MATERIALIZED (
-        SELECT DISTINCT m.file_id,m.episode_id,f.relative_path
+        SELECT DISTINCT m.file_id,m.episode_id,m.relative_path
         FROM tv_targets target
         JOIN ${videoVersionKeys(this.db,"tv")} v ON v.target_id=target.id
-        JOIN ${videoMembers(this.db,"tv")} m ON m.version_id=v.id
-        JOIN managed_content_files f ON f.id=m.file_id
+        JOIN ${videoFileMembers(this.db,"tv")} m ON m.version_id=v.id
         WHERE target.entry_id=$entryId
       ), members AS (
         SELECT op.key,m.episode_id
@@ -325,7 +325,7 @@ export class CrossSeedRepo {
   owns(scope: CrossSeedScope, clientId: string, nativeId: string): boolean {
     crossSeedScopeSchema.parse(scope);
     if (isBookFormat(scope.media)) return !!this.db.query(`SELECT 1 FROM media_torrents t
-      JOIN ${bookConsumers(this.db)} b ON b.torrent_id=t.id JOIN releases r ON r.id=b.release_id
+      JOIN ${bookConsumers(this.db)} b ON b.torrent_id=t.id JOIN ${bookOfferKeys(this.db)} r ON r.id=b.release_id
       WHERE b.book_id=? AND r.book_id=b.book_id AND r.media_type=? AND t.client_id=? AND t.native_id=? LIMIT 1`)
       .get(scope.targetId, scope.media, clientId, nativeId);
     return !!this.db.query(`SELECT 1 FROM media_torrents t
@@ -353,7 +353,7 @@ export class CrossSeedRepo {
     const media = scope.media;
     const book = isBookFormat(media);
     const query = this.db.query<TorrentRecord, (number | string)[]>(book ? `SELECT DISTINCT t.* FROM media_torrents t
-      JOIN ${bookConsumers(this.db)} b ON b.torrent_id=t.id JOIN releases r ON r.id=b.release_id
+      JOIN ${bookConsumers(this.db)} b ON b.torrent_id=t.id JOIN ${bookOfferKeys(this.db)} r ON r.id=b.release_id
       WHERE b.book_id=? AND r.book_id=b.book_id AND r.media_type=? AND t.id>? ORDER BY t.id LIMIT 128`
       : `SELECT DISTINCT t.* FROM media_torrents t
       JOIN ${videoTransfers(this.db,media)} d ON d.torrent_id=t.id

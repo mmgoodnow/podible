@@ -158,6 +158,30 @@ for (const converted of [false, true]) test(`TV cleanup ignores completed histor
   expect(() => f.repo.tvRetention.assert(queued.evictionId!)).toThrow(/acquisition/);
 });
 
+test("TV cleanup rechecks file membership after queuing", async () => {
+  await using f = await fixture();
+  convertApplication(f.db);
+  const queued = await f.queue();
+  f.repo.tvRetention.assert(queued.evictionId!);
+  f.db.run("UPDATE lifecycle_versions SET file_manifest=NULL WHERE id='tv:1'");
+  expect(() => f.repo.tvRetention.assert(queued.evictionId!)).toThrow(/membership is incomplete/);
+});
+
+test("converted season retention blocks incomplete file storage without inspecting another season's paths", async () => {
+  await using f = await fixture({ multi: true });
+  convertApplication(f.db);
+  const audit = () => f.service().audit(f.scope);
+  f.db.run("UPDATE lifecycle_files SET path='outside-season' WHERE id=?", ["managed:" + f.files[3]!.id]);
+  const before = await audit();
+  expect(before.eligible).toBe(true);
+  expect(before.files).toHaveLength(3);
+  f.db.exec("PRAGMA foreign_keys=OFF");
+  f.db.run("DELETE FROM lifecycle_files WHERE id=?", ["managed:" + f.files[0]!.id]);
+  const after = await audit();
+  expect(after.eligible).toBe(false);
+  expect(codes(after)).toContain("inventory-or-evidence-unverified");
+});
+
 test("fresh shared demand reverses a queued season cleanup", async () => {
   await using f = await fixture();
   convertApplication(f.db);

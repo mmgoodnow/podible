@@ -8,6 +8,7 @@ import { usesLifecycle } from "../db/lifecycle/installation";
 import { exclusiveRequestInventory, retainedHistory } from "@podible/lifecycle/retirement";
 import { executionJoin, liveExecution } from "../db/execution-link";
 import { editionKeys } from "../db/lifecycle/book-editions";
+import { bookOfferKeys } from "../db/lifecycle/book-attempts";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import type { RetirementBinding } from "./torrent-retirement-types";
@@ -117,10 +118,11 @@ export class TestRequests {
     const select = type === "book" ? `SELECT torrent_id FROM ${bookRegistrations(this.db)} WHERE book_id=?`
       : `SELECT d.torrent_id FROM ${videoTransfers(this.db,type)} d WHERE d.target_id=?`;
     const rows = this.db.query(`SELECT id,client_id clientId,native_id hash FROM media_torrents WHERE id IN (${select}) ORDER BY id LIMIT 65`).all(itemId);
+    const offers = bookOfferKeys(this.db);
     // No result is also a test outcome. Never infer "nothing downloaded" from
     // missing bindings if there is any evidence of an import or release.
     if (!rows.length && !done && (type === "book"
-      ? exists(`SELECT 1 FROM releases WHERE book_id=? UNION ALL SELECT 1 FROM ${editionKeys(this.db)} WHERE book_id=?`, itemId, itemId)
+      ? exists(`SELECT 1 FROM ${offers} WHERE book_id=? UNION ALL SELECT 1 FROM ${editionKeys(this.db)} WHERE book_id=?`, itemId, itemId)
       : exists(`SELECT 1 FROM ${videoVersionHistory(this.db,type)} h
           JOIN ${videoHistory(this.db,type).keys} a ON a.id=h.acquisition_id WHERE a.target_id=?`, itemId))) return null;
     const parsed = z.array(registration).max(64).safeParse(rows);
@@ -132,7 +134,7 @@ export class TestRequests {
         if (!history || !retainedHistory(this.db, "torrent:" + row.id, history)) return null;
       }
       if (row.id <= test.afterTorrent || exists(`SELECT 1 FROM ${bookRegistrations(this.db)} WHERE torrent_id=? AND book_id<>?`, row.id, type === "book" ? itemId : -1)
-        || exists("SELECT 1 FROM releases WHERE info_hash=(SELECT native_id FROM media_torrents WHERE id=?) AND book_id<>?", row.id, type === "book" ? itemId : -1)) return null;
+        || exists(`SELECT 1 FROM ${offers} WHERE info_hash=(SELECT native_id FROM media_torrents WHERE id=?) AND book_id<>?`, row.id, type === "book" ? itemId : -1)) return null;
       for (const format of ["movie", "tv"] as const) {
         if (exists(`SELECT 1 FROM ${videoTransfers(this.db,format)} d
           WHERE d.torrent_id=? AND d.target_id<>?`, row.id, format === type ? itemId : -1)) return null;

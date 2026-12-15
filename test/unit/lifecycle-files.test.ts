@@ -55,12 +55,11 @@ test("conversion preserves file metadata and references without the asset file v
   db.transaction(() => claimManagedFile(db, video, "then"))();
   db.exec("INSERT INTO media_content_losses VALUES('video','movie-target',1,'op','now')");
   const before = assets.getAssetFiles(asset.id);
-  const managed = db.query("SELECT * FROM managed_content_files").get();
+  const managed = managedFile(db,video.id);
   convertApplication(db);
   expect(assets.getAssetFiles(asset.id)).toEqual(before);
-  expect(db.query("SELECT * FROM managed_content_files").get()).toEqual(managed);
-  expect(db.query("SELECT name FROM sqlite_schema WHERE name='asset_files'").get()).toBeNull();
-  expect(() => db.exec("DELETE FROM managed_content_files")).toThrow();
+  expect(managedFile(db,video.id)).toEqual(managed);
+  expect(db.query("SELECT name FROM sqlite_schema WHERE name IN ('asset_files','managed_content_files')").all()).toEqual([]);
   for (const [table, parent] of [["lifecycle_version_files","lifecycle_files"], ["media_content_losses","managed_content_file_keys"]]) {
     expect(db.query(`SELECT "table" FROM pragma_foreign_key_list(?) WHERE "from"='file_id'`).values(table))
       .toEqual([[parent]]);

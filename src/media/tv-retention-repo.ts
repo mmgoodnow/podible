@@ -1,6 +1,6 @@
 import { videoMembers } from "../db/lifecycle/video-members";
 import { videoVersionKeys } from "../db/lifecycle/video-versions";
-import { retentionRelations, sharedVersionFiles } from "../db/retention-relations";
+import { assertRetentionMembership, retentionRelations, sharedVersionFiles } from "../db/retention-relations";
 import { assertRetentionIdle } from "@podible/engine/retention";
 import { managedFile, bookReferences } from "./file-inventory";
 import path from "node:path";
@@ -98,6 +98,8 @@ export class TvRetentionRepo {
       throw new Error("TV whole-season demand changed");
     const selected = this.selected(plan.scope.targetId, plan.episodes);
     if (retired ? selected.length > 0 : JSON.stringify(selected) !== JSON.stringify(plan.selected)) throw new Error("TV season selection changed");
+    // The active selection is gone by the time the worker deletes files.
+    if (retired) assertRetentionMembership(this.db,"tv",[...new Set(plan.selected.map(row => row.versionId))]);
     assertRetentionIdle(inventory.claims);
     const settings = this.db.query("SELECT value_json FROM settings WHERE id=1").get() as { value_json: string } | null;
     // The same parsed settings projection is hashed by the service; raw JSON order is not configuration identity.

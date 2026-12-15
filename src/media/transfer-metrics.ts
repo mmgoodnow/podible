@@ -1,3 +1,4 @@
+import { bookOfferKeys } from "../db/lifecycle/book-attempts";
 import { publishedBooks } from "../db/lifecycle/book-editions";
 import { bookRegistrations, videoTransfers } from "../db/lifecycle/transfer-links";
 import type { Database } from "bun:sqlite";
@@ -96,7 +97,7 @@ export class TransferMetricsRepo {
     }
     if (row.book_id !== null) {
       return this.db.query<{ title:string; media:"audio"|"ebook"; targetId:number }, [string|null, number]>(
-        `SELECT DISTINCT b.title,r.media_type AS media,b.id AS targetId FROM books b JOIN releases r ON r.book_id=b.id
+        `SELECT DISTINCT b.title,r.media_type AS media,b.id AS targetId FROM books b JOIN ${bookOfferKeys(this.db)} r ON r.book_id=b.id
          WHERE r.id IN (SELECT value FROM json_each(?)) AND b.id=? ORDER BY media`).all(row.release_ids,row.book_id)
         .map(item => ({ ...item, href: `/book/${item.targetId}` }));
     }

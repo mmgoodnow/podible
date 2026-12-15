@@ -76,6 +76,29 @@ the next scan sees the new files, not the current scan.
 This does not retire the operation receipts, legacy storage readers or
 family-specific publication orchestration.
 
+**Shared revision 23 (local):** Shared databases no longer expose
+`managed_content_files` or `releases`. Paths and sizes come from inventory;
+book offers identify a release, and the acquisition records its outcome.
+The [offline conversion](../src/db/lifecycle/application.ts) compares both
+old relations in both directions before committing. The [worker rehearsal](../scripts/check-worker-upgrade.ts)
+upgrades copies from revisions 20, 21 and 22 and reopens restored copies
+with the corresponding old workers. Pre-cutover databases are unchanged.
+
+The [shared version check](../packages/lifecycle/versions.ts) now resolves
+each file against inventory. Missing inventory cannot turn a pack into a
+smaller valid version. Movie and TV cleanup check the recorded set again
+at execution, including [damage after queuing](../test/integration/tv-retention.test.ts).
+Independent review reproduced three problems despite clean foreign keys.
+[TV checks](../test/unit/lifecycle-video-versions.test.ts) reject incomplete
+episode mappings and let a failed staged version be cancelled without
+mistaking a hidden active publication for an unused one. [Book transfer
+migration](../test/unit/book-torrent-migration.test.ts) requires the original
+release link, including immediately before stopping the source and when
+committing the new binding.
+
+Four projections still remain: movie and TV targets, active episodes and
+media torrents. No production conversion has been run as part of this step.
+
 **Shared revision 22 (local):** Book file paths and byte counts come from
 the same inventory as video. The book catalog keeps part order, timing and
 source paths. No `asset_files` view is installed. The [conversion](../src/db/lifecycle/application.ts)
@@ -573,7 +596,7 @@ and switch the presence read in one transaction. Unknown origin holds stay
 in place. This is not the offline migration for pre-cutover libraries.
 
 **Proved locally:** the [mixed catalog](../test/integration/lifecycle-versions.test.ts)
-reopens with six former write tables replaced by read-only views and eighteen
+reopens with four former write tables replaced by read-only views and twenty
 removed without views. Existing
 numeric IDs, policy and decision data remain in catalog tables. On converted
 copies [job ownership](../src/db/lifecycle/job-links.ts) is an indexed foreign
@@ -810,7 +833,7 @@ Run `bun run rehearse:lifecycle /path/to/closed-backup.sqlite` on a **closed
 backup of the current application schema**, never a live WAL database. Budget
 space for two private copies plus SQLite working space. One checks complete
 inventory parity. The other compares all 24 original relations against
-six read-only views and eighteen direct queries, plus a separate comparison
+four read-only views and twenty direct queries, plus a separate comparison
 of the original cross-seed file history with the shared seed records.
 After reopening both copies, the rehearsal compares catalog
 identity, request membership, job reservations, additional file coverage, transfer

@@ -1,4 +1,4 @@
-import { videoMembership, videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
+import { videoFileMembers, videoMembership, videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
 import { canInterruptDownload, canPauseWithdrawnVideo, videoTransfers, withdrawalCandidates } from "../db/lifecycle/transfer-links";
 import { claimManagedFile } from "../media/file-inventory";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
@@ -861,16 +861,15 @@ export class TvRepo {
         WHERE ?2=1 AND (?1 IS NULL OR p.target_id=?1)
       )
       SELECT w.target_id AS targetId,w.version_id AS versionId,w.file_id AS fileId,
-        f.relative_path AS relativePath,
+        vf.relative_path AS relativePath,
         json_extract(e.metadata_json,'$.title') AS title,
         json_extract(e.metadata_json,'$.year') AS year,
         json_extract(e.metadata_json,'$.tvdbId') AS tvdbId,
         (p.version_id IS NOT NULL) AS staged,
         (a.version_id IS NOT NULL) AS selected,n.season,n.episode
       FROM wanted_files w
-      JOIN ${members.tv} vf ON vf.version_id=w.version_id AND vf.file_id=w.file_id
+      JOIN ${members.files("tv")} vf ON vf.version_id=w.version_id AND vf.file_id=w.file_id
       JOIN tv_entries e ON e.id=vf.entry_id
-      JOIN managed_content_files f ON f.id=w.file_id
       LEFT JOIN staged p ON ?2=1 AND p.target_id=w.target_id AND p.version_id=w.version_id AND p.episode_id=vf.episode_id
       LEFT JOIN tv_active_episodes a ON a.target_id=w.target_id AND a.version_id=w.version_id AND a.episode_id=vf.episode_id
       LEFT JOIN tv_episode_numbering n ON n.entry_id=vf.entry_id AND n.episode_id=vf.episode_id AND n.scheme='tvdb:aired'
@@ -937,7 +936,7 @@ export class TvRepo {
 
   private publicationFiles(versionIds: number[]) {
     const rows = this.db.query<{ version_id: number; id: string; size_bytes: number; episode_id: number | null }, [string]>(`
-      SELECT vf.version_id,f.id,f.size_bytes,vf.episode_id FROM ${videoMembers(this.db,"tv")} vf JOIN managed_content_files f ON f.id=vf.file_id
+      SELECT vf.version_id,vf.file_id AS id,vf.size_bytes,vf.episode_id FROM ${videoFileMembers(this.db,"tv")} vf
       WHERE vf.version_id IN (SELECT value FROM json_each(?)) ORDER BY vf.version_id,vf.sequence,vf.episode_id
     `).all(json(versionIds));
     const versions = new Map<number, TvPublicationFile[]>();
@@ -1060,8 +1059,16 @@ export class TvRepo {
 
   abortPublication(targetId: number, versionId: number): void {
     this.transaction(() => {
-      this.ownedVersion(targetId, versionId);
-      if (this.activeEpisodes(targetId).some((a) => a.version_id === versionId))
+      // A failed staged copy may be unreadable. Check ownership and active
+      // use without relying on the file or episode joins that failed.
+      const owned = this.db.query(`SELECT 1 FROM ${videoVersionKeys(this.db,"tv")} v
+        JOIN tv_targets t ON t.id=v.target_id AND t.entry_id=v.entry_id
+        WHERE v.id=? AND t.id=?`).get(versionId,targetId);
+      if (!owned) throw new Error("TV version belongs to another target or entry");
+      const active = usesLifecycle(this.db)
+        ? this.db.query("SELECT 1 FROM lifecycle_publications WHERE version_id=? AND status='active'").get("tv:" + versionId)
+        : this.activeEpisodes(targetId).some(a => a.version_id === versionId);
+      if (active)
         throw new Error("Cannot abort an active TV version");
       clearPublication(this.db, "tv", targetId, versionId);
     });

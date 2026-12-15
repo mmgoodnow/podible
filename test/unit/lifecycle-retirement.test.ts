@@ -297,6 +297,7 @@ for (const [reason,sql] of Object.entries({
   "missing origin": "DELETE FROM lifecycle_version_transfers",
   "partial mapping": "DELETE FROM lifecycle_file_sources WHERE item_id='b'",
   "missing pack file": "DELETE FROM lifecycle_version_files WHERE item_id='b'",
+  "dangling inventory reference": "PRAGMA foreign_keys=OFF; DELETE FROM lifecycle_files WHERE id='b'; PRAGMA foreign_keys=ON",
   "partial reuse": "DELETE FROM lifecycle_seed_files WHERE file_id='b'",
   "unproven sibling of the source": "INSERT INTO lifecycle_items VALUES('c','work','unit','c'); INSERT INTO lifecycle_acquisition_items VALUES('attempt','c',0)",
   "cancelled owner": "UPDATE lifecycle_acquisitions SET status='cancelled' WHERE id='attempt'",

@@ -5,6 +5,7 @@ import { recoverPublications } from "../../src/media/publication";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { videoVersionHistory } from "../../src/db/lifecycle/video-versions";
+import { assertRetentionMembership } from "../../src/db/retention-relations";
 import { FileInventory } from "../../src/media/file-inventory";
 import { MovieRepo } from "../../src/movies/repo";
 import { TvRepo } from "../../src/tv/repo";
@@ -283,6 +284,51 @@ test("lost pack membership cannot pass replay, staging or promotion with partial
   expect(() => tv.promotePublication(8,id,0)).toThrow("Incomplete version membership");
   expect(tv.activeEpisodes(8)).toEqual([]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
+test.each(["catalog","inventory","episode"])("a missing %s row cannot turn a pack into a smaller publication or seed", missing => {
+  using db = new Database(":memory:");
+  const { tv } = setup(db);
+  convertApplication(db);
+  const id = tv.recordVersion(5,facts,pack);
+  const inventory = new FileInventory(db);
+  const scope = {media:"tv", targetId:8} as const;
+  expect(inventory.files(scope,[100])).toHaveLength(2);
+  assertRetentionMembership(db,"tv",[id]);
+  tv.stagePublication(8,id);
+  if (missing === "episode") {
+    db.run("DELETE FROM lifecycle_tv_items WHERE item_id='tv:8:12'");
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  } else if (missing === "catalog") {
+    db.exec("DROP TRIGGER delete_managed_file; DELETE FROM managed_content_file_keys WHERE id='part-two'");
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  } else {
+    db.exec("PRAGMA foreign_keys=OFF; DELETE FROM lifecycle_files WHERE id='managed:part-two'; PRAGMA foreign_keys=ON");
+  }
+  expect(inventory.hasFiles(scope)).toBe(false);
+  expect(inventory.files(scope,[100])).toEqual([]);
+  expect(tv.version(id)).toBeNull();
+  expect(() => assertRetentionMembership(db,"tv",[id])).toThrow(/membership is incomplete/);
+  expect(() => tv.promotePublication(8,id,0)).toThrow();
+  expect(tv.activeEpisodes(8)).toEqual([]);
+  expect(() => tv.abortPublication(9,id)).toThrow(/another target/);
+  expect(tv.publications()).toHaveLength(1);
+  tv.abortPublication(8,id);
+  expect(tv.publications()).toEqual([]);
+  expect(() => tv.stagePublication(8,id)).toThrow();
+});
+
+test("a lost episode mapping cannot make an active version abortable", () => {
+  using db = new Database(":memory:");
+  const { tv } = setup(db);
+  convertApplication(db);
+  const id = tv.recordVersion(5,facts,pack);
+  tv.stagePublication(8,id);
+  tv.promotePublication(8,id,0);
+  db.run("DELETE FROM lifecycle_tv_items WHERE target_id=8");
+  expect(tv.activeEpisodes(8)).toEqual([]);
+  expect(() => tv.abortPublication(8,id)).toThrow("Cannot abort an active TV version");
+  expect(tv.publications()).toHaveLength(1);
 });
 
 test("a failed shared version write rolls back numeric keys, inventory and coverage together", () => {

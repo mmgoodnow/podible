@@ -1,9 +1,12 @@
-import { usesLifecycle } from "../db/lifecycle/installation";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { Database } from "bun:sqlite";
+import { sql } from "kysely";
 import { z } from "zod";
+import { bookReleaseRows } from "../db/lifecycle/book-attempts";
+import { usesLifecycle } from "../db/lifecycle/installation";
+import { dbSql, typedAll, typedGet } from "../db/typed";
 import { BookTorrentsRepo, type BookTorrentBinding } from "./book-torrents";
 import { initializeManagedContent } from "./library-view";
 import { inspectMetainfo } from "./metainfo";
@@ -15,7 +18,7 @@ export type MigrationRelease = {
   id: number;
   bookId: number;
   infoHash: string;
-  status: string;
+  status: string | null;
 };
 type Metadata = ReturnType<typeof inspectMetainfo>;
 type Target = { rootPath: string; rootToken: string; clientId: string };
@@ -28,6 +31,7 @@ export type LegacyMigrationState = {
 export type MigrationFileMapping = { source: string; destination: string };
 export interface MigrationRepository {
   releases(): MigrationRelease[];
+  assertReleaseCurrent(release: MigrationRelease): void;
   cachedMetainfo(release: MigrationRelease): Uint8Array[];
   binding(hash: string): BookTorrentBinding | null;
   commit(release: MigrationRelease, binding: BookTorrentBinding, files: MigrationFileMapping[]): void;
@@ -110,28 +114,36 @@ function sameBinding(a: BookTorrentBinding, b: BookTorrentBinding) {
 /** The only database write is the post-verification, atomic ownership cutover. */
 export function migrationRepository(db: Database): MigrationRepository {
   const bindings = new BookTorrentsRepo(db);
+  const shared = usesLifecycle(db);
+  const rows = bookReleaseRows(db);
+  const releases = dbSql.selectFrom(rows)
+    .select(["r.id", "r.book_id as bookId", sql<string>`lower(r.info_hash)`.as("infoHash"), "r.status"]);
+  function assertReleaseCurrent(release: MigrationRelease) {
+    const current = typedGet(db, releases.where("r.id", "=", release.id));
+    requireSafe(current && current.bookId === release.bookId && current.infoHash === release.infoHash &&
+      current.status === release.status, "release-changed");
+  }
   return {
     releases() {
-      return db.query<MigrationRelease, []>(
-        "SELECT id, book_id AS bookId, lower(info_hash) AS infoHash, status FROM releases ORDER BY id",
-      ).all();
+      return typedAll(db, releases.orderBy("r.id"));
     },
+    assertReleaseCurrent,
     cachedMetainfo(release) {
       // Older cache rows can lack an indexed hash; release identity is an additional
       // lookup hint, never a substitute for hashing the actual info dictionary.
-      return db.query<{ torrent_bytes: Uint8Array }, [string, number]>(`
-        SELECT c.torrent_bytes FROM torrent_cache c JOIN releases r ON r.id = ?2
-        WHERE lower(c.info_hash) = ?1 OR c.url = r.url
-          OR (c.provider = r.provider AND c.provider_guid = r.provider_guid)
-      `).all(release.infoHash, release.id).map((row) => row.torrent_bytes);
+      return typedAll(db, dbSql.selectFrom("torrent_cache as c")
+        .innerJoin(rows, join => join.on("r.id", "=", release.id))
+        .select("c.torrent_bytes")
+        .where(eb => eb.or([
+          eb(sql<string>`lower(c.info_hash)`, "=", release.infoHash),
+          eb("c.url", "=", eb.ref("r.url")),
+          eb.and([eb("c.provider", "=", eb.ref("r.provider")), eb("c.provider_guid", "=", eb.ref("r.provider_guid"))]),
+        ]))).map(row => row.torrent_bytes);
     },
     binding: (hash) => bindings.get(hash),
     commit(release, binding, files) {
       db.transaction(() => {
-        const current = db.query<MigrationRelease, [number]>(
-          "SELECT id, book_id AS bookId, lower(info_hash) AS infoHash, status FROM releases WHERE id = ?",
-        ).get(release.id);
-        requireSafe(current && JSON.stringify(current) === JSON.stringify(release), "release-changed");
+        assertReleaseCurrent(release);
         requireSafe(db.query("SELECT id FROM books WHERE id = ?").get(release.bookId), "book-missing");
         const previous = bindings.get(release.infoHash);
         requireSafe(!previous || sameBinding(previous, binding), "binding-conflict");
@@ -146,7 +158,7 @@ export function migrationRepository(db: Database): MigrationRepository {
           requireSafe(path.isAbsolute(file.source) && file.destination.startsWith(
             path.join(binding.root_path, binding.relative_path) + path.sep,
           ), "invalid-source-mapping");
-          const filesTable = usesLifecycle(db) ? "asset_file_keys" : "asset_files";
+          const filesTable = shared ? "asset_file_keys" : "asset_files";
           db.query(`UPDATE ${filesTable} SET source_path = ?
             WHERE source_path = ? AND asset_id IN
               (SELECT id FROM assets WHERE source_release_id = ?)`)
@@ -349,7 +361,7 @@ export async function migrateBookTorrents(deps: MigrationDependencies, options: 
     };
     try {
       requireSafe(!previous || (previous.bookId === release.bookId && previous.releaseId === release.id), "report-release-conflict");
-      if (!["imported", "downloaded", "failed"].includes(release.status)) {
+      if (release.status === null || !["imported", "downloaded", "failed"].includes(release.status)) {
         entry.reason = "release-status-excluded";
         await save("skipped"); results.push(entry); continue;
       }
@@ -390,6 +402,7 @@ export async function migrateBookTorrents(deps: MigrationDependencies, options: 
       entry.binding = binding;
       operation = "stop-source";
       await save("stopping-source");
+      repository.assertReleaseCurrent(release);
       await deps.legacy.stop(release.infoHash);
       const stopped = await deps.legacy.inspect(release.infoHash);
       completedLegacy(stopped, release.infoHash, metadata.size, allowedTags);

@@ -248,7 +248,7 @@ test("the real worker picks up filed TV reports after reopen, validates evidence
 
     const snapshot = () => ["lifecycle_requests", "lifecycle_request_items", "tv_request_keys", "tv_targets", "tv_attempt_keys", "lifecycle_acquisitions",
       "lifecycle_acquisition_items", "tv_active_episodes", "tv_events",
-      "managed_content_files", "settings", "screen_issues", "jobs"].map(table => s.db.query(`SELECT * FROM ${table}`).all());
+      "managed_content_file_keys", "lifecycle_files", "settings", "screen_issues", "jobs"].map(table => s.db.query(`SELECT * FROM ${table}`).all());
     const before = snapshot();
     const evidence = { scope: "tv-episode", category: "playback", filedFinding: "no-publication-recorded", currentFinding: "publication-recorded" } as const;
     expect(screenIssueInboxPageSchema.parse((await s.rpc("inbox", {}, "admin")).result).reports.map(row => row.assessment)).toEqual([null, null]);
@@ -309,7 +309,7 @@ test("TV reports bind canonical membership, including exact specials, and never 
     s.repo.tv.requestEpisodes(s.one, entry.id, {}, [first!.id, special!.id]);
     const subject = { media: "tv", entryId: entry.id, episodeId: special!.id };
     const snapshot = () => ["lifecycle_requests", "lifecycle_request_items", "tv_request_keys", "tv_targets", "tv_attempt_keys", "lifecycle_acquisitions",
-      "lifecycle_acquisition_items", "tv_active_episodes", "tv_events", "managed_content_files"]
+      "lifecycle_acquisition_items", "tv_active_episodes", "tv_events", "managed_content_file_keys", "lifecycle_files"]
       .map(table => s.db.query(`SELECT * FROM ${table}`).all());
     const before = snapshot();
     expect((await s.rpc("create", report({ ...subject, episodeId: other.episodes[0]!.id }))).error?.code).toBe(-32000);

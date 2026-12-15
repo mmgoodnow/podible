@@ -46,9 +46,6 @@ export function migrateFiles(db: Database) {
       SELECT id,probe_json,created_at FROM managed_content_file_keys;
     DROP TABLE managed_content_file_keys;
     ALTER TABLE new_managed_content_file_keys RENAME TO managed_content_file_keys;
-    CREATE VIEW managed_content_files AS
-      SELECT k.id,f.path AS relative_path,f.size_bytes,k.probe_json,k.created_at
-      FROM managed_content_file_keys k JOIN lifecycle_files f ON f.id=k.inventory_id;
     CREATE TRIGGER delete_managed_file AFTER DELETE ON managed_content_file_keys BEGIN
       DELETE FROM lifecycle_files WHERE id=OLD.inventory_id;
     END;

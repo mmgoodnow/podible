@@ -31,10 +31,19 @@ export function versionHistory(shared: boolean, kind: Video) {
 // publication or reuse when its recording attempt agrees with the files.
 export function attributedVideoVersions(db: Database, kind: Video) {
   if (!usesLifecycle(db)) return versionHistory(false,kind);
+  // Another policy can share an episode, but every item still needs its
+  // own exact mapping. An inner join would silently shrink the pack.
+  const coverage = kind === "tv" ? `LEFT JOIN lifecycle_tv_items i ON i.item_id=f.item_id
+    AND i.item_id='tv:' || i.target_id || ':' || i.episode_id` : "";
   return `(SELECT h.* FROM ${versionHistory(true,kind)} h
     WHERE NOT EXISTS (SELECT 1 FROM lifecycle_version_files f
       LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
-      WHERE f.version_id=h.storage_id AND s.acquisition_id IS NOT ('${kind}:' || h.acquisition_id)))`;
+      LEFT JOIN managed_content_file_keys k ON k.inventory_id=f.file_id
+      LEFT JOIN lifecycle_files inventory ON inventory.id=f.file_id
+      ${coverage}
+      WHERE f.version_id=h.storage_id AND (s.acquisition_id IS NOT ('${kind}:' || h.acquisition_id)
+        ${kind === "tv" ? "OR i.item_id IS NULL" : ""}
+        OR k.id IS NULL OR inventory.id IS NULL)))`;
 }
 
 /** After importVersions and before creating the publication views. */

@@ -224,8 +224,8 @@ async function setup(engine: Engine, plexAttempts = 3, initialize: typeof runMig
       return current.status === "succeeded" ? current : undefined;
     });
   };
-  const count = (table: "versions" | "managed_content_files") =>
-    (db.query(`SELECT COUNT(*) AS n FROM ${table === "versions" ? videoVersionKeys(db,"movie") : table}`).get() as { n: number }).n;
+  const versionCount = () =>
+    db.query<{ n:number },[]>(`SELECT COUNT(*) AS n FROM ${videoVersionKeys(db,"movie")}`).get()!.n;
   async function convertAndRestore() {
     if (worker) throw new Error("Stop the worker before restoring the backup");
     const backup = path.join(root, "before-conversion.sqlite");
@@ -253,7 +253,7 @@ async function setup(engine: Engine, plexAttempts = 3, initialize: typeof runMig
   return {
     root, get db() { return db; }, get repo() { return repo; }, convertAndRestore,
     configure, start, crash, exchange, rpc, settled, paused, release,
-    state, version, links, oldAvailable, retained, reconcile, count,
+    state, version, links, oldAvailable, retained, reconcile, versionCount,
     close: async () => {
       try {
         await crash();
@@ -303,7 +303,7 @@ for (const mode of modes) {
         const better = await s.version(request.targetId);
         expect(better.id).not.toBe(old.id);
         expect((await s.links()).map(link => link.canonical)).toEqual([better.file]);
-        expect(s.count("versions")).toBe(2);
+        expect(s.versionCount()).toBe(2);
         if (converted) {
           expect(s.db.query("SELECT reason,status FROM lifecycle_acquisitions ORDER BY reason").values())
             .toEqual([["initial","finished"],["upgrade","finished"]]);

@@ -1,7 +1,8 @@
 import type { Database } from "bun:sqlite";
+import { fileManifest } from "@podible/lifecycle/store";
 import { usesLifecycle } from "./lifecycle/installation";
 import { videoHistory } from "./lifecycle/video-attempts";
-import { videoVersionHistory, videoVersionKeys } from "./lifecycle/video-versions";
+import { attributedVideoVersions, videoVersionHistory, videoVersionKeys } from "./lifecycle/video-versions";
 
 // A movie may have multiple policy targets. Scope by the attempt's target,
 // not the catalog movie shared by those policies.
@@ -11,7 +12,23 @@ export function movieVersionsForTarget(db: Database, targetId: number) {
     JOIN ${videoHistory(db,"movie").keys} a ON a.id=h.acquisition_id
     WHERE a.target_id=? ORDER BY h.version_id LIMIT 5001`).all(targetId);
   if (versions.length > 5000) throw new Error("Retention inventory exceeds bounded read budget");
-  return versions.map(row => row.version_id);
+  const ids = versions.map(row => row.version_id);
+  assertRetentionMembership(db, "movie", ids);
+  return ids;
+}
+
+// The catalog membership join hides missing keys, and a cascading file
+// deletion can remove a part entirely. Check the scoped versions before
+// trusting the surviving members as a complete removal set.
+export function assertRetentionMembership(db: Database, kind: "movie" | "tv", versionIds: number[]) {
+  if (!versionIds.length || !usesLifecycle(db)) return;
+  if (db.query(`
+    SELECT 1 FROM json_each(?) ids
+    LEFT JOIN lifecycle_versions v ON v.id=? || ':' || ids.value
+    WHERE v.file_manifest IS NULL OR v.file_manifest<>${fileManifest} OR NOT EXISTS (
+      SELECT 1 FROM ${attributedVideoVersions(db,kind)} h WHERE h.version_id=ids.value
+    ) LIMIT 1`).get(JSON.stringify(versionIds), kind))
+    throw new Error("Retention version membership is incomplete");
 }
 
 // A shared origin proves where the bytes came from, not who may delete them.
@@ -50,8 +67,7 @@ export function retentionRelations(db: Database) {
     if (!names.some(({ name }) => name === "asset_files")) throw new Error("Retention book files are missing");
     return names;
   }
-  const projections = ["managed_content_files",
-    "lifecycle_seed_consumers", "movie_targets",
+  const projections = ["lifecycle_seed_consumers", "movie_targets",
     "tv_targets", "tv_active_episodes"];
   for (const name of projections) {
     if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='view' AND name=?").get(name))

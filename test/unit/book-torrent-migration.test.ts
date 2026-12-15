@@ -5,7 +5,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { ReleaseStore } from "@podible/lifecycle/store";
+import { openDatabase, runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import {
@@ -19,7 +20,7 @@ import { MockBookTorrentClient } from "../mocks/book-torrents";
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
 
-async function fixture(multi = false) {
+async function fixture(multi = false, shared = false) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "book-migration-")));
   const library = path.join(root, "library");
   const sourceRoot = path.join(root, "rtorrent");
@@ -41,13 +42,13 @@ async function fixture(multi = false) {
     await fs.mkdir(path.dirname(files[i]!), { recursive: true });
     await fs.writeFile(files[i]!, contents[i]!);
   }
-  const db = new Database(":memory:");
+  const db = shared ? openDatabase(":memory:") : new Database(":memory:");
   db.exec("PRAGMA foreign_keys = ON");
-  runMigrations(db);
+  if (!shared) runMigrations(db);
   const repo = new BooksRepo(db);
   const book = repo.catalog.createBook({ title: "Book", author: "Author" });
   const release = repo.bookReleases.create({
-    bookId: book.id, title: "Book", provider: "fixture", mediaType: "audio",
+    bookId: book.id, title: "Book", provider: "fixture", providerGuid: "original", mediaType: "audio",
     infoHash: metadata.infoHash, url: "https://indexer.invalid/SECRET", status: "imported",
   });
   repo.registrationCache.put({
@@ -221,6 +222,74 @@ test("LL-tagged completed failed DB releases qualify; unrelated tags and nonterm
   expect((await other.run({ apply: true, allowedLegacyTags: ["Podible"] }))[0]?.phase).toBe("skipped");
   other.repo.bookReleases.setStatus(other.release.id, "downloading");
   expect((await other.run())[0]?.reason).toBe("release-status-excluded");
+});
+
+test.each([false, true])("migration and health count each offer once and use its own cache identity (shared: %s)", async shared => {
+  const f = await fixture(false, shared);
+  if (shared) f.db.transaction(() => {
+    const releases = new ReleaseStore(f.db);
+    releases.register({ id: "extra", provider: "fixture", externalId: "other" });
+    releases.attach("book:" + f.release.id, "extra");
+  })();
+  f.db.exec("UPDATE torrent_cache SET info_hash=NULL, url='old', provider_guid='original'");
+  const rows = f.deps.repository.releases();
+  expect(rows).toEqual([{ id: f.release.id, bookId: f.book.id, infoHash: f.metadata.infoHash, status: "imported" }]);
+  expect(f.repo.getHealthSummary().releases).toEqual({ imported: 1 });
+  expect(f.deps.repository.cachedMetainfo(rows[0]!)).toHaveLength(1);
+  expect((await f.run())[0]?.phase).toBe("complete");
+});
+
+function detachBookRelease(db: Database, id: number) {
+  db.query("DELETE FROM lifecycle_acquisition_releases WHERE acquisition_id = ? AND release_id = ?")
+    .run(`book:${id}`, `book:${id}`);
+}
+
+test("a detached book offer is invisible to discovery and cache even with another release attached", async () => {
+  const f = await fixture(false, true);
+  const { repository } = f.deps;
+  const release = repository.releases()[0]!;
+  expect(repository.cachedMetainfo(release)).toHaveLength(1);
+  f.db.transaction(() => {
+    const releases = new ReleaseStore(f.db);
+    releases.register({ id: "extra", provider: "fixture", externalId: "other" });
+    releases.attach("book:" + release.id, "extra");
+    detachBookRelease(f.db, release.id);
+  })();
+  expect(f.repo.bookReleases.get(release.id)).toBeNull();
+  expect(repository.releases()).toEqual([]);
+  expect(repository.cachedMetainfo(release)).toEqual([]);
+  expect(await f.run()).toEqual([]);
+  expect(f.events).toEqual([]);
+});
+
+test("losing the canonical release while saving stop intent leaves the source running", async () => {
+  const f = await fixture(false, true);
+  const { journal } = f.deps;
+  const save = journal.save;
+  journal.save = async () => {
+    await save();
+    if (journal.report.entries[f.metadata.infoHash]?.phase === "stopping-source")
+      detachBookRelease(f.db, f.release.id);
+  };
+  expect((await f.run())[0]).toMatchObject({ phase: "failed", reason: "release-changed", oldRecord: "retained" });
+  expect(f.legacy.state.isActive).toBe(true);
+  expect(f.events).not.toContain("stop-source");
+  expect(f.events).not.toContain("add");
+});
+
+test("losing the canonical release at cutover rejects the binding and keeps the target paused", async () => {
+  const f = await fixture(false, true);
+  const { repository } = f.deps;
+  const commit = repository.commit;
+  repository.commit = (...args) => {
+    detachBookRelease(f.db, f.release.id);
+    commit(...args);
+  };
+  expect((await f.run())[0]).toMatchObject({
+    phase: "failed", reason: "release-changed", failedAt: "commit-binding-and-source-paths", pauseConfirmed: true,
+  });
+  expect(f.repo.bookTorrents.get(f.metadata.infoHash)).toBeNull();
+  expect(f.events).not.toContain("resume");
 });
 
 test("strict cache validation rejects wrong hashes, corrupt bytes and unsafe metainfo", async () => {

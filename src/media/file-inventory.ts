@@ -85,8 +85,11 @@ export function claimManagedFile(db: Database, file: { id: string; relativePath:
 }
 
 export function managedFile(db: Database, id: string) {
-  return db.query("SELECT relative_path,size_bytes,probe_json FROM managed_content_files WHERE id=?").get(id) as
-    { relative_path: string; size_bytes: number; probe_json: string } | null;
+  const sql = usesLifecycle(db)
+    ? `SELECT f.path AS relative_path,f.size_bytes,k.probe_json FROM managed_content_file_keys k
+        JOIN lifecycle_files f ON f.id=k.inventory_id WHERE k.id=?`
+    : "SELECT relative_path,size_bytes,probe_json FROM managed_content_files WHERE id=?";
+  return db.query<{relative_path:string;size_bytes:number;probe_json:string},[string]>(sql).get(id);
 }
 
 export function bookReferences(db: Database, paths: string[]) {

@@ -769,10 +769,6 @@ CREATE VIEW lifecycle_seed_consumers AS
     SELECT DISTINCT k.id AS file_id, x.transfer_id
     FROM managed_content_file_keys k JOIN lifecycle_seed_files x ON x.file_id=k.inventory_id;
 
-CREATE VIEW managed_content_files AS
-      SELECT k.id,f.path AS relative_path,f.size_bytes,k.probe_json,k.created_at
-      FROM managed_content_file_keys k JOIN lifecycle_files f ON f.id=k.inventory_id;
-
 CREATE VIEW media_torrents AS
       SELECT k.id,t.client_id,t.native_id,k.location_json,k.offer_key,k.observation_json,
         k.backend,k.root_path,k.root_token,k.ownership_tag,k.stewardship_binding_json
@@ -783,14 +779,6 @@ CREATE VIEW movie_targets AS
       FROM movie_target_keys k JOIN lifecycle_publication_scopes s ON s.id=k.scope
       LEFT JOIN lifecycle_publications p ON p.item_id='movie:' || k.id AND p.status='active'
       LEFT JOIN movie_version_keys v ON v.version_id=p.version_id;
-
-CREATE VIEW releases AS
-      SELECT o.id,o.book_id,r.provider,r.external_id AS provider_guid,o.title,o.media_type,o.info_hash,o.size_bytes,o.url,
-        a.created_at AS snatched_at,a.phase AS status,a.error,a.updated_at
-      FROM book_offers o JOIN lifecycle_acquisitions a ON a.id='book:' || o.id
-      JOIN lifecycle_acquisition_releases x ON x.acquisition_id=a.id
-      -- Match the affinity of book_offer_by_attempt for provider/GUID lookups.
-      JOIN lifecycle_releases r ON r.id=x.release_id AND +r.id='book:' || o.id;
 
 CREATE VIEW tv_active_episodes AS
       SELECT i.target_id,i.entry_id,i.episode_id,v.id AS version_id

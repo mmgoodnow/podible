@@ -30,23 +30,21 @@ export function migrateBookAttempts(db: Database) {
     CREATE INDEX idx_releases_provider_guid ON lifecycle_releases(provider,external_id);
     CREATE UNIQUE INDEX book_release_owner ON lifecycle_acquisition_releases(release_id)
       WHERE release_id GLOB 'book:*';
-    CREATE VIEW releases AS
-      SELECT o.id,o.book_id,r.provider,r.external_id AS provider_guid,o.title,o.media_type,o.info_hash,o.size_bytes,o.url,
-        a.created_at AS snatched_at,a.phase AS status,a.error,a.updated_at
-      FROM book_offers o JOIN lifecycle_acquisitions a ON a.id='book:' || o.id
-      JOIN lifecycle_acquisition_releases x ON x.acquisition_id=a.id
-      -- Match the affinity of book_offer_by_attempt for provider/GUID lookups.
-      JOIN lifecycle_releases r ON r.id=x.release_id AND +r.id='book:' || o.id;
   `);
 }
 
 type BookOffer = Selectable<DB["book_offers"]> & { provider: string; provider_guid: string | null };
+
+export function bookOfferKeys(db: Database) {
+  return usesLifecycle(db) ? "book_offers" : "releases";
+}
 
 export function bookReleaseRows(db: Database) {
   if (!usesLifecycle(db)) return preCutoverSql(db).selectFrom("releases").selectAll().as("r");
   return dbSql.selectFrom("book_offers as o")
     .innerJoin("lifecycle_acquisitions as a", join => join.on("a.id", "=", sql<string>`'book:' || o.id`))
     .innerJoin("lifecycle_acquisition_releases as x", "x.acquisition_id", "a.id")
+    // Match the affinity of book_offer_by_attempt for provider/GUID lookups.
     .innerJoin("lifecycle_releases as source", join => join.onRef("source.id", "=", "x.release_id")
       .on(sql<boolean>`+source.id='book:' || o.id`))
     .selectAll("o").select(["source.provider", "source.external_id as provider_guid", "a.created_at as snatched_at",

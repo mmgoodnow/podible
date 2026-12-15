@@ -175,6 +175,37 @@ for (const late of [false, true]) test(`movie cleanup protects an unprojected ve
   expect((await fs.stat(movie.canonical)).size).toBe(5000);
 });
 
+test("converted movie retention fingerprints scoped file metadata during inspection", async () => {
+  await using f = await fixture();
+  const movie = await f.add(1), other = await f.add(2);
+  convertApplication(f.db);
+  const inspect = (id: string) => inspectRetentionCandidate(f.repo, movie.requested.targetId, {
+    ...f.adapters, watchHistory: async input => {
+      f.db.run("UPDATE managed_content_file_keys SET probe_json='{\"changed\":true}' WHERE id=?", [id]);
+      return f.adapters.watchHistory!(input);
+    },
+  });
+  expect((await inspect(other.fileId)).candidate.eligible).toBe(true);
+  const changed = await inspect(movie.fileId);
+  expect(changed.candidate.eligible).toBe(false);
+  expect(changed.detail?.observation.presence).toBe("unknown");
+});
+
+for (const missing of ["key", "inventory", "membership"]) test(`converted movie retention blocks a missing multipart ${missing}`, async () => {
+  await using f = await fixture();
+  const movie = await f.add(1, 1, 180, 2);
+  convertApplication(f.db);
+  const inspect = () => inspectRetentionCandidate(f.repo, movie.requested.targetId, f.adapters);
+  expect((await inspect()).candidate.eligible).toBe(true);
+  f.db.exec("PRAGMA foreign_keys=OFF");
+  if (missing === "key") f.db.run("DELETE FROM managed_content_file_keys WHERE id=?", [movie.fileId]);
+  if (missing === "inventory") f.db.run("DELETE FROM lifecycle_files WHERE id=?", ["managed:" + movie.fileId]);
+  if (missing === "membership") f.db.run("DELETE FROM lifecycle_version_files WHERE file_id=?", ["managed:" + movie.fileId]);
+  const result = await inspect();
+  expect(result.candidate.eligible).toBe(false);
+  expect(result.detail?.observation.presence).toBe("unknown");
+});
+
 test("converted retention protects a movie used by an additional seed", async () => {
   await using f = await fixture();
   const movie = await f.add(1);

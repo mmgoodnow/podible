@@ -102,7 +102,7 @@ type ObjectRow = z.infer<typeof objectRowSchema>;
 type Inventory = ReturnType<BooksRepo["retentionInventory"]>;
 const rows = (tables: Inventory["tables"], name: string) => tables.get(name)?.rows ?? [];
 const fingerprint = (snapshot: Inventory) => JSON.stringify([
-  snapshot.claims, snapshot.ownedVersionIds, snapshot.associations, snapshot.bookReferences, ...snapshot.tables,
+  snapshot.claims, snapshot.ownedVersionIds, snapshot.associations, snapshot.files, snapshot.bookReferences, ...snapshot.tables,
 ]);
 
 function movieSettings(repo: BooksRepo) {
@@ -206,7 +206,7 @@ export class RetentionService {
     if (target.active_version_id !== null) versionIds.add(target.active_version_id);
     const associations = snapshot?.associations ?? [];
     const fileIds = new Set(associations.filter((a) => versionIds.has(a.version_id)).map((a) => a.file_id));
-    const objectRows = tables ? rows(tables, "managed_content_files").filter((f) => fileIds.has(String(f.id))) : [];
+    const objectRows = snapshot?.files ?? [];
     if (fileIds.size !== objectRows.length) reasons.push("Canonical object records are missing from the database inventory.");
     let mountVerified = false;
     let contentId: string | null = null;

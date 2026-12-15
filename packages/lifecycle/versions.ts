@@ -27,10 +27,13 @@ export function publicationFileUse(db: Database, fileIds: readonly string[],
 
 // Evidence of the entire recorded set, never a second source of file links.
 // An inner join on the surviving files cannot detect a missing final part.
-export const fileManifest = `(SELECT json_group_array(json_array(i.item_id,f.file_id,f.sequence,s.acquisition_id)
+// Resolve the inventory ID rather than copying the membership ID. This
+// keeps existing seals stable but invalidates a dangling file reference.
+export const fileManifest = `(SELECT json_group_array(json_array(i.item_id,inventory.id,f.sequence,s.acquisition_id)
     ORDER BY i.item_id,f.sequence,f.file_id)
   FROM lifecycle_version_items i LEFT JOIN lifecycle_version_files f USING(version_id,item_id)
-  LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id) WHERE i.version_id=v.id)`;
+  LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
+  LEFT JOIN lifecycle_files inventory ON inventory.id=f.file_id WHERE i.version_id=v.id)`;
 
 // Check the entire recorded version once, before filtering by the wanted
 // items or candidate sizes. A surviving part cannot certify a damaged pack.

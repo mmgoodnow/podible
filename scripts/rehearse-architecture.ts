@@ -58,11 +58,12 @@ function snapshotRevision(app: Database, schema: number, owners: string[]) {
     throw new Error("Unsupported lifecycle snapshot");
   const rows = app.query<{ revision: number }, []>("SELECT revision FROM lifecycle_installation LIMIT 2").all();
   const value = rows[0]?.revision;
-  if (rows.length !== 1 || (value !== 20 && value !== 21 && value !== revision))
+  if (rows.length !== 1 || (value !== 20 && value !== 21 && value !== 22 && value !== revision))
     throw new Error("Unsupported lifecycle snapshot");
-  const oldRelations = app.query<{ type: string }, []>(
-    "SELECT type FROM sqlite_schema WHERE name IN ('movie_versions','tv_versions')").all();
-  if (oldRelations.some(row => value !== 20 || row.type !== "view"))
+  const oldRelations = app.query<{ name: string; type: string }, []>(
+    "SELECT name,type FROM sqlite_schema WHERE name IN ('movie_versions','tv_versions','asset_files','managed_content_files','releases')").all();
+  const lastView: Record<string, number> = { movie_versions: 20, tv_versions: 20, asset_files: 21, managed_content_files: 22, releases: 22 };
+  if (oldRelations.some(row => value > lastView[row.name]! || row.type !== "view"))
     throw new Error("Unsupported lifecycle snapshot");
   return value;
 }

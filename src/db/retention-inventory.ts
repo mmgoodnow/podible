@@ -1,11 +1,13 @@
 import type { Database } from "bun:sqlite";
 import { movieVersionsForTarget, retentionRelations, sharedVersionFiles } from "./retention-relations";
 import { bookPathClaims } from "./lifecycle/files";
+import { usesLifecycle } from "./lifecycle/installation";
 import { pendingPublications } from "./lifecycle/publications";
 import { retentionClaims } from "./lifecycle/retention-claims";
 import { videoMembers } from "./lifecycle/video-members";
 
-const required = ["managed_content_files", "movie_targets", "movie_publications"];
+const required = ["movie_targets", "movie_publications"];
+type ManagedFile = { id: string; relative_path: string; size_bytes: number; probe_json: string; created_at: string };
 type BookReference = { id: number; path: string; identity_path: string | null; source_path: string | null };
 
 // Include unknown file consumers conservatively, but never read unrelated data
@@ -15,17 +17,22 @@ export function retentionInventory(db: Database, targetId: number, root: string)
     const tables = new Map<string, { columns: string[]; rows: Record<string, unknown>[] }>();
     const members = videoMembers(db,"movie");
     const ownedVersionIds = movieVersionsForTarget(db, targetId);
-    const params = { $target: targetId, $root: root, $owned: JSON.stringify(ownedVersionIds) };
+    const converted = usesLifecycle(db);
+    const params = { $target: targetId, $owned: JSON.stringify(ownedVersionIds) };
     const scope = `WITH versions(id) AS (
       SELECT value FROM json_each($owned)
       UNION SELECT active_version_id FROM movie_targets WHERE id=$target
     ), files(id) AS (
       SELECT file_id FROM ${members} WHERE version_id IN versions
-    ), paths(path) AS (
-      SELECT $root || '/' || relative_path FROM managed_content_files WHERE id IN files
     )`;
+    const files = db.query<ManagedFile, [typeof params]>(converted
+      ? `${scope} SELECT k.id,f.path AS relative_path,f.size_bytes,k.probe_json,k.created_at
+         FROM managed_content_file_keys k JOIN lifecycle_files f ON f.id=k.inventory_id
+         WHERE k.id IN files ORDER BY k.id LIMIT 5001`
+      : `${scope} SELECT * FROM managed_content_files WHERE id IN files ORDER BY id LIMIT 5001`
+    ).all(params);
+    if (files.length > 5000) throw new Error("Retention inventory exceeds bounded read budget");
     const filters = new Map([
-      ["managed_content_files", "id IN files"],
       ["movie_targets", "id=$target OR active_version_id IN versions"],
       ["movie_publications", "version_id IN versions"],
     ]);
@@ -48,19 +55,19 @@ export function retentionInventory(db: Database, targetId: number, root: string)
       tables.set(name, { columns, rows });
     }
     if (required.some(name => !tables.has(name))) throw new Error("Retention inventory is incomplete");
-    const bookReferences = db.query<BookReference, [typeof params]>(`
-      ${scope} SELECT id,path,identity_path,source_path FROM ${bookPathClaims(db)}
+    const bookReferences = db.query<BookReference, [string]>(`
+      WITH paths(path) AS (SELECT value FROM json_each(?))
+      SELECT id,path,identity_path,source_path FROM ${bookPathClaims(db)}
       WHERE path IN paths OR identity_path IN paths OR source_path IN paths
-      ORDER BY id LIMIT 5001`).all(params);
+      ORDER BY id LIMIT 5001`).all(JSON.stringify(files.map(file => root + "/" + file.relative_path)));
     if (bookReferences.length > 5000) throw new Error("Retention inventory exceeds bounded read budget");
-    const files = tables.get("managed_content_files")!.rows.map(row => String(row.id));
-    const shared = sharedVersionFiles(db, files, { movie: targetId, ownedVersionIds });
+    const shared = sharedVersionFiles(db, files.map(file => file.id), { movie: targetId, ownedVersionIds });
     if (shared.length) tables.set("lifecycle_version_files", { columns: ["file_id"], rows: shared });
     const associations = db.query<{file_id:string;version_id:number},[typeof params]>(
       `${scope} SELECT DISTINCT file_id,version_id FROM ${members}
        WHERE file_id IN files ORDER BY file_id,version_id LIMIT 5001`
     ).all(params);
     if (associations.length > 5000) throw new Error("Retention inventory exceeds bounded read budget");
-    return { tables, ownedVersionIds, associations, bookReferences, claims: retentionClaims(db, { movie: targetId }) };
+    return { tables, files, ownedVersionIds, associations, bookReferences, claims: retentionClaims(db, { movie: targetId }) };
   })();
 }
