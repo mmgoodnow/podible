@@ -1,5 +1,5 @@
 import { restoreDownload } from "../worker/attach-download";
-import { acquire, registerRelease, receiveDownload, type Evidence } from "@podible/engine/acquisition";
+import { acquire, type Evidence, type Recovery } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import { durableStep, type WorkerContext } from "../worker/context";
 import type { MovieServices } from "./operations";
@@ -20,7 +20,6 @@ export async function acquireMovie(
   const run = await prepareMovie(ctx, job, services);
   const { repo, acquisition, target, movie, configuration, active, initial, current, emit, excluded, retry } = run;
   const { publishImport, resume } = publication(run);
-  if (await resume()) return "done";
   const { select } = search(run);
   const { layout, attach, download } = transfer(run);
   const { inspect, claim } = importStages(run);
@@ -29,17 +28,17 @@ export async function acquireMovie(
     items: [{ media: "movie" as const, id: movie.id }], assertActive: active, download, inspect, claim,
     publish: ({ attempt, ref, versionId, offer }: Evidence<typeof claim>) => publishImport(versionId, attempt, offer.key, ref),
   };
-  const adding = initial.adding;
-  if (adding) {
-    if (adding.jobId !== job.id || adding.acquisitionId !== acquisition.id || adding.targetId !== target.id ||
-        adding.clientId !== services.client.id || adding.configuration !== configuration || adding.revision !== target.revision)
-      throw new Error("Movie registration no longer matches its request");
-    const result = await registerRelease({ ...stages, attach }, { ...adding, prefix: `movie:attempt:${adding.attempt}` }, "reconcile");
-    if (result === "done") return result;
-    excluded.add(adding.offer.key);
-  }
-  const pending = initial.transfer;
-  if (pending) {
+  type Saved = Recovery<number, Parameters<typeof attach>[0], Parameters<typeof download>[0], Evidence<typeof download>>;
+  async function restore(): Promise<Saved | undefined> {
+    const {adding, transfer:pending} = initial;
+    if (adding) {
+      if (adding.jobId !== job.id || adding.acquisitionId !== acquisition.id || adding.targetId !== target.id ||
+          adding.clientId !== services.client.id || adding.configuration !== configuration || adding.revision !== target.revision)
+        throw new Error("Movie registration no longer matches its request");
+      return { stage:"register", release:{ ...adding, prefix:`movie:attempt:${adding.attempt}` },
+        resumeAfter:adding.attempt, rejected:() => excluded.add(adding.offer.key) };
+    }
+    if (!pending) return;
     if (pending.configuration !== configuration || pending.revision !== target.revision ||
         pending.jobId !== job.id || pending.acquisitionId !== acquisition.id || pending.targetId !== target.id)
       throw new Error("Movie transfer no longer matches its request");
@@ -49,18 +48,17 @@ export async function acquireMovie(
       linked: () => repo.downloads(target.id, acquisition.id), downloadId: pending.downloadId,
       location: pending.location, infoHash: metadata.infoHash, shared: pending.shared,
     });
-    if (!ctx.repo.releaseHealth.isOfferBlocked({ key: offer.key, infoHash: metadata.infoHash })) {
-      const outcome = await receiveDownload(stages, {
-        ...attachment, attempt, metadata, selection, offer, prefix: `movie:attempt:${attempt}`,
-      });
-      if (outcome === "done") return "done";
-    }
-    excluded.add(offer.key);
+    const cursor = { resumeAfter:attempt, rejected:() => excluded.add(offer.key) };
+    if (ctx.repo.releaseHealth.isOfferBlocked({ key:offer.key, infoHash:metadata.infoHash }))
+      return { ...cursor,stage:"rejected" };
+    return { ...cursor,stage:"observe",attachment:{
+      ...attachment,attempt,metadata,selection,offer,prefix:`movie:attempt:${attempt}`,
+    } };
   }
 
   return acquire({
     ...stages,
-    attempts: [0, 1, 2].slice((pending?.attempt ?? adding?.attempt ?? -1) + 1), select, attach,
+    attempts: [0, 1, 2], select, attach, resumePublication: resume, restore,
     async exhausted() {
       emit(
         "blocked",

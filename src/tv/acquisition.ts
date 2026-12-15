@@ -1,6 +1,6 @@
 import type { TvInspectionStore } from "./inspection";
 import { restoreDownload } from "../worker/attach-download";
-import { acquire, registerRelease, receiveDownload, importVersion, type Evidence } from "@podible/engine/acquisition";
+import { acquire, type Evidence, type Recovery } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import { type WorkerContext } from "../worker/context";
 import { configuredTvServices, type TvServices } from "./runtime";
@@ -21,7 +21,6 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
   if (run.snapshot.consumedSources) run.emit("sources-consumed", "retained", `Skipped ${run.snapshot.consumedSources} verified source(s): no unused playable members for missing requested episodes`);
   const { acquisition, repo, settings, resumeInspection, pending, adding, active, episodes } = run;
   const { publish, resume } = publication(run);
-  if (await resume()) return "done";
   const choices = search(run);
   const { attempts, select, exhausted } = choices;
   const { layout, attach, download } = transfer(run, choices);
@@ -29,22 +28,10 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
 
   const stages = {
     items: episodes.map(episode => ({ media: "tv" as const, id: episode.id })), assertActive: active,
-    download, inspect, claim, publish: (version: Awaited<ReturnType<typeof claim>>) =>
+    download, inspect: (input: Evidence<typeof download>) => inspect(input,resumeInspection),
+    claim, publish: (version: Awaited<ReturnType<typeof claim>>) =>
       publish(version.prefix, version.versionId, version.ref),
   };
-  if (resumeInspection) {
-    checkBinding(resumeInspection);
-    const { source, attempt, prefix, skipFileIndexes, reusable } = resumeInspection;
-    if (!completeTvSource(source, await services.client.inspect(source.ref)))
-      throw new Error("TV source no longer belongs to this acquisition");
-    active();
-    const prepared = await tvSourceFiles(source, services.client, settings.tv.managedRoot);
-    const releaseEvidence = { key: source.offerKey, title: source.title, provider: source.provider };
-    const result = await importVersion({ ...stages, inspect: (item: Evidence<typeof download>) =>
-      inspect(item, resumeInspection) }, { attempt, prefix, skipFileIndexes, reusable, prepared, releaseEvidence });
-    if (result === "done") return result;
-    throw new Error("Retained TV selection requires another source");
-  }
   function resumePlan(attempt: number) {
     if (attempt === 3) {
       // The final scoped search was appended only after the initial attempts failed.
@@ -52,14 +39,24 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     }
     return attempts.find(p => p.prefix === `tv:attempt:${attempt}`);
   }
-  if (adding) {
-    const plan = resumePlan(adding.attempt);
-    if (!plan || adding.clientId !== services.client.id) throw new Error("TV registration changed");
-    const result = await registerRelease({ ...stages, attach }, { ...adding, kind: "new" as const, plan }, "reconcile");
-    if (result === "done") return result;
-    attempts.splice(0, attempts.indexOf(plan) + 1);
-  }
-  if (pending) {
+  type Saved = Recovery<typeof attempts[number],Parameters<typeof attach>[0],Parameters<typeof download>[0],Evidence<typeof download>>;
+  async function restore(): Promise<Saved | undefined> {
+    if (resumeInspection) {
+      checkBinding(resumeInspection);
+      const { source, attempt, prefix, skipFileIndexes, reusable } = resumeInspection;
+      if (!completeTvSource(source, await services.client.inspect(source.ref)))
+        throw new Error("TV source no longer belongs to this acquisition");
+      active();
+      const prepared = await tvSourceFiles(source, services.client, settings.tv.managedRoot);
+      const releaseEvidence = { key: source.offerKey, title: source.title, provider: source.provider };
+      return { stage:"inspect", resumeAfter:null, source:{ attempt, prefix, skipFileIndexes, reusable, prepared, releaseEvidence } };
+    }
+    if (adding) {
+      const plan = resumePlan(adding.attempt);
+      if (!plan || adding.clientId !== services.client.id) throw new Error("TV registration changed");
+      return { stage:"register", resumeAfter:plan, release:{ ...adding,kind:"new",plan } };
+    }
+    if (!pending) return;
     const { source, attempt, reason } = pending;
     const plan = resumePlan(attempt);
     if (!plan || source.ref.clientId !== services.client.id) throw new Error("TV transfer changed");
@@ -69,10 +66,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       location: source.location, infoHash: source.ref.nativeId, shared: pending.shared,
     });
     const offer = { key: source.offerKey, title: source.title, provider: source.provider };
-    const result = await receiveDownload(stages, { kind: "new", plan, ...attachment, offer, reason, metadata: source.manifest });
-    if (result === "done") return result;
-    attempts.splice(0, attempts.indexOf(plan) + 1);
+    return { stage:"observe",resumeAfter:plan,attachment:{kind:"new",plan,...attachment,offer,reason,metadata:source.manifest} };
   }
-
-  return acquire({ ...stages, attempts, select, attach, exhausted });
+  return acquire({ ...stages, attempts, select, attach, exhausted, resumePublication:resume, restore });
 }

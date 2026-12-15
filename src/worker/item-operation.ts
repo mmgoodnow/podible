@@ -1,4 +1,4 @@
-import { acquire, receiveDownload, registerRelease } from "@podible/engine/acquisition";
+import { acquire } from "@podible/engine/acquisition";
 import { resolveReleaseIndexes } from "@podible/engine/rules";
 import { ownedRegistration, retireRegistration, sameFiles } from "../media/transfer-controls";
 import { withRegistrationLock } from "../media/torrent-use";
@@ -166,27 +166,29 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
         return "done" as const;
       },
     };
-    if (claim.stage === "discover") {
-      const offers = selection.array().parse(await services.discover(scope));
-      const attempts = resolveReleaseIndexes(offers,family.rank(scope,offers).map(offer => offers.indexOf(offer)));
-      await acquire({
-        ...adapter,attempts,
-        async select(choice) {
-          repo.transaction(() => {
-            store.attach({acquisitionId,...choice});
-            repo.operations.checkpoint(claim,{v:1,choice},"register");
-          });
-          return choice;
-        },
-        async exhausted() { throw new Error("No eligible release"); },
-      });
-    } else {
-      const { choice } = checkpoint.parse(JSON.parse(claim.state_json ?? "null"));
-      jobs.assertSelection(acquisitionId,choice);
-      if (claim.stage === "register") await registerRelease(adapter,choice,"reconcile");
-      else if (claim.stage === "observe") await receiveDownload(adapter,choice);
-      else throw new Error("Unexpected item job stage");
-    }
+    await acquire({
+      ...adapter,
+      async restore() {
+        if (claim.stage === "discover" && claim.state_json === null) return;
+        const { choice } = checkpoint.parse(JSON.parse(claim.state_json ?? "null"));
+        jobs.assertSelection(acquisitionId,choice);
+        if (claim.stage === "register") return { stage:"register",release:choice,resumeAfter:null };
+        if (claim.stage === "observe") return { stage:"observe",attachment:choice,resumeAfter:null };
+        throw new Error("Unexpected item job stage");
+      },
+      async attempts() {
+        const offers = selection.array().parse(await services.discover(scope));
+        return resolveReleaseIndexes(offers,family.rank(scope,offers).map(offer => offers.indexOf(offer)));
+      },
+      async select(choice) {
+        repo.transaction(() => {
+          store.attach({acquisitionId,...choice});
+          repo.operations.checkpoint(claim,{v:1,choice},"register");
+        });
+        return choice;
+      },
+      async exhausted() { throw new Error("No eligible release"); },
+    });
     if (!commit) throw new Error("Missing lifecycle transition");
     return commit;
   });

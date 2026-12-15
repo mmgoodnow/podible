@@ -48,11 +48,12 @@ test("only inventory writes claims, the release store saves book releases and pu
 });
 
 test("media workflows share the attempt loop and screen registration checkpoints", async () => {
-  for (const file of ["movies/acquisition.ts", "tv/acquisition.ts", "worker/acquire.ts"]) {
+  for (const file of ["movies/acquisition.ts", "tv/acquisition.ts", "worker/acquire.ts", "worker/item-operation.ts"]) {
     const source = await Bun.file(path.join(src, file)).text();
     expect(source).toContain("acquire({");
+    expect(source).not.toMatch(/\b(registerRelease|receiveDownload|importVersion)\s*\(/);
     expect(source).not.toContain("registerLibraryDownload(");
-    if (file !== "worker/acquire.ts") {
+    if (!file.startsWith("worker/")) {
       const transfer = await Bun.file(path.join(src, file.replace("acquisition.ts", "acquisition-transfer.ts"))).text();
       expect(transfer).toContain("attachDownload(ctx,");
       expect(transfer).toContain("downloadDescriptor(ctx,");

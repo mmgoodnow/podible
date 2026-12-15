@@ -27,19 +27,32 @@ type Transfer<D, S, I, V> = {
 
 type Registration<R, D, S, I, V> = Scope & { attach(release: R): Outcome<D> } & Transfer<D, S, I, V>;
 
+// The adapter validates saved identities and reconstructs evidence. Only the
+// engine decides which effect can run next and when alternatives are legal.
+export type Recovery<A, R, D, S> = (
+  | { stage: "register"; release: R }
+  | { stage: "observe"; attachment: D }
+  | { stage: "inspect"; source: S }
+  | { stage: "rejected" }
+) & { resumeAfter: A | null; rejected?(): void };
+
 export type Alternatives<A> = {
   insert(...attempts: A[]): void;
   replace(...attempts: A[]): void;
 };
 
 export type MediaAdapter<A, R, D, S, I, V> = Scope & {
-  attempts: readonly A[];
+  // Dynamic discovery must not run while reconciling an earlier selection.
+  attempts: readonly A[] | (() => Promise<readonly A[]>);
   select(attempt: A, alternatives: Alternatives<A>): Outcome<R>;
   exhausted(): Promise<"done">;
 } & (
   // A multipart request can submit several independent, durable child jobs.
   { enqueueDownloads(release: R): Outcome<"queued"> } |
-  Registration<R, D, S, I, V>
+  (Registration<R, D, S, I, V> & {
+    resumePublication?(): Promise<"done" | undefined>;
+    restore?(): Promise<Recovery<A, R, D, S> | undefined>;
+  })
 );
 
 function checkScope(scope: Scope) {
@@ -92,7 +105,41 @@ export async function registerRelease<R, D, S, I, V>(adapter: Registration<R, D,
 
 export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S, I, V>): Promise<"done"> {
   checkScope(adapter);
-  const queue = [...adapter.attempts];
+  let start = 0;
+  if ("attach" in adapter) {
+    if (await adapter.resumePublication?.() === "done") return "done";
+    const saved = await adapter.restore?.();
+    if (saved) {
+      if (saved.resumeAfter !== null) {
+        if (typeof adapter.attempts === "function") throw new Error("Recovery requires a stable attempt list");
+        const index = adapter.attempts.indexOf(saved.resumeAfter);
+        if (index < 0 || adapter.attempts.lastIndexOf(saved.resumeAfter) !== index)
+          throw new Error("Missing or ambiguous recovery attempt");
+        start = index + 1;
+      }
+      adapter.assertActive();
+      switch (saved.stage) {
+        case "register":
+          if (await registerRelease(adapter, saved.release, "reconcile") === "done") return "done";
+          break;
+        case "observe":
+          if (await receiveDownload(adapter, saved.attachment) === "done") return "done";
+          break;
+        case "inspect":
+          if (!("inspect" in adapter)) throw new Error("Cannot resume inspection in a transfer-only job");
+          if (await importVersion(adapter, saved.source) === "done") return "done";
+          break;
+        case "rejected": break;
+        default: throw new Error("Unknown acquisition recovery stage");
+      }
+      adapter.assertActive();
+      saved.rejected?.();
+      if (saved.resumeAfter === null) throw new Error("Retained acquisition requires another source");
+    }
+  }
+  adapter.assertActive();
+  const attempts = typeof adapter.attempts === "function" ? await adapter.attempts() : adapter.attempts;
+  const queue = attempts.slice(start);
   let queued = false;
   for (let position = 0; position < queue.length; position++) {
     adapter.assertActive();

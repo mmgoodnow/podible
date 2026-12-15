@@ -94,6 +94,53 @@ test("only a fresh registration may skip an unattached release", async () => {
   expect(events).toEqual([]);
 });
 
+test("restart checks publication before restoring a transfer or discovering alternatives", async () => {
+  const events: string[] = [];
+  const adapter = {
+    ...example("movie",events),
+    async attempts(): Promise<number[]> { throw new Error("rediscovered releases"); },
+    async restore() { events.push("restore"); return {stage:"observe" as const,attachment:{id:1},resumeAfter:null}; },
+  };
+  await acquire({ ...adapter, async resumePublication() { events.push("resume"); return "done" as const; } });
+  expect(events).toEqual(["resume"]);
+  await acquire(adapter);
+  expect(events).toEqual(["resume","restore","download1","inspect1","claim1","publish1"]);
+});
+
+test("only a confirmed rejection can advance past the recovered attempt", async () => {
+  const events: string[] = [];
+  const adapter = {
+    ...example("movie",events),
+    async restore() {
+      return {stage:"register" as const,release:{id:2},resumeAfter:2,rejected() { events.push("rejected"); }};
+    },
+  };
+  await expect(acquire({ ...adapter, async attach() { return "retry" as const; } }))
+    .rejects.toThrow("Cannot reconcile pending registration");
+  expect(events).toEqual([]);
+  await acquire({ ...adapter, async download(input) {
+    if (input.id === 2) return "retry" as const;
+    return adapter.download(input);
+  } });
+  expect(events).toEqual(["attach2","rejected","select3","attach3","download3","inspect3","claim3","publish3"]);
+});
+
+test("an ambiguous or missing cursor fails before effects and a retained source cannot fall back", async () => {
+  const events: string[] = [];
+  const adapter = example("tv",events);
+  for (const attempts of [[1,3],[1,2,2]]) {
+    await expect(acquire({ ...adapter,attempts,async restore() {
+      return {stage:"observe",attachment:{id:2},resumeAfter:2};
+    } })).rejects.toThrow("ambiguous recovery attempt");
+  }
+  expect(events).toEqual([]);
+  await expect(acquire({ ...adapter,
+    async restore() { return {stage:"inspect",source:{id:2},resumeAfter:null}; },
+    async inspect(input) { events.push("inspect" + input.id); return "retry" as const; },
+  })).rejects.toThrow("Retained acquisition requires another source");
+  expect(events).toEqual(["inspect2"]);
+});
+
 test("publication failure propagates without selecting another release", async () => {
   const events: string[] = [];
   await expect(acquire({

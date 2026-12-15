@@ -92,6 +92,13 @@ demand. After an interrupted batch, reconcile each unconfirmed item with
 the publisher before retrying. Index visibility is not a submission receipt.
 Publishers must also be idempotent by version and item.
 
+The [acquisition engine](../packages/engine/acquisition.ts) now checks for
+publication recovery before restoring registration, transfer or inspection.
+Movie, TV and generic item operations return typed evidence to this loop.
+Only a confirmed rejection with an unambiguous position in a stable attempt
+list can advance to another release. Dynamic discovery cannot run during
+reconciliation. Book child jobs still resume at separate phase entry points.
+
 **Next merge gate:** make the real family routes use this same engine, not
 a fourth parallel workflow. Move real catalog and release rules behind the
 typed family contract, replace family job, recovery and retirement decisions,
