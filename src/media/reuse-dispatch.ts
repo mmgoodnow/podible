@@ -37,9 +37,13 @@ export function scheduleBookCopies(repo: DispatchRepo, release: Pick<ReleaseRow,
   return schedule(repo, { media: release.media_type, targetId: release.book_id }, release.id);
 }
 
-export function dispatchVideoCopies(repo: DispatchRepo, scope: CrossSeedScope, acquisitionId: number, selectedKey: string) {
+export function scheduleVideoCopies(repo: DispatchRepo, scope: CrossSeedScope, acquisitionId: number, selectedKey: string) {
   if (isBookCrossSeedScope(scope)) throw new Error("Expected a video scope");
-  runCopyDispatch(repo, schedule(repo, scope, acquisitionId, selectedKey));
+  return schedule(repo, scope, acquisitionId, selectedKey);
+}
+
+export function dispatchVideoCopies(repo: DispatchRepo, scope: CrossSeedScope, acquisitionId: number, selectedKey: string) {
+  runCopyDispatch(repo, scheduleVideoCopies(repo, scope, acquisitionId, selectedKey));
 }
 
 export function runCopyDispatch(repo: DispatchRepo, id?: string) {

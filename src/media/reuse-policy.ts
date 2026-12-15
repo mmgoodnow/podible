@@ -1,5 +1,6 @@
 import type { BooksRepo } from "../repo";
 import type { BookFormat, LibraryFormat } from "./formats";
+import type { CrossSeedScope } from "./cross-seed-state";
 
 export type ReuseDemand = {
   catalog: Pick<BooksRepo["catalog"], "getBookRow">;
@@ -7,6 +8,10 @@ export type ReuseDemand = {
   tv: Pick<BooksRepo["tv"], "target">;
   retention: Pick<BooksRepo["retention"], "get">;
 };
+
+export function canReuse(repo: { crossSeed: Pick<BooksRepo["crossSeed"], "hasFiles"> } & ReuseDemand, scope: CrossSeedScope) {
+  return repo.crossSeed.hasFiles(scope) && reusePolicy[scope.media].demandProblem(repo, scope.targetId) === null;
+}
 
 type ReusePolicy = {
   demandProblem(repo: ReuseDemand, id: number): string | null;

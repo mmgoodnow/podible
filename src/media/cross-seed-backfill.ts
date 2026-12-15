@@ -4,14 +4,14 @@ import { z } from "zod";
 import type { JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
 import { durableStep, type WorkerContext } from "../worker/context";
-import { canReuse, matchRetainedItem, type ReuseMatching } from "./reuse-matching";
+import { matchRetainedItem, type ReuseMatching } from "./reuse-matching";
+import { canReuse } from "./reuse-policy";
 import { indexerSources } from "./indexer-discovery";
 import { indexerGateway, type IndexerGateway, type IndexerMedia, type SearchResult } from "./indexer-gateway";
 import { IndexerError, indexerFailure } from "./indexer-errors";
 import type { DiscoveredIndexer } from "./prowlarr";
 import { feedIdentity } from "./release-inbox";
-import { queueCrossSeed } from "./cross-seed";
-import { selectedCopyId } from "./selected-copies";
+import { queueMatchedReuse } from "./cross-seed";
 import { movieQueryEvidence, movieSearchIds, planIndexerQuery, tvSearchEvidence } from "./indexer-query-plan";
 import { recordIndexerTraffic } from "./indexer-traffic";
 
@@ -38,12 +38,12 @@ function snapshot(repo: BooksRepo): Snapshot {
   }
   for (const target of repo.movies.targets()) {
     const scope = { media: "movie" as const, targetId: target.id }, movie = repo.movies.movie(target.movie_id);
-    if (movie && target.active_version_id !== null && canReuse(repo, scope))
+    if (movie && canReuse(repo, scope))
       targets.push({ scope, title: movie.title, query: `${movie.title}${movie.year ? ` ${movie.year}` : ""}` });
   }
   for (const target of repo.tv.targets()) {
     const scope = { media: "tv" as const, targetId: target.id }, entry = repo.tv.entry(target.entry_id);
-    if (entry && repo.tv.activeEpisodes(target.id).length && canReuse(repo, scope))
+    if (entry && canReuse(repo, scope))
       targets.push({ scope, title: entry.title, query: entry.title });
   }
   return { targets, throughId: repo.releaseInbox.retainedHighWater() };
@@ -126,17 +126,9 @@ async function route(ctx: BackfillContext, id: string, target: Target, entries: 
     ctx.execution?.assertActive();
     const previous = ctx.repo.getJsonState<{ queued: number; skipped: number }>(receiptKey);
     if (previous) return previous;
-    let queued = 0, skipped = entries.length - indexes.length;
-    for (const index of indexes) {
-      if (!canReuse(ctx.repo, target.scope)) { skipped++; continue; }
-      const releaseId = entries[index]!.id;
-      const attempts = ctx.repo.crossSeed.attemptsForRelease(target.scope, releaseId);
-      if (attempts.some(attempt => attempt.outcome?.kind === "seeding" && ctx.repo.crossSeed.hasRegistration(attempt) ||
-        ["queued", "running"].includes(ctx.repo.getJobStatus(attempt.jobId) ?? ""))) { skipped++; continue; }
-      const operationId = selectedCopyId(`backfill:${id}:${target.scope.media}:${target.scope.targetId}:${releaseId}:${ctx.repo.crossSeed.contentRevision(target.scope)}`);
-      if (ctx.repo.crossSeed.receipt(operationId)) { skipped++; continue; }
-      queueCrossSeed(ctx.repo, { operationId, scope: target.scope, releaseId: entries[index]!.id }, origin); queued++;
-    }
+    const admitted = queueMatchedReuse(ctx.repo, target.scope, indexes.map(index =>
+      ({ releaseId: entries[index]!.id, origin, backfillId: id })));
+    const queued = admitted.filter(row => row.queued).length, skipped = entries.length - queued;
     const result = { queued, skipped }; ctx.repo.setJsonState(receiptKey, result); return result;
   }));
 }

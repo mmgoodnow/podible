@@ -17,6 +17,7 @@ export const tvIntakeSchema = batch.extend({
   stalledPacks: z.array(z.object({ key: z.string(), hash: z.string() })).optional(),
   splitStalledPack: z.boolean().optional(),
   seasonPromotion: z.unknown().optional(),
+  promotionRankingId: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 });
 
 export const waitingPackSchema = z.object({ title: z.string(), episodeCount: id });

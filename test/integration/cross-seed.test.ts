@@ -20,7 +20,7 @@ import { queueCrossSeed, processCrossSeed, crossSeedPlan, crossSeedOffer, queueS
 import { indexerTrafficPrometheus } from "../../src/media/indexer-traffic";
 import { rememberSelectedCopies, selectedCopyOffer } from "../../src/media/selected-copies";
 import { discoverCrossSeeds } from "../../src/media/cross-seed-feed";
-import { canReuse } from "../../src/media/reuse-matching";
+import { canReuse } from "../../src/media/reuse-policy";
 import { assertCrossSeedDemand } from "../../src/media/cross-seed";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";

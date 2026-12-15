@@ -12,7 +12,7 @@ import { durableStep, type WorkerContext } from "../worker/context";
 import { inspectMetainfo } from "./metainfo";
 import { managedClient } from "./managed-transmission";
 import { formatJobs, managedRoots } from "./formats";
-import { reusePolicy, type ReuseDemand } from "./reuse-policy";
+import { canReuse, reusePolicy, type ReuseDemand } from "./reuse-policy";
 import { storagePaths } from "./managed-storage";
 import { adoptBookContent } from "../library/book-storage";
 import { finalizedCanonicalObject } from "./canonical-download";
@@ -55,8 +55,8 @@ const configuration = (settings: AppSettings, scope: CrossSeedScope) => createHa
 type ReuseOffers = Pick<BooksRepo, "getJsonState"> & {
   releaseInbox: Pick<BooksRepo["releaseInbox"], "entries">;
 };
-export type ReuseQueue = ReuseDemand & ReuseOffers & Pick<BooksRepo, "transaction" | "createJob" | "setJsonState"> & {
-  crossSeed: Pick<BooksRepo["crossSeed"], "contentRevision" | "receipt">;
+export type ReuseQueue = ReuseDemand & ReuseOffers & Pick<BooksRepo, "transaction" | "createJob" | "setJsonState" | "getJobStatus"> & {
+  crossSeed: Pick<BooksRepo["crossSeed"], "contentRevision" | "receipt" | "hasFiles" | "hasRegistration" | "optimisticRegistration" | "attemptsForOffer">;
 };
 
 export function assertCrossSeedDemand(repo: ReuseDemand, scope: CrossSeedScope) {
@@ -72,7 +72,7 @@ export function crossSeedOffer(repo: ReuseOffers, command: Pick<CrossSeedCommand
   return releaseOfferFromResult(entry.result);
 }
 
-export function queueCrossSeed(repo: ReuseQueue, raw: z.input<typeof crossSeedCommandSchema>, origin?: CrossSeedOrigin) {
+export function queueCrossSeed(repo: ReuseQueue, raw: z.input<typeof crossSeedCommandSchema>, origin?: CrossSeedOrigin, inventoryRevision?: string) {
   const command = crossSeedCommandSchema.parse(raw), commandHash = crossSeedCommandHash(command);
   return repo.transaction(() => {
     const previous = repo.crossSeed.receipt(command.operationId);
@@ -91,6 +91,7 @@ export function queueCrossSeed(repo: ReuseQueue, raw: z.input<typeof crossSeedCo
     const job = repo.createJob({ type: "torrent_reuse", payload: { operationId: command.operationId },
       idempotencyKey: `torrent-reuse:${command.operationId}`, maxAttempts: 3 });
     const receipt: CrossSeedReceipt = { command, commandHash, jobId: job.id, createdAt: new Date().toISOString(),
+      offerKey: offer.key, inventoryRevision,
       ...(offer.inboxId ? { feedReleaseId: offer.inboxId } : {}),
       origin: origin ?? (command.selectionCopyId ? "acquisition-search" : "manual") };
     repo.setJsonState(crossSeedStateKey(command.operationId), receipt);
@@ -98,22 +99,50 @@ export function queueCrossSeed(repo: ReuseQueue, raw: z.input<typeof crossSeedCo
   });
 }
 
-/** Called after canonical import, before Plex verification; each copy is independently recoverable. */
-export function queueSelectedCrossSeeds(repo: ReuseQueue, scope: CrossSeedScope, acquisitionId: number, selectedKey: string) {
+type Match = { selectionCopyId: string; origin: "acquisition-search" }
+  | { releaseId: number; origin: "rss" | "autobrr" }
+  | { releaseId: number; origin: "backfill-history" | "backfill-search"; backfillId: string };
+
+function stillOwnsReuse(repo: ReuseQueue, receipt: CrossSeedReceipt) {
+  const registration = repo.crossSeed.optimisticRegistration(receipt.command.operationId);
+  return (registration && registration.status !== "removed") || repo.crossSeed.hasRegistration(receipt) ||
+    ["queued", "running"].includes(repo.getJobStatus(receipt.jobId) ?? "");
+}
+
+/** Discovery supplies evidence, not a new right to register the same offer. */
+export function queueMatchedReuse(repo: ReuseQueue, scope: CrossSeedScope, matches: Match[]) {
   return repo.transaction(() => {
+    if (!matches.length || !canReuse(repo, scope)) return [];
     const revision = repo.crossSeed.contentRevision(scope);
-    return selectedCopies(repo, scope, acquisitionId, selectedKey).map(copy => {
-      const pointer = `cross-seed:selected-latest:${copy.id}`;
-      const previousId = repo.getJsonState<string>(pointer);
-      const previous = previousId ? repo.crossSeed.receipt(previousId) : null;
-      // Never transfer an existing daemon registration/layout to a new operation UUID.
-      if (previous && previous.outcome?.kind !== "incompatible" && (!previous.outcome || previous.outcome.torrentId !== undefined || previous.outcome.infoHash !== undefined ||
-        previous.outcome.kind === "seeding" || previous.outcome.kind === "unsupported")) return previous;
-      const receipt = queueCrossSeed(repo, { operationId: selectedCopyId(`${copy.id}:${revision}`), scope, selectionCopyId: copy.id });
-      repo.setJsonState(pointer, receipt.command.operationId);
-      return receipt;
+    return matches.map(match => {
+      const source = "releaseId" in match ? { releaseId: match.releaseId } : { selectionCopyId: match.selectionCopyId };
+      const offer = crossSeedOffer(repo, { scope, ...source });
+      const rescan = "backfillId" in match ? match.backfillId : null;
+      const operationId = selectedCopyId(JSON.stringify([scope.media, scope.targetId, offer.key, revision, rescan]));
+      const releaseId = source.releaseId ?? offer.inboxId;
+      // A new explicit scan can retry a terminal result. An in-flight operation
+      // or a live layout always wins, even when more files have arrived.
+      const attempts = repo.crossSeed.attemptsForOffer(scope, offer.key);
+      const previous = attempts.find(row => stillOwnsReuse(repo, row)) ??
+        attempts.find(row => row.command.operationId === operationId || (!rescan && row.inventoryRevision === revision));
+      if (previous) {
+        if (releaseId && previous.command.selectionCopyId && !previous.feedReleaseId) {
+          const linked = { ...previous, feedReleaseId: releaseId };
+          repo.setJsonState(crossSeedStateKey(previous.command.operationId), linked);
+          return { receipt: linked, queued: false };
+        }
+        return { receipt: previous, queued: false };
+      }
+      const receipt = queueCrossSeed(repo, { operationId, scope, ...source }, match.origin, revision);
+      return { receipt, queued: true };
     });
   });
+}
+
+/** Called after canonical import, before Plex verification; each copy is independently recoverable. */
+export function queueSelectedCrossSeeds(repo: ReuseQueue, scope: CrossSeedScope, acquisitionId: number, selectedKey: string) {
+  return repo.transaction(() => queueMatchedReuse(repo, scope, selectedCopies(repo, scope, acquisitionId, selectedKey)
+    .map(copy => ({ selectionCopyId: copy.id, origin: "acquisition-search" }))).map(row => row.receipt));
 }
 
 export function reuseCandidate(bytes: Uint8Array): ReuseCandidateManifest {

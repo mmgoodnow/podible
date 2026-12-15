@@ -2,14 +2,14 @@ import type { Database } from "bun:sqlite";
 import { DemandStore } from "./demand";
 import { AttemptStore } from "./attempts";
 import { InventoryStore } from "./inventory";
-import { VersionStore } from "./versions";
+import { retainedVersionFiles, VersionStore } from "./versions";
 import { ReleaseStore } from "./releases";
 export { ReleaseStore };
 export { consumerManifest, provenConsumers } from "./inventory";
 export { attemptDemand, transferClaims, reservationManifest, type Authority } from "./attempts";
 export { IncompletePublication } from "./versions";
 export { DemandStore, AttemptStore, InventoryStore, VersionStore };
-export { assertVersionMembership, fileManifest, publicationFileUse } from "./versions";
+export { assertVersionMembership, fileManifest, publicationFileUse, retainedVersionFiles } from "./versions";
 
 type Request = {
   id: string; userId: number; workId: string; family: string;
@@ -217,14 +217,12 @@ export class LifecycleStore {
       if (!this.row("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND reason='reuse'",acquisitionId))
         throw new Error("Not a reuse operation");
       const files = new Set<string>();
-      for (const member of members) {
-        // open() requires live demand for the registration. A partial
-        // withdrawal does not change which files the torrent must contain.
-        const current = this.ids(`SELECT f.file_id AS id FROM lifecycle_publications p
-          JOIN lifecycle_version_files f USING(version_id,item_id) WHERE item_id=? AND status='active'`,member);
-        if (!current.length) throw new Error("Missing active files");
-        for (const file of current) files.add(file);
-      }
+      // A partial withdrawal does not shrink the torrent's required file set.
+      const current = this.db.query<{item_id:string;id:string},[string]>(`SELECT f.item_id,f.id
+        FROM lifecycle_publications p JOIN (${retainedVersionFiles}) f USING(version_id,item_id)
+        WHERE status='active'`).all(JSON.stringify(members));
+      if (new Set(current.map(row => row.item_id)).size !== members.length) throw new Error("Missing active files");
+      for (const file of current) files.add(file.id);
       equalCoverage([...files],fileIds);
       const inventory = new InventoryStore(this.db);
       for (const file of files) inventory.seed(acquisitionId,transferId,file);

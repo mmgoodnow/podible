@@ -11,6 +11,9 @@ import { streamAudioManifestation } from "../../src/library/media";
 import { bookManualSelectionKey } from "../../src/library/quality-state";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { DOWNLOAD_STALL_MS } from "../../src/media/download-lifecycle";
+import { crossSeedOffer } from "../../src/media/cross-seed";
+import { bookSelectionKey } from "../../src/media/reuse-dispatch";
+import { readSelection } from "../../src/media/selected-copies";
 import { BooksRepo } from "../../src/repo";
 import { appRouter } from "../../src/trpc";
 import { testWorker } from "../fixtures/native-worker";
@@ -25,12 +28,13 @@ const releases = [
   { id: "reading", name: "reading.mp3", title: `${query} Read by Jane Reader MP3` },
 ];
 
-function matching(prompt: string, edition: AudioEdition, titles: string[]) {
-  const parts = titles.map((title) => Number(prompt.split("\n").find((line) => line.includes(`| ${title} |`))?.split("|")[1]));
-  return { selections: [{ audioEdition: edition, parts }], confidence: 0.99, reason: "Fixture performance evidence" };
+function matching(prompt: string, edition: AudioEdition, titles: string[], copies?: string[][]) {
+  const index = (title: string) => Number(prompt.split("\n").find((line) => line.includes(`| ${title} |`))?.split("|")[1]);
+  return { selections: [{ audioEdition: edition, parts: titles.map(index), matchingIndexes: copies?.map(group => group.map(index)) }],
+    confidence: 0.99, reason: "Fixture performance evidence" };
 }
 
-async function fixture(reply: (prompt: string) => unknown, options: { stalled?: string; badImport?: string } = {}) {
+async function fixture(reply: (prompt: string) => unknown, options: { stalled?: string; badImport?: string; copies?: string[] } = {}) {
   const audio = Bun.spawnSync(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=220:duration=0.3",
     "-c:a", "libmp3lame", "-f", "mp3", "pipe:1"]);
   if (audio.exitCode !== 0) throw new Error(`Fixture audio encoding failed: ${audio.stderr}`);
@@ -44,9 +48,10 @@ async function fixture(reply: (prompt: string) => unknown, options: { stalled?: 
   settings.polling.rtorrentMs = 500;
   settings.agents.apiKey = "never-expose-fixture-key";
   settings.agents.editionPreference = "global preference must not appear";
-  const torrents = Object.fromEntries(releases.map(({ id, name }) => [id,
+  const offers = [...releases, ...(options.copies ?? []).map((title, i) => ({ id: `copy${i}`, name: `copy${i}.mp3`, title }))];
+  const torrents = Object.fromEntries(offers.map(({ id, name }) => [id,
     bookTorrentMetainfo(id === options.badImport ? "readme.txt" : name, audioBytes)]));
-  const torznab = startMockTorznab({ results: releases.map(({ id, title }) => ({ title, torrentId: id, size: audioBytes.length })), torrents });
+  const torznab = startMockTorznab({ results: offers.map(({ id, title }) => ({ title, torrentId: id, size: audioBytes.length })), torrents });
   settings.torznab = [{ name: "fixture", baseUrl: torznab.baseUrl, apiKey: "never-expose-indexer-key" }];
   repo.updateSettings(settings);
   const prompts: string[] = [];
@@ -68,7 +73,8 @@ async function fixture(reply: (prompt: string) => unknown, options: { stalled?: 
   const caller = appRouter.createCaller({ ...context, session: repo.identity.getSessionByTokenHash(hashSessionToken("edition-reader")) });
   const anonymous = appRouter.createCaller({ ...context, session: null });
   const logs: string[] = [];
-  const runtime = await testWorker({ ...context, getSettings: () => repo.getSettings(), modelProvider, onLog: (line) => logs.push(line) });
+  const runtime = await testWorker({ ...context, getSettings: () => repo.getSettings(), modelProvider, onLog: (line) => logs.push(line),
+    crossSeedAdapters: { client: () => torrentClient, fetchMetainfo: async offer => torrents[offers.find(o => o.title === offer.title)!.id]! } });
 
   async function complete(id: string) {
     const record = torrentClient.records.get(infoHashFromTorrentBytes(torrents[id]!))!;
@@ -160,6 +166,37 @@ test("reader requests both performances, publishes ordered parts, and preserves 
   } finally { await f.close(); }
 }, 15_000);
 
+test("explicit performance keeps only the matched part's reuse evidence and dispatches it on import", async () => {
+  const copies = [releases[1]!.title + " Mirror", releases[0]!.title + " Wrong part"];
+  const f = await fixture(prompt => matching(prompt, "dramatized", releases.slice(0, 2).map(r => r.title), [[], copies]), { copies });
+  try {
+    const request = await f.queue("dramatized");
+    await f.until(() => f.repo.getJobStatus(request.jobId!) === "succeeded");
+    const scope = { media: "audio" as const, targetId: f.book.id };
+    const rows = f.repo.bookReleases.forBook(f.book.id);
+    expect(rows).toHaveLength(2);
+    const part = (i: number) => rows.find(row => row.title === releases[i]!.title)!;
+    expect(f.repo.getJsonState(bookSelectionKey(part(0).id))).toBeNull();
+    const keys = f.repo.getJsonState<string[]>(bookSelectionKey(part(1).id))!;
+    expect(keys).toHaveLength(1);
+    const group = readSelection(f.repo, scope, part(1).id, keys[0]!);
+    expect(group.selected.title).toBe(releases[1]!.title);
+    expect(group.copies.map(copy => copy.offer.title)).toEqual([copies[0]!]);
+    expect(f.repo.crossSeed.receipts()).toEqual([]);
+    await f.complete("drama1");
+    await f.until(() => f.repo.assets.listAssetsByBook(f.book.id).length === 1);
+    expect(f.repo.crossSeed.receipts()).toEqual([]);
+    await f.complete("drama2");
+    await f.until(async () => (await f.status("dramatized")).status === "ready");
+    const receipts = f.repo.crossSeed.receipts();
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]!.command).toMatchObject({ scope, selectionCopyId: group.copies[0]!.id });
+    expect(crossSeedOffer(f.repo, receipts[0]!.command).title).toBe(copies[0]!);
+    expect(f.repo.listJobsByType("download")).toHaveLength(2);
+    expect(f.prompts[0]).not.toContain("Do not return matching copies");
+  } finally { await f.close(); }
+}, 15_000);
+
 test("only the fixed authenticated edition request is accepted; uncertain or mismatched selections never snatch", async () => {
   let attempt = 0;
   const f = await fixture((prompt) => ({ ...matching(prompt, attempt === 0 ? "narrated" : "dramatized", [releases[0]!.title]), confidence: attempt === 1 ? 0.4 : 1 }));
@@ -216,12 +253,16 @@ test("targeted import failure does not fall back to another performance or publi
 }, 15_000);
 
 test("targeted download failure cannot enqueue generic recovery or leak private provider errors", async () => {
-  const f = await fixture((prompt) => matching(prompt, "narrated", [releases[2]!.title]), { stalled: "reading" });
+  const copyTitle = releases[2]!.title + " Mirror";
+  const f = await fixture((prompt) => matching(prompt, "narrated", [releases[2]!.title], [[copyTitle]]), { stalled: "reading", copies: [copyTitle] });
   try {
     const request = await f.queue("narrated");
     await f.until(() => f.repo.getJobStatus(request.jobId!) === "succeeded");
     await f.complete("reading");
     await f.until(async () => (await f.status("narrated")).status === "failed");
+    expect(f.repo.getJsonState(bookSelectionKey(f.repo.bookReleases.forBook(f.book.id)[0]!.id))).toHaveLength(1);
+    expect(f.repo.crossSeed.receipts()).toEqual([]);
+    expect(f.torrentClient.adds).toHaveLength(1);
     expect(f.repo.listJobsByType("acquire").map((job) => job.id)).toEqual([request.jobId!]);
     expect(f.repo.listJobsByType("import")).toEqual([]);
     const response = JSON.stringify(await f.caller.book.audioEditionRequests(f.params));

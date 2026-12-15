@@ -38,22 +38,34 @@ export function rememberSelectedCopies(repo: Pick<BooksRepo, "bookReleases" | "t
   }
   const key = groupKey(scope, acquisitionId, selected.key);
   return repo.transaction(() => {
-    const previous = repo.getJsonState<unknown>(key);
+    const previous = groupSchema.nullish().parse(repo.getJsonState(key));
     if (previous) {
-      const group = groupSchema.parse(previous);
-      if (group.selected.key !== selected.key || group.selected.provider !== selected.provider ||
-          group.selected.infoHash !== selected.infoHash) throw new Error("Selection identity changed");
-      if (review === undefined) return group;
-      const refreshed = groupSchema.parse({ ...group,selected,review });
-      repo.setJsonState(key,refreshed);
-      return refreshed;
+      if (previous.selected.key !== selected.key || previous.selected.provider !== selected.provider ||
+          previous.selected.infoHash !== selected.infoHash || previous.copies.some(copy =>
+            copy.acquisitionId !== acquisitionId || copy.scope.targetId !== scope.targetId ||
+            copy.scope.media !== scope.media || copy.selectedOfferKey !== selected.key))
+        throw new Error("Selection identity changed");
     }
-    const unique = [...new Map(alternatives.filter(offer => offer.key !== selected.key).map(offer => [offer.key, offer])).values()];
-    const group = groupSchema.parse({ selected, review, copies: unique.map(offer => ({
-      id: selectedCopyId(JSON.stringify([scope, acquisitionId, selected.key, offer.key])),
-      scope, acquisitionId, selectedOfferKey: selected.key, offer,
-    })) });
-    for (const copy of group.copies) repo.setJsonState(copyKey(copy.id), copy);
+    // Later searches may prove additional matches. Never overwrite a copy a
+    // worker is already using, or promote a match into the download ranking.
+    const known = new Map(previous?.copies.map(copy => [copy.offer.key, copy]));
+    const originalCount = known.size;
+    for (const offer of alternatives) {
+      if (offer.key === selected.key) continue;
+      const existing = known.get(offer.key);
+      if (existing) {
+        if (existing.offer.provider !== offer.provider || existing.offer.infoHash !== offer.infoHash)
+          throw new Error("Copy identity changed");
+        continue;
+      }
+      const copy = { id: selectedCopyId(JSON.stringify([scope, acquisitionId, selected.key, offer.key])),
+        scope, acquisitionId, selectedOfferKey: selected.key, offer };
+      known.set(offer.key, copy);
+    }
+    if (previous && known.size === originalCount && review === undefined) return previous;
+    const group = groupSchema.parse({ selected: previous && review === undefined ? previous.selected : selected,
+      review: review === undefined ? previous?.review : review, copies: [...known.values()] });
+    for (const copy of group.copies.slice(originalCount)) repo.setJsonState(copyKey(copy.id), copy);
     repo.setJsonState(key, group);
     const source = sourceKey(scope, selected.key);
     const ids = z.array(z.string().uuid()).parse(repo.getJsonState(source) ?? []);

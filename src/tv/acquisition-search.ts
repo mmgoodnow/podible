@@ -5,7 +5,9 @@ import { assertDownloadObservation, DOWNLOAD_STALL_MS } from "../media/download-
 import { durableStep } from "../worker/context";
 import { providerStep, waitForIndexers } from "../worker/provider-step";
 import { reviewedSelection } from "../worker/video-selection";
-import { type TvDecider } from "./agents";
+import type { TvDecider } from "./agents";
+import { releaseOfferSchema, type ReleaseOffer } from "../media/release-offer";
+import { isExecutionInterruption } from "../runtime/execution-control";
 import { refreshFeedOffers } from "../media/feed-offers";
 import { completeTvSource, reusableTvSources, tvSourceSchema, type TvSource } from "./source-reuse";
 import { TorrentNotFoundError, type TorrentSnapshot } from "../media/torrent-client";
@@ -27,7 +29,7 @@ export function search(run: TvRun) {
   } = run;
   const choices = reviewedSelection(ctx.repo,history,{media:"tv",targetId:target.id},acquisition.id,
     [ctx.repo.jobExecutionGeneration(run.job.id),run.expected,snapshot.episodeIds,policy,promotion?.fingerprint,intake.feedOffers?.map(o => o.key)],
-    z.object({reason:z.string()}));
+    z.object({ reason: z.string(), matchingOffers: releaseOfferSchema.array().optional() }));
   const splitStalledBatch = async () => {
     if (promotion || !stalledPacks.length || intake.stalledPacks || retry.capacityProblem || episodes.length < 2) return false;
     const handedOff = await durableStep(ctx, "tv:split-stalled-pack", () => ctx.repo.transaction(() => {
@@ -96,6 +98,30 @@ export function search(run: TvRun) {
   };
 
   type Attempt = (typeof attempts)[number];
+  async function reviewPromotion(offers: ReleaseOffer[]) {
+    const eligible = offers.filter(offer => !excluded.has(offer.key) &&
+      !(offer.infoHash && excludedHashes.has(offer.infoHash.toLowerCase())) &&
+      (offer.sizeBytes ?? 0) <= (settings.tv.maximumReleaseBytes ?? Infinity));
+    const offer = eligible[0] ?? null;
+    const pick = { offer, reason: "Checking season pack from the release inbox" };
+    if (!offer || eligible.length < 2) return pick;
+
+    // Feed order owns the attempt. Review only this batch, without title search
+    // or permission to promote a copy or ranked alternative into the attempt.
+    try {
+      const review = await services.decider(entry, "feed-only").select({ entry, episodes, policy, offers: eligible, allowDecisions: false,
+        excludedHashes: [...excludedHashes], maximumReleaseBytes: settings.tv.maximumReleaseBytes ?? undefined });
+      if (!review.offer || !review.matchingOffers?.length) return pick;
+      const group = new Set([review.offer, ...review.matchingOffers].map(candidate => candidate.key));
+      if (!group.has(offer.key)) return pick;
+      return { ...pick, matchingOffers: eligible.filter(candidate => candidate.key !== offer.key && group.has(candidate.key)) };
+    } catch (error) {
+      if (isExecutionInterruption(error)) throw error;
+      // Optional copy evidence cannot block independent pack verification.
+      return pick;
+    }
+  }
+
   const select = async (plan: Attempt, alternatives: Alternatives<Attempt>) => {
     const { source: reusable, attempt, prefix } = plan;
     if (promotion && !promotionScope()) return stopPromotion("TV season pack is no longer opted in or in scope; existing episodes retained");
@@ -123,8 +149,7 @@ export function search(run: TvRun) {
         const selection = await durableStep(ctx, `${prefix}:select:${wave}`, async () => {
           const offers = search.offers.filter(offer => !history.find(offer.key,offer.infoHash) && !ctx.repo.releaseHealth.isOfferBlocked(offer));
           const result: Awaited<ReturnType<TvDecider["select"]>> = promotion
-            ? { offer: offers.find(offer => !excluded.has(offer.key) && (offer.sizeBytes ?? 0) <= (settings.tv.maximumReleaseBytes ?? Infinity)) ?? null,
-              reason: "Checking season pack from the release inbox" }
+            ? await reviewPromotion(offers)
             : await services.decider(entry).select({ entry, episodes, policy, excludedOfferKeys: [...excluded],
               excludedHashes: [...excludedHashes],
               maximumReleaseBytes: settings.tv.maximumReleaseBytes ?? undefined, offers,
@@ -133,10 +158,14 @@ export function search(run: TvRun) {
           ctx.repo.transaction(() => {
             active();
             if (result.offer) {
-              const copies = promotion ? [] : (result.matchingOffers ?? []).filter(copy =>
+              const copies = (result.matchingOffers ?? []).filter(copy =>
                 !excluded.has(copy.key) && !history.find(copy.key,copy.infoHash) && !ctx.repo.releaseHealth.isOfferBlocked(copy) &&
                 (copy.sizeBytes === null || copy.sizeBytes <= (settings.tv.maximumReleaseBytes ?? Infinity)));
-              choices.save(attempt,result.offer,result,copies,promotion ? [] : result.alternatives);
+              if (promotion) {
+                // Keep matches private to the ranking until the whole pack is promoted.
+                intake.promotionRankingId = choices.save(attempt, result.offer,
+                  { reason: result.reason, matchingOffers: copies }, "defer");
+              } else choices.save(attempt, result.offer, { reason: result.reason }, copies, result.alternatives);
             }
             repo.decision(acquisition.id, { ...intake, selection: { title: result.offer?.title ?? null, provider: result.offer?.provider ?? null, reason: result.reason }, attempt });
           });
@@ -197,5 +226,5 @@ export function search(run: TvRun) {
     return { kind: "new" as const, plan, offer, reason: selection.reason };
   };
 
-  return { attempts, select, exhausted, coverPack, canWaitForPack, stallDeadlineMs, livePacks };
+  return { attempts, select, exhausted, coverPack, canWaitForPack, stallDeadlineMs, livePacks, readRanking: choices.readRanking };
 }

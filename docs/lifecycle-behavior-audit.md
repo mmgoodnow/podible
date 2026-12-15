@@ -9,6 +9,10 @@ An old test of a job count is not evidence that the user needs that many jobs.
 
 | Same situation | Previously | Common behavior |
 | --- | --- | --- |
+| A reviewer suggests an invalid optional copy | Books and movies could lose the whole choice; TV filtered the suggestions | [Resolve copies separately](../packages/engine/rules.ts). Keep the valid primary, ignore unknown indexes, and discard assignments to multiple parts. Never accept a fabricated primary. |
+| Search and RSS find the same offer | The saved copy and the inbox row could each start a job. Backfill checked only the inbox row. | [Admit the offer once](../src/media/cross-seed.ts) for the same library scope and file set. Preserve the original discovery source and link a later feed sighting. A deliberate rescan can retry a terminal result but not replace a live registration. |
+| The retained files change | Books relied on timestamps; video relied on the newest version and counts | [Use the actual file list](../src/media/file-inventory.ts) for eligibility, retries and planning. On shared storage check the complete version before matching sizes. No media bytes are read for this decision. |
+| A user chose an exact performance or approved a pack | The worker discarded matching copies along with substitute downloads | Keep proven matches separate from the download ranking. Check audiobook part order and performance. A promotion only dispatches its saved matches after approval and publication checks succeed. |
 | A request ends after another person or a manual choice joins | Book downloads read a job flag; video maintenance checked request membership | [Check the acquisition](../packages/lifecycle/attempts.ts) and the complete transfer before intervening. A manual choice can keep a download alive while the request still identifies the other parts to resume. Missing members are not withdrawals. |
 | A transfer loses a consumer link | A surviving owner could look exclusive, or an empty registration could look abandoned | [Check the exact set](../packages/lifecycle/inventory.ts) before pause, recheck, reassignment or retirement. Intentional detachment updates that set; missing evidence blocks control. |
 | Restart after selecting a release | Books copied the tail into a separate record, video embedded it in cross-seed evidence and album jobs carried it inline | [One private ranking](../src/worker/selection.ts) binds the position and complete choices to the acquisition and baseline. Ordered parts belong to one choice. An interrupted registration is not permission to advance. |
@@ -48,14 +52,12 @@ allowed eviction. Adding the consumer after queuing also passed both final
 checks. All four cases now block eviction. This does not establish whether
 such a file exists on a live installation.
 
-## Open differences
+## Product boundaries
 
-These are code-review findings, not counts of production failures. Reproduce
-each with the same inputs across consumers before marking it fixed.
-
-| Situation | Difference to eliminate | Product rule to test |
-| --- | --- | --- |
-| Same files, different discovery trigger | [Backfill](../src/media/cross-seed-backfill.ts), RSS, explicit performances and season promotions do not always retain or use the same matches | Use retained files and proven coverage, regardless of discovery path. A seed-only registration never authorizes downloading missing pieces. |
+The [discovery tests](../test/integration/cross-seed-backfill.test.ts) reproduced
+two jobs for one offer in either arrival order. This was a local queue
+duplication, not evidence that a client downloaded twice. An offer match
+does not establish byte coverage or permission to repair a seed-only torrent.
 
 Keep ordered book parts, explicit performances, independent formats and
 quality choices, episode coverage, aired status, season consent, indivisible

@@ -83,7 +83,12 @@ export function reconcileTvView(repo: TvView, roots: TvRoots, assertActive: () =
 }
 export class TvPromotionRejected extends Error {}
 export class TvDemandChanged extends Error {}
-export type TvPublicationGuard = { expectedRevision: number; validate(): void; verifyRoster(): Promise<boolean> };
+export type TvPublicationGuard = {
+  expectedRevision: number;
+  validate(): void;
+  verifyRoster(): Promise<boolean>;
+  onPromote?(): void;
+};
 
 export async function publishTvVersion(input: { repo: TvPublicationStore; roots: TvRoots; library: TvLibrary; targetId: number; versionId: number; assertActive?: () => void; scan?: boolean; pendingIsExpected?: boolean; onReconcile?: (ms: number) => void; guard?: TvPublicationGuard; wanted?: () => number[] | undefined; recovery?: PublicationRecovery }) {
   const { repo, roots, targetId, versionId, library, guard } = input;
@@ -177,6 +182,7 @@ export async function publishTvVersion(input: { repo: TvPublicationStore; roots:
         guarded(() => {
           guard.validate();
           promote(guard.expectedRevision, episodeIds, true);
+          guard.onPromote?.();
         });
       } else guarded(() => {
         const ids = input.wanted?.();

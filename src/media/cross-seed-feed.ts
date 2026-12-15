@@ -1,20 +1,16 @@
-import { createHash } from "node:crypto";
 import { feedBatch, feedEvidence, identityReceipt, type FeedMatch } from "./feed-identity";
 import { matchWithRetry } from "../worker/feed-matching";
 import type { JobRow } from "../app-types";
 import { assertWorkerActive, durableStep, type WorkerContext } from "../worker/context";
-import { canReuse, matchRetainedBooks, matchRetainedVideo, type ReuseMatching } from "./reuse-matching";
-import { queueCrossSeed } from "./cross-seed";
+import { matchRetainedBooks, matchRetainedVideo, type ReuseMatching } from "./reuse-matching";
+import { canReuse } from "./reuse-policy";
+import { queueMatchedReuse } from "./cross-seed";
 import type { IndexerMedia } from "./indexer-gateway";
 import { AUTOBRR_ID_PREFIX } from "./autobrr";
 
 type Context = ReuseMatching & Pick<WorkerContext, "execution" | "assertOperationActive" | "deferProvider">;
 const payload = feedBatch.pick({ releaseIds: true }).extend({ identity: identityReceipt.optional() });
 const feedOrigin = (feedId: string) => feedId.startsWith(AUTOBRR_ID_PREFIX) ? "autobrr" as const : "rss" as const;
-const operationId = (value: string) => {
-  const hash = createHash("sha256").update(value).digest("hex");
-  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
-};
 
 /** New feed events route to retained content too, independently of missing/upgrade requests. */
 export async function discoverCrossSeeds(ctx: Context, job: JobRow): Promise<"done"> {
@@ -58,9 +54,7 @@ async function queueMatches<T, M extends FeedMatch>(ctx: Context, media: Indexer
         const entry = entries[index]!;
         await durableStep(ctx, `reuse-feed:queue:${targetId}:${entry.id}`, () => {
           assertWorkerActive(ctx);
-          if (!canReuse(ctx.repo, scope)) return;
-          queueCrossSeed(ctx.repo, { operationId: operationId(`${media}:${targetId}:${entry.id}:v1`),
-            scope, releaseId: entry.id }, feedOrigin(entry.feed_id));
+          queueMatchedReuse(ctx.repo, scope, [{ releaseId: entry.id, origin: feedOrigin(entry.feed_id) }]);
         });
       }
     }

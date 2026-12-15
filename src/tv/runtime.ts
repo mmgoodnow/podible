@@ -14,7 +14,7 @@ import type { TvCatalog } from "./catalog";
 
 export type TvServices = {
   search(entry: TvEntry, query?: string, episodes?: TvEpisode[]): Promise<ReleaseSearch>;
-  decider(entry: TvEntry): TvDecider;
+  decider(entry: TvEntry, mode?: "feed-only"): TvDecider;
   client: TorrentClient;
   library: TvLibrary;
   fetchMetainfo: MetainfoFetcher;
@@ -25,7 +25,8 @@ export type TvServices = {
 export function configuredTvServices(settings: AppSettings, modelProvider: ModelProvider | undefined, repo: BooksRepo): TvServices {
   return {
     search: (entry, query, episodes) => searchTvReleases(settings, entry, query, { repo, modelProvider, episodes }),
-    decider: (entry) => createTvDecider(settings, modelProvider, (query) => searchTvReleases(settings, entry, query, { repo, modelProvider }),
+    decider: (entry, mode) => createTvDecider(settings, modelProvider,
+      mode === "feed-only" ? undefined : (query) => searchTvReleases(settings, entry, query, { repo, modelProvider }),
       offer => cachedReleaseMetainfo(repo, offer, "inspection")),
     client: managedTvTransmission(settings.tv.managedRoot),
     library: new PlexTvLibrary({ url: settings.movies.plexUrl, token: settings.movies.plexToken, sectionId: settings.tv.plexSectionId }),

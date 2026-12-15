@@ -32,6 +32,19 @@ export const fileManifest = `(SELECT json_group_array(json_array(i.item_id,f.fil
   FROM lifecycle_version_items i LEFT JOIN lifecycle_version_files f USING(version_id,item_id)
   LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id) WHERE i.version_id=v.id)`;
 
+// Check the entire recorded version once, before filtering by the wanted
+// items or candidate sizes. A surviving part cannot certify a damaged pack.
+export const retainedVersionFiles = `
+  WITH wanted(item_id) AS (SELECT value FROM json_each(?1)),
+  intact AS MATERIALIZED (
+    SELECT v.id FROM lifecycle_versions v WHERE v.id IN (
+      SELECT version_id FROM lifecycle_version_items WHERE item_id IN wanted
+    ) AND v.file_manifest=${fileManifest}
+  )
+  SELECT m.version_id,m.item_id,m.sequence,f.id,f.path,f.size_bytes FROM intact v
+  JOIN lifecycle_version_files m ON m.version_id=v.id
+  JOIN lifecycle_files f ON f.id=m.file_id WHERE m.item_id IN wanted`;
+
 // Older installations may lack a seal. Never turn their surviving links
 // into proof, and never accept a known mismatch as a smaller version.
 export function assertVersionMembership(db: Database, version: string) {

@@ -1,5 +1,4 @@
 import type { MediaType } from "../app-types";
-import type { BooksRepo } from "../repo";
 import type { WorkerContext } from "../worker/context";
 import { rememberFeedMatch } from "../worker/feed-matching";
 import { bookIdentity, createBookFeedMatcher, type BookFeedTarget } from "../library/feed-matcher";
@@ -9,15 +8,10 @@ import type { CrossSeedScope } from "./cross-seed-state";
 import { matchUnidentified, type FeedMatch, type IdentityAdapter, type IdentityReceipt } from "./feed-identity";
 import type { IndexerMedia, SearchResult } from "./indexer-gateway";
 import { releaseOfferFromResult } from "./release-offer";
-import { reusePolicy, type ReuseDemand } from "./reuse-policy";
 
 export type ReuseMatching = Pick<WorkerContext, "repo" | "getSettings" | "modelProvider" |
   "bookFeedMatcher" | "movieFeedMatcher" | "tvFeedMatcher" | "feedDecisions" | "recentWorkMatches">;
 type Entry = { id: number; result: SearchResult<IndexerMedia> };
-
-export function canReuse(repo: Pick<BooksRepo, "crossSeed"> & ReuseDemand, scope: CrossSeedScope) {
-  return repo.crossSeed.hasFiles(scope) && reusePolicy[scope.media].demandProblem(repo, scope.targetId) === null;
-}
 
 // Reuse receipts identify a work only. Neither a cached match nor a feed
 // decision can establish file coverage, byte reuse or download authority.

@@ -1,4 +1,4 @@
-import { resolveReleaseIndexes } from "@podible/engine/rules";
+import { resolveMatchingCopies, resolveReleaseIndexes } from "@podible/engine/rules";
 import { tool } from "@openai/agents";
 import { z } from "zod";
 import type { ReleaseOffer } from "../media/offers";
@@ -35,14 +35,11 @@ function knownIndexes(offers: readonly ReleaseOffer[], indexes: readonly number[
 
 export function matchingSelectionOffers(offers: readonly ReleaseOffer[], selectedIndex: number | null,
   matchingIndexes: readonly number[]): ReleaseOffer[] {
-  const indexes = knownIndexes(offers, matchingIndexes);
-  if (selectedIndex === null) {
-    if (indexes.length) throw new Error("Matching releases require a selected release");
-    return [];
-  }
+  if (selectedIndex === null) return [];
   knownIndexes(offers, [selectedIndex]);
+  const [copies] = resolveMatchingCopies(offers, [selectedIndex], [matchingIndexes]);
   const seen = new Set([offers[selectedIndex]!.key]);
-  return indexes.flatMap(offer => {
+  return copies!.flatMap(offer => {
     if (seen.has(offer.key)) return [];
     seen.add(offer.key);
     return [offer];

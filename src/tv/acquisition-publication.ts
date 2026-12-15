@@ -2,14 +2,16 @@ import { publishWhenVerified } from "../worker/media-completion";
 import { recordPublicationLatency, recordViewLatency, savedCompletionTime } from "../media/acquisition-latency";
 import { durableStep } from "../worker/context";
 import { publishTvVersion, TvDemandChanged, TvPromotionRejected, type TvPublicationGuard } from "./publication";
-import { dispatchVideoCopies } from "../media/reuse-dispatch";
+import { dispatchVideoCopies, runCopyDispatch, scheduleVideoCopies } from "../media/reuse-dispatch";
+import { rememberSelectedCopies } from "../media/selected-copies";
+import type { search } from "./acquisition-search";
 import { completeTvSource, tvSourceFiles, tvSourceSchema } from "./source-reuse";
 import type { TorrentRef } from "../media/torrent-client";
 import { eligibleTvSeasonVersion, type TvSeasonSelection } from "./season-promotion";
 
 import type { TvRun } from "./acquisition-input";
 
-export function publication(run: TvRun) {
+export function publication(run: TvRun, readRanking: ReturnType<typeof search>["readRanking"]) {
   const {
     ctx, services, acquisition, repo, target, intake, promotion, settings, roots,
     resumed, active, emit, promotionScope, promotionSelection, stopPromotion, verifyRoster,
@@ -24,10 +26,12 @@ export function publication(run: TvRun) {
       return [...new Set(version.files.flatMap(file => file.episodeIds.every(id => batch.get(id)?.length) ? file.episodeIds : []))];
     };
     const selectedKey = facts?.selectedOfferKey ?? facts?.source?.offerKey;
+    const scope = { media: "tv" as const, targetId: target.id };
     if (selectedKey && !promotion) await durableStep(ctx, `${prefix}:cross-seed-copies`, () => {
       active();
-      dispatchVideoCopies(ctx.repo, { media: "tv", targetId: target.id }, acquisition.id, selectedKey);
+      dispatchVideoCopies(ctx.repo, scope, acquisition.id, selectedKey);
     });
+    let dispatchId: string | undefined;
     const eventKey = prefix.startsWith("tv:attempt:") ? prefix.slice("tv:attempt:".length) : prefix;
     emit(`${eventKey}:publishing`, "publishing", "Publishing an isolated TV view and verifying each episode in Plex");
     const onReconcile = (ms: number) => recordViewLatency(ctx.repo, "tv", ms);
@@ -51,6 +55,18 @@ export function publication(run: TvRun) {
         try { await tvSourceFiles(source, services.client, settings.tv.managedRoot); }
         catch { throw new TvPromotionRejected("TV season pack files changed before promotion"); }
         return true;
+      },
+      onPromote() {
+        if (!selectedKey) throw new Error("Missing TV promotion offer");
+        // Older in-flight acquisitions already recorded their selection at search time.
+        if (intake.promotionRankingId) {
+          const { offer, review } = readRanking(selectedKey, intake.promotionRankingId);
+          rememberSelectedCopies(ctx.repo, scope, acquisition.id, offer, review.matchingOffers);
+        }
+        dispatchId = scheduleVideoCopies(ctx.repo, scope, acquisition.id, selectedKey);
+        // The revision advances here. A restart must not try to validate
+        // the old approval against the now-promoted pack.
+        repo.finishAcquisition(acquisition.id);
       },
     } : undefined;
     let skipped = false;
@@ -79,11 +95,12 @@ export function publication(run: TvRun) {
         return publishAttempt(scan, pendingIsExpected);
       },
     });
-    if (promotion && repo.acquisition(acquisition.id)?.finished_at) return "done" as const;
+    if (dispatchId) runCopyDispatch(ctx.repo, dispatchId);
+    else if (promotion && repo.acquisition(acquisition.id)?.finished_at) return "done" as const;
     if (!skipped) recordPublicationLatency(ctx.repo, { media: "tv", acquisitionId: acquisition.id, queuedAt: acquisition.created_at,
       completeAt, publishingEvent: `tv-acquisition:${acquisition.id}:${eventKey}:publishing`,
       publicationEvent: `tv-published:${target.id}:${versionId}` });
-    await durableStep(ctx, "tv:finish", () => ctx.repo.transaction(() => {
+    if (!dispatchId) await durableStep(ctx, "tv:finish", () => ctx.repo.transaction(() => {
       active(); repo.finishAcquisition(acquisition.id);
       if (promotion) return;
       const remaining = run.missing().filter(episode =>

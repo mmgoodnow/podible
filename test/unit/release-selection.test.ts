@@ -32,10 +32,10 @@ test("matching alternatives preserve distinct same-tracker offers and resolve on
   const alternatives = matchingSelectionOffers(offers, 0, [0, 1, 2, 3]);
   expect(alternatives).toEqual([offers[1]!, offers[2]!]);
   expect(alternatives[0]).toBe(offers[1]!);
-  expect(() => matchingSelectionOffers(offers, 0, [1, 1])).toThrow("unique");
-  expect(() => matchingSelectionOffers(offers, 0, [99])).toThrow("unknown");
+  expect(matchingSelectionOffers(offers, 0, [1, 1])).toEqual([offers[1]!]);
+  expect(matchingSelectionOffers(offers, 0, [99, 2])).toEqual([offers[2]!]);
   expect(() => matchingSelectionOffers(offers, 99, [])).toThrow("unknown");
-  expect(() => matchingSelectionOffers(offers, null, [1])).toThrow("require a selected");
+  expect(matchingSelectionOffers(offers, null, [1])).toEqual([]);
   expect(matchingSelectionOffers(offers, null, [])).toEqual([]);
   expect(() => assessReleaseCrossSeedability(offers, [0, 0])).toThrow("unique");
   expect(() => assessReleaseCrossSeedability(offers, [4])).toThrow("unknown");

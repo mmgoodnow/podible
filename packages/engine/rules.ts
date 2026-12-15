@@ -42,6 +42,24 @@ export function candidateRejection(phase: "release" | "imported", replacing: boo
   return facts.eligibility === "eligible" ? "not-improved" : "invalid-files";
 }
 
+// Optional matches cannot invalidate a primary selection. An index assigned
+// to multiple parts is ambiguous for every part, not just the later one.
+export function resolveMatchingCopies<T>(offers: readonly T[], parts: readonly number[], matches: unknown): T[][] {
+  const groups = parts.map(() => [] as T[]);
+  if (!Array.isArray(matches) || matches.length !== parts.length || !matches.every(Array.isArray)) return groups;
+  const owners = new Map<number, number>();
+  const primary = new Set(parts);
+  for (const [part, indexes] of matches.entries()) {
+    for (const index of indexes) {
+      if (!Number.isSafeInteger(index) || index < 0 || !offers[index] || primary.has(index)) continue;
+      const owner = owners.get(index);
+      owners.set(index, owner === undefined || owner === part ? part : -1);
+    }
+  }
+  for (const [index, part] of owners) if (part >= 0) groups[part]!.push(offers[index]!);
+  return groups;
+}
+
 // Resolve decisions against the server's list, including any follow-up
 // searches. Never accept a URL or an invented index from a reviewer.
 export function resolveReleaseIndexes<T>(offers: readonly T[], indexes: readonly number[], claimed = new Set<number>()) {

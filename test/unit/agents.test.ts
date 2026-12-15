@@ -109,7 +109,7 @@ describe("agent decisions", () => {
     expect(JSON.stringify(provider.requests[0])).toContain("same text/translation");
   });
 
-  test("book selector rejects fabricated, selected, repeated or misaligned copy indexes", async () => {
+  test("invalid or ambiguous copy indexes cannot reject the requested audiobook", async () => {
     const results: TorznabResult[] = [0, 1, 2].map(index => ({
       title: "Dune Frank Herbert [MP3]", provider: `provider-${index}`, mediaType: "audio",
       sizeBytes: 1000, url: `https://example.com/${index}`, guid: `g${index}`, infoHash: null,
@@ -117,11 +117,13 @@ describe("agent decisions", () => {
     }));
     for (const matchingIndexes of [[[99], []], [[0], []], [[1], [1]], [[1]], [["https://evil.invalid/torrent"], []]]) {
       const provider = new FakeModelProvider([textModelResponse(JSON.stringify({
-        selections: [{ parts: [0, 2], matchingIndexes }], confidence: 0.9, reason: "Invalid evidence",
+        selections: [{ parts: [0, 2], audioEdition: "narrated", matchingIndexes }], confidence: 0.9, reason: "Invalid copy evidence",
       }))]);
-      await expect(selectSearchCandidates(defaultSettings({ agents: agentSettings() }), {
-        query: "Dune Frank Herbert", media: "audio", results, forceAgent: true,
-      }, { modelProvider: provider })).rejects.toThrow("Agent search selection failed");
+      const result = await selectSearchCandidates(defaultSettings({ agents: agentSettings() }), {
+        query: "Dune Frank Herbert", media: "audio", results, forceAgent: true, audioEdition: "narrated",
+      }, { modelProvider: provider });
+      expect(result.selections[0]?.parts).toEqual([results[0]!, results[2]!]);
+      expect(result.selections[0]?.matchingCopies).toEqual([[], []]);
     }
   });
 

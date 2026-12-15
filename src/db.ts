@@ -7,6 +7,7 @@ import { Database } from "bun:sqlite";
 import { installLifecycle } from "@podible/lifecycle/schema";
 import { markInstalled, usesLifecycle } from "./db/lifecycle/installation";
 import { upgradeInstallation } from "./db/lifecycle/upgrade";
+import { indexReuseOffers } from "./db/reuse-offers";
 import { MOVIES_SCHEMA_SQL } from "./movies/schema";
 import { MOVIE_SHADOW_SCHEMA_SQL } from "./movies/shadow-repo";
 import { MOVIE_SEERR_SCHEMA_SQL } from "./movies/seerr-repo";
@@ -986,6 +987,7 @@ function initializeApplication(db: Database) {
   if (db.query("SELECT 1 FROM sqlite_schema WHERE name GLOB 'lifecycle_*' LIMIT 1").get()) {
     upgradeInstallation(db);
     if (!usesLifecycle(db)) throw new Error("Incomplete lifecycle installation");
+    indexReuseOffers(db);
     return;
   }
   // Only existing pre-cutover installations take this path. Online startup
@@ -1366,6 +1368,7 @@ export function runMigrations(db: Database): void {
       WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.id=b.added_by_user_id);
   `));
   apply(74, () => db.exec("ALTER TABLE book_requests ADD COLUMN withdrawn_at TEXT"));
+  indexReuseOffers(db);
 }
 
 /** Finalize an empty schema, or the schema of a staged historical database. */

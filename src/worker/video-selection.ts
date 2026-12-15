@@ -15,30 +15,33 @@ export function reviewedSelection<T extends object>(repo: BooksRepo, history: Ca
   const owner = scope.media + ":" + acquisitionId;
   const entry = z.strictObject({offer:releaseOfferSchema,review:schema});
   const plans = rankings(entry,z.null());
+  function readRanking(key: string, id: string, baseline?: string) {
+    const saved = plans.read(repo, id, owner);
+    if ((baseline !== undefined && saved.baseline !== baseline) || saved.current?.offer.key !== key)
+      throw new Error("Mismatched selection checkpoint");
+    return { ...saved.current, alternatives: saved.remaining, rankingId: id };
+  }
   const load = (key:string,id?:string) => {
-    if (id) {
-      const saved = plans.read(repo,id,owner);
-      if (saved.baseline !== checkpoint.baseline || saved.current?.offer.key !== key)
-        throw new Error("Mismatched selection checkpoint");
-      return {...saved.current,alternatives:saved.remaining,rankingId:id};
-    }
+    if (id) return readRanking(key, id, checkpoint.baseline);
     // Already-submitted choices from before the shared ranking record.
     const group = readSelection(repo,scope,acquisitionId,key);
     const old = z.object({alternatives:entry.array().max(searchPositions.length-1).optional()});
     return { offer:group.selected, review:schema.parse(group.review), ...old.parse(group.review) };
   };
-  function save(position:number, offer:ReleaseOffer, review:T, copies:ReleaseOffer[], alternatives:Alternative<T>[] = []) {
+  function save(position:number, offer:ReleaseOffer, review:T, copies:ReleaseOffer[] | "defer", alternatives:Alternative<T>[] = []) {
     const attempts = rankedChoices([{offer,review},...alternatives],
       choice => ({key:choice.offer.key,transfer:choice.offer.infoHash?.toLowerCase()}),position);
-    repo.transaction(() => {
-      rememberSelectedCopies(repo, scope, acquisitionId, offer, copies);
+    return repo.transaction(() => {
+      if (copies !== "defer") rememberSelectedCopies(repo, scope, acquisitionId, offer, copies);
       const id = plans.save(repo,{acquisitionId:owner,baseline:checkpoint.baseline,first:position,
         position,attempts,context:null});
       checkpoint.save(position, offer.key, load(offer.key,id),id);
+      return id;
     });
   }
   return {
     save,
+    readRanking,
     restoreChoice(position: number, eligible: (offer:ReleaseOffer) => boolean) {
       let saved = checkpoint.restoreChoice(position,load);
       if (!saved && position > 0) {

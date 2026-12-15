@@ -27,6 +27,9 @@ import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-serv
 import { RecoveryService } from "../../src/media/recovery";
 import { randomUUID } from "node:crypto";
 import { crossSeedOffer } from "../../src/media/cross-seed";
+import { readSelection, selectedCopies } from "../../src/media/selected-copies";
+import { runCopyDispatch } from "../../src/media/reuse-dispatch";
+import { copyId } from "../../src/media/reuse-command";
 import { readCanonicalDownload } from "../../src/media/canonical-download";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { acquisitionLatencyPrometheus } from "../../src/media/acquisition-latency";
@@ -971,8 +974,9 @@ if (process.env.PODIBLE_BENCH_TV_ADOPTION === "1") test("benchmark serial and gr
 
 const engine = "sqlite";
 for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch", "revoked-during-plex", "equivalent", "better",
+  "crash-after-promotion", "dispatch-write-failure",
   "lower-quality", "partial-coverage", "partial-reuse", "lost-resume-ack", "previously-downloaded", "unmatched-layout", "unmatched-content", "below-half-reuse", "unchecked-content", "roster-race"] as const) {
-  for (const storage of variant === "better" || variant === "revoked-during-plex" ?
+  for (const storage of ["better", "revoked-during-plex", "crash-after-promotion", "dispatch-write-failure"].includes(variant) ?
     ["original", "converted"] : ["original"]) test(`TV feed season-pack promotion: ${engine} ${variant} (${storage})`, async () => {
     const entry = { ...seasonCatalog(2), key: "tvdb:307375", tmdbId: 4294 };
     const s = await setup(entry.episodes.map(episode => episode.key), entry, 2);
@@ -1056,6 +1060,21 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
         title: "Anime Work Two S02 WEB", url: pack.url, infoHash: pack.infoHash, sizeBytes: pack.sizeBytes,
         seeders: 3, leechers: null, raw: {} };
       Object.assign(pack, releaseOfferFromResult(result)); // The synthetic verifier uses the immutable inbox offer key.
+      const batch = [result];
+      const scope = { media: "tv" as const, targetId: s.request.targetId };
+      const otherAcquisition = s.repo.tv.acquisitions(scope.targetId)[0]!.id;
+      const sharedCopies = () => selectedCopies(s.repo, scope, otherAcquisition, pack.key);
+      const reviewCopies = variant === "better" || variant === "revoked-during-plex" || variant === "equivalent" ||
+        variant === "roster-race" || variant === "crash-after-promotion" || variant === "dispatch-write-failure";
+      let reviews = 0;
+      if (reviewCopies) {
+        for (const id of ["mirror", "different-encode"]) {
+          const other = s.fixture.addPack(id, entry.episodes.map(ep => ep.key),
+            { bytes: id === "mirror" ? candidateBytes : singleBytes, reuse: true });
+          batch.push({ ...result, guid: id, url: other.url, infoHash: other.infoHash,
+            title: id === "mirror" ? result.title : "Anime Work Two S02 HDTV" });
+        }
+      }
       if (variant === "previously-downloaded") {
         const inspect = s.fixture.services.client.inspect;
         s.fixture.services.client.inspect = async ref => {
@@ -1072,8 +1091,16 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
         return fetchMetainfo(offer);
       };
       const decider = s.fixture.services.decider;
-      s.fixture.services.decider = entry => {
+      s.fixture.services.decider = (entry, mode) => {
         const base = decider(entry);
+        if (mode === "feed-only") return { ...base, select: async ({ offers, allowDecisions }) => {
+          // A reviewer may prefer the mirror but cannot reorder the feed or rank downloads.
+          expect(allowDecisions).toBe(false);
+          expect(offers.map(o => o.key)).toEqual(batch.map(item => releaseOfferFromResult(item).key));
+          reviews++;
+          return { offer: offers[1]!, reason: "Same WEB pack", matchingOffers: [offers[variant === "equivalent" ? 2 : 0]!],
+            alternatives: [{ offer: offers[2]!, review: { reason: "Other encode" } }] };
+        } };
         return { ...base, inspect: async input => {
           const plan = await base.inspect(input);
           if (variant === "partial-coverage") plan.files.pop(); // Intake predicted complete; actual import does not.
@@ -1098,6 +1125,8 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
         scan: async () => { scans++; },
         verify: async (work, files) => {
           expect(work.key).toBe(entry.key);
+          expect(s.repo.crossSeed.receipts()).toEqual([]);
+          expect(sharedCopies()).toEqual([]);
           expect(files.flatMap(file => file.episodes.map(episode => episode.id)).sort()).toEqual([...s.request.episodeIds].sort());
           expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual(oldSelection);
           for (const file of files) {
@@ -1127,11 +1156,11 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
         matcherCalls++;
         expect(versionReads).toBe(0); // RSS must not hydrate each selected version.
         expect(targets.map(target => target.promotionSeasons)).toEqual([[2]]);
-        expect(offers.map(offer => offer.title)).toEqual([result.title]);
-        return [{ targetId: s.request.targetId, releaseIndexes: [0], reason: "Plausible whole season pack" }];
+        expect(offers.map(offer => offer.title)).toEqual(batch.map(item => item.title));
+        return [{ targetId: s.request.targetId, releaseIndexes: batch.map((_, i) => i), reason: "Plausible whole season pack" }];
       };
       s.repo.releaseInbox.ensureFeed("promotion-feed", pack.provider, "tv", new Date().toISOString());
-      const releaseIds = s.repo.releaseInbox.ingest("promotion-feed", [result], new Date().toISOString());
+      const releaseIds = s.repo.releaseInbox.ingest("promotion-feed", batch, new Date().toISOString());
       const feedJob = s.repo.createJob({ type: "tv_feed_match", payload: { releaseIds } });
       await until(runtime, () => s.repo.getJob(feedJob.id)?.status === "succeeded",
         () => JSON.stringify(s.repo.getJob(feedJob.id)), publicationWaitMs);
@@ -1147,9 +1176,56 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
       expect(matcherCalls).toBe(1);
       if (!upgrade) throw new Error("Expected opted-in season-pack acquisition");
       expect(JSON.parse(upgrade.decision_json!).batchEpisodeIds).toEqual(s.request.episodeIds);
-      await until(runtime, () => s.repo.getJob(upgrade.job_id!)?.status === "succeeded",
+      const dispatchId = copyId(JSON.stringify({ scope, acquisitionId: upgrade.id, selectedKey: pack.key }));
+      if (variant === "crash-after-promotion") {
+        s.context.onPlexChange = () => () => { throw new LostLease("Interrupted after promotion"); };
+      }
+      if (variant === "dispatch-write-failure") {
+        s.db.run(`CREATE TEMP TRIGGER fail_dispatch BEFORE INSERT ON operations
+          WHEN NEW.kind='dispatch-selected-copies' BEGIN SELECT RAISE(ABORT, 'dispatch unavailable'); END`);
+      }
+      const finish = until(runtime, () => s.repo.getJob(upgrade.job_id!)?.status === "succeeded",
         () => JSON.stringify(s.repo.getJob(upgrade.job_id!)), publicationWaitMs);
+      if (variant === "dispatch-write-failure") {
+        await expect(finish).rejects.toThrow("dispatch unavailable");
+        expect(s.repo.tv.activeEpisodes(scope.targetId)).toEqual(oldSelection);
+        expect(s.repo.tv.target(scope.targetId)!.revision).toBe(oldRevision);
+        expect(sharedCopies()).toEqual([]);
+        expect(s.repo.operations.get(dispatchId)).toBeFalsy();
+        return;
+      }
+      if (variant === "crash-after-promotion") {
+        await expect(finish).rejects.toThrow("Interrupted after promotion");
+        s.reopen();
+        expect(s.repo.tv.target(scope.targetId)!.revision).toBe(oldRevision + 1);
+        expect(s.repo.tv.acquisition(upgrade.id)!.finished_at).not.toBeNull();
+        expect(s.repo.crossSeed.receipts()).toEqual([]);
+        expect(sharedCopies().map(copy => copy.offer.inboxId)).toEqual([releaseIds[1]!]);
+        expect(runCopyDispatch(s.repo, dispatchId)).toBe(true);
+        expect(runCopyDispatch(s.repo, dispatchId)).toBe(false);
+      } else await finish;
       expect(metainfoReads).toBe(1);
+      if (reviewCopies) {
+        const { promotionRankingId } = JSON.parse(s.repo.tv.acquisition(upgrade.id)!.decision_json!);
+        const ranking = s.repo.getJsonState("acquisition:ranking:" + promotionRankingId);
+        expect(ranking).toMatchObject({ acquisitionId: "tv:" + upgrade.id, attempts: [{
+          offer: { key: pack.key }, review: { matchingOffers: variant === "equivalent" ? [] : [{ inboxId: releaseIds[1] }] },
+        }] });
+        expect(reviews).toBe(1);
+        const receipts = s.repo.crossSeed.receipts();
+        const hasCopy = variant === "better" || variant === "crash-after-promotion";
+        expect(receipts).toHaveLength(hasCopy ? 1 : 0);
+        expect(sharedCopies().map(copy => copy.offer.inboxId)).toEqual(hasCopy ? [releaseIds[1]!] : []);
+        if (variant === "revoked-during-plex" || variant === "roster-race") {
+          expect(s.repo.operations.get(dispatchId)).toBeFalsy();
+          expect(selectedCopies(s.repo, scope, upgrade.id, pack.key)).toEqual([]);
+        }
+        if (hasCopy) {
+          const group = readSelection(s.repo, scope, upgrade.id, pack.key);
+          expect(receipts[0]!.command).toMatchObject({ scope, selectionCopyId: group.copies[0]!.id });
+          expect(crossSeedOffer(s.repo, receipts[0]!.command).key).toBe(releaseOfferFromResult(batch[1]!).key);
+        }
+      }
       const noRegistration = variant === "revoked-before-snatch" || variant === "unmatched-layout";
       expect(s.fixture.sourceAdds).toBe(sourceAdds + (noRegistration ? 0 : 1));
       const [pick] = s.repo.releaseInbox.releaseFeedPage({ media: "tv", pickedOnly: true, limit: 5 }).items;
@@ -1192,7 +1268,7 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
         expect(items).toEqual(s.request.episodeIds.map(id => [`tv:${s.request.targetId}:${id}`]).sort());
         expect(s.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
       }
-      if (variant === "equivalent" || variant === "better" || variant === "partial-reuse" || variant === "lost-resume-ack") {
+      if (variant === "equivalent" || variant === "better" || variant === "partial-reuse" || variant === "lost-resume-ack" || variant === "crash-after-promotion") {
         expect(candidate).toBeDefined();
         expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual(s.request.episodeIds.map(episode_id => ({ episode_id, version_id: candidate!.id })));
         expect(s.repo.tv.target(s.request.targetId)!.revision).toBe(oldRevision + 1);

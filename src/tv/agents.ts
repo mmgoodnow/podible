@@ -172,11 +172,8 @@ Omit previously-attempted or release-size-limit copies; optional copies can't ju
         [list, episodeTool(input.episodes), inspect, research, createCrossSeedabilityTool(() => offers, 30)],
         output => output.index !== null && (!offers[output.index] || !allowed(offers[output.index]!))
           ? `TV selector returned an unknown or policy-blocked release at index ${output.index}` : null);
-      // An optional registration must not poison a valid primary acquisition or bypass its policy.
-      const matchingIndexes = result.index === null ? [] : [...new Set(result.matchingIndexes)]
-        .filter(index => offers[index] && allowed(offers[index]!));
       return { offer: result.index === null ? null : offers[result.index]!, reason: result.reason,
-        matchingOffers: matchingSelectionOffers(offers, result.index, matchingIndexes),
+        matchingOffers: matchingSelectionOffers(offers, result.index, result.matchingIndexes).filter(allowed),
         alternatives: reviewedAlternatives(offers,result.index,result.alternatives,allowed),
         ...(deferred.length ? { deferred } : {}) };
     },

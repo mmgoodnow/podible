@@ -1,4 +1,4 @@
-import { resolveReleaseIndexes } from "@podible/engine/rules";
+import { resolveMatchingCopies, resolveReleaseIndexes } from "@podible/engine/rules";
 import { Agent, OpenAIProvider, Runner, tool } from "@openai/agents";
 import type { ModelProvider } from "@openai/agents-core";
 import { z } from "zod";
@@ -282,11 +282,9 @@ function plainBookName(title: string, book: NonNullable<SearchSelectionInput["bo
   return identity.some(name => formats.some(format => normalize(title) === normalize(`${name} ${format}`)));
 }
 
-function agreesWithAdvertisedPartOrder(parts: TorznabResult[]): boolean {
-  return parts.every(({ title }, index) => {
-    const numbered = /\b(?:part|pt)[ ._-]*(\d+)[ ._-]+of[ ._-]+(\d+)\b/i.exec(title);
-    return !numbered || (Number(numbered[1]) === index + 1 && Number(numbered[2]) === parts.length);
-  });
+function agreesWithAdvertisedPart({ title }: TorznabResult, index: number, parts: TorznabResult[]): boolean {
+  const numbered = /\b(?:part|pt)[ ._-]*(\d+)[ ._-]+of[ ._-]+(\d+)\b/i.exec(title);
+  return !numbered || (Number(numbered[1]) === index + 1 && Number(numbered[2]) === parts.length);
 }
 
 function parseSearchAgentSelections(output: SearchAgentOutput, ranked: ReturnType<typeof rankSearchResults>): SearchSelection[] {
@@ -300,18 +298,10 @@ function parseSearchAgentSelections(output: SearchAgentOutput, ranked: ReturnTyp
     if (!Array.isArray(parts)) {
       throw new Error("Agent returned selection without parts");
     }
-    const claimed = new Set<number>();
-    const selectedParts = resolveReleaseIndexes(ranked, parts, claimed).map(candidate => candidate.result);
+    const selectedParts = resolveReleaseIndexes(ranked, parts).map(candidate => candidate.result);
     if (selectedParts.length === 0) continue;
-    let matchingCopies: TorznabResult[][] | undefined;
-    if (selection.matchingIndexes !== undefined) {
-      if (!Array.isArray(selection.matchingIndexes) || selection.matchingIndexes.length !== parts.length)
-        throw new Error("Matching copy indexes must align with the ordered parts");
-      matchingCopies = selection.matchingIndexes.map(indexes => {
-        if (!Array.isArray(indexes)) throw new Error("Invalid matching copy indexes");
-        return resolveReleaseIndexes(ranked, indexes, claimed).map(candidate => candidate.result);
-      });
-    }
+    const matchingCopies = selection.matchingIndexes === undefined ? undefined :
+      resolveMatchingCopies(ranked, parts, selection.matchingIndexes).map(group => group.map(candidate => candidate.result));
     const manifestation = selection?.manifestation ?? null;
     const label = typeof manifestation?.label === "string" && manifestation.label.trim() ? manifestation.label.trim() : null;
     const rawEditionNote = manifestation?.editionNote ?? manifestation?.edition_note;
@@ -486,7 +476,7 @@ function buildSearchAgentPrompt(trigger: DecisionTrigger, input: SearchSelection
   if (input.audioEdition) {
     lines.push(`- Required audiobook performance: **${input.audioEdition}** (not a preference).`);
     lines.push("Dramatized means an audio drama performance such as GraphicAudio, not a graphic novel or an ordinary full-cast reading. Narrated means a conventional reading of the prose, not a dramatization. Require positive evidence of the requested performance; audiobook, M4B, and unabridged tags alone do not distinguish them.");
-    lines.push("Choose exactly one complete edition of this exact work, with all separately released parts in order. Do not choose collections, mixed editions, samples, or an ambiguous performance. Inspect files if needed, then return no selection if identity, performance, or completeness remains uncertain. Include `audioEdition` on the selection with its evidenced performance. Do not return matching copies for this request.");
+    lines.push("Choose exactly one complete edition of this exact work, with all separately released parts in order. Do not choose collections, mixed editions, samples, or an ambiguous performance. Inspect files if needed, then return no selection if identity, performance, or completeness remains uncertain. Include `audioEdition` on the selection with its evidenced performance. Use `matchingIndexes` only for evidenced copies of the same performance and exact part, never substitute editions.");
   }
   if (trigger !== "none" && trigger !== "forced") {
     lines.push(`- Context: ${trigger === "prior_failure" ? "this follows a prior failure" : "deterministic confidence was low"}`);
@@ -657,7 +647,7 @@ export async function selectSearchCandidates(
   const fastPath = pilot && candidate && input.book && runtime.repo && !input.audioEdition &&
     !input.forceAgent && !input.priorFailure && !input.rejectedUrls?.length && !input.rejectedGuids?.length && !input.rejectedInfoHashes?.length &&
     !mediaReleases.length && input.results.length === 1 && deterministic.selections[0]?.parts[0] === candidate &&
-    candidate.mediaType === input.media && agreesWithAdvertisedPartOrder([candidate]) &&
+    candidate.mediaType === input.media && [candidate].every(agreesWithAdvertisedPart) &&
     (input.media !== "audio" || !input.editionPreference?.trim()) &&
     plainBookName(candidate.title, input.book, input.media === "ebook" ? ["epub", "pdf"] : ["audiobook m4b"]) &&
     !runtime.repo.assets.listManifestationsByBook(input.book.id).some(row => row.kind === input.media)
@@ -708,9 +698,14 @@ export async function selectSearchCandidates(
       return parseJsonObject(text) as unknown as SearchAgentOutput;
     });
     const selections = parseSearchAgentSelections(output, ranked);
-    if (input.audioEdition && (output.selections?.length !== 1 || selections.length !== 1 ||
-        output.selections[0]?.audioEdition !== input.audioEdition || clamp01(output.confidence) < 0.8 ||
-        !agreesWithAdvertisedPartOrder(selections[0]!.parts))) return noEditionMatch;
+    if (input.audioEdition) {
+      const [selection] = selections;
+      if (output.selections?.length !== 1 || selections.length !== 1 || !selection ||
+          output.selections[0]?.audioEdition !== input.audioEdition || clamp01(output.confidence) < 0.8 ||
+          !selection.parts.every(agreesWithAdvertisedPart)) return noEditionMatch;
+      if (selection.matchingCopies) selection.matchingCopies = selection.matchingCopies.map((copies, index) =>
+        copies.filter(copy => agreesWithAdvertisedPart(copy, index, selection.parts)));
+    }
     if (selections.length === 0) {
       return {
         selections: [],

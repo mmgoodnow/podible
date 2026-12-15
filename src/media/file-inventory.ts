@@ -1,9 +1,6 @@
-import { videoMembers } from "../db/lifecycle/video-members";
-import { videoHistory } from "../db/lifecycle/video-attempts";
 import { libraryFormats } from "./formats";
-import { InventoryStore } from "@podible/lifecycle/store";
+import { InventoryStore, retainedVersionFiles } from "@podible/lifecycle/store";
 import { usesLifecycle } from "../db/lifecycle/installation";
-import { editionKeys } from "../db/lifecycle/book-editions";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import type { Database } from "bun:sqlite";
@@ -121,62 +118,70 @@ export async function physicalFileProof(files: readonly { path: string; size: nu
   return JSON.stringify(proof);
 }
 
+type Entry = { id:string; relative_path:string; size_bytes:number };
+
+// The catalog translates public IDs and registered storage names. It cannot
+// grant file membership by association with an acquisition or a book.
+function retainedFiles(db:Database, scope:InventoryScope) {
+  const {media,targetId} = inventoryScopeSchema.parse(scope);
+  if (!usesLifecycle(db)) {
+    // Pre-cutover databases have no shared version membership yet.
+    return isBookFormat(media) ? {
+      sql:`SELECT 'book-file:' || f.id AS id,f.path AS relative_path,f.size AS size_bytes
+        FROM asset_files f JOIN assets a ON a.id=f.asset_id
+        JOIN manifestations m ON m.id=a.manifestation_id AND m.book_id=a.book_id
+        WHERE a.book_id=?1 AND m.kind=?2`,
+      args:[targetId,media],
+    } : {
+      sql:`SELECT DISTINCT f.id,f.relative_path,f.size_bytes FROM managed_content_files f
+        JOIN ${media}_version_files vf ON vf.file_id=f.id JOIN ${media}_versions v ON v.id=vf.version_id
+        JOIN ${media}_acquisitions a ON a.id=v.acquisition_id
+        WHERE a.target_id=?1 AND NOT EXISTS(SELECT 1 FROM media_content_losses l WHERE l.file_id=f.id)`,
+      args:[targetId],
+    };
+  }
+  const items = media === "tv"
+    ? db.query<{item_id:string},[number]>("SELECT item_id FROM lifecycle_tv_items WHERE target_id=?").all(targetId).map(row => row.item_id)
+    : [media+":"+targetId];
+  const storage = isBookFormat(media)
+    ? "SELECT inventory_id,'book-file:' || id AS id FROM asset_file_keys"
+    : `SELECT inventory_id,id FROM managed_content_file_keys k
+      WHERE NOT EXISTS(SELECT 1 FROM media_content_losses l WHERE l.file_id=k.id)`;
+  return {
+    sql:`SELECT DISTINCT s.id,f.path AS relative_path,f.size_bytes FROM (${retainedVersionFiles}) f
+      JOIN (${storage}) s ON s.inventory_id=f.id`,
+    args:[JSON.stringify(items)],
+  };
+}
+
 export class FileInventory {
   constructor(private readonly db: Database) {}
+
   hasFiles(scope: InventoryScope): boolean {
-    inventoryScopeSchema.parse(scope);
-    if (isBookFormat(scope.media)) return !!this.db.query(`SELECT 1 FROM asset_files f
-      JOIN assets a ON a.id=f.asset_id JOIN ${editionKeys(this.db)} m ON m.id=a.manifestation_id AND m.book_id=a.book_id
-      WHERE a.book_id=? AND m.kind=? LIMIT 1`).get(scope.targetId, scope.media);
-    return !!this.db.query(`SELECT 1 FROM ${scope.media}_versions v JOIN ${videoMembers(this.db,scope.media)} f ON f.version_id=v.id
-      JOIN ${videoHistory(this.db,scope.media).keys} a ON a.id=v.acquisition_id
-      WHERE a.target_id=? AND NOT EXISTS(SELECT 1 FROM media_content_losses l WHERE l.file_id=f.file_id) LIMIT 1`).get(scope.targetId);
+    const {sql,args} = retainedFiles(this.db,scope);
+    return !!this.db.query(`SELECT 1 FROM (${sql}) LIMIT 1`).get(...args);
   }
+
   contentRevision(scope: InventoryScope): string {
-    inventoryScopeSchema.parse(scope);
-    if (isBookFormat(scope.media)) {
-      const rows = this.db.query(`SELECT f.id,f.path,f.size,f.updated_at FROM asset_files f
-        JOIN assets a ON a.id=f.asset_id JOIN ${editionKeys(this.db)} m ON m.id=a.manifestation_id AND m.book_id=a.book_id
-        WHERE a.book_id=? AND m.kind=? ORDER BY f.id`).all(scope.targetId, scope.media);
-      return createHash("sha256").update(JSON.stringify(rows)).digest("hex");
-    }
-    const row = this.db.query(`SELECT COALESCE(MAX(v.id),0) AS newest, COUNT(DISTINCT f.file_id) AS files
-      FROM ${scope.media}_versions v JOIN ${videoMembers(this.db,scope.media)} f ON f.version_id=v.id
-      JOIN ${videoHistory(this.db,scope.media).keys} a ON a.id=v.acquisition_id
-      WHERE a.target_id=? AND NOT EXISTS(SELECT 1 FROM media_content_losses l WHERE l.file_id=f.file_id)`)
-      .get(scope.targetId) as { newest: number; files: number };
-    return `${row.newest}:${row.files}`;
+    const {sql,args} = retainedFiles(this.db,scope);
+    const hash = createHash("sha256");
+    const files = this.db.query<Entry,(string|number)[]>(`SELECT * FROM (${sql}) ORDER BY id`);
+    for (const file of files.iterate(...args)) hash.update(JSON.stringify([file.id,file.relative_path,file.size_bytes]));
+    return hash.digest("hex");
   }
+
   files(scope: InventoryScope, sizes: number[]) {
     return [...this.filePages(scope, sizes)].flat();
   }
+
   *filePages(scope: InventoryScope, sizes: number[]) {
-    inventoryScopeSchema.parse(scope);
+    const {sql,args} = retainedFiles(this.db,scope);
     const unique = [...new Set(z.array(z.number().int().nonnegative().safe()).parse(sizes))];
-    for (let start = 0; start < unique.length; start += 250) {
-      const batch = unique.slice(start, start + 250), params = batch.map(() => "?").join(",");
-      type File = { id: string; relative_path: string; size_bytes: number };
-      const media = scope.media;
-      const book = isBookFormat(media);
-      const query = this.db.query<File, (number | string)[]>(book ? `SELECT 'book-file:' || f.id AS id,
-      f.path AS relative_path,f.size AS size_bytes FROM asset_files f
-      JOIN assets a ON a.id=f.asset_id JOIN ${editionKeys(this.db)} m ON m.id=a.manifestation_id AND m.book_id=a.book_id
-      WHERE a.book_id=? AND m.kind=? AND f.size IN (${params}) AND f.id>?
-      ORDER BY f.id LIMIT 250` : `SELECT DISTINCT f.id,f.relative_path,f.size_bytes FROM managed_content_files f
-      JOIN ${videoMembers(this.db,media)} vf ON vf.file_id=f.id
-      JOIN ${scope.media}_versions v ON v.id=vf.version_id
-      JOIN ${videoHistory(this.db,media).keys} a ON a.id=v.acquisition_id
-      WHERE a.target_id=? AND f.size_bytes IN (${params}) AND f.id>?
-      AND NOT EXISTS(SELECT 1 FROM media_content_losses l WHERE l.file_id=f.id)
-      ORDER BY f.id LIMIT 250`);
-      let cursor: string | number = book ? 0 : "";
-      for (;;) {
-        const rows = book ? query.all(scope.targetId, scope.media, ...batch, cursor) : query.all(scope.targetId, ...batch, cursor);
-        if (!rows.length) break;
-        yield rows;
-        if (rows.length < 250) break;
-        cursor = book ? Number(rows.at(-1)!.id.slice("book-file:".length)) : rows.at(-1)!.id;
-      }
-    }
+    if (!unique.length) return;
+    // Prove each pack once. Page the matching metadata, not a live SQLite
+    // cursor: the caller awaits filesystem work between pages.
+    const rows = this.db.query<Entry,(string|number)[]>(`SELECT * FROM (${sql})
+      WHERE size_bytes IN (SELECT value FROM json_each(?)) ORDER BY id`).all(...args, JSON.stringify(unique));
+    for (let i = 0; i < rows.length; i += 250) yield rows.slice(i, i + 250);
   }
 }

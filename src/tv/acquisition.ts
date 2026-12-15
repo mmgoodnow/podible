@@ -20,8 +20,8 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
   if (!run) return "done";
   if (run.snapshot.consumedSources) run.emit("sources-consumed", "retained", `Skipped ${run.snapshot.consumedSources} verified source(s): no unused playable members for missing requested episodes`);
   const { acquisition, repo, settings, resumeInspection, pending, adding, active, episodes, history } = run;
-  const { publish, resume } = publication(run);
   const choices = search(run);
+  const { publish, resume } = publication(run, choices.readRanking);
   const { attempts, select, exhausted } = choices;
   const { layout, attach, download } = transfer(run, choices);
   const { inspect, claim, checkBinding } = importStages(run);

@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { requestGrace } from "@podible/engine/retention";
 import { allocateItems } from "@podible/engine/demand";
-import { LifecycleStore } from "@podible/lifecycle/store";
+import { LifecycleStore, retainedVersionFiles } from "@podible/lifecycle/store";
 import { RetirementStore } from "@podible/lifecycle/retirement";
 import type { JobStore } from "../job-store";
 import type { RetentionRepo } from "../../media/retention-repo";
@@ -106,9 +106,8 @@ export class ItemJobs {
 
   files(versionId: string, itemId: string) {
     return this.db.query<FileRecord,[string,string]>(`
-      SELECT f.id,f.path,f.size_bytes AS sizeBytes FROM lifecycle_version_files v
-      JOIN lifecycle_files f ON f.id=v.file_id WHERE v.version_id=? AND v.item_id=? ORDER BY v.sequence`)
-      .all(versionId,itemId);
+      SELECT id,path,size_bytes AS sizeBytes FROM (${retainedVersionFiles}) WHERE version_id=?2 ORDER BY sequence`)
+      .all(JSON.stringify([itemId]),versionId);
   }
 
   registrationFiles(transferId: string) {

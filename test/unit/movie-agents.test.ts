@@ -135,15 +135,17 @@ test("movie selector executes distinct-tracker evidence tool and retains all sem
   expect(instructions).toContain("shared hashes may not add a registration");
 });
 
-test("bad grouping tool indexes return feedback, while invalid final alternatives are rejected", async () => {
+test("bad grouping tool indexes return feedback and invalid copies do not change the primary decision", async () => {
   const fake = selectionProvider([assessment([0, 0]), { index: 0, matchingIndexes: [], facts: fixtureFacts(), reason: "No proven alternatives." }]);
   await createMovieDecider(defaultSettings(), fake.model).select({ movie: fixtureMovie,
     policy: defaultVideoQualityPolicy, current: null, offers: [selectionOffer] });
   expect(assessmentOutputs(fake.requests[1]!)[0].error).toContain("unique known");
   for (const [index, matchingIndexes] of [[0, [1]], [0, [0, 0]], [null, [0]]] as const) {
     const bad = selectionProvider([{ index, matchingIndexes, facts: fixtureFacts(), reason: "Invalid output." }]);
-    await expect(createMovieDecider(defaultSettings(), bad.model).select({ movie: fixtureMovie,
-      policy: defaultVideoQualityPolicy, current: null, offers: [selectionOffer] })).rejects.toThrow();
+    const selection = await createMovieDecider(defaultSettings(), bad.model).select({ movie: fixtureMovie,
+      policy: defaultVideoQualityPolicy, current: null, offers: [selectionOffer] });
+    expect(selection.offerKey).toBe(index === null ? null : selectionOffer.key);
+    expect(selection.matchingOffers).toEqual([]);
   }
 });
 

@@ -54,6 +54,28 @@ runs all nine scenarios against both pre-cutover and fresh shared SQLite
 databases. The worker suspends itself at the file-read boundary outside the
 write transaction, not on an arbitrary timer tick during a database write.
 
+**Reuse discovery (local):** Feed, acquisition search and library scans
+share [one admission decision](../src/media/cross-seed.ts). The offer and
+inventory identify the work, not the job that discovered it. A later feed
+can link to a saved search copy without rewriting its origin. A new scan
+can retry a terminal non-match. Explicit commands retain their own IDs.
+The [inventory](../src/media/file-inventory.ts) uses the same complete
+version membership for presence, candidate files and retry decisions.
+The [local tests](../test/integration/cross-seed-backfill.test.ts) cover
+both arrival orders, changed paths and broken membership across formats.
+Independent review found that an in-flight search without an inbox ID
+could still be queued twice after upgrading. The [offer index](../src/db/reuse-offers.ts)
+uses stored search or inbox evidence, leaving job IDs and command hashes
+alone. Both paths reopen old receipts and verify one Release Feed action.
+The [season promotion test](../test/integration/tv-acquisition.test.ts)
+interrupts publication after approval and reopens the database. The
+acquisition is finished and its independent follow-up runs once. Failing
+the queue write instead rolls back approval and exposes no shared matches.
+The inventory test changes the library between pages of a 501-file read;
+the next scan sees the new files, not the current scan.
+This does not retire the operation receipts, legacy storage readers or
+family-specific publication orchestration.
+
 **Shared revision 20 (local):** [Authorization](../packages/lifecycle/attempts.ts)
 belongs to an acquisition, not a job payload. A deliberate choice can join
 request-backed work without erasing either reason to finish. Unknown intent

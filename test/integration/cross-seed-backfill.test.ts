@@ -17,7 +17,10 @@ import { IndexerError, indexerFailure, type IndexerFailure } from "../../src/med
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
-import { queueCrossSeed } from "../../src/media/cross-seed";
+import { queueCrossSeed, queueSelectedCrossSeeds } from "../../src/media/cross-seed";
+import { discoverCrossSeeds } from "../../src/media/cross-seed-feed";
+import { releaseOfferFromResult } from "../../src/media/release-offer";
+import { rememberSelectedCopies } from "../../src/media/selected-copies";
 import { crossSeedStateKey } from "../../src/media/cross-seed-state";
 import { feedIdentity } from "../../src/media/release-inbox";
 
@@ -75,6 +78,109 @@ async function fixture(native = false) {
   const run = (requestId: string, adapters: CrossSeedBackfillAdapters) => processCrossSeedBackfill(ctx, repo.getJob(startCrossSeedBackfill(repo, { requestId }).jobId)!, adapters);
   return { root, db, repo, user, ctx, book, movie, tv, run, loseRecord() { injectLostRecord = true; },
     async close() { db.close(); await rm(root, { recursive: true, force: true }); } };
+}
+
+test("matching files are paged from one ordered inventory snapshot", async () => {
+  const f = await fixture();
+  try {
+    const book = f.repo.catalog.createBook({ title: "Long work", author: "Fixture Author" });
+    const format = f.repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
+    const add = (offset: number, count: number) => f.repo.assets.addAsset({
+      bookId: book.id, manifestationId: format.id, kind: "multi", mime: "audio/mpeg", totalSize: count * 8,
+      files: Array.from({ length: count }, (_, i) => ({
+        path: `/fixture/${book.id}/${offset + i}.mp3`, size: 8, start: 8 * i, end: 8 * (i + 1), durationMs: 1000,
+      })),
+    });
+    add(0, 501);
+    const scope = { media: "audio" as const, targetId: book.id }, inventory = f.repo.crossSeed;
+    const pages = inventory.filePages(scope, [8, 8]);
+    const first = pages.next().value!;
+    expect(first).toHaveLength(250);
+    add(501, 2);
+    const rest = [...pages];
+    expect(rest.map(page => page.length)).toEqual([250, 1]);
+    const ids = [...first, ...rest.flat()].map(file => file.id);
+    expect(ids).toEqual([...new Set(ids)].sort());
+    expect(inventory.files(scope, [8])).toHaveLength(503);
+  } finally { await f.close(); }
+});
+
+test("every format checks the same intact version files for eligibility, planning and retries", async () => {
+  const f = await fixture();
+  try {
+    f.movie();
+    const inventory = f.repo.crossSeed;
+    for (const scope of [
+      { media: "movie", targetId: f.repo.movies.targets()[0]!.id },
+      { media: "tv", targetId: f.tv(123) },
+      { media: "audio", targetId: f.book("audio").id },
+      { media: "ebook", targetId: f.book("ebook").id },
+    ] as const) {
+      expect(inventory.hasFiles(scope)).toBe(true);
+      const [file] = inventory.files(scope, [8]);
+      const before = inventory.contentRevision(scope);
+      const moved = file!.relative_path + ".moved";
+      f.db.query("UPDATE lifecycle_files SET path=? WHERE path=?").run(moved, file!.relative_path);
+      const after = inventory.contentRevision(scope);
+      expect(after).not.toBe(before);
+      expect(inventory.files(scope, [8])).toEqual([{ ...file!, relative_path: moved }]);
+      f.db.query("DELETE FROM lifecycle_version_files WHERE file_id IN (SELECT id FROM lifecycle_files WHERE path=?)").run(moved);
+      expect(inventory.contentRevision(scope)).not.toBe(after);
+      expect(inventory.hasFiles(scope)).toBe(false);
+      expect(inventory.files(scope, [8])).toEqual([]);
+    }
+  } finally { await f.close(); }
+});
+
+for (const first of ["rss", "acquisition-search"] as const) {
+  test(`the same offer from ${first}, another discovery path and a rescan has one owner`, async () => {
+    const f = await fixture();
+    try {
+      f.movie();
+      const scope = { media: "movie" as const, targetId: f.repo.movies.targets()[0]!.id };
+      const now = new Date().toISOString(), feed = feedIdentity(source, scope.media);
+      f.repo.releaseInbox.ensureFeed(feed, source.name, scope.media, now);
+      const releaseIds = f.repo.releaseInbox.ingest(feed, [result(scope.media)], now);
+      const job = f.repo.createJob({ type: "torrent_reuse_feed", payload: { releaseIds } });
+      const primary = releaseOfferFromResult(result(scope.media, "primary"));
+      const copy = releaseOfferFromResult({ ...result(scope.media), seeders: 12 });
+      rememberSelectedCopies(f.repo, scope, 1, primary, [copy]);
+      const selected = () => queueSelectedCrossSeeds(new BooksRepo(f.db), scope, 1, primary.key);
+      const rss = () => discoverCrossSeeds({ ...f.ctx, repo: new BooksRepo(f.db), execution: undefined }, job);
+      if (first === "rss") await rss();
+      else selected();
+      const [receipt] = f.repo.crossSeed.receipts();
+      // Simulate upgrading an installation with only the original command
+      // reference. The next discovery comes through the opposite path.
+      f.db.query(`UPDATE app_state SET value_json=json_remove(value_json,'$.offerKey','$.inventoryRevision')
+        WHERE key=?`).run(crossSeedStateKey(receipt!.command.operationId));
+      const reopened = openDatabase(path.join(f.root, "app.sqlite"));
+      reopened.close();
+      expect(f.repo.crossSeed.receipt(receipt!.command.operationId)).toMatchObject({
+        commandHash: receipt!.commandHash, offerKey: copy.key,
+      });
+      if (first === "rss") expect(selected()[0]?.jobId).toBe(receipt!.jobId);
+      await rss();
+      expect(selected()[0]?.jobId).toBe(receipt!.jobId);
+      const id = randomUUID();
+      await f.run(id, { sources: async () => [source], gateway: gateway(async () => ({ results: [], failures: [] })) });
+      expect(crossSeedBackfillStatus(f.repo, { requestId: id })).toMatchObject({ queued: 0, skipped: 1 });
+      expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(1);
+      expect(f.repo.crossSeed.receipts().map(r => r.origin)).toEqual([first]);
+      const actions = () => f.repo.releaseInbox.releaseFeedPage({ limit: 1 }).items[0]!.actions;
+      expect(actions()).toMatchObject([{ purpose: "cross-seed", status: "candidate", targetId: scope.targetId }]);
+      // A worker may have read the receipt before the feed linked the offer.
+      f.repo.crossSeed.recordOutcome(receipt!, { kind: "skipped", at: now, reason: "No matching files" }, []);
+      expect(actions()).toMatchObject([{ purpose: "cross-seed", status: "not-seeded", targetId: scope.targetId }]);
+      const another = releaseOfferFromResult(result(scope.media, "another"));
+      const saved = rememberSelectedCopies(f.repo, scope, 1, primary, [{ ...copy, seeders: 42 }, another]);
+      expect(saved.copies.map(row => row.offer)).toEqual([copy, another]);
+      expect(selected().map(row => row.jobId)).toEqual([receipt!.jobId, expect.any(Number)]);
+      expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(2);
+      expect(() => rememberSelectedCopies(f.repo, scope, 1, primary, [{ ...copy, provider: "wrong" }]))
+        .toThrow("Copy identity changed");
+    } finally { await f.close(); }
+  });
 }
 
 test("backfill snapshots all formats, separates same-title TV identities, and exposes no credentials", async () => {
