@@ -45,6 +45,12 @@ function albumClients(root: string) {
         const wanted = { initial: "original", upgrade: "remaster", reuse: state.mirror }[scope.action];
         return offers.filter(candidate => candidate.release.externalId === wanted);
       },
+      assess(item, choice, evidence) {
+        const original = item.files[0]?.id === "disc:original";
+        const remaster = evidence.phase === "release" ? choice.release.externalId === "remaster"
+          : evidence.files[0]?.id === "disc:remaster";
+        return { eligibility: "eligible", improvement: original && remaster ? "better" : "unknown" };
+      },
       coverage(scope, files) {
         // Both cue points are on the same continuous recording.
         expect(files).toHaveLength(1);
@@ -285,6 +291,96 @@ test.each(["fresh", "converted"] as const)("listeners share a disc through resta
   }
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 }, 15_000);
+
+test.each(["fresh","converted"] as const)("an upgrade resumes its ranked choices after rejecting a complete but inferior disc (%s)", async storage => {
+  using f = fixture(storage);
+  const { jobId, requestId } = await f.app.command("first");
+  await f.app.run(jobId!);
+  const [original] = f.published.keys();
+  const family = f.services.families[0]!;
+  const keys: string[] = [];
+  const register = f.services.register;
+  f.services.register = async (choice, intent) => {
+    keys.push(intent.key);
+    return register(choice,intent);
+  };
+  f.services.discover = async () => ["equal","inferior","alias","remaster"].map(name => {
+    const entry = offer(name);
+    if (name === "alias") entry.transfer = offer("inferior").transfer;
+    return entry;
+  });
+  family.rank = (_,offers) => offers;
+  let interrupt = true;
+  family.assess = (item, choice, evidence) => {
+    expect(item.active).toBe(original!);
+    const name = choice.release.externalId;
+    if (name === "equal") return {eligibility:"eligible",improvement:"equal"};
+    if (name === "remaster" && interrupt) throw new Error("Interrupted before second add");
+    if (evidence.phase === "release") return {eligibility:"needs-verification",improvement:"unknown"};
+    expect(evidence.files).toEqual([f.disc(name)]);
+    return {eligibility:"eligible",improvement:name === "inferior" && item.id.endsWith(":opening") ? "worse" : "better"};
+  };
+  const upgrade = (await f.app.command("first","upgrade",{requestId})).jobId!;
+  f.state.interrupt = true;
+  await expect(f.app.run(upgrade)).rejects.toThrow("Lost register response");
+  f.services.discover = async () => { throw new Error("Unexpected rediscovery"); };
+  const again = f.restart();
+  await expect(again.run(upgrade)).rejects.toThrow("Interrupted before second add");
+  expect(again.operation(upgrade).stage).toBe("discover");
+  again.expectTracks(1,original!);
+  expect(f.registrations).toEqual(["original","inferior"]);
+  expect([...f.published.keys()]).toEqual([original!]);
+  expect(again.db.query(`SELECT reference ->> '$.releaseId', reference ->> '$.reason'
+    FROM lifecycle_events WHERE item_id=? AND event='candidate-rejected' ORDER BY sequence`).values(itemIds[0]!))
+    .toEqual([["release:equal","not-improved"],["release:inferior","not-improved"]]);
+  interrupt = false;
+  const resumed = f.restart();
+  await resumed.run(upgrade);
+  expect(new Set(keys).size).toBe(2);
+  expect(f.registrations).toEqual(["original","inferior","remaster"]);
+  expect(f.published.size).toBe(2);
+  const remaster = [...f.published.keys()][1]!;
+  resumed.expectTracks(1,remaster);
+  expect(resumed.db.query("SELECT transfer_id FROM lifecycle_version_transfers WHERE version_id=?").values(remaster))
+    .toEqual([["transfer:remaster"]]);
+  expect(resumed.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
+test("an unverified upgrade finishes without publishing, leaving room for a future attempt", async () => {
+  using f = fixture();
+  const {command, run, expectTracks, db} = f.app;
+  const first = await command("first");
+  await run(first.jobId!);
+  const [original] = f.published.keys();
+  const family = f.services.families[0]!;
+  const assess = family.assess;
+  family.assess = () => ({eligibility:"needs-verification",improvement:"better"});
+  const params = { requestId:first.requestId };
+  const upgrade = (await command("first","upgrade",params)).jobId!;
+  await run(upgrade);
+  expectTracks(1,original!);
+  expect(f.published.size).toBe(1);
+  expect(db.query("SELECT status FROM lifecycle_acquisitions WHERE reason='upgrade'").values()).toEqual([["finished"]]);
+  family.assess = assess;
+  const next = (await command("first","upgrade",params)).jobId!;
+  expect(next).not.toBe(upgrade);
+  await run(next);
+  expect(f.published.size).toBe(2);
+  expect(f.registrations).toEqual(["original","remaster"]);
+});
+
+test("a changed incumbent invalidates an upgrade across restart without publishing it", async () => {
+  using f = fixture();
+  const {command,run,step,db} = f.app;
+  const first = await command("first");
+  await run(first.jobId!);
+  const upgrade = (await command("first","upgrade",{requestId:first.requestId})).jobId!;
+  await step(upgrade);
+  expect(f.app.operation(upgrade).stage).toBe("verify");
+  db.run("DELETE FROM lifecycle_publications WHERE item_id=? AND status='active'", [itemIds[0]!]);
+  await expect(f.restart().run(upgrade)).rejects.toThrow("Candidate comparison baseline changed");
+  expect(f.published.size).toBe(1);
+});
 
 test("only the last withdrawal cancels a staged upgrade and neither unpublishes the disc", async () => {
   using f = fixture();

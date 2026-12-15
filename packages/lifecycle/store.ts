@@ -128,6 +128,34 @@ export class LifecycleStore {
       inventory.attach(acquisitionId,transfer.id,at);
     });
   }
+  decision(acquisitionId: string, choice: {
+    releaseId: string; transferId: string; cursor: string; reason?: string;
+  }) {
+    this.transaction(at => {
+      const members = this.open(acquisitionId);
+      this.record(members,choice.reason ? "candidate-rejected" : "candidate-selected",
+        JSON.stringify({ acquisitionId,...choice }),at);
+    });
+  }
+
+  // Releases and transfers are independently many-to-many. Their separate
+  // presence in an attempt cannot prove which two were selected together.
+  lastDecision(acquisitionId: string) {
+    return this.db.query<{ event: string; cursor: string },[string]>(`
+      SELECT event,reference ->> '$.cursor' AS cursor FROM lifecycle_events
+      WHERE item_id=(SELECT item_id FROM lifecycle_acquisition_items
+        WHERE acquisition_id=?1 AND reserved=1 LIMIT 1)
+        AND event IN ('candidate-selected','candidate-rejected')
+        AND reference ->> '$.acquisitionId'=?1
+      ORDER BY sequence DESC LIMIT 1`).get(acquisitionId);
+  }
+
+  exhausted(acquisitionId: string) {
+    this.transaction(at => {
+      this.record(this.open(acquisitionId),"exhausted",acquisitionId,at);
+      new AttemptStore(this.db).finish(acquisitionId,at);
+    });
+  }
   stage({ acquisitionId, transferId, releaseId, versionId, items }: Stage) {
     this.transaction(at => {
       const members = this.open(acquisitionId,transferId);

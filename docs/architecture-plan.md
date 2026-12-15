@@ -286,6 +286,18 @@ Use the [behavior audit](lifecycle-behavior-audit.md) when moving the
 remaining decisions. Identical evidence should produce identical actions;
 retain a difference only if it protects a specific product requirement.
 
+**Candidate decisions:** a family's ranking is not approval to replace a copy.
+The item dispatcher checks each member against its current version before
+registering a release and again against the inspected files. It checkpoints
+the ordered options and position with the selection or rejection event.
+[Restart tests on both layouts](../test/integration/album-lifecycle.test.ts)
+interrupt registration, reject a complete disc for one inferior track, and
+interrupt the next selection. They verify that no rediscovery or repeat add
+occurs, only the winning transfer supplies the version, and a changed
+incumbent stops publication. These are local fixtures, not proof that the
+existing families all use the same durable selection path. A rejected
+registration without proven file ownership must not be retired automatically.
+
 **Next merge gate:** make the real family routes use this same engine, not
 a fourth parallel workflow. Move real catalog and release rules behind the
 typed family contract, replace family job, recovery and retirement decisions,

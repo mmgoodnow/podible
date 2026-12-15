@@ -69,7 +69,7 @@ export type Alternatives<A> = {
 export type MediaAdapter<A, R, D, S, I, V> = Scope & {
   // Dynamic discovery must not run while reconciling an earlier selection.
   attempts: readonly A[] | (() => Promise<readonly A[]>);
-  select(attempt: A, alternatives: Alternatives<A>): Selection<R>;
+  select(attempt: A, alternatives: Alternatives<A>): Selection<R | RejectedRelease>;
   exhausted(): Promise<"done">;
 } & (
   // A multipart request can submit several independent, durable child jobs.
@@ -169,6 +169,10 @@ export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S
     });
     if (release === "done") return "done";
     if (release === "retry") continue;
+    if (release instanceof RejectedRelease) {
+      if (await recover(adapter,release) === "done") return "done";
+      continue;
+    }
     if ("enqueueDownloads" in adapter) {
       adapter.assertActive();
       const outcome = await adapter.enqueueDownloads(release);

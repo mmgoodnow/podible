@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { acceptCandidate, admitItem, fileClaims, resolveReleaseIndexes } from "@podible/engine/rules";
+import { acceptCandidate, admitItem, candidateRejection, fileClaims, resolveReleaseIndexes } from "@podible/engine/rules";
 import { bookDemand } from "../../src/worker/book-demand";
 
 test("compare the former feed admission rules across presence, demand and manual choice", () => {
@@ -37,6 +37,17 @@ test("incomplete release evidence may justify inspection but never activation", 
         (eligibility !== "eligible" || improves));
       expect(acceptCandidate("imported", facts)).toBe(!blocked && eligibility === "eligible" && improves);
     }
+});
+
+test("known downgrades never justify a transfer; uncertainty cannot authorize replacement", () => {
+  for (const improvement of ["better","equal","worse","unknown"] as const) {
+    const uncertain = { eligibility:"needs-verification" as const,improvement };
+    expect(candidateRejection("release",true,uncertain) === null).toBe(["better","unknown"].includes(improvement));
+    expect(candidateRejection("imported",true,uncertain)).not.toBeNull();
+    expect(candidateRejection("imported",true,{ eligibility:"eligible",improvement }) === null).toBe(improvement === "better");
+    expect(candidateRejection("imported",false,{ eligibility:"eligible",improvement })).toBeNull();
+    expect(candidateRejection("release",false,{ eligibility:"ineligible",improvement })).toBe("unsupported");
+  }
 });
 
 test("a follow-up search can add a release, but a decision cannot invent or reuse indexes", () => {

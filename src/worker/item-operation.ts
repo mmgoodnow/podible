@@ -1,5 +1,5 @@
-import { acquire } from "@podible/engine/acquisition";
-import { resolveReleaseIndexes } from "@podible/engine/rules";
+import { acquire, RejectedRelease } from "@podible/engine/acquisition";
+import { candidateRejection } from "@podible/engine/rules";
 import { ownedRegistration, retireRegistration, sameFiles } from "../media/transfer-controls";
 import { withRegistrationLock } from "../media/torrent-use";
 import { pastRequestGrace } from "@podible/engine/retention";
@@ -7,15 +7,16 @@ import { z } from "zod";
 import { jobKey, type ItemJobs } from "../db/lifecycle/item-jobs";
 import type { Transition } from "../db/operations";
 import {
-  familyFor, itemCommand, selection, type Coverage, type ItemCommand,
+  familyFor, itemCommand, type Coverage, type ItemCommand,
   type ItemServices, type Registration, type Selection,
 } from "../media/item-family";
 import type { WorkerContext } from "./context";
 import { runJobOperation, type JobClaim } from "./job-operation";
+import { baseline, checkBaseline, fingerprint, incumbents, selectionPlan } from "./item-selection";
 
-const checkpoint = z.strictObject({ v:z.literal(1), choice:selection });
 const publication = z.strictObject({
   v:z.literal(1), versionId:z.string(), sent:z.array(z.string()), pending:z.array(z.string()),
+  baseline:baseline.optional(),
 });
 
 function complete(verified: string[], coverage: Coverage) {
@@ -67,8 +68,10 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
       if (store.status(acquisitionId) !== "open") throw new Error("Acquisition closed");
     };
     if (claim.stage === "verify") {
-      const receipt = claim.state_json === null ? {v:1,versionId,sent:[],pending:[]} as const
-        : publication.parse(JSON.parse(claim.state_json));
+      const receipt = publication.parse(claim.state_json === null ? {v:1,versionId,sent:[],pending:[]}
+        : JSON.parse(claim.state_json));
+      const compared = receipt.baseline ?? incumbents(scope);
+      checkBaseline(scope,compared);
       if (receipt.versionId !== versionId || [...receipt.sent,...receipt.pending].some(id => !items.includes(id)))
         throw new Error("Publication changed identity");
       const coverage = scope.items.filter(item => item.wanted)
@@ -88,28 +91,56 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
           if (!uncertain.includes(id)) throw new Error("Unexpected submitted item");
           sent.add(id);
         }
-        repo.operations.checkpoint(claim,{v:1,versionId,sent:[...sent],pending:[]});
+        repo.operations.checkpoint(claim,{v:1,versionId,baseline:compared,sent:[...sent],pending:[]});
       }
       const missing = coverage.filter(item => !sent.has(item.itemId));
       if (missing.length) {
         assertActive();
-        const wanted = jobs.scope(command).items.filter(item => item.wanted).map(item => item.id);
+        const current = jobs.scope(command);
+        checkBaseline(current,compared);
+        const wanted = current.items.filter(item => item.wanted).map(item => item.id);
         if (!complete(wanted,coverage)) throw new Error("Publication demand changed");
         const pending = missing.map(item => item.itemId);
-        repo.operations.checkpoint(claim,{v:1,versionId,sent:[...sent],pending});
+        repo.operations.checkpoint(claim,{v:1,versionId,baseline:compared,sent:[...sent],pending});
         await services.publish(versionId,missing);
         assertActive();
-        repo.operations.checkpoint(claim,{v:1,versionId,sent:[...sent,...pending],pending:[]});
+        repo.operations.checkpoint(claim,{v:1,versionId,baseline:compared,sent:[...sent,...pending],pending:[]});
         verified = await services.verify(versionId,coverage);
       }
       if (!complete(verified,coverage)) throw new Error("Publication not verified");
       return () => {
+        checkBaseline(jobs.scope(command),compared);
         store.activate(versionId,verified);
         return {to:"done"};
       };
     }
 
     const seedOnly = scope.action === "reuse";
+    const plan = await selectionPlan(jobs,command,scope,family,services,claim);
+    assertActive();
+    const checkCurrent = () => checkBaseline(jobs.scope(command),plan.baseline);
+    checkCurrent();
+    const decision = (choice: Selection, reason?: string) => store.decision(acquisitionId,{
+      releaseId:choice.release.id,transferId:choice.transfer.id,cursor:fingerprint(plan),reason,
+    });
+    if (claim.stage !== "discover" && !store.lastDecision(acquisitionId)) {
+      repo.transaction(() => {
+        decision(plan.attempts[plan.position]!);
+        repo.operations.checkpoint(claim,plan,claim.stage);
+      });
+    }
+    const assess = (choice: Selection, coverage?: Coverage) => {
+      if (repo.releaseHealth.isOfferBlocked({key:choice.release.id,infoHash:choice.transfer.nativeId}))
+        return new RejectedRelease("blocked",choice.release.id);
+      if (seedOnly) return;
+      for (const item of scope.items) {
+        const evidence = coverage
+          ? { phase:"imported" as const,files:coverage.find(row => row.itemId === item.id)!.files }
+          : { phase:"release" as const };
+        const reason = candidateRejection(evidence.phase,scope.action === "upgrade",family.assess(item,choice,evidence));
+        if (reason) return new RejectedRelease(reason,choice.release.id);
+      }
+    };
     const files = [...new Map(scope.items.flatMap(item => item.files).map(file => [file.id,file])).values()];
     let commit: (() => Transition) | undefined;
     const adapter = {
@@ -122,18 +153,19 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
           if (prior) ownedRegistration(prior,choice.transfer,seedOnly);
           else {
             assertActive();
-            await services.register(choice,seedOnly ? { key:acquisitionId,mode:"seed-only",files }
-              : { key:acquisitionId,mode:"download" });
+            checkCurrent();
+            const key = plan.position === 0 ? acquisitionId : acquisitionId + ":" + plan.position;
+            await services.register(choice,seedOnly ? { key,mode:"seed-only",files } : { key,mode:"download" });
           }
         });
         assertActive();
-        repo.operations.checkpoint(claim,{ v:1,choice },"observe");
+        repo.operations.checkpoint(claim,plan,"observe");
         return choice;
       },
       async download(choice: Selection) {
         const row = await services.observe(choice.transfer);
         if (!row || !ownedRegistration(row,choice.transfer,seedOnly).complete) {
-          commit = () => ({ to:"waiting",stage:"observe",deadline:Date.now()+5000,state:{v:1,choice} });
+          commit = () => ({ to:"waiting",stage:"observe",deadline:Date.now()+5000,state:plan });
           return "done" as const;
         }
         if (seedOnly) {
@@ -144,9 +176,9 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
           };
           return "done" as const;
         }
-        return { ...row, releaseId: choice.release.id };
+        return { ...row, choice };
       },
-      async inspect(row: Registration & { releaseId: string }) {
+      async inspect(row: Registration & { choice: Selection }) {
         const inventory = new Map(row.files.map(file => [file.id,file]));
         if (inventory.size !== row.files.length) throw new Error("Duplicate file identity");
         const coverage = family.coverage(scope,row.files).map(({itemId,fileIds}) => ({
@@ -156,38 +188,60 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
             return file;
           }),
         }));
-        return { transferId:row.transfer.id,releaseId:row.releaseId,items:coverage };
+        if (!complete(items,coverage) || coverage.some(c => !c.files.length ||
+            new Set(c.files.map(file => file.id)).size !== c.files.length))
+          throw new Error("Incomplete or ambiguous item coverage");
+        return assess(row.choice,coverage) ?? { transferId:row.transfer.id,releaseId:row.choice.release.id,items:coverage };
       },
       async stageForPublication(evidence: {transferId:string;releaseId:string;items:Coverage}) {
         commit = () => {
+          checkCurrent();
           store.stage({acquisitionId,versionId,...evidence});
-          return {to:"ready",stage:"verify"};
+          return {to:"ready",stage:"verify",state:{v:1,versionId,baseline:plan.baseline,sent:[],pending:[]}};
         };
         return "done" as const;
       },
     };
     await acquire({
       ...adapter,
+      attempts:plan.attempts.slice(plan.position),
+      recovery: {
+        substitution:"allowed",
+        record(rejection) {
+          const choice = plan.attempts[plan.position];
+          if (!choice || choice.release.id !== rejection.key) throw new Error("Mismatched candidate rejection");
+          repo.transaction(() => {
+            plan.position++;
+            decision(choice,rejection.reason);
+            repo.operations.checkpoint(claim,plan,"discover");
+          });
+        },
+      },
       async restore() {
-        if (claim.stage === "discover" && claim.state_json === null) return;
-        const { choice } = checkpoint.parse(JSON.parse(claim.state_json ?? "null"));
-        jobs.assertSelection(acquisitionId,choice);
-        if (claim.stage === "register") return { stage:"register",release:choice,resumeAfter:null };
-        if (claim.stage === "observe") return { stage:"observe",attachment:choice,resumeAfter:null };
+        if (claim.stage === "discover") return;
+        const choice = plan.attempts[plan.position]!;
+        if (claim.stage === "register") return { stage:"register",release:choice,resumeAfter:choice };
+        if (claim.stage === "observe") return { stage:"observe",attachment:choice,resumeAfter:choice };
         throw new Error("Unexpected item job stage");
       },
-      async attempts() {
-        const offers = selection.array().parse(await services.discover(scope));
-        return resolveReleaseIndexes(offers,family.rank(scope,offers).map(offer => offers.indexOf(offer)));
-      },
       async select(choice) {
+        checkCurrent();
+        const rejection = assess(choice);
+        if (rejection) return rejection;
         repo.transaction(() => {
           store.attach({acquisitionId,...choice});
-          repo.operations.checkpoint(claim,{v:1,choice},"register");
+          decision(choice);
+          repo.operations.checkpoint(claim,plan,"register");
         });
         return choice;
       },
-      async exhausted() { throw new Error("No eligible release"); },
+      async exhausted() {
+        commit = () => {
+          store.exhausted(acquisitionId);
+          return {to:"done"};
+        };
+        return "done";
+      },
     });
     if (!commit) throw new Error("Missing lifecycle transition");
     return commit;

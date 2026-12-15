@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { CandidateEvidence } from "@podible/engine/rules";
 
 // Only opaque identifiers cross checkpoints. Provider credentials, paths and
 // release bodies are never part of the job or supplied by the requesting user.
@@ -31,6 +32,8 @@ export type ItemFamily = {
   family: string;
   resolve(catalogId: string): Promise<Work>;
   rank(scope: ItemScope, offers: readonly Selection[]): readonly Selection[];
+  assess(item: ItemScope["items"][number], choice: Selection, evidence:
+    { phase: "release" } | { phase: "imported"; files: readonly FileRecord[] }): CandidateEvidence;
   coverage(scope: ItemScope, files: readonly FileRecord[]): readonly { itemId: string; fileIds: readonly string[] }[];
 };
 

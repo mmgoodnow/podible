@@ -22,7 +22,24 @@ export function acceptCandidate(phase: "release" | "imported", evidence: {
 }) {
   if (evidence.blocked || evidence.eligibility === "ineligible") return false;
   if (evidence.eligibility === "needs-verification") return phase === "release";
-  return evidence.improvesOrRepairs();
+  return evidence.eligibility === "eligible" && evidence.improvesOrRepairs();
+}
+
+export type CandidateEvidence = {
+  eligibility: "eligible" | "ineligible" | "needs-verification";
+  improvement: "better" | "equal" | "worse" | "unknown";
+};
+
+// Ranking orders options; it is not permission to replace an incumbent.
+// Uncertain compatibility can justify inspection, but not a known downgrade.
+export function candidateRejection(phase: "release" | "imported", replacing: boolean, facts: CandidateEvidence) {
+  if (facts.eligibility === "ineligible") return "unsupported";
+  if (replacing && (facts.improvement === "equal" || facts.improvement === "worse")) return "not-improved";
+  if (acceptCandidate(phase, {
+    eligibility: facts.eligibility,
+    improvesOrRepairs: () => !replacing || facts.improvement === "better",
+  })) return null;
+  return facts.eligibility === "eligible" ? "not-improved" : "invalid-files";
 }
 
 // Resolve decisions against the server's list, including any follow-up
