@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import { fingerprint } from "./selection";
+import { fingerprint, rankings } from "./selection";
 
 const part = z.object({
   mediaType: z.enum(["audio","ebook"]), title: z.string(), provider: z.string(),
@@ -20,6 +20,22 @@ export const reviewedBooks = z.object({
   }),
 });
 
+const decision = reviewedBooks.shape.decision;
+const entry = z.strictObject({
+  selection:decision.shape.selections.element, ids:z.number().int().positive().array().nullable(),
+});
+const plans = rankings(entry,z.strictObject({
+  review:decision.omit({selections:true}), backup:z.boolean(),
+}));
+
+function reviewOf(review:Omit<z.infer<typeof decision>,"selections">,
+  choices:z.infer<typeof entry>[]) {
+  return reviewedBooks.parse({
+    decision:{...review,selections:choices.map(c => c.selection)},
+    partIds:choices.every(c => c.ids === null) ? null : choices.map(c => c.ids),
+  });
+}
+
 const remaining = reviewedBooks.extend({
   v:z.literal(1), sourceJob:z.number().int().positive(), position:z.number().int().nonnegative(),
   rules:z.string().length(64),
@@ -31,25 +47,34 @@ export function rankingDigest(plan: unknown, rules: string, backup: boolean) {
   return fingerprint([rules, backup, reviewedBooks.parse(plan)]);
 }
 
-// The discovery operation is gone by the time a transfer fails. Keep only
-// the unused tail, bound to the incumbent, catalog identity and preferences.
-// All parts share one recovery key; none can start its own competing edition.
-export function retainBookChoices(repo:BooksRepo, sourceJob:number, rules:string, position:number,
-  plan:z.infer<typeof reviewedBooks>) {
-  // Even without a backup, two failed parts must share one fresh search.
-  if (position + 1 >= plan.decision.selections.length && plan.decision.selections[position]?.parts.length === 1) return;
-  const next = remaining.parse({
-    v:1, sourceJob, position, rules, partIds:plan.partIds?.slice(position+1) ?? null,
-    decision:{...plan.decision,selections:plan.decision.selections.slice(position+1)},
-  });
-  const id = fingerprint(next);
-  repo.setJsonState(key(id),next);
-  return id;
+export function saveBookRanking(repo:BooksRepo, sourceJob:number, baseline:string, position:number,
+  plan:z.infer<typeof reviewedBooks>, backup:boolean, first = 0) {
+  const {selections,...review} = plan.decision;
+  if (!selections[position] || (plan.partIds && (plan.partIds.length !== selections.length ||
+      selections.some((s,i) => s.parts.length !== plan.partIds![i]?.length))))
+    throw new Error("Mismatched book ranking");
+  return plans.save(repo,{acquisitionId:"discovery:"+sourceJob,baseline,first,position:first+position,
+    attempts:selections.map((selection,i) => ({selection,ids:plan.partIds?.[i] ?? null})),
+    context:{review,backup}});
 }
 
-export function readBookChoices(repo:BooksRepo, id:string, rules:string) {
+export function restoreBookRanking(repo:BooksRepo, sourceJob:number, id:string, position:number) {
+  const plan = plans.read(repo,id,"discovery:"+sourceJob);
+  if (!plan.current || plan.position !== plan.first+position) throw new Error("Mismatched book ranking");
+  const review = reviewOf(plan.context.review,plan.attempts);
+  const rules = plan.baseline, backup = plan.context.backup;
+  return {...review, ranking:{rules,backup,digest:rankingDigest(review,rules,backup),...(plan.first && {first:plan.first})}};
+}
+
+export function readBookChoices(repo:BooksRepo, id:string, rules?:string) {
+  if (plans.has(repo,id)) {
+    const plan = plans.read(repo,id);
+    return { first:plan.position + 1, review:plan.baseline === rules && plan.remaining.length
+      ? reviewOf(plan.context.review,plan.remaining) : undefined };
+  }
+  // A transfer already running before shared rankings can still fail.
   const next = remaining.parse(repo.getJsonState(key(id)));
   if (fingerprint(next) !== id) throw new Error("Mismatched book alternatives");
-  if (rules !== next.rules || !next.decision.selections.length) return;
-  return reviewedBooks.parse(next);
+  return { first:next.position + 1, review:rules === next.rules && next.decision.selections.length
+    ? reviewedBooks.parse(next) : undefined };
 }

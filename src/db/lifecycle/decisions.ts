@@ -17,6 +17,7 @@ const selected = z.object({
   position: z.number().int().nonnegative(),
   baseline: z.string().regex(/^[0-9a-f]{64}$/),
   cursor: z.string().regex(/^[0-9a-f]{64}$/),
+  rankingId: z.string().regex(/^[0-9a-f]{64}$/).optional(),
 });
 
 export function candidateHistory(db: Database, beforeWrite: () => void, jobId: number, id: string, item?: string) {

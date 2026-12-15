@@ -150,6 +150,7 @@ export class LifecycleStore {
   }
   decision(acquisitionId: string, choice: {
     releaseId: string; transferId: string; cursor: string; reason?: string; action?: "next" | "stop";
+    rankingId?: string; position?: number;
   }) {
     this.transaction(at => {
       this.open(acquisitionId);

@@ -41,9 +41,9 @@ export function rememberSelectedCopies(repo: Pick<BooksRepo, "bookReleases" | "t
     const previous = repo.getJsonState<unknown>(key);
     if (previous) {
       const group = groupSchema.parse(previous);
-      if (review === undefined) return group;
       if (group.selected.key !== selected.key || group.selected.provider !== selected.provider ||
           group.selected.infoHash !== selected.infoHash) throw new Error("Selection identity changed");
+      if (review === undefined) return group;
       const refreshed = groupSchema.parse({ ...group,selected,review });
       repo.setJsonState(key,refreshed);
       return refreshed;

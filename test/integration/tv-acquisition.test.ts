@@ -1570,7 +1570,7 @@ test.each(["resume","tamper"] as const)("TV uses only reviewed fallback download
     services.decider = entry => ({...decider(entry),select:async () => { throw new Error("Repeated selection"); }});
     const tick = operationDispatcher(s.context);
     if (scenario === "tamper") expect(s.db.query(`UPDATE app_state SET value_json=json_set(value_json,
-      '$.review.alternatives[0].offer.url','https://changed.invalid/') WHERE key GLOB 'release-selection:tv:*'`).run().changes).toBe(1);
+      '$.attempts[1].offer.url','https://changed.invalid/') WHERE key GLOB 'acquisition:ranking:*'`).run().changes).toBe(1);
     const finish = async () => {
       for (let i=0; i<10 && s.repo.getJobStatus(job)==="queued"; i++) {
         s.repo.operations.signalTransfers();

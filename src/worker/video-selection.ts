@@ -4,7 +4,7 @@ import { refreshFeedOffer } from "../media/feed-offers";
 import { releaseOfferSchema, type ReleaseOffer } from "../media/release-offer";
 import { readSelection, rememberSelectedCopies } from "../media/selected-copies";
 import type { BooksRepo } from "../repo";
-import { selectionCheckpoint } from "./selection";
+import { rankings, selectionCheckpoint } from "./selection";
 
 export type Alternative<T> = { offer:ReleaseOffer; review:T };
 
@@ -12,20 +12,29 @@ export function reviewedSelection<T extends object>(repo: BooksRepo, history: Ca
   media: "movie" | "tv"; targetId: number;
 }, acquisitionId: number, rules: unknown, schema: z.ZodType<T>) {
   const checkpoint = selectionCheckpoint(history, [scope, acquisitionId, rules]);
-  const ranking = z.object({
-    alternatives:z.array(z.strictObject({offer:releaseOfferSchema,review:schema})).max(searchPositions.length-1).optional(),
-  });
-  const evidence = (group: ReturnType<typeof readSelection>) => ({
-    offer:group.selected, review:schema.parse(group.review), ...ranking.parse(group.review),
-  });
-  const load = (key:string) => evidence(readSelection(repo,scope,acquisitionId,key));
+  const owner = scope.media + ":" + acquisitionId;
+  const entry = z.strictObject({offer:releaseOfferSchema,review:schema});
+  const plans = rankings(entry,z.null());
+  const load = (key:string,id?:string) => {
+    if (id) {
+      const saved = plans.read(repo,id,owner);
+      if (saved.baseline !== checkpoint.baseline || saved.current?.offer.key !== key)
+        throw new Error("Mismatched selection checkpoint");
+      return {...saved.current,alternatives:saved.remaining,rankingId:id};
+    }
+    // Already-submitted choices from before the shared ranking record.
+    const group = readSelection(repo,scope,acquisitionId,key);
+    const old = z.object({alternatives:entry.array().max(searchPositions.length-1).optional()});
+    return { offer:group.selected, review:schema.parse(group.review), ...old.parse(group.review) };
+  };
   function save(position:number, offer:ReleaseOffer, review:T, copies:ReleaseOffer[], alternatives:Alternative<T>[] = []) {
-    const remaining = rankedChoices([{offer,review},...alternatives],
-      choice => ({key:choice.offer.key,transfer:choice.offer.infoHash?.toLowerCase()})).slice(1,searchPositions.length-position);
-    const receipt = {...schema.parse(review), ...(remaining.length ? {alternatives:remaining} : {})};
+    const attempts = rankedChoices([{offer,review},...alternatives],
+      choice => ({key:choice.offer.key,transfer:choice.offer.infoHash?.toLowerCase()}),position);
     repo.transaction(() => {
-      const group = rememberSelectedCopies(repo, scope, acquisitionId, offer, copies, receipt);
-      checkpoint.save(position, offer.key, evidence(group));
+      rememberSelectedCopies(repo, scope, acquisitionId, offer, copies);
+      const id = plans.save(repo,{acquisitionId:owner,baseline:checkpoint.baseline,first:position,
+        position,attempts,context:null});
+      checkpoint.save(position, offer.key, load(offer.key,id),id);
     });
   }
   return {

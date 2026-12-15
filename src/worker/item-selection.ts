@@ -1,4 +1,5 @@
-import { fingerprint } from "./selection";
+import { fingerprint, rankingId, rankings } from "./selection";
+import type { BooksRepo } from "../repo";
 import { rankedChoices } from "@podible/engine/choices";
 import { z } from "zod";
 import { resolveReleaseIndexes } from "@podible/engine/rules";
@@ -13,6 +14,14 @@ const cursor = z.strictObject({
 });
 export type Cursor = z.infer<typeof cursor>;
 const legacy = z.strictObject({ v:z.literal(1), choice:selection });
+const reference = z.strictObject({v:z.literal(3),rankingId});
+const plans = rankings(selection,baseline);
+
+export function saveItemPlan(repo:BooksRepo, acquisitionId:string, plan:Cursor) {
+  const id = plans.save(repo,{acquisitionId,baseline:fingerprint(plan.baseline),first:0,
+    position:plan.position,attempts:plan.attempts,context:plan.baseline});
+  return {v:3,rankingId:id};
+}
 
 export function incumbents(scope: ItemScope) {
   return scope.items.map(({id,format,policyKey,active}) => ({id,format,policyKey,active}));
@@ -24,8 +33,8 @@ export function checkBaseline(scope: ItemScope, expected: Cursor["baseline"]) {
     throw new Error("Candidate comparison baseline changed");
 }
 
-export async function selectionPlan(jobs: ItemJobs, command: ItemCommand, scope: ItemScope, family: ItemFamily,
-  services: ItemServices, claim: {stage:string; state_json:string|null}): Promise<Cursor> {
+export async function selectionPlan(repo: BooksRepo, jobs: ItemJobs, command: ItemCommand, scope: ItemScope, family: ItemFamily,
+  services: ItemServices, claim: {stage:string; state_json:string|null}): Promise<Cursor & {rankingId?:string}> {
   const last = jobs.store.lastDecision(command.id);
   const discovering = claim.stage === "discover";
   if (discovering && claim.state_json === null && !last) {
@@ -42,6 +51,18 @@ export async function selectionPlan(jobs: ItemJobs, command: ItemCommand, scope:
     const { choice } = legacy.parse(raw);
     jobs.assertSelection(command.id,choice);
     return { v:2, baseline:incumbents(scope), attempts:[choice], position:0 };
+  }
+  if (raw?.v === 3) {
+    const {rankingId:id} = reference.parse(raw);
+    const saved = plans.read(repo,id,command.id);
+    if (last?.cursor !== id || saved.first !== 0 || saved.baseline !== fingerprint(saved.context) ||
+        last.event !== (discovering ? "candidate-rejected" : "candidate-selected"))
+      throw new Error("Mismatched selection checkpoint");
+    if (!discovering) {
+      if (!saved.current) throw new Error("Missing selected release");
+      jobs.assertSelection(command.id,saved.current);
+    }
+    return {v:2,baseline:saved.context,position:saved.position,attempts:saved.attempts,rankingId:id};
   }
   const parsed = cursor.safeParse(raw);
   if (!parsed.success || !last || last.event !== (discovering ? "candidate-rejected" : "candidate-selected") ||

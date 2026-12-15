@@ -7,7 +7,8 @@ import { IndexerSearchError } from "../media/indexer-errors";
 import { bookQualityAssessmentSchema } from "../library/quality";
 import { registrationCacheRef } from "../db/registration-cache";
 import { processAcquireJob } from "./acquire";
-import { reviewedBooks } from "./book-selection";
+import { restoreBookRanking, reviewedBooks, saveBookRanking } from "./book-selection";
+import { rankingId } from "./selection";
 import { requestedForJob } from "./book-demand";
 import { registrationOnly, retainedRegistration } from "../library/book-releases";
 import { bookTransferIntent } from "../media/book-search";
@@ -19,6 +20,7 @@ import { withTransferWait } from "./transfer-wait";
 const offer = reviewedBooks.extend({
   ranking: z.strictObject({
     rules: z.string().length(64), backup: z.boolean(), digest: z.string().length(64),
+    first:z.number().int().nonnegative().optional(),
   }).optional(),
   adding: z.strictObject({
     part:z.number().int().nonnegative(), key:z.string().min(1), cache:registrationCacheRef,
@@ -38,9 +40,11 @@ const offer = reviewedBooks.extend({
   }).optional(),
 });
 const format = z.union([offer, z.literal("queued")]);
+const pinned = offer.omit({ranking:true,decision:true,partIds:true}).extend({rankingId}).strict();
+const stored = z.union([pinned,format]);
 const selection = z.object({ v: z.literal(1), book: z.number().int().positive(),
   waiting: z.array(z.enum(["audio","ebook"])).max(2).optional(),
-  audio: format.optional(), ebook: format.optional() }).strict();
+  audio: stored.optional(), ebook: stored.optional() }).strict();
 
 export interface BookProgress {
   withdrawn(formats: MediaType[], all: boolean): void;
@@ -67,14 +71,31 @@ export function advanceBook(ctx: BookContext & Pick<WorkerContext, "modelProvide
         if (!(reason instanceof IndexerSearchError) || reason.retryAfterMs === null) throw reason;
         waits.set(media, reason.retryAfterMs);
       },
-      read: media => state[media],
+      read(media) {
+        const saved = state[media];
+        if (!saved || saved === "queued" || !("rankingId" in saved)) return saved;
+        const position = saved.approved?.position ?? saved.handedOff ?? 0;
+        const plan = restoreBookRanking(repo,job.id,saved.rankingId,position);
+        if (plan.decision.selections.some(group => group.parts.some(p => p.mediaType !== media)))
+          throw new Error("Wrong format selected");
+        return offer.parse({...saved,...plan});
+      },
       save(media, value) {
         active();
         const selected = format.parse(value);
         if (selected !== "queued" && selected.decision.selections.some(group =>
           group.parts.some(p => p.mediaType !== media))) throw new Error("Wrong format selected");
-        repo.operations.checkpoint(claim, z.json().parse({...state, [media]: selected}), "select");
-        state[media] = selected;
+        repo.transaction(() => {
+          const receipt = selected !== "queued" && selected.ranking ? pinned.parse({
+            rankingId:saveBookRanking(repo,job.id,selected.ranking.rules,selected.approved?.position ?? selected.handedOff ?? 0,
+              selected,selected.ranking.backup,selected.ranking.first),
+            ...(selected.approved && {approved:selected.approved}),
+            ...(selected.adding && {adding:selected.adding}),
+            ...(selected.handedOff !== undefined && {handedOff:selected.handedOff}),
+          }) : selected;
+          repo.operations.checkpoint(claim, z.json().parse({...state, [media]: receipt}), "select");
+          state[media] = receipt;
+        });
       },
     };
     try {

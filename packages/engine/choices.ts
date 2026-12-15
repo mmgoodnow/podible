@@ -2,11 +2,16 @@ import type { RejectedRelease } from "./acquisition";
 
 export const searchPositions = [0,1,2] as const;
 
+export function remainingPositions(first:number) {
+  if (!Number.isSafeInteger(first) || first < 0) throw new Error("Invalid search offset");
+  return Math.max(0,searchPositions.length - first);
+}
+
 // An alternative is a whole way to fulfill the request, not another part
 // of the selected edition or a possible cross-seed.
 export function rankedChoices<T>(options: readonly T[], identity: (option:T) => {
   key:string; transfer?:string | null;
-}) {
+}, first = 0) {
   const keys = new Set<string>(), transfers = new Set<string>();
   return options.filter(option => {
     const {key, transfer} = identity(option);
@@ -14,7 +19,7 @@ export function rankedChoices<T>(options: readonly T[], identity: (option:T) => 
     keys.add(key);
     if (transfer) transfers.add(transfer);
     return true;
-  });
+  }).slice(0,remainingPositions(first));
 }
 
 // A provider cooldown is not a failed acquisition attempt. A usable choice
@@ -41,7 +46,18 @@ export async function discover<Batch extends { offers: readonly unknown[] }, Fai
   }
 }
 
-export type Choice = { key: string; position: number; baseline: string; cursor: string };
+export type Choice = { key: string; position: number; baseline: string; cursor: string; rankingId?: string };
+
+// A fresh search can start partway through the attempt budget. Positions are
+// absolute across searches; each entry is a whole alternative, never a part.
+export function rankedWindow<T>(plan: {
+  first: number; position: number; attempts: readonly T[];
+}) {
+  const index = plan.position - plan.first;
+  if (!Number.isSafeInteger(plan.first) || plan.first < 0 || !Number.isSafeInteger(index) ||
+      index < 0 || index > plan.attempts.length) throw new Error("Invalid ranking position");
+  return { current:plan.attempts[index], remaining:plan.attempts.slice(index + 1) };
+}
 type Records = {
   select(choice: Choice): void;
   reject(offer: RejectedRelease, action: "next" | "stop"): void;

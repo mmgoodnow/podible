@@ -12,7 +12,7 @@ import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { acquireMovie } from "../../src/movies/acquisition";
 import { testWorker } from "../fixtures/native-worker";
 import { crossSeedOffer, queueSelectedCrossSeeds } from "../../src/media/cross-seed";
-import { selectedCopies } from "../../src/media/selected-copies";
+import { rememberSelectedCopies, selectedCopies } from "../../src/media/selected-copies";
 import { MetainfoHttpError } from "../../src/media/metainfo-client";
 import { readCanonicalDownload } from "../../src/media/canonical-download";
 import {
@@ -232,6 +232,20 @@ for (const same of [true,false]) test(`a saved movie link can only refresh from 
   } finally { await s.close(); }
 });
 
+test("a movie cannot select a changed torrent under an existing cross-seed source key", async () => {
+  const s = await setup();
+  try {
+    convertApplication(s.db);
+    const offer = s.fixture.addOffer("changed",1920);
+    const acquisition = s.enqueue();
+    rememberSelectedCopies(s.repo,{media:"movie",targetId:s.request.targetId},acquisition.id,
+      {...offer,infoHash:"a".repeat(40)});
+    await expect(operationDispatcher(s.context)()).rejects.toThrow("Selection identity changed");
+    expect(s.fixture.stats.snatches).toBe(0);
+    expect(s.db.query("SELECT 1 FROM lifecycle_events WHERE event='candidate-selected'").all()).toEqual([]);
+  } finally { await s.close(); }
+});
+
 for (const change of ["review", "limit"] as const) {
   test(`a movie restart rechecks the saved ${change} before using a selection`, async () => {
     const s = await setup();
@@ -246,9 +260,11 @@ for (const change of ["review", "limit"] as const) {
         throw new Error("Interrupted after selection");
       };
       await expect(operationDispatcher(s.context)()).rejects.toThrow("Interrupted after selection");
+      expect(s.db.query(`SELECT json_type(value_json,'$.review') IS NULL FROM app_state
+        WHERE key GLOB 'release-selection:movie:*'`).values()).toEqual([[1]]);
       if (change === "review") {
-        expect(s.db.query(`UPDATE app_state SET value_json=json_set(value_json,'$.review.reason','altered')
-          WHERE key GLOB 'release-selection:movie:*'`).run().changes).toBe(1);
+        expect(s.db.query(`UPDATE app_state SET value_json=json_set(value_json,'$.attempts[0].review.reason','altered')
+          WHERE key GLOB 'acquisition:ranking:*'`).run().changes).toBe(1);
       } else {
         const settings = s.repo.getSettings();
         settings.movies.maximumReleaseBytes = offer.sizeBytes! - 1;

@@ -24,6 +24,8 @@ import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { feedIdentity } from "../../src/media/release-inbox";
 import { processAcquireJob } from "../../src/worker/acquire";
 import { bookRecovery } from "../../src/worker/book-recovery";
+import { restoreBookRanking } from "../../src/worker/book-selection";
+import { fingerprint } from "../../src/worker/selection";
 import { processDownloadJob } from "../../src/worker/downloads";
 import { processImportJob } from "../../src/worker/imports";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
@@ -655,8 +657,8 @@ for (const outcome of ["blocked", "changed-location", "manual-hold", "listing-re
   });
 }
 
-for (const scenario of [null, 0, 1, "multipart","multipart-only","stalled","tampered","failed","exhausted","changed"] as const) test(`book discovery queues one complete edition at a time (interrupt: ${scenario})`, async () => {
-  const multipart = scenario === "multipart" || scenario === "multipart-only";
+for (const scenario of [null, 0, 1, "multipart","multipart-only","child-first","legacy-part","stalled","tampered","failed","exhausted","changed"] as const) test(`book discovery queues one complete edition at a time (interrupt: ${scenario})`, async () => {
+  const multipart = scenario === "multipart" || scenario === "multipart-only" || scenario === "child-first" || scenario === "legacy-part";
   const interrupt = multipart ? 1 : scenario === "tampered" ? 0 : typeof scenario === "number" ? scenario : null;
   const firstRejected = scenario === 1 || scenario === "failed";
   const f = await fixture("ebook");
@@ -702,10 +704,42 @@ for (const scenario of [null, 0, 1, "multipart","multipart-only","stalled","tamp
       ctx.repo = new BooksRepo(f.db);
       f.db.run("UPDATE operations SET due_ms=0 WHERE kind='acquire'");
       if (multipart) f.db.run("UPDATE books SET author='Corrected author' WHERE id=?", [f.book.id]);
+      if (scenario === "child-first") {
+        const child = f.repo.listJobsByType("download")[0]!;
+        const release = f.repo.bookReleases.get(child.release_id!)!;
+        const policy = bookRecovery(ctx,child,release,{});
+        policy.transaction(() => {
+          policy.record({key:String(release.id),reason:"stalled"},"next");
+          return "retry";
+        });
+        await operationDispatcher(ctx)();
+        expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
+        expect(client.adds).toEqual([offers[0]!.infoHash]);
+        expect(f.repo.listJobsByType("acquire")).toHaveLength(2);
+        expect(f.repo.listJobsByType("download")).toHaveLength(1);
+        return;
+      }
+      if (scenario === "legacy-part") {
+        // Part one predates private rankings. Its recovery key was the digest
+        // of the unused tail, not of the entire ranking.
+        const op = f.repo.operations.get(f.repo.getJobExecution(job.id)!.run_id)!;
+        const state = JSON.parse(op.state_json!);
+        const {rankingId,...receipt} = state.ebook;
+        const plan = restoreBookRanking(f.repo,job.id,rankingId,0);
+        const tail = {v:1,sourceJob:job.id,position:0,rules:plan.ranking.rules,partIds:plan.partIds!.slice(1),
+          decision:{...plan.decision,selections:plan.decision.selections.slice(1)}};
+        const id = fingerprint(tail);
+        f.repo.setJsonState("release-selection:book:"+id,tail);
+        receipt.approved.remainingChoices = id;
+        f.db.run("UPDATE operations SET state_json=? WHERE id=?",[JSON.stringify({...state,ebook:{...receipt,...plan}}),op.id]);
+        f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.remainingChoices',?) WHERE type='download'",[id]);
+        f.settings.agents.editionPreference = "New preference";
+      }
       if (scenario === "tampered") {
-        f.db.run(`UPDATE operations SET state_json=json_set(state_json,
-          '$.ebook.decision.selections[1].parts[0].url','https://fixture.invalid/changed') WHERE kind='acquire'`);
-        await expect(operationDispatcher(ctx)()).rejects.toThrow("Mismatched book ranking");
+        expect(f.db.run(`UPDATE app_state SET value_json=json_set(value_json,
+          '$.attempts[1].selection.parts[0].url','https://fixture.invalid/changed')
+          WHERE key='acquisition:ranking:' || (SELECT state_json ->> '$.ebook.rankingId' FROM operations WHERE kind='acquire')`).changes).toBe(1);
+        await expect(operationDispatcher(ctx)()).rejects.toThrow("Mismatched selection checkpoint");
         expect(client.adds).toHaveLength(0);
         return;
       }
@@ -719,12 +753,21 @@ for (const scenario of [null, 0, 1, "multipart","multipart-only","stalled","tamp
     expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
     const selected = multipart ? offers.slice(0,2) : [offers[firstRejected ? 1 : 0]!];
     expect(client.adds).toEqual(selected.map(offer => offer.infoHash));
-    expect(review.calls).toHaveLength(firstRejected ? 3 : 2);
+    if (scenario !== "legacy-part") expect(review.calls).toHaveLength(firstRejected ? 3 : 2);
     expect(f.repo.listJobsByType("download")).toHaveLength(selected.length);
     if (multipart) {
       const ids = f.repo.listJobsByType("download").map(job => JSON.parse(job.payload_json!).remainingChoices);
       expect(ids[0]).toMatch(/^[a-f0-9]{64}$/);
       expect(ids[0]).toEqual(ids[1]);
+      if (scenario === "legacy-part") {
+        expect(f.repo.getJsonState("release-selection:book:"+ids[0])).toBeTruthy();
+        return;
+      }
+      expect(f.db.query(`SELECT reference ->> '$.rankingId' FROM lifecycle_events WHERE
+        event='candidate-selected' AND reference ->> '$.acquisitionId'=?`).values("discovery:"+job.id)).toEqual([[ids[0]]]);
+      expect(f.db.query(`SELECT json_array_length(value_json,'$.attempts[0].selection.parts'),
+        json_array_length(value_json,'$.attempts') FROM app_state WHERE key=?`)
+        .values("acquisition:ranking:"+ids[0])).toEqual([[2,scenario === "multipart-only" ? 1 : 2]]);
       for (const child of f.repo.listJobsByType("download")) {
         const release = f.repo.bookReleases.get(child.release_id!)!;
         const policy = bookRecovery(ctx,child,release,{});
@@ -769,6 +812,22 @@ for (const scenario of [null, 0, 1, "multipart","multipart-only","stalled","tamp
       expect(f.repo.getJobStatus(recovery.id)).toBe("succeeded");
       expect(review.calls).toHaveLength(scenario === "stalled" ? 3 : 6);
       expect(client.adds).toEqual([offers[0]!.infoHash,offers[scenario === "stalled" ? 1 : 2]!.infoHash]);
+      if (scenario === "exhausted") {
+        // First transfer stalled, second edition failed comparison and the
+        // single fresh result took the last slot, even across a job boundary.
+        expect(f.db.query(`SELECT reference ->> '$.position' FROM lifecycle_events
+          WHERE event='candidate-selected' ORDER BY sequence`).values()).toEqual([[0],[2]]);
+        const finalHash = offers[2]!.infoHash;
+        const last = client.records.get(finalHash)!;
+        for (let i=0; i<4 && f.repo.bookReleases.byInfoHash(finalHash)?.status === "snatched"; i++)
+          expect(await resume()).toBe(true);
+        expect(f.repo.bookReleases.byInfoHash(finalHash)?.status).toBe("downloading");
+        last.snapshot.observedAt = new Date(Date.parse(last.snapshot.observedAt)+11*60_000).toISOString();
+        expect(f.repo.operations.signalTransfers("torrent:"+finalHash)).toBe(1);
+        expect(await resume()).toBe(true);
+        expect(f.repo.bookReleases.byInfoHash(finalHash)?.status).toBe("failed");
+        expect(f.repo.listJobsByType("acquire")).toHaveLength(2);
+      }
     }
     expect(f.chosen()).toBe(old.id);
   } finally { await f.close(); }

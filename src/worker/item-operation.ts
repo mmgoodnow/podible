@@ -11,8 +11,7 @@ import {
 } from "../media/item-family";
 import type { WorkerContext } from "./context";
 import { runJobOperation, type JobClaim } from "./job-operation";
-import { checkBaseline, selectionPlan } from "./item-selection";
-import { fingerprint } from "./selection";
+import { checkBaseline, saveItemPlan, selectionPlan } from "./item-selection";
 import { complete, reconcilePublication } from "./item-publication";
 
 async function retire(jobs: ItemJobs, command: ItemCommand, services: ItemServices, active: () => void): Promise<Transition> {
@@ -64,18 +63,23 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
       if (store.status(acquisitionId) !== "open") throw new Error("Acquisition closed");
     };
     const seedOnly = scope.action === "reuse";
-    const plan = await selectionPlan(jobs,command,scope,family,services,claim);
+    const plan = await selectionPlan(repo,jobs,command,scope,family,services,claim);
     assertActive();
     const checkCurrent = () => checkBaseline(jobs.scope(command),plan.baseline);
     checkCurrent();
-    const decision = (choice: Selection, reason?: string, action?: "next" | "stop") => store.decision(acquisitionId,{
-      releaseId:choice.release.id,transferId:choice.transfer.id,cursor:fingerprint(plan),reason,
-      action,
-    });
+    let state = plan.rankingId ? {v:3,rankingId:plan.rankingId} : plan;
+    const decision = (choice: Selection, reason?: string, action?: "next" | "stop") => {
+      const ref = saveItemPlan(repo,acquisitionId,plan);
+      store.decision(acquisitionId,{
+        releaseId:choice.release.id,transferId:choice.transfer.id,cursor:ref.rankingId,reason,action,
+        rankingId:ref.rankingId,position:reason ? plan.position - 1 : plan.position,
+      });
+      state = ref;
+    };
     if (claim.stage !== "discover" && !store.lastDecision(acquisitionId)) {
       repo.transaction(() => {
         decision(plan.attempts[plan.position]!);
-        repo.operations.checkpoint(claim,plan,claim.stage);
+        repo.operations.checkpoint(claim,state,claim.stage);
       });
     }
     const assess = (choice: Selection, coverage?: Coverage) => {
@@ -109,13 +113,13 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
           }
         });
         assertActive();
-        repo.operations.checkpoint(claim,plan,"observe");
+        repo.operations.checkpoint(claim,state,"observe");
         return choice;
       },
       async download(choice: Selection) {
         const row = await services.observe(choice.transfer);
         if (!row || !ownedRegistration(row,choice.transfer,seedOnly).complete) {
-          commit = () => ({ to:"waiting",stage:"observe",deadline:Date.now()+5000,state:plan });
+          commit = () => ({ to:"waiting",stage:"observe",deadline:Date.now()+5000,state });
           return "done" as const;
         }
         if (seedOnly) {
@@ -166,7 +170,7 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
           if (!choice || choice.release.id !== rejection.key) throw new Error("Mismatched candidate rejection");
           plan.position++;
           decision(choice,rejection.reason,action);
-          repo.operations.checkpoint(claim,plan,"discover");
+          repo.operations.checkpoint(claim,state,"discover");
         },
       },
       async restore() {
@@ -183,7 +187,7 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
         repo.transaction(() => {
           store.attach({acquisitionId,...choice});
           decision(choice);
-          repo.operations.checkpoint(claim,plan,"register");
+          repo.operations.checkpoint(claim,state,"register");
         });
         return choice;
       },

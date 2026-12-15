@@ -301,6 +301,25 @@ test.each(["fresh", "converted"] as const)("listeners share a disc through resta
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 }, 15_000);
 
+test.each(["fresh","converted"] as const)("a lost registration reply cannot restart with missing or altered ranking evidence (%s)", async storage => {
+  using f = fixture(storage);
+  const {jobId} = await f.app.command("first");
+  f.state.interrupt = true;
+  await expect(f.app.run(jobId!)).rejects.toThrow("Lost register response");
+  const {db,operation,run} = f.restart();
+  const receipt = JSON.parse(operation(jobId!).state_json!);
+  expect(receipt).toEqual({v:3,rankingId:expect.stringMatching(/^[a-f0-9]{64}$/)});
+  const key = "acquisition:ranking:" + receipt.rankingId;
+  expect(db.query(`SELECT DISTINCT reference ->> '$.rankingId' FROM lifecycle_events
+    WHERE event='candidate-selected'`).values()).toEqual([[receipt.rankingId]]);
+  expect(db.run("UPDATE app_state SET value_json=json_set(value_json,'$.position',1) WHERE key=?",[key]).changes).toBe(1);
+  await expect(run(jobId!)).rejects.toThrow("Mismatched selection checkpoint");
+  expect(db.run("DELETE FROM app_state WHERE key=?",[key]).changes).toBe(1);
+  await expect(f.restart().run(jobId!)).rejects.toThrow("Mismatched selection checkpoint");
+  expect(f.registrations).toEqual(["original"]);
+  expect(f.published.size).toBe(0);
+});
+
 test.each(["fresh","converted"] as const)("an upgrade resumes its ranked choices after rejecting a complete but inferior disc (%s)", async storage => {
   using f = fixture(storage);
   const { jobId, requestId } = await f.app.command("first");
@@ -313,7 +332,7 @@ test.each(["fresh","converted"] as const)("an upgrade resumes its ranked choices
     keys.push(intent.key);
     return register(choice,intent);
   };
-  f.services.discover = async () => ["equal","inferior","alias","remaster"].map(name => {
+  f.services.discover = async () => ["equal","inferior","alias","remaster","extra"].map(name => {
     const entry = offer(name);
     if (name === "alias") entry.transfer = offer("inferior").transfer;
     return entry;
@@ -332,6 +351,9 @@ test.each(["fresh","converted"] as const)("an upgrade resumes its ranked choices
   const upgrade = (await f.app.command("first","upgrade",{requestId})).jobId!;
   f.state.interrupt = true;
   await expect(f.app.run(upgrade)).rejects.toThrow("Lost register response");
+  const rank = JSON.parse(f.app.operation(upgrade).state_json!).rankingId;
+  expect(f.app.db.query(`SELECT json_array_length(value_json,'$.attempts') FROM app_state
+    WHERE key=?`).values("acquisition:ranking:"+rank)).toEqual([[3]]);
   f.services.discover = async () => { throw new Error("Unexpected rediscovery"); };
   const again = f.restart();
   await expect(again.run(upgrade)).rejects.toThrow("Interrupted before second add");
@@ -339,9 +361,9 @@ test.each(["fresh","converted"] as const)("an upgrade resumes its ranked choices
   again.expectTracks(1,original!);
   expect(f.registrations).toEqual(["original","inferior"]);
   expect([...f.published.keys()]).toEqual([original!]);
-  expect(again.db.query(`SELECT reference ->> '$.releaseId', reference ->> '$.reason'
+  expect(again.db.query(`SELECT reference ->> '$.releaseId', reference ->> '$.reason', reference ->> '$.position'
     FROM lifecycle_events WHERE item_id=? AND event='candidate-rejected' ORDER BY sequence`).values(itemIds[0]!))
-    .toEqual([["release:equal","not-improved"],["release:inferior","not-improved"]]);
+    .toEqual([["release:equal","not-improved",0],["release:inferior","not-improved",1]]);
   interrupt = false;
   const resumed = f.restart();
   await resumed.run(upgrade);

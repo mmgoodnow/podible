@@ -29,7 +29,7 @@ export class AttemptStore {
   // A batch has one decision, visible in each participating item's history.
   // A job searching independently for several formats can narrow it to one.
   decision(id: string, choice: {
-    releaseId: string; transferId?: string; cursor?: string; reason?: string;
+    releaseId: string; transferId?: string; cursor?: string; rankingId?: string; reason?: string;
     hash?: string; action?: "next" | "stop"; position?: number; baseline?: string;
   }, at: string, itemId: string | null = null) {
     if (!this.db.inTransaction) throw new Error("Expected acquisition decision transaction");

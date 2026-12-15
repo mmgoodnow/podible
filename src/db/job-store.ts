@@ -272,6 +272,9 @@ export class JobStore {
   jobDedupeKey(jobId: number): string | null {
     return (this.db.query("SELECT dedupe_key FROM jobs WHERE id=?").get(jobId) as { dedupe_key: string | null } | null)?.dedupe_key ?? null;
   }
+  hasJobKey(key:string) {
+    return Boolean(this.db.query("SELECT 1 FROM jobs WHERE dedupe_key=?").get(key));
+  }
   listRecentJobs(limit = 25): JobRow[] {
     return this.jobRows("ORDER BY j.id DESC LIMIT ?", [Math.max(1, Math.trunc(limit))]);
   }

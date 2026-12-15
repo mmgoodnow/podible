@@ -3,9 +3,10 @@ import { createHash } from "node:crypto";
 import { acquire, RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import type { BookProgress } from "./book-operation";
 import { fingerprint, selectionCheckpoint } from "./selection";
-import { rankingDigest, readBookChoices, retainBookChoices } from "./book-selection";
-import { rankedChoices, searchPositions } from "@podible/engine/choices";
+import { rankingDigest, readBookChoices, saveBookRanking } from "./book-selection";
+import { rankedChoices, remainingPositions } from "@podible/engine/choices";
 import { bookRegistration, reconcileBookRegistration } from "./book-registration";
+import { recoveryKey } from "./book-recovery";
 import { bookDemand, requestedForJob } from "./book-demand";
 import { acceptCandidate } from "@podible/engine/rules";
 import { rejectedBookOffer, selectSearchCandidates } from "../library/agents";
@@ -139,11 +140,22 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
         job.id, ctx.repo.jobExecutionGeneration(job.id), book.id, media, audioEdition, payload.repairReviewJobId,
         baseline?.fingerprint, settings.agents.editionPreference,
       ]);
-      const allowed = () => wanted(media) && feedEligible &&
+      // A part can fail before its siblings are queued. Its recovery job now
+      // owns advancement; settle pending adds but never advance here as well.
+      const delegated = () => {
+        const current = progress?.read(media);
+        const id = current && current !== "queued" && current.approved?.remainingChoices;
+        return !!id && ctx.repo.hasJobKey(recoveryKey(id));
+      };
+      const allowed = () => !delegated() && wanted(media) && feedEligible &&
         (!!repair || !baseline || bookAutomaticUpgradeAllowed(ctx.repo, book.id, media));
       const reconcile = () => progress && reconcileBookRegistration(ctx, progress, book.id, media,
         registration.baseline, allowed, repair ? "recovery" : baseline ? "upgrade" : "initial");
       const stopped = await reconcile();
+      if (delegated()) {
+        progress?.save(media,"queued");
+        return {...result,snatchSucceeded:true};
+      }
       if (!allowed()) return result;
       const reconciled = progress?.read(media);
       if (reconciled && reconciled !== "queued") saved = reconciled;
@@ -153,6 +165,9 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
           !saved.approved?.submitted?.length && !stopped && !saved.adding) saved = undefined;
 
       const query = `${book.title} ${book.author}`.trim();
+      const previousPlan = !saved && payload.remainingChoices && !audioEdition && !payload.feedCandidateIds
+        ? readBookChoices(ctx.repo,payload.remainingChoices,rules) : undefined;
+      let first = saved?.ranking?.first ?? previousPlan?.first ?? 0;
       const blocked = (candidate: TorznabResult) => ctx.repo.releaseHealth.isOfferBlocked(releaseOfferFromResult(candidate));
       const select = async (results: TorznabResult[], completeFreshBatch = false) => {
         results = wanted(media) ? results.filter(candidate => {
@@ -186,17 +201,20 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
         const selections = rankedChoices(decision.selections, ({parts}) => {
           const {key,hash} = editionIdentity(parts);
           return {key,transfer:hash?.toLowerCase()};
-        }).slice(0,searchPositions.length);
+        },first);
         return {...decision,selections};
       };
-      const retained = !saved && payload.remainingChoices && !audioEdition && !payload.feedCandidateIds
-        ? readBookChoices(ctx.repo,payload.remainingChoices,rules) : undefined;
+      const retained = previousPlan?.review;
       const previouslyRejected = payload.remainingChoices && rejectedBookOffer(payload,
         ctx.repo.bookReleases.forBook(book.id).filter(release =>
           release.media_type === media && release.status === "failed" && !retainedRegistration(release)));
       // A failed transfer can supply one reviewed tail. After it runs out,
       // search once without those rejections; never loop on a fresh ranking.
       for (let ranking = saved ?? retained; ; ranking = undefined) {
+        if (!remainingPositions(first)) {
+          result.noResultReason = "No search attempts remaining";
+          return result;
+        }
         const backup = !!ranking && (saved?.ranking?.backup ?? !!retained);
         const feedSelection = ranking?.partIds ? { partIds: ranking.partIds, decision: ranking.decision } : payload.feedCandidateIds
           ? await durableStep(ctx, `${media}:feed-selection`, async () => {
@@ -217,7 +235,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
         if (!wanted(media)) return result;
         if (progress && (!ranking || !saved) && decision.selections.length) {
           const review = { decision, partIds: feedSelection?.partIds ?? null };
-          progress.save(media, { ...review, ranking: { rules, backup, digest:rankingDigest(review,rules,backup) } });
+          progress.save(media, { ...review, ranking: { rules, backup, digest:rankingDigest(review,rules,backup),...(first && {first}) } });
         }
         if (decision.error) {
           workerLog(
@@ -242,6 +260,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
           let handedOff = plan?.handedOff;
           result.snatchSucceeded = handedOff !== undefined;
           const selectGroup = async (selectionIndex: number) => {
+            if (delegated()) return "done" as const;
             if (handedOff !== undefined && !plan?.approved) return "done" as const;
             if (handedOff !== undefined && selectionIndex <= handedOff) return "retry" as const;
             const selection = decision.selections[selectionIndex]!;
@@ -276,7 +295,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
             const evidence = (assessment: BookQualityAssessment | null, remainingChoices?: string) =>
               ({ selection: plan?.decision.selections[selectionIndex], ids: plan?.partIds?.[selectionIndex], assessment,
                 ranking:plan?.ranking, remainingChoices });
-            const restored = plan && checkpoint.restoreChoice(selectionIndex, selectedKey => {
+            const restored = plan && checkpoint.restoreChoice(first + selectionIndex, selectedKey => {
               if (selectedKey !== key || plan.approved?.position !== selectionIndex)
                 throw new Error("Mismatched book selection checkpoint");
               return evidence(plan.approved.assessment,plan.approved.remainingChoices);
@@ -308,12 +327,16 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
             }
             if (progress && plan && !approved) ctx.repo.transaction(() => {
               const assessment = bookUpgrade?.preflight ?? null;
-              const remainingChoices = retainBookChoices(ctx.repo,job.id,plan.ranking?.rules ?? rules,selectionIndex,plan);
-              checkpoint.save(selectionIndex, key, evidence(assessment,remainingChoices));
+              const id = saveBookRanking(ctx.repo,job.id,plan.ranking?.rules ?? rules,selectionIndex,plan,backup,first);
+              // An empty tail still carries the attempt budget. All parts of
+              // a single edition must continue with the first child's key.
+              const submitted = plan.approved?.position === selectionIndex ? plan.approved.submitted ?? [] : [];
+              const remainingChoices = submitted.length ? plan.approved?.remainingChoices : id;
+              checkpoint.save(first + selectionIndex, key, evidence(assessment,remainingChoices),id);
               progress.save(media, {decision:plan.decision, partIds:plan.partIds, ...(plan.ranking && {ranking:plan.ranking}),
                 ...(handedOff === undefined ? {} : {handedOff}), approved:{position:selectionIndex, assessment,
                   ...(remainingChoices && {remainingChoices}),
-                  submitted: plan.approved?.position === selectionIndex ? plan.approved.submitted ?? [] : []}});
+                  submitted}});
             });
             return { selectionIndex, selection, parts, bookUpgrade };
           };
@@ -347,7 +370,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
                 automatic: true,
                 requiresDemand,
                 assertWanted() {
-                  if (!wanted(media)) throw new DemandEnded();
+                  if (delegated() || !wanted(media)) throw new DemandEnded();
                 },
                 registration: progress && bookRegistration(ctx,progress,media,registration.baseline),
                 bookUpgrade,
@@ -379,13 +402,13 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
               return new RejectedRelease("blocked",key,hash ?? (parts.length === 1 ? failed.release.info_hash : undefined));
             }
             handedOff = selectionIndex;
-            if (plan) progress?.save(media, {decision:plan.decision, partIds:plan.partIds, handedOff});
+            if (plan) progress?.save(media, {decision:plan.decision, partIds:plan.partIds, ...(plan.ranking && {ranking:plan.ranking}), handedOff});
             result.snatchSucceeded = true;
             return "queued" as const;
           };
           await acquire({
             items: [{ media, id: book.id }], assertActive: ctx.assertOperationActive ?? (() => ctx.execution?.assertActive()),
-            attempts: decision.selections.map((_,index) => index),
+            attempts: decision.selections.map((_,index) => index).slice(plan?.approved?.position ?? 0),
             recovery: {
               transaction: decide => ctx.repo.transaction(decide),
               substitution:audioEdition ? "fixed" : "allowed", record:(r,action) => rejected.record(r,action),
@@ -406,6 +429,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
           return result;
         }
         if (!backup || !exhausted || !allowed()) return result;
+        first += decision.selections.length;
       }
     });
   // Do not release the operation lease on a sibling's provider error while

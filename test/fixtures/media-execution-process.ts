@@ -31,6 +31,7 @@ fs.readdir = (async (...args: Parameters<typeof fs.readdir>) => {
 }) as typeof fs.readdir;
 const transaction = BooksRepo.prototype.transaction;
 let approvalPending = false;
+let selectionPending = false;
 const transactionDepth = new WeakMap<BooksRepo, number>();
 BooksRepo.prototype.transaction = function <T>(fn: SyncTransactionCallback<T>): T {
   const depth = (transactionDepth.get(this) ?? 0) + 1;
@@ -43,6 +44,10 @@ BooksRepo.prototype.transaction = function <T>(fn: SyncTransactionCallback<T>): 
   }
   if (depth === 1 && value && typeof value === "object" && "status" in value && value.status === "downloaded")
     observe("download:inspect");
+  if (selectionPending && !db.inTransaction) {
+    selectionPending = false;
+    observe("audio:selection");
+  }
   if (approvalPending && !db.inTransaction) {
     approvalPending = false;
     observe("before-snatch");
@@ -128,9 +133,9 @@ const persist = OperationStore.prototype.checkpoint;
 OperationStore.prototype.checkpoint = function(claim, state, stage) {
   persist.call(this,claim,state,stage);
   if (claim.kind === "acquire" && state && typeof state === "object" && "audio" in state &&
-      state.audio && typeof state.audio === "object" && "decision" in state.audio) {
+      state.audio && typeof state.audio === "object" && "rankingId" in state.audio) {
     if ("approved" in state.audio) approvalPending = true;
-    else if (!("handedOff" in state.audio)) observe("audio:selection");
+    else if (!("handedOff" in state.audio)) selectionPending = true;
   }
 };
 const runtime = await testWorker({

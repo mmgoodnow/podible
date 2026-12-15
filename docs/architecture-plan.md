@@ -199,8 +199,29 @@ a failed release without a live download cannot consume the ranking; sibling
 failures share a recovery even after a catalog correction; a changed backup
 is rejected and changed preferences require a new review; and exhausted
 backups fall through to a fresh search excluding failed choices.
-These use local clients and model fixtures. Sharing the ranking rules does
-not yet unify the storage of the remaining choices or remove family runners.
+These use local clients and model fixtures.
+
+[Private rankings](../src/worker/selection.ts) now use the same immutable
+SQLite record for books, movies, TV and the synthetic album. It contains the
+acquisition, comparison baseline, absolute position and complete ordered
+alternatives. Only a digest crosses into shared decision history. Book parts
+use that same reference for recovery after discovery ends. Video cross-seed
+copies no longer carry the review or its backups. Older in-flight operations
+can still read their inline evidence; do not discard those readers until the
+conversion rehearsal accounts for pending work. [Album restart tests](../test/integration/album-lifecycle.test.ts)
+remove or alter the ranking after a lost add response on fresh and converted
+copies. Neither case submits a second add. This is not a production rehearsal.
+
+The engine allows three distinct search positions after deduplication.
+A child continues at the next position even when the previous ranking had
+no backups. The book dispatcher test stalls the first transfer, rejects
+the next edition in review, stalls the third and checks there is no new
+acquisition. Independent review also caught a parent racing a failed part,
+two recovery keys across an upgrade, inconsistent video source hashes and
+an off-by-one rejection event. Local tests reproduced all four. Recovery
+now retains the submitted part's key and the original worker defers to its
+child's recovery job after reconciling outstanding adds. The item event
+names the rejected position while the resume record points at the next one.
 
 **Transfers across restarts (local):** [Dispatcher tests](../test/integration/tv-acquisition.test.ts)
 reproduced a second batch searching past a matching download in SQLite
@@ -675,8 +696,9 @@ or share it as a completed TV search. The movie outage fixture went from
 six selector calls to one; the TV dispatcher made a fresh search when it
 woke instead of reusing the cooldown for up to 30 minutes.
 
-This is not yet a common ranked queue: real video searches still regenerate
-alternatives and book download recovery can start another acquisition.
+The ranking record and search limit are shared, but the runners still
+differ: books can hand recovery to a new acquisition while video advances
+within its attempt. Move the remaining orchestration into the engine.
 The old layout has no shared decision history. Keep the explicit conversion
 gate until equivalent recovery is demonstrated for in-flight work.
 

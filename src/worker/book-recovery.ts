@@ -1,10 +1,14 @@
 import type { RejectionPolicy } from "@podible/engine/acquisition";
+import { remainingPositions } from "@podible/engine/choices";
+import { readBookChoices } from "./book-selection";
 import type { JobRow, ReleaseRow } from "../app-types";
 import { bookJobs } from "../media/formats";
 import { bookTransferIntent } from "../media/book-search";
 import { bookAutomaticUpgradeAllowed } from "../library/quality-state";
 import { assertWorkerActive, workerLog, type WorkerContext } from "./context";
 import { requestedForJob } from "./book-demand";
+
+export const recoveryKey = (rankingId:string) => "recover:choices:" + rankingId;
 
 export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRow,
   payload: { audioEditionRequestId?: number; repairReviewJobId?: number; userReportedIssue?: boolean }): RejectionPolicy {
@@ -13,6 +17,9 @@ export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRo
     transaction: decide => repo.transaction(decide),
     get substitution(): RejectionPolicy["substitution"] {
       if (payload.audioEditionRequestId !== undefined) return "fixed";
+      const ranking = job.type === bookJobs.download &&
+        bookTransferIntent.parse(JSON.parse(job.payload_json ?? "{}")).remainingChoices;
+      if (ranking && !remainingPositions(readBookChoices(repo,ranking).first)) return "fixed";
       if (!payload.userReportedIssue && payload.repairReviewJobId === undefined &&
           !requestedForJob(repo, job.id, release.book_id, release.media_type)) return "fixed";
       // Explicit repairs may replace the bad copy, but a stall alone cannot lift a manual hold.
@@ -36,7 +43,7 @@ export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRo
         ? bookTransferIntent.parse(JSON.parse(owner.payload_json ?? "{}")).remainingChoices : undefined;
       if (action === "next") repo.createJob({
         type: bookJobs.acquire, bookId: release.book_id,
-        idempotencyKey: remainingChoices ? "recover:choices:" + remainingChoices :
+        idempotencyKey: remainingChoices ? recoveryKey(remainingChoices) :
           `${job.type}:${job.id}:${repo.jobExecutionGeneration(job.id)}:recover`,
         payload: {
           remainingChoices,
