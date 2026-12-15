@@ -2,9 +2,25 @@
 
 import re
 import unittest
+from datetime import date, timedelta
 from unittest.mock import call, patch
 
 import server
+
+
+class FileBurndownTest(unittest.TestCase):
+    def test_groups_by_week_end_and_keeps_the_partial_week(self):
+        days = [{"date": (date(2026, 1, 16) + timedelta(days=i)).isoformat()} for i in range(18)]
+        matrices = [
+            ("src/example.ts", [[10, 7, 4], [0, 6, 5], [0, 0, 2]]),
+            ("test/example.ts", [[0, 0, 0], [0, 0, 0], [0, 0, 8]]),
+        ]
+        files = server.file_burndown(days, matrices)
+        self.assertEqual(files["dates"], ["2026-01-22", "2026-01-29", "2026-02-02"])
+        self.assertEqual(files["entries"], [
+            {"path": "src/example.ts", "cohorts": {"2026-01": [10, 13, 9], "2026-02": [0, 0, 2]}},
+            {"path": "test/example.ts", "cohorts": {"2026-02": [0, 0, 8]}},
+        ])
 
 
 class SourceSelectionTest(unittest.TestCase):

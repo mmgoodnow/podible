@@ -56,23 +56,46 @@ def analyze(sha):
     # go-git doesn't understand linked worktrees. Pin the exact history even
     # if main advances or the working copy switches branches during a run.
     commits = git("rev-list", "--reverse", sha).splitlines()
-    command = [
-        TOOLS / "hercules", "--commits", "-", "--pb", "--burndown",
-        "--sampling", "1", "--granularity", "1", "--devs", "--couples",
-    ]
+    command = [TOOLS / "hercules", "--commits", "-", "--pb", "--burndown"]
     repo = git("rev-parse", "--path-format=absolute", "--git-common-dir")
     history = ("\n".join(commits) + "\n").encode()
 
-    def run(*options):
-        raw = subprocess.check_output([*command, *options, repo], input=history, timeout=600)
-        return summarize(raw)
+    def run(interval, *options):
+        args = [*command, "--sampling", str(interval), "--granularity", str(interval)]
+        return subprocess.check_output([*args, *options, repo], input=history, timeout=600)
+
+    def daily(*options):
+        return summarize(run(1, "--devs", "--couples", *options))
 
     # Filter during history traversal so deleted and renamed files contribute
     # on the days they existed. Publish all views for the same commit together.
-    report = run()
-    report.update(sha=sha, commits=len(commits), app=run("--whitelist", APP),
-                  tests=run("--whitelist", TESTS))
+    report = daily()
+    report.update(sha=sha, commits=len(commits), app=daily("--whitelist", APP),
+                  tests=daily("--whitelist", TESTS))
+    # A dense daily matrix per file would take over a gigabyte. Weekly samples
+    # retain the final partial week and still follow Hercules' rename detection.
+    from labours.readers import ProtobufReader
+    reader = ProtobufReader()
+    reader.read(io.BytesIO(run(7, "--burndown-files")))
+    report["files"] = file_burndown(report["days"], reader.get_files_burndown())
     return report
+
+
+def file_burndown(days, matrices):
+    dates = [days[min(i + 6, len(days) - 1)]["date"] for i in range(0, len(days), 7)]
+    entries = []
+    for path, matrix in matrices:
+        # Labours returns rows of last-edit weeks and columns of snapshots.
+        # Attribute a week spanning two months to the month in which it ends.
+        cohorts = {}
+        for end, row in zip(dates, matrix, strict=True):
+            if not any(row):
+                continue
+            counts = cohorts.setdefault(end[:7], [0] * len(dates))
+            for i, value in enumerate(row):
+                counts[i] += int(value)
+        entries.append(dict(path=path, cohorts=cohorts))
+    return dict(dates=dates, entries=entries)
 
 
 def summarize(raw):
@@ -141,7 +164,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/data.json":
             content_type = "application/json"
-            body = json.dumps(dict(status=history.status, report=history.report)).encode()
+            report = history.report
+            # Keep status updates cheap when the tab already has every file.
+            if report and self.headers.get("X-History-Revision") == report["sha"]:
+                report = None
+            body = json.dumps(dict(status=history.status, report=report)).encode()
         elif self.path in ("/", "/charts.js"):
             content_type = "text/html" if self.path == "/" else "text/javascript"
             body = (HERE / ("index.html" if self.path == "/" else "charts.js")).read_bytes()

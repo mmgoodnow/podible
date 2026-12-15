@@ -14,6 +14,46 @@ const selected = () => report[scope] ?? report;
 const share = (n, total) => total ? percent(n / total) : "—";
 const key = items => items.map(m => `<span style="--ink:${m.color}">${m.name}</span>`).join("");
 
+const pageSize = 10;
+let files = [], currentFile, page = 0;
+
+function indexFiles({ dates, entries }) {
+  return entries.map(({ path, cohorts }) => {
+    const rows = Object.values(cohorts);
+    const totals = dates.map((_, i) => rows.reduce((n, row) => n + row[i], 0));
+    const peak = Math.max(...totals), now = totals.at(-1);
+    return { path, cohorts, totals, peak, now, drop: peak - now };
+  });
+}
+
+function fileList() {
+  const query = $("#filter").value.trim().toLowerCase();
+  const sort = $("#sort").value;
+  const matches = files.filter(f => f.path.toLowerCase().includes(query));
+  matches.sort((a, b) => (sort === "path" ? 0 : b[sort] - a[sort]) || a.path.localeCompare(b.path));
+  page = Math.max(0, Math.min(page, Math.ceil(matches.length / pageSize) - 1));
+  const start = page * pageSize;
+  const rows = matches.slice(start, start + pageSize);
+  $("#page").textContent = rows.length ? `${start + 1}–${start + rows.length} of ${number(matches.length)}` : "No matching files";
+  $("#prev").disabled = !page;
+  $("#next").disabled = start + pageSize >= matches.length;
+  $("#file-rows").replaceChildren(...rows.map(f => {
+    const link = document.createElement("a");
+    link.className = "file";
+    link.href = "#file=" + encodeURIComponent(f.path);
+    link.setAttribute("aria-current", String(f === currentFile));
+    const edge = f.totals.map((n, i) => `H${i}V${f.peak - n}`).join("");
+    link.innerHTML = `<code></code><svg aria-hidden="true" preserveAspectRatio="none" viewBox="0 0 ${f.totals.length} ${f.peak || 1}">
+      <path fill="#29998f" d="M0 ${f.peak}${edge}H${f.totals.length}V${f.peak}Z"/></svg>
+      <span>${number(f.peak)}</span><b>${number(f.now)}</b>`;
+    link.firstChild.textContent = f.path;
+    return link;
+  }));
+}
+$("#filter").oninput = $("#sort").onchange = () => { page = 0; fileList(); };
+$("#prev").onclick = () => { page--; fileList(); };
+$("#next").onclick = () => { page++; fileList(); };
+
 // First announced release per numbered version, including limited previews.
 const releases = [
   ["2025-12-11", "5.2", "introducing-gpt-5-2"],
@@ -103,11 +143,14 @@ function plot(id, height, labels, min, max, format, marks, describe, events = []
 
 function timeline() {
   const split = scope === "split";
-  const data = selected();
-  const days = data.days.slice(-range);
+  const file = scope === "file";
+  const data = file ? currentFile : selected();
+  const firstDate = report.days.slice(-range)[0].date;
+  const days = file ? report.files.dates.filter(d => d >= firstDate).map(date => ({ date })) : data.days.slice(-range);
   const labels = days.map(d => date(d.date));
   const enabled = $("#releases").checked;
-  const events = enabled ? releases.map(r => ({ ...r, index: days.findIndex(d => d.date === r.day) }))
+  const events = enabled ? releases.filter(r => r.day >= firstDate)
+    .map(r => ({ ...r, index: days.findIndex(d => d.date >= r.day) }))
     .filter(r => r.index >= 0) : [];
   $("#release-note").textContent = !enabled ? "" : events.length
     ? "First announcement per version, including previews. Select a label for OpenAI’s post."
@@ -119,14 +162,19 @@ function timeline() {
     let count = 0;
     const values = source.days.map(day => count += day.added - day.removed);
     return { ...group, values: values.slice(-range), changes: source.days.slice(-range) };
-  }) : Object.entries(data.cohorts).map(([month, values], i) => ({
+  }) : Object.entries(data.cohorts).map(([month, values]) => ({
     name: date(month, { month: "short", year: "numeric" }),
-    color: palette[i % palette.length], values: values.slice(-range),
+    color: palette[Object.keys(report.cohorts).indexOf(month) % palette.length], values: values.slice(-days.length),
   }));
   const totals = days.map((_, i) => bands.reduce((sum, m) => sum + m.values[i], 0));
   const total = totals.at(-1);
   $("#growth-title").textContent = split ? "App and test code over time" : "When were today’s lines last edited?";
-  if (split) {
+  if (file) {
+    $("#growth-title").textContent = currentFile.path;
+    const peakDate = report.files.dates[currentFile.totals.indexOf(currentFile.peak)];
+    $("#age").innerHTML = `<b>${number(total)}</b> lines today. The highest weekly snapshot was <b>${number(currentFile.peak)}</b> lines on <b>${date(peakDate, {dateStyle:"medium"})}</b>.`;
+    $("#months").innerHTML = key(bands.filter(m => m.values.some(Boolean)));
+  } else if (split) {
     const [app, tests] = bands.map(m => m.values.at(-1));
     $("#age").innerHTML = `<b>${number(app)}</b> app lines and <b>${number(tests)}</b> test lines at this commit. Tests account for <b>${share(tests, total)}</b> of the two combined.`;
     $("#months").innerHTML = key(bands);
@@ -139,8 +187,12 @@ function timeline() {
   }
   $("#scope-note").textContent = scope === "repo" ? "All tracked text, including docs, tooling and configuration."
     : "App includes server, web, shared packages and historical tvOS sources. Tests include helpers, mocks and fixture code. Docs, tooling and config are excluded.";
-  const scale = n => Math.max(4000, Math.ceil(n / 4000) * 4000);
-  const thousands = n => n ? n / 1000 + "k" : "0";
+  if (file) $("#scope-note").textContent = "Each color tracks lines last edited in one month. Weekly samples use the week’s end date, including the partial week. GPT markers indicate release weeks.";
+  const scale = n => {
+    const step = file ? 4 * Math.max(1, 10 ** Math.floor(Math.log10(n / 4))) : 4000;
+    return Math.max(step, Math.ceil(n / step) * step);
+  };
+  const thousands = n => file ? number(n) : n ? n / 1000 + "k" : "0";
 
   plot("#growth", 258, labels, 0, scale(Math.max(...totals)), thousands, (x, y, step, lines) => {
     let top = days.map(() => 0);
@@ -153,7 +205,7 @@ function timeline() {
     const area = layers.reverse().join("") + lines;
     const jumps = totals.map((v, i) => i ? v - totals[i - 1] : 0);
     const jump = Math.max(...jumps);
-    if (!jump || x(days.length) < 500) return area;
+    if (file || !jump || x(days.length) < 500) return area;
     const i = jumps.indexOf(jump);
     const dir = i > days.length / 2 ? -1 : 1;
     const mid = y(totals[i] - jump / 2);
@@ -164,6 +216,7 @@ function timeline() {
   }, i => [days[i].date + "   ·   " + number(totals[i]), ...bands.filter(m => split || m.values[i])
     .map(m => m.name + "    " + number(m.values[i]) + (split ? " · " + share(m.values[i], totals[i]) : ""))].join("\n"), events);
 
+  if (file) return;
   const edits = d => d.removed + d.changed;
   const changes = split ? bands : [{ changes: days, name: "" }];
   const bars = days.map((d, i) => {
@@ -233,7 +286,14 @@ function survival() {
 function render() {
   $("#meta").textContent = `${number(report.commits)} commits · ${report.sha.slice(0, 7)}`;
   $("main").hidden = false;
+  const file = scope === "file";
+  $("#daily").hidden = $(".grid").hidden = file;
+  $("#file-list").hidden = !file;
+  for (const b of document.querySelectorAll("#scope button")) {
+    b.setAttribute("aria-pressed", String(b.dataset.scope === scope));
+  }
   timeline();
+  if (file) return fileList();
   survival();
   $("#pairs").replaceChildren();
   const pairs = selected().pairs;
@@ -253,6 +313,8 @@ for (const button of document.querySelectorAll("nav button")) {
     for (const b of button.parentElement.querySelectorAll("button")) b.setAttribute("aria-pressed", String(b === button));
     if (button.dataset.scope) {
       scope = button.dataset.scope;
+      $("#missing").hidden = true;
+      history.replaceState(null, "", scope === "file" ? "#file=" + encodeURIComponent(currentFile.path) : location.pathname);
       render();
     } else {
       range = Number(button.dataset.days);
@@ -260,16 +322,34 @@ for (const button of document.querySelectorAll("nav button")) {
     }
   };
 }
+function chooseFile() {
+  const path = new URLSearchParams(location.hash.slice(1)).get("file");
+  $("#scope [data-scope=file]").disabled = !files.length;
+  const match = files.find(f => f.path === (path || currentFile?.path));
+  currentFile = match ?? files[0];
+  $("#missing").hidden = !path || !!match;
+  if (path && !match) $("#missing").textContent = `No file history for ${path} at this commit.`;
+  if (path) scope = match ? "file" : "split";
+}
+window.onhashchange = () => {
+  if (!report) return;
+  if (!location.hash) scope = "split";
+  chooseFile();
+  render();
+  $("#scope").scrollIntoView();
+};
 $("#releases").onchange = timeline;
 window.onresize = () => { if (report) render(); };
 
 async function refresh() {
   const status = $("#status");
   try {
-    const response = await fetch("/data.json");
+    const response = await fetch("/data.json", { headers: report ? { "X-History-Revision": report.sha } : {} });
     const data = await response.json();
     if (data.report && report?.sha !== data.report.sha) {
       report = data.report;
+      files = indexFiles(report.files).sort((a, b) => b.drop - a.drop);
+      chooseFile();
       render();
     }
     status.textContent = data.status;

@@ -6,6 +6,7 @@
 <link rel="icon" href="data:,">
 <style>
 * { box-sizing:border-box }
+[hidden] { display:none !important }
 body { margin:0 auto; max-width:1220px; padding:0 4% 32px; color:#202f36; background:#f7f7f2; font:15px/1.5 system-ui,sans-serif; font-variant-numeric:tabular-nums }
 header,.row,nav,.key,.title { display:flex; align-items:center; gap:12px; flex-wrap:wrap }
 header,.row,.title { justify-content:space-between }
@@ -23,9 +24,19 @@ b { color:#18383b }
 nav { gap:2px; padding:3px; background:#edf1ef; border-radius:9px }
 button { font:600 12px system-ui; color:#576565; padding:6px 10px; background:none; border:0; border-radius:6px; cursor:pointer }
 button[aria-pressed=true] { background:#204b4a; color:white }
+button:disabled { opacity:.45; cursor:default }
 #scope { width:fit-content; margin-bottom:16px }
 #scope button { padding:7px 9px }
 #scope-note { margin:10px 0 0; font-size:12px }
+#growth-title,#missing { overflow-wrap:anywhere }
+#file-list input,#file-list select { background:white; border:1px solid #ccd6d4; border-radius:7px; padding:8px; font:inherit; color:inherit; min-width:0 }
+#file-list input { flex:1; max-width:440px }
+#file-list .row { margin:12px 0 }
+.file { display:grid; grid-template-columns:minmax(0,1fr) 24% 66px 66px; gap:10px; align-items:center; text-align:right; color:inherit; text-decoration:none; padding:7px 10px; font-size:13px; border-bottom:1px solid #edf1ef }
+.file :first-child { text-align:left; overflow-wrap:anywhere }
+.file svg { width:100%; height:28px }
+a.file:hover,a.file[aria-current=true] { background:#e4f3ef }
+.file[aria-current=true] code { color:#145f59; font-weight:700 }
 .releases { display:flex; flex-wrap:wrap; align-items:center; gap:6px 12px; color:#586368; font-size:12px }
 .releases label { display:flex; gap:6px; align-items:center; color:#68469b; font-weight:650; cursor:pointer }
 #releases { margin:0; accent-color:#68469b }
@@ -49,6 +60,10 @@ footer { text-align:center }
 @media(max-width:900px) { .grid {display:block} }
 @media(max-width:620px) {
  #scope { width:100%; display:grid; grid-template-columns:1fr 1fr }
+ #scope button:last-child { grid-column:1/-1 }
+ .file { grid-template-columns:minmax(0,1fr) 19% 38px 38px; gap:6px; padding:6px 0; font-size:11px }
+ .file code { font-size:10px }
+ #file-list input { flex-basis:100% }
  section { padding:16px } h2 { font-size:24px } header { margin-bottom:16px; padding:16px 0 }
  .key { gap:4px 9px; font-size:11px } body { font-size:14px }
 }
@@ -70,7 +85,9 @@ footer { text-align:center }
     <button data-scope="app" aria-pressed="false">App only</button>
     <button data-scope="tests" aria-pressed="false">Tests only</button>
     <button data-scope="repo" aria-pressed="false">Whole repo</button>
+    <button data-scope="file" aria-pressed="false">Files</button>
   </nav>
+  <p id="missing" role="status" hidden></p>
   <section>
     <div class="title">
       <h2 id="growth-title"></h2>
@@ -88,6 +105,7 @@ footer { text-align:center }
     <div class="plot" id="growth" tabindex="0" aria-label="Lines over time. Use arrow keys to explore."></div>
     <div id="months" class="key"></div>
     <p id="scope-note"></p>
+    <div id="daily">
     <hr>
     <div class="title">
       <h2>Daily changes</h2>
@@ -95,6 +113,23 @@ footer { text-align:center }
     </div>
     <p id="peak"></p>
     <div class="plot" id="churn" tabindex="0" aria-label="Daily changes. Use arrow keys to explore."></div>
+    </div>
+  </section>
+  <section id="file-list" hidden>
+    <h2>File history</h2>
+    <div class="row">
+      <input type="search" id="filter" aria-label="Filter files by path" placeholder="Filter by path…">
+      <select id="sort" aria-label="Order files by">
+        <option value="drop">Biggest drop from peak</option>
+        <option value="now">Largest today</option>
+        <option value="peak">Highest peak</option>
+        <option value="path">File path</option>
+      </select>
+    </div>
+    <p>Select a file to inspect its line history above. Each preview spans the full history and scales to its own peak.</p>
+    <div class="file"><span>File</span><span>History</span><span>Peak</span><span>Now</span></div>
+    <div id="file-rows"></div>
+    <div class="row"><code id="page"></code><div><button id="prev">Previous</button><button id="next">Next</button></div></div>
   </section>
   <div class="grid">
     <section>

@@ -68,6 +68,13 @@ counts. Survival and file pairs cover the entire history. In comparison
 mode the file pairs span the whole repo and the survival curves stop at
 the oldest age observed for both groups.
 
+**Files** runs Hercules `--burndown-files` and reads its per-file matrices
+with Labours. Search for a current text file or rank files by size, peak
+size or drop from peak. Select a row to open a linkable chart, for example
+[src/repo.ts](http://127.0.0.1:8765/#file=src/repo.ts). File charts sample
+weekly and include the last partial week. Each band groups lines by the
+month in which their last edit week ended. Deleted files are absent.
+
 ## Auth
 
 Settings default to Plex browser sign-in.
