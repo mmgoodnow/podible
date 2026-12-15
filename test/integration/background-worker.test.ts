@@ -76,7 +76,17 @@ test("abnormal worker exit preserves checkpoint, run/job/generation identity and
   const original = f.repo.getJobExecution(job.id)!;
   const generation = f.repo.jobExecutionGeneration(job.id);
   expect(f.repo.getJsonState<boolean>(`checkpoint:${job.id}`)).toBe(true);
+  const lease = f.repo.operations.get(original.run_id)!;
+  expect(lease.status).toBe("running");
+  expect(lease.lease).not.toBeNull();
   await f.worker.restart();
+  // The fixture's 4.5s lease nearly fills Bun's 5s deadline on its own.
+  // Prove replacement didn't steal it, then simulate expiry on this run only.
+  expect(f.repo.operations.get(original.run_id)?.lease).toBe(lease.lease);
+  expect(f.repo.getJsonState<boolean>(`finished:${job.id}`)).not.toBe(true);
+  const now = Date.now();
+  expect(f.db.run(`UPDATE operations SET due_ms=? WHERE id=? AND status='running'
+    AND lease=? AND due_ms>?`, [now-1,original.run_id,lease.lease,now]).changes).toBe(1);
   await until(() => f.repo.getJob(job.id)?.status === "succeeded");
   expect(f.repo.getJobExecution(job.id)?.run_id).toBe(original.run_id);
   expect(f.repo.jobExecutionGeneration(job.id)).toBe(generation);
