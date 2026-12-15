@@ -4,6 +4,7 @@ import type { WorkerContext } from "../../src/worker/context";
 
 type Options = NonNullable<Parameters<typeof createOperationRuntime>[3]> & {
   torrentCompletionDirectory?: string;
+  signalTransfers?: boolean;
   onCheckpoint?: (id:number, name:string) => Promise<void>;
   plexEventFetcher?: typeof fetch;
 };
@@ -28,7 +29,7 @@ export async function testWorker(context: WorkerContext, options: Options = {}) 
     } }, job)),
   });
   const interval = setInterval(() => {
-    if (!options.torrentCompletionDirectory) context.repo.operations.signalTransfers();
+    if (!options.torrentCompletionDirectory && options.signalTransfers !== false) context.repo.operations.signalTransfers();
     context.repo["db"].exec("UPDATE operations SET due_ms=0 WHERE status='ready' AND failures>0");
     void runtime.reconcile();
   }, 10);

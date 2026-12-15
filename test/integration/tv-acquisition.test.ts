@@ -2999,7 +2999,9 @@ test("SQLite retry rechecks caught-up Plex using the same staged TV version with
     const acquisition = s.enqueue();
     const jobId = acquisition.job_id!;
 
-    runtime = await testWorker(s.context);
+    // A synthetic transfer wake during the running lease can legitimately
+    // cause an early Plex check. This test measures the timer-only path.
+    runtime = await testWorker(s.context, { signalTransfers: false });
     await until(runtime, () => s.repo.getJob(jobId)?.status === "failed", () => JSON.stringify(s.repo.getJob(jobId)));
     expect(s.repo.getJob(jobId)!.error).toBe("publication-failed");
     expect(reads).toBe(2); // Initial check and a final catalog read at the deadline.
@@ -3012,7 +3014,7 @@ test("SQLite retry rechecks caught-up Plex using the same staged TV version with
     s.reopen();
     s.fixture.setPlexVerified(true);
     s.repo.retryJob(jobId);
-    runtime = await testWorker(s.context);
+    runtime = await testWorker(s.context, { signalTransfers: false });
     await runtime.reconcile();
     await until(runtime, () => {
       const current = s.repo.getJob(jobId);
