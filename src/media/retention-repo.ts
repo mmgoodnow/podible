@@ -4,6 +4,8 @@ import { retentionRelations, sharedVersionFiles } from "../db/retention-relation
 import { managedFile, bookUsesPath } from "./file-inventory";
 import type { Database } from "bun:sqlite";
 import { pendingPublications, selectMovie } from "../db/lifecycle/publications";
+import { retentionClaims } from "../db/lifecycle/retention-claims";
+import { assertRetentionIdle } from "@podible/engine/retention";
 import { fileOrigins } from "../db/lifecycle/origins";
 import { createHash } from "node:crypto";
 import path from "node:path";
@@ -283,9 +285,7 @@ export class RetentionRepo implements TransactionalRepository {
 
   private guardMovieReferences(plan: RetentionEvictionPlan) {
     if (!pastRequestGrace([this.lastRequestAt(plan.targetId)], Date.now())) throw new Error("Fresh or unknown movie demand protects this resource");
-    if (this.db.query(`SELECT 1 FROM ${videoHistory(this.db,"movie").attempts} WHERE target_id=? AND finished_at IS NULL LIMIT 1`).get(plan.targetId) ||
-        this.db.query(`SELECT 1 FROM ${pendingPublications(this.db,"movie")} WHERE target_id=? LIMIT 1`).get(plan.targetId))
-      throw new Error("Movie acquisition or publication is still pending");
+    assertRetentionIdle(retentionClaims(this.db, { movie: plan.targetId }));
     const versions = (this.db.query(`SELECT v.id FROM movie_versions v JOIN ${videoHistory(this.db,"movie").keys} a ON a.id=v.acquisition_id
       WHERE a.target_id=?`).all(plan.targetId) as { id: number }[]).map((row) => row.id);
     const references = this.db.query(`SELECT f.file_id,f.version_id FROM movie_version_files f

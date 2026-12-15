@@ -1,4 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
+import { AttemptStore } from "@podible/lifecycle/store";
+import { setJob } from "../fixtures/jobs";
 import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -116,6 +118,47 @@ async function fixture(native = false) {
     async [Symbol.asyncDispose]() { db.close(); await fs.rm(root, { recursive: true, force: true }); },
   };
 }
+
+test("movie cleanup protects the view while a library rebuild is queued", async () => {
+  await using f = await fixture();
+  const movie = await f.add(1);
+  const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Ownership test" }, f.adapters);
+  const rebuild = f.repo.createJob({ type: "movie_reconcile" });
+  expect(() => f.repo.retention.assertEviction(queued.evictionId)).toThrow(/library/);
+  setJob(f.repo, rebuild.id, { status: "succeeded" });
+  f.repo.retention.assertEviction(queued.evictionId);
+});
+
+test("movie preview checks current claims instead of counting past searches", async () => {
+  await using f = await fixture();
+  const movie = await f.add(1);
+  const targetId = movie.requested.targetId;
+  f.db.run(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<5001)
+    INSERT INTO movie_acquisitions(target_id,reason,created_at,finished_at)
+    SELECT ?, 'upgrade', '2025-01-01', '2025-01-02' FROM n`, [targetId]);
+  expect((await inspectRetentionCandidate(f.repo, targetId, f.adapters)).candidate.eligible).toBe(true);
+  convertApplication(f.db);
+  expect((await inspectRetentionCandidate(f.repo, targetId, f.adapters)).candidate.eligible).toBe(true);
+  new AttemptStore(f.db).start({ id: "independent", reason: "repair",
+    createdAt: new Date().toISOString(), itemIds: ["movie:" + targetId] });
+  expect((await inspectRetentionCandidate(f.repo, targetId, f.adapters)).candidate.blockers).toContain("active-acquisitions");
+});
+
+for (const conflict of ["retry", "unlinked", "item"] as const) test(`movie cleanup rechecks acquisition ownership: ${conflict}`, async () => {
+  await using f = await fixture();
+  const movie = await f.add(1);
+  convertApplication(f.db);
+  const targetId = movie.requested.targetId;
+  const queued = await queueMovieEviction(f.repo, { targetId, expectedRevision: 1, reason: "Ownership test" }, f.adapters);
+  f.repo.retention.assertEviction(queued.evictionId);
+  const job = movie.acquisition.job_id!;
+  if (conflict === "retry") setJob(f.repo, job, { status: "queued" });
+  if (conflict === "unlinked") f.db.run("DELETE FROM job_executions WHERE job_id=?", [job]);
+  if (conflict === "item") new AttemptStore(f.db).start({ id: "independent", reason: "repair",
+    createdAt: new Date().toISOString(), itemIds: ["movie:" + targetId] });
+  expect(() => f.repo.retention.assertEviction(queued.evictionId)).toThrow(/acquisition/);
+  expect((await fs.stat(movie.canonical)).size).toBe(5000);
+});
 
 for (const late of [false, true]) test(`movie cleanup protects an unprojected version (late=${late})`, async () => {
   await using f = await fixture();

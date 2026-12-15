@@ -1,9 +1,9 @@
 import { retentionRelations, sharedVersionFiles } from "../db/retention-relations";
+import { assertRetentionIdle } from "@podible/engine/retention";
 import { managedFile, bookUsesPath } from "./file-inventory";
 import type { Database } from "bun:sqlite";
 import { advanceTv, deselectEpisode, selectEpisode } from "../db/lifecycle/publications";
 import { tvSeedBindings } from "../db/lifecycle/origins";
-import type { JobRow } from "../app-types";
 import { createHash } from "node:crypto";
 import { parseSettings } from "../settings";
 import { RetentionRepo } from "./retention-repo";
@@ -25,10 +25,8 @@ CREATE TABLE tv_retention_evictions (
   result_json TEXT
 );`;
 
-/** Parent-owned BooksRepo bridge supplies the connection, write ownership, and journal lifecycle reader. */
 export class TvRetentionRepo {
-  constructor(private readonly db: Database, private readonly beforeWrite: () => void,
-    private readonly getJob: (id: number) => Pick<JobRow, "status"> | null) {}
+  constructor(private readonly db: Database, private readonly beforeWrite: () => void) {}
 
   available(): boolean { return !!this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tv_retention_evictions'").get(); }
   inventory(scope: TvRetentionPlan["scope"]) { return readTvRetentionInventory(this.db, scope); }
@@ -97,10 +95,7 @@ export class TvRetentionRepo {
       throw new Error("TV whole-season demand changed");
     const selected = this.selected(plan.scope.targetId, plan.episodes);
     if (retired ? selected.length > 0 : JSON.stringify(selected) !== JSON.stringify(plan.selected)) throw new Error("TV season selection changed");
-    if (inventory.publications.length || inventory.acquisitions.length > 20 || inventory.acquisitions.some((a) => {
-      const job = a.jobId === null ? null : this.getJob(a.jobId);
-      return job ? ["queued", "running"].includes(job.status) : !a.finishedAt;
-    })) throw new Error("TV acquisition or publication owns this work");
+    assertRetentionIdle(inventory.claims);
     const settings = this.db.query("SELECT value_json FROM settings WHERE id=1").get() as { value_json: string } | null;
     // The same parsed settings projection is hashed by the service; raw JSON order is not configuration identity.
     if (!settings) throw new Error("TV storage configuration missing");

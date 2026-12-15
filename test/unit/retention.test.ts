@@ -13,9 +13,10 @@ const seed = (overrides: Partial<SeedObligation> = {}): SeedObligation => ({
   verifiedSecondsSeeded: MIN_SEED_SECONDS, requiredSecondsSeeded: 0,
   otherRequirements: "verified-satisfied", ...overrides,
 });
+const idle = { activeAcquisitions: 0, publishing: false, libraryWriter: false };
 function evidence(): DeletionAuditInput {
   return {
-    resource: structuredClone(resource), activeAcquisitions: 0, watchState: "watched",
+    resource: structuredClone(resource), claims: idle, watchState: "watched",
     files: [{ fileId: "device:inode:7", ownership: "verified-owned", references: "verified-unshared", verifiedReclaimableBytes: 4096 }],
     seeding: { kind: "obligations", obligations: [seed()] },
   };
@@ -56,10 +57,13 @@ describe("conservative deletion audit", () => {
       expect(codes({ ...evidence(), resource: { ...resource, actualPresence } })).toContain("presence-unverified");
     expect(codes({ ...evidence(), watchState: "unknown" })).toContain("watch-unknown");
     expect(codes({ ...evidence(), watchState: "unwatched" })).toContain("unwatched");
-    expect(codes({ ...evidence(), activeAcquisitions: 1 })).toContain("active-acquisitions");
-    for (const activeAcquisitions of [null, NaN, -1, 0.5, Infinity])
-      expect(codes({ ...evidence(), activeAcquisitions })).toContain("acquisitions-unknown");
-    const result = auditDeletion({ ...evidence(), watchState: "unknown", activeAcquisitions: 2 });
+    expect(codes({ ...evidence(), claims: { ...idle, activeAcquisitions: 1 } })).toContain("active-acquisitions");
+    expect(codes({ ...evidence(), claims: { ...idle, publishing: true } })).toContain("active-publication");
+    expect(codes({ ...evidence(), claims: { ...idle, libraryWriter: true } })).toContain("active-library-work");
+    expect(codes({ ...evidence(), claims: null })).toContain("acquisitions-unknown");
+    for (const activeAcquisitions of [NaN, -1, 0.5, Infinity])
+      expect(codes({ ...evidence(), claims: { ...idle, activeAcquisitions } })).toContain("acquisitions-unknown");
+    const result = auditDeletion({ ...evidence(), watchState: "unknown", claims: { ...idle, activeAcquisitions: 2 } });
     expect(result.summary).toContain("Watch/consumption data is unknown");
     expect(result.summary).toContain("2 active acquisitions");
     expect(result.reclaimableBytes).toBe(0);

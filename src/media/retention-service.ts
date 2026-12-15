@@ -99,9 +99,9 @@ export type RetentionServiceAdapters = {
 
 const objectRowSchema = z.object({ id: z.string(), relative_path: z.string(), size_bytes: count });
 type ObjectRow = z.infer<typeof objectRowSchema>;
-type Tables = Map<string, { columns: string[]; rows: Record<string, unknown>[] }>;
-const rows = (tables: Tables, name: string) => tables.get(name)?.rows ?? [];
-const fingerprint = (tables: Tables) => JSON.stringify([...tables]);
+type Inventory = ReturnType<BooksRepo["retentionInventory"]>;
+const rows = (tables: Inventory["tables"], name: string) => tables.get(name)?.rows ?? [];
+const fingerprint = (snapshot: Inventory) => JSON.stringify([snapshot.claims, ...snapshot.tables]);
 
 function movieSettings(repo: BooksRepo) {
   // getSettings() creates a defaults row; audit reads must never initialize configuration.
@@ -165,24 +165,6 @@ async function viewReferences(root: string, contentId: string): Promise<Set<stri
   return references;
 }
 
-function activeAcquisitions(repo: BooksRepo, tables: Tables, targetId?: number): number | null {
-  let active = 0;
-  for (const [name, table] of tables) {
-    if (!name.endsWith("_acquisitions")) continue;
-    if (targetId !== undefined && name !== "movie_acquisitions") continue;
-    if (!table.columns.includes("finished_at") || !table.columns.includes("job_id")) return null;
-    for (const row of table.rows) {
-      if (targetId !== undefined && row.target_id !== targetId) continue;
-      if (typeof row.job_id !== "number") { if (row.finished_at === null) return null; continue; }
-      let job;
-      try { job = repo.getJob(row.job_id); } catch { return null; }
-      if (!job) { if (row.finished_at === null) return null; continue; }
-      if (["queued", "running"].includes(job.status) || (targetId !== undefined && row.finished_at === null)) active++;
-    }
-  }
-  return active;
-}
-
 export class RetentionResourceNotFoundError extends Error {}
 
 export class RetentionService {
@@ -213,12 +195,11 @@ export class RetentionService {
     const settings = movieSettings(this.repo);
     const reasons: string[] = [];
     const contentRoot = path.join(settings.managedRoot, "objects");
-    const inventory = () => this.repo.retentionInventory(targetId, contentRoot, !!options.wholeResource);
-    let tables: Tables | null = null;
-    try { tables = inventory(); } catch { reasons.push("Database reference inventory is incomplete or exceeds the bounded read budget."); }
-    const acquisitions = tables ? rows(tables, "movie_acquisitions").filter((a) => a.target_id === targetId) : [];
-    const acquisitionIds = new Set(acquisitions.map((a) => a.id));
-    const versionIds = new Set(tables ? rows(tables, "movie_versions").filter((v) => acquisitionIds.has(v.acquisition_id)).map((v) => v.id) : []);
+    const inventory = () => this.repo.retentionInventory(targetId, contentRoot);
+    let snapshot: Inventory | null = null;
+    try { snapshot = inventory(); } catch { reasons.push("Database reference inventory is incomplete or exceeds the bounded read budget."); }
+    const tables = snapshot?.tables;
+    const versionIds = new Set(tables ? rows(tables, "movie_versions").filter(v => v.owned === 1).map(v => v.id) : []);
     const ownsSelected = target.active_version_id === null || versionIds.has(target.active_version_id);
     if (target.active_version_id !== null) versionIds.add(target.active_version_id);
     const associations = tables ? rows(tables, "movie_version_files") : [];
@@ -346,7 +327,7 @@ export class RetentionService {
     }
     if (options.wholeResource && !ownsSelected) { actualPresence = "unknown"; reasons.push("Selected version does not belong to this movie target."); }
     const seeding = await this.seedEvidence(targetId, settings.managedRoot, [...physical.values()]);
-    let active = tables ? activeAcquisitions(this.repo, tables, options.wholeResource ? targetId : undefined) : null;
+    let claims = snapshot?.claims ?? null;
     try {
       if (!mountVerified) throw new Error("Unverified mount");
       await assertVideoStorage(this.repo, contentRoot);
@@ -365,10 +346,9 @@ export class RetentionService {
       await assertVideoStorage(this.repo, contentRoot);
       if (JSON.stringify(movieSettings(this.repo)) !== JSON.stringify(settings) ||
           JSON.stringify(this.repo.retention.get(key)) !== JSON.stringify(stored) ||
-          !tables || fingerprint(inventory()) !== fingerprint(tables)) throw new Error("Inventory changed");
-      active = activeAcquisitions(this.repo, tables, options.wholeResource ? targetId : undefined);
+          !snapshot || fingerprint(inventory()) !== fingerprint(snapshot)) throw new Error("Inventory changed");
     } catch {
-      actualPresence = "unknown"; active = null;
+      actualPresence = "unknown"; claims = null;
       for (const file of files) { file.presence = "unknown"; file.ownership = "unknown"; file.references = "unknown"; file.verifiedReclaimableBytes = null; }
       seeding.state = "last-copy-or-unknown";
       seeding.reason = "Mount/configuration/inventory changed; surviving seed-copy evidence must be collected again.";
@@ -381,7 +361,7 @@ export class RetentionService {
       references: file.references, verifiedReclaimableBytes: file.verifiedReclaimableBytes,
     }));
     const projectedIntent = options.wholeResource && observed ? { ...observed, desiredPresence: "evicted" as const } : observed;
-    const audit = auditDeletion({ resource: projectedIntent, files: evidence, activeAcquisitions: active, watchState: watch.state,
+    const audit = auditDeletion({ resource: projectedIntent, files: evidence, claims, watchState: watch.state,
       seeding: seeding.obligations.length ? { kind: "obligations", obligations: seeding.obligations } : { kind: "unknown" } });
     const verifiedBytes = files.length && files.every((file) => file.verifiedReclaimableBytes !== null)
       ? files.reduce((sum, file) => sum + file.verifiedReclaimableBytes!, 0) : null;
@@ -393,7 +373,7 @@ export class RetentionService {
       displayState: actualPresence === "unknown" ? "unknown" : stored?.desiredPresence === "evicted"
         ? actualPresence === "missing" ? "intentional-absence" : "eviction-intent-only" : actualPresence,
       desiredRecovery: recoveryDecision(observed), recoveryAllowedByIntent: stored?.desiredPresence === "present",
-      files, activeAcquisitions: active, watch, seeding,
+      files, activeAcquisitions: claims?.activeAcquisitions ?? null, watch, seeding,
       verifiedReclaimableBytes: verifiedBytes !== null && count.safeParse(verifiedBytes).success ? verifiedBytes : null, audit,
     };
   }

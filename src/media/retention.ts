@@ -1,4 +1,5 @@
 import { MINIMUM_SEED_SECONDS as MIN_SEED_SECONDS } from "./torrent-stewardship-types";
+import { retentionBlockers, type RetentionClaims } from "@podible/engine/retention";
 
 export type ResourceKey = { namespace: string; id: string };
 export type DesiredPresence = "present" | "evicted";
@@ -69,7 +70,7 @@ export type SeedObligation = {
 export type DeletionAuditInput = {
   resource: RetentionResource | null;
   files: readonly DeletionFileEvidence[];
-  activeAcquisitions: number | null;
+  claims: RetentionClaims | null;
   watchState: "watched" | "unwatched" | "unknown";
   seeding:
     | { kind: "verified-not-applicable" }
@@ -78,7 +79,7 @@ export type DeletionAuditInput = {
 };
 export type DeletionBlockerCode =
   | "intent-unknown" | "desired-present" | "presence-unverified"
-  | "acquisitions-unknown" | "active-acquisitions"
+  | ReturnType<typeof retentionBlockers>[number]["code"]
   | "watch-unknown" | "unwatched" | "no-files" | "file-identity-invalid"
   | "ownership-unverified" | "shared-references" | "references-unverified"
   | "bytes-unverified" | "no-reclaimable-bytes"
@@ -108,10 +109,7 @@ export function auditDeletion(input: DeletionAuditInput): DeletionAudit {
     if (input.resource.actualPresence !== "present")
       block("presence-unverified", "Files are not verified present; inspect rather than infer reclaimable storage.");
   }
-  if (!knownCount(input.activeAcquisitions))
-    block("acquisitions-unknown", "Active acquisition inventory is unknown.");
-  else if (input.activeAcquisitions > 0)
-    block("active-acquisitions", `${input.activeAcquisitions} active acquisitions may use these files.`);
+  blockers.push(...retentionBlockers(input.claims));
   if (input.watchState === "unwatched") block("unwatched", "Resource has not been watched/read/listened to.");
   else if (input.watchState !== "watched") block("watch-unknown", "Watch/consumption data is unknown.");
 

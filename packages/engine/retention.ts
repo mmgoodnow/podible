@@ -4,6 +4,29 @@ export function underPressure(available: number | null, reserve: number) {
 
 export const requestGrace = 30 * 86_400_000;
 
+export type RetentionClaims = { activeAcquisitions: number; publishing: boolean; libraryWriter: boolean };
+type Conflict = "acquisitions-unknown" | "active-acquisitions" | "active-publication" | "active-library-work";
+
+export function retentionBlockers(claims: RetentionClaims | null) {
+  const blockers: { code: Conflict; message: string }[] = [];
+  if (!claims || !Number.isSafeInteger(claims.activeAcquisitions) || claims.activeAcquisitions < 0 ||
+      typeof claims.publishing !== "boolean" || typeof claims.libraryWriter !== "boolean")
+    blockers.push({ code: "acquisitions-unknown", message: "Could not verify which jobs are using these files." });
+  else {
+    if (claims.activeAcquisitions)
+      blockers.push({ code: "active-acquisitions", message: claims.activeAcquisitions === 1
+        ? "An acquisition may still use these files." : `${claims.activeAcquisitions} active acquisitions may use these files.` });
+    if (claims.publishing) blockers.push({ code: "active-publication", message: "Publication is still pending." });
+    if (claims.libraryWriter) blockers.push({ code: "active-library-work", message: "Another job may be updating the library." });
+  }
+  return blockers;
+}
+
+export function assertRetentionIdle(claims: RetentionClaims) {
+  const [conflict] = retentionBlockers(claims);
+  if (conflict) throw new Error(conflict.message);
+}
+
 export function pastRequestGrace(requests: readonly (string | null)[], now: number) {
   return requests.length > 0 && requests.every(request => {
     const at = Date.parse(request ?? "");

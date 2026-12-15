@@ -1,4 +1,5 @@
 import { setJob, seedJob } from "../fixtures/jobs";
+import { AttemptStore } from "@podible/lifecycle/store";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -137,6 +138,66 @@ test("whole-season audit uses exact global episode history and real independent 
   expect(result.seeding.state).toBe("verified-independent-seed-store"); expect(result.seeding.obligations[0]!.verifiedSecondsSeeded).toBe(0);
   expect(result.planReclaimableBytes).toBeGreaterThan(0); expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(changes);
   expect(JSON.stringify(result)).not.toContain("private-plex-token"); expect(f.rpcCalls.every((method) => method === "torrent-get")).toBe(true);
+});
+
+for (const converted of [false, true]) test(`TV cleanup ignores completed history but guards a returning job (converted=${converted})`, async () => {
+  await using f = await fixture();
+  if (converted) convertApplication(f.db);
+  const jobId = f.db.transaction(() => {
+    let last = 0;
+    for (let i = 0; i < 105; i++) {
+      const { acquisition } = f.repo.tv.startAcquisition(f.scope.targetId, "initial", () =>
+        last = seedJob(f.repo, { type: "metadata_hydration", status: "succeeded" }).id, f.request.requestId);
+      f.repo.tv.finishAcquisition(acquisition.id);
+    }
+    return last;
+  })();
+  const queued = await f.queue();
+  f.repo.tvRetention.assert(queued.evictionId!);
+  setJob(f.repo, jobId, { status: "queued" });
+  expect(() => f.repo.tvRetention.assert(queued.evictionId!)).toThrow(/acquisition/);
+});
+
+test("TV cleanup protects the view while a library rebuild is queued", async () => {
+  await using f = await fixture();
+  convertApplication(f.db);
+  const queued = await f.queue();
+  const rebuild = f.repo.createJob({ type: "tv_reconcile" });
+  expect(() => f.repo.tvRetention.assert(queued.evictionId!)).toThrow(/library/);
+  setJob(f.repo, rebuild.id, { status: "succeeded" });
+  f.repo.tvRetention.assert(queued.evictionId!);
+});
+
+for (const converted of [false,true]) test(`TV cleanup distinguishes terminal failure from a real retry (converted=${converted})`, async () => {
+  await using f = await fixture();
+  if (converted) convertApplication(f.db);
+  const { acquisition } = f.repo.tv.startAcquisition(f.scope.targetId, "recovery", () =>
+    seedJob(f.repo, { type: "metadata_hydration", status: "failed" }).id, f.request.requestId);
+  expect(acquisition.finished_at).toBeNull();
+  const queued = await f.queue();
+  f.repo.retryJob(acquisition.job_id!);
+  expect(() => f.repo.tvRetention.assert(queued.evictionId!)).toThrow(/acquisition/);
+});
+
+test("TV cleanup ignores evidence-only membership until reserved", async () => {
+  await using f = await fixture();
+  convertApplication(f.db);
+  const attempts = new AttemptStore(f.db);
+  const item = `tv:${f.scope.targetId}:${f.request.episodeIds[0]}`;
+  attempts.start({ id: "independent", reason: "repair", createdAt: new Date().toISOString(), itemIds: [] });
+  attempts.cover("independent", [item], "evidence");
+  const queued = await f.queue();
+  attempts.reserve("independent", [item]);
+  expect(() => f.repo.tvRetention.assert(queued.evictionId!)).toThrow(/acquisition/);
+});
+
+test("TV cleanup protects a shared item without an attempt key", async () => {
+  await using f = await fixture();
+  convertApplication(f.db);
+  const queued = await f.queue();
+  new AttemptStore(f.db).start({ id: "independent", reason: "repair", createdAt: new Date().toISOString(),
+    itemIds: [`tv:${f.scope.targetId}:${f.request.episodeIds[0]}`] });
+  expect(() => f.repo.tvRetention.assert(queued.evictionId!)).toThrow(/acquisition/);
 });
 
 for (const late of [false, true]) test(`TV cleanup protects an unprojected version (late=${late})`, async () => {

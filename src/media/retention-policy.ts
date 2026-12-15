@@ -55,10 +55,6 @@ export async function inspectRetentionCandidate(repo: BooksRepo, targetId: numbe
   if (detail.watch.coverage !== "global-all-users" || detail.watch.state !== "watched" ||
       detail.watch.playCount === null || detail.watch.playCount < 1 || detail.watch.lastViewedAt === null) blockers.push("watch-history-unknown-or-unwatched");
   if (detail.watch.activePlayback !== "none") blockers.push("playback-active-or-unknown");
-  for (const type of ["full_library_refresh", "reconcile", "import", "movie_reconcile"] as const) {
-    try { if (repo.listJobsByType(type).some((job) => job.status === "queued" || job.status === "running")) blockers.push("active-library-work"); }
-    catch { blockers.push("execution-inventory-unknown"); }
-  }
   return { candidate: { ...base, blockers: [...new Set(blockers)], eligible: blockers.length === 0,
     reclaimableBytes: detail.verifiedReclaimableBytes, playCount: detail.watch.playCount, lastViewedAt: detail.watch.lastViewedAt }, detail };
 }

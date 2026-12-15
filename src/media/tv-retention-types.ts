@@ -62,8 +62,7 @@ export type TvRetentionInventory = {
   selectedEpisodeIds: number[];
   files: { id: string; relativePath: string; sizeBytes: number; episodeIds: number[];
     references: "verified-unshared" | "shared" | "unknown"; lost: boolean }[];
-  acquisitions: { id: number; jobId: number | null; finishedAt: string | null }[];
-  publications: number[];
+  claims: import("@podible/engine/retention").RetentionClaims;
   downloads: { id: number; clientId: string; nativeId: string; locationJson: string; fileIds: string[] }[];
   lossInventoryKnown: boolean; overflow: boolean;
   lastRequestedAt: string | null;

@@ -104,6 +104,22 @@ also cover lost pause acknowledgement and renewal during reconciliation.
 This is not yet a single persisted authorization model: book jobs still
 carry intent in their payload and video uses a maintenance job.
 
+**Eviction writers (local):** Movie and TV previews and the transactional
+checks around file changes now use the same [engine rule](../packages/engine/retention.ts)
+and [database snapshot](../src/db/lifecycle/retention-claims.ts). An item
+can have a writer without a catalog attempt key. A search can also own a
+work before its exact coverage is known. Count conflicting attempts once,
+not every past search, and check the live execution even on closed attempts.
+[Season](../test/integration/tv-retention.test.ts) and
+[movie](../test/integration/retention-execution.test.ts) tests exercise
+105 and 5,001 completed attempts respectively, a returning job, a broken
+execution link, an independent item claim and a view rebuild after queuing.
+Independent review found two false holds. The tests now distinguish
+historical evidence from a reservation and a terminal failure from its
+live retry. An open attempt without an execution owner remains a hold.
+File and seed evidence limits still apply. This does not enable eviction
+for families without a safe removal policy.
+
 **Shared revision 13:** one torrent can supply an audiobook and an ebook
 of the same book. Each has its own acquisition and publication. The
 [acquisition links](../src/db/lifecycle/transfer-links.ts) replace the

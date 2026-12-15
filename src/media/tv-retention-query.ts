@@ -1,6 +1,5 @@
-import { pendingPublications } from "../db/lifecycle/publications";
+import { retentionClaims } from "../db/lifecycle/retention-claims";
 import { requestReads } from "../db/lifecycle/request-reads";
-import { videoHistory } from "../db/lifecycle/video-attempts";
 import { bookUsesPath } from "./file-inventory";
 import { retentionRelations, sharedVersionFiles } from "../db/retention-relations";
 import { tvSeedBindings } from "../db/lifecycle/origins";
@@ -17,7 +16,7 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
     const all = (sql: string, ...params: SQLQueryBindings[]) => db.query(sql).all(...params) as Row[];
     const target = all("SELECT id,entry_id,revision FROM tv_targets WHERE id=?", scope.targetId)[0];
     const empty: TvRetentionInventory = { target: null, work: null, episodes: [], requests: [], selectedEpisodeIds: [], files: [],
-      acquisitions: [], publications: [], downloads: [], lossInventoryKnown: false, overflow: false, lastRequestedAt: null,
+      claims: { activeAcquisitions: 0, publishing: false, libraryWriter: false }, downloads: [], lossInventoryKnown: false, overflow: false, lastRequestedAt: null,
       allSelectedEpisodeIds: [], allRequestedEpisodeIds: [] };
     if (!target) return empty;
     const entryId = Number(target.entry_id);
@@ -50,9 +49,6 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
       WHERE file_id IN (${fileMarks}) ORDER BY file_id,episode_id LIMIT 1001`, ...fileIds);
     const associations = all(`SELECT DISTINCT f.file_id,v.target_id FROM tv_version_files f
       JOIN tv_versions v ON v.id=f.version_id WHERE f.file_id IN (${fileMarks}) LIMIT 1001`, ...fileIds);
-    const acquisitions = all(`SELECT a.id,a.job_id,a.finished_at FROM ${videoHistory(db,"tv").attempts} a JOIN tv_targets t ON t.id=a.target_id
-      WHERE t.entry_id=? ORDER BY a.id LIMIT 101`, entryId);
-    const publications = all(`SELECT p.target_id FROM ${pendingPublications(db,"tv")} p JOIN tv_targets t ON t.id=p.target_id WHERE t.entry_id=? LIMIT 101`, entryId);
     const downloads = tvSeedBindings(db, fileIds);
     const hasLossTable = !!all("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_content_losses'").length;
     const losses = hasLossTable ? all(`SELECT file_id FROM media_content_losses WHERE file_id IN (${fileMarks}) LIMIT 21`, ...fileIds) : [];
@@ -91,12 +87,11 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
         episodeIds: coverage.filter((row) => row.file_id === file.id).map((row) => Number(row.episode_id)),
         references: shared.has(String(file.id)) ? "shared" as const : referencesKnown ? "verified-unshared" as const : "unknown" as const,
         lost: losses.some((row) => row.file_id === file.id) })),
-      acquisitions: acquisitions.map((a) => ({ id: Number(a.id), jobId: a.job_id === null ? null : Number(a.job_id), finishedAt: a.finished_at === null ? null : String(a.finished_at) })),
-      publications: publications.map((p) => Number(p.target_id)), downloads: [...grouped.values()], lossInventoryKnown: hasLossTable,
+      claims: retentionClaims(db, { series: entryId }), downloads: [...grouped.values()], lossInventoryKnown: hasLossTable,
       lastRequestedAt: latest?.latest == null ? null : String(latest.latest),
       overflow: episodes.length > 50 || requests.length > 100 || requested.length > 5000 || files.length > 20 || fileIds.length > 20 ||
         coverage.length > 1000 || associations.length > 1000 || selected.length > 500 || allSelected.length > 500 || allRequested.length > 500 ||
-        acquisitions.length > 100 || publications.length > 100 || grouped.size > 20 || downloads.length > 400,
+        grouped.size > 20 || downloads.length > 400,
     };
   })();
 }

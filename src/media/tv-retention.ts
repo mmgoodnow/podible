@@ -18,6 +18,7 @@ import {
   type TvRetentionSeedProof, TV_RETENTION_DEFAULT_HASH_BYTES, TV_RETENTION_DEFAULT_TIMEOUT_MS,
 } from "./tv-retention-types";
 import type { TvRetentionRepo } from "./tv-retention-repo";
+import { retentionBlockers } from "@podible/engine/retention";
 import { tvRetentionDemandHash } from "./tv-retention-query";
 
 export type TvRetentionMembership = { complete: boolean; fullyAired: boolean; workKey: string; source: string; episodeKeys: string[] };
@@ -55,16 +56,13 @@ export class TvRetentionService {
     return { mode: "audit-only" as const, removalSupported: resources.some((resource) => resource.removalSupported), resources };
   }
 
-  repository(): TvRetentionRepo | null {
-    return this.adapters.repository ?? (this.repo as BooksRepo & { tvRetention?: TvRetentionRepo }).tvRetention ?? null;
+  repository(): TvRetentionRepo {
+    return this.adapters.repository ?? this.repo.tvRetention;
   }
 
   private inventory(scope: TvRetentionSeason): TvRetentionInventory {
     if (this.adapters.readInventory) return this.adapters.readInventory(scope);
-    if (this.repository()) return this.repository()!.inventory(scope);
-    const bridge = this.repo as BooksRepo & { readTvRetentionInventory?: (scope: TvRetentionSeason) => TvRetentionInventory };
-    if (bridge.readTvRetentionInventory) return bridge.readTvRetentionInventory(scope);
-    throw new Error("Target-scoped whole-season repository bridge unavailable");
+    return this.repository().inventory(scope);
   }
 
   async membership(work: NonNullable<TvRetentionInventory["work"]>, scope: TvRetentionSeason): Promise<TvRetentionMembership> {
@@ -104,12 +102,12 @@ export class TvRetentionService {
     try {
       inventory = this.inventory(season);
       if (inventory.overflow || inventory.episodes.length > 50 || inventory.files.length > 20 || inventory.requests.length > 100 ||
-          inventory.acquisitions.length > 100 || inventory.downloads.length > 20) throw new Error("Whole-season inventory exceeds bounds");
+          inventory.downloads.length > 20) throw new Error("Whole-season inventory exceeds bounds");
       if (!inventory.target || !inventory.work) { block("not-found", "Owned TV target not found."); throw new Error("Unknown target"); }
       result.title = inventory.work.title; result.workKey = inventory.work.key; result.targetRevision = inventory.target.revision;
       const targetKey = { namespace: "tv-target", id: String(season.targetId) };
       const targetIntent = this.repo.retention.get(targetKey), seasonIntent = this.repo.retention.get(key);
-      const selectedAtAudit = this.repository()?.selected(season.targetId, inventory.episodes) ?? [];
+      const selectedAtAudit = this.repository().selected(season.targetId, inventory.episodes);
       result.desiredPresence = seasonIntent?.desiredPresence ?? targetIntent?.desiredPresence ?? "unknown";
       baseline = hash([inventory, settings, targetIntent, seasonIntent, mount.evidence]);
       if (!targetIntent) block("intent-unknown", "No retained target intent; missing files do not establish season demand.");
@@ -131,7 +129,7 @@ export class TvRetentionService {
           block("season-not-fully-aired", "Future or unknown air dates protect the whole season.");
       } catch { block("season-membership-unknown", "Fresh authoritative whole-season membership is unavailable; persisted requested episodes alone are not completeness proof."); }
       result.membership.episodeIds = episodes.map((episode) => episode.id);
-      if (this.repository()?.available() && inventory.acquisitions.length <= 20 && inventory.requests.length <= 20) {
+      if (this.repository().available() && inventory.requests.length <= 20) {
         result.removalSupported = true; result.executionBlockers = [];
       }
       const activeRequests = inventory.requests.filter((request) => request.withdrawnAt === null);
@@ -142,13 +140,6 @@ export class TvRetentionService {
       if (!pastRequestGrace(dates, now))
         block("fresh-or-unknown-request", "Fresh/unknown demand for any season episode or policy target protects the entire season for 30 days.");
       if ([...members].some((id) => !inventory!.selectedEpisodeIds.includes(id))) block("partial-season-selection", "Not every canonical season episode has selected owned content.");
-      if (inventory.publications.length) block("active-publication", "A TV publication for this work is pending.");
-      let active = 0;
-      for (const acquisition of inventory.acquisitions) {
-        const job = acquisition.jobId ? this.repo.getJob(acquisition.jobId) : null;
-        if (job ? ["queued", "running"].includes(job.status) : !acquisition.finishedAt) active++;
-      }
-      if (active) block("active-acquisition", "An acquisition for this work or another policy target is active or unowned.");
       if (!inventory.files.length) block("no-files", "There is no complete selected canonical season file inventory.");
       const covered = new Set<number>();
       for (const file of inventory.files) {
@@ -174,7 +165,7 @@ export class TvRetentionService {
         else block("allocation-unknown", "Actual reclaimable allocation is unknown; file length/blocks alone are not storage savings.");
       }
       if ([...members].some((id) => !covered.has(id))) block("partial-season-files", "The selected files do not cover every canonical season episode.");
-      const noPriorBlockers = result.blockers.length === 0;
+      const noPriorBlockers = result.blockers.length === 0 && !retentionBlockers(inventory.claims).length;
       let seedProofs: TvRetentionSeedProof[] = [];
       if (noPriorBlockers) result.seeding = await observeTvRetentionSeeds({ root: mount.root, objects: physical, downloads: inventory.downloads,
         transmission: this.adapters.transmission, onVerifiedMembers: (proofs) => { seedProofs = proofs; },
@@ -210,7 +201,7 @@ export class TvRetentionService {
       }
       const audit = auditDeletion({ resource: targetIntent ? { ...targetIntent, key, desiredPresence: "evicted", actualPresence: "present" } : null,
         files: result.files.map((file) => ({ fileId: file.physicalId ?? file.id, ownership: file.ownership, references: file.references, verifiedReclaimableBytes: file.verifiedReclaimableBytes })),
-        activeAcquisitions: active, watchState: result.watch.state, seeding: { kind: "obligations", obligations: result.seeding.obligations } });
+        claims: inventory.claims, watchState: result.watch.state, seeding: { kind: "obligations", obligations: result.seeding.obligations } });
       for (const blocker of audit.blockers) block(blocker.code, blocker.message);
       result.safetyEligible = result.blockers.length === 0 && audit.eligible;
       result.eligible = result.safetyEligible && result.removalSupported;
@@ -236,7 +227,7 @@ export class TvRetentionService {
   async evict(input: z.input<typeof tvRetentionEvictParamsSchema>, stillNeeded?: (device: string) => Promise<boolean>) {
     const params = tvRetentionEvictParamsSchema.parse(input), repository = this.repository();
     const commandHash = hash(params);
-    if (!repository?.available()) return { status: "blocked" as const, evictionId: null, jobId: null, blockers: executionBlockers };
+    if (!repository.available()) return { status: "blocked" as const, evictionId: null, jobId: null, blockers: executionBlockers };
     const prior = repository.eviction(params.operationId);
     if (prior) {
       if (prior.plan.commandHash !== commandHash) throw new Error("TV eviction operation conflict");

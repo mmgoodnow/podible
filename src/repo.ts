@@ -87,14 +87,14 @@ export class BooksRepo extends JobStore {
   }
   get tv() { return new TvRepo(this.db, this.beforeWrite, (id) => this.getJob(id)); }
   get tvShadow() { return new TvShadowRepo(this.db, this.beforeWrite, (id) => this.getJob(id)); }
-  retentionInventory(id: number, root: string, whole: boolean) { return retentionInventory(this.db, id, root, whole); }
+  retentionInventory(id: number, root: string) { return retentionInventory(this.db, id, root); }
   get retention() { return new RetentionRepo(this.db, this.beforeWrite); }
   get testRequests() {
     return new TestRequests(this.db, id => this.jobRows("WHERE j.book_id=?", [id])
       .some(job => job.status === "queued" || job.status === "running"));
   }
   get contentLoss() { return new ContentLossRepo(this.db, this.beforeWrite, (id) => this.getJob(id)); }
-  get tvRetention() { return new TvRetentionRepo(this.db, this.beforeWrite, (id) => this.getJob(id)); }
+  get tvRetention() { return new TvRetentionRepo(this.db, this.beforeWrite); }
   readTorrentRetirementConsumers(binding: RetirementBinding) { return readConsumerCount(this.db, binding); }
   readHomeRecent(input: HomeRecentInput) { return readHomeRecent(this.db, input); }
   readMigrationCoverage(source: Parameters<typeof readMigrationCoverage>[1], ids: readonly number[]) {

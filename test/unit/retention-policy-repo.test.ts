@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { seedJob } from "../fixtures/jobs";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -21,7 +22,8 @@ async function fixture() {
   const movie = { tmdbId: 1, title: "Owned movie", originalTitle: "Owned movie", year: 2020, overview: "Fixture",
     originalLanguage: "en", posterUrl: null, imdbId: null };
   const request = repo.movies.request(user.id, movie, defaultVideoQualityPolicy);
-  const acquisition = repo.movies.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "metadata_hydration" }).id).acquisition;
+  const acquisition = repo.movies.startAcquisition(request.targetId, "initial", () =>
+    seedJob(repo, { type: "metadata_hydration", status: "succeeded" }).id).acquisition;
   const fileId = randomUUID(), relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`, canonical = path.join(contentRoot, relativePath);
   await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, Buffer.alloc(5000, 65));
   const facts = { identityVerified: true, source: "web" as const, cut: null, proper: false, width: 1280, height: 720,
