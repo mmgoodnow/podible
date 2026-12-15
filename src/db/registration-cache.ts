@@ -92,10 +92,15 @@ export class RegistrationCache {
   }
 
   resolve(ref: z.infer<typeof registrationCacheRef>, provider: string) {
+    return this.pinned(ref,provider).bytes;
+  }
+
+  pinned(ref: z.infer<typeof registrationCacheRef>, provider: string) {
     const row = typedGet(this.db, dbSql.selectFrom("torrent_cache").select(["key","torrent_bytes"])
       .where(sql<number>`rowid`, "=", ref.row).where("provider", "=", provider).where("info_hash", "=", ref.infoHash));
-    if (!row?.key || digest(row.key) !== ref.keyDigest || inspectMetainfo(row.torrent_bytes).infoHash !== ref.infoHash)
-      throw new Error("Registration metadata changed");
-    return row.torrent_bytes;
+    if (!row?.key || digest(row.key) !== ref.keyDigest) throw new Error("Registration metadata changed");
+    const metadata = inspectMetainfo(row.torrent_bytes);
+    if (metadata.infoHash !== ref.infoHash) throw new Error("Registration metadata changed");
+    return { bytes: row.torrent_bytes, metadata };
   }
 }

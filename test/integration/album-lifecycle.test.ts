@@ -10,6 +10,8 @@ import { convertApplication } from "../../src/db/lifecycle/application";
 import { createPodibleFetchHandler } from "../../src/http";
 import type { Coverage, ItemServices, Registration, Selection } from "../../src/media/item-family";
 import { BooksRepo } from "../../src/repo";
+import { mutexDiagnostics } from "../../src/runtime/keyed-mutex";
+import { LostLease } from "../../src/runtime/lease";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 
 const album = { family: "album", catalogId: "live-set" };
@@ -300,6 +302,168 @@ test.each(["fresh", "converted"] as const)("listeners share a disc through resta
   }
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 }, 15_000);
+
+test.each(["fresh","converted"] as const)("only the last withdrawal settles a lost album registration reply after restart (%s)", async storage => {
+  using f = fixture(storage);
+  const first = await f.app.command("first");
+  const second = await f.app.command("second");
+  const job = first.jobId!;
+  expect(second.jobId).toBe(job);
+  const failed = storage === "converted";
+  if (failed) f.app.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?",[job]);
+  f.state.interrupt = true;
+  await expect(f.app.step(job)).rejects.toThrow("Lost register response");
+  const {id,state_json} = f.app.operation(job);
+  const before = f.restart();
+  await before.command("first","withdraw",{requestId:first.requestId});
+  expect(before.operation(job)).toMatchObject({id,state_json,stage:"register",status:failed ? "failed" : "ready"});
+  before.expectTracks(1,null);
+  const retirement = await before.command("second","withdraw",{requestId:second.requestId});
+  expect(before.operation(job)).toMatchObject({id,state_json,stage:"settle-add",status:"ready"});
+
+  const app = f.restart();
+  if (failed) f.records.clear();
+  else f.records.get(offer("original").transfer.id)!.complete = false;
+  await app.step(job);
+  expect(app.operation(job)).toMatchObject({id,status:"cancelled"});
+  expect(app.repo.getJobStatus(job)).toBe("cancelled");
+  expect(f.observations).toEqual(["original","original"]);
+  expect(f.registrations).toEqual(["original"]);
+  expect(f.published.size).toBe(0);
+  app.expectTracks(0,null);
+  expect(app.db.query("SELECT status FROM lifecycle_acquisitions").values()).toEqual([["cancelled"]]);
+  expect(app.db.query("SELECT id FROM lifecycle_versions").all()).toEqual([]);
+  expect(app.db.query("SELECT * FROM lifecycle_seed_files").all()).toEqual([]);
+  expect(app.repo.itemJobs.retirement.candidates(workId)).toEqual([]);
+  expireGrace(app.db,2);
+  f.state.seedSeconds = 30 * day;
+  await app.run(retirement.jobId!);
+  expect(f.observations).toEqual(["original","original"]);
+  expect(f.removals).toEqual([]);
+});
+
+test("returning demand can publish before a withdrawn registration settles", async () => {
+  using f = fixture("fresh");
+  const {command,run,step,operation} = f.app;
+  const first = await command("first");
+  f.state.interrupt = true;
+  await expect(step(first.jobId!)).rejects.toThrow("Lost register response");
+  await command("first","withdraw",{requestId:first.requestId});
+  const next = await command("second");
+  await run(next.jobId!);
+  expect(f.published.size).toBe(1);
+  await step(first.jobId!);
+  expect(operation(first.jobId!).status).toBe("cancelled");
+  expect(f.registrations).toEqual(["original"]);
+  expect(f.published.size).toBe(1);
+});
+
+test("withdrawal fences in-flight reuse and settlement waits for the registration lock", async () => {
+  using f = fixture("fresh");
+  const {command,run,step,operation,db} = f.app;
+  const first = await command("first");
+  await run(first.jobId!);
+  const owner = {requestId:first.requestId};
+  const job = (await command("first","reuse",owner)).jobId!;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const register = f.services.register;
+  f.services.register = async (...args) => {
+    entered.resolve();
+    await release.promise;
+    await register(...args);
+  };
+  const pending = step(job);
+  await entered.promise;
+  await command("first","withdraw",owner);
+  const settlement = host(db,f.services).step(job);
+  try {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(mutexDiagnostics().some(lock => lock.kind === "registration" && lock.owner.runId === operation(job).id &&
+      lock.waiting.some(waiter => waiter.runId === lock.owner.runId && waiter.stepName === "settle-add"))).toBe(true);
+  } finally {
+    release.resolve();
+    await expect(pending).rejects.toBeInstanceOf(LostLease);
+    await settlement;
+  }
+  expect(operation(job).status).toBe("cancelled");
+  expect(f.registrations).toEqual(["original","mirror-a"]);
+  expect(f.observations.slice(-2)).toEqual(["mirror-a","mirror-a"]);
+  expect(db.query("SELECT * FROM lifecycle_seed_files").all()).toEqual([]);
+  expect(f.published.size).toBe(1);
+});
+
+test("withdrawal before selection or while waiting for progress cancels without another observation", async () => {
+  using f = fixture();
+  const { command,step,operation } = f.app;
+  const first = await command("first");
+  await command("first","withdraw",{requestId:first.requestId});
+  expect(operation(first.jobId!).status).toBe("cancelled");
+  const next = await command("second");
+  const register = f.services.register;
+  f.services.register = async (choice,intent) => {
+    await register(choice,intent);
+    f.records.get(choice.transfer.id)!.complete = false;
+  };
+  await step(next.jobId!);
+  expect(operation(next.jobId!)).toMatchObject({stage:"observe",status:"waiting"});
+  await command("second","withdraw",{requestId:next.requestId});
+  expect(operation(next.jobId!).status).toBe("cancelled");
+  expect(f.observations).toEqual(["original","original"]);
+  expect(f.registrations).toEqual(["original"]);
+  expect(f.published.size).toBe(0);
+});
+
+test("a legacy registration checkpoint must identify a single release and transfer", async () => {
+  using f = fixture("fresh");
+  const {command,db,step,operation} = f.app;
+  const first = await command("first");
+  const job = first.jobId!;
+  f.state.interrupt = true;
+  await expect(step(job)).rejects.toThrow("Lost register response");
+  db.run("DELETE FROM lifecycle_events WHERE event='candidate-selected'");
+  db.run("UPDATE operations SET state_json=? WHERE id=?",[JSON.stringify({v:1,choice:offer("original")}),operation(job).id]);
+  db.run("INSERT INTO lifecycle_releases VALUES('alias','fixture','alias')");
+  db.run("INSERT INTO lifecycle_acquisition_releases SELECT id,'alias' FROM lifecycle_acquisitions");
+  await command("first","withdraw",{requestId:first.requestId});
+  await expect(step(job)).rejects.toThrow("Ambiguous legacy selection");
+  expect(f.observations).toEqual(["original"]);
+  db.run("DELETE FROM lifecycle_acquisition_releases WHERE release_id='alias'");
+  await step(job);
+  expect(operation(job).status).toBe("cancelled");
+  expect(f.observations).toEqual(["original","original"]);
+  expect(f.registrations).toEqual(["original"]);
+});
+
+test("settlement requires the cancelled selection and fresh ownership, identity and mode", async () => {
+  using f = fixture();
+  const first = await f.app.command("first");
+  const job = first.jobId!;
+  f.state.interrupt = true;
+  await expect(f.app.step(job)).rejects.toThrow("Lost register response");
+  await f.app.command("first","withdraw",{requestId:first.requestId});
+  const {db,operation,step} = f.restart();
+  const {id,state_json} = operation(job);
+  db.run("UPDATE operations SET state_json=? WHERE id=?",[JSON.stringify({v:1,choice:offer("remaster")}),id]);
+  await expect(step(job)).rejects.toThrow("Mismatched selection checkpoint");
+  expect(f.observations).toEqual(["original"]);
+  db.run("UPDATE operations SET state_json=? WHERE id=?",[state_json,id]);
+  const record = f.records.get(offer("original").transfer.id)!;
+  record.owned = false;
+  await expect(step(job)).rejects.toThrow("Unverified transfer ownership");
+  record.owned = true;
+  record.transfer = offer("remaster").transfer;
+  await expect(step(job)).rejects.toThrow("Unverified transfer ownership");
+  record.transfer = offer("original").transfer;
+  record.seedOnly = true;
+  await expect(step(job)).rejects.toThrow("Transfer mode changed");
+  expect(operation(job)).toMatchObject({id,state_json,stage:"settle-add",failures:4});
+  record.seedOnly = false;
+  await step(job);
+  expect(operation(job).status).toBe("cancelled");
+  expect(f.registrations).toEqual(["original"]);
+  expect(f.published.size).toBe(0);
+});
 
 test.each(["fresh","converted"] as const)("a lost registration reply cannot restart with missing or altered ranking evidence (%s)", async storage => {
   using f = fixture(storage);

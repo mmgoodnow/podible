@@ -2,7 +2,8 @@ import type { Database } from "bun:sqlite";
 import { AttemptStore } from "@podible/lifecycle/store";
 import { assertPositiveInt } from "./positive-id";
 import { dbSql, typedGet, typedRun } from "./typed";
-import { operationJobs } from "./operation-jobs";
+import { operationId, operationJobs } from "./operation-jobs";
+import { z } from "zod";
 import { linkJob } from "./lifecycle/job-links";
 import { bookReleaseRows } from "./lifecycle/book-attempts";
 import { assertDiscovery, bookReservations, linkDiscovery, retryReservation } from "./lifecycle/discovery";
@@ -308,6 +309,29 @@ export class JobStore {
   }
   listRecentJobs(limit = 25): JobRow[] {
     return this.jobRows("ORDER BY j.id DESC LIMIT ?", [Math.max(1, Math.trunc(limit))]);
+  }
+
+  cancelAcquisition(jobId: number, decision?: string | null) {
+    this.transaction(() => {
+      const job = this.getJob(jobId);
+      const link = this.getJobExecution(jobId);
+      const generation = this.jobExecutionGeneration(jobId);
+      if (!job) throw new Error("Missing acquisition job");
+      if (job.status === "succeeded" || job.status === "cancelled") return;
+      if (!link || link.owner_token !== null || generation === null) throw new Error("Invalid acquisition job link");
+      const ops = new OperationStore(this.db,this.beforeWrite);
+      const current = ops.get(link.run_id);
+      // The execution reader also resolves archived failures. They have no live writer to redirect.
+      if (!current && job.status === "failed") return;
+      if (link.run_id !== operationId(job.type,jobId,generation)) throw new Error("Invalid acquisition job link");
+      const registration = jobPolicy[job.type].registration;
+      if (!current || current.kind !== job.type || !registration) throw new Error("Invalid acquisition operation");
+      if (current.stage === "settle-add") return;
+      const add = registration === "decision" && decision ? JSON.parse(decision)?.adding : undefined;
+      if (registration === "decision" ? add !== undefined : current.stage === registration.stage) {
+        ops.redirect(current.id,current.stage,"settle-add",add === undefined ? undefined : z.json().parse(add));
+      } else if (job.status !== "failed") this.markJobCancelled(jobId);
+    });
   }
 
   markJobCancelled(jobId: number, reason?: string | null): JobRow {

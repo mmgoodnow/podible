@@ -19,13 +19,12 @@ export function withdrawMediaRequest(repo: BooksRepo, kind: "movies" | "tv", req
     const abandoned = media.withdrawRequest(requestId);
     const remaining = media.activeRequestCount(request.target_id);
     let reconcile = !remaining;
-    for (const {attempt:acquisition,active} of media.openJobs(request.target_id)) {
+    for (const {attempt:acquisition} of media.openJobs(request.target_id)) {
       const scope = !("request_id" in acquisition) ? "shared"
         : acquisition.request_id === requestId ? "withdrawn-request" : "other-request";
       const cancel = abandoned ? abandoned(acquisition.id) : endsAcquisition(scope, remaining);
       if (!cancel) continue;
-      if (active && acquisition.job_id !== null)
-        repo.markJobCancelled(acquisition.job_id, "Request withdrawn");
+      if (acquisition.job_id !== null) repo.cancelAcquisition(acquisition.job_id,acquisition.decision_json);
       media.finishAcquisition(acquisition.id, "cancelled");
       reconcile = true;
     }

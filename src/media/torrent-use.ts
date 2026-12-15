@@ -25,11 +25,25 @@ export function checkDownloadAdmission(repo: Parameters<typeof admitTorrentUse>[
 
 /** Caller holds the registration mutex. Only the matching successful binding
  * transaction can release an add whose daemon acknowledgement may be lost. */
+function downloadAddId(ref: TorrentRecordRef, owner: string, acquisitionId: number, location: string) {
+  return runEffectId(["download-add", owner, acquisitionId, ref.clientId, ref.infoHash, location]);
+}
+
+export function settleDownloadAdd(repo: Parameters<typeof admitTorrentUse>[0], ref: TorrentRecordRef,
+  owner: string, acquisitionId: number, location: string, present: boolean) {
+  if (!privateRef(ref)) return;
+  effectCheckpoint();
+  const id = downloadAddId(ref,owner,acquisitionId,location);
+  const prior = repo.registrations.state(ref).users.find(user => user.operationId === id && !user.removing);
+  if (prior) finishTorrentUse(repo,ref,prior.token);
+  else if (present) throw new Error("Missing original download admission");
+}
+
 export function beginDownloadAdd(repo: Parameters<typeof admitTorrentUse>[0], ref: TorrentRecordRef,
   owner: string, acquisitionId: number, location: string) {
   if (!privateRef(ref)) return () => {};
   effectCheckpoint();
-  const id = runEffectId(["download-add", owner, acquisitionId, ref.clientId, ref.infoHash, location]);
+  const id = downloadAddId(ref,owner,acquisitionId,location);
   const token = admitTorrentUse(repo, ref, id ?? randomUUID());
   return () => {
     effectCheckpoint();

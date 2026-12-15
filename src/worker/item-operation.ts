@@ -11,7 +11,8 @@ import {
 } from "../media/item-family";
 import type { WorkerContext } from "./context";
 import { runJobOperation, type JobClaim } from "./job-operation";
-import { checkBaseline, saveItemPlan, selectionPlan } from "./item-selection";
+import { settleRegistration } from "./settle-add";
+import { checkBaseline, restorePlan, saveItemPlan, selectionPlan } from "./item-selection";
 import { complete, reconcilePublication } from "./item-publication";
 
 async function retire(jobs: ItemJobs, command: ItemCommand, services: ItemServices, active: () => void): Promise<Transition> {
@@ -52,6 +53,23 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
     const jobs = repo.itemJobs;
     jobs.assertJob(job.id,command);
     const family = familyFor(services.families,jobs.family(command.workId));
+    if (claim.stage === "settle-add") {
+      // A cancelled reservation identifies the pending call, not an owned
+      // registration. Never enter acquisition or create retirement evidence.
+      const check = () => {
+        active();
+        jobs.assertJob(job.id,command);
+        const scope = jobs.scope(command,"settle-add");
+        const plan = restorePlan(repo,jobs,command,scope,claim);
+        // New demand may already have published a replacement. The old call still needs an answer.
+        return plan.attempts[plan.position]!.transfer;
+      };
+      const transfer = check();
+      return settleRegistration(repo,claim,{clientId:transfer.clientId,infoHash:transfer.nativeId},check,async () => {
+        const row = await services.observe(transfer);
+        if (row !== null) ownedRegistration(row,transfer,command.action === "reuse");
+      });
+    }
     if (command.action === "retire") return retire(jobs,command,services,active);
     if (claim.stage === "verify") return reconcilePublication(repo,command,services,claim,active);
     const scope = jobs.scope(command);

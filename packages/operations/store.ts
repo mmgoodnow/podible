@@ -136,6 +136,22 @@ export class Operations {
     }) === 1);
   }
 
+  /** Revoke the old writer but keep the generation that owns the uncertain
+   * effect. A failure settling it must retry settlement, not the original work. */
+  redirect(id: string, from: string, stage: string, state?: Json) {
+    this.rows.write(() => {
+      const current = this.get(id);
+      if (!current || current.stage !== from || stage === from)
+        throw new Error("Operation changed before handoff");
+      this.policy.checkStage(id, current.kind, stage);
+      const now = this.clock();
+      if (!this.rows.update({ id, statuses: [...live, "failed"] }, {
+        status: "ready", lease: null, updated_ms: now, due_ms: now, failures: 0, failure: null, stage,
+        state_json: state === undefined ? current.state_json : this.policy.encodeState(state),
+      })) throw new Error("Operation cannot be handed off");
+    });
+  }
+
   /** External I/O happens outside this call. Only synchronous domain writes may join the commit. */
   advance(claim: Claim, apply: () => Transition) {
     return this.rows.write(() => {

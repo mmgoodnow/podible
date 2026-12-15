@@ -56,6 +56,34 @@ export function recoveryProbes<T>(episodes: T[]) {
   return [...new Set([episodes[0], episodes.at(-1), episodes[Math.floor(episodes.length / 2)]].filter(ep => ep !== undefined))];
 }
 
+function registrationIdentity(ctx: Pick<WorkerContext,"repo"|"getSettings">, services: TvServices, requestId: number,
+  target: { id: number; entry_id: number }, promotion: { fingerprint: string } | null, checkpointed: boolean) {
+  const configuration = () => {
+    const current = ctx.getSettings();
+    return createHash("sha256").update(JSON.stringify([
+      current.tv, current.movies.plexUrl, services.client.id,
+      ...(promotion ? [current.movies.plexToken, current.movies.tmdbAccessToken] : []),
+      ...(checkpointed && promotion ? [promotion.fingerprint] : []),
+    ])).digest("hex");
+  };
+  const scope = () => createHash("sha256").update(JSON.stringify([
+    configuration(), requestId, target.entry_id, ctx.repo.tv.target(target.id)?.policy_json,
+  ])).digest("hex");
+  return { configuration, scope };
+}
+
+export function assertTvRegistration(ctx: Pick<WorkerContext,"repo"|"getSettings">, services: TvServices,
+  pin: NonNullable<TvInspectionStore["adding"]>) {
+  const acquisition = ctx.repo.tv.acquisition(pin.acquisitionId);
+  const target = acquisition && ctx.repo.tv.target(acquisition.target_id);
+  if (!acquisition?.request_id || !target) throw new Error("Missing TV registration");
+  const intake = tvIntakeSchema.parse(JSON.parse(acquisition.decision_json ?? "{}"));
+  const promotion = intake.seasonPromotion === undefined ? null : tvSeasonPromotionSchema.parse(intake.seasonPromotion);
+  const { configuration, scope } = registrationIdentity(ctx,services,acquisition.request_id,target,promotion,true);
+  if (pin.configuration !== scope() && pin.configuration !== configuration())
+    throw new Error("TV configuration changed during registration");
+}
+
 export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvServices,
   inspections?: TvInspectionStore) {
   const acquisition = ctx.repo.tv.acquisition(JSON.parse(job.payload_json ?? "{}").acquisitionId);
@@ -95,14 +123,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const settings = ctx.getSettings();
   const configuredRoots = () => tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath);
   const roots = promotion ? await durableStep(ctx, "tv:promotion-roots", configuredRoots) : configuredRoots();
-  const configuration = () => {
-    const current = ctx.getSettings();
-    return createHash("sha256").update(JSON.stringify([
-      current.tv, current.movies.plexUrl, services.client.id,
-      ...(promotion ? [current.movies.plexToken, current.movies.tmdbAccessToken] : []),
-      ...(inspections && promotion ? [promotion.fingerprint] : []),
-    ])).digest("hex");
-  };
+  const { configuration, scope } = registrationIdentity(ctx,services,requestId,target,promotion,!!inspections);
 
   const resumeInspection = inspections?.resume;
   const pending = inspections?.attachment;
@@ -110,9 +131,6 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const resumed = resumeInspection ?? pending ?? adding;
   // A sibling batch increments the series revision when it publishes. Pin
   // policy and request identity, then recheck the exact episodes below.
-  const scope = () => createHash("sha256").update(JSON.stringify([
-    configuration(), requestId, target.entry_id, repo.target(target.id)?.policy_json,
-  ])).digest("hex");
   const legacy = resumed && resumed.configuration === configuration();
   const expected = legacy ? configuration() : scope();
   if (resumed && (resumed.acquisitionId !== acquisition.id || resumed.configuration !== expected ||

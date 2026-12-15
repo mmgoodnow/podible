@@ -23,6 +23,20 @@ const metainfo = bencode.encode({
     pieces: createHash("sha1").update(bytes).digest(),
   },
 });
+test("recovering an add checks the exact file list even when the hash and location match", async () => {
+  const {infoHash,files} = inspectMetainfo(metainfo);
+  const rpc = new TransmissionRpc({ url:"http://127.0.0.1", username:"fixture", password:"fixture",
+    fetcher: (async (_url, _init) => Response.json({ result:"success", arguments:{ torrents:[{
+      hashString:infoHash, downloadDir:"/managed/case", labels:["Podible TV"], status:0,
+      leftUntilDone:0, sizeWhenDone:7, rateDownload:0, error:0, errorString:"",
+      files:[{name:"film.mkv",length:7}],
+    }] } })) as typeof fetch });
+  const client = new TransmissionAdapter({ clientId:"engine", roots:{tv:"/managed"}, ownershipTag:"Podible TV", rpc });
+  const ref = {clientId:"engine",nativeId:infoHash};
+  expect((await client.inspect(ref,files)).ref).toEqual(ref);
+  for (const expected of [[{path:"other.mkv",size:7}], [{path:"film.mkv",size:8}], []])
+    await expect(client.inspect(ref,expected)).rejects.toThrow("file layout differs");
+});
 test("only the exact Transmission local corrupt-piece error signals integrity mismatch", async () => {
   let error = 3, errorString = "Please Verify Local Data! Piece #123 is corrupt.";
   const hash = inspectMetainfo(metainfo).infoHash;

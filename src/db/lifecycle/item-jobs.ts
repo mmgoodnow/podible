@@ -9,7 +9,7 @@ import { usesLifecycle } from "./installation";
 import { linkJob, reservedJobs } from "./job-links";
 import type { FileRecord, ItemCommand, ItemScope, Selection, Work } from "../../media/item-family";
 
-type Jobs = Pick<JobStore,"transaction" | "createJob" | "getJob" | "markJobCancelled">;
+type Jobs = Pick<JobStore,"transaction" | "createJob" | "cancelAcquisition">;
 type Action = ItemCommand["action"];
 export const jobKey = (id: string) => "item-job:" + id;
 
@@ -91,8 +91,8 @@ export class ItemJobs {
         return { requestId,jobId: needed.length ? this.enqueue(workId,action,needed) : joined[0]! };
       }
       this.store.withdraw(requestId,userId);
-      for (const { attempt,jobId } of open) if (this.store.status(attempt) === "cancelled")
-        this.jobs.markJobCancelled(jobId);
+      for (const [jobId,attempt] of new Map(open.map(row => [row.jobId,row.attempt])))
+        if (this.store.status(attempt) === "cancelled") this.jobs.cancelAcquisition(jobId);
       const jobId = this.withdrawals(workId).includes(null) ? null : this.enqueue(workId,"retire",[]);
       return { requestId,jobId };
     });
@@ -122,7 +122,13 @@ export class ItemJobs {
       .get(jobId,attempt)) throw new Error("Mismatched job acquisition");
   }
 
-  assertSelection(id: string, {release,transfer}: Selection) {
+  assertSelection(id: string, {release,transfer}: Selection, legacy = false) {
+    // Without a decision cursor, independent memberships prove a pair only
+    // when there was exactly one release and one transfer.
+    if (legacy && this.db.query(`
+      SELECT 1 FROM lifecycle_acquisition_transfers WHERE acquisition_id=?1 AND transfer_id<>?2
+      UNION ALL SELECT 1 FROM lifecycle_acquisition_releases WHERE acquisition_id=?1 AND release_id<>?3
+      LIMIT 1`).get(id,transfer.id,release.id)) throw new Error("Ambiguous legacy selection");
     if (!this.db.query(`
       SELECT 1 FROM lifecycle_acquisition_transfers t JOIN lifecycle_transfers client ON client.id=t.transfer_id
       JOIN lifecycle_acquisition_releases r USING(acquisition_id) JOIN lifecycle_releases offer ON offer.id=r.release_id
@@ -142,11 +148,15 @@ export class ItemJobs {
     return source;
   }
 
-  scope({ id, workId, action }: ItemCommand, phase: "acquire" | "reconcile" = "acquire"): ItemScope {
-    const items = this.db.query<{ id:string; workId:string; format:string; policyKey:string; reason:string },[string]>(`
+  scope({ id, workId, action }: ItemCommand, phase: "acquire" | "reconcile" | "settle-add" = "acquire"): ItemScope {
+    const settling = phase === "settle-add";
+    if (settling && this.db.query("SELECT 1 FROM lifecycle_versions WHERE acquisition_id=?").get(id))
+      throw new Error("Cannot settle registration after staging");
+    const items = this.db.query<{ id:string; workId:string; format:string; policyKey:string; reason:string },[string,string]>(`
       SELECT i.id,i.work_id AS workId,i.format,i.policy_key AS policyKey,a.reason
       FROM lifecycle_acquisition_items m JOIN lifecycle_items i ON i.id=m.item_id
-      JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id WHERE m.reserved=1 AND a.id=? AND a.status='open' ORDER BY i.id`).all(id);
+      JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id WHERE m.reserved=1 AND a.id=? AND a.status=? ORDER BY i.id`)
+      .all(id,settling ? "cancelled" : "open");
     if (action === "retire" || !items.length || items.some(item => item.workId !== workId || item.reason !== action))
       throw new Error("Missing or mismatched acquisition coverage");
     const members = items.map(({ id,format,policyKey }) => {

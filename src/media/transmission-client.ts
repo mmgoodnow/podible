@@ -3,6 +3,7 @@ import { closeSync, fsyncSync, openSync, unlinkSync } from "node:fs";
 import { currentEffects } from "../runtime/execution-effects";
 import { z } from "zod";
 import { inspectMetainfo } from "./metainfo";
+import type { TorrentManifest } from "./torrent-client";
 import { persistSeedOnlyIntent, readSeedOnlyIntent } from "./seed-only-state";
 import { TorrentNotFoundError } from "./torrent-client";
 import type {
@@ -91,6 +92,11 @@ const torrentSchema = z.object({
   downloadedEver: z.number().int().nonnegative().optional(),
   doneDate: z.number().int().optional(),
 });
+function matchesManifest(row: z.infer<typeof torrentSchema>, files: TorrentManifest) {
+  return row.files.length === files.length && row.files.every((file,index) =>
+    file.name === files[index]!.path && file.length === files[index]!.size);
+}
+
 const SEED_ONLY_LABEL = "Podible Seed Only";
 export class TransmissionAdapter implements TorrentClient {
   get id() {
@@ -192,8 +198,7 @@ export class TransmissionAdapter implements TorrentClient {
     const ref = { clientId: this.id, nativeId: metadata.infoHash };
     const existing = await this.get(ref);
     if (input.seedOnly && existing && (path.normalize(existing.downloadDir) !== directory ||
-      !this.isSeedOnly(existing) || existing.files.length !== metadata.files.length ||
-      existing.files.some((file, index) => file.name !== metadata.files[index]!.path || file.length !== metadata.files[index]!.size)))
+      !this.isSeedOnly(existing) || !matchesManifest(existing,metadata.files)))
       throw new Error("Refusing to adopt an existing torrent as a seed-only layout");
     if (input.seedOnly) {
       if (!this.options.seedOnlyIntentDirectory)
@@ -225,19 +230,14 @@ export class TransmissionAdapter implements TorrentClient {
       throw new Error("Torrent engine did not retain seed-only file selection");
     if (path.normalize(row.downloadDir) !== directory)
       throw new Error("Existing torrent uses another layout");
-    if (
-      row.files.length !== metadata.files.length ||
-      row.files.some(
-        (file, i) =>
-          file.name !== metadata.files[i]!.path ||
-          file.length !== metadata.files[i]!.size,
-      )
-    )
+    if (!matchesManifest(row,metadata.files))
       throw new Error("Torrent engine file layout differs from metainfo");
     return ref;
   }
-  async inspect(ref: TorrentRef): Promise<TorrentSnapshot> {
+  async inspect(ref: TorrentRef, expectedFiles?: TorrentManifest): Promise<TorrentSnapshot> {
     const row = await this.owned(ref);
+    if (expectedFiles && !matchesManifest(row,expectedFiles))
+      throw new Error("Torrent engine file layout differs from metainfo");
     const seedOnly = row.labels.includes(SEED_ONLY_LABEL) || Boolean(this.seedIntent(ref));
     const physicalBytesKnown = row.totalSize !== undefined && row.haveValid !== undefined && row.haveUnchecked !== undefined;
     if (![0, 1, 2, 3, 4, 5, 6].includes(row.status))

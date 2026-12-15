@@ -76,6 +76,25 @@ the next scan sees the new files, not the current scan.
 This does not retire the operation receipts, legacy storage readers or
 family-specific publication orchestration.
 
+**Withdrawal during registration (local):** An accepted add can outlive
+its request. [Withdrawal](../src/db/job-store.ts) closes the acquisition
+and redirects the outstanding operation, including a failed one, to
+[observation only](../src/worker/settle-add.ts). It keeps its generation,
+revokes the old lease, and holds the registration lock through the commit.
+An observed video transfer is bound and its matching admission released
+atomically with cancellation. Explicit absence releases the admission;
+uncertainty retries the check, not the download. Transmission checks
+the pinned file names and sizes, not the media contents. The synthetic
+family cannot claim file ownership merely from observing a registration.
+
+[Video tests](../test/integration/withdrawn-registration.test.ts) reopen both
+storage layouts after withdrawal. [Album tests](../test/integration/album-lifecycle.test.ts)
+cover a shared request, a late reply, returning demand and changed evidence.
+Books retain their existing multipart checkpoint. Movie adds retain the
+decision receipt the previous worker needs on rollback. An old binary
+cannot process an outstanding `settle-add` operation: drain it first or
+restore the pre-upgrade backup, never discard it to force startup.
+
 **Shared revision 25 (local):** A torrent's client and native ID belong to
 the transfer. Its local path, ownership tag and last observation belong to
 the [registration](../src/db/lifecycle/transfers.ts). The old

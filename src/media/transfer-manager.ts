@@ -4,7 +4,7 @@ import { prepareCanonicalDownload } from "./canonical-download";
 import { downloadCapacityProblem } from "./download-capacity";
 import { inspectMetainfo } from "./metainfo";
 import type { ReuseSourceFile } from "./reuse-plan";
-import { TorrentNotFoundError, type DownloadLocation, type TorrentClient, type TorrentRef } from "./torrent-client";
+import { TorrentNotFoundError, type DownloadLocation, type TorrentClient, type TorrentManifest, type TorrentRef } from "./torrent-client";
 import { matchesTorrent } from "./download-lifecycle";
 import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
 import { beginDownloadAdd, checkDownloadAdmission, withRegistrationLock } from "./torrent-use";
@@ -13,9 +13,9 @@ type Client = Pick<TorrentClient, "id" | "ensureAdded">;
 
 // Only an explicit not-found response proves an interrupted add did not land.
 export async function observePinnedDownload(client: Pick<TorrentClient,"inspect">, ref: TorrentRef,
-  location: DownloadLocation, assertActive: () => void) {
+  location: DownloadLocation, assertActive: () => void, files?: TorrentManifest) {
   assertActive();
-  const seen = await client.inspect(ref).catch(error => {
+  const seen = await client.inspect(ref,files).catch(error => {
     if (error instanceof TorrentNotFoundError) return "absent" as const;
     throw error;
   });
@@ -85,6 +85,24 @@ type Download = {
 };
 
 export type BlockedRegistration = { blocked: true; reconciliation?: "bound" | "absent" };
+
+/** Called under the registration lock. A changed binding is not evidence of absence. */
+export async function inspectPinnedDownload(
+  { layout, client, records, assertActive }: Pick<Download,"layout"|"client"|"records"|"assertActive">,
+  location: DownloadLocation, { infoHash, files }: Download["metadata"],
+) {
+  const sourceRoot = downloadDirectory(layout,location);
+  if (await fs.realpath(sourceRoot) !== sourceRoot) throw new Error("Interrupted registration directory changed");
+  const ref = { clientId:client.id, nativeId:infoHash };
+  const seen = await observePinnedDownload(client,ref,location,assertActive,files);
+  const existing = records.torrent(client.id,infoHash);
+  if (existing && existing.ownership_tag !== layout.owner)
+    throw new Error("Torrent ownership conflicts with another domain");
+  if (existing && downloadDirectory(layout,torrentLocation(JSON.parse(existing.location_json))) !== sourceRoot)
+    throw new Error("Interrupted registration moved");
+  return seen === "absent" ? null : ref;
+}
+
 type Registered = { ref: TorrentRef; location: DownloadLocation; existingId: number | null; reconciliation?: "bound" };
 
 /** Serialize the ownership check, layout, daemon add and binding, never the transfer itself. */
@@ -115,18 +133,9 @@ export function registerLibraryDownload(
     const rejected = async (): Promise<BlockedRegistration> => {
       const location = input.pinned;
       if (location) {
-        const sourceRoot = downloadDirectory(layout,location);
-        if (await fs.realpath(sourceRoot) !== sourceRoot) throw new Error("Interrupted registration directory changed");
-        assertActive();
-        const ref = { clientId:client.id, nativeId:infoHash };
-        const seen = await observePinnedDownload(client,ref,location,assertActive);
-        const existing = records.torrent(client.id,infoHash);
-        if (existing && existing.ownership_tag !== layout.owner)
-          throw new Error("Torrent ownership conflicts with another domain");
-        if (existing && downloadDirectory(layout,torrentLocation(JSON.parse(existing.location_json))) !== sourceRoot)
-          throw new Error("Interrupted registration moved");
-        settle(seen === "absent" ? null : ref, location, begin(location));
-        return { blocked: true, reconciliation: seen === "absent" ? "absent" : "bound" };
+        const ref = await inspectPinnedDownload(input,location,input.metadata);
+        settle(ref, location, begin(location));
+        return { blocked: true, reconciliation: ref ? "bound" : "absent" };
       }
       return { blocked: true };
     };
@@ -167,8 +176,11 @@ export function registerLibraryDownload(
     assertActive();
     if (requireReuse && !requireReuse.eligible()) return { skipped: true } as const;
     if (input.blocked()) return rejected();
-    input.beforeAdd?.(location);
-    const acknowledge = begin(location);
+    const acknowledge = store.transaction(() => {
+      assertActive();
+      input.beforeAdd?.(location);
+      return begin(location);
+    });
     const ref = await registerTransfer(client, {
       mode: "download", infoHash, location, metainfo: input.currentMetainfo(),
     });

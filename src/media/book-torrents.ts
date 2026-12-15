@@ -436,7 +436,7 @@ async function sealedBundle(binding: BookTorrentBinding, directory: string) {
 
 export function reconcileBookAdd(repo: BookRepo, client: TorrentClient | undefined, bookId: number,
   intent: { infoHash:string; clientId:string; rootToken:string; rootPath:string; admissionFormat?:MediaType },
-  active: () => void, settle: (present: boolean) => void) {
+  active: () => void, settle: (present: boolean) => void, files: import("./torrent-client").TorrentManifest) {
   const current = () => {
     active();
     const row = repo.bookTorrents.get(intent.infoHash);
@@ -448,7 +448,7 @@ export function reconcileBookAdd(repo: BookRepo, client: TorrentClient | undefin
   const binding = current();
   return withRegistrationLock(intent, () => repo.bookTorrents.use(binding, async () => {
     await validateDirectory(binding);
-    const seen = await observePinnedDownload(clientFor(binding,client),refFor(binding),locationFor(binding),active);
+    const seen = await observePinnedDownload(clientFor(binding,client),refFor(binding),locationFor(binding),active,files);
     return () => {
       current();
       settle(seen !== "absent");

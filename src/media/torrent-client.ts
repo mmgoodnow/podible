@@ -23,6 +23,8 @@ export type TorrentSnapshot = {
   seedOnly?: boolean;
 };
 
+export type TorrentManifest = readonly { path: string; size: number }[];
+
 export interface TorrentClient {
   readonly id: string;
   readonly capabilities: {
@@ -39,7 +41,7 @@ export interface TorrentClient {
     location: DownloadLocation;
     seedOnly?: boolean;
   }): Promise<TorrentRef>;
-  inspect(ref: TorrentRef): Promise<TorrentSnapshot>;
+  inspect(ref: TorrentRef, expectedFiles?: TorrentManifest): Promise<TorrentSnapshot>;
   files(ref: TorrentRef): Promise<{ index: number; path: string }[]>;
   quiesce(ref: TorrentRef): Promise<void>;
   recheck(ref: TorrentRef): Promise<void>;

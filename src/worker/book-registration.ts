@@ -96,6 +96,6 @@ export async function reconcileBookRegistration(ctx: WorkerContext, progress: Bo
       if (!existing) repo.bookReleases.setStatus(release.id, "failed", registrationOnly);
       progress.save(media, rest);
       stopped = true;
-    }));
+    }),repo.registrationCache.pinned(adding.cache,releaseOfferFromResult(part).provider).metadata.files);
   return stopped ? {position:plan.approved.position, infoHash} : undefined;
 }

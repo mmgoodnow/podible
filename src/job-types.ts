@@ -1,6 +1,7 @@
 type Resource = "none" | "exclusive" | "stewardship" | "metrics" | "reuse" | "tv" | "movie" | "book" | "release" | "chapters" | "work";
 type Options = {
   resume?: readonly string[];
+  registration?: "decision" | { stage: string };
   exclusive?: boolean;
   periodic?: readonly string[];
   expireRoutineSuccess?: boolean;
@@ -23,10 +24,10 @@ const video = { activity: "acquisition", completionEvents: true, refreshLibrary:
 // Declaration order is the worker's initial round-robin order.
 export const jobPolicy = {
   item_lifecycle: job("machine", "discover", 4, "work",
-    { resume: ["register","observe","verify","retire"], refreshLibrary: true }),
-  movie_acquire: job("machine", "acquire", 2, "movie", { ...video, resume: ["wait-provider", "observe-transfer"] }),
-  tv_acquire: job("machine", "acquire", 2, "tv", { ...video,
-    resume: ["wait-provider", "adding", "attached", "observe-transfer", "inspect"] }),
+    { registration:{stage:"register"}, resume: ["observe","verify","retire"], refreshLibrary: true }),
+  movie_acquire: job("machine", "acquire", 2, "movie", { ...video, registration:"decision", resume: ["wait-provider", "observe-transfer"] }),
+  tv_acquire: job("machine", "acquire", 2, "tv", { ...video, registration:{stage:"adding"},
+    resume: ["wait-provider", "attached", "observe-transfer", "inspect"] }),
   acquire: job("machine", "select", 1, "book", { resume: ["wait-provider"], activity: "acquisition" }),
   download: job("machine", "download", 16, "release", { resume: ["observe-transfer", "inspect"], activity: "download", completionEvents: true, refreshLibrary: true }),
   import: job("handler", "import", 2, "release", { activity: "acquisition" }),
@@ -76,5 +77,7 @@ export function isMachineJob(kind: JobName): kind is MachineJob {
 export function isJobStage(kind: string, stage: string) {
   if (!isOperationJob(kind)) return false;
   const policy = jobPolicy[kind];
-  return policy.stage === stage || policy.resume?.includes(stage) === true;
+  return policy.stage === stage || policy.resume?.includes(stage) === true ||
+    (policy.registration !== undefined && (stage === "settle-add" ||
+      (policy.registration !== "decision" && stage === policy.registration.stage)));
 }

@@ -33,23 +33,29 @@ export function checkBaseline(scope: ItemScope, expected: Cursor["baseline"]) {
     throw new Error("Candidate comparison baseline changed");
 }
 
+type Checkpoint = {stage:string; state_json:string|null};
+type Plan = Cursor & {rankingId?:string};
+
 export async function selectionPlan(repo: BooksRepo, jobs: ItemJobs, command: ItemCommand, scope: ItemScope, family: ItemFamily,
-  services: ItemServices, claim: {stage:string; state_json:string|null}): Promise<Cursor & {rankingId?:string}> {
+  services: ItemServices, claim: Checkpoint): Promise<Plan> {
+  if (claim.stage !== "discover" || claim.state_json !== null || jobs.store.lastDecision(command.id))
+    return restorePlan(repo,jobs,command,scope,claim);
+  const offers = selection.array().parse(await services.discover(scope));
+  const ranked = resolveReleaseIndexes(offers,family.rank(scope,offers).map(offer => offers.indexOf(offer)));
+  const attempts = rankedChoices(ranked, ({release,transfer}) =>
+    ({key:release.id, transfer:JSON.stringify([transfer.clientId,transfer.nativeId])}));
+  return { v:2, baseline:incumbents(scope), attempts, position:0 };
+}
+
+export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemCommand, scope: ItemScope, claim: Checkpoint): Plan {
   const last = jobs.store.lastDecision(command.id);
   const discovering = claim.stage === "discover";
-  if (discovering && claim.state_json === null && !last) {
-    const offers = selection.array().parse(await services.discover(scope));
-    const ranked = resolveReleaseIndexes(offers,family.rank(scope,offers).map(offer => offers.indexOf(offer)));
-    const attempts = rankedChoices(ranked, ({release,transfer}) =>
-      ({key:release.id, transfer:JSON.stringify([transfer.clientId,transfer.nativeId])}));
-    return { v:2, baseline:incumbents(scope), attempts, position:0 };
-  }
   const raw = JSON.parse(claim.state_json ?? "null");
   // A pre-cutover job knows exactly one selection. Never invent alternatives
   // after an external registration may already have been submitted.
   if (!last && !discovering && raw?.v === 1) {
     const { choice } = legacy.parse(raw);
-    jobs.assertSelection(command.id,choice);
+    jobs.assertSelection(command.id,choice,true);
     return { v:2, baseline:incumbents(scope), attempts:[choice], position:0 };
   }
   if (raw?.v === 3) {
@@ -68,6 +74,10 @@ export async function selectionPlan(repo: BooksRepo, jobs: ItemJobs, command: It
   if (!parsed.success || !last || last.event !== (discovering ? "candidate-rejected" : "candidate-selected") ||
       last.cursor !== fingerprint(parsed.data)) throw new Error("Mismatched selection checkpoint");
   const plan = parsed.data;
-  if (!discovering) jobs.assertSelection(command.id,plan.attempts[plan.position]!);
+  if (!discovering) {
+    const choice = plan.attempts[plan.position];
+    if (!choice) throw new Error("Missing selected release");
+    jobs.assertSelection(command.id,choice);
+  }
   return plan;
 }
