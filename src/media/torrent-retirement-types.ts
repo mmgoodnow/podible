@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { rootIds } from "./formats";
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const count = z.number().int().nonnegative().safe();
@@ -46,7 +47,7 @@ export const retirementPreviewSchema = z.object({
   source: z.enum(["all", "books", "screen"]), offset: count, nextOffset: count.nullable(),
   sourceRows: count.default(0), scannedCount: count.default(0), excludedCount: count.default(0),
   items: z.array(z.object({
-    bindingKey: digest, media: z.enum(["books", "movies", "tv"]), label: z.string(),
+    bindingKey: digest, media: z.enum(rootIds), label: z.string(),
     titles: z.array(z.object({ title: z.string(), href: z.string() })).max(3).default([]), technicalLabel: z.string().default(""),
     disposition: z.enum(["candidate", "protected", "unknown", "pending", "complete"]).default("unknown"), explanation: z.string().default(""),
     evidenceQualified: z.boolean(), eligible: z.boolean(), blockers: z.array(z.string()),

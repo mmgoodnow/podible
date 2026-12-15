@@ -19,6 +19,8 @@ import { queueCrossSeed, processCrossSeed, crossSeedPlan, crossSeedOffer, queueS
 import { indexerTrafficPrometheus } from "../../src/media/indexer-traffic";
 import { rememberSelectedCopies, selectedCopyOffer } from "../../src/media/selected-copies";
 import { discoverCrossSeeds } from "../../src/media/cross-seed-feed";
+import { canReuse } from "../../src/media/reuse-matching";
+import { assertCrossSeedDemand } from "../../src/media/cross-seed";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
 import { jobLockKeys, lockSetsConflict } from "../../src/worker/locks";
@@ -562,6 +564,20 @@ test("a warning from one tracker does not stop an otherwise active candidate", a
     };
     expect((await execute(f)).outcome?.kind).toBe("seeding");
     expect(warned).toBe(true); expect(f.counts().stops).toBe(0);
+  } finally { await f.cleanup(); }
+});
+
+test("a movie cannot authorize TV reuse for the same numeric ID, even with inventory", async () => {
+  const f = await fixture();
+  try {
+    const movie = f.command.scope;
+    const tv = { media: "tv" as const, targetId: movie.targetId };
+    const inventory = spyOn(f.repo.crossSeed, "hasFiles").mockReturnValue(true);
+    try {
+      expect(canReuse(f.repo, movie)).toBe(true);
+      expect(canReuse(f.repo, tv)).toBe(false);
+      expect(() => assertCrossSeedDemand(f.repo, tv)).toThrow("missing");
+    } finally { inventory.mockRestore(); }
   } finally { await f.cleanup(); }
 });
 

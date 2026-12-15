@@ -9,15 +9,14 @@ import type { CrossSeedScope } from "./cross-seed-state";
 import { matchUnidentified, type FeedMatch, type IdentityAdapter, type IdentityReceipt } from "./feed-identity";
 import type { IndexerMedia, SearchResult } from "./indexer-gateway";
 import { releaseOfferFromResult } from "./release-offer";
+import { reusePolicy, type ReuseDemand } from "./reuse-policy";
 
 export type ReuseMatching = Pick<WorkerContext, "repo" | "getSettings" | "modelProvider" |
   "bookFeedMatcher" | "movieFeedMatcher" | "tvFeedMatcher" | "feedDecisions" | "recentWorkMatches">;
 type Entry = { id: number; result: SearchResult<IndexerMedia> };
 
-export function canReuse(repo: Pick<BooksRepo, "crossSeed" | "retention"> & { catalog: Pick<BooksRepo["catalog"], "getBookRow"> }, scope: CrossSeedScope) {
-  if (!repo.crossSeed.hasFiles(scope)) return false;
-  if (scope.media === "audio" || scope.media === "ebook") return !!repo.catalog.getBookRow(scope.targetId);
-  return repo.retention.get({ namespace: `${scope.media}-target`, id: String(scope.targetId) })?.desiredPresence !== "evicted";
+export function canReuse(repo: Pick<BooksRepo, "crossSeed"> & ReuseDemand, scope: CrossSeedScope) {
+  return repo.crossSeed.hasFiles(scope) && reusePolicy[scope.media].demandProblem(repo, scope.targetId) === null;
 }
 
 // Reuse receipts identify a work only. Neither a cached match nor a feed

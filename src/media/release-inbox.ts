@@ -28,7 +28,7 @@ function releaseDisplayText(text: string, maxLength: number) {
 export const inboxResultSchema = z.object({
   title: z.string().min(1),
   provider: z.string(),
-  mediaType: z.enum(["movie", "audio", "ebook", "tv"]),
+  mediaType: z.enum(libraryFormats),
   sizeBytes: z.number().nonnegative().nullable(),
   url: z
     .url()

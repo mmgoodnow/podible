@@ -1,4 +1,5 @@
 import { jobPolicy } from "../job-types";
+import { bookLockKey, reusePolicy, videoLockKey } from "../media/reuse-policy";
 import type { JobRow, MediaType } from "../app-types";
 import type { BooksRepo } from "../repo";
 
@@ -22,7 +23,7 @@ function unique(keys: Array<string | null | undefined>): string[] {
 
 function mediaLaneKey(bookId: number | null | undefined, mediaType: MediaType | null | undefined): string | null {
   if (!bookId || !mediaType) return null;
-  return `book:${bookId}:media:${mediaType}`;
+  return bookLockKey(mediaType, bookId);
 }
 
 function releaseLockKeys(repo: BooksRepo, releaseId: number | null | undefined): string[] {
@@ -53,23 +54,17 @@ export function jobLockKeys(repo: BooksRepo, job: JobRow, stepName?: string): st
   if (resource === "reuse") {
     const payload = parseJson<{ operationId?: string }>(job.payload_json);
     const scope = payload?.operationId ? repo.crossSeed.receipt(payload.operationId)?.command.scope : null;
-    // TV add/bind uses the per-infohash registration mutex. Its read-only
-    // reuse proof must not hold up episode import or Plex publication.
-    // Movies/books retain their primary lane until prepare/add/bind also uses
-    // that mutex; retirement admission alone does not serialize same-hash adds.
-    if (scope?.media === "tv") return [`reuse:tv:${scope.targetId}`];
-    return scope ? [scope.media === "audio" || scope.media === "ebook"
-      ? mediaLaneKey(scope.targetId, scope.media)! : `${scope.media}-target:${scope.targetId}`] : [GLOBAL_LOCK_KEY];
+    return scope ? [reusePolicy[scope.media].lockKey(scope.targetId)] : [GLOBAL_LOCK_KEY];
   }
   if (resource === "tv") {
     const payload = parseJson<{ acquisitionId?: number }>(job.payload_json);
     const acquisition = payload?.acquisitionId ? repo.tv.acquisition(payload.acquisitionId) : null;
-    return acquisition ? [`tv-target:${acquisition.target_id}`] : [];
+    return acquisition ? [videoLockKey(resource, acquisition.target_id)] : [];
   }
   if (resource === "movie") {
     const payload = parseJson<{ acquisitionId?: number }>(job.payload_json);
     const acquisition = payload?.acquisitionId ? repo.movies.acquisition(payload.acquisitionId) : null;
-    return acquisition ? [`movie-target:${acquisition.target_id}`] : [];
+    return acquisition ? [videoLockKey(resource, acquisition.target_id)] : [];
   }
   if (resource === "exclusive" || resource === "stewardship") {
     return [GLOBAL_LOCK_KEY];
@@ -93,7 +88,8 @@ export function jobLockKeys(repo: BooksRepo, job: JobRow, stepName?: string): st
     return unique([`manifestation:${manifestationId}`, mediaLaneKey(job.book_id, "audio")]);
   }
 
-  return [];
+  if (resource === "none") return [];
+  throw new Error(`Unhandled job resource: ${resource satisfies never}`);
 }
 
 export function lockSetsConflict(activeLocks: Set<string>, candidateKeys: string[]): boolean {

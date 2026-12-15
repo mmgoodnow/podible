@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { rootIds } from "./formats";
 
 import { MINIMUM_SEED_SECONDS } from "@podible/engine/retirement";
 export { MINIMUM_SEED_SECONDS };
@@ -28,7 +29,7 @@ export const stewardshipObservationSchema = z.object({
   repeatedUnregistered: z.boolean(), reason: z.string(),
 });
 export const stewardshipItemSchema = z.object({
-  key: z.string(), media: z.enum(["books", "movies", "tv"]), label: z.string(),
+  key: z.string(), media: z.enum(rootIds), label: z.string(),
   titles: z.array(z.object({ title: z.string(), href: z.string() })).max(3).default([]), titlesTruncated: z.boolean().default(false),
   technicalLabel: z.string().default(""),
   observation: stewardshipObservationSchema.nullable(), stale: z.boolean(),
