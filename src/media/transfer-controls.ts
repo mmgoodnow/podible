@@ -3,7 +3,7 @@ import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
 import type { CrossSeedRepo, OptimisticRegistration } from "./cross-seed-state";
 import { TorrentNotFoundError, type DownloadLocation, type TorrentClient, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
 import { withRegistrationLock } from "./torrent-use";
-import { seedObligation } from "@podible/engine/retirement";
+import { permitsRemoval, type RemovalProof } from "@podible/engine/retirement";
 import type { FileRecord, ItemServices, Registration, Transfer } from "./item-family";
 
 export function ownedRegistration(registration: Registration, expected: Transfer, seedOnly: boolean) {
@@ -24,7 +24,7 @@ export function sameFiles(files: FileRecord[], expected: FileRecord[]) {
  * committed intent allows absence to stand in for an acknowledgement. */
 export function retireRegistration(client: Pick<ItemServices,"observe"|"removeRecord">, input: {
   transfer: Transfer; operationId: string; pending: boolean; files(): FileRecord[]; seedOnly(): boolean;
-  assertActive(): void; claim(): boolean; finish(): void;
+  assertActive(): void; claim(authorize: (prior: RemovalProof | null) => RemovalProof | null): boolean; finish(): void;
 }) {
   const {transfer,operationId} = input;
   return withRegistrationLock({clientId:transfer.clientId,infoHash:transfer.nativeId}, async () => {
@@ -34,10 +34,25 @@ export function retireRegistration(client: Pick<ItemServices,"observe"|"removeRe
     if (!current) {
       if (!input.pending) return false;
     } else {
-      if (!ownedRegistration(current,transfer,input.seedOnly()).complete || !sameFiles(current.files,input.files()) ||
-          seedObligation(current.seedSeconds) !== "minimum-met" || !input.claim()) return false;
-      await client.removeRecord(transfer,operationId + ":" + transfer.id);
+      const evidence = (row: Registration): RemovalProof | null => {
+        if (!ownedRegistration(row,transfer,input.seedOnly()).complete || !sameFiles(row.files,input.files()) ||
+            row.seedSeconds === null || !row.trackerSetDigest) return null;
+        return { registration:row.registrationDigest, trackers:row.trackerSetDigest,
+          announcedAt:[...row.announcedAt], seedSeconds:row.seedSeconds };
+      };
+      const expected = evidence(current);
+      if (!permitsRemoval(expected,null,0,"minimum")) return false;
+      let dispatched = false;
+      await client.removeRecord(transfer,operationId + ":" + transfer.id,fresh => {
+        input.assertActive();
+        if (dispatched) throw new Error("Repeated record removal dispatch");
+        const proof = evidence(fresh);
+        if (!permitsRemoval(proof,expected,0,"minimum")) return false;
+        dispatched = input.claim(prior => permitsRemoval(proof,prior,0,"minimum") ? proof : null);
+        return dispatched;
+      });
       input.assertActive();
+      if (!dispatched) return false;
       if (await client.observe(transfer)) return false;
     }
     input.assertActive();

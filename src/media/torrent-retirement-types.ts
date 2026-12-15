@@ -31,6 +31,7 @@ export const retirementIntentSchema = z.object({
   createdAt: z.iso.datetime(), updatedAt: z.iso.datetime(),
   daemonSessionDigest: digest, daemonIdentityDigest: digest, daemonRecordId: z.number().int().positive().safe(),
   proofDigest: digest, consumerRevision: z.string(), configurationDigest: digest,
+  removalProof: z.strictObject({ registration:digest, trackers:digest, seedSeconds:count, announcedAt:z.array(count).min(1).max(64) }).optional(),
   fenceId: z.string().uuid(), fenceGeneration: count, reason: z.string(),
   jobId: z.number().int().positive().safe(), executionKey: z.string().min(1),
   testItem: testItemSchema.optional(),

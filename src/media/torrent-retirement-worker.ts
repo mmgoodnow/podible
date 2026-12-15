@@ -1,11 +1,10 @@
-import { seedObligation } from "@podible/engine/retirement";
 import { ownsMaintenance } from "../worker/maintenance-operation";
 import { assertWorkerActive } from "../worker/context";
 import { randomUUID } from "node:crypto";
 import type { JobRow } from "../app-types";
 import { durableStep, workerLog, type WorkerContext } from "../worker/context";
-import { observedSeedFloor, stewardshipBindingPage, verifyStewardshipDirectory } from "./torrent-stewardship";
-import { completeDaemonRecord, privateRetirementDaemon, type RetirementDaemon } from "./torrent-retirement-transmission";
+import { stewardshipBindingPage, verifyStewardshipDirectory } from "./torrent-stewardship";
+import { privateRetirementDaemon, type RetirementDaemon } from "./torrent-retirement-transmission";
 import { findBinding, TorrentRetirement, type TorrentRetirementAdapters } from "./torrent-retirement";
 import { createOrphanRetirementFence, idleTorrentUseRevision } from "./torrent-retirement-admission";
 import { MINIMUM_SEED_SECONDS } from "./torrent-stewardship-types";
@@ -99,8 +98,7 @@ export async function retireTestRequest(ctx: WorkerContext, job: JobRow, test: T
       return;
     }
     await verifyStewardshipDirectory(repo, binding);
-    const record = completeDaemonRecord(binding, await daemon.read(binding));
-    if (seedObligation(record.secondsSeeding, observedSeedFloor(repo, binding)) !== "minimum-met") return;
+    if (!service.canWithdraw(binding,await daemon.read(binding))) return;
   }
   repo.transaction(() => {
     assertWorkerActive(ctx);

@@ -5,6 +5,7 @@ import path from "node:path";
 import { MINIMUM_SEED_SECONDS as minimum } from "../../src/media/torrent-stewardship-types";
 import { processTorrentRetirements, retireTestRequest } from "../../src/media/torrent-retirement-worker";
 import { retirementFixture } from "../fixtures/torrent-retirement";
+import { daemonRemovalProof } from "../../src/media/torrent-retirement-transmission";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { fixtureTvEntry, fixtureTvCatalog } from "../fixtures/tv-catalog";
 import { refreshNativeTvRequests, requestTvSelection } from "../../src/tv/service";
@@ -27,14 +28,24 @@ test("TV metadata refresh preserves the marker; an explicit re-request adopts th
 test("test book waits for actual seeding and reconciles a lost acknowledgement without removing twice", async () => {
   const f = await retirementFixture({ testBook: true, frozenSeedSeconds: minimum - 1 });
   try {
+    const now = Date.now() + 50 * 86400_000;
+    f.setNow(now);
     const tick = () => processTorrentRetirements(f.ctx, f.job, { source: "books", offset: 0 },
-      { ...f.adapters, now: () => Date.now() + 50 * 86400_000 });
+      f.adapters);
     const book = f.repo.testRequests.pending()[0]!;
     await tick();
     expect(f.repo.catalog.getBookRow(book.itemId)).not.toBeNull();
     expect(f.removeCount()).toBe(0);
     f.record()!.secondsSeeding = minimum;
     f.record()!.error = 0;
+    await tick();
+    expect(f.repo.catalog.getBookRow(book.itemId)).not.toBeNull(); // Old tracker report.
+    const tracker = (f.record()!.trackerStats as Record<string,unknown>[])[0]!;
+    Object.assign(tracker,{lastAnnounceTime:Math.floor(now/1000),lastAnnounceSucceeded:true,lastAnnounceResult:"Success"});
+    f.record()!.secondsSeeding--;
+    await tick();
+    expect(f.repo.catalog.getBookRow(book.itemId)).not.toBeNull(); // Live tracker but still under the minimum.
+    f.record()!.secondsSeeding++;
     await tick();
     expect(f.repo.catalog.getBookRow(book.itemId)).toBeNull();
     expect(f.repo.testRequests.pending()[0]!.phase).toBe("withdrawn");
@@ -125,8 +136,10 @@ for (const kind of ["movie", "tv"] as const) {
       }
 
       f.daemon.read = async binding => ({ ...f.identities, clientId: binding.clientId, record: records.get(binding.hash) ?? null });
-      f.daemon.removeRecord = async (binding, snapshot, active, validate) => {
-        await validate!(snapshot); active(); records.delete(binding.hash);
+      f.daemon.removeRecord = async (binding, snapshot, obligation, beforeSend) => {
+        expect(obligation).toBe("minimum");
+        beforeSend(daemonRemovalProof(binding,snapshot,f.now())!);
+        records.delete(binding.hash);
       };
       const step = () => retireTestRequest(f.ctx, f.job, repo.testRequests.pending()[0]!, f.service, f.daemon);
       await step();

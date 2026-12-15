@@ -5,6 +5,7 @@ import { installLifecycle } from "@podible/lifecycle/schema";
 import { AttemptStore, DemandStore, LifecycleStore, VersionStore } from "@podible/lifecycle/store";
 
 const workId = "work";
+const authorize = () => ({registration:"a".repeat(64),trackers:"b".repeat(64),seedSeconds:30*86400,announcedAt:[100]});
 const item = (id: string) => ({ id,format: "unit",policyKey: id });
 const request = { id: "request",userId: 1,workId,family: "fixture",items: [item("a"),item("b")] };
 const registration = (id: string) => ({ id,clientId: "client",nativeId: "native:" + id });
@@ -46,16 +47,16 @@ test("claim is exclusive, survives restart and retires the registration without 
   using db = fixture();
   const store = new RetirementStore(db);
   expect(store.candidates(workId)).toEqual([registration("source")]);
-  expect(store.claim(workId,"alternative","op","1")).toBe(false);
-  expect(store.claim("other","source","op","1")).toBe(false);
+  expect(store.claim(workId,"alternative","op","1",authorize)).toBe(false);
+  expect(store.claim("other","source","op","1",authorize)).toBe(false);
   expect(() => store.finish(workId,"source","op","1")).toThrow(/claim/);
-  expect(store.claim(workId,"source","op","1")).toBe(true);
+  expect(store.claim(workId,"source","op","1",authorize)).toBe(true);
   using reopened = Database.deserialize(db.serialize());
   reopened.exec("PRAGMA foreign_keys=ON");
   const restart = new RetirementStore(reopened);
   expect(restart.candidates(workId)).toEqual([registration("source")]);
-  expect(restart.claim(workId,"source","other","2")).toBe(false);
-  expect(restart.claim(workId,"source","op","2")).toBe(true);
+  expect(restart.claim(workId,"source","other","2",authorize)).toBe(false);
+  expect(restart.claim(workId,"source","op","2",authorize)).toBe(true);
   expect(() => restart.finish(workId,"source","other","2")).toThrow(/claim/);
   expect(() => restart.finish("other","source","op","2")).toThrow(/claim/);
   for (const id of ["a","b"]) expect(() => assertNoRetirement(reopened,[id])).toThrow(/retirement/);
@@ -64,7 +65,7 @@ test("claim is exclusive, survives restart and retires the registration without 
   restart.finish(workId,"source","op","4");
   assertNoRetirement(reopened,["a","b"]);
   expect(restart.candidates(workId)).toEqual([]);
-  expect(restart.claim(workId,"source","op","5")).toBe(false);
+  expect(restart.claim(workId,"source","op","5",authorize)).toBe(false);
   const lifecycle = new LifecycleStore(reopened);
   for (const id of ["a","b"]) {
     expect(lifecycle.item(id).active).toBe("pack");
@@ -75,11 +76,25 @@ test("claim is exclusive, survives restart and retires the registration without 
   expect(reopened.query("SELECT id FROM lifecycle_files ORDER BY id").values()).toEqual([["a"],["b"]]);
 });
 
+test.each(["missing","different"])("cannot repeat a removal with %s evidence for another item in the pack", fault => {
+  using db = fixture();
+  const store = new RetirementStore(db);
+  expect(store.claim(workId,"source","op","1",authorize)).toBe(true);
+  const mutation = fault === "missing" ? "DELETE FROM lifecycle_events" :
+    "UPDATE lifecycle_events SET reference=json_set(reference,'$.seedSeconds',1)";
+  expect(db.run(mutation+" WHERE item_id='b' AND event='removal-proof'").changes).toBe(1);
+  expect(store.claim(workId,"source","op","2",authorize)).toBe(false);
+  expect(() => assertNoRetirement(db,["a","b"])).toThrow(/retirement/);
+  // Reconciling confirmed absence is still possible without another command.
+  store.finish(workId,"source","op","3");
+  assertNoRetirement(db,["a","b"]);
+});
+
 test("renewal cannot reactivate a retiring item omitted from the new coverage", () => {
   using db = fixture();
   const retirement = new RetirementStore(db);
   const demand = new DemandStore(db);
-  expect(retirement.claim(workId,"source","op","1")).toBe(true);
+  expect(retirement.claim(workId,"source","op","1",authorize)).toBe(true);
   const renewal = { ...request,source:"direct",items:[item("extra")] };
   expect(() => demand.request(renewal,"2","renew")).toThrow(/retirement/);
   expect(new LifecycleStore(db).item("a").claims).toBe(0);
@@ -92,8 +107,8 @@ test("pending recovers only the exact operation after restart, even when eligibi
   using db = fixture(true);
   const store = new RetirementStore(db);
   expect(store.pending(workId,"op")).toEqual([]);
-  expect(store.claim(workId,"source","op","1")).toBe(true);
-  expect(store.claim(workId,"seed","op:2","1")).toBe(true);
+  expect(store.claim(workId,"source","op","1",authorize)).toBe(true);
+  expect(store.claim(workId,"seed","op:2","1",authorize)).toBe(true);
   using reopened = Database.deserialize(db.serialize());
   reopened.exec("PRAGMA foreign_keys=ON");
   const restart = new RetirementStore(reopened);
@@ -114,7 +129,7 @@ test("cross-seeds have independent fences, including within one operation", () =
   using db = fixture(true);
   const store = new RetirementStore(db);
   expect(store.candidates(workId)).toEqual([registration("seed"),registration("source")]);
-  for (const id of ["source","seed"]) expect(store.claim(workId,id,"same","1")).toBe(true);
+  for (const id of ["source","seed"]) expect(store.claim(workId,id,"same","1",authorize)).toBe(true);
   expect(store.pending(workId,"same")).toEqual([registration("seed"),registration("source")]);
   store.finish(workId,"seed","same","2");
   expect(store.pending(workId,"same")).toEqual([registration("source")]);
@@ -134,10 +149,10 @@ test("recheck sibling policy demand, even if evicted, and fence all shared items
   lifecycle.request({ ...request,id: "later",items: [item("sibling")] });
   db.transaction(() => new VersionStore(db).share("pack","b","sibling"))();
   db.exec("INSERT INTO retention_resources VALUES('item','sibling','evicted','unknown',1,'now')");
-  expect(store.claim(workId,"source","op","1")).toBe(false);
+  expect(store.claim(workId,"source","op","1",authorize)).toBe(false);
   expect(store.candidates(workId)).toEqual([]);
   lifecycle.withdraw("later",1);
-  expect(store.claim(workId,"source","op","2")).toBe(true);
+  expect(store.claim(workId,"source","op","2",authorize)).toBe(true);
   expect(() => assertNoRetirement(db,["sibling"])).toThrow(/retirement/);
   store.finish(workId,"source","op","3");
   assertNoRetirement(db,["sibling"]);
@@ -155,7 +170,7 @@ test("a batch still holds the source and every sibling seed if its staged select
   db.exec("DELETE FROM lifecycle_publications WHERE status='staged'");
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   expect(store.candidates(workId)).toEqual([]);
-  expect(store.claim(workId,"source","op","4")).toBe(false);
+  expect(store.claim(workId,"source","op","4",authorize)).toBe(false);
 });
 
 test("other open attempts and staged selections block the pack until cleared", () => {
@@ -163,12 +178,12 @@ test("other open attempts and staged selections block the pack until cleared", (
   const store = new RetirementStore(db);
   const attempts = new AttemptStore(db);
   attempts.start({ id: "new",reason: "upgrade",createdAt: "1",itemIds: ["b"] });
-  expect(store.claim(workId,"source","op","2")).toBe(false);
+  expect(store.claim(workId,"source","op","2",authorize)).toBe(false);
   attempts.finish("new","3","cancelled");
   db.transaction(() => new VersionStore(db).stage("b","pack"))();
   expect(store.candidates(workId)).toEqual([]);
   db.exec("DELETE FROM lifecycle_publications WHERE status='staged'");
-  expect(store.claim(workId,"source","op","4")).toBe(true);
+  expect(store.claim(workId,"source","op","4",authorize)).toBe(true);
 });
 
 for (const [reason,sql] of Object.entries({
@@ -188,7 +203,7 @@ for (const [reason,sql] of Object.entries({
     expect(store.candidates(workId)).toHaveLength(2);
     db.exec(sql);
     expect(store.candidates(workId)).toEqual([]);
-    for (const id of ["source","seed"]) expect(store.claim(workId,id,"op","1")).toBe(false);
+    for (const id of ["source","seed"]) expect(store.claim(workId,id,"op","1",authorize)).toBe(false);
     assertNoRetirement(db,["a","b"]);
   });
 }
@@ -199,14 +214,14 @@ test("lease checks and per-item write failures leave no partial transition", () 
     expect(db.inTransaction).toBe(true);
     throw new Error("lost lease");
   });
-  expect(() => stale.claim(workId,"source","op","1")).toThrow("lost lease");
+  expect(() => stale.claim(workId,"source","op","1",authorize)).toThrow("lost lease");
   const store = new RetirementStore(db);
   db.exec(`CREATE TRIGGER interrupt BEFORE INSERT ON lifecycle_events
     WHEN NEW.item_id='b' BEGIN SELECT RAISE(ABORT,'interrupted'); END`);
-  expect(() => store.claim(workId,"source","op","1")).toThrow("interrupted");
+  expect(() => store.claim(workId,"source","op","1",authorize)).toThrow("interrupted");
   assertNoRetirement(db,["a","b"]);
   db.exec("DROP TRIGGER interrupt");
-  expect(store.claim(workId,"source","op","2")).toBe(true);
+  expect(store.claim(workId,"source","op","2",authorize)).toBe(true);
   expect(() => stale.finish(workId,"source","op","3")).toThrow("lost lease");
   expect(() => assertNoRetirement(db,["a"])).toThrow(/retirement/);
   store.finish(workId,"source","op","4");

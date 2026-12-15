@@ -179,6 +179,79 @@ test("a planned-only daemon restart safely aborts the claim; an uncertain dispat
   }
 });
 
+test("a retry cannot lose seed time earned since the last collection even for an unregistered orphan", async () => {
+  const s = await retirementFixture({frozenSeedSeconds:60});
+  try {
+    const input = { ...s.locator, operationId:randomUUID() };
+    for (const seconds of [90,120]) {
+      s.record()!.secondsSeeding = seconds;
+      s.rejectBeforeEffect();
+      expect(await s.service.execute(s.ctx,s.job,input)).toMatchObject({status:"pending"});
+    }
+    s.record()!.secondsSeeding = 110;
+    const restarted = new TorrentRetirement(s.repo,s.adapters);
+    expect(await restarted.execute(s.ctx,s.job,input)).toMatchObject({status:"pending"});
+    expect(s.removeCount()).toBe(2);
+    s.record()!.secondsSeeding = 120;
+    expect(await restarted.execute(s.ctx,s.job,input)).toMatchObject({status:"retired"});
+    expect(s.removeCount()).toBe(3);
+  } finally { await s.close(); }
+});
+
+test.each(["counter","announcements","tracker changed","mode changed"])("final Transmission read guards the durable dispatch: %s", async fault => {
+  const s = await retirementFixture({frozenSeedSeconds:60});
+  try {
+    const identity = { id:retirementFixtureClient.slice("transmission:".length), username:"fixture", password:"p".repeat(32) };
+    const session = "s".repeat(32);
+    const row = s.record()!;
+    const reports = row.trackerStats as {announce:string;lastAnnounceTime:number}[];
+    const collected = reports[0]!.lastAnnounceTime;
+    s.setNow(s.now()+600_000);
+    row.secondsSeeding = 90;
+    let reads = 0, removes = 0;
+    const fetcher: typeof fetch = Object.assign(async (_url:Parameters<typeof fetch>[0], init?:RequestInit) => {
+      if (new Headers(init?.headers).get("x-transmission-session-id") !== session)
+        return new Response(null,{status:409,headers:{"X-Transmission-Session-Id":session}});
+      const method = JSON.parse(String(init?.body)).method;
+      if (method === "session-get") return Response.json({result:"success",arguments:{"session-id":session}});
+      if (method === "torrent-get") {
+        if (++reads === 2) {
+          row.secondsSeeding = 120;
+          for (const tracker of reports) tracker.lastAnnounceTime = collected+180;
+          if (fault === "tracker changed") reports[0]!.announce += "/different";
+          if (fault === "mode changed") row.labels.push("Podible Seed Only");
+        }
+        return Response.json({result:"success",arguments:{torrents:[row]}});
+      }
+      if (method !== "torrent-remove") throw new Error("Unexpected method");
+      removes++;
+      return new Response(null,{status:503});
+    },{preconnect:fetch.preconnect});
+    const daemon = privateRetirementDaemon({readIdentity:()=>identity,fetcher,now:s.now});
+    const input = {...s.locator,operationId:randomUUID()};
+    const restart = () => new TorrentRetirement(s.repo,{daemon,now:s.now,readIdentityDigest:()=>retirementDigest(identity)});
+    const service = restart();
+    const result = await service.execute(s.ctx,s.job,input);
+    if (fault.endsWith("changed")) {
+      expect(result.status).toBe("aborted");
+      expect(removes).toBe(0);
+      expect(service.pending()).toEqual([]);
+      expect(() => assertTorrentDatabaseWritable(s.db,s.ref)).not.toThrow();
+      return;
+    }
+    expect(result.status).toBe("pending");
+    expect(removes).toBe(1);
+    expect(service.intent(input.operationId)?.removalProof).toMatchObject({
+      seedSeconds:120, announcedAt:[collected+180,collected+180],
+    });
+    if (fault === "counter") row.secondsSeeding = 110;
+    else reports[1]!.lastAnnounceTime -= 60;
+    expect(await restart().execute(s.ctx,s.job,input)).toMatchObject({status:"pending"});
+    expect(removes).toBe(1);
+    expect(() => assertTorrentDatabaseWritable(s.db,s.ref)).toThrow("retiring");
+  } finally { await s.close(); }
+});
+
 test("unknown pre-effect acknowledgement retains admission closure and safely retries only the same fenced record", async () => {
   const s = await retirementFixture();
   try {
@@ -359,8 +432,15 @@ test.each(["normal", "frozen-zero", "changed-session", "replacement-record", "li
     if (mode === "seed-regression") row!.secondsSeeding--;
     if (mode === "unknown-seed") delete (row as Record<string, unknown>).secondsSeeding;
     if (mode === "incomplete") row!.haveValid--;
-    if (mode === "normal" || mode === "frozen-zero") { await daemon.removeRecord(s.binding, snapshot, () => {}); expect(row).toBeNull(); expect(removes).toBe(1); }
-    else { await expect(daemon.removeRecord(s.binding, snapshot, () => {})).rejects.toThrow(); expect(row).not.toBeNull(); expect(removes).toBe(mode === "changed-session" ? 1 : 0); }
+    if (mode === "normal" || mode === "frozen-zero") {
+      await expect(daemon.removeRecord(s.binding,snapshot,"minimum",() => {})).rejects.toThrow();
+      expect(removes).toBe(0);
+      await daemon.removeRecord(s.binding,snapshot,"confirmed-unregistered-orphan",() => {});
+      expect(row).toBeNull(); expect(removes).toBe(1);
+    } else {
+      await expect(daemon.removeRecord(s.binding,snapshot,"confirmed-unregistered-orphan",() => {})).rejects.toThrow();
+      expect(row).not.toBeNull(); expect(removes).toBe(mode === "changed-session" ? 1 : 0);
+    }
     expect(methods.every(method => ["session-get", "torrent-get", "torrent-remove"].includes(method))).toBe(true);
   } finally { await s.close(); }
 });

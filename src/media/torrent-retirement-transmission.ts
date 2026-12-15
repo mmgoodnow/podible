@@ -2,7 +2,8 @@ import { z } from "zod";
 import { readTransmissionIdentity } from "./managed-transmission";
 import { TransmissionRpc } from "./transmission-client";
 import { boundedStewardshipFetch } from "./torrent-stewardship";
-import { allTrackerRetirementEvidence, retirementDigest } from "./torrent-retirement-evidence";
+import { allTrackerRetirementEvidence, knownTrackerSet, retirementDigest } from "./torrent-retirement-evidence";
+import { permitsRemoval, type RemovalObligation, type RemovalProof } from "@podible/engine/retirement";
 import type { RetirementBinding } from "./torrent-retirement-types";
 
 const count = z.number().int().nonnegative().safe();
@@ -18,11 +19,14 @@ export type RetirementDaemonSnapshot = {
   clientId: string; identityDigest: string; sessionDigest: string;
   record: z.infer<typeof rowSchema> | null;
 };
+/** Only raised before entering the transport that may send a remove. */
+export class RemovalNotSent extends Error {}
 export interface RetirementDaemon {
   readonly clientId: string;
   read(binding: RetirementBinding, includeFiles?: boolean): Promise<RetirementDaemonSnapshot>;
   /** Single, conditional, record-only command. No automatic session renegotiation/retry. */
-  removeRecord(binding: RetirementBinding, expected: RetirementDaemonSnapshot, assertActive: () => void,
+  removeRecord(binding: RetirementBinding, expected: RetirementDaemonSnapshot,
+    obligation: RemovalObligation, beforeSend: (proof: RemovalProof) => void,
     validatePackCandidate?: (snapshot: RetirementDaemonSnapshot) => void | Promise<void>): Promise<void>;
 }
 export function validateDaemonBinding(binding: RetirementBinding, snapshot: RetirementDaemonSnapshot) {
@@ -44,6 +48,15 @@ export function eligibleDaemonRecord(binding: RetirementBinding, snapshot: Retir
   const trackers = allTrackerRetirementEvidence(row.trackerStats, now);
   if (!trackers) throw new Error("Not every current tracker explicitly reports unregistration");
   return { row, trackers };
+}
+export function daemonRemovalProof(binding: RetirementBinding, snapshot: RetirementDaemonSnapshot, now: number): RemovalProof | null {
+  const row = completeDaemonRecord(binding,snapshot);
+  const trackers = knownTrackerSet(row.trackerStats,now);
+  if (!trackers) return null;
+  const registration = retirementDigest([binding.bindingDigest,snapshot.clientId,snapshot.identityDigest,
+    snapshot.sessionDigest,row.id,row.totalSize,row.labels.includes("Podible Seed Only")]);
+  return {registration,trackers:trackers.trackerSetDigest,announcedAt:trackers.trackers.map(t => t.announcedAt),
+    seedSeconds:row.secondsSeeding};
 }
 /** Existing credentials, fixed loopback URL, no file deletion capability. Never used without the required writer fence. */
 export function privateRetirementDaemon(options: {
@@ -79,29 +92,33 @@ export function privateRetirementDaemon(options: {
   }
   return {
     clientId, read,
-    async removeRecord(binding, expected, active, validatePackCandidate) {
-      active(); currentIdentity();
-      const fresh = await read(binding, !!validatePackCandidate);
-      const row = completeDaemonRecord(binding, fresh), originalRow = completeDaemonRecord(binding, expected);
-      if (fresh.identityDigest !== expected.identityDigest || fresh.sessionDigest !== expected.sessionDigest ||
-          row.id !== originalRow.id || row.secondsSeeding < originalRow.secondsSeeding)
-        throw new Error("Private daemon evidence changed before record-only removal");
-      if (validatePackCandidate) await validatePackCandidate(fresh);
-      else {
+    async removeRecord(binding, expected, obligation, beforeSend, validateCandidate) {
+      let token, id;
+      try {
+        const fresh = await read(binding, !!validateCandidate);
+        if (validateCandidate) await validateCandidate(fresh);
+        token = await session();
+        if (retirementDigest(token) !== expected.sessionDigest) throw new Error("Private daemon session changed");
         const now = (options.now ?? Date.now)();
-        const current = eligibleDaemonRecord(binding, fresh, now).trackers, original = eligibleDaemonRecord(binding, expected, now).trackers;
-        if (current.trackerSetDigest !== original.trackerSetDigest ||
-            current.trackers.some((tracker, index) => tracker.announcedAt < original.trackers[index]!.announcedAt))
-          throw new Error("Private daemon tracker evidence changed before record-only removal");
+        if (obligation === "confirmed-unregistered-orphan") {
+          eligibleDaemonRecord(binding,expected,now);
+          eligibleDaemonRecord(binding,fresh,now);
+        }
+        const prior = daemonRemovalProof(binding,expected,now);
+        const proof = daemonRemovalProof(binding,fresh,now);
+        if (!prior || !permitsRemoval(proof,prior,0,obligation))
+          throw new Error("Private daemon evidence changed before record-only removal");
+        id = fresh.record!.id;
+        currentIdentity();
+        beforeSend(proof);
+      } catch (cause) {
+        throw new RemovalNotSent("Record-only removal refused before dispatch", {cause});
       }
-      const token = await session();
-      if (retirementDigest(token) !== expected.sessionDigest) throw new Error("Private daemon session changed before record-only removal");
-      active(); currentIdentity();
       // A 409 is NOT retried. Numeric IDs are scoped to this pinned daemon session.
       const response = await fetcher(url, { method: "POST", redirect: "error", signal: AbortSignal.timeout(5000),
         headers: { "Content-Type": "application/json", "X-Transmission-Session-Id": token,
           Authorization: `Basic ${Buffer.from(`${identity.username}:${identity.password}`).toString("base64")}` },
-        body: JSON.stringify({ method: "torrent-remove", arguments: { ids: [row.id], "delete-local-data": false } }),
+        body: JSON.stringify({ method: "torrent-remove", arguments: { ids: [id], "delete-local-data": false } }),
       });
       if (!response.ok) { void response.body?.cancel().catch(() => {}); throw new Error("Record-only removal acknowledgement is unavailable"); }
       const result = z.object({ result: z.literal("success") }).safeParse(await response.json());

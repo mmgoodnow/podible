@@ -8,7 +8,7 @@ import { BooksRepo } from "../../src/repo";
 import { stewardshipBinding, type StewardshipConnection } from "../../src/media/torrent-stewardship";
 import { MINIMUM_SEED_SECONDS } from "../../src/media/torrent-stewardship-types";
 import { recordRetirementEvidence, retirementDigest } from "../../src/media/torrent-retirement-evidence";
-import type { RetirementDaemon, RetirementDaemonSnapshot } from "../../src/media/torrent-retirement-transmission";
+import { daemonRemovalProof, type RetirementDaemon, type RetirementDaemonSnapshot } from "../../src/media/torrent-retirement-transmission";
 import { TorrentRetirement } from "../../src/media/torrent-retirement";
 import type { WorkerContext } from "../../src/worker/context";
 
@@ -49,9 +49,10 @@ export async function retirementFixture(options: { frozenSeedSeconds?: number; t
   const identities = { identityDigest: retirementDigest("private fixture identity"), sessionDigest: retirementDigest("private fixture session") };
   const daemon: RetirementDaemon = { clientId: retirementFixtureClient,
     async read() { if (db.inTransaction) throw new Error("Network read under SQLite writer"); reads++; readHook?.(); return { clientId: retirementFixtureClient, ...identities, record: structuredClone(record) }; },
-    async removeRecord(_binding, _snapshot, assertActive) {
+    async removeRecord(binding, snapshot, _obligation, beforeSend) {
       if (db.inTransaction) throw new Error("Network removal under SQLite writer");
-      assertActive(); removes++;
+      beforeSend(daemonRemovalProof(binding,snapshot,now)!);
+      removes++;
       const intent = db.query("SELECT value_json FROM app_state WHERE key LIKE 'torrent-retirement:intent:%'").get() as { value_json: string };
       if (JSON.parse(intent.value_json).phase !== "dispatching") throw new Error("Intent was not durable before removal");
       if (rejectBeforeEffect) { rejectBeforeEffect = false; throw new Error("No acknowledgement before effect"); }
@@ -75,7 +76,7 @@ export async function retirementFixture(options: { frozenSeedSeconds?: number; t
     ref: { clientId: retirementFixtureClient, infoHash: retirementFixtureHash },
     readCount: () => reads, removeCount: () => removes, now: () => now, record: () => record,
     loseAck: () => { loseAck = true; }, rejectBeforeEffect: () => { rejectBeforeEffect = true; },
-    setRecord: (value: typeof record) => { record = value; }, identities,
+    setRecord: (value: typeof record) => { record = value; }, setNow: (value:number) => { now = value; }, identities,
     setReadHook: (value: typeof readHook) => { readHook = value; }, setActive: (value: boolean) => { active = value; },
     close: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }

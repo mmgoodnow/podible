@@ -54,6 +54,31 @@ runs all nine scenarios against both pre-cutover and fresh shared SQLite
 databases. The worker suspends itself at the file-read boundary outside the
 write transaction, not on an arbitrary timer tick during a database write.
 
+**Record-only retirement (local):** [One decision](../packages/engine/retirement.ts)
+checks client record identity, the tracker set, and nonregressing seed time
+before removal and on retry. The 30-day minimum applies to test requests,
+displaced episodes and ordinary withdrawals. Only an unused orphan with
+three independent confirmations from every tracker, including backups,
+can use the existing early exception. A mismatched pending registration
+stays fenced. Confirmed absence can settle an earlier dispatch without
+issuing another command. No path here authorizes deleting files.
+
+[Fresh and converted album tests](../test/integration/album-lifecycle.test.ts)
+reopen the database after a failed removal, change the record under the
+same hash, change trackers and regress seed time above the minimum.
+[Storage tests](../test/unit/lifecycle-retirement.test.ts) withhold proof
+from one pack member. [Pack](../test/integration/tv-pack-retirement.test.ts),
+[test-request](../test/integration/test-request-retirement.test.ts) and
+[orphan](../test/unit/torrent-retirement.test.ts) tests use simulated clients.
+Independent review reproduced three dispatch failures. The Transmission
+adapter now records its final read before sending: after 90 seconds at
+planning and 120 seconds at dispatch, a retry at 110 stays fenced. An older
+report from even one tracker also blocks replay. A refusal before the first
+send releases the claim, unlike a lost response. Regression tests run the
+real adapter against mocked RPC, including changed tracker and mode.
+Maintenance intents and item claims still have separate storage and
+admission mechanisms. No live retirement or conversion was exercised.
+
 **Ranked recovery (local):** The [engine](../packages/engine/acquisition.ts)
 stops after the first accepted edition, not after starting every alternative.
 [Ranking](../packages/engine/choices.ts) deduplicates offers and transfers.

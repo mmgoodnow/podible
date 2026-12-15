@@ -31,8 +31,8 @@ async function retire(jobs: ItemJobs, command: ItemCommand, services: ItemServic
       transfer,operationId:id,pending:pending.length > 0,assertActive:active,
       seedOnly:() => store.seedOnly(transfer.id),
       files:() => jobs.registrationFiles(transfer.id),
-      claim:() => pastRequestGrace(jobs.withdrawals(workId),Date.now()) &&
-        store.claim(workId,transfer.id,id,new Date().toISOString()),
+      claim:authorize => store.claim(workId,transfer.id,id,new Date().toISOString(),
+        prior => pastRequestGrace(jobs.withdrawals(workId),Date.now()) ? authorize(prior) : null),
       finish:() => store.finish(workId,transfer.id,id,new Date().toISOString()),
     });
     if (!removed) deferred = true;

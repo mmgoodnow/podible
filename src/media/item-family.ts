@@ -46,6 +46,11 @@ export function familyFor(families: readonly ItemFamily[] | undefined, key: stri
 export type Registration = {
   transfer: Transfer; owned: boolean; complete: boolean; seedOnly: boolean;
   files: FileRecord[]; seedSeconds: number | null;
+  // Stable only for this exact client session and record. No raw credentials.
+  registrationDigest: string;
+  // Null if current tracker health cannot be established.
+  trackerSetDigest: string | null;
+  announcedAt: number[];
 };
 
 /** Read-before-write reconciliation and a stable effect key are both required:
@@ -66,5 +71,7 @@ export type ItemServices = {
   // Omission means definitely absent; throw if acceptance is unknown.
   submitted(version: string, itemIds: readonly string[]): Promise<string[]>;
   verify(version: string, coverage: Coverage): Promise<string[]>;
-  removeRecord(transfer: Transfer, operationId: string): Promise<void>;
+  // Re-read the exact record, then call beforeSend synchronously at dispatch.
+  // A false result forbids removal. Never silently retry against a new instance.
+  removeRecord(transfer: Transfer, operationId: string, beforeSend: (fresh: Registration) => boolean): Promise<void>;
 };

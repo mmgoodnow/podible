@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 
 type Registration = { id: string; clientId: string; nativeId: string };
+type Proof = { registration: string; trackers: string; seedSeconds: number; announcedAt: number[] };
 
 const pendingIntent = `e.event='retiring' AND NOT EXISTS (
   SELECT 1 FROM lifecycle_events done WHERE done.item_id=e.item_id
@@ -126,21 +127,40 @@ export class RetirementStore {
       WHERE event='retiring' AND reference ->> '$.transferId'=? ORDER BY item_id`).all(transferId);
   }
 
-  private record(items: readonly { item_id: string }[], event: "retiring" | "retired", reference: string, at: string) {
+  private record(items: readonly { item_id: string }[], event: "retiring" | "retired" | "removal-proof", reference: string, at: string) {
     for (const { item_id } of items) this.db.run(
       "INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES(?,?,?,?)",[item_id,event,reference,at]);
   }
 
-  claim(workId: string, transferId: string, operationId: string, at: string): boolean {
+  claim(workId: string, transferId: string, operationId: string, at: string,
+    authorize: (prior: Proof | null) => Proof | null): boolean {
     return this.db.transaction(() => {
       this.beforeWrite();
       const items = this.coverage(workId,transferId);
       if (!items.length) return false;
       const reference = JSON.stringify({ workId,transferId,operationId });
       const prior = this.intents(transferId);
-      if (prior.length) return prior.length === items.length &&
-        prior.every((row,i) => row.reference === reference && row.item_id === items[i].item_id);
-      this.record(items,"retiring",reference,at);
+      if (prior.length && (prior.length !== items.length ||
+          prior.some((row,i) => row.reference !== reference || row.item_id !== items[i].item_id))) return false;
+      // Pin evidence to the same ordered coverage and operation. The original
+      // intent remains immutable even if a retry observes more seed time.
+      const proofs = this.db.query<{proof: string; count:number},[string,string]>(`
+        WITH latest AS (
+          SELECT (SELECT reference FROM lifecycle_events
+            WHERE item_id=i.value AND event='removal-proof' AND reference ->> '$.intent'=?
+            ORDER BY sequence DESC LIMIT 1) AS proof
+          FROM json_each(?) i
+        )
+        SELECT proof, count(*) AS count
+        FROM latest WHERE proof IS NOT NULL GROUP BY proof`).all(reference,JSON.stringify(items.map(i => i.item_id)));
+      if (prior.length ? proofs.length !== 1 || proofs[0]!.count !== items.length : proofs.length !== 0) return false;
+      const last: Proof | null = proofs[0] ? JSON.parse(proofs[0].proof) : null;
+      const proof = authorize(last);
+      if (!proof) return false;
+      if (!prior.length) this.record(items,"retiring",reference,at);
+      const next = JSON.stringify({intent:reference,registration:proof.registration,
+        trackers:proof.trackers,seedSeconds:proof.seedSeconds,announcedAt:proof.announcedAt});
+      if (proofs[0]?.proof !== next) this.record(items,"removal-proof",next,at);
       return true;
     }).immediate();
   }

@@ -155,7 +155,7 @@ test.each(["original","converted"])("at 30 actual seed days, retire only the exa
   } finally { await s.close(); }
 });
 
-test.each(["unknown source","partial source","cross-seeded file","stale claim","seed time"])("converted retirement blocks %s despite matching old receipts", async fault => {
+test.each(["unknown source","partial source","cross-seeded file","stale claim","seed time","tracker timeout","missing trackers"])("converted retirement blocks %s despite matching old receipts", async fault => {
   const s = await fixture(true);
   try {
     const displaced = s.old[0]!;
@@ -168,6 +168,8 @@ test.each(["unknown source","partial source","cross-seeded file","stale claim","
     if (fault === "stale claim") s.db.run("INSERT INTO lifecycle_origin_holds VALUES(?,?,?)",
       ["tv:" + s.pack.versionId,displaced.ref.clientId,displaced.ref.nativeId]);
     if (fault === "seed time") displaced.record.secondsSeeding--;
+    if (fault === "tracker timeout") (displaced.record.trackerStats as {lastAnnounceTimedOut:boolean}[])[0]!.lastAnnounceTimedOut = true;
+    if (fault === "missing trackers") displaced.record.trackerStats = [];
     expect(await s.execute()).toMatchObject({ status: "blocked" });
     expect(s.removes).toEqual([]);
     await s.unchanged();
@@ -211,7 +213,8 @@ test("post-intent Plex loss and final Transmission seed regression are both bloc
     const hash = s.old[0]!.ref.nativeId;
     let armed = false;
     s.beforeRead(id => { if (armed && id === hash) s.old[0]!.record.secondsSeeding--; });
-    expect(await s.execute({ afterCheckpoint: async stage => { if (stage === "dispatch-committed") armed = true; } })).toMatchObject({ status: "pending" });
+    expect(await s.execute({ afterCheckpoint: async stage => { if (stage === "dispatch-committed") armed = true; } })).toMatchObject({ status: "aborted" });
+    expect(new TorrentRetirement(s.repo).pending()).toEqual([]);
     expect(s.removes).toEqual([]);
     await s.unchanged();
   } finally { await s.close(); }

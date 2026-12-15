@@ -10,21 +10,30 @@ const trackersSchema = z.array(z.object({
   id: count, announce: z.string().min(1).max(4096), hasAnnounced: z.boolean(),
   lastAnnounceSucceeded: z.boolean(), lastAnnounceTimedOut: z.boolean(),
   lastAnnounceTime: count, lastAnnounceResult: z.string().max(4096),
+  isBackup: z.boolean().optional(),
 })).min(1).max(64);
 export function explicitlyUnregistered(message: string): boolean {
   return /^(?:unregistered torrent|torrent (?:is )?not registered|torrent not found|torrent does not exist)(?:[.!]|$)/i.test(message.trim());
 }
-/** Includes backup trackers: a primary-only stewardship streak cannot authorize retirement. */
-export function allTrackerRetirementEvidence(value: unknown, now: number) {
+function trackerSet(value: unknown, now: number, requireUnregistered: boolean) {
   const parsed = trackersSchema.safeParse(value);
-  if (!parsed.success || new Set(parsed.data.map((t) => t.id)).size !== parsed.data.length ||
+  if (!Number.isFinite(now) || !parsed.success || new Set(parsed.data.map((t) => t.id)).size !== parsed.data.length ||
       new Set(parsed.data.map((t) => t.announce)).size !== parsed.data.length) return null;
-  if (parsed.data.some((t) => !t.hasAnnounced || t.lastAnnounceSucceeded || t.lastAnnounceTimedOut ||
+  // Dormant backups are part of the identity. They cannot grant a waiver.
+  const required = requireUnregistered ? parsed.data : parsed.data.filter(t => !t.isBackup);
+  if (!required.length || required.some(t => !t.hasAnnounced || t.lastAnnounceTimedOut ||
       t.lastAnnounceTime <= 0 || t.lastAnnounceTime > now / 1000 || now / 1000 - t.lastAnnounceTime > 24 * 3600 ||
-      !explicitlyUnregistered(t.lastAnnounceResult))) return null;
+      (t.lastAnnounceSucceeded ? requireUnregistered : !explicitlyUnregistered(t.lastAnnounceResult)))) return null;
   const trackers = parsed.data.map((t) => ({ key: retirementDigest([t.id, t.announce]), announcedAt: t.lastAnnounceTime }))
     .sort((a, b) => a.key.localeCompare(b.key));
   return { trackers, trackerSetDigest: retirementDigest(trackers.map((t) => t.key)) };
+}
+/** Includes backup trackers: a primary-only stewardship streak cannot authorize retirement. */
+export function allTrackerRetirementEvidence(value: unknown, now: number) {
+  return trackerSet(value,now,true);
+}
+export function knownTrackerSet(value: unknown, now: number) {
+  return trackerSet(value,now,false);
 }
 export function readRetirementEvidence(repo: Pick<BooksRepo, "getJsonState">, bindingKey: string): RetirementEvidence | null {
   const parsed = retirementEvidenceSchema.safeParse(repo.getJsonState(prefix + bindingKey));
