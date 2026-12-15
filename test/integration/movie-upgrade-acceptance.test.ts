@@ -37,11 +37,16 @@ async function setup(engine: Engine, plexAttempts = 3, initialize: typeof runMig
   const root = await fs.realpath(
     await fs.mkdtemp(path.join(os.tmpdir(), "movie-upgrade-acceptance-")),
   );
-  const db = new Database(path.join(root, "app.sqlite"));
-  db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000");
+  const database = path.join(root, "app.sqlite");
+  function open() {
+    const connection = new Database(database);
+    connection.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000");
+    return connection;
+  }
+  let db = open();
   initialize(db);
   if (engine === "sqlite") finalizeJobJournalMigration(db);
-  const repo = new BooksRepo(db);
+  let repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
   Object.assign(settings.movies, {
     managedRoot: root,
@@ -220,8 +225,33 @@ async function setup(engine: Engine, plexAttempts = 3, initialize: typeof runMig
   };
   const count = (table: "movie_versions" | "managed_content_files") =>
     (db.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+  async function convertAndRestore() {
+    if (worker) throw new Error("Stop the worker before restoring the backup");
+    const backup = path.join(root, "before-conversion.sqlite");
+    db.query("VACUUM INTO ?").run(backup);
+    convertApplication(db);
+    expect(db.query("SELECT reason,status FROM lifecycle_acquisitions ORDER BY reason").values())
+      .toEqual([["initial","finished"],["upgrade","open"]]);
+    expect(db.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    // A restored snapshot must never inherit the converted database's WAL.
+    db.close();
+    const quarantine = path.join(root,"converted.sqlite");
+    await fs.rename(database,quarantine);
+    for (const suffix of ["-wal","-shm","-journal"]) {
+      if (await Bun.file(database + suffix).exists()) await fs.rename(database + suffix,quarantine + suffix);
+      expect(await Bun.file(database + suffix).exists()).toBe(false);
+    }
+    await fs.rename(backup,database);
+    db = open();
+    expect(db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_installation'").get()).toBeNull();
+    expect(db.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    repo = new BooksRepo(db);
+  }
   return {
-    root, db, repo, configure, start, crash, exchange, rpc, settled, paused, release,
+    root, get db() { return db; }, get repo() { return repo; }, convertAndRestore,
+    configure, start, crash, exchange, rpc, settled, paused, release,
     state, version, links, oldAvailable, retained, reconcile, count,
     close: async () => {
       try {
@@ -235,8 +265,10 @@ async function setup(engine: Engine, plexAttempts = 3, initialize: typeof runMig
 }
 
 // The pinned rollback worker understands only the original schema.
-const crossBuild = process.env.PODIBLE_PREVIOUS_WORKER || process.env.PODIBLE_ROLLBACK_WORKER;
-for (const mode of crossBuild ? ["original"] : ["original", "convert at crash", "converted"]) {
+const modes = process.env.PODIBLE_ROLLBACK_WORKER ? ["original", "restore at crash"]
+  : process.env.PODIBLE_PREVIOUS_WORKER ? ["original", "convert at crash"]
+  : ["original", "convert at crash", "converted", "restore at crash"];
+for (const mode of modes) {
   for (const boundary of ["daemon-accepted", "plex-check"]) {
     test(`SQLite RPC upgrade survives SIGKILL at ${boundary} without replay (${mode})`, async () => {
       const s = await setup("sqlite");
@@ -252,8 +284,10 @@ for (const mode of crossBuild ? ["original"] : ["original", "convert at crash", 
         await s.oldAvailable(request, old, true);
         const link = s.repo.getJobExecution(upgrade.job!.id)!;
         await s.crash();
+        if (mode === "restore at crash") await s.convertAndRestore();
         if (mode === "convert at crash") convertApplication(s.db);
-        if (mode !== "original") {
+        const converted = mode === "convert at crash" || mode === "converted";
+        if (converted) {
           expect(s.db.query("SELECT reason,status FROM lifecycle_acquisitions ORDER BY reason").values())
             .toEqual([["initial","finished"],["upgrade","open"]]);
         }
@@ -269,7 +303,7 @@ for (const mode of crossBuild ? ["original"] : ["original", "convert at crash", 
         expect(better.id).not.toBe(old.id);
         expect((await s.links()).map(link => link.canonical)).toEqual([better.file]);
         expect(s.count("movie_versions")).toBe(2);
-        if (mode !== "original") {
+        if (converted) {
           expect(s.db.query("SELECT reason,status FROM lifecycle_acquisitions ORDER BY reason").values())
             .toEqual([["initial","finished"],["upgrade","finished"]]);
           expect(s.db.query("PRAGMA foreign_key_check").all()).toEqual([]);

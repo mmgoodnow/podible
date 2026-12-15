@@ -19,8 +19,8 @@ for one layer, not for integration with the server.
 |---|---|---|
 | [Lifecycle storage](../packages/lifecycle/schema.ts) | Work, item, demand, release, attempt, transfer, file, version, publication and the links between them | [Converted application databases](../src/db/lifecycle/application.ts) now use all nine shared records. Family keys and read-only projections still support old readers. **Startup does not convert production.** |
 | Engine | Shared selection loop and lifecycle decisions. A request is not ownership, and an eviction is not a withdrawal. | All three families use the same [request](../packages/lifecycle/demand.ts) and [acquisition](../packages/lifecycle/attempts.ts) writers on converted databases. Selection, job sharing, cancellation policy and grace are not yet unified. |
-| [Operations](../packages/operations/admission.ts) | Fair admission, leases, cancellation, progress, checkpoints, retry and recovery | The actual worker uses fair admission. Still move job-independent lease/transition code here, bound stalled effects without ever overlapping live writers, and expose stall and queue age. |
-| Transfer and storage | One registration per client identity, provenance, physical safety, publication and retirement | [Shared inventory](../packages/lifecycle/inventory.ts) owns registration, attachment and file claims. [Source evidence](../src/db/lifecycle/file-proofs.ts) still depends on family receipts. Replace those joins with explicit version provenance. Route defective releases through the same recovery path. |
+| [Operations](../packages/operations/store.ts) | Fair admission, leases, cancellation, progress, checkpoints, retry and recovery | Shared transitions run through the app's typed SQLite adapter. Cooperative inactivity abort keeps the lease until the handler settles. Stall count, current stalls and runnable queue age are exported. |
+| Transfer and storage | One registration per client identity, provenance, physical safety, publication and retirement | [Shared inventory](../packages/lifecycle/inventory.ts) separates [version origins](../src/db/lifecycle/origins.ts) from other seed registrations. Family receipts remain inputs to [evidence capture](../src/db/lifecycle/file-proofs.ts); defective release handling still needs shared recovery. |
 | Discovery, policy and families | Catalog identity, release interpretation, coverage, quality, inspection and presentation | Adapters must expose typed capabilities. Derive routing from the static composition root. Keep provider clients independent of lifecycle decisions. |
 | Server and clients | Compose dependencies, authenticate, expose commands and read models | Consume the same decision history for activity, operator diagnostics and metrics. No family fallback for an unknown key. |
 
@@ -51,10 +51,26 @@ copy or permit deletion. [Cross-seed tests](../test/integration/cross-seed.test.
 cover both registration and rejection. Extra seeds block removal of their
 source, while deleting a book preserves its orphaned torrent ownership record.
 
-**Next merge gate:** remove family receipt reconstruction from ongoing
-transfer ownership decisions. Prove retirement uses the same explicit source
-links as repair and eviction, including additional seeds and partial packs.
-Run a synthetic fourth family through the server and
+On converted installations, each version can identify one producing
+transfer per contributing acquisition. A separate seed registration remains
+a consumer even if it is also a source. Unresolved references are holds, not
+permission to retire. [Retirement](../test/integration/tv-pack-retirement.test.ts)
+checks both the displaced episode and the replacement pack against stored
+origins, and still checks the current daemon, physical files, Plex and seed time.
+The [ownership regression suite](../test/unit/lifecycle-file-proofs.test.ts)
+covers the independent review findings: unbound movie receipts and pins,
+malformed identity or truncated evidence, retries of rejected alternatives,
+and imported history removal overlapping a completed reuse. A partial pack
+source map cannot justify retiring the old episodes.
+
+[Worker recovery](../test/unit/operation-recovery.test.ts) covers process
+death and lease expiry. The [dispatcher](../test/unit/operation-safety.test.ts)
+aborts after five minutes without progress. A heartbeat doesn't count as
+progress. I/O that ignores abort stays fenced until settlement instead of
+starting a second writer. The [metrics route](../test/integration/operation-metrics.test.ts)
+exposes this distinction without per-job labels.
+
+**Next merge gate:** drive a synthetic fourth family through the server and
 dispatcher, not a bespoke runner. Delete the temporary schema selector,
 legacy writers and projections before selecting the new schema as the only
 startup path. No dual writes or indefinite compatibility mode.
@@ -74,6 +90,14 @@ Both destinations are discarded. A failed conversion rolls
 back the schema and rows together; a valid conversion must reopen, pass SQLite
 integrity and foreign key checks, and match source counts. The source must be
 unchanged. [Mixed catalog and rollback tests](../test/integration/lifecycle-versions.test.ts).
+
+The [cross-build check](../scripts/check-worker-upgrade.ts) kills a local
+movie upgrade after client acceptance or during Plex verification. It tests
+both converting an interrupted previous worker's database and restoring a
+pre-conversion backup for that worker. Move the converted database **and its
+sidecars** aside before restoring. The original job must finish with no new
+search, duplicate download or file loss. This uses synthetic services and a
+pinned historical worker, not a copy of the current deployment.
 
 Do not equate a passing count check with cutover readiness. Review open
 attempts lacking exact coverage, transfers with no file proof, alternative
