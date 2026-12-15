@@ -1,0 +1,25 @@
+import { Database } from "bun:sqlite";
+import { parentPort } from "node:worker_threads";
+import { runMigrations } from "../../src/db";
+import { BooksRepo } from "../../src/repo";
+import { currentEffects, effectPhase } from "../../src/runtime/execution-effects";
+import { createOperationRuntime } from "../../src/worker/operation-runtime";
+
+const port = parentPort!;
+using db = new Database(":memory:");
+runMigrations(db);
+const repo = new BooksRepo(db);
+repo.ensureSettings();
+repo.createJob({ type: "metadata_hydration", payload: { secret: "private-payload" } });
+const runtime = createOperationRuntime({ repo, getSettings: () => repo.getSettings(), onLog() {} }, undefined, undefined, {
+  stallMs: 30,
+  async processJob() {
+    effectPhase("private-phase");
+    currentEffects()!.signal.addEventListener("abort", () => port.postMessage("aborted"), { once: true });
+    await new Promise<void>(resolve => port.once("message", () => resolve()));
+    return "done";
+  },
+});
+await runtime.reconcile();
+await runtime.stop();
+port.close();

@@ -1,6 +1,6 @@
 import { operationFailure } from "../job-outcome";
 import { isJobStage } from "../job-types";
-import { withExecutionEffects } from "../runtime/execution-effects";
+import { currentEffects, defaultStallMs, StepDeadlineError, withExecutionEffects } from "../runtime/execution-effects";
 import type { BooksRepo } from "../repo";
 import type { JobRow } from "../app-types";
 import { jobOperationInput, operationId } from "../db/operation-jobs";
@@ -10,21 +10,29 @@ import { LostLease } from "../runtime/lease";
 type Handler = (scoped: BooksRepo, job: JobRow, active: () => void) =>
   Promise<Transition | "parked" | (() => Transition)>;
 
-export async function runJobOperation(repo: BooksRepo, claim: Claim, reason: string | ((error: unknown) => string), run: Handler,
+// Dispatch-only policy travels with this claim through the machine adapters.
+export type JobClaim = Claim & {
+  stallMs?: number;
+  preflight?: () => Promise<Transition | undefined>;
+};
+
+export async function runJobOperation(repo: BooksRepo, claim: JobClaim, reason: string | ((error: unknown) => string), run: Handler,
   onFailed?: (job: JobRow, code: string) => Promise<void>) {
   const { jobId, generation } = jobOperationInput.parse(JSON.parse(claim.input_json));
   const ops = repo.operations;
   if (claim.id !== operationId(claim.kind, jobId, generation)) throw new Error("Invalid operation job link");
   const controller = new AbortController();
   const lost = new LostLease("Operation lost exclusive ownership");
-  function active() {
+  // Renewal and the final retry must not count as progress or depend on the
+  // handler's signal: an aborted writer can still be performing external I/O.
+  function assertOwned() {
     const current = ops.get(claim.id);
     const link = repo.getJobExecution(jobId);
     if (controller.signal.aborted || !current || current.lease !== claim.lease || current.due_ms <= Date.now() ||
         repo.jobExecutionGeneration(jobId) !== generation || link?.run_id !== claim.id || link.owner_token !== null)
       throw lost;
   }
-  active();
+  assertOwned();
   const job = repo.getJob(jobId);
   if (!job || job.type !== claim.kind || !["queued", "running"].includes(job.status))
     throw new Error("Job is not runnable");
@@ -33,7 +41,7 @@ export async function runJobOperation(repo: BooksRepo, claim: Claim, reason: str
   let renewAt = claim.updated_ms + renewMs;
   const timer = setInterval(() => {
     try {
-      active();
+      assertOwned();
       if (Date.now() < renewAt) return;
       if (!ops.renew(claim, leaseMs)) throw lost;
       renewAt = Date.now() + renewMs;
@@ -44,19 +52,41 @@ export async function runJobOperation(repo: BooksRepo, claim: Claim, reason: str
   }, Math.min(2000, renewMs));
   try {
     if (!isJobStage(claim.kind, claim.stage)) throw new Error("Invalid operation stage");
-    // Signal cooperative I/O, but keep the dispatcher's resource locks until it exits.
-    const next = await withExecutionEffects({ jobId, runId: claim.id, stepName: claim.stage, signal: controller.signal },
-      () => run(repo.forExecution(active), job, active));
+    let committing = false;
+    const next = await withExecutionEffects({
+      jobId, runId: claim.id, stepName: claim.stage, signal: controller.signal, timeoutMs: claim.stallMs ?? defaultStallMs,
+    }, async () => {
+      const effects = currentEffects()!;
+      function guard() {
+        assertOwned();
+        // Scoped reads are not progress. The synchronous handoff can reuse
+        // the scoped repo after the effect exits, still under the lease fence.
+        if (!committing) effects.check();
+      }
+      function active() {
+        assertOwned();
+        if (!committing) effects.progress();
+      }
+      if (claim.preflight) {
+        const deferred = await claim.preflight();
+        active();
+        if (deferred) return deferred;
+      }
+      return run(repo.forExecution(guard), job, active);
+    });
     if (next !== "parked") ops.advance(claim, () => {
-      active();
-      return typeof next === "function" ? next() : next;
+      assertOwned();
+      if (typeof next !== "function") return next;
+      committing = true;
+      try { return next(); } finally { committing = false; }
     });
   } catch (error) {
     if (controller.signal.aborted) throw lost;
     if (error instanceof LostLease) throw error;
-    const code = typeof reason === "string" ? operationFailure(error, reason) : reason(error);
+    const code = error instanceof StepDeadlineError ? "operation-stalled"
+      : typeof reason === "string" ? operationFailure(error, reason) : reason(error);
     const status = ops.advance(claim, () => {
-      active();
+      assertOwned();
       return { to: "retry", at: Date.now() + Math.min(300_000, 5000 * 2 ** claim.failures),
         reason: code, limit: job.max_attempts };
     });

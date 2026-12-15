@@ -1,5 +1,6 @@
 import { publicationSignals } from "../runtime/plex-completion";
 import { executionDiagnostics } from "../runtime/execution-effects";
+import { reportStalledOperations } from "../runtime/operation-metrics";
 import { watchTorrentCompletions } from "../runtime/completion-signals";
 import { workerLog, type WorkerContext } from "./context";
 import { operationDispatcher } from "./operation-dispatcher";
@@ -8,7 +9,7 @@ import { observeRetentionDisk } from "../media/retention-filesystem";
 // runWorker owns periodic enqueue, notification delivery and transfer samples.
 // This runtime owns only application jobs. It never opens a replay journal.
 export function createOperationRuntime(ctx: WorkerContext, directory?: string, plexEventFetcher?: typeof fetch,
-  options: Pick<NonNullable<Parameters<typeof operationDispatcher>[1]>, "leaseMs" | "processJob" | "chapterDeps" | "backfill"> = {}) {
+  options: Pick<NonNullable<Parameters<typeof operationDispatcher>[1]>, "leaseMs" | "stallMs" | "processJob" | "chapterDeps" | "backfill"> = {}) {
   const plex = publicationSignals(() => {
     const { plexUrl, plexToken } = ctx.getSettings().movies;
     return { url: plexUrl, token: plexToken };
@@ -22,7 +23,9 @@ export function createOperationRuntime(ctx: WorkerContext, directory?: string, p
   }, () => workerLog(ctx, "[operations] Completion inbox unavailable; reopening")) : undefined;
   return {
     diagnostics() {
-      return { effects: executionDiagnostics(), reservations: inFlight.size };
+      const effects = executionDiagnostics();
+      reportStalledOperations(effects);
+      return { effects, reservations: inFlight.size };
     },
     async reconcile() {
       if (stopping || ctx.shouldStop?.() || inFlight.size >= 8) return;

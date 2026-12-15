@@ -1,4 +1,5 @@
 import { withAgentUsageAccounting } from "../agent-usage";
+import { effectCheckpoint, validateStallMs } from "../runtime/execution-effects";
 import { underPressure } from "@podible/engine/retention";
 import { acquisitionRoot } from "../media/formats";
 import type { observeRetentionDisk } from "../media/retention-filesystem";
@@ -6,11 +7,10 @@ import { ReuseStepFailure } from "../media/reuse-failure";
 import { maintenanceReceipts } from "./maintenance-operation";
 import { jobLockKeys } from "./locks";
 import { JOB_TYPES, isMachineJob, jobPolicy, type JobName, type MachineJob } from "../job-types";
-import type { Claim } from "../db/operations";
 import type { WorkerContext } from "./context";
 import { jobOperationInput } from "../db/operation-jobs";
 import { createAdmission, resources } from "./operation-admission";
-import { runJobOperation } from "./job-operation";
+import { runJobOperation, type JobClaim } from "./job-operation";
 import { mediaOperations } from "./media-adapters";
 import { handlers as workload } from "./dispatcher";
 import { feedDecisions } from "./feed-matching";
@@ -36,16 +36,18 @@ export type SyncReceipts = {
 type Options = {
   observeDisk?: typeof observeRetentionDisk;
   leaseMs?: number;
+  stallMs?: number;
   processJob?: typeof import("./dispatcher").processJob;
   backfill?: Parameters<typeof advanceBackfill>[2];
   chapterDeps?: Parameters<typeof advanceChapters>[2];
   afterBatch?: Parameters<typeof mediaOperations>[1];
 };
-type Handler = (claim: Claim) => Promise<void>;
+type Handler = (claim: JobClaim) => Promise<void>;
 
 // Each call runs at most one lease; SQLite controls concurrency.
 export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
   if (ctx.execution) throw new Error("Cannot combine application and journal execution");
+  if (options.stallMs !== undefined) validateStallMs(options.stallMs);
   const locks = ctx.activeLocks ??= new Set();
   const nextJob = createAdmission(ctx.repo, locks, options.leaseMs);
   function run(kind: JobName): Handler {
@@ -53,20 +55,24 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
       if (claim.stage !== jobPolicy[kind].stage || claim.kind !== kind)
         throw new Error("Invalid operation stage");
       const state = cooldown.parse(claim.state_json ? JSON.parse(claim.state_json) : { v: 1, retries: 0, decisions: {} });
+      function save() {
+        repo.operations.checkpoint(claim, state);
+        effectCheckpoint();
+      }
       const decisions = feedDecisions(state.decisions, next => {
         state.decisions = next;
-        repo.operations.checkpoint(claim, state);
+        save();
       });
       const syncReceipts: SyncReceipts = {
         feed: key => state.feeds[key],
         recordFeed(key, value) {
           state.feeds[key] = value;
-          repo.operations.checkpoint(claim, state);
+          save();
         },
         research: key => state.research[key],
         recordResearch(key, value) {
           state.research[key] = value;
-          repo.operations.checkpoint(claim, state);
+          save();
         },
       };
       let delay = 0;
@@ -116,7 +122,7 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
     const admitted = nextJob();
     if (!admitted) return false;
     const { kind, claim } = admitted;
-    const handle = routes.get(kind)!;
+    const handle: Handler = routes.get(kind)!;
     const { jobId } = jobOperationInput.parse(JSON.parse(claim.input_json));
     const keys = resources(ctx.repo, ctx.repo.getJob(jobId)!);
     // Even a cancelled lease cannot release local resources until its I/O exits.
@@ -135,19 +141,22 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
       // Only defer an unstarted search. Never strand a transfer, import,
       // partial selection or an add awaiting acknowledgement.
       const storageRoot = acquisitionRoot(kind);
-      if (storageRoot && options.observeDisk && claim.stage === jobPolicy[kind].stage && !claim.failures && claim.state_json === null) {
+      const observeDisk = options.observeDisk;
+      let preflight: JobClaim["preflight"];
+      if (storageRoot && observeDisk && claim.stage === jobPolicy[kind].stage && !claim.failures && claim.state_json === null) {
         const settings = ctx.getSettings();
         const root = storageRoot(settings);
         if (root && settings.retention.minimumFreeBytes > 0) {
-          const disk = await options.observeDisk(root);
-          if (disk.state === "known" && underPressure(disk.availableBytes, settings.retention.minimumFreeBytes)) {
-            ctx.repo.operations.advance(claim, () => ({ to: "waiting", stage: claim.stage, deadline: Date.now() + 60_000 }));
-            return true;
-          }
+          // The disk probe itself may block. Start renewal before awaiting it.
+          preflight = async () => {
+            const disk = await observeDisk(root);
+            if (disk.state === "known" && underPressure(disk.availableBytes, settings.retention.minimumFreeBytes))
+              return { to: "waiting", stage: claim.stage, deadline: Date.now() + 60_000 };
+          };
         }
       }
       // A model response is billable even if the job loses its lease mid-call.
-      await withAgentUsageAccounting(ctx.repo, () => handle(claim));
+      await withAgentUsageAccounting(ctx.repo, () => handle({ ...claim, stallMs: options.stallMs, preflight }));
     } finally {
       for (const key of keys) locks.delete(key);
       ctx.onAcquisitionChange?.();
