@@ -1,5 +1,6 @@
 import { claimManagedFile } from "../media/file-inventory";
 import { tvClaimColumns, wantedTvEpisodes } from "../media/tv-demand";
+import { requestLifetime } from "../media/request-lifecycle";
 import type { RequestClaim } from "@podible/engine/demand";
 import type { Database } from "bun:sqlite";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
@@ -478,9 +479,11 @@ export class TvRepo {
         ON CONFLICT(entry_id,policy_key) DO UPDATE SET policy_key=excluded.policy_key RETURNING *`)
         .get(entryId, createHash("sha256").update(policyJson).digest("hex"), policyJson, now) as TvTarget;
       const requestKey = origin ? json(["seerr", origin.instance, origin.externalRequestId]) : nativeRequestKey ?? "direct";
+      const previous = this.db.query<TvRequest, [number, number, string]>(
+        "SELECT * FROM tv_requests WHERE user_id=? AND target_id=? AND request_key=?").get(userId, target.id, requestKey);
       const request = this.db.query(`INSERT INTO tv_requests(user_id,target_id,request_key,created_at) VALUES(?,?,?,?)
-        ON CONFLICT(user_id,target_id,request_key) DO UPDATE SET withdrawn_at=NULL RETURNING *`)
-        .get(userId, target.id, requestKey, now) as TvRequest;
+        ON CONFLICT(user_id,target_id,request_key) DO UPDATE SET withdrawn_at=NULL,created_at=excluded.created_at RETURNING *`)
+        .get(userId, target.id, requestKey, requestLifetime(previous, "request")!.createdAt) as TvRequest;
       for (const episodeId of selected)
         this.db.query("INSERT OR IGNORE INTO tv_request_episodes(request_id,entry_id,episode_id) VALUES(?,?,?)").run(request.id, entryId, episodeId);
       if (origin)
@@ -581,7 +584,11 @@ export class TvRepo {
   }
 
   withdrawRequest(id: number): void {
-    this.transaction(() => this.db.query("UPDATE tv_requests SET withdrawn_at=COALESCE(withdrawn_at,?) WHERE id=?").run(new Date().toISOString(), id));
+    this.transaction(() => {
+      const next = requestLifetime(this.requestById(id), "withdraw");
+      if (next) this.db.query("UPDATE tv_requests SET withdrawn_at=? WHERE id=? AND withdrawn_at IS NULL")
+        .run(next.withdrawnAt, id);
+    });
   }
 
   requestedEpisodeIds(requestId: number): number[] {

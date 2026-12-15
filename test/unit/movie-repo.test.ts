@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { runMigrations, finalizeJobJournalMigration } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
+import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 
 const movie = {
@@ -69,6 +71,41 @@ test("movie requests share compatible targets, retain user ownership and enqueue
   } finally {
     db.close();
   }
+});
+test("last withdrawal closes unfinished work atomically; renewal starts a new grace period and attempt", () => {
+  const { db, repo, users } = setup();
+  try {
+    const request = () => repo.movies.request(users[0]!.id, movie, policy);
+    const { requestId, targetId } = request();
+    const withdraw = () => withdrawMediaRequest(repo, "movies", requestId);
+    const old = "2020-01-01T00:00:00.000Z";
+    db.query("UPDATE movie_requests SET created_at=?").run(old);
+    db.query("UPDATE retention_events SET created_at=?").run(old);
+    request();
+    expect(repo.retention.lastRequestAt(targetId)).toBe(old);
+    const first = queueMovieAcquisition(repo, targetId, "initial").acquisition;
+    db.exec("CREATE TRIGGER fail_reconcile BEFORE INSERT ON jobs WHEN NEW.type='movie_reconcile' BEGIN SELECT RAISE(ABORT,'no outbox'); END");
+    expect(withdraw).toThrow("no outbox");
+    expect(repo.movies.requestById(requestId)?.withdrawn_at).toBeNull();
+    expect(repo.movies.acquisition(first.id)?.finished_at).toBeNull();
+    expect(repo.getJob(first.job_id!)?.status).toBe("queued");
+    db.exec("DROP TRIGGER fail_reconcile");
+    withdraw();
+    const withdrawn = repo.movies.requestById(requestId)!;
+    expect(withdrawn.withdrawn_at).not.toBeNull();
+    expect(repo.getJob(first.job_id!)?.status).toBe("cancelled");
+    expect(repo.movies.acquisition(first.id)?.finished_at).not.toBeNull();
+    withdraw();
+    expect(repo.movies.requestById(requestId)).toEqual(withdrawn);
+    expect(repo.listJobsByType("movie_reconcile")).toHaveLength(1);
+    const before = Date.now();
+    expect(request().requestId).toBe(requestId);
+    expect(Date.parse(repo.retention.lastRequestAt(targetId)!)).toBeGreaterThanOrEqual(before);
+    const next = queueMovieAcquisition(repo, targetId, "initial").acquisition;
+    expect(next.id).not.toBe(first.id);
+    withdraw();
+    expect(repo.listJobsByType("movie_reconcile")).toHaveLength(2);
+  } finally { db.close(); }
 });
 test("movie writes respect execution fencing, version identity and publication revisions", () => {
   const { db, repo, users } = setup();

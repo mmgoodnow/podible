@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import { ensurePresentIntent } from "../media/retention-service";
+import { withdrawMediaRequest } from "../media/request-lifecycle";
 import { queueTvSeasons } from "./acquisition";
 import { canonicalTvSeasons, configuredTvCatalog, tvSpecialEpisodeKeySchema, verifiedTvSpecials, TvCatalogError, type TvCatalog } from "./catalog";
 import { nativeTvRequestKey } from "./repo";
@@ -129,20 +130,5 @@ export async function refreshNativeTvRequests(repo: BooksRepo, catalog: TvCatalo
 }
 
 export function withdrawTvRequest(repo: BooksRepo, requestId: number) {
-  return repo.transaction(() => {
-    const request = repo.tv.requestById(requestId);
-    if (!request) throw new Error("Unknown TV request");
-    if (request.withdrawn_at) return;
-    repo.tv.withdrawRequest(requestId);
-    for (const acquisition of repo.tv.acquisitions(request.target_id)) {
-      if (acquisition.request_id !== requestId || !acquisition.job_id || acquisition.finished_at) continue;
-      const job = repo.getJob(acquisition.job_id);
-      if (job && ["queued", "running"].includes(job.status))
-        repo.markJobCancelled(acquisition.job_id, "TV request withdrawn");
-      repo.tv.finishAcquisition(acquisition.id);
-    }
-    const key = { namespace: "tv-target", id: String(request.target_id) };
-    const retention = repo.retention.get(key);
-    if (retention) repo.retention.withdraw(key, { expectedRevision: retention.revision, reason: "User withdrew a TV request; other demand and media are unchanged" });
-  });
+  return withdrawMediaRequest(repo, "tv", requestId);
 }

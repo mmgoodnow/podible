@@ -76,7 +76,8 @@ export async function runTvRetentionCleanup(ctx: WorkerContext, job: JobRow, ada
   const proofs = new Map<string, string>();
   const superseded = () => {
     const intent = ctx.repo.retention.get(tvEvictionKey(plan));
-    return intent?.desiredPresence === "present" && intent.revision > plan.intentRevision;
+    return (intent?.desiredPresence === "present" && intent.revision > plan.intentRevision) ||
+      (!eviction.finishedAt && repository.demandChanged(plan));
   };
   const restoreViews = () => {
     const target = ctx.repo.tv.target(plan.scope.targetId);
@@ -90,7 +91,9 @@ export async function runTvRetentionCleanup(ctx: WorkerContext, job: JobRow, ada
   const before = await retentionDisk(ctx, `tv-retention:${plan.id}:disk-before`, async () => { verifyMount(); return observeRetentionDisk(root); });
   for (const file of plan.files) {
     const proof = await retentionProof(ctx, `tv-retention:${plan.id}:proof:${file.id}`, async () => {
-      verifyMount(); if (!superseded()) repository.assert(plan.id);
+      verifyMount();
+      try { repository.assert(plan.id); }
+      catch (error) { if (!superseded()) throw error; }
       const source = await inspectRetentionFile(contentRoot, file);
       if (!source || !matchesRetentionFile(source.stat, file)) throw new Error("TV object changed before durable proof");
       const sha256 = await tvRetentionDigest(source.path, budget()), after = await inspectRetentionFile(contentRoot, file);

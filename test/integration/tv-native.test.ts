@@ -460,6 +460,7 @@ test("own request RPC hides other users' scope and diagnostics; withdrawal prese
     expect((await rpc("withdraw", { requestId: second.requestId })).error.code).toBe(-32003);
     expect((await rpc("withdraw", { requestId: second.requestId }, "admin")).error.code).toBe(-32003);
     expect((await rpc("myRequest", { requestId: 99999 })).error.code).toBe(-32003);
+    s.db.query("UPDATE tv_requests SET created_at='2020-01-01T00:00:00.000Z' WHERE id=?").run(first.requestId);
     expect((await rpc("withdraw", { requestId: first.requestId })).result.request.withdrawn).toBe(true);
     expect(s.repo.getJobStatus(first.acquisitions[0].jobId) === "cancelled").toBe(true);
     expect(s.db.query("SELECT * FROM job_executions JOIN operations ON operations.id=run_id WHERE status='cancelled' AND job_id=?").all(first.acquisitions[0].jobId)).toHaveLength(1);
@@ -469,7 +470,9 @@ test("own request RPC hides other users' scope and diagnostics; withdrawal prese
     expect(s.repo.retention.get({ namespace: "tv-target", id: String(first.targetId) })?.desiredPresence).toBe("present");
     const commands = s.count("job_executions");
     await rpc("withdraw", { requestId: first.requestId }); expect(s.count("job_executions")).toBe(commands);
+    const before = Date.now();
     const restored = (await s.call("request", { tmdbId: 70, seasonNumbers: [1] }) as any).request;
+    expect(Date.parse(s.repo.tv.requestById(first.requestId)!.created_at)).toBeGreaterThanOrEqual(before);
     expect(restored.requestId).toBe(first.requestId); expect(restored.withdrawn).toBe(false);
     expect(restored.acquisitions[0].jobId).not.toBe(first.acquisitions[0].jobId);
   } finally { await s.close(); }

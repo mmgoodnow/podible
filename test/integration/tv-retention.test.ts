@@ -11,8 +11,9 @@ import { BooksRepo } from "../../src/repo";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { reconcileTvView, tvRoots, tvViewEntries } from "../../src/tv/publication";
+import { withdrawTvRequest } from "../../src/tv/service";
 import { TvRetentionService, type TvRetentionAdapters } from "../../src/media/tv-retention";
-import { tvRetentionAuditSchema } from "../../src/media/tv-retention-types";
+import { tvRetentionAuditSchema, tvSeasonKey } from "../../src/media/tv-retention-types";
 import { createTvRetentionPlexReader } from "../../src/media/tv-retention-plex";
 import { testWorker } from "../fixtures/native-worker";
 import { createTvRetentionRouter } from "../../src/rpc/tv-retention-router";
@@ -310,6 +311,43 @@ for (const checkpoint of ["file-staged", "file-unlinked"] as const) {
     expect(f.repo.retention.get(f.key)!.desiredPresence).toBe("present");
     expect(f.repo.tv.missingEpisodes(f.request.requestId)).toHaveLength(checkpoint === "file-unlinked" ? 1 : 0);
     for (const file of f.files) expect(await fs.readFile(file.seed)).toEqual(file.bytes);
+  }, integrationTimeoutMs);
+}
+
+test("withdrawing one of two claims restores the other viewer's season without renewing grace", async () => {
+  await using f = await fixture();
+  const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: "second", username: "second", isAdmin: false });
+  const other = f.repo.tv.request(user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.slice(0, 3).map(ep => ep.key));
+  f.db.query("UPDATE tv_requests SET created_at=? WHERE id=?").run(f.repo.tv.requestById(f.request.requestId)!.created_at, other.requestId);
+  const queued = await f.queue();
+  withdrawTvRequest(f.repo, f.request.requestId);
+  await f.start();
+  await f.wait(queued.jobId!, "succeeded");
+  expect(f.repo.tv.activeRequestCount(f.scope.targetId)).toBe(1);
+  expect(f.repo.tv.feedInventory(false).get(f.scope.targetId)!.demand[0]!.episodeIds).toEqual(other.episodeIds);
+  expect((await f.service().audit(f.scope)).eligible).toBe(true);
+}, integrationTimeoutMs);
+
+for (const checkpoint of ["before-start", "file-staged", "file-unlinked"] as const) {
+  test(`withdrawal at ${checkpoint} closes pending eviction without inventing a request`, async () => {
+    await using f = await fixture();
+    const queued = await f.queue();
+    const withdraw = () => withdrawTvRequest(f.repo, f.request.requestId);
+    if (checkpoint === "before-start") withdraw();
+    else f.adapters.afterCheckpoint = name => { if (name === checkpoint) withdraw(); };
+    await f.start();
+    await f.wait(queued.jobId!, "succeeded");
+    const eviction = f.repo.tvRetention.eviction(queued.evictionId!)!;
+    expect(eviction.result).toMatchObject({ outcome: "superseded" });
+    expect(f.repo.tvRetention.unfinishedOn(eviction.plan.device)).toBe(false);
+    expect(f.repo.tv.activeRequestCount(f.scope.targetId)).toBe(0);
+    expect(f.repo.retention.events(tvSeasonKey(f.scope)).map(event => event.action)).toEqual(["evicted", "observed"]);
+    const surviving = checkpoint === "file-unlinked" ? 2 : 3;
+    expect(f.repo.tvRetention.selected(f.scope.targetId, eviction.plan.episodes)).toHaveLength(surviving);
+    expect(tvViewEntries(f.repo.tv, f.roots)).toHaveLength(surviving);
+    for (const file of f.files) expect(await fs.readFile(file.seed)).toEqual(file.bytes);
+    for (const view of tvViewEntries(f.repo.tv, f.roots))
+      expect(await fs.realpath(path.join(f.roots.viewRoot, view.relativePath))).toBe(view.contentPath);
   }, integrationTimeoutMs);
 }
 

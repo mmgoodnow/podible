@@ -3,6 +3,7 @@ import type { ItemDemand, RequestClaim } from "@podible/engine/demand";
 import { releaseOfferSchema } from "../media/release-offer";
 import { claimManagedFile } from "../media/file-inventory";
 import { keepRequestedItem } from "../media/test-requests";
+import { requestLifetime } from "../media/request-lifecycle";
 import type { Database } from "bun:sqlite";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 import { createHash, randomUUID } from "node:crypto";
@@ -140,12 +141,14 @@ export class MovieRepo {
           policyJson,
           new Date().toISOString(),
         ) as MovieTarget;
+      const previous = this.db.query<{ created_at: string; withdrawn_at: string | null }, [number, number]>(
+        "SELECT created_at,withdrawn_at FROM movie_requests WHERE user_id=? AND target_id=?").get(userId, target.id);
       const request = this.db
         .query(
           `INSERT INTO movie_requests(user_id,target_id,created_at) VALUES(?,?,?)
-        ON CONFLICT(user_id,target_id) DO UPDATE SET withdrawn_at=NULL RETURNING id`,
+        ON CONFLICT(user_id,target_id) DO UPDATE SET withdrawn_at=NULL,created_at=excluded.created_at RETURNING id`,
         )
-        .get(userId, target.id, new Date().toISOString()) as { id: number };
+        .get(userId, target.id, requestLifetime(previous, "request")!.createdAt) as { id: number };
       keepRequestedItem(this.db, "movie", target.id);
       this.event(
         target.id,
@@ -214,11 +217,11 @@ export class MovieRepo {
     ).n;
   }
   withdrawRequest(id: number): void {
-    this.transaction(() =>
-      this.db
-        .query("UPDATE movie_requests SET withdrawn_at=? WHERE id=?")
-        .run(new Date().toISOString(), id),
-    );
+    this.transaction(() => {
+      const next = requestLifetime(this.requestById(id), "withdraw");
+      if (next) this.db.query("UPDATE movie_requests SET withdrawn_at=? WHERE id=? AND withdrawn_at IS NULL")
+        .run(next.withdrawnAt, id);
+    });
   }
   saveReleaseSearch(
     userId: number,
@@ -517,7 +520,7 @@ export class MovieRepo {
   finishAcquisition(id: number): void {
     this.transaction(() =>
       this.db
-        .query("UPDATE movie_acquisitions SET finished_at=? WHERE id=?")
+        .query("UPDATE movie_acquisitions SET finished_at=? WHERE id=? AND finished_at IS NULL")
         .run(new Date().toISOString(), id),
     );
   }

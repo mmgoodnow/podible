@@ -6,6 +6,7 @@ import { catalogMovieSchema, moviePageExtrasSchema } from "../movies/types";
 import { movieRequestViewSchema } from "../movies/contracts";
 import { movieCatalog, searchMovieReleases } from "../movies/runtime";
 import { movieRequestView, queueMovieAcquisition } from "../movies/service";
+import { withdrawMediaRequest } from "../media/request-lifecycle";
 import { movieVersionSpecSchema, policyForMovieVersion } from "../movies/version-target";
 
 function owned(ctx: RpcContext, requestId: number) {
@@ -181,23 +182,7 @@ export const movieRequestsRouter = defineRouter({
     resultSchema: requestResult,
     handler(ctx, input) {
       const request = owned(ctx, input.requestId);
-      ctx.repo.transaction(() => {
-        ctx.repo.movies.withdrawRequest(request.id);
-        if (!ctx.repo.movies.activeRequestCount(request.target_id)) {
-          for (const a of ctx.repo.movies.acquisitions(request.target_id))
-            if (a.job_id)
-              ctx.repo.markJobCancelled(
-                a.job_id,
-                "All movie requests withdrawn",
-              );
-          if (!request.withdrawn_at)
-            ctx.repo.createJob({
-              type: "movie_reconcile",
-              idempotencyKey: `movie-withdrawal:${request.id}:${request.created_at}`,
-              maxAttempts: 2,
-            });
-        }
-      });
+      withdrawMediaRequest(ctx.repo, "movies", request.id);
       return { request: movieRequestView(ctx.repo, input.requestId) };
     },
   }),

@@ -119,6 +119,12 @@ export class RetentionRepo implements TransactionalRepository {
     return this.change(key, change, "withdrawn");
   }
 
+  /** Undo an uncompleted eviction, not a request. No claim or grace period is created. */
+  abortPendingEviction(key: ResourceKey, change: RetentionChange) {
+    if (this.get(key)?.desiredPresence !== "evicted") throw new Error("No eviction to roll back");
+    return this.change(key, change, "observed", "present", "unknown");
+  }
+
   unfinishedOn(device: string) {
     return !!this.db.query(`SELECT 1 FROM retention_evictions
       WHERE finished_at IS NULL AND json_extract(plan_json, '$.device')=? LIMIT 1`).get(device);

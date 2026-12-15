@@ -71,15 +71,19 @@ export class TvRetentionRepo {
       result: row.result_json === null ? null : JSON.parse(row.result_json) } : null;
   }
 
+  private ownsAbsences(plan: TvRetentionPlan) {
+    const absent = this.db.query<{ episode_id: number }, [string, number]>(
+      "SELECT episode_id FROM tv_episode_absences WHERE eviction_id=? AND target_id=?").all(plan.id, plan.scope.targetId);
+    return absent.length === plan.episodes.length && absent.every(row => plan.episodes.some(ep => ep.id === row.episode_id));
+  }
+
   private check(plan: TvRetentionPlan, retired: boolean) {
     const inventory = this.inventory(plan.scope), retention = new RetentionRepo(this.db, this.beforeWrite);
     const intent = retention.get(tvEvictionKey(plan));
     if (plan.seasonOnly) {
       if (retention.get({ namespace: "tv-target", id: String(plan.scope.targetId) })?.desiredPresence !== "present")
         throw new Error("TV series intent changed");
-      const absent = this.db.query<{ episode_id: number }, [string]>("SELECT episode_id FROM tv_episode_absences WHERE eviction_id=?").all(plan.id);
-      if (retired && (absent.length !== plan.episodes.length || absent.some(row => !plan.episodes.some(ep => ep.id === row.episode_id))))
-        throw new Error("TV episode intent changed");
+      if (retired && !this.ownsAbsences(plan)) throw new Error("TV episode intent changed");
     }
     if (inventory.overflow || inventory.target?.revision !== (retired ? plan.retiredRevision : plan.expectedTargetRevision) ||
         (intent?.revision ?? 0) !== (retired ? plan.intentRevision : plan.expectedIntentRevision) ||
@@ -189,13 +193,34 @@ export class TvRetentionRepo {
       return this.eviction(id)!;
     })();
   }
+  // A changed claim set invalidates removal even when nobody requested the
+  // season again. Only this pending plan's exact absence may be rolled back.
+  demandChanged(plan: TvRetentionPlan) {
+    const retention = new RetentionRepo(this.db, this.beforeWrite);
+    const intent = retention.get(tvEvictionKey(plan));
+    if (intent?.desiredPresence !== "evicted" || intent.revision !== plan.intentRevision) return false;
+    if (plan.seasonOnly) {
+      if (retention.get({ namespace: "tv-target", id: String(plan.scope.targetId) })?.desiredPresence !== "present") return false;
+      if (!this.ownsAbsences(plan)) return false;
+    }
+    const inventory = this.inventory(plan.scope);
+    return !inventory.overflow && inventory.work?.key === plan.work.key &&
+      JSON.stringify(inventory.episodes) === JSON.stringify(plan.episodes) &&
+      tvRetentionDemandHash({ ...inventory, work: plan.work }) !== plan.demandHash;
+  }
   supersede(id: string, presentFileIds: string[]) {
     return this.db.transaction(() => {
       this.beforeWrite(); const eviction = this.eviction(id);
       if (!eviction || eviction.finishedAt) return eviction;
       const plan = eviction.plan, key = tvEvictionKey(plan);
       const retention = new RetentionRepo(this.db, this.beforeWrite), intent = retention.get(key);
-      if (intent?.desiredPresence !== "present" || intent.revision <= plan.intentRevision) throw new Error("No superseding TV demand");
+      if (intent?.desiredPresence !== "present" || intent.revision <= plan.intentRevision) {
+        if (!this.demandChanged(plan)) throw new Error("No superseding TV demand");
+        retention.abortPendingEviction(key, { expectedRevision: plan.intentRevision,
+          reason: "Original demand changed before season removal completed; reverting pending eviction" });
+        if (plan.seasonOnly) this.db.query("DELETE FROM tv_episode_absences WHERE eviction_id=? AND target_id=?")
+          .run(plan.id, plan.scope.targetId);
+      }
       const target = this.db.query("SELECT entry_id,revision FROM tv_targets WHERE id=?").get(plan.scope.targetId) as { entry_id: number; revision: number };
       const restoredEpisodeIds: number[] = [];
       if (target.revision === plan.retiredRevision && !this.selected(plan.scope.targetId, plan.episodes).length) {
