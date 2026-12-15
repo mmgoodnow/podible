@@ -23,6 +23,9 @@ b { color:#18383b }
 nav { gap:2px; padding:3px; background:#edf1ef; border-radius:9px }
 button { font:600 12px system-ui; color:#576565; padding:6px 10px; background:none; border:0; border-radius:6px; cursor:pointer }
 button[aria-pressed=true] { background:#204b4a; color:white }
+#scope { width:fit-content; margin-bottom:16px }
+#scope button { padding:7px 9px }
+#scope-note { margin:10px 0 0; font-size:12px }
 .releases { display:flex; flex-wrap:wrap; align-items:center; gap:6px 12px; color:#586368; font-size:12px }
 .releases label { display:flex; gap:6px; align-items:center; color:#68469b; font-weight:650; cursor:pointer }
 #releases { margin:0; accent-color:#68469b }
@@ -45,6 +48,7 @@ hr { border:none; border-top:1px solid #e4e8e6; margin:23px 0 16px }
 footer { text-align:center }
 @media(max-width:900px) { .grid {display:block} }
 @media(max-width:620px) {
+ #scope { width:100%; display:grid; grid-template-columns:1fr 1fr }
  section { padding:16px } h2 { font-size:24px } header { margin-bottom:16px; padding:16px 0 }
  .key { gap:4px 9px; font-size:11px } body { font-size:14px }
 }
@@ -61,9 +65,15 @@ footer { text-align:center }
   <div class="row"><code id="meta"></code><div id="status" role="status">Connecting</div></div>
 </header>
 <main hidden>
+  <nav id="scope" aria-label="Code selection">
+    <button data-scope="split" aria-pressed="true">App vs tests</button>
+    <button data-scope="app" aria-pressed="false">App only</button>
+    <button data-scope="tests" aria-pressed="false">Tests only</button>
+    <button data-scope="repo" aria-pressed="false">Whole repo</button>
+  </nav>
   <section>
     <div class="title">
-      <h2>When were today’s lines last edited?</h2>
+      <h2 id="growth-title"></h2>
       <nav aria-label="Timeline range">
         <button data-days="0" aria-pressed="true">All time</button>
         <button data-days="90" aria-pressed="false">90 days</button>
@@ -75,12 +85,13 @@ footer { text-align:center }
       <label><input type="checkbox" id="releases" checked> GPT releases</label>
       <span id="release-note"></span>
     </div>
-    <div class="plot" id="growth" tabindex="0" aria-label="Text lines by month of last edit. Use arrow keys to explore."></div>
+    <div class="plot" id="growth" tabindex="0" aria-label="Lines over time. Use arrow keys to explore."></div>
     <div id="months" class="key"></div>
+    <p id="scope-note"></p>
     <hr>
     <div class="title">
       <h2>Daily changes</h2>
-      <div class="key"><span style="--ink:#16867f">Added</span><span style="--ink:#d36a47">Removed or modified</span></div>
+      <div class="key" id="churn-key"></div>
     </div>
     <p id="peak"></p>
     <div class="plot" id="churn" tabindex="0" aria-label="Daily changes. Use arrow keys to explore."></div>
@@ -88,17 +99,17 @@ footer { text-align:center }
   <div class="grid">
     <section>
       <h2>How long do lines survive?</h2>
-      <p id="odds"></p>
+      <p id="odds" class="key"></p>
       <div class="plot" id="curve" tabindex="0" aria-label="Estimated survival by age. Use arrow keys to explore."></div>
       <p>Labours uses a Kaplan–Meier estimate. A line survives until it’s edited or deleted. Fewer lines have been observed long enough to estimate survival at older ages.</p>
     </section>
     <section>
       <h2>Files that change together</h2>
-      <p>Shared commits across the full history, ranked by count.</p>
+      <p id="pair-caption"></p>
       <div id="pairs"></div>
     </section>
   </div>
 </main>
-<footer>Hercules + Labours · All tracked text, including tests and docs · UTC days</footer>
+<footer>Hercules + Labours · UTC days</footer>
 <script src="/charts.js"></script>
 </html>

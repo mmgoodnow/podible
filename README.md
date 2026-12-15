@@ -58,7 +58,15 @@ interval in seconds and the loopback port. Stop with Ctrl-C.
 
 Use the range buttons to zoom the two timelines. Hover or use the arrow
 keys on a graph for exact values. Daily buckets use UTC committer dates.
-The survival curve and file pairs always cover the entire history.
+**App vs tests** compares server, web, package and former tvOS app sources
+with code under `test/` and the former tvOS test targets, including helpers,
+mocks and fixtures. It tracks cumulative additions minus deletions, with
+changes shown separately. The comparison excludes tooling, config and docs.
+**App only**, **Tests only** and **Whole repo** show Hercules estimates
+by month of last edit. Those estimates may differ slightly from net line
+counts. Survival and file pairs cover the entire history. In comparison
+mode the file pairs span the whole repo and the survival curves stop at
+the oldest age observed for both groups.
 
 ## Auth
 

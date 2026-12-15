@@ -5,7 +5,14 @@ const date = (s, options = { month: "short", day: "numeric" }) =>
   new Date(s).toLocaleDateString("en-US", { ...options, timeZone: "UTC" });
 const palette = ["#254957", "#387479", "#50aaa1", "#8bcdc0", "#dfac50", "#e37e54",
   "#bb5260", "#826093", "#5878a9", "#95b4cb", "#b6b772", "#1e877e", "#f4b65c"];
-let report, range = 0;
+let report, range = 0, scope = "split";
+const groups = [
+  { key: "app", name: "App", color: "#167f79" },
+  { key: "tests", name: "Tests", color: "#edae4b" },
+];
+const selected = () => report[scope] ?? report;
+const share = (n, total) => total ? percent(n / total) : "—";
+const key = items => items.map(m => `<span style="--ink:${m.color}">${m.name}</span>`).join("");
 
 // First announced release per numbered version, including limited previews.
 const releases = [
@@ -95,7 +102,9 @@ function plot(id, height, labels, min, max, format, marks, describe, events = []
 }
 
 function timeline() {
-  const days = report.days.slice(-range);
+  const split = scope === "split";
+  const data = selected();
+  const days = data.days.slice(-range);
   const labels = days.map(d => date(d.date));
   const enabled = $("#releases").checked;
   const events = enabled ? releases.map(r => ({ ...r, index: days.findIndex(d => d.date === r.day) }))
@@ -103,28 +112,45 @@ function timeline() {
   $("#release-note").textContent = !enabled ? "" : events.length
     ? "First announcement per version, including previews. Select a label for OpenAI’s post."
     : "No recorded launches in this range.";
-  const months = Object.entries(report.cohorts).map(([month, values], i) => ({
-    month: date(month, { month: "short", year: "numeric" }),
+  const bands = split ? groups.map(group => {
+    const source = report[group.key];
+    // Count net additions across the full history before taking a date slice.
+    // Burndown estimates can drift slightly when tracking lines across moves.
+    let count = 0;
+    const values = source.days.map(day => count += day.added - day.removed);
+    return { ...group, values: values.slice(-range), changes: source.days.slice(-range) };
+  }) : Object.entries(data.cohorts).map(([month, values], i) => ({
+    name: date(month, { month: "short", year: "numeric" }),
     color: palette[i % palette.length], values: values.slice(-range),
   }));
-  const totals = days.map((_, i) => months.reduce((sum, m) => sum + m.values[i], 0));
+  const totals = days.map((_, i) => bands.reduce((sum, m) => sum + m.values[i], 0));
   const total = totals.at(-1);
-  const biggest = months.reduce((a, b) => a.values.at(-1) >= b.values.at(-1) ? a : b);
-  $("#age").innerHTML = `Of <b>${number(total)}</b> text lines at this commit, <b>${percent(biggest.values.at(-1) / total)}</b> were last edited in <b>${biggest.month}</b>. Each band tracks one month’s lines over time.`;
-  $("#months").innerHTML = months.filter(m => m.values.some(Boolean)).map(m =>
-    `<span style="--ink:${m.color}">${m.month.replace(" 20", " ’")}</span>`).join("");
+  $("#growth-title").textContent = split ? "App and test code over time" : "When were today’s lines last edited?";
+  if (split) {
+    const [app, tests] = bands.map(m => m.values.at(-1));
+    $("#age").innerHTML = `<b>${number(app)}</b> app lines and <b>${number(tests)}</b> test lines at this commit. Tests account for <b>${share(tests, total)}</b> of the two combined.`;
+    $("#months").innerHTML = key(bands);
+  } else {
+    const biggest = bands.reduce((a, b) => a.values.at(-1) >= b.values.at(-1) ? a : b);
+    $("#age").innerHTML = `Hercules estimates that <b>${share(biggest.values.at(-1), total)}</b> of current lines were last edited in <b>${biggest.name}</b>. Each band tracks one month’s lines over time.`;
+    $("#months").innerHTML = key(bands.filter(m => m.values.some(Boolean)).map(m => ({
+      ...m, name: m.name.replace(" 20", " ’"),
+    })));
+  }
+  $("#scope-note").textContent = scope === "repo" ? "All tracked text, including docs, tooling and configuration."
+    : "App includes server, web, shared packages and historical tvOS sources. Tests include helpers, mocks and fixture code. Docs, tooling and config are excluded.";
   const scale = n => Math.max(4000, Math.ceil(n / 4000) * 4000);
   const thousands = n => n ? n / 1000 + "k" : "0";
 
   plot("#growth", 258, labels, 0, scale(Math.max(...totals)), thousands, (x, y, step, lines) => {
     let top = days.map(() => 0);
-    const bands = months.map(m => {
+    const layers = bands.map(m => {
       top = top.map((v, i) => v + m.values[i]);
       const edge = top.map((v, i) => v === top[i - 1] ? "" : `H${x(i)}V${y(v)}`);
       return `<path fill="${m.color}" d="M${x(0)} ${y(0)}${edge.join("")}H${x(days.length)}V${y(0)}Z"/>`;
     });
     // Draw cumulative heights back to front, then label the biggest jump.
-    const area = bands.reverse().join("") + lines;
+    const area = layers.reverse().join("") + lines;
     const jumps = totals.map((v, i) => i ? v - totals[i - 1] : 0);
     const jump = Math.max(...jumps);
     if (!jump || x(days.length) < 500) return area;
@@ -135,34 +161,73 @@ function timeline() {
       <circle cx="${x(i)}" cy="${mid}" r="4" fill="#234b4b" stroke="white"/>
       <text x="${x(i) + dir * 32}" y="${mid + 4}" text-anchor="${dir < 0 ? "end" : "start"}"
         stroke="white" stroke-width="4" paint-order="stroke" style="fill:#193b3c;font-weight:600">${labels[i]} · +${number(jump)} net lines</text>`;
-  }, i => [days[i].date + "   ·   " + number(totals[i]), ...months.filter(m => m.values[i])
-    .map(m => m.month + "    " + number(m.values[i]))].join("\n"), events);
+  }, i => [days[i].date + "   ·   " + number(totals[i]), ...bands.filter(m => split || m.values[i])
+    .map(m => m.name + "    " + number(m.values[i]) + (split ? " · " + share(m.values[i], totals[i]) : ""))].join("\n"), events);
 
   const edits = d => d.removed + d.changed;
-  const volume = d => d.added + edits(d);
-  const peak = days.reduce((a, b) => volume(a) > volume(b) ? a : b);
-  $("#peak").innerHTML = `Busiest day in view was <b>${date(peak.date, {dateStyle:"medium"})}</b> with <b>${number(peak.added)}</b> additions, ${number(peak.removed)} deletions and ${number(peak.changed)} modifications.`;
-  const limit = scale(Math.max(...days.map(d => Math.max(d.added, edits(d)))));
-  plot("#churn", 176, labels, -limit, limit, n => thousands(Math.abs(n)), (x, y, step, lines) =>
-    lines + days.map((d, i) => `<rect x="${x(i)}" y="${y(d.added)}" width="${Math.max(1, step * .88)}" height="${y(0) - y(d.added)}" fill="#16867f"/>
-      <rect x="${x(i)}" y="${y(0)}" width="${Math.max(1, step * .88)}" height="${y(-edits(d)) - y(0)}" fill="#d36a47"/>`).join(""),
-    i => `${days[i].date}\nAdded   ${number(days[i].added)}\nRemoved   ${number(days[i].removed)}\nModified   ${number(days[i].changed)}`, events);
+  const changes = split ? bands : [{ changes: days, name: "" }];
+  const bars = days.map((d, i) => {
+    const parts = changes.map(m => m.changes[i]);
+    const added = parts.reduce((n, part) => n + part.added, 0);
+    const edited = parts.reduce((n, part) => n + edits(part), 0);
+    return { date: d.date, parts, added, edited, volume: added + edited };
+  });
+  const peak = bars.reduce((a, b) => a.volume > b.volume ? a : b);
+  const when = date(peak.date, {dateStyle:"medium"});
+  $("#churn-key").innerHTML = split ? key(bands) : key([
+    { name: "Added", color: "#16867f" }, { name: "Removed or modified", color: "#d36a47" },
+  ]);
+  $("#peak").innerHTML = split
+    ? `On the busiest day, <b>${when}</b>, additions included <b>${number(peak.parts[0].added)}</b> app lines and <b>${number(peak.parts[1].added)}</b> test lines. Deletions and edits appear below zero.`
+    : `Busiest day in view was <b>${when}</b> with <b>${number(peak.added)}</b> additions, ${number(peak.parts[0].removed)} deletions and ${number(peak.parts[0].changed)} modifications.`;
+  const limit = scale(Math.max(...bars.map(d => Math.max(d.added, d.edited))));
+  plot("#churn", 190, labels, -limit, limit, n => thousands(Math.abs(n)), (x, y, step, lines) =>
+    lines + bars.map(({ parts }, i) => {
+      let up = 0, down = 0;
+      const rect = (high, low, color) => `<rect x="${x(i)}" y="${y(high)}" width="${Math.max(1, step * .88)}" height="${y(low) - y(high)}" fill="${color}"/>`;
+      return parts.map((part, j) => {
+        const color = changes[j].color;
+        const block = rect(up + part.added, up, color ?? "#16867f") +
+          rect(down, down - edits(part), color ?? "#d36a47");
+        up += part.added;
+        down -= edits(part);
+        return block;
+      }).join("");
+    }).join(""),
+    i => [bars[i].date, ...bars[i].parts.map((d, j) =>
+      `${changes[j].name}
+Added   ${number(d.added)}
+Removed   ${number(d.removed)}
+Modified   ${number(d.changed)}`.trim())].join("\n"), events);
 }
 
 function survival() {
-  const points = report.survival;
-  if (!points.length) {
+  const split = scope === "split";
+  const series = split
+    ? groups.map(group => ({ ...group, points: report[group.key].survival }))
+    : [{ name: "", color: "#16867f", points: selected().survival }];
+  if (series.some(s => !s.points.length)) {
     $("#odds").textContent = "More history is needed to estimate survival.";
     $("#curve").replaceChildren();
     return;
   }
-  const values = Array.from({length: points.at(-1)[0] + 1}, (_, i) => points.findLast(([day]) => day <= i)[1]);
-  $("#odds").innerHTML = [30, 90, 180].filter(d => d < values.length)
-    .map(d => `<b>${percent(values[d])}</b> at ${d} days`).join(" · ");
-  plot("#curve", 235, values.map((_, i) => i + "d"), 0, 1, v => v * 100 + "%", (x, y) => {
-    const line = `M${x(0)} ${y(1)}` + points.map(([day, v]) => `H${x(day)}V${y(v)}`).join("") + `H${x(values.length)}`;
-    return `<path d="${line}V${y(0)}H${x(0)}Z" fill="#e1f3ef"/><path d="${line}" stroke="#16867f" stroke-width="2" fill="none"/>`;
-  }, i => `Day ${i}   ·   ${percent(values[i])}`);
+  // Compare only ages observed in both groups. Tests arrived after the app.
+  const last = Math.min(...series.map(s => s.points.at(-1)[0]));
+  const ages = Array.from({ length: last + 1 }, (_, i) => i);
+  const estimate = (s, age) => percent(s.points.findLast(([day]) => day <= age)[1]);
+  const summary = series.map(s => {
+    const rates = [30, 90, 180].filter(d => d <= last).map(d => estimate(s, d) + " at " + d + "d");
+    return { ...s, name: [s.name, ...rates].filter(Boolean).join(" · ") };
+  });
+  $("#odds").innerHTML = split ? key(summary) : summary[0].name;
+  plot("#curve", 235, ages.map(i => i + "d"), 0, 1, v => v * 100 + "%", (x, y) =>
+    series.map(s => {
+      const steps = s.points.filter(([day]) => day <= last).map(([day, v]) => `H${x(day)}V${y(v)}`);
+      const line = `M${x(0)} ${y(1)}` + steps.join("") + `H${x(ages.length)}`;
+      const fill = split ? "" : `<path d="${line}V${y(0)}H${x(0)}Z" fill="#e1f3ef"/>`;
+      return fill + `<path d="${line}" stroke="${s.color}" stroke-width="2" fill="none"/>`;
+    }).join(""),
+    i => ["Day " + i, ...series.map(s => (s.name + "   " + estimate(s, i)).trim())].join("\n"));
 }
 
 function render() {
@@ -171,21 +236,28 @@ function render() {
   timeline();
   survival();
   $("#pairs").replaceChildren();
-  for (const [n, a, b] of report.pairs.slice(0, 6)) {
+  const pairs = selected().pairs;
+  $("#pair-caption").textContent = (scope === "split" ? "Whole repo · " : "") + "Shared commits across the full history, ranked by count.";
+  for (const [n, a, b] of pairs.slice(0, 6)) {
     const item = document.createElement("div");
     item.innerHTML = '<div class="pair"><code></code><b></b></div><div class="bar"><div></div></div>';
     item.querySelector("code").textContent = a + " ↔ " + b;
     item.querySelector("b").textContent = number(n);
-    item.querySelector(".bar div").style.width = (100 * n / report.pairs[0][0]) + "%";
+    item.querySelector(".bar div").style.width = (100 * n / pairs[0][0]) + "%";
     $("#pairs").append(item);
   }
 }
 
-for (const button of document.querySelectorAll("button")) {
+for (const button of document.querySelectorAll("nav button")) {
   button.onclick = () => {
-    range = Number(button.dataset.days);
-    for (const b of document.querySelectorAll("button")) b.setAttribute("aria-pressed", String(b === button));
-    timeline();
+    for (const b of button.parentElement.querySelectorAll("button")) b.setAttribute("aria-pressed", String(b === button));
+    if (button.dataset.scope) {
+      scope = button.dataset.scope;
+      render();
+    } else {
+      range = Number(button.dataset.days);
+      timeline();
+    }
   };
 }
 $("#releases").onchange = timeline;

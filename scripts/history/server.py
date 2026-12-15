@@ -25,6 +25,12 @@ HERE = Path(__file__).resolve().parent
 REVISION = "68bb211faaedeffb53e799ab89e2aa48d8cb0ad3"
 TOOLS = Path.home() / ".cache" / "podible-history" / REVISION
 
+# Hercules uses Go regular expressions. Keep tooling, manifests and prose
+# in the whole-repository report only. Include Podible's former tvOS targets.
+SOURCE = r".*\.(ts|tsx|js|jsx|css|html|sql|swift)"
+APP = rf"^((src|web|packages|tvos/PodibleTV)/{SOURCE}|(server|dev)\.ts)$"
+TESTS = rf"^(test|tvos/[^/]*Tests)/{SOURCE}$"
+
 
 def prepare_tools():
     # Use the matching Python package directly. The upstream CLI pins obsolete
@@ -47,18 +53,33 @@ def git(*args):
 
 
 def analyze(sha):
+    # go-git doesn't understand linked worktrees. Pin the exact history even
+    # if main advances or the working copy switches branches during a run.
+    commits = git("rev-list", "--reverse", sha).splitlines()
+    command = [
+        TOOLS / "hercules", "--commits", "-", "--pb", "--burndown",
+        "--sampling", "1", "--granularity", "1", "--devs", "--couples",
+    ]
+    repo = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    history = ("\n".join(commits) + "\n").encode()
+
+    def run(*options):
+        raw = subprocess.check_output([*command, *options, repo], input=history, timeout=600)
+        return summarize(raw)
+
+    # Filter during history traversal so deleted and renamed files contribute
+    # on the days they existed. Publish all views for the same commit together.
+    report = run()
+    report.update(sha=sha, commits=len(commits), app=run("--whitelist", APP),
+                  tests=run("--whitelist", TESTS))
+    return report
+
+
+def summarize(raw):
     from labours.modes.burndown import fit_kaplan_meier
     from labours.readers import ProtobufReader
     from scipy.sparse import triu
 
-    # go-git doesn't understand linked worktrees. Pin the exact history even
-    # if main advances or the working copy switches branches during a run.
-    commits = git("rev-list", "--reverse", sha).splitlines()
-    raw = subprocess.check_output([
-        TOOLS / "hercules", "--commits", "-", "--pb", "--burndown",
-        "--sampling", "1", "--granularity", "1", "--devs", "--couples",
-        git("rev-parse", "--path-format=absolute", "--git-common-dir"),
-    ], input=("\n".join(commits) + "\n").encode(), timeout=600)
     reader = ProtobufReader()
     reader.read(io.BytesIO(raw))
     start = datetime.fromtimestamp(reader.get_header()[0], timezone.utc).date()
@@ -86,7 +107,7 @@ def analyze(sha):
     pairs = triu(counts, k=1, format="coo")
     ranking = sorted(((int(n), names[a], names[b]) for a, b, n
                       in zip(pairs.row, pairs.col, pairs.data)), reverse=True)
-    return dict(sha=sha, commits=len(commits), days=days, survival=survival,
+    return dict(days=days, survival=survival,
                 cohorts={k: v.tolist() for k, v in cohorts.items()}, pairs=ranking[:10])
 
 

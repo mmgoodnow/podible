@@ -1,9 +1,27 @@
 """Run with python3 -B -m unittest discover -s scripts/history."""
 
+import re
 import unittest
 from unittest.mock import call, patch
 
 import server
+
+
+class SourceSelectionTest(unittest.TestCase):
+    def test_app_and_tests_are_disjoint(self):
+        for pattern, files in [
+            (server.APP, ["server.ts", "src/test-request.ts", "packages/video/model.ts",
+                          "web/src/main.tsx", "web/src/style.css", "src/db/catalog.sql",
+                          "tvos/PodibleTV/BrowseView.swift"]),
+            (server.TESTS, ["test/browser/login.ts", "test/unit/content-rail.test.tsx",
+                            "test/fixtures/module.js", "tvos/TransportTests/ClientTests.swift"]),
+            (None, ["scripts/history/charts.js", "packages/video/package.json",
+                    "web/README.md", "test/lab/compose.yml", "docs/demo.html"]),
+        ]:
+            for path in files:
+                with self.subTest(path=path):
+                    matches = [p for p in (server.APP, server.TESTS) if re.match(p, path)]
+                    self.assertEqual(matches, [pattern] if pattern else [])
 
 
 class PollingTest(unittest.TestCase):
