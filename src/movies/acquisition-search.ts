@@ -18,12 +18,13 @@ export function search(run: MovieRun) {
     current, replacingNukedCurrent, improvesOrRepairs, emit, priorKeys, excluded, retry,
   } = run;
   const choices = reviewedSelection(ctx.repo,excluded,{media:"movie",targetId:target.id},acquisition.id,
-    [run.configuration,target.revision,initial.currentVersionId,policy,settings.movies.maximumReleaseBytes,
+    [ctx.repo.jobExecutionGeneration(run.job.id),run.configuration,target.revision,initial.currentVersionId,policy,settings.movies.maximumReleaseBytes,
       manual.manualOffer?.key,manual.feedOffers?.map(o => o.key)],review);
+  const alreadyTried = (key: string) => priorKeys.has(key) && manual.manualOffer?.key !== key;
   const select = async (attempt: number) => {
     const prefix = `movie:attempt:${attempt}`;
-    const saved = choices.resume(attempt);
-    if (saved === "skip") return "retry" as const;
+    const saved = choices.restoreChoice(attempt);
+    if (saved === "skip" || (saved && alreadyTried(saved.offer.key))) return "retry" as const;
     const useFeed = Boolean(
       manual?.feedOffers &&
         (!retry.feedDownloadFailed ||
@@ -62,8 +63,7 @@ export function search(run: MovieRun) {
             (offer) =>
               !excluded.find(offer.key,offer.infoHash) &&
               !ctx.repo.releaseHealth.isOfferBlocked(offer) &&
-              (!priorKeys.has(offer.key) ||
-                manual?.manualOffer?.key === offer.key),
+              !alreadyTried(offer.key),
           )
           .filter(
             (offer) =>

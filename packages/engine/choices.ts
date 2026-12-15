@@ -31,7 +31,7 @@ export class CandidateHistory {
 
   // The saved position is in the search sequence, independent of whether
   // local reuse was attempted before it. Only resume under the same rules.
-  resume(position: number, baseline: string) {
+  restoreChoice(position: number, baseline: string) {
     const choice = this.latest;
     if (!choice || choice.baseline !== baseline || position > choice.position) return;
     if (position < choice.position || this.find(choice.key)) return "skip";

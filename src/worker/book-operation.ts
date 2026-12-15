@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { MediaType } from "../app-types";
 import type { Claim } from "../db/operations";
 import { IndexerSearchError } from "../media/indexer-errors";
+import { bookQualityAssessmentSchema } from "../library/quality";
 import { processAcquireJob } from "./acquire";
 import type { WorkerContext } from "./context";
 import { runJobOperation } from "./job-operation";
@@ -17,6 +18,11 @@ const part = z.object({
   raw: z.record(z.string(), z.json()),
 });
 const offer = z.object({
+  handedOff: z.number().int().nonnegative().optional(),
+  approved: z.object({
+    position: z.number().int().nonnegative(),
+    assessment: bookQualityAssessmentSchema.nullable(),
+  }).optional(),
   partIds: z.array(z.array(z.number().int().positive())).nullable(),
   decision: z.object({
     mode: z.enum(["deterministic","agent"]), trigger: z.enum(["none","forced","prior_failure","low_confidence"]),
@@ -60,8 +66,8 @@ export function advanceBook(ctx: BookContext & Pick<WorkerContext, "modelProvide
         const selected = format.parse(value);
         if (selected !== "queued" && selected.decision.selections.some(group =>
           group.parts.some(p => p.mediaType !== media))) throw new Error("Wrong format selected");
+        repo.operations.checkpoint(claim, z.json().parse({...state, [media]: selected}), "select");
         state[media] = selected;
-        repo.operations.checkpoint(claim, z.json().parse(state), "select");
       },
     };
     try {

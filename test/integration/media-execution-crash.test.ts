@@ -29,6 +29,7 @@ scenarios.push(
   { boundary: "before-publication", mode: "takeover" },
   { boundary: "audio:selection", mode: "cancel" },
   { boundary: "audio:selection", mode: "cancel-retry" },
+  { boundary: "before-snatch", mode: "cancel-retry" },
   { boundary: "asset-publication", mode: "cancel-retry" }
 );
 for (const { boundary, mode, shared } of scenarios.flatMap(scenario =>
@@ -91,7 +92,7 @@ for (const { boundary, mode, shared } of scenarios.flatMap(scenario =>
             : 1;
         repo.markJobCancelled(target, "User cancelled");
         await writeFile(`${root}/resume`, "yes");
-        if (boundary === "asset-publication" || boundary === "audio:selection") first.kill("SIGCONT");
+        first.kill("SIGCONT");
         const exit = await Promise.race([first.exited, Bun.sleep(5_000).then(() => -1)]);
         if (exit === -1) throw new Error(JSON.stringify({ jobs: repo.listRecentJobs(100),
           log: await readFile(`${root}/worker.log`, "utf8").catch(() => "") }));
@@ -120,7 +121,7 @@ for (const { boundary, mode, shared } of scenarios.flatMap(scenario =>
         first.kill("SIGCONT");
         expect(await Promise.race([first.exited, Bun.sleep(5_000).then(() => -1)])).toBe(0);
       }
-      const researchCount = mode === "cancel-retry" && boundary === "audio:selection" ? 2 : 1;
+      const researchCount = mode === "cancel-retry" && boundary !== "asset-publication" ? 2 : 1;
       expect(torznab.searches).toHaveLength(researchCount);
       expect([...bookTorrentClient.adds].sort()).toEqual([...hashes].sort());
       if (boundary === "external-snatch")

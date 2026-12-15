@@ -412,7 +412,7 @@ for (const storage of ["original", "converted"]) test(`RSS acquisition stages an
   } finally { await f.close(); }
 });
 
-test("book discovery keeps the format reservation until all selected groups have a decision", async () => {
+for (const interrupt of [null, 0, 1]) test(`book discovery keeps the format reservation until all selected groups have a decision (interrupt: ${interrupt})`, async () => {
   const f = await fixture("ebook");
   try {
     const old = f.manifestation();
@@ -433,14 +433,32 @@ test("book discovery keeps the format reservation until all selected groups have
       bookId:f.book.id,media:["ebook"],feedCandidateIds:ids,considerUpgrade:true,
     }});
     const review = model([{selections:[{parts:[0]},{parts:[1]}],confidence:1,reason:"Two complete editions"},
-      good,{...good,improvement:"equal"}]);
+      good,interrupt === 1 ? good : {...good,improvement:"equal"}]);
     const client = new MockBookTorrentClient(path.join(f.root,".podible","downloads"));
-    await operationDispatcher({repo:f.repo,getSettings:()=>f.settings,modelProvider:review.provider,bookTorrentClient:client})();
+    const ctx = {repo:f.repo,getSettings:()=>f.settings,modelProvider:review.provider,bookTorrentClient:client,onLog() {}};
+    if (interrupt !== null) {
+      client.beforeAdd = hash => {
+        if (hash === offers[interrupt]!.infoHash) throw new Error("Interrupted after approval");
+      };
+      await expect(operationDispatcher(ctx)()).rejects.toThrow("Interrupted after approval");
+      expect(review.calls).toHaveLength(2 + interrupt);
+      client.beforeAdd = hash => { expect(hash).toBe(offers[interrupt]!.infoHash); };
+      ctx.repo = new BooksRepo(f.db);
+      f.db.run("UPDATE operations SET due_ms=0 WHERE kind='acquire'");
+    }
+    const tick = operationDispatcher(ctx);
+    for (let i=0; i<4 && f.repo.getJobStatus(job.id)!=="succeeded"; i++) expect(await tick()).toBe(true);
     expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
-    expect(client.adds).toHaveLength(1);
+    const selected = offers.slice(0,interrupt === 1 ? 2 : 1);
+    expect(client.adds).toEqual(selected.map(offer => offer.infoHash));
+    expect(review.calls).toHaveLength(3);
+    expect(f.db.query(`SELECT item_id,reference ->> '$.position' FROM lifecycle_events
+      WHERE event='candidate-selected' AND reference ->> '$.acquisitionId'=? ORDER BY sequence`).values("discovery:"+job.id))
+      .toEqual(selected.map((_,index) => ["ebook:"+f.book.id,index]));
+    expect(JSON.stringify(f.db.query("SELECT reference FROM lifecycle_events").values())).not.toContain("fixture.invalid");
     expect(f.db.query(`SELECT item_id,reference ->> '$.reason' FROM lifecycle_events
       WHERE event='candidate-rejected' AND reference ->> '$.acquisitionId'=?`).values("discovery:"+job.id))
-      .toEqual([["ebook:"+f.book.id,"not-improved"]]);
+      .toEqual(interrupt === 1 ? [] : [["ebook:"+f.book.id,"not-improved"]]);
     expect(f.chosen()).toBe(old.id);
   } finally { await f.close(); }
 });

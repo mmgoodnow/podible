@@ -2,13 +2,14 @@ import { bookFormats } from "../media/formats";
 import { createHash } from "node:crypto";
 import { acquire, RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import type { BookProgress } from "./book-operation";
+import { selectionCheckpoint } from "./selection";
 import { bookDemand } from "./book-demand";
 import { acceptCandidate } from "@podible/engine/rules";
 import { selectSearchCandidates } from "../library/agents";
 import { runSnatchGroup } from "../library/service";
 import { currentBookQualityBaseline, bookAutomaticUpgradeAllowed, validateBookRepair } from "../library/quality-state";
 import { assessBookUpgrade } from "../library/quality-agent";
-import { assessBookQuality } from "../library/quality";
+import { assessBookQuality, type BookQualityAssessment } from "../library/quality";
 import type { JobRow, MediaType } from "../app-types";
 import { durableStep, workerLog, type WorkerContext } from "./context";
 import { isExecutionInterruption } from "../runtime/execution-control";
@@ -178,7 +179,16 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
         return result;
       }
       try {
+        const plan = progress?.read(media);
+        if (plan === "queued") throw new Error("Book discovery already queued");
+        const checkpoint = selectionCheckpoint(rejected, [
+          job.id, ctx.repo.jobExecutionGeneration(job.id), book.id, media, audioEdition, payload.repairReviewJobId,
+          baseline?.fingerprint, settings.agents.editionPreference,
+        ]);
+        let handedOff = plan?.handedOff;
+        result.snatchSucceeded = handedOff !== undefined;
         const selectGroup = async (selectionIndex: number) => {
+          if (handedOff !== undefined && selectionIndex <= handedOff) return "retry" as const;
           const selection = decision.selections[selectionIndex]!;
           const groupEligible = payload.feedCandidateIds
             ? await durableStep(ctx, `${media}:feed-group:${selectionIndex}:eligibility`, () => feedNeedsBook(ctx, book.id, media, payload.considerUpgrade))
@@ -191,6 +201,9 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
                 currentFeedCandidates(ctx, [id], media)[0].result)
             : selection.parts;
           const {key,hash} = editionIdentity(parts);
+          if (feedSelection && (parts.length !== selection.parts.length || parts.some((part, i) =>
+            releaseOfferFromResult(part).key !== releaseOfferFromResult(selection.parts[i]!).key)))
+            throw new Error("Book RSS candidate changed its immutable identity");
           const previous = rejected.find(key,hash);
           if (previous) return previous;
           if (parts.some(blocked)) return new RejectedRelease("blocked",key,hash);
@@ -201,7 +214,15 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
             )} trigger=${decision.trigger} parts=${selection.parts.length} reason=${JSON.stringify(decision.reason)}`
           );
 
-          let bookUpgrade;
+          const evidence = (assessment: BookQualityAssessment | null) =>
+            ({ selection: plan?.decision.selections[selectionIndex], ids: plan?.partIds?.[selectionIndex], assessment });
+          const approved = plan && checkpoint.restoreChoice(selectionIndex, selectedKey => {
+            if (selectedKey !== key || plan.approved?.position !== selectionIndex)
+              throw new Error("Mismatched book selection checkpoint");
+            return evidence(plan.approved.assessment);
+          });
+          if (approved === "skip") return "retry" as const;
+          let bookUpgrade: { baseline: NonNullable<typeof baseline>; preflight: BookQualityAssessment } | undefined;
           if (baseline) {
             const currentReleases = ctx.repo.assets.listAssetsByManifestation(baseline.id)
               .flatMap(asset => asset.source_release_id === null ? [] : [ctx.repo.bookReleases.get(asset.source_release_id)])
@@ -209,7 +230,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
             if (parts.some(part => currentReleases.some(release =>
               (part.infoHash && part.infoHash.toLowerCase() === release.info_hash.toLowerCase()) || part.url === release.url)))
               return new RejectedRelease("not-improved",key,hash);
-            const assessment = await durableStep(ctx, `${media}:selection:${selectionIndex}:quality`, () => assessBookUpgrade(settings, {
+            const assessment = approved?.assessment ?? await durableStep(ctx, `${media}:selection:${selectionIndex}:quality`, () => assessBookUpgrade(settings, {
               title: book.title, author: book.author, description: book.description?.slice(0, 8000) ?? null,
               media, editionPreference: settings.agents.editionPreference, phase: "release", current: baseline.facts,
               candidate: { manifestation: selection.manifestation, parts: parts.map(part => ({
@@ -222,6 +243,12 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
             }
             bookUpgrade = { baseline, preflight: assessment };
           }
+          if (progress && plan && !approved) ctx.repo.transaction(() => {
+            const assessment = bookUpgrade?.preflight ?? null;
+            checkpoint.save(selectionIndex, key, evidence(assessment));
+            progress.save(media, {decision:plan.decision, partIds:plan.partIds,
+              ...(handedOff === undefined ? {} : {handedOff}), approved:{position:selectionIndex, assessment}});
+          });
           return { selectionIndex, selection, parts, bookUpgrade };
         };
         const enqueueDownloads = async (release: Evidence<typeof selectGroup>) => {
@@ -274,6 +301,8 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
               `[acquire] job=${job.id} book=${book.id} media=${media} selection=${selectionIndex} part=${partIndex} manifestation=${group.manifestationId ?? "auto"} snatch_release=${snatch.release.id} download_job=${snatch.jobId} idempotent=${snatch.idempotent}`
             );
           }
+          handedOff = selectionIndex;
+          if (plan) progress?.save(media, {decision:plan.decision, partIds:plan.partIds, handedOff});
           result.snatchSucceeded = true;
           return "queued" as const;
         };

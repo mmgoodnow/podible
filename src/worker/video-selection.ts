@@ -19,8 +19,8 @@ export function reviewedSelection<T>(repo: BooksRepo, history: CandidateHistory,
         checkpoint.save(position, offer.key, evidence(group));
       });
     },
-    resume(position: number) {
-      const saved = checkpoint.resume(position, key => evidence(readSelection(repo, scope, acquisitionId, key)));
+    restoreChoice(position: number) {
+      const saved = checkpoint.restoreChoice(position, key => evidence(readSelection(repo, scope, acquisitionId, key)));
       if (!saved || saved === "skip") return saved;
       if (history.find(saved.offer.key, saved.offer.infoHash)) return "skip" as const;
       return { offer: refreshFeedOffer(repo, scope.media, saved.offer), review: saved.review };

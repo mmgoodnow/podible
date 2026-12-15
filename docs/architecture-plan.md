@@ -350,6 +350,19 @@ private review evidence without putting provider URLs or review text in
 item history. A changed size limit triggers a new search; altered review
 evidence fails closed. Matching copies are not approved substitutes.
 
+Book discovery uses that checkpoint for each approved group of ordered
+parts. A successful handoff advances the format's position without releasing
+the reservation for later groups. Local dispatch tests interrupt both the
+first and second adds. Each run uses one search decision and two quality
+reviews, with no extra review or re-submission of a handed-off edition.
+These are mock client and model results, not a measurement of live costs.
+Cancellation starts a new generation with no previous approval. All 20
+kill, takeover and cancellation cases passed on the two layouts, including
+cancellation just after approval. Independent review flagged a separate
+gap after a book client accepts an add but before the release is bound:
+reconcile that intent before a health or admission change permits another
+choice. Ordinary search URLs can expire; refresh by exact identity only.
+
 This is not yet a common ranked queue: real video searches still regenerate
 alternatives and book download recovery can start another acquisition.
 The old layout has no shared decision history. Keep the explicit conversion

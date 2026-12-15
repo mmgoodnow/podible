@@ -29,7 +29,7 @@ export function search(run: TvRun) {
     packProbes, policy, excluded, retry, excludedHashes, history, stalledPacks,
   } = run;
   const choices = reviewedSelection(ctx.repo,history,{media:"tv",targetId:target.id},acquisition.id,
-    [run.expected,snapshot.episodeIds,policy,promotion?.fingerprint,intake.feedOffers?.map(o => o.key)],
+    [ctx.repo.jobExecutionGeneration(run.job.id),run.expected,snapshot.episodeIds,policy,promotion?.fingerprint,intake.feedOffers?.map(o => o.key)],
     z.object({reason:z.string()}));
   const splitStalledBatch = async () => {
     if (promotion || !stalledPacks.length || intake.stalledPacks || retry.capacityProblem || episodes.length < 2) return false;
@@ -112,8 +112,9 @@ export function search(run: TvRun) {
     }
     const probe = packProbes[attempt];
     if (packProbes.length && !probe) return exhausted();
-    const saved = choices.resume(attempt);
-    if (saved === "skip") return "retry" as const;
+    const saved = choices.restoreChoice(attempt);
+    if (saved === "skip" || (saved && (excluded.has(saved.offer.key) ||
+        (saved.offer.infoHash && excludedHashes.has(saved.offer.infoHash.toLowerCase()))))) return "retry" as const;
     if (saved) return {kind:"new" as const,plan,offer:saved.offer,reason:saved.review.reason};
     const searchEpisodes = probe ? [probe] : episodes;
     emit(`${attempt}:searching`, "searching", `Searching releases for ${entry.title}`);
