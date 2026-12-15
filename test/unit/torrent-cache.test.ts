@@ -5,7 +5,7 @@ import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { getOrFetchCachedTorrentBytes, torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
-import { cachedReleaseMetainfo, MetainfoHttpError } from "../../src/media/offers";
+import { cachedReleaseMetainfo, MetainfoHttpError, registrationReference } from "../../src/media/offers";
 import { indexerTrafficPrometheus } from "../../src/media/indexer-traffic";
 
 const torrent = (name: string) => bencode.encode({ info: {
@@ -26,6 +26,19 @@ async function fixture(run: (repo: BooksRepo, calls: string[], db: Database) => 
 }
 
 const identity = { provider: "fixture", providerGuid: "reused", url: "https://fixture.invalid/download" };
+
+test("a pending registration survives a provider reusing its listing for different content", () => fixture(async repo => {
+  const key = torrentCacheKeyFor(identity);
+  const original = torrent("original.mp3");
+  const infoHash = infoHashFromTorrentBytes(original);
+  repo.registrationCache.put({...identity,key,infoHash,torrentBytes:original});
+  const pinned = registrationReference(repo, {...identity,key:"offer",title:"Book",sizeBytes:10,seeders:1,
+    infoHash:null,attributes:{guid:identity.providerGuid}},original,infoHash)!;
+  const replacement = torrent("corrected.mp3");
+  repo.registrationCache.put({...identity,key,infoHash:infoHashFromTorrentBytes(replacement),torrentBytes:replacement});
+  expect(infoHashFromTorrentBytes(repo.registrationCache.resolve(pinned,identity.provider))).toBe(infoHash);
+  expect(repo.registrationCache.get(key)?.info_hash).toBe(infoHashFromTorrentBytes(replacement));
+}));
 
 test("book, screen and reuse fetches share timeouts, HTTP classification and streamed limits", async () => fixture(async (repo, _, db) => {
   const offer = { ...identity, key: "fixture", title: "Fixture", sizeBytes: 10, seeders: 1,

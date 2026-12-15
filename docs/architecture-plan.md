@@ -358,13 +358,35 @@ reviews, with no extra review or re-submission of a handed-off edition.
 These are mock client and model results, not a measurement of live costs.
 Cancellation starts a new generation with no previous approval. All 20
 kill, takeover and cancellation cases passed on the two layouts, including
-cancellation just after approval. Independent review flagged a separate
-gap after a book client accepts an add but before the release is bound:
-reconcile that intent before a health or admission change permits another
-choice. A resumed automatic video search can recover a 403/404/410 by
+cancellation just after approval. A resumed automatic video search can recover a 403/404/410 by
 refreshing just the URL of the exact listing. The expired-link test
 recovers without a new review and refuses a changed torrent hash. Pinned
 registrations always use their saved descriptor, never a refreshed listing.
+
+**Lost acknowledgements (local):** independent review found that a book
+worker could change course without accounting for a transfer already
+accepted by the client. [Book registration](../src/worker/book-registration.ts)
+now checkpoints each part before submission and uses the [same inspection](../src/media/transfer-manager.ts)
+as video on restart. Only confirmed absence permits another add. Changed
+ownership or location stops recovery. If a new hold or defect intervenes,
+record the transfer without starting a download job. A later eligible request
+can take up a held registration after checking it, without adding it again.
+The release, child job and part checkpoint commit together.
+
+[Offline dispatcher tests](../test/integration/book-quality.test.ts) cover
+a replaced provider listing, changed directory, newly blocked release,
+manual hold and a second-part interruption with the indexer offline. The last
+case queues two jobs with one edition review. These results cover a resumed
+operation, not adoption of uncertain effects after cancellation or sharing a
+single registration across independent book formats.
+
+**Sharing gate:** [book_attempt_per_transfer](../src/db/lifecycle/bindings.ts)
+assumes a registration has one book acquisition. Do not just drop the index:
+the [retirement check](../src/media/torrent-retirement-query.ts) reads one
+book binding. Replace that assumption with the complete set of consumers.
+Prove that a combined release can supply two independently verified items
+with one client add, and withdrawing either one cannot stop the other's
+transfer. A matching hash alone must not mark the other item fulfilled.
 
 **Discovery (local):** books, movies and TV use the [same search loop](../packages/engine/choices.ts).
 A partial result can win. A miss waits for deferred sources, including

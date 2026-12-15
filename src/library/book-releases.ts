@@ -23,6 +23,7 @@ type CreateReleaseInput = {
 };
 
 const format = z.enum(["audio", "ebook"]);
+export const registrationOnly = "Registration retained without a download";
 const state = z.enum(["snatched", "downloading", "downloaded", "imported", "failed"]);
 const id = (value: number) => {
   if (!Number.isSafeInteger(value) || value <= 0) throw new Error("Expected positive integer id");

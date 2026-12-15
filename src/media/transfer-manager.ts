@@ -10,6 +10,20 @@ import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
 import { beginDownloadAdd, checkDownloadAdmission, withRegistrationLock } from "./torrent-use";
 
 type Client = Pick<TorrentClient, "id" | "ensureAdded">;
+
+// Only an explicit not-found response proves an interrupted add did not land.
+export async function observePinnedDownload(client: Pick<TorrentClient,"inspect">, ref: TorrentRef,
+  location: DownloadLocation, assertActive: () => void) {
+  assertActive();
+  const seen = await client.inspect(ref).catch(error => {
+    if (error instanceof TorrentNotFoundError) return "absent" as const;
+    throw error;
+  });
+  assertActive();
+  if (seen !== "absent" && (!seen || seen.seedOnly || !matchesTorrent(seen,ref,location)))
+    throw new Error("Interrupted registration changed identity or layout");
+  return seen;
+}
 type Registration = {
   mode: "download" | "seed-only";
   infoHash: string;
@@ -105,18 +119,12 @@ export function registerLibraryDownload(
         if (await fs.realpath(sourceRoot) !== sourceRoot) throw new Error("Interrupted registration directory changed");
         assertActive();
         const ref = { clientId:client.id, nativeId:infoHash };
-        const seen = await client.inspect(ref).catch(error => {
-          if (error instanceof TorrentNotFoundError) return "absent" as const;
-          throw error;
-        });
-        assertActive();
+        const seen = await observePinnedDownload(client,ref,location,assertActive);
         const existing = records.torrent(client.id,infoHash);
         if (existing && existing.ownership_tag !== layout.owner)
           throw new Error("Torrent ownership conflicts with another domain");
         if (existing && downloadDirectory(layout,torrentLocation(JSON.parse(existing.location_json))) !== sourceRoot)
           throw new Error("Interrupted registration moved");
-        if (seen !== "absent" && (!seen || seen.seedOnly || !matchesTorrent(seen,ref,location)))
-          throw new Error("Interrupted registration changed identity or layout");
         settle(seen === "absent" ? null : ref, location, begin(location));
         return { blocked: true, reconciliation: seen === "absent" ? "absent" : "bound" };
       }

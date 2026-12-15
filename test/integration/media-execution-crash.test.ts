@@ -125,7 +125,7 @@ for (const { boundary, mode, shared } of scenarios.flatMap(scenario =>
       expect(torznab.searches).toHaveLength(researchCount);
       expect([...bookTorrentClient.adds].sort()).toEqual([...hashes].sort());
       if (boundary === "external-snatch")
-        expect(bookTorrentClient.addAttempts.filter((hash) => hash === hashes[0])).toHaveLength(2);
+        expect(bookTorrentClient.addAttempts.filter((hash) => hash === hashes[0])).toHaveLength(1);
       for (const hash of hashes) {
         const binding = repo.bookTorrents.get(hash);
         expect(binding).toMatchObject({ book_id: book.id, client_id: bookTorrentClient.id, relative_path: hash });

@@ -21,6 +21,7 @@ import {
   managedTransmission,
   prepareTransmission,
 } from "../../src/media/managed-transmission";
+import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { processDownloadJob } from "../../src/worker/downloads";
 import { testWorker } from "../fixtures/native-worker";
@@ -432,7 +433,7 @@ test("orphan reclamation refuses a missing torrent and does not create a replace
       ensureBookTorrentAdded(f.repo, f.settings, book.id, metainfo(), {
         bookTorrentClient: f.client,
       }),
-    ).rejects.toThrow("Missing fixture torrent");
+    ).rejects.toThrow(TorrentNotFoundError);
     expect(f.repo.bookTorrents.get(binding.info_hash)?.book_id).toBe(f.book.id);
     expect(f.client.adds).toHaveLength(1);
   } finally {

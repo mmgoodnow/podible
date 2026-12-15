@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { acquire, RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import type { BookProgress } from "./book-operation";
 import { selectionCheckpoint } from "./selection";
+import { bookRegistration, reconcileBookRegistration } from "./book-registration";
 import { bookDemand } from "./book-demand";
 import { acceptCandidate } from "@podible/engine/rules";
 import { selectSearchCandidates } from "../library/agents";
@@ -110,14 +111,20 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
       const feedEligible = payload.feedCandidateIds
         ? await durableStep(ctx, `${media}:feed-eligibility`, () => feedNeedsBook(ctx, book.id, media, payload.considerUpgrade))
         : true;
-      if (!feedEligible) return result;
       const repair = payload.repairReviewJobId === undefined ? null :
         validateBookRepair(ctx.repo, book.id, media, payload.repairReviewJobId);
       const baseline = audioEdition ? null : await durableStep(ctx, `${media}:quality-baseline`, () => repair ? null : currentBookQualityBaseline(ctx.repo, book.id, media));
-      if (!repair && baseline && !bookAutomaticUpgradeAllowed(ctx.repo, book.id, media)) return result;
+      const rejected = ctx.repo.candidateHistory(job.id,"discovery:"+job.id,media+":"+book.id);
+      const checkpoint = selectionCheckpoint(rejected, [
+        job.id, ctx.repo.jobExecutionGeneration(job.id), book.id, media, audioEdition, payload.repairReviewJobId,
+        baseline?.fingerprint, settings.agents.editionPreference,
+      ]);
+      const allowed = feedEligible && (!!repair || !baseline || bookAutomaticUpgradeAllowed(ctx.repo, book.id, media));
+      const stopped = progress && await reconcileBookRegistration(ctx, progress, book.id, media,
+        checkpoint.baseline, allowed, repair ? "recovery" : baseline ? "upgrade" : "initial");
+      if (!allowed) return result;
 
       const query = `${book.title} ${book.author}`.trim();
-      const rejected = ctx.repo.candidateHistory(job.id,"discovery:"+job.id,media+":"+book.id);
       const blocked = (candidate: TorznabResult) => ctx.repo.releaseHealth.isOfferBlocked(releaseOfferFromResult(candidate));
       const select = (results: TorznabResult[], completeFreshBatch = false) => {
         results = results.filter(candidate => !blocked(candidate));
@@ -181,10 +188,6 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
       try {
         const plan = progress?.read(media);
         if (plan === "queued") throw new Error("Book discovery already queued");
-        const checkpoint = selectionCheckpoint(rejected, [
-          job.id, ctx.repo.jobExecutionGeneration(job.id), book.id, media, audioEdition, payload.repairReviewJobId,
-          baseline?.fingerprint, settings.agents.editionPreference,
-        ]);
         let handedOff = plan?.handedOff;
         result.snatchSucceeded = handedOff !== undefined;
         const selectGroup = async (selectionIndex: number) => {
@@ -196,11 +199,13 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
           if (!groupEligible) return "done" as const;
           // Resolve server-owned IDs again after agent work/replay: feed polling may
           // have refreshed expiring URLs while this acquisition was pending.
-          const parts = feedSelection
+          const pinned = plan?.adding && plan.approved?.position === selectionIndex;
+          const parts = feedSelection && !pinned
             ? feedSelection.partIds[selectionIndex].map((id) =>
                 currentFeedCandidates(ctx, [id], media)[0].result)
             : selection.parts;
           const {key,hash} = editionIdentity(parts);
+          if (stopped?.position === selectionIndex) return new RejectedRelease("blocked",key,stopped.infoHash);
           if (feedSelection && (parts.length !== selection.parts.length || parts.some((part, i) =>
             releaseOfferFromResult(part).key !== releaseOfferFromResult(selection.parts[i]!).key)))
             throw new Error("Book RSS candidate changed its immutable identity");
@@ -216,12 +221,15 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
 
           const evidence = (assessment: BookQualityAssessment | null) =>
             ({ selection: plan?.decision.selections[selectionIndex], ids: plan?.partIds?.[selectionIndex], assessment });
-          const approved = plan && checkpoint.restoreChoice(selectionIndex, selectedKey => {
+          const restored = plan && checkpoint.restoreChoice(selectionIndex, selectedKey => {
             if (selectedKey !== key || plan.approved?.position !== selectionIndex)
               throw new Error("Mismatched book selection checkpoint");
             return evidence(plan.approved.assessment);
           });
-          if (approved === "skip") return "retry" as const;
+          if (restored === "skip") return "retry" as const;
+          // A reconciled add has already passed review under this baseline,
+          // even on a database without a separate public choice history.
+          const approved = restored ?? (pinned ? plan.approved : undefined);
           let bookUpgrade: { baseline: NonNullable<typeof baseline>; preflight: BookQualityAssessment } | undefined;
           if (baseline) {
             const currentReleases = ctx.repo.assets.listAssetsByManifestation(baseline.id)
@@ -247,7 +255,8 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
             const assessment = bookUpgrade?.preflight ?? null;
             checkpoint.save(selectionIndex, key, evidence(assessment));
             progress.save(media, {decision:plan.decision, partIds:plan.partIds,
-              ...(handedOff === undefined ? {} : {handedOff}), approved:{position:selectionIndex, assessment}});
+              ...(handedOff === undefined ? {} : {handedOff}), approved:{position:selectionIndex, assessment,
+                submitted: plan.approved?.position === selectionIndex ? plan.approved.submitted ?? [] : []}});
           });
           return { selectionIndex, selection, parts, bookUpgrade };
         };
@@ -278,6 +287,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
             },
             {
               automatic: true,
+              registration: progress && bookRegistration(ctx,progress,media,checkpoint.baseline),
               bookUpgrade,
               bookRepair: repair ? { reviewJobId: payload.repairReviewJobId! } : undefined,
               audioEditionRequestId: audioEdition ? job.id : undefined,

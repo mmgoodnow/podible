@@ -95,7 +95,7 @@ export class RegistrationCache {
     const row = typedGet(this.db, dbSql.selectFrom("torrent_cache").select(["key","torrent_bytes"])
       .where(sql<number>`rowid`, "=", ref.row).where("provider", "=", provider).where("info_hash", "=", ref.infoHash));
     if (!row?.key || digest(row.key) !== ref.keyDigest || inspectMetainfo(row.torrent_bytes).infoHash !== ref.infoHash)
-      throw new Error("Movie registration metadata changed");
+      throw new Error("Registration metadata changed");
     return row.torrent_bytes;
   }
 }

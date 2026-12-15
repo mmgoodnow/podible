@@ -4,7 +4,7 @@ import type { Database } from "bun:sqlite";
 import { dbSql, typedGet } from "../db/typed";
 import { initializeManagedContent } from "./library-view";
 import { resumeDownload } from "./transfer-controls";
-import { registerTransfer } from "./transfer-manager";
+import { observePinnedDownload, registerTransfer } from "./transfer-manager";
 import type { AppSettings } from "../app-types";
 import type { BooksRepo } from "../repo";
 import {
@@ -175,9 +175,9 @@ export class BookTorrentsRepo {
     }).immediate();
   }
 
-  use<T>(binding: BookTorrentBinding, action: () => Promise<T>) {
+  use<T>(binding: BookTorrentBinding, action: () => Promise<T>, identity?: string) {
     return withDatabaseTorrentUse(this.db, this.beforeWrite, { clientId: binding.client_id, infoHash: binding.info_hash },
-      action);
+      action, identity);
   }
 }
 
@@ -375,6 +375,26 @@ function validateSnapshot(
     throw new Error("Book torrent identity or location changed");
 }
 
+export function reconcileBookAdd(repo: BookRepo, client: TorrentClient | undefined, bookId: number,
+  intent: { infoHash:string; clientId:string; rootToken:string; rootPath:string },
+  active: () => void, settle: (present: boolean) => void) {
+  const current = () => {
+    active();
+    const row = repo.bookTorrents.get(intent.infoHash);
+    if (!row || row.book_id !== bookId || row.client_id !== intent.clientId ||
+        row.root_token !== intent.rootToken || row.root_path !== intent.rootPath)
+      throw new Error("Interrupted book registration changed ownership");
+    return row;
+  };
+  const binding = current();
+  return repo.bookTorrents.use(binding, async () => {
+    await validateDirectory(binding);
+    const seen = await observePinnedDownload(clientFor(binding,client),refFor(binding),locationFor(binding),active);
+    current();
+    settle(seen !== "absent");
+  }, "book-add");
+}
+
 export async function ensureBookTorrentAdded(
   repo: BookRepo,
   settings: AppSettings,
@@ -382,6 +402,8 @@ export async function ensureBookTorrentAdded(
   metainfo: Uint8Array,
   options: {
     offerKey?: string;
+    beforeAdd?: (binding: BookTorrentBinding) => void;
+    alreadyAdded?: boolean;
     bookTorrentClient?: TorrentClient;
     assertActive?: () => void;
     currentMetainfo?: () => Uint8Array;
@@ -442,16 +464,18 @@ export async function ensureBookTorrentAdded(
     assertActive();
     binding = repo.bookTorrents.reclaimOrphan(binding, bookId);
   }
-  const ref = await registerTransfer(client, {
+  options.beforeAdd?.(binding);
+  const ref = options.alreadyAdded ? refFor(binding) : await registerTransfer(client, {
     mode: "download", infoHash: binding.info_hash,
     metainfo: options.currentMetainfo?.() ?? metainfo,
     location: locationFor(binding),
   });
   const snapshot = await client.inspect(ref);
   validateSnapshot(binding, snapshot);
+  if (snapshot.seedOnly) throw new Error("Cannot resume a seed-only registration as a book download");
   await resumeDownload(client, { ref, location: locationFor(binding), assertActive }, snapshot, "start");
   return binding;
-  });
+  }, options.beforeAdd ? "book-add" : undefined);
 }
 
 /** Missing binding means a pre-Transmission release. Never infer its backend from settings. */

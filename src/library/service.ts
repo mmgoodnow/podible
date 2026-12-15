@@ -2,7 +2,7 @@ import { bookFormats, bookJobs } from "../media/formats";
 import { directedSearch, type AutoAcquireOptions } from "../media/book-search";
 import { allocateItems } from "@podible/engine/demand";
 import { BooksRepo } from "../repo";
-import { ensureBookTorrentAdded } from "../media/book-torrents";
+import { ensureBookTorrentAdded, type BookTorrentBinding } from "../media/book-torrents";
 import type { TorrentClient } from "../media/torrent-client";
 import { getOrFetchCachedTorrentBytes } from "../media/torrent-cache";
 import { normalizeInfoHash } from "../media/torrent";
@@ -13,7 +13,9 @@ import { inferLanguageFromReleaseTitles, normalizeLanguageCode } from "@podible/
 import type { IndexerSearchBatch, TorznabResult } from "./torznab";
 import type { AppSettings, MediaType, ReleaseRow } from "../app-types";
 import type { WorkerContext } from "../worker/context";
-import { releaseOfferFromResult } from "../media/release-offer";
+import { releaseOfferFromResult, type ReleaseOffer } from "../media/release-offer";
+import { inspectMetainfo } from "../media/metainfo";
+import { registrationOnly } from "./book-releases";
 import { rememberSelectedCopies } from "../media/selected-copies";
 import { bookSelectionKey, scheduleBookCopies } from "../media/reuse-dispatch";
 import { z } from "zod";
@@ -68,7 +70,14 @@ export type SnatchGroupResult = {
   results: SnatchResult[];
 };
 
+export interface BookRegistration {
+  restore(part: number, offer: ReleaseOffer): Uint8Array | undefined;
+  pin(part: number, offer: ReleaseOffer, binding: BookTorrentBinding, bytes: Uint8Array): void;
+  bound(part: number, releaseId: number): void;
+}
+
 type SnatchRuntimeOptions = {
+  registration?: BookRegistration;
   /** Worker-owned acquisition only; public/manual snatches establish a replacement hold. */
   automatic?: boolean;
   bookUpgrade?: { baseline: BookUpgradeBaseline; preflight: BookQualityAssessment };
@@ -314,7 +323,12 @@ export async function runSnatch(
   const existingByClaimedHash = explicitHash ? repo.bookReleases.byInfoHash(explicitHash) : null;
 
   snatchLog(`[snatch] fetch_torrent start`);
-  const { bytes: torrentBytes, cacheHit, metadata } = await getOrFetchCachedTorrentBytes(
+  const partIndex = sequenceInManifestation ?? 0;
+  const {registration} = runtime;
+  const restored = registration?.restore(partIndex, offer);
+  const { bytes: torrentBytes, cacheHit, metadata } = restored
+    ? {bytes:restored, cacheHit:true, metadata:inspectMetainfo(restored, explicitHash)}
+    : await getOrFetchCachedTorrentBytes(
     repo,
     {
       provider: request.provider,
@@ -346,11 +360,16 @@ export async function runSnatch(
   };
 
   const retainedEvidence = retainBookSelectionIntent(repo, request, derivedHash, runtime.selectedCopies);
+  const held = (release: ReleaseRow) => {
+    if (release.book_id !== request.bookId) throw new Error(`Infohash already linked to book ${release.book_id}`);
+    if (release.media_type !== request.mediaType) throw new Error("Infohash belongs to another book format");
+    if (release.status !== "failed" || release.error !== registrationOnly) return false;
+    if (repo.bookTorrents.get(derivedHash)?.release_id !== release.id || repo.listReleaseDownloadJobs(release.id).length)
+      throw new Error("Retained book registration changed ownership");
+    return true;
+  };
   const existingByDerived = repo.bookReleases.byInfoHash(derivedHash);
-  if (existingByDerived) {
-    if (existingByDerived.book_id !== request.bookId) {
-      throw new Error(`Infohash already linked to book ${existingByDerived.book_id}`);
-    }
+  if (existingByDerived && !held(existingByDerived)) {
     snatchLog(
       `[snatch] dedupe reason=derived_hash release=${existingByDerived.id} info_hash=${existingByDerived.info_hash} provider_guid=${JSON.stringify(existingByDerived.provider_guid)}`
     );
@@ -360,6 +379,7 @@ export async function runSnatch(
       for (const evidence of retainedEvidence) retainBookSelectedCopies(repo, existingByDerived, evidence);
       if (repo.assets.listAssetsByBook(existingByDerived.book_id).some(asset => asset.source_release_id === existingByDerived.id))
         scheduleBookCopies(repo, existingByDerived);
+      registration?.bound(partIndex, existingByDerived.id);
       return idempotentResult(repo, existingByDerived);
     });
   }
@@ -368,6 +388,8 @@ export async function runSnatch(
   try {
     await ensureBookTorrentAdded(repo, settings, request.bookId, torrentBytes, {
       offerKey: offer.key,
+      alreadyAdded: !!restored || !!existingByDerived,
+      beforeAdd: registration && (binding => registration.pin(partIndex, offer, binding, torrentBytes)),
       currentMetainfo: () => repo.trackerAnnounces.currentMetainfo(request.provider, torrentBytes),
       bookTorrentClient: runtime.bookTorrentClient,
       assertActive: runtime.assertActive ?? (() => runtime.execution?.assertActive()),
@@ -382,12 +404,12 @@ export async function runSnatch(
     repo.releaseHealth.assertEligible(offer.key, derivedHash);
     retainManualChoice();
     const existing = repo.bookReleases.byInfoHash(derivedHash);
-    if (existing) {
-      if (existing.book_id !== request.bookId) throw new Error(`Infohash already linked to book ${existing.book_id}`);
+    if (existing && !held(existing)) {
       checkEditionReplay(existing);
       for (const evidence of retainedEvidence) retainBookSelectedCopies(repo, existing, evidence);
       if (repo.assets.listAssetsByBook(existing.book_id).some(asset => asset.source_release_id === existing.id))
         scheduleBookCopies(repo, existing);
+      registration?.bound(partIndex, existing.id);
       return idempotentResult(repo, existing);
     }
     if (manifestationId === null) {
@@ -403,7 +425,7 @@ export async function runSnatch(
     }
 
     const reason = runtime.bookRepair ? "recovery" : runtime.bookUpgrade ? "upgrade" : "initial";
-    const release = repo.bookReleases.create({
+    const release = existing ? repo.bookReleases.setStatus(existing.id, "snatched") : repo.bookReleases.create({
       reason,
       bookId: request.bookId,
       provider: request.provider,
@@ -436,6 +458,7 @@ export async function runSnatch(
       recordAudioEditionPart(repo, runtime.audioEditionRequestId, manifestationId, sequenceInManifestation,
         { releaseId: release.id, downloadJobId: job.id });
     snatchLog(`[snatch] created release=${release.id} download_job=${job.id} info_hash=${release.info_hash}`);
+    registration?.bound(partIndex, release.id);
 
     return {
       release,

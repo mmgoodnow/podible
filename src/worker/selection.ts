@@ -12,6 +12,7 @@ export function selectionCheckpoint(history: CandidateHistory, rules: unknown) {
   const cursor = (position: number, key: string, evidence: unknown) =>
     fingerprint([baseline, position, key, evidence]);
   return {
+    baseline,
     save(position: number, key: string, evidence: unknown) {
       history.select({key, position, baseline, cursor:cursor(position, key, evidence)});
     },

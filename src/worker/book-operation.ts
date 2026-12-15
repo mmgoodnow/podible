@@ -5,6 +5,7 @@ import type { MediaType } from "../app-types";
 import type { Claim } from "../db/operations";
 import { IndexerSearchError } from "../media/indexer-errors";
 import { bookQualityAssessmentSchema } from "../library/quality";
+import { registrationCacheRef } from "../db/registration-cache";
 import { processAcquireJob } from "./acquire";
 import type { WorkerContext } from "./context";
 import { runJobOperation } from "./job-operation";
@@ -18,10 +19,19 @@ const part = z.object({
   raw: z.record(z.string(), z.json()),
 });
 const offer = z.object({
+  adding: z.strictObject({
+    part:z.number().int().nonnegative(), key:z.string().min(1), cache:registrationCacheRef,
+    clientId:z.string().min(1), rootToken:z.string().min(1), rootPath:z.string().min(1),
+    baseline:z.string().length(64),
+  }).optional(),
   handedOff: z.number().int().nonnegative().optional(),
   approved: z.object({
     position: z.number().int().nonnegative(),
     assessment: bookQualityAssessmentSchema.nullable(),
+    submitted: z.array(z.strictObject({
+      part: z.number().int().nonnegative(), key: z.string().min(1),
+      releaseId: z.number().int().positive(), cache: registrationCacheRef,
+    })).optional(),
   }).optional(),
   partIds: z.array(z.array(z.number().int().positive())).nullable(),
   decision: z.object({
@@ -73,6 +83,10 @@ export function advanceBook(ctx: BookContext & Pick<WorkerContext, "modelProvide
     try {
       await processAcquireJob({ repo, getSettings: ctx.getSettings, onLog: ctx.onLog, modelProvider: ctx.modelProvider,
         bookTorrentClient: ctx.bookTorrentClient, assertOperationActive: active }, job, progress);
+      for (const media of ["audio","ebook"] as const) {
+        const plan = state[media];
+        if (plan && plan !== "queued" && plan.adding) throw new Error("Unsettled book registration");
+      }
       return { to: "done" };
     } catch (error) {
       if (!(error instanceof IndexerSearchError) || error.retryAfterMs === null) throw error;

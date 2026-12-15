@@ -1,4 +1,5 @@
 import path from "node:path";
+import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import type {
   DownloadLocation,
@@ -78,7 +79,7 @@ export class MockBookTorrentClient implements TorrentClient {
   private record(ref: TorrentRef) {
     if (ref.clientId !== this.id) throw new Error("Foreign fixture client");
     const record = this.records.get(ref.nativeId);
-    if (!record) throw new Error("Missing fixture torrent");
+    if (!record) throw new TorrentNotFoundError();
     return record;
   }
   async inspect(ref: TorrentRef) {
