@@ -22,7 +22,7 @@ function fixture(reuse = false) {
   store.begin({ id: "attempt",reason: "initial",itemIds });
   store.attach(attachment("attempt","alternative"));
   store.attach(attachment("attempt","source"));
-  store.stage({ acquisitionId: "attempt",transferId: "source",versionId: "pack",
+  store.stage({ acquisitionId: "attempt",transferId: "source",releaseId: "source",versionId: "pack",
     items: itemIds.map(itemId => ({ itemId,files: [{ id: itemId,path: itemId,sizeBytes: 1 }] })) });
   store.activate("pack",itemIds);
   if (reuse) {
@@ -133,7 +133,7 @@ test("recheck sibling policy demand, even if evicted, and fence all shared items
   expect(store.candidates(workId)).toHaveLength(2);
   lifecycle.request({ ...request,id: "later",items: [item("sibling")] });
   db.transaction(() => new VersionStore(db).share("pack","b","sibling"))();
-  db.exec("UPDATE lifecycle_items SET evicted=1 WHERE id='sibling'");
+  db.exec("INSERT INTO retention_resources VALUES('item','sibling','evicted','unknown',1,'now')");
   expect(store.claim(workId,"source","op","1")).toBe(false);
   expect(store.candidates(workId)).toEqual([]);
   lifecycle.withdraw("later",1);
@@ -162,7 +162,7 @@ for (const [reason,sql] of Object.entries({
   "partial mapping": "DELETE FROM lifecycle_file_sources WHERE item_id='b'",
   "missing pack file": "DELETE FROM lifecycle_version_files WHERE item_id='b'",
   "partial reuse": "DELETE FROM lifecycle_seed_files WHERE file_id='b'",
-  "unproven sibling of the source": "INSERT INTO lifecycle_items VALUES('c','work','unit','c',0); INSERT INTO lifecycle_acquisition_items VALUES('attempt','c')",
+  "unproven sibling of the source": "INSERT INTO lifecycle_items VALUES('c','work','unit','c'); INSERT INTO lifecycle_acquisition_items VALUES('attempt','c')",
   "cancelled owner": "UPDATE lifecycle_acquisitions SET status='cancelled' WHERE id='attempt'",
   "unowned seed": "INSERT INTO lifecycle_seed_files VALUES('seed','a',NULL)",
   "foreign sibling": "INSERT INTO lifecycle_works VALUES('foreign','fixture'); UPDATE lifecycle_items SET work_id='foreign' WHERE id='b'",

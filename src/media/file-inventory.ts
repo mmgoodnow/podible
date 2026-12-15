@@ -1,5 +1,6 @@
 import { libraryFormats } from "./formats";
 import { InventoryStore } from "@podible/lifecycle/store";
+import { refreshProofs } from "../db/lifecycle/file-proofs";
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -76,6 +77,7 @@ export function claimManagedFile(db: Database, file: { id: string; relativePath:
     db.query("INSERT INTO managed_content_file_keys(id,probe_json,created_at) VALUES(?,?,?)")
       .run(file.id, encode(file.probe), now);
     new InventoryStore(db).claim({ id: "managed:" + file.id, path: file.relativePath, sizeBytes: file.sizeBytes });
+    refreshProofs(db, { managedFileId: file.id });
     return;
   }
   db.query("INSERT INTO managed_content_files(id,relative_path,size_bytes,probe_json,created_at) VALUES(?,?,?,?,?)")

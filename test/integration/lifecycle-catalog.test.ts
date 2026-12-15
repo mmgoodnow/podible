@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { installLifecycle } from "@podible/lifecycle/schema";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
-import { importCatalog } from "../../src/db/lifecycle/catalog";
+import { exportSuspensions, importCatalog } from "../../src/db/lifecycle/catalog";
 
 const added = "2026-01-01T00:00:00.000Z";
 const requested = "2026-02-01T00:00:00.000Z";
@@ -25,11 +25,16 @@ beforeEach(() => {
 afterEach(() => db.close());
 
 function convert() {
-  db.transaction(() => importCatalog(db))();
+  db.transaction(() => {
+    importCatalog(db);
+    exportSuspensions(db);
+  })();
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   return {
     works: db.query("SELECT id, family FROM lifecycle_works ORDER BY id").values(),
-    items: db.query("SELECT id, work_id, format, policy_key, evicted FROM lifecycle_items ORDER BY id").values(),
+    items: db.query(`SELECT id, work_id, format, policy_key,
+      EXISTS(SELECT 1 FROM lifecycle_suspensions WHERE item_id=i.id)
+      FROM lifecycle_items i ORDER BY id`).values(),
     demands: db.query(`SELECT id, item_id, source, user_id, created_at, withdrawn_at
       FROM lifecycle_demands ORDER BY id, item_id`).all(),
   };

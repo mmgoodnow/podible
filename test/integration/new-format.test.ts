@@ -121,7 +121,7 @@ test("a test-only format shares transfer wakeups, crash recovery and verified ac
           const files = trackIds.map(id => ({ id, name: id + ".flac" }));
           const assign = fileClaims(tracks, files, file => file.id);
           const names = tracks.map(track => assign(track.id, [track]).name);
-          store.stage({ acquisitionId: claim.id, transferId: claim.id, versionId: claim.id,
+          store.stage({ acquisitionId: claim.id, transferId: claim.id, releaseId: claim.id, versionId: claim.id,
             items: itemIds.map((itemId, i) => ({ itemId, files: [
               { id: claim.id + ":" + names[i], path: claim.id + "/" + names[i], sizeBytes: 100 },
             ] })) });

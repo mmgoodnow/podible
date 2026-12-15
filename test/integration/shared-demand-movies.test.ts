@@ -75,6 +75,23 @@ async function setup() {
   };
 }
 
+test("movie eviction and repeat request change shared presence without changing membership", async () => {
+  await using f = await setup();
+  const { id, targetId } = await f.request();
+  const key = { namespace: "movie-target", id: String(targetId) };
+  const store = f.repo.itemJobs.store;
+  const target = f.repo.movies.target(targetId)!;
+  const check = (evicted: boolean) => {
+    expect(f.repo.movies.demand(target).evicted).toBe(evicted);
+    expect(store.item("movie:" + targetId)).toMatchObject({ claims: 1, evicted });
+  };
+  check(false);
+  f.repo.retention.evict(key, { expectedRevision: f.repo.retention.get(key)!.revision, reason: "Storage pressure" });
+  check(true);
+  expect((await f.request()).id).toBe(id);
+  check(false);
+});
+
 test("movie RPC shares work across claims and publishes an acquisition and upgrade after demand cutover", async () => {
   await using f = await setup();
   const first = await f.request();

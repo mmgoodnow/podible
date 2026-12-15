@@ -33,6 +33,22 @@ converted database. The album and mixed catalog tests exercise both paths.
 Pre-cutover installations still need the old writers until an authorized
 offline migration. An inventory copy is never an application installation.
 
+**Shared revision 6:** eviction is live intent, not a flag copied at import.
+The engine reads current retention decisions, including individual episode
+exclusions. [Season cleanup](../test/integration/tv-retention.test.ts)
+preserves claims and other seasons. Explicit re-requests can restore presence
+without a duplicate claim or job. Standalone exports translate catalog intent
+into item keys because they do not ship the catalog.
+
+Independent review reproduced two order-dependent ownership failures. The
+[provenance tests](../test/integration/lifecycle-provenance.test.ts) exercise
+seed receipts arriving before file adoption and two offers for the same
+registration. A version now records its contributing release per acquisition.
+Recovery reads that link, not a TV receipt or the first offer on a torrent.
+Existing revision 5 installs [repair the links](../src/db/lifecycle/upgrade.ts)
+and switch the presence read in one transaction. Unknown origin holds stay
+in place. This is not the offline migration for pre-cutover libraries.
+
 **Proved locally:** the [mixed catalog](../test/integration/lifecycle-versions.test.ts)
 reopens with 24 former write tables replaced by read-only views. Existing
 numeric IDs, policy and decision data remain in catalog tables. On converted
@@ -123,8 +139,9 @@ backup of the current application schema**, never a live WAL database. Budget
 space for two private copies plus SQLite working space. One checks complete
 inventory parity. The other compares the original rows against all 24
 read-only views. After reopening both copies, the rehearsal compares transfer
-and file identities, acquisition and job bindings, releases, version coverage, file
-sources and video publications in both directions. The raw inventory does
+and file identities, acquisition and job bindings, releases, suspended items,
+version coverage, contributing releases, file sources and video publications
+in both directions. The raw inventory does
 not choose between book alternatives; application tests check those choices.
 This is a rehearsal, not an installation command.
 Both destinations are discarded. A failed conversion rolls

@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { usesLifecycle } from "./installation";
 
 type Version = { movieVersionId: number } | { tvVersionId: number } | { bookVersionId: number };
-type Scope = Version | { family: "movie" | "tv" | "book"; attempt: number } | { torrentId: number };
+type Scope = Version | { family: "movie" | "tv" | "book"; attempt: number } | { torrentId: number } | { managedFileId: string };
 
 // SQLite compares booleans and numeric strings equal to integer IDs.
 // Resolve the claimed identity *before* checking acquisition membership:
@@ -53,7 +53,20 @@ function origins(family: "movie" | "tv" | "book", all = false) {
     WHERE json_valid(v.facts_json) ${where}
       AND json_type(v.facts_json,'$.source.ref.clientId')='text' AND v.facts_json ->> '$.source.ref.clientId'=t.client_id
       AND json_type(v.facts_json,'$.source.ref.nativeId')='text' AND v.facts_json ->> '$.source.ref.nativeId'=t.native_id
-      AND coalesce(v.facts_json ->> '$.source.offerKey',t.offer_key)=t.offer_key
+      -- One registration retains its first offer even when a later batch
+      -- selects the same pack under another GUID. Require the full binding
+      -- for that alias; ref-only historical records cannot establish one.
+      AND (coalesce(v.facts_json ->> '$.source.offerKey',t.offer_key)=t.offer_key OR (
+        json_type(v.facts_json,'$.source.offerKey')='text'
+        AND json_type(v.facts_json,'$.selectedOfferKey')='text'
+        AND nullif(v.facts_json ->> '$.source.offerKey','')=v.facts_json ->> '$.selectedOfferKey'
+        AND json_type(v.facts_json,'$.source.manifest.infoHash')='text'
+        AND v.facts_json ->> '$.source.manifest.infoHash'=t.native_id
+        AND v.facts_json ->> '$.source.location.rootId'='tv'
+        AND json_type(v.facts_json,'$.source.location.relativePath')='text'
+        AND CASE WHEN json_valid(t.location_json) THEN t.location_json ->> '$.rootId'='tv'
+          AND nullif(t.location_json ->> '$.relativePath','')=v.facts_json ->> '$.source.location.relativePath' END
+      ))
       AND coalesce(v.facts_json ->> '$.source.manifest.infoHash',t.native_id)=t.native_id`;
   return `WITH ${movieEvidence(where)} ${insert}
     SELECT 'movie:' || v.id,'movie:' || v.acquisition_id,'torrent:' || v.torrent_id
@@ -79,6 +92,16 @@ function holds(family: "movie" | "tv", all = false) {
     ON CONFLICT(version_id) DO UPDATE SET client_id=NULL,native_id=NULL`;
 }
 
+const managedSeedRows = `
+  SELECT 'torrent:' || t.id,'managed:' || f.id FROM cross_seed_file_history h
+  JOIN media_torrents t ON t.id=h.torrent_id JOIN managed_content_files f ON f.id=h.source_id`;
+
+function managedSeeds(all = false) {
+  return `INSERT INTO lifecycle_seed_files(transfer_id,file_id)
+    ${managedSeedRows} WHERE ${all ? "1" : "h.source_id=?1"}
+    ON CONFLICT(transfer_id,file_id) WHERE acquisition_id IS NULL DO NOTHING`;
+}
+
 function seeds(all = false) {
   const where = all ? "" : " WHERE h.torrent_id=?1";
   return `INSERT INTO lifecycle_seed_files(transfer_id,file_id)
@@ -86,21 +109,67 @@ function seeds(all = false) {
     JOIN media_torrents t ON t.id=h.torrent_id
     JOIN asset_files f ON 'book-file:' || f.id=h.source_id
       AND f.id=substr(h.source_id,length('book-file:')+1) ${where}
-    UNION
-    SELECT 'torrent:' || t.id,'managed:' || f.id FROM cross_seed_file_history h
-    JOIN media_torrents t ON t.id=h.torrent_id JOIN managed_content_files f ON f.id=h.source_id ${where}`;
+    UNION ${managedSeedRows} ${where}`;
+}
+
+// Only materialize an offer after proving a version's exact registration.
+// The original torrent offer remains the fallback for older ref-only facts.
+function captureReleases(db: Database, version?: string, importing = false) {
+  const where = version === undefined ? "" : "AND o.version_id=?1";
+  // The offline importer runs before numeric catalog IDs have indexed
+  // lifecycle keys. Build those joins once, not per file or registration.
+  const keys = importing ? `WITH
+    torrent_keys AS MATERIALIZED (SELECT 'torrent:' || id AS transfer_id,offer_key FROM media_torrents),
+    tv_version_keys AS MATERIALIZED (SELECT 'tv:' || id AS version_id,facts_json FROM tv_versions)` : "";
+  db.run(`
+    ${keys}
+    INSERT INTO lifecycle_version_releases(version_id,acquisition_id,release_id)
+    SELECT o.version_id,o.acquisition_id,r.release_id
+    FROM lifecycle_version_transfers o
+    JOIN torrent_keys t ON o.transfer_id=t.transfer_id
+    LEFT JOIN tv_version_keys v ON o.version_id=v.version_id
+    JOIN lifecycle_acquisition_releases r ON r.acquisition_id=o.acquisition_id
+      AND r.release_id=CASE WHEN o.acquisition_id GLOB 'book:*' THEN o.acquisition_id
+        WHEN v.version_id IS NULL THEN 'offer:' || t.offer_key
+        WHEN json_valid(v.facts_json) THEN 'offer:' || coalesce(v.facts_json ->> '$.source.offerKey',t.offer_key) END
+    WHERE 1 ${where}
+    ON CONFLICT(version_id,acquisition_id) DO NOTHING`, version === undefined ? [] : [version]);
 }
 
 export function importTransferFiles(db: Database) {
   db.exec("CREATE INDEX IF NOT EXISTS cross_seed_files_by_torrent ON cross_seed_file_history(torrent_id,source_id)");
   for (const family of ["book","movie","tv"] as const) db.exec(origins(family,true));
+  captureReleases(db, undefined, true);
   for (const family of ["movie","tv"] as const) db.exec(holds(family,true));
   db.exec(seeds(true));
+}
+
+/** Run inside the shared-install upgrade, before advancing its revision. */
+export function backfillFileProofs(db: Database) {
+  if (!db.inTransaction) throw new Error("Backfilling file proofs requires a transaction");
+  db.exec(managedSeeds(true));
+  captureReleases(db);
+  // Recheck only held TV references with a matching registration. Do not
+  // clear unknown holds or replace an existing source during the upgrade.
+  const held = db.query<{ id: number }, []>(`
+    SELECT v.id FROM lifecycle_origin_holds h JOIN tv_version_keys v USING(version_id)
+    JOIN media_torrents t ON t.client_id=h.client_id AND t.native_id=h.native_id
+    WHERE NOT EXISTS (SELECT 1 FROM lifecycle_version_transfers o WHERE o.version_id=h.version_id)
+      AND CASE WHEN json_valid(v.facts_json) THEN
+        v.facts_json ->> '$.source.ref.clientId'=h.client_id
+        AND v.facts_json ->> '$.source.ref.nativeId'=h.native_id
+        AND v.facts_json ->> '$.source.offerKey'<>t.offer_key END`).all();
+  for (const { id } of held) recordSource(db,"tv",id);
 }
 
 export function refreshProofs(db: Database, scope: Scope): void {
   if (!usesLifecycle(db)) return;
   if (!db.inTransaction) throw new Error("Refreshing file proofs requires a transaction");
+  if ("managedFileId" in scope) {
+    // A sealed pack member can supply a seed before the library adopts it.
+    db.query(managedSeeds()).run(scope.managedFileId);
+    return;
+  }
   if ("torrentId" in scope) {
     // An optimistic seed may disappear while the same registration remains
     // an exact source. Neither role can erase or manufacture the other.
@@ -125,6 +194,7 @@ export function refreshProofs(db: Database, scope: Scope): void {
 function recordSource(db: Database, family: "book" | "tv" | "movie", id: number) {
   db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?",[family + ":" + id]);
   db.query(origins(family)).run(id);
+  captureReleases(db, family + ":" + id);
   if (family !== "book") {
     db.run("DELETE FROM lifecycle_origin_holds WHERE version_id=?",[family + ":" + id]);
     db.query(holds(family)).run(id);

@@ -144,9 +144,9 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
           };
           return "done" as const;
         }
-        return row;
+        return { ...row, releaseId: choice.release.id };
       },
-      async inspect(row: Registration) {
+      async inspect(row: Registration & { releaseId: string }) {
         const inventory = new Map(row.files.map(file => [file.id,file]));
         if (inventory.size !== row.files.length) throw new Error("Duplicate file identity");
         const coverage = family.coverage(scope,row.files).map(({itemId,fileIds}) => ({
@@ -156,9 +156,9 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
             return file;
           }),
         }));
-        return { transferId:row.transfer.id,items:coverage };
+        return { transferId:row.transfer.id,releaseId:row.releaseId,items:coverage };
       },
-      async stageForPublication(evidence: {transferId:string;items:Coverage}) {
+      async stageForPublication(evidence: {transferId:string;releaseId:string;items:Coverage}) {
         commit = () => {
           store.stage({acquisitionId,versionId,...evidence});
           return {to:"ready",stage:"verify"};

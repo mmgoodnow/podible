@@ -1,4 +1,27 @@
 import type { Database } from "bun:sqlite";
+import { directSuspensions } from "@podible/lifecycle/schema";
+
+// Project the current intent, not the state at conversion time. Neither
+// withdrawing demand nor observing a missing file constitutes an eviction.
+export function installCatalogSuspensions(db: Database) {
+  db.exec(`
+    CREATE INDEX lifecycle_movie_suspensions ON retention_resources('movie:' || resource_id)
+      WHERE namespace='movie-target' AND desired_presence='evicted';
+    DROP VIEW IF EXISTS lifecycle_suspensions;
+    CREATE VIEW lifecycle_suspensions AS
+      ${directSuspensions}
+      UNION ALL
+      SELECT 'movie:' || resource_id FROM retention_resources
+      WHERE namespace='movie-target' AND desired_presence='evicted'
+      UNION ALL
+      SELECT i.item_id FROM lifecycle_tv_items i JOIN retention_resources r
+        ON r.namespace='tv-target' AND r.resource_id=CAST(i.target_id AS TEXT)
+      WHERE r.desired_presence='evicted'
+      UNION ALL
+      SELECT i.item_id FROM lifecycle_tv_items i JOIN tv_episode_absences a
+        ON a.target_id=i.target_id AND a.episode_id=i.episode_id;
+  `);
+}
 
 /** Import into empty lifecycle tables on the caller's offline copy and transaction. */
 export function importCatalog(db: Database): void {
@@ -10,22 +33,15 @@ export function importCatalog(db: Database): void {
       UNION ALL
       SELECT 'tv:' || id, 'tv' FROM tv_entries;
 
-    INSERT INTO lifecycle_items(id, work_id, format, policy_key, evicted)
-      SELECT 'audio:' || id, 'book:' || id, 'audio', 'default', 0 FROM books
+    INSERT INTO lifecycle_items(id, work_id, format, policy_key)
+      SELECT 'audio:' || id, 'book:' || id, 'audio', 'default' FROM books
       UNION ALL
-      SELECT 'ebook:' || id, 'book:' || id, 'ebook', 'default', 0 FROM books
+      SELECT 'ebook:' || id, 'book:' || id, 'ebook', 'default' FROM books
       UNION ALL
-      SELECT 'movie:' || t.id, 'movie:' || t.movie_id, 'movie', t.policy_key,
-        p.desired_presence IS 'evicted'
-      FROM movie_targets t
-      LEFT JOIN retention_resources p ON p.namespace='movie-target' AND p.resource_id=CAST(t.id AS TEXT)
+      SELECT 'movie:' || id, 'movie:' || movie_id, 'movie', policy_key FROM movie_targets
       UNION ALL
-      SELECT 'tv:' || t.id || ':' || e.episode_id, 'tv:' || t.entry_id, 'tv', t.policy_key,
-        p.desired_presence IS 'evicted' OR a.episode_id IS NOT NULL
-      FROM tv_targets t
-      JOIN tv_entry_episodes e ON e.entry_id=t.entry_id
-      LEFT JOIN retention_resources p ON p.namespace='tv-target' AND p.resource_id=CAST(t.id AS TEXT)
-      LEFT JOIN tv_episode_absences a ON a.target_id=t.id AND a.episode_id=e.episode_id;
+      SELECT 'tv:' || t.id || ':' || e.episode_id, 'tv:' || t.entry_id, 'tv', t.policy_key
+      FROM tv_targets t JOIN tv_entry_episodes e ON e.entry_id=t.entry_id;
 
     -- BookCatalog.claims applies work-level intent to both formats. An empty
     -- request set retains library intent, not a guess based on added_by_user_id.
@@ -55,5 +71,26 @@ export function importCatalog(db: Database): void {
       UNION ALL SELECT 'movie:' || id,'movie:' || target_id FROM movie_requests
       UNION ALL SELECT 'tv:' || r.id, 'tv:' || r.target_id || ':' || e.episode_id FROM tv_requests r
       JOIN tv_request_episodes e ON e.request_id=r.id;
+  `);
+}
+
+// The standalone export has no catalog or season tables after extraction.
+// Translate the final intent into item keys there, never on an application DB.
+export function exportSuspensions(db: Database) {
+  db.exec(`
+    INSERT INTO retention_resources(namespace,resource_id,desired_presence,actual_presence,revision,updated_at)
+    SELECT 'item',i.id,'evicted','unknown',1,max(s.at)
+    FROM lifecycle_items i JOIN (
+      SELECT 'movie:' || resource_id AS id,updated_at AS at FROM retention_resources
+        WHERE namespace='movie-target' AND desired_presence='evicted'
+      UNION ALL
+      SELECT 'tv:' || t.id || ':' || e.episode_id,r.updated_at
+        FROM tv_targets t JOIN tv_entry_episodes e ON e.entry_id=t.entry_id
+        JOIN retention_resources r ON r.namespace='tv-target' AND r.resource_id=CAST(t.id AS TEXT)
+        WHERE r.desired_presence='evicted'
+      UNION ALL
+      SELECT 'tv:' || a.target_id || ':' || a.episode_id,v.created_at
+        FROM tv_episode_absences a JOIN tv_retention_evictions v ON v.id=a.eviction_id
+    ) s ON s.id=i.id GROUP BY i.id;
   `);
 }

@@ -39,7 +39,6 @@ export class DemandStore {
           "SELECT item_id FROM lifecycle_request_items WHERE id=?").all(input.id);
         assertNoRetirement(this.db,priorItems.map(row => row.item_id));
         this.db.run("UPDATE lifecycle_requests SET withdrawn_at=NULL,created_at=? WHERE id=?", [at,input.id]);
-        this.db.run("UPDATE lifecycle_items SET evicted=0 WHERE id IN (SELECT item_id FROM lifecycle_request_items WHERE id=?)", [input.id]);
         this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
           SELECT item_id,'requested',id,? FROM lifecycle_request_items WHERE id=?`, [at,input.id]);
       }
@@ -55,7 +54,6 @@ export class DemandStore {
           .get(item.id,input.workId,item.format,item.policyKey)) throw new Error("Item identity conflict");
         const inserted = this.db.run("INSERT INTO lifecycle_request_items VALUES(?,?) ON CONFLICT DO NOTHING", [input.id,item.id]);
         if (!inserted.changes) continue;
-        if (mode !== "extend") this.db.run("UPDATE lifecycle_items SET evicted=0 WHERE id=? AND evicted=1", [item.id]);
         this.event(item.id,mode === "extend" ? "extended" : "requested",input.id,at);
       }
     }).immediate();

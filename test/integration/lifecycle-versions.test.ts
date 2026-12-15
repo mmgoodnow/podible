@@ -151,6 +151,7 @@ test("rehearsal reopens the migrated copy and leaves the source byte-for-byte in
     INSERT INTO media_torrents(id,client_id,native_id,location_json,offer_key)
       VALUES(2,'client','hash','{}','');
     INSERT INTO book_torrent_bindings(torrent_id,book_id,release_id,created_at) VALUES(2,1,8,'${now}');
+    INSERT INTO retention_resources VALUES('movie-target','4','evicted','present',1,'${now}');
   `);
   const directory = mkdtempSync(join(tmpdir(), "migration-test-"));
   try {
@@ -159,7 +160,8 @@ test("rehearsal reopens the migrated copy and leaves the source byte-for-byte in
     writeFileSync(source, bytes);
     expect(rehearseLifecycle(source)).toMatchObject({
       counts: { works: 3, files: 10, versions: 7 },
-      application: { requests: 1, attempts: 5, coverage: 6, files: 10, transfers: 1, bindings: 1, fileLinks: 3 },
+      application: { requests: 1, attempts: 5, coverage: 6, files: 10, transfers: 1, bindings: 1, fileLinks: 3,
+        suspendedItems: 1, versionReleases: 1 },
     });
     expect(readFileSync(source).equals(bytes)).toBe(true);
     writeFileSync(source + "-wal", "");
@@ -220,11 +222,11 @@ test("converted items continue through the same commands after the original tabl
     UPDATE tv_acquisitions SET finished_at=created_at;
     UPDATE movie_acquisitions SET finished_at=created_at;`);
   convert(db);
-  // Isolate the destination in this in-memory fixture. No legacy reads, side
-  // tables or triggers can help the lifecycle store complete these upgrades.
+  // Keep only the tables installed by the standalone lifecycle package,
+  // including the shared retention ledger. No family reads can help.
   db.exec("PRAGMA foreign_keys=OFF");
   const legacy = db.query<{ name: string }, []>(`SELECT name FROM sqlite_schema WHERE type='table'
-    AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'lifecycle_%'`).all();
+    AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'lifecycle_%' AND name<>'retention_resources'`).all();
   for (const { name } of legacy) db.exec('DROP TABLE "' + name.replaceAll('"', '""') + '"');
   db.exec("PRAGMA foreign_keys=ON");
   const store = new LifecycleStore(db);
@@ -242,7 +244,7 @@ test("converted items continue through the same commands after the original tabl
     store.attach(bound);
     expect(store.history(id).filter(e => e.event === "attached")).toHaveLength(1);
     expect(() => store.attach({ ...bound, transfer: { ...bound.transfer, nativeId: "different" } })).toThrow("identity");
-    store.stage({ acquisitionId, transferId: id, versionId,
+    store.stage({ acquisitionId, transferId: id, releaseId: id, versionId,
       items: [{ itemId: id, files: [{ id, path: "files/" + id, sizeBytes: 10 }] }] });
     expect(() => store.activate(versionId, ["wrong-item"])).toThrow("coverage");
     expect(store.item(id)).toMatchObject({ active: previous, staged: versionId });

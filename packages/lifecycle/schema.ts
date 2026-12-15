@@ -8,15 +8,31 @@ export function installDemand(db: Database) {
   createDemand(db);
 }
 
+export const retentionResources = `
+CREATE TABLE IF NOT EXISTS retention_resources (
+  namespace TEXT NOT NULL CHECK (length(namespace) BETWEEN 1 AND 64),
+  resource_id TEXT NOT NULL CHECK (length(resource_id) BETWEEN 1 AND 256),
+  desired_presence TEXT NOT NULL CHECK (desired_presence IN ('present','evicted')),
+  actual_presence TEXT NOT NULL CHECK (actual_presence IN ('present','missing','unknown')),
+  revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 9007199254740991),
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(namespace,resource_id)
+);`;
+
+export const directSuspensions = `
+  SELECT resource_id AS item_id FROM retention_resources
+  WHERE namespace='item' AND desired_presence='evicted'`;
+
 function createDemand(db: Database) {
   db.exec(`
+    ${retentionResources}
+    CREATE VIEW lifecycle_suspensions AS ${directSuspensions};
     CREATE TABLE lifecycle_works(
       id TEXT PRIMARY KEY, family TEXT NOT NULL
     ) STRICT;
     CREATE TABLE lifecycle_items(
       id TEXT PRIMARY KEY, work_id TEXT NOT NULL REFERENCES lifecycle_works,
-      format TEXT NOT NULL, policy_key TEXT NOT NULL,
-      evicted INTEGER NOT NULL DEFAULT 0 CHECK(evicted IN (0,1))
+      format TEXT NOT NULL, policy_key TEXT NOT NULL
     ) STRICT;
     CREATE INDEX lifecycle_work_items ON lifecycle_items(work_id);
     CREATE TABLE lifecycle_requests(
@@ -115,6 +131,20 @@ export function installLifecycle(db: Database) {
   installVersions(db);
 }
 
+// A registration can be advertised under different offers. Record which
+// release actually supplied each contribution, not just which ones we tried.
+export function installVersionReleases(db: Database) {
+  db.exec(`
+    CREATE TABLE lifecycle_version_releases(
+      version_id TEXT NOT NULL, acquisition_id TEXT NOT NULL, release_id TEXT NOT NULL,
+      PRIMARY KEY(version_id,acquisition_id),
+      FOREIGN KEY(version_id,acquisition_id) REFERENCES lifecycle_version_transfers ON DELETE CASCADE,
+      FOREIGN KEY(acquisition_id,release_id) REFERENCES lifecycle_acquisition_releases ON DELETE CASCADE
+    ) STRICT;
+    CREATE INDEX lifecycle_release_versions ON lifecycle_version_releases(acquisition_id,release_id);
+  `);
+}
+
 function installVersions(db: Database) {
   db.exec(`
     CREATE TABLE lifecycle_releases(
@@ -186,4 +216,5 @@ function installVersions(db: Database) {
       expected_revision INTEGER NOT NULL CHECK(expected_revision>=0), created_at TEXT NOT NULL
     ) STRICT;
   `);
+  installVersionReleases(db);
 }

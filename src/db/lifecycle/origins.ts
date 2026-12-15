@@ -2,12 +2,20 @@ import type { Database } from "bun:sqlite";
 import type { TorrentRecord } from "../../media/torrent-records-schema";
 import { usesLifecycle } from "./installation";
 
+// Only read through a proved origin. The registration's original offer is
+// not necessarily the one that supplied this TV version.
+const versionOffer = `JOIN lifecycle_version_releases r
+  ON r.version_id=o.version_id AND r.acquisition_id=o.acquisition_id AND r.release_id GLOB 'offer:?*'`;
+
 // null means an unconverted installation; an empty result is deliberately
 // different: no verified download, even if an attempt has one candidate.
 export function versionDownloads(db: Database, versionId: string) {
   if (!usesLifecycle(db)) return null;
   return db.query<TorrentRecord,[string]>(`
-    SELECT DISTINCT t.* FROM lifecycle_version_transfers o
+    SELECT DISTINCT t.id,t.client_id,t.native_id,t.location_json,substr(r.release_id,length('offer:')+1) AS offer_key,
+      t.observation_json,t.backend,t.root_path,t.root_token,t.ownership_tag,t.stewardship_binding_json
+    FROM lifecycle_version_transfers o
+    ${versionOffer}
     JOIN torrent_keys k ON k.transfer_id=o.transfer_id
     JOIN media_torrents t ON t.id=k.id
     WHERE o.version_id=? AND NOT EXISTS (
@@ -25,16 +33,17 @@ export function versionDownloads(db: Database, versionId: string) {
 export function lostFileDownloads(db: Database, namespace: "movie-target" | "tv-target", targetId: number) {
   if (!usesLifecycle(db)) return null;
   return db.query<{ offer_key: string; native_id: string },[string,number]>(`
-    SELECT DISTINCT t.offer_key,t.native_id FROM media_content_losses l
+    SELECT DISTINCT substr(r.release_id,length('offer:')+1) AS offer_key,t.native_id FROM media_content_losses l
     JOIN lifecycle_file_sources s ON s.file_id='managed:' || l.file_id
       AND s.item_id GLOB CASE WHEN l.namespace='movie-target' THEN 'movie:' || l.target_id
         ELSE 'tv:' || l.target_id || ':*' END
     JOIN lifecycle_acquisitions a ON a.id=s.acquisition_id AND a.status='finished'
     JOIN lifecycle_version_transfers o ON o.version_id=s.version_id AND o.acquisition_id=s.acquisition_id
+    ${versionOffer}
     JOIN torrent_keys k ON k.transfer_id=o.transfer_id JOIN media_torrents t ON t.id=k.id
     WHERE l.namespace=? AND l.target_id=?
       AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds h WHERE h.version_id=s.version_id)
-    ORDER BY t.offer_key,t.native_id LIMIT 100`).all(namespace,targetId);
+    ORDER BY offer_key,t.native_id LIMIT 100`).all(namespace,targetId);
 }
 
 type Binding = Pick<TorrentRecord,"id"|"client_id"|"native_id"|"location_json"> & { file_id: string };

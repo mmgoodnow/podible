@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { installLifecycle } from "@podible/lifecycle/schema";
-import { importCatalog } from "./catalog";
+import { exportSuspensions, importCatalog } from "./catalog";
 import { importAttempts, importTransfers, importReleases } from "./acquisitions";
 import { importTransferFiles } from "./file-proofs";
 import { importVersions } from "./versions";
@@ -53,6 +53,7 @@ export function convertLifecycle(db: Database) {
     db.exec("PRAGMA defer_foreign_keys=ON");
     installLifecycle(db);
     importCatalog(db);
+    exportSuspensions(db);
     importAttempts(db);
     importTransfers(db);
     importReleases(db);

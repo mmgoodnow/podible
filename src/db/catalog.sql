@@ -384,16 +384,6 @@ CREATE TABLE retention_evictions (
   FOREIGN KEY(namespace,resource_id) REFERENCES retention_resources(namespace,resource_id) ON DELETE RESTRICT
 );
 
-CREATE TABLE retention_resources (
-  namespace TEXT NOT NULL CHECK (length(namespace) BETWEEN 1 AND 64),
-  resource_id TEXT NOT NULL CHECK (length(resource_id) BETWEEN 1 AND 256),
-  desired_presence TEXT NOT NULL CHECK (desired_presence IN ('present','evicted')),
-  actual_presence TEXT NOT NULL CHECK (actual_presence IN ('present','missing','unknown')),
-  revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 9007199254740991),
-  updated_at TEXT NOT NULL,
-  PRIMARY KEY(namespace,resource_id)
-);
-
 CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
 
 CREATE TABLE screen_issues (

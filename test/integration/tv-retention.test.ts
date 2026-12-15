@@ -148,9 +148,17 @@ test("a change to the retention reserve invalidates a queued TV eviction plan", 
   for (const file of f.files) expect(await fs.readFile(file.canonical)).toEqual(file.bytes);
 });
 
-test("season cleanup preserves another season in the same request, version and seed store", async () => {
+for (const storage of ["original","converted"]) test(`season cleanup preserves another season in the same request, version and seed store (${storage})`, async () => {
   await using f = await fixture({ native: true, multi: true });
+  if (storage === "converted") convertApplication(f.db);
   const { repo, request, scope } = f;
+  const check = (absent: boolean) => {
+    if (storage === "original") return;
+    const store = repo.itemJobs.store;
+    for (const [n, episode] of request.episodeIds.entries())
+      expect(store.item(`tv:${scope.targetId}:${episode}`)).toMatchObject({ claims: 1, evicted: absent && n < 3 });
+  };
+  check(false);
   for (const job of repo.listJobsByType("metadata_hydration")) repo.markJobCancelled(job.id);
   const survivor = f.files[3]!;
   const link = tvViewEntries(repo.tv, f.roots).find(entry => entry.contentPath === survivor.canonical)!;
@@ -158,6 +166,7 @@ test("season cleanup preserves another season in the same request, version and s
   expect(repo.tvRetention.pressureCandidates(scope.targetId, 1).scopes.map(row => row.seasonNumber)).toEqual([2]);
   const queued = await f.queue();
   expect(repo.tvRetention.eviction(queued.evictionId!)!.plan.views).toHaveLength(3);
+  check(true);
   await operationDispatcher({ repo, getSettings: () => repo.getSettings(), tvRetentionAdapters: f.adapters })();
   expect(repo.getJob(queued.jobId!)?.status).toBe("succeeded");
   await reconcileTvView(repo.tv, f.roots);
@@ -169,6 +178,7 @@ test("season cleanup preserves another season in the same request, version and s
   expect(repo.tv.requestCards(f.user.id)[0]).toMatchObject({ requestedEpisodes: 1, availableEpisodes: 1, evicted: 0 });
   expect(repo.tv.requestedEpisodeKeys(catalog.episodes.map(ep => ep.key))).toEqual(new Set([catalog.episodes[3]!.key]));
   repo.tvRetention.restoreDemand(scope.targetId, survivor.episodeIds);
+  check(true);
   expect(repo.tv.missingEpisodes(request.requestId)).toEqual([]);
   expect(repo.tv.feedInventory(false).get(scope.targetId)!.demand[0]!.episodeIds).toEqual(survivor.episodeIds);
   expect(() => repo.tv.startAcquisition(scope.targetId, "initial", () => 1, request.requestId, [request.episodeIds[0]!])).toThrow("outside");
@@ -177,6 +187,7 @@ test("season cleanup preserves another season in the same request, version and s
   repo.tv.request(f.user.id, { ...catalog, episodes: [...catalog.episodes, next] }, defaultVideoQualityPolicy, [next.key]);
   expect(repo.tv.missingEpisodes(request.requestId).map(ep => ep.key)).toEqual([next.key]);
   repo.tvRetention.restoreDemand(scope.targetId, request.episodeIds.slice(0, 3));
+  check(false);
   expect(repo.tv.missingEpisodes(request.requestId).map(ep => ep.key)).toEqual([...catalog.episodes.slice(0, 3).map(ep => ep.key), next.key]);
 }, integrationTimeoutMs);
 

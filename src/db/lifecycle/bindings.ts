@@ -64,7 +64,7 @@ export function bindTransfer(db: Database, family: "movie" | "tv" | "book", atte
   }
   const acquisition = family + ":" + attempt, transfer = "torrent:" + torrent;
   // Recovery can bind a previously imported version after its files exist.
-  if (new InventoryStore(db).attach(acquisition,transfer,new Date().toISOString()))
-    refreshProofs(db, { family, attempt });
+  const added = new InventoryStore(db).attach(acquisition,transfer,new Date().toISOString());
   bindRelease(db, family, attempt, torrent);
+  if (added) refreshProofs(db, { family, attempt });
 }

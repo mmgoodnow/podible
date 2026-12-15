@@ -20,7 +20,7 @@ type Attachment = {
   transfer: { id: string; clientId: string; nativeId: string };
 };
 type Stage = {
-  acquisitionId: string; transferId: string; versionId: string;
+  acquisitionId: string; transferId: string; versionId: string; releaseId: string;
   items: readonly { itemId: string; files: readonly { id: string; path: string; sizeBytes: number }[] }[];
 };
 
@@ -53,7 +53,7 @@ export class LifecycleStore {
 
   item(id: string) {
     const state = this.db.query<{ claims: number; evicted: number; active: string | null; staged: string | null }, [string]>(`
-      SELECT i.evicted,
+      SELECT EXISTS(SELECT 1 FROM lifecycle_suspensions WHERE item_id=i.id) AS evicted,
         (SELECT count(*) FROM lifecycle_demands WHERE item_id=i.id AND withdrawn_at IS NULL) claims,
         (SELECT version_id FROM lifecycle_publications WHERE item_id=i.id AND status='active') active,
         (SELECT version_id FROM lifecycle_publications WHERE item_id=i.id AND status='staged') staged
@@ -136,7 +136,7 @@ export class LifecycleStore {
       inventory.attach(acquisitionId,transfer.id,at);
     });
   }
-  stage({ acquisitionId, transferId, versionId, items }: Stage) {
+  stage({ acquisitionId, transferId, releaseId, versionId, items }: Stage) {
     this.transaction(at => {
       const members = this.open(acquisitionId,transferId);
       if (this.row("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND reason='reuse'",acquisitionId))
@@ -152,7 +152,7 @@ export class LifecycleStore {
       versions.record({ id: versionId, acquisitionId, createdAt: at, items: items.map(({ itemId, files }) =>
         ({ itemId, files: files.map(({ id }, sequence) => ({ id, sequence })) })) });
       for (const item of members) versions.stage(item,versionId);
-      inventory.source(versionId,acquisitionId,transferId);
+      inventory.source(versionId,acquisitionId,transferId,releaseId);
       this.record(members,"staged",versionId,at);
     });
   }

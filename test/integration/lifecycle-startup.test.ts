@@ -44,6 +44,35 @@ test("first boot and offline conversion install identical application objects an
   expect(usesLifecycle(worker)).toBe(true);
 });
 
+test("revision 5 upgrades atomically and stale eviction snapshots never override current intent", () => {
+  using f = fixture();
+  using db = openDatabase(f.file);
+  db.exec(`
+    DROP INDEX lifecycle_movie_suspensions;
+    DROP TABLE lifecycle_version_releases;
+    DROP VIEW lifecycle_suspensions;
+    ALTER TABLE lifecycle_items ADD COLUMN evicted INTEGER NOT NULL DEFAULT 0 CHECK(evicted IN (0,1));
+    UPDATE lifecycle_installation SET revision=5;
+    INSERT INTO lifecycle_works VALUES('work','fixture');
+    INSERT INTO lifecycle_items VALUES('first','work','track','standard',1),('second','work','track','standard',0);
+    INSERT INTO retention_resources VALUES('item','second','evicted','present',1,'now');
+    CREATE TRIGGER interrupt BEFORE UPDATE ON lifecycle_installation
+      BEGIN SELECT RAISE(ABORT,'upgrade interrupted'); END;
+  `);
+  const before = schema(db);
+  expect(() => openDatabase(f.file)).toThrow("upgrade interrupted");
+  expect(schema(db)).toEqual(before);
+  expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[5]]);
+  db.exec("DROP TRIGGER interrupt");
+  using upgraded = openDatabase(f.file);
+  const store = new BooksRepo(upgraded).itemJobs.store;
+  expect(store.item("first").evicted).toBe(false);
+  expect(store.item("second").evicted).toBe(true);
+  using worker = openDatabase(f.file);
+  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[6]]);
+  expect(worker.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
 test("an existing pre-cutover database is never converted, even with no library entries", () => {
   using f = fixture();
   {

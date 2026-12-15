@@ -46,7 +46,7 @@ import { SettingsStore } from "./db/settings-store";
 export { PLEX_OWNER_DEVICE_STATE } from "./db/settings-store";
 
 export class BooksRepo extends JobStore {
-  get itemJobs() { return new ItemJobs(this.db,this,this.beforeWrite); }
+  get itemJobs() { return new ItemJobs(this.db,this,this.beforeWrite,this.retention); }
   readonly identity: IdentityStore;
   readonly catalog: BookCatalog;
   readonly assets: BookAssets;

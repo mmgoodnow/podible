@@ -3,6 +3,7 @@ import { requestGrace } from "@podible/engine/retention";
 import { LifecycleStore } from "@podible/lifecycle/store";
 import { RetirementStore } from "@podible/lifecycle/retirement";
 import type { JobStore } from "../job-store";
+import type { RetentionRepo } from "../../media/retention-repo";
 import { usesLifecycle } from "./installation";
 import { linkJob } from "./job-links";
 import type { FileRecord, ItemCommand, ItemScope, Selection, Work } from "../../media/item-family";
@@ -16,7 +17,8 @@ export const jobKey = (id: string) => "item-job:" + id;
 export class ItemJobs {
   readonly store: LifecycleStore;
   readonly retirement: RetirementStore;
-  constructor(private db: Database, private jobs: Jobs, guard: () => void) {
+  constructor(private db: Database, private jobs: Jobs, guard: () => void,
+    private retention: Pick<RetentionRepo,"get" | "request">) {
     if (!usesLifecycle(db)) throw new Error("Shared lifecycle storage is not installed");
     this.store = new LifecycleStore(db);
     this.retirement = new RetirementStore(db,guard);
@@ -66,6 +68,14 @@ export class ItemJobs {
       if (!prior) this.store.request({ ...work, family, id: requestId, userId });
       if (this.family(work.workId) !== family || this.owned(requestId,userId).workId !== work.workId)
         throw new Error("Conflicting work identity");
+      // An explicit request restores presence even when claim membership
+      // was already current. Passive extensions must never do this.
+      for (const id of itemIds) {
+        const key = { namespace: "item", id };
+        const intent = this.retention.get(key);
+        if (intent?.desiredPresence === "evicted")
+          this.retention.request(key, { expectedRevision: intent.revision, reason: "Explicit item request" });
+      }
       const missing = itemIds.filter(id => !this.store.item(id).active);
       const pending = this.open(missing).filter(row => row.reason !== "reuse");
       const needed = missing.filter(id => !pending.some(row => row.item === id));

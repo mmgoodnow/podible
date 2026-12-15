@@ -1,9 +1,11 @@
 import type { Database } from "bun:sqlite";
+import { installCatalogSuspensions } from "./catalog";
 
-const revision = 5;
+const revision = 6;
 
 export function markInstalled(db: Database) {
   if (!db.inTransaction) throw new Error("Lifecycle installation must be atomic");
+  installCatalogSuspensions(db);
   db.exec("CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL) STRICT");
   db.run("INSERT INTO lifecycle_installation VALUES (?)",[revision]);
 }

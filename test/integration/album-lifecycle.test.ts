@@ -227,6 +227,8 @@ test.each(["fresh", "converted"] as const)("listeners share a disc through resta
   f.state.missingEncore = false;
   await run(upgrade.jobId!);
   expectTracks(2, remaster!);
+  expect(db.query("SELECT version_id,release_id FROM lifecycle_version_releases ORDER BY release_id").values())
+    .toEqual([[original!, "release:original"], [remaster!, "release:remaster"]]);
 
   const mirrors = ["mirror-a", "mirror-b"];
   for (const mirror of mirrors) {
@@ -464,6 +466,19 @@ test("lost removal response blocks demand until the same job reconciles the miss
   app.expectTracks(1, original);
   expect(f.registrations).toEqual(["original"]);
   expect(readFileSync(f.disc("original").path)).toEqual(Buffer.alloc(4096, "original"));
+});
+
+test("repeating an explicit request restores item intent once without replacing the claim or job", async () => {
+  using f = fixture("fresh");
+  const { command, repo } = f.app;
+  const first = await command("first");
+  const key = { namespace: "item", id: itemIds[0]! };
+  repo.retention.evict(key, { expectedRevision: 0, reason: "Storage pressure" });
+  expect(repo.itemJobs.store.item(key.id)).toMatchObject({ evicted: true, claims: 1 });
+  expect(await command("first")).toEqual(first);
+  expect(await command("first")).toEqual(first);
+  expect(repo.itemJobs.store.item(key.id)).toMatchObject({ evicted: false, claims: 1 });
+  expect(repo.retention.events(key).map(event => event.action)).toEqual(["evicted","requested"]);
 });
 
 test("demand returning during grace prevents the queued retirement even after the old withdrawal expires", async () => {
