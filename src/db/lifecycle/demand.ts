@@ -103,6 +103,7 @@ class CatalogDemand {
   removeBook(bookId: number) {
     const work = "book:" + bookId;
     const attempts = "SELECT 'book:' || id FROM book_offers WHERE book_id=?";
+    this.db.run(`DELETE FROM lifecycle_acquisition_transfers WHERE acquisition_id IN (${attempts})`,[bookId]);
     this.db.run(`DELETE FROM lifecycle_acquisition_items WHERE acquisition_id IN (${attempts})`,[bookId]);
     this.db.run(`DELETE FROM lifecycle_acquisitions WHERE id IN (${attempts})`,[bookId]);
     this.db.run(`DELETE FROM lifecycle_requests WHERE id=? OR id IN

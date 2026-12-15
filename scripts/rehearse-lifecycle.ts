@@ -8,7 +8,7 @@ import { usesLifecycle } from "../src/db/lifecycle/installation";
 
 // Rehearse the writable application schema separately from the complete
 // inventory conversion. Neither is allowed to rely on the other's tables.
-function rehearseApplication(source: string, copy: string) {
+function rehearseApplication(source: string, copy: string, inventory: string) {
   copyFileSync(source, copy, constants.COPYFILE_EXCL);
   {
     using db = new Database(copy, { readwrite: true });
@@ -17,9 +17,19 @@ function rehearseApplication(source: string, copy: string) {
   using db = new Database(copy, { readonly: true });
   if (!usesLifecycle(db) || db.query("PRAGMA quick_check").values()[0]?.[0] !== "ok" ||
       db.query("PRAGMA foreign_key_check").get()) throw new Error("Application rehearsal failed integrity checks");
+  db.query("ATTACH DATABASE ? AS inventory").run(inventory);
+  for (const table of ["lifecycle_transfers","lifecycle_acquisition_transfers","lifecycle_files","lifecycle_transfer_files"]) {
+    if (db.query(`SELECT * FROM main.${table} EXCEPT SELECT * FROM inventory.${table} LIMIT 1`).get() ||
+        db.query(`SELECT * FROM inventory.${table} EXCEPT SELECT * FROM main.${table} LIMIT 1`).get())
+      throw new Error("Application inventory mismatch: " + table);
+  }
   return db.query(`SELECT
     (SELECT count(*) FROM lifecycle_requests) AS requests,
     (SELECT count(*) FROM lifecycle_acquisitions) AS attempts,
+    (SELECT count(*) FROM lifecycle_transfers) AS transfers,
+    (SELECT count(*) FROM lifecycle_acquisition_transfers) AS bindings,
+    (SELECT count(*) FROM lifecycle_files) AS files,
+    (SELECT count(*) FROM lifecycle_transfer_files) AS fileLinks,
     (SELECT count(*) FROM lifecycle_acquisition_items) AS coverage`).get();
 }
 
@@ -43,7 +53,7 @@ export function rehearseLifecycle(source: string) {
     }
     using reopened = new Database(copy, { readonly: true });
     const report = verifyConversion(reopened);
-    const application = rehearseApplication(source, join(directory, "application.sqlite"));
+    const application = rehearseApplication(source, join(directory, "application.sqlite"), copy);
     if (stamp(source) !== before) throw new Error("Source changed during rehearsal");
     return { ...report, application };
   } finally {

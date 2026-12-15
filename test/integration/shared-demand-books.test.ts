@@ -123,6 +123,9 @@ test("a requested book keeps both format claims through download and ebook impor
     await processImportJob(ctx, repo.listJobsByType("import")[0]!);
 
     expect(bookTorrentClient.adds).toEqual([infoHash]);
+    expect(db.query(`SELECT t.native_id,f.size_bytes FROM lifecycle_transfer_files x
+      JOIN lifecycle_transfers t ON t.id=x.transfer_id JOIN lifecycle_files f ON f.id=x.file_id`).values())
+      .toEqual([[infoHash,contents.length]]);
     expect(repo.bookReleases.get(release.id)?.status).toBe("imported");
     expect(db.query(`SELECT a.status,a.phase,m.item_id FROM lifecycle_acquisitions a
       JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id`).values())
@@ -131,6 +134,12 @@ test("a requested book keeps both format claims through download and ebook impor
     expect(await fs.readFile(repo.assets.getAssetFiles(asset!.id)[0]!.path, "utf8")).toBe(contents);
     expect(repo.catalog.claims(repo.catalog.getBook(book.id)!)).toMatchObject([{ userId: reader.id, source: "direct" }]);
     expectDemand(db, book.id, reader.id);
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(repo.catalog.deleteBook(book.id)).toBe(true);
+    expect(repo.bookTorrents.get(infoHash)).toMatchObject({ book_id:book.id,release_id:null });
+    expect(db.query("SELECT native_id FROM lifecycle_transfers").values()).toEqual([[infoHash]]);
+    expect(db.query("SELECT * FROM lifecycle_acquisition_transfers").all()).toEqual([]);
+    expect(db.query("SELECT * FROM lifecycle_transfer_files").all()).toEqual([]);
     expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   } finally {
     await fs.rm(root, { recursive: true, force: true });

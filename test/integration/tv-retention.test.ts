@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { prepareVideoStorage } from "../../src/media/video-storage";
@@ -267,8 +268,10 @@ test("identical-sized identical-byte pack members still persist only one exact s
   expect(bytes).toBe(f.files.reduce((sum, file) => sum + file.sizeBytes, 0) * 4);
 }, integrationTimeoutMs);
 
-test("SQLite removes the complete single-season target while retaining requests, seed bytes and registrations", async () => {
-  await using f = await fixture(); await f.start();
+for (const storage of ["original","converted"]) test(`SQLite removes the complete single-season target while retaining requests, seed bytes and registrations (${storage})`, async () => {
+  await using f = await fixture();
+  if (storage === "converted") convertApplication(f.db);
+  await f.start();
   const queued = await f.queue(); expect(queued.status).toBe("queued");
   await f.wait(queued.jobId!, "succeeded");
   const record = f.repo.tvRetention.eviction(queued.evictionId!)!;

@@ -114,12 +114,16 @@ function importTv(db: Database) {
   `);
 }
 
-export function importVersions(db: Database): void {
+export function importFiles(db: Database): void {
   db.exec(`
     INSERT INTO lifecycle_files(id, path, size_bytes)
       SELECT 'asset:' || id, path, size FROM asset_files
       UNION ALL SELECT 'managed:' || id, relative_path, size_bytes FROM managed_content_files;
   `);
+}
+
+export function importVersions(db: Database): void {
+  importFiles(db);
   importBooks(db);
   importMovies(db);
   importTv(db);

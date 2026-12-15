@@ -17,23 +17,29 @@ for one layer, not for integration with the server.
 
 | Owner | What it owns | Current evidence / remaining gate |
 |---|---|---|
-| [Lifecycle storage](../packages/lifecycle/schema.ts) | Work, item, demand, release, attempt, transfer, file, version, publication and the links between them | [Converted application databases](../src/db/lifecycle/application.ts) use shared requests and attempts. The [full inventory conversion](../src/db/lifecycle/convert.ts) is still a separate rehearsal. **Startup does not convert production.** |
+| [Lifecycle storage](../packages/lifecycle/schema.ts) | Work, item, demand, release, attempt, transfer, file, version, publication and the links between them | [Converted application databases](../src/db/lifecycle/application.ts) use shared requests, attempts, transfer identities, file paths and sizes. The [full inventory conversion](../src/db/lifecycle/convert.ts) is still a separate rehearsal. **Startup does not convert production.** |
 | Engine | Shared selection loop and lifecycle decisions. A request is not ownership, and an eviction is not a withdrawal. | All three families use the same [request](../packages/lifecycle/demand.ts) and [acquisition](../packages/lifecycle/attempts.ts) writers on converted databases. Selection, job sharing, cancellation policy and grace are not yet unified. |
 | [Operations](../packages/operations/admission.ts) | Fair admission, leases, cancellation, progress, checkpoints, retry and recovery | The actual worker uses fair admission. Still move job-independent lease/transition code here, bound stalled effects without ever overlapping live writers, and expose stall and queue age. |
-| Transfer and storage | One registration per client identity, provenance, physical safety, publication and retirement | Move proof and registration behavior behind capabilities. Unknown lineage never authorizes deletion. Route defective releases through the same recovery path for all supported families. Retire direct per-family joins. |
+| Transfer and storage | One registration per client identity, provenance, physical safety, publication and retirement | [Shared inventory](../packages/lifecycle/inventory.ts) owns registration, attachment and file claims. [Source evidence](../src/db/lifecycle/file-proofs.ts) still depends on family receipts. Replace those joins with explicit version provenance. Route defective releases through the same recovery path. |
 | Discovery, policy and families | Catalog identity, release interpretation, coverage, quality, inspection and presentation | Adapters must expose typed capabilities. Derive routing from the static composition root. Keep provider clients independent of lifecycle decisions. |
 | Server and clients | Compose dependencies, authenticate, expose commands and read models | Consume the same decision history for activity, operator diagnostics and metrics. No family fallback for an unknown key. |
 
 **Proved locally:** the [mixed catalog](../test/integration/lifecycle-versions.test.ts)
-reopens with seven former write tables replaced by read-only views. Existing
+reopens with thirteen former write tables replaced by read-only views. Existing
 numeric IDs, job links, policy and decision data remain in catalog tables.
 The app writes each request lifetime once and attaches items separately.
 Worker fixtures exercise [ebook upgrades](../test/integration/book-quality.test.ts),
 [TV pack promotion and revocation](../test/integration/tv-acquisition.test.ts)
 and [movie upgrades interrupted before and after conversion](../test/integration/movie-upgrade-acceptance.test.ts).
-These exercise shared acquisition records, **not** shared publication storage.
+These exercise shared acquisition and inventory records, **not** shared publication storage.
 
-**Next merge gate:** replace transfer, file, version and publication writes
+An attempt can try several transfers. Only a matching source or reuse receipt
+links files to a transfer. A link alone does not prove an independent seed
+copy or permit deletion. [Cross-seed tests](../test/integration/cross-seed.test.ts)
+cover both registration and rejection. Extra seeds block removal of their
+source, while deleting a book preserves its orphaned torrent ownership record.
+
+**Next merge gate:** replace release, version and publication writes
 in the application, including the revision checks that protect active versions.
 Exercise request through promotion on one mixed database and restart between
 stage and activation. Prove eviction, repair and retirement use the same
@@ -47,9 +53,10 @@ startup path. No dual writes or indefinite compatibility mode.
 Run `bun run rehearse:lifecycle /path/to/closed-backup.sqlite` on a **closed
 backup of the current application schema**, never a live WAL database. Budget
 space for two private copies plus SQLite working space. One checks complete
-inventory parity. The other compares request and attempt rows in both
-directions, then reopens the application schema and reports request, attempt
-and item-link counts. This is a rehearsal, not an installation command.
+inventory parity. The other compares the original rows against all thirteen
+read-only views. After reopening both copies, the rehearsal compares transfer
+and file identities, acquisition bindings and file links in both directions.
+This is a rehearsal, not an installation command.
 Both destinations are discarded. A failed conversion rolls
 back the schema and rows together; a valid conversion must reopen, pass SQLite
 integrity and foreign key checks, and match source counts. The source must be

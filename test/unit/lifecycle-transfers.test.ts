@@ -1,0 +1,125 @@
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { rebuildInventory } from "@podible/lifecycle/schema";
+import { runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
+import { importTransfers } from "../../src/db/lifecycle/acquisitions";
+import { migrateTransfers } from "../../src/db/lifecycle/transfers";
+import { crossSeedCommandSchema } from "../../src/media/cross-seed-state";
+import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { BooksRepo } from "../../src/repo";
+
+const ref = { clientId: "transmission:" + randomUUID(), nativeId: "a".repeat(40) };
+const location = { rootId: "movies", relativePath: "film" };
+const proof = { key: "binding", bindingDigest: "digest", contextJson: "{}" };
+
+function fixture() {
+  const db = new Database(":memory:");
+  db.exec("PRAGMA foreign_keys=ON");
+  runMigrations(db);
+  return db;
+}
+
+test("transfer migration retains metadata, indexes, numeric references and deleted high IDs", () => {
+  using db = fixture();
+  const records = new TorrentRecordsRepo(db);
+  const row = records.reserve(ref, location, "offer", { root_path: "/media", root_token: "token", ownership_tag: "Podible Movies" });
+  new BooksRepo(db).setStewardshipBindingProof(ref.clientId, ref.nativeId, proof);
+  db.exec(`CREATE INDEX torrent_by_offer ON media_torrents(offer_key);
+    UPDATE media_torrents SET observation_json='{"old":true}';
+    INSERT INTO tv_acquisition_pack_evidence VALUES(${row.id},'{}');
+    INSERT INTO media_torrents(id,client_id,native_id,location_json,offer_key) VALUES(99,'old','old','{}','old');
+    DELETE FROM media_torrents WHERE id=99;`);
+  const before = db.query("SELECT * FROM media_torrents").all();
+  const columns = () => db.query("SELECT name FROM pragma_table_info('media_torrents') ORDER BY cid").values();
+  const originalColumns = columns();
+  rebuildInventory(db, () => {
+    importTransfers(db);
+    migrateTransfers(db);
+  });
+  expect(columns()).toEqual(originalColumns);
+  expect(db.query("SELECT * FROM media_torrents").all()).toEqual(before);
+  expect(db.query("SELECT client_id,native_id FROM lifecycle_transfers WHERE id=?").get("torrent:" + row.id))
+    .toEqual({ client_id: ref.clientId, native_id: ref.nativeId });
+  expect(db.query("SELECT name FROM pragma_table_info('torrent_keys') WHERE name IN ('client_id','native_id')").all()).toEqual([]);
+  expect(db.query("SELECT tbl_name FROM sqlite_schema WHERE name='torrent_by_offer'").get()).toEqual({ tbl_name: "torrent_keys" });
+  expect(db.query("SELECT seq FROM sqlite_sequence WHERE name='torrent_keys'").get()).toEqual({ seq: 99 });
+  for (const name of ["movie_acquisition_downloads", "tv_acquisition_downloads", "book_torrent_bindings",
+    "tv_acquisition_rejections", "tv_acquisition_pack_evidence"]) {
+    expect(db.query(`SELECT "table","to" FROM pragma_foreign_key_list(?) WHERE "from"='torrent_id'`).get(name))
+      .toEqual({ table: "torrent_keys", to: "id" });
+  }
+  expect(() => db.exec("DELETE FROM media_torrents")).toThrow(/view/);
+  expect(() => db.exec("DELETE FROM torrent_keys")).toThrow(/FOREIGN KEY/);
+  expect(db.query("SELECT * FROM media_torrents").all()).toEqual(before);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
+test("conversion does not reuse deleted IDs even when no transfers remain", () => {
+  using db = fixture();
+  const records = new TorrentRecordsRepo(db);
+  const deleted = records.reserve(ref, location, "old");
+  db.exec("DELETE FROM media_torrents");
+  convertApplication(db);
+  expect(records.reserve(ref, location, "new").id).toBeGreaterThan(deleted.id);
+});
+
+test("converted reservations register atomically and only update matching metadata", () => {
+  using db = fixture();
+  const records = new TorrentRecordsRepo(db);
+  const repo = new BooksRepo(db);
+  const old = records.reserve(ref, location, "first");
+  convertApplication(db);
+  const retry = records.reserve(ref, location, "second", { ownership_tag: "Podible Movies" });
+  expect(retry).toMatchObject({ id: old.id, offer_key: "first", ownership_tag: "Podible Movies" });
+  expect(() => records.reserve(ref, location, "third", { ownership_tag: "other" })).toThrow("ownership");
+  const other = { ...ref, clientId: "transmission:" + randomUUID() };
+  const next = records.reserve(other, location, "other");
+  expect(next.id).not.toBe(old.id);
+  const snapshot = { ref: other, location, state: "seeding" as const, complete: true, bytesDone: 4, sizeBytes: 4,
+    downloadBytesPerSecond: 0, message: null, observedAt: "2026-01-01T00:00:00.000Z" };
+  expect(() => records.observe(old.id, snapshot)).toThrow("another identity");
+  records.observe(next.id, snapshot);
+  repo.setStewardshipBindingProof(other.clientId, other.nativeId, proof);
+  expect(db.query("SELECT observation_json,stewardship_binding_json FROM torrent_keys ORDER BY id").all()).toEqual([
+    { observation_json: null, stewardship_binding_json: null },
+    { observation_json: JSON.stringify(snapshot), stewardship_binding_json: JSON.stringify(proof) },
+  ]);
+  db.exec("INSERT INTO lifecycle_transfers VALUES('external','other','taken')");
+  expect(() => records.reserve({ clientId: "other", nativeId: "taken" }, location, "conflict")).toThrow("identity conflict");
+  expect(db.query("SELECT id FROM torrent_keys ORDER BY id").values()).toEqual([[old.id], [next.id]]);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
+test("optimistic history refreshes proofs and removal respects acquisitions and cascades file links", () => {
+  using db = fixture();
+  db.exec("INSERT INTO managed_content_files VALUES('source','film.mkv',4,'{}','now')");
+  convertApplication(db);
+  const repo = new BooksRepo(db);
+  const operationId = randomUUID(), planId = "b".repeat(64);
+  const command = crossSeedCommandSchema.parse({ operationId, scope: { media: "movie", targetId: 1 }, releaseId: 1 });
+  const { id: torrentId } = repo.reserveReuseTorrent(ref, location, "offer", command.scope, operationId);
+  const transferId = "torrent:" + torrentId;
+  repo.setJsonState("cross-seed:optimistic:" + operationId, { operationId, planId, ref, location, torrentId, status: "monitoring" });
+  repo.crossSeed.recordOutcome({ command, commandHash: "hash", jobId: 1, createdAt: "now" },
+    { kind: "seeding", reason: "reuse", at: "now", torrentId }, ["source"]);
+  const links = () => db.query("SELECT * FROM lifecycle_transfer_files").values();
+  expect(links()).toEqual([[transferId, "managed:source"]]);
+  repo.crossSeed.markIncompatible(ref.nativeId, planId, "mismatch");
+  expect(links()).toEqual([]);
+  db.exec("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at) VALUES('attempt','test','open','now')");
+  db.query("INSERT INTO lifecycle_acquisition_transfers VALUES('attempt',?)").run(transferId);
+  db.query("INSERT INTO lifecycle_transfer_files VALUES(?,'managed:source')").run(transferId);
+  expect(() => repo.crossSeed.completeOptimisticRemoval(operationId)).toThrow(/FOREIGN KEY/);
+  expect(repo.crossSeed.registrationOwner(ref)).toBe(operationId);
+  expect(repo.reuseTorrent(ref)?.id).toBe(torrentId);
+  expect(links()).toEqual([[transferId, "managed:source"]]);
+  db.exec("DELETE FROM lifecycle_acquisition_transfers");
+  repo.crossSeed.completeOptimisticRemoval(operationId);
+  expect(repo.crossSeed.optimisticRegistration(operationId)?.status).toBe("removed");
+  expect(db.query("SELECT * FROM torrent_keys").all()).toEqual([]);
+  expect(db.query("SELECT * FROM lifecycle_transfers").all()).toEqual([]);
+  expect(links()).toEqual([]);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});

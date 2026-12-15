@@ -1,4 +1,7 @@
 import { libraryFormats } from "./formats";
+import { InventoryStore } from "@podible/lifecycle/store";
+import { refreshProofs } from "../db/lifecycle/file-proofs";
+import { usesLifecycle } from "../db/lifecycle/installation";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import type { Database } from "bun:sqlite";
@@ -25,6 +28,18 @@ export type AssetFileClaim = {
 // The enclosing asset/version transaction owns both claims and their mappings.
 export function claimAssetFiles(db: Database, assetId: number, files: AssetFileClaim[], now: string) {
   if (!db.inTransaction) throw new Error("File claims require a transaction");
+  if (usesLifecycle(db)) {
+    const inventory = new InventoryStore(db);
+    const insert = db.query(`INSERT INTO asset_file_keys
+      (asset_id,source_path,identity_path,start,end,duration_ms,title,updated_at) VALUES(?,?,?,?,?,?,?,?)`);
+    for (const file of files) {
+      const { lastInsertRowid } = insert.run(assetId, file.sourcePath ?? null, file.identityPath ?? null,
+        file.start, file.end, file.durationMs, file.title ?? null, now);
+      inventory.claim({ id: "asset:" + lastInsertRowid, path: file.path, sizeBytes: file.size });
+    }
+    refreshProofs(db, { assetId });
+    return;
+  }
   const insertFile = db.query(
     `INSERT INTO asset_files (asset_id, path, source_path, identity_path, size, start, end, duration_ms, title, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -48,6 +63,7 @@ export function claimAssetFiles(db: Database, assetId: number, files: AssetFileC
 export function claimManagedFile(db: Database, file: { id: string; relativePath: string; sizeBytes: number; probe: unknown },
   now: string, allowIdentical?: (value: unknown) => string) {
   if (!db.inTransaction) throw new Error("File claims require a transaction");
+  const converted = usesLifecycle(db);
   const encode = allowIdentical ?? JSON.stringify;
   if (allowIdentical) {
     const stored = managedFile(db, file.id);
@@ -57,6 +73,12 @@ export function claimManagedFile(db: Database, file: { id: string; relativePath:
         throw new Error("Managed content identity is already occupied by different content");
       return;
     }
+  }
+  if (converted) {
+    db.query("INSERT INTO managed_content_file_keys(id,probe_json,created_at) VALUES(?,?,?)")
+      .run(file.id, encode(file.probe), now);
+    new InventoryStore(db).claim({ id: "managed:" + file.id, path: file.relativePath, sizeBytes: file.sizeBytes });
+    return;
   }
   db.query("INSERT INTO managed_content_files(id,relative_path,size_bytes,probe_json,created_at) VALUES(?,?,?,?,?)")
     .run(file.id, file.relativePath, file.sizeBytes, encode(file.probe), now);

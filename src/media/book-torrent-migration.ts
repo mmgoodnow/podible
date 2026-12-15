@@ -1,3 +1,4 @@
+import { usesLifecycle } from "../db/lifecycle/installation";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -143,7 +144,8 @@ export function migrationRepository(db: Database): MigrationRepository {
           requireSafe(path.isAbsolute(file.source) && file.destination.startsWith(
             path.join(binding.root_path, binding.relative_path) + path.sep,
           ), "invalid-source-mapping");
-          db.query(`UPDATE asset_files SET source_path = ?
+          const filesTable = usesLifecycle(db) ? "asset_file_keys" : "asset_files";
+          db.query(`UPDATE ${filesTable} SET source_path = ?
             WHERE source_path = ? AND asset_id IN
               (SELECT id FROM assets WHERE source_release_id = ?)`)
             .run(file.destination, file.source, release.id);

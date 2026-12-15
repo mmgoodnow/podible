@@ -98,6 +98,8 @@ test("TV RPC uses shared episode demand through dispatcher publication, withdraw
     }
     expect(repo.getJob(jobId)).toMatchObject({ status: "succeeded" });
     expect(stats.snatches).toBe(1);
+    expect(db.query(`SELECT count(*) FROM lifecycle_acquisition_transfers t
+      JOIN lifecycle_transfer_files f ON t.transfer_id=f.transfer_id`).values()).toEqual([[1]]);
     expect(db.query(`SELECT a.status,a.reason,m.item_id FROM lifecycle_acquisitions a
       JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id`).values())
       .toEqual([["finished", "initial", `tv:${targetId}:${ids[0]}`]]);

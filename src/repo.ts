@@ -21,6 +21,7 @@ import { TransferMetricsRepo } from "./media/transfer-metrics";
 import { TrackerAnnounceState } from "./media/tracker-announce-state";
 import { ReleaseHealthRepo } from "./media/release-health";
 import { TorrentRecordsRepo } from "./media/torrent-records";
+import { torrentMetadataTable } from "./db/lifecycle/transfers";
 import type { TorrentRef, DownloadLocation } from "./media/torrent-client";
 import type { CrossSeedScope } from "./media/cross-seed-state";
 import { BookTorrentsRepo } from "./media/book-torrents";
@@ -101,7 +102,8 @@ export class BooksRepo extends JobStore {
   readStewardshipTitles(input: StewardshipTitleInput) { return readStewardshipTitles(this.db, input); }
   setStewardshipBindingProof(clientId: string, hash: string, proof: { key: string; bindingDigest: string; contextJson: string }) {
     this.beforeWrite();
-    this.db.query("UPDATE media_torrents SET stewardship_binding_json=? WHERE client_id=? AND native_id=?")
+    this.db.query(`UPDATE ${torrentMetadataTable(this.db)} SET stewardship_binding_json=?
+      WHERE id=(SELECT id FROM media_torrents WHERE client_id=? AND native_id=?)`)
       .run(JSON.stringify(proof), clientId, hash);
   }
   constructor(db: Database, beforeWrite: () => void = () => {},

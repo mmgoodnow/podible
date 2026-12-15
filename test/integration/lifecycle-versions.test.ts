@@ -100,7 +100,8 @@ test("mixed catalog reopens with only one writable request and attempt history",
         { id: "tv:1", items: 2, withdrawn_at: null }]);
     expect(db.query("SELECT count(*) FROM lifecycle_acquisitions").values()).toEqual([[5]]);
     for (const name of ["book_requests","movie_requests","tv_requests","tv_request_episodes",
-      "releases","movie_acquisitions","tv_acquisitions"]) {
+      "releases","movie_acquisitions","tv_acquisitions","media_torrents","managed_content_files",
+      "asset_files","book_torrent_bindings","movie_acquisition_downloads","tv_acquisition_downloads"]) {
       expect(() => db.exec("DELETE FROM " + name)).toThrow(/view/);
     }
     repo.tv.finishAcquisition(8);
@@ -112,7 +113,10 @@ test("mixed catalog reopens with only one writable request and attempt history",
 test("failed application conversion rolls back even the last table rename", () => {
   using db = fixture();
   db.exec("CREATE TABLE tv_attempt_keys(id INTEGER PRIMARY KEY)");
+  db.exec("PRAGMA legacy_alter_table=ON");
   expect(() => convertApplication(db)).toThrow(/tv_attempt_keys/);
+  expect(db.query("PRAGMA legacy_alter_table").values()).toEqual([[1]]);
+  expect(db.query("PRAGMA foreign_keys").values()).toEqual([[1]]);
   expect(db.query("SELECT name FROM sqlite_schema WHERE name LIKE 'lifecycle_%'").all()).toEqual([]);
   expect(db.run("UPDATE releases SET status='failed'").changes).toBe(1);
   expect(db.run("UPDATE movie_acquisitions SET finished_at=created_at").changes).toBe(2);
@@ -121,6 +125,11 @@ test("failed application conversion rolls back even the last table rename", () =
 
 test("rehearsal reopens the migrated copy and leaves the source byte-for-byte intact", () => {
   using db = fixture();
+  db.exec(`
+    INSERT INTO media_torrents(id,client_id,native_id,location_json,offer_key)
+      VALUES(2,'client','hash','{}','');
+    INSERT INTO book_torrent_bindings(torrent_id,book_id,release_id,created_at) VALUES(2,1,8,'${now}');
+  `);
   const directory = mkdtempSync(join(tmpdir(), "migration-test-"));
   try {
     const source = join(directory, "backup.sqlite");
@@ -128,7 +137,7 @@ test("rehearsal reopens the migrated copy and leaves the source byte-for-byte in
     writeFileSync(source, bytes);
     expect(rehearseLifecycle(source)).toMatchObject({
       counts: { works: 3, files: 10, versions: 7 },
-      application: { requests: 1, attempts: 5, coverage: 6 },
+      application: { requests: 1, attempts: 5, coverage: 6, files: 10, transfers: 1, bindings: 1, fileLinks: 3 },
     });
     expect(readFileSync(source).equals(bytes)).toBe(true);
     writeFileSync(source + "-wal", "");

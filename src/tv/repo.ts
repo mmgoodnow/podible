@@ -4,6 +4,8 @@ import type { RequestClaim } from "@podible/engine/demand";
 import type { Database } from "bun:sqlite";
 import { requests } from "../db/lifecycle/demand";
 import { finishVideoAttempt, recordVideoDecision, startVideoAttempt } from "../db/lifecycle/video-attempts";
+import { bindTransfer } from "../db/lifecycle/bindings";
+import { refreshProofs } from "../db/lifecycle/file-proofs";
 import { decisionEpisodes } from "./decision";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 import { createHash } from "node:crypto";
@@ -333,7 +335,7 @@ export class TvRepo {
     return this.transaction(() => {
       if (!this.acquisition(acquisitionId)) throw new Error("Unknown TV acquisition");
       const { id } = new TorrentRecordsRepo(this.db, this.beforeWrite).reserve(ref, location, offerKey, { ownership_tag: "Podible TV" });
-      this.db.query("INSERT OR IGNORE INTO tv_acquisition_downloads(acquisition_id,torrent_id) VALUES(?,?)").run(acquisitionId, id);
+      bindTransfer(this.db, "tv", acquisitionId, id);
       return id;
     });
   }
@@ -720,6 +722,7 @@ export class TvRepo {
           this.db.query("INSERT INTO tv_version_file_episodes(version_id,file_id,entry_id,episode_id) VALUES(?,?,?,?)")
             .run(row.id, file.id, target.entry_id, ep);
       }
+      refreshProofs(this.db, { tvVersionId: row.id });
       return row.id;
     });
   }

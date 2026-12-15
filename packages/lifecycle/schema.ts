@@ -5,6 +5,10 @@ import type { Database } from "bun:sqlite";
 export function installDemand(db: Database) {
   if (!(db.query("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys)
     throw new Error("Lifecycle storage requires foreign keys");
+  createDemand(db);
+}
+
+function createDemand(db: Database) {
   db.exec(`
     CREATE TABLE lifecycle_works(
       id TEXT PRIMARY KEY, family TEXT NOT NULL
@@ -53,38 +57,65 @@ export function installAttempts(db: Database) {
   `);
 }
 
-export function installLifecycle(db: Database) {
-  installDemand(db);
-  installAttempts(db);
+// SQLite requires FK enforcement off to rebuild referenced parent tables.
+// Validate the entire graph before committing and restore enforcement on error.
+export function rebuildInventory(db: Database, convert: () => void) {
+  if (db.inTransaction) throw new Error("Expected a standalone backup");
+  const legacy = db.query<{ legacy_alter_table: number }, []>("PRAGMA legacy_alter_table").get()!;
+  try {
+    // Older SQLite builds leave incoming references pointing at the original
+    // name when FK checks are disabled and legacy ALTER behavior is enabled.
+    db.exec("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=OFF");
+    db.transaction(() => {
+      createDemand(db);
+      installAttempts(db);
+      installInventory(db);
+      convert();
+      if (db.query("PRAGMA foreign_key_check").get()) throw new Error("Lifecycle conversion broke a reference");
+    }).immediate();
+  } finally {
+    db.exec(`PRAGMA foreign_keys=ON; PRAGMA legacy_alter_table=${legacy.legacy_alter_table}`);
+  }
+}
+
+function installInventory(db: Database) {
   db.exec(`
-    CREATE TABLE lifecycle_releases(
-      id TEXT PRIMARY KEY, provider TEXT NOT NULL, external_id TEXT
-    ) STRICT;
     CREATE TABLE lifecycle_transfers(
       id TEXT PRIMARY KEY, client_id TEXT NOT NULL, native_id TEXT NOT NULL
     ) STRICT;
-    CREATE INDEX lifecycle_transfer_identity ON lifecycle_transfers(client_id,native_id);
+    CREATE UNIQUE INDEX lifecycle_transfer_identity ON lifecycle_transfers(client_id,native_id);
     CREATE TABLE lifecycle_acquisition_transfers(
       acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions,
       transfer_id TEXT NOT NULL REFERENCES lifecycle_transfers,
       PRIMARY KEY(acquisition_id,transfer_id)
     ) STRICT;
     CREATE INDEX lifecycle_transfer_attempts ON lifecycle_acquisition_transfers(transfer_id);
+    CREATE TABLE lifecycle_files(
+      id TEXT PRIMARY KEY, path TEXT NOT NULL, size_bytes INTEGER NOT NULL CHECK(size_bytes>=0)
+    ) STRICT;
+    CREATE TABLE lifecycle_transfer_files(
+      transfer_id TEXT NOT NULL REFERENCES lifecycle_transfers ON DELETE CASCADE,
+      file_id TEXT NOT NULL REFERENCES lifecycle_files ON DELETE CASCADE,
+      PRIMARY KEY(transfer_id,file_id)
+    ) STRICT;
+    CREATE INDEX lifecycle_file_transfers ON lifecycle_transfer_files(file_id);
+  `);
+}
+
+export function installLifecycle(db: Database) {
+  installDemand(db);
+  installAttempts(db);
+  installInventory(db);
+  db.exec(`
+    CREATE TABLE lifecycle_releases(
+      id TEXT PRIMARY KEY, provider TEXT NOT NULL, external_id TEXT
+    ) STRICT;
     CREATE TABLE lifecycle_acquisition_releases(
       acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions,
       release_id TEXT NOT NULL REFERENCES lifecycle_releases,
       PRIMARY KEY(acquisition_id,release_id)
     ) STRICT;
     CREATE INDEX lifecycle_release_attempts ON lifecycle_acquisition_releases(release_id);
-    CREATE TABLE lifecycle_files(
-      id TEXT PRIMARY KEY, path TEXT NOT NULL, size_bytes INTEGER NOT NULL CHECK(size_bytes>=0)
-    ) STRICT;
-    CREATE TABLE lifecycle_transfer_files(
-      transfer_id TEXT NOT NULL REFERENCES lifecycle_transfers,
-      file_id TEXT NOT NULL REFERENCES lifecycle_files,
-      PRIMARY KEY(transfer_id,file_id)
-    ) STRICT;
-    CREATE INDEX lifecycle_file_transfers ON lifecycle_transfer_files(file_id);
     CREATE TABLE lifecycle_versions(
       id TEXT PRIMARY KEY, acquisition_id TEXT REFERENCES lifecycle_acquisitions, created_at TEXT NOT NULL
     ) STRICT;

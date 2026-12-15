@@ -1,7 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { DemandStore } from "./demand";
 import { AttemptStore } from "./attempts";
-export { DemandStore, AttemptStore };
+import { InventoryStore } from "./inventory";
+export { DemandStore, AttemptStore, InventoryStore };
 
 type Request = {
   id: string; userId: number; workId: string; family: string;
@@ -123,19 +124,15 @@ export class LifecycleStore {
   }
   attach({ acquisitionId, release, transfer }: Attachment) {
     this.transaction(at => {
-      const members = this.open(acquisitionId);
+      this.open(acquisitionId);
       this.db.run("INSERT INTO lifecycle_releases VALUES(?,?,?) ON CONFLICT(id) DO NOTHING",
         [release.id,release.provider,release.externalId]);
       if (!this.row("SELECT 1 FROM lifecycle_releases WHERE id=? AND provider=? AND external_id=?",
         release.id,release.provider,release.externalId)) throw new Error("Release identity conflict");
-      this.db.run("INSERT INTO lifecycle_transfers VALUES(?,?,?) ON CONFLICT(id) DO NOTHING",
-        [transfer.id,transfer.clientId,transfer.nativeId]);
-      if (!this.row("SELECT 1 FROM lifecycle_transfers WHERE id=? AND client_id=? AND native_id=?",
-        transfer.id,transfer.clientId,transfer.nativeId)) throw new Error("Transfer identity conflict");
+      const inventory = new InventoryStore(this.db);
+      inventory.register(transfer);
       this.db.run("INSERT INTO lifecycle_acquisition_releases VALUES(?,?) ON CONFLICT DO NOTHING",[acquisitionId,release.id]);
-      const added = this.db.run("INSERT INTO lifecycle_acquisition_transfers VALUES(?,?) ON CONFLICT DO NOTHING",
-        [acquisitionId,transfer.id]);
-      if (added.changes) this.record(members,"attached",transfer.id,at);
+      inventory.attach(acquisitionId,transfer.id,at);
     });
   }
   stage({ acquisitionId, transferId, versionId, items }: Stage) {
@@ -145,13 +142,12 @@ export class LifecycleStore {
         throw new Error("Reuse cannot publish");
       equalCoverage(members,items.map(item => item.itemId));
       this.db.run("INSERT INTO lifecycle_versions VALUES(?,?,?)",[versionId,acquisitionId,at]);
+      const inventory = new InventoryStore(this.db);
       for (const { itemId, files } of items) {
         if (!files.length) throw new Error("Missing item files");
         this.db.run("INSERT INTO lifecycle_version_items VALUES(?,?)",[versionId,itemId]);
         for (const [sequence,file] of files.entries()) {
-          this.db.run("INSERT INTO lifecycle_files VALUES(?,?,?) ON CONFLICT(id) DO NOTHING",[file.id,file.path,file.sizeBytes]);
-          if (!this.row("SELECT 1 FROM lifecycle_files WHERE id=? AND path=? AND size_bytes=?",file.id,file.path,file.sizeBytes))
-            throw new Error("File identity conflict");
+          inventory.claim(file);
           this.db.run("INSERT INTO lifecycle_transfer_files VALUES(?,?) ON CONFLICT DO NOTHING",[transferId,file.id]);
           this.db.run("INSERT INTO lifecycle_version_files VALUES(?,?,?,?)",[versionId,itemId,file.id,sequence]);
           this.db.run("INSERT INTO lifecycle_file_sources VALUES(?,?,?,?)",[versionId,itemId,file.id,acquisitionId]);

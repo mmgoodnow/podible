@@ -1,5 +1,6 @@
 import { AttemptStore } from "@podible/lifecycle/store";
 import { usesLifecycle } from "./installation";
+import { refreshProofs } from "./file-proofs";
 import type { Database } from "bun:sqlite";
 import type { DB } from "../schema";
 import { dbSql, typedGet, typedRun } from "../typed";
@@ -46,7 +47,14 @@ export function recordVideoDecision(db: Database, kind: Video, id: number, decis
   const { table, store } = storage(db, kind);
   const row = typedGet(db, sql.updateTable(table).set({ decision_json: decisionJson })
     .where("id", "=", id).returning("target_id"));
-  if (kind !== "tv") return;
+  if (kind === "movie") {
+    if (store) {
+      const version = db.query<{ id: number }, [number]>(
+        "SELECT id FROM movie_versions WHERE acquisition_id=?").get(id);
+      if (version) refreshProofs(db, { movieVersionId: version.id });
+    }
+    return;
+  }
   if (!row) throw new Error("Unknown TV acquisition");
   // A request can span many batches. Only the persisted batch proves coverage.
   if (episodeIds?.length) store?.cover(`tv:${id}`, [...new Set(episodeIds)].map(ep => `tv:${row.target_id}:${ep}`));

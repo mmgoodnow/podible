@@ -1,3 +1,4 @@
+import { retentionRelations } from "../db/retention-relations";
 import { managedFile, bookUsesPath } from "./file-inventory";
 import type { Database } from "bun:sqlite";
 import type { JobRow } from "../app-types";
@@ -114,9 +115,7 @@ export class TvRetentionRepo {
       client_id: download.clientId, native_id: download.nativeId, location_json: download.locationJson, file_id: fileId })))
       .sort((a, b) => a.id - b.id || a.file_id.localeCompare(b.file_id));
     if (JSON.stringify(currentBindings) !== JSON.stringify(expectedBindings)) throw new Error("TV seed bindings changed");
-    const tables = this.db.query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 257").all() as { name: string }[];
-    if (tables.length > 256) throw new Error("TV reference schema exceeds budget");
-    for (const { name } of tables) {
+    for (const { name } of retentionRelations(this.db)) {
       if (["tv_version_files", "tv_version_file_episodes", "media_content_losses", "movie_version_files"].includes(name)) continue;
       const quoted = `"${name.replace(/"/g, '""')}"`;
       if ((this.db.query(`PRAGMA table_info(${quoted})`).all() as { name: string }[]).some((column) => column.name === "file_id") &&

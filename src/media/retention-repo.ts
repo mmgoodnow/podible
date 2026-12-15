@@ -1,3 +1,4 @@
+import { retentionRelations } from "../db/retention-relations";
 import { managedFile, bookUsesPath } from "./file-inventory";
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
@@ -290,7 +291,7 @@ export class RetentionRepo implements TransactionalRepository {
     const actual = [...new Set(references.map((row) => row.file_id))].filter((id) => !retired.has(id) || plan.files.some((file) => file.id === id)).sort(), expected = plan.files.map((file) => file.id).sort();
     if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error("Movie file inventory changed");
     const settings = parseSettings((this.db.query("SELECT value_json FROM settings WHERE id=1").get() as { value_json: string }).value_json);
-    const tables = this.db.query("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[];
+    const tables = retentionRelations(this.db);
     const fileTables = tables.filter(({ name }) => name !== "movie_version_files" && /^[a-z_]+$/.test(name) &&
       (this.db.query(`PRAGMA table_info("${name}")`).all() as { name: string }[]).some((column) => column.name === "file_id"));
     for (const file of plan.files) {

@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { refreshProofs } from "../db/lifecycle/file-proofs";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
@@ -79,6 +80,10 @@ export class ReleaseHealthRepo {
   }
 
   bindMovieVersionSource(versionId: number, sourceTorrentId: number): void {
+    this.db.transaction(() => this.pinMovieSource(versionId, sourceTorrentId)).immediate();
+  }
+
+  private pinMovieSource(versionId: number, sourceTorrentId: number) {
     const related = this.db.query(`SELECT 1 FROM movie_versions v
       JOIN movie_acquisition_downloads d ON d.acquisition_id=v.acquisition_id
       WHERE v.id=? AND d.torrent_id=?`).get(id.parse(versionId), id.parse(sourceTorrentId));
@@ -94,6 +99,7 @@ export class ReleaseHealthRepo {
     this.beforeWrite();
     this.db.query("INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)")
       .run(key, JSON.stringify(source), new Date().toISOString());
+    refreshProofs(this.db, { movieVersionId: versionId });
   }
 
   currentMovieNuke(targetId: number): { versionId: number; acquisitionId: number; evidence: ReleaseHealthEvidence } | null {

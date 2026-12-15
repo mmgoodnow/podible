@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { importTransferFiles } from "./file-proofs";
 
 export function importAttempts(db: Database): void {
   const archived = db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='terminal_history'").get();
@@ -42,6 +43,12 @@ export function importAttempts(db: Database): void {
 // The caller defers foreign keys until importVersions has installed the files.
 export function importAcquisitions(db: Database): void {
   importAttempts(db);
+  importTransfers(db);
+  importReleases(db);
+  importTransferFiles(db);
+}
+
+export function importTransfers(db: Database): void {
   db.exec(`
     INSERT INTO lifecycle_transfers(id,client_id,native_id)
     SELECT 'torrent:' || id,client_id,native_id FROM media_torrents;
@@ -51,13 +58,8 @@ export function importAcquisitions(db: Database): void {
     UNION ALL
     SELECT 'movie:' || acquisition_id,'torrent:' || torrent_id FROM movie_acquisition_downloads
     UNION ALL
-    SELECT 'tv:' || acquisition_id,'torrent:' || torrent_id FROM (
-      SELECT acquisition_id,torrent_id FROM tv_acquisition_downloads
-      UNION SELECT acquisition_id,torrent_id FROM tv_acquisition_rejections
-    );
+    SELECT 'tv:' || acquisition_id,'torrent:' || torrent_id FROM tv_acquisition_downloads;
   `);
-  importReleases(db);
-  importTransferFiles(db);
 }
 
 function importEpisodeScope(db: Database) {
@@ -128,49 +130,5 @@ function importReleases(db: Database) {
     SELECT 'book:' || id,'book:' || id FROM releases
     UNION ALL
     SELECT DISTINCT acquisition_id,'offer:' || key FROM known WHERE acquisition_id IS NOT NULL;
-  `);
-}
-
-function importTransferFiles(db: Database) {
-  // Attempts include abandoned and shared downloads. Only an exact source
-  // binding, a publication receipt, or recorded reuse proves file membership.
-  db.exec(`
-    WITH movies AS (
-      SELECT v.id,v.acquisition_id,p.value_json AS pin,
-        CASE WHEN json_valid(a.decision_json) THEN a.decision_json -> '$.publication' END AS receipt
-      FROM movie_versions v JOIN movie_acquisitions a ON a.id=v.acquisition_id
-      LEFT JOIN app_state p ON p.key='release-health:movie-version-source:' || v.id
-    )
-    INSERT INTO lifecycle_transfer_files(transfer_id,file_id)
-    SELECT 'torrent:' || b.torrent_id,'asset:' || f.id
-    FROM book_torrent_bindings b JOIN releases r ON r.id=b.release_id AND r.book_id=b.book_id
-    JOIN media_torrents t ON t.id=b.torrent_id AND t.native_id=lower(r.info_hash)
-    JOIN assets a ON a.source_release_id=r.id AND a.book_id=r.book_id
-    JOIN asset_files f ON f.asset_id=a.id
-    UNION
-    SELECT 'torrent:' || t.id,'managed:' || f.file_id
-    FROM movies v JOIN movie_version_files f ON f.version_id=v.id
-    JOIN movie_acquisition_downloads d ON d.acquisition_id=v.acquisition_id
-    JOIN media_torrents t ON t.id=d.torrent_id
-    WHERE CASE WHEN v.pin IS NOT NULL THEN
-      CASE WHEN json_valid(v.pin) THEN v.pin ->> '$.id'=t.id AND v.pin ->> '$.clientId'=t.client_id
-        AND v.pin ->> '$.nativeId'=t.native_id AND v.pin ->> '$.offerKey'=t.offer_key END
-    ELSE v.receipt ->> '$.versionId'=v.id AND v.receipt ->> '$.acquisitionId'=v.acquisition_id
-      AND v.receipt ->> '$.downloadId'=t.id END
-    UNION
-    SELECT 'torrent:' || t.id,'managed:' || f.file_id
-    FROM tv_versions v JOIN tv_version_files f ON f.version_id=v.id
-    JOIN tv_acquisition_downloads d ON d.acquisition_id=v.acquisition_id
-    JOIN media_torrents t ON t.id=d.torrent_id
-    WHERE json_valid(v.facts_json) AND v.facts_json ->> '$.source.ref.clientId'=t.client_id
-      AND v.facts_json ->> '$.source.ref.nativeId'=t.native_id
-      AND coalesce(v.facts_json ->> '$.source.offerKey',t.offer_key)=t.offer_key
-      AND coalesce(v.facts_json ->> '$.source.manifest.infoHash',t.native_id)=t.native_id
-    UNION
-    SELECT 'torrent:' || t.id,'managed:' || f.id FROM cross_seed_file_history h
-    JOIN media_torrents t ON t.id=h.torrent_id JOIN managed_content_files f ON f.id=h.source_id
-    UNION
-    SELECT 'torrent:' || t.id,'asset:' || f.id FROM cross_seed_file_history h
-    JOIN media_torrents t ON t.id=h.torrent_id JOIN asset_files f ON 'book-file:' || f.id=h.source_id;
   `);
 }

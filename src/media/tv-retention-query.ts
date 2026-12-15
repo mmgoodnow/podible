@@ -1,4 +1,5 @@
 import { bookUsesPath } from "./file-inventory";
+import { retentionRelations } from "../db/retention-relations";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -53,9 +54,8 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
     const hasLossTable = !!all("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_content_losses'").length;
     const losses = hasLossTable ? all(`SELECT file_id FROM media_content_losses WHERE file_id IN (${fileMarks}) LIMIT 21`, ...fileIds) : [];
     const shared = new Set(associations.filter((row) => row.target_id !== scope.targetId).map((row) => String(row.file_id)));
-    const tableNames = all("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 257");
-    let referencesKnown = tableNames.length <= 256;
-    for (const { name } of tableNames.slice(0, 256)) {
+    let referencesKnown = true;
+    for (const { name } of retentionRelations(db)) {
       const quoted = `"${String(name).replace(/"/g, '""')}"`;
       const columns = all(`PRAGMA table_info(${quoted})`).map((column) => column.name);
       if (["tv_version_files", "tv_version_file_episodes", "media_content_losses"].includes(String(name)) || !columns.includes("file_id")) continue;

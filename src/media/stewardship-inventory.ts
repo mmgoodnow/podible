@@ -23,7 +23,7 @@ export function readStewardshipInventory(db: Database, input: StewardshipInvento
     return { rows: [], total: keys.length, packNominationKeys: keys };
   }
   if (parsed.attention) return readStewardshipAttention(db, parsed, parsed.attention);
-  const common = !!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='book_torrent_bindings'").get();
+  const common = !!db.query("SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name='book_torrent_bindings'").get();
   const screenWhere = common ? `NOT EXISTS(SELECT 1 FROM book_torrent_bindings book WHERE book.torrent_id=t.id) AND ${screenDomain}` : screenDomain;
   const counts = db.query(`SELECT (SELECT COUNT(*) FROM ${common ? bookInventory : "book_torrents"}) AS books,
     (SELECT COUNT(*) FROM media_torrents t WHERE ${screenWhere}) AS screen`).get() as { books: number; screen: number };

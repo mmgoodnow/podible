@@ -6,6 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
+import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { refreshProofs } from "../../src/db/lifecycle/file-proofs";
 import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { reconcileMovieView } from "../../src/movies/publication";
@@ -111,6 +114,22 @@ async function fixture(native = false) {
     async [Symbol.asyncDispose]() { db.close(); await fs.rm(root, { recursive: true, force: true }); },
   };
 }
+
+test("converted retention protects a movie used by an additional seed", async () => {
+  await using f = await fixture();
+  const movie = await f.add(1);
+  convertApplication(f.db);
+  expect((await previewRetention(f.repo, f.adapters)).candidates[0]?.eligible).toBe(true);
+  const extra = new TorrentRecordsRepo(f.db).reserve({ clientId, nativeId: "f".repeat(40) },
+    { rootId: "movies", relativePath: "extra" }, "extra");
+  f.db.transaction(() => {
+    f.db.run("INSERT INTO cross_seed_file_history(source_id,torrent_id,operation_id,seeded_at) VALUES(?,?,?,?)",
+      [movie.fileId,extra.id,randomUUID(),new Date().toISOString()]);
+    refreshProofs(f.db, { torrentId: extra.id });
+  })();
+  expect(f.db.query("SELECT file_id FROM lifecycle_seed_consumers").values()).toEqual([[movie.fileId]]);
+  expect((await previewRetention(f.repo, f.adapters)).candidates[0]?.eligible).toBe(false);
+});
 
 test("unrelated file references do not exhaust the budget; a new consumer still blocks removal", async () => {
   await using f = await fixture();

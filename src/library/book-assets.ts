@@ -1,4 +1,6 @@
 import { assertPositiveInt } from "../db/positive-id";
+import { InventoryStore } from "@podible/lifecycle/store";
+import { usesLifecycle } from "../db/lifecycle/installation";
 import { dbSql, typedGet, typedAll } from "../db/typed";
 import { z } from "zod";
 import { claimAssetFiles, type AssetFileClaim } from "../media/file-inventory";
@@ -255,15 +257,24 @@ export class BookAssets {
   }
 
   relocateAssetFile(fileId: number, expectedPath: string, canonicalPath: string): void {
-    this.beforeWrite();
     assertPositiveInt(fileId);
+    const checkAlreadyMoved = () => {
+      const current = this.db.query("SELECT path FROM asset_files WHERE id = ?").get(fileId) as { path: string } | null;
+      if (current?.path !== canonicalPath) throw new Error("Book file changed during canonical adoption");
+    };
+    if (usesLifecycle(this.db)) {
+      return immediateTransaction(this.db, this.beforeWrite, () => {
+        if (!new InventoryStore(this.db).relocate("asset:" + fileId, expectedPath, canonicalPath))
+          return checkAlreadyMoved();
+        this.db.query("UPDATE asset_file_keys SET identity_path=COALESCE(identity_path,?) WHERE id=?")
+          .run(expectedPath, fileId);
+      });
+    }
+    this.beforeWrite();
     const result = this.db.query(
       "UPDATE asset_files SET identity_path = COALESCE(identity_path, path), path = ? WHERE id = ? AND path = ?"
     ).run(canonicalPath, fileId, expectedPath);
-    if (!result.changes) {
-      const current = this.db.query("SELECT path FROM asset_files WHERE id = ?").get(fileId) as { path: string } | null;
-      if (current?.path !== canonicalPath) throw new Error("Book file changed during canonical adoption");
-    }
+    if (!result.changes) checkAlreadyMoved();
   }
 
   hasAssetFilePath(filePath: string): boolean {

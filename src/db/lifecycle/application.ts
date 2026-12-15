@@ -1,7 +1,12 @@
 import type { Database } from "bun:sqlite";
-import { installAttempts, installDemand } from "@podible/lifecycle/schema";
+import { rebuildInventory } from "@podible/lifecycle/schema";
 import { importCatalog } from "./catalog";
-import { importAttempts } from "./acquisitions";
+import { importAttempts, importTransfers } from "./acquisitions";
+import { importFiles } from "./versions";
+import { migrateFiles } from "./files";
+import { migrateTransfers } from "./transfers";
+import { importTransferFiles } from "./file-proofs";
+import { migrateBindings } from "./bindings";
 import { migrateBookAttempts } from "./book-attempts";
 
 // Numeric IDs referenced by Seerr, jobs and clients stay in the catalog.
@@ -47,20 +52,25 @@ const projections = `
 /** Offline migration only. Compare both directions before committing a new
  * authority. Never dispatch this from application startup during rehearsal. */
 export function convertApplication(db: Database) {
-  if (db.inTransaction) throw new Error("Expected a standalone backup");
-  db.exec("PRAGMA foreign_keys=ON");
-  db.transaction(() => {
+  rebuildInventory(db, () => {
     const relations = {
       book_requests: "*", movie_requests: "*", tv_requests: "*", tv_request_episodes: "*",
       releases: "id,book_id,provider,provider_guid,title,media_type,info_hash,size_bytes,url,snatched_at,status,error,updated_at",
       movie_acquisitions: "*", tv_acquisitions: "*",
+      media_torrents: "*", movie_acquisition_downloads: "*", tv_acquisition_downloads: "*",
+      book_torrent_bindings: "*", managed_content_files: "*",
+      asset_files: "id,asset_id,path,source_path,size,start,end,duration_ms,title,updated_at,identity_path",
     };
     for (const [name, columns] of Object.entries(relations))
       db.exec(`CREATE TEMP TABLE original_${name} AS SELECT ${columns} FROM ${name}`);
-    installDemand(db);
     importCatalog(db);
-    installAttempts(db);
     importAttempts(db);
+    importTransfers(db);
+    importFiles(db);
+    importTransferFiles(db);
+    db.exec("CREATE UNIQUE INDEX lifecycle_managed_path ON lifecycle_files(path) WHERE id LIKE 'managed:%'");
+    migrateTransfers(db);
+    migrateFiles(db);
     db.exec(projections);
     migrateBookAttempts(db);
     for (const kind of ["movie", "tv"]) {
@@ -78,6 +88,7 @@ export function convertApplication(db: Database) {
           FROM ${kind}_attempt_keys k JOIN lifecycle_acquisitions a ON a.id='${kind}:' || k.id;
       `);
     }
+    migrateBindings(db);
     for (const [name, columns] of Object.entries(relations)) {
       const old = "original_" + name;
       if (db.query(`SELECT ${columns} FROM ${name} EXCEPT SELECT * FROM ${old} LIMIT 1`).get() ||
@@ -85,7 +96,6 @@ export function convertApplication(db: Database) {
         throw new Error("Lifecycle conversion mismatch: " + name);
       db.exec(`DROP TABLE temp.${old}`);
     }
-    if (db.query("PRAGMA foreign_key_check").get()) throw new Error("Lifecycle conversion broke a reference");
-    db.exec("CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL) STRICT; INSERT INTO lifecycle_installation VALUES(1)");
-  }).immediate();
+    db.exec("CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL) STRICT; INSERT INTO lifecycle_installation VALUES(2)");
+  });
 }

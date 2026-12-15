@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { retentionRelations } from "./retention-relations";
 
 const required = ["managed_content_files", "movie_targets", "movie_versions", "movie_acquisitions",
   "movie_version_files", "movie_publications", "asset_files"];
@@ -24,7 +25,7 @@ export function retentionInventory(db: Database, targetId: number, root: string,
       ["movie_publications", "version_id IN versions"],
       ["asset_files", "path IN paths OR identity_path IN paths"],
     ]);
-    const names = db.query<{ name: string }, []>("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name").all();
+    const names = retentionRelations(db);
     for (const { name } of names) {
       const columns = db.query<{ name: string }, [string]>("SELECT name FROM pragma_table_info(?)").all(name).map(row => row.name);
       if (!required.includes(name) && !columns.includes("file_id") && !name.endsWith("_acquisitions")) continue;

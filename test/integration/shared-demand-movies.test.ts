@@ -105,6 +105,10 @@ test("movie RPC shares work across claims and publishes an acquisition and upgra
   expect(activeVersion().id).not.toBe(original.id);
   expect(activeVersion().facts.width).toBe(1920);
   expect(f.fixture.stats.snatches).toBe(2);
+  expect(f.db.query(`SELECT a.reason,count(DISTINCT f.file_id) FROM lifecycle_acquisitions a
+    JOIN lifecycle_acquisition_transfers t ON t.acquisition_id=a.id
+    JOIN lifecycle_transfer_files f ON f.transfer_id=t.transfer_id GROUP BY a.reason ORDER BY a.reason`).values())
+    .toEqual([["initial",1],["upgrade",1]]);
   expect(f.db.query(`SELECT a.status,a.reason,m.item_id FROM lifecycle_acquisitions a
     JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id ORDER BY a.reason`).values())
     .toEqual([["finished", "initial", "movie:" + targetId], ["finished", "upgrade", "movie:" + targetId]]);

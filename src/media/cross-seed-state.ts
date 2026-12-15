@@ -7,6 +7,8 @@ import type { TorrentRef } from "./torrent-client";
 import type { TorrentRecord } from "./torrent-records-schema";
 import type { DownloadLocation } from "./torrent-client";
 import { immediateTransaction } from "../db-transaction";
+import { refreshProofs } from "../db/lifecycle/file-proofs";
+import { torrentMetadataTable } from "../db/lifecycle/transfers";
 import { reuseDigest, type ReusePlan } from "./reuse-plan";
 
 const id = z.number().int().positive().safe();
@@ -82,6 +84,7 @@ export class CrossSeedRepo {
         this.db.query(`INSERT OR IGNORE INTO cross_seed_file_history(source_id,torrent_id,operation_id,seeded_at)
           SELECT value,?,?,? FROM json_each(?)`)
           .run(outcome.torrentId, receipt.command.operationId, outcome.at, JSON.stringify(sourceIds));
+        refreshProofs(this.db, { torrentId: outcome.torrentId });
       }
       this.save(crossSeedStateKey(receipt.command.operationId), { ...receipt, outcome });
     });
@@ -103,6 +106,7 @@ export class CrossSeedRepo {
         const registration = JSON.parse(row.value_json) as OptimisticRegistration;
         this.save(optimisticPrefix + registration.operationId, { ...registration, status: "removing" });
         this.db.query("DELETE FROM cross_seed_file_history WHERE operation_id=?").run(registration.operationId);
+        refreshProofs(this.db, { torrentId: registration.torrentId });
         const receipt = this.receipt(registration.operationId);
         if (receipt) this.save(crossSeedStateKey(registration.operationId), { ...receipt, outcome: {
           ...receipt.outcome, kind: "incompatible", reason, at, planId, verification: "assumed",
@@ -175,7 +179,7 @@ export class CrossSeedRepo {
         UNION ALL SELECT 1 FROM tv_acquisition_downloads WHERE torrent_id=? LIMIT 1`)
         .get(registration.torrentId, registration.torrentId, registration.torrentId);
       if (bound) throw new Error("Primary torrent cannot be removed by optimistic monitoring");
-      if (row) this.db.query("DELETE FROM media_torrents WHERE id=?").run(registration.torrentId);
+      if (row) this.db.query(`DELETE FROM ${torrentMetadataTable(this.db)} WHERE id=?`).run(registration.torrentId);
       this.db.query("DELETE FROM app_state WHERE key=?").run(crossSeedRegistrationKey(registration.ref));
       this.save(optimisticPrefix + operationId, { ...registration, status: "removed" });
     });

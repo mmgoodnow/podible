@@ -1,6 +1,7 @@
 import { dbSql, typedGet } from "../db/typed";
 import { requests } from "../db/lifecycle/demand";
 import { finishVideoAttempt, recordVideoDecision, startVideoAttempt } from "../db/lifecycle/video-attempts";
+import { bindTransfer } from "../db/lifecycle/bindings";
 import type { ItemDemand, RequestClaim } from "@podible/engine/demand";
 import { releaseOfferSchema } from "../media/release-offer";
 import { claimManagedFile } from "../media/file-inventory";
@@ -266,9 +267,7 @@ export class MovieRepo {
     return this.transaction(() => {
       if (!this.acquisition(acquisitionId)) throw new Error("Unknown movie acquisition");
       const { id } = new TorrentRecordsRepo(this.db, this.beforeWrite).reserve(ref, location, offerKey, { ownership_tag: "Podible Movies" });
-      this.db
-        .query("INSERT OR IGNORE INTO movie_acquisition_downloads VALUES(?,?)")
-        .run(acquisitionId, id);
+      bindTransfer(this.db, "movie", acquisitionId, id);
       return id;
     });
   }

@@ -14,7 +14,7 @@ export function readConsumerCount(db: Database, binding: RetirementBinding): Tor
     let count = 0, jobIds: number[] = [], activePublications = 0;
     count += bookFilesUnder(db, binding.directory);
     if (binding.media === "books") {
-      const common = !!get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='book_torrent_bindings'");
+      const common = !!get("SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name='book_torrent_bindings'");
       const row = get(common ? `SELECT b.book_id,b.release_id FROM book_torrent_bindings b
         JOIN media_torrents t ON t.id=b.torrent_id WHERE t.client_id=? AND t.native_id=?`
         : "SELECT book_id,release_id FROM book_torrents WHERE client_id=? AND info_hash=?", binding.clientId, binding.hash);

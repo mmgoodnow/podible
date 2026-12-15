@@ -1,4 +1,6 @@
 import type { Database } from "bun:sqlite";
+import { InventoryStore } from "@podible/lifecycle/store";
+import { torrentMetadataTable } from "../db/lifecycle/transfers";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "./torrent-client";
 import { assertTorrentUseWritable } from "./torrent-use";
 import { assertTorrentRecordAgreement, torrentLocation, type TorrentOwnership, type TorrentRecord } from "./torrent-records-schema";
@@ -19,17 +21,24 @@ export class TorrentRecordsRepo {
       const canonical = torrentLocation(location);
       const expected: TorrentOwnership = { backend: ref.clientId.startsWith("transmission:") ? "transmission" : null,
         root_path: null, root_token: null, ownership_tag: null, ...ownership };
+      const table = torrentMetadataTable(this.db);
       const existing = this.get(ref.clientId, ref.nativeId);
       if (existing) {
         assertTorrentRecordAgreement(existing, canonical, expected);
-        this.db.query(`UPDATE media_torrents SET backend=COALESCE(backend,?),root_path=COALESCE(root_path,?),
+        this.db.query(`UPDATE ${table} SET backend=COALESCE(backend,?),root_path=COALESCE(root_path,?),
           root_token=COALESCE(root_token,?),ownership_tag=COALESCE(ownership_tag,?) WHERE id=?`)
           .run(expected.backend, expected.root_path, expected.root_token, expected.ownership_tag, existing.id);
         return this.get(ref.clientId, ref.nativeId)!;
       }
+      const metadata = [JSON.stringify(canonical), offerKey, expected.backend, expected.root_path, expected.root_token, expected.ownership_tag] as const;
+      if (table === "torrent_keys") {
+        const key = this.db.query(`INSERT INTO torrent_keys(location_json,offer_key,backend,root_path,root_token,ownership_tag)
+          VALUES(?,?,?,?,?,?) RETURNING transfer_id`).get(...metadata) as { transfer_id: string };
+        new InventoryStore(this.db).register({ id: key.transfer_id, clientId: ref.clientId, nativeId: ref.nativeId });
+        return this.get(ref.clientId, ref.nativeId)!;
+      }
       return this.db.query(`INSERT INTO media_torrents(client_id,native_id,location_json,offer_key,backend,root_path,root_token,ownership_tag)
-        VALUES(?,?,?,?,?,?,?,?) RETURNING *`).get(ref.clientId, ref.nativeId, JSON.stringify(canonical), offerKey,
-          expected.backend, expected.root_path, expected.root_token, expected.ownership_tag) as TorrentRecord;
+        VALUES(?,?,?,?,?,?,?,?) RETURNING *`).get(ref.clientId, ref.nativeId, ...metadata) as TorrentRecord;
     }).immediate();
   }
 
@@ -39,7 +48,7 @@ export class TorrentRecordsRepo {
       const record = this.get(snapshot.ref.clientId, snapshot.ref.nativeId);
       if (!record || record.id !== id) throw new Error("Torrent health observation has another identity");
       assertTorrentRecordAgreement(record, torrentLocation(snapshot.location), { backend: null, root_path: null, root_token: null, ownership_tag: null });
-      this.db.query("UPDATE media_torrents SET observation_json=? WHERE id=?").run(JSON.stringify(snapshot), id);
+      this.db.query(`UPDATE ${torrentMetadataTable(this.db)} SET observation_json=? WHERE id=?`).run(JSON.stringify(snapshot), id);
     })();
   }
 }

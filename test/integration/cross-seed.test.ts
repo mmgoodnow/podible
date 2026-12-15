@@ -7,6 +7,7 @@ import os from "node:os";
 import bencode from "bencode";
 import { createHash, randomUUID } from "node:crypto";
 import { runMigrations, finalizeJobJournalMigration } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
@@ -375,15 +376,23 @@ test("later imports inherit source copies and reconsider a skipped reuse plan on
   } finally { await f.cleanup(); }
 });
 
-test("cross-seed durable pipeline reuses renamed media without a full scan or changing library selection", async () => {
+for (const storage of ["original","converted"]) test(`cross-seed durable pipeline reuses renamed media without a full scan or changing library selection (${storage})`, async () => {
   const f = await fixture();
   try {
+    if (storage === "converted") convertApplication(f.db);
     const first = queueCrossSeed(f.repo, f.command);
     expect(queueCrossSeed(f.repo, f.command).jobId).toBe(first.jobId);
     expect(() => queueCrossSeed(f.repo, { ...f.command, policy: { ...f.command.policy, maximumExtraBytes: 2 } })).toThrow("another command");
     const result = await execute(f, first);
     expect(result.outcome).toMatchObject({ kind: "seeding", reusedBytes: 8, downloadedBytes: 0, totalBytes: 8, verification: "assumed" });
     expect(result.outcome?.accountingVersion).toBeUndefined();
+    if (storage === "converted") {
+      expect(f.db.query(`SELECT t.native_id,f.path FROM lifecycle_transfer_files x
+        JOIN lifecycle_transfers t ON x.transfer_id=t.id JOIN lifecycle_files f ON x.file_id=f.id`).values())
+        .toEqual([[f.metadata.infoHash,path.relative(path.join(f.root,"objects"), f.canonical)]]);
+      expect(f.db.query("SELECT * FROM lifecycle_acquisition_transfers").all()).toEqual([]);
+      expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    }
     expect(await fs.readFile(f.canonical, "utf8")).toBe("abcdefgh");
     expect(f.repo.movies.target(f.command.scope.targetId)!.active_version_id).toBe(f.version);
     expect(f.counts()).toEqual({ adds: 1, resumes: 1, stops: 0 });
@@ -505,14 +514,20 @@ test("missing sidecars do not silently cause a full client scan", async () => {
   } finally { await f.cleanup(); }
 });
 
-test("same-length tail mismatch removes only its incompatible registration when the client detects it", async () => {
+for (const storage of ["original","converted"]) test(`same-length tail mismatch removes only its incompatible registration when the client detects it (${storage})`, async () => {
   const f = await fixture("abcdefgX", "abcdefgh", "");
   try {
+    if (storage === "converted") convertApplication(f.db);
     const client = f.adapters.client!(f.command.scope), inspect = client.inspect.bind(client);
     client.inspect = async ref => ({ ...await inspect(ref), ...(f.counts().resumes ? { integrityError: "piece-mismatch" as const } : {}) });
     const result = await execute(f);
     expect(result.outcome).toMatchObject({ kind: "incompatible" });
     expect(f.repo.crossSeed.isIncompatible(f.metadata.infoHash, result.outcome!.planId!)).toBe(true);
+    if (storage === "converted") {
+      expect(f.db.query("SELECT * FROM lifecycle_transfer_files").all()).toEqual([]);
+      expect(f.db.query("SELECT * FROM lifecycle_transfers").all()).toEqual([]);
+      expect(f.db.query("SELECT count(*) FROM lifecycle_files").values()).toEqual([[1]]);
+    }
     expect(await fs.readFile(f.canonical, "utf8")).toBe("abcdefgX");
     expect(f.repo.movies.target(f.command.scope.targetId)!.active_version_id).toBe(f.version);
   } finally { await f.cleanup(); }
