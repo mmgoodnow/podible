@@ -5,9 +5,9 @@ import { factsFromVideoProbe, videoProbeSchema } from "@podible/video/probe";
 import { evaluateVideoQuality, videoQualityPolicySchema, type VideoQualityPolicy } from "@podible/video/quality";
 import { tvImportPlanSchema, type TvFileCandidate, type TvImportPlan } from "./agents";
 import { canonicalTvSeasons, type TvCatalog } from "./catalog";
+import { airedNumber, maxEpisodes } from "@podible/tv/episodes";
 import type { TvActiveEpisode, TvEntry, TvEpisode, TvTarget, TvVersion } from "./types";
 
-const maxEpisodes = 64;
 const id = z.number().int().positive().safe();
 export const tvSeasonPromotionSchema = z.object({
   season: id, revision: z.number().int().nonnegative(), fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
@@ -25,18 +25,6 @@ export type TvSeasonSelection = TvSeasonScope & { policy: VideoQualityPolicy; qu
 const sorted = (ids: readonly number[]) => [...ids].sort((a, b) => a - b);
 const exact = (a: readonly number[], b: readonly number[]) => JSON.stringify(sorted(a)) === JSON.stringify(sorted(b));
 const aired = (episode: { airDate: string | null }) => Boolean(episode.airDate && Date.parse(episode.airDate) <= Date.now());
-const airedNumber = (episode: TvEpisode) => episode.numbering.find(number => number.scheme === "tvdb:aired");
-
-export function eligibleFeedSeason(seasons: readonly number[] | undefined, hint: number | null) {
-  return !seasons || seasons.includes(hint ?? 0);
-}
-
-/** A feed-title hint limits speculative intake; it never proves pack coverage. */
-export function tvSeasonPackHint(title: string): number | null {
-  const seasons = [...title.matchAll(/(?:^|[^\p{L}\p{N}])(?:s|season[ ._-]+)(\d{1,3})(?![\p{L}\p{N}])/giu)];
-  if (seasons.length !== 1 || /(?:^|[^\p{L}\p{N}])(?:e|ep|episode)[ ._-]*\d+/iu.test(title)) return null;
-  return Number(seasons[0]![1]) || null;
-}
 
 function quality(policy: VideoQualityPolicy, rawProbe: unknown, claims: TvImportPlan["files"][number]["facts"]): Quality | null {
   const probe = videoProbeSchema.safeParse(rawProbe);

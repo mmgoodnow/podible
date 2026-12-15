@@ -14,6 +14,7 @@
         "@podible/lifecycle": "workspace:*",
         "@podible/operations": "workspace:*",
         "@podible/policy": "workspace:*",
+        "@podible/tv": "workspace:*",
         "@podible/video": "workspace:*",
         "@tanstack/react-query": "^5.105.2",
         "@trpc/client": "^11.23.0",
@@ -53,6 +54,9 @@
     "packages/policy": {
       "name": "@podible/policy",
     },
+    "packages/tv": {
+      "name": "@podible/tv",
+    },
     "packages/video": {
       "name": "@podible/video",
       "dependencies": {
@@ -89,6 +93,8 @@
     "@podible/operations": ["@podible/operations@workspace:packages/operations"],
 
     "@podible/policy": ["@podible/policy@workspace:packages/policy"],
+
+    "@podible/tv": ["@podible/tv@workspace:packages/tv"],
 
     "@podible/video": ["@podible/video@workspace:packages/video"],
 

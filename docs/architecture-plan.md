@@ -298,6 +298,13 @@ incumbent stops publication. These are local fixtures, not proof that the
 existing families all use the same durable selection path. A rejected
 registration without proven file ownership must not be retired automatically.
 
+**TV coverage:** manual and feed acquisition now use the private
+`@podible/tv/episodes` rules. A feed receipt covers all relevant batches,
+not just the first season or first 64 episodes. Numbering hints route offers,
+never prove coverage. A whole-season promotion still requires its exact
+roster. Local tests on both layouts cover 66 episodes across two seasons,
+ambiguous and alternate numbering, and replay without duplicate jobs.
+
 **Next merge gate:** make the real family routes use this same engine, not
 a fourth parallel workflow. Move real catalog and release rules behind the
 typed family contract, replace family job, recovery and retirement decisions,

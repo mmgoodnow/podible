@@ -1,6 +1,7 @@
 import { discoverCrossSeeds } from "../../src/media/cross-seed-feed";
 import { enqueueReleaseMatches } from "../../src/media/enqueue-release-matches";
 import { expect, test } from "bun:test";
+import { plausibleEpisodes } from "@podible/tv/episodes";
 import { Database } from "bun:sqlite";
 import { runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
@@ -399,6 +400,42 @@ test("busy targets defer without receipts, then dispatch after durable waiting",
   expect(f.receipts()).toHaveLength(2);
 }));
 
+test("a TV title may narrow routing on any explicit numbering, not prove episode identity", () => {
+  const episodes = catalog().episodes.map((ep,i) => ({...ep,id:i+1}));
+  expect(plausibleEpisodes("Alias S01E01",episodes)).toEqual(new Set([1]));
+  expect(plausibleEpisodes("Alias S02E13",episodes)).toEqual(new Set([1]));
+  for (const name of ["S02E13-E14","S02E13E14","S02E13 + S01E02","S02E13 + 14","Season 1-2","S04E99","vol. 3"])
+    expect(plausibleEpisodes(name,episodes)).toBeNull();
+});
+
+for (const layout of ["legacy","shared"]) test(`feed dispatch reaches later seasons and batches before consuming receipts (${layout})`, () => fixture(async f => {
+  f.repo.tv.withdrawRequest(f.requested.requestId);
+  const entry = catalog("tvdb:900", 900);
+  entry.tvdbId = 900;
+  const template = entry.episodes[0]!;
+  entry.episodes = Array.from({length:66}, (_,i) => ({...template,key:`tvdb:${901+i}`,
+    numbering:[{...template.numbering[0]!, season:i<65 ? 1 : 2, episode:i<65 ? i+1 : 1}]}));
+  const request = f.repo.tv.request(f.users[0]!.id,entry,f.settings.movies.qualityPolicy,entry.episodes.map(e => e.key));
+  if (layout === "shared") convertApplication(f.db);
+  const inbox = f.ingest(release("S02E01"),release("S01E65"),release("S01"),release("unknown"));
+  const job = f.job(inbox);
+  await matchTvFeed(f.ctx,job,f.matches);
+  const scopes = () => f.repo.tv.acquisitions(request.targetId).map(a => {
+    const { batchEpisodeIds,feedOffers } = JSON.parse(a.decision_json!);
+    return { ids:batchEpisodeIds, titles:feedOffers.map((offer:ReleaseOffer) => offer.title).sort() };
+  }).sort((a,b) => a.ids[0]-b.ids[0]);
+  const titles = (...ids:string[]) => ids.map(id => release(id).title).sort();
+  expect(scopes()).toEqual([
+    {ids:request.episodeIds.slice(0,64),titles:titles("S01","unknown")},
+    {ids:request.episodeIds.slice(64,65),titles:titles("S01","S01E65","unknown")},
+    {ids:request.episodeIds.slice(65),titles:titles("S02E01","unknown")},
+  ]);
+  expect(f.receipts()).toHaveLength(4);
+  await matchTvFeed(f.ctx,job,f.matches);
+  expect(scopes()).toHaveLength(3);
+  expect(queueTvSeasons(f.repo,request.requestId).every(q => q.shared)).toBe(true);
+}));
+
 for (const manualFirst of [false, true]) {
   test(`RSS and manual search share only overlapping TV episodes (${manualFirst ? "manual" : "RSS"} first)`, () => fixture(async f => {
     f.repo.tv.withdrawRequest(f.requested.requestId);
@@ -410,7 +447,7 @@ for (const manualFirst of [false, true]) {
     const request = f.repo.tv.request(f.users[0]!.id, entry, f.settings.movies.qualityPolicy, entry.episodes.map(ep => ep.key));
     const scope = (a: { decision_json: string | null }) => JSON.parse(a.decision_json!).batchEpisodeIds as number[];
     if (manualFirst) queueTvAcquisition(f.repo, request.requestId, "recovery", [request.episodeIds[64]!]);
-    await matchTvFeed(f.ctx, f.job(), f.matches);
+    await matchTvFeed(f.ctx, f.job(f.ingest(release("S01E02"),release("S01"))), f.matches);
     const rss = f.repo.tv.acquisitions(request.targetId).find(a => JSON.parse(a.decision_json!).feedOffers)!;
     expect(scope(rss)).toEqual(request.episodeIds.slice(0, 64));
     expect(f.receipts()).toHaveLength(2);

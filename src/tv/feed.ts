@@ -7,13 +7,14 @@ import type { BooksRepo } from "../repo";
 import { releaseOfferFromResult, type ReleaseOffer } from "../media/release-offer";
 import { refreshFeedOffers } from "../media/feed-offers";
 import { assertWorkerActive, durableStep, type WorkerContext } from "../worker/context";
-import { queueTvAcquisition, tvAcquisitionBatch } from "./acquisition";
+import { queueTvAcquisition } from "./acquisition-input";
+import { eligibleFeedSeason, episodeBatches, plausibleEpisodes, tvSeasonPackHint } from "@podible/tv/episodes";
 import type { TvEntry, TvEpisode } from "./types";
 import type { TvFeedInventory } from "./repo";
 import { createTvFeedMatcher, seriesIdentity } from "./feed-agent";
 import { feedBatch } from "../media/feed-identity";
 import { matchFeedItems } from "../worker/feed-matching";
-import { captureTvSeasonScope, eligibleFeedSeason, tvSeasonPackHint, type TvSeasonPromotion } from "./season-promotion";
+import { captureTvSeasonScope, type TvSeasonPromotion } from "./season-promotion";
 import { tvSeasonPackPromotionTargets } from "./season-promotion-pilot";
 
 export type TvFeedOffer = Pick<ReleaseOffer, "title" | "provider" | "sizeBytes" | "seeders"> & {
@@ -71,10 +72,10 @@ function acquisitionBatches(target: Scope, shared: boolean) {
     const { needed } = allocateItems(request.episodeIds,reserved);
     const requested = new Set(needed);
     const selected = target.episodes.filter(ep => requested.has(ep.id));
-    const episodes = request.promotion ? selected : tvAcquisitionBatch(selected);
-    const ids = episodes.map(ep => ep.id);
-    if (shared && ids.length && !request.promotion) reserved.push({ job: request.requestId, items: ids });
-    return episodes.length ? [{ ...request, episodes, ids }] : [];
+    if (!selected.length) return [];
+    if (shared && !request.promotion) reserved.push({ job: request.requestId, items: needed });
+    return (request.promotion ? [selected] : episodeBatches(selected)).map(episodes =>
+      ({ ...request, episodes, ids:episodes.map(ep => ep.id) }));
   });
 }
 
@@ -200,7 +201,12 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
       const unseen = indexes.filter(i => !seen(i, current) &&
         eligibleFeedSeason(current.promotionSeasons, seasonHints[i] ?? null));
       if (!unseen.length) continue;
-      const batches = acquisitionBatches(current,ctx.repo.tv.sharesBatches());
+      const routes = unseen.map(index => ({ index, members:plausibleEpisodes(offers[index]!.title,current.episodes) }));
+      const batches = acquisitionBatches(current,ctx.repo.tv.sharesBatches()).map(batch => ({
+        ...batch, indexes:routes.filter(({index,members}) => batch.promotion
+          ? seasonHints[index] === batch.promotion.season
+          : !members || batch.ids.some(id => members.has(id))).map(route => route.index),
+      })).filter(batch => batch.indexes.length);
       // The receipt covers the whole revision. Don't consume it if any
       // covered episode needs to wait for an earlier search to settle.
       const unfinished = current.promotionSeasons
@@ -222,7 +228,7 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
         for (const batch of batches) {
           if (ctx.repo.tv.allocate(targetId,batch.requestId,batch.ids).joined.length)
             throw new Error("TV acquisition became active before RSS dispatch");
-          const matchingOffers = stillUnseen.filter(index => !batch.promotion || seasonHints[index] === batch.promotion.season);
+          const matchingOffers = batch.indexes.filter(index => stillUnseen.includes(index));
           if (!matchingOffers.length) continue;
           const feedOffers = refreshFeedOffers(ctx.repo, "tv", matchingOffers.map(i => offers[i]!));
           const sources = matchingOffers.map(i => ({ inboxId: entries[i]!.id, feedId: entries[i]!.feed_id,

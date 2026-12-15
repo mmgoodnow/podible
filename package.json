@@ -30,6 +30,7 @@
     "@podible/lifecycle": "workspace:*",
     "@podible/operations": "workspace:*",
     "@podible/policy": "workspace:*",
+    "@podible/tv": "workspace:*",
     "@podible/video": "workspace:*",
     "@leeoniya/ufuzzy": "^1.0.19",
     "@lingo-reader/epub-parser": "^0.4.5",

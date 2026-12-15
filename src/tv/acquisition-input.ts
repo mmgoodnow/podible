@@ -13,7 +13,8 @@ import { tvIntakeSchema } from "./decision";
 import { reusableTvSources } from "./source-reuse";
 import { configuredTvCatalog, TvCatalogError } from "./catalog";
 import { tvSeasonPackPromotionTargets } from "./season-promotion-pilot";
-import { matchesTvSeasonRoster, readTvSeasonPromotion, readTvSeasonSelection, tvSeasonPackHint, tvSeasonPromotionSchema, type TvSeasonSelection } from "./season-promotion";
+import { matchesTvSeasonRoster, readTvSeasonPromotion, readTvSeasonSelection, tvSeasonPromotionSchema, type TvSeasonSelection } from "./season-promotion";
+import { episodeBatches, tvSeasonPackHint } from "@podible/tv/episodes";
 
 export function queueTvAcquisition(repo: BooksRepo, requestId: number, reason: "initial" | "recovery" | "upgrade" = "initial", batchEpisodeIds?: number[]) {
   const request = repo.tv.requestById(requestId);
@@ -37,30 +38,19 @@ export function queueTvSeasons(repo: BooksRepo, requestId: number, reason: "init
     const { joined, needed } = repo.tv.allocate(request.target_id,requestId,requested);
     const queued: ReturnType<typeof queueTvAcquisition>[] = joined.map(acquisition => ({ acquisition, shared:true }));
     const uncovered = new Set(needed);
-    let remaining = missing.filter(ep => uncovered.has(ep.id));
     const searchGroup = randomUUID();
-    while (remaining.length) {
-      const ids = tvAcquisitionBatch(remaining).map(ep => ep.id);
+    for (const batch of episodeBatches(missing.filter(ep => uncovered.has(ep.id)))) {
+      const ids = batch.map(ep => ep.id);
       const work=queueTvAcquisition(repo, requestId, reason, ids);
       if(!work.shared) repo.tv.decision(work.acquisition.id,{...JSON.parse(work.acquisition.decision_json!),searchGroup});
       queued.push(work);
-      const batch = new Set(ids);
-      remaining = remaining.filter(ep => !batch.has(ep.id));
     }
     return queued;
   });
 }
 /** Bound execution, not request intent. Remaining episodes continue after publication. */
 export function tvAcquisitionBatch(episodes: TvEpisode[]): TvEpisode[] {
-  if (!episodes.length) return [];
-  const coordinate = (episode: TvEpisode) => episode.numbering.find(n => n.scheme === "tvdb:aired");
-  const ordered = [...episodes].sort((a, b) => {
-    const left = coordinate(a), right = coordinate(b);
-    return (left?.season ?? Infinity) - (right?.season ?? Infinity) ||
-      (left?.episode ?? Infinity) - (right?.episode ?? Infinity) || a.id - b.id;
-  });
-  const season = coordinate(ordered[0]!)?.season;
-  return ordered.filter(episode => coordinate(episode)?.season === season).slice(0, 64);
+  return episodeBatches(episodes)[0] ?? [];
 }
 export function recoveryProbes<T>(episodes: T[]) {
   return [...new Set([episodes[0], episodes.at(-1), episodes[Math.floor(episodes.length / 2)]].filter(ep => ep !== undefined))];

@@ -1,0 +1,8 @@
+{
+  "name": "@podible/tv",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./episodes": "./episodes.ts"
+  }
+}

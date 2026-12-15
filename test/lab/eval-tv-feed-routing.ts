@@ -1,4 +1,4 @@
-import { eligibleFeedSeason, tvSeasonPackHint } from "../../src/tv/season-promotion";
+import { eligibleFeedSeason, tvSeasonPackHint } from "@podible/tv/episodes";
 import { Database } from "bun:sqlite";
 import { agentUsagePrometheus, estimateAgentUsageUsd, withAgentUsageAccounting } from "../../src/agent-usage";
 import { TEXT_AGENT_MODEL } from "../../src/ai-models";
