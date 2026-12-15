@@ -685,6 +685,61 @@ test.each(["origin", "attachment", "pair"])("multipart album protects both discs
   for (const name of parts) expect(readFileSync(f.disc(name).path)).toEqual(Buffer.alloc(4096, name));
 });
 
+test.each(["intact", "member", "choice", "stop"] as const)("multipart rejection binds the missing second member across restart (%s)", async scenario => {
+  using f = fixture();
+  const { job } = await startMultipart(f, "waiting");
+  expect(f.records.delete("transfer:part-2")).toBe(true);
+  const family = f.services.families[0]!;
+  const assess = family.assess;
+  family.assess = (_, choice) => {
+    expect(choice.release.id).toBe("release:replacement");
+    throw new Error("Interrupted before replacement");
+  };
+  const app = f.restart();
+  await expect(app.step(job)).rejects.toThrow("Interrupted before replacement");
+  expect(app.operation(job).stage).toBe("discover");
+  expect(f.registrations).toEqual(parts);
+  const { rankingId } = JSON.parse(app.operation(job).state_json!);
+  const rows = app.db.query<{reference:string},[]>(`SELECT reference FROM lifecycle_events
+    WHERE event='candidate-rejected' ORDER BY item_id`).all();
+  expect(rows).toHaveLength(itemIds.length);
+  for (const row of rows) expect(JSON.parse(row.reference)).toMatchObject({
+    reason:"missing-transfer", action:"next", releaseId:"release:part-2", transferId:"transfer:part-2",
+    position:0, choiceId:"choice:"+job+":0", part:1, rankingId,
+  });
+  family.assess = assess;
+  f.observations.length = 0;
+  if (scenario !== "intact") {
+    const change = scenario === "stop" ? { action:"stop" } : scenario === "choice" ? { choiceId:"choice:"+job+":1" } :
+      { part:0, releaseId:"release:part-1", transferId:"transfer:part-1" };
+    expect(app.db.run(`UPDATE lifecycle_events SET reference=json_patch(reference,?)
+      WHERE event='candidate-rejected'`,[JSON.stringify(change)]).changes).toBe(itemIds.length);
+    await expect(f.restart().step(job)).rejects.toThrow("Mismatched selection checkpoint");
+    expect(f.observations).toEqual([]);
+    expect(f.registrations).toEqual(parts);
+    expect(f.published.size).toBe(0);
+    return;
+  }
+  const resumed = f.restart();
+  await resumed.run(job);
+  expect(f.registrations).toEqual([...parts,"replacement"]);
+  expect(f.observations).toEqual(["replacement","replacement"]);
+  resumed.expectTracks(1,[...f.published.keys()][0]!);
+});
+
+test("a block on the first member still reconciles the second member's lost add", async () => {
+  using f = fixture();
+  const { job } = await startMultipart(f, "lost");
+  blockRelease(f.app.repo,"part-1");
+  const app = f.restart();
+  await app.run(job);
+  expect(f.observations).toEqual(["part-2","replacement","replacement"]);
+  expect(f.registrations).toEqual([...parts,"replacement"]);
+  expect(app.db.query(`SELECT DISTINCT reference ->> '$.releaseId',reference ->> '$.transferId',
+    reference ->> '$.part',reference ->> '$.action' FROM lifecycle_events WHERE event='candidate-rejected'`).values())
+    .toEqual([["release:part-1","transfer:part-1",0,"next"]]);
+});
+
 test.each(parts)("multipart album replaces the whole choice once when %s is blocked during the second wait", async blocked => {
   using f = fixture("fresh");
   const { job, requestId } = await startMultipart(f, "waiting");
@@ -697,8 +752,10 @@ test.each(parts)("multipart album replaces the whole choice once when %s is bloc
   expect(f.registrations).toEqual([...parts, "replacement"]);
   expect([...f.published.values()]).toEqual([itemIds.map(itemId => ({ itemId, files: [f.disc("replacement")] }))]);
   app.expectTracks(2, [...f.published.keys()][0]!);
-  expect(app.db.query(`SELECT item_id,reference ->> '$.reason' FROM lifecycle_events
-    WHERE event='candidate-rejected' ORDER BY item_id`).values()).toEqual(itemIds.map(id => [id, "blocked"]));
+  expect(app.db.query(`SELECT item_id,reference ->> '$.reason',reference ->> '$.releaseId',reference ->> '$.transferId',
+    reference ->> '$.position',reference ->> '$.part',reference ->> '$.choiceId' FROM lifecycle_events
+    WHERE event='candidate-rejected' ORDER BY item_id`).values()).toEqual(itemIds.map(id =>
+      [id, "blocked", "release:"+blocked, "transfer:"+blocked, 0, parts.indexOf(blocked), "choice:"+job+":0"]));
   expect(app.db.query("SELECT transfer_id,file_id FROM lifecycle_transfer_files").values())
     .toEqual([["transfer:replacement", "disc:replacement"]]);
   expect((await app.command("first", "withdraw", { requestId })).jobId).toBeNull();

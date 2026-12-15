@@ -7,6 +7,7 @@ import { operationId, operationJobs } from "./operation-jobs";
 import { z } from "zod";
 import { handoff, linkJob, pendingRegistration } from "./lifecycle/job-links";
 import { AcquisitionParts } from "./lifecycle/parts";
+import { ChoiceRecovery } from "./lifecycle/recovery";
 import { bookReleaseRows, reviewProducer } from "./lifecycle/book-attempts";
 import { assertDiscovery, bookChoice, bookWriters, linkDiscovery, retryReservation } from "./lifecycle/discovery";
 import { bookJobs, type BookFormat } from "../media/formats";
@@ -54,6 +55,10 @@ export function initializeJobs(db: Database, extra?: Parameters<typeof operation
 export class JobStore {
   get acquisitionParts() {
     return usesLifecycle(this.db) ? new AcquisitionParts(this.db,this.beforeWrite) : null;
+  }
+
+  get recoveries() {
+    return new ChoiceRecovery(this.db,this.beforeWrite,usesLifecycle(this.db));
   }
 
   constructor(protected readonly db: Database, protected readonly beforeWrite: () => void,
@@ -352,17 +357,6 @@ export class JobStore {
   }
   jobDedupeKey(jobId: number): string | null {
     return (this.db.query("SELECT dedupe_key FROM jobs WHERE id=?").get(jobId) as { dedupe_key: string | null } | null)?.dedupe_key ?? null;
-  }
-  hasJobKey(key:string) {
-    return Boolean(this.db.query("SELECT 1 FROM jobs WHERE dedupe_key=?").get(key));
-  }
-  reserveRecovery(key:string, owner:"parent"|"child"|"stop") {
-    if (!this.db.inTransaction) throw new Error("Recovery requires a decision transaction");
-    this.beforeWrite();
-    // Insert only: corrupt or unrecognized evidence must never be overwritten.
-    typedRun(this.db,dbSql.insertInto("app_state").values({
-      key,value_json:JSON.stringify(owner),updated_at:nowIso(),
-    }));
   }
   listRecentJobs(limit = 25): JobRow[] {
     return this.jobRows("ORDER BY j.id DESC LIMIT ?", [Math.max(1, Math.trunc(limit))]);

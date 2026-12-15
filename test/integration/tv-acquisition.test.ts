@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -1041,6 +1041,55 @@ test("TV completion retains researched copies and queues them before publication
     expect(s.repo.crossSeed.receipts()).toHaveLength(1);
     expect(s.fixture.stats.snatches).toBe(1);
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(1);
+  } finally { await s.close(); }
+});
+
+test("TV restart consumes an absent add rejected for capacity before searching again", async () => {
+  const keys = ["tvdb:201"];
+  const s = await setup(keys);
+  try {
+    convertApplication(s.db);
+    const first = s.fixture.addPack("first", keys);
+    const fallback = s.fixture.addPack("fallback", keys);
+    const { services } = s.fixture;
+    const { client, search } = services;
+    const { ensureAdded, inspect } = client;
+    const job = s.enqueue().job_id!;
+    const run = s.repo.getJobExecution(job)!.run_id;
+    client.ensureAdded = async () => { throw new Error("Unknown TV add outcome"); };
+    await expect(operationDispatcher(s.context)()).rejects.toThrow("Unknown TV add outcome");
+    expect(s.repo.operations.get(run)?.stage).toBe("adding");
+    s.reopen();
+
+    const observed: string[] = [];
+    client.inspect = async ref => { observed.push(ref.nativeId); throw new TorrentNotFoundError(); };
+    services.search = async () => { throw new Error("Interrupted fallback search"); };
+    const disk = await fs.statfs(s.root, { bigint: true });
+    const space = spyOn(fs, "statfs").mockResolvedValue({ ...disk, bavail: 0n });
+    try {
+      s.db.exec(`CREATE TEMP TRIGGER fail_clear BEFORE UPDATE OF stage ON operations
+        WHEN OLD.stage='adding' AND NEW.stage='acquire'
+        BEGIN SELECT RAISE(ABORT, 'Cannot clear TV pin'); END`);
+      s.repo.retryJob(job);
+      await expect(operationDispatcher(s.context)()).rejects.toThrow("Cannot clear TV pin");
+      expect(s.repo.operations.get(run)?.stage).toBe("adding");
+      expect(s.db.query("SELECT 1 FROM lifecycle_events WHERE event='candidate-rejected'").all()).toEqual([]);
+      s.db.exec("DROP TRIGGER fail_clear");
+      s.repo.retryJob(job);
+      await expect(operationDispatcher(s.context)()).rejects.toThrow("Interrupted fallback search");
+    } finally { space.mockRestore(); }
+    expect(observed).toEqual([first.infoHash, first.infoHash]);
+    expect(s.repo.activityReads.decisions([job]).get(job)?.[0]).toMatchObject({reason:"capacity", outcome:"next"});
+    const cleared = s.repo.operations.get(run)!;
+    expect(cleared.stage).toBe("acquire");
+    expect(JSON.parse(cleared.state_json ?? "null")).toBeNull();
+    client.ensureAdded = ensureAdded;
+    client.inspect = inspect;
+    services.search = search;
+    s.reopen();
+    s.repo.retryJob(job);
+    expect(await operationDispatcher(s.context)()).toBe(true);
+    expect(s.repo.tv.downloads(s.request.targetId).map(row => row.offer_key)).toEqual([fallback.key]);
   } finally { await s.close(); }
 });
 

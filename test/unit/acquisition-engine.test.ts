@@ -48,7 +48,7 @@ function example(media: LibraryFormat, events: string[]) {
   };
   return {
     items: [{ media, id: 1 }], assertActive() {},
-    recovery: { transaction, substitution: "allowed" as const, record() {} },
+    recovery: { transaction, substitution: "allowed" as const, record(_:RejectedRelease, action:"next"|"stop") { return action; } },
     discovery:{attempt:(position:number) => position+1},
     async select(id: number) { events.push("select" + id); return { id }; },
     attach: phase("attach"),
@@ -89,7 +89,7 @@ for (const media of libraryFormats) {
       const adapter = example(media, events);
       await acquire({
         ...adapter,
-        recovery: { transaction, substitution, record({ key }, action) { events.push(action + key); } },
+        recovery: { transaction, substitution, record({ key }, action) { events.push(action + key); return action; } },
         async download(input) {
           return input.id === 1 ? new RejectedRelease("stalled", "1") : adapter.download(input);
         },
@@ -237,7 +237,7 @@ test("only a confirmed rejection can advance past the recovered attempt", async 
   const adapter = {
     ...example("movie",events),
     checkpoints:{...eligible,registration:receipt(1)},
-    recovery: { transaction, substitution:"allowed" as const, record() { events.push("rejected"); } },
+    recovery: { transaction, substitution:"allowed" as const, record(_:RejectedRelease, action:"next"|"stop") { events.push("rejected"); return action; } },
   };
   for (const reason of ["blocked", "capacity", "reuse"] as const) {
     await expect(acquire({ ...adapter, async attach() { return new RejectedRelease(reason, "offer", "hash"); } }))
@@ -269,6 +269,7 @@ test("a settled blocked registration follows policy before trying any later atte
         },
         recovery: { transaction, substitution, record({ reason, key, hash }, action) {
           events.push([action, reason, key, hash].join(":"));
+          return action;
         } },
       });
       expect(events).toEqual(substitution === "fixed" ? ["stop:blocked:offer:hash"] :
@@ -311,7 +312,7 @@ for (const media of libraryFormats) test(media + ": a blocked attachment and ins
     for (const saved of [{transfer:receipt(1)},{inspection:{...offer,position:1,read:() => ({id:2})}}]) {
       const events:string[] = [];
       await acquire({...example(media,events),checkpoints:{...saved,isBlocked:() => true},
-        recovery:{transaction,substitution,record:(r,action) => events.push(action+":"+r.reason)},
+        recovery:{transaction,substitution,record(r,action) { events.push(action+":"+r.reason); return action; }},
       });
       expect(events).toEqual(substitution === "fixed" ? ["stop:blocked"] :
         ["next:blocked","select3","attach3","download3","inspect3","claim3","publish3"]);

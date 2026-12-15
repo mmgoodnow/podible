@@ -6,8 +6,9 @@ import { IndexerSearchError } from "../media/indexer-errors";
 import { bookQualityAssessmentSchema } from "../library/quality";
 import { registrationCacheRef } from "../db/registration-cache";
 import { processAcquireJob } from "./acquire";
-import { readBookChoices, restoreBookRanking, reviewedBooks, saveBookRanking } from "./book-selection";
-import { rankingId, recoveryRanking } from "./selection";
+import { readBookChoices, restoreBookRanking, saveBookRanking } from "./book-selection";
+import { reviewedBooks } from "../media/book-ranking";
+import { rankingId } from "../media/ranking";
 import { requestedForJob } from "./book-demand";
 import { registrationOnly, retainedRegistration } from "../library/book-releases";
 import type { AcquisitionAdapter } from "./acquisition-operation";
@@ -60,9 +61,11 @@ export const bookAcquisition: AcquisitionAdapter = {
     repo.assertBookReservation(job);
     // A child can win recovery while a sibling's add is still in flight.
     // Only the original operation can settle it under the registration lock.
-    const recovery = claim.state_json === null && recoveryRanking(repo.jobDedupeKey(job.id));
+    const recovery = claim.state_json === null && repo.recoveries.successor(job.id);
     if (recovery) {
-      const {sourceJob} = readBookChoices(repo,recovery);
+      const {sourceJob} = readBookChoices(repo,recovery.ranking);
+      if (recovery.coordinator !== null && recovery.coordinator !== sourceJob)
+        throw new Error("Registration owner changed");
       const link = repo.getJobExecution(sourceJob);
       const parent = link && repo.operations.get(link.run_id);
       if (!parent || parent.kind !== claim.kind || parent.id === claim.id)
@@ -71,7 +74,7 @@ export const bookAcquisition: AcquisitionAdapter = {
         const prior = selection.parse(JSON.parse(parent.state_json));
         if (prior.book !== state.book) throw new Error("Registration owner changed");
         if ([prior.audio,prior.ebook].some(plan => plan && plan !== "queued" &&
-            plan.adding && plan.approved?.remainingChoices === recovery)) {
+            plan.adding && plan.approved?.remainingChoices === recovery.ranking)) {
           if (parent.status === "failed") throw new Error("Unresolved registration requires retry");
           return {to:"waiting",stage:claim.stage,deadline:Date.now()+5000};
         }

@@ -1,5 +1,6 @@
 import { itemKey, type LibraryItemRef } from "./item";
 import { searchWindow, type CandidateHistory, type Discovery } from "./choices";
+import type { recoveryReservation } from "./parts";
 
 // These are in-memory transitions, not new journal entries. An exception (including
 // a suspended workflow) must escape, never become a reason to try another release.
@@ -27,10 +28,18 @@ type Outcome<T> = Promise<T | RejectedRelease | "done">;
 type Selection<T> = Promise<T | "retry" | "done">;
 export type Evidence<F extends (...args: never[]) => unknown> = Exclude<Awaited<ReturnType<F>>, string | RejectedRelease>;
 
+export type RecoveryAction = "next" | "stop";
 export type RejectionPolicy = {
   transaction(decide: () => "done" | "retry"): "done" | "retry";
   substitution: "fixed" | "allowed";
-  record(rejection: RejectedRelease, action: "next" | "stop"): void;
+  // A single operation is already fenced by its lease. Separate writers
+  // must agree on one outcome before any of them advances the selection.
+  coordination?(rejection: RejectedRelease): {
+    actor: "parent" | "child";
+    reservation: ReturnType<typeof recoveryReservation>;
+  } | undefined;
+  clearAbsentRegistration?(): void;
+  record(rejection: RejectedRelease, action: RecoveryAction): RecoveryAction;
 };
 
 type Scope = {
@@ -39,16 +48,23 @@ type Scope = {
   recovery?: RejectionPolicy;
 };
 
-async function recover(scope: Scope, rejection: RejectedRelease): Promise<"done" | "retry"> {
+export async function recover(scope: Scope, rejection: RejectedRelease): Promise<"done" | "retry"> {
   const policy = scope.recovery;
   if (!policy) throw new Error("No replacement policy for this acquisition");
   // A returning request must either join the surviving reservation or see
   // it already released. Never read permission outside the decision write.
   return policy.transaction(() => {
     scope.assertActive();
-    const action = policy.substitution === "allowed" ? "next" : "stop";
-    policy.record(rejection, action);
-    return action === "next" ? "retry" : "done";
+    const permission = policy.substitution === "allowed" ? "next" : "stop";
+    const group = policy.coordination?.(rejection);
+    const action = group ? group.reservation.claim(group.actor, permission) : permission;
+    const committed = policy.record(rejection, action);
+    // Once the client proves absence, consume the pending add with the
+    // rejection. A restart must not treat it as another instruction to add.
+    if (rejection instanceof ReconciledRejection && rejection.reconciliation === "absent")
+      policy.clearAbsentRegistration?.();
+    // A delegated winner queues a continuation, never an inline retry too.
+    return action === "next" && committed === "next" && group?.actor !== "child" ? "retry" : "done";
   });
 }
 

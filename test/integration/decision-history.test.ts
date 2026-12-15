@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { AttemptStore } from "@podible/lifecycle/store";
+import { recover, RejectedRelease } from "@podible/engine/acquisition";
 import { hashSessionToken } from "../../src/auth";
 import { finalizeJobJournalMigration, openDatabase, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
@@ -86,6 +87,24 @@ test.each(["missing","different"])("pack recovery refuses a %s episode decision 
     : db.run(`UPDATE lifecycle_events SET reference=json_set(reference,'$.releaseId','offer:other') WHERE sequence=(${first})`);
   expect(result.changes).toBe(1);
   expect(read).toThrow("Mismatched selection checkpoint");
+});
+
+test("a committed stop survives a restart even when a new policy would allow another attempt", async () => {
+  using db = openDatabase(":memory:");
+  const repo = new BooksRepo(db);
+  repo.ensureSettings();
+  const {job,acquisitionId} = reservePack(repo);
+  const history = repo.candidateHistory(job.id,acquisitionId);
+  const baseline = "b".repeat(64);
+  history.select({key:"one",position:0,baseline,cursor:"c".repeat(64)});
+  history.record(new RejectedRelease("blocked","one"),"stop");
+  const replay = new BooksRepo(db).candidateHistory(job.id,acquisitionId);
+  expect(replay.predecessor(1,baseline)).toBeUndefined();
+  expect(await recover({items:["pack"],assertActive() {},recovery:{
+    transaction: decide => repo.transaction(decide), substitution:"allowed",
+    record: (offer,action) => replay.record(offer,action),
+  }},replay.find("one")!)).toBe("done");
+  expect(new AttemptStore(db).decisions(acquisitionId)).toHaveLength(2);
 });
 
 test("historical pack rows coalesce and malformed evidence never becomes a label", () => {

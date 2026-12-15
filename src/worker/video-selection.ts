@@ -8,7 +8,8 @@ import { durableStep, type WorkerContext } from "./context";
 import { providerStep, waitForIndexers } from "./provider-step";
 import { readSelection, rememberSelectedCopies } from "../media/selected-copies";
 import type { BooksRepo } from "../repo";
-import { rankings, selectionCheckpoint } from "./selection";
+import { rankings } from "../media/ranking";
+import { selectionCheckpoint } from "./selection";
 
 export type Alternative<T> = { offer:ReleaseOffer; review:T };
 

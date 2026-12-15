@@ -6,6 +6,7 @@ import { jobPolicy, type JobName } from "../../job-types";
 import { executionJoin, liveExecution } from "../execution-link";
 import { installParts } from "./parts";
 import { importParts } from "./import-parts";
+import { installRecovery } from "./recovery";
 
 // A continuation is not a new grant of demand or file ownership. Snapshot
 // the exact item overlap and the last event the new job could have seen.
@@ -24,6 +25,7 @@ export function installHandoffs(db: Database) {
     installParts(db);
     importParts(db);
   }).immediate();
+  installRecovery(db);
 }
 
 export function handoff(db: Database, previous: number, next: number) {

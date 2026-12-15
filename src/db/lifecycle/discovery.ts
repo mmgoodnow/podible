@@ -144,28 +144,24 @@ export function bookChoice(db:Database, choices:AcquisitionParts|null, job:Choic
   return group;
 }
 
-// A handoff records ancestry, not permission to join any past selection.
-// Only the current checkpoint's delegated part can coexist with its search.
+// A handoff records ancestry. The current coordinator may have inherited
+// a live writer from a cancelled search of the same ordered edition.
 function ownPart(db:Database, choices:AcquisitionParts|null, parent:JobRow,
   attempt:{id:string;state_json:string|null}, row:ReturnType<typeof reservedJobs>[number]) {
   if (!choices || parent.type !== bookJobs.acquire || parent.status !== "failed" ||
       attempt.id !== "discovery:"+parent.id || !attempt.state_json || row.kind !== bookJobs.download) return false;
-  const child = db.query<ChoiceJob,[number,number,string,number|null]>(`
+  const child = db.query<ChoiceJob,[number,number|null]>(`
     SELECT j.id,j.type,j.book_id,j.release_id,j.payload_json FROM jobs j
-    JOIN lifecycle_job_handoffs h ON h.job_id=j.id
-    WHERE j.id=? AND h.previous_job_id=? AND h.item_id=? AND j.book_id=?
-      AND j.acquisition_id='book:'||j.release_id`).get(row.jobId,parent.id,row.item,parent.book_id);
+    WHERE j.id=? AND j.book_id=? AND j.acquisition_id='book:'||j.release_id`).get(row.jobId,parent.book_id);
   if (!child) return false;
   const group = bookChoice(db,choices,child);
-  if (!group || group.owner !== parent.id || group.id !== group.version) return false;
-  const position = group.slots.findIndex(slot => slot.writer === child.id && slot.role === "delegate");
+  if (!group || group.id !== group.version) return false;
   return !!db.query(`SELECT 1 FROM book_offers b
     JOIN lifecycle_version_items v ON v.item_id=b.media_type||':'||b.book_id
-    JOIN json_each(?, '$.'||b.media_type||'.approved.submitted') s
+    JOIN lifecycle_choice_recovery r ON r.choice_id=v.version_id
     WHERE b.id=? AND v.version_id=? AND v.item_id=?
-      AND s.value ->> '$.releaseId'=b.id AND s.value ->> '$.cache.infoHash'=b.info_hash
-      AND s.value ->> '$.part'=? AND s.value ->> '$.key'=?`)
-    .get(attempt.state_json,child.release_id,group.version,row.item,position,group.slots[position]!.offer);
+      AND r.coordinator_job_id=? AND r.ranking_id=json_extract(?, '$.'||b.media_type||'.approved.remainingChoices')`)
+    .get(child.release_id,group.version,row.item,parent.id,attempt.state_json);
 }
 
 // A request-backed search checks reserved membership before starting a format.

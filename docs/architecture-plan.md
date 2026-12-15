@@ -39,7 +39,7 @@ replays the same situation across families. Delete the old decision paths.
 
 | Situation | What to consolidate | What should stay different |
 |---|---|---|
-| A choice needs multiple transfers | [Ordered submission](../packages/engine/parts.ts), [part ownership](../src/db/lifecycle/parts.ts) and [rejoining work](../packages/engine/demand.ts) are shared. [Books](../src/worker/book-operation.ts) still dispatch child jobs, while the [item worker](../src/worker/item-operation.ts) observes the group under one lease. Settlement and deciding which job may try an alternative still depend on that split. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
+| A choice needs multiple transfers | [Ordered submission](../packages/engine/parts.ts), [part ownership](../src/db/lifecycle/parts.ts), [rejoining work](../packages/engine/demand.ts) and [whether to try another choice](../packages/engine/acquisition.ts) are shared. [Books](../src/worker/book-operation.ts) still dispatch child jobs, while the [item worker](../src/worker/item-operation.ts) observes the group under one lease. Both need the same check for settlement of outstanding adds and readiness of the complete version. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
 | A job restarts during publication | The [engine](../packages/engine/activation.ts) now verifies accepted writes and repairs committed output. Finding the right stage still depends on a book import key, a finished video acquisition or an item operation checkpoint. The durable publication should identify the responsible job and the outstanding work without parsing a family decision. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
 | The last requester leaves, or returns | [One decision](../packages/engine/demand.ts) identifies jobs to stop and staged writes to reconcile. [Video](../src/media/request-lifecycle.ts) still schedules its own reconciliation, [books](../src/worker/book-operation.ts) wake a child job, and [item jobs](../src/db/lifecycle/item-jobs.ts) schedule a grace review. Move those commands to one owner. | A request can cover one format, a whole season or an exact performance. Withdrawal does not authorize file deletion. |
 | Cleanup is interrupted | [Movie](../src/media/retention-execution.ts) and [TV](../src/media/tv-retention-execution.ts) now use [one file removal and restoration sequence](../packages/engine/eviction.ts). The [item-only retirement loop](../src/worker/item-operation.ts) still owns when to revisit a busy torrent. Move scheduling, claiming and settling client removal into the same operation across families. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. Removing a torrent registration is not deleting files. |
@@ -1342,7 +1342,39 @@ the TV refusal with one inspection, zero adds and no outstanding claim.
 runtime entrypoints, eight cross-build interruption cases and seven prior
 worker restores passed. No deployment backup or live cutover was tested.
 
-**Next behavior gate:** Remove the separate book handoff and recovery protocol, including
+**Multipart replacement (local):** A saved ranking says which alternatives
+were reviewed, not who is allowed to start them. A second search can keep
+a live transfer but choose different backups. Before this change, stalling
+both parts after that search registered both the obsolete and current backup.
+The [choice record](../src/db/lifecycle/recovery.ts) now names the current
+coordinator. The [engine](../packages/engine/acquisition.ts) commits one
+decision with the rejection and any successor. The losing writer records its
+own failure but cannot start another search. A stopped choice stays stopped.
+The [one-time import](../src/db/lifecycle/import-recovery.ts) preserves
+existing decisions, including jobs queued before explicit handoffs.
+Pre-conversion databases still use the old reservation keys.
+
+[Book regressions](../test/integration/book-quality.test.ts) include a lost
+first add, an inherited first part, a blocked second add, explicit retry,
+and upgrading with the second add still in flight. The [album](../test/integration/album-lifecycle.test.ts)
+records which part actually failed, independently of the part being watched.
+After confirmed absence, [movies](../test/integration/movie-acquisition.test.ts)
+and [TV](../test/integration/tv-acquisition.test.ts) consume the pending add
+in the rejection transaction. Interrupting it leaves the original add for
+reconciliation; interrupting after commit cannot resubmit that choice.
+
+Independent review reproduced one more upgrade ordering: the inherited
+part had already queued a successor using its original ranking while the
+returning search still had an unresolved add. [Import](../src/db/lifecycle/import-recovery.ts)
+preserves that job and ties it to the current coordinator for the same item.
+It waits for settlement and uses the current alternatives only if it has
+not already begun its own selection. Re-review confirmed the seven book
+regressions (160 assertions). Local acceptance passed: 2,989 tests across
+274 files, typecheck, web build, generated database types, runtime entrypoints,
+eight cross-build interruption cases and seven isolated previous-worker
+restores. These are local fixtures, not evidence from a deployed database.
+
+**Next behavior gate:** Remove the separate book handoff and settlement protocol, including
 fallbacks for unmapped historical imports. Use one retirement operation to
 recheck obligations, defer a busy transfer and recover an uncertain removal.
 Keep client registration removal distinct from deleting files.

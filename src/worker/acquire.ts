@@ -2,7 +2,8 @@ import { bookFormats } from "../media/formats";
 import { createHash } from "node:crypto";
 import { acquire, RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import type { BookProgress } from "./book-operation";
-import { choiceRecovery, fingerprint, selectionCheckpoint } from "./selection";
+import { fingerprint } from "../media/ranking";
+import { selectionCheckpoint } from "./selection";
 import { rankingDigest, readBookChoices, saveBookRanking } from "./book-selection";
 import { rankedChoices, reviewSequence } from "@podible/engine/choices";
 import { bookRegistration, reconcileBookRegistration } from "./book-registration";
@@ -195,7 +196,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
       const delegated = () => {
         const current = progress?.read(media);
         const id = current && current !== "queued" && current.approved?.remainingChoices;
-        return !!id && choiceRecovery(ctx.repo,id).delegated;
+        return !!id && ctx.repo.recoveries.forRanking(id).reservation.delegated;
       };
       // A child can reject its files while demand is absent. Settle any later
       // add as observation only; renewed demand must advance the whole choice.
@@ -232,8 +233,11 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
       }
 
       const query = `${book.title} ${book.author}`.trim();
+      // Only unstarted continuations follow the current coordinator's
+      // ranking. Never replace a selection this job has already begun.
       const previousPlan = !saved && payload.remainingChoices && !audioEdition && !payload.feedCandidateIds
-        ? readBookChoices(ctx.repo,payload.remainingChoices,rules) : undefined;
+        ? readBookChoices(ctx.repo,ctx.repo.recoveries.successor(job.id)?.ranking ?? payload.remainingChoices,rules)
+        : undefined;
       const initialPosition = saved?.ranking?.first ?? previousPlan?.first ?? 0;
       const blocked = (candidate: TorznabResult) => ctx.repo.releaseHealth.isOfferBlocked(releaseOfferFromResult(candidate));
       const select = async (results: TorznabResult[], position: number, completeFreshBatch = false) => {
@@ -480,16 +484,18 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
             recovery: {
               transaction: decide => ctx.repo.transaction(() => delegated() ? "done" : decide()),
               substitution,
-              record(r,action) {
+              coordination(r) {
                 const current = progress?.read(media);
                 const approval = current && current !== "queued" ? current.approved : undefined;
-                if (current && current !== "queued" && approval?.remainingChoices && approval.submitted?.length) {
+                // A writer inherited from an earlier request won't appear in
+                // this job's submitted list, but still shares its recovery.
+                if (current && current !== "queued" && approval?.remainingChoices) {
                   const parts = current.decision.selections[approval.position]!.parts;
                   if (parts.length > 1 && editionIdentity(parts).key === r.key)
-                    action = choiceRecovery(ctx.repo,approval.remainingChoices).claim("parent",action);
+                    return { actor:"parent", reservation:ctx.repo.recoveries.forRanking(approval.remainingChoices).reservation };
                 }
-                rejected.record(r,action);
               },
+              record: (r,action) => rejected.record(r,action),
             },
             select: selectGroup, enqueueDownloads, exhausted: async () => { exhausted = true; return "done" as const; },
           });

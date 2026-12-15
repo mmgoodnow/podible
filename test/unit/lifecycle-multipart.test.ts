@@ -8,7 +8,7 @@ import { publicationSnapshot, reconcilePublication } from "../../src/worker/item
 import { incumbents } from "../../src/worker/item-selection";
 import type { JobClaim } from "../../src/worker/job-operation";
 import { publicationWait } from "../../src/worker/publication-wait";
-import { fingerprint } from "../../src/worker/selection";
+import { fingerprint } from "../../src/media/ranking";
 
 const acquisitionId = crypto.randomUUID(), versionId = "version:" + acquisitionId;
 const command = {v:1,id:acquisitionId,action:"initial",workId:"album"} as const;

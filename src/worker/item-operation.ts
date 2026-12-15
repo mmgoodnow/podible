@@ -14,9 +14,17 @@ import type { JobRow } from "../app-types";
 import type { WorkerContext } from "./context";
 import type { AcquisitionAdapter } from "./acquisition-operation";
 import { transferAttachment, transferStage } from "./transfer-wait";
-import { checkBaseline, orderedChoice, restorePlan, saveItemPlan, selectionPlan } from "./item-selection";
+import { checkBaseline, orderedChoice, restorePlan, saveItemPlan, selectionPlan, type ItemRejection } from "./item-selection";
 import { publicationSnapshot, reconcilePublication } from "./item-publication";
 import { verificationStage } from "../media/publication-cursor";
+
+// The engine must reconcile the pinned call, even when a different part
+// disqualified the group. The decision belongs to the failing member.
+class BlockedRegistration extends ReconciledRejection {
+  constructor(pinned: Selection, proof: "bound" | "absent", readonly failed: RejectedRelease) {
+    super("blocked",pinned.release.id,pinned.transfer.nativeId,proof);
+  }
+}
 
 async function retire(jobs: ItemJobs, command: ItemCommand, services: ItemServices, active: () => void): Promise<Transition> {
   const { workId,id } = command;
@@ -98,11 +106,11 @@ export const itemAcquisition: AcquisitionAdapter = {
     const checkCurrent = () => checkBaseline(jobs.scope(command),plan.baseline);
     checkCurrent();
     let state = plan.rankingId ? {v:3,rankingId:plan.rankingId} : plan;
-    const decision = (choice: Selection, reason?: string, action?: "next" | "stop") => {
-      const ref = saveItemPlan(repo,acquisitionId,plan);
+    const decision = (choice: Selection, rejected?: ItemRejection) => {
+      const ref = saveItemPlan(repo,acquisitionId,plan,rejected);
       store.decision(acquisitionId,{
-        releaseId:choice.release.id,transferId:choice.transfer.id,cursor:ref.rankingId,reason,action,
-        rankingId:ref.rankingId,position:reason ? plan.position - 1 : plan.position,
+        releaseId:choice.release.id,transferId:choice.transfer.id,cursor:ref.rankingId,...rejected,
+        rankingId:ref.rankingId,position:rejected ? plan.position - 1 : plan.position,
       });
       state = ref;
     };
@@ -114,11 +122,14 @@ export const itemAcquisition: AcquisitionAdapter = {
     }
     const chosen = plan.attempts[plan.position];
     const pinned = chosen && choiceParts(chosen)[plan.part ?? 0];
-    const blocked = (choice: ReleaseChoice) => choiceParts(choice).some(({release,transfer}) =>
-      repo.releaseHealth.isOfferBlocked({key:release.id,infoHash:transfer.nativeId}));
+    const blocked = (choice: ReleaseChoice) => {
+      const part = choiceParts(choice).find(({release,transfer}) =>
+        repo.releaseHealth.isOfferBlocked({key:release.id,infoHash:transfer.nativeId}));
+      return part && new RejectedRelease("blocked",part.release.id,part.transfer.nativeId);
+    };
     const assess = (choice: ReleaseChoice, coverage?: Coverage) => {
-      if (blocked(choice))
-        return new RejectedRelease("blocked",choice.release.id);
+      const failure = blocked(choice);
+      if (failure) return failure;
       if (seedOnly) return;
       for (const item of scope.items) {
         const evidence = coverage
@@ -155,27 +166,24 @@ export const itemAcquisition: AcquisitionAdapter = {
               assertActive();
               checkCurrent();
               if (prior) ownedRegistration(prior,part.transfer,seedOnly);
-              if (blocked(choice)) return prior ? "bound" as const : "absent" as const;
+              const failure = blocked(choice);
+              if (failure) return new BlockedRegistration(parts[start]!,prior || index > start ? "bound" : "absent",failure);
               if (!prior) {
                 const effect = index ? key + ":part:" + index : key;
                 await services.register(part,seedOnly
                   ? {key:effect,mode:"seed-only",files} : {key:effect,mode:"download"});
               }
-              return "submitted" as const;
+              return null;
             });
           },
-          rejected: result => result !== "submitted",
+          rejected: result => result !== null,
         });
-        const result = results.at(-1)!;
-        if (result !== "submitted") {
-          const original = parts[start]!;
-          return new ReconciledRejection("blocked",original.release.id,original.transfer.nativeId,
-            results.length === 1 ? result : "bound");
-        }
-        return choice;
+        return results.at(-1) ?? choice;
       },
       async download(choice: ReleaseChoice) {
         const parts = choiceParts(choice);
+        const prior = blocked(choice);
+        if (prior) return prior;
         const observed = await observeParts({
           parts, subscribed: choice === chosen ? plan.part ?? 0 : 0,
           async snapshot(index) {
@@ -190,9 +198,11 @@ export const itemAcquisition: AcquisitionAdapter = {
           },
           validate: (part,row) => ownedRegistration(row,part.transfer,seedOnly),
         });
-        if (blocked(choice)) return new RejectedRelease("blocked",choice.release.id);
+        const failure = blocked(choice);
+        if (failure) return failure;
         if (observed === "waiting") return waits.waitForSignal(5000);
-        if ("missing" in observed) return new RejectedRelease("missing-transfer",observed.missing.release.id);
+        if ("missing" in observed)
+          return new RejectedRelease("missing-transfer",observed.missing.release.id,observed.missing.transfer.nativeId);
         const {rows} = observed;
         if (seedOnly) {
           if (!sameFiles(rows[0]!.files,files)) throw new Error("Reuse requires the exact active files");
@@ -225,7 +235,8 @@ export const itemAcquisition: AcquisitionAdapter = {
           transferId:transfer.id, releaseId:release.id,
           fileIds:rows[index]!.files.map(file => file.id).filter(id => used.has(id)),
         }));
-        if (sources.some(source => !source.fileIds.length)) return new RejectedRelease("coverage",choice.release.id);
+        const unused = sources.find(source => !source.fileIds.length);
+        if (unused) return new RejectedRelease("coverage",unused.releaseId);
         return assess(choice,coverage) ?? {
           transferId:choice.transfer.id,releaseId:choice.release.id,items:coverage,
           sources:sources.length > 1 ? sources : undefined,
@@ -260,7 +271,7 @@ export const itemAcquisition: AcquisitionAdapter = {
         first:plan.position, end:plan.attempts.length, attempt:position => plan.attempts[position]!,
       },
       checkpoints:{
-        isBlocked: () => blocked(chosen!),
+        isBlocked: source => repo.releaseHealth.isOfferBlocked(source),
         registration:claim.stage === "register" ? saved : undefined,
         transfer:claim.stage === transferStage || claim.stage === "observe" ? saved : undefined,
       },
@@ -269,12 +280,18 @@ export const itemAcquisition: AcquisitionAdapter = {
         substitution:"allowed",
         record(rejection,action) {
           const choice = plan.attempts[plan.position];
-          if (!choice || !choiceParts(choice).some(part => part.release.id === rejection.key))
+          const failed = rejection instanceof BlockedRegistration ? rejection.failed : rejection;
+          const parts = choice ? choiceParts(choice) : [];
+          const part = parts.findIndex(member => member.release.id === failed.key);
+          const member = parts[part];
+          if (!member || failed.hash !== undefined && failed.hash !== member.transfer.nativeId)
             throw new Error("Mismatched candidate rejection");
+          const choiceId = orderedChoice(job.id,plan.position).id;
           plan.position++;
           plan.ordered = undefined;
-          decision(choice,rejection.reason,action);
+          decision(member,{choiceId,part,reason:failed.reason,action});
           repo.operations.checkpoint(claim,state,"discover");
+          return action;
         },
       },
       async select(choice) {

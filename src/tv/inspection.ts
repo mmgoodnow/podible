@@ -36,6 +36,7 @@ export type TvInspectionStore = {
   attachment?: TvAttachment;
   adding?: TvRegistration;
   beforeAdd(value: TvRegistration): void;
+  clearRegistration?(nextStage: string): void;
   bind(value: TvAttachment): void;
   verifiedPrefill(downloadId: number, bytes: number): void;
   save(value: TvInspection): void;

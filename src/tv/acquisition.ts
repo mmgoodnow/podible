@@ -83,7 +83,17 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     recovery: {
       transaction: decide => ctx.repo.transaction(decide),
       substitution: "allowed",
-      record: (rejection,action) => history.record(rejection,action),
+      clearAbsentRegistration() {
+        if (!adding || inspections?.adding !== adding)
+          throw new Error("TV registration changed during reconciliation");
+        // Standalone inspection stores have no operation checkpoint.
+        if (inspections.clearRegistration) inspections.clearRegistration("acquire");
+        else if (ctx.assertOperationActive) throw new Error("Missing TV registration checkpoint writer");
+      },
+      record(rejection,action) {
+        const committed = history.record(rejection,action);
+        return committed;
+      },
     },
   });
 }

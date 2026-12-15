@@ -56,6 +56,12 @@ export function acquisitionProgress<R, A, I>(ops: OperationStore, claim: Claim, 
     beforeAdd(value: R) {
       ops.checkpoint(claim, z.json().parse(schemas.registration.parse(value)), "adding");
     },
+    clearRegistration(nextStage: string) {
+      const current = ops.get(claim.id);
+      if (claim.stage !== "adding" || current?.stage !== "adding" || current.state_json !== claim.state_json)
+        throw new Error("Registration changed during reconciliation");
+      ops.checkpoint(claim, null, nextStage);
+    },
     bind(value: A) {
       attachment = schemas.attachment.parse(value);
       const receipt = z.json().parse(attachment);

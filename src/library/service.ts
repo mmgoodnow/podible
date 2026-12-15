@@ -646,6 +646,9 @@ export async function runSnatchGroup(
       offers:request.parts.map((part,index) => snatchOffer({...part,bookId:request.bookId,mediaType:request.mediaType},
         runtime.selectedCopiesByPart?.[index]?.selected).key),
     });
+    const registration = runtime.registration;
+    if (choices && request.parts.length > 1 && registration?.previousJobId && registration.remainingChoices)
+      repo.recoveries.coordinate("book:"+id,registration.previousJobId,registration.remainingChoices);
     if (initialParts && !returning) stageBookUpgrade(repo, { bookId: request.bookId, media: request.mediaType,
       candidateId: id, parts: request.parts.length, baseline: null, preflight: null,
       selection:choices ? undefined : orderedSelection(runtime) });

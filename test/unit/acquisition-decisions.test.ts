@@ -238,7 +238,7 @@ test("stalled packs probe distinct boundaries and split only still missing reque
   expect(recoveryProbes([])).toEqual([]);
   expect(recoveryProbes([1, 2])).toEqual([1, 2]);
   expect(recoveryProbes([1, 2, 3, 4, 5])).toEqual([1, 5, 3]);
-  const history = new CandidateHistory([new RejectedRelease("stalled","pack","hash")]);
+  const history = new CandidateHistory([{offer:new RejectedRelease("stalled","pack","hash"),action:"next"}]);
   expect(history.splitAfterStall("splittable",[3, 4],new Set([1, 4]))).toBeUndefined();
   expect(history.splitAfterStall("splittable",[2, 3, 4, 5],new Set([1, 2, 4, 5]))?.groups).toEqual([[2, 4], [5]]);
 });

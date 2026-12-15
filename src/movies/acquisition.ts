@@ -64,13 +64,19 @@ export async function acquireMovie(
     recovery: {
       transaction: decide => ctx.repo.transaction(decide),
       substitution: run.manual.manualOffer ? "fixed" : "allowed",
+      clearAbsentRegistration() {
+        if (!adding || repo.acquisition(acquisition.id)?.decision_json !== acquisition.decision_json)
+          throw new Error("Movie registration changed during reconciliation");
+        repo.decision(acquisition.id, { ...run.manual, attempt:adding.attempt, selection:adding.selection });
+      },
       record(rejection,action) {
-        history.record(rejection,action);
-        if (action === "stop") {
+        const committed = history.record(rejection,action);
+        if (committed === "stop") {
           emit("manual-rejected",current ? "retained" : "blocked",
             "The selected release couldn't be used. Choose another release to try again.");
           repo.finishAcquisition(acquisition.id);
         }
+        return committed;
       },
     },
     discovery:{attempt:position => position},

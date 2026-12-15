@@ -1,4 +1,4 @@
-import type { RejectedRelease, RejectionPolicy } from "./acquisition";
+import type { RecoveryAction, RejectedRelease, RejectionPolicy } from "./acquisition";
 
 export const searchPositions = [0,1,2] as const;
 
@@ -130,6 +130,7 @@ export function rankedWindow<T>(plan: {
       index < 0 || index > plan.attempts.length) throw new Error("Invalid ranking position");
   return { current:plan.attempts[index], remaining:plan.attempts.slice(index + 1) };
 }
+export type CommittedRejection = { offer: RejectedRelease; action: RecoveryAction };
 type Records = {
   select(choice: Choice): void;
   reject(offer: RejectedRelease, action: "next" | "stop"): void;
@@ -138,17 +139,17 @@ type Records = {
 // The same torrent can be advertised by multiple indexers. Remember both
 // identities, but never mark a source defective just because it lost here.
 export class CandidateHistory {
-  private readonly keys = new Map<string, RejectedRelease>();
+  private readonly keys = new Map<string, CommittedRejection>();
   private readonly hashes = new Map<string, RejectedRelease>();
   private readonly priorKeys = new Set<string>();
   private readonly priorHashes = new Set<string>();
 
-  constructor(previous: readonly RejectedRelease[], private latest?: Choice, private readonly records?: Records) {
-    for (const offer of previous) this.remember(offer);
+  constructor(previous: readonly CommittedRejection[], private latest?: Choice, private readonly records?: Records) {
+    for (const {offer,action} of previous) this.remember(offer,action);
   }
 
-  private remember(offer: RejectedRelease) {
-    this.keys.set(offer.key, offer);
+  private remember(offer: RejectedRelease, action: RecoveryAction) {
+    this.keys.set(offer.key, {offer,action});
     if (offer.hash) this.hashes.set(offer.hash.toLowerCase(), offer);
   }
 
@@ -167,7 +168,7 @@ export class CandidateHistory {
   }
 
   find(key: string, hash?: string | null) {
-    return this.keys.get(key) ?? (hash ? this.hashes.get(hash.toLowerCase()) : undefined);
+    return this.keys.get(key)?.offer ?? (hash ? this.hashes.get(hash.toLowerCase()) : undefined);
   }
 
   // A checkpoint can outlive its rejection while the next search is
@@ -179,13 +180,13 @@ export class CandidateHistory {
       throw new Error("Mismatched selection checkpoint");
   }
 
-  get entries() { return [...this.keys.values()]; }
+  get entries() { return [...this.keys.values()].map(row => row.offer); }
 
   // Derive recovery from the same committed evidence on first execution
   // and replay. The last checkpoint might name a different transfer.
   get capacityBlocked() { return this.entries.some(row => row.reason === "capacity"); }
   downloadFailed(key:string) {
-    const reason = this.keys.get(key)?.reason;
+    const reason = this.keys.get(key)?.offer.reason;
     return reason === "stalled" || reason === "invalid-files";
   }
 
@@ -213,7 +214,7 @@ export class CandidateHistory {
   // unknown registration outcomes must resume the same choice.
   predecessor(position: number, baseline: string) {
     const choice = this.latest;
-    if (choice && choice.position + 1 === position && choice.baseline === baseline && this.find(choice.key))
+    if (choice && choice.position + 1 === position && choice.baseline === baseline && this.keys.get(choice.key)?.action === "next")
       return choice;
   }
 
@@ -223,9 +224,11 @@ export class CandidateHistory {
     this.latest = choice;
   }
 
-  record(offer: RejectedRelease, action: "next" | "stop") {
-    if (this.keys.has(offer.key)) return;
+  record(offer: RejectedRelease, action: RecoveryAction) {
+    const prior = this.keys.get(offer.key);
+    if (prior) return prior.action;
     this.records?.reject(offer, action);
-    this.remember(offer);
+    this.remember(offer,action);
+    return action;
   }
 }

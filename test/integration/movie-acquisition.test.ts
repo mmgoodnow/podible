@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { Database } from "bun:sqlite";
 import bencode from "bencode";
 import { promises as fs } from "node:fs";
@@ -611,6 +612,50 @@ test("a movie restart rejects conflicting transfer keys before recording a rejec
     expect(s.fixture.stats.searches).toBe(1);
     expect(s.fixture.stats.snatches).toBe(1);
     expect(repo.movies.downloads(s.request.targetId, acquisition.id).map(row => row.id)).toEqual([bound!.id]);
+  } finally { await s.close(); }
+});
+
+test("movie restart consumes an absent add rejected for capacity before searching again", async () => {
+  const s = await setup(policy, "fresh");
+  try {
+    const first = s.fixture.addOffer("first", 1920);
+    const fallback = s.fixture.addOffer("fallback", 1280);
+    const { services } = s.fixture;
+    const { client, search } = services;
+    const { ensureAdded, inspect } = client;
+    const acquisition = s.enqueue(), job = acquisition.job_id!;
+    const pin = () => JSON.parse(s.repo.movies.acquisition(acquisition.id)!.decision_json!).adding;
+    client.ensureAdded = async () => { throw new Error("Unknown movie add outcome"); };
+    await expect(operationDispatcher(s.context)()).rejects.toThrow("Unknown movie add outcome");
+    expect(pin().cache.infoHash).toBe(first.infoHash);
+
+    const observed: string[] = [];
+    client.inspect = async ref => { observed.push(ref.nativeId); throw new TorrentNotFoundError(); };
+    services.search = async () => { throw new Error("Interrupted fallback search"); };
+    const disk = await fs.statfs(s.root, { bigint: true });
+    const space = spyOn(fs, "statfs").mockResolvedValue({ ...disk, bavail: 0n });
+    try {
+      s.db.exec(`CREATE TEMP TRIGGER fail_clear BEFORE UPDATE OF decision_json ON movie_attempt_keys
+        WHEN OLD.decision_json -> '$.adding' IS NOT NULL AND NEW.decision_json -> '$.adding' IS NULL
+        BEGIN SELECT RAISE(ABORT, 'Cannot clear movie pin'); END`);
+      s.repo.retryJob(job);
+      await expect(operationDispatcher(s.context)()).rejects.toThrow("Cannot clear movie pin");
+      expect(pin().cache.infoHash).toBe(first.infoHash);
+      expect(s.db.query("SELECT 1 FROM lifecycle_events WHERE event='candidate-rejected'").all()).toEqual([]);
+      s.db.exec("DROP TRIGGER fail_clear");
+      s.repo.retryJob(job);
+      await expect(operationDispatcher(s.context)()).rejects.toThrow("Interrupted fallback search");
+    } finally { space.mockRestore(); }
+    expect(observed).toEqual([first.infoHash!, first.infoHash!]);
+    expect(s.repo.activityReads.decisions([job]).get(job)?.[0]).toMatchObject({reason:"capacity", outcome:"next"});
+    expect(pin()).toBeUndefined();
+    client.ensureAdded = ensureAdded;
+    client.inspect = inspect;
+    services.search = search;
+    const repo = new BooksRepo(s.db);
+    repo.retryJob(job);
+    expect(await operationDispatcher({ ...s.context, repo })()).toBe(true);
+    expect(repo.movies.downloads(s.request.targetId).map(row => row.offer_key)).toEqual([fallback.key]);
   } finally { await s.close(); }
 });
 

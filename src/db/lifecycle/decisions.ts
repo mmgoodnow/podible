@@ -1,5 +1,5 @@
 import { RejectedRelease, rejectionReasons } from "@podible/engine/acquisition";
-import { CandidateHistory, type Choice } from "@podible/engine/choices";
+import { CandidateHistory, type Choice, type CommittedRejection } from "@podible/engine/choices";
 import { AttemptStore } from "@podible/lifecycle/store";
 import { decisionEvents, decisionOwner } from "@podible/lifecycle/schema";
 import type { Database } from "bun:sqlite";
@@ -123,7 +123,7 @@ export function candidateHistory(db: Database, beforeWrite: () => void, jobId: n
       throw new Error("Acquisition decision does not belong to this job");
   };
   check();
-  const previous: RejectedRelease[] = [];
+  const previous: CommittedRejection[] = [];
   let latest: Choice | undefined;
   for (const {event,reference} of attempts.decisions(id,item)) {
     if (event === "candidate-selected") {
@@ -131,7 +131,7 @@ export function candidateHistory(db: Database, beforeWrite: () => void, jobId: n
       latest = {key:releaseId.slice("offer:".length),...row};
     } else {
       const row = rejected.parse(JSON.parse(reference));
-      previous.push(new RejectedRelease(row.reason,row.releaseId.slice("offer:".length),row.hash));
+      previous.push({offer:new RejectedRelease(row.reason,row.releaseId.slice("offer:".length),row.hash),action:row.action});
     }
   }
   const write = (row: z.infer<typeof selected> | z.infer<typeof rejected>) => {

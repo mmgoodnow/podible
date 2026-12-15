@@ -207,6 +207,15 @@ export interface DB {
     "role": string | null;
   };
 
+  "lifecycle_choice_recovery": {
+    "id": Generated<number>;
+    "ranking_id": string | null;
+    "choice_id": string | null;
+    "coordinator_job_id": number | null;
+    "decision": string | null;
+    "successor_job_id": number | null;
+  };
+
   "lifecycle_choices": {
     "id": string;
     "owner_job_id": number | null;

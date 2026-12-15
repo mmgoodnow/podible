@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import { prepareActivation } from "@podible/engine/activation";
-import { fingerprint } from "./selection";
+import { fingerprint } from "../media/ranking";
 import type { Coverage, ItemCommand, ItemServices } from "../media/item-family";
 import type { JobClaim } from "./job-operation";
 import type { PublicationWait } from "./publication-wait";

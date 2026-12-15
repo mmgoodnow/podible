@@ -1,35 +1,12 @@
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import { fingerprint, rankings } from "./selection";
-
-const part = z.object({
-  mediaType: z.enum(["audio","ebook"]), title: z.string(), provider: z.string(),
-  url: z.string(), guid: z.string().nullable(), infoHash: z.string().nullable(),
-  sizeBytes: z.number().nullable(), seeders: z.number().nullable(), leechers: z.number().nullable(),
-  raw: z.record(z.string(), z.json()),
-});
-export const reviewedBooks = z.object({
-  partIds: z.array(z.array(z.number().int().positive())).nullable(),
-  decision: z.object({
-    mode: z.enum(["deterministic","agent"]), trigger: z.enum(["none","forced","prior_failure","low_confidence"]),
-    confidence: z.number(), reason: z.string(), error: z.string().nullable(),
-    selections: z.array(z.object({
-      manifestation: z.object({ label: z.string().nullable(), editionNote: z.string().nullable(), language: z.string().nullable() }),
-      parts: z.array(part).min(1), matchingCopies: z.array(z.array(part)).optional(),
-    })),
-  }),
-});
+import { fingerprint, rankingId } from "../media/ranking";
+import { reviewedBooks, bookRankings as plans } from "../media/book-ranking";
 
 const decision = reviewedBooks.shape.decision;
-const entry = z.strictObject({
-  selection:decision.shape.selections.element, ids:z.number().int().positive().array().nullable(),
-});
-const plans = rankings(entry,z.strictObject({
-  review:decision.omit({selections:true}), backup:z.boolean(),
-}));
 
 function reviewOf(review:Omit<z.infer<typeof decision>,"selections">,
-  choices:z.infer<typeof entry>[]) {
+  choices:ReturnType<typeof plans.read>["attempts"]) {
   return reviewedBooks.parse({
     decision:{...review,selections:choices.map(c => c.selection)},
     partIds:choices.every(c => c.ids === null) ? null : choices.map(c => c.ids),
@@ -41,7 +18,7 @@ const remaining = reviewedBooks.extend({
   rules:z.string().length(64),
 }).strict();
 
-const key = (id:string) => "release-selection:book:" + z.string().regex(/^[0-9a-f]{64}$/).parse(id);
+const key = (id:string) => "release-selection:book:" + rankingId.parse(id);
 
 export function rankingDigest(plan: unknown, rules: string, backup: boolean) {
   return fingerprint([rules, backup, reviewedBooks.parse(plan)]);

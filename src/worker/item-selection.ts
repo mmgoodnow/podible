@@ -1,6 +1,7 @@
-import { fingerprint, rankingId, rankings } from "./selection";
+import { fingerprint, rankingId, rankings } from "../media/ranking";
 import type { BooksRepo } from "../repo";
 import { rankedGroups } from "@podible/engine/choices";
+import { rejectionReasons } from "@podible/engine/acquisition";
 import { z } from "zod";
 import { resolveReleaseIndexes } from "@podible/engine/rules";
 import type { ItemJobs } from "../db/lifecycle/item-jobs";
@@ -16,20 +17,28 @@ const cursor = z.strictObject({
 export type Cursor = Omit<z.infer<typeof cursor>,"attempts"> & {attempts: ReleaseChoice[]};
 const legacy = z.strictObject({ v:z.literal(1), choice:selection });
 const reference = z.strictObject({v:z.literal(3),rankingId,part:z.number().int().positive().optional()});
+const rejection = z.strictObject({
+  choiceId:z.string(), part:z.number().int().nonnegative(),
+  reason:z.enum(rejectionReasons), action:z.enum(["next","stop"]),
+});
+export type ItemRejection = z.infer<typeof rejection>;
 const decision = z.object({
   releaseId:z.string(), transferId:z.string(), cursor:z.string(),
   rankingId:rankingId.optional(), position:z.number().int().nonnegative().optional(),
-});
+}).extend(rejection.partial().shape);
 // Keep the ordered receipt in the hashed ranking, not the mutable part offset.
 // Array-only contexts predate ordered slots and finish under the original checks.
-const plans = rankings(releaseChoice,z.union([baseline,z.strictObject({baseline,choiceId:z.string()})]));
+const plans = rankings(releaseChoice,z.union([
+  baseline,z.strictObject({baseline,choiceId:z.string()}),z.strictObject({baseline,rejection}),
+]));
 
 export function orderedChoice(writer:number, position:number) {
   return {id:"choice:"+writer+":"+position,writer};
 }
 
-export function saveItemPlan(repo:BooksRepo, acquisitionId:string, plan:Plan) {
-  const context = plan.ordered ? {baseline:plan.baseline,choiceId:plan.ordered.id} : plan.baseline;
+export function saveItemPlan(repo:BooksRepo, acquisitionId:string, plan:Plan, rejected?:ItemRejection) {
+  const context = rejected ? {baseline:plan.baseline,rejection:rejected} :
+    plan.ordered ? {baseline:plan.baseline,choiceId:plan.ordered.id} : plan.baseline;
   const id = plans.save(repo,{acquisitionId,baseline:fingerprint(plan.baseline),first:0,
     position:plan.position,attempts:plan.attempts,context});
   return {v:3,rankingId:id};
@@ -79,9 +88,11 @@ export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemComman
     return { v:2, baseline:incumbents(scope), attempts:[choice], position:0 };
   }
   const last = row && decision.safeParse(JSON.parse(row.reference)).data;
-  if (!last || row.event !== (discovering ? "candidate-rejected" : "candidate-selected"))
+  if (!last || row.event !== (discovering ? "candidate-rejected" : "candidate-selected") ||
+      (discovering ? last.action !== "next" || !last.reason : last.action !== undefined || last.reason !== undefined))
     throw new Error("Mismatched selection checkpoint");
   let plan: Plan;
+  let rejected: ItemRejection | undefined;
   if (raw?.v === 3) {
     const {rankingId:id,part} = reference.parse(raw);
     const saved = plans.read(repo,id,command.id);
@@ -89,7 +100,12 @@ export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemComman
     if (last.cursor !== id || last.rankingId !== id || saved.first !== 0 || saved.baseline !== fingerprint(baseline))
       throw new Error("Mismatched selection checkpoint");
     plan = {v:2,baseline,position:saved.position,attempts:saved.attempts,rankingId:id,part};
-    if (!Array.isArray(saved.context)) {
+    if ("rejection" in saved.context) {
+      rejected = saved.context.rejection;
+      if (!discovering || rejected.choiceId !== orderedChoice(jobId,plan.position - 1).id ||
+          rejected.action !== last.action || rejected.reason !== last.reason)
+        throw new Error("Mismatched selection checkpoint");
+    } else if ("choiceId" in saved.context) {
       plan.ordered = orderedChoice(jobId,plan.position);
       if (discovering || saved.context.choiceId !== plan.ordered.id) throw new Error("Mismatched selection checkpoint");
     }
@@ -98,13 +114,17 @@ export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemComman
     if (!parsed.success || last.cursor !== fingerprint(parsed.data)) throw new Error("Mismatched selection checkpoint");
     plan = parsed.data;
   }
-  // Rejection saves the next cursor but records the pair just rejected.
+  // The next cursor seals the failed member of the preceding choice.
+  // Older rankings only recorded the head, never a mutable part offset.
   const position = discovering ? plan.position - 1 : plan.position;
   const choice = plan.attempts[position];
-  if (!choice || last.releaseId !== choice.release.id || last.transferId !== choice.transfer.id ||
+  if (!choice || last.part !== rejected?.part || last.choiceId !== rejected?.choiceId ||
       ((plan.rankingId !== undefined || last.position !== undefined) && last.position !== position))
     throw new Error("Mismatched selection checkpoint");
   const parts = choiceParts(choice);
+  const member = parts[rejected?.part ?? 0];
+  if (!member || last.releaseId !== member.release.id || last.transferId !== member.transfer.id)
+    throw new Error("Mismatched selection checkpoint");
   if (plan.part !== undefined && (discovering || !parts[plan.part])) throw new Error("Mismatched selection checkpoint");
   if (!discovering) {
     const registering = claim.stage === "register" || claim.stage === "settle-add";
