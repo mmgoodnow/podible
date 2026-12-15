@@ -1097,14 +1097,16 @@ test("a busy acquisition durably waits, then consumes its retained RSS candidate
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const runtime = await s.start({
-      onCheckpoint: async (jobId, name) => {
-        if (jobId === acquisition.job_id && name === "movie:attempt:0:poll:1") {
-          paused = true;
-          await gate;
-        }
-      },
-    });
+    const inspect = s.fixture.services.client.inspect;
+    s.fixture.services.client.inspect = async ref => {
+      const seen = await inspect(ref);
+      if (!paused && seen.complete) {
+        paused = true;
+        await gate;
+      }
+      return seen;
+    };
+    await s.start();
     await s.wait(() => paused);
     s.setRows([fromOffer(better)]);
     s.repo.createJob({ type: "indexer_feed_sync", maxAttempts: 1 });

@@ -33,6 +33,22 @@ async function fixture(book = false, firstChapter = "first chapter") {
     close: () => fs.rm(root, { recursive: true, force: true }) };
 }
 
+test("repeating a completed seal revalidates files without another daemon stop", async () => {
+  const f = await fixture();
+  try {
+    await f.fill();
+    let stops = 0;
+    f.client.sealDownload = async () => { stops++; };
+    const seal = () => sealCanonicalDownload(f.contentRoot, f.sourceRoot, f.client, f.ref);
+    await seal();
+    await seal();
+    expect(stops).toBe(1);
+    await fs.truncate(path.join(f.sourceRoot, f.plan.files[0]!.path), 0);
+    await expect(seal()).rejects.toThrow();
+    expect(stops).toBe(1);
+  } finally { await f.close(); }
+});
+
 const sample = (media: string, series: string, phase?: string) => {
   const prefix = `podible_canonical_finalization_${series}{media="${media}"${phase ? `,phase="${phase}"` : ""}} `;
   return Number(canonicalFinalizationPrometheus().split("\n").find(line => line.startsWith(prefix))?.slice(prefix.length));

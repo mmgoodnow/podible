@@ -54,6 +54,18 @@ runs all nine scenarios against both pre-cutover and fresh shared SQLite
 databases. The worker suspends itself at the file-read boundary outside the
 write transaction, not on an arbitrary timer tick during a database write.
 
+**Transfers across restarts (local):** [Dispatcher tests](../test/integration/tv-acquisition.test.ts)
+reproduced a second batch searching past a matching download in SQLite
+even though a simulated worker waited. The second batch now attaches without
+adding the torrent. It supplies episode coverage, not a separate wait loop.
+Cancellation during matching invalidates the join. A confirmed missing pack or
+stall permits another choice; a client error does not prove a missing pack.
+Two batches sharing a canonical download across database reopen exercise
+the follower waking before the writer, one start, one seal and both episodes
+published. The daemon and Plex are fixtures. The [worker tests](../test/unit/operations.test.ts)
+use separate SQLite connections to exercise a wake during observation.
+These checks do not retire pre-cutover writers or complete shared selection.
+
 **Withdrawal and handoff (local):** an empty request history and a history
 of ended requests are different. Library intake with no requester still has
 library intent. Withdrawing the last reader does not manufacture that intent

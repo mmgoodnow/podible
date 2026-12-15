@@ -17,6 +17,7 @@ export const inspectionSchema = z.object({
 export const tvAttachment = inspectionSchema.pick({
   v: true, revision: true, acquisitionId: true, downloadId: true, configuration: true, episodeIds: true, attempt: true,
 }).extend({ source: tvSourceSchema, shared: z.boolean(), reason: z.string(),
+  coverageVerified: z.literal(true).optional(),
   localBytes: z.number().int().positive().optional() }).strict();
 export type TvAttachment = z.infer<typeof tvAttachment>;
 

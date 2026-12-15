@@ -28,13 +28,11 @@ export function importStages(run: TvRun) {
   } = run;
   const inspect = async (downloaded: Evidence<ReturnType<typeof transfer>["download"]>, prior?: TvInspection) => {
     const { attempt, prefix, skipFileIndexes, prepared, releaseEvidence, reusable } = downloaded;
-    const source = snapshot.sourceReuse
-      ? await durableStep(ctx, `${prefix}:source-evidence`, () => {
-        active();
-        ctx.repo.crossSeed.saveTvProof(acquisition.id, job.id, prefix, prepared.source);
-        return prepared.source;
-      })
-      : prepared.source;
+    const source = await durableStep(ctx, `${prefix}:source-evidence`, () => {
+      active();
+      ctx.repo.crossSeed.saveTvProof(acquisition.id, job.id, prefix, prepared.source);
+      return prepared.source;
+    });
     if (ctx.repo.releaseHealth.isOfferBlocked({ key: source.offerKey, infoHash: source.ref.nativeId }))
       return new RejectedRelease("blocked", source.offerKey, source.ref.nativeId);
     const { sourceRoot } = await tvSourceFiles(source, services.client, settings.tv.managedRoot);
@@ -58,14 +56,12 @@ export function importStages(run: TvRun) {
         if (state && Object.hasOwn(state.probes, file.index)) return state.probes[file.index];
         try { return await services.probe(file.path); } catch { return null; }
       };
-      // Legacy receipts have no captured file identities. Preserve their names, not their authority over current bytes.
-      const probe = snapshot.sourceReuse ? await durableStep(ctx, `${prefix}:probe:${file.index}`, probeFile) : await probeFile();
-      if (!snapshot.sourceReuse) await durableStep(ctx, `${prefix}:probe:${file.index}`, () => probe);
+      const probe = await durableStep(ctx, `${prefix}:probe:${file.index}`, probeFile);
       if (state) state.probes[file.index] = probe ?? null;
       const expectedFile = source.manifest.files[file.index]!;
       return probe ? { index: file.index, name: expectedFile.path, sizeBytes: expectedFile.size, probe } : null;
     }
-    const probeConcurrency = snapshot.sourceReuse ? 4 : 1;
+    const probeConcurrency = 4;
     for (let i = 0; i < candidates.length; i += probeConcurrency) {
       // Finish all siblings before returning a failure and releasing the run's lanes.
       const batch = await Promise.allSettled(candidates.slice(i, i + probeConcurrency).map(probeCandidate));
@@ -82,7 +78,7 @@ export function importStages(run: TvRun) {
     const inspectFiles = async () => {
       if (state?.plan) return validateTvImportPlan(state.plan, files, episodes, entry);
       const result = validateTvImportPlan(await services.decider(entry).inspect({ entry, episodes, policy, offer: releaseEvidence, files,
-        allowDecisions: snapshot.sourceReuse && !promotion && !reusable && attempt === 0 && !incompleteProbe &&
+        allowDecisions: !promotion && !reusable && attempt === 0 && !incompleteProbe &&
           source.manifest.files.filter(file => playableVideoMember(file.path)).length === 1 }), files, episodes, entry);
       active();
       ctx.repo.transaction(() => {
@@ -91,8 +87,7 @@ export function importStages(run: TvRun) {
       });
       return result;
     };
-    const plan = snapshot.sourceReuse ? await durableStep(ctx, `${prefix}:inspect`, inspectFiles) : await inspectFiles();
-    if (!snapshot.sourceReuse) await durableStep(ctx, `${prefix}:inspect`, () => plan);
+    const plan = await durableStep(ctx, `${prefix}:inspect`, inspectFiles);
     if (promotion) {
       const selection = promotionSelection();
       if (!selection) return stopPromotion("TV season scope changed during import; existing episodes retained");
@@ -176,12 +171,6 @@ export function importStages(run: TvRun) {
         return adoptContentFile({ contentRoot: roots.contentRoot, sourceRoot, sourcePath: await verifiedPath(mapping.fileIndex),
           fileId: id, expectedSize: candidate.sizeBytes, assertActive: active });
       });
-      if (!snapshot.sourceReuse) {
-        // A cached adoption may point at an older copy even when the new source still looks playable.
-        const selected = prepared.files.find((file) => file.index === mapping.fileIndex)!;
-        await adoptContentFile({ contentRoot: roots.contentRoot, sourceRoot, sourcePath: selected.path,
-          fileId: stored.id, expectedSize: candidate.sizeBytes, assertActive: active });
-      }
       content.push({ ...stored, probe: candidate.probe, episodeIds: mapping.episodeIds });
     }
     await tvSourceFiles(source, services.client, settings.tv.managedRoot);
@@ -189,10 +178,9 @@ export function importStages(run: TvRun) {
     if (inspection.state) checkBinding(inspection.state);
     const facts = {
       identityVerified: true, plan, provider: releaseEvidence.provider, releaseTitle: releaseEvidence.title, selectedOfferKey: releaseEvidence.key,
-      ...(snapshot.sourceReuse ? { source, attemptKey: prefix } : {}),
+      source, attemptKey: prefix,
     };
     const versionId = await durableStep(ctx, `${prefix}:version`, () => { active(); return repo.recordVersion(acquisition.id, facts, content); });
-    if (!snapshot.sourceReuse) { active(); if (repo.recordVersion(acquisition.id, facts, content) !== versionId) throw new Error("Legacy TV version differs from fresh verification"); }
     return { prefix, versionId, ref };
   };
 

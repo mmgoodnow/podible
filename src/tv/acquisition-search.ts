@@ -1,17 +1,14 @@
 import { type Alternatives } from "@podible/engine/acquisition";
 import { discover, searchPositions } from "@podible/engine/choices";
 import { z } from "zod";
-import { matchesTorrent, DOWNLOAD_STALL_MS } from "../media/download-lifecycle";
-import { waitForTorrentCompletion } from "../worker/media-completion";
-import path from "node:path";
+import { assertDownloadObservation, DOWNLOAD_STALL_MS } from "../media/download-lifecycle";
 import { durableStep } from "../worker/context";
 import { providerStep, waitForIndexers } from "../worker/provider-step";
 import { reviewedSelection } from "../worker/video-selection";
 import { type TvDecider } from "./agents";
 import { refreshFeedOffers } from "../media/feed-offers";
 import { completeTvSource, reusableTvSources, tvSourceSchema, type TvSource } from "./source-reuse";
-import type { TorrentSnapshot } from "../media/torrent-client";
-import { readCanonicalDownload, sealCanonicalDownload } from "../media/canonical-download";
+import { TorrentNotFoundError, type TorrentSnapshot } from "../media/torrent-client";
 
 import type { TvRun } from "./acquisition-input";
 
@@ -25,7 +22,7 @@ export function splitMissingEpisodes(scoped: readonly number[], missing: Readonl
 export function search(run: TvRun) {
   const {
     ctx, services, acquisition, repo, target, entry, intake, promotion, settings,
-    roots, active, emit, promotionScope, stopPromotion, sharedSearch, snapshot, episodes,
+    active, emit, promotionScope, stopPromotion, sharedSearch, snapshot, episodes,
     packProbes, policy, excluded, retry, excludedHashes, history, stalledPacks,
   } = run;
   const choices = reviewedSelection(ctx.repo,history,{media:"tv",targetId:target.id},acquisition.id,
@@ -66,34 +63,30 @@ export function search(run: TvRun) {
     active();
     try {
       const seen = await services.client.inspect(pack.ref);
-      return matchesTorrent(seen, pack.ref, pack.location) &&
-        seen.sizeBytes === pack.manifest.size && !seen.integrityError ? seen : null;
-    } catch { return null; }
+      assertDownloadObservation(seen, pack.ref, pack.location);
+      return seen.sizeBytes === pack.manifest.size && !seen.integrityError ? seen : null;
+    } catch (error) {
+      if (error instanceof TorrentNotFoundError) return null;
+      throw error;
+    }
   };
+  const livePacks = () => {
+    const rows = repo.siblingPackEvidence(target.id, acquisition.id).map(row =>
+      ({ id:row.torrent_id, evidence:row.source_json, jobs:JSON.parse(row.job_ids_json) as number[] }));
+    const statuses = ctx.repo.getJobStatuses(rows.flatMap(row => row.jobs));
+    return rows.map(row => ({...row,jobs:row.jobs.filter(id => ["queued","running"].includes(statuses.get(id) ?? ""))}))
+      .filter(row => row.jobs.length);
+  };
+  // A paused add may still be waiting for its writer to start it.
   const canWaitForPack = (seen: TorrentSnapshot) =>
-    (seen.state === "downloading" || seen.state === "checking") && !seen.seedOnly && seen.errorKind !== "storage";
+    !seen.complete && seen.state !== "seeding" && !seen.seedOnly && !seen.integrityError && seen.errorKind !== "storage";
   const stallDeadlineMs = services.timing?.stallMs ?? DOWNLOAD_STALL_MS;
-  const waitForPack = async (name: string, source: TvSource, observation: TorrentSnapshot, coverage: number[], reason: string) => {
-    if (completeTvSource(source, observation)) return true;
-    if (!ctx.execution && !(ctx.transferWait && name.endsWith(":shared-pack"))) return false;
-    await durableStep(ctx, `${name}:wait-state`, () => {
-      active();
-      repo.decision(acquisition.id, { ...intake, selection: { title: source.title, reason },
-        waitingForSources: true, waitingPack: { title: source.title, episodeCount: coverage.length } });
-    });
-    const result = await waitForTorrentCompletion(ctx, name, {
-      ref: source.ref, location: source.location, initial: observation,
-      stallMs: stallDeadlineMs, pollMs: services.timing?.pollMs,
-      observe: () => observePack(source), isComplete: seen => completeTvSource(source, seen),
-    });
-    return result.complete;
-  };
   const attempts = [
-    ...(snapshot.sourceReuse ? snapshot.reuseSources ?? [] : []).map(({ source, skipFileIndexes }, attempt) => ({ source: source as TvSource | null, skipFileIndexes, attempt, prefix: `tv:reuse:${attempt}` })),
+    ...snapshot.reuseSources.map(({ source, skipFileIndexes }, attempt) => ({ source: source as TvSource | null, skipFileIndexes, attempt, prefix: `tv:reuse:${attempt}` })),
     ...searchPositions.map((attempt: number) => ({ source: null as TvSource | null, skipFileIndexes: [] as number[], attempt, prefix: `tv:attempt:${attempt}` })),
   ];
-  const triedSources=new Set((snapshot.reuseSources??[]).map(item=>`${item.source.ref.clientId}:${item.source.ref.nativeId}`));
-  let reuseSequence=(snapshot.reuseSources??[]).length;
+  const triedSources=new Set(snapshot.reuseSources.map(item=>`${item.source.ref.clientId}:${item.source.ref.nativeId}`));
+  let reuseSequence=snapshot.reuseSources.length;
 
   const exhausted = async () => {
     if (promotion) return stopPromotion("No complete non-regressing TV season pack found in this feed batch");
@@ -158,75 +151,37 @@ export function search(run: TvRun) {
         const next = reuseSequence++;
         return { source, skipFileIndexes, attempt: next, prefix: `tv:reuse:${next}` };
       };
-      // Preserve the handoff sequence for runs already checkpointed on the old loop.
-      let handoff = false;
-      for (let wave = 0; wave < 20_000; wave++) {
-        const retained = await durableStep(ctx, `${prefix}:sibling-sources:${wave}`, async () => {
-          active();
-          const found = await reusableTvSources(ctx.repo, target.id, acquisition.id, snapshot.episodeIds);
-          return { sources: found.sources.filter(item => !triedSources.has(`${item.source.ref.clientId}:${item.source.ref.nativeId}`)
-            && (!retry.scopedRecovery || !excludedHashes.has(item.source.ref.nativeId))), pending: false };
-        });
-        if (retained.sources.length) {
-          alternatives.insert(...retained.sources.map(item => followSource(item.source, item.skipFileIndexes)));
-          handoff = true;
-          break;
-        }
-        if (!retained.pending || !ctx.execution) break;
-        await ctx.execution.sleep(`${prefix}:sibling-wait:${wave}`, services.timing?.pollMs ?? 5000);
+      active();
+      const retained = await reusableTvSources(ctx.repo, target.id, acquisition.id, snapshot.episodeIds);
+      const available = retained.sources.filter(({source}) =>
+        !triedSources.has(`${source.ref.clientId}:${source.ref.nativeId}`) && !excludedHashes.has(source.ref.nativeId));
+      if (available.length) {
+        alternatives.insert(...available.map(item => followSource(item.source, item.skipFileIndexes)));
+        return "retry" as const;
       }
-      if (handoff) return "retry" as const;
       const pack = await durableStep(ctx, `${prefix}:pack-candidate-v2`, async () => {
         active();
-        const candidates = repo.siblingPackEvidence(target.id, acquisition.id);
-        const statuses = ctx.repo.getJobStatuses(candidates.flatMap(row => JSON.parse(row.job_ids_json) as number[]));
-        const viable: { id: number; source: TvSource; observation: TorrentSnapshot }[] = [];
-        for (const row of candidates) {
-          if (!(JSON.parse(row.job_ids_json) as number[]).some(id => ["queued", "running"].includes(statuses.get(id) ?? ""))) continue;
-          const parsed = tvSourceSchema.safeParse(JSON.parse(row.source_json));
+        const viable = [];
+        for (const row of livePacks()) {
+          const parsed = tvSourceSchema.safeParse(JSON.parse(row.evidence));
           if (!parsed.success) continue;
           const source = parsed.data;
           if (ctx.repo.releaseHealth.isOfferBlocked({ key: source.offerKey, infoHash: source.ref.nativeId }) ||
               source.ref.clientId !== services.client.id || triedSources.has(`${source.ref.clientId}:${source.ref.nativeId}`) ||
-              (retry.scopedRecovery && excludedHashes.has(source.ref.nativeId))) continue;
+              excludedHashes.has(source.ref.nativeId)) continue;
           const seen = await observePack(source);
-          if (seen && (completeTvSource(source, seen) || canWaitForPack(seen))) viable.push({ id: row.torrent_id, source, observation: seen });
+          if (seen && !seen.seedOnly && (completeTvSource(source, seen) || canWaitForPack(seen)))
+            viable.push({ ...row, source });
         }
         return viable;
       });
-      for (const { id, source, observation } of pack) {
+      for (const { id, source, evidence, jobs } of pack) {
         if (ctx.repo.releaseHealth.isOfferBlocked({ key: source.offerKey, infoHash: source.ref.nativeId })) continue;
         const coverage = await coverPack(`${prefix}:pack-coverage:${id}`, source);
         if (coverage.length !== episodes.length) continue;
-        if (!await waitForPack(`${prefix}:sibling-pack:${id}`, source, observation, coverage, selection.reason)) continue;
-        await durableStep(ctx, `${prefix}:pack-seal:${id}`, async () => {
-          const directory = path.join(settings.tv.managedRoot, "downloads", source.location.relativePath);
-          const reservation = await readCanonicalDownload(roots.contentRoot, directory);
-          if (reservation && !reservation.sealed)
-            await sealCanonicalDownload(roots.contentRoot, directory, services.client, source.ref, active);
-        });
-        alternatives.insert(followSource(source));
-        handoff = true;
-        break;
-      }
-      await durableStep(ctx, `${prefix}:pack-wait-clear`, () => {
-        active(); repo.decision(acquisition.id, { ...intake, selection: { title: null, reason: selection.reason } });
-      });
-      if (handoff) return "retry" as const;
-      // Give a parked pre-change run a fresh attempt without rewriting its cached selections.
-      if (!retry.scopedRecovery) {
-        const rejected = await durableStep(ctx, `${prefix}:scoped-recovery-fence`, () => {
-          active(); return repo.episodeRejections(target.id, snapshot.episodeIds)
-            .filter(row => !snapshot.lossRecoveryHashes?.includes(row.native_id));
-        });
-        excluded.clear();
-        excludedHashes.clear();
-        for (const row of rejected) { excluded.add(row.offer_key); excludedHashes.add(row.native_id); }
-        for (const stalled of intake.stalledPacks ?? []) { excluded.add(stalled.key); excludedHashes.add(stalled.hash); }
-        for (const failure of history.entries) run.reject(failure.key,failure.hash);
-        retry.scopedRecovery = true;
-        alternatives.replace({ source: null, skipFileIndexes: [], attempt: 3, prefix: "tv:attempt:3" });
-        return "retry" as const;
+        // A live sibling is an attachment to this attempt, not a wait
+        // inside discovery. Save its identity before yielding the worker.
+        return { kind:"sibling" as const, plan, source, downloadId:id, evidence, jobs, reason:selection.reason };
       }
       // A scoped search can find results buried under a shared show-wide lookup.
       if (attempt === 0 && (intake.searchGroup || intake.feedOffers?.length)) return "retry" as const;
@@ -240,5 +195,5 @@ export function search(run: TvRun) {
     return { kind: "new" as const, plan, offer, reason: selection.reason };
   };
 
-  return { attempts, select, exhausted, coverPack, observePack, canWaitForPack, waitForPack, stallDeadlineMs };
+  return { attempts, select, exhausted, coverPack, canWaitForPack, stallDeadlineMs, livePacks };
 }

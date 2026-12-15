@@ -203,7 +203,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
     const retry = promotion ? [] : ctx.repo.contentLoss.retryDownloads({ namespace: "tv-target", id: String(target.id) });
     const rejected = repo.episodeRejections(target.id, episodeIds).filter(row => !retry.some(d => d.native_id === row.native_id));
     return { episodeIds, priorKeys: rejected.map(row => row.offer_key), policy: JSON.parse(target.policy_json),
-      priorHashes: rejected.map(row => row.native_id), sourceReuse: true, scopedRecovery: true, batchAdoption: true, metainfoAdmission: true,
+      priorHashes: rejected.map(row => row.native_id), batchAdoption: true,
       lossRecoveryHashes: retry.map(d => d.native_id),
       reuseSources: reuse.sources.filter(item => !rejected.some(row => row.native_id === item.source.ref.nativeId)), consumedSources: reuse.consumed };
   });
@@ -227,7 +227,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   await durableStep(ctx, "tv:storage", () => { active(); return prepareVideoStorage(ctx.repo, roots.contentRoot); });
   await assertVideoStorage(ctx.repo, roots.contentRoot);
   const excluded = new Set(snapshot.priorKeys);
-  const retry: { capacityProblem?: string; scopedRecovery: boolean } = { scopedRecovery: snapshot.scopedRecovery === true };
+  const retry: { capacityProblem?: string } = {};
   const excludedHashes = new Set(snapshot.priorHashes ?? []);
 
   const history = ctx.repo.candidateHistory(job.id,"tv:"+acquisition.id);

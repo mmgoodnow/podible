@@ -23,9 +23,9 @@ export function publication(run: MovieRun) {
     ctx, job, services, repo, acquisition, target, movie, settings, roots, configuration,
     active, manual, initial, policy, current, emit,
   } = run;
-  const publish = async (versionId: number, prefix: string, eventKey: string, completeAt?: string | null) => {
+  const publish = async (versionId: number, eventKey: string, completeAt?: string | null) => {
     const onReconcile = (ms: number) => recordViewLatency(ctx.repo, "movie", ms);
-    await publishWhenVerified(ctx, prefix, {
+    await publishWhenVerified(ctx, {
       section: settings.movies.plexSectionId, timing: services.timing, assertActive: active,
       isStaged: () => repo.publications().some(entry => entry.target_id === target.id && entry.version_id === versionId),
       failure: "Plex did not verify the published movie; previous version retained",
@@ -63,7 +63,7 @@ export function publication(run: MovieRun) {
       "publishing",
       "Publishing to Plex; the previous version stays available until verification",
     );
-    await publish(versionId, prefix, `${attempt}:publish`, savedCompletionTime(repo.torrent(ref.clientId, ref.nativeId)?.observation_json));
+    await publish(versionId, `${attempt}:publish`, savedCompletionTime(repo.torrent(ref.clientId, ref.nativeId)?.observation_json));
     await durableStep(ctx, "movie:finish", () => {
       active();
       repo.finishAcquisition(acquisition.id);
@@ -100,7 +100,7 @@ export function publication(run: MovieRun) {
       repo.decision(acquisition.id, { reusedVersionId: reusable,
         importDecision: { reason: "An already published canonical version satisfies this target; no download needed" } });
       emit("existing:publish", "publishing", "Adding the existing matching version to this target; no new download");
-      await publish(reusable, "movie:existing", "existing:publish");
+      await publish(reusable, "existing:publish");
       await durableStep(ctx, "movie:finish", () => { active(); repo.finishAcquisition(acquisition.id); });
       ctx.onAcquisitionChange?.();
       return "done";

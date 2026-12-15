@@ -1,9 +1,8 @@
 import { importVersion, receiveDownload, RejectedRelease } from "@podible/engine/acquisition";
 import { bookImportStages } from "./imports";
-import { bookDownloadClient, legacyBookSnapshot } from "../media/book-torrents";
+import { bookDownloadClient } from "../media/book-torrents";
 import { downloadRemainingBytes } from "../media/download-lifecycle";
 import { waitForTorrentCompletion } from "./media-completion";
-import type { TorrentSnapshot } from "../media/torrent-client";
 import type { JobRow } from "../app-types";
 import { assertWorkerActive, type WorkerContext } from "./context";
 
@@ -19,15 +18,6 @@ type DownloadJobPayload = {
     stagnantSince?: string | null;
   };
 };
-
-// Old download:poll checkpoints wrapped the snapshot and sometimes predate Transmission.
-function decodeBookPoll(value: unknown, hash: string) {
-  if (!value || typeof value !== "object" || !("issue" in value)) return;
-  const receipt = value as { state: TorrentSnapshot | Parameters<typeof legacyBookSnapshot>[0];
-    issue: { action: "continue" | "recover" } };
-  const seen = "observedAt" in receipt.state ? receipt.state : legacyBookSnapshot(receipt.state, hash);
-  return { seen, action: receipt.issue.action };
-}
 
 export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
   progress?: { inspecting: boolean; assertWanted(): void; inspect(): void }): Promise<"done"> {
@@ -78,7 +68,6 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
           lastBytes: payload.telemetry?.lastBytesDone ?? seen.bytesDone ?? -1,
           progressedAt: stagnantSince, startedAt: stagnantSince,
         } : undefined,
-        legacyPoll: value => decodeBookPoll(value, hash),
       });
       progress?.assertWanted();
       if (!state) throw new Error("Missing book download observation");

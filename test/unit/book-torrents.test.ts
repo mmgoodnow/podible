@@ -702,26 +702,21 @@ test("managed books subscribe before inspecting and confirm completion before on
   } finally { await runtime.stop(); await f.close(); }
 }, 15_000);
 
-test.each([false, true])("old book recovery checkpoints replay without changing the requested performance: explicit=%s", async explicit => {
+test("book recovery rechecks client state rather than trusting a saved stall", async () => {
   const f = await fixture();
   try {
-    const { release, record } = await f.attach();
-    const job = f.repo.createJob({ type: "download", releaseId: release.id, bookId: f.book.id,
-      payload: explicit ? { audioEditionRequestId: 42 } : {} });
-    const inspect = spyOn(f.client, "inspect");
-    await processDownloadJob({
-      repo: f.repo, bookTorrentClient: f.client, getSettings: () => f.settings, onLog() {},
-      execution: {
-        key: "replay", assertActive() {},
-        async sleep() { throw new Error("Recovery was already decided"); },
-        async run<T>(name: string, effect: () => T | Promise<T>) {
-          if (name === "download:poll:0") return { state: record.snapshot, issue: { action: "recover" } } as T;
-          return effect();
-        },
-      },
-    }, job);
-    expect(inspect).not.toHaveBeenCalled();
-    expect(f.repo.listJobsByType("acquire")).toHaveLength(explicit ? 0 : 1);
+    const {release,record} = await f.attach();
+    const job = f.repo.createJob({type:"download",releaseId:release.id,bookId:f.book.id,
+      payload:{telemetry:{stagnantSince:new Date(Date.now()-11*60_000).toISOString(),lastBytesDone:0}}});
+    const inspect = spyOn(f.client,"inspect");
+    Object.assign(record.snapshot,{bytesDone:5,complete:false,state:"downloading"});
+    await expect(processDownloadJob({
+      repo:f.repo,bookTorrentClient:f.client,getSettings:() => f.settings,onLog() {},
+      execution:{key:"observation",assertActive() {},run:async (_name,fn) => fn(),
+        async sleep() { throw new Error("waiting after progress"); }},
+    },job)).rejects.toThrow("waiting after progress");
+    expect(inspect).toHaveBeenCalled();
+    expect(f.repo.listJobsByType("acquire")).toHaveLength(0);
     expect(f.client.controls).toHaveLength(0);
   } finally { await f.close(); }
 });

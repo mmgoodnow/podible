@@ -6,6 +6,7 @@ import { ReconciledBlock, RejectedRelease } from "@podible/engine/acquisition";
 import { downloadDirectory, registerLibraryDownload, type BlockedRegistration } from "../media/transfer-manager";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
 import type { DownloadClaim } from "../media/transfer-controls";
+import { checkDownloadAdmission, withRegistrationLock } from "../media/torrent-use";
 import { durableStep, type WorkerContext } from "./context";
 
 type Registration = Parameters<typeof registerLibraryDownload>[1];
@@ -88,6 +89,35 @@ export function assertDownloadBinding(input: {
   return location;
 }
 
+/** An existing transfer needs a consumer, never another daemon add. Check
+ * the original ownership and commit the new link and checkpoint together. */
+export async function joinDownload(repo: BooksRepo, input: {
+  records: Attachment["records"]; client: Attachment["client"]; layout: Attachment["layout"];
+  acquisitionId: number; downloadId: number; ref: TorrentRef; location: DownloadLocation;
+  offerKey: string; assertActive(): void; eligible(): boolean; linked(): TorrentRecord[]; checkpoint(): void;
+}) {
+  const {ref,location,records,client,layout,acquisitionId,downloadId,assertActive,offerKey} = input;
+  const identity = {clientId:ref.clientId,infoHash:ref.nativeId};
+  return withRegistrationLock(identity, async () => {
+    assertActive();
+    if (ref.clientId !== client.id) throw new Error("Cannot join a different torrent client");
+    const sourceRoot = downloadDirectory(layout,location);
+    if (await realpath(sourceRoot) !== sourceRoot) throw new Error("Transfer directory changed");
+    return repo.transaction(() => {
+      assertActive();
+      if (!input.eligible()) return null;
+      checkDownloadAdmission(repo,identity);
+      repo.releaseHealth.assertEligible(offerKey,ref.nativeId);
+      assertDownloadBinding({...input,owner:layout.owner,infoHash:ref.nativeId});
+      if (records.bindDownload(acquisitionId,ref,location,offerKey) !== downloadId)
+        throw new Error("Shared transfer changed while attaching");
+      input.checkpoint();
+      const control = {ref,location,records,owner:layout.owner,downloadId,acquisitionId,assertActive};
+      return {ref,location,control,sourceRoot,shared:true as const};
+    });
+  });
+}
+
 /** A saved attachment authorizes observation only after both the acquisition
  * link and current binding agree. Never turn a passive attachment into an
  * exclusive one just because another consumer finished during downtime. */
@@ -105,6 +135,7 @@ export async function restoreDownload(input: Pick<Attachment, "records" | "clien
   binding();
   const ref = { clientId: client.id, nativeId: input.infoHash };
   const control = { ref, location, records, owner: layout.owner, assertActive, acquisitionId, downloadId };
-  return { ref, sourceRoot, control, location,
-    shared: input.shared || !records.canInterruptDownload(downloadId, acquisitionId) };
+  // A second consumer vetoes interruption, not the original writer's
+  // responsibility to start and seal. Pause and recheck revalidate exclusivity.
+  return { ref, sourceRoot, control, location, shared: input.shared };
 }

@@ -55,7 +55,7 @@ test.each([false,true])("a reused movie belongs to its publisher, not the origin
     const {library} = fixture.services;
     await expect(acquireMovie(ctx,job,{...fixture.services,library:{...library,
       verify:async () => { throw new Error("Plex interrupted"); },
-    }})).rejects.toThrow("Plex did not verify the published movie");
+    }})).rejects.toThrow("Plex interrupted");
     expect(repo.movies.publicationAcquisitionId(targetId)).toBe(publisher.id);
     expect(() => repo.movies.stagePublication(targetId,version,initial.id)).toThrow("Another publication");
     repo.retryJob(earlier.job_id!);

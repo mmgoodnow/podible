@@ -228,8 +228,10 @@ async function seal(contentRoot: string, sourceRoot: string, client: TorrentClie
       if (existing && (!existing.isFile() || existing.isSymbolicLink())) throw new Error("Invalid torrent-specific sidecar");
     }
   });
-  effectPhase("canonical-seal:daemon");
-  active(); await client.sealDownload(ref); active();
+  if (!plan.sealed) {
+    effectPhase("canonical-seal:daemon");
+    active(); await client.sealDownload(ref); active();
+  }
   // stop flushes the daemon's verified-but-buffered pieces into the reserved objects.
   effectPhase("canonical-seal:verify");
   await checkSealMembers(plan.files, async (file) => { active(); await resolve(path.join(sourceRoot, file.path), file.size); });
@@ -237,7 +239,9 @@ async function seal(contentRoot: string, sourceRoot: string, client: TorrentClie
   if (JSON.stringify(await readCanonicalDownload(contentRoot, sourceRoot)) !== JSON.stringify(plan))
     throw new Error("Canonical download reservation changed during sealing");
   active();
-  plan.sealed = true; await writeJson(manifestPath(contentRoot, sourceRoot), plan);
+  if (!plan.sealed) {
+    plan.sealed = true; await writeJson(manifestPath(contentRoot, sourceRoot), plan);
+  }
 }
 
 const finalizedFields = { relativePath: relative, id: z.string().uuid(), sizeBytes: count,

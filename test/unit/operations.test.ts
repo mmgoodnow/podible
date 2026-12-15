@@ -112,6 +112,31 @@ test("domain writes roll back with failed or expired advances; retries respect t
   expect(f.a.prune(200)).toBe(0);
 });
 
+test("SQLite subscribes before reading and rechecks completion after a deferred start on another worker", async () => {
+  using f = fixture();
+  const ref = {clientId:"fixture",nativeId:"a".repeat(40)}, location = {rootId:"tv",relativePath:"pack"};
+  let starts = 0, reads = 0;
+  const run = (ops:OperationStore) => withTransferWait(ops,ops.claim(kind,limits)!,transferWait =>
+    waitForTorrentCompletion({transferWait},"fixture",{
+      ref,location,
+      observe:async () => {
+        const complete = ++reads === 2;
+        return {ref,location,state:complete ? "seeding" : "checking",complete,bytesDone:complete ? 100 : 0,
+          sizeBytes:100,downloadBytesPerSecond:0,observedAt:new Date(100).toISOString(),message:null};
+      },
+      resume:async () => { throw new Error("Cannot start during verification"); },
+      resumeWhenStable:async () => { starts++; },
+    }),() => 100);
+  expect(await run(f.a)).toEqual({parked:true});
+  expect(reads).toBe(0);
+  expect(await run(f.a)).toEqual({parked:true});
+  expect(starts).toBe(1);
+  expect(f.b.signalTransfers("torrent:" + ref.nativeId)).toBe(1);
+  expect(await run(f.b)).toMatchObject({parked:false,result:{complete:true}});
+  expect(reads).toBe(2);
+  expect(starts).toBe(1);
+});
+
 test.each(["movie", "tv", "books"])("SQLite transfer signals survive a race and preserve %s progress", async rootId => {
   using f = fixture();
   const ref = { clientId: "managed", nativeId: "a".repeat(40) };

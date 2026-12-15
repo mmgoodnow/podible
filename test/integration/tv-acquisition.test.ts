@@ -1382,6 +1382,131 @@ test("simultaneous TV batches with stale directory intents register one canonica
   } finally { await s.close(); }
 });
 
+test("SQLite keeps one writer when two batches share a canonical pack across restart", async () => {
+  const entry = seasonCatalog(2);
+  entry.episodes.forEach((ep,i) => { ep.numbering[0]!.season = i + 1; });
+  const s = await setup(entry.episodes.map(ep => ep.key),entry);
+  try {
+    convertApplication(s.db);
+    const {client} = s.fixture.services;
+    client.capabilities.canonicalDownloads = true;
+    s.fixture.addPack("one-writer",entry.episodes.map(ep => ep.key));
+    let state: TorrentSnapshot["state"] = "checking";
+    let starts = 0, seals = 0, sealedReads = 0;
+    const inspect = client.inspect;
+    client.inspect = async ref => {
+      const seen = await inspect(ref);
+      if (state !== "seeding") return {...seen,complete:false,state,bytesDone:0};
+      if (seals) sealedReads++;
+      return {...seen,seedOnly:seals > 0};
+    };
+    client.resumeWhenStable = undefined;
+    client.resume = async () => { starts++; };
+    client.sealDownload = async () => { seals++; };
+    const jobs = queueTvSeasons(s.repo,s.request.requestId).map(q => q.acquisition.job_id!);
+    const runs = jobs.map(job => s.repo.getJobExecution(job)!.run_id);
+    const tick = () => operationDispatcher(s.context)();
+    for (let i=0; i<4; i++) await tick();
+    for (const run of runs) expect(s.repo.operations.get(run)).toMatchObject({status:"waiting",stage:"observe-transfer"});
+    expect(s.fixture.stats.snatches).toBe(1);
+    s.reopen();
+    const wake = async (i:number) => { s.repo.operations.wake(runs[i]!); await tick(); };
+    state = "inactive";
+    await wake(1);
+    expect(starts).toBe(0);
+    expect(s.repo.operations.get(runs[1]!)).toMatchObject({status:"waiting",stage:"observe-transfer"});
+    await wake(0);
+    expect(starts).toBe(1);
+    state = "seeding";
+    await wake(1);
+    expect(seals).toBe(0);
+    expect(s.repo.operations.get(runs[1]!)).toMatchObject({status:"waiting",stage:"observe-transfer"});
+    await wake(0);
+    expect(seals).toBe(1);
+    for (let i=0; i<10 && jobs.some(id => s.repo.getJobStatus(id)==="queued"); i++) {
+      s.repo.operations.signalTransfers();
+      await tick();
+    }
+    expect(jobs.map(id => s.repo.getJobStatus(id))).toEqual(["succeeded","succeeded"]);
+    expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(2);
+    expect(seals).toBe(1);
+    expect(sealedReads).toBeGreaterThan(0);
+    expect(s.fixture.stats.quiesces).toBe(0);
+  } finally { await s.close(); }
+});
+
+test.each(["complete","stalled","withdrawn","removed","cancel-during-match"] as const)("SQLite waits on an existing pack across restart: %s", async outcome => {
+  const entry = seasonCatalog(2);
+  entry.episodes.forEach((ep,i) => { ep.numbering[0]!.season = i + 1; });
+  const s = await setup(entry.episodes.map(ep => ep.key),entry);
+  try {
+    convertApplication(s.db);
+    const [first,second] = queueTvSeasons(s.repo,s.request.requestId);
+    const {services} = s.fixture;
+    const offer = s.fixture.addPack("in-flight",entry.episodes.map(ep => ep.key));
+    const bytes = await services.fetchMetainfo(offer);
+    const location = {rootId:"tv",relativePath:"owned-sibling"};
+    const ref = await services.client.ensureAdded({metainfo:bytes,location});
+    const id = s.repo.tv.bindDownload(first!.acquisition.id,ref,location,offer.key);
+    s.repo.tv.recordPackEvidence(id,{ref,location,title:offer.title,offerKey:offer.key,
+      provider:offer.provider,manifest:inspectMetainfo(bytes)});
+    const owner = s.repo.operations.claim("tv_acquire",{leaseMs:30000,concurrency:1})!;
+    s.repo.operations.advance(owner,() => ({to:"waiting",stage:"wait-provider",deadline:Date.now()+60_000}));
+    const job = second!.acquisition.job_id!;
+    const run = s.repo.getJobExecution(job)!.run_id;
+    const fallback = s.fixture.addPack("alternative",[entry.episodes[1]!.key]);
+    let searches = 0, matches = 0, resumed = false;
+    const decider = services.decider;
+    services.decider = current => {
+      const original = decider(current);
+      return {...original,matchPack:async input => {
+        matches++;
+        if (outcome === "cancel-during-match") s.repo.markJobCancelled(first!.acquisition.job_id!);
+        return original.matchPack!(input);
+      }};
+    };
+    services.search = async (_entry,_query,episodes) => {
+      searches++;
+      return {offers:episodes?.length ? [fallback] : [],warnings:[]};
+    };
+    const inspect = services.client.inspect;
+    services.client.inspect = async current => {
+      const seen = await inspect(current);
+      if (current.nativeId !== ref.nativeId || (resumed && outcome === "complete")) return seen;
+      if (resumed && outcome === "removed") throw new TorrentNotFoundError();
+      return {...seen,complete:false,state:"downloading",bytesDone:0,downloadBytesPerSecond:0,
+        observedAt:new Date(1_800_000_000_000 + (resumed ? 2000 : 0)).toISOString()};
+    };
+    const tick = () => operationDispatcher(s.context)();
+    await tick();
+    await tick();
+    const linked = s.repo.tv.acquisitionDownloads(second!.acquisition.id).map(d => d.id);
+    if (outcome === "cancel-during-match") {
+      expect(linked).not.toContain(id);
+    } else {
+      expect(s.repo.operations.get(run)).toMatchObject({stage:"observe-transfer",status:"waiting"});
+      expect(searches).toBe(1);
+      expect(s.fixture.stats.snatches).toBe(1);
+      expect(linked).toEqual([id]);
+    }
+    s.reopen();
+    resumed = true;
+    if (outcome === "withdrawn") withdrawTvRequest(s.repo,s.request.requestId);
+    for (let i=0; i<8 && s.repo.getJobStatus(job)==="queued"; i++) {
+      s.repo.operations.signalTransfers("torrent:" + ref.nativeId);
+      await tick();
+    }
+    expect(s.repo.getJobStatus(job)).toBe(outcome === "withdrawn" ? "cancelled" : "succeeded");
+    const needsFallback = ["stalled","removed","cancel-during-match"].includes(outcome);
+    expect(searches).toBe(needsFallback ? 2 : 1);
+    expect(matches).toBe(1);
+    expect(s.fixture.stats.snatches).toBe(needsFallback ? 2 : 1);
+    expect(s.fixture.stats.quiesces).toBe(0);
+    expect(s.repo.tv.activeEpisodes(s.request.targetId).map(ep => ep.episode_id))
+      .toEqual(outcome === "withdrawn" ? [] : [s.request.episodeIds[1]!]);
+  } finally { await s.close(); }
+});
+
 test.each(["unrelated", "stalled", "stops", "matching"] as const)("sibling pack wait and scoped fallback: %s", async (kind) => {
   const entry = seasonCatalog(2);
   entry.episodes.forEach((ep, i) => { ep.numbering[0]!.season = i + 1; });
@@ -1446,28 +1571,6 @@ test("a rejected TV torrent remains eligible for a different episode range and i
     await acquireTv(s.context, s.repo.getJob(second!.acquisition.job_id!)!, s.fixture.services);
     expect(s.fixture.stats.snatches).toBe(1);
     expect(s.repo.tv.activeEpisodes(s.request.targetId).map(episode => episode.episode_id)).toEqual([s.request.episodeIds[1]!]);
-  } finally { await s.close(); }
-});
-
-test("a parked legacy run can take a scoped search without discarding its completed steps", async () => {
-  const s = await setup(["tvdb:201"]);
-  try {
-    const offer = s.fixture.addPack("previously-excluded", ["tvdb:201"]);
-    const acquisition = s.enqueue();
-    const steps: string[] = [];
-    await acquireTv({ ...s.context, execution: { key: "legacy", assertActive() {}, sleep: async () => {},
-      run: async (name, fn) => {
-        steps.push(name);
-        if (name.endsWith(":sibling-sources:0")) return { sources: [], pending: true } as Awaited<ReturnType<typeof fn>>;
-        const result = await fn();
-        if (name === "tv:target-snapshot") return { ...(result as object), scopedRecovery: undefined,
-          priorKeys: [offer.key], priorHashes: [offer.infoHash!] } as typeof result;
-        return result;
-      } } }, s.repo.getJob(acquisition.job_id!)!, s.fixture.services);
-    expect(steps).toContain("tv:attempt:0:sibling-sources:1");
-    expect(steps).toContain("tv:attempt:3:snatch");
-    expect(s.fixture.stats.snatches).toBe(1);
-    expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(1);
   } finally { await s.close(); }
 });
 
@@ -1761,42 +1864,41 @@ test("a failed operation retries delayed Plex without regenerating its plan, the
   } finally { await runtime?.stop(); await s.close(); }
 }, 15_000);
 
-test.each(["before-adopt", "after-adopt"])("legacy cached verification cannot authorize replaced bytes after interruption %s", async (checkpoint) => {
+test.each(["before-adopt","after-adopt"])("a SQLite inspection cannot authorize replaced bytes after interruption %s", async checkpoint => {
   const s = await setup(["tvdb:201"]);
   try {
-    const offer = s.fixture.addRelease(`legacy-${checkpoint}`, ["tvdb:201"]);
-    const acquisition = s.enqueue(), job = s.repo.getJob(acquisition.job_id!)!;
-    const saved = new Map<string, unknown>([["tv:target-snapshot", { episodeIds: s.request.episodeIds, priorKeys: [], policy: defaultVideoQualityPolicy }]]);
-    let crash = true, probes = 0;
-    const probe = s.fixture.services.probe;
-    s.fixture.services.probe = async (file) => {
-      probes++;
-      if (checkpoint === "before-adopt" && (await fs.readFile(file))[0] === 88) throw new Error("Fresh probe rejects replacement");
-      return probe(file);
+    convertApplication(s.db);
+    const offer = s.fixture.addRelease(checkpoint,["tvdb:201"]);
+    const job = s.enqueue().job_id!;
+    const run = async (interrupt:boolean) => {
+      const tick = operationDispatcher(s.context,{
+        afterBatch:async phase => {
+          if (interrupt && checkpoint === "before-adopt" && phase === "probes")
+            throw new Error("Interrupted before adoption");
+        },
+      });
+      for (let i=0; i<10 && s.repo.getJobStatus(job)==="queued"; i++) {
+        s.repo.operations.signalTransfers();
+        await tick();
+      }
     };
-    const execution: NonNullable<WorkerContext["execution"]> = { key: "legacy-source-replay", assertActive() {}, sleep: async () => {},
-      run: async <T>(name: string, action: () => T | Promise<T>) => {
-        if (saved.has(name)) return saved.get(name) as T;
-        if (crash && checkpoint === "before-adopt" && name === "tv:attempt:0:adopt:0") { crash = false; throw new Error("legacy test interruption"); }
-        const value = await action(); saved.set(name, value);
-        if (crash && checkpoint === "after-adopt" && name === "tv:attempt:0:adopt:0") { crash = false; throw new Error("legacy test interruption"); }
-        return value;
-      } };
-    await expect(acquireTv({ ...s.context, execution }, job, s.fixture.services)).rejects.toThrow("legacy test interruption");
-    const source = (await s.fixture.services.client.files({ clientId: s.fixture.services.client.id, nativeId: offer.infoHash! }))[0]!.path;
-    const oldBytes = await fs.readFile(source);
-    await fs.writeFile(source, Buffer.alloc(oldBytes.length, 88));
     if (checkpoint === "after-adopt") {
-      await expect(acquireTv({ ...s.context, execution }, job, s.fixture.services)).rejects.toThrow("different bytes");
-      const stored = saved.get("tv:attempt:0:adopt:0") as { relativePath: string };
-      expect(await fs.readFile(path.join(s.roots.contentRoot, stored.relativePath))).toEqual(oldBytes);
-    } else await acquireTv({ ...s.context, execution }, job, s.fixture.services);
-    expect(probes).toBe(2);
-    expect(s.fixture.inspections).toHaveLength(2);
+      s.db.exec(`CREATE TEMP TRIGGER interrupt_version BEFORE INSERT ON lifecycle_versions
+        BEGIN SELECT RAISE(ABORT,'Interrupted after adoption'); END`);
+    }
+    await expect(run(true)).rejects.toThrow("Interrupted");
+    const client = s.fixture.services.client;
+    const source = (await client.files({clientId:client.id,nativeId:offer.infoHash!}))[0]!.path;
+    const oldBytes = await fs.readFile(source);
+    await fs.rename(source,source + ".old");
+    await fs.writeFile(source,Buffer.alloc(oldBytes.length,88));
+    s.reopen();
+    s.repo.retryJob(job);
+    await expect(run(false)).rejects.toThrow("changed");
+    expect(await fs.readFile(source + ".old")).toEqual(oldBytes);
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual([]);
     expect(s.repo.tv.versionSources(s.request.targetId)).toEqual([]);
     expect(s.fixture.sourceAdds).toBe(1);
-    expect([...saved.keys()].some((name) => name.includes("source-evidence"))).toBe(false);
   } finally { await s.close(); }
 });
 

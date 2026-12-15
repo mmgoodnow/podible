@@ -13,7 +13,6 @@ export function publication(run: TvRun) {
   const {
     ctx, services, acquisition, repo, target, intake, promotion, settings, roots,
     resumed, active, emit, promotionScope, promotionSelection, stopPromotion, verifyRoster,
-    snapshot,
   } = run;
   const publish = async (prefix: string, versionId: number, ref: TorrentRef) => {
     const completeAt = savedCompletionTime(repo.torrent(ref.clientId, ref.nativeId)?.observation_json);
@@ -70,7 +69,7 @@ export function publication(run: TvRun) {
         return true;
       }
     };
-    await publishWhenVerified(ctx, prefix, {
+    await publishWhenVerified(ctx, {
       section: settings.tv.plexSectionId, timing: services.timing, assertActive: active,
       isStaged: () => repo.publications().some(entry => entry.target_id === target.id && entry.version_id === versionId),
       failure: "Plex did not verify the TV episodes; existing episodes remain selected",
@@ -95,25 +94,20 @@ export function publication(run: TvRun) {
     return "done" as const;
   };
   async function resume(): Promise<"done" | undefined> {
-    // Old running jobs have neither this flag nor new source facts: retain their exact receipt sequence.
-    if (snapshot.sourceReuse) {
-      const id = repo.attemptVersionId(acquisition.id);
-      const recorded = id ? repo.version(id) : null;
-      const facts = recorded?.facts as { source?: unknown; attemptKey?: string } | undefined;
-      if (recorded && facts?.attemptKey && /^tv:(?:attempt|reuse):\d+$/.test(facts.attemptKey) && tvSourceSchema.safeParse(facts.source).success) {
-        const source = tvSourceSchema.parse(facts.source);
-        active();
-        if (!promotion) {
-          if (!completeTvSource(source, await services.client.inspect(source.ref))) throw new Error("Recorded TV source is no longer complete and owned");
-          await tvSourceFiles(source, services.client, settings.tv.managedRoot);
-        }
-        await durableStep(ctx, `${facts.attemptKey}:version`, () => recorded.id);
-        return publish(facts.attemptKey, recorded.id, source.ref);
+    const id = repo.attemptVersionId(acquisition.id);
+    const recorded = id ? repo.version(id) : null;
+    const facts = recorded?.facts as { source?: unknown; attemptKey?: string } | undefined;
+    if (recorded && facts?.attemptKey && /^tv:(?:attempt|reuse):\d+$/.test(facts.attemptKey) && tvSourceSchema.safeParse(facts.source).success) {
+      const source = tvSourceSchema.parse(facts.source);
+      active();
+      if (!promotion) {
+        if (!completeTvSource(source, await services.client.inspect(source.ref))) throw new Error("Recorded TV source is no longer complete and owned");
+        await tvSourceFiles(source, services.client, settings.tv.managedRoot);
       }
-      if (recorded) throw new Error("Cannot prove the recorded TV version's source attempt");
-    } else if (repo.attemptVersionId(acquisition.id)) {
-      throw new Error("Cannot prove the recorded legacy TV version's source attempt");
+      await durableStep(ctx, `${facts.attemptKey}:version`, () => recorded.id);
+      return publish(facts.attemptKey, recorded.id, source.ref);
     }
+    if (recorded) throw new Error("Cannot prove the recorded TV version's source attempt");
     if (promotion) {
       const selection = promotionSelection();
       // Resumed operations already passed admission for the pinned roster.

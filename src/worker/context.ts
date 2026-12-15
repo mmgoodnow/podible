@@ -45,9 +45,6 @@ export type WorkerContext = {
     key: string;
     run<T>(name: string, handler: () => T | Promise<T>, options?: { timeoutMs?: number; retry?: false }): Promise<T>;
     sleep(name: string, milliseconds: number): Promise<void>;
-    armCompletion?(slot: string, source: string): void;
-    clearCompletion?(slot: string): void;
-    waitForCompletion?(slot: string, timeoutMs: number): Promise<boolean>;
     assertActive(): void;
   };
 };
