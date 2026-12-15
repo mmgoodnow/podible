@@ -134,7 +134,7 @@ export function importStages(run: MovieRun) {
         return versionId;
       });
     });
-    return { prefix, attempt, ref, versionId, offer };
+    return { attempt, ref, versionId, offerKey:offer.key };
   };
 
   return { inspect, claim };

@@ -15,9 +15,9 @@ import type { TvRun } from "./acquisition-input";
 export function publication(run: TvRun, readRanking: ReturnType<typeof search>["readRanking"]) {
   const {
     ctx, services, acquisition, repo, target, intake, promotion, settings, roots,
-    resumed, active, emit, promotionScope, promotionSelection, stopPromotion, verifyRoster,
+    recordedVersion, active, emit, promotionSelection, stopPromotion, verifyRoster,
   } = run;
-  const publish = async (prefix: string, versionId: number, ref: TorrentRef) => {
+  const publish = async ({prefix,versionId,ref}: {prefix:string;versionId:number;ref:TorrentRef}) => {
     const completeAt = savedCompletionTime(repo.torrent(ref.clientId, ref.nativeId)?.observation_json);
     const version = repo.version(versionId)!;
     const facts = version.facts as { selectedOfferKey?: string; source?: { offerKey?: string } } | undefined;
@@ -128,9 +128,9 @@ export function publication(run: TvRun, readRanking: ReturnType<typeof search>["
     ctx.onAcquisitionChange?.();
     return "done" as const;
   };
-  async function resume(): Promise<"done" | undefined> {
-    const id = repo.attemptVersionId(acquisition.id);
-    const recorded = id ? repo.version(id) : null;
+  async function stagedVersion() {
+    if (!recordedVersion) return;
+    const recorded = repo.version(recordedVersion);
     const facts = recorded?.facts as { source?: unknown; attemptKey?: string } | undefined;
     if (recorded && facts?.attemptKey && /^tv:(?:attempt|reuse):\d+$/.test(facts.attemptKey) && tvSourceSchema.safeParse(facts.source).success) {
       const source = tvSourceSchema.parse(facts.source);
@@ -140,16 +140,9 @@ export function publication(run: TvRun, readRanking: ReturnType<typeof search>["
         await tvSourceFiles(source, services.client, settings.tv.managedRoot);
       }
       await durableStep(ctx, `${facts.attemptKey}:version`, () => recorded.id);
-      return publish(facts.attemptKey, recorded.id, source.ref);
+      return {prefix:facts.attemptKey, versionId:recorded.id, ref:source.ref};
     }
-    if (recorded) throw new Error("Cannot prove the recorded TV version's source attempt");
-    if (promotion) {
-      const selection = promotionSelection();
-      // Resumed operations already passed admission for the pinned roster.
-      // Publication independently checks the live catalog and local selection.
-      if (!selection || (!resumed && !await durableStep(ctx, "tv:promotion-roster", () => verifyRoster(selection))) || !promotionScope())
-        return stopPromotion("Complete authoritative TV season scope could not be verified; existing episodes retained");
-    }
+    throw new Error("Cannot prove the recorded TV version's source attempt");
   }
-  return { publish, resume };
+  return { publish, stagedVersion };
 }

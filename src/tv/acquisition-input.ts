@@ -257,6 +257,16 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   await durableStep(ctx, "tv:storage", () => { active(); return prepareVideoStorage(ctx.repo, roots.contentRoot); });
   await assertVideoStorage(ctx.repo, roots.contentRoot);
   const history = ctx.repo.candidateHistory(job.id,"tv:"+acquisition.id);
+  const recordedVersion = repo.attemptVersionId(acquisition.id);
+  if (promotion && !recordedVersion) {
+    const selection = promotionSelection();
+    // A resumed transfer passed admission. Publication still checks the
+    // live roster and selection before changing what is available.
+    if (!selection || (!resumed && !await durableStep(ctx, "tv:promotion-roster", () => verifyRoster(selection))) || !promotionScope()) {
+      stopPromotion("Complete authoritative TV season scope could not be verified; existing episodes retained");
+      return null;
+    }
+  }
   history.exclude(snapshot.priorKeys,snapshot.priorHashes);
   for (const row of [...intake.unsupported ?? [],...intake.stalledPacks ?? []])
     history.exclude([row.key],[row.hash]);
@@ -264,7 +274,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
     ctx, job, services, inspections, acquisition, repo, target, entry, requestId, intake,
     promotion, settings, roots, expected, resumeInspection, pending, adding, resumed, active,
     emit, promotionAllowed, promotionScope, promotionSelection, stopPromotion, verifyRoster,
-    sharedSearch, snapshot, episodes, packProbes, policy, history, missing, recover,
+    sharedSearch, snapshot, episodes, packProbes, policy, history, missing, recover, recordedVersion,
   };
 }
 

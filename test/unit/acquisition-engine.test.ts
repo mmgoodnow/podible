@@ -217,10 +217,19 @@ test("restart checks publication before restoring a transfer or discovering alte
     async select(): Promise<never> { throw new Error("rediscovered releases"); },
     checkpoints:{...eligible,transfer:{...receipt(0),read(id:number) {events.push("restore");return {id};}}},
   };
-  await acquire({ ...adapter, async resumePublication() { events.push("resume"); return "done" as const; } });
+  const version = {
+    async stagedVersion() { events.push("resume"); return {id:4}; },
+    async reusableVersion() { events.push("reuse"); return {id:2}; },
+  };
+  await acquire({...adapter,...version});
+  expect(events.splice(0)).toEqual(["resume","publish4"]);
+  await acquire({...adapter,reusableVersion:version.reusableVersion});
+  expect(events.splice(0)).toEqual(["restore","download1","inspect1","claim1","publish1"]);
+  await acquire({...adapter,checkpoints:eligible,reusableVersion:version.reusableVersion});
+  expect(events.splice(0)).toEqual(["reuse","publish2"]);
+  await expect(acquire({...adapter,...version,checkpoints:{...eligible,registration:receipt(1)}}))
+    .rejects.toThrow("pending registration");
   expect(events).toEqual(["resume"]);
-  await acquire(adapter);
-  expect(events).toEqual(["resume","restore","download1","inspect1","claim1","publish1"]);
 });
 
 test("only a confirmed rejection can advance past the recovered attempt", async () => {

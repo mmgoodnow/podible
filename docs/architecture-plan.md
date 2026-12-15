@@ -17,7 +17,7 @@ for one layer, not for integration with the server.
 
 ### Progress against acceptance (local, 2026-12-15)
 
-**About 69% overall.** These are weighted engineering estimates of how
+**About 70% overall.** These are weighted engineering estimates of how
 much of the design is in place, not test pass rates or a prediction of
 time remaining. The largest weight is for deleting duplicate decisions.
 No score substitutes for authorization or a successful restore.
@@ -25,7 +25,7 @@ No score substitutes for authorization or a successful restore.
 | Acceptance area | Weight | Estimate | What still needs to be true |
 |---|---:|---:|---|
 | One model | 20% | 75% | Fresh and converted databases have none of the 24 old relations. After a separately approved conversion, remove old writers, readers and layout switches from the application. |
-| One engine | 30% | 60% | Activation and recovery from interrupted transfers are shared. Move the remaining multipart handoffs, publication, withdrawal and retirement decisions out of family workers. Keep only format and service rules there. |
+| One engine | 30% | 65% | Interrupted transfers, batch completion, and prioritizing staged versions over new downloads are shared. Unify multipart handoffs, publisher retries, withdrawal and retirement. Keep only format and service rules in the families. |
 | Ownership and safety | 15% | 80% | Require the same explicit file origins and holds everywhere, including repairs and reuse. An operation receipt must not substitute for ownership. |
 | Durable operations | 10% | 90% | Leases, waits, stalls and restart are shared. Prove the remaining publisher and cleanup effects end to end under interruption. |
 | Fourth family | 15% | 70% | The album uses the real RPC, dispatcher and verification gate. Eliminate the separate recovery and retirement paths before treating this as the recipe for a fourth family. |
@@ -40,7 +40,7 @@ replays the same situation across families. Delete the old decision paths.
 | Situation | What to consolidate | What should stay different |
 |---|---|---|
 | A choice needs multiple transfers | The [engine](../packages/engine/acquisition.ts) resumes a transfer, but [books](../src/worker/acquire.ts) still decide how to reserve a group, reconcile each submitted part, and hand off to child jobs without two siblings both starting a replacement. Make this capability available to any family. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
-| The publisher stopped responding | The [engine](../packages/engine/activation.ts) now closes verified batches and allocates missing work together. Still unify how [movie](../src/movies/acquisition-publication.ts), [TV](../src/tv/acquisition-publication.ts) and [book](../src/worker/imports.ts) recover a staged version before searching again. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. |
+| The publisher stopped responding | The [engine](../packages/engine/acquisition.ts) asks for staged evidence before discovery, and [activation](../packages/engine/activation.ts) closes verified batches and allocates missing work together. Still unify the retry decision for a [local book import](../src/worker/imports.ts), a [pending Plex scan](../src/worker/media-completion.ts) and an [independent publisher](../src/worker/item-publication.ts). | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. |
 | The last requester leaves, or returns | Replace [video cancellation and reconciliation](../src/media/request-lifecycle.ts) and [item job scheduling](../src/db/lifecycle/item-jobs.ts) with one calculation of which jobs, transfers and publications remain wanted. A withdrawal is not a deletion request. | A request can cover one format, a whole season or an exact performance. |
 | Cleanup is interrupted | Replace the independent [movie](../src/media/retention-execution.ts) and [TV](../src/media/tv-retention-execution.ts) staging and restore sequences and [item-only retirement loop](../src/worker/item-operation.ts). Separate removing a client registration from deleting files. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. |
 
@@ -1091,6 +1091,31 @@ database can gain another member during verification. That member can join
 the successor but never the already verified selection. Local checks:
 2,793 tests, typecheck, web build, generated database types, runtime
 scripts and the seven previous-worker restore rehearsals passed.
+
+**Staged or reusable versions (local):** Families return version evidence,
+not a separate routine that can publish or complete the job. Movie and TV
+acquisitions run the same publisher on fresh and recovered versions.
+Reusing an existing version cannot displace a pending transfer. With
+[two movie policies](../test/integration/movie-maintenance.test.ts), staging
+720p under one policy and upgrading the other to 1080p used to leave the
+first publisher unable to proceed. The restarted worker verifies the
+original paths or refuses to act if the saved publisher or version changed.
+Independent review reproduced another case where a cached search snapshot
+predated the committed import. The [replay test](../test/integration/movie-acquisition.test.ts)
+interrupts one movie twice (after adding and after staging). The search
+snapshot no longer supplies registration, transfer or publication authority.
+This does not yet move multipart book coordination or the separate verify
+operation for independently submitted items into that entry point.
+Local acceptance: 2,794 tests, typecheck, web build, generated database
+types, runtime entrypoints and seven previous-worker restore checks passed.
+
+**Next publication gate:** A Plex scan can hold one of the
+[eight running slots](../src/worker/operation-runtime.ts) while waiting
+for indexing. Pending external verification should yield like a pending
+transfer, without losing notifications or resetting the deadline and scan
+budget. Prove that a wake during a negative read survives restart, another
+job can use the slot, and a withdrawal cannot select the old projection.
+Do not turn a rejected local file proof into an indexing wait.
 
 ### Migration and rollback
 

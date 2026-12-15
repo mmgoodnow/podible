@@ -52,6 +52,10 @@ async function recover(scope: Scope, rejection: RejectedRelease): Promise<"done"
 type Import<S, I, V> = {
   inspect(source: S): Outcome<I>;
 } & ({
+  // Both paths return evidence for the same publisher used after import.
+  // Only the staged version can take precedence over an in-flight transfer.
+  stagedVersion?(): Promise<V | undefined>;
+  reusableVersion?(): Promise<V | undefined>;
   claim(inspection: I): Outcome<V>;
   publish(version: V): Promise<"done">;
 } | {
@@ -99,7 +103,6 @@ export type MediaAdapter<A, R, D, S, I, V> = Scope & {
   // A multipart request can submit several independent, durable child jobs.
   { enqueueDownloads(release: R): Selection<"queued" | RejectedRelease> } |
   (Registration<R, D, S, I, V> & {
-    resumePublication?(): Promise<"done" | undefined>;
     checkpoints?: Checkpoints<A,R,D,S>;
   })
 );
@@ -169,13 +172,25 @@ export async function continueTransfer<D, S, I, V>(
 
 export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S, I, V>): Promise<"done"> {
   checkScope(adapter);
-  if ("attach" in adapter && await adapter.resumePublication?.() === "done") return "done";
   const substitution = adapter.recovery?.substitution ?? "allowed";
   const checkpoints = "attach" in adapter ? adapter.checkpoints : undefined;
   const {registration,transfer,inspection} = checkpoints ?? {};
   if ([registration,transfer,inspection].filter(Boolean).length > 1)
     throw new Error("Conflicting acquisition checkpoints");
   const saved = registration ?? transfer ?? inspection;
+  if ("publish" in adapter) {
+    const staged = await adapter.stagedVersion?.();
+    adapter.assertActive();
+    if (staged !== undefined) {
+      if (registration) throw new Error("Publication conflicts with a pending registration");
+      return adapter.publish(staged);
+    }
+    if (!saved && adapter.reusableVersion) {
+      const reusable = await adapter.reusableVersion();
+      adapter.assertActive();
+      if (reusable !== undefined) return adapter.publish(reusable);
+    }
+  }
   const location = saved?.position;
   const pinned = typeof location === "number" ? location : undefined;
   const attempts = searchWindow(adapter.discovery,substitution,pinned);

@@ -42,9 +42,11 @@ const intake = z.object({
   manualOffer: releaseOfferSchema.optional(),
   feedOffers: z.array(releaseOfferSchema).optional(),
   publication: publicationIntent.optional(),
+  reusedVersionId: id.optional(),
   transfer: transferIntent.optional(),
   adding: addIntent.optional(),
-}).refine(row => [row.adding, row.transfer, row.publication].filter(Boolean).length <= 1)
+}).refine(row => [row.adding, row.transfer, row.publication, row.reusedVersionId].filter(Boolean).length <= 1)
+  .refine(row => !row.reusedVersionId || !(row.manualOffer || row.feedOffers))
   .refine(row => !(row.manualOffer && row.feedOffers));
 const outcome = z.object({
   transfer: z.object({ downloadId: id }).optional(),

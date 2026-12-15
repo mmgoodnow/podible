@@ -743,7 +743,7 @@ test("Plex infrastructure failure retains the current version and does not reacq
   }
 });
 
-test("movie SQLite replay after snatch does not exclude its own selected release or add twice", async () => {
+test("movie replay uses the live transfer and publication over the initial search snapshot", async () => {
   const s = await setup();
   let runtime:
     | Awaited<ReturnType<typeof testWorker>>
@@ -781,6 +781,14 @@ test("movie SQLite replay after snatch does not exclude its own selected release
         s.fixture.services,
       ),
     ).rejects.toThrow("process died");
+    const { library } = s.fixture.services;
+    const verify = library.verify;
+    library.verify = async () => { throw new Error("Interrupted after staging"); };
+    await expect(acquireMovie(context,s.repo.getJob(acquisition.job_id!)!,s.fixture.services))
+      .rejects.toThrow("Interrupted after staging");
+    const staged = s.repo.movies.publications()[0]!;
+    expect(staged.version_id).toBe(s.repo.movies.importedVersion(acquisition.id)!);
+    library.verify = verify;
     await acquireMovie(
       context,
       s.repo.getJob(acquisition.job_id!)!,
@@ -789,7 +797,7 @@ test("movie SQLite replay after snatch does not exclude its own selected release
     expect(s.fixture.stats.snatches).toBe(1);
     expect(
       s.repo.movies.target(s.request.targetId)!.active_version_id,
-    ).not.toBeNull();
+    ).toBe(staged.version_id);
     const next = s.enqueue("upgrade");
     runtime = await testWorker(s.context);
     await runtime.reconcile();

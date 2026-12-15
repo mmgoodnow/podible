@@ -81,17 +81,16 @@ export async function prepareMovie(
       throw new Error("Movie target is intentionally evicted; only an explicit re-request restores demand");
   };
   active();
-  const { adding: savedAdd, transfer: savedTransfer, ...manual } = readMovieIntake(acquisition.decision_json) ?? {};
+  // Search inputs may be cached. A later committed effect always supersedes
+  // the corresponding state in that initial snapshot.
+  const { manualOffer, feedOffers, ...pinned } = readMovieIntake(acquisition.decision_json) ?? {};
+  const manual = { manualOffer, feedOffers };
   const initial = await durableStep(ctx, "movie:target-snapshot", () => {
     const repairs = ctx.repo.contentLoss.retryDownloads({ namespace: "movie-target", id: String(target.id) });
     const retry = new Set(repairs.map(d => d.offer_key));
     const prior = repo.downloads(target.id).filter(download => !retry.has(download.offer_key));
     return {
     policy: JSON.parse(target.policy_json),
-    // Pin the branch: old runs still visit their original journal checkpoints.
-    resume: manual.publication ?? null,
-    transfer: savedTransfer ?? null,
-    adding: savedAdd ?? null,
     current: target.active_version_id
       ? repo.version(target.active_version_id)!.facts
       : null,
@@ -134,7 +133,7 @@ export async function prepareMovie(
     manual.manualOffer ? [] : initial.priorHashes);
   return {
     ctx, job, services, repo, acquisition, target, movie, settings, roots, configuration,
-    active, manual, initial, policy, current, replacingNukedCurrent, improvesOrRepairs, emit,
+    active, manual, pinned, initial, policy, current, replacingNukedCurrent, improvesOrRepairs, emit,
     history,
   };
 }

@@ -92,6 +92,84 @@ test.each([false,true])("a reused movie belongs to its publisher, not the origin
   } finally { await fs.rm(root,{recursive:true,force:true}); }
 });
 
+test("staged movie reuse resumes the original publisher and version after a sibling policy upgrades", async () => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "movie-reuse-")));
+  const filename = path.join(root, "app.sqlite");
+  async function interruptAndUpgrade() {
+    using db = new Database(filename);
+    runMigrations(db);
+    finalizeJobJournalMigration(db);
+    const repo = new BooksRepo(db);
+    const settings = repo.ensureSettings();
+    settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view" };
+    repo.updateSettings(settings);
+    convertApplication(db);
+    const user = repo.identity.upsertUser({ provider: "local", providerUserId: "reuse", username: "test" });
+    const policy = settings.movies.qualityPolicy;
+    const first = repo.movies.request(user.id, fixtureMovie, policy);
+    const fixture = createFixtureMovieServices(root);
+    const ctx = { repo, getSettings: () => repo.getSettings(), movieServices: fixture.services };
+    fixture.addOffer("original", 1280);
+    const initial = queueMovieAcquisition(repo, first.targetId, "initial").acquisition;
+    await acquireMovie(ctx, repo.getJob(initial.job_id!)!, fixture.services);
+    const original = repo.movies.target(first.targetId)!.active_version_id!;
+    expect(repo.movies.version(original)?.facts.height).toBe(720);
+
+    const { targetId } = repo.movies.request(user.id, fixtureMovie, {
+      ...policy, minimumPreferenceGain: policy.minimumPreferenceGain + 1,
+    });
+    const publisher = queueMovieAcquisition(repo, targetId, "initial").acquisition;
+    expect(repo.movies.publishedVersionsForMovie(first.movieId).map(v => v.id)).toEqual([original]);
+    let stagedPaths: string[] = [];
+    await expect(acquireMovie(ctx, repo.getJob(publisher.job_id!)!, {
+      ...fixture.services,
+      library: { ...fixture.services.library, verify: async (_movie, paths) => {
+        stagedPaths = paths;
+        throw new Error("Plex interrupted");
+      } },
+    })).rejects.toThrow("Plex interrupted");
+    expect(repo.movies.publicationAcquisitionId(targetId)).toBe(publisher.id);
+    expect(repo.movies.publications()).toMatchObject([{ target_id: targetId, version_id: original }]);
+
+    const offer = fixture.addOffer("upgrade", 1920);
+    const upgrade = queueMovieAcquisition(repo, first.targetId, "upgrade", offer).acquisition;
+    await acquireMovie(ctx, repo.getJob(upgrade.job_id!)!, fixture.services);
+    const better = repo.movies.target(first.targetId)!.active_version_id!;
+    expect(repo.movies.version(better)?.facts.height).toBe(1080);
+    return { first, targetId, publisher, original, better, stagedPaths };
+  }
+  try {
+    const { first, targetId, publisher, original, better, stagedPaths } = await interruptAndUpgrade();
+    using db = new Database(filename);
+    const repo = new BooksRepo(db);
+    expect(repo.movies.target(targetId)?.active_version_id).toBeNull();
+    expect(repo.movies.publicationAcquisitionId(targetId)).toBe(publisher.id);
+    expect(repo.movies.publications()).toMatchObject([{ target_id: targetId, version_id: original }]);
+    const fresh = createFixtureMovieServices(root);
+    const ctx = { repo, getSettings: () => repo.getSettings(), movieServices: fresh.services };
+    const verified: string[][] = [];
+    fresh.services.library.verify = async (_movie, paths) => {
+      expect(repo.movies.publicationAcquisitionId(targetId)).toBe(publisher.id);
+      verified.push(paths);
+      return true;
+    };
+    const decision = JSON.parse(repo.movies.acquisition(publisher.id)!.decision_json!);
+    repo.movies.decision(publisher.id, {...decision,reusedVersionId:better});
+    await expect(acquireMovie(ctx,repo.getJob(publisher.job_id!)!,fresh.services)).rejects.toThrow("saved import");
+    expect(verified).toEqual([]);
+    expect(repo.movies.publications()).toMatchObject([{target_id:targetId,version_id:original}]);
+    expect(repo.movies.target(targetId)?.active_version_id).toBeNull();
+    repo.movies.decision(publisher.id,decision);
+    await acquireMovie(ctx, repo.getJob(publisher.job_id!)!, fresh.services);
+    expect(verified).toEqual([stagedPaths]);
+    expect(repo.movies.target(targetId)?.active_version_id).toBe(original);
+    expect(repo.movies.target(first.targetId)?.active_version_id).toBe(better);
+    expect(repo.movies.acquisition(publisher.id)?.finished_at).toBeTruthy();
+    expect(repo.movies.publications()).toEqual([]);
+    expect(fresh.stats).toMatchObject({ searches: 0, snatches: 0, probes: 0 });
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
 test("a damaged sibling policy holds the original torrent without stopping other recovery", async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"movie-policy-")));
   try {

@@ -20,17 +20,17 @@ export async function acquireMovie(
 ): Promise<"done"> {
   const run = await prepareMovie(ctx, job, services);
   if (!run) return "done";
-  const { repo, acquisition, target, movie, configuration, active, initial, current, emit, history } = run;
-  const { publishImport, resume } = publication(run);
+  const { repo, acquisition, target, movie, configuration, active, pinned, current, emit, history } = run;
+  const { publish, stagedVersion, reusableVersion } = publication(run);
   const { select } = search(run);
   const { layout, attach, download } = transfer(run);
   const { inspect, claim } = importStages(run);
 
   const stages = {
     items: [{ media: "movie" as const, id: movie.id }], assertActive: active, download, inspect, claim,
-    publish: ({ attempt, ref, versionId, offer }: Evidence<typeof claim>) => publishImport(versionId, attempt, offer.key, ref),
+    publish, stagedVersion, reusableVersion,
   };
-  const { adding, transfer:pending } = initial;
+  const { adding, transfer:pending } = pinned;
   const checkpoints: Checkpoints<number,Parameters<typeof attach>[0],Parameters<typeof download>[0],Evidence<typeof download>> = {
     history, isBlocked: source => ctx.repo.releaseHealth.isOfferBlocked(source),
     registration: adding && {
@@ -74,7 +74,7 @@ export async function acquireMovie(
       },
     },
     discovery:{attempt:position => position},
-    select, attach, resumePublication: resume, checkpoints,
+    select, attach, checkpoints,
     async exhausted() {
       emit(
         "blocked",

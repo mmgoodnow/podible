@@ -21,7 +21,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
   if (run.snapshot.consumedSources) run.emit("sources-consumed", "retained", `Skipped ${run.snapshot.consumedSources} verified source(s): no unused playable members for missing requested episodes`);
   const { acquisition, repo, settings, resumeInspection, pending, adding, active, episodes, history } = run;
   const choices = search(run);
-  const { publish, resume } = publication(run, choices.readRanking);
+  const { publish, stagedVersion } = publication(run, choices.readRanking);
   const { discovery, select, exhausted } = choices;
   const { layout, attach, download } = transfer(run, choices);
   const { inspect, claim, checkBinding } = importStages(run);
@@ -30,8 +30,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const stages = {
     items: episodes.map(episode => ({ media: "tv" as const, id: episode.id })), assertActive: active,
     download, inspect: (input: Source) => inspect(input, input.inspection),
-    claim, publish: (version: Awaited<ReturnType<typeof claim>>) =>
-      publish(version.prefix, version.versionId, version.ref),
+    claim, publish, stagedVersion,
   };
   const checkpoints: Checkpoints<Attempt,Parameters<typeof attach>[0],Parameters<typeof download>[0],Source> = {
     history, isBlocked: source => ctx.repo.releaseHealth.isOfferBlocked(source),
@@ -80,7 +79,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       },
     },
   };
-  return acquire({ ...stages, discovery, select, attach, exhausted, resumePublication:resume, checkpoints,
+  return acquire({ ...stages, discovery, select, attach, exhausted, checkpoints,
     recovery: {
       transaction: decide => ctx.repo.transaction(decide),
       substitution: "allowed",
