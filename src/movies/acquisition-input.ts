@@ -120,8 +120,10 @@ export async function prepareMovie(
     ctx.onAcquisitionChange?.();
   };
   const priorKeys = new Set(initial.priorKeys);
-  const excluded = new Set<string>();
-  const retry: { capacityProblem?: string; feedDownloadFailed: boolean } = { feedDownloadFailed: false };
+  const excluded = ctx.repo.rejectedOffers(job.id,"movie:"+acquisition.id);
+  const retry: { capacityProblem?: string; feedDownloadFailed: boolean } = {
+    feedDownloadFailed: Boolean(manual?.feedOffers && excluded.entries.some(r => r.reason === "stalled" || r.reason === "invalid-files")),
+  };
   return {
     ctx, job, services, repo, acquisition, target, movie, settings, roots, configuration,
     active, manual, initial, policy, current, replacingNukedCurrent, improvesOrRepairs, emit,

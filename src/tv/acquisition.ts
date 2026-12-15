@@ -19,7 +19,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const run = await prepareTv(ctx, job, services, inspections);
   if (!run) return "done";
   if (run.snapshot.consumedSources) run.emit("sources-consumed", "retained", `Skipped ${run.snapshot.consumedSources} verified source(s): no unused playable members for missing requested episodes`);
-  const { acquisition, repo, settings, resumeInspection, pending, adding, active, episodes } = run;
+  const { acquisition, repo, settings, resumeInspection, pending, adding, active, episodes, history } = run;
   const { publish, resume } = publication(run);
   const choices = search(run);
   const { attempts, select, exhausted } = choices;
@@ -28,7 +28,8 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
 
   const stages = {
     items: episodes.map(episode => ({ media: "tv" as const, id: episode.id })), assertActive: active,
-    download, inspect: (input: Evidence<typeof download>) => inspect(input,resumeInspection),
+    download, inspect: (input: Evidence<typeof download>) =>
+      inspect(input,input.prefix === resumeInspection?.prefix ? resumeInspection : undefined),
     claim, publish: (version: Awaited<ReturnType<typeof claim>>) =>
       publish(version.prefix, version.versionId, version.ref),
   };
@@ -44,12 +45,20 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     if (resumeInspection) {
       checkBinding(resumeInspection);
       const { source, attempt, prefix, skipFileIndexes, reusable } = resumeInspection;
+      if (prefix !== `tv:${reusable ? "reuse" : "attempt"}:${attempt}`) throw new Error("Invalid TV inspection position");
+      const resumeAfter = reusable
+        ? attempts.find(p => p.prefix === prefix && p.source?.ref.nativeId === source.ref.nativeId &&
+            p.source.ref.clientId === source.ref.clientId) ?? null
+        : resumePlan(attempt);
+      if (resumeAfter === undefined) throw new Error("Unknown TV inspection position");
+      const rejected = history.find(source.offerKey,source.ref.nativeId);
+      if (rejected) return { stage:"rejected",resumeAfter,rejection:rejected };
       if (!completeTvSource(source, await services.client.inspect(source.ref)))
         throw new Error("TV source no longer belongs to this acquisition");
       active();
       const prepared = await tvSourceFiles(source, services.client, settings.tv.managedRoot);
       const releaseEvidence = { key: source.offerKey, title: source.title, provider: source.provider };
-      return { stage:"inspect", resumeAfter:null, source:{ attempt, prefix, skipFileIndexes, reusable, prepared, releaseEvidence } };
+      return { stage:"inspect", resumeAfter, source:{ attempt, prefix, skipFileIndexes, reusable, prepared, releaseEvidence } };
     }
     if (adding) {
       const plan = resumePlan(adding.attempt);
@@ -66,13 +75,17 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       linked: () => repo.acquisitionDownloads(acquisition.id), downloadId: pending.downloadId,
       location: source.location, infoHash: source.ref.nativeId, shared: pending.shared,
     });
+    const rejected = history.find(source.offerKey,source.ref.nativeId);
+    if (rejected) return { stage:"rejected",resumeAfter:plan,rejection:rejected };
     const offer = { key: source.offerKey, title: source.title, provider: source.provider };
     return { stage:"observe",resumeAfter:plan,attachment:{kind:"new",plan,...attachment,offer,reason,metadata:source.manifest} };
   }
   return acquire({ ...stages, attempts, select, attach, exhausted, resumePublication:resume, restore,
     recovery: {
       substitution: "allowed",
-      record({ key, hash, reason, detail }) {
+      record(rejection,action) {
+        history.record(rejection,action);
+        const { key, hash, reason, detail } = rejection;
         run.reject(key, hash);
         if (reason === "capacity") run.retry.capacityProblem = detail;
         if (reason === "stalled" && hash) run.stalledPacks.push({ key, hash });

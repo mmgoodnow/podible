@@ -56,6 +56,17 @@ test("TV selector researches an empty initial search without leaking server-owne
   expect(JSON.stringify(fake.calls)).toContain("anidb");
 });
 
+test("TV research cannot reintroduce a rejected torrent through a different indexer", async () => {
+  const fake = provider([[{ type:"function_call",name:"searchReleases",callId:"search",
+    arguments:JSON.stringify({query:"A Sequel"}),status:"completed" }],{index:0,reason:"Another source"}]);
+  const alias = {...offer,key:"another-key",title:"Already rejected",infoHash:"A".repeat(40)};
+  const result = await createTvDecider(defaultSettings(),fake.model,async () => ({
+    offers:[alias,offer],warnings:[],
+  })).select({entry,episodes:[episode],policy:defaultVideoQualityPolicy,offers:[],excludedHashes:["a".repeat(40)]});
+  expect(result.offer?.key).toBe(offer.key);
+  expect(JSON.stringify(fake.calls)).not.toContain(alias.title);
+});
+
 test("TV inspection failures never send credential-bearing errors to the model", async () => {
   const fake = provider([[{ type: "function_call", name: "inspectRelease", callId: "inspect",
     arguments: '{"index":0,"offset":0,"limit":5}', status: "completed" }],

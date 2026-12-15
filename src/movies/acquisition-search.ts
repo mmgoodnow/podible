@@ -2,6 +2,7 @@ import { acceptCandidate } from "@podible/engine/rules";
 import { durableStep } from "../worker/context";
 import { evaluateVideoQuality } from "@podible/video/quality";
 import type { ReleaseSearch } from "../media/offers";
+import { RejectedRelease } from "@podible/engine/acquisition";
 import { providerStep, waitForIndexers } from "../worker/provider-step";
 import { refreshFeedOffer } from "../media/feed-offers";
 import { rememberSelectedCopies } from "../media/selected-copies";
@@ -18,7 +19,7 @@ export function search(run: MovieRun) {
     const useFeed = Boolean(
       manual?.feedOffers &&
         (!retry.feedDownloadFailed ||
-          manual.feedOffers.some((offer) => !excluded.has(offer.key))),
+          manual.feedOffers.some((offer) => !excluded.find(offer.key,offer.infoHash))),
     );
     emit(
       `${attempt}:search`,
@@ -48,7 +49,7 @@ export function search(run: MovieRun) {
           .map((offer) => refreshFeedOffer(ctx.repo, "movie", offer))
           .filter(
             (offer) =>
-              !excluded.has(offer.key) &&
+              !excluded.find(offer.key,offer.infoHash) &&
               !ctx.repo.releaseHealth.isOfferBlocked(offer) &&
               (!priorKeys.has(offer.key) ||
                 manual?.manualOffer?.key === offer.key),
@@ -61,6 +62,7 @@ export function search(run: MovieRun) {
         if (
           attempt === 0 &&
           manual?.manualOffer &&
+          !excluded.find(manual.manualOffer.key,manual.manualOffer.infoHash) &&
           !ctx.repo.releaseHealth.isOfferBlocked(manual.manualOffer) &&
           !candidates.some((offer) => offer.key === manual.manualOffer!.key)
         )
@@ -138,9 +140,8 @@ export function search(run: MovieRun) {
       }
     })();
     if (selection.offerKey && ctx.repo.releaseHealth.isOfferBlocked({ key: selection.offerKey, infoHash: selectedInfoHash })) {
-      excluded.add(selection.offerKey);
       emit(`${attempt}:nuked-selection`, "replacing", "Confirmed defective release excluded; looking for another source");
-      return "retry" as const;
+      return new RejectedRelease("blocked",selection.offerKey,selectedInfoHash ?? undefined);
     }
     if (!offer) {
       emit(
@@ -158,14 +159,13 @@ export function search(run: MovieRun) {
       eligibility: provisional.eligibility,
       improvesOrRepairs: () => improvesOrRepairs(selection.facts),
     })) {
-      excluded.add(offer.key);
       emit(
         `${attempt}:reject`,
         "retained",
         provisional.reasons.join("; ") ||
           "Release does not improve the current version",
       );
-      return "retry" as const;
+      return new RejectedRelease("not-improved",offer.key,selectedInfoHash ?? undefined);
     }
     return { attempt, prefix, offer, selection };
   };

@@ -1,5 +1,6 @@
 import { bookFormats } from "../media/formats";
-import { acquire, type Evidence } from "@podible/engine/acquisition";
+import { createHash } from "node:crypto";
+import { acquire, RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import type { BookProgress } from "./book-operation";
 import { bookDemand } from "./book-demand";
 import { acceptCandidate } from "@podible/engine/rules";
@@ -40,6 +41,15 @@ export type AcquirePayload = {
 };
 
 const feedCandidateSchema = z.array(z.number().int().positive()).min(1).max(1000);
+
+// Quality applies to the whole edition. A part of a losing group can still
+// contribute to a different edition, even in this same search.
+function editionIdentity(parts: TorznabResult[]) {
+  const offers = parts.map(releaseOfferFromResult);
+  if (offers.length === 1) return {key:offers[0]!.key,hash:offers[0]!.infoHash ?? undefined};
+  const keys = offers.map(o => o.infoHash?.toLowerCase() ?? o.key);
+  return {key:"group:"+createHash("sha256").update(JSON.stringify(keys)).digest("hex")};
+}
 
 function currentFeedCandidates(ctx: WorkerContext, ids: number[], media: MediaType) {
   const entries = ctx.repo.releaseInbox.entries(ids);
@@ -106,6 +116,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
       if (!repair && baseline && !bookAutomaticUpgradeAllowed(ctx.repo, book.id, media)) return result;
 
       const query = `${book.title} ${book.author}`.trim();
+      const rejected = ctx.repo.rejectedOffers(job.id,"discovery:"+job.id,media+":"+book.id);
       const blocked = (candidate: TorznabResult) => ctx.repo.releaseHealth.isOfferBlocked(releaseOfferFromResult(candidate));
       const select = (results: TorznabResult[], completeFreshBatch = false) => {
         results = results.filter(candidate => !blocked(candidate));
@@ -179,7 +190,10 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
             ? feedSelection.partIds[selectionIndex].map((id) =>
                 currentFeedCandidates(ctx, [id], media)[0].result)
             : selection.parts;
-          if (parts.some(blocked)) throw new Error("Book selection contains a confirmed defective release");
+          const {key,hash} = editionIdentity(parts);
+          const previous = rejected.find(key,hash);
+          if (previous) return previous;
+          if (parts.some(blocked)) return new RejectedRelease("blocked",key,hash);
           workerLog(
             ctx,
             `[acquire] job=${job.id} book=${book.id} media=${media} selection=${selectionIndex} mode=${decision.mode} confidence=${decision.confidence.toFixed(
@@ -193,7 +207,8 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
               .flatMap(asset => asset.source_release_id === null ? [] : [ctx.repo.bookReleases.get(asset.source_release_id)])
               .filter(release => release !== null);
             if (parts.some(part => currentReleases.some(release =>
-              (part.infoHash && part.infoHash.toLowerCase() === release.info_hash.toLowerCase()) || part.url === release.url))) return "retry" as const;
+              (part.infoHash && part.infoHash.toLowerCase() === release.info_hash.toLowerCase()) || part.url === release.url)))
+              return new RejectedRelease("not-improved",key,hash);
             const assessment = await durableStep(ctx, `${media}:selection:${selectionIndex}:quality`, () => assessBookUpgrade(settings, {
               title: book.title, author: book.author, description: book.description?.slice(0, 8000) ?? null,
               media, editionPreference: settings.agents.editionPreference, phase: "release", current: baseline.facts,
@@ -203,7 +218,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
             }, ctx.modelProvider));
             if (!assessment || !acceptCandidate("release", { eligibility: "eligible", improvesOrRepairs: () => assessBookQuality(assessment).upgrade })) {
               result.noResultReason = assessment?.reason ?? "No book quality reviewer configured";
-              return "retry" as const;
+              return assessment ? new RejectedRelease("not-improved",key,hash) : "retry" as const;
             }
             bookUpgrade = { baseline, preflight: assessment };
           }
@@ -259,15 +274,18 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
               `[acquire] job=${job.id} book=${book.id} media=${media} selection=${selectionIndex} part=${partIndex} manifestation=${group.manifestationId ?? "auto"} snatch_release=${snatch.release.id} download_job=${snatch.jobId} idempotent=${snatch.idempotent}`
             );
           }
-          progress?.save(media, "queued");
           result.snatchSucceeded = true;
           return "queued" as const;
         };
         await acquire({
           items: [{ media, id: book.id }], assertActive: ctx.assertOperationActive ?? (() => ctx.execution?.assertActive()),
           attempts: decision.selections.map((_, index) => index),
+          recovery: { substitution:audioEdition ? "fixed" : "allowed", record:(r,action) => rejected.record(r,action) },
           select: selectGroup, enqueueDownloads, exhausted: async () => "done" as const,
         });
+        // Only release the format reservation after the last group. Each
+        // successful handoff is already idempotent by job, format and index.
+        if (result.snatchSucceeded) progress?.save(media,"queued");
       } catch (error) {
         if (isExecutionInterruption(error)) throw error;
         const message = (error as Error).message;

@@ -6,6 +6,7 @@ import { linkJob } from "./lifecycle/job-links";
 import { assertDiscovery, bookReservations, linkDiscovery, retryReservation } from "./lifecycle/discovery";
 import { bookJobs, type BookFormat } from "../media/formats";
 import { usesLifecycle } from "./lifecycle/installation";
+import { rejectedOffers } from "./lifecycle/decisions";
 import { OperationStore } from "./operations";
 import type { JobWait } from "./job-status";
 import { jobPolicy } from "../job-types";
@@ -47,6 +48,10 @@ export class JobStore {
 
   transaction<T>(fn: SyncTransactionCallback<T>): T {
     return immediateTransaction(this.db, this.beforeWrite, fn);
+  }
+
+  rejectedOffers(jobId: number, acquisitionId: string, itemId?: string) {
+    return rejectedOffers(this.db,this.beforeWrite,jobId,acquisitionId,itemId);
   }
 
   // Deleting a book cascades through releases and execution links, but not

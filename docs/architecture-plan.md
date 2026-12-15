@@ -329,6 +329,27 @@ must qualify. A bad part does not disqualify an unrelated file for seeding.
 database layouts, including multipart repairs, requested performances,
 manual additions and a report arriving during upgrade review.
 
+**Acquisition decisions (local):** the [attempt store](../packages/lifecycle/attempts.ts)
+writes a choice to each reserved item's history. Movie, TV and book discovery
+now use the [same exclusions](../packages/engine/rejections.ts) on shared
+storage. A rejection follows the acquisition, not the whole library. Review
+an edition as a group, not as a veto on every contributing file. Explicit
+movie choices stop; automatic searches may substitute. An interrupted
+registration must be accounted for before the engine can advance.
+
+Independent review identified restart and admission gaps. Local dispatcher
+tests cover an interrupted [movie search](../test/integration/movie-acquisition.test.ts),
+two interruptions around a [TV inspection](../test/integration/tv-acquisition.test.ts),
+and an [ebook search](../test/integration/book-quality.test.ts) that queues
+one edition before rejecting another. A [conversion regression](../test/integration/blocked-registration.test.ts)
+exercises an unbatched pending TV add and a second interruption after proven
+absence. No provider URLs or review text are needed to replay these choices.
+
+This is not yet a common ranked queue: real video searches still regenerate
+alternatives and book download recovery can start another acquisition.
+The old layout has no shared decision history. Keep the explicit conversion
+gate until equivalent recovery is demonstrated for in-flight work.
+
 **Next merge gate:** make the real family routes use this same engine, not
 a fourth parallel workflow. Move real catalog and release rules behind the
 typed family contract, replace family job, recovery and retirement decisions,

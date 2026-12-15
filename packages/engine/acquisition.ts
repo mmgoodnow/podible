@@ -2,8 +2,9 @@ import { itemKey, type LibraryItemRef } from "./item";
 
 // These are in-memory transitions, not new journal entries. An exception (including
 // a suspended workflow) must escape, never become a reason to try another release.
-export type RejectionReason = "blocked" | "oversize" | "capacity" | "coverage" | "unsupported"
-  | "reuse" | "stalled" | "invalid-files" | "wrong-file" | "not-improved";
+export const rejectionReasons = ["blocked","oversize","capacity","coverage","unsupported",
+  "reuse","stalled","invalid-files","wrong-file","not-improved"] as const;
+export type RejectionReason = typeof rejectionReasons[number];
 
 export class RejectedRelease {
   constructor(readonly reason: RejectionReason, readonly key: string, readonly hash?: string, readonly detail?: string) {

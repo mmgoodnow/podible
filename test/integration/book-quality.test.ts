@@ -26,6 +26,7 @@ import { processAcquireJob } from "../../src/worker/acquire";
 import { processDownloadJob } from "../../src/worker/downloads";
 import { processImportJob } from "../../src/worker/imports";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import type { MediaType } from "../../src/app-types";
 import { libraryRouter } from "../../src/rpc/library-router";
 import { RtorrentClient } from "../../src/rtorrent";
@@ -408,6 +409,76 @@ for (const storage of ["original", "converted"]) test(`RSS acquisition stages an
       expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
     }
     expect(review.calls).toHaveLength(4);
+  } finally { await f.close(); }
+});
+
+test("book discovery keeps the format reservation until all selected groups have a decision", async () => {
+  const f = await fixture("ebook");
+  try {
+    const old = f.manifestation();
+    await f.add(old.id,"application/epub+zip");
+    convertApplication(f.db);
+    const feed = feedIdentity({name:"Fixture",baseUrl:"https://fixture.invalid/api"},"ebook");
+    f.repo.releaseInbox.ensureFeed(feed,"Fixture","ebook",new Date().toISOString());
+    const offers = ["illustrated","standard"].map(guid => {
+      const torrentBytes = bencode.encode({info:{name:guid+".pdf",length:100,"piece length":16384,pieces:Buffer.alloc(20)}});
+      const infoHash = inspectMetainfo(torrentBytes).infoHash;
+      const source = {provider:"Fixture",providerGuid:guid,url:"https://fixture.invalid/"+guid,infoHash};
+      f.repo.registrationCache.put({...source,key:torrentCacheKeyFor(source),torrentBytes});
+      return {...source,title:"A complete book Author English "+guid+" PDF",guid,mediaType:"ebook" as const,
+        sizeBytes:100,seeders:5,leechers:0,raw:{}};
+    });
+    const ids = f.repo.releaseInbox.ingest(feed,offers,new Date().toISOString());
+    const job = f.repo.createJob({type:"acquire",bookId:f.book.id,payload:{
+      bookId:f.book.id,media:["ebook"],feedCandidateIds:ids,considerUpgrade:true,
+    }});
+    const review = model([{selections:[{parts:[0]},{parts:[1]}],confidence:1,reason:"Two complete editions"},
+      good,{...good,improvement:"equal"}]);
+    const client = new MockBookTorrentClient(path.join(f.root,".podible","downloads"));
+    await operationDispatcher({repo:f.repo,getSettings:()=>f.settings,modelProvider:review.provider,bookTorrentClient:client})();
+    expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
+    expect(client.adds).toHaveLength(1);
+    expect(f.db.query(`SELECT item_id,reference ->> '$.reason' FROM lifecycle_events
+      WHERE event='candidate-rejected' AND reference ->> '$.acquisitionId'=?`).values("discovery:"+job.id))
+      .toEqual([["ebook:"+f.book.id,"not-improved"]]);
+    expect(f.chosen()).toBe(old.id);
+  } finally { await f.close(); }
+});
+
+test("a rejected ebook upgrade survives replay without disqualifying a new search or exposing the provider URL", async () => {
+  const f = await fixture("ebook");
+  try {
+    const old = f.manifestation();
+    await f.add(old.id, "application/epub+zip");
+    convertApplication(f.db);
+    const feed = feedIdentity({ name:"Fixture",baseUrl:"https://fixture.invalid/api" },"ebook");
+    f.repo.releaseInbox.ensureFeed(feed,"Fixture","ebook",new Date().toISOString());
+    const offer = { title:"A complete book Author English Original PDF",provider:"Fixture",guid:"equal",
+      url:"https://fixture.invalid/private",mediaType:"ebook" as const,sizeBytes:2048,
+      infoHash:"a".repeat(40),seeders:5,leechers:0,raw:{} };
+    const ids = f.repo.releaseInbox.ingest(feed,[offer],new Date().toISOString());
+    const job = f.repo.createJob({ type:"acquire",bookId:f.book.id,payload:{
+      bookId:f.book.id,media:["ebook"],feedCandidateIds:ids,considerUpgrade:true,
+    } });
+    const choice = { selections:[{parts:[0],manifestation:{label:"Current edition",editionNote:null,language:"en"}}],
+      confidence:1,reason:"Complete book" };
+    const review = model([choice,{...good,improvement:"equal"},choice,{...good,improvement:"equal"}]);
+    const client = new MockBookTorrentClient(path.join(f.root,".podible","downloads"));
+    const ctx = {repo:f.repo,getSettings:()=>f.settings,modelProvider:review.provider,bookTorrentClient:client,onLog() {}};
+    await processAcquireJob(ctx,job);
+    await processAcquireJob({...ctx,repo:new BooksRepo(f.db)},job);
+    const rows = f.db.query(`SELECT item_id,reference FROM lifecycle_events WHERE event='candidate-rejected'`).values();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]![0]).toBe("ebook:"+f.book.id);
+    expect(String(rows[0]![1])).not.toContain("fixture.invalid");
+    expect(JSON.parse(String(rows[0]![1]))).toMatchObject({
+      reason:"not-improved",acquisitionId:"discovery:"+job.id,hash:offer.infoHash,action:"next",
+    });
+    expect(review.calls.length).toBeLessThan(4);
+    expect(client.adds).toHaveLength(0);
+    expect(f.chosen()).toBe(old.id);
+    const next = f.repo.createJob({type:"acquire",bookId:f.book.id,payload:{bookId:f.book.id,media:["ebook"]}});
+    expect(f.repo.rejectedOffers(next.id,"discovery:"+next.id,"ebook:"+f.book.id).entries).toEqual([]);
   } finally { await f.close(); }
 });
 

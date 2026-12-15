@@ -54,6 +54,9 @@ async function inspectBookSource(ctx: WorkerContext, job: JobRow, payload: Impor
   }
   if (ctx.repo.assets.findAssetByImportKey(`import:${job.id}`))
     return { release, payload, settings, basePath: null, importSource: null };
+  // Reject known bad bytes before touching storage. Publication still
+  // rechecks every contribution in case a report arrives during import.
+  if (!payload.userReportedIssue) ctx.repo.releaseHealth.assertEligible("",release.info_hash);
   const client = bookDownloadClient(ctx.repo, settings, ctx.bookTorrentClient);
   const importSource = await durableStep(ctx, "import:source", async () => {
     const managed = ctx.repo.bookTorrents.get(release.info_hash);

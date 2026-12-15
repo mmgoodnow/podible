@@ -192,7 +192,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
       const ids = tvAcquisitionBatch(candidates.filter(episode =>
         (!resumed || resumed.episodeIds.includes(episode.id)) && (!intake.batchEpisodeIds || intake.batchEpisodeIds.includes(episode.id))
         && episode.airDate && Date.parse(episode.airDate) <= Date.now())).map(episode => episode.id);
-      if (!resumed && ids.length && intake.batchEpisodeIds && ids.length < intake.batchEpisodeIds.length && repo.sharesBatches()) {
+      if (!resumed && ids.length && (!intake.batchEpisodeIds || ids.length < intake.batchEpisodeIds.length) && repo.sharesBatches()) {
         intake.batchEpisodeIds = ids;
         repo.decision(acquisition.id,intake);
       }
@@ -208,6 +208,12 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   });
   if (resumed && JSON.stringify(snapshot.episodeIds) !== JSON.stringify(resumed.episodeIds))
     throw new Error("TV episode scope changed during inspection");
+  if (resumed && !intake.batchEpisodeIds && repo.sharesBatches()) {
+    // A converted transfer may predate admission by batch. Only the checked
+    // checkpoint, never the entire season request, authorizes this coverage.
+    intake.batchEpisodeIds = snapshot.episodeIds;
+    repo.decision(acquisition.id,intake);
+  }
   const episodes = snapshot.episodeIds.map(id => repo.episode(id, entry.id)!);
   // Multiple episodes from one season would still produce a season-wide ID
   // query. Probe distinct episode coordinates, while selecting for the group.
@@ -223,7 +229,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const retry: { capacityProblem?: string; scopedRecovery: boolean } = { scopedRecovery: snapshot.scopedRecovery === true };
   const excludedHashes = new Set(snapshot.priorHashes ?? []);
 
-  const currentFailures: { key: string; hash?: string }[] = [];
+  const history = ctx.repo.rejectedOffers(job.id,"tv:"+acquisition.id);
   for (const row of intake.unsupported ?? []) { excluded.add(row.key); excludedHashes.add(row.hash); }
   const stalledPacks: StalledPack[] = [];
   for (const stalled of intake.stalledPacks ?? []) {
@@ -231,16 +237,16 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
     excludedHashes.add(stalled.hash);
   }
   const reject = (key: string, hash?: string) => {
-    currentFailures.push({ key, hash });
     excluded.add(key);
     if (hash) excludedHashes.add(hash);
   };
+  for (const row of history.entries) reject(row.key,row.hash);
   return {
     ctx, job, services, inspections, acquisition, repo, target, entry, requestId, intake,
     promotion, settings, roots, expected, resumeInspection, pending, adding, resumed, active,
     emit, promotionAllowed, promotionScope, promotionSelection, stopPromotion, verifyRoster,
     sharedSearch, snapshot, episodes, packProbes, policy, excluded, retry, excludedHashes,
-    currentFailures, stalledPacks, reject, missing, recover,
+    history, stalledPacks, reject, missing, recover,
   };
 }
 

@@ -44,21 +44,23 @@ export function transfer(run: TvRun, packs: ReturnType<typeof search>) {
     if (!("cache" in release) && ctx.repo.releaseHealth.isOfferBlocked({ key: offer.key, infoHash: metadata.infoHash }))
       return new RejectedRelease("blocked", offer.key, metadata.infoHash);
     if (metadata.size > (settings.tv.maximumReleaseBytes ?? Infinity)) {
-      emit(`${attempt}:oversize`, "replacing", "Release exceeds the configured size limit; selecting another release"); return new RejectedRelease("oversize", offer.key);
+      emit(`${attempt}:oversize`, "replacing", "Release exceeds the configured size limit; selecting another release"); return new RejectedRelease("oversize", offer.key, metadata.infoHash);
     }
-    if (excludedHashes.has(metadata.infoHash)) {
-      emit(`${attempt}:retained-source`, "replacing", "Torrent was rejected for these episodes; trying another release"); return new RejectedRelease("blocked", offer.key);
+    if (!("cache" in release) && excludedHashes.has(metadata.infoHash)) {
+      emit(`${attempt}:retained-source`, "replacing", "Torrent was rejected for these episodes; trying another release"); return new RejectedRelease("blocked", offer.key, metadata.infoHash);
     }
     // Old executions retain their checkpoint sequence; new work rejects unsupported packaging before any client side effect.
     if (snapshot.metainfoAdmission && tvMetainfoBlockers(metadata).length) {
-      (intake.unsupported ??= []).push({ key: offer.key, hash: metadata.infoHash });
-      repo.decision(acquisition.id, intake);
+      if (!repo.sharesBatches()) {
+        (intake.unsupported ??= []).push({ key: offer.key, hash: metadata.infoHash });
+        repo.decision(acquisition.id, intake);
+      }
       emit(`${attempt}:unsupported-packaging`, "replacing", "Release has no directly playable video; archive extraction is unsupported, trying another release");
       return new RejectedRelease("unsupported", offer.key, metadata.infoHash);
     }
     if (promotion) {
       if (offer.infoHash && offer.infoHash.toLowerCase() !== metadata.infoHash) {
-        return new RejectedRelease("blocked", offer.key);
+        return new RejectedRelease("blocked", offer.key, metadata.infoHash);
       }
       const playable = metadata.files.filter(file => playableVideoMember(file.path));
       const covered = "cache" in release || await durableStep(ctx, `${prefix}:promotion-coverage`, async () => {
@@ -67,7 +69,7 @@ export function transfer(run: TvRun, packs: ReturnType<typeof search>) {
         const ids = await decider.matchPack({ entry, episodes, title: offer.title, files: metadata.files });
         return ids.length === episodes.length && new Set(ids).size === ids.length && episodes.every(ep => ids.includes(ep.id));
       });
-      if (!covered) { return new RejectedRelease("coverage", offer.key); }
+      if (!covered) { return new RejectedRelease("coverage", offer.key, metadata.infoHash); }
       if (!promotionScope()) return stopPromotion("TV season scope changed before download; existing episodes retained");
     }
     const assertPrefillActive = () => {
@@ -120,7 +122,7 @@ export function transfer(run: TvRun, packs: ReturnType<typeof search>) {
       return new RejectedRelease("reuse", offer.key, metadata.infoHash);
     }
     if ("noSpace" in registered) {
-      emit(`${attempt}:disk-space`, "replacing", registered.noSpace); return new RejectedRelease("capacity", offer.key, undefined, registered.noSpace);
+      emit(`${attempt}:disk-space`, "replacing", registered.noSpace); return new RejectedRelease("capacity", offer.key, metadata.infoHash, registered.noSpace);
     }
     return { ...release, ...registered, metadata };
   };

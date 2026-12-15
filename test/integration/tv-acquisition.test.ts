@@ -1864,6 +1864,57 @@ test("a second acquisition joining a stalled pack after registration prevents th
   } finally { await s.close(); }
 });
 
+test("a rejected TV inspection after restart advances exactly once and never lends its probes to the replacement", async () => {
+  const s = await setup(["tvdb:201","tvdb:202"]);
+  try {
+    convertApplication(s.db);
+    s.fixture.addRelease("wrong-episodes",["tvdb:201","tvdb:202"],{ invalid:true });
+    const valid = s.fixture.addRelease("valid-pack",["tvdb:201","tvdb:202"]);
+    const fetch = s.fixture.services.fetchMetainfo;
+    let interruptReplacement = true;
+    s.fixture.services.fetchMetainfo = async offer => {
+      if (offer.key === valid.key && interruptReplacement) {
+        interruptReplacement = false;
+        throw new Error("Shutdown before replacement");
+      }
+      return fetch(offer);
+    };
+    const probed: string[] = [];
+    const probe = s.fixture.services.probe;
+    s.fixture.services.probe = async file => {
+      probed.push(path.basename(file));
+      return probe(file);
+    };
+    const acquisition = s.enqueue();
+    const job = acquisition.job_id!;
+    const run = async (interrupt: boolean) => {
+      const tick = operationDispatcher({repo:s.repo,getSettings:s.context.getSettings,tvServices:s.fixture.services}, {
+        afterBatch:async phase => {
+          if (interrupt && phase === "probes") throw new Error("Simulated shutdown after probing");
+        },
+      });
+      for (let i=0; i<12 && s.repo.getJobStatus(job)==="queued"; i++) {
+        s.repo.operations.signalTransfers();
+        expect(await tick()).toBe(true);
+      }
+    };
+    await expect(run(true)).rejects.toThrow("Simulated shutdown");
+    s.reopen();
+    s.repo.retryJob(job);
+    await expect(run(false)).rejects.toThrow("Shutdown before replacement");
+    s.reopen();
+    s.repo.retryJob(job);
+    await run(false);
+    expect(s.repo.getJobStatus(job)).toBe("succeeded");
+    expect(s.repo.tv.missingEpisodes(s.request.requestId)).toEqual([]);
+    expect(s.fixture.sourceAdds).toBe(2);
+    expect(probed).toEqual(["wrong-episodes.mkv","valid-pack.mkv"]);
+    expect(s.db.query(`SELECT count(*),count(DISTINCT reference) FROM lifecycle_events
+      WHERE event='candidate-rejected'`).values()).toEqual([[2,1]]);
+    expect(await fs.readFile((await assertOwnedViews(s))[0]!.contentPath,"utf8")).toContain("valid-pack");
+  } finally { await s.close(); }
+});
+
 test("invalid TV import and stalled source are retained while a different complete release is reacquired", async () => {
   const s = await setup(["tvdb:201", "tvdb:202"]);
   try {
@@ -1888,16 +1939,19 @@ test("invalid TV import and stalled source are retained while a different comple
   } finally { await s.close(); }
 });
 
-test("archive-only TV metainfo is rejected before snatch and its durable exclusion survives a failed-job retry", async () => {
+for (const shared of [false,true]) test("archive-only TV metainfo is rejected before snatch and its durable exclusion survives a failed-job retry: "+shared, async () => {
   const s = await setup(["tvdb:201"]);
   let runtime: Runtime | undefined;
   try {
     const archive = s.fixture.addRelease("archive-only", ["tvdb:201"]);
+    if (shared) convertApplication(s.db);
+    const alias = shared ? s.fixture.addRelease("same-archive", ["tvdb:201"]) : null;
     const alternate = s.fixture.addRelease("playable-alternate", ["tvdb:201"]);
     const bytes = Buffer.from("synthetic archive bytes");
     const metainfo = bencode.encode({ info: { name: "scene.rar", length: bytes.length,
       "piece length": 16384, pieces: createHash("sha1").update(bytes).digest() } });
     archive.infoHash = inspectMetainfo(metainfo).infoHash;
+    if (alias) alias.infoHash = archive.infoHash;
     const fetchMetainfo = s.fixture.services.fetchMetainfo;
     let archiveFetches = 0, interrupt = true;
     s.fixture.services.fetchMetainfo = async (offer) => {
@@ -1918,6 +1972,8 @@ test("archive-only TV metainfo is rejected before snatch and its durable exclusi
     runtime = await testWorker(s.context);
     await until(runtime, () => s.repo.getJob(acquisition.job_id!)?.status === "succeeded", () => "archive admission replay");
     expect(archiveFetches).toBe(1);
+    if (shared) expect(s.db.query(`SELECT reference ->> '$.reason' FROM lifecycle_events WHERE event='candidate-rejected'
+      AND reference ->> '$.acquisitionId'=?`).values("tv:"+acquisition.id)).toEqual([["unsupported"]]);
     expect(s.fixture.sourceAdds).toBe(1);
     expect(s.repo.tv.missingEpisodes(s.request.requestId)).toEqual([]);
     expect(s.repo.tv.acquisitions(s.request.targetId)).toHaveLength(1);

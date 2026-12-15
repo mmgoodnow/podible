@@ -4,6 +4,8 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
@@ -201,6 +203,71 @@ for (const issue of ["missing", "duplicated"] as const) {
     } finally { await s.close(); }
   });
 }
+test("a rejected movie and its torrent aliases stay rejected across worker restart, only for this attempt", async () => {
+  const s = await setup();
+  try {
+    convertApplication(s.db);
+    const {services,addOffer} = s.fixture;
+    const large = addOffer("oversized-movie",1920);
+    const alias = addOffer("alias",1920);
+    const good = addOffer("ok",1280);
+    const settings = s.repo.getSettings();
+    settings.movies.maximumReleaseBytes = good.sizeBytes!;
+    s.repo.updateSettings(settings);
+    large.sizeBytes = null;
+    alias.infoHash = large.infoHash!.toUpperCase();
+    alias.sizeBytes = null;
+    const fetch = services.fetchMetainfo;
+    const fetched: string[] = [];
+    let interrupted = false;
+    services.fetchMetainfo = async offer => {
+      fetched.push(offer.key);
+      if (offer.key === good.key && !interrupted) {
+        interrupted = true;
+        throw new Error("Fixture interruption after rejection");
+      }
+      return fetch(offer.key === alias.key ? large : offer);
+    };
+    const select = services.decider.select;
+    services.decider.select = input => select({ ...input,offers:input.offers.map(offer =>
+      ({...offer,infoHash:offer.infoHash?.toLowerCase() ?? null})) });
+    const acquisition = s.enqueue();
+    await expect(operationDispatcher(s.context)()).rejects.toThrow("Fixture interruption");
+    const repo = new BooksRepo(s.db);
+    repo.retryJob(acquisition.job_id!);
+    const tick = operationDispatcher({...s.context,repo});
+    for (let i=0; i<10 && repo.getJobStatus(acquisition.job_id!) !== "succeeded"; i++) {
+      repo.operations.signalTransfers();
+      expect(await tick()).toBe(true);
+    }
+    expect(repo.getJobStatus(acquisition.job_id!)).toBe("succeeded");
+    expect(fetched).toEqual([large.key,good.key,good.key]);
+    expect(s.db.query(`SELECT reference ->> '$.reason' FROM lifecycle_events
+      WHERE event='candidate-rejected' AND reference ->> '$.acquisitionId'=?`).values("movie:"+acquisition.id))
+      .toEqual([["oversize"]]);
+    expect(repo.releaseHealth.isOfferBlocked(large)).toBe(false);
+  } finally { await s.close(); }
+});
+
+for (const shared of [false,true]) test("a stalled manual movie selection never authorizes an automatic replacement: "+shared, async () => {
+  const s = await setup();
+  try {
+    if (shared) convertApplication(s.db);
+    const manualOffer = s.fixture.addOffer("stalled",1920,true);
+    s.fixture.addOffer("working",1280);
+    const acquisition = s.enqueue();
+    s.repo.movies.decision(acquisition.id,{manualOffer});
+    await acquireMovie(s.context,s.repo.getJob(acquisition.job_id!)!,s.fixture.services);
+    expect(s.fixture.stats.snatches).toBe(1);
+    expect(s.fixture.stats.removals).toBe(0);
+    expect(s.repo.movies.target(s.request.targetId)!.active_version_id).toBeNull();
+    expect(s.repo.movies.events(s.request.targetId).at(-1)?.stage).toBe("blocked");
+    expect(s.repo.movies.acquisition(acquisition.id)?.finished_at).toBeTruthy();
+    if (shared) expect(s.db.query(`SELECT reference ->> '$.action' FROM lifecycle_events
+      WHERE event='candidate-rejected'`).values()).toEqual([["stop"]]);
+  } finally { await s.close(); }
+});
+
 test("stalled movie downloads are retained and replaced, with visible recovery events", async () => {
   const s = await setup();
   try {

@@ -63,8 +63,9 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
     assertActive();
     const checkCurrent = () => checkBaseline(jobs.scope(command),plan.baseline);
     checkCurrent();
-    const decision = (choice: Selection, reason?: string) => store.decision(acquisitionId,{
+    const decision = (choice: Selection, reason?: string, action?: "next" | "stop") => store.decision(acquisitionId,{
       releaseId:choice.release.id,transferId:choice.transfer.id,cursor:fingerprint(plan),reason,
+      action,
     });
     if (claim.stage !== "discover" && !store.lastDecision(acquisitionId)) {
       repo.transaction(() => {
@@ -154,12 +155,12 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
       attempts:plan.attempts.slice(plan.position),
       recovery: {
         substitution:"allowed",
-        record(rejection) {
+        record(rejection,action) {
           const choice = plan.attempts[plan.position];
           if (!choice || choice.release.id !== rejection.key) throw new Error("Mismatched candidate rejection");
           repo.transaction(() => {
             plan.position++;
-            decision(choice,rejection.reason);
+            decision(choice,rejection.reason,action);
             repo.operations.checkpoint(claim,plan,"discover");
           });
         },

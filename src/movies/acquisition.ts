@@ -49,6 +49,8 @@ export async function acquireMovie(
       location: pending.location, infoHash: metadata.infoHash, shared: pending.shared,
     });
     const cursor = { resumeAfter:attempt };
+    const rejected = excluded.find(offer.key,metadata.infoHash);
+    if (rejected) return { ...cursor,stage:"rejected",rejection:rejected };
     if (ctx.repo.releaseHealth.isOfferBlocked({ key:offer.key, infoHash:metadata.infoHash }))
       return { ...cursor,stage:"rejected", rejection: new RejectedRelease("blocked", offer.key, metadata.infoHash) };
     return { ...cursor,stage:"observe",attachment:{
@@ -59,9 +61,17 @@ export async function acquireMovie(
   return acquire({
     ...stages,
     recovery: {
-      substitution: "allowed",
-      record({ key, reason, detail }) {
-        excluded.add(key);
+      substitution: run.manual.manualOffer ? "fixed" : "allowed",
+      record(rejection,action) {
+        ctx.repo.transaction(() => {
+          excluded.record(rejection,action);
+          if (action === "stop") {
+            emit("manual-rejected",current ? "retained" : "blocked",
+              "The selected release couldn't be used. Choose another release to try again.");
+            repo.finishAcquisition(acquisition.id);
+          }
+        });
+        const { reason, detail } = rejection;
         if (reason === "capacity") retry.capacityProblem = detail;
         if (reason === "stalled" || reason === "invalid-files") retry.feedDownloadFailed = Boolean(run.manual?.feedOffers);
       },

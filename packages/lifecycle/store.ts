@@ -148,12 +148,11 @@ export class LifecycleStore {
     });
   }
   decision(acquisitionId: string, choice: {
-    releaseId: string; transferId: string; cursor: string; reason?: string;
+    releaseId: string; transferId: string; cursor: string; reason?: string; action?: "next" | "stop";
   }) {
     this.transaction(at => {
-      const members = this.open(acquisitionId);
-      this.record(members,choice.reason ? "candidate-rejected" : "candidate-selected",
-        JSON.stringify({ acquisitionId,...choice }),at);
+      this.open(acquisitionId);
+      new AttemptStore(this.db).decision(acquisitionId,choice,at);
     });
   }
 

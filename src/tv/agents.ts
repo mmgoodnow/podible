@@ -28,7 +28,7 @@ export type TvFileCandidate = { index: number; name: string; sizeBytes: number; 
 export type TvImportPlan = z.infer<typeof tvImportPlanSchema>;
 export interface TvDecider {
   select(input: { entry: TvEntry; episodes: TvEpisode[]; policy: VideoQualityPolicy; offers: ReleaseOffer[];
-    excludedOfferKeys?: string[]; maximumReleaseBytes?: number; allowDecisions?: boolean }): Promise<{ offer: ReleaseOffer | null; reason: string; matchingOffers?: ReleaseOffer[]; deferred?: ReleaseSearch["deferred"] }>;
+    excludedOfferKeys?: string[]; excludedHashes?: string[]; maximumReleaseBytes?: number; allowDecisions?: boolean }): Promise<{ offer: ReleaseOffer | null; reason: string; matchingOffers?: ReleaseOffer[]; deferred?: ReleaseSearch["deferred"] }>;
   inspect(input: { entry: TvEntry; episodes: TvEpisode[]; policy: VideoQualityPolicy; offer: Pick<ReleaseOffer, "key" | "title" | "provider">; files: TvFileCandidate[]; allowDecisions?: boolean }): Promise<TvImportPlan>;
   matchPack?(input: { entry: TvEntry; episodes: TvEpisode[]; title: string; files: { path: string; size: number }[] }): Promise<number[]>;
 }
@@ -101,8 +101,11 @@ export function createTvDecider(settings: AppSettings, modelProvider?: ModelProv
   return {
     async select(input) {
       const excluded = new Set(input.excludedOfferKeys ?? []);
+      const hashes = new Set(input.excludedHashes?.map(hash => hash.toLowerCase()));
+      const attempted = (offer: ReleaseOffer) => !!offer.infoHash && hashes.has(offer.infoHash.toLowerCase());
       const identity = decisionsFetch && input.allowDecisions !== false && !excluded.size ? tvDecisionIdentity(input.entry, input.episodes) : null;
-      const screened = identity && screenedVideoOffers(identity, input.offers, input.policy, input.maximumReleaseBytes);
+      const offers = input.offers.filter(offer => !attempted(offer));
+      const screened = identity && screenedVideoOffers(identity, offers, input.policy, input.maximumReleaseBytes);
       if (identity && screened) {
         const decision = await tryAcquisitionDecision(settings, "tv_release", {
           target: { title: input.entry.title, year: identity.year, episode: identity.marker, media: "tv" }, candidates: screened.candidates,
@@ -111,10 +114,9 @@ export function createTvDecider(settings: AppSettings, modelProvider?: ModelProv
           reason: "Decisions confirmed the policy-preferred screened TV release; file and episode verification is still required" };
       }
       const manifests = new Map<number, ReturnType<typeof inspectMetainfo>>();
-      const offers = [...input.offers];
       const blockers = (offer: ReleaseOffer) => {
         const metadata = manifests.get(offers.indexOf(offer));
-        return [...(excluded.has(offer.key) ? ["previously-attempted"] : []),
+        return [...(excluded.has(offer.key) || (metadata && hashes.has(metadata.infoHash)) ? ["previously-attempted"] : []),
           ...(offer.sizeBytes !== null && offer.sizeBytes > (input.maximumReleaseBytes ?? Infinity) ||
             metadata && metadata.size > (input.maximumReleaseBytes ?? Infinity) ? ["release-size-limit"] : []),
           ...(metadata ? tvMetainfoBlockers(metadata) : [])];
@@ -150,7 +152,7 @@ export function createTvDecider(settings: AppSettings, modelProvider?: ModelProv
           const found = await search(query);
           deferred.push(...found.deferred ?? []);
           const firstNewIndex=offers.length;
-          for (const offer of found.offers) if (!offers.some((known) => known.key === offer.key)) offers.push(offer);
+          for (const offer of found.offers) if (!attempted(offer) && !offers.some((known) => known.key === offer.key)) offers.push(offer);
           return { candidates: listing(firstNewIndex,20), firstNewIndex, addedCount:offers.length-firstNewIndex,
             knownCandidates: offers.length, warningCount: found.warnings.length, deferredCount: found.deferred?.length ?? 0 };
         } });

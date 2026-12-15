@@ -4,6 +4,8 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
+import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { acquireMovie } from "../../src/movies/acquisition";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { BooksRepo } from "../../src/repo";
@@ -28,7 +30,7 @@ async function fixture(media: "movies" | "tv") {
       { rootId: media, relativePath: "previous" }, key);
     repo.releaseHealth.recordConfirmedNuke({ reportId: crypto.randomUUID(), sourceTorrentId, reason: "Bad release" }, admin.id);
   }
-  return { root, repo, admin, block, ctx: { repo, getSettings: () => settings },
+  return { root, repo, db, admin, block, ctx: { repo, getSettings: () => settings },
     async [Symbol.asyncDispose]() {
       db.close();
       await rm(root, { recursive: true, force: true });
@@ -101,4 +103,34 @@ test("TV binds a blocked pack after a lost add before resuming selection", async
   expect(calls).toEqual(["bound", "search", "select"]);
   expect(store.attachment?.source.ref.nativeId).toBe(cache.infoHash);
   expect(f.repo.tv.torrent(services.client.id, cache.infoHash)).not.toBeNull();
+});
+
+test("a converted unbatched TV add can reconcile absence again after interrupted replacement", async () => {
+  await using f = await fixture("tv");
+  const job = createPackJob(f.repo);
+  const services = packServices({root:f.root,fault:"adding",trace() {},async checkpoint() {}});
+  let adds = 0, checks = 0;
+  services.client.ensureAdded = async () => { adds++; throw new Error("Lost reply"); };
+  services.client.inspect = async () => { checks++; throw new TorrentNotFoundError(); };
+  const store: TvInspectionStore = {
+    beforeAdd(value) { this.adding = tvRegistration.parse(value); },
+    bind() { throw new Error("No torrent to bind"); },
+    verifiedPrefill() { throw new Error("Unexpected prefill"); },
+    save() { throw new Error("Unexpected inspection"); },
+  };
+  const run = () => acquireTv(f.ctx,job,services,store);
+  await expect(run()).rejects.toThrow("Lost reply");
+  const { acquisitionId, offer, cache, episodeIds } = store.adding!;
+  convertApplication(f.db);
+  f.block(acquisitionId,offer.key,cache.infoHash);
+  const search = services.search;
+  services.search = async () => { throw new Error("Lost replacement search"); };
+  await expect(run()).rejects.toThrow("Lost replacement search");
+  services.search = search;
+  await run();
+  expect(adds).toBe(1);
+  expect(checks).toBe(2);
+  expect(f.db.query(`SELECT count(*),count(DISTINCT reference) FROM lifecycle_events
+    WHERE event='candidate-rejected'`).values()).toEqual([[episodeIds.length,1]]);
+  expect(f.repo.tv.torrent(services.client.id,cache.infoHash)).toBeNull();
 });

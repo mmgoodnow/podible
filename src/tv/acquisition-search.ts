@@ -24,7 +24,7 @@ export function search(run: TvRun) {
   const {
     ctx, services, acquisition, repo, target, entry, intake, promotion, settings,
     roots, active, emit, promotionScope, stopPromotion, sharedSearch, snapshot, episodes,
-    packProbes, policy, excluded, retry, excludedHashes, currentFailures, stalledPacks,
+    packProbes, policy, excluded, retry, excludedHashes, history, stalledPacks,
   } = run;
   const splitStalledBatch = async () => {
     if (promotion || !stalledPacks.length || intake.stalledPacks || retry.capacityProblem || episodes.length < 2) return false;
@@ -101,7 +101,10 @@ export function search(run: TvRun) {
   const select = async (plan: Attempt, alternatives: Alternatives<Attempt>) => {
     const { source: reusable, attempt, prefix } = plan;
     if (promotion && !promotionScope()) return stopPromotion("TV season pack is no longer opted in or in scope; existing episodes retained");
-    if (reusable) return { kind: "reuse" as const, plan, reusable };
+    if (reusable) {
+      if (history.find(reusable.offerKey,reusable.ref.nativeId)) return "retry" as const;
+      return { kind: "reuse" as const, plan, reusable };
+    }
     const probe = packProbes[attempt];
     if (packProbes.length && !probe) return exhausted();
     const searchEpisodes = probe ? [probe] : episodes;
@@ -112,18 +115,19 @@ export function search(run: TvRun) {
     let selection: Awaited<ReturnType<TvDecider["select"]>>;
     for (let wave = 0; ; wave++) {
       selection = await durableStep(ctx, `${prefix}:select:${wave}`, async () => {
-        const offers = search.offers.filter(offer => !ctx.repo.releaseHealth.isOfferBlocked(offer));
+        const offers = search.offers.filter(offer => !history.find(offer.key,offer.infoHash) && !ctx.repo.releaseHealth.isOfferBlocked(offer));
         const result: Awaited<ReturnType<TvDecider["select"]>> = promotion
           ? { offer: offers.find(offer => !excluded.has(offer.key) && (offer.sizeBytes ?? 0) <= (settings.tv.maximumReleaseBytes ?? Infinity)) ?? null,
             reason: "Checking season pack from the release inbox" }
           : await services.decider(entry).select({ entry, episodes, policy, excludedOfferKeys: [...excluded],
+            excludedHashes: [...excludedHashes],
             maximumReleaseBytes: settings.tv.maximumReleaseBytes ?? undefined, offers,
             allowDecisions: attempt === 0 && wave === 0 && !intake.feedOffers?.length && !search.deferred?.length && !search.warnings.length });
         if (result.offer && excluded.has(result.offer.key)) throw new Error("TV selector repeated a retained failed release");
         if (result.offer && !promotion) {
           active();
           rememberSelectedCopies(ctx.repo, { media: "tv", targetId: target.id }, acquisition.id, result.offer,
-            (result.matchingOffers ?? []).filter(copy => !excluded.has(copy.key) && !ctx.repo.releaseHealth.isOfferBlocked(copy) &&
+            (result.matchingOffers ?? []).filter(copy => !excluded.has(copy.key) && !history.find(copy.key,copy.infoHash) && !ctx.repo.releaseHealth.isOfferBlocked(copy) &&
               (copy.sizeBytes === null || copy.sizeBytes <= (settings.tv.maximumReleaseBytes ?? Infinity))));
         }
         active(); repo.decision(acquisition.id, { ...intake, selection: { title: result.offer?.title ?? null, provider: result.offer?.provider ?? null, reason: result.reason }, attempt });
@@ -206,7 +210,7 @@ export function search(run: TvRun) {
         excludedHashes.clear();
         for (const row of rejected) { excluded.add(row.offer_key); excludedHashes.add(row.native_id); }
         for (const stalled of intake.stalledPacks ?? []) { excluded.add(stalled.key); excludedHashes.add(stalled.hash); }
-        for (const failure of currentFailures) { excluded.add(failure.key); if (failure.hash) excludedHashes.add(failure.hash); }
+        for (const failure of history.entries) run.reject(failure.key,failure.hash);
         retry.scopedRecovery = true;
         alternatives.replace({ source: null, skipFileIndexes: [], attempt: 3, prefix: "tv:attempt:3" });
         return "retry" as const;
