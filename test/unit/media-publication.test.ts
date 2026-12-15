@@ -1,4 +1,4 @@
-import { test, expect } from "bun:test";
+import { test, expect, spyOn } from "bun:test";
 import { Database } from "bun:sqlite";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -37,6 +37,26 @@ test("file mappings and claims commit or roll back as one change", () => {
       claimManagedFile(db, { ...file, sizeBytes: 5 }, "later", JSON.stringify))()).toThrow("different content");
     expect(managedFile(db, file.id)?.size_bytes).toBe(1);
   } finally { db.close(); }
+});
+
+test("physical proof accepts a hardlink even if realpath returns its peer, not a symlinked parent", async () => {
+  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "inventory-")));
+  const source = path.join(dir,"source");
+  const file = path.join(dir,"file");
+  const original = fs.realpath;
+  const realpath = spyOn(fs,"realpath");
+  try {
+    await fs.writeFile(source,"abc");
+    await fs.link(source,file);
+    await fs.symlink(dir,path.join(dir,"alias"));
+    realpath.mockImplementation((async (name: string) => name === file ? source : original(name)) as typeof fs.realpath);
+    expect(await physicalFileProof([{path:file,size:3}])).not.toBeNull();
+    expect(await physicalFileProof([{path:path.join(dir,"alias","file"),size:3}])).toBeNull();
+    expect(await physicalFileProof([{path:dir+"/./file",size:3}])).toBeNull();
+  } finally {
+    realpath.mockRestore();
+    await fs.rm(dir,{recursive:true});
+  }
 });
 
 test("an equal-sized replacement or symlink during review cannot inherit the original proof", async () => {

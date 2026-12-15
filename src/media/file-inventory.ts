@@ -5,6 +5,7 @@ import { bookPathClaims } from "../db/lifecycle/files";
 import { attributedVideoVersions } from "../db/lifecycle/video-versions";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
+import path from "node:path";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 
@@ -121,8 +122,12 @@ export async function physicalFileProof(files: readonly { path: string; size: nu
   const proof = [];
   try {
     for (const file of files) {
+      // As in book adoption, macOS can resolve a hardlinked leaf to its
+      // peer. Verify the directory chain and inspect the leaf without following it.
+      const parent = path.dirname(file.path);
+      if (path.resolve(file.path) !== file.path || await fs.realpath(parent) !== parent) return null;
       const stat = await fs.lstat(file.path);
-      if (!stat.isFile() || stat.size <= 0 || stat.size !== file.size || await fs.realpath(file.path) !== file.path)
+      if (!stat.isFile() || stat.size <= 0 || stat.size !== file.size)
         return null;
       await fs.access(file.path, fs.constants.R_OK);
       proof.push([stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
