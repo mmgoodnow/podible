@@ -1,3 +1,4 @@
+import { requestReads } from "../db/lifecycle/request-reads";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { retentionRelations } from "../db/retention-relations";
 import { managedFile, bookUsesPath } from "./file-inventory";
@@ -161,7 +162,7 @@ export class RetentionRepo implements TransactionalRepository {
 
   lastRequestAt(targetId: number): string | null {
     const row = this.db.query(`SELECT MAX(created_at) AS requested FROM (
-      SELECT created_at FROM movie_requests WHERE target_id=?
+      SELECT created_at FROM ${requestReads(this.db).movie} WHERE target_id=?
       UNION ALL SELECT created_at FROM retention_events WHERE namespace='movie-target' AND resource_id=? AND action='requested'
     )`).get(targetId, String(targetId)) as { requested: string | null };
     return row.requested;

@@ -1,3 +1,4 @@
+import { requestReads } from "../db/lifecycle/request-reads";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { bookUsesPath } from "./file-inventory";
 import { retentionRelations } from "../db/retention-relations";
@@ -24,9 +25,10 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
     const episodes = all(`SELECT e.id,e.episode_key,e.metadata_json FROM tv_episodes e
       JOIN tv_episode_numbering n ON n.episode_id=e.id WHERE n.entry_id=? AND n.scheme=? AND n.season=?
       ORDER BY e.id LIMIT 51`, entryId, scope.scheme, scope.seasonNumber);
+    const history = requestReads(db);
     const ids = episodes.map((episode) => Number(episode.id)), marks = ids.map(() => "?").join(",") || "NULL";
-    const requests = all(`SELECT DISTINCT r.* FROM tv_requests r JOIN tv_targets t ON t.id=r.target_id
-      JOIN tv_request_episodes e ON e.request_id=r.id WHERE t.entry_id=? AND e.episode_id IN (${marks}) ORDER BY r.id LIMIT 101`, entryId, ...ids);
+    const requests = all(`SELECT DISTINCT r.* FROM ${history.tv} r JOIN tv_targets t ON t.id=r.target_id
+      JOIN ${history.episodes} e ON e.request_id=r.id WHERE t.entry_id=? AND e.episode_id IN (${marks}) ORDER BY r.id LIMIT 101`, entryId, ...ids);
     const requestIds = requests.map((request) => Number(request.id)), requestMarks = requestIds.map(() => "?").join(",") || "NULL";
     const targetIds = [...new Set([scope.targetId, ...requests.map((request) => Number(request.target_id))])];
     const targetMarks = targetIds.map(() => "?").join(",");
@@ -34,12 +36,12 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
     const latest = all(`SELECT MAX(created_at) AS latest FROM retention_events WHERE action='requested' AND
       ((namespace='tv-target' AND resource_id IN (${targetMarks})) OR (namespace='tv-season' AND resource_id IN (${targetMarks})))`,
       ...targetIds.map(String), ...seasonKeys)[0];
-    const requested = all(`SELECT request_id,episode_id FROM tv_request_episodes WHERE request_id IN (${requestMarks}) ORDER BY request_id,episode_id LIMIT 5001`, ...requestIds);
+    const requested = all(`SELECT request_id,episode_id FROM ${history.episodes} WHERE request_id IN (${requestMarks}) ORDER BY request_id,episode_id LIMIT 5001`, ...requestIds);
     const selected = all(`SELECT a.episode_id,f.file_id,a.version_id FROM tv_active_episodes a
       JOIN tv_version_file_episodes f ON f.version_id=a.version_id AND f.episode_id=a.episode_id
       WHERE a.target_id=? AND a.episode_id IN (${marks}) ORDER BY a.episode_id,f.file_id LIMIT 501`, scope.targetId, ...ids);
     const allSelected = all("SELECT episode_id FROM tv_active_episodes WHERE target_id=? ORDER BY episode_id LIMIT 501", scope.targetId);
-    const allRequested = all(`SELECT DISTINCT e.episode_id FROM tv_request_episodes e JOIN tv_requests r ON r.id=e.request_id
+    const allRequested = all(`SELECT DISTINCT e.episode_id FROM ${history.episodes} e JOIN ${history.tv} r ON r.id=e.request_id
       WHERE r.target_id=? ORDER BY e.episode_id LIMIT 501`, scope.targetId);
     const fileIds = [...new Set(selected.map((row) => String(row.file_id)))], fileMarks = fileIds.map(() => "?").join(",") || "NULL";
     const files = all(`SELECT * FROM managed_content_files WHERE id IN (${fileMarks}) ORDER BY id LIMIT 21`, ...fileIds);

@@ -57,6 +57,8 @@ function createDemand(db: Database) {
 }
 
 export const reservationColumn = "reserved INTEGER NOT NULL DEFAULT 1 CHECK(reserved IN (0,1))";
+export const authorizationColumn = "required_request_id TEXT REFERENCES lifecycle_requests(id)";
+export const authorizationIndex = "CREATE INDEX lifecycle_required_request ON lifecycle_acquisitions(required_request_id) WHERE required_request_id IS NOT NULL";
 
 export function installAttempts(db: Database) {
   db.exec(`
@@ -64,8 +66,10 @@ export function installAttempts(db: Database) {
       id TEXT PRIMARY KEY, reason TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('open','finished','cancelled')),
       created_at TEXT NOT NULL, finished_at TEXT,
       phase TEXT, error TEXT, updated_at TEXT,
+      ${authorizationColumn},
       CHECK ((status='open') = (finished_at IS NULL))
     ) STRICT;
+    ${authorizationIndex};
     CREATE TABLE lifecycle_acquisition_items(
       acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions,
       item_id TEXT NOT NULL REFERENCES lifecycle_items,

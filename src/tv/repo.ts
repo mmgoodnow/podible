@@ -1,6 +1,6 @@
 import { videoTransfers } from "../db/lifecycle/transfer-links";
 import { claimManagedFile } from "../media/file-inventory";
-import { tvClaimColumns, wantedTvEpisodes } from "../media/tv-demand";
+import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import type { RequestClaim } from "@podible/engine/demand";
 import type { Database } from "bun:sqlite";
 import { requests } from "../db/lifecycle/demand";
@@ -75,6 +75,14 @@ function keyRef(key: string, source: string): TvExternalRef | null {
   }
   return { provider, instance: null, id: rest, source };
 }
+
+export type TvFeedInventory = {
+  target: TvTarget;
+  optedIn: boolean;
+  demand: (RequestClaim & { episodeIds: number[] })[];
+  active: Map<number,TvActiveEpisode>;
+  retention: { desiredPresence: "present" | "evicted"; revision: number } | null;
+};
 
 export class TvRepo {
   constructor(
@@ -203,24 +211,26 @@ export class TvRepo {
   }
 
   requestedEpisodeKeys(keys: Iterable<string>, excludingRequestId?: number): Set<string> {
+    const history = requestReads(this.db);
     return new Set(this.db.query<{ key: string }, [string, number | null]>(`SELECT e.episode_key AS key
       FROM json_each(?) keys JOIN tv_episodes e ON e.episode_key=keys.value
-      WHERE EXISTS (SELECT 1 FROM ${wantedTvEpisodes} m JOIN tv_requests r ON r.id=m.request_id
+      WHERE EXISTS (SELECT 1 FROM ${history.wanted} m JOIN ${history.tv} r ON r.id=m.request_id
         LEFT JOIN retention_resources p ON p.namespace='tv-target' AND p.resource_id=CAST(r.target_id AS TEXT)
         WHERE m.episode_id=e.id AND r.id IS NOT ? AND r.withdrawn_at IS NULL AND p.desired_presence IS NOT 'evicted')`)
       .all(JSON.stringify([...keys]), excludingRequestId ?? null).map(row => row.key));
   }
 
   showRequests(entryId: number, userId: number): TvRequest[] {
-    return this.db.query<TvRequest, [number, number]>(`SELECT r.* FROM tv_requests r
+    return this.db.query<TvRequest, [number, number]>(`SELECT r.* FROM ${requestReads(this.db).tv} r
       JOIN tv_targets t ON t.id=r.target_id WHERE t.entry_id=? AND r.user_id=?
       ORDER BY r.id DESC`).all(entryId, userId);
   }
 
   showRequestedEpisodeIds(entryId: number, userId: number): Map<number, number[]> {
+    const history = requestReads(this.db);
     const rows = this.db.query<{ requestId: number; episodeId: number }, [number, number]>(`SELECT r.id AS requestId,
-      m.episode_id AS episodeId FROM tv_targets t JOIN tv_requests r ON r.target_id=t.id
-      JOIN ${wantedTvEpisodes} m ON m.request_id=r.id WHERE t.entry_id=? AND r.user_id=? AND r.withdrawn_at IS NULL`).all(entryId, userId);
+      m.episode_id AS episodeId FROM tv_targets t JOIN ${history.tv} r ON r.target_id=t.id
+      JOIN ${history.wanted} m ON m.request_id=r.id WHERE t.entry_id=? AND r.user_id=? AND r.withdrawn_at IS NULL`).all(entryId, userId);
     const result = new Map<number, number[]>();
     for (const row of rows) {
       const ids = result.get(row.requestId) ?? [];
@@ -235,7 +245,7 @@ export class TvRepo {
       WHERE json_extract(e.metadata_json,'$.tmdbId')=? AND EXISTS (
         SELECT 1 FROM tv_targets t WHERE t.entry_id=e.id AND (
           EXISTS (SELECT 1 FROM tv_active_episodes a WHERE a.target_id=t.id)
-          OR EXISTS (SELECT 1 FROM tv_requests r WHERE r.target_id=t.id AND r.user_id=?)))
+          OR EXISTS (SELECT 1 FROM ${requestReads(this.db).tv} r WHERE r.target_id=t.id AND r.user_id=?)))
       LIMIT 2`).all(tmdbId, userId);
     return rows.length === 1 ? rows[0]!.id : null;
   }
@@ -341,7 +351,7 @@ export class TvRepo {
   }
 
   activeRequestCount(targetId: number): number {
-    return (this.db.query("SELECT COUNT(*) AS n FROM tv_requests WHERE target_id=? AND withdrawn_at IS NULL").get(targetId) as { n: number }).n;
+    return (this.db.query(`SELECT COUNT(*) AS n FROM ${requestReads(this.db).tv} WHERE target_id=? AND withdrawn_at IS NULL`).get(targetId) as { n: number }).n;
   }
 
   torrent(clientId: string, nativeId: string) {
@@ -527,22 +537,27 @@ export class TvRepo {
   }
 
   requestById(id: number): TvRequest | null {
-    return this.db.query("SELECT * FROM tv_requests WHERE id=?").get(id) as TvRequest | null;
+    return this.db.query(`SELECT * FROM ${requestReads(this.db).tv} WHERE id=?`).get(id) as TvRequest | null;
   }
 
   requests(userId?: number): TvRequest[] {
-    return this.db.query("SELECT * FROM tv_requests WHERE (? IS NULL OR user_id=?) ORDER BY id DESC").all(userId ?? null, userId ?? null) as TvRequest[];
+    return this.db.query(`SELECT * FROM ${requestReads(this.db).tv} WHERE (? IS NULL OR user_id=?) ORDER BY id DESC`).all(userId ?? null, userId ?? null) as TvRequest[];
   }
 
   episodeClaims(targetId: number, episodeIds: readonly number[]) {
+    const history = requestReads(this.db);
     return this.db.query<RequestClaim, [number, string]>(`
-      SELECT DISTINCT ${tvClaimColumns} FROM tv_requests r JOIN tv_request_episodes m ON m.request_id=r.id
-      WHERE r.target_id=? AND r.withdrawn_at IS NULL AND m.episode_id IN (SELECT value FROM json_each(?))
+      SELECT DISTINCT ${claimColumns} FROM ${history.tvClaims} r JOIN ${history.episodes} m ON m.request_id=r.id
+      WHERE r.target_id=? AND m.episode_id IN (SELECT value FROM json_each(?))
       ORDER BY r.id`).all(targetId, JSON.stringify(episodeIds));
   }
 
   feedInventory(includePromotion: boolean, targetId?: number) {
-    const rows = this.db.query<TvTarget & RequestClaim & { episode_id: number; opted_in: 0 | 1 },
+    const history = requestReads(this.db);
+    const rows = this.db.query<TvTarget & RequestClaim & {
+      episode_id: number; opted_in: 0 | 1; version_id: number | null;
+      desired_presence: "present" | "evicted" | null; intent_revision: number | null;
+    },
       [number, string] | [number, string, number]>(`
       WITH pilot(ids) AS MATERIALIZED (
         SELECT CASE WHEN json_valid(value_json) THEN CASE
@@ -554,17 +569,25 @@ export class TvRepo {
         WHERE NOT EXISTS (SELECT 1 FROM json_each(pilot.ids) invalid
           WHERE invalid.type<>'integer' OR invalid.value<1 OR invalid.value>${Number.MAX_SAFE_INTEGER})
       )
-      SELECT t.id,t.entry_id,t.policy_json,t.revision,t.created_at,${tvClaimColumns},m.episode_id,
-        allowed.id IS NOT NULL AS opted_in
-      FROM tv_requests r JOIN ${wantedTvEpisodes} m ON m.request_id=r.id JOIN tv_targets t ON t.id=r.target_id
+      SELECT t.id,t.entry_id,t.policy_json,t.revision,t.created_at,${claimColumns},m.episode_id,
+        allowed.id IS NOT NULL AS opted_in,active.version_id,intent.desired_presence,intent.revision AS intent_revision
+      FROM ${history.tvClaims} r JOIN ${history.wanted} m ON m.request_id=r.id JOIN tv_targets t ON t.id=r.target_id
       LEFT JOIN allowed ON allowed.id=t.id
-      WHERE r.withdrawn_at IS NULL ${targetId === undefined ? "" : "AND r.target_id=?"}
+      LEFT JOIN tv_active_episodes active ON active.target_id=t.id AND active.episode_id=m.episode_id
+      LEFT JOIN retention_resources intent ON intent.namespace='tv-target' AND intent.resource_id=CAST(t.id AS TEXT)
+      ${targetId === undefined ? "" : "WHERE r.target_id=?"}
       ORDER BY r.target_id,r.id,m.episode_id`).all(...(targetId === undefined ?
         [Number(includePromotion), TV_SEASON_PACK_PROMOTION_PILOT] : [Number(includePromotion), TV_SEASON_PACK_PROMOTION_PILOT, targetId]));
-    const targets = new Map<number, { target: TvTarget; optedIn: boolean; demand: (RequestClaim & { episodeIds: number[] })[] }>();
-    for (const { requestId, userId, source, createdAt, episode_id, opted_in, ...target } of rows) {
+    const targets = new Map<number,TvFeedInventory>();
+    for (const { requestId,userId,source,createdAt,episode_id,opted_in,version_id,desired_presence,intent_revision,...target } of rows) {
       let item = targets.get(target.id);
-      if (!item) targets.set(target.id, item = { target, optedIn: Boolean(opted_in), demand: [] });
+      if (!item) {
+        const retention = desired_presence && intent_revision !== null
+          ? { desiredPresence:desired_presence, revision:intent_revision } : null;
+        item = { target, optedIn:Boolean(opted_in), demand:[], active:new Map(), retention };
+        targets.set(target.id,item);
+      }
+      if (version_id !== null) item.active.set(episode_id,{ episode_id,version_id });
       let request = item.demand.at(-1);
       if (!request || request.requestId !== requestId) item.demand.push(request = { requestId, userId, source, createdAt, episodeIds: [] });
       request.episodeIds.push(episode_id);
@@ -573,6 +596,7 @@ export class TvRepo {
   }
 
   requestCards(userId: number) {
+    const history = requestReads(this.db);
     return this.db.query<{
       entryId: number; requestId: number; key: string; title: string; year: number | null; posterUrl: string | null; tmdbId: number | null;
       requestedEpisodes: number; availableEpisodes: number; futureEpisodes: number; evicted: 0 | 1; latestJobId: number | null;
@@ -586,8 +610,8 @@ export class TvRepo {
       COALESCE(p.desired_presence='evicted',0) OR COUNT(m.episode_id)=0 AS evicted,
       ${latestTvJob(this.db)} AS latestJobId,
       json_group_array(DISTINCT n.season) AS seasons
-      FROM tv_requests r JOIN tv_targets t ON t.id=r.target_id JOIN tv_entries e ON e.id=t.entry_id
-      LEFT JOIN ${wantedTvEpisodes} m ON m.request_id=r.id
+      FROM ${history.tv} r JOIN tv_targets t ON t.id=r.target_id JOIN tv_entries e ON e.id=t.entry_id
+      LEFT JOIN ${history.wanted} m ON m.request_id=r.id
       LEFT JOIN tv_episodes ep ON ep.id=m.episode_id
       LEFT JOIN tv_active_episodes a ON a.target_id=t.id AND a.episode_id=m.episode_id
       LEFT JOIN tv_episode_numbering n ON n.entry_id=t.entry_id AND n.episode_id=m.episode_id AND n.scheme='tvdb:aired'
@@ -597,7 +621,7 @@ export class TvRepo {
   }
 
   canAccessTarget(userId: number, targetId: number): boolean {
-    return Boolean(this.db.query("SELECT 1 FROM tv_requests WHERE user_id=? AND target_id=? AND withdrawn_at IS NULL").get(userId, targetId));
+    return Boolean(this.db.query(`SELECT 1 FROM ${requestReads(this.db).tv} WHERE user_id=? AND target_id=? AND withdrawn_at IS NULL`).get(userId, targetId));
   }
 
   withdrawRequest(id: number) {
@@ -608,11 +632,11 @@ export class TvRepo {
   }
 
   requestedEpisodeIds(requestId: number): number[] {
-    return (this.db.query("SELECT episode_id FROM tv_request_episodes WHERE request_id=? ORDER BY episode_id").all(requestId) as { episode_id: number }[]).map((r) => r.episode_id);
+    return (this.db.query(`SELECT episode_id FROM ${requestReads(this.db).episodes} WHERE request_id=? ORDER BY episode_id`).all(requestId) as { episode_id: number }[]).map((r) => r.episode_id);
   }
 
   wantedEpisodeIds(requestId: number) {
-    return this.db.query<{ episode_id: number }, [number]>(`SELECT episode_id FROM ${wantedTvEpisodes}
+    return this.db.query<{ episode_id: number }, [number]>(`SELECT episode_id FROM ${requestReads(this.db).wanted}
       WHERE request_id=? ORDER BY episode_id`).all(requestId).map(row => row.episode_id);
   }
 

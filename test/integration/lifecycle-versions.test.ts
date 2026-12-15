@@ -101,7 +101,9 @@ test("mixed catalog reopens with only one writable request and attempt history",
     expect(db.query("SELECT count(*) FROM lifecycle_acquisitions").values()).toEqual([[5]]);
     expect(db.query(`SELECT name FROM sqlite_schema WHERE name IN
       ('movie_acquisitions','tv_acquisitions','movie_acquisition_downloads','tv_acquisition_downloads')`).all()).toEqual([]);
-    for (const name of ["book_requests","movie_requests","tv_requests","tv_request_episodes",
+    expect(db.query(`SELECT name FROM sqlite_schema WHERE name IN
+      ('book_requests','movie_requests','tv_requests','tv_request_episodes')`).all()).toEqual([]);
+    for (const name of [
       "releases","media_torrents","managed_content_files",
       "asset_files","book_torrent_bindings",
       "manifestations","movie_targets","movie_versions","movie_version_files","movie_publications",

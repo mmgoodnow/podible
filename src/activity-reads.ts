@@ -1,5 +1,5 @@
 import { videoTransfers } from "./db/lifecycle/transfer-links";
-import { wantedTvEpisodes } from "./media/tv-demand";
+import { requestReads } from "./db/lifecycle/request-reads";
 import { videoHistory } from "./db/lifecycle/video-attempts";
 import type { MovieStage } from "./movies/types";
 import type { Database } from "bun:sqlite";
@@ -52,7 +52,7 @@ export class ActivityReads {
     return this.db.query<MovieActivity, [string]>(`SELECT a.id,a.job_id,a.target_id,a.finished_at,
       CASE WHEN a.finished_at IS NULL THEN a.decision_json END AS decision_json, json_extract(m.metadata_json,'$.title') AS title, m.tmdb_id,
       t.active_version_id IS NOT NULL AS available, a.id=latest.id AS latest,
-      EXISTS(SELECT 1 FROM movie_requests r WHERE r.target_id=t.id AND r.withdrawn_at IS NULL) AS active_request,
+      EXISTS(SELECT 1 FROM ${requestReads(this.db).movie} r WHERE r.target_id=t.id AND r.withdrawn_at IS NULL) AS active_request,
       COALESCE(rr.desired_presence='evicted',0) AS evicted,
       (SELECT e.stage FROM movie_events e WHERE e.target_id=t.id AND e.acquisition_id=a.id ORDER BY e.id DESC LIMIT 1) AS stage
       FROM movie_targets t JOIN ${keys} latest ON latest.id=(
@@ -67,16 +67,17 @@ export class ActivityReads {
   }
 
   tvAcquisitions(jobIds: number[]) {
+    const history = requestReads(this.db);
     const {attempts,keys} = videoHistory(this.db,"tv");
     return this.db.query<TvActivity, [string]>(`SELECT a.id,a.job_id,a.target_id,a.finished_at,a.decision_json,
       json_extract(e.metadata_json,'$.title') AS title, t.entry_id, r.user_id AS request_user_id, r.id AS request_id,
       a.id=latest.id AS latest,
-      EXISTS(SELECT 1 FROM tv_requests live WHERE live.target_id=t.id AND live.withdrawn_at IS NULL) AS active_request,
+      EXISTS(SELECT 1 FROM ${history.tv} live WHERE live.target_id=t.id AND live.withdrawn_at IS NULL) AS active_request,
       EXISTS(SELECT 1 FROM tv_active_episodes active WHERE active.entry_id=t.entry_id) AS available,
       COALESCE(rr.desired_presence='evicted',0) AS evicted, v.acquisition_id AS publishing_acquisition,
       (SELECT evt.stage FROM tv_events evt WHERE evt.target_id=t.id AND evt.acquisition_id=a.id ORDER BY evt.id DESC LIMIT 1) AS stage,
       (SELECT json_group_array(DISTINCT json_extract(ep.metadata_json,'$.airDate'))
-        FROM tv_requests live JOIN ${wantedTvEpisodes} re ON re.request_id=live.id JOIN tv_episodes ep ON ep.id=re.episode_id
+        FROM ${history.tv} live JOIN ${history.wanted} re ON re.request_id=live.id JOIN tv_episodes ep ON ep.id=re.episode_id
         WHERE live.target_id=t.id AND live.withdrawn_at IS NULL AND NOT EXISTS (
           SELECT 1 FROM tv_active_episodes active WHERE active.target_id=t.id AND active.episode_id=re.episode_id
         )) AS missing_dates
@@ -85,11 +86,11 @@ export class ActivityReads {
       )
       JOIN ${attempts} a ON a.target_id=t.id
       JOIN tv_entries e ON e.id=t.entry_id
-      LEFT JOIN tv_requests r ON r.id=a.request_id AND r.target_id=t.id
+      LEFT JOIN ${history.tv} r ON r.id=a.request_id AND r.target_id=t.id
       LEFT JOIN tv_publications p ON p.target_id=t.id
       LEFT JOIN tv_versions v ON v.id=p.version_id
       LEFT JOIN retention_resources rr ON rr.namespace='tv-target' AND rr.resource_id=CAST(t.id AS TEXT)
-      WHERE EXISTS (SELECT 1 FROM tv_requests WHERE target_id=t.id)
+      WHERE EXISTS (SELECT 1 FROM ${history.tv} WHERE target_id=t.id)
         AND (a.job_id IN (SELECT value FROM json_each(?))
           OR (a.id=latest.id AND a.job_id IS NOT NULL AND a.finished_at IS NOT NULL))
       ORDER BY t.id,a.id DESC`).all(JSON.stringify(jobIds));

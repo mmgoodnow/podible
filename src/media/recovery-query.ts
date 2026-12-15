@@ -1,5 +1,5 @@
 import { videoHistory } from "../db/lifecycle/video-attempts";
-import { wantedTvEpisodes } from "./tv-demand";
+import { requestReads } from "../db/lifecycle/request-reads";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import type { RecoveryKey } from "./recovery-types";
 
@@ -40,19 +40,20 @@ function queryRecoveryInventory(db: Database, input: RecoveryReadInput) {
   const links = all(`SELECT f.* FROM ${prefix}_versions v ${fileJoin} ORDER BY f.version_id,f.sequence LIMIT ${fileLimit}`, id);
   const files = all(`SELECT DISTINCT c.* FROM managed_content_files c JOIN ${prefix}_version_files f ON f.file_id=c.id
     JOIN ${prefix}_versions v ON v.id=f.version_id ${versionJoin} ORDER BY c.id LIMIT ${fileLimit}`, id);
-  const requests = all(`SELECT * FROM ${prefix}_requests WHERE target_id=? ORDER BY id LIMIT 21`, id);
+  const history = requestReads(db);
+  const requests = all(`SELECT * FROM ${history[prefix]} WHERE target_id=? ORDER BY id LIMIT 21`, id);
   const acquisitions = all(`SELECT * FROM ${videoHistory(db,prefix).attempts} WHERE target_id=? ORDER BY id DESC LIMIT ${historyLimit}`, id);
   const publications = all(`SELECT * FROM ${prefix}_publications WHERE target_id=? LIMIT 2`, id);
   const activeEpisodes = movie ? [] : all("SELECT * FROM tv_active_episodes WHERE target_id=? ORDER BY episode_id LIMIT 501", id);
-  const requestEpisodes = movie ? [] : all(`SELECT e.* FROM ${wantedTvEpisodes} e JOIN tv_requests r ON r.id=e.request_id
+  const requestEpisodes = movie ? [] : all(`SELECT e.* FROM ${history.wanted} e JOIN ${history.tv} r ON r.id=e.request_id
     WHERE r.target_id=? ORDER BY e.request_id,e.episode_id LIMIT 501`, id);
   const episodeMetadata = movie ? [] : all(`SELECT DISTINCT e.* FROM tv_episodes e WHERE e.id IN (
     SELECT a.episode_id FROM tv_active_episodes a WHERE a.target_id=? UNION
-    SELECT q.episode_id FROM ${wantedTvEpisodes} q JOIN tv_requests r ON r.id=q.request_id WHERE r.target_id=?) ORDER BY e.id LIMIT 501`, id, id);
+    SELECT q.episode_id FROM ${history.wanted} q JOIN ${history.tv} r ON r.id=q.request_id WHERE r.target_id=?) ORDER BY e.id LIMIT 501`, id, id);
   const numbering = movie ? [] : all(`SELECT n.* FROM tv_episode_numbering n JOIN tv_targets t ON t.entry_id=n.entry_id
     WHERE t.id=? AND n.scheme='tvdb:aired' AND n.episode_id IN (
       SELECT a.episode_id FROM tv_active_episodes a WHERE a.target_id=? UNION
-      SELECT q.episode_id FROM ${wantedTvEpisodes} q JOIN tv_requests r ON r.id=q.request_id WHERE r.target_id=?)
+      SELECT q.episode_id FROM ${history.wanted} q JOIN ${history.tv} r ON r.id=q.request_id WHERE r.target_id=?)
     ORDER BY n.episode_id LIMIT 501`, id, id, id);
   const coverage = movie ? [] : all(`SELECT f.* FROM tv_version_file_episodes f JOIN tv_versions v ON v.id=f.version_id
     WHERE v.target_id=? ORDER BY f.version_id,f.file_id,f.episode_id LIMIT 501`, id);

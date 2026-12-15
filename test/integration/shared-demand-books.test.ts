@@ -23,15 +23,26 @@ function migrate(db: Database) {
 function fixture(db: Database) {
   migrate(db);
   convertApplication(db);
-  expect(db.query("SELECT type FROM sqlite_schema WHERE name='book_requests'").get()).toEqual({ type: "view" });
+  expect(db.query("SELECT type FROM sqlite_schema WHERE name='book_requests'").get()).toBeNull();
   const repo = new BooksRepo(db);
   const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "reader" });
   return { repo, reader };
 }
 
+test("missing imported book membership is not an implicit withdrawal", () => {
+  using db = new Database(":memory:");
+  const {repo} = fixture(db);
+  const {id} = repo.catalog.createBook({title:"Atlas",author:"A"});
+  const book = repo.catalog.getBook(id)!;
+  expect(repo.catalog.claims(book)).toMatchObject([{source:"library"}]);
+  db.run("DELETE FROM lifecycle_request_items");
+  expect(() => repo.catalog.claims(book)).toThrow(/Missing book demand/);
+});
+
 function expectDemand(db: Database, bookId: number, userId: number | null) {
   const requests = db.query<{ id: number; user_id: number }, [number]>(
-    "SELECT id,user_id FROM book_requests WHERE book_id=?"
+    `SELECT k.id,r.user_id FROM book_request_keys k JOIN lifecycle_requests r ON r.id='book:' || k.id
+      WHERE k.book_id=? AND r.withdrawn_at IS NULL`
   ).all(bookId);
   expect(requests).toEqual(userId === null ? [] : [{ id: expect.any(Number), user_id: userId }]);
   const rows = db.query(`SELECT id,item_id,source,user_id FROM lifecycle_demands

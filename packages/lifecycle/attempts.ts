@@ -3,9 +3,11 @@ import type { Database } from "bun:sqlite";
 // Include unclaimed members: they still participate in transfer and file
 // proofs even after the last person wanting that part of a pack withdraws.
 export const attemptDemand = `
-  SELECT m.acquisition_id,m.item_id,r.id AS request_id
+  SELECT m.acquisition_id,m.item_id,r.id AS request_id,a.required_request_id
   FROM lifecycle_acquisition_items m
+  JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id
   LEFT JOIN lifecycle_request_items d ON d.item_id=m.item_id
+    AND (a.required_request_id IS NULL OR d.id=a.required_request_id)
     AND NOT EXISTS(SELECT 1 FROM lifecycle_suspensions s WHERE s.item_id=m.item_id)
   LEFT JOIN lifecycle_requests r ON r.id=d.id AND r.withdrawn_at IS NULL
   WHERE m.reserved=1`;
@@ -19,12 +21,20 @@ export class AttemptStore {
    * not be cancelled just because they currently have no live claims. */
   abandonedBy(request: string) {
     if (!this.db.inTransaction) throw new Error("Expected withdrawal transaction");
-    const affected = this.db.query<{id:string},[string]>(`
-      SELECT DISTINCT a.id FROM lifecycle_request_items r
+    if (!this.db.query("SELECT 1 FROM lifecycle_requests WHERE id=? AND withdrawn_at IS NOT NULL").get(request))
+      throw new Error("Expected a withdrawn request");
+    // A directed action needs its original approval even if another user
+    // wants the same items. A shared action needs any one live reservation.
+    const rows = this.db.query<{id:string},[string]>(`
+      SELECT id FROM lifecycle_acquisitions WHERE required_request_id=?1 AND status='open'
+      UNION
+      SELECT a.id FROM lifecycle_request_items r
       JOIN lifecycle_acquisition_items m ON m.item_id=r.item_id AND m.reserved=1
-      JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id AND a.status='open'
-      WHERE r.id=?`).all(request);
-    return new Set(affected.map(row => row.id).filter(id => !this.wanted(id).length));
+      JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id AND a.status='open' AND a.required_request_id IS NULL
+      WHERE r.id=?1 AND NOT EXISTS (
+        SELECT 1 FROM (${attemptDemand}) live WHERE live.acquisition_id=a.id AND live.request_id IS NOT NULL
+      )`).all(request);
+    return new Set(rows.map(row => row.id));
   }
 
   wanted(id: string) {
@@ -33,18 +43,25 @@ export class AttemptStore {
       .all(id).map(row => row.item_id);
   }
 
-  start(input: { id: string; reason: string; createdAt: string; itemIds: readonly string[] }) {
+  start(input: { id: string; reason: string; createdAt: string; itemIds: readonly string[]; requiredRequest?: string }) {
     this.db.transaction(() => {
-      this.db.run("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at) VALUES(?,?,'open',?)",
-        [input.id,input.reason,input.createdAt]);
+      if (input.requiredRequest !== undefined && !this.db.query(
+        "SELECT 1 FROM lifecycle_requests WHERE id=? AND withdrawn_at IS NULL").get(input.requiredRequest))
+        throw new Error("Missing active acquisition authorization");
+      this.db.run("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at,required_request_id) VALUES(?,?,'open',?,?)",
+        [input.id,input.reason,input.createdAt,input.requiredRequest ?? null]);
       this.cover(input.id,input.itemIds);
     }).immediate();
   }
 
   // Freeze executable scope before discovery. Keep omitted members as
   // history, but let another job reserve them if demand returns.
-  reserve(id: string, itemIds: readonly string[]) {
+  reserve(id: string, itemIds: readonly string[], authorization: "keep" | "share" = "keep") {
     this.db.transaction(() => {
+      if (authorization === "share") {
+        if (!itemIds.length) throw new Error("Cannot share an empty reservation");
+        this.db.run("UPDATE lifecycle_acquisitions SET required_request_id=NULL WHERE id=?",[id]);
+      }
       this.db.run(`UPDATE lifecycle_acquisition_items SET reserved=0 WHERE acquisition_id=? AND reserved=1
         AND item_id NOT IN (SELECT value FROM json_each(?))`,[id,JSON.stringify(itemIds)]);
       this.cover(id,itemIds);

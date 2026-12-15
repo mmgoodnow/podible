@@ -1,5 +1,5 @@
 import { admitItem } from "@podible/engine/rules";
-import { allocateItems, type RequestClaim } from "@podible/engine/demand";
+import { allocateItems } from "@podible/engine/demand";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
@@ -8,11 +8,12 @@ import { releaseOfferFromResult, type ReleaseOffer } from "../media/release-offe
 import { refreshFeedOffers } from "../media/feed-offers";
 import { assertWorkerActive, durableStep, type WorkerContext } from "../worker/context";
 import { queueTvAcquisition, tvAcquisitionBatch } from "./acquisition";
-import type { TvEntry, TvEpisode, TvTarget } from "./types";
+import type { TvEntry, TvEpisode } from "./types";
+import type { TvFeedInventory } from "./repo";
 import { createTvFeedMatcher, seriesIdentity } from "./feed-agent";
 import { feedBatch } from "../media/feed-identity";
 import { matchFeedItems } from "../worker/feed-matching";
-import { captureTvSeasonScope, eligibleFeedSeason, tvSeasonPackHint, type TvFeedDemand, type TvSeasonPromotion } from "./season-promotion";
+import { captureTvSeasonScope, eligibleFeedSeason, tvSeasonPackHint, type TvSeasonPromotion } from "./season-promotion";
 import { tvSeasonPackPromotionTargets } from "./season-promotion-pilot";
 
 export type TvFeedOffer = Pick<ReleaseOffer, "title" | "provider" | "sizeBytes" | "seeders"> & {
@@ -77,13 +78,12 @@ function acquisitionBatches(target: Scope, shared: boolean) {
   });
 }
 
-type FeedClaim = TvFeedDemand[number] & RequestClaim;
-function scope(ctx: TvFeedContext, target: TvTarget, demand: FeedClaim[], packSeasons: readonly number[]): Scope | null {
+function scope(ctx: TvFeedContext, item: TvFeedInventory, seasons: readonly number[]): Scope | null {
+  const { target,demand,active,retention } = item;
+  const packSeasons = item.optedIn ? seasons : [];
   const targetId = target.id;
   if (!demand.length) return null;
-  const retention = ctx.repo.retention.get({ namespace: "tv-target", id: String(targetId) });
   if (retention?.desiredPresence === "evicted") return null;
-  const active = new Map(ctx.repo.tv.activeEpisodes(targetId).map(row => [row.episode_id, row]));
   const missing = demand.map(request => ({
     requestId: request.requestId,
     episodeIds: request.episodeIds.filter(id => admitItem({ item: { media: "tv", id }, claims: [request], evicted: false }, {
@@ -136,7 +136,7 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
   const packSeasons = [...new Set(seasonHints.filter(season => season !== null))].sort((a, b) => a - b);
   const currentScope = (targetId: number) => {
     const item = ctx.repo.tv.feedInventory(packSeasons.length > 0, targetId).get(targetId);
-    return item && scope(ctx, item.target, item.demand, item.optedIn ? packSeasons : []);
+    return item && scope(ctx,item,packSeasons);
   };
   const projectedOffers = offers.map(publicOffer);
   const releaseRevision = hash([offers.map(o => [o.inboxId, o.key]), projectedOffers]);
@@ -145,7 +145,7 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
     ctx.repo.releaseInbox.consideredForDispatch(entries[index]!.id, "tv", target.targetId, job.id));
   const candidateTargets = await durableStep(ctx, `tv-rss:targets:${releaseRevision}`, () => {
     return [...ctx.repo.tv.feedInventory(packSeasons.length > 0).values()].flatMap(item => {
-      const current = scope(ctx, item.target, item.demand, item.optedIn ? packSeasons : []);
+      const current = scope(ctx,item,packSeasons);
       return current && entries.some((_, i) => !seen(i, current)) ? [current] : [];
     });
   });

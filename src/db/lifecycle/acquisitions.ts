@@ -41,8 +41,20 @@ export function importAttempts(db: Database): void {
   `);
   importEpisodeScope(db);
   classifyReservations(db);
+  importAuthorizations(db,"tv_acquisitions");
   importJobLinks(db);
   importDiscovery(db);
+}
+
+// Until the batch is known only the originating request can authorize
+// the acquisition. An approved season promotion never becomes shareable.
+export function importAuthorizations(db: Database, keys: "tv_acquisitions" | "tv_attempt_keys") {
+  db.exec(`UPDATE lifecycle_acquisitions AS a SET required_request_id='tv:' || k.request_id
+    FROM ${keys} k WHERE a.id='tv:' || k.id AND k.request_id IS NOT NULL AND (
+      a.reason='upgrade' OR NOT EXISTS (
+        SELECT 1 FROM lifecycle_acquisition_items m WHERE m.acquisition_id=a.id AND m.reserved=1
+      )
+    )`);
 }
 
 // File coverage and rejected candidates are useful for provenance but never

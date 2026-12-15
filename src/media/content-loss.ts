@@ -1,3 +1,4 @@
+import { requestReads } from "../db/lifecycle/request-reads";
 import { videoTransfers } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import type { Database } from "bun:sqlite";
@@ -33,7 +34,7 @@ export class ContentLossRepo {
     const intent = this.db.query("SELECT desired_presence FROM retention_resources WHERE namespace=? AND resource_id=?")
       .get(key.namespace, key.id) as { desired_presence: string } | null;
     if (intent?.desired_presence !== "present") return "Loss recovery requires retained present intent";
-    if (!this.db.query(`SELECT 1 FROM ${prefix}_requests WHERE target_id=? AND withdrawn_at IS NULL LIMIT 1`).get(id))
+    if (!this.db.query(`SELECT 1 FROM ${requestReads(this.db)[prefix]} WHERE target_id=? AND withdrawn_at IS NULL LIMIT 1`).get(id))
       return "Loss recovery requires an active request";
     if (this.db.query(`SELECT 1 FROM ${prefix}_publications WHERE target_id=? LIMIT 1`).get(id))
       return "A publication still owns this selection";

@@ -246,7 +246,7 @@ test("the real worker picks up filed TV reports after reopen, validates evidence
     expect(s.repo.screenIssues.diagnosisInput(otherReport.id)?.evidence?.currentFinding).toBe("publication-recorded");
     publish(episode!.id);
 
-    const snapshot = () => ["tv_requests", "tv_targets", "tv_attempt_keys", "lifecycle_acquisitions",
+    const snapshot = () => ["lifecycle_requests", "lifecycle_request_items", "tv_request_keys", "tv_targets", "tv_attempt_keys", "lifecycle_acquisitions",
       "lifecycle_acquisition_items", "tv_active_episodes", "tv_events",
       "managed_content_files", "settings", "screen_issues", "jobs"].map(table => s.db.query(`SELECT * FROM ${table}`).all());
     const before = snapshot();
@@ -308,7 +308,7 @@ test("TV reports bind canonical membership, including exact specials, and never 
     const [first, special, ephemeral] = entry.episodes;
     s.repo.tv.requestEpisodes(s.one, entry.id, {}, [first!.id, special!.id]);
     const subject = { media: "tv", entryId: entry.id, episodeId: special!.id };
-    const snapshot = () => ["tv_requests", "tv_targets", "tv_attempt_keys", "lifecycle_acquisitions",
+    const snapshot = () => ["lifecycle_requests", "lifecycle_request_items", "tv_request_keys", "tv_targets", "tv_attempt_keys", "lifecycle_acquisitions",
       "lifecycle_acquisition_items", "tv_active_episodes", "tv_events", "managed_content_files"]
       .map(table => s.db.query(`SELECT * FROM ${table}`).all());
     const before = snapshot();

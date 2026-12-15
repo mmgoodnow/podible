@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
-import { installVersionReleases, reservationColumn } from "@podible/lifecycle/schema";
-import { classifyReservations } from "./acquisitions";
+import { authorizationColumn, authorizationIndex, installVersionReleases, reservationColumn } from "@podible/lifecycle/schema";
+import { classifyReservations, importAuthorizations } from "./acquisitions";
 import { importDiscovery } from "./discovery";
 import { installCatalogSuspensions } from "./catalog";
 import { backfillFileProofs } from "./file-proofs";
@@ -10,7 +10,7 @@ import { revision, usesLifecycle } from "./installation";
 // it. Only already-converted installations may receive this online upgrade.
 export function upgradeInstallation(db: Database) {
   if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_installation'").get()) return;
-  const previous = () => db.query<{revision:number},[]>("SELECT revision FROM lifecycle_installation WHERE revision IN (5,6,7,8)").get();
+  const previous = () => db.query<{revision:number},[]>("SELECT revision FROM lifecycle_installation WHERE revision IN (5,6,7,8,9)").get();
   if (!previous()) return;
   db.transaction(() => {
     const row = previous();
@@ -25,11 +25,17 @@ export function upgradeInstallation(db: Database) {
       db.exec(`ALTER TABLE lifecycle_acquisition_items ADD COLUMN ${reservationColumn}`);
       classifyReservations(db, "tv_attempt_keys");
     }
+    db.exec(`ALTER TABLE lifecycle_acquisitions ADD COLUMN ${authorizationColumn}; ${authorizationIndex};`);
+    importAuthorizations(db,"tv_attempt_keys");
     if (row.revision < 8) importDiscovery(db);
     for (const kind of ["movie","tv"]) {
       db.exec(`DROP VIEW IF EXISTS ${kind}_acquisition_downloads;
         DROP VIEW IF EXISTS ${kind}_acquisitions;`);
     }
+    db.exec(`DROP VIEW IF EXISTS tv_request_episodes;
+      DROP VIEW IF EXISTS tv_requests;
+      DROP VIEW IF EXISTS movie_requests;
+      DROP VIEW IF EXISTS book_requests;`);
     db.run("UPDATE lifecycle_installation SET revision=? WHERE revision=?",[revision,row.revision]);
     if (!usesLifecycle(db)) throw new Error("Incomplete lifecycle installation");
   }).immediate();

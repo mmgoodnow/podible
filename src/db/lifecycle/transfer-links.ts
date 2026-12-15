@@ -12,7 +12,11 @@ export function videoTransfers(db: Database, kind: Video) {
 export function videoTransferSource(db: Database) {
   if (!usesLifecycle(db)) return (kind: Video) => `(SELECT d.acquisition_id,d.torrent_id,k.target_id
     FROM ${kind}_acquisition_downloads d JOIN ${kind}_acquisitions k ON k.id=d.acquisition_id)`;
-  return (kind: Video) => `(SELECT k.id AS acquisition_id,t.id AS torrent_id,k.target_id
+  return sharedVideoTransfers;
+}
+
+export function sharedVideoTransfers(kind: Video) {
+  return `(SELECT k.id AS acquisition_id,t.id AS torrent_id,k.target_id
     FROM lifecycle_acquisition_transfers x
     JOIN ${kind}_attempt_keys k ON '${kind}:' || k.id=x.acquisition_id
     JOIN torrent_keys t ON t.transfer_id=x.transfer_id)`;

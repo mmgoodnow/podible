@@ -19,23 +19,43 @@ function attemptSource(db: Database, kind: Video, includeExecution: boolean) {
     keys: kind + "_acquisitions",
     open: "k.finished_at IS NULL",
   };
+  return sharedAttempts(kind,includeExecution ? db : undefined);
+}
+
+// A shared TV job must resolve every reserved item and live claimant back
+// to the same series. Use the same projection for admission and execution.
+function tvCoverage(target: string) {
+  return `FROM (${attemptDemand}) m
+    LEFT JOIN lifecycle_tv_items i ON i.item_id=m.item_id AND i.target_id=${target}
+    LEFT JOIN tv_request_keys viewer ON 'tv:' || viewer.id=m.request_id AND viewer.target_id=${target}`;
+}
+
+function sharedAttempts(kind: Video, executionDb?: Database) {
   const validMembership = kind === "movie" ? `EXISTS(
       SELECT 1 FROM lifecycle_acquisition_items m
       WHERE m.acquisition_id=a.id AND m.item_id='movie:' || k.target_id AND m.reserved=1
-    )` : "1";
+    )` : `(k.request_id IS NULL OR a.required_request_id='tv:' || k.request_id OR
+      (a.required_request_id IS NULL AND (
+        SELECT min(i.episode_id IS NOT NULL AND (m.request_id IS NULL OR viewer.id IS NOT NULL))
+        ${tvCoverage("k.target_id")} WHERE m.acquisition_id=a.id
+      )))`;
   return {
     query: `SELECT k.id,k.target_id,${kind === "tv" ? "k.request_id," : ""}
       a.reason,j.id AS job_id,k.decision_json,a.finished_at,a.created_at
-      ${includeExecution ? `,CASE ${liveExecution(db)}
+      ${executionDb ? `,CASE ${liveExecution(executionDb)}
         WHEN 0 THEN 'inactive' WHEN 1 THEN CASE WHEN ${validMembership} THEN 'active' ELSE 'missing-reservation' END
         ELSE 'unlinked' END AS execution` : ""}
       FROM ${kind}_attempt_keys k
       JOIN lifecycle_acquisitions a ON a.id='${kind}:' || k.id
       LEFT JOIN jobs j ON j.acquisition_id=a.id
-      ${includeExecution ? executionJoin : ""}`,
+      ${executionDb ? executionJoin : ""}`,
     keys: kind + "_attempt_keys",
     open: "a.status='open'",
   };
+}
+
+export function sharedVideoHistory(kind: Video) {
+  return "(" + sharedAttempts(kind).query + ")";
 }
 
 export function videoHistory(db: Database, kind: Video) {
@@ -76,7 +96,7 @@ export function abandonedAttempts(db: Database, kind: Video, requestId: number) 
 export function latestTvJob(db: Database) {
   if (!usesLifecycle(db)) return "(SELECT job_id FROM tv_acquisitions WHERE request_id=r.id ORDER BY id DESC LIMIT 1)";
   return `coalesce((SELECT j.id FROM (${attemptDemand}) m
-    JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id AND a.status='open' AND a.reason!='upgrade'
+    JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id AND a.status='open' AND a.required_request_id IS NULL
     JOIN jobs j ON j.acquisition_id=a.id
     WHERE m.request_id='tv:' || r.id ORDER BY j.id DESC LIMIT 1),
     (SELECT j.id FROM tv_attempt_keys k LEFT JOIN jobs j ON j.acquisition_id='tv:' || k.id
@@ -88,11 +108,9 @@ export function latestTvJob(db: Database) {
 export function tvAttemptDemand(db: Database, id: number, target: number) {
   if (!usesLifecycle(db)) return null;
   const rows = db.query<{ episode: number | null; request: number | null; claim: string | null },[string,number]>(`
-    SELECT i.episode_id AS episode,k.id AS request,m.request_id AS claim
-    FROM (${attemptDemand}) m
-    LEFT JOIN lifecycle_tv_items i ON i.item_id=m.item_id AND i.target_id=?2
-    LEFT JOIN tv_request_keys k ON 'tv:' || k.id=m.request_id AND k.target_id=?2
-    WHERE m.acquisition_id=?1 ORDER BY i.episode_id,k.id`).all("tv:" + id,target);
+    SELECT i.episode_id AS episode,viewer.id AS request,m.request_id AS claim
+    ${tvCoverage("?2")}
+    WHERE m.acquisition_id=?1 AND m.required_request_id IS NULL ORDER BY i.episode_id,viewer.id`).all("tv:" + id,target);
   if (!rows.length) return null;
   const members = new Map<number,number[]>();
   for (const { episode, request, claim } of rows) {
@@ -134,7 +152,8 @@ export function startVideoAttempt(db: Database, input: Start, enqueue: (id: numb
     : typedGet(db, sql.insertInto(table).values({ ...key, reason, created_at: createdAt }).returning("id"));
   if (!row) throw new Error("Failed to record video attempt");
   const { id } = row;
-  store?.start({ id: `${kind}:${id}`, reason, createdAt, itemIds: kind === "movie" ? [`movie:${targetId}`] : [] });
+  store?.start({ id: `${kind}:${id}`, reason, createdAt, itemIds: kind === "movie" ? [`movie:${targetId}`] : [],
+    requiredRequest: input.kind === "tv" && input.requestId !== undefined ? "tv:" + input.requestId : undefined });
   const jobId = enqueue(id);
   if (store) linkJob(db,jobId,`${kind}:${id}`);
   else typedRun(db, sql.updateTable(table).set({ job_id: jobId }).where("id", "=", id));
@@ -156,7 +175,11 @@ export function recordVideoDecision(db: Database, kind: Video, id: number, decis
   }
   if (!row) throw new Error("Unknown TV acquisition");
   // A request can span many batches. Only the persisted batch proves coverage.
-  if (episodeIds?.length) store?.reserve(`tv:${id}`, [...new Set(episodeIds)].map(ep => `tv:${row.target_id}:${ep}`));
+  if (store && episodeIds?.length) {
+    const attempt = "tv:" + id;
+    const approval = db.query("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND reason='upgrade'").get(attempt);
+    store.reserve(attempt, [...new Set(episodeIds)].map(ep => `tv:${row.target_id}:${ep}`), approval ? "keep" : "share");
+  }
 }
 
 export function finishVideoAttempt(db: Database, kind: Video, id: number, status: "finished" | "cancelled"): void {

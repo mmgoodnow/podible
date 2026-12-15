@@ -21,9 +21,7 @@ export function withdrawMediaRequest(repo: BooksRepo, kind: "movies" | "tv", req
     for (const {attempt:acquisition,active} of media.openJobs(request.target_id)) {
       const scope = !("request_id" in acquisition) ? "shared"
         : acquisition.request_id === requestId ? "withdrawn-request" : "other-request";
-      // Unscoped historical jobs and opt-in promotions are not shareable.
-      const cancel = abandoned && (scope === "shared" || repo.tv.batchDemand(acquisition))
-        ? abandoned(acquisition.id) : endsAcquisition(scope, remaining);
+      const cancel = abandoned ? abandoned(acquisition.id) : endsAcquisition(scope, remaining);
       if (!cancel) continue;
       if (active && acquisition.job_id !== null)
         repo.markJobCancelled(acquisition.job_id, "Request withdrawn");

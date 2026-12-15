@@ -200,7 +200,8 @@ test("revision 8 retires acquisition views without replaying discovery", () => {
   const job = triggerAutoAcquire(repo,id,["audio"]);
   const names = ["movie_acquisitions","tv_acquisitions","movie_acquisition_downloads","tv_acquisition_downloads"];
   for (const name of names) db.exec(`CREATE VIEW ${name} AS SELECT 1`);
-  db.exec("UPDATE lifecycle_installation SET revision=8");
+  db.exec(`DROP INDEX lifecycle_required_request; ALTER TABLE lifecycle_acquisitions DROP COLUMN required_request_id;
+    UPDATE lifecycle_installation SET revision=8`);
   using worker = openDatabase(f.file);
   for (const name of names) expect(worker.query("SELECT type FROM sqlite_schema WHERE name=?").get(name)).toBeNull();
   expect(triggerAutoAcquire(new BooksRepo(worker),id,["audio"])).toBe(job);
@@ -218,6 +219,7 @@ test("revision 7 backfills discovery and already retried transfers once without 
   db.exec(`DELETE FROM lifecycle_events WHERE reference LIKE 'discovery:%';
     DELETE FROM lifecycle_acquisition_items WHERE acquisition_id LIKE 'discovery:%';
     DELETE FROM lifecycle_acquisitions WHERE reason='discovery';
+    DROP INDEX lifecycle_required_request; ALTER TABLE lifecycle_acquisitions DROP COLUMN required_request_id;
     UPDATE lifecycle_installation SET revision=7;`);
   using upgraded = openDatabase(f.file);
   const next = new BooksRepo(upgraded);
@@ -237,6 +239,7 @@ test("revision 5 upgrades atomically and stale eviction snapshots never override
     ALTER TABLE lifecycle_acquisition_items DROP COLUMN reserved;
     DROP VIEW lifecycle_suspensions;
     ALTER TABLE lifecycle_items ADD COLUMN evicted INTEGER NOT NULL DEFAULT 0 CHECK(evicted IN (0,1));
+    DROP INDEX lifecycle_required_request; ALTER TABLE lifecycle_acquisitions DROP COLUMN required_request_id;
     UPDATE lifecycle_installation SET revision=5;
     INSERT INTO lifecycle_works VALUES('work','fixture');
     INSERT INTO lifecycle_items VALUES('first','work','track','standard',1),('second','work','track','standard',0);
@@ -254,7 +257,7 @@ test("revision 5 upgrades atomically and stale eviction snapshots never override
   expect(store.item("first").evicted).toBe(false);
   expect(store.item("second").evicted).toBe(true);
   using worker = openDatabase(f.file);
-  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[9]]);
+  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[10]]);
   expect(worker.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 

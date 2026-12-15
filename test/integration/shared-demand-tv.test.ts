@@ -24,7 +24,7 @@ function prepareConverted(db: Database) {
 
 function setup(db: Database, root: string) {
   expect(db.query("SELECT name,type FROM sqlite_schema WHERE name IN ('tv_requests','tv_request_episodes') ORDER BY name").all())
-    .toEqual([{ name: "tv_request_episodes", type: "view" }, { name: "tv_requests", type: "view" }]);
+    .toEqual([]);
 
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();

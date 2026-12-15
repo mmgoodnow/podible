@@ -54,6 +54,23 @@ runs all nine scenarios against both pre-cutover and fresh shared SQLite
 databases. The worker suspends itself at the file-read boundary outside the
 write transaction, not on an arbitrary timer tick during a database write.
 
+**Shared revision 10:** book, movie and TV request history and TV episode
+membership now read [shared requests](../src/db/lifecycle/request-reads.ts)
+without four compatibility views. Catalog keys still identify the original
+request. They do not decide who can cancel a shared download.
+
+An unscoped search or a season promotion needs its original viewer's approval.
+Once a normal batch reserves specific items, another viewer can keep it alive.
+The [attempt store](../packages/lifecycle/attempts.ts) computes which jobs
+lost demand inside the withdrawal transaction. [Tests](../test/unit/video-attempts.test.ts)
+exercise three viewers on fresh shared storage, a revision 9 upgrade and
+offline conversion. Independent review found two incomplete-data cases:
+withdrawal now rolls back for missing TV reservations or unresolved viewers,
+and [missing book demand](../test/integration/shared-demand-books.test.ts)
+raises an error rather than silently treating a library import as unwanted.
+TV feed checks read active versions and retention together to stay within
+the same query budget on both layouts. These checks are local only.
+
 **Shared revision 9:** fresh and converted catalogs no longer create movie
 or TV acquisition or download views. Already shared installations remove
 those four views in their upgrade transaction. Readers use catalog keys
@@ -63,8 +80,7 @@ and again in the commit transaction, even when no family key exists.
 [Transfer tests](../test/unit/lifecycle-transfers.test.ts) cover that case.
 Independent review caught an immutable backup regression. The [report test](../test/unit/report-plex-latency.test.ts)
 now exercises revision 8 without upgrading it. Only a disposable rehearsal
-copy may run startup upgrades. This does not remove the remaining 20
-compatibility views or authorize a production migration.
+copy may run startup upgrades. This does not authorize a production migration.
 
 **Shared revision 8:** a book search now reserves its requested formats
 before a release is chosen. [Admission](../src/db/lifecycle/discovery.ts)
@@ -120,7 +136,7 @@ and switch the presence read in one transaction. Unknown origin holds stay
 in place. This is not the offline migration for pre-cutover libraries.
 
 **Proved locally:** the [mixed catalog](../test/integration/lifecycle-versions.test.ts)
-reopens with 20 former write tables replaced by read-only views and four
+reopens with 16 former write tables replaced by read-only views and eight
 removed without views. Existing
 numeric IDs, policy and decision data remain in catalog tables. On converted
 copies [job ownership](../src/db/lifecycle/job-links.ts) is an indexed foreign
@@ -209,7 +225,7 @@ Run `bun run rehearse:lifecycle /path/to/closed-backup.sqlite` on a **closed
 backup of the current application schema**, never a live WAL database. Budget
 space for two private copies plus SQLite working space. One checks complete
 inventory parity. The other compares all 24 original relations against
-20 read-only views and four direct queries. After reopening both copies, the rehearsal compares catalog
+16 read-only views and eight direct queries. After reopening both copies, the rehearsal compares catalog
 identity, request membership, job reservations, additional file coverage, transfer
 and file identities, acquisition and job bindings, releases, suspended items,
 version coverage, contributing releases, file sources and video publications

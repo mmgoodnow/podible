@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
-import { videoHistory } from "../src/db/lifecycle/video-attempts";
-import { videoTransfers } from "../src/db/lifecycle/transfer-links";
+import { sharedVideoHistory, videoHistory } from "../src/db/lifecycle/video-attempts";
+import { sharedVideoTransfers, videoTransfers } from "../src/db/lifecycle/transfer-links";
 
 // Reports must not run startup migrations on immutable backups.
 export function snapshotVideo(db: Database, media: "movie" | "tv") {
@@ -8,6 +8,8 @@ export function snapshotVideo(db: Database, media: "movie" | "tv") {
     const rows = db.query<{revision:number},[]>("SELECT revision FROM lifecycle_installation LIMIT 2").all();
     if (rows.length === 1 && [5,6,7,8].includes(rows[0]!.revision))
       return { attempts: media + "_acquisitions", transfers: media + "_acquisition_downloads" };
+    if (rows.length === 1 && rows[0]!.revision === 9)
+      return { attempts: sharedVideoHistory(media), transfers: sharedVideoTransfers(media) };
   }
   return { attempts: videoHistory(db,media).attempts, transfers: videoTransfers(db,media) };
 }

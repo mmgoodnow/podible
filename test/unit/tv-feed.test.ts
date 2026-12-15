@@ -227,8 +227,9 @@ test("published coverage, withdrawn requests, future/undated episodes never trig
   expect(calls).toBe(0);
 }));
 
-test("default-off season pack hint adds no SQL round trips or catalog hydration for a ready target", () => fixture(async f => {
+test.each(["legacy","shared"])("default-off season pack hint adds no SQL round trips or catalog hydration for a ready target (%s)", storage => fixture(async f => {
   publish(f, f.requested.episodeIds);
+  if (storage === "shared") convertApplication(f.db);
   const ordinary = f.job();
   const hinted = f.job(f.ingest({ ...release("hinted"), title: "Native release alias S02 WEB" }));
   const query = f.db.query.bind(f.db);

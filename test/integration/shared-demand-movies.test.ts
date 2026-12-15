@@ -20,7 +20,7 @@ async function setup() {
   runMigrations(db);
   finalizeJobJournalMigration(db);
   convertApplication(db);
-  expect(db.query("SELECT type FROM sqlite_schema WHERE name='movie_requests'").get()).toEqual({ type: "view" });
+  expect(db.query("SELECT type FROM sqlite_schema WHERE name='movie_requests'").get()).toBeNull();
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
   settings.movies.managedRoot = root;

@@ -790,10 +790,6 @@ BEGIN SELECT RAISE(ABORT, 'TV shadow evidence is immutable'); END;
 CREATE VIEW asset_files AS
       SELECT k."id",k."asset_id",f.path,k."source_path",f.size_bytes AS size,k."start",k."end",k."duration_ms",k."title",k."updated_at",k."identity_path" FROM asset_file_keys k JOIN lifecycle_files f ON f.id=k.inventory_id;
 
-CREATE VIEW book_requests AS
-    SELECT k.id,k.book_id,k.user_id,r.source,r.created_at FROM book_request_keys k
-    JOIN lifecycle_requests r ON r.id='book:' || k.id AND r.user_id=k.user_id WHERE r.withdrawn_at IS NULL;
-
 CREATE VIEW book_torrent_bindings AS
       SELECT b.torrent_id,b.book_id,o.id AS release_id,b.created_at
       FROM book_torrent_owners b
@@ -822,10 +818,6 @@ CREATE VIEW movie_publications AS
       FROM movie_target_keys k JOIN lifecycle_publications p ON p.item_id='movie:' || k.id AND p.status='staged'
       JOIN movie_version_keys v ON v.version_id=p.version_id
       JOIN lifecycle_publication_intents f ON f.scope=p.item_id;
-
-CREATE VIEW movie_requests AS
-    SELECT k.id,k.user_id,k.target_id,r.created_at,r.withdrawn_at FROM movie_request_keys k
-    JOIN lifecycle_requests r ON r.id='movie:' || k.id AND r.user_id=k.user_id;
 
 CREATE VIEW movie_targets AS
       SELECT k.id,k.movie_id,k.policy_key,k.policy_json,v.id AS active_version_id,s.revision,k.created_at
@@ -862,15 +854,6 @@ CREATE VIEW tv_publications AS
       SELECT v.target_id,v.id AS version_id,f.expected_revision,f.created_at FROM tv_version_keys v
       JOIN lifecycle_publication_intents f ON f.scope='tv:' || v.target_id
       WHERE EXISTS(SELECT 1 FROM lifecycle_publications p WHERE p.version_id=v.version_id AND p.status='staged');
-
-CREATE VIEW tv_request_episodes AS
-    SELECT k.id AS request_id,i.entry_id,i.episode_id FROM tv_request_keys k
-    JOIN lifecycle_request_items m ON m.id='tv:' || k.id
-    JOIN lifecycle_tv_items i ON i.item_id=m.item_id AND i.target_id=k.target_id;
-
-CREATE VIEW tv_requests AS
-    SELECT k.id,k.user_id,k.target_id,k.request_key,r.withdrawn_at,r.created_at FROM tv_request_keys k
-    JOIN lifecycle_requests r ON r.id='tv:' || k.id AND r.user_id=k.user_id;
 
 CREATE VIEW tv_targets AS
       SELECT k.id,k.entry_id,k.policy_key,k.policy_json,s.revision,k.created_at

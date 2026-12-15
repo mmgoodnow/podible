@@ -15,10 +15,11 @@ import { migrateVideoAttemptKeys } from "./job-links";
 import { markInstalled } from "./installation";
 import { videoHistory } from "./video-attempts";
 import { videoTransfers } from "./transfer-links";
+import { requestReads } from "./request-reads";
 
 // Numeric IDs referenced by Seerr, jobs and clients stay in the catalog.
 // Only the shared store holds lifetimes, source and episode coverage.
-const projections = `
+const requestKeys = `
   DROP TABLE tv_request_episodes;
   ALTER TABLE tv_requests RENAME TO tv_request_keys;
   ALTER TABLE movie_requests RENAME TO movie_request_keys;
@@ -41,19 +42,6 @@ const projections = `
     SELECT 'tv:' || t.id || ':' || e.episode_id,t.id,t.entry_id,e.episode_id
     FROM tv_targets t JOIN tv_entry_episodes e ON e.entry_id=t.entry_id;
   CREATE INDEX lifecycle_tv_episode ON lifecycle_tv_items(episode_id);
-  CREATE VIEW tv_request_episodes AS
-    SELECT k.id AS request_id,i.entry_id,i.episode_id FROM tv_request_keys k
-    JOIN lifecycle_request_items m ON m.id='tv:' || k.id
-    JOIN lifecycle_tv_items i ON i.item_id=m.item_id AND i.target_id=k.target_id;
-  CREATE VIEW book_requests AS
-    SELECT k.id,k.book_id,k.user_id,r.source,r.created_at FROM book_request_keys k
-    JOIN lifecycle_requests r ON r.id='book:' || k.id AND r.user_id=k.user_id WHERE r.withdrawn_at IS NULL;
-  CREATE VIEW movie_requests AS
-    SELECT k.id,k.user_id,k.target_id,r.created_at,r.withdrawn_at FROM movie_request_keys k
-    JOIN lifecycle_requests r ON r.id='movie:' || k.id AND r.user_id=k.user_id;
-  CREATE VIEW tv_requests AS
-    SELECT k.id,k.user_id,k.target_id,k.request_key,r.withdrawn_at,r.created_at FROM tv_request_keys k
-    JOIN lifecycle_requests r ON r.id='tv:' || k.id AND r.user_id=k.user_id;
 `;
 
 /** Offline migration only. Compare both directions before committing a new
@@ -82,7 +70,7 @@ export function convertApplication(db: Database) {
     db.exec("CREATE UNIQUE INDEX lifecycle_managed_path ON lifecycle_files(path) WHERE id LIKE 'managed:%'");
     migrateTransfers(db);
     migrateFiles(db);
-    db.exec(projections);
+    db.exec(requestKeys);
     migrateBookAttempts(db);
     for (const kind of ["movie", "tv"] as const) migrateVideoAttemptKeys(db,kind);
     migrateBookVersions(db);
@@ -91,7 +79,11 @@ export function convertApplication(db: Database) {
     projectPublications(db);
     migrateBindings(db);
     markInstalled(db);
-    const replacements = new Map<string,string>();
+    const history = requestReads(db);
+    const replacements = new Map<string,string>([
+      ["book_requests",history.book], ["movie_requests",history.movie],
+      ["tv_requests",history.tv], ["tv_request_episodes",history.episodes],
+    ]);
     for (const kind of ["movie","tv"] as const) {
       replacements.set(kind + "_acquisitions", videoHistory(db,kind).attempts);
       replacements.set(kind + "_acquisition_downloads", `(SELECT acquisition_id,torrent_id FROM ${videoTransfers(db,kind)})`);

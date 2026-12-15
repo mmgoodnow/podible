@@ -1,3 +1,4 @@
+import { requestReads } from "../db/lifecycle/request-reads";
 import { videoTransfers } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import type { Database } from "bun:sqlite";
@@ -56,16 +57,17 @@ export class TestRequests {
     const { kind: type, itemId, requestId, userId } = test;
     const done = test.phase === "withdrawn";
     if (JSON.stringify(this.get(type, itemId)) !== JSON.stringify(test) || test.phase === "retired") return null;
+    const history = requestReads(this.db);
     const exists = (sql: string, ...args: number[]) => !!this.db.query(sql).get(...args);
     if (type === "book") {
       if (done ? exists("SELECT 1 FROM books WHERE id=?", itemId) :
         !exists("SELECT 1 FROM books WHERE id=? AND added_by_user_id=?", itemId, userId)) return null;
-      if (exists("SELECT 1 FROM book_requests WHERE book_id=? AND user_id<>?", itemId, userId)) return null;
+      if (exists(`SELECT 1 FROM ${history.book} WHERE book_id=? AND user_id<>?`, itemId, userId)) return null;
       if (this.busy(itemId)) return null;
     } else {
       const parent = type === "movie" ? "movie_id" : "entry_id";
-      if (!exists(`SELECT 1 FROM ${type}_requests WHERE id=? AND user_id=? AND target_id=? AND withdrawn_at IS ${done ? "NOT " : ""}NULL`, requestId, userId, itemId)
-        || exists(`SELECT 1 FROM ${type}_requests WHERE target_id=? AND id<>?`, itemId, requestId)
+      if (!exists(`SELECT 1 FROM ${history[type]} WHERE id=? AND user_id=? AND target_id=? AND withdrawn_at IS ${done ? "NOT " : ""}NULL`, requestId, userId, itemId)
+        || exists(`SELECT 1 FROM ${history[type]} WHERE target_id=? AND id<>?`, itemId, requestId)
         || exists(`SELECT 1 FROM ${type}_targets WHERE ${parent}=(SELECT ${parent} FROM ${type}_targets WHERE id=?) AND id<>?`, itemId, itemId)
         || exists(`SELECT 1 FROM ${videoHistory(this.db,type).attempts} WHERE target_id=? AND finished_at IS NULL`, itemId)
         || exists(`SELECT 1 FROM ${type}_publications WHERE target_id=?`, itemId)

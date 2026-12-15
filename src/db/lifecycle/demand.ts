@@ -3,6 +3,7 @@ import { DemandStore } from "@podible/lifecycle/store";
 import { removeBookReleases } from "./releases";
 import { LegacyRequests } from "./legacy-requests";
 import { usesLifecycle } from "./installation";
+import { requestReads } from "./request-reads";
 
 type Family = "books" | "movies" | "tv";
 export type Request = {
@@ -91,12 +92,13 @@ class CatalogDemand {
   withdraw(family: Family, requestId: number, at: string) {
     const id = prefix[family] + requestId;
     const row = this.db.query<{ user_id: number },[string]>("SELECT user_id FROM lifecycle_requests WHERE id=?").get(id);
-    return !!row && this.store.withdraw(id,row.user_id,at).length > 0;
+    if (!row) throw new Error("Missing lifecycle request");
+    return this.store.withdraw(id,row.user_id,at).length > 0;
   }
 
   ensureBook(bookId: number) {
     const row = this.db.query<{ added_at: string },[number]>("SELECT added_at FROM books WHERE id=?").get(bookId);
-    if (!row || this.db.query("SELECT 1 FROM book_requests WHERE book_id=?").get(bookId)) return;
+    if (!row || this.db.query(`SELECT 1 FROM ${requestReads(this.db).book} WHERE book_id=?`).get(bookId)) return;
     this.store.request({ family:"books", userId:null, source:"library", id:"library:" + bookId,
       ...this.scope("books",bookId) },row.added_at,"renew");
   }

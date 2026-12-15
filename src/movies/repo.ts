@@ -1,3 +1,4 @@
+import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import { videoTransfers } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { dbSql, typedGet } from "../db/typed";
@@ -154,26 +155,26 @@ export class MovieRepo {
   requests(userId: number) {
     return this.db
       .query(
-        "SELECT id,target_id AS targetId,created_at AS createdAt FROM movie_requests WHERE user_id=? ORDER BY id DESC",
+        `SELECT id,target_id AS targetId,created_at AS createdAt FROM ${requestReads(this.db).movie} WHERE user_id=? ORDER BY id DESC`,
       )
       .all(userId) as { id: number; targetId: number; createdAt: string }[];
   }
   requestsForMovie(userId: number, tmdbId: number): { id: number }[] {
     return this.db.query<{ id: number }, [number, number]>(`SELECT r.id FROM movies m
-      JOIN movie_targets t ON t.movie_id=m.id JOIN movie_requests r ON r.target_id=t.id
+      JOIN movie_targets t ON t.movie_id=m.id JOIN ${requestReads(this.db).movie} r ON r.target_id=t.id
       WHERE m.tmdb_id=? AND r.user_id=? ORDER BY r.id DESC`).all(tmdbId, userId);
   }
   canAccessTarget(userId: number, targetId: number): boolean {
     return Boolean(
       this.db
-        .query("SELECT 1 FROM movie_requests WHERE user_id=? AND target_id=?")
+        .query(`SELECT 1 FROM ${requestReads(this.db).movie} WHERE user_id=? AND target_id=?`)
         .get(userId, targetId),
     );
   }
   requestById(id: number) {
     return this.db
       .query(
-        "SELECT id,user_id,target_id,withdrawn_at,created_at FROM movie_requests WHERE id=?",
+        `SELECT id,user_id,target_id,withdrawn_at,created_at FROM ${requestReads(this.db).movie} WHERE id=?`,
       )
       .get(id) as {
       id: number;
@@ -185,10 +186,8 @@ export class MovieRepo {
   }
   demand(target: { id: number; movie_id: number }): ItemDemand {
     const claims = this.db.query<RequestClaim, [number]>(`
-      SELECT r.id AS requestId,r.user_id AS userId,r.created_at AS createdAt,
-        CASE WHEN EXISTS (SELECT 1 FROM movie_request_origins o WHERE o.request_id=r.id)
-          THEN 'seerr' ELSE 'direct' END AS source
-      FROM movie_requests r WHERE r.target_id=? AND r.withdrawn_at IS NULL ORDER BY r.id`).all(target.id);
+      SELECT ${claimColumns} FROM ${requestReads(this.db).movieClaims} r
+      WHERE r.target_id=? ORDER BY r.id`).all(target.id);
     const evicted = !!this.db.query("SELECT 1 FROM retention_resources WHERE namespace='movie-target' AND resource_id=? AND desired_presence='evicted'").get(String(target.id));
     return { item: { media: "movie", id: target.movie_id }, claims, evicted };
   }
@@ -197,7 +196,7 @@ export class MovieRepo {
     return (
       this.db
         .query(
-          "SELECT COUNT(*) AS n FROM movie_requests WHERE target_id=? AND withdrawn_at IS NULL",
+          `SELECT COUNT(*) AS n FROM ${requestReads(this.db).movie} WHERE target_id=? AND withdrawn_at IS NULL`,
         )
         .get(targetId) as { n: number }
     ).n;
@@ -273,7 +272,7 @@ export class MovieRepo {
     return (
       this.db
         .query(
-          `SELECT COUNT(DISTINCT r.id) AS n FROM movie_requests r
+          `SELECT COUNT(DISTINCT r.id) AS n FROM ${requestReads(this.db).movie} r
       JOIN ${videoTransfers(this.db,"movie")} d ON d.target_id=r.target_id
       WHERE d.torrent_id=? AND r.withdrawn_at IS NULL`,
         )

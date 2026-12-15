@@ -1,4 +1,4 @@
-import { wantedTvEpisodes } from "../media/tv-demand";
+import { requestReads } from "../db/lifecycle/request-reads";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import type { JobRow } from "../app-types";
 import { immediateTransaction } from "../db-transaction";
@@ -128,7 +128,7 @@ export class ScreenIssuesRepo {
     return this.db.query<SubjectRow, [number, number]>(`SELECT m.id,json_extract(m.metadata_json,'$.title') AS title,
       EXISTS (SELECT 1 FROM movie_targets t WHERE t.movie_id=m.id AND (
         EXISTS (SELECT 1 FROM movie_versions v WHERE v.id=t.active_version_id AND v.movie_id=m.id)
-        OR EXISTS (SELECT 1 FROM movie_requests r WHERE r.target_id=t.id AND r.user_id=? AND r.withdrawn_at IS NULL))) AS visible
+        OR EXISTS (SELECT 1 FROM ${requestReads(this.db).movie} r WHERE r.target_id=t.id AND r.user_id=? AND r.withdrawn_at IS NULL))) AS visible
       FROM movies m WHERE m.tmdb_id=?`).get(userId, tmdbId);
   }
 
@@ -136,7 +136,7 @@ export class ScreenIssuesRepo {
     return this.db.query<SubjectRow, [number, number]>(`SELECT e.id,json_extract(e.metadata_json,'$.title') AS title,
       EXISTS (SELECT 1 FROM tv_targets t WHERE t.entry_id=e.id AND (
         EXISTS (SELECT 1 FROM tv_active_episodes a WHERE a.target_id=t.id)
-        OR EXISTS (SELECT 1 FROM tv_requests r WHERE r.target_id=t.id AND r.user_id=? AND r.withdrawn_at IS NULL))) AS visible
+        OR EXISTS (SELECT 1 FROM ${requestReads(this.db).tv} r WHERE r.target_id=t.id AND r.user_id=? AND r.withdrawn_at IS NULL))) AS visible
       FROM tv_entries e WHERE e.id=? AND EXISTS (SELECT 1 FROM tv_entry_refs r WHERE r.entry_id=e.id)`).get(userId, entryId);
   }
 
@@ -150,13 +150,14 @@ export class ScreenIssuesRepo {
     if (published) return "publication-recorded";
 
     // Loss recovery clears active selection. Consult historical markers only for the reporter's own active request.
+    const history = requestReads(this.db);
     const lost = media === "movie"
       ? this.db.query(`SELECT 1 FROM movie_targets t JOIN media_content_losses l ON l.namespace='movie-target' AND l.target_id=t.id
-          WHERE t.movie_id=? AND EXISTS (SELECT 1 FROM movie_requests r WHERE r.target_id=t.id AND r.user_id=? AND r.withdrawn_at IS NULL)
+          WHERE t.movie_id=? AND EXISTS (SELECT 1 FROM ${history.movie} r WHERE r.target_id=t.id AND r.user_id=? AND r.withdrawn_at IS NULL)
           LIMIT 1`).get(titleId, userId)
       : this.db.query(`SELECT 1 FROM tv_targets t JOIN media_content_losses l ON l.namespace='tv-target' AND l.target_id=t.id
           WHERE t.entry_id=? AND EXISTS (
-            SELECT 1 FROM tv_requests r JOIN ${wantedTvEpisodes} ep ON ep.request_id=r.id AND ep.entry_id=t.entry_id
+            SELECT 1 FROM ${history.tv} r JOIN ${history.wanted} ep ON ep.request_id=r.id AND ep.entry_id=t.entry_id
             WHERE r.target_id=t.id AND r.user_id=? AND r.withdrawn_at IS NULL AND (? IS NULL OR ep.episode_id=?)
               AND EXISTS (SELECT 1 FROM tv_versions v JOIN tv_version_file_episodes f ON f.version_id=v.id
                 WHERE v.target_id=t.id AND f.file_id=l.file_id AND f.episode_id=ep.episode_id))

@@ -56,7 +56,8 @@ function versionQuality(version: TvVersion, episodeId: number, policy: VideoQual
 }
 
 export function captureTvSeasonScope(repo: BooksRepo, target: TvTarget, entry: TvEntry, demand: TvFeedDemand,
-  activeByEpisode: ReadonlyMap<number, TvActiveEpisode>, season: number, targetIntent: ReturnType<BooksRepo["retention"]["get"]>): TvSeasonScope | null {
+  activeByEpisode: ReadonlyMap<number, TvActiveEpisode>, season: number,
+  targetIntent: {desiredPresence:"present" | "evicted"; revision:number} | null): TvSeasonScope | null {
   if (season <= 0 || !entry.tmdbId || !entry.tvdbId || entry.episodes.length > 5000 || targetIntent?.desiredPresence === "evicted") return null;
   const episodes = entry.episodes.filter(episode => airedNumber(episode)?.season === season);
   if (episodes.length < 2 || episodes.length > maxEpisodes || episodes.some(episode =>

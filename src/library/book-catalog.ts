@@ -1,5 +1,6 @@
 import { assertPositiveInt } from "../db/positive-id";
 import { requests } from "../db/lifecycle/demand";
+import { bookClaims, requestReads } from "../db/lifecycle/request-reads";
 import { immediateTransaction } from "../db-transaction";
 import type { Claim, RequestClaim } from "@podible/engine/demand";
 import { dbSql, typedGet, typedAll, typedRun } from "../db/typed";
@@ -156,8 +157,8 @@ export class BookCatalog {
   withdrawRequest(bookId: number, userId: number) {
     return immediateTransaction(this.db, this.beforeWrite, () => {
       const shared = requests(this.db);
-      const request = typedGet(this.db, dbSql.selectFrom("book_requests").select("id")
-        .where("book_id", "=", bookId).where("user_id", "=", userId));
+      const request = this.db.query<{id:number},[number,number]>(
+        `SELECT id FROM ${requestReads(this.db).book} WHERE book_id=? AND user_id=?`).get(bookId,userId);
       if (!request || !shared.withdraw("books", request.id, nowIso())) return false;
       shared.ensureBook(bookId);
       return true;
@@ -167,6 +168,8 @@ export class BookCatalog {
   // Adding a work currently asks for both formats. A library import may have
   // no known requester; never interpret that as permission to drop the work.
   claims(book: Pick<LibraryBook, "id" | "addedAt">): Claim[] {
+    const current = bookClaims(this.db,book.id);
+    if (current) return current;
     const requests = this.db.query<RequestClaim, [number]>(`SELECT id AS requestId,user_id AS userId,created_at AS createdAt,source
       FROM book_requests WHERE book_id=? ORDER BY id`).all(book.id);
     return requests.length ? requests : [{ source: "library", userId: null, createdAt: book.addedAt }];

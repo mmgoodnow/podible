@@ -1,4 +1,4 @@
-import { wantedTvEpisodes } from "../media/tv-demand";
+import { requestReads } from "../db/lifecycle/request-reads";
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { immediateTransaction } from "../db-transaction";
@@ -49,10 +49,11 @@ export class NotificationsRepo {
   }
 
   private eligibleWatch(userId: number, { kind, tmdbId }: WatchTitle): Watch | null {
+    const history = requestReads(this.db);
     if (kind === "movie") {
       const pending = this.db.query(`SELECT 1 FROM movies m
         WHERE m.tmdb_id=? AND NOT EXISTS (SELECT 1 FROM movie_targets t WHERE t.movie_id=m.id AND t.active_version_id IS NOT NULL)
-        AND EXISTS (SELECT 1 FROM movie_targets t JOIN movie_requests r ON r.target_id=t.id
+        AND EXISTS (SELECT 1 FROM movie_targets t JOIN ${history.movie} r ON r.target_id=t.id
           LEFT JOIN retention_resources p ON p.namespace='movie-target' AND p.resource_id=CAST(t.id AS TEXT)
           WHERE t.movie_id=m.id AND r.withdrawn_at IS NULL AND p.desired_presence IS NOT 'evicted')`).get(tmdbId);
       return pending ? { userId } : null;
@@ -62,7 +63,7 @@ export class NotificationsRepo {
     if (entries.length !== 1) return null;
     const entryId = entries[0]!.id;
     const episodes = this.db.query<{ id: number }, [number]>(`SELECT DISTINCT m.episode_id AS id
-      FROM tv_targets t JOIN tv_requests r ON r.target_id=t.id JOIN ${wantedTvEpisodes} m ON m.request_id=r.id AND m.entry_id=t.entry_id
+      FROM tv_targets t JOIN ${history.tv} r ON r.target_id=t.id JOIN ${history.wanted} m ON m.request_id=r.id AND m.entry_id=t.entry_id
       JOIN tv_episode_numbering n ON n.entry_id=m.entry_id AND n.episode_id=m.episode_id AND n.scheme='tvdb:aired'
       LEFT JOIN retention_resources p ON p.namespace='tv-target' AND p.resource_id=CAST(t.id AS TEXT)
       WHERE t.entry_id=? AND r.withdrawn_at IS NULL AND p.desired_presence IS NOT 'evicted'
@@ -90,7 +91,7 @@ export class NotificationsRepo {
   moviePublished(targetId: number, revision: number) {
     const movie = this.db.query<{ tmdbId: number; title: string }, [number]>(`SELECT m.tmdb_id AS tmdbId,
       json_extract(m.metadata_json,'$.title') AS title FROM movie_targets t JOIN movies m ON m.id=t.movie_id WHERE t.id=?`).get(targetId)!;
-    const owners = this.db.query<{ userId: number }, [number]>(`SELECT user_id AS userId FROM movie_requests r
+    const owners = this.db.query<{ userId: number }, [number]>(`SELECT user_id AS userId FROM ${requestReads(this.db).movie} r
       WHERE target_id=? AND withdrawn_at IS NULL
       AND NOT EXISTS (SELECT 1 FROM movie_request_origins o WHERE o.request_id=r.id)`).all(targetId);
     const watches = this.watches({ kind: "movie", tmdbId: movie.tmdbId });
@@ -106,6 +107,7 @@ export class NotificationsRepo {
   /** Match newly verified episodes to exact request membership and to explicit, entry-scoped watches. */
   tvPublished(targetId: number, revision: number, episodeIds: number[]) {
     if (!episodeIds.length) return;
+    const history = requestReads(this.db);
     const ids = JSON.stringify(episodeIds);
     const entry = this.db.query<{ id: number; tmdbId: number | null; title: string }, [number]>(`SELECT e.id,
       json_extract(e.metadata_json,'$.tmdbId') AS tmdbId,json_extract(e.metadata_json,'$.title') AS title
@@ -116,7 +118,7 @@ export class NotificationsRepo {
       WHERE n.entry_id=? AND n.scheme='tvdb:aired' AND n.season IS NOT NULL AND n.episode IS NOT NULL
     `).all(ids, entry.id);
     const owners = this.db.query<{ userId: number; episodeId: number }, [number, string]>(`SELECT DISTINCT r.user_id AS userId,m.episode_id AS episodeId
-      FROM tv_requests r JOIN ${wantedTvEpisodes} m ON m.request_id=r.id
+      FROM ${history.tv} r JOIN ${history.wanted} m ON m.request_id=r.id
       WHERE r.target_id=? AND r.withdrawn_at IS NULL AND r.request_key GLOB 'native-seasons:*'
       AND m.episode_id IN (SELECT value FROM json_each(?))`).all(targetId, ids);
     const byId = new Map(episodes.map(ep => {
