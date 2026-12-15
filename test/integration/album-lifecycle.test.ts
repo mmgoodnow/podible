@@ -235,9 +235,9 @@ test.each(["fresh", "converted"] as const)("listeners share a disc through resta
   const upgrade = await app.command("first", "upgrade", owner);
   f.state.missingEncore = true;
   await expect(run(upgrade.jobId!)).rejects.toThrow("Publication not verified");
-  expect(app.operation(upgrade.jobId!)).toMatchObject({ stage: "verify", failures: 1 });
+  expect(app.operation(upgrade.jobId!)).toMatchObject({ stage: "verify-publication", failures: 1 });
   await expect(run(upgrade.jobId!)).rejects.toThrow("Publication not verified");
-  expect(app.operation(upgrade.jobId!)).toMatchObject({ stage: "verify", failures: 2 });
+  expect(app.operation(upgrade.jobId!)).toMatchObject({ stage: "verify-publication", failures: 2 });
   const [, remaster] = f.published.keys();
   expect(f.published.get(remaster!)).toEqual(itemIds.map(itemId => ({ itemId, files: [f.disc("remaster")] })));
   expectTracks(2, original!, remaster!);
@@ -804,6 +804,34 @@ test("a changed staged file cannot inherit an earlier publication proof across r
   await app.run(request.jobId!);
   app.expectTracks(1,staged!);
   expect(f.registrations).toEqual(["original"]);
+});
+
+for (const layout of ["fresh", "converted"] as const)
+test("indexing an album parks until the publisher confirms the remaining track after restart: " + layout, async () => {
+  using f = fixture(layout);
+  const first = await f.app.command("first");
+  const job = first.jobId!;
+  f.services.families[0]!.resolve = async () => ({workId, items:[tracks[0]!]});
+  await f.app.command("second");
+  const verify = f.services.verify;
+  f.services.verify = async () => "pending" as const;
+  await f.app.step(job);
+  await f.app.step(job);
+  const parked = f.app.operation(job);
+  expect(parked).toMatchObject({stage:"verify-publication", status:"waiting", lease:null, failures:0});
+  const [staged] = f.published.keys();
+  expect(f.app.repo.operations.signalPublications("plex:",true)).toBe(0);
+  await f.app.command("first","withdraw",{requestId:first.requestId});
+  const app = f.restart();
+  expect(app.repo.operations.signalPublications("publication:" + staged)).toBe(1);
+  expect(await app.tick()).toBe(true);
+  expect(app.operation(job)).toMatchObject({status:"waiting", failures:0});
+  expect(JSON.parse(app.operation(job).state_json!).window.deadline).toBe(JSON.parse(parked.state_json!).window.deadline);
+  expect(f.published.get(staged!)?.map(row => row.itemId)).toEqual([tracks[0]!.id]);
+  f.services.verify = verify;
+  await app.run(job);
+  expect(f.registrations).toEqual(["original"]);
+  expect(app.db.query("SELECT item_id FROM lifecycle_publications WHERE status='active'").values()).toEqual([[tracks[0]!.id]]);
 });
 
 test("a batch acknowledgement cannot stand in for the verified track IDs", async () => {

@@ -4,6 +4,7 @@ import { prepareActivation } from "@podible/engine/activation";
 import { fingerprint } from "./selection";
 import type { ItemCommand, ItemServices } from "../media/item-family";
 import type { JobClaim } from "./job-operation";
+import type { PublicationWait } from "./publication-wait";
 import { baseline, checkBaseline, incumbents } from "./item-selection";
 
 const publication = z.union([
@@ -25,10 +26,10 @@ export function publicationSnapshot(jobs:BooksRepo["itemJobs"], acquisition:stri
 // The staged version is the durable intent. Only the publisher can say
 // which writes took effect before a crash; its search index can lag both ways.
 export async function reconcilePublication(repo: BooksRepo, command: ItemCommand, services: ItemServices,
-  claim: JobClaim, active: () => void) {
+  claim: JobClaim, active: () => void, wait: PublicationWait) {
   const jobs = repo.itemJobs;
   const scope = jobs.scope(command,"reconcile");
-  const receipt = publication.parse(JSON.parse(claim.state_json ?? "null"));
+  const receipt = publication.parse(wait.pending ?? JSON.parse(claim.state_json ?? "null"));
   const versionId = "version:" + command.id;
   const items = scope.items.map(item => item.id);
   if (receipt.versionId !== versionId || receipt.v === 1 &&
@@ -69,7 +70,12 @@ export async function reconcilePublication(repo: BooksRepo, command: ItemCommand
         },
       },
     },
-    verify:() => services.verify(versionId,projection.coverage),
+    async verify() {
+      const check = wait.begin("publication:" + versionId, receipt);
+      const proof = await services.verify(versionId,projection.coverage);
+      if (proof === "pending") return check.pending("Publication not verified");
+      return proof;
+    },
     unverified() { throw new Error("Publication not verified"); },
     promote(verified) {
       jobs.store.activate(versionId,verified);

@@ -40,6 +40,8 @@ export type WorkerContext = {
   assertOperationActive?: () => void;
   deferProvider?: (delayMs: number) => never;
   onPlexChange?: (section: string, wake: () => void) => () => void;
+  connectPublisher?: () => void;
+  publicationWait?: import("./publication-wait").PublicationWait;
   transferWait?: import("./media-completion").TransferWait;
   execution?: {
     key: string;

@@ -2,6 +2,23 @@
 // existence of a file. Identity includes the ordered paths and media keys.
 export type PublicationBinding = {itemId:string; identity:string};
 
+export type VerificationWindow = { interval: number; deadline: number; scanAt: number };
+
+// Wakes advance the next read, never the deadline or the next permitted scan.
+export function verificationWindow(now: number, attempts = 120, retryMs = 5000): VerificationWindow {
+  const interval = Math.max(1, retryMs);
+  return { interval, deadline: now + Math.max(0, attempts - 1) * interval, scanAt: 0 };
+}
+
+export function verificationCheck(window: VerificationWindow, now: number) {
+  const scan = now >= window.scanAt;
+  return {
+    scan, final: now >= window.deadline,
+    afterScan: scan ? { ...window, scanAt: now + 30_000 } : window,
+    nextRead: (after: number) => Math.min(after + window.interval, window.deadline),
+  };
+}
+
 // A staged version may cover less than the request, but never more. Only
 // splittable batches may reserve a successor for still-unfulfilled members.
 export type PublicationBatch = {

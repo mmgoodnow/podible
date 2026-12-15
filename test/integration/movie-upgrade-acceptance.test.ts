@@ -226,13 +226,12 @@ async function setup(engine: Engine, plexAttempts = 3, initialize: typeof runMig
   };
   const versionCount = () =>
     db.query<{ n:number },[]>(`SELECT COUNT(*) AS n FROM ${videoVersionKeys(db,"movie")}`).get()!.n;
-  async function convertAndRestore() {
+  async function restoreAfter(exercise: () => Promise<void>) {
     if (worker) throw new Error("Stop the worker before restoring the backup");
-    const backup = path.join(root, "before-conversion.sqlite");
+    const backup = path.join(root, "before-upgrade.sqlite");
     db.query("VACUUM INTO ?").run(backup);
-    convertApplication(db);
-    expect(db.query("SELECT reason,status FROM lifecycle_acquisitions ORDER BY reason").values())
-      .toEqual([["initial","finished"],["upgrade","open"]]);
+    await exercise();
+    if (worker) throw new Error("Stop the upgraded worker before restoring the backup");
     expect(db.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
     expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
     // A restored snapshot must never inherit the converted database's WAL.
@@ -251,7 +250,7 @@ async function setup(engine: Engine, plexAttempts = 3, initialize: typeof runMig
     repo = new BooksRepo(db);
   }
   return {
-    root, get db() { return db; }, get repo() { return repo; }, convertAndRestore,
+    root, get db() { return db; }, get repo() { return repo; }, restoreAfter,
     configure, start, crash, exchange, rpc, settled, paused, release,
     state, version, links, oldAvailable, retained, reconcile, versionCount,
     close: async () => {
@@ -275,7 +274,10 @@ for (const mode of modes) {
       const s = await setup("sqlite");
       try {
         if (mode === "converted") convertApplication(s.db);
-        const pid = await s.start(process.env.PODIBLE_PREVIOUS_WORKER);
+        // The previous worker cannot read a new verification cursor. Even
+        // without conversion it must restart on its own pre-upgrade backup.
+        const rollback = boundary === "plex-check" && process.env.PODIBLE_ROLLBACK_WORKER;
+        const pid = await s.start(rollback || process.env.PODIBLE_PREVIOUS_WORKER);
         const request = await s.rpc("movies.request", { tmdbId: fixtureMovie.tmdbId });
         await s.settled(request.id);
         const old = await s.version(request.targetId);
@@ -285,7 +287,28 @@ for (const mode of modes) {
         await s.oldAvailable(request, old, true);
         const link = s.repo.getJobExecution(upgrade.job!.id)!;
         await s.crash();
-        if (mode === "restore at crash") await s.convertAndRestore();
+        if (mode === "restore at crash" || rollback) await s.restoreAfter(async () => {
+          if (mode === "restore at crash") {
+            convertApplication(s.db);
+            expect(s.db.query("SELECT reason,status FROM lifecycle_acquisitions ORDER BY reason").values())
+              .toEqual([["initial","finished"],["upgrade","open"]]);
+          }
+          if (rollback) {
+            const marker = checkpointFile(s.root,boundary);
+            await fs.rename(marker, marker + ".before");
+            const before = await s.state();
+            const upgraded = await s.start();
+            expect((await s.paused(boundary)).pid).toBe(upgraded);
+            expect(s.repo.operations.get(link.run_id!)).toMatchObject({stage:"verify-publication",status:"running"});
+            await s.oldAvailable(request, old, true);
+            await s.crash();
+            const interrupted = await s.state();
+            expect(interrupted.addCalls).toEqual(before.addCalls);
+            expect(interrupted.stats.searches).toBe(before.stats.searches);
+            expect(interrupted.stats.probes).toBe(before.stats.probes);
+          }
+        });
+        if (rollback) expect(s.repo.operations.get(link.run_id!)!.stage).not.toBe("verify-publication");
         if (mode === "convert at crash") convertApplication(s.db);
         const converted = mode === "convert at crash" || mode === "converted";
         if (converted) {

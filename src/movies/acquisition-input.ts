@@ -9,7 +9,7 @@ import { assessVideoUpgrade, evaluateVideoQuality, videoQualityPolicySchema } fr
 import type { MovieServices } from "./operations";
 import { assessConfirmedNukeReplacement } from "../media/release-health";
 import { reconcileMovieView } from "./publication";
-import { recoverPublishedView } from "../worker/media-completion";
+import { pendingProjection, recoverPublishedView } from "../worker/media-completion";
 
 export const movieAcquisitionPayloadSchema = z.object({
   acquisitionId: z.number().int().positive(),
@@ -84,6 +84,11 @@ export async function prepareMovie(
   // Search inputs may be cached. A later committed effect always supersedes
   // the corresponding state in that initial snapshot.
   const { manualOffer, feedOffers, ...pinned } = readMovieIntake(acquisition.decision_json) ?? {};
+  const verifying = pendingProjection(ctx);
+  if (verifying && (verifying.acquisitionId !== acquisition.id || verifying.configuration !== configuration ||
+      verifying.items.length !== 1 || verifying.items[0] !== target.id ||
+      verifying.versionId !== (pinned.publication?.versionId ?? pinned.reusedVersionId)))
+    throw new Error("Pending movie publication changed identity");
   const manual = { manualOffer, feedOffers };
   const initial = await durableStep(ctx, "movie:target-snapshot", () => {
     const repairs = ctx.repo.contentLoss.retryDownloads({ namespace: "movie-target", id: String(target.id) });

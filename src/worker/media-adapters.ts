@@ -60,8 +60,8 @@ const movie: AcquisitionAdapter = {
       },
     });
   },
-  run({ctx,job}, {transferWait,deferProvider}) {
-    return mediaJobs[formatJobs.movie.acquire]({...ctx,transferWait,deferProvider},job);
+  run({ctx,job}, {transferWait,publicationWait,deferProvider}) {
+    return mediaJobs[formatJobs.movie.acquire]({...ctx,transferWait,publicationWait,deferProvider},job);
   },
 };
 
@@ -81,7 +81,7 @@ function television(afterBatch?: TvInspectionStore["afterBatch"]): AcquisitionAd
       const progress = acquisitionProgress(ctx.repo.operations,claim,waits,{
         registration:tvRegistration, attachment:tvAttachment, inspection:inspectionSchema,
       });
-      return acquireTv({...ctx,transferWait:waits.transferWait,deferProvider:waits.deferProvider},job,ctx.tvServices,{
+      return acquireTv({...ctx,transferWait:waits.transferWait,publicationWait:waits.publicationWait,deferProvider:waits.deferProvider},job,ctx.tvServices,{
         ...progress,
         verifiedPrefill(downloadId,localBytes) {
           const attachment = progress.attachment;

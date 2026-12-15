@@ -71,7 +71,8 @@ export type ItemServices = {
   // Reconcile interrupted writes at the publisher, not its downstream index.
   // Omission means definitely absent; throw if acceptance is unknown.
   submitted(version: string, itemIds: readonly string[]): Promise<string[]>;
-  verify(version: string, coverage: Coverage): Promise<string[]>;
+  // Only an explicit indexing delay may wait. Missing or extra IDs are a failed proof.
+  verify(version: string, coverage: Coverage): Promise<string[] | "pending">;
   // Re-read the exact record, then call beforeSend synchronously at dispatch.
   // A false result forbids removal. Never silently retry against a new instance.
   removeRecord(transfer: Transfer, operationId: string, beforeSend: (fresh: Registration) => boolean): Promise<void>;

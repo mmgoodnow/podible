@@ -25,7 +25,7 @@ No score substitutes for authorization or a successful restore.
 | Acceptance area | Weight | Estimate | What still needs to be true |
 |---|---:|---:|---|
 | One model | 20% | 75% | Fresh and converted databases have none of the 24 old relations. After a separately approved conversion, remove old writers, readers and layout switches from the application. |
-| One engine | 30% | 65% | Interrupted transfers, batch completion, and prioritizing staged versions over new downloads are shared. Unify multipart handoffs, publisher retries, withdrawal and retirement. Keep only format and service rules in the families. |
+| One engine | 30% | 65% | Interrupted transfers, batch completion and publication waits are shared. Unify multipart handoffs, recovery, withdrawal and retirement. Keep only format and service rules in the families. |
 | Ownership and safety | 15% | 80% | Require the same explicit file origins and holds everywhere, including repairs and reuse. An operation receipt must not substitute for ownership. |
 | Durable operations | 10% | 90% | Leases, waits, stalls and restart are shared. Prove the remaining publisher and cleanup effects end to end under interruption. |
 | Fourth family | 15% | 70% | The album uses the real RPC, dispatcher and verification gate. Eliminate the separate recovery and retirement paths before treating this as the recipe for a fourth family. |
@@ -40,7 +40,7 @@ replays the same situation across families. Delete the old decision paths.
 | Situation | What to consolidate | What should stay different |
 |---|---|---|
 | A choice needs multiple transfers | The [engine](../packages/engine/acquisition.ts) resumes a transfer, but [books](../src/worker/acquire.ts) still decide how to reserve a group, reconcile each submitted part, and hand off to child jobs without two siblings both starting a replacement. Make this capability available to any family. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
-| The publisher stopped responding | The [engine](../packages/engine/acquisition.ts) asks for staged evidence before discovery, and [activation](../packages/engine/activation.ts) closes verified batches and allocates missing work together. Still unify the retry decision for a [local book import](../src/worker/imports.ts), a [pending Plex scan](../src/worker/media-completion.ts) and an [independent publisher](../src/worker/item-publication.ts). | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. |
+| A staged version needs recovery | The [queue](../src/worker/publication-wait.ts) now owns waiting for a publisher. [Video](../src/worker/media-completion.ts) still repairs a committed view from the acquisition, [books](../src/worker/imports.ts) can resume from a separate import job, and [independent submissions](../src/worker/item-publication.ts) reconcile from their own job stage. The engine should choose between finishing the current attempt, repairing its output and scheduling missing work. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
 | The last requester leaves, or returns | Replace [video cancellation and reconciliation](../src/media/request-lifecycle.ts) and [item job scheduling](../src/db/lifecycle/item-jobs.ts) with one calculation of which jobs, transfers and publications remain wanted. A withdrawal is not a deletion request. | A request can cover one format, a whole season or an exact performance. |
 | Cleanup is interrupted | Replace the independent [movie](../src/media/retention-execution.ts) and [TV](../src/media/tv-retention-execution.ts) staging and restore sequences and [item-only retirement loop](../src/worker/item-operation.ts). Separate removing a client registration from deleting files. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. |
 
@@ -1109,13 +1109,38 @@ operation for independently submitted items into that entry point.
 Local acceptance: 2,794 tests, typecheck, web build, generated database
 types, runtime entrypoints and seven previous-worker restore checks passed.
 
-**Next publication gate:** A Plex scan can hold one of the
-[eight running slots](../src/worker/operation-runtime.ts) while waiting
-for indexing. Pending external verification should yield like a pending
-transfer, without losing notifications or resetting the deadline and scan
-budget. Prove that a wake during a negative read survives restart, another
-job can use the slot, and a withdrawal cannot select the old projection.
-Do not turn a rejected local file proof into an indexing wait.
+**Publisher waits (local):** Waiting for an index no longer occupies a
+[worker slot](../src/worker/operation-runtime.ts) between checks. A negative
+Plex read or an explicit indexing delay from an independent service yields
+the operation. A missing file, unexpected item ID or provider error still
+fails verification. [The engine](../packages/engine/activation.ts) sets the
+window. [The worker](../src/worker/publication-wait.ts) records the version,
+deadline and next permitted scan before reading. Events can accelerate a
+read, not grant approval or another scan. A reconnect wakes Plex sections,
+not unrelated publishers. A restart rechecks the original intent against
+current demand. It does not repeat the download.
+
+[Movie tests](../test/integration/movie-maintenance.test.ts) interrupt a
+negative read with an event and reopen SQLite before verifying the same paths.
+[TV](../test/integration/tv-acquisition.test.ts) and the [synthetic album](../test/integration/album-lifecycle.test.ts)
+both lose one requester while waiting. Only the still-wanted members publish.
+Independent review reproduced a credential change bypassing TV staging
+rollback, and an explicit retry after provider errors inheriting an expired
+window. The promotion guard now handles invalidated approval on the same
+destination. Only explicit retry of a failed job renews the window, not
+the version identity. Both regressions have local tests.
+
+Local acceptance: 2,801 tests across 269 files, typecheck, web build,
+generated database types, runtime scripts, eight cross-build interruption
+runs and seven historical schema restores passed. The second review
+confirmed both fixes. No live deployment or database was inspected.
+
+**Next behavior gate:** Treat a multipart choice as one reservation. If
+one of two transfers fails and the other finishes during restart, exactly
+one owner can decide what remains usable and schedule a replacement.
+Prove this with a multipart book and a synthetic release group, including
+an explicit performance, withdrawal and a lost registration reply. Delete
+the duplicate coordination; moving just the polling helper is not enough.
 
 ### Migration and rollback
 
@@ -1141,7 +1166,11 @@ unchanged. [Mixed catalog and rollback tests](../test/integration/lifecycle-vers
 The [cross-build check](../scripts/check-worker-upgrade.ts) kills a local
 movie upgrade after client acceptance or during Plex verification. It tests
 both converting an interrupted previous worker's database and restoring a
-pre-conversion backup for that worker. Move the converted database **and its
+pre-upgrade backup for that worker. A worker predating `verify-publication`
+cannot open a live job at that stage, even on unconverted storage. For
+the Plex check, the old worker creates the pending upgrade, the new worker
+is interrupted during verification and the old one resumes from its own
+backup. Never edit a pending stage to force startup. Move the upgraded database **and its
 sidecars** aside before restoring. The original job must finish with no new
 search, duplicate download or file loss. This uses synthetic services and a
 pinned historical worker, not a copy of the current deployment.

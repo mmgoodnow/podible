@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { runMigrations } from "../../src/db";
+import { BooksRepo } from "../../src/repo";
+import { createOperationRuntime } from "../../src/worker/operation-runtime";
 import { AcquisitionEvents } from "../../src/runtime/acquisition-events";
-import { plexPublicationChanged, publicationSignals, watchPlexCompletions } from "../../src/runtime/plex-completion";
+import { plexPublicationChanged, watchPlexCompletions } from "../../src/runtime/plex-completion";
 
 test("Plex wakes publications after scans and scoped terminal video updates even during media analysis", () => {
   const activity = { type: "library.update.section", Context: { librarySectionID: 16 } };
@@ -73,19 +76,27 @@ test("native publications share one stream; reconnect wakes all but a timeline u
     },
   });
   const closed = Promise.withResolvers<void>();
-  const signals = publicationSignals(() => ({ url: "http://plex", token: "fixture" }), () => closed.resolve(),
+  using db = new Database(":memory:");
+  runMigrations(db);
+  const repo = new BooksRepo(db);
+  const settings = repo.ensureSettings();
+  settings.movies.plexUrl = "http://plex";
+  settings.movies.plexToken = "fixture";
+  const ops = repo.operations;
+  for (const [id, source] of [["stale","plex:16"], ["movie","plex:15"], ["tv","plex:16"], ["pack","plex:16"]] as const) {
+    ops.enqueue(id, "fixture", "start", {});
+    const claim = ops.claim("fixture", {id, concurrency:1, leaseMs:30_000})!;
+    ops.advance(claim, () => ({to:"waiting", stage:"verify-publication", deadline:Date.now()+60_000, state:{source}}));
+  }
+  ops.cancel("stale");
+  const runtime = createOperationRuntime({repo, getSettings:() => settings, onLog:() => closed.resolve()}, undefined,
     (async (_url: URL) => {
       streams++;
       return new Response(events, { headers: { "Content-Type": "text/event-stream" } });
     }) as typeof fetch);
-  const seen: string[] = [];
   try {
-    signals.subscribe("16", () => seen.push("stale"))();
-    signals.subscribe("15", () => seen.push("movie"));
-    signals.subscribe("16", () => seen.push("tv"));
-    signals.subscribe("16", () => seen.push("pack"));
     await closed.promise;
     expect(streams).toBe(1);
-    expect(seen).toEqual(["movie", "tv", "pack", "tv", "pack"]);
-  } finally { await signals.stop(); }
+    expect(["stale","movie","tv","pack"].map(id => ops.get(id)!.wake_seq)).toEqual([0,1,2,2]);
+  } finally { await runtime.stop(); }
 });

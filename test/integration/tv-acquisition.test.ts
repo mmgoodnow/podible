@@ -440,6 +440,83 @@ test.each(["queued","verifying"])("shared TV batch publishes only wanted episode
   } finally { await s.close(); }
 },publicationTestTimeoutMs);
 
+test("a parked TV publication rechecks only wanted episodes after a stale wake and restart", async () => {
+  const s = await setup(["tvdb:201", "tvdb:202"]);
+  try {
+    convertApplication(s.db);
+    const settings = s.repo.getSettings();
+    settings.tv.plexSectionId = "16";
+    s.repo.updateSettings(settings);
+    const [pack] = queueTvSeasons(s.repo, s.request.requestId);
+    const other = s.repo.identity.upsertUser({provider:"local", providerUserId:"other", username:"other", isAdmin:false});
+    const second = s.repo.tv.request(other.id, catalog(), defaultVideoQualityPolicy, ["tvdb:202"]);
+    expect(queueTvSeasons(s.repo, second.requestId)).toMatchObject([{shared:true, acquisition:{id:pack!.acquisition.id}}]);
+    const job = pack!.acquisition.job_id!;
+    const run = s.repo.getJobExecution(job)!.run_id;
+    s.fixture.addPack("shared", ["tvdb:201", "tvdb:202"]);
+    Object.assign(s.fixture.services.timing!, {plexAttempts: 4, plexRetryMs: 5000});
+    const checked: number[][] = [];
+    let subscribed = 0, ready = false;
+    s.context.onPlexChange = section => {
+      expect(section).toBe(settings.tv.plexSectionId);
+      subscribed++;
+      return () => { subscribed--; };
+    };
+    s.fixture.services.library.verify = async (_entry, files) => {
+      expect(subscribed).toBe(1);
+      checked.push(files.flatMap(file => file.episodes.map(ep => ep.id)).sort());
+      return ready;
+    };
+    const parked = () => {
+      const operation = s.repo.operations.get(run)!;
+      expect(operation.stage).toBe("verify-publication");
+      expect(operation.status).toBe("waiting");
+      expect(operation.lease).toBeNull();
+      expect(subscribed).toBe(0);
+      expect(s.repo.tv.activeEpisodes(second.targetId)).toEqual([]);
+      expect(s.repo.tv.acquisition(pack!.acquisition.id)!.finished_at).toBeNull();
+    };
+    const tick = operationDispatcher(s.context);
+    for (let i = 0; i < 10 && !checked.length; i++) {
+      s.repo.operations.signalTransfers();
+      expect(await tick()).toBe(true);
+    }
+    parked();
+    expect(checked).toEqual([s.request.episodeIds]);
+    const staged = s.repo.tv.publications()[0]!;
+    const work = () => ({searches:s.fixture.stats.searches, selections:s.fixture.selections.length,
+      adds:s.fixture.sourceAdds, downloads:s.fixture.stats.snatches, inspections:s.fixture.inspections.length});
+    const before = work();
+    expect(before).toEqual({searches:1, selections:1, adds:1, downloads:1, inspections:1});
+    expect(s.fixture.stats.scans).toBe(1);
+
+    // An early notification is not proof that the catalog has caught up.
+    expect(s.repo.operations.wake(run)).toBe(true);
+    expect(await tick()).toBe(true);
+    parked();
+    expect(checked).toEqual([s.request.episodeIds, s.request.episodeIds]);
+    expect(s.fixture.stats.scans).toBe(1);
+    expect(work()).toEqual(before);
+    expect(s.repo.tv.publications()).toEqual([staged]);
+
+    withdrawTvRequest(s.repo, s.request.requestId);
+    s.reopen();
+    ready = true;
+    expect(s.repo.operations.signalPublications("plex:" + settings.tv.plexSectionId)).toBe(1);
+    expect(await operationDispatcher(s.context)()).toBe(true);
+    expect(s.repo.getJobStatus(job)).toBe("succeeded");
+    expect(subscribed).toBe(0);
+    expect(checked).toEqual([s.request.episodeIds, s.request.episodeIds, second.episodeIds]);
+    expect(work()).toEqual(before);
+    expect(s.repo.tv.activeEpisodes(second.targetId)).toEqual([
+      {episode_id:second.episodeIds[0]!, version_id:staged.version_id},
+    ]);
+    expect(s.repo.tv.publications()).toEqual([]);
+    expect(s.repo.tv.acquisitions(second.targetId)).toHaveLength(1);
+    expect(await assertOwnedViews(s)).toHaveLength(1);
+  } finally { await s.close(); }
+}, publicationTestTimeoutMs);
+
 test("a shared TV search retries after cooldown without reviewing or replaying an empty partial response", async () => {
   const s = await setup(["tvdb:201","tvdb:202"]);
   try {
@@ -915,6 +992,7 @@ for (const restart of [false, true]) {
   test(`TV publishes on completion notifications ${restart ? "missed while stopped" : "without recurring checks"}`, async () => {
     const s = await setup(["tvdb:201"]);
     let runtime: Runtime | undefined;
+    const connect = Promise.withResolvers<void>();
     try {
       const offer = s.fixture.addPack("event-pack", ["tvdb:201"]);
       const settings = s.repo.getSettings();
@@ -924,7 +1002,7 @@ for (const restart of [false, true]) {
       s.repo.updateSettings(settings);
       const job = s.enqueue().job_id!;
       let completedAt: string | undefined;
-      let scanned = false, plexReady = false, checks = 0, verifications = 0;
+      let plexReady = false, checks = 0, verifications = 0;
       const inspect = s.fixture.services.client.inspect;
       s.fixture.services.client.inspect = async ref => {
         checks++;
@@ -933,7 +1011,6 @@ for (const restart of [false, true]) {
       };
       s.fixture.services.timing!.stallMs = 120_000;
       Object.assign(s.fixture.services.timing!, { plexAttempts: 3, plexRetryMs: 5000 });
-      s.fixture.services.library.scan = async () => { scanned = true; };
       s.fixture.services.library.verify = async (_entry, files) => {
         verifications++;
         expect(files[0]?.episodes.map(episode => episode.key)).toEqual(["tvdb:201"]);
@@ -941,17 +1018,22 @@ for (const restart of [false, true]) {
         return plexReady;
       };
       let sendPlex!: (data: string) => void;
-      const plexEventFetcher = (async (_input: unknown, init?: RequestInit) => new Response(new ReadableStream({
-        start(controller) {
-          sendPlex = data => controller.enqueue(new TextEncoder().encode(data));
-          init?.signal?.addEventListener("abort", () => controller.close(), { once: true });
-        },
-      }), { headers: { "Content-Type": "text/event-stream" } })) as typeof fetch;
+      const plexEventFetcher = (async (_input: unknown, init?: RequestInit) => {
+        // Open the publishing worker's stream only after the first negative read is durable.
+        if (!restart || completedAt) await connect.promise;
+        return new Response(new ReadableStream({
+          start(controller) {
+            sendPlex = data => controller.enqueue(new TextEncoder().encode(data));
+            init?.signal?.addEventListener("abort", () => controller.close(), { once: true });
+          },
+        }), { headers: { "Content-Type": "text/event-stream" } });
+      }) as typeof fetch;
       const spool = path.join(s.root, "torrent-events");
       const start = async () => { runtime = await testWorker(s.context, { torrentCompletionDirectory: spool, plexEventFetcher }); };
-      const waiting = async () => {
-        const run = s.repo.getJobExecution(job)?.run_id;
-        return run ? s.repo.operations.get(run)?.status === "waiting" : false;
+      const run = s.repo.getJobExecution(job)!.run_id;
+      const waiting = (stage: string) => {
+        const operation = s.repo.operations.get(run);
+        return operation?.stage === stage && operation.status === "waiting" && operation.lease === null;
       };
       const waitFor = async (condition: () => boolean | Promise<boolean>) => {
         const deadline = Date.now() + 10_000;
@@ -962,7 +1044,7 @@ for (const restart of [false, true]) {
         }
       };
       await start();
-      await waitFor(waiting);
+      await waitFor(() => waiting("observe-transfer"));
       expect(checks).toBe(1);
       await Bun.sleep(80);
       expect(checks).toBe(1);
@@ -974,8 +1056,11 @@ for (const restart of [false, true]) {
         await fs.writeFile(receipt, "");
         await fs.rename(receipt, receipt + ".done");
       }
-      // Opening the notification stream wakes all subscribers once.
-      await waitFor(() => scanned && verifications === 2);
+      await waitFor(() => waiting("verify-publication"));
+      expect(verifications).toBe(1);
+      connect.resolve();
+      await waitFor(() => verifications === 2 && waiting("verify-publication"));
+      expect(s.fixture.stats.scans).toBe(1);
       expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(0);
       plexReady = true;
       sendPlex('data: {"ActivityNotification":{"event":"ended","Activity":{"type":"library.update.section","Context":{"librarySectionID":16}}}}\n\n');
@@ -986,7 +1071,7 @@ for (const restart of [false, true]) {
         'podible_acquisition_latency_seconds_count{media="tv",phase="complete_to_ready"} 1\n',
       );
       await assertOwnedViews(s);
-    } finally { await runtime?.stop(); await s.close(); }
+    } finally { connect.resolve(); await runtime?.stop(); await s.close(); }
   }, 30_000);
 }
 
@@ -1118,9 +1203,9 @@ if (process.env.PODIBLE_BENCH_TV_ADOPTION === "1") test("benchmark serial and gr
 
 const engine = "sqlite";
 for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch", "revoked-during-plex", "equivalent", "better",
-  "crash-after-promotion", "dispatch-write-failure",
+  "crash-after-promotion", "dispatch-write-failure", "token-rotated-while-parked",
   "lower-quality", "partial-coverage", "partial-reuse", "lost-resume-ack", "previously-downloaded", "unmatched-layout", "unmatched-content", "below-half-reuse", "unchecked-content", "roster-race"] as const) {
-  for (const storage of ["better", "revoked-during-plex", "crash-after-promotion", "dispatch-write-failure"].includes(variant) ?
+  for (const storage of ["better", "revoked-during-plex", "crash-after-promotion", "dispatch-write-failure", "token-rotated-while-parked"].includes(variant) ?
     ["original", "converted"] : ["original"]) test(`TV feed season-pack promotion: ${engine} ${variant} (${storage})`, async () => {
     const entry = { ...seasonCatalog(2), key: "tvdb:307375", tmdbId: 4294 };
     const s = await setup(entry.episodes.map(episode => episode.key), entry, 2);
@@ -1263,6 +1348,7 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
         };
       }
       const stagedLinks: string[] = [];
+      let tokenRotated = false;
       let scans = 0, raced = false;
       if (variant === "roster-race" || variant === "revoked-during-plex") concurrent = new Database(s.db.filename);
       s.fixture.services.library = {
@@ -1280,6 +1366,7 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
           }
           for (const old of originals)
             expect(await fs.realpath(path.join(s.roots.viewRoot, old.relativePath))).toBe(old.contentPath);
+          if (variant === "token-rotated-while-parked") return tokenRotated;
           if (concurrent && !raced) {
             raced = true;
             const writer = new BooksRepo(concurrent);
@@ -1327,6 +1414,22 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
       if (variant === "dispatch-write-failure") {
         s.db.run(`CREATE TEMP TRIGGER fail_dispatch BEFORE INSERT ON operations
           WHEN NEW.kind='dispatch-selected-copies' BEGIN SELECT RAISE(ABORT, 'dispatch unavailable'); END`);
+      }
+      if (variant === "token-rotated-while-parked") {
+        Object.assign(s.fixture.services.timing!, { plexAttempts: 3, plexRetryMs: 5000 });
+        const run = s.repo.getJobExecution(upgrade.job_id!)!.run_id;
+        await until(runtime, () => stagedLinks.length > 0, () => "waiting for the first Plex read", publicationWaitMs);
+        const parked = s.repo.operations.get(run)!;
+        expect(parked.stage).toBe("verify-publication");
+        expect(parked.status).toBe("waiting");
+        expect(parked.lease).toBeNull();
+        expect(stagedLinks).toHaveLength(2);
+        expect(s.repo.tv.publications()).toHaveLength(1);
+        const settings = s.repo.getSettings();
+        settings.movies.plexToken = randomUUID();
+        s.repo.updateSettings(settings);
+        tokenRotated = true;
+        expect(s.repo.operations.wake(run)).toBe(true);
       }
       const finish = until(runtime, () => s.repo.getJob(upgrade.job_id!)?.status === "succeeded",
         () => JSON.stringify(s.repo.getJob(upgrade.job_id!)), publicationWaitMs);
@@ -1428,11 +1531,13 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
         expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual(oldSelection);
         expect(s.repo.tv.target(s.request.targetId)!.revision).toBe(oldRevision);
         expect(await assertOwnedViews(s)).toEqual(originals.map(({ relativePath, contentPath }) => expect.objectContaining({ relativePath, contentPath })));
-        if (variant === "roster-race" || variant === "revoked-during-plex") {
-          expect(raced).toBe(true);
+        if (variant === "roster-race" || variant === "revoked-during-plex" || variant === "token-rotated-while-parked") {
+          if (variant !== "token-rotated-while-parked") {
+            expect(raced).toBe(true);
+            expect(canonicalReads).toBe(2); // The live catalog still agrees; the transactional local fence vetoes.
+            expect(scans).toBe(2); // Stage scan, then rollback rescan.
+          }
           expect(candidate).toBeDefined();
-          expect(canonicalReads).toBe(2); // The live catalog still agrees; the transactional local fence vetoes.
-          expect(scans).toBe(2); // Stage scan, then rollback rescan.
           expect(stagedLinks).toHaveLength(2);
           for (const link of stagedLinks) await expect(fs.lstat(link)).rejects.toMatchObject({ code: "ENOENT" });
           for (const file of candidate!.files) expect((await fs.stat(path.join(s.roots.contentRoot, file.relativePath))).isFile()).toBe(true);
@@ -2887,12 +2992,17 @@ test("SQLite retry rechecks caught-up Plex using the same staged TV version with
   try {
     s.fixture.addRelease("plex-catching-up", ["tvdb:201"]);
     s.fixture.setPlexVerified(false);
+    Object.assign(s.fixture.services.timing!, { plexAttempts: 2, plexRetryMs: 100 });
+    const verify = s.fixture.services.library.verify;
+    let reads = 0;
+    s.fixture.services.library.verify = async (...args) => { reads++; return verify(...args); };
     const acquisition = s.enqueue();
     const jobId = acquisition.job_id!;
 
     runtime = await testWorker(s.context);
     await until(runtime, () => s.repo.getJob(jobId)?.status === "failed", () => JSON.stringify(s.repo.getJob(jobId)));
     expect(s.repo.getJob(jobId)!.error).toBe("publication-failed");
+    expect(reads).toBe(2); // Initial check and a final catalog read at the deadline.
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual([]);
     const staged = s.repo.tv.publications()[0]!;
     expect(staged).toBeDefined();
@@ -2911,6 +3021,7 @@ test("SQLite retry rechecks caught-up Plex using the same staged TV version with
       return current?.status === "succeeded";
     }, () => JSON.stringify(s.repo.getJob(jobId)));
     expect(s.fixture.stats.scans).toBeGreaterThan(scansBeforeRetry);
+    expect(reads).toBe(3);
     expect(s.repo.getJobExecution(jobId)!.run_id).toBe(runId);
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual([{ episode_id: s.request.episodeIds[0]!, version_id: staged.version_id }]);
     expect(s.repo.tv.publications()).toEqual([]);

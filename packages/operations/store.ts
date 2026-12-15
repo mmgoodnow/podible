@@ -62,6 +62,7 @@ export interface OperationPolicy {
   checkStage(id: string, kind: string, stage: string): void;
   isIndependent(row: Operation): boolean;
   encodeState(state: Json): string;
+  manualRetryState?(row: Operation): Json | undefined;
   LostLease: new (message: string) => Error;
 }
 
@@ -204,9 +205,13 @@ export class Operations {
 
   retryFailed(kind: string, id: string) {
     return this.rows.write(() => {
+      const row = this.get(id);
+      if (!row || row.kind !== kind || row.status !== "failed") return false;
+      const reset = this.policy.manualRetryState?.(row);
       const now = this.clock();
       return this.rows.update({ kind, id, status: "failed" }, {
         status: "ready", due_ms: now, updated_ms: now, failures: 0, failure: null,
+        ...(reset === undefined ? {} : {state_json:this.policy.encodeState(reset)}),
       }) === 1;
     });
   }

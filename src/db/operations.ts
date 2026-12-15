@@ -7,6 +7,7 @@ import { z } from "zod";
 import { dbSql, typedAll, typedGet, typedRun } from "./typed";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 import { syncDiscovery } from "./lifecycle/discovery";
+import { verificationStage, publicationCursor } from "../media/publication-cursor";
 
 export type { Claim, IndependentWork, Transition } from "@podible/operations/store";
 export const metricsId = "periodic:transfer-metrics";
@@ -18,6 +19,11 @@ const policy: OperationPolicy = {
   },
   isIndependent: row => !row.id.startsWith("job:"),
   encodeState: state => JSON.stringify(z.json().parse(state)),
+  manualRetryState(row) {
+    // Explicit retry renews the verification budget, not the staged version.
+    if (row.stage === verificationStage)
+      return { ...publicationCursor.parse(JSON.parse(row.state_json ?? "null")), window:null };
+  },
   LostLease,
 };
 
@@ -116,9 +122,25 @@ export class OperationStore extends Operations {
   /** Completion is a hint. Running readers keep their lease and observe the
    * changed sequence when they try to park; sleepers become immediately due. */
   signalTransfers(source?: string) {
+    return this.signal("observe-transfer", source);
+  }
+
+  signalPublications(source: string, prefix = false) {
+    return this.signal(verificationStage, source, prefix);
+  }
+
+  hasPendingPublications(prefix: string) {
+    return !!typedGet(this.db, dbSql.selectFrom("operations").select("id")
+      .where("stage", "=", verificationStage).where("status", "in", live)
+      .where(sql<string>`substr(json_extract(state_json,'$.source'),1,${prefix.length})`, "=", prefix).limit(1));
+  }
+
+  private signal(stage: string, source?: string, prefix = false) {
     const now = this.clock();
-    let query = wakeQuery(now).where("stage", "=", "observe-transfer").where("status", "in", ["waiting", "running"]);
-    if (source !== undefined) query = query.where(sql<string>`json_extract(state_json, '$.source')`, "=", source);
+    let query = wakeQuery(now).where("stage", "=", stage).where("status", "in", ["waiting", "running"]);
+    if (source !== undefined) query = query.where(prefix
+      ? sql<string>`substr(json_extract(state_json,'$.source'),1,${source.length})`
+      : sql<string>`json_extract(state_json, '$.source')`, "=", source);
     return immediateTransaction(this.db, this.guard, () => typedRun(this.db, query).changes);
   }
 

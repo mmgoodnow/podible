@@ -111,6 +111,8 @@ export function publication(run: TvRun, readRanking: ReturnType<typeof search>["
       }
     };
     await publishWhenVerified(ctx, {
+      identity: { acquisitionId: acquisition.id, versionId, configuration: run.destination, items: run.snapshot.episodeIds,
+        ...(promotion && { promotion:run.expected }) },
       section: settings.tv.plexSectionId, timing: services.timing, assertActive: active,
       isStaged: () => repo.publications().some(entry => entry.target_id === target.id && entry.version_id === versionId),
       failure: "Plex did not verify the TV episodes; existing episodes remain selected",

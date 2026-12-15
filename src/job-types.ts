@@ -24,10 +24,10 @@ const video = { activity: "acquisition", completionEvents: true, refreshLibrary:
 // Declaration order is the worker's initial round-robin order.
 export const jobPolicy = {
   item_lifecycle: job("machine", "discover", 4, "work",
-    { registration:{stage:"register"}, resume: ["observe","observe-transfer","verify","retire"], completionEvents:true, refreshLibrary: true }),
-  movie_acquire: job("machine", "acquire", 2, "movie", { ...video, registration:"decision", resume: ["wait-provider", "observe-transfer"] }),
+    { registration:{stage:"register"}, resume: ["observe","observe-transfer","verify","verify-publication","retire"], completionEvents:true, refreshLibrary: true }),
+  movie_acquire: job("machine", "acquire", 2, "movie", { ...video, registration:"decision", resume: ["wait-provider", "observe-transfer", "verify-publication"] }),
   tv_acquire: job("machine", "acquire", 2, "tv", { ...video, registration:{stage:"adding"},
-    resume: ["wait-provider", "attached", "observe-transfer", "inspect"] }),
+    resume: ["wait-provider", "attached", "observe-transfer", "inspect", "verify-publication"] }),
   acquire: job("machine", "select", 1, "book", { resume: ["wait-provider"], activity: "acquisition" }),
   download: job("machine", "download", 16, "release", { resume: ["observe-transfer", "inspect"], activity: "download", completionEvents: true, refreshLibrary: true }),
   import: job("handler", "import", 2, "release", { activity: "acquisition" }),

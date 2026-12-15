@@ -7,6 +7,8 @@ import { advanceDownloadProgress, downloadComplete, downloadDeadline, DOWNLOAD_S
 import { assertWorkerActive, durableStep, type WorkerContext } from "./context";
 import { assertVideoStorage } from "../media/video-storage";
 import { currentEffects, effectPhaseReceipt } from "../runtime/execution-effects";
+import { verificationCheck, verificationWindow } from "@podible/engine/activation";
+import { z } from "zod";
 
 type SavedProgress = { progress: DownloadProgress; offline: boolean };
 
@@ -89,34 +91,49 @@ export async function waitForTorrentCompletion(ctx: Pick<WorkerContext, "executi
   }
 }
 
-export async function publishWhenVerified(ctx: Pick<WorkerContext, "onPlexChange">, input: {
+const projection = z.strictObject({
+  acquisitionId: z.int().positive(), versionId: z.int().positive(),
+  configuration: z.string().length(64), items: z.array(z.int().positive()).min(1),
+  promotion: z.string().length(64).optional(),
+});
+
+export function pendingProjection(ctx: Pick<WorkerContext, "publicationWait">) {
+  return projection.optional().parse(ctx.publicationWait?.pending);
+}
+
+export async function publishWhenVerified(ctx: Pick<WorkerContext, "onPlexChange" | "publicationWait" | "connectPublisher">, input: {
+  identity?: z.infer<typeof projection>;
   section: string; timing?: { plexAttempts?: number; plexRetryMs?: number };
   attempt(scan: boolean, pendingIsExpected: boolean): Promise<boolean>;
   assertActive(): void;
   isStaged(): boolean;
   failure: string;
 }) {
-  const interval = Math.max(1, input.timing?.plexRetryMs ?? 5000);
-  const deadline = Date.now() + Math.max(0, (input.timing?.plexAttempts ?? 120) - 1) * interval;
+  let window = verificationWindow(Date.now(), input.timing?.plexAttempts, input.timing?.plexRetryMs);
   const signal = currentEffects()?.signal;
-  let scanAt = 0;
   for (;;) {
     input.assertActive();
     signal?.throwIfAborted();
     // Subscribe before checking. A notification only invalidates the last
     // observation; neither it nor a successful scan proves the exact path.
+    const durable = ctx.publicationWait?.begin("plex:" + input.section, projection.parse(input.identity), window);
+    const check = durable ?? verificationCheck(window, Date.now());
+    ctx.connectPublisher?.();
     const wake = Promise.withResolvers<void>();
     const notify = () => wake.resolve();
-    const unsubscribe = ctx.onPlexChange?.(input.section, notify);
+    const unsubscribe = ctx.onPlexChange?.(input.section, durable?.wake ?? notify);
     signal?.addEventListener("abort", notify, { once: true });
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const now = Date.now();
-      const scan = now >= scanAt;
-      if (await input.attempt(scan, true)) return;
-      if (scan && input.isStaged()) scanAt = now + 30_000;
-      if (now >= deadline) throw new Error(input.failure);
-      timer = setTimeout(notify, Math.max(0, Math.min(interval, deadline - Date.now())));
+      if (await input.attempt(check.scan, true)) return;
+      input.assertActive();
+      signal?.throwIfAborted();
+      const scanned = check.scan && input.isStaged();
+      if ("pending" in check) return check.pending(input.failure, scanned);
+      if (scanned) window = check.afterScan;
+      if (check.final) throw new Error(input.failure);
+      const due = check.nextRead(Date.now());
+      timer = setTimeout(notify, Math.max(0, due - Date.now()));
       await wake.promise;
     } finally {
       clearTimeout(timer);

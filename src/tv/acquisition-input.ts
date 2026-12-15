@@ -7,7 +7,7 @@ import { durableStep, type WorkerContext } from "../worker/context";
 import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage";
 import { videoQualityPolicySchema } from "@podible/video/quality";
 import { reconcileTvView, tvRoots } from "./publication";
-import { recoverPublishedView } from "../worker/media-completion";
+import { pendingProjection, recoverPublishedView } from "../worker/media-completion";
 import { type TvServices } from "./runtime";
 import type { TvEpisode } from "./types";
 import { tvIntakeSchema } from "./decision";
@@ -141,10 +141,21 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const pending = inspections?.attachment;
   const adding = inspections?.adding;
   const resumed = resumeInspection ?? pending ?? adding;
+  const verifying = pendingProjection(ctx);
   // A sibling batch increments the series revision when it publishes. Pin
   // policy and request identity, then recheck the exact episodes below.
-  const legacy = resumed && resumed.configuration === configuration();
-  const expected = legacy ? configuration() : scope();
+  const legacy = (resumed?.configuration ?? verifying?.promotion ?? verifying?.configuration) === configuration();
+  const expected = verifying?.promotion ?? (legacy ? configuration() : scope());
+  // A changed approval must reach the promotion guard to undo staged links,
+  // but only on the original filesystem and server. Never pin credentials.
+  const destination = promotion ? createHash("sha256").update(JSON.stringify([
+    roots, settings.movies.plexUrl, settings.tv.plexSectionId, services.client.id, target.id, requestId,
+  ])).digest("hex") : expected;
+  const recordedVersion = repo.attemptVersionId(acquisition.id);
+  if (verifying && (verifying.acquisitionId !== acquisition.id || verifying.configuration !== destination ||
+      !!verifying.promotion !== !!promotion ||
+      verifying.versionId !== recordedVersion))
+    throw new Error("Pending TV publication changed identity");
   if (resumed && (resumed.acquisitionId !== acquisition.id || resumed.configuration !== expected ||
       ((legacy || promotion) && resumed.revision !== target.revision)))
     throw new Error("TV configuration or request changed while inspecting");
@@ -205,6 +216,10 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   };
   active();
   const snapshot = await durableStep(ctx, "tv:target-snapshot", async () => {
+    // Preserve the reservation while the publisher recomputes which files
+    // are still wanted. Do not discover alternatives for a staged version.
+    if (verifying) return { episodeIds: verifying.items, priorKeys: [], priorHashes: [],
+      policy: JSON.parse(target.policy_json), batchAdoption:true, lossRecoveryHashes: [], reuseSources: [], consumedSources:0 };
     // Already accepted transfers must retain their exact inspection scope.
     // Filter demand at publication instead of changing registration evidence.
     const episodeIds = promotion?.episodeIds ?? ctx.repo.transaction(() => {
@@ -257,7 +272,6 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   await durableStep(ctx, "tv:storage", () => { active(); return prepareVideoStorage(ctx.repo, roots.contentRoot); });
   await assertVideoStorage(ctx.repo, roots.contentRoot);
   const history = ctx.repo.candidateHistory(job.id,"tv:"+acquisition.id);
-  const recordedVersion = repo.attemptVersionId(acquisition.id);
   if (promotion && !recordedVersion) {
     const selection = promotionSelection();
     // A resumed transfer passed admission. Publication still checks the
@@ -272,7 +286,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
     history.exclude([row.key],[row.hash]);
   return {
     ctx, job, services, inspections, acquisition, repo, target, entry, requestId, intake,
-    promotion, settings, roots, expected, resumeInspection, pending, adding, resumed, active,
+    promotion, settings, roots, expected, destination, resumeInspection, pending, adding, resumed, active,
     emit, promotionAllowed, promotionScope, promotionSelection, stopPromotion, verifyRoster,
     sharedSearch, snapshot, episodes, packProbes, policy, history, missing, recover, recordedVersion,
   };

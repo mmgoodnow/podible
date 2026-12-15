@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { OperationStore, Claim, Transition } from "../db/operations";
 import type { TransferWait } from "./media-completion";
+import { publicationWait, type PublicationWait } from "./publication-wait";
 
 const located = z.object({
   v: z.literal(1), name: z.string(), source: z.string(), client: z.string(),
@@ -29,6 +30,7 @@ export function transferAttachment(claim: Claim) {
 
 export type AcquisitionWaits = {
   transferWait: TransferWait;
+  publicationWait: PublicationWait;
   deferProvider(delay: number, state?: Json): never;
   carry(attachment: Json): void;
   // Registrations without a filesystem location carry an exact transfer ID.
@@ -66,7 +68,7 @@ export function acquisitionProgress<R, A, I>(ops: OperationStore, claim: Claim, 
 
 // Request suspension without giving up the lease. Only the operation owner
 // commits the transition, after the effect and all its cleanup have exited.
-export async function acquisitionTurn<T>(ops: Pick<OperationStore,"checkpoint">, claim: Claim,
+export async function acquisitionTurn<T>(ops: Pick<OperationStore,"checkpoint" | "wake">, claim: Claim,
   run: (waits: AcquisitionWaits) => Promise<T>, now = Date.now
 ): Promise<{ parked: true; next: Wait } | { parked: false; result: T }> {
   const suspended = new Error("Acquisition suspended");
@@ -101,6 +103,7 @@ export async function acquisitionTurn<T>(ops: Pick<OperationStore,"checkpoint">,
   try {
     const result = await run({
       transferWait,
+      publicationWait: publicationWait(ops, claim, suspend),
       carry(value) { attachment = value; },
       deferProvider(delay,state) {
         return suspend({to:"waiting",stage:"wait-provider",deadline:deadline(delay),state});

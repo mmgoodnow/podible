@@ -16,6 +16,7 @@ import type { AcquisitionAdapter } from "./acquisition-operation";
 import { transferAttachment, transferStage } from "./transfer-wait";
 import { checkBaseline, restorePlan, saveItemPlan, selectionPlan } from "./item-selection";
 import { publicationSnapshot, reconcilePublication } from "./item-publication";
+import { verificationStage } from "../media/publication-cursor";
 
 async function retire(jobs: ItemJobs, command: ItemCommand, services: ItemServices, active: () => void): Promise<Transition> {
   const { workId,id } = command;
@@ -81,7 +82,8 @@ export const itemAcquisition: AcquisitionAdapter = {
     const { repo } = ctx;
     const { jobs,command,family,services } = authorize(ctx,job);
     if (command.action === "retire") return retire(jobs,command,services,active);
-    if (claim.stage === "verify") return reconcilePublication(repo,command,services,claim,active);
+    if (claim.stage === "verify" || claim.stage === verificationStage)
+      return reconcilePublication(repo,command,services,claim,active,waits.publicationWait);
     const scope = jobs.scope(command);
     const items = scope.items.map(item => item.id);
     const store = jobs.store;

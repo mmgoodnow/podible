@@ -30,6 +30,7 @@ export function publication(run: MovieRun) {
   const publishToLibrary = async (versionId: number, eventKey: string, completeAt?: string | null) => {
     const onReconcile = (ms: number) => recordViewLatency(ctx.repo, "movie", ms);
     await publishWhenVerified(ctx, {
+      identity: { acquisitionId: acquisition.id, versionId, configuration, items: [target.id] },
       section: settings.movies.plexSectionId, timing: services.timing, assertActive: active,
       isStaged: () => repo.publications().some(entry => entry.target_id === target.id && entry.version_id === versionId),
       failure: "Plex did not verify the published movie; previous version retained",
@@ -100,6 +101,12 @@ export function publication(run: MovieRun) {
     if (staged) {
       await checkFiles(staged.version_id);
       return {versionId:staged.version_id, reused:true};
+    }
+    if (ctx.publicationWait?.pending) {
+      // The worker can stop between recording the intent and staging the links.
+      if (current || !pinned.reusedVersionId) throw new Error("Missing saved movie publication");
+      await checkFiles(pinned.reusedVersionId);
+      return {versionId:pinned.reusedVersionId, reused:true};
     }
   }
   async function reusableVersion(): Promise<Version | undefined> {
