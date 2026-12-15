@@ -1,3 +1,4 @@
+import { videoHistory } from "../db/lifecycle/video-attempts";
 import { retentionRelations } from "../db/retention-relations";
 import { managedFile, bookUsesPath } from "./file-inventory";
 import type { Database } from "bun:sqlite";
@@ -281,13 +282,13 @@ export class RetentionRepo implements TransactionalRepository {
 
   private guardMovieReferences(plan: RetentionEvictionPlan) {
     if (!pastRequestGrace([this.lastRequestAt(plan.targetId)], Date.now())) throw new Error("Fresh or unknown movie demand protects this resource");
-    if (this.db.query("SELECT 1 FROM movie_acquisitions WHERE target_id=? AND finished_at IS NULL LIMIT 1").get(plan.targetId) ||
+    if (this.db.query(`SELECT 1 FROM ${videoHistory(this.db,"movie").attempts} WHERE target_id=? AND finished_at IS NULL LIMIT 1`).get(plan.targetId) ||
         this.db.query("SELECT 1 FROM movie_publications WHERE target_id=? LIMIT 1").get(plan.targetId))
       throw new Error("Movie acquisition or publication is still pending");
-    const versions = (this.db.query(`SELECT v.id FROM movie_versions v JOIN movie_acquisitions a ON a.id=v.acquisition_id
+    const versions = (this.db.query(`SELECT v.id FROM movie_versions v JOIN ${videoHistory(this.db,"movie").keys} a ON a.id=v.acquisition_id
       WHERE a.target_id=?`).all(plan.targetId) as { id: number }[]).map((row) => row.id);
     const references = this.db.query(`SELECT f.file_id,f.version_id FROM movie_version_files f
-      JOIN movie_versions v ON v.id=f.version_id JOIN movie_acquisitions a ON a.id=v.acquisition_id WHERE a.target_id=?`).all(plan.targetId) as { file_id: string; version_id: number }[];
+      JOIN movie_versions v ON v.id=f.version_id JOIN ${videoHistory(this.db,"movie").keys} a ON a.id=v.acquisition_id WHERE a.target_id=?`).all(plan.targetId) as { file_id: string; version_id: number }[];
     const retired = new Set(this.retiredFileIds(plan.targetId));
     const actual = [...new Set(references.map((row) => row.file_id))].filter((id) => !retired.has(id) || plan.files.some((file) => file.id === id)).sort(), expected = plan.files.map((file) => file.id).sort();
     if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error("Movie file inventory changed");

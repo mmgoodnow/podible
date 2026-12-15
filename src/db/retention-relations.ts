@@ -10,7 +10,7 @@ export function retentionRelations(db: Database) {
     WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name LIMIT 257`).all();
   if (names.length > 256) throw new Error("Retention reference schema exceeds budget");
   if (!converted) return names;
-  const projections = ["movie_acquisitions", "tv_acquisitions", "managed_content_files",
+  const projections = ["managed_content_files",
     "asset_files", "lifecycle_seed_consumers", "movie_targets", "movie_versions", "movie_version_files",
     "movie_publications", "tv_targets", "tv_versions", "tv_version_files", "tv_version_file_episodes", "tv_active_episodes", "tv_publications"];
   for (const name of projections) {

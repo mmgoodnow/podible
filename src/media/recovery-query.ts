@@ -1,3 +1,4 @@
+import { videoHistory } from "../db/lifecycle/video-attempts";
 import { wantedTvEpisodes } from "./tv-demand";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import type { RecoveryKey } from "./recovery-types";
@@ -32,7 +33,7 @@ function queryRecoveryInventory(db: Database, input: RecoveryReadInput) {
   const target = all(`SELECT * FROM ${prefix}_targets WHERE id=?`, id)[0] ?? null;
   const entry = target ? all(movie ? "SELECT * FROM movies WHERE id=?" : "SELECT * FROM tv_entries WHERE id=?",
     Number(target[movie ? "movie_id" : "entry_id"]))[0] ?? null : null;
-  const versionJoin = movie ? "JOIN movie_acquisitions a ON a.id=v.acquisition_id WHERE a.target_id=?" : "WHERE v.target_id=?";
+  const versionJoin = movie ? `JOIN ${videoHistory(db,"movie").keys} a ON a.id=v.acquisition_id WHERE a.target_id=?` : "WHERE v.target_id=?";
   const fileJoin = `JOIN ${prefix}_version_files f ON f.version_id=v.id ${versionJoin}`;
   const historyLimit = input.fence ? 21 : 101, fileLimit = input.fence ? 21 : 501;
   const versions = all(`SELECT v.* FROM ${prefix}_versions v ${versionJoin} ORDER BY v.id LIMIT ${historyLimit}`, id);
@@ -40,7 +41,7 @@ function queryRecoveryInventory(db: Database, input: RecoveryReadInput) {
   const files = all(`SELECT DISTINCT c.* FROM managed_content_files c JOIN ${prefix}_version_files f ON f.file_id=c.id
     JOIN ${prefix}_versions v ON v.id=f.version_id ${versionJoin} ORDER BY c.id LIMIT ${fileLimit}`, id);
   const requests = all(`SELECT * FROM ${prefix}_requests WHERE target_id=? ORDER BY id LIMIT 21`, id);
-  const acquisitions = all(`SELECT * FROM ${prefix}_acquisitions WHERE target_id=? ORDER BY id DESC LIMIT ${historyLimit}`, id);
+  const acquisitions = all(`SELECT * FROM ${videoHistory(db,prefix).attempts} WHERE target_id=? ORDER BY id DESC LIMIT ${historyLimit}`, id);
   const publications = all(`SELECT * FROM ${prefix}_publications WHERE target_id=? LIMIT 2`, id);
   const activeEpisodes = movie ? [] : all("SELECT * FROM tv_active_episodes WHERE target_id=? ORDER BY episode_id LIMIT 501", id);
   const requestEpisodes = movie ? [] : all(`SELECT e.* FROM ${wantedTvEpisodes} e JOIN tv_requests r ON r.id=e.request_id

@@ -1,3 +1,4 @@
+import { videoHistory } from "../db/lifecycle/video-attempts";
 import type { Database } from "bun:sqlite";
 import type { IndexerMedia } from "./indexer-gateway";
 
@@ -93,8 +94,8 @@ export function releaseActions(db: Database, ids: number[]) {
         WHEN json_extract(j.payload_json,'$.considerUpgrade')=1 THEN 'upgrade' ELSE 'initial' END,
         'candidate',NULL
       FROM ids CROSS JOIN release_considerations c ON c.release_id=ids.id
-      LEFT JOIN movie_acquisitions ma ON c.target_kind='movie' AND ma.job_id=c.job_id
-      LEFT JOIN tv_acquisitions ta ON c.target_kind='tv' AND ta.job_id=c.job_id
+      LEFT JOIN ${videoHistory(db,"movie").attempts} ma ON c.target_kind='movie' AND ma.job_id=c.job_id
+      LEFT JOIN ${videoHistory(db,"tv").attempts} ta ON c.target_kind='tv' AND ta.job_id=c.job_id
       LEFT JOIN jobs j ON c.target_kind IN ('book:audio','book:ebook') AND j.id=c.job_id
       WHERE c.target_kind IN ('movie','tv','book:audio','book:ebook')
       UNION ALL

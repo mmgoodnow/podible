@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { TorrentStewardship, stewardshipBinding, stewardshipBindingPage } from "../../src/media/torrent-stewardship";
 import { readStewardshipTitles, type StewardshipTitleInput } from "../../src/media/stewardship-titles";
@@ -44,9 +45,10 @@ test("combined raw pagination crosses producers once without duplicate or skippe
   } finally { f.db.close(); }
 });
 
-test("title projection resolves book/movie/TV names with two bounded queries, not per-row catalog hydration", () => {
+test.each(["legacy","converted"])("%s title projection uses one bounded catalog read after layout checks", layout => {
   const f = fixture();
   try {
+    if (layout === "converted") convertApplication(f.db);
     const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: "titles", username: "Reader", isAdmin: true });
     const book = f.repo.catalog.createBook({ title: "A named book", author: "Author" });
     const movie = f.repo.movies.request(user.id, { ...fixtureMovie, title: "A named movie" }, f.settings.movies.qualityPolicy);
@@ -58,7 +60,8 @@ test("title projection resolves book/movie/TV names with two bounded queries, no
     const queries = spyOn(f.db, "query");
     try {
       const rows = readStewardshipTitles(f.db, { books: [book.id, book.id], screen: [movieTorrent, tvTorrent] });
-      expect(queries).toHaveBeenCalledTimes(2);
+      expect(queries).toHaveBeenCalledTimes(layout === "converted" ? 3 : 2);
+      expect(queries.mock.calls.filter(([sql]) => sql.includes("FROM books"))).toHaveLength(1);
       expect(rows.map(row => row.titles[0]!.title)).toEqual(["A named book", "A named movie", "A named series"]);
       expect(rows[0]!.titles[0]!.href).toBe(`/book/${book.id}`);
       expect(rows[1]!.titles[0]!.href).toBe(`/movies/${fixtureMovie.tmdbId}`);

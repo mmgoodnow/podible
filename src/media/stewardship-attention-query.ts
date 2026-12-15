@@ -1,3 +1,4 @@
+import { screenRegistrations } from "../db/lifecycle/transfer-links";
 import type { Database } from "bun:sqlite";
 import { stewardshipIndexPrefix } from "./stewardship-binding";
 import type { StewardshipInventoryPage, StewardshipInventoryInput } from "./stewardship-inventory";
@@ -13,8 +14,6 @@ const generation = "[0-9a-f]".repeat(64) + "-" + "[0-9a-f-]".repeat(36);
 export const bookInventory = `media_torrents t LEFT JOIN book_torrent_bindings b ON b.torrent_id=t.id
   WHERE b.torrent_id IS NOT NULL OR (${rootId}='books' AND t.ownership_tag='Podible Books'
     AND ${relative} GLOB 'reuse/.podible-reuse-${generation}/data')`;
-const screenDomain = `(${rootId} IN ('movies','tv') OR t.id IN
-  (SELECT torrent_id FROM movie_acquisition_downloads UNION SELECT torrent_id FROM tv_acquisition_downloads))`;
 const privateHash = `t.client_id=$client AND length(t.native_id)=40 AND t.native_id NOT GLOB '*[^0-9a-f]*'`;
 const uuid = `(length(t.root_token)=36 AND t.root_token GLOB '????????-????-????-????-????????????'
   AND length(replace(t.root_token,'-',''))=32
@@ -24,6 +23,8 @@ const uuid = `(length(t.root_token)=36 AND t.root_token GLOB '????????-????-????
 
 /** No JS binding walk or per-row state queries: native COUNT/filter precedes bounded row materialization. */
 export function readStewardshipAttention(db: Database, input: StewardshipInventoryInput, scope: StewardshipAttentionScope): StewardshipInventoryPage {
+  const screenDomain = `(${rootId} IN ('movies','tv') OR t.id IN
+    (${screenRegistrations(db)}))`;
   const sql = `WITH candidates AS (
     SELECT 'books' AS source,0 AS sort,t.id,t.native_id AS hash,${json("t.stewardship_binding_json")} AS binding_json,
       (${privateHash} AND $libraryRoot IS NOT NULL AND ${rootId}='books' AND

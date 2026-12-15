@@ -1,3 +1,4 @@
+import { snapshotVideo } from "./snapshot-video";
 import { Database, constants } from "bun:sqlite";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -73,6 +74,7 @@ function readTimeline(job: number, complete: number, ready: number) {
 }
 
 const report = db.transaction(() => (["movie", "tv"] as const).map(media => {
+  const { attempts, transfers } = snapshotVideo(db,media);
   const source = media === "movie" ? `JOIN app_state pin ON pin.key='release-health:movie-version-source:'||v.id
     JOIN media_torrents t ON t.id=json_extract(pin.value_json,'$.id')`
     : `JOIN media_torrents t ON t.client_id=json_extract(v.facts_json,'$.source.ref.clientId')
@@ -88,11 +90,11 @@ const report = db.transaction(() => (["movie", "tv"] as const).map(media => {
        WHERE published.target_id=a.target_id AND published.acquisition_id=a.id
          AND published.stage='publishing' AND published.id<ready.id ${matchAttempt}) AS publishingAt,
       t.observation_json AS observation
-    FROM ${media}_acquisitions a JOIN ${media}_versions v ON v.acquisition_id=a.id
+    FROM ${attempts} a JOIN ${media}_versions v ON v.acquisition_id=a.id
     JOIN acquisition_latency_receipts r ON r.media=?1 AND r.acquisition_id=a.id
     JOIN ${media}_events ready ON ready.event_key=?2||a.target_id||':'||v.id AND ready.stage='available'
     ${source}
-    JOIN ${media}_acquisition_downloads d ON d.acquisition_id=a.id AND d.torrent_id=t.id
+    JOIN ${transfers} d ON d.acquisition_id=a.id AND d.torrent_id=t.id
     WHERE (?3 IS NULL OR ready.created_at>=?3)
     ORDER BY ready.created_at DESC,ready.id DESC LIMIT ?4
   `).all(media, prefix, since === null ? null : new Date(since).toISOString(), limit * 10);

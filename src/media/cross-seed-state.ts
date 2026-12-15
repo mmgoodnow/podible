@@ -1,4 +1,6 @@
-import { FileInventory, inventoryScopeSchema } from "./file-inventory";
+import { videoTransfers, hasPrimaryOwner } from "../db/lifecycle/transfer-links";
+import { videoHistory } from "../db/lifecycle/video-attempts";
+import { FileInventory, inventoryScopeSchema, isBookFormat } from "./file-inventory";
 import { formatJobs, managedRoots } from "./formats";
 import { createHash } from "node:crypto";
 import type { Database } from "bun:sqlite";
@@ -15,7 +17,7 @@ const id = z.number().int().positive().safe();
 export const crossSeedScopeSchema = inventoryScopeSchema;
 export type CrossSeedScope = z.infer<typeof crossSeedScopeSchema>;
 export const isBookCrossSeedScope = (scope: CrossSeedScope): scope is CrossSeedScope & { media: "audio" | "ebook" } =>
-  scope.media === "audio" || scope.media === "ebook";
+  isBookFormat(scope.media);
 const reuseBudgets = {
   minimumReuseRatio: z.number().min(0.01).max(1).default(0.8),
   maximumExtraBytes: z.number().int().nonnegative().safe().max(10 * 1024 ** 3).default(512 * 1024 ** 2),
@@ -160,10 +162,7 @@ export class CrossSeedRepo {
     if (registration.location.rootId !== rootId || row.backend !== "transmission" || row.ownership_tag !== managedRoots[rootId].label ||
       row.client_id !== registration.ref.clientId || row.native_id !== registration.ref.nativeId ||
       reuseDigest(JSON.parse(row.location_json)) !== reuseDigest(registration.location)) return false;
-    return !this.db.query(`SELECT 1 FROM book_torrent_bindings WHERE torrent_id=?
-      UNION ALL SELECT 1 FROM movie_acquisition_downloads WHERE torrent_id=?
-      UNION ALL SELECT 1 FROM tv_acquisition_downloads WHERE torrent_id=? LIMIT 1`)
-      .get(registration.torrentId, registration.torrentId, registration.torrentId);
+    return !hasPrimaryOwner(this.db,registration.torrentId);
   }
   completeOptimisticRemoval(operationId: string): void {
     immediateTransaction(this.db, this.beforeWrite, () => {
@@ -174,11 +173,8 @@ export class CrossSeedRepo {
       const row = this.db.query("SELECT * FROM media_torrents WHERE id=?").get(registration.torrentId) as TorrentRecord | null;
       if (row && (row.client_id !== registration.ref.clientId || row.native_id !== registration.ref.nativeId ||
         reuseDigest(JSON.parse(row.location_json)) !== reuseDigest(registration.location))) throw new Error("Optimistic removal registry changed");
-      const bound = this.db.query(`SELECT 1 FROM book_torrent_bindings WHERE torrent_id=?
-        UNION ALL SELECT 1 FROM movie_acquisition_downloads WHERE torrent_id=?
-        UNION ALL SELECT 1 FROM tv_acquisition_downloads WHERE torrent_id=? LIMIT 1`)
-        .get(registration.torrentId, registration.torrentId, registration.torrentId);
-      if (bound) throw new Error("Primary torrent cannot be removed by optimistic monitoring");
+      if (hasPrimaryOwner(this.db,registration.torrentId))
+        throw new Error("Primary torrent cannot be removed by optimistic monitoring");
       if (row) this.db.query(`DELETE FROM ${torrentMetadataTable(this.db)} WHERE id=?`).run(registration.torrentId);
       this.db.query("DELETE FROM app_state WHERE key=?").run(crossSeedRegistrationKey(registration.ref));
       this.save(optimisticPrefix + operationId, { ...registration, status: "removed" });
@@ -257,8 +253,7 @@ export class CrossSeedRepo {
       ), show_files AS MATERIALIZED (
         SELECT DISTINCT m.file_id,m.episode_id,f.relative_path
         FROM tv_targets target
-        JOIN tv_acquisitions a ON a.target_id=target.id
-        JOIN tv_versions v ON v.acquisition_id=a.id
+        JOIN tv_versions v ON v.target_id=target.id
         JOIN tv_version_file_episodes m ON m.version_id=v.id
         JOIN managed_content_files f ON f.id=m.file_id
         WHERE target.entry_id=$entryId
@@ -296,14 +291,13 @@ export class CrossSeedRepo {
   }
   owns(scope: CrossSeedScope, clientId: string, nativeId: string): boolean {
     crossSeedScopeSchema.parse(scope);
-    if (isBookCrossSeedScope(scope)) return !!this.db.query(`SELECT 1 FROM media_torrents t
+    if (isBookFormat(scope.media)) return !!this.db.query(`SELECT 1 FROM media_torrents t
       JOIN book_torrent_bindings b ON b.torrent_id=t.id JOIN releases r ON r.id=b.release_id
       WHERE b.book_id=? AND r.book_id=b.book_id AND r.media_type=? AND t.client_id=? AND t.native_id=? LIMIT 1`)
       .get(scope.targetId, scope.media, clientId, nativeId);
     return !!this.db.query(`SELECT 1 FROM media_torrents t
-      JOIN ${scope.media}_acquisition_downloads d ON d.torrent_id=t.id
-      JOIN ${scope.media}_acquisitions a ON a.id=d.acquisition_id
-      WHERE a.target_id=? AND t.client_id=? AND t.native_id=? LIMIT 1`)
+      JOIN ${videoTransfers(this.db,scope.media)} d ON d.torrent_id=t.id
+      WHERE d.target_id=? AND t.client_id=? AND t.native_id=? LIMIT 1`)
       .get(scope.targetId, clientId, nativeId);
   }
   hasFiles(scope: CrossSeedScope) {
@@ -323,14 +317,14 @@ export class CrossSeedRepo {
   }
   *sourceDownloadPages(scope: CrossSeedScope) {
     crossSeedScopeSchema.parse(scope);
-    const book = isBookCrossSeedScope(scope);
+    const media = scope.media;
+    const book = isBookFormat(media);
     const query = this.db.query<TorrentRecord, (number | string)[]>(book ? `SELECT DISTINCT t.* FROM media_torrents t
       JOIN book_torrent_bindings b ON b.torrent_id=t.id JOIN releases r ON r.id=b.release_id
       WHERE b.book_id=? AND r.book_id=b.book_id AND r.media_type=? AND t.id>? ORDER BY t.id LIMIT 128`
       : `SELECT DISTINCT t.* FROM media_torrents t
-      JOIN ${scope.media}_acquisition_downloads d ON d.torrent_id=t.id
-      JOIN ${scope.media}_acquisitions a ON a.id=d.acquisition_id
-      WHERE a.target_id=? AND t.id>? ORDER BY t.id LIMIT 128`);
+      JOIN ${videoTransfers(this.db,media)} d ON d.torrent_id=t.id
+      WHERE d.target_id=? AND t.id>? ORDER BY t.id LIMIT 128`);
     let cursor = 0;
     for (;;) {
       const rows = book ? query.all(scope.targetId, scope.media, cursor) : query.all(scope.targetId, cursor);
@@ -348,7 +342,7 @@ export class CrossSeedRepo {
     immediateTransaction(this.db, this.beforeWrite, () => {
       const owner = this.db.query<{ id: number; generation: number }, [number, number, string, string, string]>(`
         SELECT t.id,j.execution_generation generation FROM jobs j
-        JOIN tv_acquisitions a ON a.job_id=j.id JOIN tv_acquisition_downloads d ON d.acquisition_id=a.id
+        JOIN ${videoHistory(this.db,"tv").attempts} a ON a.job_id=j.id JOIN ${videoTransfers(this.db,"tv")} d ON d.acquisition_id=a.id
         JOIN media_torrents t ON d.torrent_id=t.id WHERE j.id=? AND j.type='tv_acquire' AND a.id=?
         AND t.client_id=? AND t.native_id=? AND t.ownership_tag='Podible TV'
         AND json_extract(t.location_json,'$.rootId')='tv' AND json_extract(t.location_json,'$.relativePath')=?`)
@@ -368,7 +362,7 @@ export class CrossSeedRepo {
     if (scope.media !== "tv") return;
     const query = this.db.query<{ job_id: number | null; source_json: string | null }, [number, number, number]>(`SELECT DISTINCT a.job_id,
       CASE WHEN json_type(v.facts_json,'$.source')='object' THEN json_extract(v.facts_json,'$.source') ELSE p.value_json END AS source_json
-      FROM tv_acquisition_downloads d JOIN tv_acquisitions a ON a.id=d.acquisition_id
+      FROM ${videoTransfers(this.db,"tv")} d JOIN ${videoHistory(this.db,"tv").attempts} a ON a.id=d.acquisition_id
       LEFT JOIN tv_versions v ON v.acquisition_id=a.id
       LEFT JOIN jobs j ON j.id=a.job_id
       LEFT JOIN app_state p ON p.key >= 'tv:download-proof:v1:'||j.id||':'||j.execution_generation||':'||d.torrent_id||':'

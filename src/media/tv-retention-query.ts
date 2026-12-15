@@ -1,3 +1,4 @@
+import { videoHistory } from "../db/lifecycle/video-attempts";
 import { bookUsesPath } from "./file-inventory";
 import { retentionRelations } from "../db/retention-relations";
 import { tvSeedBindings } from "../db/lifecycle/origins";
@@ -46,7 +47,7 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
       WHERE file_id IN (${fileMarks}) ORDER BY file_id,episode_id LIMIT 1001`, ...fileIds);
     const associations = all(`SELECT DISTINCT f.file_id,v.target_id FROM tv_version_files f
       JOIN tv_versions v ON v.id=f.version_id WHERE f.file_id IN (${fileMarks}) LIMIT 1001`, ...fileIds);
-    const acquisitions = all(`SELECT a.id,a.job_id,a.finished_at FROM tv_acquisitions a JOIN tv_targets t ON t.id=a.target_id
+    const acquisitions = all(`SELECT a.id,a.job_id,a.finished_at FROM ${videoHistory(db,"tv").attempts} a JOIN tv_targets t ON t.id=a.target_id
       WHERE t.entry_id=? ORDER BY a.id LIMIT 101`, entryId);
     const publications = all("SELECT p.target_id FROM tv_publications p JOIN tv_targets t ON t.id=p.target_id WHERE t.entry_id=? LIMIT 101", entryId);
     const downloads = tvSeedBindings(db, fileIds);

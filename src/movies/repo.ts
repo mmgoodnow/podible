@@ -1,3 +1,5 @@
+import { videoTransfers } from "../db/lifecycle/transfer-links";
+import { videoHistory } from "../db/lifecycle/video-attempts";
 import { dbSql, typedGet } from "../db/typed";
 import { requests } from "../db/lifecycle/demand";
 import { publicationScope, selectMovie, stagePublication, clearPublication } from "../db/lifecycle/publications";
@@ -264,7 +266,7 @@ export class MovieRepo {
     new TorrentRecordsRepo(this.db, this.beforeWrite).observe(id, snapshot);
   }
   hasOtherUnfinishedDownload(torrentId: number, acquisitionId: number): boolean {
-    return Boolean(this.db.query(`SELECT 1 FROM movie_acquisition_downloads d JOIN movie_acquisitions a ON a.id=d.acquisition_id
+    return Boolean(this.db.query(`SELECT 1 FROM ${videoTransfers(this.db,"movie")} d JOIN ${videoHistory(this.db,"movie").attempts} a ON a.id=d.acquisition_id
       WHERE d.torrent_id=? AND a.id<>? AND a.finished_at IS NULL LIMIT 1`).get(torrentId, acquisitionId));
   }
   activeTorrentDemand(id: number): number {
@@ -272,8 +274,7 @@ export class MovieRepo {
       this.db
         .query(
           `SELECT COUNT(DISTINCT r.id) AS n FROM movie_requests r
-      JOIN movie_acquisitions a ON a.target_id=r.target_id
-      JOIN movie_acquisition_downloads d ON d.acquisition_id=a.id
+      JOIN ${videoTransfers(this.db,"movie")} d ON d.target_id=r.target_id
       WHERE d.torrent_id=? AND r.withdrawn_at IS NULL`,
         )
         .get(id) as { n: number }
@@ -282,9 +283,9 @@ export class MovieRepo {
   downloads(targetId: number, acquisitionId?: number) {
     return this.db
       .query(
-        `SELECT t.* FROM media_torrents t JOIN movie_acquisition_downloads d ON d.torrent_id=t.id
-      JOIN movie_acquisitions a ON a.id=d.acquisition_id WHERE a.target_id=?
-      ${acquisitionId === undefined ? "" : "AND a.id=?"} ORDER BY a.id DESC,t.id DESC`,
+        `SELECT t.* FROM media_torrents t JOIN ${videoTransfers(this.db,"movie")} d ON d.torrent_id=t.id
+      WHERE d.target_id=? ${acquisitionId === undefined ? "" : "AND d.acquisition_id=?"}
+      ORDER BY d.acquisition_id DESC,t.id DESC`,
       )
       .all(...(acquisitionId === undefined ? [targetId] : [targetId, acquisitionId])) as TorrentRecord[];
   }

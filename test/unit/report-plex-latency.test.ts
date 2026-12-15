@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-test("the read-only Plex timing report requires a completed download and its exact publication", () => {
+test.each(["legacy","revision 8"])("the read-only Plex timing report requires a completed download and its exact publication (%s)", layout => {
   const dir = mkdtempSync(path.join(tmpdir(), "plex-latency-report-"));
   const filename = path.join(dir, "podible.sqlite");
   const execution = path.join(dir, "execution.sqlite");
@@ -44,6 +44,13 @@ test("the read-only Plex timing report requires a completed download and its exa
       fixture("movie", 3, 1, 19); // Reused bytes.
       fixture("movie", 4, 4, 20); // Publishing attempt is ambiguous.
       fixture("tv", 5, 4, 21, false); // No recorded acquisition sample.
+      if (layout === "revision 8") {
+        db.exec("CREATE TABLE lifecycle_installation(revision INTEGER); INSERT INTO lifecycle_installation VALUES(8); CREATE TABLE lifecycle_requests(id TEXT)");
+        for (const media of ["movie","tv"]) for (const suffix of ["acquisitions","acquisition_downloads"]) {
+          const name = media + "_" + suffix;
+          db.exec(`ALTER TABLE ${name} RENAME TO original_${name}; CREATE VIEW ${name} AS SELECT * FROM original_${name}`);
+        }
+      }
     }
     {
       using db = new Database(execution);

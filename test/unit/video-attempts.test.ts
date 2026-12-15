@@ -42,7 +42,7 @@ test("admission and withdrawal use live shared attempts without old history view
   const {repo,user} = setup(db);
   const movie = repo.movies.request(user.id,fixtureMovie,policy);
   const tv = repo.tv.request(user.id,fixtureTvEntry(),policy,["tvdb:7001","tvdb:7002"]);
-  db.exec("DROP VIEW movie_acquisitions; DROP VIEW tv_acquisitions");
+  expect(db.query("SELECT name FROM sqlite_schema WHERE name IN ('movie_acquisitions','tv_acquisitions')").all()).toEqual([]);
   const first = queueMovieAcquisition(repo,movie.targetId,"initial").acquisition;
   expect(queueMovieAcquisition(repo,movie.targetId,"initial")).toMatchObject({shared:true,acquisition:{id:first.id}});
   repo.markJobCancelled(first.job_id!);

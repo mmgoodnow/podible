@@ -1,3 +1,5 @@
+import { videoTransfers } from "../db/lifecycle/transfer-links";
+import { videoHistory } from "../db/lifecycle/video-attempts";
 import type { Database } from "bun:sqlite";
 import { advanceTv, clearEpisodes, selectMovie } from "../db/lifecycle/publications";
 import { usesLifecycle } from "../db/lifecycle/installation";
@@ -65,28 +67,28 @@ export class TestRequests {
       if (!exists(`SELECT 1 FROM ${type}_requests WHERE id=? AND user_id=? AND target_id=? AND withdrawn_at IS ${done ? "NOT " : ""}NULL`, requestId, userId, itemId)
         || exists(`SELECT 1 FROM ${type}_requests WHERE target_id=? AND id<>?`, itemId, requestId)
         || exists(`SELECT 1 FROM ${type}_targets WHERE ${parent}=(SELECT ${parent} FROM ${type}_targets WHERE id=?) AND id<>?`, itemId, itemId)
-        || exists(`SELECT 1 FROM ${type}_acquisitions WHERE target_id=? AND finished_at IS NULL`, itemId)
+        || exists(`SELECT 1 FROM ${videoHistory(this.db,type).attempts} WHERE target_id=? AND finished_at IS NULL`, itemId)
         || exists(`SELECT 1 FROM ${type}_publications WHERE target_id=?`, itemId)
         || exists(`SELECT 1 FROM ${type}_request_origins WHERE request_id=?`, requestId)) return null;
       if (done && exists(type === "movie" ? "SELECT 1 FROM movie_targets WHERE id=? AND active_version_id IS NOT NULL"
         : "SELECT 1 FROM tv_active_episodes WHERE target_id=?", itemId)) return null;
     }
     const select = type === "book" ? "SELECT torrent_id FROM book_torrent_bindings WHERE book_id=?"
-      : `SELECT d.torrent_id FROM ${type}_acquisition_downloads d JOIN ${type}_acquisitions a ON a.id=d.acquisition_id WHERE a.target_id=?`;
+      : `SELECT d.torrent_id FROM ${videoTransfers(this.db,type)} d WHERE d.target_id=?`;
     const rows = this.db.query(`SELECT id,client_id clientId,native_id hash FROM media_torrents WHERE id IN (${select}) ORDER BY id LIMIT 65`).all(itemId);
     // No result is also a test outcome. Never infer "nothing downloaded" from
     // missing bindings if there is any evidence of an import or release.
     if (!rows.length && !done && (type === "book"
       ? exists("SELECT 1 FROM releases WHERE book_id=? UNION ALL SELECT 1 FROM manifestations WHERE book_id=?", itemId, itemId)
-      : exists(`SELECT 1 FROM ${type}_versions v JOIN ${type}_acquisitions a ON a.id=v.acquisition_id WHERE a.target_id=?`, itemId))) return null;
+      : exists(`SELECT 1 FROM ${type}_versions v JOIN ${videoHistory(this.db,type).keys} a ON a.id=v.acquisition_id WHERE a.target_id=?`, itemId))) return null;
     const parsed = z.array(registration).max(64).safeParse(rows);
     if (!parsed.success || (done && JSON.stringify(parsed.data) !== JSON.stringify(test.registrations))) return null;
     for (const row of parsed.data) {
       if (row.id <= test.afterTorrent || exists("SELECT 1 FROM book_torrent_bindings WHERE torrent_id=? AND book_id<>?", row.id, type === "book" ? itemId : -1)
         || exists("SELECT 1 FROM releases WHERE info_hash=(SELECT native_id FROM media_torrents WHERE id=?) AND book_id<>?", row.id, type === "book" ? itemId : -1)) return null;
-      for (const format of ["movie", "tv"]) {
-        if (exists(`SELECT 1 FROM ${format}_acquisition_downloads d JOIN ${format}_acquisitions a ON d.acquisition_id=a.id
-          WHERE d.torrent_id=? AND a.target_id<>?`, row.id, format === type ? itemId : -1)) return null;
+      for (const format of ["movie", "tv"] as const) {
+        if (exists(`SELECT 1 FROM ${videoTransfers(this.db,format)} d
+          WHERE d.torrent_id=? AND d.target_id<>?`, row.id, format === type ? itemId : -1)) return null;
       }
     }
     return parsed.data;

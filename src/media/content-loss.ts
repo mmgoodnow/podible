@@ -1,3 +1,5 @@
+import { videoTransfers } from "../db/lifecycle/transfer-links";
+import { videoHistory } from "../db/lifecycle/video-attempts";
 import type { Database } from "bun:sqlite";
 import { advanceTv, clearEpisodes, selectMovie } from "../db/lifecycle/publications";
 import { lostFileDownloads } from "../db/lifecycle/origins";
@@ -35,7 +37,7 @@ export class ContentLossRepo {
       return "Loss recovery requires an active request";
     if (this.db.query(`SELECT 1 FROM ${prefix}_publications WHERE target_id=? LIMIT 1`).get(id))
       return "A publication still owns this selection";
-    const acquisitions = this.db.query(`SELECT job_id,finished_at FROM ${prefix}_acquisitions WHERE target_id=? ORDER BY id DESC LIMIT 101`)
+    const acquisitions = this.db.query(`SELECT job_id,finished_at FROM ${videoHistory(this.db,prefix).attempts} WHERE target_id=? ORDER BY id DESC LIMIT 101`)
       .all(id) as { job_id: number | null; finished_at: string | null }[];
     if (acquisitions.length > 100) return "Loss recovery acquisition history exceeds its bound";
     if (acquisitions.some(a => { const job = a.job_id === null ? null : this.getJob(a.job_id);
@@ -92,9 +94,9 @@ export class ContentLossRepo {
     if (sources) return sources;
     const movie = key.namespace === "movie-target", prefix = movie ? "movie" : "tv";
     return this.db.query(`SELECT DISTINCT t.offer_key,t.native_id FROM media_torrents t
-      JOIN ${prefix}_acquisition_downloads d ON d.torrent_id=t.id JOIN ${prefix}_versions v ON v.acquisition_id=d.acquisition_id
+      JOIN ${videoTransfers(this.db,prefix)} d ON d.torrent_id=t.id JOIN ${prefix}_versions v ON v.acquisition_id=d.acquisition_id
       JOIN ${prefix}_version_files f ON f.version_id=v.id JOIN media_content_losses l ON l.file_id=f.file_id
-      JOIN ${prefix}_acquisitions a ON a.id=v.acquisition_id WHERE a.target_id=? AND a.finished_at IS NOT NULL LIMIT 100`)
+      JOIN ${videoHistory(this.db,prefix).attempts} a ON a.id=v.acquisition_id WHERE a.target_id=? AND a.finished_at IS NOT NULL LIMIT 100`)
       .all(Number(key.id)) as { offer_key: string; native_id: string }[];
   }
 }

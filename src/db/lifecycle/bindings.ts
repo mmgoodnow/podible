@@ -31,11 +31,6 @@ export function migrateBindings(db: Database) {
     db.exec(`
       DROP TABLE ${kind}_acquisition_downloads;
       CREATE UNIQUE INDEX ${kind}_key_by_attempt ON ${kind}_attempt_keys('${kind}:' || id);
-      CREATE VIEW ${kind}_acquisition_downloads AS
-        SELECT a.id AS acquisition_id,t.id AS torrent_id
-        FROM lifecycle_acquisition_transfers x
-        JOIN ${kind}_attempt_keys a ON '${kind}:' || a.id=x.acquisition_id
-        JOIN torrent_keys t ON t.transfer_id=x.transfer_id;
     `);
   }
   // The normal source download is audited separately for independent seed

@@ -1,3 +1,4 @@
+import { videoTransfers } from "../db/lifecycle/transfer-links";
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -97,8 +98,8 @@ export class TransferMetricsRepo {
       return book && (book.media_type === "audio" || book.media_type === "ebook")
         ? [{ media: book.media_type, targetId: row.book_id, title: book.title, href: `/book/${row.book_id}` }] : [];
     }
-    const refs = this.db.query(`SELECT a.target_id,'movie' AS media FROM movie_acquisition_downloads d JOIN movie_acquisitions a ON a.id=d.acquisition_id WHERE d.torrent_id=?
-      UNION SELECT a.target_id,'tv' FROM tv_acquisition_downloads d JOIN tv_acquisitions a ON a.id=d.acquisition_id WHERE d.torrent_id=?`).all(row.id, row.id) as { target_id: number; media: "movie" | "tv" }[];
+    const refs = this.db.query(`SELECT target_id,'movie' AS media FROM ${videoTransfers(this.db,"movie")} WHERE torrent_id=?1
+      UNION SELECT target_id,'tv' FROM ${videoTransfers(this.db,"tv")} WHERE torrent_id=?1`).all(row.id) as { target_id: number; media: "movie" | "tv" }[];
     return refs.flatMap(ref => this.contents(row, { command: { scope: { media: ref.media, targetId: ref.target_id } } } as CrossSeedReceipt));
   }
   learnMetainfo(bytes: Uint8Array, provider: string | null, now = new Date().toISOString(), downloadUrl?: string) {

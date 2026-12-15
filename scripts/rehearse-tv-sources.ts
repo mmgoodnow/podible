@@ -1,3 +1,6 @@
+import { upgradeInstallation } from "../src/db/lifecycle/upgrade";
+import { videoHistory } from "../src/db/lifecycle/video-attempts";
+import { videoTransfers } from "../src/db/lifecycle/transfer-links";
 import { Database, constants } from "bun:sqlite";
 import { copyFileSync, existsSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -35,6 +38,7 @@ export function convertTvEvidence(path: string, execution: string) {
   let missing = 0, incomplete = 0;
   {
     using db = new Database(path);
+    upgradeInstallation(db);
     using history = immutable(execution);
     const repo = new SettingsStore(db);
     const tv = new TvRepo(db, () => {}, () => { throw new Error("Offline job lookup"); });
@@ -48,10 +52,10 @@ export function convertTvEvidence(path: string, execution: string) {
     const jobs = db.query<{ job: number; acquisition: number; target: number; generation: number;
       runId: string; version: number | null }, []>(`
       SELECT a.job_id job,a.id acquisition,a.target_id target,j.execution_generation generation,e.run_id runId,v.id version
-      FROM tv_acquisitions a LEFT JOIN jobs j ON j.id=a.job_id LEFT JOIN job_executions e ON e.job_id=j.id
+      FROM ${videoHistory(db,"tv").attempts} a LEFT JOIN jobs j ON j.id=a.job_id LEFT JOIN job_executions e ON e.job_id=j.id
       LEFT JOIN tv_versions v ON v.acquisition_id=a.id
       WHERE json_type(v.facts_json,'$.source') IS NOT 'object' AND (v.id IS NOT NULL OR
-        EXISTS (SELECT 1 FROM tv_acquisition_downloads d WHERE d.acquisition_id=a.id))`).all();
+        EXISTS (SELECT 1 FROM ${videoTransfers(db,"tv")} d WHERE d.acquisition_id=a.id))`).all();
     db.transaction(() => {
       for (const row of jobs) {
         const owner = run.get(row.runId);

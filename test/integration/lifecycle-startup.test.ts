@@ -193,6 +193,20 @@ test("offline conversion preserves search identity and keeps specific performanc
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
+test("revision 8 retires acquisition views without replaying discovery", () => {
+  using f = fixture();
+  using db = openDatabase(f.file);
+  const { repo,id } = readers(db);
+  const job = triggerAutoAcquire(repo,id,["audio"]);
+  const names = ["movie_acquisitions","tv_acquisitions","movie_acquisition_downloads","tv_acquisition_downloads"];
+  for (const name of names) db.exec(`CREATE VIEW ${name} AS SELECT 1`);
+  db.exec("UPDATE lifecycle_installation SET revision=8");
+  using worker = openDatabase(f.file);
+  for (const name of names) expect(worker.query("SELECT type FROM sqlite_schema WHERE name=?").get(name)).toBeNull();
+  expect(triggerAutoAcquire(new BooksRepo(worker),id,["audio"])).toBe(job);
+  expect(worker.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
 test("revision 7 backfills discovery and already retried transfers once without new jobs", () => {
   using f = fixture();
   using db = openDatabase(f.file);
@@ -240,7 +254,7 @@ test("revision 5 upgrades atomically and stale eviction snapshots never override
   expect(store.item("first").evicted).toBe(false);
   expect(store.item("second").evicted).toBe(true);
   using worker = openDatabase(f.file);
-  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[8]]);
+  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[9]]);
   expect(worker.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 

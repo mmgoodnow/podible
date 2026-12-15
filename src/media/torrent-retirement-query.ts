@@ -1,3 +1,5 @@
+import { videoTransfers } from "../db/lifecycle/transfer-links";
+import { videoHistory } from "../db/lifecycle/video-attempts";
 import { bookFilesUnder } from "./file-inventory";
 import { usesLifecycle } from "../db/lifecycle/installation";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
@@ -75,9 +77,9 @@ export function readConsumerCount(db: Database, binding: RetirementBinding): Tor
       }
       for (const media of ["movie", "tv"] as const) {
         activePublications += number(`SELECT COUNT(*) AS n FROM ${media}_publications p WHERE EXISTS (
-          SELECT 1 FROM ${media}_acquisitions a JOIN ${media}_acquisition_downloads d ON d.acquisition_id=a.id
+          SELECT 1 FROM ${videoHistory(db,media).attempts} a JOIN ${videoTransfers(db,media)} d ON d.acquisition_id=a.id
           WHERE d.torrent_id=? AND a.target_id=p.target_id)`, id);
-        jobIds.push(...ids(`SELECT a.job_id FROM ${media}_acquisitions a JOIN ${media}_acquisition_downloads d ON d.acquisition_id=a.id
+        jobIds.push(...ids(`SELECT a.job_id FROM ${videoHistory(db,media).attempts} a JOIN ${videoTransfers(db,media)} d ON d.acquisition_id=a.id
           WHERE d.torrent_id=? ORDER BY a.id LIMIT 101`, id));
         if (converted) continue;
         count += number(`SELECT COUNT(*) AS n FROM ${media}_acquisition_downloads WHERE torrent_id=?`, id);

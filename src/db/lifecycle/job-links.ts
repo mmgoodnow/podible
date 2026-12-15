@@ -66,10 +66,5 @@ export function migrateVideoAttemptKeys(db: Database, kind: "movie" | "tv") {
     ALTER TABLE new_${table} RENAME TO ${table};
     CREATE INDEX ${kind}_acquisitions_target ON ${table}(target_id,id);
     ${tv ? "CREATE INDEX tv_acquisitions_by_request ON tv_attempt_keys(request_id,id DESC);" : ""}
-    CREATE VIEW ${kind}_acquisitions AS
-      SELECT k.id,k.target_id,${tv ? "k.request_id," : ""}
-        a.reason,j.id AS job_id,k.decision_json,a.finished_at,a.created_at
-      FROM ${table} k JOIN lifecycle_acquisitions a ON a.id='${kind}:' || k.id
-      LEFT JOIN jobs j ON j.acquisition_id=a.id;
   `);
 }

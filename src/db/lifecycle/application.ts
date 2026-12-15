@@ -13,6 +13,8 @@ import { migrateBindings } from "./bindings";
 import { migrateBookAttempts } from "./book-attempts";
 import { migrateVideoAttemptKeys } from "./job-links";
 import { markInstalled } from "./installation";
+import { videoHistory } from "./video-attempts";
+import { videoTransfers } from "./transfer-links";
 
 // Numeric IDs referenced by Seerr, jobs and clients stay in the catalog.
 // Only the shared store holds lifetimes, source and episode coverage.
@@ -88,13 +90,19 @@ export function convertApplication(db: Database) {
     migrateVideoVersions(db);
     projectPublications(db);
     migrateBindings(db);
+    markInstalled(db);
+    const replacements = new Map<string,string>();
+    for (const kind of ["movie","tv"] as const) {
+      replacements.set(kind + "_acquisitions", videoHistory(db,kind).attempts);
+      replacements.set(kind + "_acquisition_downloads", `(SELECT acquisition_id,torrent_id FROM ${videoTransfers(db,kind)})`);
+    }
     for (const [name, columns] of Object.entries(relations)) {
       const old = "original_" + name;
-      if (db.query(`SELECT ${columns} FROM ${name} EXCEPT SELECT * FROM ${old} LIMIT 1`).get() ||
-          db.query(`SELECT * FROM ${old} EXCEPT SELECT ${columns} FROM ${name} LIMIT 1`).get())
+      const current = replacements.get(name) ?? name;
+      if (db.query(`SELECT ${columns} FROM ${current} EXCEPT SELECT * FROM ${old} LIMIT 1`).get() ||
+          db.query(`SELECT * FROM ${old} EXCEPT SELECT ${columns} FROM ${current} LIMIT 1`).get())
         throw new Error("Lifecycle conversion mismatch: " + name);
       db.exec(`DROP TABLE temp.${old}`);
     }
-    markInstalled(db);
   });
 }

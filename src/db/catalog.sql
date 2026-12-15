@@ -817,18 +817,6 @@ CREATE VIEW media_torrents AS
         k.backend,k.root_path,k.root_token,k.ownership_tag,k.stewardship_binding_json
       FROM torrent_keys k JOIN lifecycle_transfers t ON t.id=k.transfer_id;
 
-CREATE VIEW movie_acquisition_downloads AS
-        SELECT a.id AS acquisition_id,t.id AS torrent_id
-        FROM lifecycle_acquisition_transfers x
-        JOIN movie_attempt_keys a ON 'movie:' || a.id=x.acquisition_id
-        JOIN torrent_keys t ON t.transfer_id=x.transfer_id;
-
-CREATE VIEW movie_acquisitions AS
-      SELECT k.id,k.target_id,
-        a.reason,j.id AS job_id,k.decision_json,a.finished_at,a.created_at
-      FROM movie_attempt_keys k JOIN lifecycle_acquisitions a ON a.id='movie:' || k.id
-      LEFT JOIN jobs j ON j.acquisition_id=a.id;
-
 CREATE VIEW movie_publications AS
       SELECT k.id AS target_id,v.id AS version_id,f.expected_revision,f.created_at
       FROM movie_target_keys k JOIN lifecycle_publications p ON p.item_id='movie:' || k.id AND p.status='staged'
@@ -864,18 +852,6 @@ CREATE VIEW releases AS
       JOIN lifecycle_acquisition_releases x ON x.acquisition_id=a.id
       -- Match the affinity of book_offer_by_attempt for provider/GUID lookups.
       JOIN lifecycle_releases r ON r.id=x.release_id AND +r.id='book:' || o.id;
-
-CREATE VIEW tv_acquisition_downloads AS
-        SELECT a.id AS acquisition_id,t.id AS torrent_id
-        FROM lifecycle_acquisition_transfers x
-        JOIN tv_attempt_keys a ON 'tv:' || a.id=x.acquisition_id
-        JOIN torrent_keys t ON t.transfer_id=x.transfer_id;
-
-CREATE VIEW tv_acquisitions AS
-      SELECT k.id,k.target_id,k.request_id,
-        a.reason,j.id AS job_id,k.decision_json,a.finished_at,a.created_at
-      FROM tv_attempt_keys k JOIN lifecycle_acquisitions a ON a.id='tv:' || k.id
-      LEFT JOIN jobs j ON j.acquisition_id=a.id;
 
 CREATE VIEW tv_active_episodes AS
       SELECT i.target_id,i.entry_id,i.episode_id,v.id AS version_id

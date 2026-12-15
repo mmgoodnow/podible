@@ -1,3 +1,4 @@
+import { videoHistory } from "../db/lifecycle/video-attempts";
 import { libraryFormats } from "./formats";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { refreshProofs } from "../db/lifecycle/file-proofs";
@@ -12,7 +13,7 @@ export const inventoryScopeSchema = z.object({
   media: z.enum(libraryFormats), targetId: z.number().int().positive().safe(),
 }).strict();
 type InventoryScope = z.infer<typeof inventoryScopeSchema>;
-const isBookInventoryScope = (scope: InventoryScope) => scope.media === "audio" || scope.media === "ebook";
+export const isBookFormat = (media: InventoryScope["media"]) => media === "audio" || media === "ebook";
 
 export type AssetFileClaim = {
   path: string;
@@ -124,16 +125,16 @@ export class FileInventory {
   constructor(private readonly db: Database) {}
   hasFiles(scope: InventoryScope): boolean {
     inventoryScopeSchema.parse(scope);
-    if (isBookInventoryScope(scope)) return !!this.db.query(`SELECT 1 FROM asset_files f
+    if (isBookFormat(scope.media)) return !!this.db.query(`SELECT 1 FROM asset_files f
       JOIN assets a ON a.id=f.asset_id JOIN manifestations m ON m.id=a.manifestation_id AND m.book_id=a.book_id
       WHERE a.book_id=? AND m.kind=? LIMIT 1`).get(scope.targetId, scope.media);
     return !!this.db.query(`SELECT 1 FROM ${scope.media}_versions v JOIN ${scope.media}_version_files f ON f.version_id=v.id
-      JOIN ${scope.media}_acquisitions a ON a.id=v.acquisition_id
+      JOIN ${videoHistory(this.db,scope.media).keys} a ON a.id=v.acquisition_id
       WHERE a.target_id=? AND NOT EXISTS(SELECT 1 FROM media_content_losses l WHERE l.file_id=f.file_id) LIMIT 1`).get(scope.targetId);
   }
   contentRevision(scope: InventoryScope): string {
     inventoryScopeSchema.parse(scope);
-    if (isBookInventoryScope(scope)) {
+    if (isBookFormat(scope.media)) {
       const rows = this.db.query(`SELECT f.id,f.path,f.size,f.updated_at FROM asset_files f
         JOIN assets a ON a.id=f.asset_id JOIN manifestations m ON m.id=a.manifestation_id AND m.book_id=a.book_id
         WHERE a.book_id=? AND m.kind=? ORDER BY f.id`).all(scope.targetId, scope.media);
@@ -141,7 +142,7 @@ export class FileInventory {
     }
     const row = this.db.query(`SELECT COALESCE(MAX(v.id),0) AS newest, COUNT(DISTINCT f.file_id) AS files
       FROM ${scope.media}_versions v JOIN ${scope.media}_version_files f ON f.version_id=v.id
-      JOIN ${scope.media}_acquisitions a ON a.id=v.acquisition_id
+      JOIN ${videoHistory(this.db,scope.media).keys} a ON a.id=v.acquisition_id
       WHERE a.target_id=? AND NOT EXISTS(SELECT 1 FROM media_content_losses l WHERE l.file_id=f.file_id)`)
       .get(scope.targetId) as { newest: number; files: number };
     return `${row.newest}:${row.files}`;
@@ -155,7 +156,8 @@ export class FileInventory {
     for (let start = 0; start < unique.length; start += 250) {
       const batch = unique.slice(start, start + 250), params = batch.map(() => "?").join(",");
       type File = { id: string; relative_path: string; size_bytes: number };
-      const book = isBookInventoryScope(scope);
+      const media = scope.media;
+      const book = isBookFormat(media);
       const query = this.db.query<File, (number | string)[]>(book ? `SELECT 'book-file:' || f.id AS id,
       f.path AS relative_path,f.size AS size_bytes FROM asset_files f
       JOIN assets a ON a.id=f.asset_id JOIN manifestations m ON m.id=a.manifestation_id AND m.book_id=a.book_id
@@ -163,7 +165,7 @@ export class FileInventory {
       ORDER BY f.id LIMIT 250` : `SELECT DISTINCT f.id,f.relative_path,f.size_bytes FROM managed_content_files f
       JOIN ${scope.media}_version_files vf ON vf.file_id=f.id
       JOIN ${scope.media}_versions v ON v.id=vf.version_id
-      JOIN ${scope.media}_acquisitions a ON a.id=v.acquisition_id
+      JOIN ${videoHistory(this.db,media).keys} a ON a.id=v.acquisition_id
       WHERE a.target_id=? AND f.size_bytes IN (${params}) AND f.id>?
       AND NOT EXISTS(SELECT 1 FROM media_content_losses l WHERE l.file_id=f.id)
       ORDER BY f.id LIMIT 250`);

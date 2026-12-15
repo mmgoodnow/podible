@@ -39,11 +39,10 @@ the [same open attempts](../src/db/lifecycle/video-attempts.ts) and the
 synthetic family. The allocator separates shared items from new work.
 A stalled pack fallback reserves only the remainder. An approved promotion
 cannot shrink, and a feed waits before writing a whole-batch receipt.
-[Local tests](../test/unit/video-attempts.test.ts) drop both video acquisition
-views before exercising admission, Activity reads and withdrawal. They also
+[Local tests](../test/unit/video-attempts.test.ts) assert both video acquisition
+views are absent before exercising admission, Activity reads and withdrawal. They also
 check a missing reservation and two viewers with different scopes.
 The [RSS tests](../test/unit/tv-feed.test.ts) exercise partial overlap.
-The views are still used by other readers including retention and seeding.
 Unscoped old TV jobs stay with the originating request.
 
 Removing an execution link during a local admission check used to allow
@@ -54,6 +53,18 @@ The [book worker crash suite](../test/integration/media-execution-crash.test.ts)
 runs all nine scenarios against both pre-cutover and fresh shared SQLite
 databases. The worker suspends itself at the file-read boundary outside the
 write transaction, not on an arbitrary timer tick during a database write.
+
+**Shared revision 9:** fresh and converted catalogs no longer create movie
+or TV acquisition or download views. Already shared installations remove
+those four views in their upgrade transaction. Readers use catalog keys
+for metadata and shared history for job state and [transfer bindings](../src/db/lifecycle/transfer-links.ts).
+Cross-seed removal checks all acquisition bindings before client removal
+and again in the commit transaction, even when no family key exists.
+[Transfer tests](../test/unit/lifecycle-transfers.test.ts) cover that case.
+Independent review caught an immutable backup regression. The [report test](../test/unit/report-plex-latency.test.ts)
+now exercises revision 8 without upgrading it. Only a disposable rehearsal
+copy may run startup upgrades. This does not remove the remaining 20
+compatibility views or authorize a production migration.
 
 **Shared revision 8:** a book search now reserves its requested formats
 before a release is chosen. [Admission](../src/db/lifecycle/discovery.ts)
@@ -109,7 +120,8 @@ and switch the presence read in one transaction. Unknown origin holds stay
 in place. This is not the offline migration for pre-cutover libraries.
 
 **Proved locally:** the [mixed catalog](../test/integration/lifecycle-versions.test.ts)
-reopens with 24 former write tables replaced by read-only views. Existing
+reopens with 20 former write tables replaced by read-only views and four
+removed without views. Existing
 numeric IDs, policy and decision data remain in catalog tables. On converted
 copies [job ownership](../src/db/lifecycle/job-links.ts) is an indexed foreign
 key from jobs to acquisitions. A book download and its import can share an
@@ -196,8 +208,8 @@ the only startup path. No dual writes or indefinite compatibility mode.
 Run `bun run rehearse:lifecycle /path/to/closed-backup.sqlite` on a **closed
 backup of the current application schema**, never a live WAL database. Budget
 space for two private copies plus SQLite working space. One checks complete
-inventory parity. The other compares the original rows against all 24
-read-only views. After reopening both copies, the rehearsal compares catalog
+inventory parity. The other compares all 24 original relations against
+20 read-only views and four direct queries. After reopening both copies, the rehearsal compares catalog
 identity, request membership, job reservations, additional file coverage, transfer
 and file identities, acquisition and job bindings, releases, suspended items,
 version coverage, contributing releases, file sources and video publications

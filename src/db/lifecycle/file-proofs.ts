@@ -7,12 +7,12 @@ type Scope = Version | { family: "movie" | "tv" | "book"; attempt: number } | { 
 // SQLite compares booleans and numeric strings equal to integer IDs.
 // Resolve the claimed identity *before* checking acquisition membership:
 // an unbound but known claim must still protect that client registration.
-function movieEvidence(where: string) {
+function movieEvidence(where: string, importing: boolean) {
   return `evidence AS (
     SELECT v.id,v.acquisition_id,p.value_json AS pin,
       CASE WHEN json_valid(a.decision_json) THEN a.decision_json -> '$.publication' END AS receipt,
       a.decision_json IS NOT NULL AND NOT json_valid(a.decision_json) AS unreadable
-    FROM movie_versions v LEFT JOIN movie_acquisitions a ON a.id=v.acquisition_id
+    FROM movie_versions v LEFT JOIN ${importing ? "movie_acquisitions" : "movie_attempt_keys"} a ON a.id=v.acquisition_id
     LEFT JOIN app_state p ON p.key='release-health:movie-version-source:' || v.id
     WHERE 1 ${where}
   ), claims AS (
@@ -48,8 +48,8 @@ function origins(family: "movie" | "tv" | "book", all = false) {
     WHERE 1 ${where}`;
   if (family === "tv") return `${insert}
     SELECT 'tv:' || v.id,'tv:' || v.acquisition_id,'torrent:' || t.id
-    FROM tv_versions v JOIN tv_acquisition_downloads d ON d.acquisition_id=v.acquisition_id
-    JOIN media_torrents t ON t.id=d.torrent_id
+    FROM tv_versions v JOIN lifecycle_acquisition_transfers d ON d.acquisition_id='tv:' || v.acquisition_id
+    JOIN media_torrents t ON t.id=substr(d.transfer_id,9) AND 'torrent:' || t.id=d.transfer_id
     WHERE json_valid(v.facts_json) ${where}
       AND json_type(v.facts_json,'$.source.ref.clientId')='text' AND v.facts_json ->> '$.source.ref.clientId'=t.client_id
       AND json_type(v.facts_json,'$.source.ref.nativeId')='text' AND v.facts_json ->> '$.source.ref.nativeId'=t.native_id
@@ -68,16 +68,17 @@ function origins(family: "movie" | "tv" | "book", all = false) {
           AND nullif(t.location_json ->> '$.relativePath','')=v.facts_json ->> '$.source.location.relativePath' END
       ))
       AND coalesce(v.facts_json ->> '$.source.manifest.infoHash',t.native_id)=t.native_id`;
-  return `WITH ${movieEvidence(where)} ${insert}
+  return `WITH ${movieEvidence(where,all)} ${insert}
     SELECT 'movie:' || v.id,'movie:' || v.acquisition_id,'torrent:' || v.torrent_id
-    FROM claims v JOIN movie_acquisition_downloads d USING(acquisition_id,torrent_id)`;
+    FROM claims v JOIN lifecycle_acquisition_transfers d
+      ON d.acquisition_id='movie:' || v.acquisition_id AND d.transfer_id='torrent:' || v.torrent_id`;
 }
 
 // Unbound historical references must not disappear from the orphan audit.
 // Keep them apart from proved origins so they cannot authorize file reuse.
 function holds(family: "movie" | "tv", all = false) {
   const movie = family === "movie";
-  return `WITH ${movie ? movieEvidence(all ? "" : " AND v.id=?1") + "," : ""} refs AS (
+  return `WITH ${movie ? movieEvidence(all ? "" : " AND v.id=?1",all) + "," : ""} refs AS (
     SELECT '${family}:' || v.id AS version_id, json_valid(v.facts_json) AS valid,
       CASE WHEN json_valid(v.facts_json) THEN v.facts_json ->> '$.source.ref.clientId' END AS client,
       CASE WHEN json_valid(v.facts_json) THEN v.facts_json ->> '$.source.ref.nativeId' END AS native

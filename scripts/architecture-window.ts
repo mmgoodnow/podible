@@ -1,3 +1,4 @@
+import { snapshotVideo } from "./snapshot-video";
 import { pathToFileURL } from "node:url";
 import { constants, Database } from "bun:sqlite";
 import { existsSync, lstatSync } from "node:fs";
@@ -66,7 +67,7 @@ export function measureWindow(first: string, last: string, start: string, end: s
     const samples = delta(next?.count ?? 0, past?.count);
     const seconds = delta(next?.sum ?? 0, past?.sum);
     if (!samples && seconds) throw new Error("Inconsistent timing counters");
-    const table = media === "movie" ? "movie_acquisitions" : "tv_acquisitions";
+    const table = sql.raw<{id:number; created_at:string; finished_at:string|null}>(snapshotVideo(after,media).attempts).as("attempts");
     const cohort = typedGet(after, dbSql.selectFrom(table).leftJoin("acquisition_latency_receipts as r",
       join => join.onRef("r.acquisition_id", "=", "id").on("r.media", "=", media))
       .select(eb => [eb.fn.countAll<number>().as("created"), eb.fn.count<number>("r.acquisition_id").as("published"),

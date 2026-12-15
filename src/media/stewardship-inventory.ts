@@ -1,3 +1,4 @@
+import { screenRegistrations } from "../db/lifecycle/transfer-links";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { bookInventory, readStewardshipAttention } from "./stewardship-attention-query";
@@ -10,11 +11,11 @@ const schema = z.object({ source: z.enum(["all", "books", "screen"]), offset: z.
 export type StewardshipInventoryInput = z.input<typeof schema>;
 export type StewardshipInventoryPage = { rows: { source: "books" | "screen"; row: Record<string, unknown>; historyJson?: string; projectionVerified?: boolean }[];
   total: number; summary?: NonNullable<StewardshipStatus["summary"]>; packNominationKeys?: string[] };
-const screenDomain = `(CASE WHEN json_valid(t.location_json) THEN json_extract(t.location_json,'$.rootId') END IN ('movies','tv')
-    OR t.id IN (SELECT torrent_id FROM movie_acquisition_downloads UNION SELECT torrent_id FROM tv_acquisition_downloads))`;
 
 /** A single bounded raw page across domain adapters, not a second torrent ownership store. */
 export function readStewardshipInventory(db: Database, input: StewardshipInventoryInput): StewardshipInventoryPage {
+  const screenDomain = `(CASE WHEN json_valid(t.location_json) THEN json_extract(t.location_json,'$.rootId') END IN ('movies','tv')
+      OR t.id IN (${screenRegistrations(db)}))`;
   const parsed = schema.parse(input), { source, offset, limit } = parsed;
   if (parsed.packRetirementAtOrAfter !== undefined) {
     const keys = db.query<{ key: string }, [string, string, string, number]>(`SELECT key FROM app_state

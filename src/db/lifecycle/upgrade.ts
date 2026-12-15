@@ -4,13 +4,13 @@ import { classifyReservations } from "./acquisitions";
 import { importDiscovery } from "./discovery";
 import { installCatalogSuspensions } from "./catalog";
 import { backfillFileProofs } from "./file-proofs";
-import { usesLifecycle } from "./installation";
+import { revision, usesLifecycle } from "./installation";
 
 // Revision 5 had a snapshot column. Leave it untouched but never consult
 // it. Only already-converted installations may receive this online upgrade.
 export function upgradeInstallation(db: Database) {
   if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_installation'").get()) return;
-  const previous = () => db.query<{revision:number},[]>("SELECT revision FROM lifecycle_installation WHERE revision IN (5,6,7)").get();
+  const previous = () => db.query<{revision:number},[]>("SELECT revision FROM lifecycle_installation WHERE revision IN (5,6,7,8)").get();
   if (!previous()) return;
   db.transaction(() => {
     const row = previous();
@@ -23,10 +23,14 @@ export function upgradeInstallation(db: Database) {
     }
     if (row.revision < 7) {
       db.exec(`ALTER TABLE lifecycle_acquisition_items ADD COLUMN ${reservationColumn}`);
-      classifyReservations(db);
+      classifyReservations(db, "tv_attempt_keys");
     }
-    importDiscovery(db);
-    db.exec("UPDATE lifecycle_installation SET revision=8 WHERE revision IN (5,6,7)");
+    if (row.revision < 8) importDiscovery(db);
+    for (const kind of ["movie","tv"]) {
+      db.exec(`DROP VIEW IF EXISTS ${kind}_acquisition_downloads;
+        DROP VIEW IF EXISTS ${kind}_acquisitions;`);
+    }
+    db.run("UPDATE lifecycle_installation SET revision=? WHERE revision=?",[revision,row.revision]);
     if (!usesLifecycle(db)) throw new Error("Incomplete lifecycle installation");
   }).immediate();
 }

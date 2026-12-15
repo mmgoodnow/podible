@@ -1,3 +1,4 @@
+import { videoTransfers } from "./db/lifecycle/transfer-links";
 import { wantedTvEpisodes } from "./media/tv-demand";
 import { videoHistory } from "./db/lifecycle/video-attempts";
 import type { MovieStage } from "./movies/types";
@@ -98,7 +99,7 @@ export class ActivityReads {
     if (!jobIds.length) return [];
     return this.db.query<{ id: number; client_id: string; native_id: string; location_json: string; job_id: number }, [string]>(
       `SELECT t.id,t.client_id,t.native_id,t.location_json,a.job_id
-      FROM ${videoHistory(this.db,media).attempts} a JOIN ${media}_acquisition_downloads d ON d.acquisition_id=a.id
+      FROM ${videoHistory(this.db,media).attempts} a JOIN ${videoTransfers(this.db,media)} d ON d.acquisition_id=a.id
       JOIN media_torrents t ON t.id=d.torrent_id
       WHERE a.job_id IN (SELECT value FROM json_each(?)) ORDER BY a.id,t.id DESC`).all(JSON.stringify(jobIds));
   }

@@ -1,3 +1,5 @@
+import { videoTransfers } from "../db/lifecycle/transfer-links";
+import { videoHistory } from "../db/lifecycle/video-attempts";
 import type { Database } from "bun:sqlite";
 import { refreshProofs } from "../db/lifecycle/file-proofs";
 import { versionDownloads } from "../db/lifecycle/origins";
@@ -76,8 +78,8 @@ export class ReleaseHealthRepo {
       return [source];
     }
     const rows = this.db.query(`SELECT DISTINCT t.id,t.client_id AS clientId,t.native_id AS nativeId,t.offer_key AS offerKey,
-      a.decision_json AS decisionJson FROM movie_versions v JOIN movie_acquisitions a ON a.id=v.acquisition_id
-      JOIN movie_acquisition_downloads d ON d.acquisition_id=a.id JOIN media_torrents t ON t.id=d.torrent_id
+      a.decision_json AS decisionJson FROM movie_versions v JOIN ${videoHistory(this.db,"movie").keys} a ON a.id=v.acquisition_id
+      JOIN ${videoTransfers(this.db,"movie")} d ON d.acquisition_id=a.id JOIN media_torrents t ON t.id=d.torrent_id
       WHERE v.id=? ORDER BY t.id`).all(id.parse(versionId)) as (ReleaseHealthSource & { decisionJson: string | null })[];
     const key = rows[0]?.decisionJson ? (JSON.parse(rows[0].decisionJson) as { selection?: { offerKey?: unknown } }).selection?.offerKey : null;
     const selected = typeof key === "string" ? rows.filter((row) => row.offerKey === key) : rows.length === 1 ? rows : [];
@@ -90,7 +92,7 @@ export class ReleaseHealthRepo {
 
   private pinMovieSource(versionId: number, sourceTorrentId: number) {
     const related = this.db.query(`SELECT 1 FROM movie_versions v
-      JOIN movie_acquisition_downloads d ON d.acquisition_id=v.acquisition_id
+      JOIN ${videoTransfers(this.db,"movie")} d ON d.acquisition_id=v.acquisition_id
       WHERE v.id=? AND d.torrent_id=?`).get(id.parse(versionId), id.parse(sourceTorrentId));
     const source = this.source(sourceTorrentId);
     if (!related || !source) throw new Error("Movie source does not belong to the version acquisition");
@@ -129,14 +131,14 @@ export class ReleaseHealthRepo {
     if (sources.length) return sources.some((source) => this.evidence(source.id));
     // Ambiguous legacy lineage must not launder bytes from a known nuked attempt.
     return (this.db.query(`SELECT d.torrent_id AS id FROM movie_versions v
-      JOIN movie_acquisition_downloads d ON d.acquisition_id=v.acquisition_id WHERE v.id=?`)
+      JOIN ${videoTransfers(this.db,"movie")} d ON d.acquisition_id=v.acquisition_id WHERE v.id=?`)
       .all(id.parse(versionId)) as { id: number }[]).some((source) => this.evidence(source.id));
   }
 
   activeMovieTargets(torrentId: number): number[] {
     return (this.db.query(`SELECT DISTINCT target.id FROM movie_targets target
-      JOIN movie_versions v ON v.id=target.active_version_id JOIN movie_acquisitions a ON a.id=v.acquisition_id
-      JOIN movie_acquisition_downloads d ON d.acquisition_id=a.id WHERE d.torrent_id=? ORDER BY target.id`)
+      JOIN movie_versions v ON v.id=target.active_version_id JOIN ${videoHistory(this.db,"movie").keys} a ON a.id=v.acquisition_id
+      JOIN ${videoTransfers(this.db,"movie")} d ON d.acquisition_id=a.id WHERE d.torrent_id=? ORDER BY target.id`)
       .all(id.parse(torrentId)) as { id: number }[]).filter((target) =>
       this.currentMovieNuke(target.id)?.evidence.source.id === torrentId).map((target) => target.id);
   }

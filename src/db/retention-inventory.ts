@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { retentionRelations } from "./retention-relations";
+import { videoHistory } from "./lifecycle/video-attempts";
 
 const required = ["managed_content_files", "movie_targets", "movie_versions", "movie_acquisitions",
   "movie_version_files", "movie_publications", "asset_files"];
@@ -10,7 +11,7 @@ export function retentionInventory(db: Database, targetId: number, root: string,
   return db.transaction(() => {
     const tables = new Map<string, { columns: string[]; rows: Record<string, unknown>[] }>();
     const scope = `WITH versions(id) AS (
-      SELECT v.id FROM movie_versions v JOIN movie_acquisitions a ON a.id=v.acquisition_id WHERE a.target_id=$target
+      SELECT v.id FROM movie_versions v JOIN ${videoHistory(db,"movie").keys} a ON a.id=v.acquisition_id WHERE a.target_id=$target
       UNION SELECT active_version_id FROM movie_targets WHERE id=$target
     ), files(id) AS (
       SELECT file_id FROM movie_version_files WHERE version_id IN versions
@@ -25,11 +26,16 @@ export function retentionInventory(db: Database, targetId: number, root: string,
       ["movie_publications", "version_id IN versions"],
       ["asset_files", "path IN paths OR identity_path IN paths"],
     ]);
-    const names = retentionRelations(db);
-    for (const { name } of names) {
-      const columns = db.query<{ name: string }, [string]>("SELECT name FROM pragma_table_info(?)").all(name).map(row => row.name);
+    const sources = new Map(retentionRelations(db).map(({name}) => [name, '"' + name.replaceAll('"','""') + '"']));
+    for (const kind of ["movie","tv"] as const)
+      sources.set(kind + "_acquisitions", videoHistory(db,kind).attempts);
+    for (const [name,table] of sources) {
+      const video = name === "movie_acquisitions" || name === "tv_acquisitions";
+      const columns = video
+        ? ["id","target_id","job_id","finished_at"]
+        : db.query<{ name: string }, [string]>("SELECT name FROM pragma_table_info(?)").all(name).map(row => row.name);
       if (!required.includes(name) && !columns.includes("file_id") && !name.endsWith("_acquisitions")) continue;
-      const table = '"' + name.replaceAll('"','""') + '"';
+      const projection = video ? columns.join(",") : "*";
       const predicates: string[] = [];
       const filter = filters.get(name);
       if (filter) predicates.push(filter);
@@ -41,7 +47,7 @@ export function retentionInventory(db: Database, targetId: number, root: string,
         WHERE o.status IN ('ready','running','waiting'))`);
       if (!predicates.length) continue;
       const rows = db.query<Record<string,unknown>, [{ $target: number; $root: string }]>(
-        `${scope} SELECT * FROM ${table} WHERE ${predicates.join(" OR ")} LIMIT 5001`
+        `${scope} SELECT ${projection} FROM ${table} WHERE ${predicates.join(" OR ")} LIMIT 5001`
       ).all({ $target: targetId, $root: root });
       if (rows.length > 5000) throw new Error("Retention inventory exceeds bounded read budget");
       tables.set(name, { columns, rows });

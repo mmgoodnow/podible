@@ -108,10 +108,12 @@ test("optimistic history refreshes proofs and removal respects acquisitions and 
   expect(links()).toEqual([[transferId, "managed:source"]]);
   repo.crossSeed.markIncompatible(ref.nativeId, planId, "mismatch");
   expect(links()).toEqual([]);
+  expect(repo.crossSeed.ownsOptimisticRegistration(operationId)).toBe(true);
   db.exec("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at) VALUES('attempt','test','open','now')");
   db.query("INSERT INTO lifecycle_acquisition_transfers VALUES('attempt',?)").run(transferId);
   db.query("INSERT INTO lifecycle_seed_files VALUES(?,'managed:source',NULL)").run(transferId);
-  expect(() => repo.crossSeed.completeOptimisticRemoval(operationId)).toThrow(/FOREIGN KEY/);
+  expect(repo.crossSeed.ownsOptimisticRegistration(operationId)).toBe(false);
+  expect(() => repo.crossSeed.completeOptimisticRemoval(operationId)).toThrow("Primary torrent cannot be removed");
   expect(repo.crossSeed.registrationOwner(ref)).toBe(operationId);
   expect(repo.reuseTorrent(ref)?.id).toBe(torrentId);
   expect(links()).toEqual([[transferId, "managed:source"]]);
