@@ -105,6 +105,10 @@ class CatalogDemand {
 
   removeBook(bookId: number) {
     const work = "book:" + bookId;
+    if (this.db.query(`SELECT 1 FROM lifecycle_version_items m JOIN lifecycle_items i ON i.id=m.item_id
+      JOIN lifecycle_version_items sibling USING(version_id) JOIN lifecycle_items other ON other.id=sibling.item_id
+      WHERE i.work_id=? AND other.work_id<>i.work_id LIMIT 1`).get(work))
+      throw new Error("Cannot remove a version shared with another work");
     const attempts = `SELECT 'book:' || id FROM book_offers WHERE book_id=?1
       UNION SELECT acquisition_id FROM jobs WHERE type='acquire' AND book_id=?1 AND release_id IS NULL`;
     this.db.run(`DELETE FROM lifecycle_versions WHERE id IN (

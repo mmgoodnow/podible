@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { fileManifest } from "./versions";
 
 type Registration = { id: string; clientId: string; nativeId: string };
 type Proof = { registration: string; trackers: string; seedSeconds: number; announcedAt: number[] };
@@ -18,18 +19,7 @@ export function assertNoRetirement(db: Database, itemIds: readonly string[]): vo
 // Attachment is not ownership. Prove each attempted item from that exact
 // registration, then expand to consumers of its files (including other
 // policies and seed registrations). Never filter away a foreign sibling.
-const eligible = `
-  WITH candidates AS (
-    SELECT DISTINCT t.id, t.client_id AS clientId, t.native_id AS nativeId
-    FROM lifecycle_items i JOIN lifecycle_acquisition_items ai ON ai.item_id=i.id
-    JOIN lifecycle_acquisition_transfers a USING(acquisition_id)
-    JOIN lifecycle_transfers t ON t.id=a.transfer_id
-    WHERE i.work_id=?1 AND (?2 IS NULL OR t.id=?2) AND t.client_id<>'' AND t.native_id<>''
-      AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds h
-        WHERE h.client_id IS NULL OR h.native_id IS NULL OR (h.client_id=t.client_id AND h.native_id=t.native_id))
-      AND NOT EXISTS (SELECT 1 FROM lifecycle_events e
-        WHERE e.event='retired' AND e.reference ->> '$.transferId'=t.id)
-  ), sources AS (
+const consumers = `sources AS (
     SELECT c.id, o.acquisition_id, o.version_id, s.item_id, s.file_id FROM candidates c
     JOIN lifecycle_version_transfers o ON o.transfer_id=c.id
     LEFT JOIN lifecycle_file_sources s USING(version_id,acquisition_id)
@@ -49,7 +39,99 @@ const eligible = `
   ), members AS (
     SELECT b.id,i.item_id FROM bindings b JOIN lifecycle_acquisition_items i USING(acquisition_id)
     UNION SELECT v.id,i.item_id FROM versions v JOIN lifecycle_version_items i USING(version_id)
-  ), blocked AS (
+  ), incomplete AS (
+    SELECT x.id FROM versions x JOIN lifecycle_versions v ON v.id=x.version_id
+      WHERE v.file_manifest IS NOT ${fileManifest}
+    UNION ALL
+    -- An attempt with a version but no exact origin is not versionless.
+    SELECT b.id FROM bindings b JOIN lifecycle_versions v ON v.acquisition_id=b.acquisition_id
+      WHERE NOT EXISTS (SELECT 1 FROM lifecycle_version_transfers o
+        WHERE o.version_id=v.id AND o.acquisition_id=b.acquisition_id)
+    UNION ALL
+    SELECT b.id FROM bindings b JOIN lifecycle_file_sources s USING(acquisition_id)
+      LEFT JOIN lifecycle_version_transfers o USING(version_id,acquisition_id)
+      WHERE o.transfer_id IS NULL
+  )`;
+
+// Check the whole withdrawal footprint, including versions unreachable
+// from any known registration. Catalog deletion can cascade to those too.
+export function exclusiveRequestInventory(db: Database, request: string, transfers: string[]) {
+  return !db.query(`WITH members AS (SELECT item_id FROM lifecycle_request_items WHERE id=?1),
+    affected AS (SELECT version_id FROM lifecycle_version_items WHERE item_id IN members),
+    admitted AS (SELECT value FROM json_each(?2))
+    SELECT 1 FROM lifecycle_version_items i LEFT JOIN lifecycle_version_transfers t USING(version_id)
+      WHERE i.version_id IN affected AND (i.item_id NOT IN members OR t.transfer_id IS NULL OR t.transfer_id NOT IN admitted)
+    UNION ALL SELECT 1 FROM lifecycle_acquisition_items i JOIN lifecycle_acquisition_transfers x USING(acquisition_id)
+      WHERE i.item_id IN members AND x.transfer_id NOT IN admitted
+    UNION ALL SELECT 1 FROM lifecycle_acquisition_items i JOIN lifecycle_acquisitions a ON a.id=i.acquisition_id
+      WHERE i.item_id IN members AND a.status='open'
+    LIMIT 1`).get(request,JSON.stringify(transfers));
+}
+
+export type WithdrawalHistory = { acquisitionIds: string[]; requestId: string; withdrawn: boolean };
+type History =
+  | { acquisitionId: string; versionId: string }
+  | WithdrawalHistory;
+
+// Displacement can leave one historical version. Withdrawal can leave all
+// of a request's attempts, including ones that never produced a version.
+// In both cases follow the files, not just the catalog's transfer links.
+export function retainedHistory(db: Database, transfer: string, history: History) {
+  const displaced = "versionId" in history;
+  const attempts = displaced ? [history.acquisitionId] : history.acquisitionIds;
+  const version = displaced ? history.versionId : null;
+  const request = displaced ? null : history.requestId;
+  return db.query<{attempts: string; versions: string},[string,string,string|null,string|null,number]>(`
+    WITH candidates AS (
+      SELECT id FROM lifecycle_transfers t WHERE t.id=?1 AND NOT EXISTS (
+        SELECT 1 FROM lifecycle_origin_holds h WHERE h.client_id IS NULL OR h.native_id IS NULL
+          OR (h.client_id=t.client_id AND h.native_id=t.native_id))
+    ), ${consumers}, approved AS (SELECT value FROM json_each(?2)),
+    conflicts AS (
+      SELECT 1 FROM incomplete
+      UNION ALL
+      SELECT 1 FROM bindings b LEFT JOIN lifecycle_acquisitions a ON a.id=b.acquisition_id
+        WHERE b.transfer_id<>?1 OR a.status IS NOT 'finished' OR b.acquisition_id NOT IN approved
+          OR NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_items i WHERE i.acquisition_id=b.acquisition_id)
+      UNION ALL SELECT 1 FROM seeds
+      UNION ALL SELECT 1 FROM sources WHERE file_id IS NULL
+      UNION ALL SELECT 1 FROM versions v
+        WHERE (?3 IS NOT NULL AND v.version_id<>?3)
+          OR NOT EXISTS (SELECT 1 FROM sources s WHERE s.version_id=v.version_id)
+          OR EXISTS (SELECT 1 FROM lifecycle_origin_holds h WHERE h.version_id=v.version_id)
+          OR EXISTS (SELECT 1 FROM lifecycle_publication_intents p WHERE p.version_id=v.version_id)
+          OR EXISTS (SELECT 1 FROM lifecycle_publications p WHERE p.version_id=v.version_id
+            AND (?5 OR p.status='staged'))
+      UNION ALL SELECT 1 FROM versions v JOIN lifecycle_version_items i USING(version_id)
+        LEFT JOIN lifecycle_version_files f USING(version_id,item_id)
+        LEFT JOIN sources s USING(version_id,item_id,file_id)
+        WHERE s.acquisition_id IS NULL OR NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_items a
+          WHERE a.acquisition_id=s.acquisition_id AND a.item_id=i.item_id)
+      UNION ALL SELECT 1 FROM members m WHERE ?4 IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM lifecycle_request_items r WHERE r.item_id=m.item_id AND r.id=?4)
+    )
+    SELECT (SELECT json_group_array(acquisition_id ORDER BY acquisition_id) FROM bindings) attempts,
+      (SELECT json_group_array(version_id ORDER BY version_id) FROM versions) versions
+    FROM candidates WHERE NOT EXISTS (SELECT 1 FROM conflicts)
+      AND NOT EXISTS (SELECT 1 FROM approved WHERE value NOT IN (SELECT acquisition_id FROM bindings))
+      AND (?3 IS NULL OR EXISTS (SELECT 1 FROM versions WHERE version_id=?3))`)
+    .get(transfer,JSON.stringify(attempts),version,request,Number(displaced || history.withdrawn));
+}
+
+const eligible = `
+  WITH candidates AS (
+    SELECT DISTINCT t.id, t.client_id AS clientId, t.native_id AS nativeId
+    FROM lifecycle_items i JOIN lifecycle_acquisition_items ai ON ai.item_id=i.id
+    JOIN lifecycle_acquisition_transfers a USING(acquisition_id)
+    JOIN lifecycle_transfers t ON t.id=a.transfer_id
+    WHERE i.work_id=?1 AND (?2 IS NULL OR t.id=?2) AND t.client_id<>'' AND t.native_id<>''
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds h
+        WHERE h.client_id IS NULL OR h.native_id IS NULL OR (h.client_id=t.client_id AND h.native_id=t.native_id))
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_events e
+        WHERE e.event='retired' AND e.reference ->> '$.transferId'=t.id)
+  ), ${consumers}, blocked AS (
+    SELECT id FROM incomplete
+    UNION ALL
     SELECT b.id FROM bindings b LEFT JOIN lifecycle_acquisitions a ON a.id=b.acquisition_id
     LEFT JOIN lifecycle_acquisition_items i ON i.acquisition_id=b.acquisition_id
     WHERE a.status IS NOT 'finished' OR i.item_id IS NULL OR NOT (

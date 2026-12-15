@@ -5,8 +5,10 @@ import path from "node:path";
 import { MINIMUM_SEED_SECONDS as minimum } from "../../src/media/torrent-stewardship-types";
 import { processTorrentRetirements, retireTestRequest } from "../../src/media/torrent-retirement-worker";
 import { retirementFixture } from "../fixtures/torrent-retirement";
+import { requestSharedItem } from "../fixtures/shared-version";
 import { daemonRemovalProof } from "../../src/media/torrent-retirement-transmission";
-import { fixtureMovie } from "../fixtures/movie-services";
+import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
+import { DemandStore, VersionStore } from "@podible/lifecycle/store";
 import { fixtureTvEntry, fixtureTvCatalog } from "../fixtures/tv-catalog";
 import { refreshNativeTvRequests, requestTvSelection } from "../../src/tv/service";
 
@@ -25,8 +27,8 @@ test("TV metadata refresh preserves the marker; an explicit re-request adopts th
   } finally { await f.close(); }
 });
 
-test("test book waits for actual seeding and reconciles a lost acknowledgement without removing twice", async () => {
-  const f = await retirementFixture({ testBook: true, frozenSeedSeconds: minimum - 1 });
+test.each([false,true])("test book waits for actual seeding and reconciles a lost acknowledgement without removing twice (converted: %s)", async converted => {
+  const f = await retirementFixture({ testBook: true, frozenSeedSeconds: minimum - 1, converted });
   try {
     const now = Date.now() + 50 * 86400_000;
     f.setNow(now);
@@ -76,12 +78,13 @@ test("a second item's binding blocks retirement even after 30 seed days", async 
   } finally { await f.close(); }
 });
 
-test("an independent book claim blocks test retirement even if the test marker remains", async () => {
-  const f = await retirementFixture({ testBook: true });
+test.each(["catalog","shared"])("an independent book claim blocks test retirement even if the test marker remains (%s)", async source => {
+  const f = await retirementFixture({ testBook: true, converted:source === "shared" });
   try {
     const book = f.repo.testRequests.pending()[0]!;
     const reader = f.repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "Reader", isAdmin: false });
-    f.repo.catalog.recordRequest(book.itemId, reader.id);
+    if (source === "shared") requestSharedItem(f.db, "ebook:" + book.itemId);
+    else f.repo.catalog.recordRequest(book.itemId, reader.id);
     await retireTestRequest(f.ctx, f.job, book, f.service, f.daemon);
     expect(f.repo.catalog.getBookRow(book.itemId)).not.toBeNull();
     expect(f.readCount()).toBe(0);
@@ -89,11 +92,33 @@ test("an independent book claim blocks test retirement even if the test marker r
   } finally { await f.close(); }
 });
 
-test("ordinary book adoption during client read cancels test cleanup", async () => {
-  const f = await retirementFixture({ testBook: true });
+test("test cleanup and direct book deletion both preserve a shared publication without a torrent origin", async () => {
+  const f = await retirementFixture({ converted:true, testBook:true });
+  try {
+    const {db,repo} = f;
+    const book = repo.testRequests.pending()[0]!;
+    new DemandStore(db).request({ id:"independent",userId:null,source:"library",workId:"album:1",family:"album",
+      items:[{id:"track:1",format:"track",policyKey:"default"}] }, "now");
+    db.transaction(() => {
+      db.run("INSERT INTO lifecycle_files VALUES('file','path',5)");
+      const versions = new VersionStore(db);
+      versions.record({id:"mix:1",acquisitionId:null,createdAt:"now",
+        items:["audio:" + book.itemId,"track:1"].map(itemId => ({itemId,files:[{id:"file",sequence:0}]}))});
+      versions.publish("track:1","mix:1");
+    })();
+    await retireTestRequest(f.ctx, f.job, book, f.service, f.daemon);
+    expect(f.readCount()).toBe(0);
+    expect(() => repo.catalog.deleteBook(book.itemId)).toThrow("shared with another work");
+    expect(repo.catalog.getBookRow(book.itemId)).not.toBeNull();
+    expect(db.query("SELECT 1 FROM lifecycle_publications WHERE item_id='track:1' AND status='active'").get()).not.toBeNull();
+  } finally { await f.close(); }
+});
+
+test.each([true,false])("ordinary book adoption during client read cancels test cleanup (converted: %s)", async converted => {
+  const f = await retirementFixture({ testBook: true,converted });
   try {
     const book = f.repo.testRequests.pending()[0]!;
-    f.setReadHook(() => f.repo.testRequests.adopt("book", book.itemId));
+    f.setReadHook(() => f.repo.catalog.recordRequest(book.itemId,book.userId));
     await expect(retireTestRequest(f.ctx, f.job, book, f.service, f.daemon)).rejects.toThrow("ownership changed");
     expect(f.repo.testRequests.pending()).toEqual([]);
     expect(f.repo.catalog.getBookRow(book.itemId)).not.toBeNull();
@@ -102,8 +127,10 @@ test("ordinary book adoption during client read cancels test cleanup", async () 
 });
 
 for (const kind of ["movie", "tv"] as const) {
-  test(kind + " test withdraws only after all registrations qualify and retires records without data deletion", async () => {
-    const f = await retirementFixture();
+  const faults = ["independent claim","unknown attachment","missing coverage","live writer",
+    ...(kind === "movie" ? ["missing origin","missing file","shared seed"] : [])];
+  test.each(["original","converted",...faults])(kind + " test withdraws only after all registrations qualify and retires records without data deletion (%s)", async scenario => {
+    const f = await retirementFixture({ converted: scenario !== "original" });
     try {
       const { repo } = f;
       const settings = repo.getSettings();
@@ -127,8 +154,29 @@ for (const kind of ["movie", "tv"] as const) {
         };
         const a = kind === "movie" ? repo.movies.startAcquisition(targetId, "initial", create).acquisition
           : repo.tv.startAcquisition(targetId, "initial", create, requestId).acquisition;
-        repo[media].bindDownload(a.id, { clientId: f.daemon.clientId, nativeId: hash }, { rootId: media, relativePath: name }, "fixture");
+        if (kind === "tv") repo.tv.decision(a.id,{batchEpisodeIds:repo.tv.wantedEpisodeIds(requestId)});
+        const torrent = repo[media].bindDownload(a.id, { clientId: f.daemon.clientId, nativeId: hash }, { rootId: media, relativePath: name }, "fixture");
+        if (kind === "movie" && name === "b" && ["converted","missing origin","missing file","shared seed"].includes(scenario)) {
+          const files = [crypto.randomUUID(),crypto.randomUUID()].map(id => ({
+            id,relativePath:`files/${id.slice(0,2)}/${id}.mkv`,sizeBytes:11,probe:{},
+          }));
+          const version = repo.movies.recordVersion(a.id,fixtureFacts(),files);
+          repo.movies.selectVersion(targetId,version,repo.movies.target(targetId)!.revision);
+          if (scenario !== "missing origin")
+            f.db.run("INSERT INTO lifecycle_version_transfers VALUES(?,?,?)",["movie:" + version,"movie:" + a.id,"torrent:" + torrent]);
+          const file = "managed:" + files[1]!.id;
+          if (scenario !== "converted")
+            f.db.run("INSERT INTO lifecycle_seed_files(transfer_id,file_id) VALUES('torrent:1',?)",[file]);
+          if (scenario === "missing file") f.db.run("DELETE FROM lifecycle_version_files WHERE file_id=?",[file]);
+          expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+        }
         repo[media].finishAcquisition(a.id);
+        if (name === "c" && scenario === "live writer") {
+          const job = repo.createJob({type:"metadata_hydration"});
+          f.db.run("UPDATE jobs SET acquisition_id=? WHERE id=?",[kind + ":" + a.id,job.id]);
+        }
+        if (scenario === "missing coverage" && name === "c")
+          expect(f.db.run("DELETE FROM lifecycle_acquisition_items WHERE acquisition_id=?",[kind + ":" + a.id]).changes).toBeGreaterThan(0);
         const dir = path.join(settings[media].managedRoot, "downloads", name);
         await fs.mkdir(dir, { recursive: true });
         records.set(hash, { ...f.record()!, hashString: hash, downloadDir: dir, labels: ["Podible " + (kind === "movie" ? "Movies" : "TV")],
@@ -145,6 +193,20 @@ for (const kind of ["movie", "tv"] as const) {
       await step();
       expect(repo[media].requestById(requestId)?.withdrawn_at).toBeNull();
       records.get("c".repeat(40))!.secondsSeeding = minimum;
+      if (scenario !== "original" && scenario !== "converted") {
+        const member = f.db.query<{item_id:string},[string]>("SELECT item_id FROM lifecycle_request_items WHERE id=?").get(kind + ":" + requestId)!;
+        if (scenario === "independent claim") requestSharedItem(f.db, member.item_id);
+        else if (scenario === "unknown attachment") {
+          f.db.run("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at,finished_at) VALUES('other','initial','finished','before','after')");
+          f.db.run("INSERT INTO lifecycle_acquisition_transfers SELECT 'other',id FROM lifecycle_transfers WHERE native_id=?",["c".repeat(40)]);
+        }
+        await step();
+        expect(repo[media].requestById(requestId)?.withdrawn_at).toBeNull();
+        if (["missing origin","missing file","shared seed"].includes(scenario))
+          expect(repo.movies.target(targetId)?.active_version_id).toBeTruthy();
+        expect(records.size).toBe(2);
+        return;
+      }
       await step();
       expect(repo[media].requestById(requestId)?.withdrawn_at).toBeTruthy();
       await step();

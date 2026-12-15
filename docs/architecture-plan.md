@@ -54,6 +54,31 @@ runs all nine scenarios against both pre-cutover and fresh shared SQLite
 databases. The worker suspends itself at the file-read boundary outside the
 write transaction, not on an arbitrary timer tick during a database write.
 
+**Shared revision 15 (local):** [Retirement](../packages/lifecycle/retirement.ts)
+now follows the same registration, version, file and seed links for item
+retirement, displaced versions and test cleanup. Only the nominated old
+version and acquisition, or the withdrawn request's own history, can remain.
+Do not infer identity from the number of links. Test cleanup checks the whole
+withdrawal footprint before and inside the transaction. A shared book
+publication also blocks direct catalog deletion.
+
+[Version writes](../packages/lifecycle/versions.ts) record an ordered
+membership manifest, not file contents or hashes. It can veto retirement,
+never supply a missing link. Offline conversion records it while the old
+file lists are available. [Upgrading an already shared database](../src/db/lifecycle/upgrade.ts)
+leaves historical manifests unknown: those versions cannot authorize
+retirement until independently verified. There is no automatic repair from
+surviving links. [Startup tests](../test/integration/lifecycle-startup.test.ts)
+cover revision 14 and fresh/converted schema parity.
+
+Independent review reproduced two-file movies with a missing origin or
+dropped final member, a test book sharing an unbound publication with a
+track, and a repeat request from the same administrator during inspection.
+[Regression cases](../test/integration/test-request-retirement.test.ts)
+include a valid two-file control. The [pack test](../test/integration/tv-pack-retirement.test.ts)
+also covers a published file without a second transfer link and a live
+writer after 104 finished jobs. No production conversion or removal.
+
 **Record-only retirement (local):** [One decision](../packages/engine/retirement.ts)
 checks client record identity, the tracker set, and nonregressing seed time
 before removal and on retry. The 30-day minimum applies to test requests,

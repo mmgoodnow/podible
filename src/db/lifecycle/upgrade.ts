@@ -13,15 +13,18 @@ import { BookVersions } from "./book-versions";
 // it. Only already-converted installations may receive this online upgrade.
 export function upgradeInstallation(db: Database) {
   if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_installation'").get()) return;
-  const previous = () => db.query<{revision:number},[]>("SELECT revision FROM lifecycle_installation WHERE revision BETWEEN 5 AND 13").get();
+  const previous = () => db.query<{revision:number},[]>("SELECT revision FROM lifecycle_installation WHERE revision BETWEEN 5 AND 14").get();
   if (!previous()) return;
   db.transaction(() => {
     const row = previous();
     if (!row) return;
+    // Never certify a partial inventory by snapshotting the surviving rows.
+    if (!db.query("SELECT 1 FROM pragma_table_info('lifecycle_versions') WHERE name='file_manifest'").get())
+      db.exec("ALTER TABLE lifecycle_versions ADD COLUMN file_manifest TEXT");
     if (row.revision < 13) upgradeToThirteen(db, row.revision);
     if (!db.query("SELECT 1 FROM pragma_table_info('lifecycle_publication_intents') WHERE name='publisher_id'").get())
       db.exec(`ALTER TABLE lifecycle_publication_intents ADD COLUMN ${publisherColumn}`);
-    bindPublishers(db,true);
+    if (row.revision < 14) bindPublishers(db,true);
     db.run("UPDATE lifecycle_installation SET revision=? WHERE revision=?",[revision,row.revision]);
     if (!usesLifecycle(db)) throw new Error("Incomplete lifecycle installation");
   }).immediate();

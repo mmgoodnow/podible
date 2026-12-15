@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { bindPublishers } from "./publications";
+import { fileManifest } from "@podible/lifecycle/store";
 
 function reject(db: Database, message: string, sql: string) {
   const row = db.query(sql + " LIMIT 1").get();
@@ -146,4 +147,5 @@ export function importVersions(db: Database): void {
     SELECT f.version_id,f.item_id,f.file_id,v.acquisition_id FROM lifecycle_version_files f
     JOIN lifecycle_versions v ON f.version_id=v.id
     WHERE v.acquisition_id IS NOT NULL AND v.id NOT LIKE 'book:%'`);
+  db.exec(`UPDATE lifecycle_versions AS v SET file_manifest=${fileManifest}`);
 }

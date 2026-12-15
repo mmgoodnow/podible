@@ -46,6 +46,20 @@ test("first boot and offline conversion install identical application objects an
   expect(usesLifecycle(worker)).toBe(true);
 });
 
+test("opening revision 14 preserves history without treating surviving links as a complete file manifest", () => {
+  using f = fixture();
+  const db = openDatabase(f.file);
+  db.exec(`ALTER TABLE lifecycle_versions DROP COLUMN file_manifest;
+    INSERT INTO lifecycle_versions VALUES('historical',NULL,'earlier');
+    UPDATE lifecycle_installation SET revision=14`);
+  db.close();
+  using upgraded = openDatabase(f.file);
+  expect(usesLifecycle(upgraded)).toBe(true);
+  expect(upgraded.query("SELECT id,file_manifest FROM lifecycle_versions").get()).toEqual({id:"historical",file_manifest:null});
+  expect(upgraded.query("PRAGMA foreign_key_check").values()).toEqual([]);
+  expect(upgraded.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
+});
+
 function readers(db: Database) {
   const repo = new BooksRepo(db);
   const reader = (username: string) => repo.identity.upsertUser({ provider:"local",providerUserId:username,username });
@@ -261,7 +275,7 @@ test("revision 5 upgrades atomically and stale eviction snapshots never override
   expect(store.item("first").evicted).toBe(false);
   expect(store.item("second").evicted).toBe(true);
   using worker = openDatabase(f.file);
-  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[14]]);
+  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[15]]);
   expect(worker.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 

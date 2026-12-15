@@ -23,6 +23,8 @@ import { publishTvVersion, tvRoots } from "../../src/tv/publication";
 import { tvSourceFiles } from "../../src/tv/source-reuse";
 import { processJob } from "../../src/worker/dispatcher";
 import { testWorker } from "../fixtures/native-worker";
+import { publishSharedVersion } from "../fixtures/shared-version";
+import { setJob } from "../fixtures/jobs";
 import type { WorkerContext } from "../../src/worker/context";
 
 async function fixture(converted = false) {
@@ -155,11 +157,37 @@ test.each(["original","converted"])("at 30 actual seed days, retire only the exa
   } finally { await s.close(); }
 });
 
-test.each(["unknown source","partial source","cross-seeded file","stale claim","seed time","tracker timeout","missing trackers"])("converted retirement blocks %s despite matching old receipts", async fault => {
+test("a live writer after a long job history blocks pack retirement only until it finishes", async () => {
+  const s = await fixture(true);
+  try {
+    const writer = s.repo.transaction(() => {
+      const jobs = Array.from({length:105},() => {
+        const job = s.repo.createJob({type:"metadata_hydration"});
+        s.db.run("UPDATE jobs SET acquisition_id=? WHERE id=?",["tv:" + s.old[0]!.acquisitionId,job.id]);
+        return job.id;
+      });
+      for (const job of jobs.slice(0,-1)) setJob(s.repo,job,{status:"succeeded"});
+      return jobs.at(-1)!;
+    });
+    expect(await s.execute()).toMatchObject({status:"blocked"});
+    expect(s.removes).toEqual([]);
+    setJob(s.repo,writer,{status:"succeeded"});
+    expect(await s.execute()).toMatchObject({status:"retired"});
+    expect(s.removes).toHaveLength(1);
+  } finally { await s.close(); }
+});
+
+test.each(["unknown source","partial source","cross-seeded file","shared file","stale claim","seed time","tracker timeout","missing trackers"])("converted retirement blocks %s despite matching old receipts", async fault => {
   const s = await fixture(true);
   try {
     const displaced = s.old[0]!;
     const version = "tv:" + displaced.versionId;
+    if (fault === "shared file") {
+      publishSharedVersion(s.db, displaced.files[0]!.id);
+      // Another published item owns these bytes without a known torrent origin.
+      s.db.run("DELETE FROM lifecycle_version_transfers WHERE version_id='mix:1'");
+      s.db.run("DELETE FROM lifecycle_file_sources WHERE version_id='mix:1'");
+    }
     if (fault === "unknown source") s.db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?",[version]);
     if (fault === "partial source") expect(s.db.run("DELETE FROM lifecycle_file_sources WHERE version_id=? AND file_id=?",
       ["tv:" + s.pack.versionId,"managed:" + s.pack.files[0]!.id]).changes).toBeGreaterThan(0);

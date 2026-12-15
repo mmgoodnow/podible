@@ -1,5 +1,6 @@
 import { assertPositiveInt } from "../db/positive-id";
 import { requests } from "../db/lifecycle/demand";
+import { keepRequestedItem } from "../media/test-requests";
 import { editionKeys } from "../db/lifecycle/book-editions";
 import { bookClaims, requestReads } from "../db/lifecycle/request-reads";
 import { immediateTransaction } from "../db-transaction";
@@ -148,7 +149,10 @@ export class BookCatalog {
   }
 
   recordRequest(bookId: number, userId: number, now = nowIso()) {
-    immediateTransaction(this.db, this.beforeWrite, () => this.writeRequest(bookId, userId, now));
+    immediateTransaction(this.db, this.beforeWrite, () => {
+      keepRequestedItem(this.db, "book", bookId);
+      this.writeRequest(bookId, userId, now);
+    });
   }
 
   private writeRequest(bookId: number, userId: number, now: string) {

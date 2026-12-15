@@ -6,7 +6,6 @@ import { readTransmissionIdentity } from "./managed-transmission";
 import { stewardshipBinding } from "./torrent-stewardship";
 import { retirementDigest } from "./torrent-retirement-evidence";
 import type { RetirementBinding, RetirementConsumerSnapshot, TorrentRetirementFence } from "./torrent-retirement-types";
-import type { TorrentRetirementConsumers } from "./torrent-retirement-query";
 
 export type TorrentRecordRef = { clientId: string; infoHash: string };
 type AdmissionRepo = Pick<BooksRepo, "transaction" | "getJsonState" | "setJsonState">;
@@ -76,12 +75,6 @@ export function assertNoPendingTorrentRetirements(repo: AdmissionRepo): void {
   if (claims(repo).some((ref) => state(repo, ref).claim !== null)) throw new Error("Torrent record retirement is unresolved; configuration changes are fenced");
 }
 
-/** Concrete bounded orphan predicate, independent of active library/request existence as a scheduling shortcut. */
-function domainBindings(repo: BooksRepo, binding: RetirementBinding) {
-  const bridge = repo as BooksRepo & { readTorrentRetirementConsumers?: (binding: RetirementBinding) => TorrentRetirementConsumers };
-  return bridge.readTorrentRetirementConsumers?.(binding) ?? { complete: false, count: 0, jobIds: [], activePublications: 0 };
-}
-
 /** Default durable claim implementation; global '*' excludes worker callbacks, admission tokens exclude async HTTP producers. */
 export function createOrphanRetirementFence(repo: BooksRepo, options: {
   globalMaintenanceHeld: () => boolean;
@@ -95,7 +88,9 @@ export function createOrphanRetirementFence(repo: BooksRepo, options: {
     const raw = binding.media === "books" ? repo.bookTorrents.get(binding.hash) : repo.movies.torrent(binding.clientId, binding.hash);
     const actual = raw ? stewardshipBinding(repo, binding.media === "books" ? "books" : "screen", { ...raw }, binding.clientId) : null;
     const retainedHistory = options.retainedTvHistory?.(binding);
-    const domains = domainBindings(repo, retainedHistory ? { ...binding, packHistory: retainedHistory.history } : binding);
+    const test = options.testItem;
+    const testHistory = test && repo.testRequests.historicalLinks(test.kind, test.itemId, binding);
+    const domains = repo.readTorrentRetirementConsumers({ ...binding, packHistory: retainedHistory?.history },testHistory);
     let complete = domains.complete, activeAcquisitions = 0;
     for (const id of domains.jobIds) {
       try {
@@ -107,13 +102,9 @@ export function createOrphanRetirementFence(repo: BooksRepo, options: {
     let identityDigest: string | null = null;
     try { identityDigest = options.readIdentityDigest?.() ?? retirementDigest(readTransmissionIdentity()); } catch { /* Unknown identity never authorizes a claim. */ }
     const configurationDigest = retirementDigest([settings?.libraryRoot, settings?.movies.managedRoot, settings?.tv.managedRoot, identityDigest]);
-    // No test marker can excuse another item's links or an active publication.
-    const test = options.testItem;
-    const testHistory = test && repo.testRequests.historicalLinks(test.kind, test.itemId, binding);
-    if (test && domains.count !== testHistory) complete = false;
-    const exactHistory = retainedHistory !== undefined && binding.media === "tv" && domains.count === 2;
-    return { completeInventory: !!identityDigest && !!actual && complete && (retainedHistory === undefined || exactHistory),
-      domainBindings: exactHistory || test ? 0 : domains.count, activeConsumers: current.users.length, activeAcquisitions, activePublications: domains.activePublications,
+    if (retainedHistory && (test || binding.media !== "tv")) complete = false;
+    return { completeInventory: !!identityDigest && !!actual && complete,
+      domainBindings: domains.count, activeConsumers: current.users.length, activeAcquisitions, activePublications: domains.activePublications,
       bindingDigest: actual?.bindingDigest ?? "", configurationDigest,
       revision: retirementDigest([actual?.bindingDigest, domains, activeAcquisitions, current.useRevision, configurationDigest, ...(retainedHistory ? [retainedHistory.digest] : [])]) };
   };

@@ -4,6 +4,13 @@ import { AttemptStore } from "./attempts";
 type FileRef = { id: string; sequence: number; sourceId?: string | null };
 type Coverage = { itemId: string; files: readonly FileRef[] };
 
+// Evidence of the entire recorded set, never a second source of file links.
+// An inner join on the surviving files cannot detect a missing final part.
+export const fileManifest = `(SELECT json_group_array(json_array(i.item_id,f.file_id,f.sequence,s.acquisition_id)
+    ORDER BY i.item_id,f.sequence,f.file_id)
+  FROM lifecycle_version_items i LEFT JOIN lifecycle_version_files f USING(version_id,item_id)
+  LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id) WHERE i.version_id=v.id)`;
+
 export class IncompletePublication extends Error {
   constructor(readonly scope: string) {
     super("Incomplete staged publication: " + scope);
@@ -89,11 +96,16 @@ export class VersionStore {
     // Record what the attempt supplied without inventing new demand.
     if (input.acquisitionId !== null)
       new AttemptStore(this.db).cover(input.acquisitionId,input.items.map(item => item.itemId),"evidence");
-    this.db.run("INSERT INTO lifecycle_versions VALUES(?,?,?)",[input.id,input.acquisitionId,input.createdAt]);
+    this.db.run("INSERT INTO lifecycle_versions(id,acquisition_id,created_at) VALUES(?,?,?)",[input.id,input.acquisitionId,input.createdAt]);
     for (const { itemId, files } of input.items) {
       this.db.run("INSERT INTO lifecycle_version_items VALUES(?,?)",[input.id,itemId]);
       this.link(input.id,itemId,files,input.acquisitionId);
     }
+    this.seal(input.id);
+  }
+
+  private seal(version: string) {
+    this.db.run(`UPDATE lifecycle_versions AS v SET file_manifest=${fileManifest} WHERE id=?`,[version]);
   }
 
   private link(version: string, item: string, files: readonly FileRef[], acquisition: string | null) {
@@ -113,11 +125,13 @@ export class VersionStore {
       [acquisition,version,version,version,item]).changes) throw new Error("Unexpected version coverage");
     this.db.run("DELETE FROM lifecycle_version_files WHERE version_id=?",[version]);
     this.link(version,item,files,acquisition);
+    this.seal(version);
   }
 
   // A second policy on the same work can select an existing version.
   share(version: string, from: string, to: string) {
     this.requireFiles(from,version);
+    const verified = this.db.query(`SELECT 1 FROM lifecycle_versions v WHERE id=? AND file_manifest=${fileManifest}`).get(version);
     if (!this.db.query(`SELECT 1 FROM lifecycle_items a JOIN lifecycle_items b USING(work_id,format)
       WHERE a.id=? AND b.id=?`).get(from,to)) throw new Error("Incompatible version items");
     if (!this.db.run("INSERT INTO lifecycle_version_items VALUES(?,?) ON CONFLICT DO NOTHING",[version,to]).changes) return;
@@ -125,6 +139,7 @@ export class VersionStore {
       FROM lifecycle_version_files WHERE version_id=? AND item_id=?`,[to,version,from]);
     this.db.run(`INSERT INTO lifecycle_file_sources SELECT version_id,?,file_id,acquisition_id
       FROM lifecycle_file_sources WHERE version_id=? AND item_id=?`,[to,version,from]);
+    if (verified) this.seal(version);
   }
 
   private requireFiles(item: string, version: string) {

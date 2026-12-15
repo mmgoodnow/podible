@@ -85,7 +85,7 @@ export function inspectTvPackRetirement(repo: BooksRepo, locator: PackRetirement
     return { ...view, serverPath: path.posix.join(roots.serverViewRoot, view.relativePath), episodes };
   });
   return { replacement, displaced, roots, plex, files, entry,
-    history: { candidateVersionId: candidate.versionId, packVersionId },
+    history: { candidateVersionId: candidate.versionId, candidateAcquisitionId: candidate.acquisitionId, packVersionId },
     digest: retirementDigest([nomination, target.revision, request, targetIntent, seasonIntent, plex, roots, anchorUse,
       replacement.binding.bindingDigest, replacement.version.files, displaced.version.files, files]) };
 }

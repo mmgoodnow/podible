@@ -176,7 +176,8 @@ function installVersions(db: Database) {
     ) STRICT;
     CREATE INDEX lifecycle_release_attempts ON lifecycle_acquisition_releases(release_id);
     CREATE TABLE lifecycle_versions(
-      id TEXT PRIMARY KEY, acquisition_id TEXT REFERENCES lifecycle_acquisitions, created_at TEXT NOT NULL
+      id TEXT PRIMARY KEY, acquisition_id TEXT REFERENCES lifecycle_acquisitions, created_at TEXT NOT NULL,
+      file_manifest TEXT
     ) STRICT;
     CREATE TABLE lifecycle_version_items(
       version_id TEXT NOT NULL REFERENCES lifecycle_versions ON DELETE CASCADE,

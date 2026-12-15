@@ -95,7 +95,9 @@ export class BooksRepo extends JobStore {
   }
   get contentLoss() { return new ContentLossRepo(this.db, this.beforeWrite, (id) => this.getJob(id)); }
   get tvRetention() { return new TvRetentionRepo(this.db, this.beforeWrite); }
-  readTorrentRetirementConsumers(binding: RetirementBinding) { return readConsumerCount(this.db, binding); }
+  readTorrentRetirementConsumers(binding: RetirementBinding, history?: import("@podible/lifecycle/retirement").WithdrawalHistory) {
+    return readConsumerCount(this.db, binding, history);
+  }
   readHomeRecent(input: HomeRecentInput) { return readHomeRecent(this.db, input); }
   readMigrationCoverage(source: Parameters<typeof readMigrationCoverage>[1], ids: readonly number[]) {
     return readMigrationCoverage(this.db, source, ids);
