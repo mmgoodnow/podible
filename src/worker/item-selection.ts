@@ -20,11 +20,18 @@ const decision = z.object({
   releaseId:z.string(), transferId:z.string(), cursor:z.string(),
   rankingId:rankingId.optional(), position:z.number().int().nonnegative().optional(),
 });
-const plans = rankings(releaseChoice,baseline);
+// Keep the ordered receipt in the hashed ranking, not the mutable part offset.
+// Array-only contexts predate ordered slots and finish under the original checks.
+const plans = rankings(releaseChoice,z.union([baseline,z.strictObject({baseline,choiceId:z.string()})]));
 
-export function saveItemPlan(repo:BooksRepo, acquisitionId:string, plan:Cursor) {
+export function orderedChoice(writer:number, position:number) {
+  return {id:"choice:"+writer+":"+position,writer};
+}
+
+export function saveItemPlan(repo:BooksRepo, acquisitionId:string, plan:Plan) {
+  const context = plan.ordered ? {baseline:plan.baseline,choiceId:plan.ordered.id} : plan.baseline;
   const id = plans.save(repo,{acquisitionId,baseline:fingerprint(plan.baseline),first:0,
-    position:plan.position,attempts:plan.attempts,context:plan.baseline});
+    position:plan.position,attempts:plan.attempts,context});
   return {v:3,rankingId:id};
 }
 
@@ -39,12 +46,12 @@ export function checkBaseline(scope: ItemScope, expected: Cursor["baseline"]) {
 }
 
 type Checkpoint = {stage:string; state_json:string|null};
-type Plan = Cursor & {rankingId?:string; part?:number};
+type Plan = Cursor & {rankingId?:string; part?:number; ordered?:ReturnType<typeof orderedChoice>};
 
 export async function selectionPlan(repo: BooksRepo, jobs: ItemJobs, command: ItemCommand, scope: ItemScope, family: ItemFamily,
-  services: ItemServices, claim: Checkpoint): Promise<Plan> {
+  services: ItemServices, claim: Checkpoint, jobId:number): Promise<Plan> {
   if (claim.stage !== "discover" || claim.state_json !== null || jobs.store.lastDecision(command.id))
-    return restorePlan(repo,jobs,command,scope,claim);
+    return restorePlan(repo,jobs,command,scope,claim,jobId);
   const offers = selection.array().parse(await services.discover(scope));
   const claimed = new Set<number>();
   const ranked = family.rank(scope,offers).map(entry => {
@@ -59,7 +66,8 @@ export async function selectionPlan(repo: BooksRepo, jobs: ItemJobs, command: It
   return { v:2, baseline:incumbents(scope), attempts, position:0 };
 }
 
-export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemCommand, scope: ItemScope, claim: Checkpoint): Plan {
+export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemCommand, scope: ItemScope, claim: Checkpoint,
+  jobId:number): Plan {
   const row = jobs.store.lastDecision(command.id);
   const discovering = claim.stage === "discover";
   const raw = JSON.parse(claim.state_json ?? "null");
@@ -77,9 +85,14 @@ export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemComman
   if (raw?.v === 3) {
     const {rankingId:id,part} = reference.parse(raw);
     const saved = plans.read(repo,id,command.id);
-    if (last.cursor !== id || last.rankingId !== id || saved.first !== 0 || saved.baseline !== fingerprint(saved.context))
+    const baseline = Array.isArray(saved.context) ? saved.context : saved.context.baseline;
+    if (last.cursor !== id || last.rankingId !== id || saved.first !== 0 || saved.baseline !== fingerprint(baseline))
       throw new Error("Mismatched selection checkpoint");
-    plan = {v:2,baseline:saved.context,position:saved.position,attempts:saved.attempts,rankingId:id,part};
+    plan = {v:2,baseline,position:saved.position,attempts:saved.attempts,rankingId:id,part};
+    if (!Array.isArray(saved.context)) {
+      plan.ordered = orderedChoice(jobId,plan.position);
+      if (discovering || saved.context.choiceId !== plan.ordered.id) throw new Error("Mismatched selection checkpoint");
+    }
   } else {
     const parsed = cursor.safeParse(raw);
     if (!parsed.success || last.cursor !== fingerprint(parsed.data)) throw new Error("Mismatched selection checkpoint");
@@ -95,7 +108,7 @@ export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemComman
   if (plan.part !== undefined && (discovering || !parts[plan.part])) throw new Error("Mismatched selection checkpoint");
   if (!discovering) {
     const registering = claim.stage === "register" || claim.stage === "settle-add";
-    jobs.assertPartPrefix(command.id,parts,registering ? plan.part ?? 0 : parts.length - 1);
+    jobs.assertPartPrefix(command.id,parts,registering ? plan.part ?? 0 : parts.length - 1,plan.ordered);
   }
   return plan;
 }

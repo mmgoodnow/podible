@@ -11,7 +11,7 @@ import { acceptCandidate } from "@podible/engine/rules";
 import { rejectedBookOffer, selectSearchCandidates } from "../library/agents";
 import { retainedRegistration } from "../library/book-releases";
 import { rejectedSnatch, runSnatchGroup } from "../library/service";
-import { currentBookQualityBaseline, bookAutomaticUpgradeAllowed, pendingBookReview, finalizeBookUpgrade, validateBookRepair } from "../library/quality-state";
+import { currentBookQualityBaseline, bookAutomaticUpgradeAllowed, bookPartWriters, pendingBookReview, finalizeBookUpgrade, validateBookRepair } from "../library/quality-state";
 import { assessBookUpgrade } from "../library/quality-agent";
 import { assessBookQuality, type BookQualityAssessment } from "../library/quality";
 import type { JobRow, MediaType } from "../app-types";
@@ -62,7 +62,12 @@ async function resumeBookReview(ctx: WorkerContext, bookId: number, media: Media
     if (!intent) continue;
     if (intent.baseline === null && repo.assets.editions(bookId)[media]) continue;
     const assets = repo.assets.listAssetsByManifestation(edition.id);
-    if (assets.length !== intent.parts || !assets.every((asset,index) => {
+    if (assets.length !== intent.parts) continue;
+    const parts = bookPartWriters(repo, intent, assets);
+    if (parts.kind === "mismatch") continue;
+    if (parts.kind === "mapped") {
+      if (!parts.writers.every(writer => writer.status === "succeeded" && repo.requiresRequest(writer))) continue;
+    } else if (!assets.every((asset,index) => {
       if (!asset.source_release_id || asset.sequence_in_manifestation !== index) return false;
       const [owner] = repo.listReleaseDownloadJobs(asset.source_release_id);
       if (owner?.status !== "succeeded" || owner.book_id !== bookId || !repo.requiresRequest(owner) ||

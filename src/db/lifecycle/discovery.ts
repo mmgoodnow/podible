@@ -5,6 +5,8 @@ import { bookFormats, bookJobs, type BookFormat } from "../../media/formats";
 import { bookSearchOptions, bookTransferIntent, directedSearch } from "../../media/book-search";
 import { usesLifecycle } from "./installation";
 import { linkJob, reservedJobs } from "./job-links";
+import type { AcquisitionParts } from "./parts";
+import type { JobRow } from "../../app-types";
 
 const attachment = bookTransferIntent.pick({audioEditionRequestId:true,repairReviewJobId:true});
 const request = bookSearchOptions.extend({
@@ -113,8 +115,30 @@ export function syncDiscovery(db: Database, runId: string, kind: string,
     new AttemptStore(db).finish(link.id,new Date(change.updated_ms).toISOString(),status === "cancelled" ? "cancelled" : "finished");
 }
 
-export function retryReservation(db: Database, jobId: number, at: string) {
+// The worker's serialized instructions are not authority to change a
+// durable writer's destination, or to reclaim a slot after replacement.
+export function bookChoice(db:Database, choices:AcquisitionParts|null, job:JobRow) {
+  if (!choices || job.type !== bookJobs.download) return null;
+  const current = choices.delegateFor("book:"+job.release_id);
+  if (current && current.writer !== job.id) throw new Error("Ordered part has been replaced");
+  const intent = bookTransferIntent.parse(JSON.parse(job.payload_json ?? "{}"));
+  const group = choices.delegated(job.id) ?? (intent.manifestationId ? choices.get("book:"+intent.manifestationId) : null);
+  if (!group) return null;
+  const slot = group.slots[intent.sequenceInManifestation ?? -1];
+  if (!slot || slot.role !== "delegate" || slot.writer !== job.id || slot.release !== "book:"+job.release_id ||
+      group.version !== "book:"+intent.manifestationId || !intent.infoHash ||
+      !db.query(`SELECT 1 FROM book_offers b JOIN lifecycle_transfers t ON t.native_id=b.info_hash
+        JOIN manifestation_keys m ON m.book_id=b.book_id AND m.kind=b.media_type
+        WHERE b.id=? AND b.book_id=? AND b.info_hash=? AND t.id=? AND m.version_id=?`)
+        .get(job.release_id,job.book_id,intent.infoHash,slot.transfer,group.version))
+    throw new Error("Ordered part no longer owns this destination");
+  return group;
+}
+
+export function retryReservation(db: Database, job: JobRow, choices:AcquisitionParts|null, at: string) {
   if (!usesLifecycle(db)) return;
+  const jobId = job.id;
+  const siblings = bookChoice(db,choices,job)?.slots;
   const attempt = db.query<{id:string;reason:string;phase:string|null;status:string;state_json:string|null},[number]>(`
     SELECT a.id,a.reason,a.phase,a.status,o.state_json FROM jobs j
     JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
@@ -133,8 +157,9 @@ export function retryReservation(db: Database, jobId: number, at: string) {
     SELECT item_id FROM lifecycle_acquisition_items WHERE acquisition_id=? AND reserved=1`).all(attempt.id);
   const competing = reservedJobs(db,items.map(row => row.item_id)).filter(row => row.live && row.jobId !== jobId);
   if (!search) {
-    // Two different releases can be parts of the same audiobook.
-    if (competing.some(row => row.attempt === attempt.id || (row.reason === "discovery" && !specificTransfer(db,jobId))))
+    // Sharing an item does not imply that two releases belong together.
+    if (competing.some(row => row.attempt === attempt.id || (!specificTransfer(db,jobId) && !specificJob(db,row) &&
+        !siblings?.some(slot => slot.writer === row.jobId))))
       throw new Error("Another job already owns this item");
     if (attempt.phase === "failed" && attempt.status === "finished") store.reopen(attempt.id,at);
     return;

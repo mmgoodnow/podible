@@ -14,7 +14,7 @@ import type { JobRow } from "../app-types";
 import type { WorkerContext } from "./context";
 import type { AcquisitionAdapter } from "./acquisition-operation";
 import { transferAttachment, transferStage } from "./transfer-wait";
-import { checkBaseline, restorePlan, saveItemPlan, selectionPlan } from "./item-selection";
+import { checkBaseline, orderedChoice, restorePlan, saveItemPlan, selectionPlan } from "./item-selection";
 import { publicationSnapshot, reconcilePublication } from "./item-publication";
 import { verificationStage } from "../media/publication-cursor";
 
@@ -64,7 +64,7 @@ export const itemAcquisition: AcquisitionAdapter = {
       active();
       jobs.assertJob(job.id,command);
       const scope = jobs.scope(command,"settle-add");
-      const plan = restorePlan(ctx.repo,jobs,command,scope,claim);
+      const plan = restorePlan(ctx.repo,jobs,command,scope,claim,job.id);
       return choiceParts(plan.attempts[plan.position]!)[plan.part ?? 0]!.transfer;
     };
     const transfer = validate();
@@ -93,7 +93,7 @@ export const itemAcquisition: AcquisitionAdapter = {
     const seedOnly = scope.action === "reuse";
     const cursor = claim.stage === transferStage
       ? {stage:claim.stage,state_json:JSON.stringify(transferAttachment(claim))} : claim;
-    const plan = await selectionPlan(repo,jobs,command,scope,family,services,cursor);
+    const plan = await selectionPlan(repo,jobs,command,scope,family,services,cursor,job.id);
     assertActive();
     const checkCurrent = () => checkBaseline(jobs.scope(command),plan.baseline);
     checkCurrent();
@@ -138,12 +138,12 @@ export const itemAcquisition: AcquisitionAdapter = {
         const key = plan.position === 0 ? acquisitionId : acquisitionId + ":" + plan.position;
         const results = await submitParts({
           parts, start,
-          before(part,index) {
+          before(_part,index) {
             if (index === start) return; // Already pinned by select or the interrupted call.
             repo.transaction(() => {
               assertActive();
               checkCurrent();
-              store.attach({acquisitionId,...part});
+              jobs.attachPart(acquisitionId,parts,index,plan.ordered);
               repo.operations.checkpoint(claim,{...state,part:index},"register");
             });
           },
@@ -234,9 +234,12 @@ export const itemAcquisition: AcquisitionAdapter = {
       async stageForPublication(evidence: Omit<Parameters<typeof store.stage>[0],"versionId"|"acquisitionId">) {
         commit = () => {
           checkCurrent();
-          for (const {release,transfer} of choiceParts(plan.attempts[plan.position]!))
+          const parts = choiceParts(plan.attempts[plan.position]!);
+          if (parts.length > 1) jobs.assertPartPrefix(acquisitionId,parts,parts.length - 1,plan.ordered);
+          for (const {release,transfer} of parts)
             repo.releaseHealth.assertEligible(release.id,transfer.nativeId);
           store.stage({acquisitionId,versionId,...evidence});
+          if (plan.ordered) repo.acquisitionParts!.linkVersion(plan.ordered.id,job.id,versionId);
           const {seal} = publicationSnapshot(jobs,acquisitionId,versionId,items);
           return {to:"ready",stage:"verify",state:{v:3,versionId,baseline:plan.baseline,seal}};
         };
@@ -269,6 +272,7 @@ export const itemAcquisition: AcquisitionAdapter = {
           if (!choice || !choiceParts(choice).some(part => part.release.id === rejection.key))
             throw new Error("Mismatched candidate rejection");
           plan.position++;
+          plan.ordered = undefined;
           decision(choice,rejection.reason,action);
           repo.operations.checkpoint(claim,state,"discover");
         },
@@ -278,7 +282,9 @@ export const itemAcquisition: AcquisitionAdapter = {
         const rejection = assess(choice);
         if (rejection) return rejection;
         repo.transaction(() => {
-          store.attach({acquisitionId,...choice});
+          const parts = choiceParts(choice);
+          if (parts.length > 1) plan.ordered = orderedChoice(job.id,plan.position);
+          jobs.attachPart(acquisitionId,parts,0,plan.ordered);
           decision(choice);
           repo.operations.checkpoint(claim,state,"register");
         });

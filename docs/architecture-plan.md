@@ -39,7 +39,7 @@ replays the same situation across families. Delete the old decision paths.
 
 | Situation | What to consolidate | What should stay different |
 |---|---|---|
-| A choice needs multiple transfers | [Ordered submission and replacement ownership](../packages/engine/parts.ts) are shared. [Books](../src/worker/book-operation.ts) still use separate child jobs and a format-specific checkpoint while the [item worker](../src/worker/item-operation.ts) observes the whole group under one lease. A second family should not need a second handoff protocol. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
+| A choice needs multiple transfers | [Ordered submission](../packages/engine/parts.ts) and the [record of who owns each part](../src/db/lifecycle/parts.ts) are shared. [Books](../src/worker/book-operation.ts) still dispatch child jobs, while the [item worker](../src/worker/item-operation.ts) observes the group under one lease. The engine should own waking and settling either arrangement. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
 | A job restarts during publication | The [engine](../packages/engine/activation.ts) now verifies accepted writes and repairs committed output. Finding the right stage still depends on a book import key, a finished video acquisition or an item operation checkpoint. The durable publication should identify the responsible job and the outstanding work without parsing a family decision. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
 | The last requester leaves, or returns | [One decision](../packages/engine/demand.ts) identifies jobs to stop and staged writes to reconcile. [Video](../src/media/request-lifecycle.ts) still schedules its own reconciliation, [books](../src/worker/book-operation.ts) wake a child job, and [item jobs](../src/db/lifecycle/item-jobs.ts) schedule a grace review. Move those commands to one owner. | A request can cover one format, a whole season or an exact performance. Withdrawal does not authorize file deletion. |
 | Cleanup is interrupted | Replace the independent [movie](../src/media/retention-execution.ts) and [TV](../src/media/tv-retention-execution.ts) staging and restore sequences and [item-only retirement loop](../src/worker/item-operation.ts). Separate removing a client registration from deleting files. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. |
@@ -1237,8 +1237,31 @@ edition after a partial import, but only with the same ordered offers and
 verified ownership. Staging records the ordered offer keys before adding
 anything. Even if the search ranking is gone, a lost add reply need not
 split the edition. Completed imports can resume review without searching
-again. Matching imported slots to their original jobs still uses book
-receipts, not the final shared representation of multipart progress.
+again.
+
+**Ordered ownership (local):** [The shared choice](../src/db/lifecycle/parts.ts)
+records the selected offers in order before submission, then binds each slot
+to a writer, release and transfer under the same lock as the handoff. Books
+create a pending version first; inline item jobs link the version after
+inspection. Neither a reservation nor a completed job proves file ownership.
+Activation checks actual imported files and the exact assignments.
+
+Independent review reproduced a stranded second part, concurrent retries
+of a replaced edition, stale destinations and missing sibling links after
+upgrade. [Return tests](../test/integration/book-quality.test.ts) cover both
+orders of recovery and import after a lost registration reply. The
+[one-time import](../src/db/lifecycle/import-parts.ts) uses consistent
+old job, version and transfer records, not the newest job for a release.
+[Album tests](../test/integration/album-lifecycle.test.ts) reject missing
+writers and prevent publishers changing the file order or track assignments
+being verified. Unsealed old item receipts cannot authorize promotion.
+
+Re-review found that two withdrawals of the same pair could split the
+imports between editions. Reuse the exact choice on return. Only a proven
+cancelled writer can yield its slot to a replacement. The conversion test
+starts with two older writers and a partly withdrawn second edition. The
+dispatcher test verifies both files publish together after two restarts
+with no extra transfer registrations.
 
 The [shared download watcher](../src/worker/media-completion.ts) gives a
 controllable inactive transfer one bounded restart window within its original
@@ -1246,15 +1269,19 @@ deadline. [A lost pause reply](../test/integration/media-completion.test.ts)
 followed by eleven minutes offline and a returning reader resumes the original
 transfer. An observer without restart authority gets no extension.
 
-Local acceptance: 2,892 tests across 271 files, typecheck, web build,
+Local acceptance: 2,908 tests across 271 files, typecheck, web build,
 generated database types and runtime entrypoints passed. The cross-build
 rehearsal passed eight interruption cases and seven previous-worker restores
 with isolated fixtures. This does not verify the deployment backup or cutover.
+One earlier full run failed to publish an already imported pair on return.
+It did not recur in 40 isolated cases, 120 mixed inspection/withdrawal cases
+or the full rerun. The test now checks the saved publication verdict too;
+the cause of that intermittent failure is still unknown.
 
 **Next behavior gate:** Give the same durable reservation responsibility for
 waking, retrying or settling the writer, independent of where a job was
-created. Replace book-only reconstruction of ordered parts with explicit
-version contributions. Run interrupted cleanup and return of demand through
+created. Remove the separate book handoff and recovery protocol, including
+fallbacks for unmapped historical imports. Run interrupted cleanup and return of demand through
 one sequence for staging, restoration and client retirement. Keep client
 registration removal distinct from deleting files.
 

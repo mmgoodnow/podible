@@ -882,7 +882,8 @@ test.each(["complete", "manual", "truncated"])("initial multipart waits for ever
   } finally { search.mockRestore(); await f.close(); }
 });
 
-test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-add", "different-offer"])(
+test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-add", "different-offer",
+  "live sibling", "recovery first", "old partial selection", "repeated identical selection"])(
   "returning demand after the last live part was withdrawn: %s", async scenario => {
   const f = await fixture("ebook", true);
   const search = spyOn(service, "runSearchBatch");
@@ -936,7 +937,8 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
       await turn(hash);
       expect(download(hash).status).toBe("succeeded");
     }
-    const lost = scenario === "lost-add" || scenario === "different-offer";
+    const live = scenario === "live sibling" || scenario === "recovery first";
+    const lost = scenario === "lost-add" || scenario === "different-offer" || scenario === "old partial selection" || live;
     const interrupted = lost || scenario === "absent-add";
     if (interrupted) {
       if (lost) client.beforeAdd = hash => { if (hash === second) client.failAddReplyOnce = true; };
@@ -945,6 +947,83 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
       client.beforeAdd = undefined;
       client.rejectedHashes.clear();
     } else await request();
+    if (scenario === "repeated identical selection") {
+      async function renew() {
+        f.reopen();
+        review = reviewer();
+        f.repo.catalog.recordRequest(f.book.id, reader.id);
+        service.triggerAutoAcquire(f.repo, f.book.id, ["ebook"]);
+        // Restoring the cancelled writers directly and selecting the pair
+        // again are both valid. Neither may split the two imports.
+        if (f.repo.listJobsByType("acquire").some(job => job.status === "queued"))
+          expect(await operationDispatcher(context())()).toBe(true);
+      }
+      expect(f.repo.catalog.withdrawRequest(f.book.id, reader.id)).toBe(true);
+      for (const hash of hashes) {
+        await turn(hash);
+        expect(download(hash).status).toBe("cancelled");
+      }
+      await renew();
+      await complete(first!);
+      expect(f.repo.assets.editions(f.book.id).ebook).toBeNull();
+      expect(f.repo.catalog.withdrawRequest(f.book.id, reader.id)).toBe(true);
+      await turn(second!);
+      expect(download(second!).status).toBe("cancelled");
+
+      await renew();
+      expect(f.repo.assets.editions(f.book.id).ebook).toBeNull();
+      await complete(second!);
+      const published = f.repo.assets.editions(f.book.id).ebook;
+      expect(published?.containers.map(asset => asset.sequence_in_manifestation)).toEqual([0, 1]);
+      expect(published?.containers.map(asset => asset.source_release_id))
+        .toEqual(hashes.map(hash => f.repo.bookReleases.byInfoHash(hash)!.id));
+      expect(f.repo.bookReservations(f.book.id, ["ebook"])).toEqual([]);
+      expect(client.adds).toEqual(hashes);
+      return;
+    }
+    if (live) {
+      // Settle the parent's lost B reply before A gets a turn to see the withdrawal.
+      const survivor = download(first!);
+      const parent = f.repo.listJobsByType("acquire")[0]!;
+      expect(f.repo.catalog.withdrawRequest(f.book.id, reader.id)).toBe(true);
+      const id = f.repo.getJobExecution(parent.id)!.run_id;
+      f.db.run("UPDATE operations SET due_ms=0 WHERE id=?", [id]);
+      const claim = f.repo.operations.claim("acquire", { id, concurrency: 1, leaseMs: 30_000 });
+      await machineHandlers(context()).acquire(claim!);
+      expect(f.repo.getJobStatus(parent.id)).toBe("cancelled");
+      expect(f.repo.getJobStatus(survivor.id)).toBe("queued");
+      const retained = f.repo.bookReleases.byInfoHash(second!)!;
+      expect(retained.status).toBe("failed");
+      expect(f.repo.listReleaseDownloadJobs(retained.id)).toHaveLength(0);
+
+      f.reopen();
+      f.repo.catalog.recordRequest(f.book.id, reader.id);
+      const recovery = service.triggerAutoAcquire(f.repo, f.book.id, ["ebook"]);
+      expect(service.triggerAutoAcquire(f.repo, f.book.id, ["ebook"])).toBe(recovery);
+      if (scenario === "recovery first") {
+        review = reviewer();
+        const id = f.repo.getJobExecution(recovery)!.run_id;
+        const claim = f.repo.operations.claim("acquire", { id, concurrency: 1, leaseMs: 30_000 });
+        await machineHandlers(context()).acquire(claim!);
+        expect(f.repo.listReleaseDownloadJobs(retained.id)).toHaveLength(1);
+      }
+      await complete(first!);
+      expect(f.repo.assets.editions(f.book.id).ebook).toBeNull();
+      // Joining A alone cannot fill B's unowned slot. Allow discovery or direct recovery.
+      if (!f.repo.listReleaseDownloadJobs(retained.id).length) {
+        review = reviewer();
+        expect(await operationDispatcher(context())()).toBe(true);
+      }
+      expect(f.repo.listReleaseDownloadJobs(retained.id)).toHaveLength(1);
+      review = model([{ selectedIndices: [0], confidence: 1, reason: "Second volume" }]);
+      await complete(second!);
+      const published = f.repo.assets.editions(f.book.id).ebook;
+      expect(published?.containers.map(asset => asset.sequence_in_manifestation)).toEqual([0, 1]);
+      expect(published?.containers[0]?.id).toBe(f.repo.assets.findAssetByImportKey("import:" + survivor.id)!.id);
+      expect(f.repo.listJobsByType("download")).toHaveLength(2);
+      expect(client.adds).toEqual(hashes);
+      return;
+    }
     await complete(first!);
     const original = f.repo.assets.listAssetsByBook(f.book.id)[0]!;
     if (!interrupted) {
@@ -966,13 +1045,21 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
       expect(download(second!).status).toBe("cancelled");
       expect(client.controls).toEqual(["quiesce"]);
     }
+    if (scenario === "old partial selection") {
+      const key = bookUpgradeKey(original.manifestation_id!);
+      const saved = f.repo.acquisitionParts!.get("book:"+original.manifestation_id)!;
+      f.repo.setJsonState(key, { ...f.repo.getJsonState<object>(key),
+        selection:{jobId:saved.owner,offers:saved.slots.map(slot => slot.offer)} });
+      f.db.exec("DROP TABLE lifecycle_choice_parts; DROP TABLE lifecycle_choices");
+    }
     f.reopen();
     review = reviewer(scenario === "reversed" ? [1, 0] : [0, 1]);
     expect(f.repo.bookReservations(f.book.id, ["ebook"])).toEqual([]);
-    if (scenario === "lost-add" || scenario === "absent-add" || scenario === "different-offer") {
+    if (interrupted) {
       // The edition owns the ordered selection, not the search worker's private ranking.
-      expect(f.repo.getJsonState(bookUpgradeKey(original.manifestation_id!))).toMatchObject({
-        selection:{jobId:expect.any(Number),offers:[expect.any(String),expect.any(String)]},
+      expect(f.repo.acquisitionParts!.get("book:"+original.manifestation_id)).toMatchObject({
+        owner:expect.any(Number),slots:[{offer:expect.any(String),writer:expect.any(Number)},
+          {offer:expect.any(String),writer:null}],
       });
       expect(f.db.run("DELETE FROM app_state WHERE key GLOB 'acquisition:ranking:*'").changes).toBeGreaterThan(0);
     }

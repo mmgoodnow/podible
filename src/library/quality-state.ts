@@ -6,13 +6,13 @@ import { activateVerified } from "@podible/engine/activation";
 import { physicalFileProof } from "../media/file-inventory";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import type { AppSettings, MediaType, ManifestationRow } from "../app-types";
+import type { AppSettings, AssetRow, JobRow, MediaType, ManifestationRow } from "../app-types";
 import type { ModelProvider } from "@openai/agents-core";
 import { assessBookQuality, bookQualityAssessmentSchema, type BookQualityAssessment } from "./quality";
 import { assessBookUpgrade } from "./quality-agent";
 import { PENDING_AUDIO_EDITION_SCORE } from "./audio-editions";
 
-type BookQualityStore = Pick<BooksRepo, "getJob" | "bookReleases" | "transaction" | "getJsonState" | "setJsonState"> & { assets: Pick<BooksRepo["assets"], "getManifestation" | "setManifestationPreference" | "listAssetsByManifestation" | "getAssetFiles" | "listManifestationsByBook" | "editions" | "isManifestationBlocked"> } & { catalog: Pick<BooksRepo["catalog"], "getBookRow"> };
+type BookQualityStore = Pick<BooksRepo, "getJob" | "acquisitionParts" | "bookReleases" | "transaction" | "getJsonState" | "setJsonState"> & { assets: Pick<BooksRepo["assets"], "getManifestation" | "setManifestationPreference" | "listAssetsByManifestation" | "findAssetByImportKey" | "getAssetFiles" | "listManifestationsByBook" | "editions" | "isManifestationBlocked"> } & { catalog: Pick<BooksRepo["catalog"], "getBookRow"> };
 
 export const bookManualSelectionKey = (bookId: number, media: MediaType) => `book-quality-manual:${bookId}:${media}`;
 export const bookUpgradeKey = (id: number) => `book-quality-upgrade:${id}`;
@@ -150,6 +150,30 @@ export function stageBookUpgrade(repo: BookQualityStore, input: {
   });
 }
 
+// Only an absent mapping permits legacy recovery. A reservation must match
+// the asset actually imported by its writer, even if the release was retried.
+export function bookPartWriters(repo: BookQualityStore, intent: { candidateId: number; bookId: number; parts: number },
+  assets: readonly AssetRow[]) {
+  const id = "book:" + intent.candidateId;
+  const choice = repo.acquisitionParts?.get(id);
+  if (!choice) return { kind: "unmapped" } as const;
+  if (choice.version !== id || choice.slots.length !== intent.parts || assets.length !== intent.parts)
+    return { kind: "mismatch" } as const;
+  const writers: JobRow[] = [];
+  for (const [index, slot] of choice.slots.entries()) {
+    const asset = assets[index]!;
+    if (slot.role !== "delegate" || slot.writer === null || asset.manifestation_id !== intent.candidateId || asset.book_id !== intent.bookId ||
+        asset.sequence_in_manifestation !== index || !asset.source_release_id || slot.release !== "book:" + asset.source_release_id)
+      return { kind: "mismatch" } as const;
+    const writer = repo.getJob(slot.writer);
+    if (writer?.type !== "download" || writer.book_id !== intent.bookId || writer.release_id !== asset.source_release_id ||
+        repo.assets.findAssetByImportKey("import:" + writer.id)?.id !== asset.id)
+      return { kind: "mismatch" } as const;
+    writers.push(writer);
+  }
+  return { kind: "mapped", writers } as const;
+}
+
 function orderedParts(assets: Assets, intent: { parts: number; bookId: number; media: MediaType }) {
   return assets.length === intent.parts && assets.every((asset, index) =>
     asset.sequence_in_manifestation === index && asset.files.length > 0 && asset.release &&
@@ -183,7 +207,7 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
     return false;
   }
   let assessment: BookQualityAssessment | null = null;
-  let evidence: { assets: Assets; facts: ReturnType<typeof factsFor> } | undefined;
+  let evidence: { assets: Assets; facts: ReturnType<typeof factsFor>; ordered: boolean } | undefined;
 
   // Every outcome, including a failed proof, must defer to an earlier finalizer.
   function finish(rejection: string | null) {
@@ -224,18 +248,20 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
       if (!row || row.book_id !== bookId || row.kind !== media) return [];
       const assets = assetsFor(repo, row);
       const facts = factsFor(row, assets);
+      const parts = bookPartWriters(repo, intent, assets);
+      const ordered = parts.kind !== "mismatch" && orderedParts(assets, intent);
       // The proof and review use the very same rows as the first binding.
-      evidence ??= { assets, facts };
+      evidence ??= { assets, facts, ordered };
       return [{ itemId: media + ":" + bookId, identity: JSON.stringify([
-        fingerprint(row, assets, facts), orderedParts(assets, intent),
+        fingerprint(row, assets, facts), ordered, parts.kind === "mapped" ? parts.writers.map(job => job.id) : parts.kind,
         assets.map(a => [a.id, a.sequence_in_manifestation, a.source_release_id]),
       ]) }];
     },
     async verify() {
-      const { assets, facts } = evidence!;
+      const { assets, facts, ordered } = evidence!;
       const physicalProof = () => physicalFileProof(assets.flatMap(asset => asset.files));
-      if (repairing) return orderedParts(assets, intent) && await physicalProof() !== null;
-      if (!orderedParts(assets, intent)) return reject("Incomplete or changed ordered parts");
+      if (repairing) return ordered && await physicalProof() !== null;
+      if (!ordered) return reject("Incomplete or changed ordered parts");
       if (repo.assets.isManifestationBlocked(candidateId)) return reject(defective);
       const proof = await physicalProof();
       if (proof === null) return reject("Imported file identity or size is not verified");

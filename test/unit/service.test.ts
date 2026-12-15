@@ -8,13 +8,15 @@ import { MockBookTorrentClient } from "../mocks/book-torrents";
 
 import { runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
+import { installHandoffs } from "../../src/db/lifecycle/job-links";
 import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
 import { bookDownloadClient } from "../../src/media/book-torrents";
+import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { importReleaseFromPath } from "../../src/library/importer";
-import { stageBookUpgrade } from "../../src/library/quality-state";
+import { bookUpgradeKey, stageBookUpgrade } from "../../src/library/quality-state";
 import { runSearch, runSnatch, runSnatchGroup, triggerAutoAcquire } from "../../src/library/service";
 import * as service from "../../src/library/service";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
@@ -273,6 +275,9 @@ describe("snatch transport", () => {
           const renewed = triggerAutoAcquire(repo,book.id,["ebook"]);
           expect(await tick()).toBe(true);
           expect(repo.getJobStatus(renewed)).toBe("succeeded");
+          expect(repo.getJsonState(bookUpgradeKey(manifestationId!))).toMatchObject({
+            status:"active",reason:"Verified initial edition",
+          });
           const active = repo.assets.editions(book.id).ebook;
           expect(active?.manifestation.id).toBe(manifestationId!);
           expect(active?.containers.map(row => row.id)).toEqual(ids);
@@ -283,6 +288,176 @@ describe("snatch transport", () => {
       }
     } finally { await f.close(); }
   });
+
+  test("retrying a withdrawn part cannot compete with a replacement multipart edition", async () => {
+    const f = await fixture();
+    try {
+      convertApplication(f.db);
+      const { repo, book, client, settings } = f;
+      const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "one", username: "one" });
+      async function acquire(names: string[]) {
+        repo.catalog.recordRequest(book.id, reader.id);
+        const parent = triggerAutoAcquire(repo, book.id, ["audio"]);
+        const id = repo.getJobExecution(parent)!.run_id;
+        const claim = repo.operations.claim("acquire", { id, concurrency: 1, leaseMs: 30_000 })!;
+        const parts = names.map(name => ({
+          provider: "fixture", title: book.title, url: "https://fixture.invalid/" + name + ".mp3",
+        }));
+        const group = await runSnatchGroup(repo, settings, {
+          bookId: book.id, mediaType: "audio", manifestation: { label: null, editionNote: null }, parts,
+        }, {
+          automatic: true, requiresDemand: true, bookTorrentClient: client,
+          registration: { previousJobId: parent, restore: () => undefined, pin() {}, bound() {} },
+          selectedCopiesByPart: parts.map(part => ({
+            selected: { ...part, mediaType: "audio", guid: null, infoHash: null, sizeBytes: 10,
+              seeders: 1, leechers: 0, raw: {} }, alternatives: [],
+          })),
+        });
+        repo.operations.advance(claim, () => ({ to: "done" }));
+        expect(repo.getJobStatus(parent)).toBe("succeeded");
+        return group.results.map(part => part.jobId!);
+      }
+      const original = await acquire(["A", "B"]);
+      expect(repo.catalog.withdrawRequest(book.id, reader.id)).toBe(true);
+      const tick = operationDispatcher({ repo, getSettings: () => settings, bookTorrentClient: client });
+      for (const job of original) {
+        expect(await tick()).toBe(true);
+        expect(repo.getJobStatus(job)).toBe("cancelled");
+      }
+      const replacement = await acquire(["C", "D"]);
+      const restarted = new BooksRepo(f.db);
+      const owners = () => restarted.bookReservations(book.id, ["audio"])!.map(row => row.job);
+      expect(owners()).toEqual(replacement);
+      expect(() => restarted.retryJob(original[0]!)).toThrow();
+      expect(triggerAutoAcquire(restarted, book.id, ["audio"])).toBe(replacement[0]!);
+      expect(owners()).toEqual(replacement);
+      for (const job of original) expect(restarted.getJobStatus(job)).toBe("cancelled");
+    } finally { await f.close(); }
+  });
+
+  test("multipart backfill rejoins the withdrawn sibling despite older cancelled writers for both releases", async () => {
+    const f = await fixture();
+    try {
+      const { repo, book, client, settings } = f;
+      const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "one", username: "one" });
+      const parts = ["A", "B"].map(name => ({
+        provider: "fixture", title: book.title, url: `https://fixture.invalid/${name}.pdf`, mediaType: "ebook" as const,
+        guid: null, infoHash: null, sizeBytes: 10, seeders: 1, leechers: 0, raw: {},
+      }));
+      // Reproduce the old writer history explicitly. Current group selection may
+      // legitimately reuse a cancelled edition instead of creating the second one.
+      async function legacyHandoff() {
+        repo.catalog.recordRequest(book.id, reader.id);
+        const parent = repo.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id, media: ["ebook"] } });
+        const claim = repo.operations.claim("acquire", {
+          id: repo.getJobExecution(parent.id)!.run_id, concurrency: 1, leaseMs: 30_000,
+        })!;
+        const edition = repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });
+        stageBookUpgrade(repo, { bookId: book.id, media: "ebook", candidateId: edition.id, parts: 2,
+          baseline: null, preflight: null, selection: { jobId: parent.id, offers: parts.map(p => releaseOfferFromResult(p).key) } });
+        const jobs: number[] = [];
+        for (const [index, part] of parts.entries()) {
+          const result = await runSnatch(repo, settings, {
+            ...part, bookId: book.id, manifestationId: edition.id, sequenceInManifestation: index,
+          }, { automatic: true, requiresDemand: true, bookTorrentClient: client,
+            registration: { previousJobId: parent.id, restore: () => undefined, pin() {}, bound() {} } });
+          jobs.push(result.jobId!);
+        }
+        repo.operations.advance(claim, () => ({ to: "done" }));
+        return { edition, jobs };
+      }
+      const tick = operationDispatcher({ repo, getSettings: () => settings, bookTorrentClient: client,
+        downloadNetworkAvailable: async () => true, onLog() {} });
+      const old = await legacyHandoff();
+      expect(repo.catalog.withdrawRequest(book.id, reader.id)).toBe(true);
+      for (const job of old.jobs) {
+        expect(await tick()).toBe(true);
+        expect(repo.getJobStatus(job)).toBe("cancelled");
+      }
+      const current = await legacyHandoff();
+      expect(current.edition.id).not.toBe(old.edition.id);
+      expect(repo.catalog.withdrawRequest(book.id, reader.id)).toBe(true);
+      expect(await tick()).toBe(true);
+      expect(current.jobs.map(id => repo.getJobStatus(id))).toEqual(["cancelled", "queued"]);
+      const releases = current.jobs.map(id => repo.getJob(id)!.release_id!);
+      expect(releases).toEqual(old.jobs.map(id => repo.getJob(id)!.release_id!));
+
+      convertApplication(f.db);
+      const restarted = new BooksRepo(f.db);
+      restarted.catalog.recordRequest(book.id, reader.id);
+      triggerAutoAcquire(restarted, book.id, ["ebook"]);
+      const active = restarted.bookReservations(book.id, ["ebook"])!.map(row => restarted.getJob(row.job)!);
+      expect(active.map(job => job.release_id).sort()).toEqual([...releases].sort());
+      expect(new Set(active.map(job => JSON.parse(job.payload_json!).manifestationId)).size).toBe(1);
+      expect(client.adds).toHaveLength(2);
+    } finally { await f.close(); }
+  });
+
+  async function withdrawnSibling(f: Awaited<ReturnType<typeof fixture>>, mediaType: "audio" | "ebook") {
+    convertApplication(f.db);
+    const { repo, book, client, settings } = f;
+    const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "one", username: "one" });
+    repo.catalog.recordRequest(book.id, reader.id);
+    const extension = mediaType === "audio" ? "mp3" : "pdf";
+    const group = await runSnatchGroup(repo, settings, {
+      bookId: book.id, mediaType, manifestation: { label: null, editionNote: null },
+      parts: [1, 2].map(i => ({
+        provider: "fixture", title: book.title, url: `https://fixture.invalid/part-${i}.${extension}`,
+      })),
+    }, { automatic: true, requiresDemand: true, bookTorrentClient: client });
+    const tick = operationDispatcher({ repo, getSettings: () => settings, bookTorrentClient: client });
+    expect(repo.catalog.withdrawRequest(book.id, reader.id)).toBe(true);
+    expect(await tick()).toBe(true);
+    const stopped = group.results.find(part => repo.getJobStatus(part.jobId!) === "cancelled")!;
+    const live = group.results.find(part => repo.getJobStatus(part.jobId!) === "queued")!;
+    expect(repo.bookReleases.get(stopped.release.id)?.status).toBe("failed");
+    expect(repo.bookReservations(book.id, [mediaType])!.map(row => row.job)).toEqual([live.jobId!]);
+    return { stopped, live, reader };
+  }
+
+  for (const media of ["audio", "ebook"] as const) {
+    test(`returning ${media} demand rejoins both pre-migration multipart jobs`, async () => {
+      const f = await fixture();
+      try {
+        const { stopped, live, reader } = await withdrawnSibling(f, media);
+        f.db.transaction(() => {
+          f.db.exec("DROP TABLE lifecycle_choice_parts; DROP TABLE lifecycle_choices");
+          installHandoffs(f.db);
+        })();
+        const repo = new BooksRepo(f.db);
+        repo.catalog.recordRequest(f.book.id, reader.id);
+        expect(triggerAutoAcquire(repo, f.book.id, [media])).toBe(live.jobId!);
+        expect(repo.getJobStatus(stopped.jobId!)).toBe("queued");
+        expect(repo.bookReleases.get(stopped.release.id)?.status).toBe("snatched");
+        expect(repo.bookReservations(f.book.id, [media])!.map(row => row.job).sort())
+          .toEqual([stopped.jobId!, live.jobId!].sort());
+        expect(repo.listJobsByType("download")).toHaveLength(2);
+        expect(repo.listJobsByType("acquire")).toHaveLength(0);
+        expect(f.client.adds).toHaveLength(2);
+      } finally { await f.close(); }
+    });
+
+    test(`returning ${media} demand rejects a cancelled writer redirected to another edition`, async () => {
+      const f = await fixture();
+      try {
+        const { stopped, reader } = await withdrawnSibling(f, media);
+        const { repo, book, client } = f;
+        const other = repo.assets.addManifestation({ bookId: book.id, kind: media, label: "Other" });
+        expect(f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.manifestationId',?) WHERE id=?",
+          [other.id, stopped.jobId!]).changes).toBe(1);
+        repo.catalog.recordRequest(book.id, reader.id);
+        const snapshot = () => ({
+          downloads: repo.listJobsByType("download"), searches: repo.listJobsByType("acquire"),
+          execution: repo.getJobExecution(stopped.jobId!), release: repo.bookReleases.get(stopped.release.id),
+          reservations: repo.bookReservations(book.id, [media]),
+          adds: [...client.adds], resumes: [...client.resumes], controls: [...client.controls],
+        });
+        const before = snapshot();
+        expect(() => triggerAutoAcquire(repo, book.id, [media])).toThrow();
+        expect(snapshot()).toEqual(before);
+      } finally { await f.close(); }
+    });
+  }
 
   for (const scenario of ["explicit","checking","unknown","retry","multipart","multipart-manual"] as const)
     test("handoff withdrawal: " + scenario, async () => {

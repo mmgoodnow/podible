@@ -6,8 +6,9 @@ import { dbSql, typedGet, typedRun } from "./typed";
 import { operationId, operationJobs } from "./operation-jobs";
 import { z } from "zod";
 import { handoff, linkJob } from "./lifecycle/job-links";
+import { AcquisitionParts } from "./lifecycle/parts";
 import { bookReleaseRows, reviewProducer } from "./lifecycle/book-attempts";
-import { assertDiscovery, bookReservations, linkDiscovery, retryReservation } from "./lifecycle/discovery";
+import { assertDiscovery, bookChoice, bookReservations, linkDiscovery, retryReservation } from "./lifecycle/discovery";
 import { bookJobs, type BookFormat } from "../media/formats";
 import { usesLifecycle } from "./lifecycle/installation";
 import { candidateHistory } from "./lifecycle/decisions";
@@ -51,6 +52,10 @@ export function initializeJobs(db: Database, extra?: Parameters<typeof operation
 }
 
 export class JobStore {
+  get acquisitionParts() {
+    return usesLifecycle(this.db) ? new AcquisitionParts(this.db,this.beforeWrite) : null;
+  }
+
   constructor(protected readonly db: Database, protected readonly beforeWrite: () => void,
     protected readonly lifecycle = initializeJobs(db)) {}
 
@@ -199,6 +204,10 @@ export class JobStore {
 
   bookReservations(bookId: number, formats: readonly BookFormat[]) {
     return bookReservations(this.db,bookId,formats);
+  }
+
+  bookChoice(job:JobRow) {
+    return bookChoice(this.db,this.acquisitionParts,job);
   }
 
   // Query live item membership, never the requester who happened to queue the job.
@@ -401,7 +410,7 @@ export class JobStore {
       if (!["failed", "cancelled"].includes(job.status)) return job;
       this.lifecycle.control(jobId, "retry");
       if (job.type === bookJobs.acquire || job.type === bookJobs.download || job.type === bookJobs.import)
-        retryReservation(this.db,jobId,nowIso());
+        retryReservation(this.db,job,this.acquisitionParts,nowIso());
       return this.getJob(jobId)!;
     });
   }

@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import { prepareActivation } from "@podible/engine/activation";
 import { fingerprint } from "./selection";
-import type { ItemCommand, ItemServices } from "../media/item-family";
+import type { Coverage, ItemCommand, ItemServices } from "../media/item-family";
 import type { JobClaim } from "./job-operation";
 import type { PublicationWait } from "./publication-wait";
 import { baseline, checkBaseline, incumbents } from "./item-selection";
@@ -13,6 +13,18 @@ const publication = z.union([
   z.strictObject({ v:z.literal(1),versionId:z.string(),baseline:baseline.optional(),
     sent:z.array(z.string()),pending:z.array(z.string()) }),
 ]);
+
+// Publisher adapters must not change the bindings being proved, including
+// the order of files within a track or a file shared by multiple tracks.
+function freezeCoverage(coverage: Coverage) {
+  for (const row of coverage) {
+    for (const file of row.files) Object.freeze(file);
+    Object.freeze(row.files);
+    Object.freeze(row);
+  }
+  Object.freeze(coverage);
+  return coverage;
+}
 
 // Keep one seal for the full staged version, including members temporarily
 // withdrawn. A change in demand can shrink the projection, not rewrite files.
@@ -34,7 +46,7 @@ export async function reconcilePublication(repo: BooksRepo, command: ItemCommand
   const scope = jobs.scope(command,"reconcile");
   const receipt = publication.parse(wait.pending ?? JSON.parse(claim.state_json ?? "null"));
   const versionId = "version:" + command.id;
-  const items = scope.items.map(item => item.id);
+  const items = Object.freeze(scope.items.map(item => item.id));
   if (receipt.versionId !== versionId || receipt.v === 1 &&
       [...receipt.sent,...receipt.pending].some(id => !items.includes(id)))
     throw new Error("Publication changed identity");
@@ -59,16 +71,22 @@ export async function reconcilePublication(repo: BooksRepo, command: ItemCommand
       if (demandChanged()) throw new Error("Publication demand changed coverage");
     },
     bindings() {
+      // Legacy receipts identify the version, not the order accepted before
+      // a repair. They can still authorize withdrawal cleanup, never promotion.
+      if (receipt.v !== 3) throw new Error("Publication changed: missing staging seal");
       const staged = publicationSnapshot(jobs,command.id,versionId,items);
-      if (receipt.v === 3 ? staged.seal !== receipt.seal : staged.sources.length !== 1)
-        throw new Error("Publication changed since staging");
+      if (staged.seal !== receipt.seal) throw new Error("Publication changed since staging");
       const coverage = staged.coverage.filter(row => wanted.has(row.itemId));
-      projection ??= {...staged,coverage};
+      projection ??= {...staged,coverage:freezeCoverage(coverage)};
       return coverage.map(row => ({itemId:row.itemId,identity:staged.seal}));
     },
     eligible,
     publisher:{
-      submit:ids => services.publish(versionId,projection.coverage.filter(row => ids.includes(row.itemId))),
+      submit(ids) {
+        const missing = projection.coverage.filter(row => ids.includes(row.itemId));
+        Object.freeze(missing);
+        return services.publish(versionId,missing);
+      },
       receipts:{
         scope:items, wanted:[...wanted],
         submitted:() => services.submitted(versionId,items),

@@ -489,6 +489,8 @@ test("multipart album reconciles the second add after restart and retires only i
   }))]);
   const [version] = f.published.keys();
   app.expectTracks(1, version!);
+  expect(app.repo.acquisitionParts!.match(itemIds[0]!,parts.map(name => offer(name).release.id)))
+    .toMatchObject({version,owner:job,slots:parts.map(name => ({writer:job,transfer:offer(name).transfer.id}))});
   expect(app.db.query(`SELECT item_id,file_id,transfer_id,release_id FROM lifecycle_file_sources
     JOIN lifecycle_version_transfers USING(version_id,acquisition_id)
     JOIN lifecycle_version_releases USING(version_id,acquisition_id)
@@ -508,6 +510,43 @@ test("multipart album reconciles the second add after restart and retires only i
   for (const name of parts) expect(readFileSync(f.disc(name).path)).toEqual(Buffer.alloc(4096, name));
 });
 
+test.each(["publish", "verify"])("multipart album cannot swap track bindings during %s after a lost add reply", async phase => {
+  using f = fixture();
+  const { job } = await startMultipart(f, "lost");
+  const app = f.restart();
+  await app.step(job);
+  const { versionId } = JSON.parse(app.operation(job).state_json!);
+  const { publish, verify } = f.services;
+  const swap = (coverage: Coverage) => {
+    const [first, second] = coverage;
+    [first!.files, second!.files] = [second!.files, first!.files];
+  };
+  if (phase === "publish") {
+    f.services.publish = async (version, coverage) => {
+      await Promise.resolve();
+      swap(coverage);
+      await publish(version, coverage);
+    };
+  } else {
+    f.services.verify = async (version, coverage) => {
+      const proof = await verify(version, coverage);
+      swap(coverage);
+      return proof;
+    };
+  }
+  await expect(app.step(job)).rejects.toThrow();
+  app.expectTracks(1, null, versionId);
+  f.services.publish = publish;
+  f.services.verify = verify;
+  const retry = f.restart();
+  await retry.run(job);
+  retry.expectTracks(1, versionId);
+  expect(f.published.get(versionId)).toEqual(itemIds.map(itemId => ({
+    itemId, files: [f.disc(itemId.endsWith(":opening") ? "part-1" : "part-2")],
+  })));
+  expect(f.registrations).toEqual(parts);
+});
+
 test("multipart album replaces a missing first registration once after losing the second add reply", async () => {
   using f = fixture();
   const { job } = await startMultipart(f, "lost");
@@ -521,6 +560,18 @@ test("multipart album replaces a missing first registration once after losing th
   app.expectTracks(1, [...f.published.keys()][0]!);
   expect(app.db.query("SELECT transfer_id,file_id FROM lifecycle_transfer_files").values())
     .toEqual([["transfer:replacement", "disc:replacement"]]);
+});
+
+test("a changed writer slot stops multipart recovery before another client call", async () => {
+  using f = fixture();
+  const { job } = await startMultipart(f, "lost");
+  const app = f.restart();
+  expect(app.db.run("UPDATE lifecycle_choice_parts SET writer_job_id=NULL WHERE position=1").changes).toBe(1);
+  await expect(app.step(job)).rejects.toThrow("Incomplete ordered choice ownership");
+  expect(f.observations).toEqual([]);
+  expect(f.registrations).toEqual(parts);
+  expect(f.published.size).toBe(0);
+  app.expectTracks(1,null);
 });
 
 test.each(parts)("multipart album requires one snapshot with ownership of %s", async name => {

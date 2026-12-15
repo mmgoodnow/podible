@@ -1,7 +1,7 @@
 import { bookFormats, bookJobs } from "../media/formats";
 import { bookTransferIntent, directedSearch, type AutoAcquireOptions } from "../media/book-search";
 import { allocateItems } from "@podible/engine/demand";
-import { submitParts } from "@podible/engine/parts";
+import { rejoinChoice, submitParts } from "@podible/engine/parts";
 import { BooksRepo } from "../repo";
 import { registerBookDownload, type BookTorrentBinding } from "../media/book-torrents";
 import type { TorrentClient } from "../media/torrent-client";
@@ -83,6 +83,7 @@ export interface BookRegistration {
 
 type SnatchRuntimeOptions = {
   registration?: BookRegistration;
+  choiceId?: string;
   returningPart?: { releaseId: number | undefined; bytes: Uint8Array };
   assertWanted?: () => void;
   /** Worker-owned acquisition only; public/manual snatches establish a replacement hold. */
@@ -273,6 +274,13 @@ export async function runSearchBatch(settings: AppSettings, request: SearchReque
   return { ...batch, results: rankSearchResults(request.query, request.media, batch.results).map((entry) => entry.result) };
 }
 
+function snatchOffer(request: SnatchRequest, selected?: TorznabResult) {
+  return releaseOfferFromResult(selected ?? {
+    ...request, guid: request.providerGuid?.trim() || null, infoHash: request.infoHash ?? null,
+    sizeBytes: request.sizeBytes ?? null, seeders: null, leechers: null, raw: {},
+  });
+}
+
 export async function runSnatch(
   repo: BooksRepo,
   settings: AppSettings,
@@ -304,10 +312,7 @@ export async function runSnatch(
 
   const providerGuid = request.providerGuid?.trim() || null;
   const explicitHash = resolveInfoHash(request.infoHash);
-  const offer = releaseOfferFromResult(evidence?.selected ?? {
-    ...request, guid: providerGuid, infoHash: request.infoHash ?? null, sizeBytes: request.sizeBytes ?? null,
-    seeders: null, leechers: null, raw: {},
-  });
+  const offer = snatchOffer(request,evidence?.selected);
   repo.releaseHealth.assertEligible(offer.key, explicitHash ?? "");
   let manifestationId = request.manifestationId ?? null;
   let sequenceInManifestation = request.sequenceInManifestation ?? null;
@@ -458,6 +463,9 @@ export async function runSnatch(
         audioEditionRequestId: runtime.audioEditionRequestId,
       }
     });
+    if (runtime.choiceId) repo.acquisitionParts?.delegate({
+      id:runtime.choiceId,position:partIndex,offer:offer.key,writer:job.id,release:"book:"+release.id,
+    });
     if (runtime.audioEditionRequestId !== undefined)
       recordAudioEditionPart(repo, runtime.audioEditionRequestId, manifestationId, sequenceInManifestation,
         { releaseId: release.id, downloadJobId: job.id });
@@ -491,8 +499,12 @@ function orderedSelection(runtime: SnatchRuntimeOptions) {
 // finish its staged edition only if every slot belongs to that same edition.
 function returningEdition(repo: BooksRepo, request: SnatchGroupRequest, runtime: SnatchRuntimeOptions) {
   const { bookId, mediaType, parts } = request;
+  const choices = repo.acquisitionParts;
+  const current = orderedSelection(runtime);
+  const choice = current && choices?.match(mediaType+":"+bookId,current.offers);
+  if (choices && !choice) return;
   const releases = repo.bookReleases.forBook(bookId).filter(row => row.media_type === mediaType);
-  if (!releases.some(row => row.status === "imported")) return;
+  if (!choices && !releases.some(row => row.status === "imported")) return;
   const matched: (ReleaseRow | { id: undefined; info_hash: string })[] = [];
   const imports = new Set<number>();
   let id: number | undefined;
@@ -503,20 +515,28 @@ function returningEdition(repo: BooksRepo, request: SnatchGroupRequest, runtime:
       row.provider === part.provider && (part.providerGuid ? row.provider_guid === part.providerGuid : row.url === part.url));
     if (candidates.length > 1) return;
     const release = candidates[0];
-    const job = release && repo.listReleaseDownloadJobs(release.id)[0];
+    const writer = choice?.slots[index]?.writer;
+    const job = choice ? (writer ? repo.getJob(writer) : null) : release && repo.listReleaseDownloadJobs(release.id)[0];
+    if (choice && (writer ? !job || !release || job.release_id !== release.id :
+        release && repo.listReleaseDownloadJobs(release.id).length)) return;
     if (!release || !job) {
       // A withdrawal can settle an add without ever handing it to a child.
       // Only the original ordered selection can prove an unqueued suffix.
-      if (!imports.size || (release ? !retainedRegistration(release) : !hash)) return;
+      if (!id || (release ? !retainedRegistration(release) : !hash)) return;
       unqueued = true;
       matched.push(release ?? { id: undefined, info_hash: hash! });
       continue;
     }
     if (unqueued || job.book_id !== bookId || repo.jobAuthority(job) !== "request") return;
-    const saved = bookTransferIntent.parse(JSON.parse(job.payload_json ?? "{}"));
-    if (!saved.manifestationId || saved.sequenceInManifestation !== index || saved.infoHash !== release.info_hash ||
-        saved.audioEditionRequestId !== undefined || saved.repairReviewJobId !== undefined || (id && id !== saved.manifestationId)) return;
-    id = saved.manifestationId;
+    if (choice) {
+      if (repo.bookChoice(job)?.id !== choice.id) return;
+      id = Number(choice.version!.slice("book:".length));
+    } else {
+      const saved = bookTransferIntent.parse(JSON.parse(job.payload_json ?? "{}"));
+      if (!saved.manifestationId || saved.sequenceInManifestation !== index || saved.infoHash !== release.info_hash ||
+          saved.audioEditionRequestId !== undefined || saved.repairReviewJobId !== undefined || (id && id !== saved.manifestationId)) return;
+      id = saved.manifestationId;
+    }
     if (release.status === "imported") {
       const asset = repo.assets.findAssetByImportKey(`import:${job.id}`);
       if (job.status !== "succeeded" || asset?.manifestation_id !== id || asset.book_id !== bookId || asset.source_release_id !== release.id ||
@@ -527,18 +547,15 @@ function returningEdition(repo: BooksRepo, request: SnatchGroupRequest, runtime:
     } else if (job.status !== "queued" && job.status !== "running") return;
     matched.push(release);
   }
-  if (!id || !imports.size || imports.size === parts.length) return;
+  if (!id || (!imports.size && !choice) || imports.size === parts.length) return;
   const edition = repo.assets.getManifestation(id);
   const intent = pendingBookReview(repo,bookId,mediaType,id);
   if (edition?.book_id !== bookId || edition.kind !== mediaType || edition.preferred_score !== PENDING_AUDIO_EDITION_SCORE ||
       !intent || intent.baseline !== null || intent.parts !== parts.length) return;
-  const original = intent.selection;
-  if (original) {
-    const current = orderedSelection(runtime);
-    if (!current || original.offers.some((key,i) => key !== current.offers[i])) return;
-  }
+  if (intent.selection && (!current || intent.selection.offers.some((key,i) => key !== current.offers[i]))) return;
   if (unqueued) {
-    const parent = original && repo.getJob(original.jobId);
+    const owner = choice?.owner ?? intent.selection?.jobId;
+    const parent = owner && repo.getJob(owner);
     if (!parent || parent.type !== bookJobs.acquire || parent.book_id !== bookId || parent.status !== "cancelled") return;
   }
   if (repo.assets.listAssetsByManifestation(id).some(asset => !imports.has(asset.id))) return;
@@ -623,8 +640,15 @@ export async function runSnatchGroup(
       ? repo.assets.ensureManifestation(runtime.operationKey, input).id
       : repo.assets.addManifestation(input).id);
     if (runtime.audioEditionRequestId !== undefined) stageAudioEdition(repo, runtime.audioEditionRequestId, id, request.parts.length);
-    if (initialParts) stageBookUpgrade(repo, { bookId: request.bookId, media: request.mediaType,
-      candidateId: id, parts: request.parts.length, baseline: null, preflight: null, selection:orderedSelection(runtime) });
+    const choices = repo.acquisitionParts;
+    if (!returning && request.parts.length > 1) choices?.start({
+      id:"book:"+id,version:"book:"+id,owner:runtime.registration?.previousJobId ?? null,
+      offers:request.parts.map((part,index) => snatchOffer({...part,bookId:request.bookId,mediaType:request.mediaType},
+        runtime.selectedCopiesByPart?.[index]?.selected).key),
+    });
+    if (initialParts && !returning) stageBookUpgrade(repo, { bookId: request.bookId, media: request.mediaType,
+      candidateId: id, parts: request.parts.length, baseline: null, preflight: null,
+      selection:choices ? undefined : orderedSelection(runtime) });
     return id;
   });
   const prefix = runtime.stepPrefix ?? "snatch";
@@ -666,6 +690,7 @@ export async function runSnatchGroup(
             manifestationLanguage: language
           },
           { ...runtime, returningPart: verified?.[index],
+            choiceId:request.parts.length > 1 ? "book:"+manifestationId : undefined,
             selectedCopies: runtime.selectedCopiesByPart?.[index] ?? runtime.selectedCopies,
             feedReleaseId: runtime.feedReleaseIdsByPart?.[index] }
         );
@@ -686,34 +711,30 @@ export async function runSnatchGroup(
   return { manifestationId, results };
 }
 
-// A format reservation may represent several ordered files. If a request
-// returns between two withdrawals, rejoin the exact edition as a unit.
-function rejoinParts(repo: BooksRepo, bookId: number, jobs: readonly number[]) {
-  const editions = new Set<number>();
-  for (const id of jobs) {
+// An incomplete handoff cannot fulfill a request by itself. Leave the
+// uncovered item for discovery, which can recover the original selection.
+function joinableParts(repo: BooksRepo, bookId: number, writer: number) {
+  const job = repo.getJob(writer);
+  const group = job && repo.bookChoice(job);
+  if (!group) return new Set<number>();
+  if (group.slots.some(slot => slot.role === "replaced")) return null;
+  const edition = repo.assets.getManifestation(Number(group.version?.slice("book:".length)));
+  if (!edition || edition.book_id !== bookId || group.version !== "book:"+edition.id)
+    throw new Error("Missing edition for ordered choice");
+  return rejoinChoice(group.slots, id => {
     const job = repo.getJob(id);
-    if (!job || job.type !== bookJobs.download || job.book_id !== bookId) continue;
-    const part = bookTransferIntent.parse(JSON.parse(job.payload_json ?? "{}"));
-    const authority = repo.jobAuthority(job);
-    const participant = authority === null ? repo.requiresRequest(job) : authority === "request" || authority === "both";
-    if (participant && part.manifestationId && part.sequenceInManifestation != null)
-      editions.add(part.manifestationId);
-  }
-  if (!editions.size) return;
-  for (const release of repo.bookReleases.forBook(bookId).filter(retainedRegistration)) {
-    const job = repo.listReleaseDownloadJobs(release.id)[0];
-    if (!job || job.status !== "cancelled") continue;
-    const part = bookTransferIntent.parse(JSON.parse(job.payload_json ?? "{}"));
-    if (!repo.requiresRequest(job) || !part.manifestationId || !editions.has(part.manifestationId)) continue;
-    const edition = repo.assets.getManifestation(part.manifestationId);
-    if (!edition || edition.book_id !== bookId || edition.kind !== release.media_type ||
-        job.book_id !== bookId || part.sequenceInManifestation == null || part.infoHash !== release.info_hash ||
+    if (!job || job.type !== bookJobs.download || !job.release_id || job.book_id !== bookId)
+      throw new Error("Missing part writer");
+    if (job.status === "succeeded") return "complete";
+    if (job.status === "queued" || job.status === "running") return "active";
+    if (job.status !== "cancelled" || !repo.requiresRequest(job)) return "unavailable";
+    const release = repo.bookReleases.get(job.release_id);
+    if (!release || !retainedRegistration(release) || release.media_type !== edition.kind ||
         !repo.bookTorrents.get(release.info_hash)?.releaseIds.includes(release.id))
       throw new Error("Cannot prove ownership of a withdrawn part");
-    repo.releaseHealth.assertEligible("", release.info_hash);
-    repo.retryJob(job.id);
-    repo.bookReleases.setStatus(release.id,"snatched");
-  }
+    repo.releaseHealth.assertEligible("",release.info_hash);
+    return "withdrawn";
+  });
 }
 
 export function triggerAutoAcquire(
@@ -725,8 +746,18 @@ export function triggerAutoAcquire(
   return repo.transaction(() => {
     const requested = media.length ? media : bookFormats;
     const pending = directedSearch(options) ? [] : repo.bookReservations(bookId,requested) ?? [];
-    const { needed,joined } = allocateItems(requested,pending.filter(job => !job.specific));
-    rejoinParts(repo,bookId,joined);
+    const resume = new Map<number,Set<number>>();
+    const { needed,joined } = allocateItems(requested,pending.filter(row => {
+      if (row.specific) return false;
+      const siblings = joinableParts(repo,bookId,row.job);
+      if (!siblings) return false;
+      resume.set(row.job,siblings);
+      return true;
+    }));
+    for (const writer of joined) for (const id of resume.get(writer)!) {
+      const job = repo.retryJob(id);
+      repo.bookReleases.setStatus(job.release_id!,"snatched");
+    }
     if (!needed.length) return joined[0]!;
     return repo.createJob({
       type: bookJobs.acquire,

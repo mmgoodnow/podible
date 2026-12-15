@@ -26,3 +26,12 @@ export function liveExecution(db: Database) {
   return `CASE WHEN NOT ${validExecutionLink(!!archive)} THEN NULL
     WHEN o.status IN ('ready','running','waiting') THEN 1 ELSE 0 END`;
 }
+
+// Superseding a writer requires positive evidence of cancellation, not
+// just the absence of a running operation. Include archived executions.
+export function cancelledExecution(db: Database) {
+  const archived = !!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='terminal_history'").get();
+  const status = archived ? `COALESCE(o.status,(SELECT h.status FROM terminal_history h
+    WHERE h.job_id=j.id AND h.run_id=e.run_id AND h.generation=j.execution_generation AND h.type=j.type))` : "o.status";
+  return `(${validExecutionLink(archived)} AND ${status} IS 'cancelled')`;
+}

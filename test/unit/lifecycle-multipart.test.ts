@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { AttemptStore } from "@podible/lifecycle/store";
+import { AttemptStore, VersionStore } from "@podible/lifecycle/store";
 import { openDatabase } from "../../src/db";
 import type { ItemServices, Selection } from "../../src/media/item-family";
 import { BooksRepo } from "../../src/repo";
@@ -102,12 +102,63 @@ test("lost pairing evidence after staging blocks multipart recovery and activati
   expect(() => repo.itemJobs.store.activate(versionId,["track"])).toThrow("Unrelated staged source");
 });
 
-function resume(repo:BooksRepo, seal:string, services:Partial<ItemServices>) {
-  const receipt = {v:3,versionId,baseline:incumbents(repo.itemJobs.scope(command)),seal};
+function resume(repo:BooksRepo, seal:string | null, services:Partial<ItemServices>) {
+  const baseline = incumbents(repo.itemJobs.scope(command,"reconcile"));
+  const receipt = seal === null ? {v:2,versionId,baseline} : {v:3,versionId,baseline,seal};
   const claim = {stage:"verify",state_json:JSON.stringify(receipt)} as JobClaim;
   const wait = publicationWait({checkpoint() {},wake:() => true},claim,() => {throw new Error("Unexpected wait");});
   return reconcilePublication(repo,command,services as ItemServices,claim,() => {},wait);
 }
+
+test.each(["publish", "verify"])("in-place file mutation during %s cannot change the verified bindings", async phase => {
+  using db = fixture();
+  const repo = new BooksRepo(db);
+  repo.itemJobs.store.stage(stage);
+  const {seal} = snapshot(repo);
+  let accepted = false;
+  const run = async () => {
+    const commit = await resume(repo,seal,{
+      async submitted() { return accepted ? ["track"] : []; },
+      async publish(_,coverage) {
+        if (phase === "publish") coverage[0]!.files.reverse();
+        accepted = true;
+      },
+      async verify(_,coverage) {
+        if (phase === "verify") coverage[0]!.files[0]!.path = "/other";
+        return ["track"];
+      },
+    });
+    commit();
+  };
+  await expect(run()).rejects.toThrow();
+  expect(repo.itemJobs.store.item("track")).toMatchObject({active:null,staged:versionId});
+  expect(snapshot(repo).coverage).toEqual(items);
+});
+
+test("an unsealed v2 receipt cannot reuse a submission after a same-version reorder, but withdrawal can clean up", async () => {
+  using db = fixture(0);
+  const repo = new BooksRepo(db);
+  repo.itemJobs.store.stage({...stage,sources:undefined});
+  const published = snapshot(repo).coverage;
+  const reordered = [...published[0]!.files].reverse().map(({id},sequence) => ({id,sequence}));
+  db.transaction(() => new VersionStore(db).replaceFiles(versionId,"track",reordered,acquisitionId))();
+  expect(snapshot(repo).coverage).not.toEqual(published);
+  let accepted = ["track"];
+  let checks = 0;
+  const services: Partial<ItemServices> = {
+    async submitted() { return accepted; },
+    async verify() { checks++; return accepted; },
+    async retract(_,ids) { accepted = accepted.filter(id => !ids.includes(id)); },
+  };
+  await expect(resume(repo,null,services)).rejects.toThrow("Publication changed");
+  expect(checks).toBe(0);
+  expect(repo.itemJobs.store.item("track")).toMatchObject({active:null,staged:versionId});
+  repo.itemJobs.store.withdraw("request",1);
+  const cancel = await resume(repo,null,services);
+  cancel();
+  expect(accepted).toEqual([]);
+  expect(repo.itemJobs.store.item("track")).toMatchObject({active:null,staged:null});
+});
 
 test("restart verifies ordered files against both pinned origins without resubmitting", async () => {
   using db = fixture();

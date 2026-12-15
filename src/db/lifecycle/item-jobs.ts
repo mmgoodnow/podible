@@ -8,7 +8,8 @@ import { usesLifecycle } from "./installation";
 import { linkJob, reservedJobs } from "./job-links";
 import type { FileRecord, ItemCommand, ItemScope, Selection, Work } from "../../media/item-family";
 
-type Jobs = Pick<JobStore,"transaction" | "createJob" | "cancelAcquisition" | "resumeReservation">;
+type Jobs = Pick<JobStore,"transaction" | "createJob" | "cancelAcquisition" | "resumeReservation" | "acquisitionParts">;
+type OrderedChoice = {id:string; writer:number};
 type Action = ItemCommand["action"];
 export const jobKey = (id: string) => "item-job:" + id;
 
@@ -147,7 +148,18 @@ export class ItemJobs {
       throw new Error("Mismatched selection checkpoint");
   }
 
-  assertPartPrefix(id: string, parts: readonly Selection[], through: number) {
+  attachPart(acquisitionId: string, parts: readonly Selection[], position: number, ordered?: OrderedChoice) {
+    const {release,transfer} = parts[position]!;
+    if (ordered && position === 0) this.jobs.acquisitionParts!.start({
+      id:ordered.id, owner:ordered.writer, offers:parts.map(part => part.release.id),
+    });
+    this.store.attach({acquisitionId,release,transfer});
+    if (ordered) this.jobs.acquisitionParts!.bind({
+      ...ordered, position, offer:release.id, release:release.id, transfer:transfer.id,
+    });
+  }
+
+  assertPartPrefix(id: string, parts: readonly Selection[], through: number, ordered?: OrderedChoice) {
     if (!Number.isSafeInteger(through) || through < 0 || through >= parts.length)
       throw new Error("Mismatched selection checkpoint");
     for (let index = 0; index <= through; index++) this.assertSelection(id,parts[index]!);
@@ -155,6 +167,8 @@ export class ItemJobs {
     if (later.length && this.db.query(`SELECT 1 FROM lifecycle_acquisition_transfers
       WHERE acquisition_id=? AND transfer_id IN (SELECT value FROM json_each(?)) LIMIT 1`).get(id,JSON.stringify(later)))
       throw new Error("Mismatched selection checkpoint");
+    if (ordered) this.jobs.acquisitionParts!.assertPrefix(ordered.id,ordered.writer,
+      parts.map(({release,transfer}) => ({release:release.id,transfer:transfer.id})),through);
   }
 
   scope({ id, workId, action }: ItemCommand, phase: "acquire" | "reconcile" | "settle-add" = "acquire"): ItemScope {

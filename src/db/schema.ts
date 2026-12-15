@@ -197,6 +197,23 @@ export interface DB {
     "reservation_manifest": string | null;
   };
 
+  "lifecycle_choice_parts": {
+    "choice_id": string;
+    "position": number;
+    "offer": string;
+    "writer_job_id": number | null;
+    "release_id": string | null;
+    "transfer_id": string | null;
+    "role": string | null;
+  };
+
+  "lifecycle_choices": {
+    "id": string;
+    "owner_job_id": number | null;
+    "version_id": string | null;
+    "parts": number;
+  };
+
   "lifecycle_events": {
     "sequence": Generated<number>;
     "item_id": string;
