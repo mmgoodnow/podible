@@ -9,7 +9,7 @@ import { JOB_TYPES, isMachineJob, jobPolicy, type JobName, type MachineJob } fro
 import type { Claim } from "../db/operations";
 import type { WorkerContext } from "./context";
 import { jobOperationInput } from "../db/operation-jobs";
-import { claimJob, resources } from "./operation-admission";
+import { createAdmission, resources } from "./operation-admission";
 import { runJobOperation } from "./job-operation";
 import { mediaOperations } from "./media-adapters";
 import { handlers as workload } from "./dispatcher";
@@ -47,6 +47,7 @@ type Handler = (claim: Claim) => Promise<void>;
 export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
   if (ctx.execution) throw new Error("Cannot combine application and journal execution");
   const locks = ctx.activeLocks ??= new Set();
+  const nextJob = createAdmission(ctx.repo, locks, options.leaseMs);
   function run(kind: JobName): Handler {
     return claim => runJobOperation(ctx.repo, claim, kind + "-failed", async (repo, job, active) => {
       if (claim.stage !== jobPolicy[kind].stage || claim.kind !== kind)
@@ -107,56 +108,50 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
       }),
     chapter_analysis: claim => advanceChapters(ctx, claim, options.chapterDeps),
   };
-  const routes = JOB_TYPES.map(kind => ({
-    kind, handle: isMachineJob(kind) && !options.processJob ? machines[kind] : jobPolicy[kind].mode === "maintenance" ? maintain(kind) : run(kind),
-  }));
-  let position = 0;
+  const routes = new Map(JOB_TYPES.map(kind => [
+    kind, isMachineJob(kind) && !options.processJob ? machines[kind] : jobPolicy[kind].mode === "maintenance" ? maintain(kind) : run(kind),
+  ] as const));
   return async () => {
     if (ctx.shouldStop?.()) return false;
-    const due = ctx.repo.operations.dueJobs();
-    for (let i = 0; i < routes.length; i++) {
-      const { kind, handle } = routes[position]!;
-      position = (position + 1) % routes.length;
-      if (!due.has(kind)) continue;
-      const claim = claimJob(ctx.repo, kind, options.leaseMs, locks);
-      if (!claim) continue;
-      const { jobId } = jobOperationInput.parse(JSON.parse(claim.input_json));
-      const keys = resources(ctx.repo, ctx.repo.getJob(jobId)!);
-      // Even a cancelled lease cannot release local resources until its I/O exits.
-      keys.push("job:" + jobId);
-      for (const key of keys) locks.add(key);
-      try {
-        if (jobPolicy[kind].periodic && !claim.failures && !claim.state_json && !ctx.repo.jobExecutionGeneration(jobId)) {
-          const job = ctx.repo.getJob(jobId)!;
-          const prefix = periodicPrefix({ ...job, dedupe_key: ctx.repo.jobDedupeKey(jobId) });
-          const latest = prefix && ctx.repo.latestJobByDedupePrefix(job.type, prefix);
-          if (latest && latest.id > jobId && (latest.status === "queued" || latest.status === "succeeded")) {
-            ctx.repo.operations.advance(claim, () => ({ to: "done" }));
+    const admitted = nextJob();
+    if (!admitted) return false;
+    const { kind, claim } = admitted;
+    const handle = routes.get(kind)!;
+    const { jobId } = jobOperationInput.parse(JSON.parse(claim.input_json));
+    const keys = resources(ctx.repo, ctx.repo.getJob(jobId)!);
+    // Even a cancelled lease cannot release local resources until its I/O exits.
+    keys.push("job:" + jobId);
+    for (const key of keys) locks.add(key);
+    try {
+      if (jobPolicy[kind].periodic && !claim.failures && !claim.state_json && !ctx.repo.jobExecutionGeneration(jobId)) {
+        const job = ctx.repo.getJob(jobId)!;
+        const prefix = periodicPrefix({ ...job, dedupe_key: ctx.repo.jobDedupeKey(jobId) });
+        const latest = prefix && ctx.repo.latestJobByDedupePrefix(job.type, prefix);
+        if (latest && latest.id > jobId && (latest.status === "queued" || latest.status === "succeeded")) {
+          ctx.repo.operations.advance(claim, () => ({ to: "done" }));
+          return true;
+        }
+      }
+      // Only defer an unstarted search. Never strand a transfer, import,
+      // partial selection or an add awaiting acknowledgement.
+      const storageRoot = acquisitionRoot(kind);
+      if (storageRoot && options.observeDisk && claim.stage === jobPolicy[kind].stage && !claim.failures && claim.state_json === null) {
+        const settings = ctx.getSettings();
+        const root = storageRoot(settings);
+        if (root && settings.retention.minimumFreeBytes > 0) {
+          const disk = await options.observeDisk(root);
+          if (disk.state === "known" && underPressure(disk.availableBytes, settings.retention.minimumFreeBytes)) {
+            ctx.repo.operations.advance(claim, () => ({ to: "waiting", stage: claim.stage, deadline: Date.now() + 60_000 }));
             return true;
           }
         }
-        // Only defer an unstarted search. Never strand a transfer, import,
-        // partial selection or an add awaiting acknowledgement.
-        const storageRoot = acquisitionRoot(kind);
-        if (storageRoot && options.observeDisk && claim.stage === jobPolicy[kind].stage && !claim.failures && claim.state_json === null) {
-          const settings = ctx.getSettings();
-          const root = storageRoot(settings);
-          if (root && settings.retention.minimumFreeBytes > 0) {
-            const disk = await options.observeDisk(root);
-            if (disk.state === "known" && underPressure(disk.availableBytes, settings.retention.minimumFreeBytes)) {
-              ctx.repo.operations.advance(claim, () => ({ to: "waiting", stage: claim.stage, deadline: Date.now() + 60_000 }));
-              return true;
-            }
-          }
-        }
-        // A model response is billable even if the job loses its lease mid-call.
-        await withAgentUsageAccounting(ctx.repo, () => handle(claim));
-      } finally {
-        for (const key of keys) locks.delete(key);
-        ctx.onAcquisitionChange?.();
       }
-      return true;
+      // A model response is billable even if the job loses its lease mid-call.
+      await withAgentUsageAccounting(ctx.repo, () => handle(claim));
+    } finally {
+      for (const key of keys) locks.delete(key);
+      ctx.onAcquisitionChange?.();
     }
-    return false;
+    return true;
   };
 }

@@ -1,0 +1,30 @@
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import { runMigrations } from "../../src/db";
+import { metricsWork } from "../../src/db/operation-jobs";
+import { metricsId } from "../../src/db/operations";
+import { BooksRepo } from "../../src/repo";
+import { drainBlocker } from "../../src/runtime/drain-blocker";
+import { claimJob } from "../../src/worker/operation-admission";
+
+test("only an expired disposable observation stops blocking handoff and exclusive admission", () => {
+  using db = new Database(":memory:");
+  runMigrations(db);
+  const repo = new BooksRepo(db);
+  const ops = repo.operations;
+  ops.enqueue(metricsId, metricsWork.kind, "observe", { v: 1 });
+  expect(ops.claimIndependent(metricsWork, metricsId)).not.toBeNull();
+  expect(drainBlocker(db)).toBe("operations");
+  const job = repo.createJob({ type: "tv_reconcile" });
+  expect(claimJob(repo, job.type)).toBeNull();
+  db.query("UPDATE operations SET due_ms=0 WHERE id=?").run(metricsId);
+  expect(drainBlocker(db)).toBe("operations");
+  expect(claimJob(repo, job.type)).not.toBeNull();
+  db.exec("UPDATE operations SET due_ms=0 WHERE status='running'");
+  expect(drainBlocker(db)).toBe("operations");
+  repo.markJobCancelled(job.id);
+  expect(drainBlocker(db)).toBeNull();
+  expect(ops.get(metricsId)?.status).toBe("running");
+  db.query("UPDATE operations SET stage='unknown' WHERE id=?").run(metricsId);
+  expect(drainBlocker(db)).toBe("operations");
+});

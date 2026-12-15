@@ -1,10 +1,12 @@
 import { runCopyDispatch } from "../media/reuse-dispatch";
 import { observeTransfers } from "./metrics-operation";
+import { exclusivePending } from "./operation-admission";
 import type { WorkerContext } from "./context";
 
 // Drain independent work without occupying a media acquisition slot.
 export function startOperationWorker(ctx: Pick<WorkerContext, "repo" | "shouldStop" | "activeLocks" | "transferMetricsAdapters">,
     log: (message: string) => void, draining?: () => boolean) {
+  const locks = ctx.activeLocks ??= new Set();
   let observation: Promise<void> | undefined;
   let pruneAt = 0;
   function tick() {
@@ -17,9 +19,11 @@ export function startOperationWorker(ctx: Pick<WorkerContext, "repo" | "shouldSt
       log("[operations] Could not dispatch copy checks; uncommitted leases will expire");
     }
     if (draining?.()) return;
-    observation ??= observeTransfers(ctx).then(() => {}, () => {
-      log("[operations] Transfer observation failed; the next observation will retry");
-    }).finally(() => { observation = undefined; });
+    if (!exclusivePending(locks)) {
+      observation ??= observeTransfers(ctx).then(() => {}, () => {
+        log("[operations] Transfer observation failed; the next observation will retry");
+      }).finally(() => { observation = undefined; });
+    }
     const now = Date.now();
     if (now < pruneAt || ctx.shouldStop?.()) return;
     try {

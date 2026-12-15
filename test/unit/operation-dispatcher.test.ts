@@ -8,7 +8,10 @@ import { expect, test } from "bun:test";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { createOperationRuntime } from "../../src/worker/operation-runtime";
 import { claimJob } from "../../src/worker/operation-admission";
+import { startOperationWorker } from "../../src/worker/operations";
+import { metricsId } from "../../src/db/operations";
 
 function setup(db: Database) {
   runMigrations(db);
@@ -61,6 +64,95 @@ test("maintenance waits for jobs without named resources too", () => {
   expect(claimJob(repo, "tv_reconcile")).toBeNull();
   repo.markJobCancelled(job.id);
   expect(claimJob(repo, "tv_reconcile")).not.toBeNull();
+});
+
+test.each(["tv_reconcile", "full_library_refresh", "torrent_stewardship_collect", "torrent_reuse"] as const)(
+  "%s drains sustained arrivals without bypassing cancelled but running I/O", async type => {
+    using db = new Database(":memory:");
+    const { repo, ctx } = setup(db);
+    const worker = { ...ctx, activeLocks: new Set<string>(), transferMetricsAdapters: { connection: null } };
+    const first = repo.createJob({ type: "metadata_hydration" });
+    const started: number[] = [];
+    let release!: () => void;
+    const io = new Promise<void>(resolve => { release = resolve; });
+    const tick = operationDispatcher(worker, { async processJob(_, job) {
+      started.push(job.id);
+      if (job.id === first.id) await io;
+      return "done";
+    } });
+    const running = tick();
+    // A missing reuse receipt is also an exclusive fallback, not a static job flag.
+    const exclusive = repo.createJob({ type });
+    try {
+      for (let i = 0; i < 5; i++) {
+        repo.createJob({ type: "metadata_hydration" });
+        expect(await tick()).toBe(false);
+      }
+      repo.markJobCancelled(first.id);
+      expect(await tick()).toBe(false);
+      expect(started).toEqual([first.id]);
+    } finally {
+      release();
+      await expect(running).rejects.toThrow("lease");
+    }
+    expect(worker.activeLocks.size).toBe(0);
+    // The independent timer must not steal the gap before the next poll.
+    const stop = startOperationWorker(worker, () => {});
+    await stop();
+    expect(repo.operations.get(metricsId)).toBeNull();
+    expect(await tick()).toBe(true);
+    expect(started).toEqual([first.id, exclusive.id]);
+    expect(await tick()).toBe(true);
+    expect(started).toHaveLength(3);
+  });
+
+test("a cancelled exclusive turn releases the queue without waiting for unrelated work", async () => {
+  using db = new Database(":memory:");
+  const { repo, ctx } = setup(db);
+  const active = repo.createJob({ type: "metadata_hydration" });
+  expect(claimJob(repo, active.type)).not.toBeNull();
+  const turn = repo.createJob({ type: "movie_reconcile" });
+  repo.createJob({ type: "tv_reconcile", nextRunAt: new Date(Date.now() + 60_000).toISOString() });
+  const next = repo.createJob({ type: "metadata_hydration" });
+  const tick = operationDispatcher(ctx, { async processJob() { return "done"; } });
+  expect(await tick()).toBe(false);
+  repo.markJobCancelled(turn.id);
+  expect(await tick()).toBe(true);
+  expect(repo.getJobStatus(next.id)).toBe("succeeded");
+  expect(repo.getJobStatus(active.id)).toBe("running");
+});
+
+test("the saturated runtime drains every slot before maintenance, then resumes the backlog", async () => {
+  using db = new Database(":memory:");
+  const { repo, ctx } = setup(db);
+  const release: Array<() => void> = [];
+  const runtime = createOperationRuntime(ctx, undefined, undefined, {
+    async processJob(_, job) {
+      if (job.type === "metadata_hydration") await new Promise<void>(resolve => release.push(resolve));
+      return "done";
+    },
+  });
+  try {
+    for (let i = 0; i < 16; i++) {
+      repo.createJob({ type: "metadata_hydration" });
+      await runtime.reconcile();
+    }
+    expect(release).toHaveLength(8);
+    const maintenance = repo.createJob({ type: "retention_cleanup" });
+    for (let remaining = 7; remaining >= 0; remaining--) {
+      release.shift()!();
+      await Bun.sleep(0);
+      await runtime.reconcile();
+      await Bun.sleep(0);
+      expect(runtime.diagnostics().reservations).toBe(remaining);
+      expect(repo.getJobStatus(maintenance.id)).toBe(remaining ? "queued" : "succeeded");
+    }
+    await runtime.reconcile();
+    expect(release).toHaveLength(1);
+  } finally {
+    for (const finish of release) finish();
+    await runtime.stop();
+  }
 });
 
 test("dispatch honors exclusive view repairs, rejects unsupported jobs and stops on shutdown", async () => {
