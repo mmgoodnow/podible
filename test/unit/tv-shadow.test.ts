@@ -59,19 +59,21 @@ async function setup(names = ["episode.mkv"]) {
     },
   };
   const ctx = { repo, getSettings: () => settings, tvShadowServices: services, onLog() {} } satisfies WorkerContext & { tvShadowServices: TVShadowServices };
-  const runtime = await testWorker(ctx);
-  cleanups.push(async () => { await runtime.stop(); db.close(); await fs.rm(root, { recursive: true, force: true }); });
+  cleanups.push(async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); });
   const latest = () => repo.tvShadow.list()[0]!;
   const evaluate = async () => { const row = latest(); await evaluateTvShadow(ctx, repo.getJob(row.jobId!)!); return repo.tvShadow.get(row.id)!; };
-  return { root, db, repo, settings, observation, services, inspections, probes, ctx, latest, evaluate, runtime };
+  return { root, db, repo, settings, observation, services, inspections, probes, ctx, latest, evaluate };
 }
 
 describe("TV immutable audit capture", () => {
-  test("the real Reflow dispatcher evaluates an atomic captured case without native acquisition", async () => {
+  test("the operation dispatcher evaluates an atomic captured case without native acquisition", async () => {
     const f = await setup();
+    // Direct replay tests drive their own jobs; a second consumer races their checkpoints.
+    const runtime = await testWorker(f.ctx);
+    cleanups.push(() => runtime.stop());
     const sync = f.repo.createJob({ type: "tv_shadow_sync", idempotencyKey: "tv-shadow-runtime-test" });
     for (let i = 0; i < 200; i++) {
-      await f.runtime.reconcile();
+      await runtime.reconcile();
       if (f.repo.getJob(sync.id)?.status === "succeeded" && f.latest()?.result) break;
       await Bun.sleep(10);
     }
