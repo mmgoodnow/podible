@@ -764,8 +764,6 @@ BEGIN SELECT RAISE(ABORT,'Retention eviction plan is immutable'); END;
 CREATE TRIGGER tv_shadow_input_immutable BEFORE UPDATE OF input_hash,input_json,created_at ON tv_shadow_cases
 BEGIN SELECT RAISE(ABORT, 'TV shadow evidence is immutable'); END;
 
-CREATE VIEW asset_files AS
-      SELECT k."id",k."asset_id",f.path,k."source_path",f.size_bytes AS size,k."start",k."end",k."duration_ms",k."title",k."updated_at",k."identity_path" FROM asset_file_keys k JOIN lifecycle_files f ON f.id=k.inventory_id;
 
 CREATE VIEW lifecycle_seed_consumers AS
     SELECT DISTINCT k.id AS file_id, x.transfer_id

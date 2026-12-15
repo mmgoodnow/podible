@@ -1,5 +1,5 @@
 import { $ } from "bun";
-import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, mkdtempDisposable, rm } from "node:fs/promises";
 import { strict as assert } from "node:assert";
 import { openDatabase } from "../src/db";
 import { BooksRepo } from "../src/repo";
@@ -79,11 +79,11 @@ try {
   await rm(prior,{recursive:true,force:true});
 }
 
-// Exercise the last worker with version views. Both families deliberately
-// have the same numeric IDs and a live publication at the upgrade boundary.
-const video = await mkdtemp(path.join(os.tmpdir(), "podible-versions-"));
-try {
-  const commit = "4647daf99baefb9a0bb267c5450d498977df5ae9";
+// Last workers with video and book file views, respectively. All three
+// families deliberately share numeric IDs at the upgrade boundary.
+async function checkMixedLibrary(baseline: 20 | 21, commit: string) {
+  await using scratch = await mkdtempDisposable(path.join(os.tmpdir(), "podible-versions-"));
+  const video = scratch.path;
   await $`git archive ${commit} src packages test/fixtures package.json bun.lock tsconfig.json | tar -x -C ${video}`;
   await $`bun install --frozen-lockfile --ignore-scripts`.cwd(video);
   const backup = path.join(video,"original.sqlite");
@@ -98,6 +98,13 @@ try {
     if (process.env.CREATE === "yes") {
       repo.ensureSettings();
       const user = repo.identity.upsertUser({ provider:"local",providerUserId:"fixture",username:"fixture",isAdmin:true });
+      const book = repo.catalog.createBook({title:"Fixture",author:"Example"});
+      const release = repo.bookReleases.create({bookId:book.id,provider:"test",title:"Fixture",mediaType:"audio",
+        infoHash:"abc123",url:"https://example.invalid/test",status:"imported"});
+      const edition = repo.assets.addManifestation({bookId:book.id,kind:"audio"});
+      repo.assets.addAsset({bookId:book.id,manifestationId:edition.id,kind:"single",mime:"audio/mpeg",
+        sourceReleaseId:release.id,totalSize:12,files:[{path:"original.mp3",size:12,start:0,end:11,durationMs:42}]});
+      repo.assets.relocateAssetFile(1,"original.mp3","book.mp3");
       const policy = repo.getSettings().movies.qualityPolicy;
       const movie = repo.movies.request(user.id,fixtureMovie,policy);
       const episodes = [1,2].map(n => ({ key:"tvdb:" + n,title:"Part " + n,airDate:"2020-01-01",runtimeMinutes:20,
@@ -112,9 +119,11 @@ try {
       repo.tv.stagePublication(tv.targetId,repo.tv.recordVersion(pack.id,{identityVerified:true},
         [{ ...file("pack"),episodeIds:tv.episodeIds }]));
     }
-    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[20]]);
+    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[${baseline}]]);
+    assert.deepEqual(db.query("SELECT path,identity_path,size FROM asset_files").values(),[["book.mp3","original.mp3",12]]);
+    assert.equal(repo.bookReleases.get(1).status,"imported");
     for (const family of ["movie","tv"]) {
-      assert.deepEqual(db.query("SELECT id,acquisition_id FROM " + family + "_versions").values(),[[1,1]]);
+      if (${baseline} === 20) assert.deepEqual(db.query("SELECT id,acquisition_id FROM " + family + "_versions").values(),[[1,1]]);
       const store = family === "movie" ? repo.movies : repo.tv;
       assert.equal(store.publicationAcquisitionId(1),1);
       assert.equal(repo.getJob(store.acquisition(1).job_id).type,family + "_acquire");
@@ -127,7 +136,12 @@ try {
   {
     using db = openDatabase(candidate);
     const repo = new BooksRepo(db);
-    assert.deepEqual(db.query("SELECT name FROM sqlite_schema WHERE name IN ('movie_versions','tv_versions')").all(),[]);
+    assert.deepEqual(db.query("SELECT name FROM sqlite_schema WHERE name IN ('movie_versions','tv_versions','asset_files')").all(),[]);
+    assert.equal(repo.bookReleases.get(1)?.status,"imported");
+    const file = repo.assets.getAssetFiles(1)[0]!;
+    assert.deepEqual([file.path,file.identity_path,file.size],["book.mp3","original.mp3",12]);
+    repo.assets.relocateAssetFile(file.id,"book.mp3","new.mp3");
+    assert.equal(repo.assets.getAssetFiles(1)[0]?.identity_path,"original.mp3");
     assert.equal(repo.movies.version(1)?.files[0]?.id,"film");
     assert.deepEqual(repo.tv.version(1)?.files[0]?.episodeIds,[1,2]);
     for (const [family,store] of [["movie",repo.movies],["tv",repo.tv]] as const) {
@@ -144,7 +158,8 @@ try {
   const restored = path.join(video,"restored.sqlite");
   await copyFile(backup,restored);
   await $`CREATE=no FIXTURE=${restored} bun -e ${oldWorker}`.cwd(video);
-  console.log("Revision 20 staged publication upgrade and previous-worker restore passed");
-} finally {
-  await rm(video,{recursive:true,force:true});
+  console.log("Revision " + baseline + " mixed library upgrade and previous-worker restore passed");
 }
+
+await checkMixedLibrary(20,"4647daf99baefb9a0bb267c5450d498977df5ae9");
+await checkMixedLibrary(21,"e776cb1a3e8db982681d6f9f5eb677f46017024a");

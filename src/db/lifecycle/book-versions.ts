@@ -4,21 +4,17 @@ import type { Insertable } from "kysely";
 import type { ManifestationRow } from "../../app-types";
 import { chooseBookPublications } from "./book-editions";
 import type { DB } from "../schema";
-import { dbSql, typedGet } from "../typed";
+import { dbSql, preCutoverSql, typedGet } from "../typed";
 import { bindBookSources } from "./file-proofs";
 import { usesLifecycle } from "./installation";
 
-type Facts = Omit<DB["manifestations"], "created_at">;
+type Facts = DB["manifestation_keys"];
 type Item = Pick<ManifestationRow, "book_id" | "kind">;
-const sql = dbSql.withTables<{ manifestation_keys: Facts }>();
 const itemId = (item: Item) => item.kind + ":" + item.book_id;
 
 export function editionRows(db: Database) {
-  if (!usesLifecycle(db)) return dbSql.selectFrom("manifestations").selectAll().as("m");
-  return dbSql.withTables<{
-    manifestation_keys: Facts & { version_id: string };
-    lifecycle_versions: { id: string; created_at: string };
-  }>().selectFrom("manifestation_keys as k")
+  if (!usesLifecycle(db)) return preCutoverSql(db).selectFrom("manifestations").selectAll().as("m");
+  return dbSql.selectFrom("manifestation_keys as k")
     .innerJoin("lifecycle_versions as v", "k.version_id", "v.id")
     .select(["k.id", "k.book_id", "k.kind", "k.label", "k.edition_note", "k.selection_note",
       "k.language", "k.duration_ms", "k.total_size", "k.preferred_score", "v.created_at",
@@ -55,7 +51,7 @@ export class BookVersions {
   }
 
   create(facts: Insertable<Facts> & Item, createdAt: string) {
-    const row = typedGet(this.db, sql.insertInto("manifestation_keys").values(facts).returning("id"));
+    const row = typedGet(this.db, dbSql.insertInto("manifestation_keys").values(facts).returning("id"));
     if (!row) throw new Error("Manifestation insert returned no row");
     this.store.record({ id: "book:" + row.id, acquisitionId: null, createdAt,
       items: [{ itemId: itemId(facts), files: [] }] });

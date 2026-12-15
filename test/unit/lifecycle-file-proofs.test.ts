@@ -313,7 +313,7 @@ test("asset and torrent refresh require exact book evidence and remove only stal
       sequenceInManifestation:2,files:[{path:"part2.mp3",size:10,start:0,end:9,durationMs:100}],
     })).toThrow("retiring or retired");
     expect(links(db)).toEqual([source]);
-    expect(db.query("SELECT id FROM asset_files").values()).toEqual([[9]]);
+    expect(db.query("SELECT id FROM asset_file_keys").values()).toEqual([[9]]);
     db.exec("UPDATE assets SET source_release_id=NULL WHERE id=8");
     versions.refresh(edition);
     expect(links(db)).toEqual([]);

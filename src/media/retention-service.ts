@@ -101,7 +101,9 @@ const objectRowSchema = z.object({ id: z.string(), relative_path: z.string(), si
 type ObjectRow = z.infer<typeof objectRowSchema>;
 type Inventory = ReturnType<BooksRepo["retentionInventory"]>;
 const rows = (tables: Inventory["tables"], name: string) => tables.get(name)?.rows ?? [];
-const fingerprint = (snapshot: Inventory) => JSON.stringify([snapshot.claims, snapshot.ownedVersionIds, snapshot.associations, ...snapshot.tables]);
+const fingerprint = (snapshot: Inventory) => JSON.stringify([
+  snapshot.claims, snapshot.ownedVersionIds, snapshot.associations, snapshot.bookReferences, ...snapshot.tables,
+]);
 
 function movieSettings(repo: BooksRepo) {
   // getSettings() creates a defaults row; audit reads must never initialize configuration.
@@ -263,7 +265,8 @@ export class RetentionService {
         }
         if (rows(tables!, "movie_targets").some((row) => row.id !== targetId && typeof row.active_version_id === "number" && versionIds.has(row.active_version_id))) shared = true;
         if (rows(tables!, "movie_publications").some((row) => typeof row.version_id === "number" && versionIds.has(row.version_id))) shared = true;
-        if (rows(tables!, "asset_files").some((row) => row.path === actual.canonicalPath || row.identity_path === actual.canonicalPath)) shared = true;
+        if (snapshot!.bookReferences.some((row) => row.path === actual.canonicalPath ||
+            row.identity_path === actual.canonicalPath || row.source_path === actual.canonicalPath)) shared = true;
         detail.references = shared ? "shared" : views === null ? "unknown" : "verified-unshared";
         if (shared) {
           detail.reasons.push("Database or published view references, or multiple inode links, prevent a verified-unshared removal set.");

@@ -4,6 +4,7 @@ import { assertPositiveInt } from "./positive-id";
 import { dbSql, typedGet, typedRun } from "./typed";
 import { operationJobs } from "./operation-jobs";
 import { linkJob } from "./lifecycle/job-links";
+import { bookReleaseRows } from "./lifecycle/book-attempts";
 import { assertDiscovery, bookReservations, linkDiscovery, retryReservation } from "./lifecycle/discovery";
 import { bookJobs, type BookFormat } from "../media/formats";
 import { usesLifecycle } from "./lifecycle/installation";
@@ -62,7 +63,7 @@ export class JobStore {
     if (!this.db.inTransaction) throw new Error("Book removal requires a transaction");
     const runs = dbSql.selectFrom("job_executions as e")
       .innerJoin("jobs as j", "j.id", "e.job_id")
-      .leftJoin("releases as r", "r.id", "j.release_id")
+      .leftJoin(bookReleaseRows(this.db), "r.id", "j.release_id")
       .select("e.run_id")
       .where(eb => eb.or([eb("j.book_id", "=", bookId), eb("r.book_id", "=", bookId)]));
     if (typedGet(this.db, dbSql.selectFrom("operations").select("id").where("id", "in", runs)

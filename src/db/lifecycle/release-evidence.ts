@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { fileDefectCandidates } from "./origins";
+import { usesLifecycle } from "./installation";
 
 const id = z.number().int().positive().safe();
 export const sourceSchema = z.object({
@@ -33,8 +34,9 @@ export function blockedFile(db: Database, fileId: string): boolean | null {
   const asset = fileId.startsWith("asset:") ? fileId.slice("asset:".length) : null;
   if (asset !== null) {
     // Historical book imports can have a release hash but no managed registration.
-    const release = db.query<{info_hash:string},[string]>(`SELECT r.info_hash FROM asset_files f
-      JOIN assets a ON a.id=f.asset_id JOIN releases r ON r.id=a.source_release_id WHERE f.id=?`).get(asset);
+    const shared = usesLifecycle(db);
+    const release = db.query<{info_hash:string},[string]>(`SELECT r.info_hash FROM ${shared ? "asset_file_keys" : "asset_files"} f
+      JOIN assets a ON a.id=f.asset_id JOIN ${shared ? "book_offers" : "releases"} r ON r.id=a.source_release_id WHERE f.id=?`).get(asset);
     if (release && blockedOffer(db,{key:"",infoHash:release.info_hash})) return true;
   }
   const origins = fileDefectCandidates(db,fileId);

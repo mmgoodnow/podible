@@ -4,8 +4,7 @@ import { usesLifecycle } from "./installation";
 import { linkJob } from "./job-links";
 import { executionJoin, liveExecution } from "../execution-link";
 import type { Database } from "bun:sqlite";
-import type { DB } from "../schema";
-import { dbSql, typedGet, typedRun } from "../typed";
+import { dbSql, preCutoverSql, typedGet, typedRun } from "../typed";
 import type { VideoAttempt } from "../../media/video-attempt";
 
 type Video = "movie" | "tv";
@@ -125,12 +124,6 @@ type Start = {
   reason: "initial" | "upgrade" | "recovery";
 } & ({ kind: "movie" } | { kind: "tv"; requestId?: number });
 
-type Lifetime = "reason" | "created_at" | "finished_at" | "job_id";
-const sql = dbSql.withTables<{
-  movie_attempt_keys: Omit<DB["movie_acquisitions"], Lifetime>;
-  tv_attempt_keys: Omit<DB["tv_acquisitions"], Lifetime>;
-}>();
-
 // The repo owns the guarded transaction, including sharing checks and enqueue.
 function storage(db: Database, kind: Video) {
   if (!db.inTransaction) throw new Error("Video attempts require a transaction");
@@ -147,22 +140,23 @@ export function startVideoAttempt(db: Database, input: Start, enqueue: (id: numb
     ? { target_id: targetId, request_id: input.requestId ?? null }
     : { target_id: targetId };
   const row = store
-    ? typedGet(db, sql.insertInto(table).values(key).returning("id"))
-    : typedGet(db, sql.insertInto(table).values({ ...key, reason, created_at: createdAt }).returning("id"));
+    ? typedGet(db, dbSql.insertInto(table).values(key).returning("id"))
+    : typedGet(db, preCutoverSql(db).insertInto(table).values({ ...key, reason, created_at: createdAt }).returning("id"));
   if (!row) throw new Error("Failed to record video attempt");
   const { id } = row;
   store?.start({ id: `${kind}:${id}`, reason, createdAt, itemIds: kind === "movie" ? [`movie:${targetId}`] : [],
     requiredRequest: input.kind === "tv" && input.requestId !== undefined ? "tv:" + input.requestId : undefined });
   const jobId = enqueue(id);
   if (store) linkJob(db,jobId,`${kind}:${id}`);
-  else typedRun(db, sql.updateTable(table).set({ job_id: jobId }).where("id", "=", id));
+  else typedRun(db, preCutoverSql(db).updateTable(table).set({ job_id: jobId }).where("id", "=", id));
   return id;
 }
 
 export function recordVideoDecision(db: Database, kind: Video, id: number, decisionJson: string, episodeIds?: number[]): void {
   const { table, store } = storage(db, kind);
-  const row = typedGet(db, sql.updateTable(table).set({ decision_json: decisionJson })
-    .where("id", "=", id).returning("target_id"));
+  const row = store
+    ? typedGet(db, dbSql.updateTable(table).set({ decision_json: decisionJson }).where("id", "=", id).returning("target_id"))
+    : typedGet(db, preCutoverSql(db).updateTable(table).set({ decision_json: decisionJson }).where("id", "=", id).returning("target_id"));
   if (kind === "movie") {
     if (store && row) recordDecisionReleases(db, kind, id, decisionJson);
     return;
@@ -180,5 +174,5 @@ export function finishVideoAttempt(db: Database, kind: Video, id: number, status
   const { table, store } = storage(db, kind);
   const at = new Date().toISOString();
   if (store) store.finish(`${kind}:${id}`, at, status);
-  else typedRun(db, sql.updateTable(table).set({ finished_at: at }).where("id", "=", id).where("finished_at", "is", null));
+  else typedRun(db, preCutoverSql(db).updateTable(table).set({ finished_at: at }).where("id", "=", id).where("finished_at", "is", null));
 }

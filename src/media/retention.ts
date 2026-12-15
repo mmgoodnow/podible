@@ -1,10 +1,14 @@
 import { MINIMUM_SEED_SECONDS as MIN_SEED_SECONDS } from "./torrent-stewardship-types";
 import { retentionBlockers, type RetentionClaims } from "@podible/engine/retention";
+import { z } from "zod";
 
 export type ResourceKey = { namespace: string; id: string };
-export type DesiredPresence = "present" | "evicted";
-export type ActualPresence = "present" | "missing" | "unknown";
-export type RetentionAction = "requested" | "evicted" | "observed" | "withdrawn";
+export const desiredPresence = z.enum(["present", "evicted"]);
+export const actualPresence = z.enum(["present", "missing", "unknown"]);
+export const retentionAction = z.enum(["requested", "evicted", "observed", "withdrawn"]);
+export type DesiredPresence = z.infer<typeof desiredPresence>;
+export type ActualPresence = z.infer<typeof actualPresence>;
+export type RetentionAction = z.infer<typeof retentionAction>;
 
 export type RetentionResource = {
   key: ResourceKey;

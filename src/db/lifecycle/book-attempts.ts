@@ -3,7 +3,8 @@ import { AttemptStore, ReleaseStore } from "@podible/lifecycle/store";
 import { usesLifecycle } from "./installation";
 import type { ReleaseStatus } from "../../app-types";
 import type { DB } from "../schema";
-import { dbSql, typedGet } from "../typed";
+import { sql, type Selectable } from "kysely";
+import { dbSql, preCutoverSql, typedGet } from "../typed";
 
 /** Called inside the offline conversion, after attempts and their items exist. */
 export function migrateBookAttempts(db: Database) {
@@ -39,7 +40,18 @@ export function migrateBookAttempts(db: Database) {
   `);
 }
 
-type BookOffer = Omit<DB["releases"], "snatched_at" | "status" | "error" | "updated_at">;
+type BookOffer = Selectable<DB["book_offers"]> & { provider: string; provider_guid: string | null };
+
+export function bookReleaseRows(db: Database) {
+  if (!usesLifecycle(db)) return preCutoverSql(db).selectFrom("releases").selectAll().as("r");
+  return dbSql.selectFrom("book_offers as o")
+    .innerJoin("lifecycle_acquisitions as a", join => join.on("a.id", "=", sql<string>`'book:' || o.id`))
+    .innerJoin("lifecycle_acquisition_releases as x", "x.acquisition_id", "a.id")
+    .innerJoin("lifecycle_releases as source", join => join.onRef("source.id", "=", "x.release_id")
+      .on(sql<boolean>`+source.id='book:' || o.id`))
+    .selectAll("o").select(["source.provider", "source.external_id as provider_guid", "a.created_at as snatched_at",
+      "a.phase as status", "a.error", "a.updated_at"]).as("r");
+}
 
 // Retry reopens the attempt, but the failed source must stay hidden until
 // its files have passed verification and publication commits.
@@ -50,14 +62,12 @@ export function importReopened(db: Database, releaseId: number, jobId: number) {
       AND a.status='open' AND a.phase='failed'`).get(jobId, releaseId);
 }
 
-const sql = dbSql.withTables<{ book_offers: Omit<BookOffer, "provider" | "provider_guid"> }>();
-
 class BookAttempts {
   private readonly store: AttemptStore;
   constructor(private readonly db: Database) { this.store = new AttemptStore(db); }
 
   create({ provider, provider_guid, ...offer }: Omit<BookOffer, "id">, phase: ReleaseStatus, createdAt: string, reason = "snatch") {
-    const row = typedGet(this.db, sql.insertInto("book_offers").values(offer).returning("id"));
+    const row = typedGet(this.db, dbSql.insertInto("book_offers").values(offer).returning("id"));
     if (!row) throw new Error("Failed to record book offer");
     const id = "book:" + row.id;
     this.store.start({ id, reason, createdAt, authority:"unknown",

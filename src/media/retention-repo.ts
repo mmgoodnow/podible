@@ -2,7 +2,7 @@ import { videoMembers } from "../db/lifecycle/video-members";
 import { latestRetentionRequest, requestReads } from "../db/lifecycle/request-reads";
 import { videoVersionHistory } from "../db/lifecycle/video-versions";
 import { movieVersionsForTarget, retentionRelations, sharedVersionFiles } from "../db/retention-relations";
-import { managedFile, bookUsesPath } from "./file-inventory";
+import { managedFile, bookReferences } from "./file-inventory";
 import type { Database } from "bun:sqlite";
 import { pendingPublications, selectMovie } from "../db/lifecycle/publications";
 import { retentionClaims } from "../db/lifecycle/retention-claims";
@@ -13,7 +13,10 @@ import path from "node:path";
 import { parseSettings } from "../settings";
 import { retentionEvictionPlanSchema, type RetentionEviction, type RetentionEvictionPlan } from "./retention-policy-types";
 import { dbSql, typedAll, typedGet } from "../db/typed";
+import type { DB } from "../db/schema";
+import type { Selectable } from "kysely";
 import {
+  actualPresence, desiredPresence, retentionAction,
   validateResourceKey,
   type ActualPresence,
   type DesiredPresence,
@@ -23,24 +26,7 @@ import {
   type RetentionResource,
 } from "./retention";
 
-// Local compile-only table types keep this module usable before migration registration/codegen.
-type ResourceRow = {
-  namespace: string;
-  resource_id: string;
-  desired_presence: DesiredPresence;
-  actual_presence: ActualPresence;
-  revision: number;
-  updated_at: string;
-};
-type EventRow = Omit<ResourceRow, "updated_at"> & {
-  action: RetentionAction;
-  reason: string;
-  created_at: string;
-};
-const retentionSql = dbSql.withTables<{
-  retention_resources: ResourceRow;
-  retention_events: EventRow;
-}>();
+type ResourceRow = Selectable<DB["retention_resources"]>;
 
 export interface TransactionalRepository {
   transaction<T>(fn: () => T): T;
@@ -61,8 +47,8 @@ export class RetentionRevisionConflictError extends Error {
 function resource(row: ResourceRow): RetentionResource {
   return {
     key: { namespace: row.namespace, id: row.resource_id },
-    desiredPresence: row.desired_presence,
-    actualPresence: row.actual_presence,
+    desiredPresence: desiredPresence.parse(row.desired_presence),
+    actualPresence: actualPresence.parse(row.actual_presence),
     revision: row.revision,
     updatedAt: row.updated_at,
   };
@@ -87,22 +73,22 @@ export class RetentionRepo implements TransactionalRepository {
 
   get(key: ResourceKey): RetentionResource | null {
     validateResourceKey(key);
-    const row = typedGet(this.db, retentionSql.selectFrom("retention_resources").selectAll()
+    const row = typedGet(this.db, dbSql.selectFrom("retention_resources").selectAll()
       .where("namespace", "=", key.namespace).where("resource_id", "=", key.id));
     return row ? resource(row) : null;
   }
 
   events(key: ResourceKey): RetentionEvent[] {
     validateResourceKey(key);
-    return typedAll(this.db, retentionSql.selectFrom("retention_events").selectAll()
+    return typedAll(this.db, dbSql.selectFrom("retention_events").selectAll()
       .where("namespace", "=", key.namespace).where("resource_id", "=", key.id)
       .orderBy("revision")).map((row) => ({
         key: { namespace: row.namespace, id: row.resource_id },
         revision: row.revision,
-        action: row.action,
+        action: retentionAction.parse(row.action),
         reason: row.reason,
-        desiredPresence: row.desired_presence,
-        actualPresence: row.actual_presence,
+        desiredPresence: desiredPresence.parse(row.desired_presence),
+        actualPresence: actualPresence.parse(row.actual_presence),
         createdAt: row.created_at,
       }));
   }
@@ -330,10 +316,9 @@ export class RetentionRepo implements TransactionalRepository {
         if (this.db.query(`SELECT 1 FROM "${name}" WHERE file_id=? LIMIT 1`).get(file.id))
           throw new Error("Movie object is referenced by another media domain");
       }
-      const canonical = path.join(settings.movies.managedRoot, "objects", file.relativePath);
-      if (bookUsesPath(this.db, canonical))
-        throw new Error("Movie object is referenced by book content");
     }
+    if (bookReferences(this.db, plan.files.map(file => path.join(settings.movies.managedRoot, "objects", file.relativePath))).size)
+      throw new Error("Movie object is referenced by book content");
     for (const version of ownedVersionIds) if (this.db.query("SELECT 1 FROM movie_targets WHERE id<>? AND active_version_id=? LIMIT 1").get(plan.targetId, version) ||
       this.db.query(`SELECT 1 FROM ${pendingPublications(this.db,"movie")} WHERE version_id=? LIMIT 1`).get(version)) throw new Error("Movie version remains selected outside the eviction set");
   }
@@ -367,13 +352,13 @@ export class RetentionRepo implements TransactionalRepository {
         updated_at: new Date().toISOString(),
       };
       const row = previous
-        ? typedGet(this.db, retentionSql.updateTable("retention_resources").set(next)
+        ? typedGet(this.db, dbSql.updateTable("retention_resources").set(next)
           .where("namespace", "=", key.namespace).where("resource_id", "=", key.id)
           .where("revision", "=", change.expectedRevision).returningAll())
-        : typedGet(this.db, retentionSql.insertInto("retention_resources").values(next)
+        : typedGet(this.db, dbSql.insertInto("retention_resources").values(next)
           .onConflict((oc) => oc.columns(["namespace", "resource_id"]).doNothing()).returningAll());
       if (!row) throw new RetentionRevisionConflictError(key, change.expectedRevision, this.get(key)?.revision ?? 0);
-      typedGet(this.db, retentionSql.insertInto("retention_events").values({
+      typedGet(this.db, dbSql.insertInto("retention_events").values({
         namespace: next.namespace,
         resource_id: next.resource_id,
         revision: next.revision,

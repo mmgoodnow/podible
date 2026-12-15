@@ -4,6 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import { slugify } from "../src/utils/strings";
+import { missingInventory, sharedAssetFiles } from "./transcript-storage";
 
 type Candidate = {
   book_id: number;
@@ -90,20 +91,28 @@ function remoteEval(source: string): string {
   });
 }
 
-function listCandidates(): Candidate[] {
-  return JSON.parse(
-    remoteEval(`
-      import { Database } from "bun:sqlite";
-      const db = new Database("/config/podible.sqlite", { readonly: true });
-      const editions = db.query("SELECT 1 FROM sqlite_schema WHERE name='manifestation_keys'").get() ? "manifestation_keys" : "manifestations";
-      const rows = db.query(\`
+// The remote container runs stdin, not the local checkout. Send self-contained SQL.
+export function corpusSource(databasePath: string, manifestationId: number | null): string {
+  return `
+    import { Database } from "bun:sqlite";
+    import { readFileSync } from "node:fs";
+    import { spawnSync } from "node:child_process";
+    const manifestationId = ${JSON.stringify(manifestationId)};
+    const db = new Database(${JSON.stringify(databasePath)}, { readonly: true });
+    const hasTable = db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?");
+    const editions = hasTable.get("manifestation_keys") ? "manifestation_keys" : "manifestations";
+    const shared = hasTable.get("asset_file_keys");
+    if (shared && db.query(${JSON.stringify(missingInventory)}).get())
+      throw new Error("Missing lifecycle inventory for asset files");
+    const files = shared ? ${JSON.stringify(sharedAssetFiles)} : "asset_files";
+    const candidates = db.query(\`
         SELECT
           b.id AS book_id,
           b.title,
           b.author,
           em.id AS ebook_manifestation_id,
           ea.id AS ebook_asset_id,
-          af.path AS ebook_path,
+          MIN(af.path) AS ebook_path,
           am.id AS audio_manifestation_id,
           (
             SELECT aa.id
@@ -135,84 +144,25 @@ function listCandidates(): Candidate[] {
         FROM books b
         JOIN \${editions} em ON em.book_id = b.id AND em.kind = 'ebook'
         JOIN assets ea ON ea.manifestation_id = em.id AND ea.mime = 'application/epub+zip'
-        JOIN asset_files af ON af.asset_id = ea.id
+        JOIN \${files} af ON af.asset_id = ea.id
         JOIN \${editions} am ON am.book_id = b.id AND am.kind = 'audio'
         LEFT JOIN manifestation_transcripts mt ON mt.manifestation_id = am.id
         LEFT JOIN chapter_analysis ca ON ca.manifestation_id = am.id
         WHERE mt.status = 'succeeded'
           AND mt.transcript_path IS NOT NULL
+          ${manifestationId === null ? "" : "AND am.id = ?"}
         GROUP BY am.id, ea.id
         ORDER BY b.title COLLATE NOCASE, am.id, ea.id
-      \`).all();
-      console.log(JSON.stringify(rows));
-    `)
-  ) as Candidate[];
-}
-
-function exportManifestation(manifestationId: number): ExportPayload {
-  return JSON.parse(
-    remoteEval(`
-      import { Database } from "bun:sqlite";
-      import { readFileSync } from "node:fs";
-      import { spawnSync } from "node:child_process";
-      const manifestationId = ${JSON.stringify(manifestationId)};
-      const db = new Database("/config/podible.sqlite", { readonly: true });
-      const editions = db.query("SELECT 1 FROM sqlite_schema WHERE name='manifestation_keys'").get() ? "manifestation_keys" : "manifestations";
-      const candidate = db.query(\`
-        SELECT
-          b.id AS book_id,
-          b.title,
-          b.author,
-          em.id AS ebook_manifestation_id,
-          ea.id AS ebook_asset_id,
-          af.path AS ebook_path,
-          am.id AS audio_manifestation_id,
-          (
-            SELECT aa.id
-            FROM assets aa
-            WHERE aa.manifestation_id = am.id
-            ORDER BY aa.sequence_in_manifestation ASC, aa.id ASC
-            LIMIT 1
-          ) AS audio_asset_id,
-          (
-            SELECT aa.kind
-            FROM assets aa
-            WHERE aa.manifestation_id = am.id
-            ORDER BY aa.sequence_in_manifestation ASC, aa.id ASC
-            LIMIT 1
-          ) AS audio_kind,
-          (
-            SELECT aa.mime
-            FROM assets aa
-            WHERE aa.manifestation_id = am.id
-            ORDER BY aa.sequence_in_manifestation ASC, aa.id ASC
-            LIMIT 1
-          ) AS audio_mime,
-          am.duration_ms AS audio_duration_ms,
-          mt.status AS transcript_status,
-          mt.transcript_path,
-          mt.error AS transcript_error,
-          ca.status AS chapter_status,
-          ca.chapters_json IS NOT NULL AS has_chapters
-        FROM \${editions} am
-        JOIN books b ON b.id = am.book_id
-        JOIN \${editions} em ON em.book_id = b.id AND em.kind = 'ebook'
-        JOIN assets ea ON ea.manifestation_id = em.id AND ea.mime = 'application/epub+zip'
-        JOIN asset_files af ON af.asset_id = ea.id
-        LEFT JOIN manifestation_transcripts mt ON mt.manifestation_id = am.id
-        LEFT JOIN chapter_analysis ca ON ca.manifestation_id = am.id
-        WHERE am.id = ?
-          AND am.kind = 'audio'
-          AND mt.status = 'succeeded'
-          AND mt.transcript_path IS NOT NULL
-        ORDER BY ea.id ASC
-        LIMIT 1
-      \`).get(manifestationId);
+    \`);
+    if (manifestationId === null) {
+      console.log(JSON.stringify(candidates.all()));
+    } else {
+      const candidate = candidates.get(manifestationId);
       if (!candidate) throw new Error("No runnable audio manifestation with EPUB and transcript: " + manifestationId);
       const assetFiles = db.query(\`
         SELECT af.*
         FROM assets a
-        JOIN asset_files af ON af.asset_id = a.id
+        JOIN \${files} af ON af.asset_id = a.id
         WHERE a.manifestation_id = ?
         ORDER BY a.sequence_in_manifestation ASC, a.id ASC, af.start ASC, af.id ASC
       \`).all(manifestationId);
@@ -234,13 +184,19 @@ function exportManifestation(manifestationId: number): ExportPayload {
         transcriptBase64: readFileSync(candidate.transcript_path).toString("base64"),
       };
       console.log(JSON.stringify(payload));
-    `)
-  ) as ExportPayload;
+    }
+  `;
+}
+
+function fetchCorpus(manifestationId: null): Candidate[];
+function fetchCorpus(manifestationId: number): ExportPayload;
+function fetchCorpus(manifestationId: number | null) {
+  return JSON.parse(remoteEval(corpusSource("/config/podible.sqlite", manifestationId)));
 }
 
 async function main(): Promise<void> {
   if (hasArg("--list")) {
-    const rows = listCandidates();
+    const rows = fetchCorpus(null);
     for (const row of rows) {
       console.log(
         `${row.audio_manifestation_id}\tbook=${row.book_id}\t${row.title} — ${row.author}\t${row.audio_kind}/${row.audio_mime}\tchapters=${row.has_chapters ? "yes" : "no"}`
@@ -254,7 +210,7 @@ async function main(): Promise<void> {
   const manifestationId = Number(rawManifestationId);
   if (!Number.isInteger(manifestationId) || manifestationId <= 0) usage();
 
-  const payload = exportManifestation(manifestationId);
+  const payload = fetchCorpus(manifestationId);
   const slug = argValue("--slug")?.trim() || slugify(payload.candidate.title);
   const caseDir = path.join(outputRoot, slug);
   await mkdir(caseDir, { recursive: true });
@@ -270,4 +226,4 @@ async function main(): Promise<void> {
   console.log(JSON.stringify({ ok: true, slug, manifestationId, caseDir }, null, 2));
 }
 
-await main();
+if (import.meta.main) await main();

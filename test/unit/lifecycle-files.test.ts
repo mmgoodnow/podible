@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
+import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
 import { BookAssets } from "../../src/library/book-assets";
 import { BookReleases } from "../../src/library/book-releases";
 import { claimManagedFile, managedFile } from "../../src/media/file-inventory";
@@ -21,7 +22,31 @@ function setup(db: Database) {
   return { assets, input };
 }
 
-test("conversion preserves file metadata, references and read-only projections of shared inventory", () => {
+test("revision 21 retains its file view on interruption and retries without changing the recording", () => {
+  using db = new Database(":memory:");
+  const { assets, input } = setup(db);
+  const asset = assets.addAsset(input);
+  const before = assets.getAssetFiles(asset.id);
+  convertApplication(db);
+  db.exec(`
+    UPDATE lifecycle_installation SET revision=21;
+    CREATE VIEW asset_files AS SELECT k.id,k.asset_id,f.path,k.source_path,f.size_bytes AS size,
+      k.start,k.end,k.duration_ms,k.title,k.updated_at,k.identity_path
+      FROM asset_file_keys k JOIN lifecycle_files f ON f.id=k.inventory_id;
+    CREATE TRIGGER interrupt BEFORE UPDATE ON lifecycle_installation
+      BEGIN SELECT RAISE(ABORT,'interrupted'); END;`);
+  expect(() => upgradeInstallation(db)).toThrow("interrupted");
+  expect(db.query("SELECT * FROM asset_files").all()).toEqual(before);
+  expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[21]]);
+  db.exec("DROP TRIGGER interrupt");
+  upgradeInstallation(db);
+  upgradeInstallation(db);
+  expect(db.query("SELECT name FROM sqlite_schema WHERE name='asset_files'").get()).toBeNull();
+  expect(assets.getAssetFiles(asset.id)).toEqual(before);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
+test("conversion preserves file metadata and references without the asset file view", () => {
   using db = new Database(":memory:");
   const { assets, input } = setup(db);
   const asset = assets.addAsset(input);
@@ -34,7 +59,7 @@ test("conversion preserves file metadata, references and read-only projections o
   convertApplication(db);
   expect(assets.getAssetFiles(asset.id)).toEqual(before);
   expect(db.query("SELECT * FROM managed_content_files").get()).toEqual(managed);
-  expect(() => db.exec("UPDATE asset_files SET path='wrong'")).toThrow();
+  expect(db.query("SELECT name FROM sqlite_schema WHERE name='asset_files'").get()).toBeNull();
   expect(() => db.exec("DELETE FROM managed_content_files")).toThrow();
   for (const [table, parent] of [["lifecycle_version_files","lifecycle_files"], ["media_content_losses","managed_content_file_keys"]]) {
     expect(db.query(`SELECT "table" FROM pragma_foreign_key_list(?) WHERE "from"='file_id'`).values(table))

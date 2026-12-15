@@ -7,7 +7,8 @@ import { blockedFile } from "./release-evidence";
 
 export function isBookEditionBlocked(db: Database, manifestationId: number) {
   const files = db.query<{ id: number }, [number]>(`
-    SELECT f.id FROM assets a JOIN asset_files f ON f.asset_id=a.id WHERE a.manifestation_id=?`);
+    SELECT f.id FROM assets a JOIN ${usesLifecycle(db) ? "asset_file_keys" : "asset_files"} f
+      ON f.asset_id=a.id WHERE a.manifestation_id=?`);
   return files.all(manifestationId).some(file => blockedFile(db,"asset:" + file.id));
 }
 
@@ -56,9 +57,11 @@ function availableEditions(shared: boolean) {
       GROUP BY part.manifestation_id
       HAVING MAX(part.sequence_in_manifestation)-MIN(part.sequence_in_manifestation)+1
         <> COUNT(DISTINCT part.sequence_in_manifestation))
-    AND NOT EXISTS (SELECT 1 FROM assets a JOIN asset_files f ON f.asset_id=a.id
-      WHERE a.manifestation_id=m.id AND a.kind='multi'
-      GROUP BY a.id HAVING SUM(f.size)<>a.total_size)
+    AND NOT EXISTS (SELECT 1 FROM assets a JOIN ${files} f ON f.asset_id=a.id
+      ${shared ? "LEFT JOIN lifecycle_files inventory ON inventory.id=f.inventory_id" : ""}
+      WHERE a.manifestation_id=m.id
+      GROUP BY a.id HAVING ${shared ? "COUNT(inventory.id)<>COUNT(*) OR" : ""}
+        (a.kind='multi' AND SUM(${shared ? "inventory.size_bytes" : "f.size"})<>a.total_size))
     ${shared ? `AND NOT EXISTS (SELECT 1 FROM assets a JOIN asset_file_keys f ON f.asset_id=a.id
       WHERE a.manifestation_id=m.id AND NOT EXISTS (SELECT 1 FROM lifecycle_version_files vf
         WHERE vf.version_id=m.version_id AND vf.item_id=m.kind || ':' || m.book_id

@@ -4,7 +4,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
+import { finalizeJobJournalMigration, openDatabase, runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
+import { preCutoverSql } from "../../src/db/typed";
 import { generateDatabaseTypes, renderDatabaseTypes, updateDatabaseTypes } from "../../scripts/generate-db-types";
 
 describe("migration-owned DB types", () => {
@@ -17,15 +19,26 @@ describe("migration-owned DB types", () => {
     expect((db.query("SELECT name FROM pragma_table_info('jobs')").all() as { name: string }[]).map((c) => c.name))
       .toContain("status");
     finalizeJobJournalMigration(db);
-    expect(renderDatabaseTypes(db)).toBe(generated);
+    expect(preCutoverSql(db)).toBeDefined();
+    convertApplication(db);
+    expect(() => preCutoverSql(db)).toThrow("Legacy SQL is unavailable");
+    using fresh = openDatabase(":memory:");
+    const current = renderDatabaseTypes(fresh);
+    expect(renderDatabaseTypes(db)).toBe(current);
+    expect(generated.startsWith(current)).toBe(true);
     expect(db.query("SELECT id FROM schema_migrations WHERE id = 34").get()).toEqual({ id: 34 });
     const tables = db.query<{ name: string }, []>(
       "SELECT name FROM sqlite_schema WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_' ORDER BY name"
     ).all();
-    const emittedTables = [...generated.matchAll(/^  (".*"): \{$/gm)].map((match) => JSON.parse(match[1]));
+    const emittedTables = [...current.matchAll(/^  (".*"): \{$/gm)].map((match) => JSON.parse(match[1]));
     expect(emittedTables).toEqual(tables.map((table) => table.name));
     expect(emittedTables).toContain("movie_request_origins");
     expect(emittedTables).toContain("job_commands");
+    expect(emittedTables).toContain("lifecycle_acquisitions");
+    expect(emittedTables).toContain("asset_file_keys");
+    for (const obsolete of ["movie_versions","tv_versions","movie_acquisitions","asset_files","releases"])
+      expect(emittedTables).not.toContain(obsolete);
+    expect(current).toContain('"inventory_id": GeneratedAlways<string | null>');
     const jobType = generated.split('  "jobs": {')[1].split("  };")[0];
     for (const dropped of ["status", "error", "attempt_count", "next_run_at", "updated_at"]) {
       expect(jobType).not.toContain(`"${dropped}"`);
@@ -33,9 +46,7 @@ describe("migration-owned DB types", () => {
   });
 
   test("detects added migration-shaped columns without a hardcoded version ceiling", () => {
-    using db = new Database(":memory:");
-    runMigrations(db);
-    finalizeJobJournalMigration(db);
+    using db = openDatabase(":memory:");
     const before = renderDatabaseTypes(db);
     db.exec("ALTER TABLE books ADD COLUMN future_default INTEGER NOT NULL DEFAULT 7");
     const after = renderDatabaseTypes(db);

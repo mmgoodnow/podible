@@ -2,7 +2,7 @@ import { videoMembers } from "../db/lifecycle/video-members";
 import { videoVersionKeys } from "../db/lifecycle/video-versions";
 import { retentionClaims } from "../db/lifecycle/retention-claims";
 import { latestRetentionRequest, requestReads } from "../db/lifecycle/request-reads";
-import { bookUsesPath } from "./file-inventory";
+import { bookReferences } from "./file-inventory";
 import { retentionRelations, sharedVersionFiles } from "../db/retention-relations";
 import { tvSeedBindings } from "../db/lifecycle/origins";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
@@ -66,10 +66,10 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
     const settings = all("SELECT value_json FROM settings WHERE id=1")[0];
     const root = settings ? JSON.parse(String(settings.value_json))?.tv?.managedRoot : null;
     if (typeof root !== "string" || !path.isAbsolute(root)) referencesKnown = false;
-    else for (const file of files) {
-      const canonical = path.resolve(root, "objects", String(file.relative_path));
-      if (bookUsesPath(db, canonical))
-        shared.add(String(file.id));
+    else {
+      const paths = files.map(file => path.resolve(root, "objects", String(file.relative_path)));
+      const references = bookReferences(db, paths);
+      for (const [i,file] of files.entries()) if (references.has(paths[i]!)) shared.add(String(file.id));
     }
     const grouped = new Map<number, TvRetentionInventory["downloads"][number]>();
     for (const download of downloads) {

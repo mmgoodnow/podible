@@ -76,7 +76,13 @@ export function measureWindow(first: string, last: string, start: string, end: s
     return { cohort, samples, meanCompleteToReadySeconds: samples ? seconds / samples : null };
   }
   function book(media: "audio" | "ebook") {
-    return typedGet(after, dbSql.selectFrom("releases").select([
+    // Both sides can be older than today's writable schema. Compare only
+    // the columns recorded by the installation that produced the snapshot.
+    const attempts = snapshotVideo(after,"movie").shared
+      ? sql<{media_type:string;status:string;snatched_at:string}>`(SELECT o.media_type,a.phase AS status,a.created_at AS snatched_at
+        FROM book_offers o JOIN lifecycle_acquisitions a ON a.id='book:' || o.id)`
+      : sql<{media_type:string;status:string;snatched_at:string}>`(SELECT media_type,status,snatched_at FROM releases)`;
+    return typedGet(after, dbSql.selectFrom(attempts.as("attempts")).select([
       sql<number>`count(*)`.as("snatched"), sql<number>`count(*) filter (where status='imported')`.as("imported"),
       sql<number>`count(*) filter (where status='failed')`.as("failed"),
     ]).where("media_type", "=", media).where("snatched_at", ">=", start).where("snatched_at", "<", end));

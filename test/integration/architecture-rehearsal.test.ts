@@ -54,7 +54,7 @@ function sharedSnapshots(baseline: number) {
   return { domain, execution, [Symbol.dispose]() { rmSync(dir, { recursive: true, force: true }); } };
 }
 
-test.each([20, revision])("shared rehearsal preserves ownership and restores revision %i", baseline => {
+test.each([20, 21, revision])("shared rehearsal preserves ownership and restores revision %i", baseline => {
   using f = sharedSnapshots(baseline);
   const app = readFileSync(f.domain), journal = readFileSync(f.execution);
   expect(rehearse(f.domain, f.execution)).toMatchObject({

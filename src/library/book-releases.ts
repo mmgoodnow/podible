@@ -1,13 +1,12 @@
 import { BookVersions } from "../db/lifecycle/book-versions";
 import { bookPublicationGuard } from "../db/lifecycle/book-editions";
 import type { Database } from "bun:sqlite";
-import type { Selectable } from "kysely";
+import type { InferResult } from "kysely";
 import { z } from "zod";
 import type { MediaType, ReleaseRow, ReleaseStatus } from "../app-types";
 import { nowIso } from "../db";
-import { importReopened, writeBookRelease } from "../db/lifecycle/book-attempts";
-import type { DB } from "../db/schema";
-import { dbSql, typedAll, typedGet } from "../db/typed";
+import { bookReleaseRows, importReopened, writeBookRelease } from "../db/lifecycle/book-attempts";
+import { dbSql, preCutoverSql, typedAll, typedGet } from "../db/typed";
 
 type CreateReleaseInput = {
   reason?: "initial" | "upgrade" | "recovery";
@@ -36,8 +35,13 @@ const id = (value: number) => {
 };
 const hash = (value: string) => value.trim().toLowerCase();
 
-function release(row: Selectable<DB["releases"]>): ReleaseRow {
-  return { ...row, media_type: format.parse(row.media_type), status: state.parse(row.status) };
+function releases(db: Database) {
+  return dbSql.selectFrom(bookReleaseRows(db)).selectAll();
+}
+
+function release(row: InferResult<ReturnType<typeof releases>>[number]): ReleaseRow {
+  if (row.updated_at === null) throw new Error("Missing book release timestamp");
+  return { ...row, updated_at: row.updated_at, media_type: format.parse(row.media_type), status: state.parse(row.status) };
 }
 
 export class BookReleases {
@@ -53,7 +57,7 @@ export class BookReleases {
       };
       const status = state.parse(input.status ?? "snatched");
       if (attempts) return this.requireRelease(attempts.create(offer, status, now, input.reason));
-      const row = typedGet(this.db, dbSql.insertInto("releases").values({
+      const row = typedGet(this.db, preCutoverSql(this.db).insertInto("releases").values({
         ...offer, snatched_at: now, status, updated_at: now,
       }).returningAll());
       if (!row) throw new Error("Failed to record book release");
@@ -62,7 +66,7 @@ export class BookReleases {
   }
 
   forHash(infoHash: string) {
-    return typedAll(this.db, dbSql.selectFrom("releases").selectAll()
+    return typedAll(this.db, releases(this.db)
       .where("info_hash", "=", hash(infoHash)).orderBy("id")).map(release);
   }
 
@@ -73,13 +77,13 @@ export class BookReleases {
   }
 
   byProviderGuid(provider: string, guid: string) {
-    const row = typedGet(this.db, dbSql.selectFrom("releases").selectAll()
+    const row = typedGet(this.db, releases(this.db)
       .where("provider", "=", provider).where("provider_guid", "=", guid).orderBy("id", "desc").limit(1));
     return row && release(row);
   }
 
   get(releaseId: number) {
-    const row = typedGet(this.db, dbSql.selectFrom("releases").selectAll().where("id", "=", id(releaseId)));
+    const row = typedGet(this.db, releases(this.db).where("id", "=", id(releaseId)));
     return row && release(row);
   }
 
@@ -94,7 +98,7 @@ export class BookReleases {
   }
 
   forBook(bookId: number) {
-    return typedAll(this.db, dbSql.selectFrom("releases").selectAll()
+    return typedAll(this.db, releases(this.db)
       .where("book_id", "=", id(bookId)).orderBy("id", "desc")).map(release);
   }
 
@@ -114,7 +118,7 @@ export class BookReleases {
         }
         return this.requireRelease(releaseId);
       }
-      const row = typedGet(this.db, dbSql.updateTable("releases")
+      const row = typedGet(this.db, preCutoverSql(this.db).updateTable("releases")
         .set({ status: phase, error: error ?? null, updated_at: now })
         .where("id", "=", id(releaseId)).returningAll());
       if (!row) throw new Error("Unknown book release");
@@ -126,7 +130,7 @@ export class BookReleases {
   private missingImports() {
     // Only repair a missing handoff. Even a terminal job owns its edition,
     // part and file selections; an explicit retry must resume that same job.
-    return dbSql.selectFrom("releases as r").leftJoin("assets as a", "a.source_release_id", "r.id")
+    return dbSql.selectFrom(bookReleaseRows(this.db)).leftJoin("assets as a", "a.source_release_id", "r.id")
       .leftJoin("jobs as j", join => join.onRef("j.release_id", "=", "r.id").on("j.type", "in", ["import", "download"]))
       .where("r.status", "=", "downloaded").where("r.provider", "!=", "manual")
       .where("a.id", "is", null).where("j.id", "is", null);

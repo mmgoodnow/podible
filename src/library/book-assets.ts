@@ -3,7 +3,7 @@ import { InventoryStore } from "@podible/lifecycle/store";
 import { BookVersions, editionRows } from "../db/lifecycle/book-versions";
 import { bookPublicationGuard, editionKeys, isBookEditionBlocked, readBookEditions } from "../db/lifecycle/book-editions";
 import { usesLifecycle } from "../db/lifecycle/installation";
-import { dbSql, typedGet, typedAll } from "../db/typed";
+import { dbSql, preCutoverSql, typedGet, typedAll } from "../db/typed";
 import { z } from "zod";
 import { claimAssetFiles, type AssetFileClaim } from "../media/file-inventory";
 import { blockedFile } from "../db/lifecycle/release-evidence";
@@ -142,7 +142,7 @@ export class BookAssets {
       };
       const row = versions
         ? this.getManifestation(versions.create(facts, now))
-        : typedGet(this.db, dbSql.insertInto("manifestations").values({ ...facts, created_at: now }).returningAll());
+        : typedGet(this.db, preCutoverSql(this.db).insertInto("manifestations").values({ ...facts, created_at: now }).returningAll());
       if (!row) throw new Error("Manifestation insert returned no row");
       return edition(row);
     });
@@ -296,17 +296,25 @@ export class BookAssets {
 
   getAssetFiles(assetId: number): AssetFileRow[] {
     assertPositiveInt(assetId);
-    return typedAll(this.db, dbSql.selectFrom("asset_files").selectAll().where("asset_id", "=", assetId)
+    if (usesLifecycle(this.db)) return typedAll(this.db, dbSql.selectFrom("asset_file_keys as k")
+      .innerJoin("lifecycle_files as f", "f.id", "k.inventory_id")
+      .select(["k.id","k.asset_id","f.path","k.source_path","f.size_bytes as size","k.start","k.end",
+        "k.duration_ms","k.title","k.updated_at","k.identity_path"])
+      .where("k.asset_id", "=", assetId).orderBy("k.start").orderBy("k.id"));
+    return typedAll(this.db, preCutoverSql(this.db).selectFrom("asset_files").selectAll().where("asset_id", "=", assetId)
       .orderBy("start").orderBy("id"));
   }
 
   relocateAssetFile(fileId: number, expectedPath: string, canonicalPath: string): void {
     assertPositiveInt(fileId);
+    const shared = usesLifecycle(this.db);
     const checkAlreadyMoved = () => {
-      const current = this.db.query("SELECT path FROM asset_files WHERE id = ?").get(fileId) as { path: string } | null;
+      const current = shared
+        ? typedGet(this.db, dbSql.selectFrom("lifecycle_files").select("path").where("id", "=", "asset:" + fileId))
+        : typedGet(this.db, preCutoverSql(this.db).selectFrom("asset_files").select("path").where("id", "=", fileId));
       if (current?.path !== canonicalPath) throw new Error("Book file changed during canonical adoption");
     };
-    if (usesLifecycle(this.db)) {
+    if (shared) {
       return immediateTransaction(this.db, this.beforeWrite, () => {
         if (!new InventoryStore(this.db).relocate("asset:" + fileId, expectedPath, canonicalPath))
           return checkAlreadyMoved();
@@ -322,9 +330,8 @@ export class BookAssets {
   }
 
   hasAssetFilePath(filePath: string): boolean {
-    const row = this.db.query("SELECT id FROM asset_files WHERE path = ? LIMIT 1").get(filePath) as {
-      id: number;
-    } | null;
-    return Boolean(row);
+    if (usesLifecycle(this.db)) return !!typedGet(this.db, dbSql.selectFrom("lifecycle_files as f")
+      .innerJoin("asset_file_keys as k", "k.inventory_id", "f.id").select("k.id").where("f.path", "=", filePath).limit(1));
+    return !!typedGet(this.db, preCutoverSql(this.db).selectFrom("asset_files").select("id").where("path", "=", filePath).limit(1));
   }
 }

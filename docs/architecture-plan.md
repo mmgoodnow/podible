@@ -76,6 +76,33 @@ the next scan sees the new files, not the current scan.
 This does not retire the operation receipts, legacy storage readers or
 family-specific publication orchestration.
 
+**Shared revision 22 (local):** Book file paths and byte counts come from
+the same inventory as video. The book catalog keeps part order, timing and
+source paths. No `asset_files` view is installed. The [conversion](../src/db/lifecycle/application.ts)
+compares every file row in both directions. [Retention](../src/db/lifecycle/files.ts)
+checks both sides of each file mapping and protects current, original
+and seed paths. An interrupted view removal [rolls back](../test/unit/lifecycle-files.test.ts).
+The [previous-worker rehearsal](../scripts/check-worker-upgrade.ts) now
+checks revisions 20 and 21 against a relocated recording and two pending
+video publications. The new worker reads and moves the recording again
+without changing its identity. Each old worker can reopen its own restored
+backup. This is not a live cutover.
+
+The [type generator](../scripts/generate-db-types.ts) now uses the actual
+fresh installation. Converted and fresh databases must produce the same
+storage types. Views are not writable tables. SQLite-generated IDs cannot
+be assigned. Five remaining pre-cutover tables have a separate SQL compiler
+which refuses shared installations. There are no handwritten Kysely table
+overrides. [Retention](../test/unit/retention-repo.test.ts) validates
+stored state before acting. Raw SQL still needs independent coverage.
+
+Independent review found one inventory scan per file in a pack, and a
+transcript migration that could not retry after an interrupted insert.
+Path checks now take a batch. Against 10,000 synthetic book files, checking
+20 absent paths together took 6 ms vs 121-129 ms individually on the
+development machine. [Transcript retries](../test/unit/transcript-scripts.test.ts)
+accept identical files only and never overwrite another artifact.
+
 **Shared revision 21 (local):** Movie and TV no longer have version tables
 or views on fresh and converted installations. [Catalog keys](../src/db/lifecycle/video-versions.ts)
 store media facts; the version's acquisition and creation time come from
@@ -546,7 +573,7 @@ and switch the presence read in one transaction. Unknown origin holds stay
 in place. This is not the offline migration for pre-cutover libraries.
 
 **Proved locally:** the [mixed catalog](../test/integration/lifecycle-versions.test.ts)
-reopens with seven former write tables replaced by read-only views and seventeen
+reopens with six former write tables replaced by read-only views and eighteen
 removed without views. Existing
 numeric IDs, policy and decision data remain in catalog tables. On converted
 copies [job ownership](../src/db/lifecycle/job-links.ts) is an indexed foreign
@@ -783,7 +810,7 @@ Run `bun run rehearse:lifecycle /path/to/closed-backup.sqlite` on a **closed
 backup of the current application schema**, never a live WAL database. Budget
 space for two private copies plus SQLite working space. One checks complete
 inventory parity. The other compares all 24 original relations against
-seven read-only views and seventeen direct queries, plus a separate comparison
+six read-only views and eighteen direct queries, plus a separate comparison
 of the original cross-seed file history with the shared seed records.
 After reopening both copies, the rehearsal compares catalog
 identity, request membership, job reservations, additional file coverage, transfer

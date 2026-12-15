@@ -84,6 +84,8 @@ export function convertApplication(db: Database) {
     markInstalled(db);
     const history = requestReads(db);
     const replacements = new Map<string,string>([
+      ["asset_files",`(SELECT k.id,k.asset_id,f.path,k.source_path,f.size_bytes AS size,k.start,k.end,
+        k.duration_ms,k.title,k.updated_at,k.identity_path FROM asset_file_keys k JOIN lifecycle_files f ON f.id=k.inventory_id)`],
       ["movie_version_files",`(SELECT DISTINCT version_id,file_id,sequence FROM ${videoMembers(db,"movie")})`],
       ["tv_version_files",`(SELECT DISTINCT version_id,entry_id,file_id,sequence FROM ${videoMembers(db,"tv")})`],
       ["tv_version_file_episodes",`(SELECT version_id,file_id,entry_id,episode_id FROM ${videoMembers(db,"tv")})`],

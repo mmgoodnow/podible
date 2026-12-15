@@ -17,6 +17,17 @@ function database() {
 const change = (expectedRevision: number, reason = "User intent") => ({ expectedRevision, reason });
 
 describe("retention lifecycle repository", () => {
+  test("unknown stored intent cannot authorize recovery or another transition", () => {
+    using db = database();
+    const repo = new RetentionRepo(db);
+    repo.request(key, change(0));
+    db.exec("PRAGMA ignore_check_constraints=ON; UPDATE retention_resources SET desired_presence='other'; PRAGMA ignore_check_constraints=OFF");
+    expect(() => repo.get(key)).toThrow();
+    expect(() => repo.evict(key, change(1))).toThrow();
+    expect(repo.events(key)).toHaveLength(1);
+    expect(db.query("SELECT revision FROM retention_resources").values()).toEqual([[1]]);
+  });
+
   test("eviction then missing never recovers until an explicit re-request", () => {
     using db = database();
     const repo = new RetentionRepo(db);

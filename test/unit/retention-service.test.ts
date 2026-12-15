@@ -5,6 +5,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { prepareVideoStorage } from "../../src/media/video-storage";
@@ -221,6 +222,42 @@ describe("retention service owned presence and intent", () => {
 });
 
 describe("retention service conservative storage evidence", () => {
+  test.each(["path", "identity_path", "source_path"])("book %s protects a movie before and after cutover", async (column) => {
+    await using f = await fixture();
+    f.db.exec(`
+      INSERT INTO books(id,title,author,added_at,updated_at) VALUES(1,'Book','Writer','now','now');
+      INSERT INTO manifestations(id,book_id,kind,total_size,created_at,updated_at) VALUES(1,1,'audio',8192,'now','now');
+      INSERT INTO assets(id,book_id,kind,mime,total_size,manifestation_id,created_at,updated_at)
+        VALUES(1,1,'single','audio/mpeg',8192,1,'now','now');
+      INSERT INTO asset_files(id,asset_id,path,size,start,end,duration_ms,updated_at)
+        VALUES(1,1,'/books/1.mp3',8192,0,8191,100,'now');
+    `);
+    f.db.query(`UPDATE asset_files SET ${column}=? WHERE id=1`).run(f.objectPath);
+    for (const converted of [false, true]) {
+      if (converted) convertApplication(f.db);
+      const result = await f.service().audit(f.key, { wholeResource: true });
+      expect(result.files[0]).toMatchObject({ references: "shared", verifiedReclaimableBytes: null });
+      expect(blockerCodes(result)).toContain("shared-references");
+    }
+  });
+
+  test.each(["file", "key"])("a missing shared book %s invalidates unshared evidence without the legacy view", async (missing) => {
+    await using f = await fixture();
+    convertApplication(f.db);
+    expect((await f.service().audit(f.key)).files[0]!.references).toBe("verified-unshared");
+    if (missing === "file") {
+      f.db.exec(`PRAGMA foreign_keys=OFF;
+        INSERT INTO asset_file_keys(asset_id,start,end,duration_ms,updated_at) VALUES(1,0,1,100,'now');
+        PRAGMA foreign_keys=ON;`);
+    } else {
+      f.db.query("INSERT INTO lifecycle_files(id,path,size_bytes) VALUES('asset:1',?,8192)").run(f.objectPath);
+    }
+    const result = await f.service().audit(f.key);
+    expect(result.observation.presence).toBe("unknown");
+    expect(result.verifiedReclaimableBytes).toBeNull();
+    expect(result.audit.eligible).toBe(false);
+  });
+
   test("surviving inode links prove zero bytes but logical references leave allocation unknown", async () => {
     await using f = await fixture();
     const otherLink = path.join(f.root, "other-consumer.mkv");

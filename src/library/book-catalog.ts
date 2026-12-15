@@ -2,6 +2,7 @@ import { assertPositiveInt } from "../db/positive-id";
 import { requests } from "../db/lifecycle/demand";
 import { keepRequestedItem } from "../media/test-requests";
 import { editionKeys } from "../db/lifecycle/book-editions";
+import { bookPathClaims } from "../db/lifecycle/files";
 import { bookClaims, requestReads } from "../db/lifecycle/request-reads";
 import { immediateTransaction } from "../db-transaction";
 import type { Claim, RequestClaim } from "@podible/engine/demand";
@@ -332,17 +333,18 @@ export class BookCatalog {
     coverPath: string | null;
   } {
     assertPositiveInt(bookId);
+    const claims = bookPathClaims(this.db);
     const assetPaths = this.db
       .query(
         `SELECT DISTINCT af.path AS path
-         FROM asset_files af
+         FROM ${claims} af
          INNER JOIN assets a ON a.id = af.asset_id
          WHERE a.book_id = ?
            AND NOT EXISTS (
              SELECT 1
-             FROM asset_files af2
+             FROM ${claims} af2
              INNER JOIN assets a2 ON a2.id = af2.asset_id
-             WHERE af2.path = af.path
+             WHERE (af2.path = af.path OR af2.identity_path = af.path OR af2.source_path = af.path)
                AND a2.book_id <> ?
            )`
       )

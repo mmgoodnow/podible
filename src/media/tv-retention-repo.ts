@@ -2,7 +2,8 @@ import { videoMembers } from "../db/lifecycle/video-members";
 import { videoVersionKeys } from "../db/lifecycle/video-versions";
 import { retentionRelations, sharedVersionFiles } from "../db/retention-relations";
 import { assertRetentionIdle } from "@podible/engine/retention";
-import { managedFile, bookUsesPath } from "./file-inventory";
+import { managedFile, bookReferences } from "./file-inventory";
+import path from "node:path";
 import type { Database } from "bun:sqlite";
 import { advanceTv, deselectEpisode, selectEpisode } from "../db/lifecycle/publications";
 import { tvSeedBindings } from "../db/lifecycle/origins";
@@ -104,7 +105,7 @@ export class TvRetentionRepo {
     const configuration = parseSettings(settings.value_json);
     if (createHash("sha256").update(JSON.stringify(configuration)).digest("hex") !== plan.settingsHash)
       throw new Error("TV retention configuration changed");
-    const root = JSON.parse(settings.value_json).tv?.managedRoot;
+    const root = configuration.tv.managedRoot;
     const ids = plan.files.map((file) => file.id), placeholders = ids.map(() => "?").join(",");
     if (sharedVersionFiles(this.db, ids, { tv: plan.scope.targetId, episodes: plan.episodes.map(e => e.id) }).length)
       throw new Error("TV object is shared outside the eviction set");
@@ -131,10 +132,9 @@ export class TvRetentionRepo {
       const coverage = this.db.query(`SELECT DISTINCT episode_id FROM ${videoMembers(this.db,"tv")} WHERE file_id=? LIMIT 51`).all(file.id) as { episode_id: number }[];
       if (!coverage.length || coverage.length > 50 || coverage.some((row) => !plan.episodes.some((episode) => episode.id === row.episode_id)))
         throw new Error("TV file crosses the whole-season boundary");
-      const canonical = `${root}/objects/${file.relativePath}`;
-      if (bookUsesPath(this.db, canonical))
-        throw new Error("TV object has a book reference");
     }
+    if (bookReferences(this.db, plan.files.map(file => path.resolve(root, "objects", file.relativePath))).size)
+      throw new Error("TV object has a book reference");
   }
 
   queue(raw: TvRetentionPlan, enqueue: (id: string) => number): TvRetentionEviction {

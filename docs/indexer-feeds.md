@@ -308,10 +308,11 @@ connection and preserve transaction ownership. SQLite scalar values are not
 silently converted into JSON, dates, booleans or domain enums; Zod validates
 stored payloads.
 
-`bun run generate:db-types` builds an isolated in-memory database from the real
-migrations, finalizes the empty legacy job journal, and generates
-`src/db/schema.ts`. `bun run check:db-types` fails on drift without editing files.
-CI runs that check. Neither command opens production or Reflow's database.
+`bun run generate:db-types` generates `src/db/schema.ts` from a fresh in-memory
+installation. The primary compiler sees only physical tables. A second empty
+database supplies the few pre-cutover types still needed by legacy adapters.
+CI runs `bun run check:db-types` to detect drift without editing files.
+Neither command opens production data.
 
 ## Verification
 

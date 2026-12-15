@@ -46,9 +46,12 @@ export function retentionRelations(db: Database) {
     const keys = videoVersionKeys(db,kind);
     if (!names.some(({ name }) => name === keys)) throw new Error("Retention version keys are missing: " + keys);
   }
-  if (!converted) return names;
+  if (!converted) {
+    if (!names.some(({ name }) => name === "asset_files")) throw new Error("Retention book files are missing");
+    return names;
+  }
   const projections = ["managed_content_files",
-    "asset_files", "lifecycle_seed_consumers", "movie_targets",
+    "lifecycle_seed_consumers", "movie_targets",
     "tv_targets", "tv_active_episodes"];
   for (const name of projections) {
     if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='view' AND name=?").get(name))

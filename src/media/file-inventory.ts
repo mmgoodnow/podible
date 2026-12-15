@@ -1,6 +1,7 @@
 import { libraryFormats } from "./formats";
 import { InventoryStore, retainedVersionFiles } from "@podible/lifecycle/store";
 import { usesLifecycle } from "../db/lifecycle/installation";
+import { bookPathClaims } from "../db/lifecycle/files";
 import { attributedVideoVersions } from "../db/lifecycle/video-versions";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -88,13 +89,24 @@ export function managedFile(db: Database, id: string) {
     { relative_path: string; size_bytes: number; probe_json: string } | null;
 }
 
-export function bookUsesPath(db: Database, path: string) {
-  return !!db.query("SELECT 1 FROM asset_files WHERE path=? OR identity_path=? OR source_path=? LIMIT 1").get(path, path, path);
+export function bookReferences(db: Database, paths: string[]) {
+  const wanted = new Set(paths);
+  const found = new Set<string>();
+  if (!wanted.size) return found;
+  const rows = db.query<{path:string;identity_path:string|null;source_path:string|null},[string]>(`
+    WITH wanted AS MATERIALIZED (SELECT value FROM json_each(?))
+    SELECT path,identity_path,source_path FROM ${bookPathClaims(db)}
+    WHERE path IN wanted OR identity_path IN wanted OR source_path IN wanted`);
+  for (const row of rows.iterate(JSON.stringify(paths))) {
+    for (const path of [row.path,row.identity_path,row.source_path])
+      if (path !== null && wanted.has(path)) found.add(path);
+  }
+  return found;
 }
 
 export function bookFilesUnder(db: Database, directory: string) {
   const prefix = directory + "/", upper = directory + "0";
-  return db.query<{ n: number }, string[]>(`SELECT COUNT(*) AS n FROM asset_files WHERE
+  return db.query<{ n: number }, string[]>(`SELECT COUNT(*) AS n FROM ${bookPathClaims(db)} WHERE
     path=? OR (path>=? AND path<?) OR source_path=? OR (source_path>=? AND source_path<?)
     OR identity_path=? OR (identity_path>=? AND identity_path<?)`)
     .get(directory, prefix, upper, directory, prefix, upper, directory, prefix, upper)!.n;

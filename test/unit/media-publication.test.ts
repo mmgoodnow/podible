@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { activateVerified } from "@podible/engine/activation";
 import { publishToPlex } from "../../src/media/publication";
-import { bookFilesUnder, bookUsesPath, claimAssetFiles, claimManagedFile, managedFile, physicalFileProof } from "../../src/media/file-inventory";
+import { bookFilesUnder, bookReferences, claimAssetFiles, claimManagedFile, managedFile, physicalFileProof } from "../../src/media/file-inventory";
 
 test("file mappings and claims commit or roll back as one change", () => {
   const db = new Database(":memory:");
@@ -27,8 +27,9 @@ test("file mappings and claims commit or roll back as one change", () => {
       claimManagedFile(db, file, "now");
       claimManagedFile(db, file, "now", JSON.stringify);
     })();
-    for (const name of [book.path, book.sourcePath, book.identityPath]) {
-      expect(bookUsesPath(db, name)).toBe(true);
+    const paths = [book.path, book.sourcePath, book.identityPath];
+    expect(bookReferences(db, [...paths, "/other"])).toEqual(new Set(paths));
+    for (const name of paths) {
       expect(bookFilesUnder(db, path.dirname(name))).toBe(1);
     }
     expect(bookFilesUnder(db, "/see")).toBe(0);

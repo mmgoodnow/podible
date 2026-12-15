@@ -7,6 +7,7 @@ import { z } from "zod";
 import { bookRegistrations, canPauseWithdrawnBook } from "../db/lifecycle/transfer-links";
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { dbSql, typedGet } from "../db/typed";
+import { bookReleaseRows } from "../db/lifecycle/book-attempts";
 import { initializeManagedContent } from "./library-view";
 import { pauseIfUnneeded, resumeDownload } from "./transfer-controls";
 import { observePinnedDownload, registerTransfer } from "./transfer-manager";
@@ -154,7 +155,7 @@ export class BookTorrentsRepo {
     const release = typedGet(
       this.db,
       dbSql
-        .selectFrom("releases")
+        .selectFrom(bookReleaseRows(this.db))
         .select(["book_id", "info_hash"])
         .where("id", "=", releaseId),
     );

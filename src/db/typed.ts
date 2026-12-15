@@ -3,13 +3,15 @@ import {
   type Compilable,
   type CompiledQuery,
   type DatabaseConnection,
+  type Dialect,
   DummyDriver,
   Kysely,
   SqliteAdapter,
   SqliteIntrospector,
   SqliteQueryCompiler,
 } from "kysely";
-import type { DB } from "./schema";
+import type { DB, PreCutover } from "./schema";
+import { usesLifecycle } from "./lifecycle/installation";
 
 class CompileOnlyDriver extends DummyDriver {
   override async acquireConnection(): Promise<DatabaseConnection> {
@@ -18,14 +20,22 @@ class CompileOnlyDriver extends DummyDriver {
 }
 
 /** SQL compiler only: never opens a connection or owns transactions/migrations. */
-export const dbSql = new Kysely<DB>({
-  dialect: {
-    createAdapter: () => new SqliteAdapter(),
-    createDriver: () => new CompileOnlyDriver(),
-    createIntrospector: (db) => new SqliteIntrospector(db),
-    createQueryCompiler: () => new SqliteQueryCompiler(),
-  },
-});
+const dialect = {
+  createAdapter: () => new SqliteAdapter(),
+  createDriver: () => new CompileOnlyDriver(),
+  createIntrospector: (db) => new SqliteIntrospector(db),
+  createQueryCompiler: () => new SqliteQueryCompiler(),
+} satisfies Dialect;
+// Repositories can compile statements, not extend the schema or open
+// another connection outside the caller's transaction.
+type Statements<T> = Pick<Kysely<T>, "selectFrom" | "insertInto" | "updateTable" | "deleteFrom" | "getExecutor">;
+export const dbSql: Statements<DB> = new Kysely<DB>({ dialect });
+const legacy: Statements<PreCutover> = new Kysely<PreCutover>({ dialect });
+
+export function preCutoverSql(db: Database) {
+  if (usesLifecycle(db)) throw new Error("Legacy SQL is unavailable after lifecycle conversion");
+  return legacy;
+}
 
 export type TypedQuery<Row> = Compilable<Row> | CompiledQuery<Row>;
 type Parameter = null | string | number | bigint | Uint8Array;
