@@ -1,6 +1,7 @@
 import { explainFailure as normalizedAdminError, jobActive, jobOutcome } from "../job-outcome";
 export { normalizedAdminError };
 import { jobPolicy } from "../job-types";
+import { decisionSummary, historyLimit } from "../media/decision-summary";
 import { underPressure } from "@podible/engine/retention";
 import { movieProgress } from "../movies/acquisition-state";
 import { tvDecisionProgress, waitingPackSchema } from "../tv/decision";
@@ -42,10 +43,12 @@ export const adminWebPlexServersSchema = z.object({
   source: z.enum(["fresh", "cache", "stale-cache", "not-configured", "unavailable"]),
   fetchedAt: z.string().nullable(), error: z.string().nullable(),
 });
+const decisionsSchema = z.array(decisionSummary).max(historyLimit).optional();
 export const adminWebJobSchema = z.object({
   id, type: z.string(), status: z.enum(["queued", "running", "succeeded", "failed", "cancelled"]),
   bookId: id.nullable(), releaseId: id.nullable(), attempts: count, maxAttempts: count,
   nextWakeAt: z.string().nullable(), error: safeErrorSchema.nullable(),
+  decisions: decisionsSchema,
   recovery: z.enum(["running", "automatic-retry", "scheduled-wake", "queued", "manual-retry", "cancelled", "complete", "unknown"]),
 });
 const workSchema = z.object({
@@ -56,12 +59,14 @@ const workSchema = z.object({
 });
 const incidentSchema = z.object({
   copyDispatchId: copyDispatchId.optional(),
+  decisions: decisionsSchema,
   key: z.string(), title: z.string(), detail: z.string(), code: z.string(), jobId: id.nullable(), href: z.string().nullable(),
   recovery: adminWebJobSchema.shape.recovery, nextWakeAt: z.string().nullable(),
 });
 export const adminWebOpsSchema = z.object({
   observedAt: z.string(), summary: z.object({ activeAcquisitions: count, downloads: count, incidents: count, waiting: count, nextWakeAt: z.string().nullable() }),
   activeAcquisitions: z.array(workSchema),
+  recentStops: z.array(workSchema.pick({title:true,href:true,job:true})).max(10).optional(),
   downloads: z.array(workSchema.extend({
     torrentId: id.optional(),
     bytesDone: count.nullable(), sizeBytes: count.nullable(), bytesPerSecond: count.nullable(),
@@ -216,6 +221,15 @@ async function operationalView(repo: BooksRepo, settings: AppSettings, includeJo
   const torrents = new Map<number, AdminTorrentBinding[]>();
   const byId = new Map(jobs.map(job => [job.id, job]));
   const reads = repo.activityReads;
+  let stopped: JobRow[] = [];
+  try {
+    const ids = reads.recentStopIds(now).filter(id => !byId.has(id));
+    const rows = repo.getJobs(ids);
+    for (const id of ids) {
+      const row = rows.get(id);
+      if (row?.status === "cancelled") stopped.push(row);
+    }
+  } catch { warnings.push("Recent stopped downloads could not be read."); }
   const commands = reads.jobCommands();
   const retryPending = new Set(commands.filter(command => command.kind === "retry").map(command => command.job_id));
   const canceled = new Set(commands.filter(command => command.kind === "cancel").map(command => command.job_id));
@@ -281,7 +295,7 @@ async function operationalView(repo: BooksRepo, settings: AppSettings, includeJo
   let jobWaits = new Map<number, import("../db/job-status").JobWait[]>();
   try { jobWaits = repo.jobWaits(jobs.filter(job => active(job) && job.type === "acquire" && job.book_id).slice(0, 100).map(job => job.id)); }
   catch { warnings.push("Some scheduled search reasons could not be read; no provider wait is inferred."); }
-  const bookJobs = reads.bookJobs(jobs.filter(job => job.book_id).map(job => job.id));
+  const bookJobs = reads.bookJobs([...jobs,...stopped].filter(job => job.book_id).map(job => job.id));
   const inspecting = (job: JobRow) => job.type === "download" && bookJobs.get(job.id)?.stage === "inspect";
   function contextFor(job: JobRow): Context {
     const associated = contexts.get(job.id);
@@ -398,8 +412,31 @@ async function operationalView(repo: BooksRepo, settings: AppSettings, includeJo
   const wakes = jobs.filter((job) => active(job) && !canceled.has(job.id))
     .flatMap((job) => iso(job.next_run_at) ? [iso(job.next_run_at)!] : []).sort();
   const truncated = inventory.truncated || acquisitions.length > 100 || downloads.length > 100 || incidents.length > 100 || feeds.length > 100;
+  const activeAcquisitions = acquisitions.slice(0, 100), visibleDownloads = downloads.slice(0, 100), visibleIncidents = incidents.slice(0, 100);
+  const stops = stopped.map(row => {
+    const {title,href} = contextFor(row);
+    return {title,href,job:publicJob(row,now,false)};
+  });
+  const visibleJobs = [...activeAcquisitions.map(work => work.job), ...visibleDownloads.map(work => work.job),
+    ...recentJobs, ...stops.map(work => work.job)];
+  const jobIds = new Set(visibleJobs.map(job => job.id));
+  for (const incident of visibleIncidents) if (incident.jobId !== null) jobIds.add(incident.jobId);
+  if (jobIds.size) {
+    try {
+      const history = reads.decisions([...jobIds]);
+      for (const job of visibleJobs) {
+        const decisions = history.get(job.id);
+        if (decisions?.length) job.decisions = decisions;
+      }
+      for (const incident of visibleIncidents) {
+        const decisions = incident.jobId !== null && history.get(incident.jobId);
+        if (decisions && decisions.length) incident.decisions = decisions;
+      }
+    } catch { warnings.push("Recent release choices could not be read."); }
+  }
   return { observedAt: new Date(now).toISOString(), summary: { activeAcquisitions: acquisitions.length, downloads: downloads.length, incidents: incidents.length, waiting, nextWakeAt: wakes[0] ?? null },
-    activeAcquisitions: acquisitions.slice(0, 100), downloads: downloads.slice(0, 100), incidents: incidents.slice(0, 100), feeds: feeds.slice(0, 100), storage,
+    activeAcquisitions, downloads: visibleDownloads, incidents: visibleIncidents, feeds: feeds.slice(0, 100), storage,
+    recentStops: stops.filter(work => work.job.decisions?.[0]?.outcome === "stop"),
     diagnostics: { recentJobs, warnings: [...new Set(warnings)], truncated } };
 }
 

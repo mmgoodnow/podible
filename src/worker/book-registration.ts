@@ -8,7 +8,7 @@ import { assertWorkerActive, type WorkerContext } from "./context";
 
 // Only one part per format can be between daemon submission and binding.
 // Keep that intent alongside the approved group, not in the public event.
-export function bookRegistration(ctx: WorkerContext, progress: BookProgress, media: MediaType,
+export function bookRegistration(ctx: WorkerContext, previousJobId: number, progress: BookProgress, media: MediaType,
   baseline: string): BookRegistration {
   const plan = () => {
     const current = progress.read(media);
@@ -16,6 +16,7 @@ export function bookRegistration(ctx: WorkerContext, progress: BookProgress, med
     return { ...current, approved: current.approved };
   };
   return {
+    previousJobId,
     remainingChoices: plan().approved.remainingChoices,
     restore(part, offer) {
       const { adding, approved } = plan();

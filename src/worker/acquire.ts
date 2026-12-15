@@ -375,7 +375,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
                 assertWanted() {
                   if (delegated() || !wanted(media)) throw new DemandEnded();
                 },
-                registration: progress && bookRegistration(ctx,progress,media,registration.baseline),
+                registration: progress && bookRegistration(ctx,job.id,progress,media,registration.baseline),
                 bookUpgrade,
                 bookRepair: repair ? { reviewJobId: payload.repairReviewJobId! } : undefined,
                 audioEditionRequestId: audioEdition ? job.id : undefined,

@@ -1,6 +1,11 @@
 import type { Database } from "bun:sqlite";
+import { decisionEvents, decisionOwner } from "./schema";
 
 export type Authority = "request" | "independent" | "both" | "unknown";
+type Decision = {
+  releaseId: string; transferId?: string; cursor?: string; rankingId?: string; reason?: string;
+  hash?: string; action?: "next" | "stop"; position?: number; baseline?: string; jobId?: number;
+};
 
 // Evidence discovered after the handoff is not part of the reservation.
 // Compare the exact identities, not just the number of surviving members.
@@ -77,16 +82,27 @@ export class AttemptStore {
 
   // A batch has one decision, visible in each participating item's history.
   // A job searching independently for several formats can narrow it to one.
-  decision(id: string, choice: {
-    releaseId: string; transferId?: string; cursor?: string; rankingId?: string; reason?: string;
-    hash?: string; action?: "next" | "stop"; position?: number; baseline?: string;
-  }, at: string, itemId: string | null = null) {
+  decision(id: string, choice: Decision, at: string, itemId: string | null = null) {
+    this.appendDecision(id,choice,at,itemId,false);
+  }
+
+  // A verified import can later be reported as the wrong file. Record
+  // rejection of that exact source without reopening selection on it.
+  rejectAttached(id: string, choice: Required<Pick<Decision,"releaseId"|"jobId"|"reason"|"action">>, at: string, itemId: string) {
+    if (!this.db.query(`SELECT 1 FROM lifecycle_acquisition_releases
+      WHERE acquisition_id=? AND release_id=?`).get(id,choice.releaseId))
+      throw new Error("Rejected release is not part of this acquisition");
+    this.appendDecision(id,choice,at,itemId,choice.reason === "wrong-file");
+  }
+
+  private appendDecision(id: string, choice: Decision, at: string, itemId: string | null, allowFinished: boolean) {
     if (!this.db.inTransaction) throw new Error("Expected acquisition decision transaction");
     const result = this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
       SELECT m.item_id,?,?,? FROM lifecycle_acquisition_items m
-      JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id AND a.status='open'
+      JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id AND (a.status='open' OR (? AND a.status='finished'))
       WHERE m.acquisition_id=? AND m.reserved=1 AND (? IS NULL OR m.item_id=?)`,
-      [choice.reason ? "candidate-rejected" : "candidate-selected",JSON.stringify({ ...choice,acquisitionId:id }),at,id,itemId,itemId]);
+      [choice.reason ? "candidate-rejected" : "candidate-selected",
+        JSON.stringify({ ...choice,acquisitionId:id,decisionId:crypto.randomUUID() }),at,Number(allowFinished),id,itemId,itemId]);
     if (!result.changes) throw new Error("Decision requires a reserved item in an open acquisition");
   }
 
@@ -95,7 +111,7 @@ export class AttemptStore {
       SELECT e.event,e.reference FROM lifecycle_acquisition_items m
       JOIN lifecycle_events e ON e.item_id=m.item_id
       WHERE m.acquisition_id=?1 AND m.reserved=1 AND (?2 IS NULL OR m.item_id=?2)
-        AND e.event IN ('candidate-rejected','candidate-selected') AND e.reference ->> '$.acquisitionId'=?1
+        AND ${decisionEvents} AND (${decisionOwner})=?1
       GROUP BY e.event,e.reference ORDER BY max(e.sequence)`).all(id,itemId);
   }
 

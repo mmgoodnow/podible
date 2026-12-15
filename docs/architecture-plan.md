@@ -33,6 +33,29 @@ converted database. The album and mixed catalog tests exercise both paths.
 Pre-cutover installations still need the old writers until an authorized
 offline migration. An inventory copy is never an application installation.
 
+**Release choices:** [Activity and operator diagnostics](../src/rpc/admin-web-router.ts)
+show up to eight recent choices per job. A stopped transfer with no replacement
+can leave the queue immediately; Activity also shows up to ten recent such
+jobs from the last day. The authenticated `podible_acquisition_decisions_24h`
+gauge reads the [same recorded decisions](../src/db/lifecycle/decisions.ts)
+by outcome and reason. Selection is not proof of a successful import.
+One choice affecting eight episodes counts once. New writes have a decision
+ID; older identical evidence at the same timestamp counts as one choice.
+Neither projection exposes provider payloads. Pre-cutover databases omit
+this history rather than reporting measured zeroes.
+
+New [job handoffs](../src/db/lifecycle/job-links.ts) record the overlapping
+items and event boundary inside the transaction creating the successor.
+This grants no permission to acquire or delete. A wrong-file review follows
+the exact asset producer, not the newest download. Joined work, ambiguous
+receipts and old jobs without a recorded handoff do not invent ancestry.
+[Regression tests](../test/integration/decision-history.test.ts) cover
+separate formats, same-acquisition reviews, malformed records, cancellation,
+fan-out and both installation paths. In a local synthetic 64-item shrinking
+pack chain, reading 30 histories took 39-46 ms instead of 256-260 ms after
+looking up each predecessor by job and item and reading its events once.
+These are in-memory SQLite measurements, not production timings.
+
 **Admission and activity:** Movie and TV requests, feeds and withdrawal use
 the [same open attempts](../src/db/lifecycle/video-attempts.ts) and the
 [execution link](../src/db/lifecycle/job-links.ts) used for books and the
@@ -104,7 +127,7 @@ line. [Startup](../test/integration/lifecycle-startup.test.ts) rolls back
 an interrupted view removal and refuses to drop a physical table.
 
 The [previous-worker rehearsal](../scripts/check-worker-upgrade.ts) passed
-on isolated fixtures for revision 18 (seed history) and 20 through 24
+on isolated fixtures for revision 18 (seed history) and 20 through 25
 (mixed libraries). The new worker read the original movie transfer and
 promoted both pending publications on the upgraded copy. The corresponding
 previous worker read the restored pre-upgrade state, including the transfer.

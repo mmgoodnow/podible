@@ -4,9 +4,10 @@ import { isDeepStrictEqual } from "node:util";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 
 import { Database } from "bun:sqlite";
-import { installLifecycle } from "@podible/lifecycle/schema";
+import { indexDecisions, installLifecycle } from "@podible/lifecycle/schema";
 import { markInstalled, usesLifecycle } from "./db/lifecycle/installation";
 import { upgradeInstallation } from "./db/lifecycle/upgrade";
+import { installHandoffs } from "./db/lifecycle/job-links";
 import { indexReuseOffers } from "./db/reuse-offers";
 import { MOVIES_SCHEMA_SQL } from "./movies/schema";
 import { MOVIE_SHADOW_SCHEMA_SQL } from "./movies/shadow-repo";
@@ -987,6 +988,8 @@ function initializeApplication(db: Database) {
   if (db.query("SELECT 1 FROM sqlite_schema WHERE name GLOB 'lifecycle_*' LIMIT 1").get()) {
     upgradeInstallation(db);
     if (!usesLifecycle(db)) throw new Error("Incomplete lifecycle installation");
+    indexDecisions(db);
+    installHandoffs(db);
     indexReuseOffers(db);
     return;
   }

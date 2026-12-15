@@ -71,6 +71,7 @@ export type SnatchGroupResult = {
 };
 
 export interface BookRegistration {
+  previousJobId?: number;
   remainingChoices?: string;
   restore(part: number, offer: ReleaseOffer): Uint8Array | undefined;
   pin(part: number, offer: ReleaseOffer, binding: BookTorrentBinding, bytes: Uint8Array): void;
@@ -433,6 +434,7 @@ export async function runSnatch(
 
     const job = repo.createJob({
       type: bookJobs.download,
+      previousJobId: registration?.previousJobId,
       releaseId: release.id,
       bookId: release.book_id,
       authorization:runtime.requiresDemand ? "request" : "independent",

@@ -4,12 +4,13 @@ import { assertPositiveInt } from "./positive-id";
 import { dbSql, typedGet, typedRun } from "./typed";
 import { operationId, operationJobs } from "./operation-jobs";
 import { z } from "zod";
-import { linkJob } from "./lifecycle/job-links";
-import { bookReleaseRows } from "./lifecycle/book-attempts";
+import { handoff, linkJob } from "./lifecycle/job-links";
+import { bookReleaseRows, reviewProducer } from "./lifecycle/book-attempts";
 import { assertDiscovery, bookReservations, linkDiscovery, retryReservation } from "./lifecycle/discovery";
 import { bookJobs, type BookFormat } from "../media/formats";
 import { usesLifecycle } from "./lifecycle/installation";
 import { candidateHistory } from "./lifecycle/decisions";
+import type { RejectionReason } from "@podible/engine/acquisition";
 import { OperationStore } from "./operations";
 import type { JobWait } from "./job-status";
 import { jobPolicy } from "../job-types";
@@ -19,6 +20,8 @@ import { immediateTransaction, type SyncTransactionCallback } from "../db-transa
 
 type CreateJobInput = {
   type: JobType;
+  previousJobId?: number;
+  reviewAssetIds?: number[];
   status?: JobStatus;
   bookId?: number | null;
   releaseId?: number | null;
@@ -56,6 +59,23 @@ export class JobStore {
 
   candidateHistory(jobId: number, acquisitionId: string, itemId?: string) {
     return candidateHistory(this.db,this.beforeWrite,jobId,acquisitionId,itemId);
+  }
+
+  linkContinuation(previous: number, next: number) {
+    if (!usesLifecycle(this.db)) return;
+    this.beforeWrite();
+    handoff(this.db,previous,next);
+  }
+
+  recordTransferRejection(job: JobRow, itemId: string, reason: RejectionReason, action: "next"|"stop") {
+    if (!usesLifecycle(this.db)) return;
+    if (!this.db.inTransaction || !job.release_id)
+      throw new Error("Transfer rejection requires a bound job transaction");
+    this.beforeWrite();
+    const id = this.boundAcquisition(job);
+    const attempts = new AttemptStore(this.db);
+    attempts.authority(id);
+    attempts.rejectAttached(id,{releaseId:id,jobId:job.id,reason,action},nowIso(),itemId);
   }
 
   // Deleting a book cascades through releases and execution links, but not
@@ -165,6 +185,11 @@ export class JobStore {
       if (!this.getJobExecution(row.id)) {
         if (row.type === bookJobs.acquire && row.book_id !== null && row.release_id === null && usesLifecycle(this.db))
           linkDiscovery(this.db,{...row,book_id:row.book_id});
+        if (input.previousJobId !== undefined) this.linkContinuation(input.previousJobId,row.id);
+        if (input.reviewAssetIds?.length && usesLifecycle(this.db)) {
+          const producer = reviewProducer(this.db,row.id,input.reviewAssetIds);
+          if (producer) this.linkContinuation(producer,row.id);
+        }
         this.lifecycle.control(row.id, "enqueue", input.nextRunAt);
       }
       return this.getJob(row.id)!;
@@ -264,14 +289,17 @@ export class JobStore {
   listReleaseDownloadJobs(releaseId: number): JobRow[] {
     return this.jobRows("WHERE j.release_id=? AND j.type='download' ORDER BY j.id DESC", [releaseId]);
   }
-  jobAuthority(job:JobRow) {
-    if (!usesLifecycle(this.db)) return null;
+  private boundAcquisition(job:JobRow) {
     const row = this.db.query<{id:string},[number,string,number|null,number|null]>(`
       SELECT acquisition_id AS id FROM jobs WHERE id=? AND type=? AND book_id IS ? AND release_id IS ?
         AND acquisition_id IS NOT NULL`).get(job.id,job.type,job.book_id,job.release_id);
     if (!row || (job.release_id !== null && row.id !== "book:"+job.release_id))
       throw new Error("Missing acquisition authorization for job");
-    return new AttemptStore(this.db).authority(row.id);
+    return row.id;
+  }
+  jobAuthority(job:JobRow) {
+    if (!usesLifecycle(this.db)) return null;
+    return new AttemptStore(this.db).authority(this.boundAcquisition(job));
   }
   requiresRequest(job:JobRow) {
     const authority = this.jobAuthority(job);

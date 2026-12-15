@@ -8,6 +8,7 @@ import { transferMetricsPrometheus } from "../media/transfer-metrics-prometheus"
 import { indexerTrafficPrometheus } from "../media/indexer-traffic";
 import { acquisitionLatencyPrometheus, canonicalFinalizationPrometheus, publicationPhasePrometheus } from "../media/acquisition-latency";
 import { agentUsagePrometheus } from "../agent-usage";
+import { decisionMetricsPrometheus } from "../runtime/decision-metrics";
 import { operationMetricsPrometheus } from "../runtime/operation-metrics";
 import { getCurrentSession, type HttpEnv } from "./middleware";
 
@@ -31,6 +32,7 @@ export function createMetricsRoutes(repo: BooksRepo, digestPath = join(configDir
     return c.text(transferMetricsPrometheus(repo.transferMetrics.scrapeSnapshot(), repo.transferMetrics.publishedCounts()) +
       indexerTrafficPrometheus(repo) + acquisitionLatencyPrometheus(repo) + canonicalFinalizationPrometheus() +
       publicationPhasePrometheus() + agentUsagePrometheus(repo) +
+      decisionMetricsPrometheus(repo.activityReads.decisionCounts(Date.now())) +
       operationMetricsPrometheus(repo.operations.queueAgeSeconds()), 200, {
       "Content-Type": "text/plain; version=0.0.4; charset=utf-8", "Cache-Control": "no-store",
     });

@@ -2305,9 +2305,10 @@ test("archive-only TV searches finish bounded without downloads or periodic reco
   } finally { await s.close(); }
 });
 
-test("exhausted stalled packs hand off once to smaller missing-only searches", async () => {
+test.each(["legacy","converted"])("exhausted stalled packs hand off once to smaller missing-only searches (%s)", async storage => {
   const s = await setup();
   try {
+    if (storage === "converted") convertApplication(s.db);
     s.fixture.addRelease("already-ready", ["tvdb:201"]);
     await acquireTv(s.context, s.repo.getJob(s.enqueue().job_id!)!, s.fixture.services);
     // The successful batch may already have queued recovery for the other episodes.
@@ -2332,6 +2333,13 @@ test("exhausted stalled packs hand off once to smaller missing-only searches", a
     const children = s.repo.tv.acquisitions(s.request.targetId).filter(row => !row.finished_at);
     expect(children).toHaveLength(2);
     expect(children.every(row => JSON.parse(row.decision_json!).batchEpisodeIds.length === 1)).toBe(true);
+    if (storage === "converted") {
+      const history = s.repo.activityReads.decisions(children.map(child => child.job_id!));
+      for (const child of children)
+        expect(history.get(child.job_id!)?.some(d => d.reason === "stalled" && d.items === 1)).toBe(true);
+      expect(s.repo.activityReads.decisionCounts(Date.now())?.filter(d => d.reason === "stalled"))
+        .toEqual([{outcome:"next",reason:"stalled",count:1}]);
+    }
     await acquireTv(s.context, parentJob, s.fixture.services);
     expect(s.repo.tv.acquisitions(s.request.targetId).filter(row => !row.finished_at)).toEqual(children);
     for (const child of children) await acquireTv(s.context, s.repo.getJob(child.job_id!)!, s.fixture.services);

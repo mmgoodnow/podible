@@ -27,6 +27,7 @@ type StalledPack = { key: string; hash: string };
 export function queueTvPackFallback(repo: BooksRepo, requestId: number, ids: number[], stalledPacks: StalledPack[]) {
   const work = queueTvAcquisition(repo, requestId, "recovery", ids);
   if (!work.shared) repo.tv.decision(work.acquisition.id, { ...JSON.parse(work.acquisition.decision_json!), stalledPacks });
+  return work;
 }
 /** Explicit requests/retries fan out once. A failed season waits for RSS, not a title-search timer. */
 export function queueTvSeasons(repo: BooksRepo, requestId: number, reason: "initial" | "recovery" = "initial", episodeIds?: number[]) {
@@ -109,8 +110,11 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
       groups.set(owner,members);
     }
     for (const [owner,members] of groups) {
-      if (stalled) queueTvPackFallback(ctx.repo,owner,members,stalled);
-      else queueTvSeasons(ctx.repo,owner,"recovery",members);
+      const queued = stalled ? [queueTvPackFallback(ctx.repo,owner,members,stalled)]
+        : queueTvSeasons(ctx.repo,owner,"recovery",members);
+      for (const child of queued) {
+        if (!child.shared && child.acquisition.job_id !== null) ctx.repo.linkContinuation(job.id,child.acquisition.job_id);
+      }
     }
   };
   const intake = tvIntakeSchema.parse(JSON.parse(acquisition.decision_json ?? "{}"));

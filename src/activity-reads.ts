@@ -1,4 +1,5 @@
 import { pendingPublications } from "./db/lifecycle/publications";
+import { decisionCounts, jobDecisions, recentStopIds } from "./db/lifecycle/decisions";
 import { publicationSql } from "./db/lifecycle/publication-reads";
 import { bookOfferKeys } from "./db/lifecycle/book-attempts";
 import { publishedBooks } from "./db/lifecycle/book-editions";
@@ -23,6 +24,10 @@ type TvActivity = AcquisitionRow & {
 
 export class ActivityReads {
   constructor(private readonly db: Database) {}
+
+  decisions(jobIds: number[]) { return jobDecisions(this.db,jobIds); }
+  recentStopIds(now: number) { return recentStopIds(this.db,now); }
+  decisionCounts(now: number) { return decisionCounts(this.db,now); }
 
   jobCommands() {
     return this.db.query<{ job_id: number; kind: "retry" | "cancel" }, []>(`SELECT c.job_id,c.kind

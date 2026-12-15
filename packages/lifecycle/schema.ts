@@ -24,6 +24,20 @@ export const directSuspensions = `
   SELECT resource_id AS item_id FROM retention_resources
   WHERE namespace='item' AND desired_presence='evicted'`;
 
+export const decisionEvents = "event IN ('candidate-selected','candidate-rejected')";
+export const decisionOwner = "CASE WHEN json_valid(reference) THEN reference ->> '$.acquisitionId' END";
+
+// Only decisions carry an acquisition reference. Do not parse other event
+// payloads or scan every item in the library on an Activity poll or scrape.
+export function indexDecisions(db: Database) {
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS lifecycle_decisions_by_attempt
+      ON lifecycle_events((${decisionOwner}),sequence) WHERE ${decisionEvents};
+    CREATE INDEX IF NOT EXISTS lifecycle_recent_decisions
+      ON lifecycle_events(occurred_at) WHERE ${decisionEvents};
+  `);
+}
+
 function createDemand(db: Database) {
   // The admission journal can precede a transfer (e.g. an add whose
   // acknowledgement was lost). Keep existing registrations on conversion.
@@ -63,6 +77,7 @@ function createDemand(db: Database) {
     ) STRICT;
     CREATE INDEX lifecycle_history ON lifecycle_events(item_id,sequence);
   `);
+  indexDecisions(db);
 }
 
 export const reservationColumn = "reserved INTEGER NOT NULL DEFAULT 1 CHECK(reserved IN (0,1))";

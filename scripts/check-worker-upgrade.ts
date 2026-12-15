@@ -81,7 +81,7 @@ try {
 
 // Last workers with version, file, release, publication or transfer views. All three
 // families deliberately share numeric IDs at the upgrade boundary.
-async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24, commit: string) {
+async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25, commit: string) {
   await using scratch = await mkdtempDisposable(path.join(os.tmpdir(), "podible-versions-"));
   const video = scratch.path;
   await $`git archive ${commit} src packages test/fixtures package.json bun.lock tsconfig.json | tar -x -C ${video}`;
@@ -128,8 +128,14 @@ async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24, commit: strin
       assert.deepEqual(db.query("SELECT relative_path,size_bytes FROM managed_content_files ORDER BY id").values(),[["film.mkv",100],["pack.mkv",100]]);
       assert.deepEqual(db.query("SELECT provider,status FROM releases").values(),[["test","imported"]]);
     }
-    assert.deepEqual(db.query("SELECT client_id,native_id,offer_key FROM media_torrents").values(),
-      [["fixture","a".repeat(40),"fixture:film"]]);
+    if (${baseline} <= 24)
+      assert.deepEqual(db.query("SELECT client_id,native_id,offer_key FROM media_torrents").values(),
+        [["fixture","a".repeat(40),"fixture:film"]]);
+    else {
+      assert.deepEqual(repo.movies.downloads(1,1).map(t => [t.client_id,t.native_id,t.offer_key]),
+        [["fixture","a".repeat(40),"fixture:film"]]);
+      assert.deepEqual(db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_job_handoffs'").all(),[]);
+    }
     if (${baseline} <= 23) {
       assert.deepEqual(db.query("SELECT active_version_id,revision FROM movie_targets").values(),[[null,0]]);
       assert.deepEqual(db.query("SELECT revision FROM tv_targets").values(),[[0]]);
@@ -152,6 +158,8 @@ async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24, commit: strin
   {
     using db = openDatabase(candidate);
     const repo = new BooksRepo(db);
+    assert.deepEqual(repo.activityReads.decisionCounts(Date.now()),[]);
+    assert.equal(repo.activityReads.decisions([repo.movies.acquisition(1)!.job_id!]).size,0);
     assert.deepEqual(db.query(`SELECT name FROM sqlite_schema WHERE name IN
       ('movie_versions','tv_versions','asset_files','releases','managed_content_files','movie_targets','tv_targets','tv_active_episodes','media_torrents')`).all(),[]);
     assert.deepEqual(repo.movies.downloads(1,1).map(t => [t.client_id,t.native_id,t.offer_key]),
@@ -187,3 +195,4 @@ await checkMixedLibrary(21,"e776cb1a3e8db982681d6f9f5eb677f46017024a");
 await checkMixedLibrary(22,"d9939eb1228b4ad8c62a29a6650c40247f963c3f");
 await checkMixedLibrary(23,"f01f7f3b7c94a9a52cbb9beffa5b14a005952f53");
 await checkMixedLibrary(24,"8b83534d9c59deecb5982a3bf0f96d12b73d4e23");
+await checkMixedLibrary(25,"0070ead4e581cceaeab2e21e96021cfbdd92c2e0");

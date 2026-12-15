@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { decisionEvents, decisionOwner } from "./schema";
 import { DemandStore } from "./demand";
 import { AttemptStore } from "./attempts";
 import { InventoryStore } from "./inventory";
@@ -166,8 +167,7 @@ export class LifecycleStore {
       SELECT event,reference ->> '$.cursor' AS cursor FROM lifecycle_events
       WHERE item_id=(SELECT item_id FROM lifecycle_acquisition_items
         WHERE acquisition_id=?1 AND reserved=1 LIMIT 1)
-        AND event IN ('candidate-selected','candidate-rejected')
-        AND reference ->> '$.acquisitionId'=?1
+        AND ${decisionEvents} AND (${decisionOwner})=?1
       ORDER BY sequence DESC LIMIT 1`).get(acquisitionId);
   }
 

@@ -2,6 +2,30 @@ import type { Database } from "bun:sqlite";
 
 import { executionJoin, liveExecution } from "../execution-link";
 
+// A continuation is not a new grant of demand or file ownership. Snapshot
+// the exact item overlap and the last event the new job could have seen.
+export function installHandoffs(db: Database) {
+  db.exec(`CREATE TABLE IF NOT EXISTS lifecycle_job_handoffs(
+    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    previous_job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    item_id TEXT NOT NULL REFERENCES lifecycle_items(id) ON DELETE CASCADE,
+    through_sequence INTEGER NOT NULL CHECK(through_sequence>=0),
+    PRIMARY KEY(job_id,item_id), CHECK(previous_job_id<job_id)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS lifecycle_job_successors ON lifecycle_job_handoffs(previous_job_id);`);
+}
+
+export function handoff(db: Database, previous: number, next: number) {
+  if (!db.inTransaction) throw new Error("Expected job handoff transaction");
+  const result = db.run(`INSERT INTO lifecycle_job_handoffs(job_id,previous_job_id,item_id,through_sequence)
+    SELECT child.id,parent.id,c.item_id,COALESCE((SELECT max(sequence) FROM lifecycle_events),0)
+    FROM jobs child JOIN jobs parent ON parent.id=?
+    JOIN lifecycle_acquisition_items c ON c.acquisition_id=child.acquisition_id AND c.reserved=1
+    JOIN lifecycle_acquisition_items p ON p.acquisition_id=parent.acquisition_id AND p.item_id=c.item_id
+    WHERE child.id=?`,[previous,next]);
+  if (!result.changes) throw new Error("Acquisition handoff has no common items");
+}
+
 /** An admission check needs only the requested items, never every job or
  * its payload. The execution determines whether a worker can still run. */
 export function reservedJobs(db: Database, itemIds: readonly string[]) {

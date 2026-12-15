@@ -796,6 +796,8 @@ for (const scenario of [null, 0, 1, "multipart","multipart-only","child-first","
       expect(await resume()).toBe(true);
       const recovery = f.repo.listJobsByType("acquire")[0]!;
       expect(recovery.id).not.toBe(job.id);
+      expect(f.repo.activityReads.decisions([recovery.id]).get(recovery.id)?.map(d => [d.outcome,d.reason]))
+        .toEqual([["next","stalled"],["selected",null]]);
       const search = spyOn(service,"runSearchBatch").mockResolvedValue({results:offers,failures:[]});
       try {
         if (scenario === "changed") {
@@ -827,6 +829,9 @@ for (const scenario of [null, 0, 1, "multipart","multipart-only","child-first","
         expect(await resume()).toBe(true);
         expect(f.repo.bookReleases.byInfoHash(finalHash)?.status).toBe("failed");
         expect(f.repo.listJobsByType("acquire")).toHaveLength(2);
+        const tail = f.repo.listJobsByType("download")[0]!.id;
+        expect(f.repo.activityReads.decisions([tail]).get(tail)?.map(d => [d.outcome,d.reason]))
+          .toEqual([["stop","stalled"],["selected",null],["next","not-improved"],["next","stalled"],["selected",null]]);
       }
     }
     expect(f.chosen()).toBe(old.id);

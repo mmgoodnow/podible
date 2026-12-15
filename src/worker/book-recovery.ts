@@ -38,11 +38,12 @@ export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRo
       if ((current.status === "imported" && reason !== "wrong-file") ||
           (reason === "stalled" && current.status === "downloaded") || repo.assets.findAssetByImportKey(`import:${job.id}`))
         throw new Error("Book release already advanced during recovery");
+      repo.recordTransferRejection(owner,release.media_type+":"+release.book_id,reason,action);
       repo.bookReleases.setStatus(release.id, "failed", detail ?? reason);
       const remainingChoices = owner.type === bookJobs.download && reason !== "wrong-file"
         ? bookTransferIntent.parse(JSON.parse(owner.payload_json ?? "{}")).remainingChoices : undefined;
       if (action === "next") repo.createJob({
-        type: bookJobs.acquire, bookId: release.book_id,
+        type: bookJobs.acquire, bookId: release.book_id, previousJobId: owner.id,
         idempotencyKey: remainingChoices ? recoveryKey(remainingChoices) :
           `${job.type}:${job.id}:${repo.jobExecutionGeneration(job.id)}:recover`,
         payload: {

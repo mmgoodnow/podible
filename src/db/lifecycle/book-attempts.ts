@@ -6,6 +6,21 @@ import type { DB } from "../schema";
 import { sql, type Selectable } from "kysely";
 import { dbSql, preCutoverSql, typedGet } from "../typed";
 
+// A wrong-file review continues the job that published the reported assets,
+// never whichever job most recently touched the release.
+export function reviewProducer(db: Database, reviewId: number, assets: number[]) {
+  return db.query<{id:number},[string,number]>(`
+    SELECT min(j.id) AS id FROM json_each(?1) ids
+    JOIN assets a ON a.id=ids.value
+    JOIN jobs review ON review.id=?2 AND review.type='import'
+      AND review.book_id=a.book_id AND review.release_id=a.source_release_id
+    JOIN jobs j ON j.acquisition_id=review.acquisition_id AND j.id<review.id
+      AND j.book_id=a.book_id AND j.release_id=a.source_release_id
+      AND j.type IN ('import','download') AND a.import_key='import:'||j.id
+    HAVING count(*)=json_array_length(?1) AND count(DISTINCT j.id)=1`)
+    .get(JSON.stringify(assets),reviewId)?.id;
+}
+
 /** Called inside the offline conversion, after attempts and their items exist. */
 export function migrateBookAttempts(db: Database) {
   if (!db.inTransaction) throw new Error("Book attempt migration requires a transaction");

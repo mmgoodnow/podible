@@ -66,6 +66,33 @@ function WorkTitle({ title, href }: { title: string; href: string | null }) {
 function Recovery({ recovery, nextWakeAt }: Pick<Job, "recovery" | "nextWakeAt">) {
   return <span>{recoveryLabels[recovery]}{nextWakeAt ? `; next wake ${date(nextWakeAt)}` : recovery === "scheduled-wake" ? "; wake time not reported" : ""}</span>;
 }
+
+type Decision = NonNullable<Job["decisions"]>[number];
+const rejectionLabels: Record<NonNullable<Decision["reason"]>, string> = {
+  blocked: "Release blocked",
+  oversize: "Release exceeded the size limit",
+  capacity: "Not enough disk space",
+  coverage: "Release did not cover the full request",
+  unsupported: "Release did not meet the requirements",
+  reuse: "Could not reuse an existing download",
+  stalled: "Download stalled",
+  "invalid-files": "Files failed validation",
+  "wrong-file": "File did not match the request",
+  "not-improved": "No improvement over the current copy",
+};
+export function ReleaseHistory({ decisions }: Pick<Job, "decisions">) {
+  if (!decisions?.length) return null;
+  return <details>
+    <summary>Recent release choices</summary>
+    {decisions.map(({ at, outcome, reason, items }, index) => <p key={index}>
+      {outcome === "selected" ? "Release selected" : <>
+        {reason ? rejectionLabels[reason] : "Release rejected"}. {outcome === "next" ? "Podible could try another release" : "No replacement allowed"}
+      </>}.
+      <br /><small><time dateTime={at}>{date(at)}</time>{items > 1 && ` / ${items} items`}</small>
+    </p>)}
+  </details>;
+}
+
 function ActivityProblem({ incident, onRetried }: { incident: Ops["incidents"][number]; onRetried: (title: string) => void }) {
   const trpc = useTRPC(), cache = useQueryClient();
   const options = { onSuccess: () => onRetried(incident.title),
@@ -91,6 +118,7 @@ function ActivityProblem({ incident, onRetried }: { incident: Ops["incidents"][n
     {retryable && !correction && <div className="actions"><button disabled={retry.isPending} onClick={requestRetry}>
       {retry.isPending ? "Requesting retry..." : comparison ? "Retry comparison" : incident.copyDispatchId ? "Retry cross-seeding" : "Retry"}</button></div>}
     {retry.error && <p role="alert">Could not confirm the retry: {retry.error.message}. Check the refreshed status before trying again.</p>}
+    <ReleaseHistory decisions={incident.decisions} />
     {!mapping && <details><summary>Technical details</summary><p>{incident.code}{incident.jobId ? ` / job #${incident.jobId}` : ""}</p>
       {retryable && correction && <button disabled={retry.isPending} onClick={requestRetry}>Retry after resolving the problem</button>}
     </details>}
@@ -113,6 +141,7 @@ function ActivityWork({ work, downloads }: { work: Ops["activeAcquisitions"][num
     {downloads.length > 1 && <p>{downloads.length} downloads attached to this batch.</p>}
     {downloads.filter(d => d.problem).map(download => <p key={download.key}>{download.problem!.message}</p>)}
     {phase.showWake && work.job.nextWakeAt && <p>Next check: {date(work.job.nextWakeAt)}.</p>}
+    <ReleaseHistory decisions={work.job.decisions} />
     <details><summary>Technical details</summary>
       <p>{work.media} / job #{work.job.id} / {work.job.type}. Attempts {work.job.attempts}/{work.job.maxAttempts}.</p>
       {work.stage && <p>Workflow stage: {work.stage}</p>}
@@ -170,6 +199,13 @@ export function OpsPage() {
           {running.map(item => <ActivityWork key={item.work.job.id} work={item.work} downloads={item.downloads} />)}</div>}
       </section>
       <RecordedDownloads downloads={otherDownloads} />
+      {!!ops.data.recentStops?.length && <details className="activity-disclosure">
+        <summary>Stopped without a replacement in the last 24 hours</summary>
+        {ops.data.recentStops.map(({job,title,href}) => <article key={job.id}>
+          {href ? <Link href={href}>{title}</Link> : title}
+          <ReleaseHistory decisions={job.decisions} />
+        </article>)}
+      </details>}
       {(waiting.length > 0 || ops.data.summary.waiting > 0) && <section className="activity-section" aria-label="Waiting work">
         <h3>Waiting</h3>
         <div className="activity-items">{waiting.map(item => <ActivityWork key={item.work.job.id} work={item.work} downloads={item.downloads} />)}</div>

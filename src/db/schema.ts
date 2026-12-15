@@ -229,6 +229,13 @@ export interface DB {
     "policy_key": string;
   };
 
+  "lifecycle_job_handoffs": {
+    "job_id": number;
+    "previous_job_id": number;
+    "item_id": string;
+    "through_sequence": number;
+  };
+
   "lifecycle_origin_holds": {
     "version_id": string;
     "client_id": string | null;

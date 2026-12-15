@@ -553,6 +553,7 @@ export const libraryRouter = defineRouter({
         type: "import",
         bookId: book.id,
         releaseId: release.id,
+        reviewAssetIds: wrongAssets.map(asset => asset.id),
         payload: {
           reason: "user_reported_wrong_file",
           userReportedIssue: true,

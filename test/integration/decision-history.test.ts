@@ -1,0 +1,153 @@
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import { AttemptStore } from "@podible/lifecycle/store";
+import { hashSessionToken } from "../../src/auth";
+import { finalizeJobJournalMigration, openDatabase, runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
+import { createPodibleFetchHandler } from "../../src/http";
+import { BooksRepo } from "../../src/repo";
+import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
+import { createPackJob } from "../fixtures/parallel-pilot/pack";
+
+function reservePack(repo: BooksRepo) {
+  const job = createPackJob(repo);
+  const id = JSON.parse(job.payload_json!).acquisitionId;
+  const request = repo.tv.acquisition(id)!.request_id!;
+  repo.tv.decision(id,{batchEpisodeIds:repo.tv.wantedEpisodeIds(request)});
+  return {job,acquisitionId:"tv:"+id};
+}
+
+test.each(["fresh","converted"] as const)("Activity, diagnostics and metrics count pack decisions, not episodes (%s)", async layout => {
+  using db = layout === "fresh" ? openDatabase(":memory:") : new Database(":memory:");
+  if (layout === "converted") {
+    runMigrations(db);
+    finalizeJobJournalMigration(db);
+    const legacy = new BooksRepo(db).activityReads;
+    expect(legacy.decisionCounts(Date.now())).toBeNull();
+    expect(legacy.decisions([1]).size).toBe(0);
+    convertApplication(db);
+  }
+  const repo = new BooksRepo(db);
+  repo.ensureSettings();
+  const {job,acquisitionId:attempt} = reservePack(repo);
+  const at = new Date(Date.now()-1000).toISOString();
+  const store = new AttemptStore(db);
+  const choice = { releaseId:"offer:private-release", cursor:"c".repeat(64), position:0, baseline:"b".repeat(64) };
+  repo.transaction(() => {
+    for (let i=0;i<9;i++) store.decision(attempt,choice,at);
+    store.decision(attempt,{releaseId:choice.releaseId,reason:"stalled",action:"next"},at);
+  });
+  const history = repo.activityReads.decisions([job.id,job.id]).get(job.id)!;
+  expect(history).toHaveLength(8);
+  expect(history[0]).toEqual({at,items:8,outcome:"next",reason:"stalled"});
+  expect(history[1]).toEqual({at,items:8,outcome:"selected",reason:null});
+  expect(repo.activityReads.decisionCounts(Date.parse(at))).toEqual([
+    {outcome:"next",reason:"stalled",count:1},
+    {outcome:"selected",reason:null,count:9},
+  ]);
+  expect(repo.activityReads.decisionCounts(Date.parse(at)-1)).toEqual([]);
+  expect(repo.activityReads.decisionCounts(Date.parse(at)+86_400_000)).toEqual([]);
+  const ops = () => createAdminWebRouter({ transmission:null }).routes.ops.handler({
+    repo,startTime:Date.now(),request:new Request("http://localhost/ops"),session:{user_id:1} as never,
+  },{includeJobs:true});
+  const overview = await ops();
+  expect(overview.activeAcquisitions.find(row => row.job.id === job.id)?.job.decisions).toEqual(history);
+  expect(overview.diagnostics.recentJobs.find(row => row.id === job.id)?.decisions).toEqual(history);
+  expect(JSON.stringify(overview)).not.toContain("private-release");
+  db.run("UPDATE operations SET status='failed',failure='operation-failed' WHERE id=?",[repo.getJobExecution(job.id)!.run_id]);
+  expect((await ops()).incidents.find(row => row.jobId === job.id)?.decisions).toEqual(history);
+  const admin = repo.identity.upsertUser({provider:"local",providerUserId:"admin",username:"admin",isAdmin:true});
+  repo.identity.createSession(admin.id,hashSessionToken("admin-fixture"),null,"app");
+  const handler = createPodibleFetchHandler(repo,Date.now());
+  const response = await handler(new Request("http://fixture.invalid/metrics",{headers:{Authorization:"Bearer admin-fixture"}}));
+  expect(response.status).toBe(200);
+  const scrape = await response.text();
+  expect(scrape).toContain('podible_acquisition_decisions_24h{outcome="selected",reason="none"} 9\n');
+  expect(scrape).toContain('podible_acquisition_decisions_24h{outcome="next",reason="stalled"} 1\n');
+  expect(scrape).not.toContain("private-release");
+});
+
+test("historical pack rows coalesce and malformed evidence never becomes a label", () => {
+  using db = openDatabase(":memory:");
+  const repo = new BooksRepo(db);
+  repo.ensureSettings();
+  const {job,acquisitionId} = reservePack(repo);
+  const at = new Date().toISOString();
+  const decision = {acquisitionId,releaseId:"offer:private",reason:"coverage",action:"stop"};
+  for (const reference of [JSON.stringify(decision),"{broken",JSON.stringify({...decision,reason:undefined,action:"selected"}),
+    ...Array.from({length:9},(_,i) => JSON.stringify({...decision,reason:"private-title"+i}))])
+    db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
+      SELECT item_id,'candidate-rejected',?,? FROM lifecycle_acquisition_items WHERE acquisition_id=?`,
+    [reference,at,acquisitionId]);
+  expect(repo.activityReads.decisions([job.id]).get(job.id)).toEqual([{at,outcome:"stop",reason:"coverage",items:8}]);
+  expect(repo.activityReads.decisionCounts(Date.now())).toEqual([{outcome:"stop",reason:"coverage",count:1}]);
+  expect(new AttemptStore(db).decisions(acquisitionId).length).toBe(11);
+});
+
+test("a handoff carries only the decisions about that item made before the transaction", async () => {
+  using db = openDatabase(":memory:");
+  const repo = new BooksRepo(db);
+  const bookId = repo.catalog.createBook({title:"Shared title",author:"Fixture"}).id;
+  const search = repo.createJob({type:"acquire",bookId});
+  const decisions = new AttemptStore(db);
+  const at = new Date().toISOString();
+  const choose = (format:string,reason:string) => repo.transaction(() =>
+    decisions.decision("discovery:"+search.id,{releaseId:"offer:fixture",action:"next",reason},at,format+":"+bookId));
+  choose("audio","oversize");
+  choose("ebook","unsupported");
+  const release = repo.bookReleases.create({bookId,mediaType:"ebook",title:"Fixture",provider:"fixture",
+    infoHash:"a".repeat(40),url:"fixture",status:"snatched"});
+  const input = {type:"download" as const,bookId,releaseId:release.id};
+  const child = repo.createJob({...input,previousJobId:search.id});
+  const sibling = repo.createJob(input);
+  choose("ebook","capacity");
+  const item = "ebook:"+bookId;
+  expect(() => repo.transaction(() => {
+    repo.recordTransferRejection(child,item,"invalid-files","next");
+    throw new Error("interrupted write");
+  })).toThrow("interrupted write");
+  repo.transaction(() => repo.recordTransferRejection(child,item,"stalled","stop"));
+  const history = repo.activityReads.decisions([child.id,sibling.id,search.id]);
+  expect(history.get(child.id)?.map(row => row.reason)).toEqual(["stalled","unsupported"]);
+  expect(history.has(sibling.id)).toBe(false);
+  expect(history.get(search.id)?.map(row => row.reason)).toEqual(["capacity","unsupported","oversize"]);
+  expect(repo.activityReads.decisionCounts(Date.now())?.reduce((total,row) => total+row.count,0)).toBe(4);
+  const unrelated = repo.createJob({type:"acquire",bookId,payload:{media:["audio"]}});
+  const before = repo.listJobsByType("download").length;
+  expect(() => repo.createJob({...input,previousJobId:unrelated.id})).toThrow("no common items");
+  expect(repo.listJobsByType("download")).toHaveLength(before);
+  repo.markJobCancelled(child.id);
+  repo.ensureSettings();
+  const overview = await createAdminWebRouter({transmission:null}).routes.ops.handler({
+    repo,startTime:Date.now(),request:new Request("http://localhost/ops"),session:{user_id:1} as never,
+  },{includeJobs:false});
+  expect(overview.diagnostics.recentJobs).toEqual([]);
+  expect(overview.recentStops?.map(row => [row.title,row.job.id,row.job.decisions]))
+    .toEqual([["Shared title",child.id,history.get(child.id)]]);
+  expect(repo.activityReads.recentStopIds(Date.now()+86_400_000)).toEqual([]);
+});
+
+test("wrong-file review follows the asset producer across jobs on the same acquisition", () => {
+  using db = openDatabase(":memory:");
+  const repo = new BooksRepo(db);
+  const bookId = repo.catalog.createBook({title:"Fixture",author:"Fixture"}).id;
+  const search = repo.createJob({type:"acquire",bookId});
+  repo.transaction(() => new AttemptStore(db).decision("discovery:"+search.id,
+    {releaseId:"offer:first"},new Date().toISOString(),"ebook:"+bookId));
+  const release = repo.bookReleases.create({bookId,mediaType:"ebook",title:"Fixture",provider:"fixture",
+    infoHash:"b".repeat(40),url:"fixture",status:"imported"});
+  const input = {bookId,releaseId:release.id};
+  const producer = repo.createJob({...input,type:"download",previousJobId:search.id});
+  const asset = repo.assets.addAsset({bookId,kind:"single",mime:"application/pdf",totalSize:1,
+    manifestationId:repo.assets.addManifestation({bookId,kind:"ebook"}).id,
+    sourceReleaseId:release.id,importKey:"import:"+producer.id,files:[{path:"example.pdf",size:1,start:0,end:0,durationMs:0}]});
+  repo.createJob({...input,type:"download"});
+  const review = repo.createJob({...input,type:"import",reviewAssetIds:[asset.id]});
+  const ambiguous = repo.createJob({...input,type:"import",reviewAssetIds:[asset.id,9999]});
+  repo.transaction(() => repo.recordTransferRejection(review,"ebook:"+bookId,"wrong-file","next"));
+  const repair = repo.createJob({type:"acquire",bookId,previousJobId:review.id});
+  const history = repo.activityReads.decisions([repair.id,ambiguous.id,producer.id]);
+  expect(history.get(repair.id)?.map(row => row.reason)).toEqual(["wrong-file",null]);
+  expect(history.get(producer.id)?.map(row => row.reason)).toEqual([null]);
+  expect(history.has(ambiguous.id)).toBe(false);
+});
