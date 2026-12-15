@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 import { randomUUID } from "node:crypto";
 import { withKeyedMutex } from "../runtime/keyed-mutex";
@@ -8,16 +9,7 @@ import { admitTorrentUse, assertTorrentBindingWritable, assertTorrentDatabaseWri
 function store(db: Database, beforeWrite: () => void) {
   return {
     transaction<T>(action: SyncTransactionCallback<T>): T { return immediateTransaction(db, beforeWrite, action); },
-    getJsonState<T>(key: string): T | null {
-      const row = db.query("SELECT value_json FROM app_state WHERE key=?").get(key) as { value_json: string } | null;
-      return row ? JSON.parse(row.value_json) as T : null;
-    },
-    setJsonState(key: string, value: unknown) {
-      beforeWrite();
-      db.query(`INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)
-        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`)
-        .run(key, JSON.stringify(value), new Date().toISOString());
-    },
+    registrations:new RegistrationJournal(db,beforeWrite),
   };
 }
 const privateRef = (ref: TorrentRecordRef) => /^transmission:[a-f0-9-]{36}$/.test(ref.clientId);

@@ -227,10 +227,11 @@ test("converted items continue through the same commands after the original tabl
     UPDATE movie_acquisitions SET finished_at=created_at;`);
   convert(db);
   // Keep only the tables installed by the standalone lifecycle package,
-  // including the shared retention ledger. No family reads can help.
+  // including the retention ledger and admission journal. No family reads can help.
   db.exec("PRAGMA foreign_keys=OFF");
   const legacy = db.query<{ name: string }, []>(`SELECT name FROM sqlite_schema WHERE type='table'
-    AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'lifecycle_%' AND name<>'retention_resources'`).all();
+    AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'lifecycle_%' AND name NOT IN ('retention_resources','app_state')`).all();
+  db.exec("DELETE FROM app_state");
   for (const { name } of legacy) db.exec('DROP TABLE "' + name.replaceAll('"', '""') + '"');
   db.exec("PRAGMA foreign_keys=ON");
   const store = new LifecycleStore(db);

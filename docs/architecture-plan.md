@@ -101,8 +101,21 @@ planning and 120 seconds at dispatch, a retry at 110 stays fenced. An older
 report from even one tracker also blocks replay. A refusal before the first
 send releases the claim, unlike a lost response. Regression tests run the
 real adapter against mocked RPC, including changed tracker and mode.
-Maintenance intents and item claims still have separate storage and
-admission mechanisms. No live retirement or conversion was exercised.
+No live retirement or conversion was exercised.
+
+**Shared revision 16 (local):** [One registration journal](../packages/lifecycle/registration.ts)
+arbitrates producers and removal for both item jobs and maintenance, even
+before an item or transfer exists. Recovery queries actual claims via a
+SQLite index, not a second list of pending IDs. Revision 15 item history
+is imported transactionally; conflicting producers abort the upgrade.
+Incomplete proof can settle confirmed absence but cannot authorize a retry.
+
+Independent review found that a busy producer could permanently skip
+withdrawal, a missing list could let demand through, and item claims
+could crowd out maintenance. [Album restart](../test/integration/album-lifecycle.test.ts)
+now waits for the producer. [Journal](../test/unit/lifecycle-retirement.test.ts)
+and [maintenance](../test/unit/torrent-retirement.test.ts) tests cover
+concurrent connections, lost replies, rollback and separate recovery budgets.
 
 **Ranked recovery (local):** The [engine](../packages/engine/acquisition.ts)
 stops after the first accepted edition, not after starting every alternative.

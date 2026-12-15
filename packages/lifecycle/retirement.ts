@@ -1,19 +1,43 @@
 import type { Database } from "bun:sqlite";
+import { z } from "zod";
+import { journalDigest, RegistrationJournal, type RegistrationRef } from "./registration";
 import { fileManifest } from "./versions";
 
 type Registration = { id: string; clientId: string; nativeId: string };
-type Proof = { registration: string; trackers: string; seedSeconds: number; announcedAt: number[] };
+const proofSchema = z.object({
+  registration:z.string().regex(/^[a-f0-9]{64}$/),trackers:z.string().regex(/^[a-f0-9]{64}$/),
+  seedSeconds:z.number().int().nonnegative(),announcedAt:z.array(z.number().int().nonnegative()).min(1),
+});
+type Proof = z.infer<typeof proofSchema>;
+const commandSchema = z.strictObject({workId:z.string(),transferId:z.string(),operationId:z.string()});
+type Command = z.infer<typeof commandSchema>;
+const itemIntent = z.strictObject({
+  operationId:z.string(), command:commandSchema, clientId:z.string(), infoHash:z.string(),
+  fenceId:z.string().uuid(), fenceGeneration:z.number().int().positive(),
+  itemIds:z.array(z.string()).min(1), phase:z.enum(["dispatching","retired"]),
+  removalProof:proofSchema.nullable(), createdAt:z.string(), updatedAt:z.string(),
+});
+const identity = (command: Command) => "item:" + journalDigest([command.workId,command.transferId,command.operationId]);
+const reference = (t: Registration) => ({clientId:t.clientId,infoHash:t.nativeId});
 
-const pendingIntent = `e.event='retiring' AND NOT EXISTS (
-  SELECT 1 FROM lifecycle_events done WHERE done.item_id=e.item_id
-    AND done.event='retired' AND done.reference=e.reference AND done.sequence>e.sequence
-)`;
+function pendingItems(db: Database) {
+  const journal = new RegistrationJournal(db);
+  return journal.pending().flatMap(({ref,claim}) => {
+    if (!claim.operationId.startsWith("item:")) return [];
+    const value = journal.intent(claim.operationId,itemIntent);
+    if (!value || value.phase!=="dispatching" || value.operationId!==claim.operationId ||
+      identity(value.command)!==claim.operationId || value.fenceId!==claim.id || value.fenceGeneration!==claim.generation ||
+      value.clientId!==ref.clientId || value.infoHash!==ref.infoHash || journalDigest(value.itemIds)!==claim.consumerRevision)
+      throw new Error("Inconsistent pending item retirement");
+    return [value];
+  });
+}
 
 // Call inside the request transaction, including existing members on renewal.
 export function assertNoRetirement(db: Database, itemIds: readonly string[]): void {
-  if (db.query(`
-    SELECT 1 FROM json_each(?) items JOIN lifecycle_events e ON e.item_id=items.value
-    WHERE ${pendingIntent} LIMIT 1`).get(JSON.stringify(itemIds))) throw new Error("Item retirement in progress");
+  const items = new Set(itemIds);
+  if (pendingItems(db).some(intent => intent.itemIds.some(id => items.has(id))))
+    throw new Error("Item retirement in progress");
 }
 
 // Attachment is not ownership. Prove each attempted item from that exact
@@ -127,8 +151,6 @@ const eligible = `
     WHERE i.work_id=?1 AND (?2 IS NULL OR t.id=?2) AND t.client_id<>'' AND t.native_id<>''
       AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds h
         WHERE h.client_id IS NULL OR h.native_id IS NULL OR (h.client_id=t.client_id AND h.native_id=t.native_id))
-      AND NOT EXISTS (SELECT 1 FROM lifecycle_events e
-        WHERE e.event='retired' AND e.reference ->> '$.transferId'=t.id)
   ), ${consumers}, blocked AS (
     SELECT id FROM incomplete
     UNION ALL
@@ -181,7 +203,15 @@ export class RetirementStore {
     const registrations = new Map<string, Registration>();
     for (const { id,clientId,nativeId } of this.coverage(workId,null))
       registrations.set(id,{ id,clientId,nativeId });
-    return [...registrations.values()];
+    const journal = new RegistrationJournal(this.db);
+    // A producer or a different pending removal defers the job, not
+    // completes it. Only confirmed retirement is a terminal exclusion.
+    return [...registrations.values()].filter(row => !journal.state(reference(row)).retired);
+  }
+
+  busy(row: Registration) {
+    const state = new RegistrationJournal(this.db).state(reference(row));
+    return !!state.claim || !!state.users.length;
   }
 
   // A live client mode is not evidence of which operation created the record.
@@ -196,53 +226,33 @@ export class RetirementStore {
   // Lost removal acknowledgements must be reconciled even if the original
   // evidence has since changed. Do not rediscover eligibility here.
   pending(workId: string, operationId: string): Registration[] {
-    return this.db.query<Registration,[string,string]>(`
-      SELECT DISTINCT t.id,t.client_id AS clientId,t.native_id AS nativeId
-      FROM lifecycle_events e JOIN lifecycle_transfers t ON t.id=e.reference ->> '$.transferId'
-      WHERE ${pendingIntent} AND e.reference ->> '$.workId'=? AND e.reference ->> '$.operationId'=?
-      ORDER BY t.id`).all(workId,operationId);
+    return pendingItems(this.db).filter(intent => intent.command.workId===workId && intent.command.operationId===operationId)
+      .map(intent => ({id:intent.command.transferId,clientId:intent.clientId,nativeId:intent.infoHash}))
+      .sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   }
 
-  private intents(transferId: string) {
-    return this.db.query<{ item_id: string; reference: string },[string]>(`
-      SELECT item_id,reference FROM lifecycle_events
-      WHERE event='retiring' AND reference ->> '$.transferId'=? ORDER BY item_id`).all(transferId);
-  }
-
-  private record(items: readonly { item_id: string }[], event: "retiring" | "retired" | "removal-proof", reference: string, at: string) {
-    for (const { item_id } of items) this.db.run(
-      "INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES(?,?,?,?)",[item_id,event,reference,at]);
+  private record(items: string[], event: "retiring" | "retired", command: Command, at: string) {
+    for (const item of items) this.db.run(
+      "INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES(?,?,?,?)",[item,event,JSON.stringify(command),at]);
   }
 
   claim(workId: string, transferId: string, operationId: string, at: string,
     authorize: (prior: Proof | null) => Proof | null): boolean {
     return this.db.transaction(() => {
       this.beforeWrite();
-      const items = this.coverage(workId,transferId);
-      if (!items.length) return false;
-      const reference = JSON.stringify({ workId,transferId,operationId });
-      const prior = this.intents(transferId);
-      if (prior.length && (prior.length !== items.length ||
-          prior.some((row,i) => row.reference !== reference || row.item_id !== items[i].item_id))) return false;
-      // Pin evidence to the same ordered coverage and operation. The original
-      // intent remains immutable even if a retry observes more seed time.
-      const proofs = this.db.query<{proof: string; count:number},[string,string]>(`
-        WITH latest AS (
-          SELECT (SELECT reference FROM lifecycle_events
-            WHERE item_id=i.value AND event='removal-proof' AND reference ->> '$.intent'=?
-            ORDER BY sequence DESC LIMIT 1) AS proof
-          FROM json_each(?) i
-        )
-        SELECT proof, count(*) AS count
-        FROM latest WHERE proof IS NOT NULL GROUP BY proof`).all(reference,JSON.stringify(items.map(i => i.item_id)));
-      if (prior.length ? proofs.length !== 1 || proofs[0]!.count !== items.length : proofs.length !== 0) return false;
-      const last: Proof | null = proofs[0] ? JSON.parse(proofs[0].proof) : null;
-      const proof = authorize(last);
+      const rows = this.coverage(workId,transferId);
+      if (!rows.length) return false;
+      const command = {workId,transferId,operationId}, id = identity(command);
+      const ref = reference(rows[0]!), items = rows.map(row => row.item_id);
+      const journal = new RegistrationJournal(this.db);
+      const current = journal.state(ref);
+      if (current.retired || current.users.length || (current.claim && current.claim.operationId!==id)) return false;
+      const prior = pendingItems(this.db).find(intent => intent.operationId===id);
+      if (current.claim && (!prior?.removalProof || current.claim.consumerRevision!==journalDigest(items))) return false;
+      const proof = authorize(prior?.removalProof ?? null);
       if (!proof) return false;
-      if (!prior.length) this.record(items,"retiring",reference,at);
-      const next = JSON.stringify({intent:reference,registration:proof.registration,
-        trackers:proof.trackers,seedSeconds:proof.seedSeconds,announcedAt:proof.announcedAt});
-      if (proofs[0]?.proof !== next) this.record(items,"removal-proof",next,at);
+      claimItems(journal,ref,command,items,proof,prior?.createdAt ?? at,at);
+      if (!prior) this.record(items,"retiring",command,at);
       return true;
     }).immediate();
   }
@@ -250,12 +260,60 @@ export class RetirementStore {
   finish(workId: string, transferId: string, operationId: string, at: string): void {
     this.db.transaction(() => {
       this.beforeWrite();
-      const reference = JSON.stringify({ workId,transferId,operationId });
-      const prior = this.intents(transferId);
-      if (!prior.length || prior.some(row => row.reference !== reference))
-        throw new Error("No matching retirement claim");
-      if (this.db.query("SELECT 1 FROM lifecycle_events WHERE event='retired' AND reference=?").get(reference)) return;
-      this.record(prior,"retired",reference,at);
+      const command = {workId,transferId,operationId}, id = identity(command);
+      const journal = new RegistrationJournal(this.db);
+      const prior = journal.intent(id,itemIntent);
+      if (!prior || identity(prior.command)!==id) throw new Error("No matching retirement claim");
+      if (prior.phase==="retired") return;
+      if (!pendingItems(this.db).some(row => row.operationId===id)) throw new Error("Missing retirement claim");
+      finishItems(journal,prior,at);
+      this.record(prior.itemIds,"retired",command,at);
     }).immediate();
+  }
+}
+
+function claimItems(journal: RegistrationJournal, ref: RegistrationRef, command: Command, itemIds: string[],
+  removalProof: Proof | null, createdAt: string, updatedAt: string) {
+  const operationId = identity(command);
+  const claim = journal.claim(ref,{operationId,bindingDigest:journalDigest(ref),
+    configurationDigest:journalDigest(command.workId),consumerRevision:journalDigest(itemIds)});
+  const intent = itemIntent.parse({operationId,command,...ref,itemIds,removalProof,createdAt,updatedAt,
+    phase:"dispatching",fenceId:claim.id,fenceGeneration:claim.generation});
+  journal.saveIntent(intent);
+  return intent;
+}
+
+function finishItems(journal: RegistrationJournal, intent: z.infer<typeof itemIntent>, updatedAt: string) {
+  journal.finish(intent,intent.operationId,{id:intent.fenceId,generation:intent.fenceGeneration},true);
+  journal.saveIntent(itemIntent.parse({...intent,phase:"retired",updatedAt}));
+}
+
+// Revision 15 duplicated the intent and proof on every covered item. A
+// missing or conflicting proof permits absence reconciliation, not replay.
+export function importItemRetirements(db: Database) {
+  if (!db.inTransaction) throw new Error("Retirement conversion requires a transaction");
+  const journal = new RegistrationJournal(db);
+  const operations = db.query<{reference:string; at:string},[]>(`
+    SELECT reference,min(occurred_at) AS at FROM lifecycle_events
+    WHERE event='retiring' GROUP BY reference ORDER BY min(sequence)`).all();
+  for (const {reference,at} of operations) {
+    const command = commandSchema.parse(JSON.parse(reference));
+    const ref = db.query<RegistrationRef,[string]>(`
+      SELECT client_id AS clientId,native_id AS infoHash FROM lifecycle_transfers WHERE id=?`).get(command.transferId);
+    if (!ref) throw new Error("Retirement transfer missing during upgrade");
+    const rows = db.query<{id:string;proof:string|null;finished:string|null},[string]>(`
+      SELECT e.item_id AS id,
+        (SELECT p.reference FROM lifecycle_events p WHERE p.item_id=e.item_id AND p.event='removal-proof'
+          AND p.reference ->> '$.intent'=e.reference ORDER BY p.sequence DESC LIMIT 1) AS proof,
+        (SELECT d.occurred_at FROM lifecycle_events d WHERE d.item_id=e.item_id AND d.event='retired'
+          AND d.reference=e.reference AND d.sequence>e.sequence) AS finished
+      FROM lifecycle_events e WHERE e.event='retiring' AND e.reference=? ORDER BY e.item_id`).all(reference);
+    const first = rows[0]!;
+    if (rows.some(row => row.finished!==first.finished) || new Set(rows.map(row => row.id)).size!==rows.length)
+      throw new Error("Inconsistent retirement history");
+    const proof = first.proof && rows.every(row => row.proof===first.proof)
+      ? proofSchema.safeParse(JSON.parse(first.proof)).data ?? null : null;
+    const intent = claimItems(journal,ref,command,rows.map(row => row.id),proof,at,at);
+    if (first.finished) finishItems(journal,intent,first.finished);
   }
 }

@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { assertNoPendingTorrentRetirements } from "../media/torrent-retirement-admission";
 import { parseSettings, defaultSettings } from "../settings";
 import type { AppSettings } from "../app-types";
@@ -13,6 +14,7 @@ function stringifySettings(value: AppSettings): string {
 export const PLEX_OWNER_DEVICE_STATE = "plex-owner-device";
 
 export class SettingsStore {
+  get registrations() { return new RegistrationJournal(this.db,this.beforeWrite); }
   constructor(private db: Database, private beforeWrite: () => void = () => {}) {}
 
   transaction<T>(fn: SyncTransactionCallback<T>): T {

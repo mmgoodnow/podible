@@ -16,12 +16,6 @@ CREATE TABLE app_login_attempts (
   created_at TEXT NOT NULL
 );
 
-CREATE TABLE app_state (
-  key TEXT PRIMARY KEY,
-  value_json TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
 CREATE TABLE "asset_file_keys" (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   asset_id INTEGER NOT NULL,

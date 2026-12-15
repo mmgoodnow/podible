@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { indexRegistrationClaims } from "./registration";
 
 // Install once on an isolated destination. IDs are opaque: family adapters
 // assign stable IDs to catalog objects; no query parses an ID to route work.
@@ -24,6 +25,14 @@ export const directSuspensions = `
   WHERE namespace='item' AND desired_presence='evicted'`;
 
 function createDemand(db: Database) {
+  // The admission journal can precede a transfer (e.g. an add whose
+  // acknowledgement was lost). Keep existing registrations on conversion.
+  db.exec(`CREATE TABLE IF NOT EXISTS app_state (
+  key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+)`);
+  indexRegistrationClaims(db);
   db.exec(`
     ${retentionResources}
     CREATE VIEW lifecycle_suspensions AS ${directSuspensions};

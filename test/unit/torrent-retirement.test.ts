@@ -16,6 +16,61 @@ import { readConsumerCount } from "../../src/media/torrent-retirement-query";
 import { stewardshipBinding } from "../../src/media/torrent-stewardship";
 import { hashSessionToken } from "../../src/auth";
 import { convertApplication } from "../../src/db/lifecycle/application";
+import { InventoryStore, LifecycleStore } from "@podible/lifecycle/store";
+import { RetirementStore } from "@podible/lifecycle/retirement";
+import { Database } from "bun:sqlite";
+import { BooksRepo } from "../../src/repo";
+
+test("an item removal and a producer cannot both own a client registration across restart", async () => {
+  const s = await retirementFixture({converted:true});
+  try {
+    const lifecycle = new LifecycleStore(s.db);
+    lifecycle.request({ id:"request",userId:1,workId:"album",family:"fixture",items:[{id:"a",format:"part",policyKey:"default"}] });
+    lifecycle.begin({id:"attempt",reason:"initial",itemIds:["a"]});
+    const transfer = {id:"torrent:1",clientId:s.ref.clientId,nativeId:s.ref.infoHash};
+    lifecycle.attach({acquisitionId:"attempt",transfer,release:{id:"r",provider:"fixture",externalId:"r"}});
+    lifecycle.stage({acquisitionId:"attempt",transferId:transfer.id,releaseId:"r",versionId:"v",
+      items:[{itemId:"a",files:[{id:"file",path:"sample",sizeBytes:1}]}]});
+    lifecycle.activate("v",["a"]);
+    lifecycle.withdraw("request",1);
+    const store = new RetirementStore(s.db);
+    const authorize = () => ({registration:"a".repeat(64),trackers:"b".repeat(64),seedSeconds:30*86400,announcedAt:[100]});
+    const token = admitTorrentUse(s.repo,s.ref,randomUUID());
+    expect(store.claim("album",transfer.id,"op","1",authorize)).toBe(false);
+    finishTorrentUse(s.repo,s.ref,token);
+    expect(store.claim("album",transfer.id,"op","2",authorize)).toBe(true);
+    using reopened = new Database(s.db.filename);
+    const repo = new BooksRepo(reopened);
+    expect(() => assertNoPendingTorrentRetirements(repo)).toThrow("unresolved");
+    expect(() => admitTorrentUse(repo,s.ref,randomUUID())).toThrow("retiring");
+    expect(() => assertTorrentDatabaseWritable(reopened,s.ref)).toThrow("retiring");
+    new RetirementStore(reopened).finish("album",transfer.id,"op","3");
+    expect(() => assertNoPendingTorrentRetirements(s.repo)).not.toThrow();
+    expect(() => admitTorrentUse(s.repo,s.ref,randomUUID())).toThrow("retired");
+  } finally { await s.close(); }
+});
+
+test("uncertain maintenance dispatch fences lifecycle attachment on another connection and after reconciliation", async () => {
+  const s = await retirementFixture();
+  try {
+    convertApplication(s.db);
+    const locator = {...s.locator,operationId:randomUUID()};
+    s.loseAck();
+    expect((await s.service.execute(s.ctx,s.job,locator)).status).toBe("pending");
+    // Pre-upgrade maintenance claims kept the identity on the intent only.
+    s.db.exec(`UPDATE app_state SET value_json=json_remove(value_json,'$.claim.ref')
+      WHERE key GLOB 'torrent-retirement:admission:v1:*';
+      DELETE FROM app_state WHERE key IN ('torrent-retirement:claims:v1','torrent-retirement:pending:v1')`);
+    using reopened = new Database(s.db.filename);
+    reopened.exec("PRAGMA foreign_keys=ON");
+    expect(new TorrentRetirement(new BooksRepo(reopened)).pending().map(p => p.operationId)).toEqual([locator.operationId]);
+    const bind = reopened.transaction(() => new InventoryStore(reopened).attach("other","torrent:1","now"));
+    expect(() => bind()).toThrow("retiring");
+    expect((await s.service.execute(s.ctx,s.job,locator)).status).toBe("retired");
+    expect(() => bind()).toThrow("retired");
+    expect(s.removeCount()).toBe(1);
+  } finally { await s.close(); }
+});
 
 test("a transfer consumer with no matching catalog key prevents retirement and reassignment", async () => {
   const s = await retirementFixture();

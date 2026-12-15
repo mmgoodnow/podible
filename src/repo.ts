@@ -40,12 +40,14 @@ import { ActivityReads } from "./activity-reads";
 import { NotificationsRepo } from "./notifications/repo";
 import { JobStore } from "./db/job-store";
 import { ItemJobs } from "./db/lifecycle/item-jobs";
+import { RegistrationJournal } from "@podible/lifecycle/registration";
 import type { AppSettings, DownloadView, JobRow, JobStatus, JobType } from "./app-types";
 
 import { SettingsStore } from "./db/settings-store";
 export { PLEX_OWNER_DEVICE_STATE } from "./db/settings-store";
 
 export class BooksRepo extends JobStore {
+  get registrations() { return new RegistrationJournal(this.db,this.beforeWrite); }
   get itemJobs() { return new ItemJobs(this.db,this,this.beforeWrite,this.retention); }
   readonly identity: IdentityStore;
   readonly catalog: BookCatalog;

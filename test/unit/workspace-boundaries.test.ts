@@ -32,7 +32,7 @@ test("runtime modules form an acyclic graph after TypeScript erasure", async () 
 const edges: Record<string, string[]> = {
   books: [],
   engine: [],
-  lifecycle: [],
+  lifecycle: ["zod"],
   operations: [],
   policy: [],
   tv: [],

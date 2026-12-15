@@ -3,8 +3,12 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./registration": "./registration.ts",
     "./retirement": "./retirement.ts",
     "./schema": "./schema.ts",
     "./store": "./store.ts"
+  },
+  "dependencies": {
+    "zod": "^4.3.6"
   }
 }

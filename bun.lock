@@ -51,6 +51,9 @@
     },
     "packages/lifecycle": {
       "name": "@podible/lifecycle",
+      "dependencies": {
+        "zod": "^4.3.6",
+      },
     },
     "packages/operations": {
       "name": "@podible/operations",

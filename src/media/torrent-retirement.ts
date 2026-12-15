@@ -17,9 +17,7 @@ import {
   type PackRetirementLocator, type RetirementBinding, type RetirementConsumerSnapshot, type RetirementIntent, type TorrentRetirementFence,
 } from "./torrent-retirement-types";
 
-const prefix = "torrent-retirement:intent:v1:";
 const activeKey = (key: string) => "torrent-retirement:binding:v1:" + key;
-const pendingKey = "torrent-retirement:pending:v1";
 export type TorrentRetirementAdapters = { fence?: TorrentRetirementFence; daemon?: RetirementDaemon | null;
   now?: () => number; readIdentityDigest?: () => string;
   packLibrary?: PackRetirementLibrary;
@@ -59,13 +57,18 @@ export class TorrentRetirement {
     return !!id && this.intent(id)?.phase === "retired";
   }
   intent(operationId: string) {
-    const parsed = retirementIntentSchema.safeParse(this.repo.getJsonState(prefix + operationId));
-    return parsed.success ? parsed.data : null;
+    return this.repo.registrations.intent(operationId,retirementIntentSchema);
   }
   get(operationId: string) { const intent = this.intent(operationId); return intent ? view(intent) : null; }
   pending() {
-    const parsed = z.array(z.string().uuid()).max(5).safeParse(this.repo.getJsonState(pendingKey));
-    return parsed.success ? parsed.data.flatMap((id) => { const intent = this.intent(id); return intent && !["retired", "aborted"].includes(intent.phase) ? [intent] : []; }) : [];
+    return this.repo.registrations.pending().flatMap(({ref,claim}) => {
+      if (claim.operationId.startsWith("item:")) return [];
+      const intent = this.intent(claim.operationId);
+      if (!intent || intent.operationId!==claim.operationId || intent.clientId!==ref.clientId ||
+          intent.infoHash!==ref.infoHash || intent.fenceId!==claim.id || intent.fenceGeneration!==claim.generation ||
+          intent.phase==="retired" || intent.phase==="aborted") throw new Error("Inconsistent maintenance retirement");
+      return [intent];
+    });
   }
   preview(input: z.input<typeof retirementPreviewParamsSchema> = {}) {
     const params = retirementPreviewParamsSchema.parse(input), now = (this.adapters.now ?? Date.now)();
@@ -146,13 +149,12 @@ export class TorrentRetirement {
       if (!stored || retirementDigest(stored) !== retirementDigest(value) || this.repo.getJsonState(activeKey(binding.key)) !== value.operationId)
         throw new Error("Retirement intent changed");
       const next = retirementIntentSchema.parse({ ...stored, phase, removalProof, updatedAt: new Date(now()).toISOString(), reason });
-      this.repo.setJsonState(prefix + next.operationId, next); return next;
+      this.repo.registrations.saveIntent(next); return next;
     });
     const finish = (value: RetirementIntent, phase: "retired" | "aborted", reason: string) => this.repo.transaction(() => {
       const next = transition(value, phase, reason, !!packNomination || !!testItem);
       fence.finish(binding, next.operationId, { id: next.fenceId, generation: next.fenceGeneration }, phase === "retired" ? "retired" : "aborted-before-dispatch");
       if (phase === "aborted") this.repo.setJsonState(activeKey(binding.key), null);
-      this.repo.setJsonState(pendingKey, this.pending().map((value) => value.operationId));
       return next;
     });
     if (intent?.phase === "planned" && originCancelled(intent)) {
@@ -253,8 +255,7 @@ export class TorrentRetirement {
           reason: testItem ? "Withdrawn test request met its seed minimum; record only."
             : packProof ? "Exact single episode displaced by a verified selected season pack; files must not be deleted."
             : "Durable orphan-only record retirement intent; files must not be deleted." });
-        this.repo.setJsonState(prefix + value.operationId, value); this.repo.setJsonState(activeKey(binding.key), value.operationId);
-        this.repo.setJsonState(pendingKey, [...pending.map((item) => item.operationId), value.operationId]);
+        this.repo.registrations.saveIntent(value); this.repo.setJsonState(activeKey(binding.key), value.operationId);
         return value;
       });
       await this.adapters.afterCheckpoint?.("intent-committed");

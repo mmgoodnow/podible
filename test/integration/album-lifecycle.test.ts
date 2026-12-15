@@ -1,3 +1,4 @@
+import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -615,6 +616,22 @@ async function withdrawOriginal(f: ReturnType<typeof fixture>) {
   f.app.expectTracks(0, original!);
   return { original: original!, retireId: retirement.jobId! };
 }
+
+test("a producer defers retirement across restart without consuming the withdrawal",async () => {
+  using f = fixture();
+  const {retireId} = await withdrawOriginal(f);
+  expireGrace(f.app.db,1);
+  const {clientId,nativeId} = offer("original").transfer;
+  const ref = {clientId,infoHash:nativeId};
+  const token = f.app.db.transaction(() => new RegistrationJournal(f.app.db).admit(ref,crypto.randomUUID()))();
+  await f.app.step(retireId);
+  expect(f.app.operation(retireId).status).toBe("waiting");
+  expect(f.removals).toEqual([]);
+  const app = f.restart();
+  app.db.transaction(() => new RegistrationJournal(app.db).release(ref,token))();
+  await app.run(retireId);
+  expect(f.removals).toEqual(["original"]);
+});
 
 test("retirement refuses a changed registration mode even with identical files", async () => {
   using f = fixture();

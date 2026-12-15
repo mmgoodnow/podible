@@ -27,6 +27,10 @@ async function retire(jobs: ItemJobs, command: ItemCommand, services: ItemServic
   }
   let deferred = false;
   for (const transfer of pending.length ? pending : store.candidates(workId)) {
+    if (!pending.length && store.busy(transfer)) {
+      deferred = true;
+      continue;
+    }
     const removed = await retireRegistration(services,{
       transfer,operationId:id,pending:pending.length > 0,assertActive:active,
       seedOnly:() => store.seedOnly(transfer.id),

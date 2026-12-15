@@ -1,9 +1,9 @@
-import { createHash } from "node:crypto";
+import { journalDigest } from "@podible/lifecycle/registration";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import { retirementEvidenceSchema, type RetirementEvidence } from "./torrent-retirement-types";
 
-export const retirementDigest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+export const retirementDigest = journalDigest;
 const prefix = "torrent-retirement:evidence:v1:";
 const count = z.number().int().nonnegative().safe();
 const trackersSchema = z.array(z.object({

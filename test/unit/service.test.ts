@@ -201,7 +201,9 @@ describe("snatch transport", () => {
           expect(client.controls).toEqual([]);
           return;
         }
-        expect(repo.getJobStatus(first.jobId!)).toBe("cancelled");
+        const cancelled = group.results.filter(part => repo.getJobStatus(part.jobId!)==="cancelled");
+        expect(cancelled).toHaveLength(1);
+        const stopped = cancelled[0]!;
         expect(client.controls).toEqual(scenario === "unknown" ? [] : ["quiesce"]);
         if (scenario === "retry") {
           repo.retryJob(first.jobId!);
@@ -211,9 +213,9 @@ describe("snatch transport", () => {
         if (scenario === "multipart") {
           repo.catalog.recordRequest(book.id,reader.id);
           triggerAutoAcquire(repo,book.id,["audio"]);
-          expect(repo.getJobStatus(first.jobId!)).toBe("queued");
+          expect(repo.getJobStatus(stopped.jobId!)).toBe("queued");
           for (let i=0;i<3;i++) expect(await tick()).toBe(true);
-          expect(client.resumes.filter(h => h===hash)).toHaveLength(2);
+          expect(client.resumes.filter(h => h===stopped.release.info_hash)).toHaveLength(2);
           expect(client.adds).toHaveLength(2);
           expect(repo.listJobsByType("download")).toHaveLength(2);
         }

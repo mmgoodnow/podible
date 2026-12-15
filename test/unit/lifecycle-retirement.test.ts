@@ -1,7 +1,9 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { assertNoRetirement, RetirementStore } from "@podible/lifecycle/retirement";
+import { assertNoRetirement, importItemRetirements, RetirementStore } from "@podible/lifecycle/retirement";
 import { installLifecycle } from "@podible/lifecycle/schema";
+import { RegistrationJournal } from "@podible/lifecycle/registration";
+import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
 import { AttemptStore, DemandStore, LifecycleStore, VersionStore } from "@podible/lifecycle/store";
 
 const workId = "work";
@@ -76,18 +78,91 @@ test("claim is exclusive, survives restart and retires the registration without 
   expect(reopened.query("SELECT id FROM lifecycle_files ORDER BY id").values()).toEqual([["a"],["b"]]);
 });
 
+function historicalClaim(db: Database, transferId = "source", finished = false) {
+  const intent = JSON.stringify({workId,transferId,operationId:"op"});
+  for (const id of ["a","b"]) {
+    db.run("INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES(?,'retiring',?,'1'),(?,'removal-proof',?,'1')",
+      [id,intent,id,JSON.stringify({intent,...authorize()})]);
+    if (finished) db.run("INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES(?,'retired',?,'2')",[id,intent]);
+  }
+}
+
 test.each(["missing","different"])("cannot repeat a removal with %s evidence for another item in the pack", fault => {
   using db = fixture();
   const store = new RetirementStore(db);
-  expect(store.claim(workId,"source","op","1",authorize)).toBe(true);
+  historicalClaim(db);
   const mutation = fault === "missing" ? "DELETE FROM lifecycle_events" :
     "UPDATE lifecycle_events SET reference=json_set(reference,'$.seedSeconds',1)";
   expect(db.run(mutation+" WHERE item_id='b' AND event='removal-proof'").changes).toBe(1);
+  db.transaction(() => importItemRetirements(db))();
   expect(store.claim(workId,"source","op","2",authorize)).toBe(false);
   expect(() => assertNoRetirement(db,["a","b"])).toThrow(/retirement/);
   // Reconciling confirmed absence is still possible without another command.
   store.finish(workId,"source","op","3");
   assertNoRetirement(db,["a","b"]);
+});
+
+test("revision 15 recovery keeps pending and retired registrations distinct and resumes the recorded proof", () => {
+  using db = fixture(true);
+  historicalClaim(db);
+  historicalClaim(db,"seed",true);
+  db.exec("CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL); INSERT INTO lifecycle_installation VALUES(15)");
+  upgradeInstallation(db);
+  using reopened = Database.deserialize(db.serialize());
+  upgradeInstallation(reopened);
+  const store = new RetirementStore(reopened);
+  expect(store.pending(workId,"op")).toEqual([registration("source")]);
+  expect(store.candidates(workId)).toEqual([registration("source")]);
+  expect(store.claim(workId,"source","op","3",prior => {
+    expect(prior).toEqual(authorize());
+    return prior;
+  })).toBe(true);
+  store.finish(workId,"source","op","4");
+  expect(store.candidates(workId)).toEqual([]);
+  expect(reopened.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
+test("upgrade rolls back if the old worker and a producer both claim the same registration", () => {
+  using db = fixture();
+  historicalClaim(db);
+  const ref = {clientId:"client",infoHash:"native:source"};
+  db.exec("CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL); INSERT INTO lifecycle_installation VALUES(15)");
+  db.transaction(() => new RegistrationJournal(db).admit(ref,crypto.randomUUID()))();
+  expect(() => upgradeInstallation(db)).toThrow("in use");
+  expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[15]]);
+  expect(new RegistrationJournal(db).state(ref).users).toHaveLength(1);
+});
+
+test("the whole pack shares one dispatch record even if activity history is unavailable", () => {
+  using db = fixture();
+  const store = new RetirementStore(db);
+  expect(store.claim(workId,"source","op","1",authorize)).toBe(true);
+  db.exec("DELETE FROM lifecycle_events; DELETE FROM app_state WHERE key='torrent-retirement:claims:v1'");
+  using reopened = Database.deserialize(db.serialize());
+  const restart = new RetirementStore(reopened);
+  expect(restart.pending(workId,"op")).toEqual([registration("source")]);
+  expect(() => assertNoRetirement(reopened,["b"])).toThrow(/retirement/);
+  expect(restart.claim(workId,"source","new","2",authorize)).toBe(false);
+  restart.finish(workId,"source","op","2");
+  reopened.exec("DELETE FROM lifecycle_events");
+  expect(restart.candidates(workId)).toEqual([]);
+});
+
+test("pending item removals do not spend the maintenance admission budget", () => {
+  using db = fixture();
+  const journal = new RegistrationJournal(db);
+  db.transaction(() => {
+    for (let i=0;i<10;i++) {
+      journal.claim({clientId:"client",infoHash:String(i)},{
+        operationId:i<5 ? "item:" + String(i).repeat(64) : crypto.randomUUID(),
+        bindingDigest:"a",configurationDigest:"b",consumerRevision:"c",
+      });
+    }
+    expect(() => journal.claim({clientId:"client",infoHash:"extra"},{
+      operationId:crypto.randomUUID(),bindingDigest:"a",configurationDigest:"b",consumerRevision:"c",
+    })).toThrow("budget");
+  })();
+  expect(journal.pending()).toHaveLength(10);
 });
 
 test("renewal cannot reactivate a retiring item omitted from the new coverage", () => {

@@ -1,4 +1,6 @@
 import type { Database } from "bun:sqlite";
+import { importItemRetirements } from "@podible/lifecycle/retirement";
+import { indexRegistrationClaims } from "@podible/lifecycle/registration";
 import { authorizationColumn, authorizationIndex, installVersionReleases, publisherColumn, reservationColumn } from "@podible/lifecycle/schema";
 import { classifyReservations, importAuthorizations } from "./acquisitions";
 import { importDiscovery } from "./discovery";
@@ -13,7 +15,7 @@ import { BookVersions } from "./book-versions";
 // it. Only already-converted installations may receive this online upgrade.
 export function upgradeInstallation(db: Database) {
   if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_installation'").get()) return;
-  const previous = () => db.query<{revision:number},[]>("SELECT revision FROM lifecycle_installation WHERE revision BETWEEN 5 AND 14").get();
+  const previous = () => db.query<{revision:number},[]>("SELECT revision FROM lifecycle_installation WHERE revision BETWEEN 5 AND 15").get();
   if (!previous()) return;
   db.transaction(() => {
     const row = previous();
@@ -25,6 +27,8 @@ export function upgradeInstallation(db: Database) {
     if (!db.query("SELECT 1 FROM pragma_table_info('lifecycle_publication_intents') WHERE name='publisher_id'").get())
       db.exec(`ALTER TABLE lifecycle_publication_intents ADD COLUMN ${publisherColumn}`);
     if (row.revision < 14) bindPublishers(db,true);
+    indexRegistrationClaims(db);
+    importItemRetirements(db);
     db.run("UPDATE lifecycle_installation SET revision=? WHERE revision=?",[revision,row.revision]);
     if (!usesLifecycle(db)) throw new Error("Incomplete lifecycle installation");
   }).immediate();
