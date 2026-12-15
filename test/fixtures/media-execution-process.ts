@@ -40,6 +40,8 @@ BooksRepo.prototype.transaction = function <T>(fn: SyncTransactionCallback<T>): 
   } finally {
     transactionDepth.set(this, depth - 1);
   }
+  if (depth === 1 && value && typeof value === "object" && "status" in value && value.status === "downloaded")
+    observe("download:inspect");
   if (depth === 1 && value && typeof value === "object" && "mime" in value && "source_release_id" in value) {
     appendFileSync(`${root}/events`, "asset-publication\n");
     if (boundary === "asset-publication" && !existsSync(`${root}/resume`)) process.kill(process.pid, "SIGSTOP");
@@ -135,14 +137,13 @@ const deadline = Date.now() + 12_000;
 while (Date.now() < deadline) {
   await runtime.reconcile();
   const jobs = repo.listRecentJobs(100);
-  if (jobs.some(j => j.type === "import")) observe("download:handoff");
   if (jobs.length === 1 && jobs[0]!.status === "cancelled") {
     await runtime.stop();
     db.close();
     process.exit(0);
   }
   if (
-    jobs.length >= 5 &&
+    jobs.length >= 3 &&
     jobs.every((job) => job.status === "succeeded" || job.status === "cancelled")
   ) {
     await runtime.stop();

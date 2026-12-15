@@ -1,5 +1,5 @@
 import { restoreDownload } from "../worker/attach-download";
-import { acquire, type Evidence, type Recovery } from "@podible/engine/acquisition";
+import { acquire, RejectedRelease, type Evidence, type Recovery } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import { durableStep, type WorkerContext } from "../worker/context";
 import type { MovieServices } from "./operations";
@@ -36,7 +36,7 @@ export async function acquireMovie(
           adding.clientId !== services.client.id || adding.configuration !== configuration || adding.revision !== target.revision)
         throw new Error("Movie registration no longer matches its request");
       return { stage:"register", release:{ ...adding, prefix:`movie:attempt:${adding.attempt}` },
-        resumeAfter:adding.attempt, rejected:() => excluded.add(adding.offer.key) };
+        resumeAfter:adding.attempt };
     }
     if (!pending) return;
     if (pending.configuration !== configuration || pending.revision !== target.revision ||
@@ -48,9 +48,9 @@ export async function acquireMovie(
       linked: () => repo.downloads(target.id, acquisition.id), downloadId: pending.downloadId,
       location: pending.location, infoHash: metadata.infoHash, shared: pending.shared,
     });
-    const cursor = { resumeAfter:attempt, rejected:() => excluded.add(offer.key) };
+    const cursor = { resumeAfter:attempt };
     if (ctx.repo.releaseHealth.isOfferBlocked({ key:offer.key, infoHash:metadata.infoHash }))
-      return { ...cursor,stage:"rejected" };
+      return { ...cursor,stage:"rejected", rejection: new RejectedRelease("blocked", offer.key, metadata.infoHash) };
     return { ...cursor,stage:"observe",attachment:{
       ...attachment,attempt,metadata,selection,offer,prefix:`movie:attempt:${attempt}`,
     } };
@@ -58,6 +58,14 @@ export async function acquireMovie(
 
   return acquire({
     ...stages,
+    recovery: {
+      substitution: "allowed",
+      record({ key, reason, detail }) {
+        excluded.add(key);
+        if (reason === "capacity") retry.capacityProblem = detail;
+        if (reason === "stalled" || reason === "invalid-files") retry.feedDownloadFailed = Boolean(run.manual?.feedOffers);
+      },
+    },
     attempts: [0, 1, 2], select, attach, resumePublication: resume, restore,
     async exhausted() {
       emit(

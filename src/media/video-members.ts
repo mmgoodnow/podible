@@ -4,6 +4,8 @@ import { readCanonicalDownload, resolveDownloadMembers } from "./canonical-downl
 
 type FileIdentity = { mtimeMs: number; ctimeMs: number; device: number; inode: number };
 
+export class ChangedVideoSource extends Error {}
+
 /** Check the whole mapping, including sidecars, before probing any playable member. */
 export async function inspectVideoMembers(input: {
   managedRoot: string;
@@ -34,7 +36,7 @@ export async function inspectVideoMembers(input: {
     const prior = expected.identity;
     if (prior && (prior.mtimeMs !== current.mtimeMs || prior.ctimeMs !== current.ctimeMs ||
       prior.device !== current.device || prior.inode !== current.inode))
-      throw new Error("Previously verified video source file changed");
+      throw new ChangedVideoSource("Previously verified video source file changed");
     identities[file.index] = current;
   }
   if (JSON.stringify(await readCanonicalDownload(contentRoot, sourceRoot)) !== JSON.stringify(reservation))

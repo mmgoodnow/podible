@@ -90,10 +90,14 @@ async function fixture(native = false) {
   };
 }
 
-test.each(["complete", "ordinary stall", "explicit stall"])("application-owned book transfer: %s", async scenario => {
+test.each(["complete", "ordinary stall", "explicit stall", "manual stall"])("application-owned book transfer: %s", async scenario => {
   const f = await fixture(true);
   try {
     const { release, record } = await f.attach();
+    if (scenario === "manual stall") {
+      const { bookManualSelectionKey } = await import("../../src/library/quality-state");
+      f.repo.setJsonState(bookManualSelectionKey(f.book.id, release.media_type), { releaseTitle: release.title });
+    }
     const job = f.repo.createJob({ type: "download", releaseId: release.id, bookId: f.book.id,
       payload: scenario === "complete" ? {} : {
         telemetry: { stagnantSince: new Date(Date.now() - 11 * 60_000).toISOString() },
@@ -106,8 +110,18 @@ test.each(["complete", "ordinary stall", "explicit stall"])("application-owned b
     expect(await step()).toBe(true);
     if (scenario !== "complete") {
       expect(f.repo.getJobStatus(job.id)).toBe("cancelled");
-      expect(f.repo.listJobsByType("acquire")).toHaveLength(scenario === "explicit stall" ? 0 : 1);
+      expect(f.repo.listJobsByType("acquire")).toHaveLength(scenario === "ordinary stall" ? 1 : 0);
       expect(f.client.controls).toHaveLength(0);
+      if (scenario === "ordinary stall") {
+        const first = f.repo.listJobsByType("acquire")[0]!;
+        f.repo.markJobCancelled(first.id);
+        f.repo.retryJob(job.id);
+        await step();
+        await step();
+        expect(f.repo.getJobStatus(job.id)).toBe("cancelled");
+        const replacement = f.repo.listJobsByType("acquire").filter(j => j.id !== first.id);
+        expect(replacement.map(j => j.status)).toEqual(["queued"]);
+      }
       return;
     }
     expect(f.repo.listJobsByType("import")).toHaveLength(0);
@@ -116,16 +130,14 @@ test.each(["complete", "ordinary stall", "explicit stall"])("application-owned b
     expect(f.repo.operations.signalTransfers("torrent:" + release.info_hash)).toBe(1);
     expect(await step()).toBe(true);
     expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
-    expect(f.repo.listJobsByType("import")).toHaveLength(1);
-    expect(await step()).toBe(true);
-    expect(f.repo.listJobsByType("import")[0]?.status).toBe("succeeded");
+    expect(f.repo.listJobsByType("import")).toHaveLength(0);
     expect(f.repo.bookReleases.get(release.id)?.status).toBe("imported");
     expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(1);
     expect(f.repo.listExecutionJobs().every(job => f.repo.getJobExecution(job.id) !== null)).toBe(true);
   } finally { await f.close(); }
 });
 
-test("interrupted parent completion rolls back the import and release status together", async () => {
+test("interrupted completion resumes the same verified import without polling the client again", async () => {
   const f = await fixture(true);
   try {
     const { release, record } = await f.attach();
@@ -136,15 +148,18 @@ test("interrupted parent completion rolls back the import and release status tog
     Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: 10 });
     f.db.exec(`CREATE TRIGGER interrupt BEFORE UPDATE ON operations WHEN NEW.kind='download' AND NEW.status='done'
       BEGIN SELECT RAISE(ABORT,'interrupted completion'); END`);
-    const prior = f.repo.bookReleases.get(release.id)?.status;
+    const inspect = spyOn(f.client, "inspect");
     await expect(step()).rejects.toThrow("interrupted completion");
     expect(f.repo.listJobsByType("import")).toHaveLength(0);
-    expect(f.repo.bookReleases.get(release.id)?.status).toBe(prior);
+    expect(f.repo.bookReleases.get(release.id)?.status).toBe("imported");
+    const asset = f.repo.assets.listAssetsByBook(release.book_id)[0]!;
+    inspect.mockClear();
     f.db.exec("DROP TRIGGER interrupt");
     f.db.exec("UPDATE operations SET due_ms=0 WHERE kind='download'");
     await step();
-    await step();
-    expect(f.repo.listJobsByType("import")).toHaveLength(1);
+    expect(inspect).not.toHaveBeenCalled();
+    expect(f.repo.assets.listAssetsByBook(release.book_id).map(row => row.id)).toEqual([asset.id]);
+    expect(f.repo.listJobsByType("import")).toHaveLength(0);
     expect(f.repo.bookReleases.get(release.id)?.status).toBe("imported");
   } finally { await f.close(); }
 });
@@ -167,7 +182,11 @@ test("new managed book torrents reserve canonical bytes before add and import wi
     const canonical = await fs.realpath(file), before = await fs.stat(canonical);
     await fs.writeFile(file, "0123456789");
     record.snapshot.complete = true; record.snapshot.bytesDone = 10; record.snapshot.state = "seeding";
-    const source = await bookDownloadClient(f.repo, f.settings, f.client).getImportSource(binding.info_hash);
+    const downloads = bookDownloadClient(f.repo, f.settings, f.client);
+    await expect(downloads.getImportSource(binding.info_hash, () => { throw new Error("lost lease"); }))
+      .rejects.toThrow("lost lease");
+    expect(sealed).toBe(0);
+    const source = await downloads.getImportSource(binding.info_hash);
     expect(source.selectedPaths).toEqual([file]); expect(sealed).toBe(1);
     const manifestation = f.repo.assets.addManifestation({ bookId: f.book.id, kind: "audio" });
     const { importReleaseFromPath } = await import("../../src/library/importer");
@@ -651,7 +670,8 @@ test("managed books subscribe before inspecting and confirm completion before on
     Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: 10 });
     await fs.writeFile(path.join(events, release.info_hash + ".final.done"), "");
     await until(() => f.repo.getJobStatus(job.id) === "succeeded");
-    expect(f.repo.listJobsByType("import")).toHaveLength(1);
+    expect(f.repo.listJobsByType("import")).toHaveLength(0);
+    expect(f.repo.bookReleases.get(release.id)?.status).toBe("imported");
     expect(waiting(1)).toBe(false);
   } finally { await runtime.stop(); await f.close(); }
 }, 15_000);

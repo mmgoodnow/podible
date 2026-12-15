@@ -28,7 +28,7 @@ export const jobPolicy = {
   tv_acquire: job("machine", "acquire", 2, "tv", { ...video,
     resume: ["wait-provider", "adding", "attached", "observe-transfer", "inspect"] }),
   acquire: job("machine", "select", 1, "book", { resume: ["wait-provider"], activity: "acquisition" }),
-  download: job("machine", "download", 16, "release", { resume: ["observe-transfer"], activity: "download", completionEvents: true }),
+  download: job("machine", "download", 16, "release", { resume: ["observe-transfer", "inspect"], activity: "download", completionEvents: true, refreshLibrary: true }),
   import: job("handler", "import", 2, "release", { activity: "acquisition" }),
   torrent_reuse_backfill: job("machine", "inventory", 1, "none", { resume: ["providers"] }),
   torrent_reuse: job("machine", "plan", 2, "reuse", { resume: ["cooldown", "register", "observe-seed"], refreshLibrary: true }),

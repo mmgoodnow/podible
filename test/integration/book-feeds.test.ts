@@ -32,7 +32,6 @@ import {
 } from "../../src/worker/book-feeds";
 import { processAcquireJob } from "../../src/worker/acquire";
 import { processDownloadJob } from "../../src/worker/downloads";
-import { processImportJob } from "../../src/worker/imports";
 import { testWorker } from "../fixtures/native-worker";
 import { ProwlarrDiscovery } from "../../src/media/prowlarr";
 
@@ -1195,10 +1194,7 @@ test("RSS ebook proceeds through selection, private-client snatch and import wit
     const download = f.repo.listJobsByType("download")[0];
     await processDownloadJob(f.ctx, download);
     f.finish(download.id);
-    const importing = f.repo.listJobsByType("import")[0];
-    expect(importing).toBeDefined();
-    await processImportJob(f.ctx, importing);
-    f.finish(importing.id);
+    expect(f.repo.listJobsByType("import")).toEqual([]);
     expect(f.repo.catalog.getBook(book.id)?.ebookStatus).toBe("imported");
     const asset = f.repo.assets.listAssetsByBook(book.id)[0];
     expect(await fs.readFile(f.repo.assets.getAssetFiles(asset.id)[0].path)).toEqual(

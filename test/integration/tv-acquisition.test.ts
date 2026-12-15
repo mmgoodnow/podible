@@ -1515,6 +1515,46 @@ test("nine fully accounted single-file sources do not cause probe or agent passe
   } finally { await s.close(); }
 });
 
+test("a confirmed missing retained pack permits a fresh download", async () => {
+  const s = await setup(["tvdb:201"]);
+  try {
+    s.fixture.addPack("retained", ["tvdb:201", "tvdb:202"]);
+    await acquireTv(s.context, s.repo.getJob(s.enqueue().job_id!)!, s.fixture.services);
+    extendRequest(s, ["tvdb:201", "tvdb:202"]);
+    s.fixture.addRelease("fresh-second", ["tvdb:202"]);
+    const client = s.fixture.services.client;
+    const inspect = client.inspect.bind(client);
+    const missing = s.fixture.inspectedHashes.at(-1)!;
+    client.inspect = async ref => {
+      if (ref.nativeId === missing) throw new TorrentNotFoundError();
+      return inspect(ref);
+    };
+    await acquireTv(s.context, s.repo.getJob(s.enqueue("recovery").job_id!)!, s.fixture.services);
+    expect(s.fixture.sourceAdds).toBe(2);
+    expect(s.repo.tv.missingEpisodes(s.request.requestId)).toEqual([]);
+  } finally { await s.close(); }
+});
+
+test("a client outage reading a retained pack is not evidence to download another release", async () => {
+  const s = await setup(["tvdb:201"]);
+  try {
+    s.fixture.addPack("retained", ["tvdb:201", "tvdb:202"]);
+    await acquireTv(s.context, s.repo.getJob(s.enqueue().job_id!)!, s.fixture.services);
+    extendRequest(s, ["tvdb:201", "tvdb:202"]);
+    s.fixture.addRelease("fresh-second", ["tvdb:202"]);
+    const job = s.repo.getJob(s.enqueue("recovery").job_id!)!;
+    const client = s.fixture.services.client;
+    const files = client.files.bind(client);
+    client.files = async () => { throw new Error("temporary client outage"); };
+    await expect(acquireTv(s.context, job, s.fixture.services)).rejects.toThrow("temporary client outage");
+    expect(s.fixture.sourceAdds).toBe(1);
+    client.files = files;
+    await acquireTv(s.context, job, s.fixture.services);
+    expect(s.fixture.sourceAdds).toBe(1);
+    expect(s.repo.tv.missingEpisodes(s.request.requestId)).toEqual([]);
+  } finally { await s.close(); }
+});
+
 test.each(["probe:1", "adopt:1"])("a replaced pack source cannot replay cached %s evidence and falls back without replacing active links", async (checkpoint) => {
   const s = await setup(["tvdb:201"]);
   try {

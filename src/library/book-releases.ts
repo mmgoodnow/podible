@@ -110,7 +110,7 @@ export class BookReleases {
     // Only repair a missing handoff. Even a terminal job owns its edition,
     // part and file selections; an explicit retry must resume that same job.
     return dbSql.selectFrom("releases as r").leftJoin("assets as a", "a.source_release_id", "r.id")
-      .leftJoin("jobs as j", join => join.onRef("j.release_id", "=", "r.id").on("j.type", "=", "import"))
+      .leftJoin("jobs as j", join => join.onRef("j.release_id", "=", "r.id").on("j.type", "in", ["import", "download"]))
       .where("r.status", "=", "downloaded").where("r.provider", "!=", "manual")
       .where("a.id", "is", null).where("j.id", "is", null);
   }

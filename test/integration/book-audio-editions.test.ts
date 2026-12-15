@@ -208,7 +208,8 @@ test("targeted import failure does not fall back to another performance or publi
     await f.until(() => f.repo.getJobStatus(request.jobId!) === "succeeded");
     await f.complete("reading");
     await f.until(async () => (await f.status("narrated")).status === "failed");
-    expect(f.repo.listJobsByType("import").map((job) => job.status)).toEqual(["failed"]);
+    expect(f.repo.listJobsByType("download").map((job) => job.status)).toEqual(["failed"]);
+    expect(f.repo.listJobsByType("import")).toEqual([]);
     expect(f.repo.listJobsByType("acquire").map((job) => job.id)).toEqual([request.jobId!]);
     expect((await f.playback()).audioOptions).toEqual([]);
   } finally { await f.close(); }

@@ -2,7 +2,7 @@ import { pauseIfUnneeded, resumeDownload, type DownloadClaim } from "../media/tr
 import { sealCanonicalDownload } from "../media/canonical-download";
 import type { TorrentClient } from "../media/torrent-client";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
-import { advanceDownloadProgress, downloadComplete, downloadDeadline, DOWNLOAD_STALL_MS, assertDownloadObservation, downloadRecovery,
+import { advanceDownloadProgress, downloadComplete, downloadDeadline, DOWNLOAD_STALL_MS, assertDownloadObservation, downloadPollDecision,
   type DownloadProgress } from "../media/download-lifecycle";
 import { durableStep, type WorkerContext } from "./context";
 import { currentEffects, effectPhase, effectPhaseReceipt } from "../runtime/execution-effects";
@@ -22,14 +22,14 @@ type DownloadWatch = {
   resume?: () => Promise<unknown>;
   resumeWhenStable?: () => Promise<unknown>;
   stallMs?: number;
-  pollMs?: number | ((seen: TorrentSnapshot) => number);
+  pollMs?: number;
   // A sibling pack has an initial observation and historically polls after sleeping.
   initial?: TorrentSnapshot;
   initialProgress?: (seen: TorrentSnapshot) => DownloadProgress | undefined;
   legacyPoll?: (value: unknown) => { seen: TorrentSnapshot; action: "continue" | "recover" } | undefined;
 };
 
-export async function waitForTorrentCompletion(ctx: Pick<WorkerContext, "execution" | "transferWait" | "downloadNetworkAvailable">,
+export async function waitForTorrentCompletion(ctx: Pick<WorkerContext, "execution" | "transferWait" | "downloadNetworkAvailable"> & Partial<Pick<WorkerContext, "getSettings">>,
   name: string, watch: DownloadWatch) {
   const { execution } = ctx;
   const events = execution?.armCompletion && watch.ref.clientId !== "legacy-rtorrent";
@@ -89,7 +89,7 @@ export async function waitForTorrentCompletion(ctx: Pick<WorkerContext, "executi
     if (events) {
       await execution.waitForCompletion!(slot, Math.min(60_000, remaining));
     } else {
-      const interval = typeof watch.pollMs === "function" ? watch.pollMs(seen) : watch.pollMs ?? 5000;
+      const interval = watch.pollMs ?? downloadPollDecision(seen, ctx.getSettings?.().polling.rtorrentMs ?? 5000).pollMs;
       const delay = offline ? remaining : Math.min(interval, remaining);
       if (execution) await execution.sleep(`${name}:wait:${index}`, delay);
       else await Bun.sleep(delay);
@@ -216,7 +216,8 @@ export async function finishAttachedDownload(
     resumeWhenStable: !input.guardedResume && client.resumeWhenStable ? resume : undefined,
   });
   if (!complete) {
-    if (seen && downloadRecovery(seen, { attachment: shared ? "shared" : "exclusive" }) === "check-pause-and-replace")
+    // Replacement alone never grants control over a shared or seed-only registration.
+    if (seen && !shared && !seen.seedOnly)
       await durableStep(ctx, `${prefix}:${input.stallStep}`, () => pauseIfUnneeded(client, { ...claim, observed: seen }));
     return false;
   }

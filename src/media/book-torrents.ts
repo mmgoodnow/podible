@@ -184,7 +184,7 @@ export class BookTorrentsRepo {
 export interface BookDownloadClient {
   inspect(infoHash: string): Promise<TorrentSnapshot>;
   resumeDownload(infoHash: string, assertActive: () => void): Promise<void>;
-  getImportSource(infoHash: string): Promise<RtorrentImportSource>;
+  getImportSource(infoHash: string, assertActive?: () => void): Promise<RtorrentImportSource>;
 }
 
 /** Legacy transport and old durable checkpoints end at this boundary. */
@@ -485,7 +485,7 @@ export function bookDownloadClient(
       const client = clientFor(binding, override);
       await resumeDownload(client, { ref: refFor(binding), location: locationFor(binding), assertActive });
     },
-    async getImportSource(hash) {
+    async getImportSource(hash, assertActive) {
       const binding = bindingFor(hash);
       if (!binding) return legacy.getImportSource(hash);
       const client = clientFor(binding, override);
@@ -495,7 +495,8 @@ export function bookDownloadClient(
         throw new Error("Managed book download is not complete");
       const directory = await validateDirectory(binding);
       const contentRoot = bookContentRoot(path.resolve(binding.root_path, "../.."));
-      await sealCanonicalDownload(contentRoot, directory, client, refFor(binding));
+      assertActive?.();
+      await sealCanonicalDownload(contentRoot, directory, client, refFor(binding), assertActive);
       const canonical = await readCanonicalDownload(contentRoot, directory);
       const files = await client.files(refFor(binding));
       if (!files.length) throw new Error("Managed book torrent has no files");

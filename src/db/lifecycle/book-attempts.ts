@@ -46,7 +46,7 @@ type BookOffer = Omit<DB["releases"], "snatched_at" | "status" | "error" | "upda
 export function importReopened(db: Database, releaseId: number, jobId: number) {
   if (!usesLifecycle(db)) return true; // Legacy jobs have only the execution fence.
   return !!db.query(`SELECT 1 FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
-    WHERE j.id=? AND j.type='import' AND j.release_id=? AND a.id='book:' || j.release_id
+    WHERE j.id=? AND j.type IN ('download','import') AND j.release_id=? AND a.id='book:' || j.release_id
       AND a.status='open' AND a.phase='failed'`).get(jobId, releaseId);
 }
 

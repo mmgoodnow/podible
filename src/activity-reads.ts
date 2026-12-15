@@ -37,12 +37,13 @@ export class ActivityReads {
   bookJobs(jobIds: number[]) {
     if (!jobIds.length) return new Map();
     const rows = this.db.query<{
-      job_id: number; title: string | null; media_type: string | null; audio_ready: number; ebook_ready: number;
+      job_id: number; stage: string | null; title: string | null; media_type: string | null; audio_ready: number; ebook_ready: number;
     }, [string]>(`WITH published AS (${publishedBooks(this.db)})
-      SELECT j.id AS job_id,b.title,r.media_type,
+      SELECT j.id AS job_id,o.stage,b.title,r.media_type,
       EXISTS(SELECT 1 FROM published WHERE book_id=b.id AND kind='audio') AS audio_ready,
       EXISTS(SELECT 1 FROM published WHERE book_id=b.id AND kind='ebook') AS ebook_ready
       FROM json_each(?) ids JOIN jobs j ON j.id=ids.value
+      LEFT JOIN job_executions e ON e.job_id=j.id LEFT JOIN operations o ON o.id=e.run_id
       LEFT JOIN books b ON b.id=j.book_id LEFT JOIN releases r ON r.id=j.release_id`).all(JSON.stringify(jobIds));
     return new Map(rows.map(row => [row.job_id, row]));
   }

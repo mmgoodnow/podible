@@ -68,5 +68,14 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     const offer = { key: source.offerKey, title: source.title, provider: source.provider };
     return { stage:"observe",resumeAfter:plan,attachment:{kind:"new",plan,...attachment,offer,reason,metadata:source.manifest} };
   }
-  return acquire({ ...stages, attempts, select, attach, exhausted, resumePublication:resume, restore });
+  return acquire({ ...stages, attempts, select, attach, exhausted, resumePublication:resume, restore,
+    recovery: {
+      substitution: "allowed",
+      record({ key, hash, reason, detail }) {
+        run.reject(key, hash);
+        if (reason === "capacity") run.retry.capacityProblem = detail;
+        if (reason === "stalled" && hash) run.stalledPacks.push({ key, hash });
+      },
+    },
+  });
 }

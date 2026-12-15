@@ -260,7 +260,9 @@ publication recovery before restoring registration, transfer or inspection.
 Movie, TV and generic item operations return typed evidence to this loop.
 Only a confirmed rejection with an unambiguous position in a stable attempt
 list can advance to another release. Dynamic discovery cannot run during
-reconciliation. Book child jobs still resume at separate phase entry points.
+reconciliation. A book download now checkpoints inspection and continues to
+import in the same operation, rather than scheduling a second job. Standalone
+imports remain for manual operations, repairs and already queued work.
 All four [book import choices](../src/worker/imports.ts) and manual imports
 now [commit the file claim, release status and copy dispatch](../src/library/importer.ts)
 in the same transaction. Previously a blocked status write left a claimed
@@ -277,8 +279,12 @@ with a job that lost its file selections. Explicit retry keeps the failed
 source hidden until verification succeeds. A [manual import](../test/unit/rpc.test.ts)
 with a blocked library folder now reports the committed edition and queues
 folder repair instead of asking the operator to import again.
-The book adapter still decides when a selection is rejected and creates
-the retry job. Move that policy to the engine, not a fourth family handler.
+The engine now decides whether a confirmed rejection may advance to another
+release. The book adapter still creates a new search job while video
+advances within a bounded attempt. This is not a product requirement.
+Use the [behavior audit](lifecycle-behavior-audit.md) when moving the
+remaining decisions. Identical evidence should produce identical actions;
+retain a difference only if it protects a specific product requirement.
 
 **Next merge gate:** make the real family routes use this same engine, not
 a fourth parallel workflow. Move real catalog and release rules behind the

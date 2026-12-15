@@ -1,7 +1,7 @@
 import { publicationIntent, readMovieIntake } from "./acquisition-state";
 import { fileClaims, acceptCandidate } from "@podible/engine/rules";
 import path from "node:path";
-import { type Evidence } from "@podible/engine/acquisition";
+import { RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import { randomUUID } from "node:crypto";
 import { durableStep } from "../worker/context";
 import { assertVideoStorage } from "../media/video-storage";
@@ -18,8 +18,7 @@ import type { transfer } from "./acquisition-transfer";
 export function importStages(run: MovieRun) {
   const {
     ctx, job, services, repo, acquisition, target, movie, settings, roots, configuration,
-    active, manual, policy, current, replacingNukedCurrent, improvesOrRepairs, emit, excluded,
-    retry,
+    active, manual, policy, current, replacingNukedCurrent, improvesOrRepairs, emit,
   } = run;
   const inspect = async (source: Evidence<ReturnType<typeof transfer>["download"]>) => {
     const { attempt, prefix, ref, sourceRoot, metadata, offer, selection } = source;
@@ -71,14 +70,12 @@ export function importStages(run: MovieRun) {
       return result;
     });
     if (!files.some(file => file.index === inspected.fileIndex)) {
-      retry.feedDownloadFailed = Boolean(manual?.feedOffers);
-      excluded.add(offer.key);
       emit(
         `${attempt}:invalid-content`,
         "replacing",
         inspected.reason || "No verified main movie in this release",
       );
-      return "retry" as const;
+      return new RejectedRelease("invalid-files", offer.key, ref.nativeId);
     }
     const item = { media: "movie", id: movie.id };
     const chosen = fileClaims([item], files, file => file.index)(inspected.fileIndex!, [item]);
@@ -88,16 +85,13 @@ export function importStages(run: MovieRun) {
       eligibility: assessed.eligibility, improvesOrRepairs: () => improvesOrRepairs(facts),
       blocked: ctx.repo.releaseHealth.isOfferBlocked({ key: offer.key, infoHash: metadata.infoHash }),
     })) {
-      if (assessed.eligibility !== "eligible")
-        retry.feedDownloadFailed = Boolean(manual?.feedOffers);
-      excluded.add(offer.key);
       emit(
         `${attempt}:invalid-quality`,
         "retained",
         assessed.reasons.join("; ") ||
           "Probed release is not an improvement; kept the current movie",
       );
-      return "retry" as const;
+      return new RejectedRelease(assessed.eligibility === "eligible" ? "not-improved" : "invalid-files", offer.key, ref.nativeId);
     }
     return { prefix, attempt, ref, sourceRoot, chosen, facts, offer, downloadId: source.control.downloadId };
   };

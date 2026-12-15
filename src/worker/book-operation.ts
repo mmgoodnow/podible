@@ -1,4 +1,5 @@
 import { notifyJobFailure } from "./failure";
+import { operationFailure } from "../job-outcome";
 import { z } from "zod";
 import type { MediaType } from "../app-types";
 import type { Claim } from "../db/operations";
@@ -76,19 +77,25 @@ export function advanceBook(ctx: BookContext & Pick<WorkerContext, "modelProvide
   }, (job, code) => notifyJobFailure(ctx, job, code));
 }
 
-export function advanceBookDownload(ctx: BookContext & Pick<WorkerContext, "downloadNetworkAvailable" | "onAcquisitionChange">, claim: Claim) {
-  return runJobOperation(ctx.repo, claim, "book-transfer-failed", async (repo, job, active) => {
+export function advanceBookDownload(ctx: BookContext & Pick<WorkerContext, "downloadNetworkAvailable" | "onAcquisitionChange" | "modelProvider">, claim: Claim) {
+  const failure = (error: unknown) => operationFailure(error,
+    ctx.repo.operations.get(claim.id)?.stage === "inspect" ? "import-failed" : "book-transfer-failed");
+  return runJobOperation(ctx.repo, claim, failure, async (repo, job, active) => {
     if (claim.kind !== "download") throw new Error("Invalid book transfer");
-    let handoff: (() => void) | undefined;
+    const release = job.release_id && repo.bookReleases.get(job.release_id);
+    if (!release) throw new Error("Missing book transfer");
+    const receipt = { v: 1, release: release.id, hash: release.info_hash };
+    const inspecting = claim.stage === "inspect";
+    if (inspecting) z.object({
+      v: z.literal(1), release: z.literal(receipt.release), hash: z.literal(receipt.hash),
+    }).strict().parse(JSON.parse(claim.state_json ?? "null"));
     const result = await withTransferWait(repo.operations, claim, transferWait =>
       processDownloadJob({ repo, transferWait, getSettings: ctx.getSettings, onLog: ctx.onLog,
         bookTorrentClient: ctx.bookTorrentClient, downloadNetworkAvailable: ctx.downloadNetworkAvailable,
-        onAcquisitionChange: ctx.onAcquisitionChange, assertOperationActive: active }, job, commit => { handoff = commit; }));
-    // Stall recovery atomically cancels this job and may start a different acquisition.
+        onAcquisitionChange: ctx.onAcquisitionChange, modelProvider: ctx.modelProvider, assertOperationActive: active }, job, {
+        inspecting, inspect: () => repo.operations.checkpoint(claim, receipt, "inspect"),
+      }));
     if (result.parked || ctx.repo.operations.get(claim.id)?.status === "cancelled") return "parked";
-    // Publish the child only inside the parent's final lease-checked transaction.
-    if (!handoff) throw new Error("Completed download lost its import handoff");
-    const commit = handoff;
-    return () => { commit(); return { to: "done" }; };
+    return { to: "done" };
   });
 }

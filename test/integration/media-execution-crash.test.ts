@@ -21,7 +21,7 @@ async function waitFor(file: string, needle: string) {
 const scenarios = [
   "audio:selection",
   "external-snatch",
-  "download:handoff",
+  "download:inspect",
   "asset-publication",
 ].map((boundary) => ({ boundary, mode: "kill" }));
 scenarios.push(
@@ -86,7 +86,7 @@ for (const { boundary, mode, shared } of scenarios.flatMap(scenario =>
         const target =
           boundary === "asset-publication"
             ? repo
-                .listJobsByType("import")
+                .listJobsByType("download")
                 .find((job) => job.release_id === repo.assets.listAssetsByBook(book.id)[0]!.source_release_id)!.id
             : 1;
         repo.markJobCancelled(target, "User cancelled");
@@ -142,7 +142,8 @@ for (const { boundary, mode, shared } of scenarios.flatMap(scenario =>
         repo.assets.listAssetsByManifestation(manifestations[0]!.id)
           .map((asset) => repo.bookReleases.get(asset.source_release_id!)!.info_hash)
       ).toEqual(hashes);
-      expect(repo.listJobsByType("import")).toHaveLength(2);
+      expect(repo.listJobsByType("download")).toHaveLength(2);
+      expect(repo.listJobsByType("import")).toHaveLength(0);
       expect(repo.listRecentJobs(100).every((job) => job.status === "succeeded")).toBe(true);
       if (shared) {
         expect(repo.bookReservations(book.id,["audio"])).toEqual([]);

@@ -325,6 +325,18 @@ describe("operational facts from the execution authority", () => {
     expect((f.db.query("PRAGMA table_info(jobs)").all() as { name: string }[]).map((column) => column.name)).not.toContain("status");
   });
 
+  test("a completed transfer shows as importing, not a second download", async () => {
+    await using f = await fixture();
+    const book = f.repo.catalog.createBook({ title: "In progress", author: "Writer" });
+    const job = f.repo.createJob({ type: "download", bookId: book.id });
+    const run = f.repo.getJobExecution(job.id)!.run_id;
+    const claim = f.repo.operations.claim("download", { id: run, leaseMs: 10000, concurrency: 1 })!;
+    f.repo.operations.checkpoint(claim, {}, "inspect");
+    const result = await executeMethod(f.router.routes.ops, f.ctx, {});
+    expect(result.downloads.some(row => row.job.id === job.id)).toBe(false);
+    expect(result.activeAcquisitions.find(row => row.job.id === job.id)?.stage).toStartWith("Importing");
+  });
+
   test("a second request does not reset the shared movie download", async () => {
     await using f = await fixture();
     const first = movieAcquisition(f, 208, "running");

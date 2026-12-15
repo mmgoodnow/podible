@@ -2,13 +2,38 @@ import { itemKey, type LibraryItemRef } from "./item";
 
 // These are in-memory transitions, not new journal entries. An exception (including
 // a suspended workflow) must escape, never become a reason to try another release.
-type Outcome<T> = Promise<T | "retry" | "done">;
-export type Evidence<F extends (...args: never[]) => unknown> = Exclude<Awaited<ReturnType<F>>, string>;
+export type RejectionReason = "blocked" | "oversize" | "capacity" | "coverage" | "unsupported"
+  | "reuse" | "stalled" | "invalid-files" | "wrong-file" | "not-improved";
+
+export class RejectedRelease {
+  constructor(readonly reason: RejectionReason, readonly key: string, readonly hash?: string, readonly detail?: string) {
+    if (!key.trim()) throw new Error("Missing rejected release identity");
+  }
+}
+
+type Outcome<T> = Promise<T | RejectedRelease | "done">;
+type Selection<T> = Promise<T | "retry" | "done">;
+export type Evidence<F extends (...args: never[]) => unknown> = Exclude<Awaited<ReturnType<F>>, string | RejectedRelease>;
+
+export type RejectionPolicy = {
+  substitution: "fixed" | "allowed";
+  record(rejection: RejectedRelease, action: "next" | "stop"): void | Promise<void>;
+};
 
 type Scope = {
   items: readonly (LibraryItemRef | string)[];
   assertActive(): void;
+  recovery?: RejectionPolicy;
 };
+
+async function recover(scope: Scope, rejection: RejectedRelease): Promise<"done" | "retry"> {
+  scope.assertActive();
+  const policy = scope.recovery;
+  if (!policy) throw new Error("No replacement policy for this acquisition");
+  const action = policy.substitution === "allowed" ? "next" : "stop";
+  await policy.record(rejection, action);
+  return action === "next" ? "retry" : "done";
+}
 
 type Import<S, I, V> = {
   inspect(source: S): Outcome<I>;
@@ -23,7 +48,7 @@ type Import<S, I, V> = {
 
 type Transfer<D, S, I, V> = {
   download(attachment: D): Outcome<S>;
-} & (Import<S, I, V> | { enqueueImport(source: S): Promise<"done"> });
+} & Import<S, I, V>;
 
 type Registration<R, D, S, I, V> = Scope & { attach(release: R): Outcome<D> } & Transfer<D, S, I, V>;
 
@@ -33,8 +58,8 @@ export type Recovery<A, R, D, S> = (
   | { stage: "register"; release: R }
   | { stage: "observe"; attachment: D }
   | { stage: "inspect"; source: S }
-  | { stage: "rejected" }
-) & { resumeAfter: A | null; rejected?(): void };
+  | { stage: "rejected"; rejection: RejectedRelease }
+) & { resumeAfter: A | null };
 
 export type Alternatives<A> = {
   insert(...attempts: A[]): void;
@@ -44,11 +69,11 @@ export type Alternatives<A> = {
 export type MediaAdapter<A, R, D, S, I, V> = Scope & {
   // Dynamic discovery must not run while reconciling an earlier selection.
   attempts: readonly A[] | (() => Promise<readonly A[]>);
-  select(attempt: A, alternatives: Alternatives<A>): Outcome<R>;
+  select(attempt: A, alternatives: Alternatives<A>): Selection<R>;
   exhausted(): Promise<"done">;
 } & (
   // A multipart request can submit several independent, durable child jobs.
-  { enqueueDownloads(release: R): Outcome<"queued"> } |
+  { enqueueDownloads(release: R): Selection<"queued"> } |
   (Registration<R, D, S, I, V> & {
     resumePublication?(): Promise<"done" | undefined>;
     restore?(): Promise<Recovery<A, R, D, S> | undefined>;
@@ -61,17 +86,16 @@ function checkScope(scope: Scope) {
   scope.assertActive();
 }
 
-// A job may resume at either boundary when the previous phase committed a
-// child job in the same transaction as the release or download receipt.
+// A checkpoint may resume at either boundary, without repeating earlier effects.
 export async function importVersion<S, I, V>(adapter: Scope & Import<S, I, V>, source: S): Promise<"retry" | "done"> {
   checkScope(adapter);
   const evidence = await adapter.inspect(source);
-  if (evidence === "retry") return "retry";
+  if (evidence instanceof RejectedRelease) return recover(adapter, evidence);
   if (evidence === "done") return "done";
   adapter.assertActive();
   if ("stageForPublication" in adapter) return adapter.stageForPublication(evidence);
   const version = await adapter.claim(evidence);
-  if (version === "retry") return "retry";
+  if (version instanceof RejectedRelease) return recover(adapter, version);
   if (version === "done") return "done";
   adapter.assertActive();
   return adapter.publish(version);
@@ -80,12 +104,8 @@ export async function importVersion<S, I, V>(adapter: Scope & Import<S, I, V>, s
 export async function receiveDownload<D, S, I, V>(adapter: Scope & Transfer<D, S, I, V>, attachment: D): Promise<"retry" | "done"> {
   checkScope(adapter);
   const source = await adapter.download(attachment);
-  if (source === "retry") return "retry";
+  if (source instanceof RejectedRelease) return recover(adapter, source);
   if (source === "done") return "done";
-  if ("enqueueImport" in adapter) {
-    adapter.assertActive();
-    return adapter.enqueueImport(source);
-  }
   return importVersion(adapter, source);
 }
 
@@ -96,9 +116,9 @@ export async function registerRelease<R, D, S, I, V>(adapter: Registration<R, D,
   checkScope(adapter);
   const attachment = await adapter.attach(release);
   if (attachment === "done") return "done";
-  if (attachment === "retry") {
+  if (attachment instanceof RejectedRelease) {
     if (mode === "reconcile") throw new Error("Cannot reconcile pending registration");
-    return "retry";
+    return recover(adapter, attachment);
   }
   return receiveDownload(adapter, attachment);
 }
@@ -126,14 +146,14 @@ export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S
           if (await receiveDownload(adapter, saved.attachment) === "done") return "done";
           break;
         case "inspect":
-          if (!("inspect" in adapter)) throw new Error("Cannot resume inspection in a transfer-only job");
           if (await importVersion(adapter, saved.source) === "done") return "done";
           break;
-        case "rejected": break;
+        case "rejected":
+          if (await recover(adapter, saved.rejection) === "done") return "done";
+          break;
         default: throw new Error("Unknown acquisition recovery stage");
       }
       adapter.assertActive();
-      saved.rejected?.();
       if (saved.resumeAfter === null) throw new Error("Retained acquisition requires another source");
     }
   }
@@ -159,5 +179,7 @@ export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S
     if (await registerRelease(adapter, release, "new") === "done") return "done";
   }
   adapter.assertActive();
-  return queued ? "done" : adapter.exhausted();
+  if (queued) return "done";
+  adapter.assertActive();
+  return adapter.exhausted();
 }

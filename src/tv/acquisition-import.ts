@@ -3,7 +3,7 @@ import { playableVideoMember } from "@podible/video/containers";
 import { acceptCandidate } from "@podible/engine/rules";
 import { randomUUID } from "node:crypto";
 import { assertDownloadBinding } from "../worker/attach-download";
-import { type Evidence } from "@podible/engine/acquisition";
+import { RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { durableStep } from "../worker/context";
@@ -24,7 +24,7 @@ export function importStages(run: TvRun) {
   const {
     ctx, job, services, inspections, acquisition, repo, target, entry, intake, promotion,
     settings, roots, expected, active, emit, promotionSelection, stopPromotion, snapshot,
-    episodes, policy, reject,
+    episodes, policy,
   } = run;
   const inspect = async (downloaded: Evidence<ReturnType<typeof transfer>["download"]>, prior?: TvInspection) => {
     const { attempt, prefix, skipFileIndexes, prepared, releaseEvidence, reusable } = downloaded;
@@ -97,9 +97,8 @@ export function importStages(run: TvRun) {
       const observation = await services.client.inspect(ref);
       if (observation.integrityError || !completeTvSource(source, observation) ||
           !eligibleTvSeasonPlan(selection, plan, files, source.manifest.files.filter(file => playableVideoMember(file.path)).length)) {
-        reject(releaseEvidence.key, ref.nativeId);
         emit(`${prefix}:promotion-ineligible`, "retained", "Pack is incomplete or would regress selected episode quality; existing episodes retained");
-        return "retry" as const;
+        return new RejectedRelease("coverage", releaseEvidence.key, ref.nativeId);
       }
     }
     const eligible = plan.files.filter((mapping) => {
@@ -115,7 +114,7 @@ export function importStages(run: TvRun) {
       const torrent = repo.torrent(ref.clientId, ref.nativeId);
       if (torrent && files.length && !incompleteProbe && !skipFileIndexes.length)
         repo.recordEpisodeRejection(acquisition.id, prefix, torrent.id, releaseEvidence.key, snapshot.episodeIds);
-      reject(releaseEvidence.key, ref.nativeId); emit(`${prefix}:invalid`, "replacing", plan.reason); return "retry" as const;
+      emit(`${prefix}:invalid`, "replacing", plan.reason); return new RejectedRelease("invalid-files", releaseEvidence.key, ref.nativeId);
     }
     return { source, sourceRoot, ref, prefix, files, eligible, plan, releaseEvidence, prepared, state };
   };

@@ -256,7 +256,7 @@ for (const storage of ["original", "converted"]) test(`RSS acquisition stages an
     await fs.writeFile(record.files[0]!.path, bytes);
     Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: bytes.length });
     await processDownloadJob(ctx, f.repo.listJobsByType("download")[0]!);
-    await processImportJob(ctx, f.repo.listJobsByType("import")[0]!);
+    expect(f.repo.listJobsByType("import")).toHaveLength(0);
     expect(f.chosen()).not.toBe(old.id);
     expect(f.repo.assets.listAssetsByManifestation(old.id)).toHaveLength(1);
     expect(f.repo.assets.getManifestation(audio.id)?.preferred_score).toBe(0);
@@ -306,8 +306,7 @@ test("user-reported wrong-file repair can replace a held manual edition without 
     await fs.writeFile(record.files[0]!.path, bytes);
     Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: bytes.length });
     await processDownloadJob(ctx, f.repo.listJobsByType("download")[0]!);
-    const imported = f.repo.listJobsByType("import").find(job => job.id !== report.jobId)!;
-    await processImportJob(ctx, imported);
+    expect(f.repo.listJobsByType("import").map(job => job.id)).toEqual([report.jobId]);
     expect(f.chosen()).not.toBe(old.id);
     expect(f.repo.assets.listAssetsByManifestation(old.id)).toHaveLength(1);
     expect(await fs.readFile(file.path, "utf8")).toContain("Verified fixture bytes");
@@ -317,7 +316,7 @@ test("user-reported wrong-file repair can replace a held manual edition without 
     await processAcquireJob(ctx, ordinaryRetry);
     expect(client.adds).toHaveLength(1); expect(review.calls).toHaveLength(3);
     const fakeRepair = f.repo.createJob({ type: "acquire", bookId: f.book.id,
-      payload: { bookId: f.book.id, media: ["ebook"], repairReviewJobId: imported.id } });
+      payload: { bookId: f.book.id, media: ["ebook"], repairReviewJobId: f.repo.listJobsByType("download")[0]!.id } });
     await expect(processAcquireJob(ctx, fakeRepair)).rejects.toThrow("repair provenance");
   } finally { legacy?.mockRestore(); search?.mockRestore(); await f.close(); }
 });

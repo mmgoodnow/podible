@@ -8,7 +8,6 @@ import { BooksRepo } from "../../src/repo";
 import { runSnatch } from "../../src/library/service";
 import { bookDownloadClient } from "../../src/media/book-torrents";
 import { processDownloadJob } from "../../src/worker/downloads";
-import { processImportJob } from "../../src/worker/imports";
 import { bookViewEntries } from "../../src/library/book-storage";
 import { reconcileBookStorage } from "../../src/library/book-publication";
 import {
@@ -275,15 +274,7 @@ try {
     },
     bookRepo.getJob(snatch.jobId!)!,
   );
-  const importJob = bookRepo.listJobsByType("import")[0]!;
-  await processImportJob(
-    {
-      repo: bookRepo,
-      getSettings: () => settings,
-      bookTorrentClient: bookClient,
-    },
-    importJob,
-  );
+  if (bookRepo.listJobsByType("import").length) throw new Error("Unexpected separate import job");
   const asset = bookRepo.assets.listAssetsByBook(book.id)[0]!;
   const imported = bookRepo.assets.getAssetFiles(asset.id)[0]!;
   const bookSource = (

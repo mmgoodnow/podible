@@ -10,7 +10,6 @@ import { hasTorrentStewardshipBindings } from "./media/torrent-stewardship";
 import { queuePeriodicJob } from "./worker/periodic";
 import { startNotificationDelivery } from "./notifications/delivery";
 
-export { pollMsForMedia, selectDownloadPollMs } from "./worker/downloads";
 
 /** Periodic work and secondary operations share a single scheduler lifecycle. */
 export async function runWorker(

@@ -60,8 +60,11 @@ test("media workflows share the attempt loop and screen registration checkpoints
       expect(transfer).not.toContain("registerLibraryDownload(");
     }
   }
-  expect(await Bun.file(path.join(src, "worker/downloads.ts")).text()).toContain("receiveDownload({");
-  expect(await Bun.file(path.join(src, "worker/imports.ts")).text()).toContain("importVersion({");
+  const downloads = await Bun.file(path.join(src, "worker/downloads.ts")).text();
+  expect(downloads).toContain("receiveDownload({");
+  expect(downloads).toContain("bookImportStages(");
+  expect(downloads).not.toContain("createJob(");
+  expect(await Bun.file(path.join(src, "worker/imports.ts")).text()).toContain("importVersion(bookImportStages(");
 });
 
 test("only execution adapters import Reflow", async () => {

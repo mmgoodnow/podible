@@ -13,7 +13,8 @@ import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
-import { pollMsForMedia, runWorker, selectDownloadPollMs } from "../../src/worker";
+import { runWorker } from "../../src/worker";
+import { downloadPollDecision } from "../../src/media/download-lifecycle";
 import { processAcquireJob } from "../../src/worker/acquire";
 import { processDownloadJob } from "../../src/worker/downloads";
 import { processImportJob } from "../../src/worker/imports";
@@ -333,12 +334,15 @@ describe("worker import recovery", () => {
     const repo = new BooksRepo(db);
 
     const infoHash = infoHashFromTorrentBytes(makeTorrentBytes("red-rising-manifestation"));
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "podible-part-")));
+    const part = path.join(root, "part-2.m4b");
+    await writeFile(part, "audio fixture");
     const rtorrent = startMockRtorrent({
       preloaded: [infoHash],
       byHash: {
         [infoHash]: {
           name: "Red Rising GraphicAudio Part 2",
-          basePath: "/downloads/red-rising-part-2.m4b",
+          basePath: part,
           sizeBytes: 1234,
           completeAfterPolls: 1
         }
@@ -357,6 +361,7 @@ describe("worker import recovery", () => {
       })
     );
 
+    repo.updateSettings({ ...repo.getSettings(), libraryRoot: path.join(root, "library") });
     const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
     const manifestation = repo.assets.addManifestation({
       bookId: book.id,
@@ -396,15 +401,14 @@ describe("worker import recovery", () => {
       );
 
       expect(result).toBe("done");
-      const importJobs = repo.listJobsByType("import").filter((job) => job.release_id === release.id);
-      expect(importJobs).toHaveLength(1);
-      const payload = JSON.parse(importJobs[0]!.payload_json ?? "{}");
-      expect(payload.manifestationId).toBe(manifestation.id);
-      expect(payload.sequenceInManifestation).toBe(1);
-      expect(payload.preferAgentFirst).toBe(true);
+      expect(repo.listJobsByType("import")).toHaveLength(0);
+      expect(repo.assets.findAssetByImportKey(`import:${downloadJob.id}`)).toMatchObject({
+        manifestation_id: manifestation.id, sequence_in_manifestation: 1, source_release_id: release.id,
+      });
     } finally {
       rtorrent.stop();
       db.close();
+      await rm(root, { recursive: true, force: true });
     }
   });
 
@@ -620,6 +624,8 @@ describe("worker import recovery", () => {
       expect(payload.rejectedUrls).toEqual([release.url]);
       expect(payload.rejectedGuids).toEqual(["guid-1"]);
       expect(payload.rejectedInfoHashes).toEqual([release.info_hash]);
+      expect(payload.requireResult).toBe(true);
+      expect(payload.notifyOnFailure).toBe(true);
       expect(logs.some((line) => line.includes("queued_acquire_forced_agent=1"))).toBe(true);
     } finally {
       stopWorker = true;
@@ -732,7 +738,7 @@ describe("worker stalled torrent recovery", () => {
 
       const failedRelease = repo.bookReleases.get(release.id);
       expect(failedRelease?.status).toBe("failed");
-      expect(String(failedRelease?.error || "")).toContain("queuing forced reacquire");
+      expect(failedRelease?.error).toContain("Torrent stopped making progress");
 
       const acquireJobs = repo.listJobsByType("acquire").filter((job) => job.book_id === book.id);
       expect(acquireJobs.length).toBe(1);
@@ -941,14 +947,8 @@ describe("worker stalled torrent recovery", () => {
 });
 
 describe("download ETA polling", () => {
-  test("caps ebook max poll interval at 1 second", () => {
-    expect(pollMsForMedia("ebook", 5000)).toBe(1000);
-    expect(pollMsForMedia("ebook", 800)).toBe(800);
-    expect(pollMsForMedia("audio", 5000)).toBe(5000);
-  });
-
   test("uses fast poll near completion", () => {
-    const pollMs = selectDownloadPollMs(
+    const { pollMs } = downloadPollDecision(
       {
         ref: { clientId: "fixture", nativeId: "a".repeat(40) },
         location: { rootId: "books", relativePath: "a".repeat(40) },
@@ -966,7 +966,7 @@ describe("download ETA polling", () => {
   });
 
   test("uses medium poll for mid ETA window", () => {
-    const pollMs = selectDownloadPollMs(
+    const { pollMs } = downloadPollDecision(
       {
         ref: { clientId: "fixture", nativeId: "a".repeat(40) },
         location: { rootId: "books", relativePath: "a".repeat(40) },
@@ -984,7 +984,7 @@ describe("download ETA polling", () => {
   });
 
   test("falls back to configured poll when rate is unavailable", () => {
-    const pollMs = selectDownloadPollMs(
+    const { pollMs } = downloadPollDecision(
       {
         ref: { clientId: "fixture", nativeId: "a".repeat(40) },
         location: { rootId: "books", relativePath: "a".repeat(40) },
@@ -1002,7 +1002,7 @@ describe("download ETA polling", () => {
   });
 
   test("derives left bytes when not provided", () => {
-    const pollMs = selectDownloadPollMs(
+    const { pollMs } = downloadPollDecision(
       {
         ref: { clientId: "fixture", nativeId: "a".repeat(40) },
         location: { rootId: "books", relativePath: "a".repeat(40) },

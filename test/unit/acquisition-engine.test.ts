@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { acquire, importVersion, receiveDownload, registerRelease, type Alternatives } from "@podible/engine/acquisition";
+import { acquire, importVersion, receiveDownload, registerRelease, RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
 import { acquisitionRoot, formatJobs, libraryFormats, managedRoots, type LibraryFormat } from "../../src/media/formats";
 import { isMediaJob } from "../../src/worker/media-adapters";
 import { managedPaths } from "../../src/media/managed-storage";
@@ -25,6 +25,7 @@ function example(media: LibraryFormat, events: string[]) {
   };
   return {
     items: [{ media, id: 1 }], assertActive() {},
+    recovery: { substitution: "allowed" as const, record() {} },
     attempts: [1, 2, 3],
     async select(id: number) { events.push("select" + id); return { id }; },
     attach: phase("attach"),
@@ -48,13 +49,31 @@ for (const media of libraryFormats) {
       ...adapter,
       async inspect(input) {
         const inspected = await adapter.inspect(input);
-        return input.id === 1 ? "retry" as const : inspected;
+        return input.id === 1 ? new RejectedRelease("invalid-files", "first") : inspected;
       },
     });
     expect(events).toEqual([
       "select1", "attach1", "download1", "inspect1",
       "select2", "attach2", "download2", "inspect2", "claim2", "publish2",
     ]);
+  });
+}
+
+for (const media of libraryFormats) {
+  test(media + ": replacement depends on request scope, never on format", async () => {
+    for (const substitution of ["fixed", "allowed"] as const) {
+      const events: string[] = [];
+      const adapter = example(media, events);
+      await acquire({
+        ...adapter,
+        recovery: { substitution, record({ key }, action) { events.push(action + key); } },
+        async download(input) {
+          return input.id === 1 ? new RejectedRelease("stalled", "1") : adapter.download(input);
+        },
+      });
+      expect(events).toEqual(substitution === "fixed" ? ["select1", "attach1", "stop1"] :
+        ["select1", "attach1", "next1", "select2", "attach2", "download2", "inspect2", "claim2", "publish2"]);
+    }
   });
 }
 
@@ -88,7 +107,7 @@ test("a lost request stops before claiming files, not a fallback to a different 
 
 test("only a fresh registration may skip an unattached release", async () => {
   const events: string[] = [];
-  const adapter = { ...example("movie", events), async attach() { return "retry" as const; } };
+  const adapter = { ...example("movie", events), async attach() { return new RejectedRelease("blocked", "offer"); } };
   expect(await registerRelease(adapter, { id: 1 }, "new")).toBe("retry");
   await expect(registerRelease(adapter, { id: 1 }, "reconcile")).rejects.toThrow("Cannot reconcile pending registration");
   expect(events).toEqual([]);
@@ -112,14 +131,15 @@ test("only a confirmed rejection can advance past the recovered attempt", async 
   const adapter = {
     ...example("movie",events),
     async restore() {
-      return {stage:"register" as const,release:{id:2},resumeAfter:2,rejected() { events.push("rejected"); }};
+      return {stage:"register" as const,release:{id:2},resumeAfter:2};
     },
+    recovery: { substitution:"allowed" as const, record() { events.push("rejected"); } },
   };
-  await expect(acquire({ ...adapter, async attach() { return "retry" as const; } }))
+  await expect(acquire({ ...adapter, async attach() { return new RejectedRelease("blocked", "offer"); } }))
     .rejects.toThrow("Cannot reconcile pending registration");
   expect(events).toEqual([]);
   await acquire({ ...adapter, async download(input) {
-    if (input.id === 2) return "retry" as const;
+    if (input.id === 2) return new RejectedRelease("stalled", "offer");
     return adapter.download(input);
   } });
   expect(events).toEqual(["attach2","rejected","select3","attach3","download3","inspect3","claim3","publish3"]);
@@ -136,7 +156,7 @@ test("an ambiguous or missing cursor fails before effects and a retained source 
   expect(events).toEqual([]);
   await expect(acquire({ ...adapter,
     async restore() { return {stage:"inspect",source:{id:2},resumeAfter:null}; },
-    async inspect(input) { events.push("inspect" + input.id); return "retry" as const; },
+    async inspect(input) { events.push("inspect" + input.id); return new RejectedRelease("invalid-files", "offer"); },
   })).rejects.toThrow("Retained acquisition requires another source");
   expect(events).toEqual(["inspect2"]);
 });
@@ -164,11 +184,8 @@ test("independent book jobs resume without running earlier phases or exhausting 
   });
   expect(events).toEqual(["select1", "queue1", "select2", "select3", "queue3"]);
   events.length = 0;
-  await receiveDownload({
-    ...scope, download,
-    async enqueueImport({ id }) { events.push("handoff" + id); return "done"; },
-  }, { id: 3 });
-  expect(events).toEqual(["download3", "handoff3"]);
+  await receiveDownload({ ...scope, download, inspect, claim, publish }, { id: 3 });
+  expect(events).toEqual(["download3", "inspect3", "claim3", "publish3"]);
   events.length = 0;
   await importVersion({ ...scope, inspect, claim, publish }, { id: 3 });
   expect(events).toEqual(["inspect3", "claim3", "publish3"]);

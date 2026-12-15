@@ -15,17 +15,6 @@ export function assertDownloadObservation(snapshot: TorrentSnapshot, ref: Torren
     throw new Error("Torrent client reported a storage error; download retained");
 }
 
-// Choosing another release is independent of permission to touch the old one.
-// Even an exclusive attachment must recheck current demand under the client lock.
-export function downloadRecovery(seen: TorrentSnapshot | null, constraints: {
-  attachment: "exclusive" | "shared" | "observe";
-  exactEdition?: boolean;
-}) {
-  if (constraints.exactEdition) return "retain";
-  if (!seen || seen.seedOnly || constraints.attachment !== "exclusive") return "replace";
-  return "check-pause-and-replace";
-}
-
 export function downloadComplete(snapshot: TorrentSnapshot): boolean {
   return snapshot.complete && snapshot.state !== "checking" && !snapshot.integrityError && snapshot.errorKind !== "storage";
 }

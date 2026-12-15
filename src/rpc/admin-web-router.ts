@@ -282,6 +282,7 @@ async function operationalView(repo: BooksRepo, settings: AppSettings, includeJo
   try { jobWaits = repo.jobWaits(jobs.filter(job => active(job) && job.type === "acquire" && job.book_id).slice(0, 100).map(job => job.id)); }
   catch { warnings.push("Some scheduled search reasons could not be read; no provider wait is inferred."); }
   const bookJobs = reads.bookJobs(jobs.filter(job => job.book_id).map(job => job.id));
+  const inspecting = (job: JobRow) => job.type === "download" && bookJobs.get(job.id)?.stage === "inspect";
   function contextFor(job: JobRow): Context {
     const associated = contexts.get(job.id);
     if (associated) return associated;
@@ -308,7 +309,7 @@ async function operationalView(repo: BooksRepo, settings: AppSettings, includeJo
       const waits = (jobWaits.get(job.id) ?? []).filter(wait => !ready(wait.media));
       const stage = waits.length ? `Waiting for providers before retrying the ${waits.map(wait => wait.media === "audio" ? "audiobook" : "ebook").join(" and ")} search.`
         : job.type === "acquire" ? `Finding ${formats} editions`
-        : job.type === "import" ? `Importing the ${formats}` : job.type === "download" ? `Downloading the ${formats}` : "Updating this book";
+        : job.type === "import" || inspecting(job) ? `Importing the ${formats}` : job.type === "download" ? `Downloading the ${formats}` : "Updating this book";
       return { key: `job:${job.id}`, title: label(book?.title ?? "Unavailable book title"), media: "book", targetId: job.book_id,
         href: book?.title != null ? `/book/${job.book_id}` : null, stage,
         suppressIncident: ["acquire", "download", "import"].includes(job.type) && available };
@@ -327,8 +328,9 @@ async function operationalView(repo: BooksRepo, settings: AppSettings, includeJo
     try { context = contextFor(job); } catch { warnings.push("An operation's domain metadata is unavailable."); continue; }
     const { suppressIncident, ...work } = context;
     const view = publicJob(job, now, retryPending.has(job.id));
-    if (active(job) && jobPolicy[job.type]?.activity === "acquisition") acquisitions.push({ ...work, job: view });
-    if (active(job) && jobPolicy[job.type]?.activity === "download") downloads.push({ ...work, job: view, bytesDone: null, sizeBytes: null,
+    const activity = inspecting(job) ? "acquisition" : jobPolicy[job.type]?.activity;
+    if (active(job) && activity === "acquisition") acquisitions.push({ ...work, job: view });
+    if (active(job) && activity === "download") downloads.push({ ...work, job: view, bytesDone: null, sizeBytes: null,
       bytesPerSecond: null, observedAt: null, telemetry: "unknown", problem: null });
     if (active(job)) for (const torrent of torrents.get(job.id) ?? []) {
       if (work.media !== "movie" && work.media !== "tv") continue;

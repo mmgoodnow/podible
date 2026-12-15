@@ -1,0 +1,50 @@
+import type { RejectionPolicy } from "@podible/engine/acquisition";
+import type { JobRow, ReleaseRow } from "../app-types";
+import { bookJobs } from "../media/formats";
+import { bookAutomaticUpgradeAllowed } from "../library/quality-state";
+import { assertWorkerActive, workerLog, type WorkerContext } from "./context";
+
+export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRow,
+  payload: { audioEditionRequestId?: number; repairReviewJobId?: number; userReportedIssue?: boolean }): RejectionPolicy {
+  const { repo } = ctx;
+  return {
+    get substitution(): RejectionPolicy["substitution"] {
+      if (payload.audioEditionRequestId !== undefined) return "fixed";
+      // Explicit repairs may replace the bad copy, but a stall alone cannot lift a manual hold.
+      return payload.userReportedIssue || payload.repairReviewJobId !== undefined ||
+        bookAutomaticUpgradeAllowed(repo, release.book_id, release.media_type) ? "allowed" : "fixed";
+    },
+    record({ key, reason, detail }, action) {
+      repo.transaction(() => {
+        assertWorkerActive(ctx);
+        const current = repo.bookReleases.get(release.id);
+        const owner = repo.getJob(job.id);
+        if (!current || key !== String(current.id) || current.book_id !== release.book_id ||
+            current.media_type !== release.media_type || current.info_hash !== release.info_hash ||
+            !owner || owner.type !== job.type || owner.book_id !== release.book_id || owner.release_id !== release.id ||
+            (owner.status !== "queued" && owner.status !== "running"))
+          throw new Error("Book recovery no longer owns this release");
+        if ((current.status === "imported" && reason !== "wrong-file") ||
+            (reason === "stalled" && current.status === "downloaded") || repo.assets.findAssetByImportKey(`import:${job.id}`))
+          throw new Error("Book release already advanced during recovery");
+        repo.bookReleases.setStatus(release.id, "failed", detail ?? reason);
+        if (action === "next") repo.createJob({
+          type: bookJobs.acquire, bookId: release.book_id,
+          idempotencyKey: `${job.type}:${job.id}:${repo.jobExecutionGeneration(job.id)}:recover`,
+          payload: {
+            bookId: release.book_id, media: [release.media_type], priorFailure: true, forceAgent: true,
+            repairReviewJobId: reason === "wrong-file" ? job.id : payload.repairReviewJobId,
+            requireResult: true, notifyOnFailure: true,
+            failureContext: `Auto-reacquire after ${reason === "stalled" ? "stalled torrent" : "unusable files"} for release ${release.id}`,
+            rejectedUrls: [release.url],
+            rejectedGuids: release.provider_guid ? [release.provider_guid] : [],
+            rejectedInfoHashes: release.info_hash ? [release.info_hash] : [],
+          },
+        });
+        repo.markJobCancelled(job.id);
+      });
+      workerLog(ctx, `[${job.type}] job=${job.id} release=${release.id} ` +
+        (action === "stop" ? "action=retain" : "action=recover queued_acquire_forced_agent=1"));
+    },
+  };
+}

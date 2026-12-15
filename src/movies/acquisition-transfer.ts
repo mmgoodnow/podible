@@ -1,7 +1,7 @@
 import { addIntent, transferIntent } from "./acquisition-state";
 import path from "node:path";
 import { attachDownload, pinRegistration } from "../worker/attach-download";
-import { type Evidence } from "@podible/engine/acquisition";
+import { RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { finishAttachedDownload } from "../worker/media-completion";
@@ -15,7 +15,7 @@ import type { search } from "./acquisition-search";
 export function transfer(run: MovieRun) {
   const {
     ctx, job, services, repo, acquisition, target, settings, roots, configuration, active,
-    manual, initial, emit, excluded, retry,
+    manual, initial, emit,
   } = run;
   const layout = { rootId: "movies", owner: "Podible Movies", contentRoot: roots.contentRoot,
     downloadRoot: path.join(settings.movies.managedRoot, "downloads") };
@@ -25,14 +25,12 @@ export function transfer(run: MovieRun) {
     const { metainfo, metadata } = await downloadDescriptor(ctx, "movie", prefix, release, current => services.fetchMetainfo(current));
     active();
     if (ctx.repo.releaseHealth.isOfferBlocked({ key: offer.key, infoHash: metadata.infoHash })) {
-      excluded.add(offer.key);
       emit(`${attempt}:nuked-metainfo`, "replacing", "Torrent identity belongs to a confirmed defective release; trying another source");
-      return "retry" as const;
+      return new RejectedRelease("blocked", offer.key);
     }
     if (metadata.size > (settings.movies.maximumReleaseBytes ?? Infinity)) {
-      excluded.add(offer.key);
       emit(`${attempt}:oversize`, "replacing", "Release exceeds the configured size limit; trying another release");
-      return "retry" as const;
+      return new RejectedRelease("oversize", offer.key);
     }
     const registered = await attachDownload(ctx, {
       prefix, attempt, client: services.client, records: repo, layout,
@@ -59,10 +57,8 @@ export function transfer(run: MovieRun) {
     });
     if ("promotionSkipped" in registered) throw new Error("Unexpected reuse requirement for a movie download");
     if ("noSpace" in registered) {
-      retry.capacityProblem = registered.noSpace;
-      excluded.add(offer.key);
       emit(`${attempt}:disk-space`, "replacing", registered.noSpace);
-      return "retry" as const;
+      return new RejectedRelease("capacity", offer.key, undefined, registered.noSpace);
     }
     return { attempt, prefix, offer, selection: release.selection, ...registered, metadata };
   };
@@ -76,17 +72,15 @@ export function transfer(run: MovieRun) {
     const complete = await finishAttachedDownload(ctx, prefix, {
       client: services.client, claim: control, contentRoot: roots.contentRoot, sourceRoot,
       shared: attachment.shared, stallStep: "stall", stallMs: services.timing?.stallMs,
-      pollMs: services.timing?.pollMs ?? Math.max(5000, settings.polling.rtorrentMs),
+      pollMs: services.timing?.pollMs,
     });
     if (!complete) {
-      retry.feedDownloadFailed = Boolean(manual?.feedOffers);
-      excluded.add(offer.key);
       emit(
         `${attempt}:replacing`,
         "replacing",
         "Download stopped making progress; retained its data and looking for a different release",
       );
-      return "retry" as const;
+      return new RejectedRelease("stalled", offer.key, attachment.ref.nativeId);
     }
     return attachment;
   };

@@ -1,0 +1,35 @@
+# Lifecycle behavior audit
+
+Start with what a person requested and what we know about the files, not
+which worker happened to receive the job. A family can interpret the evidence.
+It should not choose the polling interval, retry budget or transaction boundary.
+An old test of a job count is not evidence that the user needs that many jobs.
+
+## Changes in the worker
+
+| Same situation | Previously | Common behavior |
+| --- | --- | --- |
+| No completion events, 90 seconds left, 5 second poll setting | Ebook checked every second, audiobook every two, video every five | [Use remaining bytes and speed](../src/worker/media-completion.ts) for all: two seconds. Event-driven waits are unaffected. |
+| Download finished | Books scheduled a separate import, video continued | [Checkpoint inspection](../src/worker/downloads.ts) and continue. If the worker dies, resume without another transfer. Keep the requested edition and part order. |
+| A confirmed bad release | Individual handlers chose whether to search again | [One replacement rule](../packages/engine/acquisition.ts). A fixed selection cannot silently become a different release. A storage outage is not a rejection. |
+
+## Open differences
+
+These are code-review findings, not counts of production failures. Reproduce
+each with the same inputs across consumers before marking it fixed.
+
+| Situation | Difference to eliminate | Product rule to test |
+| --- | --- | --- |
+| Shared physical file | [Retention](../src/db/retention-relations.ts) relies on family projections | Any additional version or seed must block deletion, even for an unknown family. Recheck at execution. |
+| Seed retirement | [Transfer controls](../src/media/transfer-controls.ts) and [torrent retirement](../src/media/torrent-retirement.ts) require different evidence | Verify identity, ownership, actual seeding time and tracker state before removal. |
+| Last request withdrawn | [Books](../src/library/book-catalog.ts) can retain a library claim, [movies](../src/movies/maintenance.ts) reconcile incomplete transfers differently, [item operations](../src/worker/item-operation.ts) can lose an in-flight publication | Retaining a copy does not itself authorize new downloads. Reconcile issued effects. Never pause a shared transfer. |
+| Confirmed defect | [Release health](../src/media/release-health.ts) follows movie provenance more completely than other files | Block known defective sources for acquisition and reuse, without granting permission to replace an explicit selection. |
+| One torrent, multiple items | [Book snatch](../src/library/service.ts) can mistake an existing hash for coverage; [TV feed](../src/tv/feed.ts) can consume a match on the first batch | Register once, prove fulfillment separately per format or episode, and allocate all matching demand before marking the offer handled. |
+| Upgrade or rejected release | [Books](../src/worker/acquire.ts) can discard alternatives, video has bounded attempts, [generic items](../src/worker/item-operation.ts) lack inspected-quality comparison | Compare against the existing version before and after inspection. Persist alternatives and advance without repeating rejected choices on restart. |
+| Same files, different discovery trigger | [Backfill](../src/media/cross-seed-backfill.ts), RSS, explicit performances and season promotions do not always retain or use the same matches | Use retained files and proven coverage, regardless of discovery path. A seed-only registration never authorizes downloading missing pieces. |
+| Many past attempts | [TV retention](../src/media/tv-retention-query.ts) can count unrelated completed history against a safety budget | Scope the budget to potential conflicts, retaining bounds on ambiguous or excessive evidence. |
+
+Keep ordered book parts, explicit performances, independent formats and
+quality choices, episode coverage, aired status, season consent, indivisible
+files and publisher-specific verification. Do not extend automatic eviction
+to items without a policy and sufficient evidence of eligibility.

@@ -19,8 +19,8 @@ type Route = (typeof formatJobs)[keyof typeof formatJobs];
 type MediaJob = Route["feed" | "acquire"] | typeof bookJobs.download | typeof bookJobs.import;
 type Handler = (ctx: WorkerContext, job: JobRow) => Promise<"done">;
 
-// Dispatch by persisted job name. Book downloads and imports resume independently
-// so a multipart request never has to replay its successful siblings.
+// Each transfer owns its inspection. Standalone import also serves repairs
+// and jobs that had already been queued before the phases were combined.
 export const mediaJobs = {
   [formatJobs.movie.feed]: matchMovieFeed,
   [formatJobs.movie.acquire]: (ctx, job) => acquireMovie(ctx, job,

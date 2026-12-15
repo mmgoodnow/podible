@@ -11,7 +11,6 @@ import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { processDownloadJob } from "../../src/worker/downloads";
-import { processImportJob } from "../../src/worker/imports";
 import { bookTorrentMetainfo, FakeBookTorrentClient } from "../mocks/book-torrent";
 
 function migrate(db: Database) {
@@ -131,7 +130,7 @@ test("a requested book keeps both format claims through download and ebook impor
       ...offer, bookId: book.id, mediaType: "ebook", title: "The Atlas PDF",
     }, { bookTorrentClient });
     await processDownloadJob(ctx, repo.getJob(jobId!)!);
-    await processImportJob(ctx, repo.listJobsByType("import")[0]!);
+    expect(repo.listJobsByType("import")).toHaveLength(0);
 
     expect(bookTorrentClient.adds).toEqual([infoHash]);
     expect(db.query(`SELECT t.native_id,f.size_bytes FROM lifecycle_transfer_files x
