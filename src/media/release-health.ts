@@ -3,7 +3,8 @@ import { videoHistory } from "../db/lifecycle/video-attempts";
 import type { Database } from "bun:sqlite";
 import { versionDownloads } from "../db/lifecycle/origins";
 import { blockedFile, blockedOffer, evidenceSchema, sourceSchema, stateKey } from "../db/lifecycle/release-evidence";
-import { refreshProofs } from "../db/lifecycle/file-proofs";
+import { usesLifecycle } from "../db/lifecycle/installation";
+import { InventoryStore } from "@podible/lifecycle/store";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
@@ -72,11 +73,24 @@ export class ReleaseHealthRepo {
     return selected.map(({ decisionJson: _, ...source }) => source);
   }
 
-  bindMovieVersionSource(versionId: number, sourceTorrentId: number): void {
-    this.db.transaction(() => this.pinMovieSource(versionId, sourceTorrentId)).immediate();
+  bindMovieVersionSource(versionId: number, sourceTorrentId: number, importedOffer?: string): void {
+    this.db.transaction(() => this.pinMovieSource(versionId, sourceTorrentId, importedOffer)).immediate();
   }
 
-  private pinMovieSource(versionId: number, sourceTorrentId: number) {
+  private pinMovieSource(versionId: number, sourceTorrentId: number, importedOffer?: string) {
+    if (usesLifecycle(this.db)) {
+      const origin = this.db.query<{version:string;attempt:string;transfer:string;release:string},[number,number]>(`
+        SELECT v.id AS version,v.acquisition_id AS attempt,d.transfer_id AS transfer,'offer:' || t.offer_key AS release
+        FROM movie_version_keys k JOIN lifecycle_versions v ON v.id=k.version_id
+        JOIN lifecycle_acquisition_transfers d ON d.acquisition_id=v.acquisition_id
+        JOIN torrent_keys t ON t.transfer_id=d.transfer_id
+        WHERE k.id=? AND t.id=?`).get(id.parse(versionId),id.parse(sourceTorrentId));
+      if (!origin) throw new Error("Movie source does not belong to the version acquisition");
+      this.beforeWrite();
+      const release = importedOffer === undefined ? origin.release : "offer:" + importedOffer;
+      new InventoryStore(this.db).source(origin.version,origin.attempt,origin.transfer,release);
+      return;
+    }
     const related = this.db.query(`SELECT 1 FROM movie_versions v
       JOIN ${videoTransfers(this.db,"movie")} d ON d.acquisition_id=v.acquisition_id
       WHERE v.id=? AND d.torrent_id=?`).get(id.parse(versionId), id.parse(sourceTorrentId));
@@ -92,7 +106,6 @@ export class ReleaseHealthRepo {
     this.beforeWrite();
     this.db.query("INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)")
       .run(key, JSON.stringify(source), new Date().toISOString());
-    refreshProofs(this.db, { movieVersionId: versionId });
   }
 
   currentMovieNuke(targetId: number): { versionId: number; acquisitionId: number; evidence: ReleaseHealthEvidence } | null {

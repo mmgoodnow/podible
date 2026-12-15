@@ -1,7 +1,11 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { LifecycleStore } from "@podible/lifecycle/store";
+import { LifecycleStore, InventoryStore } from "@podible/lifecycle/store";
+import { RegistrationJournal } from "@podible/lifecycle/registration";
+import { recordVideoDecision } from "../../src/db/lifecycle/video-attempts";
 import { ContentLossRepo } from "../../src/media/content-loss";
+import { ReleaseHealthRepo } from "../../src/media/release-health";
+import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
 import { readConsumerCount } from "../../src/media/torrent-retirement-query";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
@@ -54,8 +58,62 @@ const consumers = (db: Database) => readConsumerCount(db,{
   root: "/test", rootToken: null, bindingDigest: "digest",
 });
 
-test("late binding rechecks a movie receipt without promoting a rejected alternative to a source", () => {
+test("revision 17 upgrades pending claims atomically and retries without following a changed receipt", () => {
   using db = movie();
+  db.exec(`ALTER TABLE lifecycle_origin_holds DROP COLUMN expected_release;
+    ALTER TABLE lifecycle_origin_holds DROP COLUMN expected_transfer;
+    UPDATE lifecycle_installation SET revision=17;
+    CREATE TRIGGER stop_upgrade BEFORE UPDATE ON lifecycle_installation BEGIN SELECT RAISE(ABORT,'stop upgrade'); END;`);
+  expect(() => upgradeInstallation(db)).toThrow("stop upgrade");
+  expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[17]]);
+  expect(db.query("PRAGMA table_info(lifecycle_origin_holds)").values()).toHaveLength(3);
+  db.exec("DROP TRIGGER stop_upgrade");
+  upgradeInstallation(db);
+  expect(db.query("SELECT expected_transfer,expected_release FROM lifecycle_origin_holds").values())
+    .toEqual([["torrent:1","offer:key"]]);
+  db.run("UPDATE movie_attempt_keys SET decision_json=NULL");
+  const bind = db.transaction((id: number) => bindTransfer(db,"movie",4,id));
+  bind(2);
+  expect(links(db)).toEqual([]);
+  bind(1);
+  expect(links(db)).toEqual([["torrent:1","managed:film"]]);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
+test("a new movie records both source links or neither, without a mutable app-state pin", () => {
+  using db = movie(`UPDATE movie_acquisitions SET decision_json=NULL;
+    INSERT INTO movie_acquisition_downloads VALUES(4,1),(4,2);`);
+  const repo = new ReleaseHealthRepo(db);
+  db.exec(`CREATE TRIGGER stop_pin BEFORE INSERT ON lifecycle_version_releases BEGIN SELECT RAISE(ABORT,'stop pin'); END`);
+  expect(() => repo.bindMovieVersionSource(5,1)).toThrow("stop pin");
+  expect(links(db)).toEqual([]);
+  db.exec("DROP TRIGGER stop_pin");
+  repo.bindMovieVersionSource(5,1);
+  repo.bindMovieVersionSource(5,1);
+  expect(() => repo.bindMovieVersionSource(5,2)).toThrow("another pinned source");
+  expect(links(db)).toEqual([["torrent:1","managed:film"]]);
+  expect(db.query("SELECT release_id FROM lifecycle_version_releases").values()).toEqual([["offer:key"]]);
+  expect(db.query("SELECT 1 FROM app_state WHERE key LIKE 'release-health:movie-version-source:%'").all()).toEqual([]);
+});
+
+test("the movie import pins the selected offer even when the registration started under another key", () => {
+  using db = movie(`UPDATE movie_acquisitions SET decision_json=NULL;
+    INSERT INTO movie_acquisition_downloads VALUES(4,1);`);
+  const repo = new ReleaseHealthRepo(db);
+  db.transaction(() => {
+    recordVideoDecision(db,"movie",4,JSON.stringify({
+      selection:{offerKey:"second"},publication:{versionId:5,acquisitionId:4,downloadId:1,offerKey:"second"},
+    }));
+    repo.bindMovieVersionSource(5,1,"second");
+    recordVideoDecision(db,"movie",4,"{}");
+  })();
+  expect(repo.versionSources(5)).toMatchObject([{id:1,offerKey:"second"}]);
+  expect(db.query("SELECT offer_key FROM torrent_keys WHERE id=1").values()).toEqual([["key"]]);
+});
+
+test("late binding uses the exact converted claim, never a mutable movie receipt", () => {
+  using db = movie();
+  db.run("UPDATE movie_attempt_keys SET decision_json=json_set(decision_json,'$.publication.downloadId',2)");
   expect(consumers(db).complete).toBe(false);
   expect(links(db)).toEqual([]);
   const bind = db.transaction((id: number) => bindTransfer(db,"movie",4,id));
@@ -133,7 +191,7 @@ test("forgetting imported cross-seed history cannot remove a finished reuse obli
   expect(links(db)).toEqual([["torrent:3","managed:film"]]);
 });
 
-test("video refresh replaces a receipt with a pin, preserving shared TV and reuse evidence", () => {
+test("neither attached alternatives nor mutable catalog receipts replace recorded origins", () => {
   using db = converted(`
     INSERT INTO movies(id,tmdb_id,metadata_json,updated_at) VALUES(1,5,'{}','now');
     INSERT INTO movie_targets(id,movie_id,policy_key,policy_json,created_at) VALUES(1,1,'p','{}','now');
@@ -172,25 +230,24 @@ test("video refresh replaces a receipt with a pin, preserving shared TV and reus
 
     db.exec(`INSERT INTO app_state(key,value_json,updated_at)
       VALUES('release-health:movie-version-source:5','{"id":2,"clientId":"b","nativeId":"bb","offerKey":"other"}','now')`);
-    refreshProofs(db, { movieVersionId: 5 });
-    expect(links(db)).toEqual([tv,["torrent:2","managed:movie"],["torrent:2","managed:shared"],reuse]);
-
-    db.exec("UPDATE app_state SET value_json='{}' WHERE key='release-health:movie-version-source:5'");
-    refreshProofs(db, { movieVersionId: 5 });
-    expect(links(db)).toEqual([tv,reuse]);
-    expect(fileOrigins(db,["shared"])).toEqual([]);
-
+    const inventory = new InventoryStore(db);
+    expect(() => inventory.source("movie:5","movie:4","torrent:2","offer:other")).toThrow("another pinned source");
+    expect(() => inventory.source("movie:5","movie:4","torrent:1","offer:other")).toThrow("another pinned source");
+    inventory.source("movie:5","movie:4","torrent:1","offer:key");
+    bindTransfer(db,"movie",4,3);
     db.exec("UPDATE tv_version_keys SET facts_json='{}' WHERE id=7");
-    refreshProofs(db, { tvVersionId: 7 });
-    expect(links(db)).toEqual([reuse]);
+    bindTransfer(db,"tv",6,2);
+    expect(links(db)).toEqual([original,tv,reuse]);
+    expect(versionDownloads(db,"movie:5")?.map(t => t.id)).toEqual([1]);
+    expect(versionDownloads(db,"tv:7")?.map(t => t.id)).toEqual([1]);
     db.exec("DELETE FROM cross_seed_file_history WHERE torrent_id=3");
     refreshProofs(db, { torrentId: 3 });
-    expect(links(db)).toEqual([]);
+    expect(links(db)).toEqual([original,tv]);
   })();
 });
 
-test("unbound source references block retirement but cannot be reused until the exact transfer is bound", () => {
-  using db = converted(`
+function unboundTv(extra = "") {
+  return converted(`
     INSERT INTO tv_entries(id,catalog_key,metadata_json,updated_at) VALUES(1,'show','{}','now');
     INSERT INTO tv_targets(id,entry_id,policy_key,policy_json,created_at) VALUES(1,1,'p','{}','now');
     INSERT INTO tv_episodes(id,episode_key,metadata_json,updated_at) VALUES(10,'a','{}','now');
@@ -201,8 +258,22 @@ test("unbound source references block retirement but cannot be reused until the 
     INSERT INTO managed_content_files VALUES('episode','path',10,'{}','now');
     INSERT INTO tv_version_files VALUES(7,1,'episode',0);
     INSERT INTO tv_version_file_episodes(version_id,file_id,entry_id,episode_id) VALUES(7,'episode',1,10);
+    ${extra}
   `);
-  const held = () => db.query("SELECT * FROM lifecycle_origin_holds").values();
+}
+
+test("a missing historical offer cannot authorize reuse or prevent an otherwise valid attachment", () => {
+  using db = unboundTv("UPDATE media_torrents SET offer_key='' WHERE id=1");
+  db.transaction(() => bindTransfer(db,"tv",6,1))();
+  expect(db.query("SELECT transfer_id FROM lifecycle_acquisition_transfers").values()).toEqual([["torrent:1"]]);
+  expect(db.query("SELECT version_id FROM lifecycle_origin_holds WHERE expected_release IS NULL").values()).toEqual([["tv:7"]]);
+  expect(links(db)).toEqual([]);
+});
+
+test("unbound source references block retirement but cannot be reused until the exact transfer is bound", () => {
+  using db = unboundTv();
+  const held = () => db.query("SELECT version_id,client_id,native_id FROM lifecycle_origin_holds").values();
+  db.exec("UPDATE tv_version_keys SET facts_json='{}' WHERE id=7");
   expect(held()).toEqual([["tv:7","a","aa"]]);
   db.transaction(() => bindTransfer(db,"tv",6,2))();
   expect(held()).toEqual([["tv:7","a","aa"]]);
@@ -240,6 +311,15 @@ test("asset and torrent refresh require exact book evidence and remove only stal
     expect(links(db)).toEqual([source,reuse]);
     refreshProofs(db, { torrentId: 3 });
     expect(links(db)).toEqual([source]);
+    new RegistrationJournal(db).claim({clientId:"a",infoHash:"aa"},{
+      operationId:crypto.randomUUID(),bindingDigest:"b",configurationDigest:"c",consumerRevision:"1",
+    });
+    expect(() => new BookAssets(db, () => {}, () => false).addAsset({
+      bookId:7,kind:"single",mime:"audio/mpeg",totalSize:10,sourceReleaseId:1,manifestationId:1,
+      sequenceInManifestation:2,files:[{path:"part2.mp3",size:10,start:0,end:9,durationMs:100}],
+    })).toThrow("retiring or retired");
+    expect(links(db)).toEqual([source]);
+    expect(db.query("SELECT id FROM asset_files").values()).toEqual([[9]]);
     db.exec("UPDATE assets SET source_release_id=NULL WHERE id=8");
     versions.refresh(edition);
     expect(links(db)).toEqual([]);

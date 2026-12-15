@@ -20,7 +20,7 @@ for one layer, not for integration with the server.
 | [Lifecycle storage](../packages/lifecycle/schema.ts) | Work, item, demand, release, attempt, transfer, file, version, publication and the links between them | Fresh and [converted application databases](../src/db/lifecycle/application.ts) use all nine shared records. Family keys and read-only projections still support old readers. **Startup does not convert production.** |
 | Engine | Shared selection loop and lifecycle decisions. A request is not ownership, and an eviction is not a withdrawal. | All three families use the same [request](../packages/lifecycle/demand.ts) and [acquisition](../packages/lifecycle/attempts.ts) writers on converted databases. Selection, job sharing, cancellation policy and grace are not yet unified. |
 | [Operations](../packages/operations/store.ts) | Fair admission, leases, cancellation, progress, checkpoints, retry and recovery | Shared transitions run through the app's typed SQLite adapter. Cooperative inactivity abort keeps the lease until the handler settles. Stall count, current stalls and runnable queue age are exported. |
-| Transfer and storage | One registration per client identity, provenance, physical safety, publication and retirement | [Shared inventory](../packages/lifecycle/inventory.ts) separates [version origins](../src/db/lifecycle/origins.ts) from other seed registrations. Family receipts remain inputs to [evidence capture](../src/db/lifecycle/file-proofs.ts); defective release handling still needs shared recovery. |
+| Transfer and storage | One registration per client identity, provenance, physical safety, publication and retirement | [Shared inventory](../packages/lifecycle/inventory.ts) records [version origins](../src/db/lifecycle/origins.ts) separately from other seed registrations. Imported seed links still depend on cross-seed history; defective release handling still needs shared recovery. |
 | Discovery, policy and families | Catalog identity, release interpretation, coverage, quality, inspection and presentation | Adapters must expose typed capabilities. Derive routing from the static composition root. Keep provider clients independent of lifecycle decisions. |
 | Server and clients | Compose dependencies, authenticate, expose commands and read models | Consume the same decision history for activity, operator diagnostics and metrics. No family fallback for an unknown key. |
 
@@ -53,6 +53,22 @@ The [book worker crash suite](../test/integration/media-execution-crash.test.ts)
 runs all nine scenarios against both pre-cutover and fresh shared SQLite
 databases. The worker suspends itself at the file-read boundary outside the
 write transaction, not on an arbitrary timer tick during a database write.
+
+**Shared revision 18 (local):** A version records the transfer and release
+that supplied each contribution together. An edited decision or a second
+download cannot change those links. Books can change edition membership,
+but even an existing contributor must pass the retirement check again.
+Video imports distinguish the selected offer from the first listing of a
+torrent. Contradictory TV evidence does not authorize reuse.
+
+[Conversion](../src/db/lifecycle/file-proofs.ts) reads historical claims once.
+When the exact registration is known but not yet attached, save the expected
+transfer and offer. Only that attachment can clear the hold. Unknown claims
+remain unresolved. [Local tests](../test/unit/lifecycle-file-proofs.test.ts)
+interrupt the revision 17 schema upgrade, retry it and attach after the old
+receipt disappears. [The latency report](../scripts/report-plex-latency.ts)
+uses recorded sources on shared snapshots. This does not convert a legacy
+installation or remove the remaining compatibility views.
 
 **Shared revision 17 (local):** The movie and TV version-file views and
 TV episode-file view are gone on fresh, converted and upgraded installations.

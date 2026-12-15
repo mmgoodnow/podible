@@ -290,7 +290,7 @@ test("other open attempts and staged selections block the pack until cleared", (
 });
 
 for (const [reason,sql] of Object.entries({
-  "unresolved identity": "INSERT INTO lifecycle_origin_holds VALUES('pack',NULL,NULL)",
+  "unresolved identity": "INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES('pack',NULL,NULL)",
   "missing origin": "DELETE FROM lifecycle_version_transfers",
   "partial mapping": "DELETE FROM lifecycle_file_sources WHERE item_id='b'",
   "missing pack file": "DELETE FROM lifecycle_version_files WHERE item_id='b'",

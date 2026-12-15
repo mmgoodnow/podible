@@ -123,11 +123,13 @@ for (const storage of ["fresh", "converted", "convert after import"] as const) {
   });
 }
 
-test.each(["hash", "offer", "location"])("contradictory TV %s evidence still blocks an alias", fault => {
+test.each(["hash", "offer", "location", "original offer", "original location"])("contradictory TV %s evidence blocks reuse", fault => {
   using db = database("fresh");
   const f = pack(db);
   f.adopt(0, "first");
-  const second = f.adopt(1, "second", fault === "hash" ? { manifest: { ...f.manifest, infoHash: "c".repeat(40) } }
+  const second = f.adopt(1, fault === "original location" ? "first" : "second",
+    fault === "original offer" ? { offerKey: "first" }
+    : fault === "hash" ? { manifest: { ...f.manifest, infoHash: "c".repeat(40) } }
     : fault === "offer" ? { offerKey: "unrelated" } : { location: { rootId: "tv", relativePath: "elsewhere" } });
   expect(f.repo.tv.versionDownloads(second.versionId, second.acquisitionId)).toEqual([]);
   expect(db.query("SELECT version_id FROM lifecycle_origin_holds").values()).toEqual([["tv:" + second.versionId]]);
@@ -144,8 +146,8 @@ test("shared-install backfill repairs missed seed consumers and held TV aliases 
   // Restore the pre-fix projection, retaining the original facts and seed receipt.
   db.run("DELETE FROM lifecycle_seed_files WHERE file_id=?", ["managed:" + late]);
   db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?", [held]);
-  db.run("INSERT INTO lifecycle_origin_holds VALUES(?,?,?)", [held, f.ref.clientId, f.ref.nativeId]);
-  db.run("INSERT INTO lifecycle_origin_holds VALUES(?,NULL,NULL)", ["tv:" + first.versionId]);
+  db.run("INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES(?,?,?)", [held, f.ref.clientId, f.ref.nativeId]);
+  db.run("INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES(?,NULL,NULL)", ["tv:" + first.versionId]);
   const links = () => db.query("SELECT file_id,transfer_id FROM lifecycle_seed_consumers").values();
   const downloads = () => f.repo.tv.versionDownloads(second.versionId, second.acquisitionId);
   expect(() => db.transaction(() => {

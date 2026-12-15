@@ -1,11 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { importItemRetirements } from "@podible/lifecycle/retirement";
 import { indexRegistrationClaims } from "@podible/lifecycle/registration";
-import { authorizationColumn, authorizationIndex, installVersionReleases, publisherColumn, reservationColumn } from "@podible/lifecycle/schema";
+import { authorizationColumn, authorizationIndex, installPendingSources, installVersionReleases, publisherColumn, reservationColumn } from "@podible/lifecycle/schema";
 import { classifyReservations, importAuthorizations } from "./acquisitions";
 import { importDiscovery } from "./discovery";
 import { installCatalogSuspensions } from "./catalog";
-import { backfillFileProofs } from "./file-proofs";
+import { backfillFileProofs, importPendingSources } from "./file-proofs";
 import { revision, usesLifecycle } from "./installation";
 import { bindPublishers, upgradeBatches } from "./publications";
 import { invalidActiveEditions } from "./book-editions";
@@ -30,6 +30,10 @@ export function upgradeInstallation(db: Database) {
     if (row.revision < 16) {
       indexRegistrationClaims(db);
       importItemRetirements(db);
+    }
+    if (!db.query("SELECT 1 FROM pragma_table_info('lifecycle_origin_holds') WHERE name='expected_transfer'").get()) {
+      installPendingSources(db);
+      importPendingSources(db);
     }
     db.exec(`DROP VIEW IF EXISTS tv_version_file_episodes;
       DROP VIEW IF EXISTS tv_version_files;

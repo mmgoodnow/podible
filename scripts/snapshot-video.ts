@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { revision } from "../src/db/lifecycle/installation";
 import { sharedVideoHistory, videoHistory } from "../src/db/lifecycle/video-attempts";
 import { sharedVideoTransfers, videoTransfers } from "../src/db/lifecycle/transfer-links";
 
@@ -7,9 +8,10 @@ export function snapshotVideo(db: Database, media: "movie" | "tv") {
   if (db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_installation'").get()) {
     const rows = db.query<{revision:number},[]>("SELECT revision FROM lifecycle_installation LIMIT 2").all();
     if (rows.length === 1 && [5,6,7,8].includes(rows[0]!.revision))
-      return { attempts: media + "_acquisitions", transfers: media + "_acquisition_downloads" };
-    if (rows.length === 1 && [9,10,11].includes(rows[0]!.revision))
-      return { attempts: sharedVideoHistory(media), transfers: sharedVideoTransfers(media) };
+      return { attempts: media + "_acquisitions", transfers: media + "_acquisition_downloads", shared: true };
+    if (rows.length === 1 && rows[0]!.revision >= 9 && rows[0]!.revision <= revision)
+      return { attempts: sharedVideoHistory(media), transfers: sharedVideoTransfers(media), shared: true };
+    throw new Error("Unsupported lifecycle snapshot");
   }
-  return { attempts: videoHistory(db,media).attempts, transfers: videoTransfers(db,media) };
+  return { attempts: videoHistory(db,media).attempts, transfers: videoTransfers(db,media), shared: false };
 }

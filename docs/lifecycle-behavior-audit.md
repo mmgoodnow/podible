@@ -9,6 +9,7 @@ An old test of a job count is not evidence that the user needs that many jobs.
 
 | Same situation | Previously | Common behavior |
 | --- | --- | --- |
+| A second download or a changed decision after import | A movie decision could replace the source recorded for an existing file | [Record the actual transfer and offer](../packages/lifecycle/inventory.ts) together. A late attachment must match the original claim. Changing an edition's files still requires permission to use the registration. |
 | A second consumer appears while inspecting a stalled transfer | Movie and TV controls only saw other attempts from their own catalog | [Check every binding](../src/db/lifecycle/transfer-links.ts) before and after inspection. Require an open owner for recovery. A missing owner, unrecognized consumer or seed link blocks pause and recheck. Movie withdrawal also requires evidence that requests ended. |
 | No results yet and an indexer is unavailable | Books waited, video could review nothing, and TV could cache the outage | [Wait for missing results](../packages/engine/choices.ts) without spending a review on an empty batch. Accept a good result without waiting for every indexer. |
 | No completion events, 90 seconds left, 5 second poll setting | Ebook checked every second, audiobook every two, video every five | [Use remaining bytes and speed](../src/worker/media-completion.ts) for all: two seconds. Event-driven waits are unaffected. |

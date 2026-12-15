@@ -74,8 +74,12 @@ function readTimeline(job: number, complete: number, ready: number) {
 }
 
 const report = db.transaction(() => (["movie", "tv"] as const).map(media => {
-  const { attempts, transfers } = snapshotVideo(db,media);
-  const source = media === "movie" ? `JOIN app_state pin ON pin.key='release-health:movie-version-source:'||v.id
+  const { attempts, transfers, shared } = snapshotVideo(db,media);
+  const source = shared ? `JOIN lifecycle_version_transfers origin
+      ON origin.version_id=?1||':'||v.id AND origin.acquisition_id=?1||':'||a.id
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds h WHERE h.version_id=origin.version_id)
+    JOIN torrent_keys k ON k.transfer_id=origin.transfer_id JOIN media_torrents t ON t.id=k.id`
+    : media === "movie" ? `JOIN app_state pin ON pin.key='release-health:movie-version-source:'||v.id
     JOIN media_torrents t ON t.id=json_extract(pin.value_json,'$.id')`
     : `JOIN media_torrents t ON t.client_id=json_extract(v.facts_json,'$.source.ref.clientId')
       AND t.native_id=json_extract(v.facts_json,'$.source.ref.nativeId')`;

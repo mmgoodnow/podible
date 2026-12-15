@@ -6,7 +6,6 @@ import { requests } from "../db/lifecycle/demand";
 import { pendingPublications, publicationScope, selectMovie, stagePublication, clearPublication, publicationOwner, publicationRecovery, type PendingPublication } from "../db/lifecycle/publications";
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { recordMovieVersion } from "../db/lifecycle/video-versions";
-import { refreshProofs } from "../db/lifecycle/file-proofs";
 import { abandonedAttempts, finishVideoAttempt, openVideoJobs, recordVideoDecision, startVideoAttempt, videoAttempts } from "../db/lifecycle/video-attempts";
 import type { VideoAttempt } from "../media/video-attempt";
 import { allocateItems } from "@podible/engine/demand";
@@ -414,9 +413,7 @@ export class MovieRepo {
       const now = new Date().toISOString();
       if (usesLifecycle(this.db)) {
         for (const file of files) claimManagedFile(this.db, file, now);
-        const id = recordMovieVersion(this.db, target, acquisitionId, JSON.stringify(facts), now, files);
-        refreshProofs(this.db, { movieVersionId: id });
-        return id;
+        return recordMovieVersion(this.db, target, acquisitionId, JSON.stringify(facts), now, files);
       }
       const version = this.db
         .query(

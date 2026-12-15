@@ -1,9 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { usesLifecycle } from "./installation";
-import { bookEdges } from "./transfer-links";
+import { InventoryStore } from "@podible/lifecycle/store";
 
-type Version = { movieVersionId: number } | { tvVersionId: number } | { bookVersionId: number };
-type Scope = Version | { family: "movie" | "tv" | "book"; attempt: number } | { torrentId: number } | { managedFileId: string };
+type Scope = { torrentId: number } | { managedFileId: string };
 
 // SQLite compares booleans and numeric strings equal to integer IDs.
 // Resolve the claimed identity *before* checking acquisition membership:
@@ -35,40 +34,42 @@ function movieEvidence(where: string, importing: boolean) {
   )`;
 }
 
-// Interpret each family's import evidence at the write boundary. Never infer
-// a source from the only (or most recent) transfer tried during acquisition.
+const tvIdentity = `json_type(v.facts_json,'$.source.ref.clientId')='text' AND v.facts_json ->> '$.source.ref.clientId'=t.client_id
+      AND json_type(v.facts_json,'$.source.ref.nativeId')='text' AND v.facts_json ->> '$.source.ref.nativeId'=t.native_id
+      AND (json_type(v.facts_json,'$.source.offerKey') IS NULL OR
+        (json_type(v.facts_json,'$.source.offerKey')='text' AND v.facts_json ->> '$.source.offerKey'<>''))
+      AND (json_type(v.facts_json,'$.selectedOfferKey') IS NULL OR
+        (json_type(v.facts_json,'$.selectedOfferKey')='text' AND v.facts_json ->> '$.selectedOfferKey'=
+          coalesce(v.facts_json ->> '$.source.offerKey',t.offer_key)))
+      AND (json_type(v.facts_json,'$.source.manifest') IS NULL OR (
+        json_type(v.facts_json,'$.source.manifest.infoHash')='text' AND v.facts_json ->> '$.source.manifest.infoHash'=t.native_id))
+      AND (json_type(v.facts_json,'$.source.location') IS NULL OR (
+        v.facts_json ->> '$.source.location.rootId'='tv'
+        AND json_type(v.facts_json,'$.source.location.relativePath')='text'
+        AND CASE WHEN json_valid(t.location_json) THEN t.location_json ->> '$.rootId'='tv'
+          AND nullif(t.location_json ->> '$.relativePath','')=v.facts_json ->> '$.source.location.relativePath' END
+      ))
+      -- Only the original offer can rely on a historical ref alone.
+      AND (coalesce(v.facts_json ->> '$.source.offerKey',t.offer_key)=nullif(t.offer_key,'') OR (
+        json_type(v.facts_json,'$.source.offerKey')='text' AND json_type(v.facts_json,'$.selectedOfferKey')='text'
+        AND json_type(v.facts_json,'$.source.manifest')='object' AND json_type(v.facts_json,'$.source.location')='object'))`;
+
+// Historical import only. Never infer a source from the last transfer tried.
 function origins(family: "movie" | "tv" | "book", all = false) {
   const where = all ? "" : " AND v.id=?1";
   const insert = "INSERT INTO lifecycle_version_transfers(version_id,acquisition_id,transfer_id)";
   if (family === "book") return `${insert}
     SELECT DISTINCT s.version_id,s.acquisition_id,'torrent:' || b.torrent_id
-    FROM ${all ? "manifestations" : "manifestation_keys"} v JOIN lifecycle_file_sources s ON s.version_id='book:' || v.id
+    FROM manifestations v JOIN lifecycle_file_sources s ON s.version_id='book:' || v.id
     JOIN releases r ON 'book:' || r.id=+s.acquisition_id AND r.book_id=v.book_id AND r.media_type=v.kind
-    JOIN ${all ? "book_torrent_bindings" : bookEdges} b ON b.release_id=r.id AND b.book_id=r.book_id
+    JOIN book_torrent_bindings b ON b.release_id=r.id AND b.book_id=r.book_id
     JOIN media_torrents t ON t.id=b.torrent_id AND t.native_id=lower(r.info_hash)
     WHERE 1 ${where}`;
   if (family === "tv") return `${insert}
     SELECT 'tv:' || v.id,'tv:' || v.acquisition_id,'torrent:' || t.id
     FROM tv_versions v JOIN lifecycle_acquisition_transfers d ON d.acquisition_id='tv:' || v.acquisition_id
     JOIN media_torrents t ON t.id=substr(d.transfer_id,9) AND 'torrent:' || t.id=d.transfer_id
-    WHERE json_valid(v.facts_json) ${where}
-      AND json_type(v.facts_json,'$.source.ref.clientId')='text' AND v.facts_json ->> '$.source.ref.clientId'=t.client_id
-      AND json_type(v.facts_json,'$.source.ref.nativeId')='text' AND v.facts_json ->> '$.source.ref.nativeId'=t.native_id
-      -- One registration retains its first offer even when a later batch
-      -- selects the same pack under another GUID. Require the full binding
-      -- for that alias; ref-only historical records cannot establish one.
-      AND (coalesce(v.facts_json ->> '$.source.offerKey',t.offer_key)=t.offer_key OR (
-        json_type(v.facts_json,'$.source.offerKey')='text'
-        AND json_type(v.facts_json,'$.selectedOfferKey')='text'
-        AND nullif(v.facts_json ->> '$.source.offerKey','')=v.facts_json ->> '$.selectedOfferKey'
-        AND json_type(v.facts_json,'$.source.manifest.infoHash')='text'
-        AND v.facts_json ->> '$.source.manifest.infoHash'=t.native_id
-        AND v.facts_json ->> '$.source.location.rootId'='tv'
-        AND json_type(v.facts_json,'$.source.location.relativePath')='text'
-        AND CASE WHEN json_valid(t.location_json) THEN t.location_json ->> '$.rootId'='tv'
-          AND nullif(t.location_json ->> '$.relativePath','')=v.facts_json ->> '$.source.location.relativePath' END
-      ))
-      AND coalesce(v.facts_json ->> '$.source.manifest.infoHash',t.native_id)=t.native_id`;
+    WHERE json_valid(v.facts_json) ${where} AND ${tvIdentity}`;
   return `WITH ${movieEvidence(where,all)} ${insert}
     SELECT 'movie:' || v.id,'movie:' || v.acquisition_id,'torrent:' || v.torrent_id
     FROM claims v JOIN lifecycle_acquisition_transfers d
@@ -143,6 +144,7 @@ export function importTransferFiles(db: Database) {
   for (const family of ["book","movie","tv"] as const) db.exec(origins(family,true));
   captureReleases(db, undefined, true);
   for (const family of ["movie","tv"] as const) db.exec(holds(family,true));
+  importPendingSources(db,true);
   db.exec(seeds(true));
 }
 
@@ -161,7 +163,12 @@ export function backfillFileProofs(db: Database) {
         v.facts_json ->> '$.source.ref.clientId'=h.client_id
         AND v.facts_json ->> '$.source.ref.nativeId'=h.native_id
         AND v.facts_json ->> '$.source.offerKey'<>t.offer_key END`).all();
-  for (const { id } of held) recordSource(db,"tv",id);
+  for (const { id } of held) {
+    db.query(origins("tv")).run(id);
+    captureReleases(db, "tv:" + id);
+    db.run(`DELETE FROM lifecycle_origin_holds WHERE version_id=?1 AND EXISTS
+      (SELECT 1 FROM lifecycle_version_releases WHERE version_id=?1)`,["tv:" + id]);
+  }
 }
 
 export function refreshProofs(db: Database, scope: Scope): void {
@@ -179,26 +186,68 @@ export function refreshProofs(db: Database, scope: Scope): void {
     db.query(seeds()).run(scope.torrentId);
     return;
   }
-  if ("attempt" in scope) {
-    // Recovery can bind an import after its version has already been saved.
-    // Limit revalidation to that attempt, not all versions sharing its files.
-    const table = scope.family === "book" ? "manifestation_keys" : scope.family + "_version_keys";
-    const versions = db.query<{ id: number }, [string]>(`SELECT DISTINCT k.id FROM lifecycle_file_sources s
-      JOIN ${table} k ON k.version_id=s.version_id WHERE s.acquisition_id=?`).all(scope.family + ":" + scope.attempt);
-    for (const version of versions) recordSource(db,scope.family,version.id);
-    return;
-  }
-  const [family,id] = "movieVersionId" in scope ? ["movie",scope.movieVersionId] as const
-    : "tvVersionId" in scope ? ["tv",scope.tvVersionId] as const : ["book",scope.bookVersionId] as const;
-  recordSource(db,family,id);
 }
 
-function recordSource(db: Database, family: "book" | "tv" | "movie", id: number) {
-  db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?",[family + ":" + id]);
-  db.query(origins(family)).run(id);
-  captureReleases(db, family + ":" + id);
-  if (family !== "book") {
-    db.run("DELETE FROM lifecycle_origin_holds WHERE version_id=?",[family + ":" + id]);
-    db.query(holds(family)).run(id);
+// Books have one exact transfer per contributing release. Manual files have
+// no contributor; editing an edition can remove a contribution, not reassign it.
+export function bindBookSources(db: Database, scope: {version:string} | {acquisition:string}) {
+  const inventory = new InventoryStore(db);
+  if ("version" in scope) db.run(`DELETE FROM lifecycle_version_transfers AS o WHERE version_id=?
+    AND NOT EXISTS (SELECT 1 FROM lifecycle_file_sources s
+      WHERE s.version_id=o.version_id AND s.acquisition_id=o.acquisition_id)`,[scope.version]);
+  const sources = db.query<{version_id:string;acquisition_id:string;transfer_id:string},[string]>(`
+    SELECT DISTINCT s.version_id,s.acquisition_id,d.transfer_id
+    FROM lifecycle_file_sources s JOIN manifestation_keys v ON v.version_id=s.version_id
+    JOIN book_offers b ON 'book:' || b.id=+s.acquisition_id AND b.book_id=v.book_id AND b.media_type=v.kind
+    JOIN lifecycle_acquisition_transfers d ON d.acquisition_id=s.acquisition_id
+    JOIN torrent_keys k ON k.transfer_id=d.transfer_id
+    JOIN book_torrent_owners owner ON owner.torrent_id=k.id AND owner.book_id=b.book_id
+    JOIN lifecycle_transfers t ON t.id=d.transfer_id AND t.native_id=lower(b.info_hash)
+    WHERE ${"version" in scope ? "s.version_id" : "s.acquisition_id"}=?`).all("version" in scope ? scope.version : scope.acquisition);
+  for (const row of sources)
+    inventory.source(row.version_id,row.acquisition_id,row.transfer_id,row.acquisition_id);
+}
+
+// Validate the incoming proof once. A different offer for the same pack
+// requires its manifest and path; ref-only imports can use the original key.
+export function bindTvSource(db: Database, id: number, attempt: number, facts: string) {
+  const inventory = new InventoryStore(db);
+  const version = "tv:" + id, acquisition = "tv:" + attempt;
+  const row = db.query<{client:string|null;native:string|null;transfer:string|null;release:string|null;bound:number},[string,string]>(`
+    WITH v(facts_json) AS (VALUES(?1))
+    SELECT v.facts_json ->> '$.source.ref.clientId' AS client,v.facts_json ->> '$.source.ref.nativeId' AS native,
+      'torrent:' || t.id AS transfer,'offer:' || coalesce(v.facts_json ->> '$.source.offerKey',t.offer_key) AS release,
+      EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers d
+        WHERE d.acquisition_id=?2 AND d.transfer_id='torrent:' || t.id) AS bound
+    FROM v LEFT JOIN media_torrents t ON ${tvIdentity}`).get(facts,acquisition)!;
+  if (row.client===null && row.native===null) return;
+  if (row.bound && row.transfer && row.release) {
+    inventory.source(version,acquisition,row.transfer,row.release);
+    return;
   }
+  db.run(`INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id,expected_transfer,expected_release)
+    VALUES(?,?,?,?,?)`,[version,row.client,row.native,row.transfer,row.transfer ? row.release : null]);
+}
+
+// Freeze only verifiable unbound claims during conversion. A known client
+// identity alone blocks retirement but never authorizes a later attachment.
+export function importPendingSources(db: Database, importing = false) {
+  if (!db.inTransaction) throw new Error("Source conversion requires a transaction");
+  if (!db.query("SELECT 1 FROM lifecycle_origin_holds WHERE client_id IS NOT NULL AND native_id IS NOT NULL").get()) return;
+  db.exec(`WITH ${movieEvidence("",importing)}, candidates AS (
+    SELECT 'movie:' || c.id AS version_id,t.id,t.client_id,t.native_id,t.offer_key
+    FROM claims c JOIN media_torrents t ON t.id=c.torrent_id
+    UNION ALL
+    SELECT 'tv:' || v.id,t.id,t.client_id,t.native_id,coalesce(v.facts_json ->> '$.source.offerKey',t.offer_key)
+    FROM tv_versions v JOIN lifecycle_origin_holds held ON held.version_id='tv:' || v.id
+    JOIN media_torrents t ON t.client_id=held.client_id AND t.native_id=held.native_id
+    WHERE CASE WHEN json_valid(v.facts_json) THEN ${tvIdentity} END
+  )
+  UPDATE lifecycle_origin_holds AS h SET expected_transfer='torrent:' || c.id,expected_release='offer:' || c.offer_key
+    FROM candidates c JOIN lifecycle_versions v ON v.id=c.version_id
+    WHERE h.version_id=c.version_id AND h.client_id=c.client_id AND h.native_id=c.native_id
+      AND c.offer_key<>'' AND h.expected_transfer IS NULL AND h.expected_release IS NULL
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_version_transfers o WHERE o.version_id=c.version_id)
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers d
+        WHERE d.acquisition_id=v.acquisition_id AND d.transfer_id='torrent:' || c.id)`);
 }

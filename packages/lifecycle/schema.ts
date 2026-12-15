@@ -147,6 +147,11 @@ export function installLifecycle(db: Database) {
   installVersions(db);
 }
 
+export function installPendingSources(db: Database) {
+  db.exec(`ALTER TABLE lifecycle_origin_holds ADD COLUMN expected_transfer TEXT REFERENCES lifecycle_transfers(id);
+    ALTER TABLE lifecycle_origin_holds ADD COLUMN expected_release TEXT;`);
+}
+
 // A registration can be advertised under different offers. Record which
 // release actually supplied each contribution, not just which ones we tried.
 export function installVersionReleases(db: Database) {
@@ -244,4 +249,5 @@ function installVersions(db: Database) {
     ${publicationBatches}
   `);
   installVersionReleases(db);
+  installPendingSources(db);
 }

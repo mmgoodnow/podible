@@ -126,11 +126,11 @@ export function importStages(run: MovieRun) {
         ]);
         if (!repo.version(versionId)?.files.some((file) => file.id === content.id))
           throw new Error("Movie version belongs to another import attempt; source identity was not changed");
-        ctx.repo.releaseHealth.bindMovieVersionSource(versionId, downloadId);
         const publication = publicationIntent.parse({ v: 1, jobId: job.id, acquisitionId: acquisition.id,
           targetId: target.id, versionId, downloadId, offerKey: offer.key, configuration, attempt, revision: target.revision });
         const decision = repo.acquisition(acquisition.id)!.decision_json;
         repo.decision(acquisition.id, { ...JSON.parse(decision ?? "{}"), transfer: undefined, publication });
+        ctx.repo.releaseHealth.bindMovieVersionSource(versionId, downloadId, offer.key);
         return versionId;
       });
     });

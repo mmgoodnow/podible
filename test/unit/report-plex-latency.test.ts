@@ -45,7 +45,15 @@ test.each(["legacy","revision 8"])("the read-only Plex timing report requires a 
       fixture("movie", 4, 4, 20); // Publishing attempt is ambiguous.
       fixture("tv", 5, 4, 21, false); // No recorded acquisition sample.
       if (layout === "revision 8") {
-        db.exec("CREATE TABLE lifecycle_installation(revision INTEGER); INSERT INTO lifecycle_installation VALUES(8); CREATE TABLE lifecycle_requests(id TEXT)");
+        db.exec(`CREATE TABLE lifecycle_installation(revision INTEGER); INSERT INTO lifecycle_installation VALUES(8);
+          CREATE TABLE lifecycle_requests(id TEXT);
+          CREATE TABLE torrent_keys AS SELECT id,'torrent:'||id AS transfer_id FROM media_torrents;
+          CREATE TABLE lifecycle_version_transfers(version_id,acquisition_id,transfer_id);
+          CREATE TABLE lifecycle_origin_holds(version_id);
+          DROP TABLE app_state;
+          UPDATE tv_versions SET facts_json=json_remove(facts_json,'$.source');`);
+        for (const media of ["movie","tv"]) db.exec(`INSERT INTO lifecycle_version_transfers
+          SELECT '${media}:'||id,'${media}:'||acquisition_id,'torrent:'||id FROM ${media}_versions`);
         for (const media of ["movie","tv"]) for (const suffix of ["acquisitions","acquisition_downloads"]) {
           const name = media + "_" + suffix;
           db.exec(`ALTER TABLE ${name} RENAME TO original_${name}; CREATE VIEW ${name} AS SELECT * FROM original_${name}`);

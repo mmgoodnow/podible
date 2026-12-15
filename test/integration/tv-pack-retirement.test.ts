@@ -193,7 +193,7 @@ test.each(["unknown source","partial source","cross-seeded file","shared file","
       ["tv:" + s.pack.versionId,"managed:" + s.pack.files[0]!.id]).changes).toBeGreaterThan(0);
     if (fault === "cross-seeded file") s.db.run("INSERT INTO lifecycle_seed_files VALUES(?,?,NULL)",
       ["torrent:" + s.pack.torrentId,"managed:" + displaced.files[0]!.id]);
-    if (fault === "stale claim") s.db.run("INSERT INTO lifecycle_origin_holds VALUES(?,?,?)",
+    if (fault === "stale claim") s.db.run("INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES(?,?,?)",
       ["tv:" + s.pack.versionId,displaced.ref.clientId,displaced.ref.nativeId]);
     if (fault === "seed time") displaced.record.secondsSeeding--;
     if (fault === "tracker timeout") (displaced.record.trackerStats as {lastAnnounceTimedOut:boolean}[])[0]!.lastAnnounceTimedOut = true;

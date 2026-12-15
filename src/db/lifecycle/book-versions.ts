@@ -5,7 +5,7 @@ import type { ManifestationRow } from "../../app-types";
 import { chooseBookPublications } from "./book-editions";
 import type { DB } from "../schema";
 import { dbSql, typedGet } from "../typed";
-import { refreshProofs } from "./file-proofs";
+import { bindBookSources } from "./file-proofs";
 import { usesLifecycle } from "./installation";
 
 type Facts = Omit<DB["manifestations"], "created_at">;
@@ -82,7 +82,7 @@ export class BookVersions {
       if (id !== null) files.push({ id, sequence: files.length, sourceId });
     }
     this.store.replaceFiles("book:" + edition.id, itemId(edition), files, acquisitionId);
-    refreshProofs(this.db, { bookVersionId: edition.id });
+    bindBookSources(this.db, { version: "book:" + edition.id });
     if (edition.preferred_score >= 0) this.publish(edition);
   }
 

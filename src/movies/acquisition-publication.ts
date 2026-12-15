@@ -82,7 +82,7 @@ export function publication(run: MovieRun) {
         throw new Error("Movie publication no longer matches its saved import");
       await checkFiles(intent.versionId);
       active();
-      ctx.repo.releaseHealth.bindMovieVersionSource(intent.versionId, download.id);
+      ctx.repo.releaseHealth.bindMovieVersionSource(intent.versionId, download.id, intent.offerKey);
       return publishImport(intent.versionId, intent.attempt, intent.offerKey,
         { clientId: download.client_id, nativeId: download.native_id });
     }

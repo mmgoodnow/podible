@@ -88,6 +88,7 @@ export function recordDecisionReleases(db: Database, kind: "movie" | "tv", id: n
   for (const { release_id } of links) {
     if (!keys.some(({ key }) => release_id === "offer:" + key)) {
       db.run(`DELETE FROM lifecycle_acquisition_releases WHERE acquisition_id=?1 AND release_id=?2
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_version_releases WHERE acquisition_id=?1 AND release_id=?2)
         AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers x JOIN torrent_keys t ON t.transfer_id=x.transfer_id
           WHERE x.acquisition_id=?1 AND 'offer:' || t.offer_key=?2)`, [acquisition, release_id]);
       db.run(`DELETE FROM lifecycle_releases WHERE id=?1

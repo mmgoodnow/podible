@@ -12,7 +12,7 @@ import { recordTvRejectionRelease, recordTvVersionReleases } from "../db/lifecyc
 import { abandonedAttempts, finishVideoAttempt, latestTvJob, openVideoJobs, recordVideoDecision, startVideoAttempt, tvAttemptDemand, videoAttempts, videoHistory } from "../db/lifecycle/video-attempts";
 import { allocateItems } from "@podible/engine/demand";
 import { bindTransfer } from "../db/lifecycle/bindings";
-import { refreshProofs } from "../db/lifecycle/file-proofs";
+import { bindTvSource } from "../db/lifecycle/file-proofs";
 import { versionDownloads } from "../db/lifecycle/origins";
 import { decisionEpisodes } from "./decision";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
@@ -800,7 +800,7 @@ export class TvRepo {
         for (const file of files) claimManagedFile(this.db, file, now, json);
         const id = recordTvVersion(this.db, target, acquisitionId, json(facts), now, files);
         recordTvVersionReleases(this.db, acquisitionId, json(facts));
-        refreshProofs(this.db, { tvVersionId: id });
+        bindTvSource(this.db,id,acquisitionId,json(facts));
         return id;
       }
       const row = this.db.query("INSERT INTO tv_versions(entry_id,target_id,acquisition_id,facts_json,created_at) VALUES(?,?,?,?,?) RETURNING id")
@@ -812,7 +812,6 @@ export class TvRepo {
           this.db.query("INSERT INTO tv_version_file_episodes(version_id,file_id,entry_id,episode_id) VALUES(?,?,?,?)")
             .run(row.id, file.id, target.entry_id, ep);
       }
-      refreshProofs(this.db, { tvVersionId: row.id });
       return row.id;
     });
   }

@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { bindRelease } from "./releases";
 import { usesLifecycle } from "./installation";
-import { refreshProofs } from "./file-proofs";
+import { bindBookSources } from "./file-proofs";
 
 /** The book owner survives withdrawal and even catalog deletion. It is not
  * itself an acquisition or evidence that any particular file was downloaded. */
@@ -53,7 +53,9 @@ export function bindTransfer(db: Database, family: "movie" | "tv" | "book", atte
   }
   const acquisition = family + ":" + attempt, transfer = "torrent:" + torrent;
   // Recovery can bind a previously imported version after its files exist.
-  const added = new InventoryStore(db).attach(acquisition,transfer,new Date().toISOString());
+  const inventory = new InventoryStore(db);
+  const added = inventory.attach(acquisition,transfer,new Date().toISOString());
   bindRelease(db, family, attempt, torrent);
-  if (added) refreshProofs(db, { family, attempt });
+  if (added && family === "book") bindBookSources(db,{ acquisition });
+  else if (added) inventory.settleSources(acquisition,transfer);
 }

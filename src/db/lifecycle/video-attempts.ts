@@ -3,7 +3,6 @@ import { recordDecisionReleases } from "./releases";
 import { usesLifecycle } from "./installation";
 import { linkJob } from "./job-links";
 import { executionJoin, liveExecution } from "../execution-link";
-import { refreshProofs } from "./file-proofs";
 import type { Database } from "bun:sqlite";
 import type { DB } from "../schema";
 import { dbSql, typedGet, typedRun } from "../typed";
@@ -165,12 +164,7 @@ export function recordVideoDecision(db: Database, kind: Video, id: number, decis
   const row = typedGet(db, sql.updateTable(table).set({ decision_json: decisionJson })
     .where("id", "=", id).returning("target_id"));
   if (kind === "movie") {
-    if (store && row) {
-      recordDecisionReleases(db, kind, id, decisionJson);
-      const version = db.query<{ id: number }, [number]>(
-        "SELECT id FROM movie_versions WHERE acquisition_id=?").get(id);
-      if (version) refreshProofs(db, { movieVersionId: version.id });
-    }
+    if (store && row) recordDecisionReleases(db, kind, id, decisionJson);
     return;
   }
   if (!row) throw new Error("Unknown TV acquisition");
