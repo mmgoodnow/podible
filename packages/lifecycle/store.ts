@@ -5,7 +5,7 @@ import { InventoryStore } from "./inventory";
 import { VersionStore } from "./versions";
 import { ReleaseStore } from "./releases";
 export { ReleaseStore };
-export { attemptDemand } from "./attempts";
+export { attemptDemand, transferClaims } from "./attempts";
 export { IncompletePublication } from "./versions";
 export { DemandStore, AttemptStore, InventoryStore, VersionStore };
 

@@ -1,4 +1,4 @@
-import { canInterruptDownload, videoTransfers } from "../db/lifecycle/transfer-links";
+import { canInterruptDownload, canPauseWithdrawnVideo, videoTransfers, withdrawalCandidates } from "../db/lifecycle/transfer-links";
 import { claimManagedFile } from "../media/file-inventory";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import type { RequestClaim } from "@podible/engine/demand";
@@ -407,6 +407,12 @@ export class TvRepo {
 
   canInterruptDownload(torrentId: number, acquisitionId: number): boolean {
     return canInterruptDownload(this.db, "tv", torrentId, acquisitionId);
+  }
+  canPauseWithdrawnDownload(torrentId: number): boolean {
+    return canPauseWithdrawnVideo(this.db, "tv", torrentId);
+  }
+  withdrawalCandidates(client: string) {
+    return withdrawalCandidates(this.db, "tv", client);
   }
 
   siblingPackEvidence(targetId: number, acquisitionId: number) {

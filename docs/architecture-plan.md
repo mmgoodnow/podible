@@ -81,6 +81,15 @@ exercise two observers and a lost start acknowledgement. This is not
 general cancellation of already committed downloads. The [stall tests](../test/unit/book-torrents.test.ts)
 verify that a stalled transfer no longer authorizes a replacement on its own.
 
+**Withdrawal at the client (local):** movie and TV maintenance use one
+[transfer check](../src/db/lifecycle/transfer-links.ts). It requires ended
+claims for every reserved member, not the absence of a current viewer in
+one catalog. A missing link, unknown consumer or seed blocks intervention.
+[TV restart tests](../test/integration/tv-acquisition.test.ts) exercise
+an abandoned batch, a late viewer, an overlapping request, an unrelated
+episode, an unproven scope and a seed-only registration. Reconciliation
+pauses incomplete downloads only; it does not retire files or records.
+
 **Shared revision 13:** one torrent can supply an audiobook and an ebook
 of the same book. Each has its own acquisition and publication. The
 [acquisition links](../src/db/lifecycle/transfer-links.ts) replace the

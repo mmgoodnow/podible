@@ -1,5 +1,5 @@
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
-import { canInterruptDownload, canPauseWithdrawnMovie, videoTransfers } from "../db/lifecycle/transfer-links";
+import { canInterruptDownload, canPauseWithdrawnVideo, videoTransfers, withdrawalCandidates } from "../db/lifecycle/transfer-links";
 import { dbSql, typedGet } from "../db/typed";
 import { requests } from "../db/lifecycle/demand";
 import { pendingPublications, publicationScope, selectMovie, stagePublication, clearPublication } from "../db/lifecycle/publications";
@@ -267,7 +267,10 @@ export class MovieRepo {
     return canInterruptDownload(this.db, "movie", torrentId, acquisitionId);
   }
   canPauseWithdrawnDownload(torrentId: number): boolean {
-    return canPauseWithdrawnMovie(this.db, torrentId);
+    return canPauseWithdrawnVideo(this.db, "movie", torrentId);
+  }
+  withdrawalCandidates(client: string) {
+    return withdrawalCandidates(this.db, "movie", client);
   }
   downloads(targetId: number, acquisitionId?: number) {
     return this.db

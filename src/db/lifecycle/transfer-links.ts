@@ -1,4 +1,7 @@
 import type { Database } from "bun:sqlite";
+import { transferClaims } from "@podible/lifecycle/store";
+import type { TorrentRecord } from "../../media/torrent-records-schema";
+import { requestReads } from "./request-reads";
 import { usesLifecycle } from "./installation";
 
 type Video = "movie" | "tv";
@@ -70,20 +73,32 @@ export function canInterruptDownload(db: Database, kind: Video, torrent: number,
   ).get(torrent,attempt);
 }
 
-export function canPauseWithdrawnMovie(db: Database, torrent: number) {
-  // A missing demand link is not a withdrawal. Require ended requests for
-  // every owner, including any claim without a numeric catalog request key.
-  const proof = `${controlEvidence(db, "movie")} AND EXISTS (SELECT 1 FROM consumers)`;
+export function withdrawalCandidates(db: Database, kind: Video, client: string) {
+  return db.query<TorrentRecord,[string]>(`SELECT * FROM media_torrents WHERE client_id=? AND id IN (
+    SELECT d.torrent_id FROM ${videoTransfers(db,kind)} d JOIN ${requestReads(db)[kind]} r ON r.target_id=d.target_id
+    WHERE r.withdrawn_at IS NOT NULL) ORDER BY id`).all(client);
+}
+
+// Check all item claims, including those without a catalog request key.
+export const endedTransferClaims = `NOT EXISTS (
+  SELECT 1 FROM torrent_keys t JOIN (${transferClaims}) d USING(transfer_id)
+  WHERE t.id=?1 AND d.withdrawn_at IS NULL)`;
+
+export function canPauseWithdrawnVideo(db: Database, kind: Video, torrent: number) {
+  const proof = `${controlEvidence(db, kind)} AND EXISTS (SELECT 1 FROM consumers)`;
   if (!usesLifecycle(db)) return !!db.query(`${proof}
-    AND NOT EXISTS (SELECT 1 FROM consumers c LEFT JOIN movie_requests r ON r.target_id=c.target_id
+    AND NOT EXISTS (SELECT 1 FROM consumers c LEFT JOIN ${kind}_requests r ON r.target_id=c.target_id
       WHERE c.id IS NULL OR r.withdrawn_at IS NULL)`).get(torrent);
-  return !!db.query(`${proof}
-    AND NOT EXISTS (SELECT 1 FROM consumers c
-      LEFT JOIN lifecycle_demands d ON d.item_id='movie:' || c.target_id
-      WHERE c.id IS NULL OR d.withdrawn_at IS NULL)
-    AND NOT EXISTS (SELECT 1 FROM consumers c JOIN movie_request_keys k ON k.target_id=c.target_id
-      LEFT JOIN lifecycle_demands d ON d.id='movie:' || k.id AND d.item_id='movie:' || c.target_id AND d.user_id=k.user_id
-      WHERE d.withdrawn_at IS NULL)`).get(torrent);
+  // Independently verify catalog membership. A broken request link must
+  // not masquerade as the last withdrawal. Unrelated seasons can stay open.
+  const member = kind === "movie" ? "d.item_id='movie:' || c.target_id"
+    : "EXISTS (SELECT 1 FROM lifecycle_tv_items i WHERE i.item_id=d.item_id AND i.target_id=c.target_id)";
+  return !!db.query(`${proof} AND ${endedTransferClaims}
+    AND NOT EXISTS (SELECT 1 FROM consumers c WHERE c.id IS NULL OR NOT EXISTS (
+      SELECT 1 FROM lifecycle_acquisition_items d WHERE d.acquisition_id='${kind}:' || c.id AND d.reserved=1 AND ${member}))
+    AND NOT EXISTS (SELECT 1 FROM consumers c JOIN ${kind}_request_keys k ON k.target_id=c.target_id
+      WHERE NOT EXISTS (SELECT 1 FROM lifecycle_demands d
+        WHERE d.id='${kind}:' || k.id AND d.user_id=k.user_id AND ${member}))`).get(torrent);
 }
 
 export function videoTransferSource(db: Database) {

@@ -3,6 +3,7 @@ import { prepareVideoStorage, assertVideoStorage } from "../media/video-storage"
 import { tvRoots, reconcileTvView, publishTvVersion } from "./publication";
 import { configuredTvServices } from "./runtime";
 import { recoverPublications } from "../media/publication";
+import { reconcileWithdrawals } from "../media/transfer-controls";
 
 /** Repair declarative views without searching titles or evicting seed data. */
 export async function reconcileTv(ctx: WorkerContext): Promise<"done"> {
@@ -13,6 +14,7 @@ export async function reconcileTv(ctx: WorkerContext): Promise<"done"> {
   const active = () => { ctx.assertOperationActive?.(); ctx.execution?.assertActive(); };
   await durableStep(ctx, "tv-maintenance:storage", () => prepareVideoStorage(ctx.repo, roots.contentRoot));
   await assertVideoStorage(ctx.repo, roots.contentRoot);
+  await reconcileWithdrawals(services.client, "Podible TV", repo, active);
   await recoverPublications(repo.publications(), async publication => {
     const ownerId = repo.version(publication.version_id)?.acquisitionId;
     const owned = repo.acquisitions(publication.target_id).some((acquisition) => acquisition.id === ownerId && !acquisition.finished_at && acquisition.job_id &&

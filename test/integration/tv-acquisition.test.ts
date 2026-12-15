@@ -316,6 +316,49 @@ type Runtime = Awaited<ReturnType<typeof testWorker>>;
 const publicationWaitMs = 25_000;
 const publicationTestTimeoutMs = 40_000;
 
+for (const scenario of ["withdrawn", "shared", "renewed", "unrelated", "unknown", "seed"] as const) {
+  test("TV transfer withdrawal after restart: " + scenario, async () => {
+    const s = await setup(["tvdb:201","tvdb:202"]);
+    try {
+      convertApplication(s.db);
+      const [batch] = queueTvSeasons(s.repo,s.request.requestId);
+      const {client} = s.fixture.services;
+      const offer = s.fixture.addRelease("attached", ["tvdb:201","tvdb:202"], { stalled:true });
+      const location = { rootId:"tv", relativePath:"existing" };
+      const ref = await client.ensureAdded({metainfo:await s.fixture.services.fetchMetainfo(offer),location});
+      s.repo.tv.bindDownload(batch!.acquisition.id,ref,location,offer.key);
+      await client.resume(ref);
+      const other = s.repo.identity.upsertUser({provider:"local",providerUserId:"other",username:"other"});
+      const join = () => s.repo.tv.request(other.id,catalog(),defaultVideoQualityPolicy,["tvdb:202"]);
+      if (scenario === "shared") join();
+      if (scenario === "unrelated") s.repo.tv.request(other.id,catalog(),defaultVideoQualityPolicy,["tvdb:203"]);
+      withdrawTvRequest(s.repo,s.request.requestId);
+      if (scenario === "unknown") s.db.run("UPDATE lifecycle_acquisition_items SET reserved=0");
+      s.reopen();
+      const inspect = client.inspect.bind(client);
+      let renewed = false;
+      client.inspect = async ref => {
+        const seen = await inspect(ref);
+        if (scenario === "renewed" && !renewed) { join(); renewed = true; }
+        return scenario === "seed" ? {...seen,seedOnly:true} : seen;
+      };
+      if (scenario === "shared") {
+        expect(s.repo.getJobStatus(batch!.acquisition.job_id!)).toBe("queued");
+        expect(s.repo.tv.canPauseWithdrawnDownload(s.repo.tv.torrent(client.id,ref.nativeId)!.id)).toBe(false);
+      } else {
+        const jobs = s.repo.listJobsByType("tv_reconcile");
+        expect(jobs).toHaveLength(1);
+        const tick = operationDispatcher(s.context);
+        expect(await tick()).toBe(true);
+        expect(s.repo.getJobStatus(jobs[0]!.id)).toBe("succeeded");
+        expect(renewed).toBe(scenario === "renewed");
+      }
+      expect(s.fixture.stats.quiesces).toBe(scenario === "withdrawn" || scenario === "unrelated" ? 1 : 0);
+      expect(s.fixture.stats.removals).toBe(0);
+    } finally { await s.close(); }
+  });
+}
+
 test("overlapping TV requests share only covered items; the last interested viewer cancels each batch", async () => {
   const s = await setup(["tvdb:201", "tvdb:202"]);
   try {

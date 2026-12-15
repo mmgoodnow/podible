@@ -1,5 +1,14 @@
 import type { Database } from "bun:sqlite";
 
+// Unlike acquisition eligibility, withdrawal requires positive history for
+// every owner. A suspended request is still a claim, and a missing reservation
+// or request must produce a null row rather than disappear from the proof.
+export const transferClaims = `
+  SELECT x.transfer_id,x.acquisition_id,m.item_id,d.id AS request_id,d.withdrawn_at
+  FROM lifecycle_acquisition_transfers x
+  LEFT JOIN lifecycle_acquisition_items m ON m.acquisition_id=x.acquisition_id AND m.reserved=1
+  LEFT JOIN lifecycle_demands d ON d.item_id=m.item_id`;
+
 // Include unclaimed members: they still participate in transfer and file
 // proofs even after the last person wanting that part of a pack withdraws.
 export const attemptDemand = `

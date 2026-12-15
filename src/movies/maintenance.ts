@@ -1,5 +1,4 @@
-import { pauseIfUnneeded } from "../media/transfer-controls";
-import { torrentLocation } from "../media/torrent-records-schema";
+import { reconcileWithdrawals } from "../media/transfer-controls";
 import { durableStep, type WorkerContext } from "../worker/context";
 import { movieRoots } from "./acquisition";
 import { configuredMovieServices } from "./runtime";
@@ -21,25 +20,7 @@ export async function reconcileMovies(ctx: WorkerContext): Promise<"done"> {
   await assertVideoStorage(ctx.repo, roots.contentRoot);
   const services =
     ctx.movieServices ?? configuredMovieServices(settings, ctx.modelProvider, ctx.repo);
-  for (const target of ctx.repo.movies.targets()) {
-    if (ctx.repo.movies.activeRequestCount(target.id)) continue;
-    for (const torrent of ctx.repo.movies.downloads(target.id)) {
-      if (
-        torrent.client_id !== services.client.id ||
-        !ctx.repo.movies.canPauseWithdrawnDownload(torrent.id)
-      )
-        continue;
-      await durableStep(
-        ctx,
-        `movies:pause-unrequested:${torrent.id}`,
-        () => pauseIfUnneeded(services.client, {
-          ref: { clientId: torrent.client_id, nativeId: torrent.native_id },
-          location: torrentLocation(JSON.parse(torrent.location_json)), assertActive: active,
-          records: ctx.repo.movies, downloadId: torrent.id, owner: "Podible Movies",
-        }),
-      );
-    }
-  }
+  await reconcileWithdrawals(services.client, "Podible Movies", ctx.repo.movies, active);
   const pending = await durableStep(ctx, "movies:pending", () =>
     ctx.repo.movies.publications(),
   );
