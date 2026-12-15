@@ -14,6 +14,9 @@ export class InventoryStore {
   }
 
   attach(acquisitionId: string, transferId: string, at: string) {
+    if (this.db.query(`SELECT 1 FROM lifecycle_events WHERE event IN ('retiring','retired')
+      AND reference ->> '$.transferId'=? LIMIT 1`).get(transferId))
+      throw new Error("Transfer is retiring or retired");
     const added = this.db.run(`INSERT INTO lifecycle_acquisition_transfers VALUES(?,?)
       ON CONFLICT(acquisition_id,transfer_id) DO NOTHING`, [acquisitionId,transferId]);
     if (!added.changes) return false;

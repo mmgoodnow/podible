@@ -1,0 +1,186 @@
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import { assertNoRetirement, RetirementStore } from "@podible/lifecycle/retirement";
+import { installLifecycle } from "@podible/lifecycle/schema";
+import { AttemptStore, LifecycleStore, VersionStore } from "@podible/lifecycle/store";
+
+const workId = "work";
+const item = (id: string) => ({ id,format: "unit",policyKey: id });
+const request = { id: "request",userId: 1,workId,family: "fixture",items: [item("a"),item("b")] };
+const registration = (id: string) => ({ id,clientId: "client",nativeId: "native:" + id });
+const attachment = (acquisitionId: string, id: string) => ({
+  acquisitionId,transfer: registration(id),release: { id,provider: "fixture",externalId: id },
+});
+
+function fixture(reuse = false) {
+  const db = new Database(":memory:");
+  db.exec("PRAGMA foreign_keys=ON");
+  installLifecycle(db);
+  const store = new LifecycleStore(db);
+  store.request(request);
+  const itemIds = ["a","b"];
+  store.begin({ id: "attempt",reason: "initial",itemIds });
+  store.attach(attachment("attempt","alternative"));
+  store.attach(attachment("attempt","source"));
+  store.stage({ acquisitionId: "attempt",transferId: "source",versionId: "pack",
+    items: itemIds.map(itemId => ({ itemId,files: [{ id: itemId,path: itemId,sizeBytes: 1 }] })) });
+  store.activate("pack",itemIds);
+  if (reuse) {
+    store.begin({ id: "reuse",reason: "reuse",itemIds });
+    store.attach(attachment("reuse","seed"));
+    store.reuse("reuse","seed",itemIds);
+  }
+  store.withdraw(request.id,request.userId);
+  return db;
+}
+
+test("mode requires unambiguous file evidence, not attachment alone", () => {
+  using db = fixture(true);
+  const store = new RetirementStore(db);
+  expect(store.seedOnly("seed")).toBe(true);
+  expect(store.seedOnly("source")).toBe(false);
+  expect(() => store.seedOnly("alternative")).toThrow("Ambiguous registration mode");
+});
+
+test("claim is exclusive, survives restart and retires the registration without changing files or selections", () => {
+  using db = fixture();
+  const store = new RetirementStore(db);
+  expect(store.candidates(workId)).toEqual([registration("source")]);
+  expect(store.claim(workId,"alternative","op","1")).toBe(false);
+  expect(store.claim("other","source","op","1")).toBe(false);
+  expect(() => store.finish(workId,"source","op","1")).toThrow(/claim/);
+  expect(store.claim(workId,"source","op","1")).toBe(true);
+  using reopened = Database.deserialize(db.serialize());
+  reopened.exec("PRAGMA foreign_keys=ON");
+  const restart = new RetirementStore(reopened);
+  expect(restart.candidates(workId)).toEqual([registration("source")]);
+  expect(restart.claim(workId,"source","other","2")).toBe(false);
+  expect(restart.claim(workId,"source","op","2")).toBe(true);
+  expect(() => restart.finish(workId,"source","other","2")).toThrow(/claim/);
+  expect(() => restart.finish("other","source","op","2")).toThrow(/claim/);
+  for (const id of ["a","b"]) expect(() => assertNoRetirement(reopened,[id])).toThrow(/retirement/);
+  assertNoRetirement(reopened,["unrelated"]);
+  restart.finish(workId,"source","op","3");
+  restart.finish(workId,"source","op","4");
+  assertNoRetirement(reopened,["a","b"]);
+  expect(restart.candidates(workId)).toEqual([]);
+  expect(restart.claim(workId,"source","op","5")).toBe(false);
+  const lifecycle = new LifecycleStore(reopened);
+  for (const id of ["a","b"]) {
+    expect(lifecycle.item(id).active).toBe("pack");
+    expect(lifecycle.history(id).filter(e => e.event.startsWith("retir")).map(e => [e.event,e.occurred_at]))
+      .toEqual([["retiring","1"],["retired","3"]]);
+  }
+  expect(reopened.query("SELECT file_id FROM lifecycle_transfer_files ORDER BY file_id").values()).toEqual([["a"],["b"]]);
+  expect(reopened.query("SELECT id FROM lifecycle_files ORDER BY id").values()).toEqual([["a"],["b"]]);
+});
+
+test("pending recovers only the exact operation after restart, even when eligibility has changed", () => {
+  using db = fixture(true);
+  const store = new RetirementStore(db);
+  expect(store.pending(workId,"op")).toEqual([]);
+  expect(store.claim(workId,"source","op","1")).toBe(true);
+  expect(store.claim(workId,"seed","op:2","1")).toBe(true);
+  using reopened = Database.deserialize(db.serialize());
+  reopened.exec("PRAGMA foreign_keys=ON");
+  const restart = new RetirementStore(reopened);
+  new AttemptStore(reopened).start({ id: "later",reason: "recovery",createdAt: "2",itemIds: ["b"] });
+  expect(restart.candidates(workId)).toEqual([]);
+  expect(restart.pending("other","op")).toEqual([]);
+  expect(restart.pending(workId,"op")).toEqual([registration("source")]);
+  expect(restart.pending(workId,"op:2")).toEqual([registration("seed")]);
+  restart.finish(workId,"source","op","3");
+  expect(restart.pending(workId,"op")).toEqual([]);
+  expect(restart.pending(workId,"op:2")).toEqual([registration("seed")]);
+  restart.finish(workId,"seed","op:2","4");
+  expect(restart.pending(workId,"op:2")).toEqual([]);
+  assertNoRetirement(reopened,["a","b"]);
+});
+
+test("cross-seeds have independent fences, including within one operation", () => {
+  using db = fixture(true);
+  const store = new RetirementStore(db);
+  expect(store.candidates(workId)).toEqual([registration("seed"),registration("source")]);
+  for (const id of ["source","seed"]) expect(store.claim(workId,id,"same","1")).toBe(true);
+  expect(store.pending(workId,"same")).toEqual([registration("seed"),registration("source")]);
+  store.finish(workId,"seed","same","2");
+  expect(store.pending(workId,"same")).toEqual([registration("source")]);
+  expect(store.candidates(workId)).toEqual([registration("source")]);
+  expect(() => assertNoRetirement(db,["unrelated","b"])).toThrow(/retirement/);
+  store.finish(workId,"source","same","3");
+  assertNoRetirement(db,["a","b"]);
+  expect(store.candidates(workId)).toEqual([]);
+  expect(db.query("SELECT count(*) FROM lifecycle_transfer_files").values()).toEqual([[4]]);
+});
+
+test("recheck sibling policy demand, even if evicted, and fence all shared items", () => {
+  using db = fixture(true);
+  const store = new RetirementStore(db);
+  const lifecycle = new LifecycleStore(db);
+  expect(store.candidates(workId)).toHaveLength(2);
+  lifecycle.request({ ...request,id: "later",items: [item("sibling")] });
+  db.transaction(() => new VersionStore(db).share("pack","b","sibling"))();
+  db.exec("UPDATE lifecycle_items SET evicted=1 WHERE id='sibling'");
+  expect(store.claim(workId,"source","op","1")).toBe(false);
+  expect(store.candidates(workId)).toEqual([]);
+  lifecycle.withdraw("later",1);
+  expect(store.claim(workId,"source","op","2")).toBe(true);
+  expect(() => assertNoRetirement(db,["sibling"])).toThrow(/retirement/);
+  store.finish(workId,"source","op","3");
+  assertNoRetirement(db,["sibling"]);
+});
+
+test("other open attempts and staged selections block the pack until cleared", () => {
+  using db = fixture();
+  const store = new RetirementStore(db);
+  const attempts = new AttemptStore(db);
+  attempts.start({ id: "new",reason: "upgrade",createdAt: "1",itemIds: ["b"] });
+  expect(store.claim(workId,"source","op","2")).toBe(false);
+  attempts.finish("new","3","cancelled");
+  db.transaction(() => new VersionStore(db).stage("b","pack"))();
+  expect(store.candidates(workId)).toEqual([]);
+  db.exec("DELETE FROM lifecycle_publications WHERE status='staged'");
+  expect(store.claim(workId,"source","op","4")).toBe(true);
+});
+
+for (const [reason,sql] of Object.entries({
+  "unresolved identity": "INSERT INTO lifecycle_origin_holds VALUES('pack',NULL,NULL)",
+  "missing origin": "DELETE FROM lifecycle_version_transfers",
+  "partial mapping": "DELETE FROM lifecycle_file_sources WHERE item_id='b'",
+  "missing pack file": "DELETE FROM lifecycle_version_files WHERE item_id='b'",
+  "partial reuse": "DELETE FROM lifecycle_seed_files WHERE file_id='b'",
+  "unproven sibling of the source": "INSERT INTO lifecycle_items VALUES('c','work','unit','c',0); INSERT INTO lifecycle_acquisition_items VALUES('attempt','c')",
+  "cancelled owner": "UPDATE lifecycle_acquisitions SET status='cancelled' WHERE id='attempt'",
+  "unowned seed": "INSERT INTO lifecycle_seed_files VALUES('seed','a',NULL)",
+  "foreign sibling": "INSERT INTO lifecycle_works VALUES('foreign','fixture'); UPDATE lifecycle_items SET work_id='foreign' WHERE id='b'",
+})) {
+  test("rejects " + reason + " at claim time", () => {
+    using db = fixture(true);
+    const store = new RetirementStore(db);
+    expect(store.candidates(workId)).toHaveLength(2);
+    db.exec(sql);
+    expect(store.candidates(workId)).toEqual([]);
+    for (const id of ["source","seed"]) expect(store.claim(workId,id,"op","1")).toBe(false);
+    assertNoRetirement(db,["a","b"]);
+  });
+}
+
+test("lease checks and per-item write failures leave no partial transition", () => {
+  using db = fixture();
+  const stale = new RetirementStore(db,() => {
+    expect(db.inTransaction).toBe(true);
+    throw new Error("lost lease");
+  });
+  expect(() => stale.claim(workId,"source","op","1")).toThrow("lost lease");
+  const store = new RetirementStore(db);
+  db.exec(`CREATE TRIGGER interrupt BEFORE INSERT ON lifecycle_events
+    WHEN NEW.item_id='b' BEGIN SELECT RAISE(ABORT,'interrupted'); END`);
+  expect(() => store.claim(workId,"source","op","1")).toThrow("interrupted");
+  assertNoRetirement(db,["a","b"]);
+  db.exec("DROP TRIGGER interrupt");
+  expect(store.claim(workId,"source","op","2")).toBe(true);
+  expect(() => stale.finish(workId,"source","op","3")).toThrow("lost lease");
+  expect(() => assertNoRetirement(db,["a"])).toThrow(/retirement/);
+  store.finish(workId,"source","op","4");
+  assertNoRetirement(db,["a","b"]);
+});

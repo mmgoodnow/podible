@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { assertNoRetirement } from "./retirement";
 
 export type Item = { id: string; format: string; policyKey: string };
 export type ClaimInput = {
@@ -23,6 +24,7 @@ export class DemandStore {
     if (!input.items.length || new Set(input.items.map(item => item.id)).size !== input.items.length)
       throw new Error("Incomplete or ambiguous item coverage");
     this.db.transaction(() => {
+      assertNoRetirement(this.db,input.items.map(item => item.id));
       const prior = this.db.query<{ user_id: number | null; withdrawn_at: string | null },[string]>(
         "SELECT user_id,withdrawn_at FROM lifecycle_requests WHERE id=?").get(input.id);
       if (prior && (mode === "new" || prior.user_id !== input.userId)) throw new Error("Request ID already used");

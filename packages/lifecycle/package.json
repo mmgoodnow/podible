@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./retirement": "./retirement.ts",
     "./schema": "./schema.ts",
     "./store": "./store.ts"
   }

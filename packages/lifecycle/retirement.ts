@@ -1,0 +1,157 @@
+import type { Database } from "bun:sqlite";
+
+type Registration = { id: string; clientId: string; nativeId: string };
+
+const pendingIntent = `e.event='retiring' AND NOT EXISTS (
+  SELECT 1 FROM lifecycle_events done WHERE done.item_id=e.item_id
+    AND done.event='retired' AND done.reference=e.reference AND done.sequence>e.sequence
+)`;
+
+// Call inside the request transaction, including existing members on renewal.
+export function assertNoRetirement(db: Database, itemIds: readonly string[]): void {
+  if (db.query(`
+    SELECT 1 FROM json_each(?) items JOIN lifecycle_events e ON e.item_id=items.value
+    WHERE ${pendingIntent} LIMIT 1`).get(JSON.stringify(itemIds))) throw new Error("Item retirement in progress");
+}
+
+// Attachment is not ownership. Prove each attempted item from that exact
+// registration, then expand to consumers of its files (including other
+// policies and seed registrations). Never filter away a foreign sibling.
+const eligible = `
+  WITH candidates AS (
+    SELECT DISTINCT t.id, t.client_id AS clientId, t.native_id AS nativeId
+    FROM lifecycle_items i JOIN lifecycle_acquisition_items ai ON ai.item_id=i.id
+    JOIN lifecycle_acquisition_transfers a USING(acquisition_id)
+    JOIN lifecycle_transfers t ON t.id=a.transfer_id
+    WHERE i.work_id=?1 AND (?2 IS NULL OR t.id=?2) AND t.client_id<>'' AND t.native_id<>''
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds h
+        WHERE h.client_id IS NULL OR h.native_id IS NULL OR (h.client_id=t.client_id AND h.native_id=t.native_id))
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_events e
+        WHERE e.event='retired' AND e.reference ->> '$.transferId'=t.id)
+  ), sources AS (
+    SELECT c.id, o.acquisition_id, o.version_id, s.item_id, s.file_id FROM candidates c
+    JOIN lifecycle_version_transfers o ON o.transfer_id=c.id
+    LEFT JOIN lifecycle_file_sources s USING(version_id,acquisition_id)
+  ), files AS (
+    SELECT id,file_id FROM sources
+    UNION SELECT c.id,s.file_id FROM candidates c JOIN lifecycle_seed_files s ON s.transfer_id=c.id
+  ), versions AS (
+    SELECT id,version_id FROM sources
+    UNION SELECT f.id,v.version_id FROM files f JOIN lifecycle_version_files v USING(file_id)
+  ), seeds AS (
+    SELECT f.id,s.transfer_id,s.acquisition_id,s.file_id FROM files f JOIN lifecycle_seed_files s USING(file_id)
+  ), bindings AS (
+    -- Check both sides of a shared file, not just the candidate's attempt.
+    SELECT c.id,a.transfer_id,a.acquisition_id FROM candidates c JOIN lifecycle_acquisition_transfers a ON a.transfer_id=c.id
+    UNION SELECT id,transfer_id,acquisition_id FROM seeds
+    UNION SELECT v.id,o.transfer_id,o.acquisition_id FROM versions v JOIN lifecycle_version_transfers o USING(version_id)
+  ), members AS (
+    SELECT b.id,i.item_id FROM bindings b JOIN lifecycle_acquisition_items i USING(acquisition_id)
+    UNION SELECT v.id,i.item_id FROM versions v JOIN lifecycle_version_items i USING(version_id)
+  ), blocked AS (
+    SELECT b.id FROM bindings b LEFT JOIN lifecycle_acquisitions a ON a.id=b.acquisition_id
+    LEFT JOIN lifecycle_acquisition_items i ON i.acquisition_id=b.acquisition_id
+    WHERE a.status IS NOT 'finished' OR i.item_id IS NULL OR NOT (
+      EXISTS (SELECT 1 FROM lifecycle_version_transfers o JOIN lifecycle_file_sources s USING(version_id,acquisition_id)
+        WHERE o.transfer_id=b.transfer_id AND o.acquisition_id=b.acquisition_id AND s.item_id=i.item_id)
+      OR EXISTS (SELECT 1 FROM lifecycle_seed_files s JOIN lifecycle_version_files f USING(file_id)
+        WHERE s.transfer_id=b.transfer_id AND s.acquisition_id=b.acquisition_id AND f.item_id=i.item_id)
+    )
+    UNION ALL
+    SELECT id FROM sources WHERE file_id IS NULL
+    UNION ALL
+    SELECT s.id FROM seeds s WHERE NOT EXISTS (
+      SELECT 1 FROM lifecycle_acquisition_items i JOIN lifecycle_version_files f USING(item_id)
+      WHERE i.acquisition_id=s.acquisition_id AND f.file_id=s.file_id
+    )
+    UNION ALL
+    -- A single known file cannot authorize a pack with missing origins.
+    SELECT v.id FROM versions v JOIN lifecycle_version_items i USING(version_id)
+    LEFT JOIN lifecycle_version_files f USING(version_id,item_id)
+    LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
+    LEFT JOIN lifecycle_version_transfers o USING(version_id,acquisition_id)
+    LEFT JOIN lifecycle_origin_holds h USING(version_id)
+    WHERE o.transfer_id IS NULL OR h.version_id IS NOT NULL
+    UNION ALL
+    SELECT m.id FROM members m JOIN lifecycle_items i ON i.id=m.item_id
+    WHERE i.work_id<>?1
+      OR EXISTS (SELECT 1 FROM lifecycle_demands WHERE item_id=i.id AND withdrawn_at IS NULL)
+      OR EXISTS (SELECT 1 FROM lifecycle_publications WHERE item_id=i.id AND status='staged')
+      OR EXISTS (SELECT 1 FROM lifecycle_acquisition_items ai JOIN lifecycle_acquisitions a ON a.id=ai.acquisition_id
+        WHERE ai.item_id=i.id AND a.status='open')
+  )
+  SELECT c.*,m.item_id FROM candidates c JOIN members m USING(id)
+  WHERE c.id NOT IN (SELECT id FROM blocked) ORDER BY c.id,m.item_id`;
+
+/** Retire the client registration only. Preserve files, publications and
+ * provenance even after the caller has verified external removal. */
+export class RetirementStore {
+  constructor(private readonly db: Database, private readonly beforeWrite: () => void = () => {}) {}
+
+  private coverage(workId: string, transferId: string | null) {
+    return this.db.query<Registration & { item_id: string }, [string,string | null]>(eligible).all(workId,transferId);
+  }
+
+  candidates(workId: string): Registration[] {
+    const registrations = new Map<string, Registration>();
+    for (const { id,clientId,nativeId } of this.coverage(workId,null))
+      registrations.set(id,{ id,clientId,nativeId });
+    return [...registrations.values()];
+  }
+
+  // A live client mode is not evidence of which operation created the record.
+  seedOnly(transferId: string): boolean {
+    const row = this.db.query<{ origin: number; seed: number },[string]>(`
+      SELECT EXISTS(SELECT 1 FROM lifecycle_version_transfers WHERE transfer_id=?1) origin,
+        EXISTS(SELECT 1 FROM lifecycle_seed_files WHERE transfer_id=?1) seed`).get(transferId);
+    if (!row || row.origin === row.seed) throw new Error("Ambiguous registration mode");
+    return Boolean(row.seed);
+  }
+
+  // Lost removal acknowledgements must be reconciled even if the original
+  // evidence has since changed. Do not rediscover eligibility here.
+  pending(workId: string, operationId: string): Registration[] {
+    return this.db.query<Registration,[string,string]>(`
+      SELECT DISTINCT t.id,t.client_id AS clientId,t.native_id AS nativeId
+      FROM lifecycle_events e JOIN lifecycle_transfers t ON t.id=e.reference ->> '$.transferId'
+      WHERE ${pendingIntent} AND e.reference ->> '$.workId'=? AND e.reference ->> '$.operationId'=?
+      ORDER BY t.id`).all(workId,operationId);
+  }
+
+  private intents(transferId: string) {
+    return this.db.query<{ item_id: string; reference: string },[string]>(`
+      SELECT item_id,reference FROM lifecycle_events
+      WHERE event='retiring' AND reference ->> '$.transferId'=? ORDER BY item_id`).all(transferId);
+  }
+
+  private record(items: readonly { item_id: string }[], event: "retiring" | "retired", reference: string, at: string) {
+    for (const { item_id } of items) this.db.run(
+      "INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES(?,?,?,?)",[item_id,event,reference,at]);
+  }
+
+  claim(workId: string, transferId: string, operationId: string, at: string): boolean {
+    return this.db.transaction(() => {
+      this.beforeWrite();
+      const items = this.coverage(workId,transferId);
+      if (!items.length) return false;
+      const reference = JSON.stringify({ workId,transferId,operationId });
+      const prior = this.intents(transferId);
+      if (prior.length) return prior.length === items.length &&
+        prior.every((row,i) => row.reference === reference && row.item_id === items[i].item_id);
+      this.record(items,"retiring",reference,at);
+      return true;
+    }).immediate();
+  }
+
+  finish(workId: string, transferId: string, operationId: string, at: string): void {
+    this.db.transaction(() => {
+      this.beforeWrite();
+      const reference = JSON.stringify({ workId,transferId,operationId });
+      const prior = this.intents(transferId);
+      if (!prior.length || prior.some(row => row.reference !== reference))
+        throw new Error("No matching retirement claim");
+      if (this.db.query("SELECT 1 FROM lifecycle_events WHERE event='retired' AND reference=?").get(reference)) return;
+      this.record(prior,"retired",reference,at);
+    }).immediate();
+  }
+}
