@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { runMigrations, finalizeJobJournalMigration } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import {
   movieRequestViewSchema,
   type MovieRequestView,
@@ -233,11 +234,14 @@ async function setup(engine: Engine, plexAttempts = 3, initialize: typeof runMig
   };
 }
 
-{
+// The pinned rollback worker understands only the original schema.
+const crossBuild = process.env.PODIBLE_PREVIOUS_WORKER || process.env.PODIBLE_ROLLBACK_WORKER;
+for (const mode of crossBuild ? ["original"] : ["original", "convert at crash", "converted"]) {
   for (const boundary of ["daemon-accepted", "plex-check"]) {
-    test(`SQLite RPC upgrade survives SIGKILL at ${boundary} without replay`, async () => {
+    test(`SQLite RPC upgrade survives SIGKILL at ${boundary} without replay (${mode})`, async () => {
       const s = await setup("sqlite");
       try {
+        if (mode === "converted") convertApplication(s.db);
         const pid = await s.start(process.env.PODIBLE_PREVIOUS_WORKER);
         const request = await s.rpc("movies.request", { tmdbId: fixtureMovie.tmdbId });
         await s.settled(request.id);
@@ -248,6 +252,11 @@ async function setup(engine: Engine, plexAttempts = 3, initialize: typeof runMig
         await s.oldAvailable(request, old, true);
         const link = s.repo.getJobExecution(upgrade.job!.id)!;
         await s.crash();
+        if (mode === "convert at crash") convertApplication(s.db);
+        if (mode !== "original") {
+          expect(s.db.query("SELECT reason,status FROM lifecycle_acquisitions ORDER BY reason").values())
+            .toEqual([["initial","finished"],["upgrade","open"]]);
+        }
         const before = await s.state();
         expect(before.addCalls).toHaveLength(2);
         await s.configure({ offers: [], pauseAt: [], plexVerified: true });
@@ -260,6 +269,11 @@ async function setup(engine: Engine, plexAttempts = 3, initialize: typeof runMig
         expect(better.id).not.toBe(old.id);
         expect((await s.links()).map(link => link.canonical)).toEqual([better.file]);
         expect(s.count("movie_versions")).toBe(2);
+        if (mode !== "original") {
+          expect(s.db.query("SELECT reason,status FROM lifecycle_acquisitions ORDER BY reason").values())
+            .toEqual([["initial","finished"],["upgrade","finished"]]);
+          expect(s.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+        }
         const after = await s.state();
         expect(after.stats.searches).toBe(before.stats.searches);
         expect(after.stats.probes).toBe(2);

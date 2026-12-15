@@ -1,8 +1,10 @@
 import { claimManagedFile } from "../media/file-inventory";
 import { tvClaimColumns, wantedTvEpisodes } from "../media/tv-demand";
-import { requestLifetime } from "../media/request-lifecycle";
 import type { RequestClaim } from "@podible/engine/demand";
 import type { Database } from "bun:sqlite";
+import { requests } from "../db/lifecycle/demand";
+import { finishVideoAttempt, recordVideoDecision, startVideoAttempt } from "../db/lifecycle/video-attempts";
+import { decisionEpisodes } from "./decision";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -462,14 +464,14 @@ export class TvRepo {
       if (!this.entry(entryId)) throw new Error("Unknown TV entry");
       for (const id of selected)
         if (!this.episode(id, entryId)) throw new Error("Selected episode belongs to another entry");
+      const demand = requests(this.db);
       const prior = origin && this.origin(origin.instance, origin.externalRequestId, entryId);
       if (prior) {
         const request = this.requestById(prior.requestId)!;
         const target = this.target(request.target_id)!;
         if (request.user_id !== userId || target.entry_id !== entryId || target.policy_json !== policyJson)
           throw new Error("Seerr origin conflicts with its original principal, entry or policy");
-        for (const episodeId of selected)
-          this.db.query("INSERT OR IGNORE INTO tv_request_episodes(request_id,entry_id,episode_id) VALUES(?,?,?)").run(request.id, entryId, episodeId);
+        demand.extendTv(request.id, selected);
         this.db.query("UPDATE tv_request_origins SET source_json=? WHERE instance=? AND external_request_id=? AND entry_id=?")
           .run(json(origin.source), origin.instance, origin.externalRequestId, entryId);
         return { requestId: request.id, targetId: target.id, entryId, episodeIds: this.requestedEpisodeIds(request.id) };
@@ -479,20 +481,16 @@ export class TvRepo {
         ON CONFLICT(entry_id,policy_key) DO UPDATE SET policy_key=excluded.policy_key RETURNING *`)
         .get(entryId, createHash("sha256").update(policyJson).digest("hex"), policyJson, now) as TvTarget;
       const requestKey = origin ? json(["seerr", origin.instance, origin.externalRequestId]) : nativeRequestKey ?? "direct";
-      const previous = this.db.query<TvRequest, [number, number, string]>(
-        "SELECT * FROM tv_requests WHERE user_id=? AND target_id=? AND request_key=?").get(userId, target.id, requestKey);
-      const request = this.db.query(`INSERT INTO tv_requests(user_id,target_id,request_key,created_at) VALUES(?,?,?,?)
-        ON CONFLICT(user_id,target_id,request_key) DO UPDATE SET withdrawn_at=NULL,created_at=excluded.created_at RETURNING *`)
-        .get(userId, target.id, requestKey, requestLifetime(previous, "request")!.createdAt) as TvRequest;
-      for (const episodeId of selected)
-        this.db.query("INSERT OR IGNORE INTO tv_request_episodes(request_id,entry_id,episode_id) VALUES(?,?,?)").run(request.id, entryId, episodeId);
+      const requestId = demand.request({ family: "tv", userId, scopeId: target.id, requestKey,
+        source: origin ? "seerr" : "direct", episodeIds: selected, at: now });
       if (origin)
         this.db.query(`INSERT INTO tv_request_origins(instance,external_request_id,entry_id,request_id,source_json,created_at)
-          VALUES(?,?,?,?,?,?)`).run(origin.instance, origin.externalRequestId, entryId, request.id, json(origin.source), now);
-      this.event(target.id, null, `tv-request:${request.id}`, "requested", "TV episodes requested");
-      return { requestId: request.id, targetId: target.id, entryId, episodeIds: this.requestedEpisodeIds(request.id) };
+          VALUES(?,?,?,?,?,?)`).run(origin.instance, origin.externalRequestId, entryId, requestId, json(origin.source), now);
+      this.event(target.id, null, `tv-request:${requestId}`, "requested", "TV episodes requested");
+      return { requestId, targetId: target.id, entryId, episodeIds: this.requestedEpisodeIds(requestId) };
     });
   }
+
 
   origins(instance?: string, externalRequestId?: number) {
     return (this.db.query(`SELECT instance,external_request_id AS externalRequestId,entry_id AS entryId,
@@ -585,9 +583,7 @@ export class TvRepo {
 
   withdrawRequest(id: number): void {
     this.transaction(() => {
-      const next = requestLifetime(this.requestById(id), "withdraw");
-      if (next) this.db.query("UPDATE tv_requests SET withdrawn_at=? WHERE id=? AND withdrawn_at IS NULL")
-        .run(next.withdrawnAt, id);
+      requests(this.db).withdraw("tv", id, new Date().toISOString());
     });
   }
 
@@ -640,31 +636,26 @@ export class TvRepo {
         if (a.request_id !== (requestId ?? null) || a.finished_at) return false;
         const job = a.job_id === null ? null : this.getJob(a.job_id);
         if (job && job.status !== "queued" && job.status !== "running") return false;
-        const scope = a.decision_json ? JSON.parse(a.decision_json).batchEpisodeIds as number[] | undefined : undefined;
+        const scope = a.decision_json ? decisionEpisodes(JSON.parse(a.decision_json)) : undefined;
         // Legacy/unscoped work owns the whole request; scoped work only reserves its episode batch.
         return !batchEpisodeIds || !scope || scope.some(id => batchEpisodeIds!.includes(id));
       });
       if (existing) return { acquisition: existing, shared: true };
-      const row = this.db.query("INSERT INTO tv_acquisitions(target_id,request_id,reason,created_at) VALUES(?,?,?,?) RETURNING id")
-        .get(targetId, requestId ?? null, reason, new Date().toISOString()) as { id: number };
-      const jobId = z.number().int().positive().parse(enqueue(row.id));
-      this.db.query("UPDATE tv_acquisitions SET job_id=? WHERE id=?").run(jobId, row.id);
-      if (batchEpisodeIds) this.decision(row.id, { batchEpisodeIds });
-      return { acquisition: this.acquisition(row.id)!, shared: false };
+      const id = startVideoAttempt(this.db, { kind: "tv", targetId, reason, requestId },
+        key => z.number().int().positive().parse(enqueue(key)));
+      if (batchEpisodeIds) this.decision(id, { batchEpisodeIds });
+      return { acquisition: this.acquisition(id)!, shared: false };
     });
   }
 
   decision(id: number, value: unknown): void {
-    this.transaction(() => {
-      if (!this.acquisition(id)) throw new Error("Unknown TV acquisition");
-      this.db.query("UPDATE tv_acquisitions SET decision_json=? WHERE id=?").run(json(value), id);
-    });
+    this.transaction(() => recordVideoDecision(this.db, "tv", id, json(value), decisionEpisodes(value)));
   }
 
-  finishAcquisition(id: number): void {
+  finishAcquisition(id: number, status: "finished" | "cancelled" = "finished"): void {
     this.transaction(() => {
       if (!this.acquisition(id)) throw new Error("Unknown TV acquisition");
-      this.db.query("UPDATE tv_acquisitions SET finished_at=COALESCE(finished_at,?) WHERE id=?").run(new Date().toISOString(), id);
+      finishVideoAttempt(this.db, "tv", id, status);
     });
   }
 

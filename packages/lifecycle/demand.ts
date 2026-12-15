@@ -1,0 +1,68 @@
+import type { Database } from "bun:sqlite";
+
+export type Item = { id: string; format: string; policyKey: string };
+export type ClaimInput = {
+  id: string;
+  userId: number | null;
+  source: string;
+  workId: string;
+  family: string;
+  items: readonly Item[];
+};
+
+/** Commands compose with their caller's transaction. Extending membership is
+ * intentionally different from asking for something again after withdrawal. */
+export class DemandStore {
+  constructor(private readonly db: Database) {}
+
+  private event(item: string, event: string, id: string, at: string) {
+    this.db.run("INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES(?,?,?,?)", [item,event,id,at]);
+  }
+
+  request(input: ClaimInput, at: string, mode: "new" | "renew" | "extend" = "new") {
+    if (!input.items.length || new Set(input.items.map(item => item.id)).size !== input.items.length)
+      throw new Error("Incomplete or ambiguous item coverage");
+    this.db.transaction(() => {
+      const prior = this.db.query<{ user_id: number | null; withdrawn_at: string | null },[string]>(
+        "SELECT user_id,withdrawn_at FROM lifecycle_requests WHERE id=?").get(input.id);
+      if (prior && (mode === "new" || prior.user_id !== input.userId)) throw new Error("Request ID already used");
+      if (!prior && mode === "extend") throw new Error("Unknown request");
+      const renewing = prior && prior.withdrawn_at !== null && mode === "renew";
+      if (!prior) {
+        this.db.run("INSERT INTO lifecycle_requests(id,user_id,source,created_at) VALUES(?,?,?,?)",
+          [input.id,input.userId,input.source,at]);
+      } else if (renewing) {
+        this.db.run("UPDATE lifecycle_requests SET withdrawn_at=NULL,created_at=? WHERE id=?", [at,input.id]);
+        this.db.run("UPDATE lifecycle_items SET evicted=0 WHERE id IN (SELECT item_id FROM lifecycle_request_items WHERE id=?)", [input.id]);
+        this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
+          SELECT item_id,'requested',id,? FROM lifecycle_request_items WHERE id=?`, [at,input.id]);
+      }
+      this.db.run("INSERT INTO lifecycle_works(id,family) VALUES(?,?) ON CONFLICT(id) DO NOTHING", [input.workId,input.family]);
+      if (!this.db.query("SELECT 1 FROM lifecycle_works WHERE id=? AND family=?").get(input.workId,input.family))
+        throw new Error("Work identity conflict");
+      if (prior && this.db.query(`SELECT 1 FROM lifecycle_request_items m JOIN lifecycle_items i ON i.id=m.item_id
+        WHERE m.id=? AND i.work_id<>? LIMIT 1`).get(input.id,input.workId)) throw new Error("Request work changed");
+      for (const item of input.items) {
+        this.db.run("INSERT INTO lifecycle_items(id,work_id,format,policy_key) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING",
+          [item.id,input.workId,item.format,item.policyKey]);
+        if (!this.db.query("SELECT 1 FROM lifecycle_items WHERE id=? AND work_id=? AND format=? AND policy_key=?")
+          .get(item.id,input.workId,item.format,item.policyKey)) throw new Error("Item identity conflict");
+        const inserted = this.db.run("INSERT INTO lifecycle_request_items VALUES(?,?) ON CONFLICT DO NOTHING", [input.id,item.id]);
+        if (!inserted.changes) continue;
+        if (mode !== "extend") this.db.run("UPDATE lifecycle_items SET evicted=0 WHERE id=? AND evicted=1", [item.id]);
+        this.event(item.id,mode === "extend" ? "extended" : "requested",input.id,at);
+      }
+    }).immediate();
+  }
+
+  withdraw(id: string, userId: number | null, at: string) {
+    return this.db.transaction(() => {
+      const changed = this.db.run("UPDATE lifecycle_requests SET withdrawn_at=? WHERE id=? AND user_id IS ? AND withdrawn_at IS NULL",
+        [at,id,userId]);
+      if (!changed.changes) return [];
+      const items = this.db.query<{ item_id: string },[string]>("SELECT item_id FROM lifecycle_request_items WHERE id=?").all(id);
+      for (const { item_id } of items) this.event(item_id,"withdrawn",id,at);
+      return items.map(row => row.item_id);
+    }).immediate();
+  }
+}

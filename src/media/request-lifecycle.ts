@@ -25,7 +25,7 @@ export function withdrawMediaRequest(repo: BooksRepo, kind: "movies" | "tv", req
       const job = acquisition.job_id === null ? null : repo.getJob(acquisition.job_id);
       if (job && (job.status === "queued" || job.status === "running"))
         repo.markJobCancelled(job.id, "Request withdrawn");
-      media.finishAcquisition(acquisition.id);
+      media.finishAcquisition(acquisition.id, "cancelled");
     }
     const key = { namespace: kind === "movies" ? "movie-target" : "tv-target", id: String(request.target_id) };
     const intent = repo.retention.get(key);

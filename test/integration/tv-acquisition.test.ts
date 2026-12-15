@@ -7,6 +7,7 @@ import path from "node:path";
 import bencode from "bencode";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { inspectMetainfo } from "../../src/media/metainfo";
@@ -649,12 +650,14 @@ if (process.env.PODIBLE_BENCH_TV_ADOPTION === "1") test("benchmark serial and gr
 const engine = "sqlite";
 for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch", "revoked-during-plex", "equivalent", "better",
   "lower-quality", "partial-coverage", "partial-reuse", "lost-resume-ack", "previously-downloaded", "unmatched-layout", "unmatched-content", "below-half-reuse", "unchecked-content", "roster-race"] as const) {
-  test(`TV feed season-pack promotion: ${engine} ${variant}`, async () => {
+  for (const storage of variant === "better" || variant === "revoked-during-plex" ?
+    ["original", "converted"] : ["original"]) test(`TV feed season-pack promotion: ${engine} ${variant} (${storage})`, async () => {
     const entry = { ...seasonCatalog(2), key: "tvdb:307375", tmdbId: 4294 };
     const s = await setup(entry.episodes.map(episode => episode.key), entry, 2);
     let runtime: Pick<Runtime, "reconcile" | "stop"> | undefined;
     let concurrent: Database | undefined;
     try {
+      if (storage === "converted") convertApplication(s.db);
       // Distinct sizes allow the reuse planner to match opaque canonical filenames; file 1 ends on a piece boundary.
       const singleBytes = [Buffer.alloc(2 * fixturePieceBytes, 0x31), Buffer.alloc(fixturePieceBytes, 0x32)];
       {
@@ -861,6 +864,12 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
         expect(await fs.readFile(old.contentPath)).toEqual(old.bytes);
       }
       const candidate = s.repo.tv.versionSources(s.request.targetId).find(row => row.acquisition.id === upgrade.id)?.version;
+      if (storage === "converted") {
+        const items = s.db.query(`SELECT item_id FROM lifecycle_acquisition_items WHERE acquisition_id=?
+          ORDER BY item_id`).values("tv:" + upgrade.id);
+        expect(items).toEqual(s.request.episodeIds.map(id => [`tv:${s.request.targetId}:${id}`]).sort());
+        expect(s.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+      }
       if (variant === "equivalent" || variant === "better" || variant === "partial-reuse" || variant === "lost-resume-ack") {
         expect(candidate).toBeDefined();
         expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual(s.request.episodeIds.map(episode_id => ({ episode_id, version_id: candidate!.id })));

@@ -1,0 +1,150 @@
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { hashSessionToken } from "../../src/auth";
+import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
+import { createPodibleFetchHandler } from "../../src/http";
+import { BooksRepo } from "../../src/repo";
+import { executeMethod } from "../../src/rpc/framework";
+import { createTvRouter } from "../../src/rpc/tv-router";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
+import { fixtureTvCatalog } from "../fixtures/tv-catalog";
+
+function setup(db: Database, root: string) {
+  runMigrations(db);
+  finalizeJobJournalMigration(db);
+  db.exec("PRAGMA foreign_keys=ON");
+  convertApplication(db);
+  expect(db.query("SELECT name,type FROM sqlite_schema WHERE name IN ('tv_requests','tv_request_episodes') ORDER BY name").all())
+    .toEqual([{ name: "tv_request_episodes", type: "view" }, { name: "tv_requests", type: "view" }]);
+
+  const repo = new BooksRepo(db);
+  const settings = repo.ensureSettings();
+  settings.tv.managedRoot = root;
+  settings.tv.plexViewPath = "/server/tv";
+  repo.updateSettings(settings);
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "viewer", username: "viewer", isAdmin: false });
+  const token = hashSessionToken("viewer");
+  repo.identity.createSession(user.id, token, null, "browser");
+  const ctx = { repo, startTime: Date.now(), request: new Request("http://localhost/rpc"),
+    session: repo.identity.getSessionByTokenHash(token) };
+  const fixture = fixtureTvCatalog();
+  const { routes } = createTvRouter({ catalog: fixture.catalog });
+  const requestSeason = () => executeMethod(routes.request, ctx, { tmdbId: 70, seasonNumbers: [1] });
+  const handler = createPodibleFetchHandler(repo, Date.now(), null);
+  async function rpc(method: "myRequest" | "withdraw", requestId: number) {
+    const response = await handler(new Request("http://localhost/rpc", {
+      method: "POST", headers: { cookie: "podible_session=viewer", "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: `tv.${method}`, params: { requestId } }),
+    }));
+    return response.json();
+  }
+  function seasonIds(entryId: number) {
+    const episodes = repo.tv.entry(entryId)!.episodes;
+    return ["tvdb:7001", "tvdb:7002", "tvdb:7003"].map(key => episodes.find(ep => ep.key === key)!.id);
+  }
+  function checkDemand(requestId: number, targetId: number, episodeIds: number[], source: "direct" | "seerr") {
+    const row = repo.tv.requestById(requestId)!;
+    const id = `tv:${requestId}`;
+    expect(db.query(`SELECT id,item_id,source,user_id,created_at,withdrawn_at FROM lifecycle_demands
+      WHERE id=? ORDER BY item_id`).all(id)).toEqual(episodeIds.map(ep => `tv:${targetId}:${ep}`).sort().map(item_id => ({
+        id, item_id, source, user_id: user.id, created_at: row.created_at, withdrawn_at: row.withdrawn_at,
+      })));
+  }
+  return { repo, user, fixture, requestSeason, rpc, seasonIds, checkDemand };
+}
+
+test("TV RPC uses shared episode demand through dispatcher publication, withdrawal and renewal", async () => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "shared-demand-tv-")));
+  const db = new Database(path.join(root, "app.sqlite"));
+  try {
+    const { repo, requestSeason, rpc, seasonIds, checkDemand } = setup(db, root);
+    const { request } = await requestSeason();
+    const { requestId, targetId, entryId } = request;
+    expect(request).toMatchObject({ requestedEpisodes: 3, futureEpisodes: 2, withdrawn: false });
+    const ids = seasonIds(entryId);
+    checkDemand(requestId, targetId, ids, "direct");
+    const created = repo.tv.requestById(requestId)!.created_at;
+    expect((await requestSeason()).request.requestId).toBe(requestId);
+    expect(repo.tv.requestById(requestId)!.created_at).toBe(created);
+    expect(repo.tv.acquisitions(targetId)).toHaveLength(1);
+
+    const { services, addOffer, stats } = createFixtureMovieServices(root);
+    addOffer("S01E01", 1280);
+    const tick = operationDispatcher({ repo, getSettings: () => repo.getSettings(), tvServices: {
+      ...services,
+      search: () => services.search(fixtureMovie),
+      library: { scan: () => services.library.scan(),
+        verify: (_, files) => services.library.verify(fixtureMovie, files.map(file => file.serverPath)) },
+      decider: () => ({
+        select: async ({ offers }) => ({ offer: offers[0] ?? null, reason: "Fixture S01E01" }),
+        inspect: async ({ files, episodes }) => {
+          expect(episodes.map(ep => ep.id)).toEqual([ids[0]!]);
+          return { files: [{ fileIndex: files[0]!.index, episodeIds: [ids[0]!],
+            facts: { identityVerified: true, cut: null, source: "web", proper: false }, reason: "Fixture S01E01" }],
+            reason: "One aired episode" };
+        },
+      }),
+    } });
+    const jobId = request.acquisitions[0]!.jobId!;
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline && repo.getJobStatus(jobId) === "queued") {
+      repo.operations.signalTransfers();
+      if (!await tick()) await Bun.sleep(5);
+    }
+    expect(repo.getJob(jobId)).toMatchObject({ status: "succeeded" });
+    expect(stats.snatches).toBe(1);
+    expect(db.query(`SELECT a.status,a.reason,m.item_id FROM lifecycle_acquisitions a
+      JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id`).values())
+      .toEqual([["finished", "initial", `tv:${targetId}:${ids[0]}`]]);
+    expect(repo.tv.activeEpisodes(targetId).map(ep => ep.episode_id)).toEqual([ids[0]!]);
+    expect(await rpc("myRequest", requestId)).toMatchObject({ result: { request: { availableEpisodes: 1 } } });
+
+    expect(await rpc("withdraw", requestId)).toMatchObject({ result: { request: { withdrawn: true } } });
+    checkDemand(requestId, targetId, ids, "direct");
+    expect((await requestSeason()).request).toMatchObject({ requestId, withdrawn: false, availableEpisodes: 1 });
+    expect(repo.tv.requestById(requestId)!.created_at).not.toBe(created);
+    checkDemand(requestId, targetId, ids, "direct");
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  } finally {
+    db.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+}, 15000);
+
+test("Seerr extends the original TV demand without renewing a withdrawn request", async () => {
+  const db = new Database(":memory:");
+  try {
+    const { repo, user, fixture, rpc, seasonIds, checkDemand } = setup(db, "");
+    const entry = fixture.entry();
+    const approve = (key: string) => repo.tv.requestApproved({
+      userId: user.id, entry, policy: repo.getSettings().movies.qualityPolicy, episodeKeys: [key],
+      origin: { instance: "fixture", externalRequestId: 42, source: { key } },
+    });
+    const { requestId, targetId, entryId } = approve("tvdb:7001");
+    const ids = seasonIds(entryId);
+    const original = repo.tv.requestById(requestId)!;
+    const origin = repo.tv.origin("fixture", 42, entryId);
+    expect(() => repo.transaction(() => {
+      approve("tvdb:7002");
+      throw new Error("Abort import");
+    })).toThrow("Abort import");
+    expect(repo.tv.origin("fixture", 42, entryId)).toEqual(origin);
+    checkDemand(requestId, targetId, ids.slice(0, 1), "seerr");
+    expect(approve("tvdb:7002").requestId).toBe(requestId);
+    expect(repo.tv.requestById(requestId)).toEqual(original);
+    checkDemand(requestId, targetId, ids.slice(0, 2), "seerr");
+    expect(await rpc("withdraw", requestId)).toMatchObject({ result: { request: { withdrawn: true } } });
+    const withdrawn = repo.tv.requestById(requestId)!;
+    expect(withdrawn.withdrawn_at).not.toBeNull();
+    expect(approve("tvdb:7003")).toMatchObject({ requestId, episodeIds: ids });
+    expect(repo.tv.requestById(requestId)).toEqual(withdrawn);
+    expect(repo.tv.activeRequestCount(targetId)).toBe(0);
+    checkDemand(requestId, targetId, ids, "seerr");
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  } finally { db.close(); }
+});

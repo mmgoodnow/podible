@@ -1,9 +1,10 @@
 import { dbSql, typedGet } from "../db/typed";
+import { requests } from "../db/lifecycle/demand";
+import { finishVideoAttempt, recordVideoDecision, startVideoAttempt } from "../db/lifecycle/video-attempts";
 import type { ItemDemand, RequestClaim } from "@podible/engine/demand";
 import { releaseOfferSchema } from "../media/release-offer";
 import { claimManagedFile } from "../media/file-inventory";
 import { keepRequestedItem } from "../media/test-requests";
-import { requestLifetime } from "../media/request-lifecycle";
 import type { Database } from "bun:sqlite";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 import { createHash, randomUUID } from "node:crypto";
@@ -141,19 +142,13 @@ export class MovieRepo {
           policyJson,
           new Date().toISOString(),
         ) as MovieTarget;
-      const previous = this.db.query<{ created_at: string; withdrawn_at: string | null }, [number, number]>(
-        "SELECT created_at,withdrawn_at FROM movie_requests WHERE user_id=? AND target_id=?").get(userId, target.id);
-      const request = this.db
-        .query(
-          `INSERT INTO movie_requests(user_id,target_id,created_at) VALUES(?,?,?)
-        ON CONFLICT(user_id,target_id) DO UPDATE SET withdrawn_at=NULL,created_at=excluded.created_at RETURNING id`,
-        )
-        .get(userId, target.id, requestLifetime(previous, "request")!.createdAt) as { id: number };
+      const requestId = requests(this.db).request({ family: "movies", userId,
+        scopeId: target.id, source: "direct", at: new Date().toISOString() });
       keepRequestedItem(this.db, "movie", target.id);
       this.event(
         target.id,
         null,
-        `request:${request.id}`,
+        `request:${requestId}`,
         "requested",
         "Movie requested",
       );
@@ -162,7 +157,7 @@ export class MovieRepo {
       const intent = retention.get(resource);
       if (!intent || intent.desiredPresence !== "present")
         retention.request(resource, { expectedRevision: intent?.revision ?? 0, reason: "Explicit movie request" });
-      return { requestId: request.id, targetId: target.id, movieId: stored.id };
+      return { requestId, targetId: target.id, movieId: stored.id };
     });
   }
   requests(userId: number) {
@@ -218,9 +213,7 @@ export class MovieRepo {
   }
   withdrawRequest(id: number): void {
     this.transaction(() => {
-      const next = requestLifetime(this.requestById(id), "withdraw");
-      if (next) this.db.query("UPDATE movie_requests SET withdrawn_at=? WHERE id=? AND withdrawn_at IS NULL")
-        .run(next.withdrawnAt, id);
+      requests(this.db).withdraw("movies", id, new Date().toISOString());
     });
   }
   saveReleaseSearch(
@@ -362,24 +355,12 @@ export class MovieRepo {
         return !job || job.status === "queued" || job.status === "running";
       });
       if (existing) return { acquisition: existing, shared: true };
-      const row = this.db
-        .query(
-          "INSERT INTO movie_acquisitions(target_id,reason,created_at) VALUES(?,?,?) RETURNING id",
-        )
-        .get(targetId, reason, new Date().toISOString()) as { id: number };
-      const jobId = enqueue(row.id);
-      this.db
-        .query("UPDATE movie_acquisitions SET job_id=? WHERE id=?")
-        .run(jobId, row.id);
-      return { acquisition: this.acquisition(row.id)!, shared: false };
+      const id = startVideoAttempt(this.db, { kind: "movie", targetId, reason }, enqueue);
+      return { acquisition: this.acquisition(id)!, shared: false };
     });
   }
   decision(id: number, value: unknown): void {
-    this.transaction(() =>
-      this.db
-        .query("UPDATE movie_acquisitions SET decision_json=? WHERE id=?")
-        .run(JSON.stringify(value), id),
-    );
+    this.transaction(() => recordVideoDecision(this.db, "movie", id, JSON.stringify(value)));
   }
   event(
     targetId: number,
@@ -517,12 +498,8 @@ export class MovieRepo {
         new NotificationsRepo(this.db, this.beforeWrite).moviePublished(targetId, expectedRevision + 1);
     });
   }
-  finishAcquisition(id: number): void {
-    this.transaction(() =>
-      this.db
-        .query("UPDATE movie_acquisitions SET finished_at=? WHERE id=? AND finished_at IS NULL")
-        .run(new Date().toISOString(), id),
-    );
+  finishAcquisition(id: number, status: "finished" | "cancelled" = "finished"): void {
+    this.transaction(() => finishVideoAttempt(this.db, "movie", id, status));
   }
   publications() {
     return this.db

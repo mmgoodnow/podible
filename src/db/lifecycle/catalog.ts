@@ -29,25 +29,31 @@ export function importCatalog(db: Database): void {
 
     -- BookCatalog.claims applies work-level intent to both formats. An empty
     -- request set retains library intent, not a guess based on added_by_user_id.
-    INSERT INTO lifecycle_demands(id, item_id, source, user_id, created_at, withdrawn_at)
-      SELECT COALESCE('book:' || r.id, 'library:' || b.id), i.id,
+    INSERT INTO lifecycle_requests(id, source, user_id, created_at, withdrawn_at)
+      SELECT COALESCE('book:' || r.id, 'library:' || b.id),
         COALESCE(r.source, 'library'), r.user_id, COALESCE(r.created_at, b.added_at), NULL
       FROM books b
-      JOIN lifecycle_items i ON i.work_id='book:' || b.id
       LEFT JOIN book_requests r ON r.book_id=b.id;
 
     -- Multiple Seerr origins can identify one movie request. Eviction suspends
     -- demand without withdrawing the request or changing its episode membership.
-    INSERT INTO lifecycle_demands(id, item_id, source, user_id, created_at, withdrawn_at)
-      SELECT 'movie:' || r.id, 'movie:' || r.target_id,
+    INSERT INTO lifecycle_requests(id, source, user_id, created_at, withdrawn_at)
+      SELECT 'movie:' || r.id,
         CASE WHEN r.id IN (SELECT request_id FROM movie_request_origins) THEN 'seerr' ELSE 'direct' END,
         r.user_id, r.created_at, r.withdrawn_at
       FROM movie_requests r
       UNION ALL
-      SELECT 'tv:' || r.id, 'tv:' || r.target_id || ':' || e.episode_id,
+      SELECT 'tv:' || r.id,
         CASE WHEN r.id IN (SELECT request_id FROM tv_request_origins) THEN 'seerr' ELSE 'direct' END,
         r.user_id, r.created_at, r.withdrawn_at
-      FROM tv_requests r
+      FROM tv_requests r;
+
+    INSERT INTO lifecycle_request_items(id, item_id)
+      SELECT COALESCE('book:' || r.id, 'library:' || b.id), i.id
+      FROM books b JOIN lifecycle_items i ON i.work_id='book:' || b.id
+      LEFT JOIN book_requests r ON r.book_id=b.id
+      UNION ALL SELECT 'movie:' || id,'movie:' || target_id FROM movie_requests
+      UNION ALL SELECT 'tv:' || r.id, 'tv:' || r.target_id || ':' || e.episode_id FROM tv_requests r
       JOIN tv_request_episodes e ON e.request_id=r.id;
   `);
 }

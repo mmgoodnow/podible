@@ -1,7 +1,6 @@
 import type { Database } from "bun:sqlite";
 
-// The caller defers foreign keys until importVersions has installed the files.
-export function importAcquisitions(db: Database): void {
+export function importAttempts(db: Database): void {
   const archived = db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='terminal_history'").get();
   db.exec(`
     WITH video(id,reason,created_at,finished_at,job_id) AS (
@@ -20,15 +19,15 @@ export function importAcquisitions(db: Database): void {
         LEFT JOIN terminal_history h ON o.id IS NULL AND h.job_id=j.id AND h.run_id=e.run_id
           AND h.type=j.type AND h.generation=j.execution_generation` : ""}
     )
-    INSERT INTO lifecycle_acquisitions(id,reason,status,created_at,finished_at)
+    INSERT INTO lifecycle_acquisitions(id,reason,status,created_at,finished_at,phase,error,updated_at)
     SELECT id,reason,
       CASE WHEN job_status='cancelled' THEN 'cancelled'
            WHEN finished_at IS NOT NULL THEN 'finished' ELSE 'open' END,
-      created_at,finished_at FROM attempts
+      created_at,finished_at,NULL,NULL,NULL FROM attempts
     UNION ALL
     SELECT 'book:' || id,'snatch',
       CASE WHEN status IN ('imported','failed') THEN 'finished' ELSE 'open' END,
-      snatched_at,CASE WHEN status IN ('imported','failed') THEN updated_at END
+      snatched_at,CASE WHEN status IN ('imported','failed') THEN updated_at END,status,error,updated_at
     FROM releases;
 
     INSERT INTO lifecycle_acquisition_items(acquisition_id,item_id)
@@ -36,6 +35,14 @@ export function importAcquisitions(db: Database): void {
     UNION ALL
     SELECT 'movie:' || id,'movie:' || target_id FROM movie_acquisitions;
 
+  `);
+  importEpisodeScope(db);
+}
+
+// The caller defers foreign keys until importVersions has installed the files.
+export function importAcquisitions(db: Database): void {
+  importAttempts(db);
+  db.exec(`
     INSERT INTO lifecycle_transfers(id,client_id,native_id)
     SELECT 'torrent:' || id,client_id,native_id FROM media_torrents;
 
@@ -49,7 +56,6 @@ export function importAcquisitions(db: Database): void {
       UNION SELECT acquisition_id,torrent_id FROM tv_acquisition_rejections
     );
   `);
-  importEpisodeScope(db);
   importReleases(db);
   importTransferFiles(db);
 }

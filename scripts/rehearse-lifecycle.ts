@@ -3,6 +3,25 @@ import { constants, copyFileSync, existsSync, lstatSync, mkdtempSync, rmSync } f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { convertLifecycle, verifyConversion } from "../src/db/lifecycle/convert";
+import { convertApplication } from "../src/db/lifecycle/application";
+import { usesLifecycle } from "../src/db/lifecycle/installation";
+
+// Rehearse the writable application schema separately from the complete
+// inventory conversion. Neither is allowed to rely on the other's tables.
+function rehearseApplication(source: string, copy: string) {
+  copyFileSync(source, copy, constants.COPYFILE_EXCL);
+  {
+    using db = new Database(copy, { readwrite: true });
+    convertApplication(db);
+  }
+  using db = new Database(copy, { readonly: true });
+  if (!usesLifecycle(db) || db.query("PRAGMA quick_check").values()[0]?.[0] !== "ok" ||
+      db.query("PRAGMA foreign_key_check").get()) throw new Error("Application rehearsal failed integrity checks");
+  return db.query(`SELECT
+    (SELECT count(*) FROM lifecycle_requests) AS requests,
+    (SELECT count(*) FROM lifecycle_acquisitions) AS attempts,
+    (SELECT count(*) FROM lifecycle_acquisition_items) AS coverage`).get();
+}
 
 function stamp(path: string) {
   const stat = lstatSync(path, { bigint: true });
@@ -24,8 +43,9 @@ export function rehearseLifecycle(source: string) {
     }
     using reopened = new Database(copy, { readonly: true });
     const report = verifyConversion(reopened);
+    const application = rehearseApplication(source, join(directory, "application.sqlite"));
     if (stamp(source) !== before) throw new Error("Source changed during rehearsal");
-    return report;
+    return { ...report, application };
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

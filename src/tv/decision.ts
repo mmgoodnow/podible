@@ -4,6 +4,10 @@ import { releaseOfferSchema } from "../media/release-offer";
 const id = z.number().int().positive();
 const batch = z.object({ batchEpisodeIds: z.array(id).optional() });
 
+export function decisionEpisodes(value: unknown) {
+  return batch.safeParse(value).data?.batchEpisodeIds;
+}
+
 // Only durable intent survives a restart. Selection, waiting and publication are outputs.
 export const tvIntakeSchema = batch.extend({
   searchGroup: z.string().optional(),

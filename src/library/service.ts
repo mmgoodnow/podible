@@ -403,7 +403,9 @@ export async function runSnatch(
       sequenceInManifestation ??= 0;
     }
 
+    const reason = runtime.bookRepair ? "recovery" : runtime.bookUpgrade ? "upgrade" : "initial";
     const release = repo.bookReleases.create({
+      reason,
       bookId: request.bookId,
       provider: request.provider,
       providerGuid,
@@ -415,8 +417,7 @@ export async function runSnatch(
       status: "snatched"
     });
     repo.bookTorrents.attach(derivedHash, release.id);
-    repo.releaseInbox.recordPick(runtime.feedReleaseId, request.mediaType, request.bookId,
-      runtime.bookRepair ? "recovery" : runtime.bookUpgrade ? "upgrade" : "initial");
+    repo.releaseInbox.recordPick(runtime.feedReleaseId, request.mediaType, request.bookId, reason);
     for (const evidence of retainedEvidence) retainBookSelectedCopies(repo, release, evidence);
 
     const job = repo.createJob({

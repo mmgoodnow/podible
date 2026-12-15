@@ -1,4 +1,7 @@
 import type { Database } from "bun:sqlite";
+import { DemandStore } from "./demand";
+import { AttemptStore } from "./attempts";
+export { DemandStore, AttemptStore };
 
 type Request = {
   id: string; userId: number; workId: string; family: string;
@@ -65,31 +68,13 @@ export class LifecycleStore {
   }
 
   request(input: Request) {
-    this.transaction(at => {
-      const ids = input.items.map(item => item.id);
-      equalCoverage(ids, ids);
-      if (this.row("SELECT 1 FROM lifecycle_demands WHERE id=?", input.id)) throw new Error("Request ID already used");
-      this.db.run("INSERT INTO lifecycle_works(id,family) VALUES(?,?) ON CONFLICT(id) DO NOTHING", [input.workId,input.family]);
-      if (!this.row("SELECT 1 FROM lifecycle_works WHERE id=? AND family=?", input.workId,input.family))
-        throw new Error("Work identity conflict");
-      for (const item of input.items) {
-        const result = this.db.run(`INSERT INTO lifecycle_items(id,work_id,format,policy_key) VALUES(?,?,?,?)
-          ON CONFLICT(id) DO UPDATE SET evicted=0 WHERE work_id=excluded.work_id AND format=excluded.format
-          AND policy_key=excluded.policy_key`, [item.id,input.workId,item.format,item.policyKey]);
-        if (!result.changes) throw new Error("Item identity conflict");
-        this.db.run("INSERT INTO lifecycle_demands(id,item_id,source,user_id,created_at) VALUES(?,?,'direct',?,?)",
-          [input.id,item.id,input.userId,at]);
-      }
-      this.record(ids, "requested", input.id, at);
-    });
+    new DemandStore(this.db).request({ ...input, source: "direct" }, this.now());
   }
 
   withdraw(requestId: string, userId: number) {
     this.transaction(at => {
-      const ids = this.ids(`UPDATE lifecycle_demands SET withdrawn_at=? WHERE id=? AND user_id=?
-        AND withdrawn_at IS NULL RETURNING item_id AS id`, at,requestId,userId);
+      const ids = new DemandStore(this.db).withdraw(requestId,userId,at);
       if (!ids.length) throw new Error("No active request for this user");
-      this.record(ids,"withdrawn",requestId,at);
       for (const id of ids) {
         if (this.item(id).claims) continue;
         const attempts = this.ids(`SELECT a.id FROM lifecycle_acquisitions a JOIN lifecycle_acquisition_items ai
@@ -99,8 +84,7 @@ export class LifecycleStore {
           if (members.some(member => this.wanted(member))) continue;
           this.db.run(`DELETE FROM lifecycle_publications WHERE status='staged' AND version_id IN
             (SELECT id FROM lifecycle_versions WHERE acquisition_id=?)`, [attempt]);
-          this.db.run("UPDATE lifecycle_acquisitions SET status='cancelled',finished_at=? WHERE id=?", [at,attempt]);
-          this.record(members,"cancelled",attempt,at);
+          new AttemptStore(this.db).finish(attempt,at,"cancelled");
         }
       }
     });
@@ -124,8 +108,6 @@ export class LifecycleStore {
   begin(input: Attempt) {
     this.transaction(at => {
       equalCoverage(input.itemIds,input.itemIds);
-      this.db.run("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at) VALUES(?,?,'open',?)",
-        [input.id,input.reason,at]);
       for (const id of input.itemIds) {
         const item = this.item(id);
         if (!item.claims || item.evicted || (input.reason === "initial" && item.active) ||
@@ -135,9 +117,8 @@ export class LifecycleStore {
           JOIN lifecycle_acquisitions a ON ai.acquisition_id=a.id
           WHERE ai.item_id=? AND a.status='open' AND a.reason!='reuse'`,id))
           throw new Error("An acquisition already owns this item");
-        this.db.run("INSERT INTO lifecycle_acquisition_items VALUES(?,?)",[input.id,id]);
       }
-      this.record(input.itemIds,input.reason,input.id,at);
+      new AttemptStore(this.db).start({ ...input, createdAt: at });
     });
   }
   attach({ acquisitionId, release, transfer }: Attachment) {
@@ -194,7 +175,7 @@ export class LifecycleStore {
         this.record([item],"activated",versionId,at);
       }
       this.db.run("DELETE FROM lifecycle_publications WHERE version_id=? AND status='staged'",[versionId]);
-      this.db.run("UPDATE lifecycle_acquisitions SET status='finished',finished_at=? WHERE id=?",[at,id]);
+      new AttemptStore(this.db).finish(id,at);
     });
   }
   reuse(acquisitionId: string, transferId: string, fileIds: readonly string[]) {
@@ -212,7 +193,7 @@ export class LifecycleStore {
       }
       equalCoverage([...files],fileIds);
       for (const file of files) this.db.run("INSERT INTO lifecycle_transfer_files VALUES(?,?) ON CONFLICT DO NOTHING",[transferId,file]);
-      this.db.run("UPDATE lifecycle_acquisitions SET status='finished',finished_at=? WHERE id=?",[at,acquisitionId]);
+      new AttemptStore(this.db).finish(acquisitionId,at);
       this.record(members,"reused",transferId,at);
     });
   }

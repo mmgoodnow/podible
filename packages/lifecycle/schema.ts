@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 
 // Install once on an isolated destination. IDs are opaque: family adapters
 // assign stable IDs to catalog objects; no query parses an ID to route work.
-export function installLifecycle(db: Database) {
+export function installDemand(db: Database) {
   if (!(db.query("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys)
     throw new Error("Lifecycle storage requires foreign keys");
   db.exec(`
@@ -15,18 +15,33 @@ export function installLifecycle(db: Database) {
       evicted INTEGER NOT NULL DEFAULT 0 CHECK(evicted IN (0,1))
     ) STRICT;
     CREATE INDEX lifecycle_work_items ON lifecycle_items(work_id);
-    CREATE TABLE lifecycle_demands(
-      id TEXT NOT NULL, item_id TEXT NOT NULL REFERENCES lifecycle_items,
-      source TEXT NOT NULL, user_id INTEGER, created_at TEXT NOT NULL, withdrawn_at TEXT,
+    CREATE TABLE lifecycle_requests(
+      id TEXT PRIMARY KEY, source TEXT NOT NULL, user_id INTEGER,
+      created_at TEXT NOT NULL, withdrawn_at TEXT
+    ) STRICT;
+    CREATE TABLE lifecycle_request_items(
+      id TEXT NOT NULL REFERENCES lifecycle_requests ON DELETE CASCADE,
+      item_id TEXT NOT NULL REFERENCES lifecycle_items,
       PRIMARY KEY(id,item_id)
     ) STRICT;
-    CREATE INDEX lifecycle_item_claims ON lifecycle_demands(item_id,withdrawn_at);
-    CREATE TABLE lifecycle_releases(
-      id TEXT PRIMARY KEY, provider TEXT NOT NULL, external_id TEXT
+    CREATE INDEX lifecycle_item_claims ON lifecycle_request_items(item_id,id);
+    CREATE VIEW lifecycle_demands AS
+      SELECT r.id,m.item_id,r.source,r.user_id,r.created_at,r.withdrawn_at
+      FROM lifecycle_requests r JOIN lifecycle_request_items m ON m.id=r.id;
+    CREATE TABLE lifecycle_events(
+      sequence INTEGER PRIMARY KEY, item_id TEXT NOT NULL REFERENCES lifecycle_items,
+      event TEXT NOT NULL, reference TEXT NOT NULL, occurred_at TEXT NOT NULL
     ) STRICT;
+    CREATE INDEX lifecycle_history ON lifecycle_events(item_id,sequence);
+  `);
+}
+
+export function installAttempts(db: Database) {
+  db.exec(`
     CREATE TABLE lifecycle_acquisitions(
       id TEXT PRIMARY KEY, reason TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('open','finished','cancelled')),
       created_at TEXT NOT NULL, finished_at TEXT,
+      phase TEXT, error TEXT, updated_at TEXT,
       CHECK ((status='open') = (finished_at IS NULL))
     ) STRICT;
     CREATE TABLE lifecycle_acquisition_items(
@@ -35,6 +50,16 @@ export function installLifecycle(db: Database) {
       PRIMARY KEY(acquisition_id,item_id)
     ) STRICT;
     CREATE INDEX lifecycle_item_attempts ON lifecycle_acquisition_items(item_id);
+  `);
+}
+
+export function installLifecycle(db: Database) {
+  installDemand(db);
+  installAttempts(db);
+  db.exec(`
+    CREATE TABLE lifecycle_releases(
+      id TEXT PRIMARY KEY, provider TEXT NOT NULL, external_id TEXT
+    ) STRICT;
     CREATE TABLE lifecycle_transfers(
       id TEXT PRIMARY KEY, client_id TEXT NOT NULL, native_id TEXT NOT NULL
     ) STRICT;
@@ -88,10 +113,5 @@ export function installLifecycle(db: Database) {
       PRIMARY KEY(item_id,status),
       FOREIGN KEY(version_id,item_id) REFERENCES lifecycle_version_items
     ) STRICT;
-    CREATE TABLE lifecycle_events(
-      sequence INTEGER PRIMARY KEY, item_id TEXT NOT NULL REFERENCES lifecycle_items,
-      event TEXT NOT NULL, reference TEXT NOT NULL, occurred_at TEXT NOT NULL
-    ) STRICT;
-    CREATE INDEX lifecycle_history ON lifecycle_events(item_id,sequence);
   `);
 }

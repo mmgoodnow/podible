@@ -1,4 +1,6 @@
 import type { Database } from "bun:sqlite";
+import { requests } from "../db/lifecycle/demand";
+import { immediateTransaction } from "../db-transaction";
 import type { SeerrRequest } from "./seerr";
 export const MOVIE_SEERR_SCHEMA_SQL = `
 CREATE TABLE movie_request_feeds(instance TEXT PRIMARY KEY, baseline_id INTEGER NOT NULL, cursor TEXT NOT NULL, created_at TEXT NOT NULL);
@@ -46,16 +48,18 @@ export class MovieSeerrRepo {
       .get(instance, id) as { requestId: number } | null;
   }
   attach(instance: string, source: SeerrRequest, requestId: number) {
-    this.beforeWrite();
-    this.db
-      .query("INSERT INTO movie_request_origins VALUES(?,?,?,?,?)")
-      .run(
-        instance,
-        source.id,
-        requestId,
-        JSON.stringify(source),
-        new Date().toISOString(),
-      );
+    immediateTransaction(this.db, this.beforeWrite, () => {
+      this.db
+        .query("INSERT INTO movie_request_origins VALUES(?,?,?,?,?)")
+        .run(
+          instance,
+          source.id,
+          requestId,
+          JSON.stringify(source),
+          new Date().toISOString(),
+        );
+      requests(this.db).markSeerr("movies", requestId);
+    });
   }
   list(limit = 50, instance?: string) {
     return (

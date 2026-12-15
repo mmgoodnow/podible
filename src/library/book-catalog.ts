@@ -1,4 +1,6 @@
 import { assertPositiveInt } from "../db/positive-id";
+import { requests } from "../db/lifecycle/demand";
+import { immediateTransaction } from "../db-transaction";
 import type { Claim, RequestClaim } from "@podible/engine/demand";
 import { dbSql, typedGet, typedAll, typedRun } from "../db/typed";
 import { sql } from "kysely";
@@ -131,27 +133,35 @@ export class BookCatalog {
   }
 
   createBook(input: CreateBookInput): BookRow {
-    return this.db.transaction(() => {
+    return immediateTransaction(this.db, this.beforeWrite, () => {
       const now = nowIso();
       const row = typedGet(this.db, dbSql.insertInto("books").values({
         title: input.title, author: input.author, added_by_user_id: input.addedByUserId ?? null, added_at: now, updated_at: now,
       }).returningAll());
       if (!row) throw new Error("Book insert returned no row");
-      if (input.addedByUserId != null) this.recordRequest(row.id, input.addedByUserId, now);
+      if (input.addedByUserId != null) this.writeRequest(row.id, input.addedByUserId, now);
+      else requests(this.db).ensureBook(row.id);
       return row;
-    })();
+    });
   }
 
   recordRequest(bookId: number, userId: number, now = nowIso()) {
-    this.db.query(`INSERT INTO book_requests(book_id,user_id,source,created_at) VALUES(?,?,'direct',?)
-      ON CONFLICT(book_id,user_id) DO UPDATE SET source='direct',created_at=excluded.created_at
-      WHERE book_requests.source='adopted'`).run(bookId, userId, now);
+    immediateTransaction(this.db, this.beforeWrite, () => this.writeRequest(bookId, userId, now));
+  }
+
+  private writeRequest(bookId: number, userId: number, now: string) {
+    requests(this.db).request({ family: "books", scopeId: bookId, userId, source: "direct", at: now });
   }
 
   withdrawRequest(bookId: number, userId: number) {
-    this.beforeWrite();
-    return typedRun(this.db, dbSql.deleteFrom("book_requests")
-      .where("book_id", "=", bookId).where("user_id", "=", userId)).changes === 1;
+    return immediateTransaction(this.db, this.beforeWrite, () => {
+      const shared = requests(this.db);
+      const request = typedGet(this.db, dbSql.selectFrom("book_requests").select("id")
+        .where("book_id", "=", bookId).where("user_id", "=", userId));
+      if (!request || !shared.withdraw("books", request.id, nowIso())) return false;
+      shared.ensureBook(bookId);
+      return true;
+    });
   }
 
   // Adding a work currently asks for both formats. A library import may have
@@ -356,11 +366,11 @@ export class BookCatalog {
 
   deleteBook(bookId: number): boolean {
     assertPositiveInt(bookId);
-    this.beforeWrite();
-    return this.db.transaction(() => {
+    return immediateTransaction(this.db, this.beforeWrite, () => {
       this.retireJobs(bookId);
+      requests(this.db).removeBook(bookId);
       return typedRun(this.db, dbSql.deleteFrom("books").where("id", "=", bookId)).changes === 1;
-    }).immediate();
+    });
   }
 
   private toLibraryBook(row: BookRow): LibraryBook {

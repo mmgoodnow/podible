@@ -1,0 +1,165 @@
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { hashSessionToken } from "../../src/auth";
+import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
+import { createPodibleFetchHandler } from "../../src/http";
+import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
+import { movieRequestViewSchema } from "../../src/movies/contracts";
+import { BooksRepo } from "../../src/repo";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
+import { createFixtureSeerrSource, seerrRequest } from "../fixtures/seerr";
+
+async function setup() {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "shared-demand-movies-")));
+  const db = new Database(path.join(root, "app.sqlite"));
+  runMigrations(db);
+  finalizeJobJournalMigration(db);
+  convertApplication(db);
+  expect(db.query("SELECT type FROM sqlite_schema WHERE name='movie_requests'").get()).toEqual({ type: "view" });
+  const repo = new BooksRepo(db);
+  const settings = repo.ensureSettings();
+  settings.movies.managedRoot = root;
+  settings.movies.plexViewPath = "/fixture/movies";
+  settings.movies.seerr = { url: "https://seerr.invalid", apiKey: "fixture", pollIntervalMinutes: 1 };
+  repo.updateSettings(settings);
+  const external = seerrRequest(100);
+  const feed = createFixtureSeerrSource([external]);
+  const owner = repo.identity.upsertUser({
+    provider: "plex", providerUserId: String(external.requestedBy.plexId), username: "owner", isAdmin: false,
+  });
+  const other = repo.identity.upsertUser({
+    provider: "local", providerUserId: "other", username: "other", isAdmin: false,
+  });
+  for (const user of [owner, other])
+    repo.identity.createSession(user.id, hashSessionToken(user.username), null, "browser");
+  const fixture = createFixtureMovieServices(root);
+  fixture.addOffer("original", 1280);
+  const handler = createPodibleFetchHandler(repo, Date.now(), null, { movieServices: fixture.services });
+  async function rpc(method: string, params: unknown, token = "owner") {
+    const response = await handler(new Request("http://localhost/rpc", {
+      method: "POST",
+      headers: { cookie: `podible_session=${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    }));
+    const body = await response.json() as { error?: unknown; result?: { request: unknown } };
+    expect(body.error).toBeUndefined();
+    return movieRequestViewSchema.parse(body.result?.request);
+  }
+  const tick = operationDispatcher({
+    repo, getSettings: () => repo.getSettings(), movieServices: fixture.services, seerrSource: feed.source,
+  });
+  async function run(jobId: number) {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const job = repo.getJob(jobId)!;
+      if (job.status !== "queued" && job.status !== "running") break;
+      repo.operations.signalTransfers();
+      if (!await tick()) await Bun.sleep(5);
+    }
+    expect(repo.getJob(jobId)).toMatchObject({ status: "succeeded" });
+  }
+  const claims = () => db.query(`SELECT id,item_id,source,user_id,created_at,withdrawn_at
+    FROM lifecycle_demands WHERE id LIKE 'movie:%' ORDER BY user_id`).all();
+  const request = (token?: string) => rpc("movies.request", { tmdbId: fixtureMovie.tmdbId }, token);
+  return {
+    db, repo, fixture, feed, external, owner, other, rpc, run, claims, request,
+    async [Symbol.asyncDispose]() {
+      db.close();
+      await fs.rm(root, { recursive: true, force: true });
+    },
+  };
+}
+
+test("movie RPC shares work across claims and publishes an acquisition and upgrade after demand cutover", async () => {
+  await using f = await setup();
+  const first = await f.request();
+  const { id: requestId, targetId } = first;
+  expect(await f.request()).toMatchObject({ id: requestId, createdAt: first.createdAt });
+  const other = await f.request("other");
+  expect(other.job!.id).toBe(first.job!.id);
+  const claim = {
+    id: `movie:${requestId}`, item_id: `movie:${targetId}`, user_id: f.owner.id,
+    source: "direct", created_at: first.createdAt, withdrawn_at: null,
+  };
+  expect(f.claims()).toEqual([claim, {
+    ...claim, id: `movie:${other.id}`, user_id: f.other.id, created_at: other.createdAt,
+  }]);
+  expect((await f.rpc("requests.withdraw", { requestId: other.id }, "other")).state).toBe("withdrawn");
+  expect(f.claims()[1]).toMatchObject({ withdrawn_at: expect.any(String) });
+  expect(f.repo.movies.activeRequestCount(targetId)).toBe(1);
+
+  const activeVersion = () => f.repo.movies.version(f.repo.movies.target(targetId)!.active_version_id!)!;
+  await f.run(first.job!.id);
+  const original = activeVersion();
+  expect(original.facts.width).toBe(1280);
+  f.fixture.clearOffers();
+  f.fixture.addOffer("better", 1920);
+  const upgrade = await f.rpc("requests.checkUpgrade", { requestId });
+  expect(upgrade).toMatchObject({ available: true, upgrading: true });
+  await f.run(upgrade.job!.id);
+  expect(activeVersion().id).not.toBe(original.id);
+  expect(activeVersion().facts.width).toBe(1920);
+  expect(f.fixture.stats.snatches).toBe(2);
+  expect(f.db.query(`SELECT a.status,a.reason,m.item_id FROM lifecycle_acquisitions a
+    JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id ORDER BY a.reason`).values())
+    .toEqual([["finished", "initial", "movie:" + targetId], ["finished", "upgrade", "movie:" + targetId]]);
+  expect(await f.rpc("requests.get", { requestId })).toMatchObject({ state: "available", upgrading: false });
+  expect(f.claims()[0]).toEqual(claim);
+
+  const renewed = await f.request("other");
+  expect(renewed.id).toBe(other.id);
+  expect(renewed.createdAt).not.toBe(other.createdAt);
+  expect(f.claims()[1]).toMatchObject({ id: `movie:${other.id}`, created_at: renewed.createdAt, withdrawn_at: null });
+  expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+}, 15_000);
+
+test("last movie withdrawal commits demand, cancellation and reconciliation together", async () => {
+  await using f = await setup();
+  const { id: requestId, targetId, job } = await f.request();
+  const before = f.claims();
+  expect(() => f.repo.transaction(() => {
+    withdrawMediaRequest(f.repo, "movies", requestId);
+    throw new Error("abort withdrawal");
+  })).toThrow("abort withdrawal");
+  expect(f.claims()).toEqual(before);
+  expect(f.repo.getJobStatus(job!.id)).toBe("queued");
+  expect(f.repo.movies.latestAcquisition(targetId)?.finished_at).toBeNull();
+  expect(f.db.query("SELECT status FROM lifecycle_acquisitions").values()).toEqual([["open"]]);
+  expect(f.repo.listJobsByType("movie_reconcile")).toHaveLength(0);
+
+  await f.rpc("requests.withdraw", { requestId });
+  await f.rpc("requests.withdraw", { requestId });
+  expect(f.claims()[0]).toMatchObject({ withdrawn_at: expect.any(String) });
+  expect(f.repo.getJobStatus(job!.id)).toBe("cancelled");
+  expect(f.db.query("SELECT status FROM lifecycle_acquisitions").values()).toEqual([["cancelled"]]);
+  expect(f.db.query("SELECT count(*) FROM lifecycle_events WHERE event='cancelled'").values()).toEqual([[1]]);
+  expect(f.repo.movies.latestAcquisition(targetId)?.finished_at).toEqual(expect.any(String));
+  expect(f.repo.listJobsByType("movie_reconcile")).toHaveLength(1);
+});
+
+test("Seerr attaches to the owner's movie demand and replay does not revive a withdrawn request", async () => {
+  await using f = await setup();
+  const first = await f.request();
+  const sync = () => f.run(f.repo.createJob({
+    type: "movie_dual_write_sync", payload: { backfillRequestIds: [f.external.id] },
+  }).id);
+  await sync();
+  expect(f.repo.movieSeerr.list()).toMatchObject([{ externalRequestId: f.external.id, requestId: first.id }]);
+  expect(f.claims()).toEqual([{
+    id: `movie:${first.id}`, item_id: `movie:${first.targetId}`, user_id: f.owner.id,
+    source: "seerr", created_at: first.createdAt, withdrawn_at: null,
+  }]);
+  await f.rpc("requests.withdraw", { requestId: first.id });
+  const withdrawn = f.claims();
+  expect(withdrawn[0]).toMatchObject({ withdrawn_at: expect.any(String) });
+  await sync();
+  expect(f.claims()).toEqual(withdrawn);
+  expect(f.feed.calls.movies).toEqual([fixtureMovie.tmdbId]);
+  expect(f.repo.movies.activeRequestCount(first.targetId)).toBe(0);
+  expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+}, 15_000);

@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
 import { runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { adoptBookContent } from "../../src/library/book-storage";
@@ -201,10 +202,11 @@ test("an invalid preferred ebook does not hide the remaining valid upgrade basel
   } finally { await f.close(); }
 });
 
-test("RSS acquisition stages an ebook upgrade, download/import verifies and promotes it without changing audio or deleting old files", async () => {
+for (const storage of ["original", "converted"]) test(`RSS acquisition stages an ebook upgrade, download/import verifies and promotes it without changing audio or deleting old files (${storage})`, async () => {
   const f = await fixture("ebook");
   try {
     const old = f.manifestation(); await f.add(old.id, "application/epub+zip");
+    if (storage === "converted") convertApplication(f.db);
     const audio = f.repo.assets.addManifestation({ bookId: f.book.id, kind: "audio" });
     const bytes = Buffer.from("%PDF-1.4\nSame visual edition, intact pages.");
     const torrent = bencode.encode({ info: { name: "illustrated.pdf", length: bytes.length, "piece length": 16384, pieces: Buffer.alloc(20) } });
@@ -231,6 +233,12 @@ test("RSS acquisition stages an ebook upgrade, download/import verifies and prom
     expect(f.chosen()).not.toBe(old.id);
     expect(f.repo.assets.listAssetsByManifestation(old.id)).toHaveLength(1);
     expect(f.repo.assets.getManifestation(audio.id)?.preferred_score).toBe(0);
+    if (storage === "converted") {
+      expect(f.db.query(`SELECT status,phase,item_id FROM lifecycle_acquisitions a
+        JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id WHERE reason='upgrade'`).values())
+        .toEqual([["finished","imported","ebook:" + f.book.id]]);
+      expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    }
     expect(review.calls).toHaveLength(4);
   } finally { await f.close(); }
 });

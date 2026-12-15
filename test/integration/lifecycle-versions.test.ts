@@ -3,6 +3,8 @@ import { expect, test } from "bun:test";
 import { LifecycleStore } from "@podible/lifecycle/store";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { convertLifecycle as convert } from "../../src/db/lifecycle/convert";
+import { convertApplication } from "../../src/db/lifecycle/application";
+import { BooksRepo } from "../../src/repo";
 import { rehearseLifecycle } from "../../scripts/rehearse-lifecycle";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -67,6 +69,56 @@ function fixture() {
   return db;
 }
 
+test("mixed catalog reopens with only one writable request and attempt history", () => {
+  using source = fixture();
+  source.exec(`
+    INSERT INTO users(id,provider,provider_user_id,username,created_at,updated_at)
+      VALUES(1,'local','one','one','${now}','${now}');
+    INSERT INTO book_requests(id,book_id,user_id,source,created_at) VALUES(1,1,1,'direct','${now}');
+    INSERT INTO movie_requests(id,user_id,target_id,created_at,withdrawn_at) VALUES(1,1,4,'${now}','${now}');
+    INSERT INTO tv_requests(id,user_id,target_id,request_key,created_at) VALUES(1,1,4,'season','${now}');
+    INSERT INTO tv_request_episodes(request_id,entry_id,episode_id) VALUES(1,1,10),(1,1,11);
+    UPDATE tv_acquisitions SET request_id=1;
+  `);
+  const directory = mkdtempSync(join(tmpdir(), "application-test-"));
+  try {
+    const path = join(directory, "app.sqlite");
+    writeFileSync(path, source.serialize());
+    {
+      using db = new Database(path);
+      convertApplication(db);
+    }
+    using db = new Database(path);
+    db.exec("PRAGMA foreign_keys=ON");
+    runMigrations(db);
+    const repo = new BooksRepo(db);
+    expect(repo.bookReleases.get(8)?.status).toBe("imported");
+    expect(repo.movies.latestAcquisition(4)?.reason).toBe("upgrade");
+    expect(repo.tv.acquisitions(4)).toHaveLength(2);
+    expect(db.query("SELECT id,count(*) AS items,withdrawn_at FROM lifecycle_demands GROUP BY id ORDER BY id").all())
+      .toEqual([{ id: "book:1", items: 2, withdrawn_at: null }, { id: "movie:1", items: 1, withdrawn_at: now },
+        { id: "tv:1", items: 2, withdrawn_at: null }]);
+    expect(db.query("SELECT count(*) FROM lifecycle_acquisitions").values()).toEqual([[5]]);
+    for (const name of ["book_requests","movie_requests","tv_requests","tv_request_episodes",
+      "releases","movie_acquisitions","tv_acquisitions"]) {
+      expect(() => db.exec("DELETE FROM " + name)).toThrow(/view/);
+    }
+    repo.tv.finishAcquisition(8);
+    expect(db.query("SELECT status FROM lifecycle_acquisitions WHERE id='tv:8'").values()).toEqual([["finished"]]);
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("failed application conversion rolls back even the last table rename", () => {
+  using db = fixture();
+  db.exec("CREATE TABLE tv_attempt_keys(id INTEGER PRIMARY KEY)");
+  expect(() => convertApplication(db)).toThrow(/tv_attempt_keys/);
+  expect(db.query("SELECT name FROM sqlite_schema WHERE name LIKE 'lifecycle_%'").all()).toEqual([]);
+  expect(db.run("UPDATE releases SET status='failed'").changes).toBe(1);
+  expect(db.run("UPDATE movie_acquisitions SET finished_at=created_at").changes).toBe(2);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
 test("rehearsal reopens the migrated copy and leaves the source byte-for-byte intact", () => {
   using db = fixture();
   const directory = mkdtempSync(join(tmpdir(), "migration-test-"));
@@ -74,7 +126,10 @@ test("rehearsal reopens the migrated copy and leaves the source byte-for-byte in
     const source = join(directory, "backup.sqlite");
     const bytes = db.serialize();
     writeFileSync(source, bytes);
-    expect(rehearseLifecycle(source).counts).toMatchObject({ works: 3, files: 10, versions: 7 });
+    expect(rehearseLifecycle(source)).toMatchObject({
+      counts: { works: 3, files: 10, versions: 7 },
+      application: { requests: 1, attempts: 5, coverage: 6 },
+    });
     expect(readFileSync(source).equals(bytes)).toBe(true);
     writeFileSync(source + "-wal", "");
     expect(() => rehearseLifecycle(source)).toThrow("closed");
