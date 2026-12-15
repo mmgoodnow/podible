@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
 import { runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { LostLease } from "../../src/runtime/lease";
@@ -2302,6 +2303,61 @@ test("archive-only TV searches finish bounded without downloads or periodic reco
     expect(s.repo.tv.acquisitions(s.request.targetId)).toHaveLength(1);
     expect(s.fixture.selections).toHaveLength(2);
     expect(JSON.parse(s.repo.tv.acquisition(acquisition.id)!.decision_json!).blockedCode).toBe("no-match");
+  } finally { await s.close(); }
+});
+
+test.each(["capacity","invalid-files"])("a restart after a stalled batch preserves the decision to split or wait for space: %s", async reason => {
+  const capacity = reason === "capacity";
+  const keys = ["tvdb:201","tvdb:202"];
+  const s = await setup(keys);
+  try {
+    convertApplication(s.db);
+    const { services } = s.fixture;
+    const stalled = s.fixture.addRelease("stalled-group",keys,{stalled:true});
+    const second = s.fixture.addRelease("unusable-group",keys,{invalid:true});
+    if (capacity) {
+      const length = 1024 ** 5;
+      const descriptor = bencode.encode({ info: {name:"large.mkv",length,"piece length":length,pieces:Buffer.alloc(20)} });
+      second.infoHash = inspectMetainfo(descriptor).infoHash;
+      const fetch = services.fetchMetainfo;
+      services.fetchMetainfo = async offer => offer.key === second.key ? descriptor : fetch(offer);
+    }
+    const search = services.search;
+    let searches = 0;
+    services.search = async (...args) => {
+      if (++searches === 3) throw new Error("Interrupted after both rejections");
+      return search(...args);
+    };
+    const parent = s.enqueue(), id = parent.job_id!;
+    const run = async () => {
+      const tick = operationDispatcher({...s.context,downloadNetworkAvailable:async () => true});
+      for (let i=0;i<6 && s.repo.getJobStatus(id)==="queued";i++) {
+        s.repo.operations.signalTransfers();
+        await tick();
+      }
+    };
+    await expect(run()).rejects.toThrow("Interrupted after both rejections");
+    s.reopen();
+    const reasons = () => s.repo.activityReads.decisions([id]).get(id)?.flatMap(d => d.reason ?? []);
+    expect(reasons()).toEqual([reason,"stalled"]);
+    s.repo.retryJob(id);
+    expect(await operationDispatcher(s.context)()).toBe(true);
+    expect(s.repo.getJobStatus(id)).toBe("succeeded");
+    const children = s.repo.tv.acquisitions(s.request.targetId).filter(row => !row.finished_at);
+    expect(children).toHaveLength(capacity ? 0 : 2);
+    if (capacity) {
+      expect(JSON.parse(s.repo.tv.acquisition(parent.id)!.decision_json!).blockedCode).toBe("stopped");
+      expect(s.repo.tv.events(s.request.targetId).at(-1)?.message).toContain("disk space");
+      const overview = await createAdminWebRouter({transmission:null}).routes.ops.handler({
+        repo:s.repo,startTime:Date.now(),request:new Request("http://localhost/ops"),session:{user_id:1} as never,
+      },{includeJobs:false});
+      expect(overview.summary.waiting).toBe(0);
+    }
+    for (const child of children)
+      expect(JSON.parse(child.decision_json!).stalledPacks).toEqual([{key:stalled.key,hash:stalled.infoHash}]);
+    expect(reasons()).toEqual([reason,"stalled"]);
+    expect(s.fixture.stats.snatches).toBe(capacity ? 1 : 2);
+    expect(s.fixture.stats.removals).toBe(0);
   } finally { await s.close(); }
 });
 

@@ -68,6 +68,8 @@ type Records = {
 export class CandidateHistory {
   private readonly keys = new Map<string, RejectedRelease>();
   private readonly hashes = new Map<string, RejectedRelease>();
+  private readonly priorKeys = new Set<string>();
+  private readonly priorHashes = new Set<string>();
 
   constructor(previous: readonly RejectedRelease[], private latest?: Choice, private readonly records?: Records) {
     for (const offer of previous) this.remember(offer);
@@ -78,11 +80,41 @@ export class CandidateHistory {
     if (offer.hash) this.hashes.set(offer.hash.toLowerCase(), offer);
   }
 
+  // A prior attempt can veto a candidate without counting as a failure
+  // in this attempt, or changing its recovery policy.
+  exclude(keys: Iterable<string>, hashes: Iterable<string> = []) {
+    for (const key of keys) this.priorKeys.add(key);
+    for (const hash of hashes) this.priorHashes.add(hash.toLowerCase());
+  }
+
+  get excludedOfferKeys() { return [...new Set([...this.priorKeys,...this.keys.keys()])]; }
+  get excludedTransfers() { return [...new Set([...this.priorHashes,...this.hashes.keys()])]; }
+
+  excludes(key: string, hash?: string | null) {
+    return this.priorKeys.has(key) || Boolean(hash && this.priorHashes.has(hash.toLowerCase())) || !!this.find(key,hash);
+  }
+
   find(key: string, hash?: string | null) {
     return this.keys.get(key) ?? (hash ? this.hashes.get(hash.toLowerCase()) : undefined);
   }
 
   get entries() { return [...this.keys.values()]; }
+
+  // Derive recovery from the same committed evidence on first execution
+  // and replay. The last checkpoint might name a different transfer.
+  get capacityBlocked() { return this.entries.some(row => row.reason === "capacity"); }
+  get downloadFailed() { return this.entries.some(row => row.reason === "stalled" || row.reason === "invalid-files"); }
+
+  splitAfterStall<T>(scope: "fixed" | "splittable" | "already-split", items: readonly T[], missing: ReadonlySet<T>) {
+    if (scope !== "splittable" || this.capacityBlocked) return;
+    const stalled = this.entries.flatMap(({key,hash,reason}) =>
+      reason === "stalled" && hash ? [{key,hash:hash.toLowerCase()}] : []);
+    if (!stalled.length) return;
+    const remaining = items.filter(id => missing.has(id));
+    if (remaining.length < 2) return;
+    const midpoint = Math.ceil(remaining.length / 2);
+    return { stalled, groups:[remaining.slice(0,midpoint),remaining.slice(midpoint)] };
+  }
 
   // The saved position is in the search sequence, independent of whether
   // local reuse was attempted before it. Only resume under the same rules.

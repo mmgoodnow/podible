@@ -123,7 +123,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
       intake.feedOffers.some(offer => !offer.inboxId || tvSeasonPackHint(offer.title) !== promotion.season) ||
       JSON.stringify(intake.batchEpisodeIds) !== JSON.stringify(promotion.episodeIds)))
     throw new Error("Invalid feed season promotion intent");
-  if (acquisition.finished_at && (promotion || intake.splitStalledPack || inspections)) return null;
+  if (acquisition.finished_at) return null;
   const settings = ctx.getSettings();
   const configuredRoots = () => tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath);
   const roots = promotion ? await durableStep(ctx, "tv:promotion-roots", configuredRoots) : configuredRoots();
@@ -248,28 +248,15 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   }
   await durableStep(ctx, "tv:storage", () => { active(); return prepareVideoStorage(ctx.repo, roots.contentRoot); });
   await assertVideoStorage(ctx.repo, roots.contentRoot);
-  const excluded = new Set(snapshot.priorKeys);
-  const retry: { capacityProblem?: string } = {};
-  const excludedHashes = new Set(snapshot.priorHashes ?? []);
-
   const history = ctx.repo.candidateHistory(job.id,"tv:"+acquisition.id);
-  for (const row of intake.unsupported ?? []) { excluded.add(row.key); excludedHashes.add(row.hash); }
-  const stalledPacks: StalledPack[] = [];
-  for (const stalled of intake.stalledPacks ?? []) {
-    excluded.add(stalled.key);
-    excludedHashes.add(stalled.hash);
-  }
-  const reject = (key: string, hash?: string) => {
-    excluded.add(key);
-    if (hash) excludedHashes.add(hash);
-  };
-  for (const row of history.entries) reject(row.key,row.hash);
+  history.exclude(snapshot.priorKeys,snapshot.priorHashes);
+  for (const row of [...intake.unsupported ?? [],...intake.stalledPacks ?? []])
+    history.exclude([row.key],[row.hash]);
   return {
     ctx, job, services, inspections, acquisition, repo, target, entry, requestId, intake,
     promotion, settings, roots, expected, resumeInspection, pending, adding, resumed, active,
     emit, promotionAllowed, promotionScope, promotionSelection, stopPromotion, verifyRoster,
-    sharedSearch, snapshot, episodes, packProbes, policy, excluded, retry, excludedHashes,
-    history, stalledPacks, reject, missing, recover,
+    sharedSearch, snapshot, episodes, packProbes, policy, history, missing, recover,
   };
 }
 

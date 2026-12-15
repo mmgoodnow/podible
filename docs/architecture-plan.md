@@ -915,6 +915,35 @@ within its attempt. Move the remaining orchestration into the engine.
 The old layout has no shared decision history. Keep the explicit conversion
 gate until equivalent recovery is demonstrated for in-flight work.
 
+**Recovery after an interruption (local):** prior exclusions and failures
+of the current attempt are separate inputs to [candidate history](../packages/engine/choices.ts).
+The engine derives disk-space blocks, failed downloads and the decision to
+split a stalled group from the rejection record, not the last transfer or
+mutable flags on a worker. Only still-missing items from a splittable batch
+can split, once. Neither a fixed selection nor a disk-space failure allows
+that fan-out. TV still supplies the requested episode scope and routes each
+result to the live claims. A capacity rejection doesn't prevent a smaller
+candidate in the current search from winning.
+
+Before the change, [two dispatcher restarts](../test/integration/tv-acquisition.test.ts)
+produced opposite errors. A stall followed by a disk-space block spawned two
+new searches. A stall followed by invalid files spawned none. Reopening
+the converted database now gives zero and two respectively, without adding
+those torrents again. [Movie recovery](../test/integration/movie-acquisition.test.ts)
+and Activity distinguish a disk-space block from waiting for a new release.
+These restart guarantees require persisted choices, not the pre-cutover path.
+
+Independent review reproduced an automatic movie search after a fixed choice
+had already stopped. Completion had committed before the operation acknowledged
+it. Both video adapters now treat a finished acquisition as terminal. A manual
+movie choice has no alternate search positions, even if it needs to settle a
+previously pinned transfer. [Movie tests](../test/integration/movie-acquisition.test.ts)
+check the acknowledgement gap on both layouts. Automatic searches exclude
+prior transfers by hash as well as listing, without blocking an explicit
+choice or an authorized missing-content repair. Do not infer production
+recovery from these fixtures: pre-cutover storage cannot recover the complete
+set of rejection reasons across a restart.
+
 **Next merge gate:** make the real family routes use this same engine, not
 a fourth parallel workflow. Move real catalog and release rules behind the
 typed family contract, replace family job, recovery and retirement decisions,
@@ -922,6 +951,12 @@ and exercise all three through the same dispatcher. Convert remaining readers
 to explicit provenance and shared history. Delete the temporary schema
 selector, legacy writers and projections before selecting the new schema as
 the only startup path. No dual writes or indefinite compatibility mode.
+
+Specifically, [the dispatcher](../src/worker/operation-dispatcher.ts) routes
+the album through [advanceItems](../src/worker/item-operation.ts), but books,
+movies and TV still enter different handlers. Sharing the inner acquisition
+loop does not meet this gate. A new format must need only catalog and media
+rules, not a new operation runner or a separate implementation of recovery.
 
 ### Migration and rollback
 

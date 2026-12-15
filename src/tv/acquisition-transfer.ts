@@ -29,7 +29,7 @@ export function transfer(run: TvRun, packs: ReturnType<typeof search>) {
   const {
     ctx, services, inspections, acquisition, repo, target, entry, intake, promotion, settings,
     roots, expected, pending, active, emit, promotionAllowed, promotionScope, promotionSelection,
-    stopPromotion, snapshot, episodes, excludedHashes,
+    stopPromotion, snapshot, episodes, history,
   } = run;
   const layout = { rootId: "tv", owner: "Podible TV", contentRoot: roots.contentRoot,
     downloadRoot: path.join(settings.tv.managedRoot, "downloads") };
@@ -63,7 +63,7 @@ export function transfer(run: TvRun, packs: ReturnType<typeof search>) {
     if (metadata.size > (settings.tv.maximumReleaseBytes ?? Infinity)) {
       emit(`${attempt}:oversize`, "replacing", "Release exceeds the configured size limit; selecting another release"); return new RejectedRelease("oversize", offer.key, metadata.infoHash);
     }
-    if (!("cache" in release) && excludedHashes.has(metadata.infoHash)) {
+    if (!("cache" in release) && history.excludes(offer.key,metadata.infoHash)) {
       emit(`${attempt}:retained-source`, "replacing", "Torrent was rejected for these episodes; trying another release"); return new RejectedRelease("blocked", offer.key, metadata.infoHash);
     }
     if (tvMetainfoBlockers(metadata).length) {

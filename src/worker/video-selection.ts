@@ -48,13 +48,13 @@ export function reviewedSelection<T extends object>(repo: BooksRepo, history: Ca
         const previous = checkpoint.restoreChoice(position,load,true);
         if (!previous || previous === "skip") return;
         const [next,...rest] = (previous.alternatives ?? []).filter(({offer}) =>
-          !history.find(offer.key,offer.infoHash) && !repo.releaseHealth.isOfferBlocked(offer) && eligible(offer));
+          !history.excludes(offer.key,offer.infoHash) && !repo.releaseHealth.isOfferBlocked(offer) && eligible(offer));
         if (!next) return;
         save(position,next.offer,next.review,[],rest);
         saved = next;
       }
       if (!saved || saved === "skip") return saved;
-      if (history.find(saved.offer.key, saved.offer.infoHash)) return "skip" as const;
+      if (history.excludes(saved.offer.key, saved.offer.infoHash)) return "skip" as const;
       return { offer: refreshFeedOffer(repo, scope.media, saved.offer), review: saved.review };
     },
   };

@@ -25,10 +25,8 @@ export function transfer(run: MovieRun) {
     const { metainfo, metadata } = await downloadDescriptor(ctx, "movie", prefix, release,
       current => services.fetchMetainfo(current), manual.manualOffer ? undefined : () => services.search(run.movie));
     active();
-    if (!("cache" in release)) {
-      const previous = run.excluded.find(offer.key,metadata.infoHash);
-      if (previous) return new RejectedRelease(previous.reason,offer.key,metadata.infoHash);
-    }
+    if (!("cache" in release) && run.history.excludes(offer.key,metadata.infoHash))
+      return new RejectedRelease("blocked",offer.key,metadata.infoHash);
     if (!("cache" in release) && ctx.repo.releaseHealth.isOfferBlocked({ key: offer.key, infoHash: metadata.infoHash })) {
       emit(`${attempt}:nuked-metainfo`, "replacing", "Torrent identity belongs to a confirmed defective release; trying another source");
       return new RejectedRelease("blocked", offer.key, metadata.infoHash);

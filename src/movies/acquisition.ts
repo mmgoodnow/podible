@@ -1,4 +1,5 @@
 import { restoreDownload } from "../worker/attach-download";
+import { capacityStop } from "../media/download-capacity";
 import { searchPositions } from "@podible/engine/choices";
 import { acquire, RejectedRelease, type Evidence, type Recovery } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
@@ -19,7 +20,8 @@ export async function acquireMovie(
   services: MovieServices,
 ): Promise<"done"> {
   const run = await prepareMovie(ctx, job, services);
-  const { repo, acquisition, target, movie, configuration, active, initial, current, emit, excluded, retry } = run;
+  if (!run) return "done";
+  const { repo, acquisition, target, movie, configuration, active, initial, current, emit, history } = run;
   const { publishImport, resume } = publication(run);
   const { select } = search(run);
   const { layout, attach, download } = transfer(run);
@@ -50,7 +52,7 @@ export async function acquireMovie(
       location: pending.location, infoHash: metadata.infoHash, shared: pending.shared,
     });
     const cursor = { resumeAfter:attempt };
-    const rejected = excluded.find(offer.key,metadata.infoHash);
+    const rejected = history.find(offer.key,metadata.infoHash);
     if (rejected) return { ...cursor,stage:"rejected",rejection:rejected };
     if (ctx.repo.releaseHealth.isOfferBlocked({ key:offer.key, infoHash:metadata.infoHash }))
       return { ...cursor,stage:"rejected", rejection: new RejectedRelease("blocked", offer.key, metadata.infoHash) };
@@ -65,23 +67,22 @@ export async function acquireMovie(
       transaction: decide => ctx.repo.transaction(decide),
       substitution: run.manual.manualOffer ? "fixed" : "allowed",
       record(rejection,action) {
-        excluded.record(rejection,action);
+        history.record(rejection,action);
         if (action === "stop") {
           emit("manual-rejected",current ? "retained" : "blocked",
             "The selected release couldn't be used. Choose another release to try again.");
           repo.finishAcquisition(acquisition.id);
         }
-        const { reason, detail } = rejection;
-        if (reason === "capacity") retry.capacityProblem = detail;
-        if (reason === "stalled" || reason === "invalid-files") retry.feedDownloadFailed = Boolean(run.manual?.feedOffers);
       },
     },
-    attempts: searchPositions, select, attach, resumePublication: resume, restore,
+    // A fixed choice can reconcile an older pinned transfer, but has no backup slots.
+    attempts: run.manual.manualOffer ? [initial.adding?.attempt ?? initial.transfer?.attempt ?? 0] : searchPositions,
+    select, attach, resumePublication: resume, restore,
     async exhausted() {
       emit(
         "blocked",
         current ? "retained" : "blocked",
-        retry.capacityProblem ?? "Acquisition attempts exhausted; inspect releases or retry to search again",
+        history.capacityBlocked ? capacityStop : "Acquisition attempts exhausted; inspect releases or retry to search again",
       );
       await durableStep(ctx, "movie:finish-exhausted", () =>
         repo.finishAcquisition(acquisition.id),

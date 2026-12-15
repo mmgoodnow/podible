@@ -84,13 +84,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     recovery: {
       transaction: decide => ctx.repo.transaction(decide),
       substitution: "allowed",
-      record(rejection,action) {
-        history.record(rejection,action);
-        const { key, hash, reason, detail } = rejection;
-        run.reject(key, hash);
-        if (reason === "capacity") run.retry.capacityProblem = detail;
-        if (reason === "stalled" && hash) run.stalledPacks.push({ key, hash });
-      },
+      record: (rejection,action) => history.record(rejection,action),
     },
   });
 }

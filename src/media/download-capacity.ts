@@ -3,6 +3,9 @@ import { torrentFileRole } from "./content-file-role";
 
 const headroom = 64n * 1024n ** 2n;
 
+// Exact free bytes are a point-in-time observation, not a durable verdict.
+export const capacityStop = "Not enough free disk space for the available releases. Free up space and try again.";
+
 /** Check actual target volumes before starting a new download. Does not reserve space. */
 export async function downloadCapacityProblem(input: {
   sourceRoot: string; contentRoot: string; canonical: boolean;

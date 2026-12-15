@@ -52,6 +52,9 @@ export async function prepareMovie(
   const movie = target && repo.movie(target.movie_id);
   if (!acquisition || !target || !movie || acquisition.job_id !== job.id)
     throw new Error("Invalid movie acquisition identity");
+  // Domain completion can commit before the operation acknowledges it.
+  // Replay may acknowledge that result, never make a new selection.
+  if (acquisition.finished_at) return null;
   const settings = ctx.getSettings();
   const roots = movieRoots(
     settings.movies.managedRoot,
@@ -76,7 +79,9 @@ export async function prepareMovie(
   active();
   const { adding: savedAdd, transfer: savedTransfer, ...manual } = readMovieIntake(acquisition.decision_json) ?? {};
   const initial = await durableStep(ctx, "movie:target-snapshot", () => {
-    const retry = new Set(ctx.repo.contentLoss.retryDownloads({ namespace: "movie-target", id: String(target.id) }).map(d => d.offer_key));
+    const repairs = ctx.repo.contentLoss.retryDownloads({ namespace: "movie-target", id: String(target.id) });
+    const retry = new Set(repairs.map(d => d.offer_key));
+    const prior = repo.downloads(target.id).filter(download => !retry.has(download.offer_key));
     return {
     policy: JSON.parse(target.policy_json),
     // Pin the branch: old runs still visit their original journal checkpoints.
@@ -87,7 +92,8 @@ export async function prepareMovie(
       ? repo.version(target.active_version_id)!.facts
       : null,
     currentVersionId: target.active_version_id,
-    priorKeys: repo.downloads(target.id).map((download) => download.offer_key).filter(key => !retry.has(key)),
+    priorKeys: prior.map(download => download.offer_key),
+    priorHashes: prior.map(download => download.native_id),
     lossRecoveryKeys: [...retry],
   }; });
   const policy = videoQualityPolicySchema.parse(initial.policy);
@@ -119,15 +125,13 @@ export async function prepareMovie(
     );
     ctx.onAcquisitionChange?.();
   };
-  const priorKeys = new Set(initial.priorKeys);
-  const excluded = ctx.repo.candidateHistory(job.id,"movie:"+acquisition.id);
-  const retry: { capacityProblem?: string; feedDownloadFailed: boolean } = {
-    feedDownloadFailed: Boolean(manual?.feedOffers && excluded.entries.some(r => r.reason === "stalled" || r.reason === "invalid-files")),
-  };
+  const history = ctx.repo.candidateHistory(job.id,"movie:"+acquisition.id);
+  history.exclude(initial.priorKeys.filter(key => manual.manualOffer?.key !== key),
+    manual.manualOffer ? [] : initial.priorHashes);
   return {
     ctx, job, services, repo, acquisition, target, movie, settings, roots, configuration,
     active, manual, initial, policy, current, replacingNukedCurrent, improvesOrRepairs, emit,
-    priorKeys, excluded, retry,
+    history,
   };
 }
 

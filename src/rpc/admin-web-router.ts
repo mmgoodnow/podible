@@ -254,8 +254,9 @@ async function operationalView(repo: BooksRepo, settings: AppSettings, includeJo
       const pending = JSON.parse(row.missing_dates) as (string | null)[];
       const nothingAiredMissing = pending.every(airDate => !airDate || Date.parse(airDate) > now);
       const decision = tvDecisionProgress(row.decision_json, row.stage);
-      const noOffer = decision.selection?.title === null;
-      if (row.latest && row.finished_at && !row.evicted && pending.length && (nothingAiredMissing || noOffer)) waitIds.add(row.job_id);
+      const noOffer = decision.blockedCode === "no-match" || decision.selection?.title === null;
+      if (row.latest && row.finished_at && !row.evicted && pending.length &&
+          decision.blockedCode !== "stopped" && (nothingAiredMissing || noOffer)) waitIds.add(row.job_id);
       if (!byId.has(row.job_id)) continue;
       if (decision.batchEpisodeIds?.length)
         batches.push({ jobId: row.job_id, entryId: row.entry_id, episodeIds: decision.batchEpisodeIds });

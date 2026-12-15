@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import bencode from "bencode";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -280,6 +281,36 @@ for (const change of ["review", "limit"] as const) {
     } finally { await s.close(); }
   });
 }
+test("a capacity rejection before restart leaves the movie blocked, not waiting for a new release", async () => {
+  const s = await setup();
+  try {
+    convertApplication(s.db);
+    const {services} = s.fixture;
+    s.fixture.addOffer("too-large",1920);
+    const length = 1024 ** 5;
+    services.fetchMetainfo = async () => bencode.encode({info:{name:"large.mkv",length,"piece length":length,pieces:Buffer.alloc(20)}});
+    const search = services.search;
+    let interrupted = false;
+    services.search = async (...args) => {
+      if (!interrupted && s.fixture.stats.searches === 1) {
+        interrupted = true;
+        throw new Error("Interrupted after capacity rejection");
+      }
+      return search(...args);
+    };
+    const job = s.enqueue().job_id!;
+    await expect(operationDispatcher(s.context)()).rejects.toThrow("Interrupted after capacity rejection");
+    const repo = new BooksRepo(s.db);
+    repo.retryJob(job);
+    expect(await operationDispatcher({...s.context,repo})()).toBe(true);
+    expect(repo.getJobStatus(job)).toBe("succeeded");
+    const last = repo.movies.events(s.request.targetId).at(-1);
+    expect(last?.stage).toBe("blocked");
+    expect(last?.message).toContain("disk space");
+    expect(s.fixture.stats.snatches).toBe(0);
+  } finally { await s.close(); }
+});
+
 for (const ranked of [false,true]) test("a rejected movie and its torrent aliases stay rejected across worker restart, ranked: "+ranked, async () => {
   const s = await setup();
   try {
@@ -356,6 +387,55 @@ for (const shared of [false,true]) test("a stalled manual movie selection never 
     expect(s.repo.movies.acquisition(acquisition.id)?.finished_at).toBeTruthy();
     if (shared) expect(s.db.query(`SELECT reference ->> '$.action' FROM lifecycle_events
       WHERE event='candidate-rejected'`).values()).toEqual([["stop"]]);
+  } finally { await s.close(); }
+});
+
+for (const shared of [false,true]) test("a finished manual rejection is terminal before operation acknowledgement: "+shared, async () => {
+  const s = await setup();
+  try {
+    if (shared) convertApplication(s.db);
+    const {services,addOffer,stats} = s.fixture;
+    const manualOffer = addOffer("manually-selected-large-copy",1920);
+    const other = addOffer("small",1280);
+    manualOffer.sizeBytes = null;
+    const settings = s.repo.getSettings();
+    settings.movies.maximumReleaseBytes = other.sizeBytes!;
+    s.repo.updateSettings(settings);
+    const row = s.enqueue();
+    s.repo.movies.decision(row.id,{manualOffer});
+    await acquireMovie(s.context,s.repo.getJob(row.job_id!)!,services);
+    expect(s.repo.movies.acquisition(row.id)?.finished_at).toBeTruthy();
+    expect(stats.snatches).toBe(0);
+    const repo = new BooksRepo(s.db);
+    services.search = async () => { throw new Error("Unauthorized replacement search"); };
+    services.decider.select = async () => { throw new Error("Repeated manual selection"); };
+    expect(await operationDispatcher({...s.context,repo})()).toBe(true);
+    expect(repo.getJobStatus(row.job_id!)).toBe("succeeded");
+    expect(stats.snatches).toBe(0);
+  } finally { await s.close(); }
+});
+
+test("a new automatic search excludes prior movie transfers even under another listing", async () => {
+  const s = await setup();
+  try {
+    convertApplication(s.db);
+    const {services,addOffer,stats} = s.fixture;
+    const prior = addOffer("previous-download",1920,true);
+    const first = s.enqueue();
+    s.repo.movies.decision(first.id,{manualOffer:prior});
+    await acquireMovie(s.context,s.repo.getJob(first.job_id!)!,services);
+    const good = addOffer("different-download",1280);
+    const alias = {...prior,key:"same-transfer",infoHash:prior.infoHash!.toUpperCase()};
+    services.search = async () => ({offers:[alias,good],warnings:[]});
+    const select = services.decider.select;
+    services.decider.select = async input => {
+      expect(input.offers.map(o => o.key)).toEqual([good.key]);
+      return select(input);
+    };
+    await acquireMovie(s.context,s.repo.getJob(s.enqueue().job_id!)!,services);
+    expect(stats.snatches).toBe(2);
+    expect(stats.quiesces).toBe(1);
+    expect(s.repo.movies.target(s.request.targetId)!.active_version_id).not.toBeNull();
   } finally { await s.close(); }
 });
 

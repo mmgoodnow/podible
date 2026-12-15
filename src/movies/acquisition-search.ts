@@ -8,6 +8,7 @@ import { RejectedRelease } from "@podible/engine/acquisition";
 import { providerStep, waitForIndexers } from "../worker/provider-step";
 import { refreshFeedOffer } from "../media/feed-offers";
 import { reviewedSelection } from "../worker/video-selection";
+import { capacityStop } from "../media/download-capacity";
 
 import type { MovieRun } from "./acquisition-input";
 
@@ -16,28 +17,28 @@ const review = z.object({facts:videoFactsSchema,reason:z.string()});
 export function search(run: MovieRun) {
   const {
     ctx, services, repo, acquisition, target, movie, settings, active, manual, initial, policy,
-    current, replacingNukedCurrent, improvesOrRepairs, emit, priorKeys, excluded, retry,
+    current, replacingNukedCurrent, improvesOrRepairs, emit, history,
   } = run;
-  const choices = reviewedSelection(ctx.repo,excluded,{media:"movie",targetId:target.id},acquisition.id,
+  const choices = reviewedSelection(ctx.repo,history,{media:"movie",targetId:target.id},acquisition.id,
     [ctx.repo.jobExecutionGeneration(run.job.id),run.configuration,target.revision,initial.currentVersionId,policy,settings.movies.maximumReleaseBytes,
       manual.manualOffer?.key,manual.feedOffers?.map(o => o.key)],review);
-  const alreadyTried = (key: string) => priorKeys.has(key) && manual.manualOffer?.key !== key;
   const select = async (attempt: number) => {
     const prefix = `movie:attempt:${attempt}`;
-    const saved = choices.restoreChoice(attempt, offer => !manual.manualOffer && !alreadyTried(offer.key) &&
+    const saved = choices.restoreChoice(attempt, offer => !manual.manualOffer &&
       (offer.sizeBytes === null || offer.sizeBytes <= (settings.movies.maximumReleaseBytes ?? Infinity)));
-    if (saved === "skip" || (saved && alreadyTried(saved.offer.key))) return "retry" as const;
+    if (saved === "skip") return "retry" as const;
+    const feedDownloadFailed = Boolean(manual.feedOffers && history.downloadFailed);
     const useFeed = Boolean(
       manual?.feedOffers &&
-        (!retry.feedDownloadFailed ||
-          manual.feedOffers.some((offer) => !excluded.find(offer.key,offer.infoHash))),
+        (!feedDownloadFailed ||
+          manual.feedOffers.some((offer) => !history.excludes(offer.key,offer.infoHash))),
     );
     emit(
       `${attempt}:search`,
       useFeed ? "selecting" : "searching",
       useFeed
         ? "Considering releases received from indexer feeds"
-        : retry.feedDownloadFailed
+        : feedDownloadFailed
           ? "Searching for a replacement after a failed feed download"
           : attempt
             ? "Searching for another release; previous downloads are retained"
@@ -65,9 +66,8 @@ export function search(run: MovieRun) {
             .map((offer) => refreshFeedOffer(ctx.repo, "movie", offer))
             .filter(
               (offer) =>
-                !excluded.find(offer.key,offer.infoHash) &&
-                !ctx.repo.releaseHealth.isOfferBlocked(offer) &&
-                !alreadyTried(offer.key),
+                !history.excludes(offer.key,offer.infoHash) &&
+                !ctx.repo.releaseHealth.isOfferBlocked(offer),
             )
             .filter(
               (offer) =>
@@ -77,7 +77,7 @@ export function search(run: MovieRun) {
           if (
             attempt === 0 &&
             manual?.manualOffer &&
-            !excluded.find(manual.manualOffer.key,manual.manualOffer.infoHash) &&
+            !history.excludes(manual.manualOffer.key,manual.manualOffer.infoHash) &&
             !ctx.repo.releaseHealth.isOfferBlocked(manual.manualOffer) &&
             !candidates.some((offer) => offer.key === manual.manualOffer!.key)
           )
@@ -166,8 +166,8 @@ export function search(run: MovieRun) {
     if (!offer) {
       emit(
         "blocked",
-        current ? "retained" : retry.capacityProblem ? "blocked" : "waiting",
-        retry.capacityProblem ?? (current ? selection.reason : "No matching release has been found yet. Watching incoming indexer releases automatically."),
+        current ? "retained" : history.capacityBlocked ? "blocked" : "waiting",
+        history.capacityBlocked ? capacityStop : (current ? selection.reason : "No matching release has been found yet. Watching incoming indexer releases automatically."),
       );
       await durableStep(ctx, "movie:finish-no-candidate", () =>
         repo.finishAcquisition(acquisition.id),

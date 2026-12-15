@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { bestReusableVersion } from "../../src/movies/acquisition-publication";
 import { recoveryProbes } from "../../src/tv/acquisition-input";
-import { splitMissingEpisodes } from "../../src/tv/acquisition-search";
+import { CandidateHistory } from "@podible/engine/choices";
+import { RejectedRelease } from "@podible/engine/acquisition";
 import { Database } from "bun:sqlite";
 import { Usage, type ModelProvider, type ModelRequest } from "@openai/agents-core";
 import { agentUsagePrometheus, withAgentUsageAccounting } from "../../src/agent-usage";
@@ -237,6 +238,29 @@ test("stalled packs probe distinct boundaries and split only still missing reque
   expect(recoveryProbes([])).toEqual([]);
   expect(recoveryProbes([1, 2])).toEqual([1, 2]);
   expect(recoveryProbes([1, 2, 3, 4, 5])).toEqual([1, 5, 3]);
-  expect(splitMissingEpisodes([3, 4], new Set([1, 4]))).toEqual([]);
-  expect(splitMissingEpisodes([2, 3, 4, 5], new Set([1, 2, 4, 5]))).toEqual([[2, 4], [5]]);
+  const history = new CandidateHistory([new RejectedRelease("stalled","pack","hash")]);
+  expect(history.splitAfterStall("splittable",[3, 4],new Set([1, 4]))).toBeUndefined();
+  expect(history.splitAfterStall("splittable",[2, 3, 4, 5],new Set([1, 2, 4, 5]))?.groups).toEqual([[2, 4], [5]]);
+});
+
+test("prior exclusions do not manufacture failures and only one independent split is allowed", () => {
+  const history = new CandidateHistory([]);
+  history.exclude(["prior"],["ABC"]);
+  const items = ["first","second"];
+  const missing = new Set(items);
+  expect(history.excludes("alias","abc")).toBe(true);
+  expect(history.downloadFailed).toBe(false);
+  expect(history.splitAfterStall("splittable",items,missing)).toBeUndefined();
+  const stall = new RejectedRelease("stalled","current","DEF");
+  history.record(stall,"next");
+  history.record(stall,"next");
+  expect(history.excludedTransfers).toEqual(["abc","def"]);
+  expect(history.downloadFailed).toBe(true);
+  for (const scope of ["fixed","already-split"] as const)
+    expect(history.splitAfterStall(scope,items,missing)).toBeUndefined();
+  expect(history.splitAfterStall("splittable",items,missing)).toEqual({
+    stalled:[{key:"current",hash:"def"}],groups:[["first"],["second"]],
+  });
+  history.record(new RejectedRelease("capacity","alternate","GHI"),"next");
+  expect(history.splitAfterStall("splittable",items,missing)).toBeUndefined();
 });
