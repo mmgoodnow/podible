@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { removalIntent, removalProofSchema } from "@podible/lifecycle/registration";
 import { rootIds } from "./formats";
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -25,14 +26,14 @@ export type PackRetirementLocator = z.infer<typeof packRetirementLocatorSchema>;
 export const testItemSchema = z.strictObject({ kind: z.enum(["book", "movie", "tv"]), itemId: z.number().int().positive().safe() });
 export type TestItem = z.infer<typeof testItemSchema>;
 export const retirementIntentSchema = z.object({
+  ...removalIntent.shape,
   operationId: z.string().uuid(), source: z.enum(["books", "screen"]),
-  bindingKey: digest, bindingDigest: digest, clientId: z.string(), infoHash: z.string().regex(/^[a-f0-9]{40}$/),
-  phase: z.enum(["planned", "dispatching", "uncertain", "retired", "aborted"]),
+  bindingKey: digest, bindingDigest: digest, infoHash: z.string().regex(/^[a-f0-9]{40}$/),
   createdAt: z.iso.datetime(), updatedAt: z.iso.datetime(),
   daemonSessionDigest: digest, daemonIdentityDigest: digest, daemonRecordId: z.number().int().positive().safe(),
   proofDigest: digest, consumerRevision: z.string(), configurationDigest: digest,
-  removalProof: z.strictObject({ registration:digest, trackers:digest, seedSeconds:count, announcedAt:z.array(count).min(1).max(64) }).optional(),
-  fenceId: z.string().uuid(), fenceGeneration: count, reason: z.string(),
+  removalProof: removalProofSchema.extend({announcedAt:removalProofSchema.shape.announcedAt.max(64)}).optional(),
+  reason: z.string(),
   jobId: z.number().int().positive().safe(), executionKey: z.string().min(1),
   testItem: testItemSchema.optional(),
   testSeedSeconds: count.optional(),

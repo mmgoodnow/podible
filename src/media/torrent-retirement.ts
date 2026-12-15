@@ -18,6 +18,11 @@ import {
 } from "./torrent-retirement-types";
 
 const activeKey = (key: string) => "torrent-retirement:binding:v1:" + key;
+const maintenanceContract = {
+  schema:retirementIntentSchema,
+  operation:retirementIntentSchema.shape.operationId,
+  revisions:(value:RetirementIntent) => value,
+};
 export type TorrentRetirementAdapters = { fence?: TorrentRetirementFence; daemon?: RetirementDaemon | null;
   now?: () => number; readIdentityDigest?: () => string;
   packLibrary?: PackRetirementLibrary;
@@ -57,18 +62,11 @@ export class TorrentRetirement {
     return !!id && this.intent(id)?.phase === "retired";
   }
   intent(operationId: string) {
-    return this.repo.registrations.intent(operationId,retirementIntentSchema);
+    return this.repo.registrations.intent(operationId,maintenanceContract);
   }
   get(operationId: string) { const intent = this.intent(operationId); return intent ? view(intent) : null; }
   pending() {
-    return this.repo.registrations.pending().flatMap(({ref,claim}) => {
-      if (claim.operationId.startsWith("item:")) return [];
-      const intent = this.intent(claim.operationId);
-      if (!intent || intent.operationId!==claim.operationId || intent.clientId!==ref.clientId ||
-          intent.infoHash!==ref.infoHash || intent.fenceId!==claim.id || intent.fenceGeneration!==claim.generation ||
-          intent.phase==="retired" || intent.phase==="aborted") throw new Error("Inconsistent maintenance retirement");
-      return [intent];
-    });
+    return this.repo.registrations.pendingIntents(maintenanceContract);
   }
   preview(input: z.input<typeof retirementPreviewParamsSchema> = {}) {
     const params = retirementPreviewParamsSchema.parse(input), now = (this.adapters.now ?? Date.now)();
@@ -145,11 +143,10 @@ export class TorrentRetirement {
     const transition = (value: RetirementIntent, phase: RetirementIntent["phase"], reason: string,
       reconciliationOnly = false, removalProof = value.removalProof) => this.repo.transaction(() => {
       if (reconciliationOnly) active(); else assertIntent(value);
-      const stored = this.intent(value.operationId);
-      if (!stored || retirementDigest(stored) !== retirementDigest(value) || this.repo.getJsonState(activeKey(binding.key)) !== value.operationId)
+      if (this.repo.getJsonState(activeKey(binding.key)) !== value.operationId)
         throw new Error("Retirement intent changed");
-      const next = retirementIntentSchema.parse({ ...stored, phase, removalProof, updatedAt: new Date(now()).toISOString(), reason });
-      this.repo.registrations.saveIntent(next); return next;
+      return this.repo.registrations.saveIntent(maintenanceContract,
+        { ...value, phase, removalProof, updatedAt: new Date(now()).toISOString(), reason },value);
     });
     const finish = (value: RetirementIntent, phase: "retired" | "aborted", reason: string) => this.repo.transaction(() => {
       const next = transition(value, phase, reason, !!packNomination || !!testItem);
@@ -257,7 +254,8 @@ export class TorrentRetirement {
           reason: testItem ? "Withdrawn test request met its seed minimum; record only."
             : packProof ? "Exact single episode displaced by a verified selected season pack; files must not be deleted."
             : "Durable orphan-only record retirement intent; files must not be deleted." });
-        this.repo.registrations.saveIntent(value); this.repo.setJsonState(activeKey(binding.key), value.operationId);
+        this.repo.registrations.saveIntent(maintenanceContract,value,null);
+        this.repo.setJsonState(activeKey(binding.key), value.operationId);
         return value;
       });
       await this.adapters.afterCheckpoint?.("intent-committed");
@@ -292,15 +290,15 @@ export class TorrentRetirement {
       active,dispatchedBefore:!firstDispatch,
       record:{
         observed:proof,obligation,seedFloor:() => Math.max(seedFloor,observedSeedFloor(this.repo,binding)),
-        claim:authorize => {
-          assertIntent(intent!);
+        claim:authorize => this.repo.transaction(() => {
           if (originCancelled(intent!)) throw new Error("Dispatch origin cancelled");
           const checked = authorize(intent!.removalProof ?? null);
           if (!checked) return false;
-          if (retirementDigest(checked) !== retirementDigest(intent!.removalProof))
-            intent = transition(intent!, "dispatching", intent!.reason, false, checked);
+          // The client read can race a new receipt even when its counters
+          // are unchanged. Compare and commit at every dispatch.
+          intent = transition(intent!, "dispatching", intent!.reason, false, checked);
           return true;
-        },
+        }),
         remove:authorize => daemon.removeRecord(binding,snapshot,obligation,checked => {
           if (!authorize(checked)) throw new Error("Final registration evidence changed");
         }, packCheck ? async fresh => {

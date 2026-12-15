@@ -72,6 +72,26 @@ test("uncertain maintenance dispatch fences lifecycle attachment on another conn
   } finally { await s.close(); }
 });
 
+test.each(["bindingDigest","configurationDigest","consumerRevision"])(
+  "maintenance rejects an inconsistent %s before recovering a lost reply", async field => {
+    const s = await retirementFixture({converted:true});
+    try {
+      const locator = {...s.locator,operationId:randomUUID()};
+      s.loseAck();
+      expect((await s.service.execute(s.ctx,s.job,locator)).status).toBe("pending");
+      expect(s.db.run(`UPDATE app_state SET value_json=json_set(value_json,?,?)
+        WHERE key GLOB 'torrent-retirement:admission:v1:*'`,["$.claim."+field,"f".repeat(64)]).changes).toBe(1);
+      using copy = new Database(s.db.filename);
+      const service = new TorrentRetirement(new BooksRepo(copy));
+      expect(() => service.pending()).toThrow(/retirement/i);
+      const reads = s.readCount();
+      await expect(s.service.execute(s.ctx,s.job,locator)).rejects.toThrow(/retirement/i);
+      expect(s.readCount()).toBe(reads);
+      expect(s.removeCount()).toBe(1);
+      expect(() => assertTorrentDatabaseWritable(s.db,s.ref)).toThrow("retiring");
+    } finally { await s.close(); }
+  });
+
 test("a transfer consumer with no matching catalog key prevents retirement and reassignment", async () => {
   const s = await retirementFixture();
   try {
@@ -192,6 +212,25 @@ test("durable claim excludes the real producer wrapper and settings writer; safe
     expect(await s.service.execute(s.ctx, s.job, { ...s.locator, operationId })).toMatchObject({ status: "aborted" });
     expect(() => assertTorrentDatabaseWritable(s.db, s.ref)).not.toThrow();
     expect(s.repo.bookTorrents.get(retirementFixtureHash)).not.toBeNull();
+  } finally { await s.close(); }
+});
+
+test("a changed dispatch receipt blocks removal even when client counters did not change", async () => {
+  const s = await retirementFixture({converted:true});
+  try {
+    const operationId = randomUUID();
+    const send = s.daemon.removeRecord;
+    s.daemon.removeRecord = async (binding,snapshot,obligation,beforeSend) => {
+      const unchanged = s.service.intent(operationId)!.removalProof!;
+      expect(s.db.run(`UPDATE app_state SET value_json=json_set(value_json,'$.removalProof.seedSeconds',99999999)
+        WHERE key=?`,["torrent-retirement:intent:v1:"+operationId]).changes).toBe(1);
+      return send(binding,snapshot,obligation,() => beforeSend(unchanged));
+    };
+    await expect(s.service.execute(s.ctx,s.job,{...s.locator,operationId})).rejects.toThrow("Retirement intent changed");
+    expect(s.removeCount()).toBe(0);
+    expect(s.record()).not.toBeNull();
+    expect(s.service.intent(operationId)?.removalProof?.seedSeconds).toBe(99999999);
+    expect(() => assertTorrentDatabaseWritable(s.db,s.ref)).toThrow("retiring");
   } finally { await s.close(); }
 });
 

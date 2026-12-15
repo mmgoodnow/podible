@@ -1,5 +1,18 @@
 import { expect, test } from "bun:test";
 import { beginRetirementPass, MINIMUM_SEED_SECONDS, retireRecord } from "@podible/engine/retirement";
+import { removalPhases, removalTransition } from "@podible/lifecycle/registration";
+
+test("retirement needs a dispatch before confirmation and never reopens a terminal receipt", () => {
+  expect(removalTransition(null,"retired")).toBe(false);
+  expect(removalTransition("planned","retired")).toBe(false);
+  expect(removalTransition("dispatching","retired")).toBe(true);
+  expect(removalTransition("uncertain","retired")).toBe(true);
+  expect(removalTransition("uncertain","aborted")).toBe(false);
+  for (const next of removalPhases) {
+    expect(removalTransition("retired",next)).toBe(false);
+    expect(removalTransition("aborted",next)).toBe(false);
+  }
+});
 
 test("pending removal has priority even if rediscovered; a different client is independent", async () => {
   const calls:string[] = [];

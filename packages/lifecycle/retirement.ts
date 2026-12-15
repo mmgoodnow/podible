@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
-import { journalDigest, RegistrationJournal, type RegistrationRef } from "./registration";
+import { journalDigest, RegistrationJournal, removalIntent, removalProofSchema, type IntentContract, type RegistrationRef } from "./registration";
 import { fileManifest } from "./versions";
 import { consumerManifest, sourcePairs, versionContributions } from "./inventory";
 import { incompleteClaims, reservationManifest } from "./attempts";
@@ -8,33 +8,26 @@ import { registrationGraceEnd } from "@podible/engine/demand";
 import { claimHistory } from "./claims";
 
 type Registration = { id: string; clientId: string; nativeId: string };
-const proofSchema = z.object({
-  registration:z.string().regex(/^[a-f0-9]{64}$/),trackers:z.string().regex(/^[a-f0-9]{64}$/),
-  seedSeconds:z.number().int().nonnegative(),announcedAt:z.array(z.number().int().nonnegative()).min(1),
-});
-type Proof = z.infer<typeof proofSchema>;
+type Proof = z.infer<typeof removalProofSchema>;
 const commandSchema = z.strictObject({workId:z.string(),transferId:z.string(),operationId:z.string()});
 type Command = z.infer<typeof commandSchema>;
-const itemIntent = z.strictObject({
-  operationId:z.string(), command:commandSchema, clientId:z.string(), infoHash:z.string(),
-  fenceId:z.string().uuid(), fenceGeneration:z.number().int().positive(),
-  itemIds:z.array(z.string()).min(1), phase:z.enum(["dispatching","retired"]),
-  removalProof:proofSchema.nullable(), createdAt:z.string(), updatedAt:z.string(),
-});
 const identity = (command: Command) => "item:" + journalDigest([command.workId,command.transferId,command.operationId]);
 const reference = (t: Registration) => ({clientId:t.clientId,infoHash:t.nativeId});
 
+const itemOperation = z.string().regex(/^item:[a-f0-9]{64}$/);
+const itemIntent = removalIntent.extend({
+  operationId:itemOperation, command:commandSchema, itemIds:z.array(z.string()).min(1),
+  phase:z.enum(["dispatching","retired"]), removalProof:removalProofSchema.nullable(),
+}).refine(row => identity(row.command) === row.operationId,"Retirement command changed identity");
+type ItemIntent = z.infer<typeof itemIntent>;
+function revisions({clientId,infoHash,command,itemIds}: RegistrationRef & {command:Command;itemIds:string[]}) {
+  return {bindingDigest:journalDigest({clientId,infoHash}),
+    configurationDigest:journalDigest(command.workId), consumerRevision:journalDigest(itemIds)};
+}
+const itemContract: IntentContract<ItemIntent> = {schema:itemIntent,operation:itemOperation,revisions};
+
 function pendingItems(db: Database) {
-  const journal = new RegistrationJournal(db);
-  return journal.pending().flatMap(({ref,claim}) => {
-    if (!claim.operationId.startsWith("item:")) return [];
-    const value = journal.intent(claim.operationId,itemIntent);
-    if (!value || value.phase!=="dispatching" || value.operationId!==claim.operationId ||
-      identity(value.command)!==claim.operationId || value.fenceId!==claim.id || value.fenceGeneration!==claim.generation ||
-      value.clientId!==ref.clientId || value.infoHash!==ref.infoHash || journalDigest(value.itemIds)!==claim.consumerRevision)
-      throw new Error("Inconsistent pending item retirement");
-    return [value];
-  });
+  return new RegistrationJournal(db).pendingIntents(itemContract);
 }
 
 // Call inside the request transaction, including existing members on renewal.
@@ -290,11 +283,11 @@ export class RetirementStore {
       const journal = new RegistrationJournal(this.db);
       const current = journal.state(ref);
       if (current.retired || current.users.length || (current.claim && current.claim.operationId!==id)) return false;
-      const prior = pendingItems(this.db).find(intent => intent.operationId===id);
+      const prior = journal.intent(id,itemContract);
       if (current.claim && (!prior?.removalProof || current.claim.consumerRevision!==journalDigest(items))) return false;
       const proof = authorize(prior?.removalProof ?? null);
       if (!proof) return false;
-      claimItems(journal,ref,command,items,proof,prior?.createdAt ?? at,at);
+      claimItems(journal,ref,command,items,proof,at,prior);
       if (!prior) this.record(items,"retiring",command,at);
       return true;
     }).immediate();
@@ -305,10 +298,9 @@ export class RetirementStore {
       this.beforeWrite();
       const command = {workId,transferId,operationId}, id = identity(command);
       const journal = new RegistrationJournal(this.db);
-      const prior = journal.intent(id,itemIntent);
-      if (!prior || identity(prior.command)!==id) throw new Error("No matching retirement claim");
+      const prior = journal.intent(id,itemContract);
+      if (!prior) throw new Error("No matching retirement claim");
       if (prior.phase==="retired") return;
-      if (!pendingItems(this.db).some(row => row.operationId===id)) throw new Error("Missing retirement claim");
       finishItems(journal,prior,at);
       this.record(prior.itemIds,"retired",command,at);
     }).immediate();
@@ -316,19 +308,16 @@ export class RetirementStore {
 }
 
 function claimItems(journal: RegistrationJournal, ref: RegistrationRef, command: Command, itemIds: string[],
-  removalProof: Proof | null, createdAt: string, updatedAt: string) {
+  removalProof: Proof | null, updatedAt: string, prior: ItemIntent | null) {
   const operationId = identity(command);
-  const claim = journal.claim(ref,{operationId,bindingDigest:journalDigest(ref),
-    configurationDigest:journalDigest(command.workId),consumerRevision:journalDigest(itemIds)});
-  const intent = itemIntent.parse({operationId,command,...ref,itemIds,removalProof,createdAt,updatedAt,
-    phase:"dispatching",fenceId:claim.id,fenceGeneration:claim.generation});
-  journal.saveIntent(intent);
-  return intent;
+  const claim = journal.claim(ref,{operationId,...revisions({...ref,command,itemIds})});
+  return journal.saveIntent(itemContract,{operationId,command,...ref,itemIds,removalProof,
+    createdAt:prior?.createdAt ?? updatedAt,updatedAt,phase:"dispatching",fenceId:claim.id,fenceGeneration:claim.generation},prior);
 }
 
-function finishItems(journal: RegistrationJournal, intent: z.infer<typeof itemIntent>, updatedAt: string) {
+function finishItems(journal: RegistrationJournal, intent: ItemIntent, updatedAt: string) {
+  journal.saveIntent(itemContract,{...intent,phase:"retired",updatedAt},intent);
   journal.finish(intent,intent.operationId,{id:intent.fenceId,generation:intent.fenceGeneration},true);
-  journal.saveIntent(itemIntent.parse({...intent,phase:"retired",updatedAt}));
 }
 
 // Revision 15 duplicated the intent and proof on every covered item. A
@@ -355,8 +344,8 @@ export function importItemRetirements(db: Database) {
     if (rows.some(row => row.finished!==first.finished) || new Set(rows.map(row => row.id)).size!==rows.length)
       throw new Error("Inconsistent retirement history");
     const proof = first.proof && rows.every(row => row.proof===first.proof)
-      ? proofSchema.safeParse(JSON.parse(first.proof)).data ?? null : null;
-    const intent = claimItems(journal,ref,command,rows.map(row => row.id),proof,at,at);
+      ? removalProofSchema.strip().safeParse(JSON.parse(first.proof)).data ?? null : null;
+    const intent = claimItems(journal,ref,command,rows.map(row => row.id),proof,at,null);
     if (first.finished) finishItems(journal,intent,first.finished);
   }
 }

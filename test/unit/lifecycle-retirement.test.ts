@@ -183,6 +183,22 @@ test("the whole pack shares one dispatch record even if activity history is unav
   expect(restart.candidates(workId)).toEqual([]);
 });
 
+test.each(["bindingDigest","configurationDigest","consumerRevision"])(
+  "item retirement keeps the registration fenced on a changed %s after restart", field => {
+    using db = fixture();
+    expect(new RetirementStore(db).claim(workId,"source","op","1",authorize)).toBe(true);
+    using copy = Database.deserialize(db.serialize());
+    expect(copy.run(`UPDATE app_state SET value_json=json_set(value_json,?,?)
+      WHERE key GLOB 'torrent-retirement:admission:v1:*'`,["$.claim."+field,"f".repeat(64)]).changes).toBe(1);
+    const restart = new RetirementStore(copy);
+    expect(() => restart.finish(workId,"source","op","2")).toThrow(/retirement/i);
+    const journal = new RegistrationJournal(copy);
+    expect(journal.state({clientId:"client",infoHash:"native:source"})).toMatchObject({
+      retired:false,claim:{generation:1},
+    });
+    expect(copy.query("SELECT * FROM lifecycle_events WHERE event='retired'").all()).toEqual([]);
+  });
+
 test("pending item removals do not spend the maintenance admission budget", () => {
   using db = fixture();
   const journal = new RegistrationJournal(db);

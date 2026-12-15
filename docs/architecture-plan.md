@@ -25,7 +25,7 @@ No score substitutes for authorization or a successful restore.
 | Acceptance area | Weight | Estimate | What still needs to be true |
 |---|---:|---:|---|
 | One model | 20% | 75% | Fresh and converted databases have none of the 24 old relations. After a separately approved conversion, remove old writers, readers and layout switches from the application. |
-| One engine | 30% | 65% | Ordered submission and resumption, lost add replies, publisher waits, recovery of committed files, withdrawal commands and client removal share behavior. Unify remaining child dispatch and retirement intent storage. Keep only format and service rules in the families. |
+| One engine | 30% | 65% | Ordered submission and resumption, lost add replies, publisher waits, recovery of committed files, withdrawal commands and removal transitions share behavior. Unify remaining child dispatch and retirement inventories. Keep only format and service rules in the families. |
 | Ownership and safety | 15% | 80% | Require the same explicit file origins and holds everywhere, including repairs and reuse. An operation receipt must not substitute for ownership. |
 | Durable operations | 10% | 90% | Leases, waits, stalls and restart are shared. Prove the remaining publisher and cleanup effects end to end under interruption. |
 | Fourth family | 15% | 70% | The album uses the real RPC, dispatcher and verification gate. Eliminate the separate recovery and retirement paths before treating this as the recipe for a fourth family. |
@@ -42,7 +42,7 @@ replays the same situation across families. Delete the old decision paths.
 | A choice needs multiple transfers | [Ordered submission, resumption and readiness](../packages/engine/parts.ts), [part ownership](../src/db/lifecycle/parts.ts), [settling lost replies](../src/worker/settle-add.ts) and [whether to try another choice](../packages/engine/acquisition.ts) are shared. [Books](../src/worker/book-operation.ts) still dispatch child jobs, while the [item worker](../src/worker/item-operation.ts) observes the group under one lease. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
 | A job restarts during publication | The [engine](../packages/engine/activation.ts) verifies accepted writes and repairs committed output. Shared installations use an [explicit producer](../src/db/lifecycle/book-outputs.ts) for imported book assets. Finding the right stage still differs for books, finished video acquisitions and item checkpoints. The durable publication should identify the responsible job and outstanding work without parsing a family decision. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
 | The last requester leaves, or returns | [The engine](../packages/engine/demand.ts) plans stops, observer wakes, publisher recovery and review. [One transaction](../src/db/lifecycle/withdrawal.ts) applies the commands. Replace the distinction between delegated and inline observation when the worker paths converge. Reconcile views promptly; evaluate retirement only after grace. | A request can cover one format, a whole season or an exact performance. Withdrawal does not authorize file deletion. |
-| Cleanup is interrupted | [Movies and TV share file removal and restoration](../packages/engine/eviction.ts). [Registration retirement](../packages/engine/retirement.ts) now orders pending work, gates removal and confirms absence. The maintenance and item adapters still discover candidates separately and record different intent shapes in the registration journal. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. Removing a torrent registration is not deleting files. |
+| Cleanup is interrupted | [Movies and TV share file removal and restoration](../packages/engine/eviction.ts). [Registration retirement](../packages/engine/retirement.ts) orders pending work, gates removal and confirms absence. [One journal](../packages/lifecycle/registration.ts) validates the claim, receipt and transition. The two adapters still discover candidates separately. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. Removing a torrent registration is not deleting files. |
 
 ### Implementation evidence
 
@@ -1476,9 +1476,28 @@ The pre-conversion layout still lacks those job bindings. Local acceptance:
 runtime entrypoints, eight interruption cases and eight isolated restores.
 Independent review is pending; no production verification.
 
+**Recovering retirement (local):** [The journal](../packages/lifecycle/registration.ts)
+owns the removal record, pending lookup, ownership checks and conditional
+writes. Both adapters use the same phases and proof schema. The existing
+record keys and extra evidence are retained: work, transfer and item IDs
+for the item worker; client session, library binding and any required
+Plex replacement evidence for maintenance. No startup rewrite is required.
+
+Changing the saved binding or configuration used to let the [item worker](../test/unit/lifecycle-retirement.test.ts)
+finish a removal. [Maintenance](../test/unit/torrent-retirement.test.ts)
+listed both and a changed consumer revision as resumable. All six restart
+cases now keep the registration locked. A separate test changed the receipt
+between the last client read and dispatch. With identical counters in the
+same field order the simulated client received one removal before the
+stale receipt was noticed. The final transaction now compares the saved
+receipt on every send and the client receives zero commands.
+Local acceptance: 3,062 tests across 279 files, typecheck, web build,
+generated database types, runtime entrypoints, eight interruption cases
+and eight isolated previous-worker restores. Independent review remains
+pending; no production database or client was used.
+
 **Next behavior gate:** Eliminate the separate child dispatch policy.
-Converge the two intent formats and
-candidate inventories without losing existing claims. Remove fallbacks
+Converge the candidate inventories without losing existing claims. Remove fallbacks
 for unmapped historical imports only after proving ownership.
 
 ### Migration and rollback
