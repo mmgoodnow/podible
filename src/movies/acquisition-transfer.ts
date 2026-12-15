@@ -56,7 +56,7 @@ export function transfer(run: MovieRun) {
         repo.decision(acquisition.id, { ...manual, attempt, selection: release.selection, transfer });
       },
     });
-    if ("blocked" in registered) return new RejectedRelease("blocked",offer.key,metadata.infoHash);
+    if (registered instanceof RejectedRelease) return registered;
     if ("promotionSkipped" in registered) throw new Error("Unexpected reuse requirement for a movie download");
     if ("noSpace" in registered) {
       emit(`${attempt}:disk-space`, "replacing", registered.noSpace);

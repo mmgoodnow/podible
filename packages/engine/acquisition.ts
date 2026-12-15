@@ -11,6 +11,13 @@ export class RejectedRelease {
   }
 }
 
+// Only after settling the pinned add, never from a release-health check alone.
+export class ReconciledBlock extends RejectedRelease {
+  constructor(key: string, hash: string, readonly reconciliation: "bound" | "absent") {
+    super("blocked", key, hash);
+  }
+}
+
 type Outcome<T> = Promise<T | RejectedRelease | "done">;
 type Selection<T> = Promise<T | "retry" | "done">;
 export type Evidence<F extends (...args: never[]) => unknown> = Exclude<Awaited<ReturnType<F>>, string | RejectedRelease>;
@@ -117,7 +124,8 @@ export async function registerRelease<R, D, S, I, V>(adapter: Registration<R, D,
   const attachment = await adapter.attach(release);
   if (attachment === "done") return "done";
   if (attachment instanceof RejectedRelease) {
-    if (mode === "reconcile") throw new Error("Cannot reconcile pending registration");
+    if (mode === "reconcile" && !(attachment instanceof ReconciledBlock))
+      throw new Error("Cannot reconcile pending registration");
     return recover(adapter, attachment);
   }
   return receiveDownload(adapter, attachment);

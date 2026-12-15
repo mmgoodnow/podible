@@ -70,13 +70,14 @@ type Download = {
   };
 };
 
-type Registered = { ref: TorrentRef; location: DownloadLocation; existingId: number | null };
+export type BlockedRegistration = { blocked: true; reconciliation?: "bound" | "absent" };
+type Registered = { ref: TorrentRef; location: DownloadLocation; existingId: number | null; reconciliation?: "bound" };
 
 /** Serialize the ownership check, layout, daemon add and binding, never the transfer itself. */
 export function registerLibraryDownload(
   store: Parameters<typeof beginDownloadAdd>[0],
   input: Download,
-): Promise<Registered | { noSpace: string } | { skipped: true } | { blocked: true }> {
+): Promise<Registered | { noSpace: string } | { skipped: true } | BlockedRegistration> {
   const { client, records, intent, layout, requireReuse, assertActive } = input;
   const { infoHash, files } = input.metadata;
   return withRegistrationLock({ clientId: client.id, infoHash }, async () => {
@@ -97,7 +98,7 @@ export function registerLibraryDownload(
     };
     // Eligibility gates new writes, not our responsibility for a previous
     // add. A pinned add can have succeeded even if its reply was lost.
-    const rejected = async () => {
+    const rejected = async (): Promise<BlockedRegistration> => {
       const location = input.pinned;
       if (location) {
         const sourceRoot = downloadDirectory(layout,location);
@@ -105,7 +106,7 @@ export function registerLibraryDownload(
         assertActive();
         const ref = { clientId:client.id, nativeId:infoHash };
         const seen = await client.inspect(ref).catch(error => {
-          if (error instanceof TorrentNotFoundError) return null;
+          if (error instanceof TorrentNotFoundError) return "absent" as const;
           throw error;
         });
         assertActive();
@@ -114,11 +115,12 @@ export function registerLibraryDownload(
           throw new Error("Torrent ownership conflicts with another domain");
         if (existing && downloadDirectory(layout,torrentLocation(JSON.parse(existing.location_json))) !== sourceRoot)
           throw new Error("Interrupted registration moved");
-        if (seen && (seen.seedOnly || !matchesTorrent(seen,ref,location)))
+        if (seen !== "absent" && (!seen || seen.seedOnly || !matchesTorrent(seen,ref,location)))
           throw new Error("Interrupted registration changed identity or layout");
-        settle(seen ? ref : null,location,begin(location));
+        settle(seen === "absent" ? null : ref, location, begin(location));
+        return { blocked: true, reconciliation: seen === "absent" ? "absent" : "bound" };
       }
-      return {blocked:true} as const;
+      return { blocked: true };
     };
     if (input.blocked()) return rejected();
     await input.checkStorage();
@@ -163,6 +165,7 @@ export function registerLibraryDownload(
       mode: "download", infoHash, location, metainfo: input.currentMetainfo(),
     });
     settle(ref,location,acknowledge);
-    return { ref, location, existingId: existing?.id ?? null };
+    return { ref, location, existingId: existing?.id ?? null,
+      ...(input.pinned && { reconciliation: "bound" as const }) };
   });
 }

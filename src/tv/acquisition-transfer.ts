@@ -114,7 +114,7 @@ export function transfer(run: TvRun, packs: ReturnType<typeof search>) {
         }
       },
     });
-    if ("blocked" in registered) return new RejectedRelease("blocked",offer.key,metadata.infoHash);
+    if (registered instanceof RejectedRelease) return registered;
     if ("promotionSkipped" in registered) {
       emit(`${prefix}:prefill-unavailable`, "retained", "Could not safely prefill this season pack; existing episodes retained");
       return new RejectedRelease("reuse", offer.key, metadata.infoHash);

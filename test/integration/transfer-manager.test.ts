@@ -9,7 +9,7 @@ import { registerLibraryDownload, registerTransfer } from "../../src/media/trans
 import { idleTorrentUseRevision } from "../../src/media/torrent-retirement-admission";
 import { withExecutionEffects } from "../../src/runtime/execution-effects";
 import { pauseIfUnneeded, recheckDownload, resumeDownload } from "../../src/media/transfer-controls";
-import type { TorrentSnapshot } from "../../src/media/torrent-client";
+import { TorrentNotFoundError, type TorrentSnapshot } from "../../src/media/torrent-client";
 import { BooksRepo } from "../../src/repo";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 
@@ -88,12 +88,32 @@ test("a blocked add can reconcile a lost reply but cannot register, move or star
   }};
   await expect(add({blocked,pinned,client:moved}))
     .rejects.toThrow("changed identity or layout");
+  const offline = { ...noAdd, async inspect(): Promise<never> { throw new Error("Offline"); } };
+  await expect(add({ blocked, pinned, client: offline })).rejects.toThrow("Offline");
+  const unknown = { ...noAdd, async inspect() { return JSON.parse("null"); } };
+  await expect(add({ blocked, pinned, client: unknown })).rejects.toThrow("changed identity or layout");
   expect(idle()).toBeNull();
   expect(f.repo.movies.torrent(client.id,metadata.infoHash)).toBeNull();
-  expect(await add({blocked,pinned,client:noAdd})).toEqual({blocked:true});
+  expect(await add({blocked,pinned,client:noAdd})).toEqual({blocked:true, reconciliation:"bound"});
   expect(idle()).not.toBeNull();
   expect(f.repo.movies.torrent(client.id,metadata.infoHash)).not.toBeNull();
   expect(f.stats.snatches).toBe(1);
+});
+
+test("a pinned blocked add can settle as absent only after a definitive not-found", async () => {
+  await using f = await fixture();
+  const { intent, metadata } = f.input;
+  const client = { ...f.input.client,
+    async ensureAdded(): Promise<never> { throw new Error("Lost reply"); },
+    async inspect(): Promise<never> { throw new TorrentNotFoundError(); },
+  };
+  await expect(registerLibraryDownload(f.repo, { ...f.input, client })).rejects.toThrow("Lost reply");
+  const result = await registerLibraryDownload(f.repo, {
+    ...f.input, client, pinned: intent.location, blocked: () => true,
+    recordPick() { throw new Error("Unexpected pick"); },
+  });
+  expect(result).toEqual({ blocked: true, reconciliation: "absent" });
+  expect(f.repo.movies.torrent(client.id, metadata.infoHash)).toBeNull();
 });
 
 test("a client identity mismatch cannot bind or record a pick", async () => {

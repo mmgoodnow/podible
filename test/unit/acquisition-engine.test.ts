@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { acquire, importVersion, receiveDownload, registerRelease, RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
+import { acquire, importVersion, receiveDownload, registerRelease, ReconciledBlock, RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
 import { acquisitionRoot, formatJobs, libraryFormats, managedRoots, type LibraryFormat } from "../../src/media/formats";
 import { isMediaJob } from "../../src/worker/media-adapters";
 import { managedPaths } from "../../src/media/managed-storage";
@@ -135,14 +135,39 @@ test("only a confirmed rejection can advance past the recovered attempt", async 
     },
     recovery: { substitution:"allowed" as const, record() { events.push("rejected"); } },
   };
-  await expect(acquire({ ...adapter, async attach() { return new RejectedRelease("blocked", "offer"); } }))
-    .rejects.toThrow("Cannot reconcile pending registration");
+  for (const reason of ["blocked", "capacity", "reuse"] as const) {
+    await expect(acquire({ ...adapter, async attach() { return new RejectedRelease(reason, "offer", "hash"); } }))
+      .rejects.toThrow("Cannot reconcile pending registration");
+  }
+  await expect(acquire({ ...adapter, async attach() { throw new Error("Interrupted"); } }))
+    .rejects.toThrow("Interrupted");
   expect(events).toEqual([]);
   await acquire({ ...adapter, async download(input) {
     if (input.id === 2) return new RejectedRelease("stalled", "offer");
     return adapter.download(input);
   } });
   expect(events).toEqual(["attach2","rejected","select3","attach3","download3","inspect3","claim3","publish3"]);
+});
+
+test("a settled blocked registration follows policy before trying any later attempt", async () => {
+  for (const proof of ["bound", "absent"] as const) {
+    for (const substitution of ["fixed", "allowed"] as const) {
+      const events: string[] = [];
+      const adapter = example("tv", events);
+      await acquire({
+        ...adapter,
+        async restore() { return { stage: "register", release: { id: 2 }, resumeAfter: 2 }; },
+        async attach(input) {
+          return input.id === 2 ? new ReconciledBlock("offer", "hash", proof) : adapter.attach(input);
+        },
+        recovery: { substitution, record({ reason, key, hash }, action) {
+          events.push([action, reason, key, hash].join(":"));
+        } },
+      });
+      expect(events).toEqual(substitution === "fixed" ? ["stop:blocked:offer:hash"] :
+        ["next:blocked:offer:hash", "select3", "attach3", "download3", "inspect3", "claim3", "publish3"]);
+    }
+  }
 });
 
 test("an ambiguous or missing cursor fails before effects and a retained source cannot fall back", async () => {

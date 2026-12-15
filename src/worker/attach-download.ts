@@ -2,7 +2,8 @@ import { registrationReference, type ReleaseOffer } from "../media/offers";
 import type { BooksRepo } from "../repo";
 import { realpath } from "node:fs/promises";
 import { torrentLocation, type TorrentRecord } from "../media/torrent-records-schema";
-import { downloadDirectory, registerLibraryDownload } from "../media/transfer-manager";
+import { ReconciledBlock, RejectedRelease } from "@podible/engine/acquisition";
+import { downloadDirectory, registerLibraryDownload, type BlockedRegistration } from "../media/transfer-manager";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
 import type { DownloadClaim } from "../media/transfer-controls";
 import { durableStep, type WorkerContext } from "./context";
@@ -13,8 +14,8 @@ type Attachment = Omit<Registration, "intent" | "records" | "blocked"> & {
   attempt: number;
   prefix: string;
 };
-type Receipt = TorrentRef | { ref: TorrentRef; location: DownloadLocation; shared?: boolean }
-  | { noSpace: string } | { promotionSkipped: true } | { blocked: true };
+type Receipt = TorrentRef | { ref: TorrentRef; location: DownloadLocation; shared?: boolean; reconciliation?: "bound" }
+  | { noSpace: string } | { promotionSkipped: true } | BlockedRegistration;
 
 // A daemon may accept an add even when its reply never reaches us. Pin the
 // exact metadata and destination before the call, not a renewable provider URL.
@@ -54,9 +55,16 @@ export async function attachDownload(ctx: Pick<WorkerContext, "execution"> & {
     if ("noSpace" in result) return result;
     const { ref, location, existingId } = result;
     const shared = existingId !== null && records.hasOtherUnfinishedDownload(existingId, acquisitionId);
-    return { ref, location, shared };
+    return { ref, location, shared, reconciliation: result.reconciliation };
   });
-  if ("blocked" in receipt || blocked()) return {blocked:true} as const;
+  if ("blocked" in receipt || blocked()) {
+    // A block can arrive during the add. Legacy receipts and pre-add refusals
+    // carry no proof that a pending registration was settled.
+    const proof = "reconciliation" in receipt && receipt.reconciliation;
+    if (input.pinned && (proof === "bound" || proof === "absent"))
+      return new ReconciledBlock(input.offerKey, metadata.infoHash, proof);
+    return new RejectedRelease("blocked", input.offerKey, metadata.infoHash);
+  }
   if ("noSpace" in receipt || "promotionSkipped" in receipt) return receipt;
   const ref = "ref" in receipt ? receipt.ref : receipt;
   const location = "ref" in receipt ? receipt.location : intent.location;
