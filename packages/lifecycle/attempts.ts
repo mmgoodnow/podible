@@ -107,12 +107,20 @@ export class AttemptStore {
   }
 
   decisions(id: string, itemId: string | null = null) {
-    return this.db.query<{event:string;reference:string},[string,string|null]>(`
-      SELECT e.event,e.reference FROM lifecycle_acquisition_items m
+    // A batch choice must be identical for every reserved item. When a
+    // caller supplies an item, it has an independent ranking and budget.
+    const rows = this.db.query<{event:string;reference:string;members:number;expected:number},[string,string|null]>(`
+      WITH members AS (
+        SELECT item_id FROM lifecycle_acquisition_items
+        WHERE acquisition_id=?1 AND reserved=1 AND (?2 IS NULL OR item_id=?2)
+      )
+      SELECT e.event,e.reference,count(DISTINCT m.item_id) AS members,(SELECT count(*) FROM members) AS expected
+      FROM members m
       JOIN lifecycle_events e ON e.item_id=m.item_id
-      WHERE m.acquisition_id=?1 AND m.reserved=1 AND (?2 IS NULL OR m.item_id=?2)
-        AND ${decisionEvents} AND (${decisionOwner})=?1
+      WHERE ${decisionEvents} AND (${decisionOwner})=?1
       GROUP BY e.event,e.reference ORDER BY max(e.sequence)`).all(id,itemId);
+    if (rows.some(row => row.members !== row.expected)) throw new Error("Mismatched selection checkpoint");
+    return rows.map(({event,reference}) => ({event,reference}));
   }
 
   /** Called in the withdrawal transaction. Unrelated suspended jobs must

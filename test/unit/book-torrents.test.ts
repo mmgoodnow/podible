@@ -163,6 +163,47 @@ test.each(["complete", "ordinary stall", "explicit stall", "manual stall"])("app
   } finally { await f.close(); }
 });
 
+test.each(["removed", "client", "root token", "root path", "unchanged", "legacy receipt"])(
+  "book inspection replay checks the original download binding: %s", async change => {
+    const f = await fixture(true);
+    const legacy = spyOn(RtorrentClient.prototype, "getImportSource").mockRejectedValue(new Error("Unexpected legacy lookup"));
+    try {
+      const { release, record } = await f.attach();
+      const job = f.repo.createJob({ type: "download", releaseId: release.id, bookId: f.book.id, payload: {}, maxAttempts: 3 });
+      const id = f.repo.getJobExecution(job.id)!.run_id;
+      const step = () => operationDispatcher({ repo: new BooksRepo(f.db), getSettings: () => f.settings,
+        bookTorrentClient: f.client, onLog() {} })();
+      expect(await step()).toBe(true);
+      await fs.writeFile(record.files[0]!.path, "0123456789");
+      Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: 10 });
+      spyOn(f.client, "files").mockRejectedValueOnce(new Error("Interrupted inspection"));
+      await expect(step()).rejects.toThrow("Interrupted inspection");
+      expect(f.repo.operations.get(id)).toMatchObject({ stage: "inspect", status: "ready" });
+      f.db.run("UPDATE operations SET due_ms=0 WHERE id=?", [id]);
+      if (change === "legacy receipt") {
+        f.db.run("UPDATE operations SET state_json=? WHERE id=?", [
+          JSON.stringify({ v: 1, release: release.id, hash: release.info_hash }), id,
+        ]);
+      }
+      if (change === "unchanged" || change === "legacy receipt") {
+        expect(await step()).toBe(true);
+        expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
+        return;
+      }
+      if (change === "removed") f.db.exec("DELETE FROM book_torrent_bindings");
+      if (change === "client") f.db.exec("UPDATE media_torrents SET client_id='transmission:replacement'");
+      if (change === "root token") f.db.run("UPDATE media_torrents SET root_token=?", [randomUUID()]);
+      if (change === "root path") f.db.exec("UPDATE media_torrents SET root_path=root_path || '/other'");
+      const inspect = spyOn(f.client, "inspect");
+      await expect(step()).rejects.toThrow("Book inspection binding changed");
+      expect(inspect).not.toHaveBeenCalled();
+      expect(legacy).not.toHaveBeenCalled();
+      expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
+      expect(f.repo.listJobsByType("acquire")).toEqual([]);
+      expect(f.repo.operations.get(id)).toMatchObject({ stage: "inspect", status: "ready" });
+    } finally { legacy.mockRestore(); await f.close(); }
+  });
+
 test("interrupted completion resumes the same verified import without polling the client again", async () => {
   const f = await fixture(true);
   try {
@@ -180,6 +221,8 @@ test("interrupted completion resumes the same verified import without polling th
     expect(f.repo.bookReleases.get(release.id)?.status).toBe("imported");
     const asset = f.repo.assets.listAssetsByBook(release.book_id)[0]!;
     inspect.mockClear();
+    f.db.exec("DELETE FROM book_torrent_bindings");
+    f.client.records.clear();
     f.db.exec("DROP TRIGGER interrupt");
     f.db.exec("UPDATE operations SET due_ms=0 WHERE kind='download'");
     await step();

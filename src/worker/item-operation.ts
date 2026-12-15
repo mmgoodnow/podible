@@ -1,4 +1,4 @@
-import { acquire, RejectedRelease } from "@podible/engine/acquisition";
+import { acquire, ReconciledBlock, RejectedRelease } from "@podible/engine/acquisition";
 import { exactCoverage } from "@podible/engine/activation";
 import { candidateRejection } from "@podible/engine/rules";
 import { ownedRegistration, retireRegistration, sameFiles } from "../media/transfer-controls";
@@ -130,20 +130,20 @@ export const itemAcquisition: AcquisitionAdapter = {
       items,assertActive,
       async attach(choice: Selection) {
         const {clientId,nativeId} = choice.transfer;
-        await withRegistrationLock({clientId,infoHash:nativeId},async () => {
+        return withRegistrationLock({clientId,infoHash:nativeId},async () => {
           assertActive();
           const prior = await services.observe(choice.transfer);
+          assertActive();
+          checkCurrent();
           if (prior) ownedRegistration(prior,choice.transfer,seedOnly);
-          else {
-            assertActive();
-            checkCurrent();
+          if (repo.releaseHealth.isOfferBlocked({key:choice.release.id,infoHash:nativeId}))
+            return new ReconciledBlock(choice.release.id,nativeId,prior ? "bound" : "absent");
+          if (!prior) {
             const key = plan.position === 0 ? acquisitionId : acquisitionId + ":" + plan.position;
-            repo.releaseHealth.assertEligible(choice.release.id,nativeId);
             await services.register(choice,seedOnly ? { key,mode:"seed-only",files } : { key,mode:"download" });
           }
+          return choice;
         });
-        assertActive();
-        return choice;
       },
       async download(choice: Selection) {
         waits.observeRegistration(choice.transfer,state);
@@ -188,11 +188,24 @@ export const itemAcquisition: AcquisitionAdapter = {
         return "done" as const;
       },
     };
+    if (!["discover","register",transferStage,"observe"].includes(claim.stage)) throw new Error("Unexpected item job stage");
+    const chosen = plan.attempts[plan.position];
+    const saved = chosen && {
+      key:chosen.release.id, infoHash:chosen.transfer.nativeId, position:plan.position,
+      read() {
+        if (claim.stage === transferStage) waits.resumeRegistration(chosen.transfer);
+        return chosen;
+      },
+    };
     await acquire({
       ...adapter,
       discovery:{
         first:plan.position, end:plan.attempts.length, attempt:position => plan.attempts[position]!,
-        pinned:claim.stage === "discover" ? undefined : plan.position,
+      },
+      checkpoints:{
+        isBlocked: source => repo.releaseHealth.isOfferBlocked(source),
+        registration:claim.stage === "register" ? saved : undefined,
+        transfer:claim.stage === transferStage || claim.stage === "observe" ? saved : undefined,
       },
       recovery: {
         transaction: decide => repo.transaction(decide),
@@ -204,13 +217,6 @@ export const itemAcquisition: AcquisitionAdapter = {
           decision(choice,rejection.reason,action);
           repo.operations.checkpoint(claim,state,"discover");
         },
-      },
-      async restore() {
-        if (claim.stage === "discover") return;
-        const choice = plan.attempts[plan.position]!;
-        if (claim.stage === "register") return { stage:"register",release:choice,resumeAfter:choice };
-        if (claim.stage === transferStage || claim.stage === "observe") return { stage:"observe",attachment:choice,resumeAfter:choice };
-        throw new Error("Unexpected item job stage");
       },
       async select(choice) {
         checkCurrent();

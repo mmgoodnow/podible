@@ -3,6 +3,7 @@ import { bookRecovery } from "./book-recovery";
 import { selectManualImportPaths } from "../library/agents";
 import { ImportSelectionError, importReleaseFromPath, inspectImportPath, type ImportInspectionFile } from "../library/importer";
 import { bookDownloadClient } from "../media/book-torrents";
+import { bookJobs } from "../media/formats";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { finalizeBookUpgrade, stageBookRepair } from "../library/quality-state";
 import { audioEditionPart, finalizeAudioEdition } from "../library/audio-editions";
@@ -56,7 +57,13 @@ async function inspectBookSource(ctx: WorkerContext, job: JobRow, payload: Impor
     return { release, payload, settings, basePath: null, importSource: null };
   // Reject known bad bytes before touching storage. Publication still
   // rechecks every contribution in case a report arrives during import.
-  if (!payload.userReportedIssue) ctx.repo.releaseHealth.assertEligible("",release.info_hash);
+  if (!payload.userReportedIssue) {
+    // Only the download owns its remaining alternatives. A standalone
+    // import of an explicit path cannot change the user's selection.
+    if (job.type !== bookJobs.download) ctx.repo.releaseHealth.assertEligible("",release.info_hash);
+    else if (ctx.repo.releaseHealth.isOfferBlocked({key:"",infoHash:release.info_hash}))
+      return new RejectedRelease("blocked",String(release.id),release.info_hash);
+  }
   const client = bookDownloadClient(ctx.repo, settings, ctx.bookTorrentClient, release.id);
   const importSource = await durableStep(ctx, "import:source", async () => {
     const managed = ctx.repo.bookTorrents.get(release.info_hash);

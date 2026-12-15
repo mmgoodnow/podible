@@ -13,13 +13,12 @@ export type Discovery<A> = {
   first?: number;
   end?: number;
   retained?: readonly A[];
-  // An in-flight registration may outlive a change in search policy.
-  pinned?: number;
   attempt(position:number): A;
 };
 
-export function searchWindow<A>(plan: Discovery<A>, substitution: RejectionPolicy["substitution"]) {
-  const {first = 0, end = searchPositions.length, pinned, retained = []} = plan;
+// An in-flight registration may outlive a change in search policy.
+export function searchWindow<A>(plan: Discovery<A>, substitution: RejectionPolicy["substitution"], pinned?: number) {
+  const {first = 0, end = searchPositions.length, retained = []} = plan;
   const remaining = remainingPositions(first);
   if (!Number.isSafeInteger(end) || end < 0 || (pinned !== undefined && (!Number.isSafeInteger(pinned) || pinned < 0)))
     throw new Error("Invalid discovery window");
@@ -159,6 +158,15 @@ export class CandidateHistory {
 
   find(key: string, hash?: string | null) {
     return this.keys.get(key) ?? (hash ? this.hashes.get(hash.toLowerCase()) : undefined);
+  }
+
+  // A checkpoint can outlive its rejection while the next search is
+  // running. It cannot name a different offer at the selected position.
+  assertSelection(position: number, key: string) {
+    const choice = this.latest;
+    if (!choice || choice.position < position) return;
+    if (choice.position === position ? choice.key !== key : !this.keys.has(key))
+      throw new Error("Mismatched selection checkpoint");
   }
 
   get entries() { return [...this.keys.values()]; }

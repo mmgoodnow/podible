@@ -748,6 +748,78 @@ for (const outcome of ["blocked", "changed-location", "manual-hold", "listing-re
   });
 }
 
+for (const stage of ["observe-transfer", "inspect"]) {
+  test.each(["automatic", "fixed", "manual hold before replacement"])("a book blocked after handoff at " + stage + " recovers once: %s", async mode => {
+    const f = await fixture("audio", true);
+    const search = spyOn(service, "runSearchBatch");
+    try {
+      convertApplication(f.db);
+      const admin = f.repo.identity.upsertUser({provider:"local",providerUserId:"admin",username:"admin",isAdmin:true});
+      f.repo.catalog.recordRequest(f.book.id, admin.id);
+      const offers = ["original", "backup"].map(guid => {
+        const torrentBytes = bencode.encode({info:{name:guid+".m4b",length:100,"piece length":16384,pieces:Buffer.alloc(20)}});
+        const infoHash = inspectMetainfo(torrentBytes).infoHash;
+        const source = {provider:"Fixture",providerGuid:guid,url:"https://fixture.invalid/"+guid,infoHash};
+        f.repo.registrationCache.put({...source,key:torrentCacheKeyFor(source),torrentBytes});
+        return {...source,title:"A complete book Author English Unabridged "+guid+" M4B",
+          guid,mediaType:"audio" as const,sizeBytes:100,seeders:5,leechers:0,raw:{}};
+      });
+      search.mockResolvedValue({results:offers,failures:[]});
+      const fixed = mode === "fixed";
+      const selections = fixed ? [{parts:[0],audioEdition:"narrated"}] : [{parts:[0]},{parts:[1]}];
+      const review = model([{primaryQuery:"A complete book Author",alternateQuery:null},
+        {selections,confidence:1,reason:"Complete readings"}]);
+      const client = new MockBookTorrentClient(path.join(f.root,".podible","downloads"), "transmission:"+randomUUID());
+      const step = () => operationDispatcher({repo:f.repo,getSettings:()=>f.settings,modelProvider:review.provider,
+        bookTorrentClient:client,downloadNetworkAvailable:async () => true,onLog() {}})();
+      const parent = fixed ? queueAudioEditionRequest(f.repo,f.book.id,"narrated").jobId!
+        : service.triggerAutoAcquire(f.repo,f.book.id,["audio"]);
+      expect(await step()).toBe(true);
+      expect(f.repo.getJobStatus(parent)).toBe("succeeded");
+      const child = f.repo.listJobsByType("download")[0]!;
+      const id = f.repo.getJobExecution(child.id)!.run_id;
+      const hash = client.adds[0]!;
+      expect(await step()).toBe(true);
+      if (stage === "inspect") {
+        Object.assign(client.records.get(hash)!.snapshot, {complete:true,state:"seeding",bytesDone:100});
+        spyOn(client, "files").mockRejectedValueOnce(new Error("Interrupted inspection"));
+        await expect(step()).rejects.toThrow("Interrupted inspection");
+        f.db.run("UPDATE operations SET due_ms=0 WHERE id=?", [id]);
+      }
+      expect(f.repo.operations.get(id)?.stage).toBe(stage);
+      const torrent = new TorrentRecordsRepo(f.db).get(client.id,hash)!;
+      f.repo.releaseHealth.recordConfirmedNuke({reportId:randomUUID(),sourceTorrentId:torrent.id,reason:"Defective"},admin.id);
+      f.reopen();
+      expect(await step()).toBe(true);
+      expect(f.repo.getJobStatus(child.id)).toBe("cancelled");
+      expect(f.repo.bookReleases.get(child.release_id!)?.status).toBe("failed");
+      expect(f.repo.activityReads.decisions([child.id]).get(child.id)?.filter(d => d.reason === "blocked").map(d => d.outcome))
+        .toEqual([fixed ? "stop" : "next"]);
+      expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
+      const replacements = () => f.repo.listJobsByType("acquire").filter(job => job.id !== parent);
+      expect(replacements()).toHaveLength(fixed ? 0 : 1);
+      if (mode === "manual hold before replacement") {
+        expect(replacements()[0]!.status).toBe("queued");
+        const key = bookManualSelectionKey(f.book.id, "audio");
+        const hold = { releaseTitle: "Manual selection", selectedAt: new Date().toISOString() };
+        f.repo.setJsonState(key, hold);
+        f.reopen();
+        expect(await step()).toBe(true);
+        expect(f.repo.getJsonState<typeof hold>(key)).toEqual(hold);
+        expect(f.repo.listJobsByType("download").map(job => job.id)).toEqual([child.id]);
+        expect(replacements()[0]!.status).toBe("cancelled");
+      } else if (!fixed) {
+        expect(await step()).toBe(true);
+        expect(replacements().map(job => job.status)).toEqual(["succeeded"]);
+      }
+      expect(client.adds).toEqual(mode === "automatic" ? [hash, offers.find(offer => offer.infoHash !== hash)!.infoHash] : [hash]);
+      expect(client.resumes).toEqual([]);
+      expect(search).toHaveBeenCalledTimes(1);
+      expect(review.calls).toHaveLength(2);
+    } finally { search.mockRestore(); await f.close(); }
+  });
+}
+
 test("a stale explicit performance cannot start another search after an interrupted add", async () => {
   const f = await fixture("audio", true);
   const search = spyOn(service, "runSearchBatch");

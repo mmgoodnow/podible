@@ -1,4 +1,5 @@
 import { operationFailure } from "../job-outcome";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { MediaType } from "../app-types";
 import { IndexerSearchError } from "../media/indexer-errors";
@@ -11,6 +12,7 @@ import { requestedForJob } from "./book-demand";
 import { registrationOnly, retainedRegistration } from "../library/book-releases";
 import type { AcquisitionAdapter } from "./acquisition-operation";
 import { processDownloadJob } from "./downloads";
+import type { BookTorrentBinding } from "../media/book-torrents";
 
 const offer = reviewedBooks.extend({
   ranking: z.strictObject({
@@ -114,6 +116,10 @@ export const bookAcquisition: AcquisitionAdapter = {
   },
 };
 
+const inspectionBinding = z.strictObject({
+  clientId: z.string(), rootId: z.string(), rootPath: z.string(), rootToken: z.string(), relativePath: z.string(),
+}).nullable();
+
 export const bookDownload: AcquisitionAdapter = {
   failure: (ctx,claim,error) => operationFailure(error,
     ctx.repo.operations.get(claim.id)?.stage === "inspect" ? "import-failed" : "book-transfer-failed"),
@@ -121,11 +127,29 @@ export const bookDownload: AcquisitionAdapter = {
     const {repo} = ctx;
     const release = job.release_id && repo.bookReleases.get(job.release_id);
     if (!release) throw new Error("Missing book transfer");
-    const receipt = { v: 1, release: release.id, hash: release.info_hash };
+    const receipt = { release: release.id, hash: release.info_hash };
     const inspecting = claim.stage === "inspect";
-    if (inspecting) z.object({
-      v: z.literal(1), release: z.literal(receipt.release), hash: z.literal(receipt.hash),
-    }).strict().parse(JSON.parse(claim.state_json ?? "null"));
+    const identityOf = (row: BookTorrentBinding | null) => {
+      if (!row) return null;
+      if (row.book_id !== release.book_id || !row.releaseIds.includes(release.id))
+        throw new Error("Book inspection binding changed");
+      return { clientId: row.client_id, rootId: row.root_id, rootPath: row.root_path,
+        rootToken: row.root_token, relativePath: row.relative_path };
+    };
+    const assertBinding = (expected: z.infer<typeof inspectionBinding>) => {
+      if (!isDeepStrictEqual(expected, identityOf(repo.bookTorrents.get(receipt.hash))))
+        throw new Error("Book inspection binding changed");
+    };
+    // A committed import is acknowledged from its owned files, not the downloader.
+    if (inspecting) {
+      const identity = { release: z.literal(receipt.release), hash: z.literal(receipt.hash) };
+      const saved = z.discriminatedUnion("v", [
+        z.strictObject({ v: z.literal(1), ...identity }),
+        z.strictObject({ v: z.literal(2), ...identity, binding: inspectionBinding }),
+      ]).parse(JSON.parse(claim.state_json ?? "null"));
+      // Old receipts did not say whether this was a managed or legacy transfer.
+      if (saved.v === 2 && !repo.assets.findAssetByImportKey(`import:${job.id}`)) assertBinding(saved.binding);
+    }
     const wanted = () => {
       const live = repo.getJob(job.id);
       if (!live || live.release_id !== release.id) throw new Error("Missing download authorization");
@@ -136,7 +160,12 @@ export const bookDownload: AcquisitionAdapter = {
     try {
       let cancelled = false;
       await processDownloadJob({...ctx,transferWait},job,{
-        inspecting, inspect: () => repo.operations.checkpoint(claim, receipt, "inspect"),
+        inspecting,
+        inspect(observed) {
+          const binding = identityOf(observed);
+          assertBinding(binding);
+          repo.operations.checkpoint(claim, { v: 2, ...receipt, binding }, "inspect");
+        },
         assertWanted() { if (!wanted()) throw withdrawn; },
         cancelled() { cancelled = true; },
       });

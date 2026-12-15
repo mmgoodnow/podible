@@ -58,6 +58,7 @@ export type Registration = {
 export type ItemServices = {
   families: readonly ItemFamily[];
   discover(scope: ItemScope): Promise<Selection[]>;
+  // Null means definitely absent. Throw if the client cannot confirm.
   observe(transfer: Transfer): Promise<Registration | null>;
   register(selection: Selection, intent: { key: string; mode: "download" } |
     { key: string; mode: "seed-only"; files: readonly FileRecord[] }): Promise<void>;

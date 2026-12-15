@@ -420,6 +420,77 @@ test.each(["fresh","converted"] as const)("a completion signal racing an album r
   expect(f.published.size).toBe(1);
 });
 
+function blockOriginal(repo: BooksRepo) {
+  repo.setJsonState("release-health:torrent:1", {
+    version:1,status:"confirmed-nuked",
+    source:{id:1,clientId:"fixture",nativeId:"original",offerKey:""},
+    reports:[{reportId:crypto.randomUUID(),reportedByUserId:1,reason:"Damaged",reportedAt:new Date().toISOString()}],
+  });
+}
+
+test.each(["waiting","absent","conflict"] as const)("a blocked album resumes only from its original checkpoint (%s)", async scenario => {
+  using f = fixture("fresh");
+  f.services.discover = async () => ["original","remaster"].map(offer);
+  f.services.families[0]!.rank = (_,offers) => offers;
+  const job = (await f.app.command("first")).jobId!;
+  if (scenario === "absent") {
+    f.state.interrupt = true;
+    await expect(f.app.step(job)).rejects.toThrow("Lost register response");
+    expect(f.app.operation(job).stage).toBe("register");
+    f.records.clear();
+  } else {
+    const observe = f.services.observe;
+    f.services.observe = async transfer => {
+      const row = await observe(transfer);
+      return row && { ...row,complete:false };
+    };
+    await f.app.step(job);
+    expect(f.app.operation(job)).toMatchObject({stage:"observe-transfer",status:"waiting"});
+    f.services.observe = observe;
+  }
+  blockOriginal(f.app.repo);
+  f.services.discover = async () => { throw new Error("Unexpected rediscovery"); };
+  f.observations.length = 0;
+  const app = f.restart();
+  if (scenario === "conflict") {
+    app.db.run("UPDATE operations SET state_json=json_set(state_json,'$.client','other') WHERE id=?",[app.operation(job).id]);
+    await expect(app.step(job)).rejects.toThrow("Transfer subscription changed identity");
+    expect(app.operation(job).stage).toBe("observe-transfer");
+    expect(app.db.query("SELECT 1 FROM lifecycle_events WHERE event='candidate-rejected'").all()).toEqual([]);
+    expect(f.observations).toEqual([]);
+    expect(f.registrations).toEqual(["original"]);
+    return;
+  }
+  await app.step(job);
+  expect(app.operation(job)).toMatchObject({stage:"verify",status:"ready",failures:0});
+  expect(f.observations).toEqual(scenario === "absent" ? ["original","remaster","remaster"] : ["remaster","remaster"]);
+  expect(app.db.query(`SELECT item_id,reference ->> '$.releaseId',reference ->> '$.reason'
+    FROM lifecycle_events WHERE event='candidate-rejected' ORDER BY item_id`).values())
+    .toEqual(itemIds.map(id => [id,"release:original","blocked"]));
+  await app.run(job);
+  expect(f.registrations).toEqual(["original","remaster"]);
+  expect([...f.published.values()]).toEqual([itemIds.map(itemId => ({itemId,files:[f.disc("remaster")]}))]);
+});
+
+test.each(["different","missing","unanimous-wrong"] as const)("a saved album ranking requires matching decisions on every track (%s)", async scenario => {
+  using f = fixture();
+  const job = (await f.app.command("first")).jobId!;
+  f.state.interrupt = true;
+  await expect(f.app.step(job)).rejects.toThrow("Lost register response");
+  const {db} = f.app;
+  if (scenario === "missing") {
+    db.run("DELETE FROM lifecycle_events WHERE event='candidate-selected' AND item_id=?",[itemIds[1]!]);
+  } else {
+    db.run(`UPDATE lifecycle_events SET reference=json_set(reference,'$.releaseId','release:remaster','$.transferId','transfer:remaster')
+      WHERE event='candidate-selected' AND (item_id=? OR ?)`,[itemIds[1]!,Number(scenario === "unanimous-wrong")]);
+  }
+  const app = f.restart();
+  await expect(app.step(job)).rejects.toThrow("Mismatched selection checkpoint");
+  expect(f.observations).toEqual(["original"]);
+  expect(f.registrations).toEqual(["original"]);
+  expect(app.db.query("SELECT id FROM lifecycle_versions").all()).toEqual([]);
+});
+
 test("an external withdrawal during observation fences the stale worker instead of parking it", async () => {
   using f = fixture();
   const {jobId,requestId} = await f.app.command("first");
@@ -779,13 +850,7 @@ test("a confirmed defect during verification prevents activation but does not bl
   const verify = f.services.verify;
   f.services.verify = async (version,coverage) => {
     const visible = await verify(version,coverage);
-    f.app.db.run("INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)",[
-      "release-health:torrent:1",JSON.stringify({
-        version:1,status:"confirmed-nuked",
-        source:{id:1,clientId:"fixture",nativeId:"original",offerKey:""},
-        reports:[{reportId:crypto.randomUUID(),reportedByUserId:1,reason:"Damaged",reportedAt:new Date().toISOString()}],
-      }),new Date().toISOString(),
-    ]);
+    blockOriginal(f.app.repo);
     return visible;
   };
   await expect(f.app.run(first.jobId!)).rejects.toThrow("confirmed defective release");

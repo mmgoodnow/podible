@@ -17,6 +17,7 @@ import { crossSeedOffer, queueSelectedCrossSeeds } from "../../src/media/cross-s
 import { rememberSelectedCopies, selectedCopies } from "../../src/media/selected-copies";
 import { MetainfoHttpError } from "../../src/media/metainfo-client";
 import { readCanonicalDownload } from "../../src/media/canonical-download";
+import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import {
   createFixtureMovieServices,
   fixtureMovie,
@@ -297,6 +298,46 @@ for (const change of ["review", "limit"] as const) {
     } finally { await s.close(); }
   });
 }
+test("a movie restart rejects conflicting transfer keys before recording a rejection or substituting", async () => {
+  const s = await setup();
+  try {
+    convertApplication(s.db);
+    const healthy = s.fixture.addOffer("reviewed", 1920);
+    const acquisition = s.enqueue();
+    const job = acquisition.job_id!;
+    expect(await operationDispatcher(s.context)()).toBe(true);
+    const decision = JSON.parse(s.repo.movies.acquisition(acquisition.id)!.decision_json!);
+    expect(decision.transfer.offer.key).toBe(healthy.key);
+    expect(decision.transfer.selection.offerKey).toBe(healthy.key);
+    const [bound] = s.repo.movies.downloads(s.request.targetId, acquisition.id);
+    expect(healthy.infoHash).toBe(bound!.native_id);
+    expect(decision.transfer.downloadId).toBe(bound!.id);
+    expect(s.db.query("SELECT count(*) FROM lifecycle_events WHERE event='candidate-selected'").values()).toEqual([[1]]);
+
+    const unrelated = s.fixture.addOffer("unrelated", 1280);
+    const other = new TorrentRecordsRepo(s.db).reserve(
+      { clientId: s.fixture.services.client.id, nativeId: unrelated.infoHash! },
+      { rootId: "movies", relativePath: "unrelated" }, unrelated.key,
+    );
+    const admin = s.repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
+    s.repo.releaseHealth.recordConfirmedNuke({ reportId: crypto.randomUUID(), sourceTorrentId: other.id, reason: "Bad release" }, admin.id);
+    expect(s.repo.releaseHealth.isOfferBlocked(healthy)).toBe(false);
+    expect(s.repo.releaseHealth.isOfferBlocked({key:unrelated.key,infoHash:healthy.infoHash})).toBe(true);
+    decision.transfer.offer.key = decision.transfer.selection.offerKey = unrelated.key;
+    s.repo.movies.decision(acquisition.id, decision);
+    s.fixture.addOffer("replacement", 1280);
+
+    using db = new Database(path.join(s.root, "app.sqlite"));
+    const repo = new BooksRepo(db);
+    const resume = operationDispatcher({ ...s.context, repo, getSettings: () => repo.getSettings() });
+    await expect(resume()).rejects.toThrow("Mismatched selection checkpoint");
+    expect(repo.candidateHistory(job, "movie:" + acquisition.id).entries).toEqual([]);
+    expect(s.fixture.stats.searches).toBe(1);
+    expect(s.fixture.stats.snatches).toBe(1);
+    expect(repo.movies.downloads(s.request.targetId, acquisition.id).map(row => row.id)).toEqual([bound!.id]);
+  } finally { await s.close(); }
+});
+
 test("a capacity rejection before restart leaves the movie blocked, not waiting for a new release", async () => {
   const s = await setup();
   try {

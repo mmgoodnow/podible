@@ -15,6 +15,10 @@ const cursor = z.strictObject({
 export type Cursor = z.infer<typeof cursor>;
 const legacy = z.strictObject({ v:z.literal(1), choice:selection });
 const reference = z.strictObject({v:z.literal(3),rankingId});
+const decision = z.object({
+  releaseId:z.string(), transferId:z.string(), cursor:z.string(),
+  rankingId:rankingId.optional(), position:z.number().int().nonnegative().optional(),
+});
 const plans = rankings(selection,baseline);
 
 export function saveItemPlan(repo:BooksRepo, acquisitionId:string, plan:Cursor) {
@@ -48,36 +52,37 @@ export async function selectionPlan(repo: BooksRepo, jobs: ItemJobs, command: It
 }
 
 export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemCommand, scope: ItemScope, claim: Checkpoint): Plan {
-  const last = jobs.store.lastDecision(command.id);
+  const row = jobs.store.lastDecision(command.id);
   const discovering = claim.stage === "discover";
   const raw = JSON.parse(claim.state_json ?? "null");
   // A pre-cutover job knows exactly one selection. Never invent alternatives
   // after an external registration may already have been submitted.
-  if (!last && !discovering && raw?.v === 1) {
+  if (!row && !discovering && raw?.v === 1) {
     const { choice } = legacy.parse(raw);
     jobs.assertSelection(command.id,choice,true);
     return { v:2, baseline:incumbents(scope), attempts:[choice], position:0 };
   }
+  const last = row && decision.safeParse(JSON.parse(row.reference)).data;
+  if (!last || row.event !== (discovering ? "candidate-rejected" : "candidate-selected"))
+    throw new Error("Mismatched selection checkpoint");
+  let plan: Plan;
   if (raw?.v === 3) {
     const {rankingId:id} = reference.parse(raw);
     const saved = plans.read(repo,id,command.id);
-    if (last?.cursor !== id || saved.first !== 0 || saved.baseline !== fingerprint(saved.context) ||
-        last.event !== (discovering ? "candidate-rejected" : "candidate-selected"))
+    if (last.cursor !== id || last.rankingId !== id || saved.first !== 0 || saved.baseline !== fingerprint(saved.context))
       throw new Error("Mismatched selection checkpoint");
-    if (!discovering) {
-      if (!saved.current) throw new Error("Missing selected release");
-      jobs.assertSelection(command.id,saved.current);
-    }
-    return {v:2,baseline:saved.context,position:saved.position,attempts:saved.attempts,rankingId:id};
+    plan = {v:2,baseline:saved.context,position:saved.position,attempts:saved.attempts,rankingId:id};
+  } else {
+    const parsed = cursor.safeParse(raw);
+    if (!parsed.success || last.cursor !== fingerprint(parsed.data)) throw new Error("Mismatched selection checkpoint");
+    plan = parsed.data;
   }
-  const parsed = cursor.safeParse(raw);
-  if (!parsed.success || !last || last.event !== (discovering ? "candidate-rejected" : "candidate-selected") ||
-      last.cursor !== fingerprint(parsed.data)) throw new Error("Mismatched selection checkpoint");
-  const plan = parsed.data;
-  if (!discovering) {
-    const choice = plan.attempts[plan.position];
-    if (!choice) throw new Error("Missing selected release");
-    jobs.assertSelection(command.id,choice);
-  }
+  // Rejection saves the next cursor but records the pair just rejected.
+  const position = discovering ? plan.position - 1 : plan.position;
+  const choice = plan.attempts[position];
+  if (!choice || last.releaseId !== choice.release.id || last.transferId !== choice.transfer.id ||
+      ((plan.rankingId !== undefined || last.position !== undefined) && last.position !== position))
+    throw new Error("Mismatched selection checkpoint");
+  if (!discovering) jobs.assertSelection(command.id,choice);
   return plan;
 }

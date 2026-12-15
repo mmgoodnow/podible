@@ -81,8 +81,6 @@ export function search(run: TvRun) {
       ({source,skipFileIndexes,attempt,prefix:`tv:reuse:${attempt}`})),
     attempt: attempt => ({source:null,skipFileIndexes:[],attempt,prefix:`tv:attempt:${attempt}`}),
     end: packProbes.length || undefined,
-    pinned:run.resumeInspection?.reusable ? undefined :
-      run.resumeInspection?.attempt ?? run.adding?.attempt ?? run.pending?.attempt,
   };
   const triedSources=new Set(snapshot.reuseSources.map(item=>`${item.source.ref.clientId}:${item.source.ref.nativeId}`));
   let reuseSequence=snapshot.reuseSources.length;

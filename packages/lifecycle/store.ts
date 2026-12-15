@@ -1,5 +1,4 @@
 import type { Database } from "bun:sqlite";
-import { decisionEvents, decisionOwner } from "./schema";
 import { DemandStore } from "./demand";
 import { AttemptStore } from "./attempts";
 import { InventoryStore } from "./inventory";
@@ -163,12 +162,7 @@ export class LifecycleStore {
   // Releases and transfers are independently many-to-many. Their separate
   // presence in an attempt cannot prove which two were selected together.
   lastDecision(acquisitionId: string) {
-    return this.db.query<{ event: string; cursor: string },[string]>(`
-      SELECT event,reference ->> '$.cursor' AS cursor FROM lifecycle_events
-      WHERE item_id=(SELECT item_id FROM lifecycle_acquisition_items
-        WHERE acquisition_id=?1 AND reserved=1 LIMIT 1)
-        AND ${decisionEvents} AND (${decisionOwner})=?1
-      ORDER BY sequence DESC LIMIT 1`).get(acquisitionId);
+    return new AttemptStore(this.db).decisions(acquisitionId).at(-1);
   }
 
   exhausted(acquisitionId: string) {

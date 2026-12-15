@@ -2264,6 +2264,146 @@ test("a second acquisition joining a stalled pack after registration prevents th
   } finally { await s.close(); }
 });
 
+async function finishTvJob(s: Awaited<ReturnType<typeof setup>>, job: number) {
+  const tick = operationDispatcher(s.context);
+  for (let i = 0; i < 10 && s.repo.getJobStatus(job) === "queued"; i++) {
+    s.repo.operations.signalTransfers();
+    expect(await tick()).toBe(true);
+  }
+  expect(s.repo.getJobStatus(job)).toBe("succeeded");
+}
+
+test("a second retained TV pack gets its own probes when a blocked pack leaves the same reuse slot", async () => {
+  const s = await setup(["tvdb:201"]);
+  try {
+    convertApplication(s.db);
+    // Both packs leave episode 203 at file index 1, so a stale probe looks usable.
+    const first = s.fixture.addPack("first-pack", ["tvdb:201", "tvdb:203"]);
+    await finishTvJob(s, s.enqueue().job_id!);
+    extendRequest(s, ["tvdb:201", "tvdb:202"]);
+    s.fixture.clearOffers();
+    const second = s.fixture.addPack("second-pack", ["tvdb:202", "tvdb:203"]);
+    await finishTvJob(s, s.enqueue("recovery").job_id!);
+    s.fixture.clearOffers();
+    extendRequest(s, ["tvdb:201", "tvdb:202", "tvdb:203"]);
+    const recovery = s.enqueue("recovery");
+    const job = recovery.job_id!;
+    const run = s.repo.getJobExecution(job)!.run_id;
+    const { searches, probes } = s.fixture.stats;
+    const interrupt = async () => {
+      await expect(operationDispatcher(s.context, {
+        afterBatch: async phase => {
+          if (phase === "probes") throw new Error("Interrupted retained inspection");
+        },
+      })()).rejects.toThrow("Interrupted retained inspection");
+      const saved = s.repo.operations.get(run)!;
+      expect(saved.stage).toBe("inspect");
+      const state = JSON.parse(saved.state_json!);
+      expect(state.reusable).toBe(true);
+      expect(Object.keys(state.probes)).toEqual(["1"]);
+      return tvSourceSchema.parse(state.source);
+    };
+    const blocked = await interrupt();
+    expect([first.infoHash, second.infoHash]).toContain(blocked.ref.nativeId);
+    const other = [first, second].find(pack => pack.infoHash !== blocked.ref.nativeId)!;
+    expect(s.fixture.stats.probes).toBe(probes + 1);
+    s.reopen();
+    const admin = s.repo.identity.upsertUser({provider:"local",providerUserId:"admin",username:"admin",isAdmin:true});
+    const sourceTorrentId = s.repo.tv.torrent(blocked.ref.clientId, blocked.ref.nativeId)!.id;
+    s.repo.releaseHealth.recordConfirmedNuke({reportId:randomUUID(),sourceTorrentId,reason:"Bad pack"},admin.id);
+    s.repo.retryJob(job);
+    const replacement = await interrupt();
+    expect(replacement.ref.nativeId).toBe(other.infoHash);
+    expect(s.fixture.stats.probes).toBe(probes + 2);
+
+    s.reopen();
+    s.repo.retryJob(job);
+    await finishTvJob(s, job);
+    expect(s.fixture.stats.probes).toBe(probes + 2);
+    expect(s.fixture.inspections.at(-1)?.key).toBe(other.key);
+    expect(s.fixture.stats.searches).toBe(searches);
+    expect(s.fixture.sourceAdds).toBe(2);
+    expect(s.repo.tv.missingEpisodes(s.request.requestId)).toEqual([]);
+  } finally { await s.close(); }
+}, publicationTestTimeoutMs);
+
+test("a blocked retained TV pack missing from rediscovery resumes at search position zero", async () => {
+  const s = await setup(["tvdb:201"]);
+  try {
+    convertApplication(s.db);
+    const pack = s.fixture.addPack("retained", ["tvdb:201", "tvdb:202"]);
+    const initial = s.enqueue();
+    await finishTvJob(s, initial.job_id!);
+    const sourceTorrentId = s.repo.tv.acquisitionDownloads(initial.id)[0]!.id;
+    extendRequest(s, ["tvdb:201", "tvdb:202"]);
+    s.fixture.clearOffers();
+    const replacement = s.fixture.addRelease("replacement", ["tvdb:202"]);
+    const recovery = s.enqueue("recovery");
+    const job = recovery.job_id!;
+    const run = s.repo.getJobExecution(job)!.run_id;
+    const searches = s.fixture.stats.searches;
+    await expect(operationDispatcher(s.context, {
+      afterBatch: async phase => {
+        if (phase === "probes") throw new Error("Interrupted retained inspection");
+      },
+    })()).rejects.toThrow("Interrupted retained inspection");
+    const saved = s.repo.operations.get(run)!;
+    expect(saved.stage).toBe("inspect");
+    expect(JSON.parse(saved.state_json!).reusable).toBe(true);
+    expect(JSON.parse(saved.state_json!).source.offerKey).toBe(pack.key);
+    expect(s.fixture.stats.searches).toBe(searches);
+
+    s.reopen();
+    const admin = s.repo.identity.upsertUser({provider:"local",providerUserId:"admin",username:"admin",isAdmin:true});
+    s.repo.releaseHealth.recordConfirmedNuke({reportId:randomUUID(),sourceTorrentId,reason:"Bad pack"},admin.id);
+    s.repo.retryJob(job);
+    await finishTvJob(s, job);
+    expect(s.fixture.stats.searches).toBe(searches + 1);
+    expect(s.fixture.inspections.map(row => row.key)).toEqual([pack.key, replacement.key]);
+    expect(s.db.query(`SELECT reference ->> '$.position' FROM lifecycle_events
+      WHERE event='candidate-selected' AND reference ->> '$.acquisitionId'=?`).values("tv:" + recovery.id)).toEqual([[0]]);
+    expect(s.repo.tv.missingEpisodes(s.request.requestId)).toEqual([]);
+  } finally { await s.close(); }
+}, publicationTestTimeoutMs);
+
+test("a TV download blocked after binding skips further observations and waits on restart", async () => {
+  const s = await setup(["tvdb:201"]);
+  try {
+    convertApplication(s.db);
+    const first = s.fixture.addRelease("first", ["tvdb:201"], { stalled:true });
+    const replacement = s.fixture.addRelease("replacement", ["tvdb:201"]);
+    const acquisition = s.enqueue();
+    const job = acquisition.job_id!;
+    const run = s.repo.getJobExecution(job)!.run_id;
+    const tick = operationDispatcher(s.context);
+    expect(await tick()).toBe(true);
+    expect(await tick()).toBe(true);
+    const waiting = s.repo.operations.get(run)!;
+    expect(waiting.status).toBe("waiting");
+    expect(waiting.stage).toBe("observe-transfer");
+    expect(JSON.parse(waiting.state_json!).source).toBe("torrent:" + first.infoHash);
+    const sourceTorrentId = s.repo.tv.acquisitionDownloads(acquisition.id)[0]!.id;
+    const before = s.fixture.inspectedHashes.length;
+
+    s.reopen();
+    const admin = s.repo.identity.upsertUser({provider:"local",providerUserId:"admin",username:"admin",isAdmin:true});
+    s.repo.releaseHealth.recordConfirmedNuke({reportId:randomUUID(),sourceTorrentId,reason:"Bad download"},admin.id);
+    s.repo.operations.wake(run);
+    const resume = operationDispatcher(s.context);
+    expect(await resume()).toBe(true);
+    expect(s.fixture.inspectedHashes.slice(before)).not.toContain(first.infoHash);
+    expect(s.fixture.sourceAdds).toBe(2);
+    expect(JSON.parse(s.repo.operations.get(run)!.state_json!).source).toBe("torrent:" + replacement.infoHash);
+    for (let i = 0; i < 10 && s.repo.getJobStatus(job) === "queued"; i++) {
+      s.repo.operations.signalTransfers();
+      expect(await resume()).toBe(true);
+    }
+    expect(s.repo.getJobStatus(job)).toBe("succeeded");
+    expect(s.fixture.inspectedHashes.slice(before)).not.toContain(first.infoHash);
+    expect(s.fixture.inspections.map(row => row.key)).toEqual([replacement.key]);
+  } finally { await s.close(); }
+}, publicationTestTimeoutMs);
+
 test("a rejected TV inspection after restart advances exactly once and never lends its probes to the replacement", async () => {
   const s = await setup(["tvdb:201","tvdb:202"]);
   try {

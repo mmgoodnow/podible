@@ -20,6 +20,7 @@ export const transferStage = "observe-transfer";
 const stage = transferStage;
 type Json = z.infer<ReturnType<typeof z.json>>;
 type Wait = Extract<Transition,{to:"waiting"|"ready"}>;
+type Registration = {id:string;clientId:string;nativeId:string};
 
 export function transferAttachment(claim: Claim) {
   if (claim.stage !== stage) return;
@@ -31,7 +32,8 @@ export type AcquisitionWaits = {
   deferProvider(delay: number, state?: Json): never;
   carry(attachment: Json): void;
   // Registrations without a filesystem location carry an exact transfer ID.
-  observeRegistration(transfer: {id:string;clientId:string;nativeId:string}, attachment: Json): void;
+  resumeRegistration(transfer: Registration): void;
+  observeRegistration(transfer: Registration, attachment: Json): void;
   waitForSignal(delay: number): never;
 };
 
@@ -103,14 +105,19 @@ export async function acquisitionTurn<T>(ops: Pick<OperationStore,"checkpoint">,
       deferProvider(delay,state) {
         return suspend({to:"waiting",stage:"wait-provider",deadline:deadline(delay),state});
       },
+      resumeRegistration({id,clientId,nativeId}) {
+        // Validate the interrupted transfer before recovery can reject it.
+        // The next observation in this turn may already be its replacement.
+        const prior = registered.parse(JSON.parse(claim.state_json ?? "null"));
+        if (prior.name !== id || prior.client !== clientId || prior.native !== nativeId ||
+            prior.source !== "torrent:"+nativeId.toLowerCase())
+          throw new Error("Transfer subscription changed identity");
+        registration = prior;
+      },
       observeRegistration({id,clientId,nativeId},receipt) {
+        if (claim.stage === stage && !registration) throw new Error("Unvalidated transfer subscription");
         const value = registered.parse({v:2,name:id,client:clientId,native:nativeId,
           source:"torrent:"+nativeId.toLowerCase(),attachment:receipt});
-        if (claim.stage === stage && !registration) {
-          const prior = registered.parse(JSON.parse(claim.state_json ?? "null"));
-          if (prior.name !== id || prior.client !== clientId || prior.native !== nativeId || prior.source !== value.source)
-            throw new Error("Transfer subscription changed identity");
-        }
         // Checkpoint under the running lease before the first read. A signal
         // racing that read increments wake_seq and defeats a stale wait.
         ops.checkpoint(claim,value,stage);

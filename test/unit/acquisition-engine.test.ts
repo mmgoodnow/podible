@@ -137,15 +137,19 @@ test("reviewed backups can hand off only the unspent budget, never repeat the se
   expect(() => positions(2,2,"allowed")).toThrow("ranking length");
 });
 
-test("an in-flight registration requires the exact saved choice before any effects",async () => {
+const offer = {key:"offer",infoHash:"hash"};
+const eligible = {isBlocked:() => false};
+const receipt = (position:number) => ({ ...offer,position,read:(id:number) => ({id}) });
+
+test("a missing identity or conflicting receipts fail before any effects",async () => {
   const events:string[] = [];
   const adapter = example("movie",events);
-  const discovery = {...adapter.discovery,pinned:1};
-  await expect(acquire({...adapter,discovery})).rejects.toThrow("Missing recovery");
-  for (const resumeAfter of [null,1,3]) {
-    await expect(acquire({...adapter,discovery,
-      async restore() { return {stage:"register",release:{id:2},resumeAfter}; },
-    })).rejects.toThrow("Missing recovery");
+  const saved = receipt(1);
+  for (const checkpoints of [
+    {registration:saved,transfer:saved}, {registration:{...saved,infoHash:""}},
+    {transfer:{...saved,key:""}}, {registration:{...saved,position:-1}},
+  ]) {
+    await expect(acquire({...adapter,checkpoints:{...eligible,...checkpoints}})).rejects.toThrow();
   }
   expect(events).toEqual([]);
 });
@@ -153,11 +157,8 @@ test("an in-flight registration requires the exact saved choice before any effec
 test("a saved out-of-budget registration can settle, never grant an additional search",async () => {
   const events:string[] = [];
   const adapter = example("tv",events);
-  const discovery = {...adapter.discovery,pinned:3};
-  await expect(acquire({...adapter,discovery})).rejects.toThrow("Missing recovery");
-  expect(events).toEqual([]);
-  await acquire({...adapter,discovery,
-    async restore() { return {stage:"register",release:{id:4},resumeAfter:4}; },
+  await acquire({...adapter,
+    checkpoints:{...eligible,registration:receipt(3)},
     async download(input) {
       events.push("download"+input.id);
       return new RejectedRelease("stalled","old");
@@ -205,7 +206,7 @@ test("only a fresh registration may skip an unattached release", async () => {
   const events: string[] = [];
   const adapter = { ...example("movie", events), async attach() { return new RejectedRelease("blocked", "offer"); } };
   expect(await registerRelease(adapter, { id: 1 }, "new")).toBe("retry");
-  await expect(registerRelease(adapter, { id: 1 }, "reconcile")).rejects.toThrow("Cannot reconcile pending registration");
+  await expect(registerRelease(adapter, { id: 1 }, offer)).rejects.toThrow("Cannot reconcile pending registration");
   expect(events).toEqual([]);
 });
 
@@ -214,7 +215,7 @@ test("restart checks publication before restoring a transfer or discovering alte
   const adapter = {
     ...example("movie",events),
     async select(): Promise<never> { throw new Error("rediscovered releases"); },
-    async restore() { events.push("restore"); return {stage:"observe" as const,attachment:{id:1},resumeAfter:null}; },
+    checkpoints:{...eligible,transfer:{...receipt(0),read(id:number) {events.push("restore");return {id};}}},
   };
   await acquire({ ...adapter, async resumePublication() { events.push("resume"); return "done" as const; } });
   expect(events).toEqual(["resume"]);
@@ -226,15 +227,16 @@ test("only a confirmed rejection can advance past the recovered attempt", async 
   const events: string[] = [];
   const adapter = {
     ...example("movie",events),
-    async restore() {
-      return {stage:"register" as const,release:{id:2},resumeAfter:2};
-    },
+    checkpoints:{...eligible,registration:receipt(1)},
     recovery: { transaction, substitution:"allowed" as const, record() { events.push("rejected"); } },
   };
   for (const reason of ["blocked", "capacity", "reuse"] as const) {
     await expect(acquire({ ...adapter, async attach() { return new RejectedRelease(reason, "offer", "hash"); } }))
       .rejects.toThrow("Cannot reconcile pending registration");
   }
+  for (const [key,hash] of [["different","hash"],["offer","different"]] as const)
+    await expect(acquire({...adapter,async attach():Promise<RejectedRelease> { return new ReconciledBlock(key,hash,"absent"); }}))
+      .rejects.toThrow("Cannot reconcile pending registration");
   await expect(acquire({ ...adapter, async attach() { throw new Error("Interrupted"); } }))
     .rejects.toThrow("Interrupted");
   expect(events).toEqual([]);
@@ -252,8 +254,7 @@ test("a settled blocked registration follows policy before trying any later atte
       const adapter = example("tv", events);
       await acquire({
         ...adapter,
-        discovery:{...adapter.discovery,pinned:1},
-        async restore() { return { stage: "register", release: { id: 2 }, resumeAfter: 2 }; },
+        checkpoints:{isBlocked:() => true,registration:receipt(1)},
         async attach(input) {
           return input.id === 2 ? new ReconciledBlock("offer", "hash", proof) : adapter.attach(input);
         },
@@ -267,20 +268,46 @@ test("a settled blocked registration follows policy before trying any later atte
   }
 });
 
-test("an ambiguous or missing cursor fails before effects and a retained source cannot fall back", async () => {
+test("an ambiguous or missing cursor fails before effects", async () => {
   const events: string[] = [];
   const adapter = example("tv",events);
-  for (const attempts of [[1,3],[1,2,2]]) {
-    await expect(acquire({ ...adapter,discovery:{end:attempts.length,attempt:i => attempts[i]!},async restore() {
-      return {stage:"observe",attachment:{id:2},resumeAfter:2};
-    } })).rejects.toThrow("ambiguous recovery attempt");
+  for (const attempts of [[1],[1,2,2]]) {
+    await expect(acquire({ ...adapter,discovery:{attempt:i => attempts[i]!},
+      checkpoints:{...eligible,transfer:receipt(1)},
+    })).rejects.toThrow("ambiguous recovery attempt");
   }
+  await expect(acquire({ ...adapter,discovery:{...adapter.discovery,retained:[-2,-1]},
+    checkpoints:{...eligible,inspection:{...offer,position:{retained:() => true},read:() => ({id:2})}},
+  })).rejects.toThrow("Ambiguous retained source");
   expect(events).toEqual([]);
-  await expect(acquire({ ...adapter,
-    async restore() { return {stage:"inspect",source:{id:2},resumeAfter:null}; },
-    async inspect(input) { events.push("inspect" + input.id); return new RejectedRelease("invalid-files", "offer"); },
-  })).rejects.toThrow("Retained acquisition requires another source");
-  expect(events).toEqual(["inspect2"]);
+});
+
+test("an interrupted retained inspection cannot widen; a rejected local source spends no search position", async () => {
+  const events: string[] = [];
+  const adapter = example("tv",events);
+  const checkpoints = {...eligible,inspection:{...offer,position:{retained:() => false},read:() => ({id:-1})}};
+  await expect(acquire({...adapter,checkpoints,async inspect() { throw new Error("Interrupted"); }}))
+    .rejects.toThrow("Interrupted");
+  expect(events).toEqual([]);
+  await acquire({ ...adapter,checkpoints,
+    async inspect(input) {
+      return input.id < 0 ? new RejectedRelease("invalid-files","offer") : adapter.inspect(input);
+    },
+  });
+  expect(events).toEqual(["select1","attach1","download1","inspect1","claim1","publish1"]);
+});
+
+for (const media of libraryFormats) test(media + ": a blocked attachment and inspection follow the same replacement rules",async () => {
+  for (const substitution of ["fixed","allowed"] as const) {
+    for (const saved of [{transfer:receipt(1)},{inspection:{...offer,position:1,read:() => ({id:2})}}]) {
+      const events:string[] = [];
+      await acquire({...example(media,events),checkpoints:{...saved,isBlocked:() => true},
+        recovery:{transaction,substitution,record:(r,action) => events.push(action+":"+r.reason)},
+      });
+      expect(events).toEqual(substitution === "fixed" ? ["stop:blocked"] :
+        ["next:blocked","select3","attach3","download3","inspect3","claim3","publish3"]);
+    }
+  }
 });
 
 test("publication failure propagates without selecting another release", async () => {

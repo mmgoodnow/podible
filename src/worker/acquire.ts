@@ -103,6 +103,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
   }
   const mediaList: MediaType[] = payload.media?.length ? [...new Set(payload.media)] : [...bookFormats];
   const skipped = new Set<MediaType>();
+  const held = new Set<MediaType>();
   const authority = ctx.repo.jobAuthority(job);
   const requiresDemand = authority === null
     ? payload.oneShot !== true && !audioEdition && payload.repairReviewJobId === undefined
@@ -150,8 +151,14 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
         const id = current && current !== "queued" && current.approved?.remainingChoices;
         return !!id && ctx.repo.hasJobKey(recoveryKey(id));
       };
-      const allowed = () => !delegated() && wanted(media) && feedEligible &&
-        (!!repair || !baseline || bookAutomaticUpgradeAllowed(ctx.repo, book.id, media));
+      // An automatic retry can replace a user's choice even before the first import.
+      const replacement = !repair && !audioEdition && !!(baseline || payload.priorFailure || payload.remainingChoices);
+      const allowed = () => {
+        if (delegated() || !wanted(media) || !feedEligible) return false;
+        if (!replacement || bookAutomaticUpgradeAllowed(ctx.repo, book.id, media)) return true;
+        held.add(media);
+        return false;
+      };
       const reconcile = () => progress && reconcileBookRegistration(ctx, progress, book.id, media,
         registration.baseline, allowed, repair ? "recovery" : baseline ? "upgrade" : "initial");
       const stopped = await reconcile();
@@ -235,7 +242,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
           ctx, { query, media, jobId: job.id, bookId: book.id },
           (results, stepName, completeFreshBatch) => durableStep(ctx, stepName, () => select(results, first, completeFreshBatch)),
         );
-        if (!wanted(media)) return result;
+        if (!allowed()) return result;
         if (progress && (!ranking || !saved) && decision.selections.length) {
           const review = { decision, partIds: feedSelection?.partIds ?? null };
           progress.save(media, { ...review, ranking: { rules, backup, digest:rankingDigest(review,rules,backup),...(first && {first}) } });
@@ -345,7 +352,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
             return { selectionIndex, selection, parts, bookUpgrade };
           };
           const enqueueDownloads = async (release: Evidence<typeof selectGroup>) => {
-            if (!wanted(media)) return "done" as const;
+            if (!allowed()) return "done" as const;
             const { selectionIndex, selection, parts, bookUpgrade } = release;
             const group = await runSnatchGroup(
               ctx.repo,
@@ -374,7 +381,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
                 automatic: true,
                 requiresDemand,
                 assertWanted() {
-                  if (delegated() || !wanted(media)) throw new DemandEnded();
+                  if (!allowed()) throw new DemandEnded();
                 },
                 registration: progress && bookRegistration(ctx,job.id,progress,media,registration.baseline),
                 bookUpgrade,
@@ -459,8 +466,9 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
     throw new Error(`${prefix} for book ${book.id}; ${snatchErrors.join(" | ")}`);
   }
 
-  if (skipped.size) {
-    progress?.withdrawn([...skipped], !snatchSucceeded && skipped.size === mediaList.length);
+  if (skipped.size || held.size) {
+    // Only withdrawn requests can rejoin. A manual choice supersedes this operation.
+    progress?.withdrawn([...skipped], !snatchSucceeded && mediaList.every(m => skipped.has(m) || held.has(m)));
     return "done";
   }
   if (!snatchSucceeded && payload.requireResult === true) {

@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { acquire, importVersion, receiveDownload, registerRelease } from "@podible/engine/acquisition";
+import { acquire } from "@podible/engine/acquisition";
 import { activateVerified } from "@podible/engine/activation";
 import { admitItem, fileClaims } from "@podible/engine/rules";
 import { requesterCount, type Claim } from "@podible/engine/demand";
@@ -139,14 +139,12 @@ test("a test-only format shares transfer wakeups, crash recovery and verified ac
           });
         },
       };
-      const finish = async (outcome: Promise<"retry" | "done">) => {
-        if (await outcome === "retry") throw new Error("No other album source");
-        return "done" as const;
-      };
-      if (progress.resume) return finish(importVersion(stages, progress.resume));
-      if (progress.attachment) return finish(receiveDownload(stages, progress.attachment));
-      if (progress.adding) return finish(registerRelease(stages, progress.adding, "reconcile"));
+      const receipt = <T extends Release>(saved?: T) => saved && ({
+        position:0, key:claim.id, infoHash:saved.hash, read:() => saved,
+      });
       return acquire({ ...stages, discovery:{end:1,attempt: position => position+1},
+        checkpoints:{isBlocked:() => false, registration:receipt(progress.adding),
+          transfer:receipt(progress.attachment), inspection:receipt(progress.resume)},
         async select() {
           for (const item of tracks) expect(admitItem({ item, claims, evicted: false },
             { available: store.item(itemKey(item)).active !== null, allowReplacement: () => true })?.purpose).toBe(replacing ? "replacement" : "initial");

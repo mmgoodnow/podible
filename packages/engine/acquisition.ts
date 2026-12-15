@@ -1,5 +1,5 @@
 import { itemKey, type LibraryItemRef } from "./item";
-import { searchWindow, type Discovery } from "./choices";
+import { searchWindow, type CandidateHistory, type Discovery } from "./choices";
 
 // These are in-memory transitions, not new journal entries. An exception (including
 // a suspended workflow) must escape, never become a reason to try another release.
@@ -66,14 +66,26 @@ type Transfer<D, S, I, V> = {
 
 type Registration<R, D, S, I, V> = Scope & { attach(release: R): Outcome<D> } & Transfer<D, S, I, V>;
 
-// The adapter validates saved identities and reconstructs evidence. Only the
-// engine decides which effect can run next and when alternatives are legal.
-export type Recovery<A, R, D, S> = (
-  | { stage: "register"; release: R }
-  | { stage: "observe"; attachment: D }
-  | { stage: "inspect"; source: S }
-  | { stage: "rejected"; rejection: RejectedRelease }
-) & { resumeAfter: A | null };
+type Source = { key: string; infoHash: string };
+type Eligibility = {
+  isBlocked(source: Source): boolean;
+  history?: Pick<CandidateHistory,"find" | "assertSelection">;
+};
+
+// Checkpoints are evidence of effects, not instructions from the family.
+// The position belongs to the whole release. A retained source never uses
+// a search position, and can disappear from discovery while being inspected.
+type Located<A,T> = Source & { position: number; read(attempt: A): T | Promise<T> };
+type Inspected<A,S> = Source & {
+  position: number | { retained(attempt: A): boolean };
+  validate?(): void;
+  read(): S | Promise<S>;
+};
+export type Checkpoints<A,R,D,S> = Eligibility & {
+  registration?: Located<A,R> | null;
+  transfer?: Located<A,D> | null;
+  inspection?: Inspected<A,S> | null;
+};
 
 export type Alternatives<A> = {
   insertRetained(...attempts: A[]): void;
@@ -88,7 +100,7 @@ export type MediaAdapter<A, R, D, S, I, V> = Scope & {
   { enqueueDownloads(release: R): Selection<"queued" | RejectedRelease> } |
   (Registration<R, D, S, I, V> & {
     resumePublication?(): Promise<"done" | undefined>;
-    restore?(attempts: readonly A[]): Promise<Recovery<A, R, D, S> | undefined>;
+    checkpoints?: Checkpoints<A,R,D,S>;
   })
 );
 
@@ -124,56 +136,80 @@ export async function receiveDownload<D, S, I, V>(adapter: Scope & Transfer<D, S
 // An interrupted add may already exist at the client. A refusal to attach
 // cannot authorize a second add until the first has been reconciled.
 export async function registerRelease<R, D, S, I, V>(adapter: Registration<R, D, S, I, V>, release: R,
-  mode: "new" | "reconcile"): Promise<"retry" | "done"> {
+  mode: "new" | Source): Promise<"retry" | "done"> {
   checkScope(adapter);
   const attachment = await adapter.attach(release);
   if (attachment === "done") return "done";
   if (attachment instanceof RejectedRelease) {
-    if (mode === "reconcile" && !(attachment instanceof ReconciledBlock))
+    if (mode !== "new" && (!(attachment instanceof ReconciledBlock) || attachment.key !== mode.key ||
+        attachment.hash?.toLowerCase() !== mode.infoHash.toLowerCase()))
       throw new Error("Cannot reconcile pending registration");
     return recover(adapter, attachment);
   }
   return receiveDownload(adapter, attachment);
 }
 
+// The child of a multipart choice has a transfer, not a search budget.
+// Its owner records the outcome and coordinates any remaining alternatives.
+export async function continueTransfer<D, S, I, V>(
+  adapter: Scope & Transfer<D,S,I,V>, eligibility: Eligibility, saved: Source & (
+    { attachment: D } | { read(): S | Promise<S>; validate?(): void }
+  ),
+): Promise<"retry" | "done"> {
+  checkScope(adapter);
+  const {key,infoHash} = saved;
+  if ("read" in saved) saved.validate?.();
+  const previous = eligibility.history?.find(key,infoHash);
+  if (previous) return recover(adapter,previous);
+  if (eligibility.isBlocked({key,infoHash}))
+    return recover(adapter,new RejectedRelease("blocked",key,infoHash));
+  if ("read" in saved) return importVersion(adapter,await saved.read());
+  return receiveDownload(adapter,saved.attachment);
+}
+
 export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S, I, V>): Promise<"done"> {
   checkScope(adapter);
   if ("attach" in adapter && await adapter.resumePublication?.() === "done") return "done";
   const substitution = adapter.recovery?.substitution ?? "allowed";
-  const attempts = searchWindow(adapter.discovery,substitution);
-  const pinned = adapter.discovery.pinned !== undefined;
+  const checkpoints = "attach" in adapter ? adapter.checkpoints : undefined;
+  const {registration,transfer,inspection} = checkpoints ?? {};
+  if ([registration,transfer,inspection].filter(Boolean).length > 1)
+    throw new Error("Conflicting acquisition checkpoints");
+  const saved = registration ?? transfer ?? inspection;
+  const location = saved?.position;
+  const pinned = typeof location === "number" ? location : undefined;
+  const attempts = searchWindow(adapter.discovery,substitution,pinned);
   let start = 0;
-  if ("attach" in adapter) {
-    const saved = await adapter.restore?.(attempts);
-    if (pinned && (!saved || saved.resumeAfter == null || saved.resumeAfter !== attempts[0]))
-      throw new Error("Missing recovery for a pinned attempt");
-    if (saved) {
-      if (saved.resumeAfter !== null) {
-        const index = attempts.indexOf(saved.resumeAfter);
-        if (index < 0 || attempts.lastIndexOf(saved.resumeAfter) !== index)
-          throw new Error("Missing or ambiguous recovery attempt");
-        start = index + 1;
-      }
-      adapter.assertActive();
-      switch (saved.stage) {
-        case "register":
-          if (await registerRelease(adapter, saved.release, "reconcile") === "done") return "done";
-          break;
-        case "observe":
-          if (await receiveDownload(adapter, saved.attachment) === "done") return "done";
-          break;
-        case "inspect":
-          if (await importVersion(adapter, saved.source) === "done") return "done";
-          break;
-        case "rejected":
-          if (await recover(adapter, saved.rejection) === "done") return "done";
-          break;
-        default: throw new Error("Unknown acquisition recovery stage");
-      }
-      adapter.assertActive();
-      if (saved.resumeAfter === null) throw new Error("Retained acquisition requires another source");
+  if (saved && checkpoints && "attach" in adapter) {
+    if (!saved.key?.trim() || !saved.infoHash?.trim()) throw new Error("Missing recovery identity");
+    if (pinned !== undefined) {
+      if (attempts[0] == null || attempts.lastIndexOf(attempts[0]!) !== 0)
+        throw new Error("Missing or ambiguous recovery attempt");
+      checkpoints.history?.assertSelection(pinned,saved.key);
+      start = 1;
+    } else {
+      if (!inspection || !location || typeof location !== "object")
+        throw new Error("Missing recovery position");
+      const matches = (adapter.discovery.retained ?? []).filter(location.retained);
+      if (matches.length > 1) throw new Error("Ambiguous retained source");
+      start = matches.length ? attempts.indexOf(matches[0]!) + 1 : 0;
     }
-  } else if (pinned) throw new Error("Cannot enqueue a pinned download without recovery");
+    adapter.assertActive();
+    // An add without a reply must reconcile at the client, even if the
+    // release has since been blocked. Only a settled add can be replaced.
+    let outcome: "done" | "retry";
+    if (registration) {
+      outcome = await registerRelease(adapter,await registration.read(attempts[0]!),registration);
+    } else if (transfer) {
+      const attachment = await transfer.read(attempts[0]!);
+      outcome = await continueTransfer(adapter,checkpoints,{key:transfer.key,infoHash:transfer.infoHash,attachment});
+    } else if (inspection) {
+      outcome = await continueTransfer(adapter,checkpoints,inspection);
+    } else {
+      throw new Error("Missing acquisition checkpoint");
+    }
+    if (outcome === "done") return "done";
+  }
   adapter.assertActive();
   const queue = attempts.slice(start);
   for (let position = 0; position < queue.length; position++) {

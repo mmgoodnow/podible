@@ -1,6 +1,6 @@
 import type { TvInspectionStore } from "./inspection";
 import { restoreDownload } from "../worker/attach-download";
-import { acquire, type Evidence, type Recovery } from "@podible/engine/acquisition";
+import { acquire, type Evidence, type Checkpoints } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import { type WorkerContext } from "../worker/context";
 import { configuredTvServices, type TvServices } from "./runtime";
@@ -26,55 +26,61 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const { layout, attach, download } = transfer(run, choices);
   const { inspect, claim, checkBinding } = importStages(run);
 
+  type Source = Evidence<typeof download> & { inspection?: NonNullable<typeof resumeInspection> };
   const stages = {
     items: episodes.map(episode => ({ media: "tv" as const, id: episode.id })), assertActive: active,
-    download, inspect: (input: Evidence<typeof download>) =>
-      inspect(input,input.prefix === resumeInspection?.prefix ? resumeInspection : undefined),
+    download, inspect: (input: Source) => inspect(input, input.inspection),
     claim, publish: (version: Awaited<ReturnType<typeof claim>>) =>
       publish(version.prefix, version.versionId, version.ref),
   };
-  type Saved = Recovery<Attempt,Parameters<typeof attach>[0],Parameters<typeof download>[0],Evidence<typeof download>>;
-  async function restore(attempts: readonly Attempt[]): Promise<Saved | undefined> {
-    const resumePlan = (attempt:number) => attempts.find(p => !p.source && p.attempt === attempt);
-    if (resumeInspection) {
-      checkBinding(resumeInspection);
-      const { source, attempt, prefix, skipFileIndexes, reusable } = resumeInspection;
-      if (prefix !== `tv:${reusable ? "reuse" : "attempt"}:${attempt}`) throw new Error("Invalid TV inspection position");
-      const resumeAfter = reusable
-        ? attempts.find(p => p.prefix === prefix && p.source?.ref.nativeId === source.ref.nativeId &&
-            p.source.ref.clientId === source.ref.clientId) ?? null
-        : resumePlan(attempt);
-      if (resumeAfter === undefined) throw new Error("Unknown TV inspection position");
-      const rejected = history.find(source.offerKey,source.ref.nativeId);
-      if (rejected) return { stage:"rejected",resumeAfter,rejection:rejected };
-      if (!completeTvSource(source, await services.client.inspect(source.ref)))
-        throw new Error("TV source no longer belongs to this acquisition");
-      active();
-      const prepared = await tvSourceFiles(source, services.client, settings.tv.managedRoot);
-      const releaseEvidence = { key: source.offerKey, title: source.title, provider: source.provider };
-      return { stage:"inspect", resumeAfter, source:{ attempt, prefix, skipFileIndexes, reusable, prepared, releaseEvidence } };
-    }
-    if (adding) {
-      const plan = resumePlan(adding.attempt);
-      if (!plan || adding.clientId !== services.client.id) throw new Error("TV registration changed");
-      return { stage:"register", resumeAfter:plan, release:{ ...adding,kind:"new",plan } };
-    }
-    if (!pending) return;
-    const { source, attempt, reason } = pending;
-    const plan = resumePlan(attempt);
-    if (!plan || source.ref.clientId !== services.client.id) throw new Error("TV transfer changed");
-    const attachment = await restoreDownload({
-      records: repo, client: services.client, layout, acquisitionId: acquisition.id,
-      assertActive: active,
-      linked: () => repo.acquisitionDownloads(acquisition.id), downloadId: pending.downloadId,
-      location: source.location, infoHash: source.ref.nativeId, shared: pending.shared,
-    });
-    const rejected = history.find(source.offerKey,source.ref.nativeId);
-    if (rejected) return { stage:"rejected",resumeAfter:plan,rejection:rejected };
-    const offer = { key: source.offerKey, title: source.title, provider: source.provider };
-    return { stage:"observe",resumeAfter:plan,attachment:{kind:"new",plan,...attachment,offer,reason,metadata:source.manifest} };
-  }
-  return acquire({ ...stages, discovery, select, attach, exhausted, resumePublication:resume, restore,
+  const checkpoints: Checkpoints<Attempt,Parameters<typeof attach>[0],Parameters<typeof download>[0],Source> = {
+    history, isBlocked: source => ctx.repo.releaseHealth.isOfferBlocked(source),
+    registration: adding && {
+      position:adding.attempt, key:adding.offer.key, infoHash:adding.cache.infoHash,
+      read(plan) {
+        if (adding.clientId !== services.client.id) throw new Error("TV registration changed");
+        return { ...adding,kind:"new",plan };
+      },
+    },
+    transfer: pending && {
+      position:pending.attempt, key:pending.source.offerKey, infoHash:pending.source.ref.nativeId,
+      async read(plan) {
+        const { source, reason } = pending;
+        if (source.ref.clientId !== services.client.id) throw new Error("TV transfer changed");
+        const attachment = await restoreDownload({
+          records:repo, client:services.client, layout, acquisitionId:acquisition.id, assertActive:active,
+          linked:() => repo.acquisitionDownloads(acquisition.id), downloadId:pending.downloadId,
+          location:source.location, infoHash:source.ref.nativeId, shared:pending.shared,
+        });
+        const offer = { key:source.offerKey, title:source.title, provider:source.provider };
+        return {kind:"new",plan,...attachment,offer,reason,metadata:source.manifest};
+      },
+    },
+    inspection: resumeInspection && {
+      key:resumeInspection.source.offerKey, infoHash:resumeInspection.source.ref.nativeId,
+      position:resumeInspection.reusable ? {
+        retained: plan => plan.prefix === resumeInspection.prefix &&
+          plan.source?.ref.nativeId === resumeInspection.source.ref.nativeId &&
+          plan.source.ref.clientId === resumeInspection.source.ref.clientId,
+      } : resumeInspection.attempt,
+      validate() {
+        checkBinding(resumeInspection);
+        const {attempt,prefix,reusable} = resumeInspection;
+        if (prefix !== `tv:${reusable ? "reuse" : "attempt"}:${attempt}`) throw new Error("Invalid TV inspection position");
+      },
+      async read() {
+        const { source,attempt,prefix,skipFileIndexes,reusable } = resumeInspection;
+        if (!completeTvSource(source,await services.client.inspect(source.ref)))
+          throw new Error("TV source no longer belongs to this acquisition");
+        active();
+        const prepared = await tvSourceFiles(source,services.client,settings.tv.managedRoot);
+        const releaseEvidence = { key:source.offerKey, title:source.title, provider:source.provider };
+        // A different retained pack can occupy the same position after a restart.
+        return { attempt,prefix,skipFileIndexes,reusable,prepared,releaseEvidence,inspection:resumeInspection };
+      },
+    },
+  };
+  return acquire({ ...stages, discovery, select, attach, exhausted, resumePublication:resume, checkpoints,
     recovery: {
       transaction: decide => ctx.repo.transaction(decide),
       substitution: "allowed",

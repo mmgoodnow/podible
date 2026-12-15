@@ -67,6 +67,27 @@ test.each(["fresh","converted"] as const)("Activity, diagnostics and metrics cou
   expect(scrape).not.toContain("private-release");
 });
 
+test.each(["missing","different"])("pack recovery refuses a %s episode decision even after a later rejection", change => {
+  using db = openDatabase(":memory:");
+  const repo = new BooksRepo(db);
+  repo.ensureSettings();
+  const {job,acquisitionId} = reservePack(repo);
+  const store = new AttemptStore(db);
+  const choice = {releaseId:"offer:one",cursor:"c".repeat(64),position:0,baseline:"b".repeat(64)};
+  repo.transaction(() => {
+    store.decision(acquisitionId,choice,new Date().toISOString());
+    store.decision(acquisitionId,{releaseId:choice.releaseId,reason:"blocked",action:"next"},new Date().toISOString());
+  });
+  const read = () => repo.candidateHistory(job.id,acquisitionId);
+  expect(read().entries).toHaveLength(1);
+  const first = "SELECT min(sequence) FROM lifecycle_events WHERE event='candidate-selected'";
+  const result = change === "missing"
+    ? db.run(`DELETE FROM lifecycle_events WHERE sequence=(${first})`)
+    : db.run(`UPDATE lifecycle_events SET reference=json_set(reference,'$.releaseId','offer:other') WHERE sequence=(${first})`);
+  expect(result.changes).toBe(1);
+  expect(read).toThrow("Mismatched selection checkpoint");
+});
+
 test("historical pack rows coalesce and malformed evidence never becomes a label", () => {
   using db = openDatabase(":memory:");
   const repo = new BooksRepo(db);

@@ -1,6 +1,6 @@
-import { importVersion, receiveDownload, RejectedRelease } from "@podible/engine/acquisition";
+import { continueTransfer, RejectedRelease } from "@podible/engine/acquisition";
 import { bookImportStages } from "./imports";
-import { bookDownloadClient } from "../media/book-torrents";
+import { bookDownloadClient, type BookTorrentBinding } from "../media/book-torrents";
 import { downloadRemainingBytes } from "../media/download-lifecycle";
 import { waitForTorrentCompletion } from "./media-completion";
 import type { JobRow } from "../app-types";
@@ -20,7 +20,7 @@ type DownloadJobPayload = {
 };
 
 export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
-  progress?: { inspecting: boolean; assertWanted(): void; inspect(): void; cancelled(): void }): Promise<"done"> {
+  progress?: { inspecting: boolean; assertWanted(): void; inspect(binding: BookTorrentBinding | null): void; cancelled(): void }): Promise<"done"> {
   if (!job.release_id) {
     throw new Error("Download job missing release_id");
   }
@@ -41,15 +41,13 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
     sequenceInManifestation: payload.sequenceInManifestation, repairReviewJobId: payload.repairReviewJobId,
     audioEditionRequestId: payload.audioEditionRequestId,
   },progress?.cancelled);
-  if (progress?.inspecting || ctx.repo.assets.findAssetByImportKey(`import:${job.id}`)) {
-    await importVersion(stages, release);
-    return "done";
-  }
-  progress?.assertWanted();
-  const client = bookDownloadClient(ctx.repo, settings, ctx.bookTorrentClient, release.id);
-  await receiveDownload({
+  const committed = ctx.repo.assets.findAssetByImportKey(`import:${job.id}`);
+  if (!committed && !progress?.inspecting) progress?.assertWanted();
+  const source = {key:String(release.id),infoHash:hash};
+  await continueTransfer({
     ...stages,
     async download(binding) {
+      const client = bookDownloadClient(ctx.repo, settings, ctx.bookTorrentClient, release.id);
       const stagnantSince = Date.parse(payload.telemetry?.stagnantSince ?? "");
       const resume = () => client.resumeDownload(hash, () => { active(); progress?.assertWanted(); });
       const { complete, seen: state } = await waitForTorrentCompletion(ctx, "download", {
@@ -78,10 +76,16 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
         const current = ctx.repo.bookReleases.get(release.id);
         if (!current || current.info_hash !== hash || current.status === "imported")
           throw new Error("Download changed before inspection");
-        progress?.inspect();
+        progress?.inspect(binding);
         return ctx.repo.bookReleases.setStatus(release.id, "downloaded");
       });
     },
-  }, ctx.repo.bookTorrents.get(hash));
+  }, {
+    // A lost acknowledgement must finish the committed import, not replace
+    // it. Book release IDs are local; match health by torrent, not by ID.
+    isBlocked: () => !committed && ctx.repo.releaseHealth.isOfferBlocked({key:"",infoHash:hash}),
+  }, committed || progress?.inspecting
+    ? {...source,read:() => release}
+    : {...source,attachment:ctx.repo.bookTorrents.get(hash)});
   return "done";
 }

@@ -1,6 +1,6 @@
 import { restoreDownload } from "../worker/attach-download";
 import { capacityStop } from "../media/download-capacity";
-import { acquire, RejectedRelease, type Evidence, type Recovery } from "@podible/engine/acquisition";
+import { acquire, type Evidence, type Checkpoints } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import { durableStep, type WorkerContext } from "../worker/context";
 import type { MovieServices } from "./operations";
@@ -30,35 +30,34 @@ export async function acquireMovie(
     items: [{ media: "movie" as const, id: movie.id }], assertActive: active, download, inspect, claim,
     publish: ({ attempt, ref, versionId, offer }: Evidence<typeof claim>) => publishImport(versionId, attempt, offer.key, ref),
   };
-  type Saved = Recovery<number, Parameters<typeof attach>[0], Parameters<typeof download>[0], Evidence<typeof download>>;
-  async function restore(): Promise<Saved | undefined> {
-    const {adding, transfer:pending} = initial;
-    if (adding) {
-      if (adding.jobId !== job.id || adding.acquisitionId !== acquisition.id || adding.targetId !== target.id ||
-          adding.clientId !== services.client.id || adding.configuration !== configuration || adding.revision !== target.revision)
-        throw new Error("Movie registration no longer matches its request");
-      return { stage:"register", release:{ ...adding, prefix:`movie:attempt:${adding.attempt}` },
-        resumeAfter:adding.attempt };
-    }
-    if (!pending) return;
-    if (pending.configuration !== configuration || pending.revision !== target.revision ||
-        pending.jobId !== job.id || pending.acquisitionId !== acquisition.id || pending.targetId !== target.id)
-      throw new Error("Movie transfer no longer matches its request");
-    const { attempt, metadata, selection, offer } = pending;
-    const attachment = await restoreDownload({
-      records: repo, client: services.client, layout, acquisitionId: acquisition.id, assertActive: active,
-      linked: () => repo.downloads(target.id, acquisition.id), downloadId: pending.downloadId,
-      location: pending.location, infoHash: metadata.infoHash, shared: pending.shared,
-    });
-    const cursor = { resumeAfter:attempt };
-    const rejected = history.find(offer.key,metadata.infoHash);
-    if (rejected) return { ...cursor,stage:"rejected",rejection:rejected };
-    if (ctx.repo.releaseHealth.isOfferBlocked({ key:offer.key, infoHash:metadata.infoHash }))
-      return { ...cursor,stage:"rejected", rejection: new RejectedRelease("blocked", offer.key, metadata.infoHash) };
-    return { ...cursor,stage:"observe",attachment:{
-      ...attachment,attempt,metadata,selection,offer,prefix:`movie:attempt:${attempt}`,
-    } };
-  }
+  const { adding, transfer:pending } = initial;
+  const checkpoints: Checkpoints<number,Parameters<typeof attach>[0],Parameters<typeof download>[0],Evidence<typeof download>> = {
+    history, isBlocked: source => ctx.repo.releaseHealth.isOfferBlocked(source),
+    registration: adding && {
+      position:adding.attempt, key:adding.offer.key, infoHash:adding.cache.infoHash,
+      read(attempt) {
+        if (adding.jobId !== job.id || adding.acquisitionId !== acquisition.id || adding.targetId !== target.id ||
+            adding.clientId !== services.client.id || adding.configuration !== configuration || adding.revision !== target.revision)
+          throw new Error("Movie registration no longer matches its request");
+        return { ...adding, prefix:`movie:attempt:${attempt}` };
+      },
+    },
+    transfer: pending && {
+      position:pending.attempt, key:pending.offer.key, infoHash:pending.metadata.infoHash,
+      async read(attempt) {
+        if (pending.configuration !== configuration || pending.revision !== target.revision ||
+            pending.jobId !== job.id || pending.acquisitionId !== acquisition.id || pending.targetId !== target.id)
+          throw new Error("Movie transfer no longer matches its request");
+        const { metadata, selection, offer } = pending;
+        const attachment = await restoreDownload({
+          records:repo, client:services.client, layout, acquisitionId:acquisition.id, assertActive:active,
+          linked:() => repo.downloads(target.id,acquisition.id), downloadId:pending.downloadId,
+          location:pending.location, infoHash:metadata.infoHash, shared:pending.shared,
+        });
+        return { ...attachment,attempt,metadata,selection,offer,prefix:`movie:attempt:${attempt}` };
+      },
+    },
+  };
 
   return acquire({
     ...stages,
@@ -74,8 +73,8 @@ export async function acquireMovie(
         }
       },
     },
-    discovery:{pinned:initial.adding?.attempt ?? initial.transfer?.attempt,attempt:position => position},
-    select, attach, resumePublication: resume, restore,
+    discovery:{attempt:position => position},
+    select, attach, resumePublication: resume, checkpoints,
     async exhausted() {
       emit(
         "blocked",
