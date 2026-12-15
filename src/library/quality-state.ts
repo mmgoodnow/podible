@@ -56,6 +56,10 @@ export function stageBookRepair(repo: BookQualityStore, input: {
   });
 }
 const baselineSchema = z.object({ id: z.number().int().positive(), fingerprint: z.string(), facts: z.unknown() });
+const selection = z.object({
+  jobId: z.number().int().positive(),
+  offers: z.array(z.string().regex(/^[a-f0-9]{64}$/)).min(2),
+});
 const publication = z.object({
   version: z.literal(1), bookId: z.number().int().positive(), media: z.enum(["audio", "ebook"]),
   candidateId: z.number().int().positive(), parts: z.number().int().positive(),
@@ -63,9 +67,19 @@ const publication = z.object({
 });
 const intentSchema = z.union([
   publication.extend({ baseline: baselineSchema, preflight: bookQualityAssessmentSchema, assessment: bookQualityAssessmentSchema.nullable() }),
-  publication.extend({ baseline: z.null(), preflight: z.null(), assessment: z.null(), parts: z.number().int().min(2) }),
+  publication.extend({ baseline: z.null(), preflight: z.null(), assessment: z.null(), parts: z.number().int().min(2),
+    selection: selection.optional() }).refine(intent => !intent.selection || intent.selection.offers.length === intent.parts),
 ]);
 export type BookUpgradeBaseline = z.infer<typeof baselineSchema>;
+
+export function pendingBookReview(repo: Pick<BookQualityStore,"getJsonState">, bookId: number, media: MediaType, id: number) {
+  const raw = repo.getJsonState(bookUpgradeKey(id));
+  if (!raw) return;
+  const intent = intentSchema.parse(raw);
+  if (intent.bookId !== bookId || intent.media !== media || intent.candidateId !== id)
+    throw new Error("Book publication intent changed identity");
+  return intent.status === "staged" ? intent : undefined;
+}
 
 function assetsFor(repo: BookQualityStore, manifestation: ManifestationRow) {
   return repo.assets.listAssetsByManifestation(manifestation.id).map(asset => ({
@@ -111,13 +125,16 @@ export function bookAutomaticUpgradeAllowed(repo: Pick<BookQualityStore, "getJso
 
 export function stageBookUpgrade(repo: BookQualityStore, input: {
   bookId: number; media: MediaType; candidateId: number; parts: number;
-} & ({ baseline: BookUpgradeBaseline; preflight: BookQualityAssessment } | { baseline: null; preflight: null })) {
+} & ({ baseline: BookUpgradeBaseline; preflight: BookQualityAssessment } |
+  { baseline: null; preflight: null; selection?: z.infer<typeof selection> })) {
   return repo.transaction(() => {
     const existing = repo.getJsonState(bookUpgradeKey(input.candidateId));
     if (existing) {
       const intent = intentSchema.parse(existing);
       if (intent.bookId !== input.bookId || intent.media !== input.media || intent.parts !== input.parts ||
-        intent.baseline?.fingerprint !== input.baseline?.fingerprint) throw new Error("Book upgrade intent changed");
+        intent.baseline?.fingerprint !== input.baseline?.fingerprint ||
+        (intent.baseline === null && input.baseline === null && intent.selection &&
+          !isDeepStrictEqual(intent.selection.offers,input.selection?.offers))) throw new Error("Book upgrade intent changed");
       return;
     }
     const baseline = currentBookQualityBaseline(repo, input.bookId, input.media);
@@ -141,7 +158,7 @@ function orderedParts(assets: Assets, intent: { parts: number; bookId: number; m
 
 /** Import success is not promotion: wait for every ordered part and recheck actual files. */
 export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppSettings, manifestationId: number,
-  modelProvider?: ModelProvider, assertActive = () => {}) {
+  modelProvider?: ModelProvider, assertActive = () => {}, assertWanted?: () => void) {
   const repair = repo.getJsonState(bookRepairKey(manifestationId));
   const key = repair ? bookRepairKey(manifestationId) : bookUpgradeKey(manifestationId);
   const raw = repair ?? repo.getJsonState(key);
@@ -174,6 +191,7 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
     if (current.status !== "staged") return current.status;
     if (!isDeepStrictEqual(current, intent)) throw new Error("Book publication intent changed");
     if (rejection === null) {
+      assertWanted?.();
       if (repo.assets.isManifestationBlocked(candidateId)) rejection = defective;
       else if (repairing) {
         if (intent.manualStamp !== JSON.stringify(repo.getJsonState(bookManualSelectionKey(bookId, media)))) rejection = changed;

@@ -45,15 +45,18 @@ export async function reconcilePublication(repo: BooksRepo, command: ItemCommand
     for (const {source} of projection.sources) repo.releaseHealth.assertEligible(source.key,source.infoHash);
   };
   const done = {to:"done"} as const;
-  return prepareActivation({
+  const recheck = {to:"ready",stage:"verify",state:receipt} as const;
+  const demandChanged = () => {
+    active();
+    const current = jobs.scope(command,"reconcile");
+    checkBaseline(current,compared);
+    jobs.store.assertStaged(command.id,versionId);
+    return current.items.some(item => item.wanted !== wanted.has(item.id));
+  };
+  const commit = await prepareActivation({
     batch:{ scope:[...wanted] },
     assertActive() {
-      active();
-      const current = jobs.scope(command,"reconcile");
-      checkBaseline(current,compared);
-      if (current.items.some(item => item.wanted !== wanted.has(item.id)))
-        throw new Error("Publication demand changed coverage");
-      jobs.store.assertStaged(command.id,versionId);
+      if (demandChanged()) throw new Error("Publication demand changed coverage");
     },
     bindings() {
       const staged = publicationSnapshot(jobs,command.id,versionId,items);
@@ -81,6 +84,7 @@ export async function reconcilePublication(repo: BooksRepo, command: ItemCommand
       eligible();
       const check = wait.begin("publication:" + versionId, receipt);
       const proof = await services.verify(versionId,projection.coverage);
+      if (demandChanged()) throw new Error("Publication demand changed coverage");
       if (proof === "pending") return check.pending("Publication not verified");
       return proof;
     },
@@ -89,5 +93,11 @@ export async function reconcilePublication(repo: BooksRepo, command: ItemCommand
       jobs.store.activate(versionId,verified);
       return done;
     },
+  }).catch(error => {
+    // A valid scope change invalidates the old observation, not the job.
+    // Never use the last failure allowance to handle a withdrawal.
+    if (demandChanged()) return () => recheck;
+    throw error;
   });
+  return () => demandChanged() ? recheck : commit();
 }

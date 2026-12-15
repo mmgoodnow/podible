@@ -47,6 +47,7 @@ export type ImportInspectionFile = {
 
 type ImportReleaseOptions = {
   assertActive?: () => void;
+  assertWanted?: () => void;
   canResumeFailed?: () => boolean;
   onViewFailure?: () => void;
   selectedPaths?: string[];
@@ -320,6 +321,8 @@ export async function importReleaseFromPath(
   const { asset, dispatchId } = await activateVerified({
     batch: { scope:[itemId] },
     assertActive,
+    // Only a new import needs live demand. Recovery above owns committed files.
+    eligible: options.assertWanted,
     transaction: commit => repo.transaction(commit),
     bindings() {
       const source = repo.bookReleases.get(release.id);

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import bencode from "bencode";
 import { promises as fs } from "node:fs";
@@ -13,7 +13,10 @@ import { bookDownloadClient } from "../../src/media/book-torrents";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
+import { importReleaseFromPath } from "../../src/library/importer";
+import { stageBookUpgrade } from "../../src/library/quality-state";
 import { runSearch, runSnatch, runSnatchGroup, triggerAutoAcquire } from "../../src/library/service";
+import * as service from "../../src/library/service";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 
@@ -169,6 +172,117 @@ describe("snatch transport", () => {
       async close() { globalThis.fetch = originalFetch; db.close(); await fs.rm(root, { recursive: true, force: true }); },
     };
   }
+
+  for (const scenario of ["last reader","restart","other reader","independent","hold","legacy"] as const)
+    test("withdrawal during book inspection: " + scenario, async () => {
+      const f = await fixture();
+      try {
+        if (scenario !== "legacy") convertApplication(f.db);
+        const {repo,book,client,settings} = f;
+        const reader = repo.identity.upsertUser({provider:"local",providerUserId:"one",username:"one"});
+        repo.catalog.recordRequest(book.id,reader.id);
+        if (scenario === "other reader") {
+          const other = repo.identity.upsertUser({provider:"local",providerUserId:"two",username:"two"});
+          repo.catalog.recordRequest(book.id,other.id);
+        }
+        const {release,jobId} = await runSnatch(repo,settings,{
+          bookId:book.id,provider:"fixture",title:book.title,mediaType:"ebook",url:"https://fixture.invalid/book.pdf",
+        },{automatic:true,requiresDemand:true,bookTorrentClient:client});
+        const record = client.records.get(release.info_hash)!;
+        await fs.writeFile(record.files[0]!.path,"%PDF-1.4\n%");
+        Object.assign(record.snapshot,{complete:true,state:"seeding",bytesDone:10});
+        const tick = () => operationDispatcher({repo:new BooksRepo(f.db),getSettings:()=>settings,
+          bookTorrentClient:client,downloadNetworkAvailable:async () => true,onLog() {}})();
+        expect(await tick()).toBe(true);
+        const files = client.files.bind(client);
+        client.files = async ref => {
+          expect(repo.bookReleases.get(release.id)?.status).toBe("downloaded");
+          if (scenario === "independent") repo.authorizeDownload(jobId!,release.id);
+          if (scenario === "hold")
+            f.db.run("UPDATE lifecycle_acquisitions SET authority='unknown' WHERE id=?",["book:"+release.id]);
+          expect(repo.catalog.withdrawRequest(book.id,reader.id)).toBe(true);
+          client.files = files;
+          if (scenario === "restart") throw new Error("Interrupted inspection");
+          return files(ref);
+        };
+        if (scenario === "restart") {
+          await expect(tick()).rejects.toThrow("Interrupted inspection");
+          f.db.run("UPDATE operations SET due_ms=0 WHERE stage='inspect'");
+        }
+        expect(await tick()).toBe(true);
+        if (scenario === "hold") {
+          const id = repo.getJobExecution(jobId!)!.run_id;
+          expect(repo.operations.get(id)).toMatchObject({stage:"inspect",status:"waiting"});
+          expect(repo.bookReleases.get(release.id)?.status).toBe("downloaded");
+          expect(repo.assets.findAssetByImportKey("import:"+jobId)).toBeNull();
+          repo.catalog.recordRequest(book.id,reader.id);
+          f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[id]);
+          expect(await tick()).toBe(true);
+        }
+        const keep = scenario === "independent" || scenario === "other reader" || scenario === "hold";
+        expect(repo.getJobStatus(jobId!)).toBe(keep ? "succeeded" : "cancelled");
+        expect(Boolean(repo.assets.editions(book.id).ebook)).toBe(keep);
+        expect(Boolean(repo.assets.findAssetByImportKey("import:"+jobId))).toBe(keep);
+        expect(repo.listJobsByType("acquire")).toHaveLength(0);
+        expect(client.controls).toEqual([]);
+        expect(await fs.readFile(record.files[0]!.path,"utf8")).toBe("%PDF-1.4\n%");
+      } finally { await f.close(); }
+    });
+
+  test.each([true,false])("withdrawal after import recovers the asset without changing publication (staged=%s)", async staged => {
+    const f = await fixture();
+    try {
+      convertApplication(f.db);
+      const {repo,book,client,settings} = f;
+      const reader = repo.identity.upsertUser({provider:"local",providerUserId:"one",username:"one"});
+      repo.catalog.recordRequest(book.id,reader.id);
+      const {results,manifestationId} = await runSnatchGroup(repo,settings,{
+        bookId:book.id,mediaType:"ebook",manifestation:{label:null,editionNote:null},
+        parts:[1,2].map(i => ({provider:"fixture",title:book.title,url:"https://fixture.invalid/book-"+i+".pdf"})),
+      },{automatic:true,requiresDemand:true,bookTorrentClient:client});
+      if (staged) stageBookUpgrade(repo,{bookId:book.id,media:"ebook",candidateId:manifestationId!,
+        parts:2,baseline:null,preflight:null});
+      const ids = [];
+      for (const [index,{release,jobId}] of results.entries()) {
+        const source = client.records.get(release.info_hash)!.files[0]!.path;
+        await fs.writeFile(source,"%PDF-1.4\n%");
+        // Lose the acknowledgement after the file transaction but before quality review.
+        f.db.run("UPDATE operations SET stage='inspect',state_json=? WHERE id=?",
+          [JSON.stringify({v:1,release:release.id,hash:release.info_hash}),repo.getJobExecution(jobId!)!.run_id]);
+        const asset = await importReleaseFromPath(repo,release,source,settings.libraryRoot,{
+          importKey:"import:"+jobId,manifestationId,sequenceInManifestation:index,
+        });
+        ids.push(asset.assetId);
+      }
+      expect(Boolean(repo.assets.editions(book.id).ebook)).toBe(!staged);
+      client.records.clear();
+      expect(repo.catalog.withdrawRequest(book.id,reader.id)).toBe(true);
+      const tick = operationDispatcher({repo:new BooksRepo(f.db),getSettings:()=>settings,
+        bookTorrentClient:client,downloadNetworkAvailable:async () => true,onLog() {}});
+      for (let i=0;i<results.length;i++) expect(await tick()).toBe(true);
+      for (const [index,{release,jobId}] of results.entries()) {
+        expect(repo.getJobStatus(jobId!)).toBe("succeeded");
+        expect(repo.bookReleases.get(release.id)?.status).toBe("imported");
+        expect(repo.assets.findAssetByImportKey("import:"+jobId)?.id).toBe(ids[index]);
+      }
+      expect(Boolean(repo.assets.editions(book.id).ebook)).toBe(!staged);
+      if (staged) {
+        const search = spyOn(service,"runSearchBatch").mockResolvedValue({results:[],failures:[]});
+        try {
+          repo.catalog.recordRequest(book.id,reader.id);
+          const renewed = triggerAutoAcquire(repo,book.id,["ebook"]);
+          expect(await tick()).toBe(true);
+          expect(repo.getJobStatus(renewed)).toBe("succeeded");
+          const active = repo.assets.editions(book.id).ebook;
+          expect(active?.manifestation.id).toBe(manifestationId!);
+          expect(active?.containers.map(row => row.id)).toEqual(ids);
+          expect(search).not.toHaveBeenCalled();
+          expect(repo.listJobsByType("download")).toHaveLength(2);
+          expect(client.adds).toHaveLength(2);
+        } finally { search.mockRestore(); }
+      }
+    } finally { await f.close(); }
+  });
 
   for (const scenario of ["explicit","checking","unknown","retry","multipart","multipart-manual"] as const)
     test("handoff withdrawal: " + scenario, async () => {

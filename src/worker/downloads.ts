@@ -3,7 +3,8 @@ import { bookImportStages } from "./imports";
 import { bookDownloadClient, type BookTorrentBinding } from "../media/book-torrents";
 import { downloadRemainingBytes } from "../media/download-lifecycle";
 import { waitForTorrentCompletion } from "./media-completion";
-import type { JobRow } from "../app-types";
+import type { JobRow, ReleaseRow } from "../app-types";
+import { requestedForJob } from "./book-demand";
 import { assertWorkerActive, type WorkerContext } from "./context";
 
 type DownloadJobPayload = {
@@ -19,8 +20,21 @@ type DownloadJobPayload = {
   };
 };
 
+export function bookDownloadAction(repo: WorkerContext["repo"], job: JobRow, release: ReleaseRow) {
+  const action = repo.downloadAction(job);
+  if (action !== null) return action;
+  // A manual choice can join an automatic download after the lease was taken.
+  const live = repo.getJob(job.id);
+  if (!live || live.release_id !== release.id || live.book_id !== release.book_id)
+    throw new Error("Missing download authorization");
+  return !repo.requiresRequest(live) || requestedForJob(repo,job.id,release.book_id,release.media_type)
+    ? "keep" : "cancel";
+}
+
+export class DownloadNotWanted extends Error {}
+
 export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
-  progress?: { inspecting: boolean; assertWanted(): void; inspect(binding: BookTorrentBinding | null): void; cancelled(): void }): Promise<"done"> {
+  progress?: { inspecting: boolean; inspect(binding: BookTorrentBinding | null): void; cancelled(): void }): Promise<"done"> {
   if (!job.release_id) {
     throw new Error("Download job missing release_id");
   }
@@ -33,6 +47,9 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
   const payload = job.payload_json ? (JSON.parse(job.payload_json) as DownloadJobPayload) : {};
   if (job.book_id !== release.book_id) throw new Error("Download job does not own this book");
   const active = () => assertWorkerActive(ctx);
+  const assertWanted = () => {
+    if (bookDownloadAction(ctx.repo,job,release) !== "keep") throw new DownloadNotWanted("Download no longer requested");
+  };
   const hash = release.info_hash;
   if (payload.infoHash && payload.infoHash.toLowerCase() !== hash.toLowerCase())
     throw new Error("Download identity changed");
@@ -40,34 +57,35 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
     preferAgentFirst: payload.preferAgentImport, manifestationId: payload.manifestationId,
     sequenceInManifestation: payload.sequenceInManifestation, repairReviewJobId: payload.repairReviewJobId,
     audioEditionRequestId: payload.audioEditionRequestId,
-  },progress?.cancelled);
+  },progress?.cancelled,assertWanted);
   const committed = ctx.repo.assets.findAssetByImportKey(`import:${job.id}`);
-  if (!committed && !progress?.inspecting) progress?.assertWanted();
+  if (!committed && progress) assertWanted();
   const source = {key:String(release.id),infoHash:hash};
   await continueTransfer({
     ...stages,
     async download(binding) {
       const client = bookDownloadClient(ctx.repo, settings, ctx.bookTorrentClient, release.id);
       const stagnantSince = Date.parse(payload.telemetry?.stagnantSince ?? "");
-      const resume = () => client.resumeDownload(hash, () => { active(); progress?.assertWanted(); });
+      const resume = () => client.resumeDownload(hash, () => { active(); if (progress) assertWanted(); });
       const { complete, seen: state } = await waitForTorrentCompletion(ctx, "download", {
         ref: { clientId: binding?.client_id ?? "legacy-rtorrent", nativeId: binding?.info_hash ?? hash },
         location: { rootId: binding?.root_id ?? "legacy", relativePath: binding?.relative_path ?? hash },
         observe: () => client.inspect(hash),
         onObservation: seen => {
-          progress?.assertWanted();
+          if (progress) assertWanted();
           if (!seen.complete && ctx.repo.bookReleases.get(release.id)?.status === "snatched")
             ctx.repo.bookReleases.setStatus(release.id, "downloading");
           ctx.onAcquisitionChange?.();
         },
-        resume,
+        // Historical rTorrent records are observable but not restartable.
+        resume: binding ? resume : undefined,
         resumeWhenStable: binding ? resume : undefined,
         initialProgress: seen => Number.isFinite(stagnantSince) ? {
           lastBytes: payload.telemetry?.lastBytesDone ?? seen.bytesDone ?? -1,
           progressedAt: stagnantSince, startedAt: stagnantSince,
         } : undefined,
       });
-      progress?.assertWanted();
+      if (progress) assertWanted();
       if (!state) throw new Error("Missing book download observation");
       if (!complete) return new RejectedRelease("stalled", String(release.id), hash,
         `Torrent stopped making progress; state=${state.state}; leftBytes=${downloadRemainingBytes(state)}`);

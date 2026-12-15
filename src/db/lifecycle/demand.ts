@@ -93,7 +93,7 @@ class CatalogDemand {
     const id = prefix[family] + requestId;
     const row = this.db.query<{ user_id: number },[string]>("SELECT user_id FROM lifecycle_requests WHERE id=?").get(id);
     if (!row) throw new Error("Missing lifecycle request");
-    return this.store.withdraw(id,row.user_id,at).length > 0;
+    return this.store.withdraw(id,row.user_id,at);
   }
 
   ensureBook(bookId: number) {

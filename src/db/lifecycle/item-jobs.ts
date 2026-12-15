@@ -1,7 +1,6 @@
 import type { Database } from "bun:sqlite";
-import { requestGrace } from "@podible/engine/retention";
 import { allocateItems } from "@podible/engine/demand";
-import { LifecycleStore, retainedVersionFiles } from "@podible/lifecycle/store";
+import { AttemptStore, LifecycleStore, retainedVersionFiles } from "@podible/lifecycle/store";
 import { RetirementStore } from "@podible/lifecycle/retirement";
 import type { JobStore } from "../job-store";
 import type { RetentionRepo } from "../../media/retention-repo";
@@ -9,7 +8,7 @@ import { usesLifecycle } from "./installation";
 import { linkJob, reservedJobs } from "./job-links";
 import type { FileRecord, ItemCommand, ItemScope, Selection, Work } from "../../media/item-family";
 
-type Jobs = Pick<JobStore,"transaction" | "createJob" | "cancelAcquisition">;
+type Jobs = Pick<JobStore,"transaction" | "createJob" | "cancelAcquisition" | "resumeReservation">;
 type Action = ItemCommand["action"];
 export const jobKey = (id: string) => "item-job:" + id;
 
@@ -40,18 +39,24 @@ export class ItemJobs {
     return { workId, itemIds: rows.map(row => row.id) };
   }
 
-  private enqueue(workId: string, action: Action, itemIds: string[]) {
+  private enqueue(workId: string, action: Action, itemIds: string[], reviewAt?: number) {
     const id = crypto.randomUUID();
     if (action !== "retire") this.store.begin({ id, reason: action, itemIds });
     const command: ItemCommand = { v:1, id, workId, action };
     const job = this.jobs.createJob({ type: "item_lifecycle", payload: command, idempotencyKey: jobKey(id),
-      nextRunAt: action === "retire" ? new Date(Date.now()+requestGrace).toISOString() : undefined }).id;
+      nextRunAt: reviewAt === undefined ? undefined : new Date(reviewAt).toISOString() }).id;
     if (action !== "retire") linkJob(this.db,job,id);
     return job;
   }
 
   private open(itemIds: string[]) {
     return reservedJobs(this.db,itemIds).filter(job => job.kind === "item_lifecycle");
+  }
+
+  private wakeOwners(jobs: ReturnType<ItemJobs["open"]>) {
+    // A failed publisher still owns the staged output. Retry that exact
+    // checkpoint rather than joining an inert job or making a second writer.
+    for (const job of new Set(jobs.map(row => row.jobId))) this.jobs.resumeReservation(job);
   }
 
   request(userId: number, family: string, work: Work) {
@@ -75,6 +80,7 @@ export class ItemJobs {
       }
       const missing = itemIds.filter(id => !this.store.item(id).active);
       const pending = this.open(missing).filter(row => row.reason !== "reuse");
+      this.wakeOwners(pending);
       const { needed, joined } = allocateItems(missing,pending.map(row => ({ job: row.jobId, items: [row.item] })));
       const jobId = needed.length ? this.enqueue(work.workId,"initial",needed) : joined[0] ?? null;
       return { requestId,jobId };
@@ -87,21 +93,17 @@ export class ItemJobs {
       const open = this.open(itemIds);
       if (action !== "withdraw") {
         const pending = open.filter(row => row.reason === action);
+        this.wakeOwners(pending);
         const { needed, joined } = allocateItems(itemIds,pending.map(row => ({ job: row.jobId, items: [row.item] })));
         return { requestId,jobId: needed.length ? this.enqueue(workId,action,needed) : joined[0]! };
       }
-      this.store.withdraw(requestId,userId);
+      const plan = this.store.withdraw(requestId,userId);
+      this.wakeOwners(open.filter(row => plan.reconcile.has(row.attempt)));
       for (const [jobId,attempt] of new Map(open.map(row => [row.jobId,row.attempt])))
-        if (this.store.status(attempt) === "cancelled") this.jobs.cancelAcquisition(jobId);
-      const jobId = this.withdrawals(workId).includes(null) ? null : this.enqueue(workId,"retire",[]);
+        if (plan.cancel.has(attempt)) this.jobs.cancelAcquisition(jobId);
+      const jobId = plan.reviewAt === null ? null : this.enqueue(workId,"retire",[],plan.reviewAt);
       return { requestId,jobId };
     });
-  }
-
-  withdrawals(workId: string) {
-    return this.db.query<{ withdrawn_at: string | null },[string]>(`
-      SELECT DISTINCT d.withdrawn_at FROM lifecycle_demands d JOIN lifecycle_items i ON i.id=d.item_id
-      WHERE i.work_id=?`).all(workId).map(row => row.withdrawn_at);
   }
 
   files(versionId: string, itemId: string) {
@@ -166,6 +168,11 @@ export class ItemJobs {
       .all(id,settling ? "cancelled" : "open");
     if (action === "retire" || !items.length || items.some(item => item.workId !== workId || item.reason !== action))
       throw new Error("Missing or mismatched acquisition coverage");
+    // Validate before interpreting absent membership as permission to
+    // shrink a publication, including when resuming a saved checkpoint.
+    const reservation = new AttemptStore(this.db).reservation(id);
+    if (reservation.authority !== "request" || reservation.uncertain)
+      throw new Error("Incomplete acquisition authorization");
     const members = items.map(({ id,format,policyKey }) => {
       const { active,claims,evicted } = this.store.item(id);
       return { id,format,policyKey,wanted:claims > 0 && !evicted,active,files:active ? this.files(active,id) : [] };

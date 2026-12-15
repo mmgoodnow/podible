@@ -4,6 +4,8 @@ import { journalDigest, RegistrationJournal, type RegistrationRef } from "./regi
 import { fileManifest } from "./versions";
 import { consumerManifest, sourcePairs, versionContributions } from "./inventory";
 import { incompleteClaims, reservationManifest } from "./attempts";
+import { registrationGraceEnd } from "@podible/engine/demand";
+import { claimHistory } from "./claims";
 
 type Registration = { id: string; clientId: string; nativeId: string };
 const proofSchema = z.object({
@@ -224,14 +226,26 @@ export class RetirementStore {
     return this.db.query<Registration & { item_id: string }, [string,string | null]>(eligible).all(workId,transferId);
   }
 
-  candidates(workId: string): Registration[] {
-    const registrations = new Map<string, Registration>();
-    for (const { id,clientId,nativeId } of this.coverage(workId,null))
-      registrations.set(id,{ id,clientId,nativeId });
+  reviews(workId: string) {
+    const rows = this.coverage(workId,null);
+    const histories = new Map(claimHistory(this.db,rows.map(row => row.item_id)).map(item => [item.itemId,item]));
+    const registrations = new Map<string, { transfer: Registration; items: string[] }>();
+    for (const { id,clientId,nativeId,item_id } of rows) {
+      const group = registrations.get(id) ?? { transfer:{ id,clientId,nativeId }, items:[] };
+      group.items.push(item_id);
+      registrations.set(id,group);
+    }
     const journal = new RegistrationJournal(this.db);
     // A producer or a different pending removal defers the job, not
     // completes it. Only confirmed retirement is a terminal exclusion.
-    return [...registrations.values()].filter(row => !journal.state(reference(row)).retired);
+    return [...registrations.values()].flatMap(({ transfer,items }) => {
+      const due = registrationGraceEnd(items.map(id => histories.get(id)!));
+      return due === null || journal.state(reference(transfer)).retired ? [] : [{transfer,due}];
+    });
+  }
+
+  candidates(workId: string): Registration[] {
+    return this.reviews(workId).map(review => review.transfer);
   }
 
   busy(row: Registration) {
@@ -269,6 +283,10 @@ export class RetirementStore {
       if (!rows.length) return false;
       const command = {workId,transferId,operationId}, id = identity(command);
       const ref = reference(rows[0]!), items = rows.map(row => row.item_id);
+      // A request may have returned and been withdrawn again during the
+      // client read. The new grace period also fences retries of a removal.
+      const due = registrationGraceEnd(claimHistory(this.db,items));
+      if (due === null || due > Date.now()) return false;
       const journal = new RegistrationJournal(this.db);
       const current = journal.state(ref);
       if (current.retired || current.users.length || (current.claim && current.claim.operationId!==id)) return false;

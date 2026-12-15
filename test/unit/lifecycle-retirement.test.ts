@@ -19,7 +19,7 @@ function fixture(reuse = false) {
   const db = new Database(":memory:");
   db.exec("PRAGMA foreign_keys=ON");
   installLifecycle(db);
-  const store = new LifecycleStore(db);
+  const store = new LifecycleStore(db,() => "2000-01-01T00:00:00.000Z");
   store.request(request);
   const itemIds = ["a","b"];
   store.begin({ id: "attempt",reason: "initial",itemIds });
@@ -255,6 +255,8 @@ test("recheck sibling policy demand, even if evicted, and fence all shared items
   expect(store.claim(workId,"source","op","1",authorize)).toBe(false);
   expect(store.candidates(workId)).toEqual([]);
   lifecycle.withdraw("later",1);
+  expect(store.claim(workId,"source","op","2",authorize)).toBe(false);
+  db.run("UPDATE lifecycle_requests SET withdrawn_at='2000-01-01T00:00:00.000Z' WHERE id='later'");
   expect(store.claim(workId,"source","op","2",authorize)).toBe(true);
   expect(() => assertNoRetirement(db,["sibling"])).toThrow(/retirement/);
   store.finish(workId,"source","op","3");

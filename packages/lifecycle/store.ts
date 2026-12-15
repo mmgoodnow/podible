@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { reservationAction } from "@podible/engine/demand";
 import { DemandStore } from "./demand";
 import { AttemptStore, reservationManifest } from "./attempts";
 import { consumerManifest, InventoryStore, sourcePairs, versionContributions } from "./inventory";
@@ -58,8 +59,8 @@ export class LifecycleStore {
     for (const id of items) this.db.run(
       "INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES(?,?,?,?)", [id,event,reference,at]);
   }
-  private transaction(fn: (at: string) => void) {
-    this.db.transaction(() => fn(this.now())).immediate();
+  private transaction<T>(fn: (at: string) => T) {
+    return this.db.transaction(() => fn(this.now())).immediate();
   }
 
   item(id: string) {
@@ -87,17 +88,12 @@ export class LifecycleStore {
   }
 
   withdraw(requestId: string, userId: number) {
-    this.transaction(at => {
-      const ids = new DemandStore(this.db).withdraw(requestId,userId,at);
-      if (!ids.length) throw new Error("No active request for this user");
+    return this.transaction(at => {
+      const plan = new DemandStore(this.db).withdraw(requestId,userId,at);
+      if (!plan) throw new Error("No active request for this user");
       const attempts = new AttemptStore(this.db);
-      for (const attempt of attempts.abandonedBy(requestId)) {
-        // A staged binding may already exist outside SQLite. Its current
-        // writer owns reconciliation even after the last request leaves.
-        if (this.row(`SELECT 1 FROM lifecycle_publications p JOIN lifecycle_versions v ON v.id=p.version_id
-          WHERE v.acquisition_id=? AND p.status='staged' AND p.scope IS NULL`,attempt)) continue;
-        attempts.finish(attempt,at,"cancelled");
-      }
+      for (const attempt of plan.cancel) attempts.finish(attempt,at,"cancelled");
+      return plan;
     });
   }
   assertStaged(id: string, versionId: string) {
@@ -112,7 +108,8 @@ export class LifecycleStore {
     this.transaction(at => {
       const attempts = new AttemptStore(this.db);
       this.assertStaged(id,versionId);
-      if (attempts.wanted(id).length) throw new Error("Publication cancellation no longer authorized");
+      if (reservationAction(attempts.reservation(id)) !== "settle")
+        throw new Error("Publication cancellation no longer authorized");
       this.db.run("DELETE FROM lifecycle_publications WHERE status='staged' AND scope IS NULL AND version_id=?",[versionId]);
       attempts.finish(id,at,"cancelled");
     });

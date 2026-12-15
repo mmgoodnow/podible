@@ -25,7 +25,7 @@ export function downloadRemainingBytes(snapshot: Pick<TorrentSnapshot, "sizeByte
     ? Math.max(0, snapshot.sizeBytes - snapshot.bytesDone) : null;
 }
 
-export type DownloadProgress = { lastBytes: number; progressedAt: number; startedAt: number };
+export type DownloadProgress = { lastBytes: number; progressedAt: number; startedAt: number; awaitingStart?: boolean };
 
 export function advanceDownloadProgress(snapshot: TorrentSnapshot, previous?: DownloadProgress) {
   const now = Date.parse(snapshot.observedAt);

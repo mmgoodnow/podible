@@ -9,7 +9,9 @@ const located = z.object({
   attachment: z.json().optional(),
   saved: z.object({
     offline: z.boolean(),
-    progress: z.object({ lastBytes: z.number(), progressedAt: z.number().int(), startedAt: z.number().int() }),
+    progress: z.object({
+      lastBytes: z.number(), progressedAt: z.number().int(), startedAt: z.number().int(), awaitingStart: z.boolean().optional(),
+    }),
   }).optional(),
 }).strict();
 

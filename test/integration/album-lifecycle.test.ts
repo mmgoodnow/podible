@@ -929,7 +929,12 @@ test("lost publish reply and partial withdrawal reconcile just the abandoned tra
     await f.app.command("first","withdraw",{requestId:first.requestId});
     throw new Error("Lost publication response");
   };
-  await expect(f.app.run(first.jobId!)).rejects.toThrow("Lost publication response");
+  await f.app.step(first.jobId!);
+  await f.app.step(first.jobId!);
+  expect(f.app.operation(first.jobId!)).toMatchObject({ status: "ready", failures: 0 });
+  const [staged] = f.published.keys();
+  expect(await f.services.submitted(staged!, itemIds)).toEqual(itemIds);
+  expect(f.app.db.query("SELECT status FROM lifecycle_publications").values()).toEqual([["staged"], ["staged"]]);
   const retract = f.services.retract;
   let calls = 0;
   f.services.retract = async (version,ids) => {
@@ -1109,7 +1114,7 @@ test("a shared pack survives partial withdrawal and publishes only the remaining
 
 test("demand returning during publication adds only the newly wanted track", async () => {
   using f = fixture();
-  const { command,run } = f.app;
+  const { command,step } = f.app;
   const first = await command("first");
   const family = f.services.families[0]!;
   const resolve = family.resolve;
@@ -1124,7 +1129,11 @@ test("demand returning during publication adds only the newly wanted track", asy
     await publish(version,coverage);
     if (sent.length === 1) expect((await command("first")).jobId).toBe(first.jobId);
   };
-  await expect(run(first.jobId!)).rejects.toThrow("coverage");
+  await step(first.jobId!);
+  await step(first.jobId!);
+  expect(f.app.operation(first.jobId!)).toMatchObject({ status: "ready", failures: 0 });
+  expect(sent).toEqual([[tracks[0]!.id]]);
+  expect(f.app.db.query("SELECT status FROM lifecycle_publications").values()).toEqual([["staged"], ["staged"]]);
   await f.restart().run(first.jobId!);
   expect(sent).toEqual(tracks.map(track => [track.id]));
   expect(f.registrations).toEqual(["original"]);
@@ -1228,6 +1237,65 @@ test("a mismatched job link or checkpoint cannot register a different transfer",
   await expect(run(jobId!)).rejects.toThrow("Mismatched selection checkpoint");
   expect(f.observations).toEqual(["original"]);
   expect(f.registrations).toEqual(["original"]);
+});
+
+test.each(["still wanted", "opening returns", "encore withdrawn later"])(
+  "independent tracks in one album have separate retirement clocks (%s)", async scenario => {
+    using f = fixture("fresh");
+    const { command, run, operation, db, repo } = f.app;
+    const family = f.services.families[0]!;
+    family.resolve = async catalogId => ({ workId, items: tracks.filter(track => track.id === workId + ":track:" + catalogId) });
+    family.rank = (scope, offers) => offers.filter(candidate =>
+      candidate.release.externalId === (scope.items[0]!.id === tracks[0]!.id ? "original" : "remaster"));
+    const opening = { ...album, catalogId: "opening" };
+    const first = await command("first", "request", opening);
+    await run(first.jobId!);
+    const second = await command("second", "request", { ...album, catalogId: "encore" });
+    await run(second.jobId!);
+    expect(f.registrations).toEqual(["original", "remaster"]);
+    const active = () => tracks.map(track => repo.itemJobs.store.item(track.id).active);
+    const versions = active();
+    expect(versions).toEqual([...f.published.keys()]);
+
+    f.state.seedSeconds = 30 * day;
+    const before = Date.now();
+    const { jobId } = await command("first", "withdraw", { requestId: first.requestId });
+    expect(jobId).toEqual(expect.any(Number));
+    const due = operation(jobId!).due_ms;
+    expect(due).toBeGreaterThanOrEqual(before + 30 * day * 1000);
+    expect(due).toBeLessThanOrEqual(Date.now() + 30 * day * 1000);
+    const returned = scenario === "opening returns";
+    if (returned) expect((await command("first", "request", opening)).jobId).toBeNull();
+    expireGrace(db, 1);
+    if (scenario === "encore withdrawn later") {
+      const later = await command("second", "withdraw", { requestId: second.requestId });
+      await f.app.step(jobId!);
+      expect(operation(jobId!)).toMatchObject({status:"waiting",due_ms:operation(later.jobId!).due_ms});
+    } else await run(jobId!);
+
+    expect(f.removals).toEqual(returned ? [] : ["original"]);
+    expect(f.records.has("transfer:original")).toBe(returned);
+    expect(f.records.has("transfer:remaster")).toBe(true);
+    expect(active()).toEqual(versions);
+    for (const name of ["original", "remaster"])
+      expect(readFileSync(f.disc(name).path)).toEqual(Buffer.alloc(4096, name));
+  });
+
+test("a wanted track protects its shared pack after the album request's grace expires", async () => {
+  using f = fixture("fresh");
+  const { command, run, db, repo } = f.app;
+  const first = await command("first");
+  await run(first.jobId!);
+  f.services.families[0]!.resolve = async () => ({ workId, items: [tracks[1]!] });
+  expect((await command("second")).jobId).toBeNull();
+  const { jobId } = await command("first", "withdraw", { requestId: first.requestId });
+  expireGrace(db, 1);
+  f.state.seedSeconds = 30 * day;
+  expect(repo.itemJobs.retirement.candidates(workId)).toEqual([]);
+  if (jobId !== null) await run(jobId);
+  expect(f.removals).toEqual([]);
+  expect(f.records.has("transfer:original")).toBe(true);
+  expect(repo.itemJobs.store.item(tracks[1]!.id)).toMatchObject({ claims: 1, active: [...f.published.keys()][0] });
 });
 
 async function withdrawOriginal(f: ReturnType<typeof fixture>) {
@@ -1410,4 +1478,117 @@ test("partial disc coverage is rejected before staging or publication and can be
   expect(f.published.size).toBe(1);
   const [original] = f.published.keys();
   f.app.expectTracks(1, original!);
+});
+
+test.each([1, 2])("a staged album cannot retract after losing %i live request memberships on restart", async count => {
+  using f = fixture("converted");
+  const first = await f.app.command("first");
+  const second = await f.app.command("second");
+  const job = first.jobId!;
+  const verify = f.services.verify;
+  f.services.verify = async () => "pending" as const;
+  await f.app.step(job);
+  await f.app.step(job);
+  expect(f.app.operation(job)).toMatchObject({ stage: "verify-publication", status: "waiting" });
+  const [staged] = f.published.keys();
+  await f.app.command("first", "withdraw", { requestId: first.requestId });
+  f.app.expectTracks(1, null, staged!);
+
+  // The withdrawal was valid. Only the surviving listener's membership proof is lost.
+  const lost = itemIds.slice(0, count);
+  for (const item of lost)
+    expect(f.app.db.run("DELETE FROM lifecycle_request_items WHERE id=? AND item_id=?", [second.requestId, item]).changes).toBe(1);
+  f.services.verify = verify;
+  const app = f.restart();
+  await expect(app.step(job)).rejects.toThrow("Incomplete acquisition authorization");
+  expect(await f.services.submitted(staged!, itemIds)).toEqual(itemIds);
+  expect(app.db.query("SELECT status FROM lifecycle_acquisitions").values()).toEqual([["open"]]);
+
+  for (const item of lost)
+    app.db.run("INSERT INTO lifecycle_request_items(id,item_id) VALUES(?,?)", [second.requestId, item]);
+  app.expectTracks(1, null, staged!);
+  await app.run(job);
+  app.expectTracks(1, staged!);
+  expect(f.registrations).toEqual(["original"]);
+});
+
+test("partial withdrawal revives a failed album publisher for the surviving listener after restart", async () => {
+  using f = fixture("converted");
+  const first = await f.app.command("first");
+  const job = first.jobId!;
+  f.services.families[0]!.resolve = async () => ({ workId, items: [tracks[0]!] });
+  expect((await f.app.command("second")).jobId).toBe(job);
+  f.app.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job]);
+  f.state.missingEncore = true;
+  await expect(f.app.run(job)).rejects.toThrow("Publication not verified");
+  expect(f.app.operation(job)).toMatchObject({ stage: "verify-publication", status: "failed" });
+  const [staged] = f.published.keys();
+  expect(await f.services.submitted(staged!, itemIds)).toEqual(itemIds);
+  const retire = await f.app.command("first", "withdraw", { requestId: first.requestId });
+
+  // No new request or forced deadline: withdrawal alone must wake the original writer.
+  const app = f.restart();
+  expect(await app.tick()).toBe(true);
+  expect(app.repo.getJobStatus(job)).toBe("succeeded");
+  expect(await f.services.submitted(staged!, itemIds)).toEqual([tracks[0]!.id]);
+  expect(app.db.query("SELECT item_id,status,version_id FROM lifecycle_publications").values())
+    .toEqual([[tracks[0]!.id, "active", staged!]]);
+  f.state.seedSeconds = 30 * day;
+  expireGrace(app.db, 1);
+  await app.run(retire.jobId!);
+  expect(f.registrations).toEqual(["original"]);
+  expect(f.removals).toEqual([]);
+});
+
+test("last withdrawal during album verification survives restart without spending a retry", async () => {
+  using f = fixture("converted");
+  const first = await f.app.command("first");
+  const job = first.jobId!;
+  f.app.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job]);
+  const verify = f.services.verify;
+  f.services.verify = async (version, coverage) => {
+    const visible = await verify(version, coverage);
+    await f.app.command("first", "withdraw", { requestId: first.requestId });
+    return visible;
+  };
+  await f.app.step(job);
+  await f.app.step(job);
+  f.services.verify = verify;
+  expect(f.app.operation(job)).toMatchObject({ status: "ready", failures: 0 });
+  const [staged] = f.published.keys();
+  f.app.expectTracks(0, null, staged!);
+  expect(await f.services.submitted(staged!, itemIds)).toEqual(itemIds);
+
+  const app = f.restart();
+  expect(await app.tick()).toBe(true);
+  expect(app.repo.getJobStatus(job)).toBe("succeeded");
+  app.expectTracks(0, null);
+  expect(app.db.query("SELECT status FROM lifecycle_acquisitions").values()).toEqual([["cancelled"]]);
+  expect(f.published.size).toBe(0);
+  expect(f.registrations).toEqual(["original"]);
+  expect(f.removals).toEqual([]);
+});
+
+test("returning album demand revives a terminally failed staged publisher after withdrawal", async () => {
+  using f = fixture("converted");
+  const first = await f.app.command("first");
+  const job = first.jobId!;
+  f.app.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job]);
+  f.state.missingEncore = true;
+  await expect(f.app.run(job)).rejects.toThrow("Publication not verified");
+  expect(f.app.operation(job)).toMatchObject({ stage: "verify-publication", status: "failed" });
+  const [staged] = f.published.keys();
+  const retire = await f.app.command("first", "withdraw", { requestId: first.requestId });
+  f.app.expectTracks(0, null, staged!);
+
+  const app = f.restart();
+  f.state.missingEncore = false;
+  expect((await app.command("second")).jobId).toBe(job);
+  expect(app.operation(job).status).not.toBe("failed");
+  await app.run(job);
+  expireGrace(app.db, 1);
+  await app.run(retire.jobId!);
+  app.expectTracks(1, staged!);
+  expect(f.registrations).toEqual(["original"]);
+  expect(f.removals).toEqual([]);
 });

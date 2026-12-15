@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { reservationAction } from "@podible/engine/demand";
 import { AttemptStore } from "@podible/lifecycle/store";
 import { assertPositiveInt } from "./positive-id";
 import { dbSql, typedGet, typedRun } from "./typed";
@@ -301,6 +302,10 @@ export class JobStore {
     if (!usesLifecycle(this.db)) return null;
     return new AttemptStore(this.db).authority(this.boundAcquisition(job));
   }
+  downloadAction(job:JobRow) {
+    if (!usesLifecycle(this.db)) return null;
+    return reservationAction(new AttemptStore(this.db).reservation(this.boundAcquisition(job)));
+  }
   requiresRequest(job:JobRow) {
     const authority = this.jobAuthority(job);
     if (authority !== null) return authority !== "independent" && authority !== "both";
@@ -345,6 +350,16 @@ export class JobStore {
   }
   listRecentJobs(limit = 25): JobRow[] {
     return this.jobRows("ORDER BY j.id DESC LIMIT ?", [Math.max(1, Math.trunc(limit))]);
+  }
+
+  resumeReservation(jobId: number) {
+    if (!this.db.inTransaction) throw new Error("Expected reservation transaction");
+    const link = this.getJobExecution(jobId);
+    const ops = new OperationStore(this.db,this.beforeWrite);
+    const current = link && ops.get(link.run_id);
+    if (!current || link?.owner_token !== null) throw new Error("Missing reservation checkpoint");
+    if (current.status === "failed") this.retryJob(jobId);
+    else if (!ops.wake(current.id)) throw new Error("Invalid reservation state");
   }
 
   cancelAcquisition(jobId: number, decision?: string | null) {

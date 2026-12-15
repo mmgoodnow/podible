@@ -28,10 +28,19 @@ export function assertRetentionIdle(claims: RetentionClaims) {
 }
 
 export function pastRequestGrace(requests: readonly (string | null)[], now: number) {
-  return requests.length > 0 && requests.every(request => {
-    const at = Date.parse(request ?? "");
-    return Number.isFinite(at) && now - at >= requestGrace;
-  });
+  const end = requestGraceEnd(requests);
+  return end !== null && now >= end;
+}
+
+export function requestGraceEnd(dates: readonly (string | null)[]) {
+  if (!dates.length) return null;
+  let latest = -Infinity;
+  for (const date of dates) {
+    const at = Date.parse(date ?? "");
+    if (!Number.isFinite(at)) return null;
+    latest = Math.max(latest,at);
+  }
+  return latest + requestGrace;
 }
 
 export type RemovalOption = {

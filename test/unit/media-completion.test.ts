@@ -57,6 +57,42 @@ for (const mode of ["poll", "shared"] as const) {
   });
 }
 
+test.each(["stuck", "progress", "offline", "shared", "limit", "offline limit", "lost claim"])(
+  "inactive download after an expired stall window: %s", async scenario => {
+    const minute = 60_000;
+    const startedAt = Date.parse(base.observedAt);
+    const elapsed = scenario === "limit" ? 24 * 60 : scenario === "offline limit" ? 24 * 60 - 1 : 11;
+    let now = startedAt + elapsed * minute;
+    let online = !scenario.startsWith("offline");
+    let active = true;
+    const starts: number[] = [];
+    const execution: NonNullable<WorkerContext["execution"]> = {
+      key: "inactive", run: async (_, work) => work(),
+      assertActive() { if (!active) throw new Error("Lost claim"); },
+      async sleep(_, delay) {
+        now += delay;
+        if (now > startedAt + (elapsed + 15) * minute) throw new Error("Unbounded inactive wait");
+        online = true;
+      },
+    };
+    const result = waitForTorrentCompletion({
+      execution, downloadNetworkAvailable: async () => {
+        if (scenario === "lost claim") active = false;
+        return online;
+      },
+    }, "watch", {
+      ref: base.ref, location: base.location, pollMs: 5 * minute,
+      initialProgress: () => ({ startedAt, progressedAt: startedAt, lastBytes: 0 }),
+      observe: async () => ({ ...base, state: "inactive", observedAt: new Date(now).toISOString(),
+        bytesDone: scenario === "progress" && starts.length ? 10 : 0 }),
+      resume: scenario === "shared" ? undefined : async () => { starts.push((now - startedAt) / minute); },
+    });
+    if (scenario === "lost claim") await expect(result).rejects.toThrow("Lost claim");
+    else expect((await result).complete).toBe(false);
+    const expected = { stuck: [11, 16], progress: [11, 16, 21], offline: [12, 17] };
+    expect(starts).toEqual(expected[scenario as keyof typeof expected] ?? []);
+  });
+
 test("a storage error retries the client read rather than persisting a failed snapshot", async () => {
   let reads = 0;
   const saved = new Map<string, unknown>();

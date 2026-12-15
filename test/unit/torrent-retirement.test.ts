@@ -24,7 +24,7 @@ import { BooksRepo } from "../../src/repo";
 test("an item removal and a producer cannot both own a client registration across restart", async () => {
   const s = await retirementFixture({converted:true});
   try {
-    const lifecycle = new LifecycleStore(s.db);
+    const lifecycle = new LifecycleStore(s.db,() => "2000-01-01T00:00:00.000Z");
     lifecycle.request({ id:"request",userId:1,workId:"album",family:"fixture",items:[{id:"a",format:"part",policyKey:"default"}] });
     lifecycle.begin({id:"attempt",reason:"initial",itemIds:["a"]});
     const transfer = {id:"torrent:1",clientId:s.ref.clientId,nativeId:s.ref.infoHash};

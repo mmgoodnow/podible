@@ -11,11 +11,12 @@ import { acceptCandidate } from "@podible/engine/rules";
 import { rejectedBookOffer, selectSearchCandidates } from "../library/agents";
 import { retainedRegistration } from "../library/book-releases";
 import { rejectedSnatch, runSnatchGroup } from "../library/service";
-import { currentBookQualityBaseline, bookAutomaticUpgradeAllowed, validateBookRepair } from "../library/quality-state";
+import { currentBookQualityBaseline, bookAutomaticUpgradeAllowed, pendingBookReview, finalizeBookUpgrade, validateBookRepair } from "../library/quality-state";
 import { assessBookUpgrade } from "../library/quality-agent";
 import { assessBookQuality, type BookQualityAssessment } from "../library/quality";
 import type { JobRow, MediaType } from "../app-types";
-import { durableStep, workerLog, type WorkerContext } from "./context";
+import { assertWorkerActive, durableStep, workerLog, type WorkerContext } from "./context";
+import { bookTransferIntent, directedSearch } from "../media/book-search";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { selectWithIndexerRecovery } from "./indexer-search";
 import { z } from "zod";
@@ -49,6 +50,39 @@ export type AcquirePayload = {
 
 const feedCandidateSchema = z.array(z.number().int().positive()).min(1).max(1000);
 class DemandEnded extends Error {}
+
+// Import closes each transfer reservation before the edition review. If the
+// last reader left then, the next ordinary request owns the unfinished review.
+async function resumeBookReview(ctx: WorkerContext, bookId: number, media: MediaType, wanted: () => boolean) {
+  const {repo} = ctx;
+  if (!bookAutomaticUpgradeAllowed(repo,bookId,media)) return false;
+  for (const edition of repo.assets.listManifestationsByBook(bookId)) {
+    if (edition.kind !== media || edition.preferred_score >= 0) continue;
+    const intent = pendingBookReview(repo,bookId,media,edition.id);
+    if (!intent) continue;
+    if (intent.baseline === null && repo.assets.editions(bookId)[media]) continue;
+    const assets = repo.assets.listAssetsByManifestation(edition.id);
+    if (assets.length !== intent.parts || !assets.every((asset,index) => {
+      if (!asset.source_release_id || asset.sequence_in_manifestation !== index) return false;
+      const [owner] = repo.listReleaseDownloadJobs(asset.source_release_id);
+      if (owner?.status !== "succeeded" || owner.book_id !== bookId || !repo.requiresRequest(owner) ||
+          repo.assets.findAssetByImportKey("import:"+owner.id)?.id !== asset.id) return false;
+      const part = bookTransferIntent.parse(JSON.parse(owner.payload_json ?? "{}"));
+      return part.manifestationId === edition.id && part.sequenceInManifestation === index &&
+        part.audioEditionRequestId === undefined && part.repairReviewJobId === undefined;
+    })) continue;
+    if (!wanted()) return false;
+    try {
+      const status = await finalizeBookUpgrade(repo,ctx.getSettings(),edition.id,ctx.modelProvider,
+        () => assertWorkerActive(ctx), () => { if (!wanted()) throw new DemandEnded(); });
+      if (status === "active") return true;
+    } catch (error) {
+      if (error instanceof DemandEnded) return false;
+      throw error;
+    }
+  }
+  return false;
+}
 
 // Quality applies to the whole edition. A part of a losing group can still
 // contribute to a different edition, even in this same search.
@@ -130,6 +164,14 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
       if (saved?.ranking && rankingDigest(saved, saved.ranking.rules, saved.ranking.backup) !== saved.ranking.digest)
         throw new Error("Mismatched book ranking");
       if (!saved?.adding && !wanted(media)) return result;
+      if (!saved && requiresDemand && !directedSearch(payload) && !payload.feedCandidateIds &&
+          !payload.remainingChoices && !payload.considerUpgrade && !audioEdition && !payload.repairReviewJobId) {
+        if (await resumeBookReview(ctx,book.id,media,() => wanted(media))) {
+          progress?.save(media,"queued");
+          return {...result,snatchSucceeded:true};
+        }
+        if (!wanted(media)) return result;
+      }
       const feedEligible = payload.feedCandidateIds
         ? await durableStep(ctx, `${media}:feed-eligibility`, () => feedNeedsBook(ctx, book.id, media, payload.considerUpgrade))
         : true;

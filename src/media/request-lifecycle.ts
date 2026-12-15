@@ -16,13 +16,15 @@ export function withdrawMediaRequest(repo: BooksRepo, kind: "movies" | "tv", req
     const request = media.requestById(requestId);
     if (!request) throw new Error(kind === "movies" ? "Unknown movie request" : "Unknown TV request");
     if (request.withdrawn_at !== null) return;
-    const abandoned = media.withdrawRequest(requestId);
+    const plan = media.withdrawRequest(requestId);
+    if (!plan) return;
+    const prefix = kind === "movies" ? "movie:" : "tv:";
     const remaining = media.activeRequestCount(request.target_id);
-    let reconcile = !remaining;
+    let reconcile = !remaining || (plan !== true && plan.released.length > 0);
     for (const {attempt:acquisition} of media.openJobs(request.target_id)) {
       const scope = !("request_id" in acquisition) ? "shared"
         : acquisition.request_id === requestId ? "withdrawn-request" : "other-request";
-      const cancel = abandoned ? abandoned(acquisition.id) : endsAcquisition(scope, remaining);
+      const cancel = plan === true ? endsAcquisition(scope,remaining) : plan.cancel.has(prefix + acquisition.id);
       if (!cancel) continue;
       if (acquisition.job_id !== null) repo.cancelAcquisition(acquisition.job_id,acquisition.decision_json);
       media.finishAcquisition(acquisition.id, "cancelled");

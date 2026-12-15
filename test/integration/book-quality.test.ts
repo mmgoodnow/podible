@@ -882,6 +882,135 @@ test.each(["complete", "manual", "truncated"])("initial multipart waits for ever
   } finally { search.mockRestore(); await f.close(); }
 });
 
+test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-add", "different-offer"])(
+  "returning demand after the last live part was withdrawn: %s", async scenario => {
+  const f = await fixture("ebook", true);
+  const search = spyOn(service, "runSearchBatch");
+  const upstream = spyOn(globalThis, "fetch");
+  try {
+    convertApplication(f.db);
+    const reader = f.repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "reader" });
+    const bytes = Buffer.from("%PDF-1.4\nA complete book.");
+    const descriptors = new Map<string, Uint8Array>();
+    const offers = ["first", "second"].map(guid => {
+      const torrentBytes = bencode.encode({ info: { name: guid + ".pdf", length: bytes.length,
+        "piece length": 16384, pieces: Buffer.alloc(20) } });
+      const infoHash = inspectMetainfo(torrentBytes).infoHash;
+      const url = "https://fixture.invalid/" + guid;
+      descriptors.set(url, torrentBytes);
+      return { provider: "Fixture", url, guid, infoHash, title: "A complete book Author English " + guid + " PDF",
+        mediaType: "ebook" as const, sizeBytes: bytes.length, seeders: 10, leechers: 0, raw: {} };
+    });
+    upstream.mockImplementation((async input => {
+      const descriptor = descriptors.get(String(input));
+      if (!descriptor) throw new Error("Unexpected fetch");
+      return new Response(descriptor);
+    }) as typeof fetch);
+    search.mockResolvedValue({ results: offers, failures: [] });
+    const reviewer = (parts = [0, 1]) => model([{ primaryQuery: "A complete book Author", alternateQuery: null },
+      { selections: [{ parts }], confidence: 1, reason: "Both volumes" },
+      { selectedIndices: [0], confidence: 1, reason: "One volume" }]);
+    let review = reviewer();
+    const client = new MockBookTorrentClient(path.join(f.root, ".podible", "downloads"));
+    const context = () => ({ repo: f.repo, getSettings: () => f.settings, modelProvider: review.provider,
+      bookTorrentClient: client, downloadNetworkAvailable: async () => true, onLog() {} });
+    async function request() {
+      f.repo.catalog.recordRequest(f.book.id, reader.id);
+      const parent = service.triggerAutoAcquire(f.repo, f.book.id, ["ebook"]);
+      expect(await operationDispatcher(context())()).toBe(true);
+      expect(f.repo.getJobStatus(parent)).toBe("succeeded");
+    }
+    const hashes = offers.map(offer => offer.infoHash);
+    const [first, second] = scenario === "changed-later" ? [...hashes].reverse() : hashes;
+    const download = (hash: string) => f.repo.listReleaseDownloadJobs(f.repo.bookReleases.byInfoHash(hash)!.id)[0]!;
+    async function turn(hash: string) {
+      const id = f.repo.getJobExecution(download(hash).id)!.run_id;
+      const claim = f.repo.operations.claim("download", { id, concurrency: 1, leaseMs: 30_000 });
+      await machineHandlers(context()).download(claim!);
+    }
+    async function complete(hash: string) {
+      const record = client.records.get(hash)!;
+      await fs.writeFile(record.files[0]!.path, bytes);
+      Object.assign(record.snapshot, { state: "seeding", complete: true, bytesDone: bytes.length });
+      await turn(hash);
+      await turn(hash);
+      expect(download(hash).status).toBe("succeeded");
+    }
+    const lost = scenario === "lost-add" || scenario === "different-offer";
+    const interrupted = lost || scenario === "absent-add";
+    if (interrupted) {
+      if (lost) client.beforeAdd = hash => { if (hash === second) client.failAddReplyOnce = true; };
+      else client.rejectedHashes.add(second!);
+      await expect(request()).rejects.toThrow(lost ? "Lost add acknowledgment" : "Fixture torrent engine unavailable");
+      client.beforeAdd = undefined;
+      client.rejectedHashes.clear();
+    } else await request();
+    await complete(first!);
+    const original = f.repo.assets.listAssetsByBook(f.book.id)[0]!;
+    if (!interrupted) {
+      await turn(second!);
+      await turn(second!);
+    }
+    expect(f.repo.catalog.withdrawRequest(f.book.id, reader.id)).toBe(true);
+    expect(f.repo.catalog.claims(f.repo.catalog.getBook(f.book.id)!)).toEqual([]);
+    if (interrupted) {
+      f.db.run("UPDATE operations SET due_ms=0 WHERE kind='acquire'");
+      expect(await operationDispatcher(context())()).toBe(true);
+      expect(f.repo.listJobsByType("acquire")[0]!.status).toBe("cancelled");
+      expect(f.repo.listJobsByType("download")).toHaveLength(1);
+      const retained = f.repo.bookReleases.byInfoHash(second!);
+      if (lost) expect(retained?.status).toBe("failed");
+      else expect(retained).toBeNull();
+    } else {
+      await turn(second!);
+      expect(download(second!).status).toBe("cancelled");
+      expect(client.controls).toEqual(["quiesce"]);
+    }
+    f.reopen();
+    review = reviewer(scenario === "reversed" ? [1, 0] : [0, 1]);
+    expect(f.repo.bookReservations(f.book.id, ["ebook"])).toEqual([]);
+    if (scenario === "lost-add" || scenario === "absent-add" || scenario === "different-offer") {
+      // The edition owns the ordered selection, not the search worker's private ranking.
+      expect(f.repo.getJsonState(bookUpgradeKey(original.manifestation_id!))).toMatchObject({
+        selection:{jobId:expect.any(Number),offers:[expect.any(String),expect.any(String)]},
+      });
+      expect(f.db.run("DELETE FROM app_state WHERE key GLOB 'acquisition:ranking:*'").changes).toBeGreaterThan(0);
+    }
+    if (scenario === "different-offer") {
+      const other = bencode.encode({ info: { name: "other.pdf", length: bytes.length,
+        "piece length": 16384, pieces: Buffer.alloc(20) } });
+      const replacement = { ...offers[1]!, guid: "other", url: "https://fixture.invalid/other", infoHash: inspectMetainfo(other).infoHash };
+      descriptors.set(replacement.url, other);
+      search.mockResolvedValue({ results: [offers[0]!, replacement], failures: [] });
+      await request();
+      expect(JSON.parse(download(replacement.infoHash).payload_json!).manifestationId).not.toBe(original.manifestation_id);
+      expect(f.repo.bookReleases.byInfoHash(second!)?.status).toBe("failed");
+      return;
+    }
+    if (scenario.startsWith("changed")) {
+      descriptors.set(offers[1]!.url, bencode.encode({ info: { name: "different.pdf", length: bytes.length,
+        "piece length": 16384, pieces: Buffer.alloc(20) } }));
+      await expect(request()).rejects.toThrow("Returning book part changed identity");
+      expect(download(second!).status).toBe("cancelled");
+      expect(client.adds).toEqual(hashes);
+      return;
+    }
+    await request();
+    await complete(second!);
+    const published = f.repo.assets.editions(f.book.id).ebook;
+    if (scenario === "reversed") {
+      expect(f.repo.assets.listAssetsByManifestation(original.manifestation_id!)).toHaveLength(1);
+      expect(published).toBeNull();
+      return;
+    }
+    expect(published?.manifestation.id).toBe(original.manifestation_id!);
+    expect(published?.containers.map(asset => asset.sequence_in_manifestation)).toEqual([0, 1]);
+    expect(published?.containers[0]?.id).toBe(original.id);
+    expect(client.adds).toEqual([first, second]);
+    expect(search).toHaveBeenCalledTimes(2);
+  } finally { upstream.mockRestore(); search.mockRestore(); await f.close(); }
+});
+
 test("a finishing multipart sibling cannot publish the incomplete upgrade or displace its recovery on restart", async () => {
   const f = await fixture("ebook", true);
   const search = spyOn(service, "runSearchBatch");

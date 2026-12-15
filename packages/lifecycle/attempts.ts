@@ -1,7 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { decisionEvents, decisionOwner } from "./schema";
 
-export type Authority = "request" | "independent" | "both" | "unknown";
+import type { Authority, Reservation } from "@podible/engine/demand";
+export type { Authority };
 type Decision = {
   releaseId: string; transferId?: string; cursor?: string; rankingId?: string; reason?: string;
   hash?: string; action?: "next" | "stop"; position?: number; baseline?: string; jobId?: number;
@@ -123,26 +124,29 @@ export class AttemptStore {
     return rows.map(({event,reference}) => ({event,reference}));
   }
 
-  /** Called in the withdrawal transaction. Unrelated suspended jobs must
-   * not be cancelled just because they currently have no live claims. */
-  abandonedBy(request: string) {
+  // Claims belong to the reserved items, not to every item in the same
+  // work. Directed approvals are filtered in attemptDemand. A staged
+  // external write must stay with its writer until it has been retracted.
+  reservation(id: string): Reservation {
+    const authority = this.authority(id);
+    const uncertain = !!this.db.query(`SELECT 1 FROM lifecycle_acquisition_items m
+      WHERE m.acquisition_id=? AND m.reserved=1 AND ${uncertainClaim} LIMIT 1`).get(id);
+    const stagedWrites = !!this.db.query(`SELECT 1 FROM lifecycle_publications p
+      JOIN lifecycle_versions v ON v.id=p.version_id
+      WHERE v.acquisition_id=? AND p.status='staged' AND p.scope IS NULL LIMIT 1`).get(id);
+    return { id, authority, wanted:this.wanted(id).length > 0, uncertain, stagedWrites };
+  }
+
+  affectedBy(request: string) {
     if (!this.db.inTransaction) throw new Error("Expected withdrawal transaction");
-    if (!this.db.query("SELECT 1 FROM lifecycle_requests WHERE id=? AND withdrawn_at IS NOT NULL").get(request))
-      throw new Error("Expected a withdrawn request");
-    // A directed action needs its original approval even if another user
-    // wants the same items. A shared action needs any one live reservation.
-    const rows = this.db.query<{id:string},[string]>(`
+    // Don't cancel unrelated jobs that happen to be suspended.
+    return this.db.query<{id:string},[string]>(`
       SELECT id FROM lifecycle_acquisitions WHERE required_request_id=?1 AND status='open'
       UNION
       SELECT a.id FROM lifecycle_request_items r
       JOIN lifecycle_acquisition_items m ON m.item_id=r.item_id AND m.reserved=1
       JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id AND a.status='open' AND a.required_request_id IS NULL
-      WHERE r.id=?1 AND NOT EXISTS (
-        SELECT 1 FROM (${attemptDemand}) live WHERE live.acquisition_id=a.id AND live.request_id IS NOT NULL
-      )`).all(request);
-    const uncertain = this.db.query(`SELECT 1 FROM lifecycle_acquisition_items m
-      WHERE m.acquisition_id=? AND m.reserved=1 AND ${uncertainClaim}`);
-    return new Set(rows.filter(row => this.authority(row.id) === "request" && !uncertain.get(row.id)).map(row => row.id));
+      WHERE r.id=?1`).all(request).map(row => this.reservation(row.id));
   }
 
   wanted(id: string) {

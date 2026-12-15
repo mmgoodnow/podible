@@ -1,9 +1,42 @@
 import { test, expect } from "bun:test";
 import { chooseRemoval, pastRequestGrace, underPressure, type RemovalOption } from "@podible/engine/retention";
-import { desiredAvailability, requesterCount, type ItemDemand } from "@podible/engine/demand";
+import { desiredAvailability, requesterCount, withdrawalPlan, registrationGraceEnd,
+  type ItemDemand, type Reservation } from "@podible/engine/demand";
 
 const watched = { playCount: 1, lastViewedAt: "2020-01-01" };
 const movie: RemovalOption = { key: "movie:1", eligible: true, requests: 1, history: [watched], device: "1", reclaimableBytes: 4096 };
+
+test("withdrawal stops only request-owned jobs, keeping the publisher for partial and complete retractions", () => {
+  const base: Reservation = { id:"last", authority:"request", wanted:false, stagedWrites:false, uncertain:false };
+  const plan = withdrawalPlan([], [
+    base,
+    { ...base,id:"shared",wanted:true },
+    { ...base,id:"direct",authority:"independent" },
+    { ...base,id:"joined",authority:"both" },
+    { ...base,id:"unproven",authority:"unknown" },
+    { ...base,id:"incomplete",uncertain:true },
+    { ...base,id:"partial",stagedWrites:true,wanted:true },
+    { ...base,id:"complete",stagedWrites:true },
+  ]);
+  expect(plan.cancel).toEqual(new Set(["last"]));
+  expect(plan.reconcile).toEqual(new Set(["partial","complete"]));
+  expect(plan.reviewAt).toBeNull();
+});
+
+test("review the first eligible item, but protect each shared transfer through its last consumer", () => {
+  const first = {itemId:"a",withdrawals:["2026-03-01","2026-02-01"]};
+  const last = {itemId:"b",withdrawals:["2026-03-12"]};
+  const ended = [first,last];
+  for (const withdrawals of [[],["invalid"],["2026-03-01",null]]) {
+    const protectedItem = {itemId:"c",withdrawals};
+    const plan = withdrawalPlan([...ended,protectedItem],[]);
+    expect(plan.released).toEqual(["a","b"]);
+    expect(plan.reviewAt).toBe(Date.parse("2026-03-31"));
+    expect(registrationGraceEnd(ended)).toBe(Date.parse("2026-04-11"));
+    expect(registrationGraceEnd([first,protectedItem])).toBeNull();
+  }
+  expect(registrationGraceEnd([])).toBeNull();
+});
 
 test("pressure cannot manufacture eligibility or free space on another volume", () => {
   for (const patch of [{ requests: -1 }, { device: "2" }, { eligible: false }, { reclaimableBytes: null },

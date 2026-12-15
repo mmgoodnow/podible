@@ -92,10 +92,11 @@ async function inspectBookSource(ctx: WorkerContext, job: JobRow, payload: Impor
 
 class ImportReviewUnavailable extends Error {}
 
-async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<typeof inspectBookSource>): Promise<"done" | RejectedRelease> {
+async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<typeof inspectBookSource>,
+  assertWanted?: () => void): Promise<"done" | RejectedRelease> {
   const { release, payload, settings, importSource, basePath } = inspection;
   const identity = {
-    importKey: `import:${job.id}`, manifestationId: payload.manifestationId,
+    importKey: `import:${job.id}`, manifestationId: payload.manifestationId, assertWanted,
     sequenceInManifestation: payload.sequenceInManifestation, assertActive: () => assertWorkerActive(ctx),
     canResumeFailed: () => {
       const current = ctx.repo.getJob(job.id);
@@ -288,13 +289,13 @@ export async function processImportJob(ctx: WorkerContext, job: JobRow): Promise
 }
 
 export function bookImportStages(ctx: WorkerContext, job: JobRow, release: ReleaseRow, payload: ImportJobPayload,
-  onCancelled?: () => void) {
+  onCancelled?: () => void, assertWanted?: () => void) {
   return {
     items: [{ media: release.media_type, id: release.book_id }],
     assertActive: () => assertWorkerActive(ctx), recovery: bookRecovery(ctx, job, release, payload, onCancelled),
     inspect: (source: ReleaseRow) => inspectBookSource(ctx, job, payload, source),
     async claim(inspection: Evidence<typeof inspectBookSource>) {
-      const result = await importBook(ctx, job, inspection);
+      const result = await importBook(ctx, job, inspection, assertWanted);
       if (result instanceof RejectedRelease) return result;
       if (ctx.repo.bookReleases.get(release.id)?.status !== "imported") return "done" as const;
       const asset = ctx.repo.assets.findAssetByImportKey(`import:${job.id}`);
@@ -303,10 +304,14 @@ export function bookImportStages(ctx: WorkerContext, job: JobRow, release: Relea
     async publish({ manifestationId }: { manifestationId: number }) {
       if (payload.audioEditionRequestId !== undefined) {
         const requestId = payload.audioEditionRequestId;
-        await durableStep(ctx, "import:audio-edition:publish", () => finalizeAudioEdition(ctx.repo, requestId, manifestationId));
-      } else await durableStep(ctx, "import:quality:review", () =>
-        finalizeBookUpgrade(ctx.repo, ctx.getSettings(), manifestationId, ctx.modelProvider,
-          ctx.assertOperationActive ?? (() => ctx.execution?.assertActive())));
+        await durableStep(ctx, "import:audio-edition:publish", () => finalizeAudioEdition(ctx.repo, requestId, manifestationId, assertWanted));
+      } else await durableStep(ctx, "import:quality:review", () => {
+        // Recover committed files above, but defer a new review until a
+        // reader returns. The activation transaction rechecks after review.
+        assertWanted?.();
+        return finalizeBookUpgrade(ctx.repo, ctx.getSettings(), manifestationId, ctx.modelProvider,
+          () => assertWorkerActive(ctx), assertWanted);
+      });
       return "done" as const;
     },
   };

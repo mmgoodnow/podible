@@ -32,7 +32,7 @@ test("runtime modules form an acyclic graph after TypeScript erasure", async () 
 const edges: Record<string, string[]> = {
   books: [],
   engine: [],
-  lifecycle: ["zod"],
+  lifecycle: ["@podible/engine", "zod"],
   operations: [],
   policy: [],
   tv: [],
@@ -56,6 +56,8 @@ function violations(file: string, source: string) {
     if (local && (owner || dest.startsWith("packages/")) && (!owner || !dest.startsWith("packages/" + owner + "/")))
       errors.push(name);
     const builtin = owner === "lifecycle" && name === "bun:sqlite";
+    if (owner === "lifecycle" && name.startsWith("@podible/engine") && name !== "@podible/engine/demand")
+      errors.push(name);
     if (owner && !local && !builtin && !edges[owner]?.some(dep => name === dep || name.startsWith(dep + "/")))
       errors.push(name);
   }
@@ -86,6 +88,8 @@ test("guards reject cross-format, deep relative, undeclared and reverse dependen
   expect(violations("packages/engine/item.ts", 'import "../../src/repo"')).toHaveLength(1);
   expect(violations("packages/engine/item.ts", 'import "bun:sqlite"')).toHaveLength(1);
   expect(violations("packages/lifecycle/store.ts", 'import "../../src/repo"')).toHaveLength(1);
+  expect(violations("packages/lifecycle/store.ts", 'import "@podible/engine/acquisition"')).toHaveLength(1);
+  expect(violations("packages/engine/demand.ts", 'import "@podible/lifecycle/store"')).toHaveLength(1);
   expect(violations("packages/engine/acquisition.ts", 'import "reflow-ts"')).toHaveLength(1);
   expect(violations("src/tv/x.ts", 'import type { X } from "../movies/x"')).toHaveLength(1);
   expect(violations("src/movies/x.ts", 'import("../tv/x")')).toHaveLength(1);

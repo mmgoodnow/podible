@@ -153,11 +153,21 @@ export class BookCatalog {
     immediateTransaction(this.db, this.beforeWrite, () => {
       keepRequestedItem(this.db, "book", bookId);
       this.writeRequest(bookId, userId, now);
+      this.wakeBookTransfers(bookId);
     });
   }
 
   private writeRequest(bookId: number, userId: number, now: string) {
     requests(this.db).request({ family: "books", scopeId: bookId, userId, source: "direct", at: now });
+  }
+
+  // The worker must observe both withdrawal and returning demand. Only
+  // the owner under its lease may decide whether to pause or resume.
+  private wakeBookTransfers(bookId: number) {
+    const transfers = this.bookReleases.forBook(bookId)
+      .filter(row => row.status === "snatched" || row.status === "downloading")
+      .map(row => row.info_hash);
+    for (const hash of new Set(transfers)) this.wakeTransfers(hash);
   }
 
   withdrawRequest(bookId: number, userId: number) {
@@ -166,10 +176,7 @@ export class BookCatalog {
       const request = this.db.query<{id:number},[number,number]>(
         `SELECT id FROM ${requestReads(this.db).book} WHERE book_id=? AND user_id=?`).get(bookId,userId);
       if (!request || !shared.withdraw("books", request.id, nowIso())) return false;
-      const transfers = this.bookReleases.forBook(bookId)
-        .filter(row => row.status === "snatched" || row.status === "downloading")
-        .map(row => row.info_hash);
-      for (const hash of new Set(transfers)) this.wakeTransfers(hash);
+      this.wakeBookTransfers(bookId);
       return true;
     });
   }

@@ -1,4 +1,7 @@
 import type { Database } from "bun:sqlite";
+import { withdrawalPlan } from "@podible/engine/demand";
+import { AttemptStore } from "./attempts";
+import { claimHistory } from "./claims";
 import { assertNoRetirement } from "./retirement";
 
 export type Item = { id: string; format: string; policyKey: string };
@@ -81,10 +84,12 @@ export class DemandStore {
     return this.db.transaction(() => {
       const changed = this.db.run("UPDATE lifecycle_requests SET withdrawn_at=? WHERE id=? AND user_id IS ? AND withdrawn_at IS NULL",
         [at,id,userId]);
-      if (!changed.changes) return [];
+      if (!changed.changes) return null;
       const items = this.db.query<{ item_id: string },[string]>("SELECT item_id FROM lifecycle_request_items WHERE id=?").all(id);
       for (const { item_id } of items) this.event(item_id,"withdrawn",id,at);
-      return items.map(row => row.item_id);
+      if (!items.length) throw new Error("Missing withdrawal membership");
+      return withdrawalPlan(claimHistory(this.db,items.map(row => row.item_id)),
+        new AttemptStore(this.db).affectedBy(id));
     }).immediate();
   }
 }

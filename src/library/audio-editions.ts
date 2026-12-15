@@ -104,7 +104,7 @@ export function recordAudioEditionPart(repo: BooksRepo, jobId: number, id: numbe
   repo.setJsonState(requestKey(jobId), state.request);
 }
 
-export function finalizeAudioEdition(repo: BooksRepo, jobId: number, manifestationId: number): void {
+export function finalizeAudioEdition(repo: BooksRepo, jobId: number, manifestationId: number, assertWanted?: () => void): void {
   repo.transaction(() => {
     const request = getRequest(repo, jobId);
     const candidate = request.candidate;
@@ -122,6 +122,7 @@ export function finalizeAudioEdition(repo: BooksRepo, jobId: number, manifestati
     })) throw new Error("Requested audiobook does not contain playable audio for all ordered parts");
     if (assets.some((asset) => repo.bookReleases.get(asset.source_release_id!)?.status !== "imported")) return;
     if (repo.assets.isManifestationBlocked(manifestationId)) return;
+    assertWanted?.();
     const incumbent = repo.assets.editions(request.bookId).audio;
     repo.assets.setManifestationPreference(manifestationId, incumbent ? -1 : 0);
     candidate.ready = true;

@@ -84,13 +84,6 @@ export function openVideoJobs<K extends Video>(db: Database, kind: K, targetId: 
   });
 }
 
-export function abandonedAttempts(db: Database, kind: Video, requestId: number) {
-  if (!usesLifecycle(db)) return null;
-  const prefix = kind + ":";
-  const abandoned = new AttemptStore(db).abandonedBy(prefix + requestId);
-  return (id: number) => abandoned.has(prefix + id);
-}
-
 export function latestTvJob(db: Database) {
   if (!usesLifecycle(db)) return "(SELECT job_id FROM tv_acquisitions WHERE request_id=r.id ORDER BY id DESC LIMIT 1)";
   return `coalesce((SELECT j.id FROM (${attemptDemand}) m

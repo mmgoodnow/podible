@@ -25,7 +25,7 @@ No score substitutes for authorization or a successful restore.
 | Acceptance area | Weight | Estimate | What still needs to be true |
 |---|---:|---:|---|
 | One model | 20% | 75% | Fresh and converted databases have none of the 24 old relations. After a separately approved conversion, remove old writers, readers and layout switches from the application. |
-| One engine | 30% | 65% | Interrupted transfers, ordered submission, publisher waits and recovery of committed files are shared. Unify the remaining job handoffs, withdrawal and retirement. Keep only format and service rules in the families. |
+| One engine | 30% | 65% | Interrupted transfers, ordered submission, publisher waits, recovery of committed files and withdrawal decisions are shared. Unify job handoffs and the execution of withdrawal and retirement. Keep only format and service rules in the families. |
 | Ownership and safety | 15% | 80% | Require the same explicit file origins and holds everywhere, including repairs and reuse. An operation receipt must not substitute for ownership. |
 | Durable operations | 10% | 90% | Leases, waits, stalls and restart are shared. Prove the remaining publisher and cleanup effects end to end under interruption. |
 | Fourth family | 15% | 70% | The album uses the real RPC, dispatcher and verification gate. Eliminate the separate recovery and retirement paths before treating this as the recipe for a fourth family. |
@@ -41,7 +41,7 @@ replays the same situation across families. Delete the old decision paths.
 |---|---|---|
 | A choice needs multiple transfers | [Ordered submission and replacement ownership](../packages/engine/parts.ts) are shared. [Books](../src/worker/book-operation.ts) still use separate child jobs and a format-specific checkpoint while the [item worker](../src/worker/item-operation.ts) observes the whole group under one lease. A second family should not need a second handoff protocol. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
 | A job restarts during publication | The [engine](../packages/engine/activation.ts) now verifies accepted writes and repairs committed output. Finding the right stage still depends on a book import key, a finished video acquisition or an item operation checkpoint. The durable publication should identify the responsible job and the outstanding work without parsing a family decision. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
-| The last requester leaves, or returns | [Video](../src/media/request-lifecycle.ts) cancels attempts and schedules reconciliation. [Item jobs](../src/db/lifecycle/item-jobs.ts) schedule retirement after grace only when there is no demand anywhere in the work. Decide once which jobs, transfers and publications are still wanted, including partially wanted packs. A withdrawal is not a deletion request. | A request can cover one format, a whole season or an exact performance. |
+| The last requester leaves, or returns | [One decision](../packages/engine/demand.ts) identifies jobs to stop and staged writes to reconcile. [Video](../src/media/request-lifecycle.ts) still schedules its own reconciliation, [books](../src/worker/book-operation.ts) wake a child job, and [item jobs](../src/db/lifecycle/item-jobs.ts) schedule a grace review. Move those commands to one owner. | A request can cover one format, a whole season or an exact performance. Withdrawal does not authorize file deletion. |
 | Cleanup is interrupted | Replace the independent [movie](../src/media/retention-execution.ts) and [TV](../src/media/tv-retention-execution.ts) staging and restore sequences and [item-only retirement loop](../src/worker/item-operation.ts). Separate removing a client registration from deleting files. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. |
 
 ### Implementation evidence
@@ -49,7 +49,7 @@ replays the same situation across families. Delete the old decision paths.
 | Owner | What it owns | Current evidence / remaining gate |
 |---|---|---|
 | [Lifecycle storage](../packages/lifecycle/schema.ts) | Work, item, demand, release, attempt, transfer, file, version, publication and the links between them | Fresh and [converted application databases](../src/db/lifecycle/application.ts) use all nine shared records. Catalog keys preserve numeric IDs. None of the 24 old relations remain as tables or views on these installations. **Startup does not convert production.** |
-| Engine | Shared selection loop and lifecycle decisions. A request is not ownership, and an eviction is not a withdrawal. | All three families use the same [request](../packages/lifecycle/demand.ts) and [acquisition](../packages/lifecycle/attempts.ts) writers on converted databases. The engine bounds discovery and recovery. Family handoffs, cancellation policy and grace still need consolidation. |
+| Engine | Shared selection loop and lifecycle decisions. A request is not ownership, and an eviction is not a withdrawal. | All three families use the same [request](../packages/lifecycle/demand.ts) and [acquisition](../packages/lifecycle/attempts.ts) writers on converted databases. The engine bounds discovery and recovery. Withdrawal uses the actual reservation, not a count of requests for the work. Execution and cleanup still have separate owners. |
 | [Operations](../packages/operations/store.ts) | Fair admission, leases, cancellation, progress, checkpoints, retry and recovery | Shared transitions run through the app's typed SQLite adapter. Cooperative inactivity abort keeps the lease until the handler settles. Stall count, current stalls and runnable queue age are exported. |
 | Transfer and storage | One registration per client identity, provenance, physical safety, publication and retirement | [Shared inventory](../packages/lifecycle/inventory.ts) records [version origins](../src/db/lifecycle/origins.ts) separately from seed obligations. The same seed records supply release-feed ordering and block unsafe retirement. Cross-seed jobs still have separate operation receipts; defective release handling still needs shared recovery. |
 | Discovery, policy and families | Catalog identity, release interpretation, coverage, quality, inspection and presentation | Adapters must expose typed capabilities. Derive routing from the static composition root. Keep provider clients independent of lifecycle decisions. |
@@ -1211,10 +1211,52 @@ generated database types and runtime entrypoints passed. Eight interruption
 cases and seven previous-worker restores passed with isolated fixtures.
 Independent re-review found no additional blocker in the two repair fixes.
 
-**Next behavior gate:** Replay withdrawing one member, the last claimant,
-and a return during grace across the same reservation and publication
-states. Use one decision for what can stop, what must continue and when to
-schedule retirement. Do not turn a withdrawal into a file deletion.
+**Withdrawal, return and grace (local):** [Demand policy](../packages/engine/demand.ts)
+now distinguishes shared or independently approved work, unknown authority,
+withdrawn reservations and staged writes. SQLite supplies the exact membership
+and records the withdrawal in the same transaction. [Grace](../packages/lifecycle/claims.ts)
+starts at each item's last withdrawal. Review starts at the earliest eligible
+item; removal of one client registration must wait for its last consumer.
+The [retirement writer](../packages/lifecycle/retirement.ts) checks again under
+the write lock, including a new withdrawal during the client read. This is
+separate from the tracker's seed minimum. Files and active editions stay put.
+
+Independent review reproduced a lost membership, a terminal publisher with
+no runnable owner and demand changing on the final verification attempt.
+[Album RPC and dispatcher tests](../test/integration/album-lifecycle.test.ts)
+cover all three after restart, including partial withdrawal. Missing proof
+blocks retraction. A valid change of scope rechecks the same version without
+spending another failure or submitting another transfer. Independent tracks
+can retire separately; a shared pack stays while either track is wanted.
+
+[Book tests](../test/unit/service.test.ts) withdraw during inspection and
+review. Import and promotion recheck demand under the write lock. A manual
+choice and another reader both protect a download. [Returning multipart
+requests](../test/integration/book-quality.test.ts) can finish a staged
+edition after a partial import, but only with the same ordered offers and
+verified ownership. Staging records the ordered offer keys before adding
+anything. Even if the search ranking is gone, a lost add reply need not
+split the edition. Completed imports can resume review without searching
+again. Matching imported slots to their original jobs still uses book
+receipts, not the final shared representation of multipart progress.
+
+The [shared download watcher](../src/worker/media-completion.ts) gives a
+controllable inactive transfer one bounded restart window within its original
+deadline. [A lost pause reply](../test/integration/media-completion.test.ts)
+followed by eleven minutes offline and a returning reader resumes the original
+transfer. An observer without restart authority gets no extension.
+
+Local acceptance: 2,892 tests across 271 files, typecheck, web build,
+generated database types and runtime entrypoints passed. The cross-build
+rehearsal passed eight interruption cases and seven previous-worker restores
+with isolated fixtures. This does not verify the deployment backup or cutover.
+
+**Next behavior gate:** Give the same durable reservation responsibility for
+waking, retrying or settling the writer, independent of where a job was
+created. Replace book-only reconstruction of ordered parts with explicit
+version contributions. Run interrupted cleanup and return of demand through
+one sequence for staging, restoration and client retirement. Keep client
+registration removal distinct from deleting files.
 
 ### Migration and rollback
 

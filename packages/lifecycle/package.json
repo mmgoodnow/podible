@@ -9,6 +9,7 @@
     "./store": "./store.ts"
   },
   "dependencies": {
+    "@podible/engine": "workspace:*",
     "zod": "^4.3.6"
   }
 }

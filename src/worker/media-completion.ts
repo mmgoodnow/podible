@@ -75,7 +75,8 @@ type DownloadWatch = {
   initialProgress?: (seen: TorrentSnapshot) => DownloadProgress | undefined;
 };
 
-export async function waitForTorrentCompletion(ctx: Pick<WorkerContext, "execution" | "transferWait" | "downloadNetworkAvailable"> & Partial<Pick<WorkerContext, "getSettings">>,
+export async function waitForTorrentCompletion(ctx: Partial<Pick<WorkerContext,
+  "execution" | "transferWait" | "downloadNetworkAvailable" | "assertOperationActive" | "getSettings">>,
   name: string, watch: DownloadWatch) {
   const { execution } = ctx;
   const stallMs = watch.stallMs ?? DOWNLOAD_STALL_MS;
@@ -86,9 +87,9 @@ export async function waitForTorrentCompletion(ctx: Pick<WorkerContext, "executi
   for (let index = 0; ; index++) {
     // The SQLite subscription is committed before any client read. A wake
     // is only a hint: never replay an earlier observation or recovery verdict.
-    execution?.assertActive();
+    assertWorkerActive(ctx);
     const seen = await watch.observe();
-    execution?.assertActive();
+    assertWorkerActive(ctx);
     if (!seen) return { complete:false, seen };
     assertDownloadObservation(seen, watch.ref, watch.location);
     watch.onObservation?.(seen);
@@ -98,18 +99,33 @@ export async function waitForTorrentCompletion(ctx: Pick<WorkerContext, "executi
     } else if (seen.seedOnly || seen.integrityError || (watch.canWait && !watch.canWait(seen))) {
       return { complete:false, seen };
     }
-    const next = advanceDownloadProgress(seen, progress ?? watch.initialProgress?.(seen));
+    const previous = progress ?? watch.initialProgress?.(seen);
+    const next = advanceDownloadProgress(seen, previous);
+    const resumable = !complete && seen.state === "inactive" && !!watch.resume;
     progress = next;
+    if (resumable && previous) {
+      // An inactive client's old rate or missing telemetry is not progress.
+      // A higher byte count, however, proves that the restart did useful work.
+      if (next.lastBytes <= previous.lastBytes) progress = previous;
+      else if (previous.awaitingStart) progress = { ...next, awaitingStart: true };
+    }
     let remaining = downloadDeadline(progress, stallMs) - next.now;
     if (offline || remaining <= 0) {
       const online = !ctx.downloadNetworkAvailable ||
         await ctx.downloadNetworkAvailable();
-      if (online && !offline) return { complete: false, seen };
-      // Outage time is not evidence against this release. Give peers a fresh
-      // window to reconnect before considering replacement.
-      offline = !online;
-      progress = advanceDownloadProgress(seen);
-      remaining = offline ? 60_000 : downloadDeadline(progress, stallMs) - next.now;
+      assertWorkerActive(ctx);
+      if (!online) {
+        offline = true;
+        remaining = 60_000;
+      } else {
+        // A pause can outlive its acknowledgement. Allow one guarded restart
+        // after a stall, or reconnection after an outage, within the original limit.
+        if (!offline && (!resumable || progress.awaitingStart)) return { complete: false, seen };
+        offline = false;
+        progress = { ...progress, progressedAt: next.now, awaitingStart: resumable };
+        remaining = downloadDeadline(progress, stallMs) - next.now;
+        if (remaining <= 0) return { complete: false, seen };
+      }
     }
     const start = seen.state === "inactive" ? watch.resume : seen.state === "checking" ? watch.resumeWhenStable : undefined;
     if (start && !offline) await durableStep(ctx, `${name}:resume:${index}`, start);

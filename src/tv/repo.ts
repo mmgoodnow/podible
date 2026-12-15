@@ -11,7 +11,7 @@ import { pendingPublications, promoteEpisodes, publicationScope, stagePublicatio
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { attributedVideoVersions, recordTvVersion, versionHistory, videoVersionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import { recordTvRejectionRelease, recordTvVersionReleases } from "../db/lifecycle/releases";
-import { abandonedAttempts, finishVideoAttempt, latestTvJob, openVideoJobs, recordVideoDecision, sharedVideoHistory, startVideoAttempt, tvAttemptDemand, videoAttempts, videoHistory } from "../db/lifecycle/video-attempts";
+import { finishVideoAttempt, latestTvJob, openVideoJobs, recordVideoDecision, sharedVideoHistory, startVideoAttempt, tvAttemptDemand, videoAttempts, videoHistory } from "../db/lifecycle/video-attempts";
 import { allocateItems } from "@podible/engine/demand";
 import { bindTransfer } from "../db/lifecycle/bindings";
 import { bindTvSource } from "../db/lifecycle/file-proofs";
@@ -647,8 +647,7 @@ export class TvRepo {
 
   withdrawRequest(id: number) {
     return this.transaction(() => {
-      requests(this.db).withdraw("tv", id, new Date().toISOString());
-      return abandonedAttempts(this.db,"tv",id);
+      return requests(this.db).withdraw("tv", id, new Date().toISOString());
     });
   }
 

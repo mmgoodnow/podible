@@ -11,7 +11,7 @@ import { rankingId, recoveryRanking } from "./selection";
 import { requestedForJob } from "./book-demand";
 import { registrationOnly, retainedRegistration } from "../library/book-releases";
 import type { AcquisitionAdapter } from "./acquisition-operation";
-import { processDownloadJob } from "./downloads";
+import { bookDownloadAction, DownloadNotWanted, processDownloadJob } from "./downloads";
 import type { BookTorrentBinding } from "../media/book-torrents";
 
 const offer = reviewedBooks.extend({
@@ -147,6 +147,7 @@ export const bookDownload: AcquisitionAdapter = {
     const release = job.release_id && repo.bookReleases.get(job.release_id);
     if (!release) throw new Error("Missing book transfer");
     const receipt = { release: release.id, hash: release.info_hash };
+    const committed = () => repo.assets.findAssetByImportKey(`import:${job.id}`);
     const inspecting = claim.stage === "inspect";
     const identityOf = (row: BookTorrentBinding | null) => {
       if (!row) return null;
@@ -167,15 +168,9 @@ export const bookDownload: AcquisitionAdapter = {
         z.strictObject({ v: z.literal(2), ...identity, binding: inspectionBinding }),
       ]).parse(JSON.parse(claim.state_json ?? "null"));
       // Old receipts did not say whether this was a managed or legacy transfer.
-      if (saved.v === 2 && !repo.assets.findAssetByImportKey(`import:${job.id}`)) assertBinding(saved.binding);
+      if (saved.v === 2 && !committed()) assertBinding(saved.binding);
     }
-    const wanted = () => {
-      const live = repo.getJob(job.id);
-      if (!live || live.release_id !== release.id) throw new Error("Missing download authorization");
-      return !repo.requiresRequest(live) ||
-        requestedForJob(repo,job.id,release.book_id,release.media_type);
-    };
-    const withdrawn = new Error("Download no longer requested");
+    const action = () => bookDownloadAction(repo,job,release);
     try {
       let cancelled = false;
       await processDownloadJob({...ctx,transferWait},job,{
@@ -185,19 +180,29 @@ export const bookDownload: AcquisitionAdapter = {
           assertBinding(binding);
           repo.operations.checkpoint(claim, { v: 2, ...receipt, binding }, "inspect");
         },
-        assertWanted() { if (!wanted()) throw withdrawn; },
         cancelled() { cancelled = true; },
       });
       return cancelled ? "cancelled-by-recovery" : "done";
     } catch (error) {
-      if (error !== withdrawn) throw error;
-      await repo.bookTorrents.pauseWithdrawn(release.info_hash,release.id,ctx.bookTorrentClient,active);
+      if (!(error instanceof DownloadNotWanted)) throw error;
+      if (action() === "cancel" && repo.operations.get(claim.id)?.stage !== "inspect" && !committed())
+        await repo.bookTorrents.pauseWithdrawn(release.info_hash,release.id,ctx.bookTorrentClient,active);
       return () => {
-        if (wanted()) return { to:"ready", stage:claim.stage,
-          state:claim.state_json === null ? undefined : z.json().parse(JSON.parse(claim.state_json)) };
+        const decision = action();
+        // Inspection can have been checkpointed in this very turn. Never
+        // rewind to observation if a reader returned or authority is unclear.
+        const saved = repo.operations.get(claim.id)!;
+        const cursor = { stage:saved.stage,
+          state:saved.state_json === null ? undefined : z.json().parse(JSON.parse(saved.state_json)) };
+        if (decision === "keep") return { to:"ready", ...cursor };
+        // Quality review may outlive the request after the file import
+        // committed. Acknowledge the import without promoting the edition.
+        if (decision !== "hold" && committed()) return { to:"done" };
+        if (decision !== "cancel") return { to:"waiting", ...cursor, deadline:Date.now()+60_000 };
         const current = repo.bookReleases.get(release.id);
-        if (!current || current.info_hash !== receipt.hash ||
-            (!retainedRegistration(current) && !["snatched","downloading"].includes(current.status)))
+        const owned = saved.stage === "inspect" ? current?.status === "downloaded"
+          : current?.status === "snatched" || current?.status === "downloading";
+        if (!current || current.info_hash !== receipt.hash || (!owned && !retainedRegistration(current)))
           throw new Error("Download ownership changed before withdrawal");
         repo.bookReleases.setStatus(release.id,"failed",registrationOnly);
         return { to:"cancelled" };

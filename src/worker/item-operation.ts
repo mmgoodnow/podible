@@ -4,7 +4,6 @@ import { exactCoverage } from "@podible/engine/activation";
 import { candidateRejection } from "@podible/engine/rules";
 import { ownedRegistration, retireRegistration, sameFiles } from "../media/transfer-controls";
 import { withRegistrationLock } from "../media/torrent-use";
-import { pastRequestGrace } from "@podible/engine/retention";
 import { jobKey, type ItemJobs } from "../db/lifecycle/item-jobs";
 import type { Transition } from "../db/operations";
 import {
@@ -22,31 +21,29 @@ import { verificationStage } from "../media/publication-cursor";
 async function retire(jobs: ItemJobs, command: ItemCommand, services: ItemServices, active: () => void): Promise<Transition> {
   const { workId,id } = command;
   const store = jobs.retirement;
-  const wait = { to:"waiting",stage:"retire",deadline:Date.now()+3_600_000 } as const;
   const pending = store.pending(workId,id);
-  const withdrawals = jobs.withdrawals(workId);
-  if (!pending.length) {
-    if (withdrawals.includes(null)) return {to:"done"};
-    if (!pastRequestGrace(withdrawals,Date.now())) return wait;
-  }
-  let deferred = false;
-  for (const transfer of pending.length ? pending : store.candidates(workId)) {
+  const reviews = pending.length ? pending.map(transfer => ({transfer,due:0})) : store.reviews(workId);
+  let retryAt = Infinity;
+  for (const {transfer,due} of reviews) {
+    if (due > Date.now()) {
+      retryAt = Math.min(retryAt,due);
+      continue;
+    }
     if (!pending.length && store.busy(transfer)) {
-      deferred = true;
+      retryAt = Math.min(retryAt,Date.now()+3_600_000);
       continue;
     }
     const removed = await retireRegistration(services,{
       transfer,operationId:id,pending:pending.length > 0,assertActive:active,
       seedOnly:() => store.seedOnly(transfer.id),
       files:() => jobs.registrationFiles(transfer.id),
-      claim:authorize => store.claim(workId,transfer.id,id,new Date().toISOString(),
-        prior => pastRequestGrace(jobs.withdrawals(workId),Date.now()) ? authorize(prior) : null),
+      claim:authorize => store.claim(workId,transfer.id,id,new Date().toISOString(),authorize),
       finish:() => store.finish(workId,transfer.id,id,new Date().toISOString()),
     });
-    if (!removed) deferred = true;
+    if (!removed) retryAt = Math.min(retryAt,Date.now()+3_600_000);
   }
-  if (pending.length && !deferred) return {to:"ready",stage:"retire"};
-  return deferred ? wait : {to:"done"};
+  if (Number.isFinite(retryAt)) return {to:"waiting",stage:"retire",deadline:retryAt};
+  return pending.length ? {to:"ready",stage:"retire"} : {to:"done"};
 }
 
 function authorize({repo,itemServices:services}: WorkerContext, job: JobRow) {
