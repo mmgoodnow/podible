@@ -718,6 +718,22 @@ test("multipart album replaces a missing first registration once after losing th
     .toEqual([["transfer:replacement", "disc:replacement"]]);
 });
 
+test("a writer replaced during observation cannot authorize the next multipart add", async () => {
+  using f = fixture();
+  const { job } = await startMultipart(f, "lost");
+  const app = f.restart();
+  let writes = 0;
+  f.services.observe = async transfer => {
+    expect(transfer.nativeId).toBe("part-2");
+    expect(app.db.run("UPDATE lifecycle_choice_parts SET role='replaced' WHERE position=0").changes).toBe(1);
+    return null;
+  };
+  f.services.register = async () => { writes++; throw new Error("Unexpected registration"); };
+  await expect(app.step(job)).rejects.toThrow("Ordered choice changed");
+  expect(writes).toBe(0);
+  expect(f.published.size).toBe(0);
+});
+
 test("a changed writer slot stops multipart recovery before another client call", async () => {
   using f = fixture();
   const { job } = await startMultipart(f, "lost");

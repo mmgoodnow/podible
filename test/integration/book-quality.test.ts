@@ -1112,7 +1112,7 @@ test.each(["complete", "manual", "truncated", "explicit parent retry", "return a
 });
 
 test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-add", "different-offer",
-  "live sibling", "recovery first", "old partial selection", "repeated identical selection",
+  "live sibling", "recovery first", "old partial selection", "repeated identical selection", "missing producer",
   "failed transfer sibling", "withdrawn transfer sibling", "reranked survivor stalls", "reranked siblings stall",
   "inherited child blocked second add", "inherited child explicit retry", "retryable inherited child during pending second add",
   "migration during pending second add",
@@ -1468,6 +1468,16 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
     }
     await complete(first!);
     const original = f.repo.assets.listAssetsByBook(f.book.id)[0]!;
+    if (scenario === "missing producer") {
+      expect(f.db.run("DELETE FROM book_import_outputs WHERE asset_id=?", [original.id]).changes).toBe(1);
+      f.reopen();
+      expect(download(first!).status).toBe("succeeded");
+      expect(() => service.triggerAutoAcquire(f.repo, f.book.id, ["ebook"])).toThrow("Missing committed part");
+      expect(f.repo.listJobsByType("acquire")).toHaveLength(1);
+      expect(f.repo.assets.editions(f.book.id).ebook).toBeNull();
+      expect(client.adds).toEqual(hashes);
+      return;
+    }
     if (!interrupted) {
       await turn(second!);
       await turn(second!);

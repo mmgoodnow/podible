@@ -61,7 +61,7 @@ export type Admission<Id, Job> = {
 };
 export type Resume = { id: number; action: "wake" | "retry" | "restart" };
 
-function resumeAction(writer: Writer): Resume["action"] | "complete" | "unavailable" {
+export function resumeAction(writer: Writer): Resume["action"] | "complete" | "unavailable" {
   if (writer.state === "live") return "wake";
   if (writer.state === "complete") return "complete";
   if (writer.state === "failed" && writer.outstanding) return "retry";

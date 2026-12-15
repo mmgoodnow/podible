@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { completeParts, ownsPart, type PartOutput } from "@podible/engine/parts";
+import { completeParts, resumeParts, type PartOutput } from "@podible/engine/parts";
 import { cancelledExecution, executionJoin } from "../execution-link";
 
 // Planned slots are reservations, not proof that files exist. The latter
@@ -162,9 +162,10 @@ export class AcquisitionParts {
 
   assertPrefix(id:string,writer:number,parts:readonly {release:string;transfer:string}[],through:number) {
     const group = this.get(id);
-    if (!group || group.owner !== writer || group.slots.length !== parts.length || !Number.isSafeInteger(through) ||
-        through < 0 || through >= parts.length || group.slots.some((slot,i) => slot.offer !== parts[i]!.release ||
-          (i <= through ? !ownsPart(group,"inline",i,{writer,...parts[i]!}) : slot.writer !== null || slot.role !== null)))
+    const owner = {id:writer,state:"live" as const,outstanding:true};
+    if (!group || !resumeParts(group,parts.map((part,i) => ({
+      offer:part.release, source:i <= through ? {...part,writer:owner} : undefined,
+    })),{writer,through}))
       throw new Error("Mismatched selection checkpoint");
   }
 }

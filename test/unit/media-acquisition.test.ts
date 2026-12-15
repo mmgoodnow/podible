@@ -2,7 +2,31 @@ import { expect, test } from "bun:test";
 import { acceptCandidate, admitItem, candidateRejection, fileClaims, resolveReleaseIndexes } from "@podible/engine/rules";
 import { bookDemand } from "../../src/worker/book-demand";
 import { rankedGroups } from "@podible/engine/choices";
-import { observeParts, recoveryReservation, submitParts, type RecoveryOwner } from "@podible/engine/parts";
+import { observeParts, recoveryReservation, resumeParts, submitParts, type RecoveryOwner } from "@podible/engine/parts";
+
+test.each(["inline","delegate"] as const)("a %s group cannot resume a gap or substitute another transfer", role => {
+  const inline = role === "inline";
+  const writer = {id:inline ? 1 : 2,state:"live" as const,outstanding:true};
+  const first = {writer:writer.id,offer:"one",release:"one",transfer:"A",role};
+  const empty = {writer:null,offer:"two",release:null,transfer:null,role:null};
+  const choice = {owner:1,slots:[first,empty]};
+  const observed = {offer:"one",source:{writer,release:"one",transfer:"A"}};
+  const tail = {offer:"two"};
+  const proof = [observed,tail];
+  const authority = inline ? {writer:1,through:0} as const : {releasedOwner:1} as const;
+  expect(resumeParts(choice,proof,authority)?.writers).toEqual([writer]);
+  expect(resumeParts(choice,proof,inline ? {writer:1,through:1} : {releasedOwner:3})).toBeUndefined();
+  expect(resumeParts(choice,proof,inline ? {writer:3,through:0} : {releasedOwner:null})).toBeUndefined();
+  expect(resumeParts(choice,[{...observed,source:{...observed.source,transfer:"B"}},tail],authority)).toBeUndefined();
+  expect(resumeParts({owner:1,slots:[empty,first]},[tail,observed],authority)).toBeUndefined();
+  const sibling = {...writer,id:inline ? writer.id : 3};
+  const second = {...first,offer:"two",release:"two",writer:sibling.id,transfer:"B"};
+  const full = [observed,{offer:"two",source:{writer:sibling,release:"two",transfer:"B"}}];
+  const resume = inline ? {writer:1,through:1} as const : {releasedOwner:null} as const;
+  expect(resumeParts({owner:1,slots:[first,second]},full,resume)?.assigned).toBe(2);
+  expect(resumeParts({owner:1,slots:[first,{...second,transfer:"A"}]},
+    [observed,{offer:"two",source:{writer:sibling,release:"two",transfer:"A"}}],resume)).toBeUndefined();
+});
 
 test("a group spends one position and a duplicate cannot shrink it into a partial choice", () => {
   const choices = [["a","b"],["b","c"],["d"],["e"]];

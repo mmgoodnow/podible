@@ -39,7 +39,7 @@ replays the same situation across families. Delete the old decision paths.
 
 | Situation | What to consolidate | What should stay different |
 |---|---|---|
-| A choice needs multiple transfers | [Ordered submission and readiness](../packages/engine/parts.ts), [part ownership](../src/db/lifecycle/parts.ts), [settling lost replies](../src/worker/settle-add.ts) and [whether to try another choice](../packages/engine/acquisition.ts) are shared. [Books](../src/worker/book-operation.ts) still dispatch child jobs, while the [item worker](../src/worker/item-operation.ts) observes the group under one lease. Move the decision to resume a partial group out of the book service. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
+| A choice needs multiple transfers | [Ordered submission, resumption and readiness](../packages/engine/parts.ts), [part ownership](../src/db/lifecycle/parts.ts), [settling lost replies](../src/worker/settle-add.ts) and [whether to try another choice](../packages/engine/acquisition.ts) are shared. [Books](../src/worker/book-operation.ts) still dispatch child jobs, while the [item worker](../src/worker/item-operation.ts) observes the group under one lease. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
 | A job restarts during publication | The [engine](../packages/engine/activation.ts) verifies accepted writes and repairs committed output. Shared installations use an [explicit producer](../src/db/lifecycle/book-outputs.ts) for imported book assets. Finding the right stage still differs for books, finished video acquisitions and item checkpoints. The durable publication should identify the responsible job and outstanding work without parsing a family decision. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
 | The last requester leaves, or returns | [One decision](../packages/engine/demand.ts) identifies jobs to stop and staged writes to reconcile. [Video](../src/media/request-lifecycle.ts) still schedules its own reconciliation, [books](../src/worker/book-operation.ts) wake a child job, and [item jobs](../src/db/lifecycle/item-jobs.ts) schedule a grace review. Move those commands to one owner. | A request can cover one format, a whole season or an exact performance. Withdrawal does not authorize file deletion. |
 | Cleanup is interrupted | [Movie](../src/media/retention-execution.ts) and [TV](../src/media/tv-retention-execution.ts) now use [one file removal and restoration sequence](../packages/engine/eviction.ts). The [item-only retirement loop](../src/worker/item-operation.ts) still owns when to revisit a busy torrent. Move scheduling, claiming and settling client removal into the same operation across families. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. Removing a torrent registration is not deleting files. |
@@ -1419,8 +1419,21 @@ types, runtime entrypoints, eight cross-build interruption cases and eight
 isolated previous-worker restores passed. No deployment backup or production
 cutover was tested.
 
-**Next behavior gate:** Move partial group resumption and writer coordination
-into the engine, including recovery when the original job has ended.
+**Resuming part groups (local):** [The engine](../packages/engine/parts.ts)
+checks that the already assigned parts are consecutive, have distinct
+transfers and still belong to the expected writers. A new coordinator
+cannot take over an unassigned suffix from a live owner. Resubmission
+checks the same reservation again after waiting on the client. Without that
+check both [the album](../test/integration/album-lifecycle.test.ts) and
+[a book](../test/integration/book-add-settlement.test.ts) attempted an add
+after the first writer had been replaced. Joining a book now also requires
+the first volume's actual producer output, not just a successful job.
+All three regressions failed before the change. Local acceptance passed:
+3,038 tests across 278 files, typecheck, web build, generated database types,
+runtime entrypoints, eight interruption cases and eight previous-worker
+restores on fixtures. Independent review of this change is still pending.
+
+**Next behavior gate:** Eliminate the separate child dispatch policy.
 Remove fallbacks for unmapped historical imports only after proving ownership.
 Use one retirement operation to
 recheck obligations, defer a busy transfer and recover an uncertain removal.

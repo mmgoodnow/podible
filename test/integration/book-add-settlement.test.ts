@@ -19,7 +19,7 @@ import { MockBookTorrentClient } from "../mocks/book-torrents";
 
 test.each(["present", "absent", "disappears"])(
   "book child rejects after the parent observes an interrupted sibling add: %s", interruptedAdd);
-test.each(["withdrawal with another writer", "approved part disappears", "retryable first writer",
+test.each(["withdrawal with another writer", "approved part disappears", "prefix replaced during inspection", "retryable first writer",
   "first output committed before acknowledgement failure"])(
   "book registration handoff: %s", interruptedAdd);
 
@@ -119,13 +119,27 @@ async function interruptedAdd(outcome: string) {
         db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run(parent)]);
         await turn("acquire", parent);
       }
-      if (outcome === "approved part disappears") {
+      if (outcome === "approved part disappears" || outcome === "prefix replaced during inspection") {
         observation.mockImplementationOnce(async (...args) => {
           const result = await reconcile(...args);
           expect(bindings()).toHaveLength(1);
           expect(client.records.delete(second)).toBe(true);
+          if (outcome === "prefix replaced during inspection") {
+            const inspect = client.inspect.bind(client);
+            client.inspect = async ref => {
+              if (ref.nativeId === second)
+                expect(db.run("UPDATE lifecycle_choice_parts SET role='replaced' WHERE position=0").changes).toBe(1);
+              return inspect(ref);
+            };
+          }
           return result;
         });
+        if (outcome === "prefix replaced during inspection") {
+          await expect(retryParent()).rejects.toThrow("Ordered choice changed");
+          expect(submissions).toEqual([first,second]);
+          expect(repo.listJobsByType("download")).toHaveLength(1);
+          return;
+        }
         // The handoff may detect the disappearance inline or defer to the next lease.
         try { await retryParent(); } catch (error) {
           if (repo.operations.get(run(parent))?.status !== "ready") throw error;

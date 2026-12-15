@@ -148,8 +148,10 @@ export const itemAcquisition: AcquisitionAdapter = {
         const parts = choiceParts(choice);
         const start = choice === chosen && claim.stage === "register" ? plan.part ?? 0 : 0;
         const key = plan.position === 0 ? acquisitionId : acquisitionId + ":" + plan.position;
+        const ordered = plan.ordered;
         const results = await submitParts({
           parts, start,
+          reservation: ordered && {role:"inline",read:() => repo.acquisitionParts!.get(ordered.id)},
           before(_part,index) {
             if (index === start) return; // Already pinned by select or the interrupted call.
             repo.transaction(() => {
@@ -159,13 +161,14 @@ export const itemAcquisition: AcquisitionAdapter = {
               repo.operations.checkpoint(claim,{...state,part:index},"register");
             });
           },
-          async submit(part,index) {
+          async submit(part,index,assertCurrent) {
             const {clientId,nativeId} = part.transfer;
             return withRegistrationLock({clientId,infoHash:nativeId},async () => {
               assertActive();
               const prior = await services.observe(part.transfer);
               assertActive();
               checkCurrent();
+              assertCurrent();
               if (prior) ownedRegistration(prior,part.transfer,seedOnly);
               const failure = blocked(choice);
               if (failure) return new BlockedRegistration(parts[start]!,prior || index > start ? "bound" : "absent",failure);
@@ -173,6 +176,7 @@ export const itemAcquisition: AcquisitionAdapter = {
                 const effect = index ? key + ":part:" + index : key;
                 await services.register(part,seedOnly
                   ? {key:effect,mode:"seed-only",files} : {key:effect,mode:"download"});
+                assertCurrent();
               }
               return null;
             });

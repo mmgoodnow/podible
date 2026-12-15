@@ -1,7 +1,7 @@
 import { bookFormats, bookJobs } from "../media/formats";
 import { bookTransferIntent, directedSearch, type AutoAcquireOptions } from "../media/book-search";
 import { planAdmission, type Writer } from "@podible/engine/demand";
-import { ownsPart, submitParts } from "@podible/engine/parts";
+import { ownsPart, resumeParts, submitParts, type PartEvidence } from "@podible/engine/parts";
 import { BooksRepo } from "../repo";
 import { registerBookDownload, type BookTorrentBinding } from "../media/book-torrents";
 import type { TorrentClient } from "../media/torrent-client";
@@ -191,6 +191,23 @@ function committedPart(repo: BooksRepo, release: ReleaseRow, writer: JobRow, edi
   const asset = repo.assets.findAssetByProducer(writer.id);
   if (asset?.book_id === release.book_id && asset.source_release_id === release.id &&
       asset.manifestation_id === edition && asset.sequence_in_manifestation === index) return asset;
+}
+
+function bookPartWriter(repo: BooksRepo, release: ReleaseRow, job: JobRow, edition: number, index: number,
+  current?: Writer): Writer & {assetId?:number} {
+  const id = job.id;
+  if (release.status === "imported") {
+    const asset = committedPart(repo,release,job,edition,index);
+    if (!asset) throw new Error("Missing committed part");
+    return {id,state:"complete",outstanding:false,assetId:asset.id};
+  }
+  if (current) return current;
+  if (job.status === "succeeded") throw new Error("Missing committed part");
+  if (job.status === "cancelled" && retainedRegistration(release))
+    return {id,state:"cancelled",retained:true,outstanding:false};
+  if (holdsPart(repo,release,job))
+    return {id,state:job.status === "failed" ? "failed" : "live",outstanding:true};
+  return {id,state:"archived",outstanding:false};
 }
 
 function idempotentResult(repo: BooksRepo, existing: ReleaseRow, requiresDemand: boolean | undefined): SnatchResult {
@@ -536,9 +553,10 @@ function returningEdition(repo: BooksRepo, request: SnatchGroupRequest, runtime:
   if (!choices && !releases.some(row => row.status === "imported")) return;
   const matched: (ReleaseRow | { id: undefined; info_hash: string })[] = [];
   const imports = new Set<number>();
+  const evidence: PartEvidence[] = [];
   let id: number | undefined;
-  let unqueued = false;
   for (const [index, part] of parts.entries()) {
+    const offer = current?.offers[index] ?? "";
     const hash = resolveInfoHash(part.infoHash);
     const candidates = releases.filter(row => hash ? row.info_hash === hash :
       row.provider === part.provider && (part.providerGuid ? row.provider_guid === part.providerGuid : row.url === part.url));
@@ -552,11 +570,11 @@ function returningEdition(repo: BooksRepo, request: SnatchGroupRequest, runtime:
       // A withdrawal can settle an add without ever handing it to a child.
       // Only the original ordered selection can prove an unqueued suffix.
       if (!id || (release ? !retainedRegistration(release) : !hash)) return;
-      unqueued = true;
+      evidence.push({offer});
       matched.push(release ?? { id: undefined, info_hash: hash! });
       continue;
     }
-    if (unqueued || job.book_id !== bookId || repo.jobAuthority(job) !== "request") return;
+    if (job.book_id !== bookId || repo.jobAuthority(job) !== "request") return;
     if (choice) {
       if (repo.bookChoice(job)?.id !== choice.id) return;
       id = Number(choice.version!.slice("book:".length));
@@ -566,13 +584,9 @@ function returningEdition(repo: BooksRepo, request: SnatchGroupRequest, runtime:
           saved.audioEditionRequestId !== undefined || saved.repairReviewJobId !== undefined || (id && id !== saved.manifestationId)) return;
       id = saved.manifestationId;
     }
-    if (release.status === "imported") {
-      const asset = committedPart(repo,release,job,id,index);
-      if (!asset) return;
-      imports.add(asset.id);
-    } else if (retainedRegistration(release)) {
-      if (job.status !== "cancelled") return;
-    } else if (!holdsPart(repo,release,job)) return;
+    const owner = bookPartWriter(repo,release,job,id,index);
+    if (owner.assetId !== undefined) imports.add(owner.assetId);
+    evidence.push({offer,source:{writer:owner,release:"book:"+release.id}});
     matched.push(release);
   }
   if (!id || (!imports.size && !choice) || imports.size === parts.length) return;
@@ -581,10 +595,17 @@ function returningEdition(repo: BooksRepo, request: SnatchGroupRequest, runtime:
   if (edition?.book_id !== bookId || edition.kind !== mediaType || edition.preferred_score !== PENDING_EDITION_SCORE ||
       !intent || intent.baseline !== null || intent.parts !== parts.length) return;
   if (intent.selection && (!current || intent.selection.offers.some((key,i) => key !== current.offers[i]))) return;
-  if (unqueued) {
-    const owner = choice?.owner ?? intent.selection?.jobId;
-    const parent = owner && repo.getJob(owner);
-    if (!parent || parent.type !== bookJobs.acquire || parent.book_id !== bookId || parent.status !== "cancelled") return;
+  const owner = choice?.owner ?? intent.selection?.jobId;
+  const parent = owner && repo.getJob(owner);
+  const releasedOwner = parent && parent.type === bookJobs.acquire && parent.book_id === bookId &&
+    parent.status === "cancelled" ? parent.id : null;
+  if (choice) {
+    if (!resumeParts(choice,evidence,{releasedOwner})) return;
+  } else {
+    // Pre-conversion jobs only have a positional receipt, not a reservation.
+    const gap = evidence.findIndex(part => !part.source);
+    if (evidence.some(part => part.source?.writer.state === "archived") ||
+        (gap >= 0 && (!releasedOwner || evidence.slice(gap).some(part => part.source)))) return;
   }
   if (repo.assets.listAssetsByManifestation(id).some(asset => !imports.has(asset.id))) return;
   if (!bookAutomaticUpgradeAllowed(repo, bookId, mediaType) || repo.assets.editions(bookId)[mediaType] ||
@@ -704,11 +725,14 @@ export async function runSnatchGroup(
     else stage();
   }
   try {
+    const choices = repo.acquisitionParts;
+    const choiceId = request.parts.length > 1 ? "book:"+manifestationId : undefined;
     results = await submitParts({
       parts: request.parts,
       before: () => runtime.assertWanted?.(),
+      reservation: choices && choiceId ? {role:"delegate", read:() => choices.get(choiceId)} : undefined,
       rejected: rejectedSnatch,
-      submit(part, index) {
+      submit(part, index, assertCurrent) {
         const snatch = () => runSnatch(
           repo,
           settings,
@@ -720,8 +744,8 @@ export async function runSnatchGroup(
             sequenceInManifestation: needsExplicitManifestation ? index : null,
             manifestationLanguage: language
           },
-          { ...runtime, returningPart: verified?.[index],
-            choiceId:request.parts.length > 1 ? "book:"+manifestationId : undefined,
+          { ...runtime, returningPart: verified?.[index], choiceId,
+            assertWanted() { runtime.assertWanted?.(); assertCurrent(); },
             selectedCopies: runtime.selectedCopiesByPart?.[index] ?? runtime.selectedCopies,
             feedReleaseId: runtime.feedReleaseIdsByPart?.[index] }
         );
@@ -749,28 +773,28 @@ function choiceWriters(repo: BooksRepo, bookId: number, writer: Writer, pending:
   if (!job || job.book_id !== bookId) throw new Error("Missing reservation owner");
   const group = repo.bookChoice(job);
   if (!group) return [writer];
-  if (group.slots.some(slot => slot.role !== "delegate" || slot.writer === null)) return [];
   const edition = repo.assets.getManifestation(Number(group.version?.slice("book:".length)));
   if (!edition || edition.book_id !== bookId || group.version !== "book:"+edition.id)
     throw new Error("Missing edition for ordered choice");
-  return group.slots.map(slot => {
-    const id = slot.writer!;
+  const evidence = group.slots.map((slot,index) => {
+    const {offer,writer:id} = slot;
+    if (!id || slot.role !== "delegate") return {offer};
     const job = repo.getJob(id);
     if (!job || job.type !== bookJobs.download || !job.release_id || job.book_id !== bookId ||
         repo.bookChoice(job)?.id !== group.id)
       throw new Error("Missing part writer");
-    const current = pending.get(id);
-    if (current) return current;
-    if (job.status === "succeeded") return {id,state:"complete",outstanding:false};
-    if (job.status !== "cancelled" || !repo.requiresRequest(job))
-      return {id,state:"archived",outstanding:false};
     const release = repo.bookReleases.get(job.release_id);
-    if (!release || !retainedRegistration(release) || release.media_type !== edition.kind ||
-        !repo.bookTorrents.get(release.info_hash)?.releaseIds.includes(release.id))
-      throw new Error("Cannot prove ownership of a withdrawn part");
-    repo.releaseHealth.assertEligible("",release.info_hash);
-    return {id,state:"cancelled",retained:true,outstanding:false};
+    if (!release || release.media_type !== edition.kind) throw new Error("Missing part release");
+    const owner = bookPartWriter(repo,release,job,edition.id,index,pending.get(id));
+    if (owner.state === "cancelled") {
+      if (!repo.requiresRequest(job)) return {offer};
+      if (!repo.bookTorrents.get(release.info_hash)?.releaseIds.includes(release.id))
+        throw new Error("Cannot prove ownership of a withdrawn part");
+      repo.releaseHealth.assertEligible("",release.info_hash);
+    }
+    return {offer,source:{release:"book:"+release.id,writer:owner}};
   });
+  return resumeParts(group,evidence,{releasedOwner:null})?.writers ?? [];
 }
 
 export function triggerAutoAcquire(
