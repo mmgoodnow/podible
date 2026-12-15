@@ -12,6 +12,7 @@ import { importTransferFiles } from "./file-proofs";
 import { migrateBindings } from "./bindings";
 import { migrateBookAttempts } from "./book-attempts";
 import { migrateVideoAttemptKeys } from "./job-links";
+import { markInstalled } from "./installation";
 
 // Numeric IDs referenced by Seerr, jobs and clients stay in the catalog.
 // Only the shared store holds lifetimes, source and episode coverage.
@@ -94,6 +95,6 @@ export function convertApplication(db: Database) {
         throw new Error("Lifecycle conversion mismatch: " + name);
       db.exec(`DROP TABLE temp.${old}`);
     }
-    db.exec("CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL) STRICT; INSERT INTO lifecycle_installation VALUES(5)");
+    markInstalled(db);
   });
 }

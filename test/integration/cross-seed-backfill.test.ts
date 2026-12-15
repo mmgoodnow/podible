@@ -18,7 +18,7 @@ import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
 import { queueCrossSeed } from "../../src/media/cross-seed";
-import { crossSeedRegistrationKey, crossSeedStateKey } from "../../src/media/cross-seed-state";
+import { crossSeedStateKey } from "../../src/media/cross-seed-state";
 import { feedIdentity } from "../../src/media/release-inbox";
 
 const source = { name: "Fixture tracker", baseUrl: "https://fixture.invalid/1/api", apiKey: "private-secret" };
@@ -122,10 +122,9 @@ test("explicit backfill reconsiders terminal attempts but skips pending and curr
       receipt.outcome = { kind: index === 0 ? "skipped" : "seeding", reason: "Historical result", at: now };
       if (index === 2) {
         const clientId = `transmission:${randomUUID()}`, hash = "c".repeat(40);
-        const torrent = f.db.query("INSERT INTO media_torrents(client_id,native_id,location_json,offer_key) VALUES(?,?,?,?) RETURNING id")
-          .get(clientId, hash, JSON.stringify({ rootId: "books", relativePath: hash }), "fixture") as { id: number };
+        const torrent = f.repo.reserveReuseTorrent({ clientId, nativeId: hash }, { rootId: "books", relativePath: hash },
+          "fixture", receipt.command.scope, receipt.command.operationId);
         receipt.outcome.torrentId = torrent.id;
-        f.repo.setJsonState(crossSeedRegistrationKey({ clientId, nativeId: hash }), { operationId: receipt.command.operationId });
       }
       f.repo.setJsonState(crossSeedStateKey(receipt.command.operationId), receipt);
     }

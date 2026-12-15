@@ -4,7 +4,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
-import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
+import { finalizeJobJournalMigration, openDatabase, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { createPodibleFetchHandler } from "../../src/http";
 import { BooksRepo } from "../../src/repo";
@@ -15,11 +15,14 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { fixtureTvCatalog } from "../fixtures/tv-catalog";
 
-function setup(db: Database, root: string) {
+function prepareConverted(db: Database) {
   runMigrations(db);
   finalizeJobJournalMigration(db);
   db.exec("PRAGMA foreign_keys=ON");
   convertApplication(db);
+}
+
+function setup(db: Database, root: string) {
   expect(db.query("SELECT name,type FROM sqlite_schema WHERE name IN ('tv_requests','tv_request_episodes') ORDER BY name").all())
     .toEqual([{ name: "tv_request_episodes", type: "view" }, { name: "tv_requests", type: "view" }]);
 
@@ -59,10 +62,15 @@ function setup(db: Database, root: string) {
   return { repo, user, fixture, requestSeason, rpc, seasonIds, checkDemand };
 }
 
-test("TV request through publication and renewal shares one catalog with movie and book requests", async () => {
+test.each(["fresh", "converted"])("TV request through publication and renewal shares one catalog with movie and book requests (%s)", async storage => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "shared-demand-tv-")));
-  const db = new Database(path.join(root, "app.sqlite"));
   try {
+    const file = path.join(root, "app.sqlite");
+    if (storage === "converted") {
+      using legacy = new Database(file);
+      prepareConverted(legacy);
+    }
+    using db = openDatabase(file);
     const { repo, user, requestSeason, rpc, seasonIds, checkDemand } = setup(db, root);
     const { request } = await requestSeason();
     const { requestId, targetId, entryId } = request;
@@ -156,7 +164,6 @@ test("TV request through publication and renewal shares one catalog with movie a
     checkDemand(requestId, targetId, ids, "direct");
     expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   } finally {
-    db.close();
     await fs.rm(root, { recursive: true, force: true });
   }
 }, 15000);
@@ -164,6 +171,7 @@ test("TV request through publication and renewal shares one catalog with movie a
 test("Seerr extends the original TV demand without renewing a withdrawn request", async () => {
   const db = new Database(":memory:");
   try {
+    prepareConverted(db);
     const { repo, user, fixture, rpc, seasonIds, checkDemand } = setup(db, "");
     const entry = fixture.entry();
     const approve = (key: string) => repo.tv.requestApproved({

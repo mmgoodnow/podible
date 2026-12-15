@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hashSessionToken } from "../../src/auth";
-import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
+import { finalizeJobJournalMigration, openDatabase, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { createPodibleFetchHandler } from "../../src/http";
 import type { Coverage, ItemServices, Registration, Selection } from "../../src/media/item-family";
@@ -104,7 +104,7 @@ function albumClients(root: string) {
 type Result = { requestId: string; jobId: number | null };
 
 function host(db: Database, services: ItemServices) {
-  db.exec("PRAGMA foreign_keys=ON");
+  expect(db.query("PRAGMA foreign_keys").values()).toEqual([[1]]);
   const repo = new BooksRepo(db);
   const handler = createPodibleFetchHandler(repo, Date.now(), null, { itemFamilies: services.families });
   const tick = operationDispatcher({ repo, getSettings: () => repo.ensureSettings(), itemServices: services });
@@ -146,14 +146,17 @@ function host(db: Database, services: ItemServices) {
   return { db, repo, rpc, command, operation, step, run, expectTracks };
 }
 
-function fixture() {
+function fixture(storage: "fresh" | "converted" = "converted") {
   const root = mkdtempSync(join(tmpdir(), "album-lifecycle-"));
   const path = join(root, "app.sqlite");
   const clients = albumClients(root);
-  let db = new Database(path);
-  runMigrations(db);
-  finalizeJobJournalMigration(db);
-  convertApplication(db);
+  if (storage === "converted") {
+    using legacy = new Database(path);
+    runMigrations(legacy);
+    finalizeJobJournalMigration(legacy);
+    convertApplication(legacy);
+  }
+  let db = openDatabase(path);
   const app = host(db, clients.services);
   for (const username of ["first", "second"]) {
     const user = app.repo.identity.upsertUser({ provider: "local", providerUserId: username, username, isAdmin: false });
@@ -163,7 +166,7 @@ function fixture() {
     ...clients, app,
     restart() {
       db.close();
-      db = new Database(path);
+      db = openDatabase(path);
       return host(db, clients.services);
     },
     [Symbol.dispose]() {
@@ -179,8 +182,8 @@ function expireGrace(db: Database, withdrawals: number) {
   expect(result.changes).toBe(withdrawals);
 }
 
-test("listeners share a disc through restart, verified upgrade, seed-only reuse and record-only retirement", async () => {
-  using f = fixture();
+test.each(["fresh", "converted"] as const)("listeners share a disc through restart, verified upgrade, seed-only reuse and record-only retirement (%s)", async storage => {
+  using f = fixture(storage);
   const { rpc, command } = f.app;
   expect((await rpc("invalid", "request", album)).error?.code).toBe(-32001);
   expect((await rpc("first", "request", { ...album, family: "unknown" })).error?.message)

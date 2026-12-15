@@ -1,9 +1,11 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 
 import { Database } from "bun:sqlite";
+import { installLifecycle } from "@podible/lifecycle/schema";
+import { markInstalled, usesLifecycle } from "./db/lifecycle/installation";
 import { MOVIES_SCHEMA_SQL } from "./movies/schema";
 import { MOVIE_SHADOW_SCHEMA_SQL } from "./movies/shadow-repo";
 import { MOVIE_SEERR_SCHEMA_SQL } from "./movies/seerr-repo";
@@ -951,11 +953,42 @@ export function nowIso(): string {
 export function openDatabase(dbPath: string): Database {
   mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new Database(dbPath, { create: true });
-  db.exec("PRAGMA busy_timeout = 2000;");
-  db.exec("PRAGMA journal_mode = WAL;");
-  db.exec("PRAGMA foreign_keys = ON;");
+  try {
+    db.exec("PRAGMA busy_timeout = 2000;");
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA foreign_keys = ON;");
+    initializeApplication(db);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+// The web server and worker can race on first boot. Never infer a fresh
+// install from an empty catalog, an absent marker, or a partial conversion.
+function initializeApplication(db: Database) {
+  const empty = () => !db.query("SELECT 1 FROM sqlite_schema LIMIT 1").get();
+  if (empty()) {
+    const schema = readFileSync(new URL("./db/catalog.sql", import.meta.url), "utf8");
+    db.transaction(() => {
+      if (!empty()) return;
+      installLifecycle(db);
+      db.exec(schema);
+      // This baseline already includes the finalized job journal and the
+      // complete historical migration series through the last legacy release.
+      db.run(`WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<73)
+        INSERT INTO schema_migrations(id,applied_at) SELECT n,? FROM ids`, [nowIso()]);
+      markInstalled(db);
+    }).immediate();
+  }
+  if (db.query("SELECT 1 FROM sqlite_schema WHERE name GLOB 'lifecycle_*' LIMIT 1").get()) {
+    if (!usesLifecycle(db)) throw new Error("Incomplete lifecycle installation");
+    return;
+  }
+  // Only existing pre-cutover installations take this path. Online startup
+  // must never run the offline conversion against an existing library.
   runMigrations(db);
-  return db;
 }
 
 export function runMigrations(db: Database): void {

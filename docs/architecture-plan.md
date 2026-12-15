@@ -17,12 +17,21 @@ for one layer, not for integration with the server.
 
 | Owner | What it owns | Current evidence / remaining gate |
 |---|---|---|
-| [Lifecycle storage](../packages/lifecycle/schema.ts) | Work, item, demand, release, attempt, transfer, file, version, publication and the links between them | [Converted application databases](../src/db/lifecycle/application.ts) now use all nine shared records. Family keys and read-only projections still support old readers. **Startup does not convert production.** |
+| [Lifecycle storage](../packages/lifecycle/schema.ts) | Work, item, demand, release, attempt, transfer, file, version, publication and the links between them | Fresh and [converted application databases](../src/db/lifecycle/application.ts) use all nine shared records. Family keys and read-only projections still support old readers. **Startup does not convert production.** |
 | Engine | Shared selection loop and lifecycle decisions. A request is not ownership, and an eviction is not a withdrawal. | All three families use the same [request](../packages/lifecycle/demand.ts) and [acquisition](../packages/lifecycle/attempts.ts) writers on converted databases. Selection, job sharing, cancellation policy and grace are not yet unified. |
 | [Operations](../packages/operations/store.ts) | Fair admission, leases, cancellation, progress, checkpoints, retry and recovery | Shared transitions run through the app's typed SQLite adapter. Cooperative inactivity abort keeps the lease until the handler settles. Stall count, current stalls and runnable queue age are exported. |
 | Transfer and storage | One registration per client identity, provenance, physical safety, publication and retirement | [Shared inventory](../packages/lifecycle/inventory.ts) separates [version origins](../src/db/lifecycle/origins.ts) from other seed registrations. Family receipts remain inputs to [evidence capture](../src/db/lifecycle/file-proofs.ts); defective release handling still needs shared recovery. |
 | Discovery, policy and families | Catalog identity, release interpretation, coverage, quality, inspection and presentation | Adapters must expose typed capabilities. Derive routing from the static composition root. Keep provider clients independent of lifecycle decisions. |
 | Server and clients | Compose dependencies, authenticate, expose commands and read models | Consume the same decision history for activity, operator diagnostics and metrics. No family fallback for an unknown key. |
+
+**Fresh installs:** [server and worker startup](../src/db.ts) create the
+shared tables and [application schema](../src/db/catalog.sql) in one SQLite
+write transaction, only when the schema is empty. They do not build and
+discard family tables. [Structural parity](../test/integration/lifecycle-startup.test.ts)
+checks every table, view, trigger and explicit index against a separately
+converted database. The album and mixed catalog tests exercise both paths.
+Pre-cutover installations still need the old writers until an authorized
+offline migration. An inventory copy is never an application installation.
 
 **Proved locally:** the [mixed catalog](../test/integration/lifecycle-versions.test.ts)
 reopens with 24 former write tables replaced by read-only views. Existing
