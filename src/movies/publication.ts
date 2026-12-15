@@ -38,7 +38,7 @@ export function movieViewEntries(
   roots: MovieViewRoots,
 ): LibraryViewEntry[] {
   const versions = new Map<string, { targetId: number; versionId: number }>();
-  for (const target of repo.targets())
+  for (const target of repo.targets({ forPublication: true }))
     if (target.active_version_id)
       versions.set(`${target.id}:${target.active_version_id}`, {
         targetId: target.id,

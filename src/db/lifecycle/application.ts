@@ -6,7 +6,8 @@ import { importVersions } from "./versions";
 import { migrateVideoVersions, videoVersionHistory } from "./video-versions";
 import { videoMembers } from "./video-members";
 import { migrateBookVersions } from "./book-versions";
-import { preparePublications, projectPublications, pendingPublications } from "./publications";
+import { preparePublications, pendingPublications } from "./publications";
+import { publicationReads } from "./publication-reads";
 import { migrateFiles } from "./files";
 import { migrateTransfers } from "./transfers";
 import { importTransferFiles } from "./file-proofs";
@@ -80,13 +81,14 @@ export function convertApplication(db: Database) {
     const originalEditionShape = migrateBookVersions(db);
     preparePublications(db);
     migrateVideoVersions(db);
-    projectPublications(db);
     migrateBindings(db);
     markInstalled(db);
     const history = requestReads(db);
+    const selections = publicationReads(db);
     const offers = dbSql.selectFrom(bookReleaseRows(db)).selectAll().compile();
     if (offers.parameters.length) throw new Error("Conversion requires a complete book release inventory");
     const replacements = new Map<string,string>([
+      ["movie_targets",selections.movies], ["tv_targets",selections.tv], ["tv_active_episodes",selections.episodes],
       ["releases",`(${offers.sql})`],
       ["managed_content_files",`(SELECT k.id,f.path AS relative_path,f.size_bytes,k.probe_json,k.created_at
         FROM managed_content_file_keys k JOIN lifecycle_files f ON f.id=k.inventory_id)`],

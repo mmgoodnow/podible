@@ -42,7 +42,7 @@ export function bookRegistrations(db: Database) {
 // Translate the two numeric catalog keys at the edge. A binding says
 // which transfers an attempt tried, not which one supplied a version.
 export function videoTransfers(db: Database, kind: Video) {
-  return videoTransferSource(db)(kind);
+  return videoTransferSource(usesLifecycle(db))(kind);
 }
 
 // Start with every consumer, not the subset visible in a catalog. An
@@ -126,8 +126,8 @@ export function canPauseWithdrawnVideo(db: Database, kind: Video, torrent: numbe
         WHERE d.id='${kind}:' || k.id AND d.user_id=k.user_id AND ${member}))`).get(torrent);
 }
 
-export function videoTransferSource(db: Database) {
-  if (!usesLifecycle(db)) return (kind: Video) => `(SELECT d.acquisition_id,d.torrent_id,k.target_id
+export function videoTransferSource(shared: boolean) {
+  if (!shared) return (kind: Video) => `(SELECT d.acquisition_id,d.torrent_id,k.target_id
     FROM ${kind}_acquisition_downloads d JOIN ${kind}_acquisitions k ON k.id=d.acquisition_id)`;
   return sharedVideoTransfers;
 }

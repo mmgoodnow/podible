@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { Database } from "bun:sqlite";
+import { publicationReads } from "../db/lifecycle/publication-reads";
 import { stat, statfs } from "node:fs/promises";
 import type { AppSettings } from "../app-types";
 
@@ -138,17 +139,17 @@ type LocalCoverage = { catalogId: number; candidates: number; recordedFiles: num
 // Compare exact catalog identities only. A recorded active version is not an independent file or Plex check.
 export function readMigrationCoverage(db: Database, source: Source, catalogIds: readonly number[]): LocalCoverage[] {
   if (!catalogIds.length) return [];
+  const { movies, episodes } = publicationReads(db);
   const wanted = "WITH wanted(id) AS (SELECT DISTINCT value FROM json_each(?))";
   const sql = source === "radarr" ? `${wanted}
     SELECT m.tmdb_id AS catalogId, 1 AS candidates,
       max(CASE WHEN t.active_version_id IS NOT NULL THEN 1 ELSE 0 END) AS recordedFiles
     FROM wanted JOIN movies m ON m.tmdb_id=wanted.id
-    LEFT JOIN movie_targets t ON t.movie_id=m.id GROUP BY m.tmdb_id` : `${wanted}
+    LEFT JOIN ${movies} t ON t.movie_id=m.id GROUP BY m.tmdb_id` : `${wanted}
     SELECT wanted.id AS catalogId, count(DISTINCT r.entry_id) AS candidates,
       count(DISTINCT a.episode_id) AS recordedFiles
     FROM wanted JOIN tv_entry_refs r ON r.provider='tvdb' AND r.instance='' AND r.external_id=CAST(wanted.id AS TEXT)
-    LEFT JOIN tv_targets t ON t.entry_id=r.entry_id
-    LEFT JOIN tv_active_episodes a ON a.target_id=t.id GROUP BY wanted.id`;
+    LEFT JOIN ${episodes} a ON a.entry_id=r.entry_id GROUP BY wanted.id`;
   return db.query<LocalCoverage, [string]>(sql).all(JSON.stringify(catalogIds));
 }
 

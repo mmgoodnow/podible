@@ -1,6 +1,6 @@
-import { bookOfferKeys } from "../db/lifecycle/book-attempts";
 import { publishedBooks } from "../db/lifecycle/book-editions";
-import { bookRegistrations, videoTransfers } from "../db/lifecycle/transfer-links";
+import { publicationReads } from "../db/lifecycle/publication-reads";
+import { bookRegistrations, videoTransferSource } from "../db/lifecycle/transfer-links";
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -81,29 +81,38 @@ export class TransferMetricsRepo {
     return (this.db.query("SELECT value_json FROM app_state WHERE key>='cross-seed:operation:' AND key<'cross-seed:operation:~'")
       .all() as { value_json: string }[]).map(row => JSON.parse(row.value_json));
   }
+  // A collector reuses this repo for its entire inventory page.
+  private contentSources?: ReturnType<TransferMetricsRepo["catalogSources"]>;
+  private catalogSources() {
+    const { shared, moviePolicies, tvPolicies } = publicationReads(this.db);
+    const transfers = videoTransferSource(shared);
+    return { moviePolicies, tvPolicies, offers: shared ? "book_offers" : "releases",
+      refs: `SELECT target_id,'movie' FROM ${transfers("movie")} WHERE torrent_id=?1
+        UNION SELECT target_id,'tv' FROM ${transfers("tv")} WHERE torrent_id=?1` };
+  }
   contents(row: MetricInventory, receipt?: CrossSeedReceipt): MetricContent[] {
-    if (receipt) {
-      const { media, targetId } = receipt.command.scope;
-      if (media === "audio" || media === "ebook") {
-        const book = this.db.query("SELECT title FROM books WHERE id=?").get(targetId) as { title: string } | null;
-        return book ? [{ media, targetId, title: book.title, href: `/book/${targetId}` }] : [];
-      }
-      if (media === "movie") {
-        const movie = this.db.query(`SELECT m.tmdb_id,m.metadata_json FROM movie_targets t JOIN movies m ON m.id=t.movie_id WHERE t.id=?`).get(targetId) as { tmdb_id: number; metadata_json: string } | null;
-        return movie ? [{ media, targetId, title: JSON.parse(movie.metadata_json).title, href: `/movies/${movie.tmdb_id}` }] : [];
-      }
-      const entry = this.db.query(`SELECT e.id,e.metadata_json FROM tv_targets t JOIN tv_entries e ON e.id=t.entry_id WHERE t.id=?`).get(targetId) as { id: number; metadata_json: string } | null;
-      return entry ? [{ media, targetId, title: JSON.parse(entry.metadata_json).title, href: `/tv/library/${entry.id}` }] : [];
+    const scope = receipt?.command.scope;
+    if (scope && (scope.media === "audio" || scope.media === "ebook")) {
+      const { media, targetId } = scope;
+      const book = this.db.query("SELECT title FROM books WHERE id=?").get(targetId) as { title: string } | null;
+      return book ? [{ media, targetId, title: book.title, href: `/book/${targetId}` }] : [];
     }
-    if (row.book_id !== null) {
+    const { offers, moviePolicies, tvPolicies, refs } = this.contentSources ??= this.catalogSources();
+    if (!scope && row.book_id !== null) {
       return this.db.query<{ title:string; media:"audio"|"ebook"; targetId:number }, [string|null, number]>(
-        `SELECT DISTINCT b.title,r.media_type AS media,b.id AS targetId FROM books b JOIN ${bookOfferKeys(this.db)} r ON r.book_id=b.id
+        `SELECT DISTINCT b.title,r.media_type AS media,b.id AS targetId FROM books b JOIN ${offers} r ON r.book_id=b.id
          WHERE r.id IN (SELECT value FROM json_each(?)) AND b.id=? ORDER BY media`).all(row.release_ids,row.book_id)
         .map(item => ({ ...item, href: `/book/${item.targetId}` }));
     }
-    const refs = this.db.query(`SELECT target_id,'movie' AS media FROM ${videoTransfers(this.db,"movie")} WHERE torrent_id=?1
-      UNION SELECT target_id,'tv' FROM ${videoTransfers(this.db,"tv")} WHERE torrent_id=?1`).all(row.id) as { target_id: number; media: "movie" | "tv" }[];
-    return refs.flatMap(ref => this.contents(row, { command: { scope: { media: ref.media, targetId: ref.target_id } } } as CrossSeedReceipt));
+    const query = this.db.query<MetricContent, [number] | [number, string]>(`
+      WITH refs(targetId,media) AS (${scope ? "VALUES (?1,?2)" : refs})
+      SELECT r.*,json_extract(m.metadata_json,'$.title') AS title,'/movies/' || m.tmdb_id AS href
+      FROM refs r JOIN ${moviePolicies} t ON t.id=r.targetId JOIN movies m ON m.id=t.movie_id WHERE r.media='movie'
+      UNION ALL
+      SELECT r.*,json_extract(e.metadata_json,'$.title'),'/tv/library/' || e.id
+      FROM refs r JOIN ${tvPolicies} t ON t.id=r.targetId JOIN tv_entries e ON e.id=t.entry_id WHERE r.media='tv'
+      ORDER BY targetId,media`);
+    return scope ? query.all(scope.targetId, scope.media) : query.all(row.id);
   }
   learnMetainfo(bytes: Uint8Array, provider: string | null, now = new Date().toISOString(), downloadUrl?: string) {
     this.learnTrackerEvidence(bytes, provider, now, downloadUrl, downloadUrl ? this.prowlarrUrl() : null);
@@ -197,16 +206,18 @@ export class TransferMetricsRepo {
     return { ...sample, stale: sample.stale || !(age >= 0 && age <= 180_000) };
   }
   publishedCounts() {
-    return this.db.query(`WITH published_books AS (${publishedBooks(this.db)})
+    const { movies, episodes } = publicationReads(this.db);
+    return this.db.query(`WITH published_books AS (${publishedBooks(this.db)}),
+    published_episodes AS (SELECT entry_id,episode_id FROM ${episodes})
     SELECT (SELECT count(DISTINCT book_id) FROM published_books) AS books,
       (SELECT count(*) FROM published_books WHERE kind='ebook') AS ebooks,
       (SELECT count(*) FROM published_books WHERE kind='audio') AS audiobooks,
-      (SELECT count(DISTINCT movie_id) FROM movie_targets WHERE active_version_id IS NOT NULL) AS movies,
-      (SELECT count(DISTINCT entry_id) FROM tv_active_episodes) AS shows,
-      (SELECT count(*) FROM (SELECT DISTINCT a.entry_id,n.season FROM tv_active_episodes a
+      (SELECT count(DISTINCT movie_id) FROM ${movies} WHERE active_version_id IS NOT NULL) AS movies,
+      (SELECT count(DISTINCT entry_id) FROM published_episodes) AS shows,
+      (SELECT count(*) FROM (SELECT DISTINCT a.entry_id,n.season FROM published_episodes a
         JOIN tv_episode_numbering n ON n.entry_id=a.entry_id AND n.episode_id=a.episode_id
         WHERE n.scheme='tvdb:aired' AND n.season IS NOT NULL)) AS seasons,
-      (SELECT count(DISTINCT episode_id) FROM tv_active_episodes) AS episodes`).get() as Record<string, number>;
+      (SELECT count(DISTINCT episode_id) FROM published_episodes) AS episodes`).get() as Record<string, number>;
   }
   status(input: { hours?: 24 | 168 | 720 | 2160 } = {}, now = Date.now()): TransferMetricsStatus {
     const { hours } = transferMetricsStatusParamsSchema.parse(input);

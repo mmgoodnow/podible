@@ -301,6 +301,24 @@ test("offline conversion preserves search identity and keeps specific performanc
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
+test("revision 23 drops publication views atomically and refuses a table in their place", () => {
+  using f = fixture();
+  using db = openDatabase(f.file);
+  db.exec(`CREATE VIEW tv_active_episodes AS SELECT 1;
+    CREATE TABLE tv_targets AS SELECT 17 AS id;
+    CREATE VIEW movie_targets AS SELECT 1;
+    UPDATE lifecycle_installation SET revision=23`);
+  expect(() => openDatabase(f.file)).toThrow(/tv_targets/);
+  expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[23]]);
+  expect(db.query("SELECT * FROM tv_targets").values()).toEqual([[17]]);
+  expect(db.query("SELECT * FROM tv_active_episodes").values()).toEqual([[1]]);
+  db.exec("ALTER TABLE tv_targets RENAME TO preserved; CREATE VIEW tv_targets AS SELECT id FROM preserved");
+  using worker = openDatabase(f.file);
+  expect(worker.query("SELECT * FROM preserved").values()).toEqual([[17]]);
+  expect(worker.query("SELECT name FROM sqlite_schema WHERE name IN ('tv_targets','tv_active_episodes','movie_targets')").all()).toEqual([]);
+  expect(worker.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
 test("revision 8 retires acquisition views without replaying discovery", () => {
   using f = fixture();
   using db = openDatabase(f.file);
@@ -368,7 +386,7 @@ test("revision 5 upgrades atomically and stale eviction snapshots never override
   expect(store.item("first").evicted).toBe(false);
   expect(store.item("second").evicted).toBe(true);
   using worker = openDatabase(f.file);
-  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[23]]);
+  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[24]]);
   expect(worker.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 

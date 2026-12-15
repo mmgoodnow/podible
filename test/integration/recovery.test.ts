@@ -10,6 +10,7 @@ import { runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { VersionStore } from "@podible/lifecycle/store";
 import { RecoveryService } from "../../src/media/recovery";
+import { readMigrationCoverage } from "../../src/media/library-migration";
 import { recoveryDigest } from "../../src/media/recovery-filesystem";
 import { RECOVERY_OPERATION_LIMIT, recoveryPreviewSchema, type RecoveryKey } from "../../src/media/recovery-types";
 import { BooksRepo } from "../../src/repo";
@@ -93,6 +94,25 @@ async function fixture() {
     async [Symbol.asyncDispose]() { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 const codes = (resource: { reasons: { code: string }[] }) => resource.reasons.map((reason) => reason.code);
+
+test("recovery pages and migration coverage preserve selected movie and TV identities across conversion", async () => {
+  await using f = await fixture();
+  await f.addVersion("movies");
+  await f.addVersion("tv");
+  const inventory = () => ({
+    pages: f.keys.map(({ namespace }) => f.repo.readRecoveryInventory({ namespace }).targetIds),
+    movies: readMigrationCoverage(f.db, "radarr", [movie.tmdbId]),
+    shows: readMigrationCoverage(f.db, "sonarr", [tv.tvdbId]),
+  });
+  const before = inventory();
+  expect(before).toEqual({
+    pages: [[f.requestedMovie.targetId], [f.requestedTv.targetId]],
+    movies: [{ catalogId: movie.tmdbId, candidates: 1, recordedFiles: 1 }],
+    shows: [{ catalogId: tv.tvdbId, candidates: 1, recordedFiles: 2 }],
+  });
+  convertApplication(f.db);
+  expect(inventory()).toEqual(before);
+});
 
 test("read-only inventory keeps cross-domain target/request IDs separate and never creates intent/settings", async () => {
   await using f = await fixture();
@@ -371,6 +391,8 @@ test("TV recovery cannot claim an episode publication outside its catalog versio
     store.publish(item,"independent");
   })();
   const revision = f.repo.tv.target(Number(key.id))!.revision;
+  expect(() => f.repo.readRecoveryInventory({ namespace: key.namespace, targetId: Number(key.id) }))
+    .toThrow("Incomplete publication links");
   expect(() => f.repo.contentLoss.invalidate(key,revision,[version.file.id],randomUUID())).toThrow("joint invalidation");
   expect(f.db.query("SELECT * FROM media_content_losses").all()).toEqual([]);
   expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);

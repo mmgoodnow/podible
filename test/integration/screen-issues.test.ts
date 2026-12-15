@@ -16,6 +16,9 @@ import { testWorker } from "../fixtures/native-worker";
 import { fixtureMovie } from "../fixtures/movie-services";
 
 const movie = { media: "movie", tmdbId: fixtureMovie.tmdbId } as const;
+const tvState = ["lifecycle_requests", "lifecycle_request_items", "tv_request_keys", "tv_target_keys", "tv_attempt_keys",
+  "lifecycle_acquisitions", "lifecycle_acquisition_items", "lifecycle_publication_scopes", "lifecycle_publications",
+  "lifecycle_tv_items", "tv_events", "managed_content_file_keys", "lifecycle_files"];
 const report = (subject: Record<string, unknown> = movie, description = "Playback stops at 0:42.") =>
   ({ subject, description, category: "playback" });
 const trpcData = async (response: Response) => ((await response.json()) as { result: { data: unknown } }).result.data;
@@ -246,9 +249,7 @@ test("the real worker picks up filed TV reports after reopen, validates evidence
     expect(s.repo.screenIssues.diagnosisInput(otherReport.id)?.evidence?.currentFinding).toBe("publication-recorded");
     publish(episode!.id);
 
-    const snapshot = () => ["lifecycle_requests", "lifecycle_request_items", "tv_request_keys", "tv_targets", "tv_attempt_keys", "lifecycle_acquisitions",
-      "lifecycle_acquisition_items", "tv_active_episodes", "tv_events",
-      "managed_content_file_keys", "lifecycle_files", "settings", "screen_issues", "jobs"].map(table => s.db.query(`SELECT * FROM ${table}`).all());
+    const snapshot = () => [...tvState, "settings", "screen_issues", "jobs"].map(table => s.db.query(`SELECT * FROM ${table}`).all());
     const before = snapshot();
     const evidence = { scope: "tv-episode", category: "playback", filedFinding: "no-publication-recorded", currentFinding: "publication-recorded" } as const;
     expect(screenIssueInboxPageSchema.parse((await s.rpc("inbox", {}, "admin")).result).reports.map(row => row.assessment)).toEqual([null, null]);
@@ -308,9 +309,7 @@ test("TV reports bind canonical membership, including exact specials, and never 
     const [first, special, ephemeral] = entry.episodes;
     s.repo.tv.requestEpisodes(s.one, entry.id, {}, [first!.id, special!.id]);
     const subject = { media: "tv", entryId: entry.id, episodeId: special!.id };
-    const snapshot = () => ["lifecycle_requests", "lifecycle_request_items", "tv_request_keys", "tv_targets", "tv_attempt_keys", "lifecycle_acquisitions",
-      "lifecycle_acquisition_items", "tv_active_episodes", "tv_events", "managed_content_file_keys", "lifecycle_files"]
-      .map(table => s.db.query(`SELECT * FROM ${table}`).all());
+    const snapshot = () => tvState.map(table => s.db.query(`SELECT * FROM ${table}`).all());
     const before = snapshot();
     expect((await s.rpc("create", report({ ...subject, episodeId: other.episodes[0]!.id }))).error?.code).toBe(-32000);
     expect((await s.rpc("create", report({ ...subject, episodeId: ephemeral!.id }))).error?.code).toBe(-32000);
@@ -355,7 +354,8 @@ test("triage distinguishes exact published episodes and historical loss without 
     for (const internal of ["private-operation", "private/" + lost + ".mkv", "file-" + lost, "user_id", "targetId", "versionId"])
       expect(inbox).not.toContain(internal);
     expect((await s.rpc("create", report({ media: "tv", entryId: show.id, episodeId: untouched }))).error?.code).toBe(-32000);
-    expect(s.db.query("SELECT COUNT(*) AS count FROM tv_active_episodes").get()).toEqual({ count: 1 });
+    expect(s.db.query("SELECT item_id FROM lifecycle_publications WHERE status='active'").all())
+      .toEqual([{ item_id: `tv:${own.targetId}:${active}` }]);
     expect(s.db.query("SELECT COUNT(*) AS count FROM media_content_losses").get()).toEqual({ count: 1 });
   } finally { await s.close(); }
 });

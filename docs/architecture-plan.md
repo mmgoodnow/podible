@@ -76,6 +76,39 @@ the next scan sees the new files, not the current scan.
 This does not retire the operation receipts, legacy storage readers or
 family-specific publication orchestration.
 
+**Shared revision 24 (local):** The old movie and TV policy and active
+episode views are gone. A policy is a catalog fact, not a second copy of
+what is available. [Availability](../src/db/lifecycle/publication-reads.ts)
+comes from the shared publications and scope revisions. Cleanup no longer
+builds a pretend copy of the old movie tables. It checks other publications
+against the same version, including ones missing a catalog key.
+
+An empty screen is not permission to overwrite or remove something.
+[Replacement tests](../test/unit/lifecycle-video-versions.test.ts) lose a
+movie version key or one episode mapping while retaining a valid active
+publication. Replacement stops without changing the revision. An unrelated
+policy still works. The [movie](../test/integration/retention-execution.test.ts)
+and [season](../test/integration/tv-retention.test.ts) tests add an unmapped
+publication after cleanup was queued and check that the action never runs.
+[Startup](../test/integration/lifecycle-startup.test.ts) rolls back the view
+removal if a real table is found. The [old-worker rehearsal](../scripts/check-worker-upgrade.ts)
+now includes revision 23 with two pending publications. The new worker
+promotes them on the copy. The previous worker reads the original state
+from a restored backup. No production access or live conversion.
+
+Independent review found a lost movie link during reconciliation, false
+restoration after eviction, invalid first selections and a single-show
+query scanning the library. Selection writes now validate the resulting
+links before commit. Renderers check raw publications before interpreting
+missing rows as removed files. [Regression tests](../test/integration/retention-execution.test.ts)
+check the actual symlink and the unfinished eviction, not just the error.
+The [query plan test](../test/unit/lifecycle-video-versions.test.ts) checks
+that both single-show lookups seek by entry and then by policy.
+
+Of the 24 former relations, only `media_torrents` remains as a compatibility
+view. Pre-cutover installations still have their original physical tables
+and writers. Removing those writers requires a separate migration gate.
+
 **Shared revision 23 (local):** Shared databases no longer expose
 `managed_content_files` or `releases`. Paths and sizes come from inventory;
 book offers identify a release, and the acquisition records its outcome.
@@ -596,7 +629,7 @@ and switch the presence read in one transaction. Unknown origin holds stay
 in place. This is not the offline migration for pre-cutover libraries.
 
 **Proved locally:** the [mixed catalog](../test/integration/lifecycle-versions.test.ts)
-reopens with four former write tables replaced by read-only views and twenty
+reopens with one former write table replaced by a read-only view and 23
 removed without views. Existing
 numeric IDs, policy and decision data remain in catalog tables. On converted
 copies [job ownership](../src/db/lifecycle/job-links.ts) is an indexed foreign
@@ -833,7 +866,7 @@ Run `bun run rehearse:lifecycle /path/to/closed-backup.sqlite` on a **closed
 backup of the current application schema**, never a live WAL database. Budget
 space for two private copies plus SQLite working space. One checks complete
 inventory parity. The other compares all 24 original relations against
-four read-only views and twenty direct queries, plus a separate comparison
+one read-only view and 23 direct queries, plus a separate comparison
 of the original cross-seed file history with the shared seed records.
 After reopening both copies, the rehearsal compares catalog
 identity, request membership, job reservations, additional file coverage, transfer

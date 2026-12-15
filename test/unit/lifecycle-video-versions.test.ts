@@ -5,6 +5,7 @@ import { recoverPublications } from "../../src/media/publication";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { videoVersionHistory } from "../../src/db/lifecycle/video-versions";
+import { assertPublicationLinks } from "../../src/db/lifecycle/publication-reads";
 import { assertRetentionMembership } from "../../src/db/retention-relations";
 import { FileInventory } from "../../src/media/file-inventory";
 import { MovieRepo } from "../../src/movies/repo";
@@ -129,6 +130,28 @@ test("recording evidence is required for publication and reuse, not ownership by
   }
   movies.selectVersion(4,movie,0);
   expect(inventory.hasFiles({media:"movie",targetId:4})).toBe(true);
+});
+
+test("single-show availability seeks the entry's policies and then only their episodes", () => {
+  using db = new Database(":memory:");
+  const { tv } = setup(db);
+  convertApplication(db);
+  const query = db.query.bind(db);
+  const plans: string[] = [];
+  db.query = ((sql: string) => {
+    if (sql.includes("lifecycle_tv_items")) {
+      const plan = query<{detail:string},[number]>("EXPLAIN QUERY PLAN " + sql).all(7);
+      plans.push(plan.map(row => row.detail).join("\n"));
+    }
+    return query(sql);
+  }) as Database["query"];
+  expect(tv.availableEpisodeCount(7)).toBe(0);
+  expect(tv.publishedEpisodeIds(7)).toEqual([]);
+  expect(plans).toHaveLength(2);
+  for (const plan of plans) {
+    expect(plan).toContain("(entry_id=?)");
+    expect(plan).toContain("(target_id=?)");
+  }
 });
 
 test("acquisition and policy lookups seek individual versions rather than scanning the family", () => {
@@ -316,6 +339,56 @@ test.each(["catalog","inventory","episode"])("a missing %s row cannot turn a pac
   tv.abortPublication(8,id);
   expect(tv.publications()).toEqual([]);
   expect(() => tv.stagePublication(8,id)).toThrow();
+});
+
+test("a mismatched item policy rolls back staging and direct selection before either becomes visible", () => {
+  using db = new Database(":memory:");
+  const { movies, tv } = setup(db);
+  convertApplication(db);
+  const film = movies.recordVersion(5,facts,[file("original")]);
+  const show = tv.recordVersion(5,facts,pack);
+  db.run("UPDATE lifecycle_items SET policy_key='other' WHERE id IN ('movie:3','tv:8:12')");
+  expect(() => movies.selectVersion(3,film,0)).toThrow("Incomplete publication links");
+  expect(() => tv.stagePublication(8,show)).toThrow("Incomplete publication links");
+  expect(movies.target(3)?.revision).toBe(0);
+  expect(db.query("SELECT * FROM lifecycle_publications").all()).toEqual([]);
+  expect(db.query("SELECT * FROM lifecycle_publication_intents").all()).toEqual([]);
+});
+
+test("a hidden active movie cannot be overwritten as an empty slot or block an independent policy", () => {
+  using db = new Database(":memory:");
+  const { movies } = setup(db);
+  convertApplication(db);
+  const old = movies.recordVersion(5,facts,[file("original")]);
+  const next = movies.recordVersion(6,facts,[file("upgrade")]);
+  movies.selectVersion(3,old,0);
+  db.run("DELETE FROM movie_version_keys WHERE id=?",[old]);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(movies.target(3)?.active_version_id).toBeNull();
+  expect(() => movies.selectVersion(3,next,1)).toThrow("Incomplete publication links");
+  expect(movies.target(3)?.revision).toBe(1);
+  movies.selectVersion(4,next,0);
+  expect(db.query("SELECT item_id,version_id FROM lifecycle_publications ORDER BY item_id").values())
+    .toEqual([["movie:3","movie:" + old],["movie:4","movie:" + next]]);
+});
+
+test("missing active episode identity blocks replacement even when the new pack only covers a visible episode", () => {
+  using db = new Database(":memory:");
+  const { tv } = setup(db);
+  convertApplication(db);
+  const old = tv.recordVersion(5,facts,pack);
+  const next = tv.recordVersion(6,facts,[{...file("upgrade"),episodeIds:[11]}]);
+  tv.stagePublication(8,old);
+  tv.promotePublication(8,old,0);
+  tv.clearPublication(8,old);
+  assertPublicationLinks(db,"tv",8);
+  db.run("DELETE FROM lifecycle_tv_items WHERE item_id='tv:8:12'");
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(tv.activeEpisodes(8)).toEqual([{episode_id:11,version_id:old}]);
+  expect(() => tv.publicationViewRows()).toThrow("Incomplete publication links");
+  expect(() => tv.stagePublication(8,next)).toThrow("Incomplete publication links");
+  expect(tv.publications()).toEqual([]);
+  expect(tv.target(8)?.revision).toBe(1);
 });
 
 test("a lost episode mapping cannot make an active version abortable", () => {

@@ -1,5 +1,5 @@
-import { videoHistory } from "../db/lifecycle/video-attempts";
-import { usesLifecycle } from "../db/lifecycle/installation";
+import { sharedVideoHistory } from "../db/lifecycle/video-attempts";
+import { publicationReads } from "../db/lifecycle/publication-reads";
 import type { Database } from "bun:sqlite";
 import type { IndexerMedia } from "./indexer-gateway";
 
@@ -82,7 +82,8 @@ WHERE s.media='tv';
 `;
 
 export function releaseActions(db: Database, ids: number[]) {
-  const seeds = usesLifecycle(db) ? `(SELECT source_key AS source_id,registration_no AS torrent_id,operation_id,seeded_at
+  const { shared, moviePolicies, tvPolicies } = publicationReads(db);
+  const seeds = shared ? `(SELECT source_key AS source_id,registration_no AS torrent_id,operation_id,seeded_at
     FROM lifecycle_seed_files WHERE seeded_at IS NOT NULL)` : "cross_seed_file_history";
   type Row = Omit<ReleaseAction, "href" | "seedOrdinal"> & {
     releaseId: number; tmdbId: number | null; entryId: number | null; minOrdinal: number | null; maxOrdinal: number | null;
@@ -97,8 +98,8 @@ export function releaseActions(db: Database, ids: number[]) {
         WHEN json_extract(j.payload_json,'$.considerUpgrade')=1 THEN 'upgrade' ELSE 'initial' END,
         'candidate',NULL
       FROM ids CROSS JOIN release_considerations c ON c.release_id=ids.id
-      LEFT JOIN ${videoHistory(db,"movie").attempts} ma ON c.target_kind='movie' AND ma.job_id=c.job_id
-      LEFT JOIN ${videoHistory(db,"tv").attempts} ta ON c.target_kind='tv' AND ta.job_id=c.job_id
+      LEFT JOIN ${shared ? sharedVideoHistory("movie") : "movie_acquisitions"} ma ON c.target_kind='movie' AND ma.job_id=c.job_id
+      LEFT JOIN ${shared ? sharedVideoHistory("tv") : "tv_acquisitions"} ta ON c.target_kind='tv' AND ta.job_id=c.job_id
       LEFT JOIN jobs j ON c.target_kind IN ('book:audio','book:ebook') AND j.id=c.job_id
       WHERE c.target_kind IN ('movie','tv','book:audio','book:ebook')
       UNION ALL
@@ -127,9 +128,9 @@ export function releaseActions(db: Database, ids: number[]) {
       m.tmdb_id AS tmdbId,e.id AS entryId,o.first AS minOrdinal,o.last AS maxOrdinal
     FROM deduped a
     LEFT JOIN books b ON a.kind IN ('audio','ebook') AND b.id=a.target_id
-    LEFT JOIN movie_targets mt ON a.kind='movie' AND mt.id=a.target_id
+    LEFT JOIN ${moviePolicies} mt ON a.kind='movie' AND mt.id=a.target_id
     LEFT JOIN movies m ON m.id=mt.movie_id
-    LEFT JOIN tv_targets tt ON a.kind='tv' AND tt.id=a.target_id
+    LEFT JOIN ${tvPolicies} tt ON a.kind='tv' AND tt.id=a.target_id
     LEFT JOIN tv_entries e ON e.id=tt.entry_id
     LEFT JOIN ordinals o USING(operation_id)
     ORDER BY a.release_id,a.status IN ('picked','cross-seeded') DESC,a.target_id,a.purpose

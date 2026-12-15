@@ -158,6 +158,23 @@ for (const converted of [false, true]) test(`TV cleanup ignores completed histor
   expect(() => f.repo.tvRetention.assert(queued.evictionId!)).toThrow(/acquisition/);
 });
 
+test("TV pressure and eviction work without compatibility views and reject an unmapped active episode", async () => {
+  await using f = await fixture();
+  convertApplication(f.db);
+  expect(f.db.query(`SELECT name FROM sqlite_schema
+    WHERE name IN ('movie_targets','tv_targets','tv_active_episodes')`).all()).toEqual([]);
+  expect(f.repo.tvRetention.pressureCandidates(0, 0).scopes).toEqual([f.scope]);
+  const queued = await f.queue();
+  f.repo.tvRetention.assert(queued.evictionId!);
+  const item = `tv:${f.scope.targetId}:${f.request.episodeIds[0]}`;
+  f.db.run("INSERT INTO lifecycle_versions(id,created_at) VALUES('tv:999',datetime('now'))");
+  f.db.run("INSERT INTO lifecycle_version_items(version_id,item_id) VALUES('tv:999',?)", [item]);
+  f.db.run("INSERT INTO lifecycle_publications(item_id,version_id,status) VALUES(?,'tv:999','active')", [item]);
+  let ran = false;
+  expect(() => f.repo.tvRetention.withFence(queued.evictionId!, () => { ran = true; })).toThrow(/publication links/i);
+  expect(ran).toBe(false);
+});
+
 test("TV cleanup rechecks file membership after queuing", async () => {
   await using f = await fixture();
   convertApplication(f.db);

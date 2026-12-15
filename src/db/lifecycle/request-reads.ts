@@ -32,6 +32,7 @@ const bookHistory = `(SELECT k.id,k.book_id,k.user_id,r.source,r.created_at,r.wi
   JOIN lifecycle_requests r ON r.id='book:' || k.id AND r.user_id=k.user_id)`;
 
 const shared = {
+  shared: true,
   bookHistory,
   book: `(SELECT * FROM ${bookHistory} WHERE withdrawn_at IS NULL)`,
   movie: history("movie"),
@@ -44,6 +45,7 @@ const shared = {
 };
 
 const legacy = {
+  shared: false,
   movieClaims: legacyClaims("movie"),
   tvClaims: legacyClaims("tv"),
   bookHistory: "book_requests", book: "(SELECT * FROM book_requests WHERE withdrawn_at IS NULL)",

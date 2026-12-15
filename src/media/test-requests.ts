@@ -1,10 +1,10 @@
 import { requestReads } from "../db/lifecycle/request-reads";
-import { bookRegistrations, videoTransfers } from "../db/lifecycle/transfer-links";
+import { bookRegistrations, videoTransfers, videoTransferSource } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
-import { videoVersionHistory } from "../db/lifecycle/video-versions";
+import { versionHistory } from "../db/lifecycle/video-versions";
 import type { Database } from "bun:sqlite";
 import { pendingPublications, advanceTv, clearEpisodes, selectMovie } from "../db/lifecycle/publications";
-import { usesLifecycle } from "../db/lifecycle/installation";
+import { assertPublicationLinks, publicationReads } from "../db/lifecycle/publication-reads";
 import { exclusiveRequestInventory, retainedHistory } from "@podible/lifecycle/retirement";
 import { executionJoin, liveExecution } from "../db/execution-link";
 import { editionKeys } from "../db/lifecycle/book-editions";
@@ -80,11 +80,11 @@ export class TestRequests {
         AND NOT EXISTS (SELECT 1 FROM lifecycle_request_items WHERE id=?2 AND item_id NOT IN members)`
     ).get(itemId,id,userId) ? id : null;
   }
-  private history(test: TestRequest, torrent: number, requestId: string) {
+  private history(test: TestRequest, torrent: number, requestId: string, source: string) {
     const { kind, itemId } = test;
-    const sql = kind === "book" ? `SELECT 'book:' || r.value AS id FROM ${bookRegistrations(this.db)} b, json_each(b.release_ids) r
+    const sql = kind === "book" ? `SELECT 'book:' || r.value AS id FROM ${source} b, json_each(b.release_ids) r
       WHERE b.torrent_id=? AND b.book_id=? AND b.consumers_complete`
-      : `SELECT '${kind}:' || acquisition_id AS id FROM ${videoTransfers(this.db,kind)}
+      : `SELECT '${kind}:' || acquisition_id AS id FROM ${source}
         WHERE torrent_id=? AND target_id=?`;
     const acquisitionIds = this.db.query<{id:string},[number,number]>(sql).all(torrent,itemId).map(row => row.id);
     if (kind !== "book" && !acquisitionIds.length) return null;
@@ -95,48 +95,56 @@ export class TestRequests {
     const done = test.phase === "withdrawn";
     if (JSON.stringify(this.get(type, itemId)) !== JSON.stringify(test) || test.phase === "retired") return null;
     const history = requestReads(this.db);
-    const shared = usesLifecycle(this.db);
+    const reads = publicationReads(this.db);
+    const { shared } = reads;
     const claim = shared && !(done && type === "book") ? this.claim(test) : null;
     if (shared && !(done && type === "book") && !claim) return null;
     const exists = (sql: string, ...args: number[]) => !!this.db.query(sql).get(...args);
+    const books = bookRegistrations(this.db);
+    const transfers = videoTransferSource(shared);
+    const source = type === "book" ? books : transfers(type);
     if (type === "book") {
       if (done ? exists("SELECT 1 FROM books WHERE id=?", itemId) :
         !exists("SELECT 1 FROM books WHERE id=? AND added_by_user_id=?", itemId, userId)) return null;
       if (exists(`SELECT 1 FROM ${history.book} WHERE book_id=? AND user_id<>?`, itemId, userId)) return null;
       if (this.busy(itemId)) return null;
     } else {
+      if (shared) {
+        try { assertPublicationLinks(this.db, type, itemId); }
+        catch { return null; }
+      }
       const parent = type === "movie" ? "movie_id" : "entry_id";
+      const policies = type === "movie" ? reads.moviePolicies : reads.tvPolicies;
       if (!exists(`SELECT 1 FROM ${history[type]} WHERE id=? AND user_id=? AND target_id=? AND withdrawn_at IS ${done ? "NOT " : ""}NULL`, requestId, userId, itemId)
         || exists(`SELECT 1 FROM ${history[type]} WHERE target_id=? AND id<>?`, itemId, requestId)
-        || exists(`SELECT 1 FROM ${type}_targets WHERE ${parent}=(SELECT ${parent} FROM ${type}_targets WHERE id=?) AND id<>?`, itemId, itemId)
+        || exists(`SELECT 1 FROM ${policies} WHERE ${parent}=(SELECT ${parent} FROM ${policies} WHERE id=?) AND id<>?`, itemId, itemId)
         || exists(`SELECT 1 FROM ${videoHistory(this.db,type).attempts} WHERE target_id=? AND finished_at IS NULL`, itemId)
         || exists(`SELECT 1 FROM ${pendingPublications(this.db,type)} WHERE target_id=?`, itemId)
         || exists(`SELECT 1 FROM ${type}_request_origins WHERE request_id=?`, requestId)) return null;
-      if (done && exists(type === "movie" ? "SELECT 1 FROM movie_targets WHERE id=? AND active_version_id IS NOT NULL"
-        : "SELECT 1 FROM tv_active_episodes WHERE target_id=?", itemId)) return null;
+      if (done && exists(type === "movie" ? `SELECT 1 FROM ${reads.movies} WHERE id=? AND active_version_id IS NOT NULL`
+        : `SELECT 1 FROM ${reads.episodes} WHERE target_id=?`, itemId)) return null;
     }
-    const select = type === "book" ? `SELECT torrent_id FROM ${bookRegistrations(this.db)} WHERE book_id=?`
-      : `SELECT d.torrent_id FROM ${videoTransfers(this.db,type)} d WHERE d.target_id=?`;
+    const select = `SELECT torrent_id FROM ${source} WHERE ${type === "book" ? "book_id" : "target_id"}=?`;
     const rows = this.db.query(`SELECT id,client_id clientId,native_id hash FROM media_torrents WHERE id IN (${select}) ORDER BY id LIMIT 65`).all(itemId);
     const offers = bookOfferKeys(this.db);
     // No result is also a test outcome. Never infer "nothing downloaded" from
     // missing bindings if there is any evidence of an import or release.
     if (!rows.length && !done && (type === "book"
       ? exists(`SELECT 1 FROM ${offers} WHERE book_id=? UNION ALL SELECT 1 FROM ${editionKeys(this.db)} WHERE book_id=?`, itemId, itemId)
-      : exists(`SELECT 1 FROM ${videoVersionHistory(this.db,type)} h
+      : exists(`SELECT 1 FROM ${versionHistory(shared,type)} h
           JOIN ${videoHistory(this.db,type).keys} a ON a.id=h.acquisition_id WHERE a.target_id=?`, itemId))) return null;
     const parsed = z.array(registration).max(64).safeParse(rows);
     if (!parsed.success || (done && JSON.stringify(parsed.data) !== JSON.stringify(test.registrations))) return null;
     if (claim && !exclusiveRequestInventory(this.db,claim,parsed.data.map(row => "torrent:" + row.id))) return null;
     for (const row of parsed.data) {
       if (claim) {
-        const history = this.history(test,row.id,claim);
+        const history = this.history(test,row.id,claim,source);
         if (!history || !retainedHistory(this.db, "torrent:" + row.id, history)) return null;
       }
-      if (row.id <= test.afterTorrent || exists(`SELECT 1 FROM ${bookRegistrations(this.db)} WHERE torrent_id=? AND book_id<>?`, row.id, type === "book" ? itemId : -1)
+      if (row.id <= test.afterTorrent || exists(`SELECT 1 FROM ${books} WHERE torrent_id=? AND book_id<>?`, row.id, type === "book" ? itemId : -1)
         || exists(`SELECT 1 FROM ${offers} WHERE info_hash=(SELECT native_id FROM media_torrents WHERE id=?) AND book_id<>?`, row.id, type === "book" ? itemId : -1)) return null;
       for (const format of ["movie", "tv"] as const) {
-        if (exists(`SELECT 1 FROM ${videoTransfers(this.db,format)} d
+        if (exists(`SELECT 1 FROM ${transfers(format)} d
           WHERE d.torrent_id=? AND d.target_id<>?`, row.id, format === type ? itemId : -1)) return null;
       }
     }
@@ -175,7 +183,7 @@ export class TestRequests {
     if (test?.phase !== "withdrawn" || !registration)
       throw new Error("No matching withdrawn test request");
     if (type === "book") return undefined; // Deletion already removed the book's own links.
-    const history = this.history(test,registration.id,type + ":" + test.requestId);
+    const history = this.history(test,registration.id,type + ":" + test.requestId,videoTransfers(this.db,type));
     if (!history) throw new Error("Test transfer ownership changed");
     return history;
   }

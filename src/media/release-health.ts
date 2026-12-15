@@ -1,6 +1,6 @@
 import { videoTransfers } from "../db/lifecycle/transfer-links";
-import { videoHistory } from "../db/lifecycle/video-attempts";
-import { videoVersionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
+import { publicationReads } from "../db/lifecycle/publication-reads";
+import { versionHistory, videoVersionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import type { Database } from "bun:sqlite";
 import { versionDownloads } from "../db/lifecycle/origins";
 import { blockedFile, blockedOffer, evidenceSchema, sourceSchema, stateKey } from "../db/lifecycle/release-evidence";
@@ -58,6 +58,10 @@ export class ReleaseHealthRepo {
     if (origins) return origins.map(row => ({
       id: row.id, clientId: row.client_id, nativeId: row.native_id, offerKey: row.offer_key,
     }));
+    return this.legacyMovieSources(versionId);
+  }
+
+  private legacyMovieSources(versionId: number): ReleaseHealthSource[] {
     const pin = this.db.query("SELECT value_json FROM app_state WHERE key=?").get(versionSourceKey(versionId)) as { value_json: string } | null;
     if (pin) {
       const source = sourceSchema.parse(JSON.parse(pin.value_json));
@@ -66,10 +70,10 @@ export class ReleaseHealthRepo {
       return [source];
     }
     const rows = this.db.query(`SELECT DISTINCT t.id,t.client_id AS clientId,t.native_id AS nativeId,t.offer_key AS offerKey,
-      a.decision_json AS decisionJson FROM ${videoVersionHistory(this.db,"movie")} h
-      JOIN ${videoHistory(this.db,"movie").keys} a ON a.id=h.acquisition_id
-      JOIN ${videoTransfers(this.db,"movie")} d ON d.acquisition_id=a.id JOIN media_torrents t ON t.id=d.torrent_id
-      WHERE h.version_id=? ORDER BY t.id`).all(id.parse(versionId)) as (ReleaseHealthSource & { decisionJson: string | null })[];
+      a.decision_json AS decisionJson FROM movie_versions v
+      JOIN movie_acquisitions a ON a.id=v.acquisition_id
+      JOIN movie_acquisition_downloads d ON d.acquisition_id=a.id JOIN media_torrents t ON t.id=d.torrent_id
+      WHERE v.id=? ORDER BY t.id`).all(versionId) as (ReleaseHealthSource & { decisionJson: string | null })[];
     const key = rows[0]?.decisionJson ? (JSON.parse(rows[0].decisionJson) as { selection?: { offerKey?: unknown } }).selection?.offerKey : null;
     const selected = typeof key === "string" ? rows.filter((row) => row.offerKey === key) : rows.length === 1 ? rows : [];
     return selected.map(({ decisionJson: _, ...source }) => source);
@@ -111,8 +115,9 @@ export class ReleaseHealthRepo {
   }
 
   currentMovieNuke(targetId: number): { versionId: number; acquisitionId: number; evidence: ReleaseHealthEvidence } | null {
-    const target = this.db.query(`SELECT t.active_version_id,h.acquisition_id FROM movie_targets t
-      LEFT JOIN ${videoVersionHistory(this.db,"movie")} h ON h.version_id=t.active_version_id WHERE t.id=?`).get(id.parse(targetId)) as {
+    const { movies, shared } = publicationReads(this.db);
+    const target = this.db.query(`SELECT t.active_version_id,h.acquisition_id FROM ${movies} t
+      JOIN ${versionHistory(shared,"movie")} h ON h.version_id=t.active_version_id WHERE t.id=?`).get(id.parse(targetId)) as {
       active_version_id: number | null; acquisition_id: number | null;
     } | null;
     if (!target?.active_version_id) return null;
@@ -169,12 +174,36 @@ export class ReleaseHealthRepo {
       .all(id.parse(versionId)).some(source => this.isOfferBlocked(source));
   }
 
-  activeMovieTargets(torrentId: number): number[] {
-    return (this.db.query(`SELECT DISTINCT target.id FROM movie_targets target
-      JOIN ${videoVersionHistory(this.db,"movie")} h ON h.version_id=target.active_version_id
-      JOIN ${videoTransfers(this.db,"movie")} d ON d.acquisition_id=h.acquisition_id WHERE d.torrent_id=? ORDER BY target.id`)
-      .all(id.parse(torrentId)) as { id: number }[]).filter((target) =>
-      this.currentMovieNuke(target.id)?.evidence.source.id === torrentId).map((target) => target.id);
+  activeMovieTargets(torrentId: number) {
+    if (!this.evidence(id.parse(torrentId))) return [];
+    const { movies, shared } = publicationReads(this.db);
+    type Target = { targetId: number; acquisitionId: number };
+    if (!shared) {
+      return this.db.query<Target & { versionId: number }, [number]>(`
+        SELECT DISTINCT t.id AS targetId,v.acquisition_id AS acquisitionId,v.id AS versionId
+        FROM ${movies} t JOIN movie_versions v ON v.id=t.active_version_id AND v.movie_id=t.movie_id
+        JOIN movie_acquisition_downloads d ON d.acquisition_id=v.acquisition_id
+        WHERE d.torrent_id=? ORDER BY t.id`).all(torrentId).filter(({ versionId }) => {
+          const sources = this.legacyMovieSources(versionId);
+          return sources.length === 1 && sources[0]!.id === torrentId;
+        });
+    }
+    // A tried download is not an origin. Every file of the selected movie
+    // must resolve to the same proved producing acquisition, even across policies.
+    return this.db.query<Target, [number]>(`
+      SELECT target.id AS targetId,h.acquisition_id AS acquisitionId FROM ${movies} target
+      JOIN ${versionHistory(shared,"movie")} h ON h.version_id=target.active_version_id
+      JOIN lifecycle_version_transfers o ON o.version_id=h.storage_id AND o.acquisition_id='movie:' || h.acquisition_id
+      JOIN lifecycle_version_releases r ON r.version_id=o.version_id AND r.acquisition_id=o.acquisition_id
+      JOIN torrent_keys k ON k.transfer_id=o.transfer_id
+      WHERE k.id=? AND r.release_id GLOB 'offer:?*'
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds WHERE version_id=o.version_id)
+        AND EXISTS (SELECT 1 FROM lifecycle_version_items WHERE version_id=o.version_id AND item_id='movie:' || target.id)
+        AND NOT EXISTS (
+          SELECT 1 FROM lifecycle_version_items i LEFT JOIN lifecycle_version_files f USING(version_id,item_id)
+          LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
+          WHERE i.version_id=o.version_id AND s.acquisition_id IS NOT o.acquisition_id)
+      ORDER BY target.id`).all(torrentId);
   }
 
   recordConfirmedNuke(input: ConfirmedReleaseNuke, actorUserId: number): ReleaseHealthEvidence {
@@ -212,10 +241,9 @@ export function reportConfirmedReleaseNuke(repo: BooksRepo, raw: ConfirmedReleas
     }
     const evidence = repo.releaseHealth.recordConfirmedNuke(command, actorUserId);
     const replacements: ReleaseNukeReceipt["replacements"] = [];
-    for (const targetId of repo.releaseHealth.activeMovieTargets(command.sourceTorrentId)) {
+    for (const { targetId, acquisitionId: producingAcquisitionId } of repo.releaseHealth.activeMovieTargets(command.sourceTorrentId)) {
       if (!repo.movies.activeRequestCount(targetId) || repo.retention.get({ namespace: "movie-target", id: String(targetId) })?.desiredPresence === "evicted") continue;
       // A report after promotion must not be consumed by the producing job's final checkpoint.
-      const producingAcquisitionId = repo.releaseHealth.currentMovieNuke(targetId)!.acquisitionId;
       const queued = queueMovieAcquisition(repo, targetId, "recovery", undefined, undefined, producingAcquisitionId);
       replacements.push({ targetId, acquisitionId: queued.acquisition.id, jobId: queued.acquisition.job_id!, shared: queued.shared });
       repo.movies.event(targetId, queued.acquisition.id, `release-nuke:${command.reportId}:${targetId}`, "replacing",
@@ -244,7 +272,7 @@ export function canReplaceConfirmedNuke(db: Database, targetId: number, versionI
     throw new Error("A confirmed nuked release cannot be published");
   const current = health.currentMovieNuke(targetId);
   if (!current || current.versionId === versionId) return false;
-  const target = db.query("SELECT policy_json FROM movie_targets WHERE id=?").get(targetId) as { policy_json: string };
+  const target = db.query(`SELECT policy_json FROM ${publicationReads(db).moviePolicies} WHERE id=?`).get(targetId) as { policy_json: string };
   const query = db.query<{ facts_json: string }, [number]>(`SELECT facts_json FROM ${videoVersionKeys(db,"movie")} WHERE id=?`);
   const facts = (id: number) => videoFactsSchema.parse(JSON.parse(query.get(id)!.facts_json));
   const assessment = assessConfirmedNukeReplacement(videoQualityPolicySchema.parse(JSON.parse(target.policy_json)), facts(current.versionId), facts(versionId));

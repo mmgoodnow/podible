@@ -40,14 +40,14 @@ class CatalogDemand {
           ({ id: format + ":" + scopeId, format, policyKey: "default" })) };
       case "movies": {
         const row = this.db.query<{ movie_id: number; policy_key: string },[number]>(
-          "SELECT movie_id,policy_key FROM movie_targets WHERE id=?").get(scopeId);
+          "SELECT movie_id,policy_key FROM movie_target_keys WHERE id=?").get(scopeId);
         if (!row) throw new Error("Missing movie");
         return { workId: "movie:" + row.movie_id,
           items: [{ id: "movie:" + scopeId, format: "movie", policyKey: row.policy_key }] };
       }
       case "tv": {
         const row = this.db.query<{ entry_id: number; policy_key: string },[number]>(
-          "SELECT entry_id,policy_key FROM tv_targets WHERE id=?").get(scopeId);
+          "SELECT entry_id,policy_key FROM tv_target_keys WHERE id=?").get(scopeId);
         if (!row || !episodes?.length) throw new Error("Missing TV coverage");
         return { workId: "tv:" + row.entry_id, items: episodes.map(episode =>
           ({ id: "tv:" + scopeId + ":" + episode, format: "tv", policyKey: row.policy_key })) };
@@ -69,7 +69,7 @@ class CatalogDemand {
       if (family === "tv") {
         for (const [index, item] of scope.items.entries()) this.db.run(`
           INSERT INTO lifecycle_tv_items(item_id,target_id,entry_id,episode_id)
-          SELECT ?,id,entry_id,? FROM tv_targets WHERE id=? ON CONFLICT(item_id) DO NOTHING`,
+          SELECT ?,id,entry_id,? FROM tv_target_keys WHERE id=? ON CONFLICT(item_id) DO NOTHING`,
           [item.id,episodeIds[index]!,scopeId]);
       }
       return key;

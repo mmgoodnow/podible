@@ -45,7 +45,10 @@ export function upgradeInstallation(db: Database) {
       installPendingSources(db);
       importPendingSources(db);
     }
-    db.exec(`DROP VIEW IF EXISTS managed_content_files;
+    db.exec(`DROP VIEW IF EXISTS tv_active_episodes;
+      DROP VIEW IF EXISTS tv_targets;
+      DROP VIEW IF EXISTS movie_targets;
+      DROP VIEW IF EXISTS managed_content_files;
       DROP VIEW IF EXISTS releases;
       DROP VIEW IF EXISTS asset_files;
       DROP VIEW IF EXISTS movie_versions;

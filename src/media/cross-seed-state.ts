@@ -1,4 +1,5 @@
-import { videoFileMembers } from "../db/lifecycle/video-members";
+import { videoMembership } from "../db/lifecycle/video-members";
+import { publicationSql } from "../db/lifecycle/publication-reads";
 import { bookOfferKeys } from "../db/lifecycle/book-attempts";
 import { bookConsumers, videoTransfers, hasOtherOwner } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
@@ -269,6 +270,8 @@ export class CrossSeedRepo {
     });
   }
   showRegistrations(entryId: number) {
+    const members = videoMembership(this.db);
+    const { tvPolicies } = publicationSql(members.shared);
     const rows = this.db.query<{
       title: string | null; provider: string | null; jobId: number; registered: 0 | 1;
       reusedBytes: number | null; episodeIds: string | null;
@@ -281,15 +284,12 @@ export class CrossSeedRepo {
           AND t.ownership_tag='Podible TV'
         WHERE op.key>='cross-seed:operation:' AND op.key<'cross-seed:operation:~'
           AND json_extract(op.value_json,'$.command.scope.media')='tv'
-          AND json_extract(op.value_json,'$.command.scope.targetId') IN (SELECT id FROM tv_targets WHERE entry_id=$entryId)
+          AND json_extract(op.value_json,'$.command.scope.targetId') IN (SELECT id FROM ${tvPolicies} WHERE entry_id=$entryId)
           AND (json_extract(op.value_json,'$.outcome.kind') IS NULL
             OR (json_extract(op.value_json,'$.outcome.kind')='seeding' AND t.id IS NOT NULL))
       ), show_files AS MATERIALIZED (
         SELECT DISTINCT m.file_id,m.episode_id,m.relative_path
-        FROM tv_targets target
-        JOIN ${videoVersionKeys(this.db,"tv")} v ON v.target_id=target.id
-        JOIN ${videoFileMembers(this.db,"tv")} m ON m.version_id=v.id
-        WHERE target.entry_id=$entryId
+        FROM ${members.files("tv")} m WHERE m.entry_id=$entryId
       ), members AS (
         SELECT op.key,m.episode_id
         FROM operations op

@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { AttemptStore } from "@podible/lifecycle/store";
+import { AttemptStore, VersionStore } from "@podible/lifecycle/store";
 import { setJob } from "../fixtures/jobs";
 import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
@@ -14,7 +14,7 @@ import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
-import { reconcileMovieView } from "../../src/movies/publication";
+import { movieViewEntries, reconcileMovieView } from "../../src/movies/publication";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { testWorker } from "../fixtures/native-worker";
 import type { WorkerContext } from "../../src/worker/context";
@@ -119,6 +119,38 @@ async function fixture(native = false) {
   };
 }
 
+test("reconciliation keeps the existing link when the active movie no longer matches its catalog key", async () => {
+  await using f = await fixture();
+  const first = await f.add(1), other = await f.add(2);
+  convertApplication(f.db);
+  const entry = movieViewEntries(f.repo.movies,f.roots).find(row => row.contentPath === first.canonical)!;
+  const link = path.join(f.roots.viewRoot,entry.relativePath);
+  const before = await fs.readlink(link);
+  f.db.run("UPDATE movie_version_keys SET movie_id=? WHERE id=?",
+    [f.repo.movies.target(other.requested.targetId)!.movie_id,first.versionId]);
+  expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  await expect(reconcileMovieView(f.repo.movies,f.roots)).rejects.toThrow("Incomplete publication links");
+  expect(await fs.readlink(link)).toBe(before);
+});
+
+test("a returning request cannot restore a version that changed movie identity", async () => {
+  await using f = await fixture();
+  const first = await f.add(1), other = await f.add(2);
+  convertApplication(f.db);
+  const targetId = first.requested.targetId;
+  const queued = await queueMovieEviction(f.repo,{targetId,expectedRevision:1,reason:"Check restore"},f.adapters);
+  f.repo.movies.request(f.user.id,first.movie,defaultVideoQualityPolicy);
+  f.db.run("UPDATE movie_version_keys SET movie_id=? WHERE id=?",
+    [f.repo.movies.target(other.requested.targetId)!.movie_id,first.versionId]);
+  const revision = f.repo.movies.target(targetId)!.revision;
+  expect(() => f.repo.retention.supersedeEviction(queued.evictionId,{
+    verifiedPresentObjectIds:[first.fileId],verifiedAbsentObjectIds:[],
+  })).toThrow("Incomplete publication links");
+  expect(f.repo.movies.target(targetId)).toMatchObject({revision,active_version_id:null});
+  expect(f.repo.retention.eviction(queued.evictionId)!.finishedAt).toBeNull();
+  expect(f.db.query("SELECT 1 FROM lifecycle_publications WHERE item_id=?").get("movie:" + targetId)).toBeNull();
+});
+
 test("movie cleanup protects the view while a library rebuild is queued", async () => {
   await using f = await fixture();
   const movie = await f.add(1);
@@ -173,6 +205,40 @@ for (const late of [false, true]) test(`movie cleanup protects an unprojected ve
   if (queued) expect(() => f.repo.retention.assertEviction(queued.evictionId)).toThrow(/shared/);
   else expect((await previewRetention(f.repo, f.adapters)).candidates[0]?.eligible).toBe(false);
   expect((await fs.stat(movie.canonical)).size).toBe(5000);
+});
+
+test("movie eviction without compatibility views rejects an unmapped active version at the deletion fence", async () => {
+  await using f = await fixture();
+  const movie = await f.add(1), targetId = movie.requested.targetId;
+  convertApplication(f.db);
+  expect(f.db.query(`SELECT name FROM sqlite_schema
+    WHERE name IN ('movie_targets','tv_targets','tv_active_episodes')`).all()).toEqual([]);
+  const queued = await queueMovieEviction(f.repo, { targetId, expectedRevision: 1, reason: "Check selection" }, f.adapters);
+  f.repo.retention.assertEviction(queued.evictionId);
+  const item = "movie:" + targetId;
+  f.db.run("INSERT INTO lifecycle_versions(id,created_at) VALUES('movie:999',datetime('now'))");
+  f.db.run("INSERT INTO lifecycle_version_items(version_id,item_id) VALUES('movie:999',?)", [item]);
+  f.db.run("INSERT INTO lifecycle_publications(item_id,version_id,status) VALUES(?,'movie:999','active')", [item]);
+  let ran = false;
+  expect(() => f.repo.retention.withEvictionFence(queued.evictionId, () => { ran = true; })).toThrow(/publication links/i);
+  expect(ran).toBe(false);
+});
+
+test("a movie claim without a catalog policy key still blocks deletion of the selected version", async () => {
+  await using f = await fixture();
+  const movie = await f.add(1), targetId = movie.requested.targetId;
+  convertApplication(f.db);
+  const queued = await queueMovieEviction(f.repo, { targetId, expectedRevision: 1, reason: "Check reuse" }, f.adapters);
+  f.db.run(`INSERT INTO lifecycle_items(id,work_id,format,policy_key)
+    SELECT 'movie:999',work_id,format,'other' FROM lifecycle_items WHERE id=?`, ["movie:" + targetId]);
+  const version = "movie:" + movie.versionId;
+  f.db.transaction(() => {
+    const store = new VersionStore(f.db);
+    store.share(version, "movie:" + targetId, "movie:999");
+    store.publish("movie:999", version);
+  })();
+  expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(() => f.repo.retention.assertEviction(queued.evictionId)).toThrow(/selected outside/);
 });
 
 test("converted movie retention fingerprints scoped file metadata during inspection", async () => {

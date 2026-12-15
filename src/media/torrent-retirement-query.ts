@@ -1,9 +1,6 @@
-import { pendingPublications } from "../db/lifecycle/publications";
-import { bookRegistrations, videoTransfers } from "../db/lifecycle/transfer-links";
-import { videoHistory } from "../db/lifecycle/video-attempts";
-import { videoVersionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
+import { publicationReads } from "../db/lifecycle/publication-reads";
+import { bookRegistrations } from "../db/lifecycle/transfer-links";
 import { bookFilesUnder } from "./file-inventory";
-import { usesLifecycle } from "../db/lifecycle/installation";
 import { executionJoin, liveExecution } from "../db/execution-link";
 import { retainedHistory, type WithdrawalHistory } from "@podible/lifecycle/retirement";
 import { provenConsumers } from "@podible/lifecycle/store";
@@ -22,7 +19,7 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
   try {
     let count = 0, jobIds: number[] = [], activePublications = 0;
     let history: TorrentRetirementConsumers["history"];
-    const converted = usesLifecycle(db);
+    const { shared: converted, episodes } = publicationReads(db);
     if (converted && !provenConsumers(db,binding.clientId,binding.hash))
       return { complete:false, count, jobIds, activePublications };
     if (withdrawal && (!withdrawal.withdrawn || binding.packHistory || binding.media === "books"))
@@ -66,10 +63,10 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
         const fileConflict = converted
           ? get(`SELECT 1 FROM media_content_losses l JOIN lifecycle_version_files f ON f.file_id='managed:' || l.file_id
             WHERE f.version_id IN (?,?) LIMIT 1`,"tv:" + candidateVersionId,"tv:" + packVersionId)
-          : get(`SELECT 1 FROM tv_active_episodes a JOIN tv_version_file_episodes f
+          : get(`SELECT 1 FROM ${episodes} a JOIN tv_version_file_episodes f
             ON f.version_id=a.version_id AND f.episode_id=a.episode_id WHERE f.file_id IN
               (SELECT file_id FROM tv_version_files WHERE version_id=?1)
-            UNION ALL SELECT 1 FROM ${pendingPublications(db,"tv")} p JOIN tv_version_files f ON f.version_id=p.version_id
+            UNION ALL SELECT 1 FROM tv_publications p JOIN tv_version_files f ON f.version_id=p.version_id
               WHERE f.file_id IN (SELECT file_id FROM tv_version_files WHERE version_id=?1)
             UNION ALL SELECT 1 FROM movie_version_files WHERE file_id IN (SELECT file_id FROM tv_version_files WHERE version_id=?1)
             UNION ALL SELECT 1 FROM media_content_losses WHERE file_id IN (SELECT file_id FROM tv_version_files WHERE version_id IN (?1,?2))
@@ -110,12 +107,11 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
           JOIN jobs j USING(acquisition_id) ${executionJoin}
           WHERE x.transfer_id=? AND (${liveExecution(db)}) IS NOT 0 LIMIT 101`,"torrent:" + id);
       } else for (const media of ["movie", "tv"] as const) {
-        const versions = videoVersionKeys(db,media);
-        const links = videoVersionHistory(db,media);
-        jobIds.push(...ids(`SELECT a.job_id FROM ${videoHistory(db,media).attempts} a JOIN ${videoTransfers(db,media)} d ON d.acquisition_id=a.id
+        const versions = media + "_versions";
+        jobIds.push(...ids(`SELECT a.job_id FROM ${media}_acquisitions a JOIN ${media}_acquisition_downloads d ON d.acquisition_id=a.id
           WHERE d.torrent_id=? ORDER BY a.id LIMIT 101`, id));
         activePublications += number(`SELECT COUNT(*) AS n FROM ${media}_publications p
-          JOIN ${links} h ON h.version_id=p.version_id WHERE EXISTS (
+          JOIN ${versions} h ON h.id=p.version_id WHERE EXISTS (
             SELECT 1 FROM ${media}_acquisitions a JOIN ${media}_acquisition_downloads d ON d.acquisition_id=a.id
             WHERE d.torrent_id=? AND (a.target_id=p.target_id OR a.id=h.acquisition_id))`, id);
         const displaced = binding.packHistory;
@@ -123,10 +119,10 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
         count += number(`SELECT COUNT(*) AS n FROM ${media}_acquisition_downloads WHERE torrent_id=?
           AND '${media}:' || acquisition_id NOT IN (SELECT value FROM json_each(?))`, id, approved);
         // Before conversion the only evidence of an unbound version is the import receipt.
-        count += number(`SELECT COUNT(*) AS n FROM ${versions} v LEFT JOIN ${links} h ON v.id=h.version_id
+        count += number(`SELECT COUNT(*) AS n FROM ${versions} v
           WHERE json_valid(v.facts_json)
           AND json_extract(v.facts_json,'$.source.ref.clientId')=? AND json_extract(v.facts_json,'$.source.ref.nativeId')=?
-          AND (h.acquisition_id IS NULL OR '${media}:' || h.acquisition_id NOT IN (SELECT value FROM json_each(?))
+          AND (v.acquisition_id IS NULL OR '${media}:' || v.acquisition_id NOT IN (SELECT value FROM json_each(?))
             OR (? IS NOT NULL AND v.id<>?))`, binding.clientId, binding.hash, approved,
           displaced?.candidateVersionId ?? null, displaced?.candidateVersionId ?? null);
         if (number(`SELECT EXISTS(SELECT 1 FROM ${versions} WHERE NOT json_valid(facts_json)) AS n`))

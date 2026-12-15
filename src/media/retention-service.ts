@@ -100,8 +100,8 @@ export type RetentionServiceAdapters = {
 const objectRowSchema = z.object({ id: z.string(), relative_path: z.string(), size_bytes: count });
 type ObjectRow = z.infer<typeof objectRowSchema>;
 type Inventory = ReturnType<BooksRepo["retentionInventory"]>;
-const rows = (tables: Inventory["tables"], name: string) => tables.get(name)?.rows ?? [];
 const fingerprint = (snapshot: Inventory) => JSON.stringify([
+  snapshot.target, snapshot.publicationConflict,
   snapshot.claims, snapshot.ownedVersionIds, snapshot.associations, snapshot.files, snapshot.bookReferences, ...snapshot.tables,
 ]);
 
@@ -228,8 +228,8 @@ export class RetentionService {
       const detail: FileDetail = {
         id: String(raw.id), relativePath: typeof raw.relative_path === "string" ? raw.relative_path : "",
         presence: "unknown", ownership: "unknown", physicalId: null, linkCount: null,
-        databaseReferences: tables ? [...tables.values()].reduce((total, table) => total +
-          (table.columns.includes("file_id") ? table.rows.filter((row) => row.file_id === raw.id).length : 0),
+        databaseReferences: tables ? [...tables.values()].reduce((total, rows) => total +
+          rows.filter((row) => row.file_id === raw.id).length,
           associations.filter(row => row.file_id === raw.id).length) : 0,
         references: "unknown", allocatedBytes: null, verifiedReclaimableBytes: null, mtimeNs: null, ctimeNs: null, reasons: [],
       };
@@ -260,11 +260,10 @@ export class RetentionService {
         let shared = actual.linkCount !== 1 || (options.wholeResource
           ? associations.some((association) => association.file_id === file.id && !versionIds.has(association.version_id))
           : detail.databaseReferences !== 1 || Boolean(views?.has(file.relative_path)));
-        for (const table of tables!.values()) {
-          if (table.columns.includes("file_id") && table.rows.some((row) => row.file_id === file.id)) shared = true;
+        for (const rows of tables!.values()) {
+          if (rows.some((row) => row.file_id === file.id)) shared = true;
         }
-        if (rows(tables!, "movie_targets").some((row) => row.id !== targetId && typeof row.active_version_id === "number" && versionIds.has(row.active_version_id))) shared = true;
-        if (rows(tables!, "movie_publications").some((row) => typeof row.version_id === "number" && versionIds.has(row.version_id))) shared = true;
+        if (snapshot!.publicationConflict) shared = true;
         if (snapshot!.bookReferences.some((row) => row.path === actual.canonicalPath ||
             row.identity_path === actual.canonicalPath || row.source_path === actual.canonicalPath)) shared = true;
         detail.references = shared ? "shared" : views === null ? "unknown" : "verified-unshared";

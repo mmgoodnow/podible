@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { runMigrations } from "../../src/db";
+import { selectMovie } from "../../src/db/lifecycle/publications";
 import { createPodibleFetchHandler } from "../../src/http";
 import { initializeManagedContent } from "../../src/media/library-view";
 import { publishMovieVersion } from "../../src/movies/publication";
@@ -165,7 +166,8 @@ test("movie publication atomically queues email and Pushover once, including a w
     expect(pendingDeliveries(db)).toEqual([]);
 
     // An explicit new watch after losing availability is not a replay of the first delivery.
-    db.query("UPDATE movie_targets SET active_version_id=NULL,revision=revision+1 WHERE id=?").run(request.targetId);
+    const { revision } = repo.movies.target(request.targetId)!;
+    expect(repo.transaction(() => selectMovie(db, request.targetId, null, revision)).changes).toBe(1);
     expect(repo.notifications.setWatch(watcher.id, title, true)).toBe("watching");
     await publishMovieVersion(input);
     const { emails } = await drainDeliveries(repo, 3);

@@ -1,3 +1,4 @@
+import { assertPublicationLinks, checkSharedLinks, publicationReads } from "../db/lifecycle/publication-reads";
 import { videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import { canInterruptDownload, canPauseWithdrawnVideo, videoTransfers, withdrawalCandidates } from "../db/lifecycle/transfer-links";
@@ -87,12 +88,12 @@ export class MovieRepo {
       : null;
   }
   availableByTmdb(tmdbId: number): boolean {
-    return !!this.db.query(`SELECT 1 FROM movies m JOIN movie_targets t ON t.movie_id=m.id
+    return !!this.db.query(`SELECT 1 FROM movies m JOIN ${publicationReads(this.db).movies} t ON t.movie_id=m.id
       WHERE m.tmdb_id=? AND t.active_version_id IS NOT NULL LIMIT 1`).get(tmdbId);
   }
   availableCatalog(query: string, limit: number): CatalogMovie[] {
     return (this.db.query(`SELECT m.metadata_json FROM movies m
-      WHERE EXISTS(SELECT 1 FROM movie_targets t WHERE t.movie_id=m.id AND t.active_version_id IS NOT NULL)
+      WHERE EXISTS(SELECT 1 FROM ${publicationReads(this.db).movies} t WHERE t.movie_id=m.id AND t.active_version_id IS NOT NULL)
       AND (instr(lower(json_extract(m.metadata_json,'$.title')),lower(?)) > 0
         OR instr(lower(json_extract(m.metadata_json,'$.originalTitle')),lower(?)) > 0)
       ORDER BY m.id DESC LIMIT ?`).all(query, query, limit) as { metadata_json: string }[])
@@ -106,21 +107,23 @@ export class MovieRepo {
   }
   target(id: number): MovieTarget | null {
     return this.db
-      .query("SELECT * FROM movie_targets WHERE id=?")
+      .query(`SELECT * FROM ${publicationReads(this.db).movies} WHERE id=?`)
       .get(id) as MovieTarget | null;
   }
-  targets(): MovieTarget[] {
+  targets(options?: { forPublication: true }): MovieTarget[] {
+    const reads = publicationReads(this.db);
+    if (options?.forPublication && reads.shared) checkSharedLinks(this.db,"movie");
     return this.db
-      .query("SELECT * FROM movie_targets ORDER BY id")
+      .query(`SELECT * FROM ${reads.movies} ORDER BY id`)
       .all() as MovieTarget[];
   }
   hasTargets(): boolean {
-    return Boolean(this.db.query("SELECT 1 FROM movie_targets LIMIT 1").get());
+    return Boolean(this.db.query(`SELECT 1 FROM ${publicationReads(this.db).moviePolicies} LIMIT 1`).get());
   }
   publishedVersionsForMovie(movieId: number): { id: number; facts: VideoFacts }[] {
     return (this.db.query(`SELECT v.id,v.facts_json FROM ${videoVersionKeys(this.db,"movie")} v
       JOIN ${attributedVideoVersions(this.db,"movie")} h ON h.version_id=v.id WHERE v.movie_id=?
-      AND EXISTS(SELECT 1 FROM movie_targets t WHERE t.active_version_id=v.id)
+      AND EXISTS(SELECT 1 FROM ${publicationReads(this.db).movies} t WHERE t.active_version_id=v.id)
       AND EXISTS(SELECT 1 FROM ${videoMembers(this.db,"movie")} f WHERE f.version_id=v.id)
       AND NOT EXISTS(SELECT 1 FROM ${videoMembers(this.db,"movie")} f JOIN media_content_losses l ON l.file_id=f.file_id WHERE f.version_id=v.id)
       ORDER BY v.id`).all(movieId) as { id: number; facts_json: string }[])
@@ -160,7 +163,7 @@ export class MovieRepo {
   }
   requestsForMovie(userId: number, tmdbId: number): { id: number }[] {
     return this.db.query<{ id: number }, [number, number]>(`SELECT r.id FROM movies m
-      JOIN movie_targets t ON t.movie_id=m.id JOIN ${requestReads(this.db).movie} r ON r.target_id=t.id
+      JOIN ${publicationReads(this.db).moviePolicies} t ON t.movie_id=m.id JOIN ${requestReads(this.db).movie} r ON r.target_id=t.id
       WHERE m.tmdb_id=? AND r.user_id=? ORDER BY r.id DESC`).all(tmdbId, userId);
   }
   canAccessTarget(userId: number, targetId: number): boolean {
@@ -444,6 +447,7 @@ export class MovieRepo {
     options?: { plexVerified: true },
   ): void {
     this.transaction(() => {
+      assertPublicationLinks(this.db,"movie",targetId);
       assertVersionContentAvailable(this.db, "movie", versionId);
       const target = this.target(targetId);
       if (!target || this.versionMovieId(versionId) !== target.movie_id)
@@ -479,6 +483,7 @@ export class MovieRepo {
   }
   stagePublication(targetId: number, versionId: number, publisherId?: number): void {
     this.transaction(() => {
+      assertPublicationLinks(this.db,"movie",targetId);
       assertVersionContentAvailable(this.db, "movie", versionId);
       const target = this.target(targetId);
       const version = this.version(versionId);

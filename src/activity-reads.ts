@@ -1,10 +1,11 @@
 import { pendingPublications } from "./db/lifecycle/publications";
+import { publicationSql } from "./db/lifecycle/publication-reads";
 import { bookOfferKeys } from "./db/lifecycle/book-attempts";
 import { publishedBooks } from "./db/lifecycle/book-editions";
 import { videoTransfers } from "./db/lifecycle/transfer-links";
 import { requestReads } from "./db/lifecycle/request-reads";
 import { videoHistory } from "./db/lifecycle/video-attempts";
-import { videoVersionHistory } from "./db/lifecycle/video-versions";
+import { versionHistory } from "./db/lifecycle/video-versions";
 import type { MovieStage } from "./movies/types";
 import type { Database } from "bun:sqlite";
 
@@ -51,14 +52,15 @@ export class ActivityReads {
   }
 
   movieAcquisitions(jobIds: number[]) {
+    const history = requestReads(this.db);
     const {attempts,keys} = videoHistory(this.db,"movie");
     return this.db.query<MovieActivity, [string]>(`SELECT a.id,a.job_id,a.target_id,a.finished_at,
       CASE WHEN a.finished_at IS NULL THEN a.decision_json END AS decision_json, json_extract(m.metadata_json,'$.title') AS title, m.tmdb_id,
       t.active_version_id IS NOT NULL AS available, a.id=latest.id AS latest,
-      EXISTS(SELECT 1 FROM ${requestReads(this.db).movie} r WHERE r.target_id=t.id AND r.withdrawn_at IS NULL) AS active_request,
+      EXISTS(SELECT 1 FROM ${history.movie} r WHERE r.target_id=t.id AND r.withdrawn_at IS NULL) AS active_request,
       COALESCE(rr.desired_presence='evicted',0) AS evicted,
       (SELECT e.stage FROM movie_events e WHERE e.target_id=t.id AND e.acquisition_id=a.id ORDER BY e.id DESC LIMIT 1) AS stage
-      FROM movie_targets t JOIN ${keys} latest ON latest.id=(
+      FROM ${publicationSql(history.shared).movies} t JOIN ${keys} latest ON latest.id=(
         SELECT id FROM ${keys} WHERE target_id=t.id ORDER BY id DESC LIMIT 1
       )
       JOIN ${attempts} a ON a.target_id=t.id
@@ -71,27 +73,28 @@ export class ActivityReads {
 
   tvAcquisitions(jobIds: number[]) {
     const history = requestReads(this.db);
+    const { tvPolicies, episodes } = publicationSql(history.shared);
     const {attempts,keys} = videoHistory(this.db,"tv");
     return this.db.query<TvActivity, [string]>(`SELECT a.id,a.job_id,a.target_id,a.finished_at,a.decision_json,
       json_extract(e.metadata_json,'$.title') AS title, t.entry_id, r.user_id AS request_user_id, r.id AS request_id,
       a.id=latest.id AS latest,
       EXISTS(SELECT 1 FROM ${history.tv} live WHERE live.target_id=t.id AND live.withdrawn_at IS NULL) AS active_request,
-      EXISTS(SELECT 1 FROM tv_active_episodes active WHERE active.entry_id=t.entry_id) AS available,
+      EXISTS(SELECT 1 FROM ${episodes} active WHERE active.entry_id=t.entry_id) AS available,
       COALESCE(rr.desired_presence='evicted',0) AS evicted, h.acquisition_id AS publishing_acquisition,
       (SELECT evt.stage FROM tv_events evt WHERE evt.target_id=t.id AND evt.acquisition_id=a.id ORDER BY evt.id DESC LIMIT 1) AS stage,
       (SELECT json_group_array(DISTINCT json_extract(ep.metadata_json,'$.airDate'))
         FROM ${history.tv} live JOIN ${history.wanted} re ON re.request_id=live.id JOIN tv_episodes ep ON ep.id=re.episode_id
         WHERE live.target_id=t.id AND live.withdrawn_at IS NULL AND NOT EXISTS (
-          SELECT 1 FROM tv_active_episodes active WHERE active.target_id=t.id AND active.episode_id=re.episode_id
+          SELECT 1 FROM ${episodes} active WHERE active.target_id=t.id AND active.episode_id=re.episode_id
         )) AS missing_dates
-      FROM tv_targets t JOIN ${keys} latest ON latest.id=(
+      FROM ${tvPolicies} t JOIN ${keys} latest ON latest.id=(
         SELECT id FROM ${keys} WHERE target_id=t.id ORDER BY id DESC LIMIT 1
       )
       JOIN ${attempts} a ON a.target_id=t.id
       JOIN tv_entries e ON e.id=t.entry_id
       LEFT JOIN ${history.tv} r ON r.id=a.request_id AND r.target_id=t.id
       LEFT JOIN ${pendingPublications(this.db,"tv")} p ON p.target_id=t.id
-      LEFT JOIN ${videoVersionHistory(this.db,"tv")} h ON h.version_id=p.version_id
+      LEFT JOIN ${versionHistory(history.shared,"tv")} h ON h.version_id=p.version_id
       LEFT JOIN retention_resources rr ON rr.namespace='tv-target' AND rr.resource_id=CAST(t.id AS TEXT)
       WHERE EXISTS (SELECT 1 FROM ${history.tv} WHERE target_id=t.id)
         AND (a.job_id IN (SELECT value FROM json_each(?))

@@ -5,7 +5,7 @@ import { videoVersionHistory } from "../db/lifecycle/video-versions";
 import type { Database } from "bun:sqlite";
 import { pendingPublications, advanceTv, clearEpisodes, selectMovie } from "../db/lifecycle/publications";
 import { lostFileDownloads } from "../db/lifecycle/origins";
-import { usesLifecycle } from "../db/lifecycle/installation";
+import { assertPublicationLinks, publicationReads } from "../db/lifecycle/publication-reads";
 import { publicationFileUse } from "@podible/lifecycle/store";
 import { videoMembers } from "../db/lifecycle/video-members";
 import { z } from "zod";
@@ -33,7 +33,10 @@ export class ContentLossRepo {
     z.array(z.string().uuid()).min(1).max(20).parse(fileIds);
     if (new Set(fileIds).size !== fileIds.length) throw new TypeError("Duplicate lost file");
     const id = Number(key.id), movie = key.namespace === "movie-target", prefix = movie ? "movie" : "tv";
-    const target = this.db.query(`SELECT * FROM ${prefix}_targets WHERE id=?`).get(id) as { revision: number } | null;
+    const reads = publicationReads(this.db);
+    const target = this.db.query<{ revision: number; active_version_id?: number | null }, [number]>(movie
+      ? `SELECT revision,active_version_id FROM ${reads.movies} WHERE id=?`
+      : `SELECT revision FROM ${reads.tv} WHERE id=?`).get(id);
     if (target?.revision !== expectedRevision) return "Selection changed during loss recovery";
     const intent = this.db.query("SELECT desired_presence FROM retention_resources WHERE namespace=? AND resource_id=?")
       .get(key.namespace, key.id) as { desired_presence: string } | null;
@@ -47,28 +50,29 @@ export class ContentLossRepo {
     if (acquisitions.length > 100) return "Loss recovery acquisition history exceeds its bound";
     if (acquisitions.some(a => { const job = a.job_id === null ? null : this.getJob(a.job_id);
       return job ? ["queued", "running"].includes(job.status) : !a.finished_at; })) return "An acquisition still owns this target";
-    if (usesLifecycle(this.db)) {
+    if (reads.shared) {
       // Only claim selections the matching catalog operation can actually clear.
-      const selections = this.db.query<{item:string;version:string},[number]>(movie
-        ? `SELECT 'movie:' || id AS item,'movie:' || active_version_id AS version
-           FROM movie_targets WHERE id=? AND active_version_id IS NOT NULL`
-        : `SELECT i.item_id AS item,'tv:' || a.version_id AS version FROM tv_active_episodes a
-           JOIN lifecycle_tv_items i USING(target_id,entry_id,episode_id) WHERE a.target_id=?`).all(id);
+      const selections = movie
+        ? target.active_version_id == null ? [] : [{ item: "movie:" + id, version: "movie:" + target.active_version_id }]
+        : this.db.query<{item:string;version:string},[number]>(`
+            SELECT 'tv:' || target_id || ':' || episode_id AS item,'tv:' || version_id AS version
+            FROM ${reads.episodes} WHERE target_id=?`).all(id);
       const use = publicationFileUse(this.db,fileIds.map(file => "managed:" + file),selections);
       if (use === "unselected") return "Lost file is not part of this exact selected target";
       if (use === "shared") return "Another selected target shares this lost file; joint invalidation is required";
+      assertPublicationLinks(this.db, prefix, id);
       return null;
     }
     for (const fileId of fileIds) {
       const selected = movie
-        ? this.db.query(`SELECT 1 FROM movie_targets t JOIN movie_version_files f ON f.version_id=t.active_version_id
+        ? this.db.query(`SELECT 1 FROM ${reads.movies} t JOIN movie_version_files f ON f.version_id=t.active_version_id
             WHERE t.id=? AND f.file_id=? LIMIT 1`).get(id, fileId)
-        : this.db.query(`SELECT 1 FROM tv_active_episodes a JOIN tv_version_file_episodes f
+        : this.db.query(`SELECT 1 FROM ${reads.episodes} a JOIN tv_version_file_episodes f
             ON f.version_id=a.version_id AND f.episode_id=a.episode_id WHERE a.target_id=? AND f.file_id=? LIMIT 1`).get(id, fileId);
       if (!selected) return "Lost file is not part of this exact selected target";
-      const otherMovie = this.db.query(`SELECT 1 FROM movie_targets t JOIN movie_version_files f ON f.version_id=t.active_version_id
+      const otherMovie = this.db.query(`SELECT 1 FROM ${reads.movies} t JOIN movie_version_files f ON f.version_id=t.active_version_id
         WHERE f.file_id=? AND (?=0 OR t.id<>?) LIMIT 1`).get(fileId, movie ? 1 : 0, id);
-      const otherTv = this.db.query(`SELECT 1 FROM tv_active_episodes a JOIN tv_version_file_episodes f
+      const otherTv = this.db.query(`SELECT 1 FROM ${reads.episodes} a JOIN tv_version_file_episodes f
         ON f.version_id=a.version_id AND f.episode_id=a.episode_id WHERE f.file_id=? AND (?=0 OR a.target_id<>?) LIMIT 1`)
         .get(fileId, movie ? 0 : 1, id);
       if (otherMovie || otherTv) return "Another selected target shares this lost file; joint invalidation is required";
@@ -93,7 +97,8 @@ export class ContentLossRepo {
         advanceTv(this.db, id, expectedRevision);
       }
       const retention = new RetentionRepo(this.db, this.beforeWrite), intent = retention.get(key)!;
-      const remaining = key.namespace === "tv-target" && this.db.query("SELECT 1 FROM tv_active_episodes WHERE target_id=? LIMIT 1").get(id);
+      const remaining = key.namespace === "tv-target" &&
+        this.db.query(`SELECT 1 FROM ${publicationReads(this.db).episodes} WHERE target_id=? LIMIT 1`).get(id);
       retention.observe(key, { expectedRevision: intent.revision, actualPresence: remaining ? "unknown" : "missing",
         reason: "Confirmed canonical loss; original demand retained and only affected selections invalidated" });
     })();

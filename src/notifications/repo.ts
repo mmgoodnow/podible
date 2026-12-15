@@ -1,4 +1,5 @@
 import { requestReads } from "../db/lifecycle/request-reads";
+import { publicationSql } from "../db/lifecycle/publication-reads";
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { immediateTransaction } from "../db-transaction";
@@ -50,10 +51,11 @@ export class NotificationsRepo {
 
   private eligibleWatch(userId: number, { kind, tmdbId }: WatchTitle): Watch | null {
     const history = requestReads(this.db);
+    const publication = publicationSql(history.shared);
     if (kind === "movie") {
       const pending = this.db.query(`SELECT 1 FROM movies m
-        WHERE m.tmdb_id=? AND NOT EXISTS (SELECT 1 FROM movie_targets t WHERE t.movie_id=m.id AND t.active_version_id IS NOT NULL)
-        AND EXISTS (SELECT 1 FROM movie_targets t JOIN ${history.movie} r ON r.target_id=t.id
+        WHERE m.tmdb_id=? AND NOT EXISTS (SELECT 1 FROM ${publication.movies} t WHERE t.movie_id=m.id AND t.active_version_id IS NOT NULL)
+        AND EXISTS (SELECT 1 FROM ${publication.moviePolicies} t JOIN ${history.movie} r ON r.target_id=t.id
           LEFT JOIN retention_resources p ON p.namespace='movie-target' AND p.resource_id=CAST(t.id AS TEXT)
           WHERE t.movie_id=m.id AND r.withdrawn_at IS NULL AND p.desired_presence IS NOT 'evicted')`).get(tmdbId);
       return pending ? { userId } : null;
@@ -63,12 +65,12 @@ export class NotificationsRepo {
     if (entries.length !== 1) return null;
     const entryId = entries[0]!.id;
     const episodes = this.db.query<{ id: number }, [number]>(`SELECT DISTINCT m.episode_id AS id
-      FROM tv_targets t JOIN ${history.tv} r ON r.target_id=t.id JOIN ${history.wanted} m ON m.request_id=r.id AND m.entry_id=t.entry_id
+      FROM ${publication.tvPolicies} t JOIN ${history.tv} r ON r.target_id=t.id JOIN ${history.wanted} m ON m.request_id=r.id AND m.entry_id=t.entry_id
       JOIN tv_episode_numbering n ON n.entry_id=m.entry_id AND n.episode_id=m.episode_id AND n.scheme='tvdb:aired'
       LEFT JOIN retention_resources p ON p.namespace='tv-target' AND p.resource_id=CAST(t.id AS TEXT)
       WHERE t.entry_id=? AND r.withdrawn_at IS NULL AND p.desired_presence IS NOT 'evicted'
         AND n.season IS NOT NULL AND n.episode IS NOT NULL
-        AND NOT EXISTS (SELECT 1 FROM tv_active_episodes a WHERE a.entry_id=m.entry_id AND a.episode_id=m.episode_id)
+        AND NOT EXISTS (SELECT 1 FROM ${publication.episodes} a WHERE a.entry_id=m.entry_id AND a.episode_id=m.episode_id)
       ORDER BY m.episode_id`).all(entryId);
     return episodes.length ? { userId, tv: { entryId, episodeIds: episodes.map(row => row.id) } } : null;
   }
@@ -89,9 +91,11 @@ export class NotificationsRepo {
 
   /** Called inside the Plex-verified promotion transaction when this target was unavailable. */
   moviePublished(targetId: number, revision: number) {
+    const history = requestReads(this.db);
     const movie = this.db.query<{ tmdbId: number; title: string }, [number]>(`SELECT m.tmdb_id AS tmdbId,
-      json_extract(m.metadata_json,'$.title') AS title FROM movie_targets t JOIN movies m ON m.id=t.movie_id WHERE t.id=?`).get(targetId)!;
-    const owners = this.db.query<{ userId: number }, [number]>(`SELECT user_id AS userId FROM ${requestReads(this.db).movie} r
+      json_extract(m.metadata_json,'$.title') AS title FROM ${publicationSql(history.shared).moviePolicies} t
+      JOIN movies m ON m.id=t.movie_id WHERE t.id=?`).get(targetId)!;
+    const owners = this.db.query<{ userId: number }, [number]>(`SELECT user_id AS userId FROM ${history.movie} r
       WHERE target_id=? AND withdrawn_at IS NULL
       AND NOT EXISTS (SELECT 1 FROM movie_request_origins o WHERE o.request_id=r.id)`).all(targetId);
     const watches = this.watches({ kind: "movie", tmdbId: movie.tmdbId });
@@ -111,7 +115,7 @@ export class NotificationsRepo {
     const ids = JSON.stringify(episodeIds);
     const entry = this.db.query<{ id: number; tmdbId: number | null; title: string }, [number]>(`SELECT e.id,
       json_extract(e.metadata_json,'$.tmdbId') AS tmdbId,json_extract(e.metadata_json,'$.title') AS title
-      FROM tv_targets t JOIN tv_entries e ON e.id=t.entry_id WHERE t.id=?`).get(targetId)!;
+      FROM ${publicationSql(history.shared).tvPolicies} t JOIN tv_entries e ON e.id=t.entry_id WHERE t.id=?`).get(targetId)!;
     const episodes = this.db.query<{ id: number; title: string; season: number; number: number }, [string, number]>(`
       SELECT e.id,json_extract(e.metadata_json,'$.title') AS title,n.season,n.episode AS number
       FROM tv_episode_numbering n JOIN tv_episodes e ON e.id=n.episode_id JOIN json_each(?) ids ON ids.value=e.id

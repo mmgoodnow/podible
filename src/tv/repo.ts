@@ -1,3 +1,4 @@
+import { assertPublicationLinks, checkSharedLinks, publicationReads, publicationSql } from "../db/lifecycle/publication-reads";
 import { videoFileMembers, videoMembership, videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
 import { canInterruptDownload, canPauseWithdrawnVideo, videoTransfers, withdrawalCandidates } from "../db/lifecycle/transfer-links";
 import { claimManagedFile } from "../media/file-inventory";
@@ -186,7 +187,7 @@ export class TvRepo {
 
   availableCatalog(query: string, limit: number) {
     return (this.db.query(`SELECT e.id,e.catalog_key,e.metadata_json,COUNT(DISTINCT a.episode_id) AS availableEpisodes
-      FROM tv_entries e JOIN tv_targets t ON t.entry_id=e.id JOIN tv_active_episodes a ON a.target_id=t.id
+      FROM tv_entries e JOIN ${publicationReads(this.db).episodes} a ON a.entry_id=e.id
       WHERE instr(lower(json_extract(e.metadata_json,'$.title')),lower(?)) > 0
         OR EXISTS(SELECT 1 FROM json_each(e.metadata_json,'$.aliases') alias WHERE instr(lower(alias.value),lower(?)) > 0)
       GROUP BY e.id ORDER BY e.id DESC LIMIT ?`).all(query, query, limit) as { id: number; catalog_key: string; metadata_json: string; availableEpisodes: number }[])
@@ -196,19 +197,21 @@ export class TvRepo {
       });
   }
   availableEpisodeCount(entryId: number): number {
-    return (this.db.query(`SELECT COUNT(DISTINCT a.episode_id) AS n FROM tv_active_episodes a
-      JOIN tv_targets t ON t.id=a.target_id WHERE t.entry_id=?`).get(entryId) as { n: number }).n;
+    const {tvPolicies,episodes} = publicationReads(this.db);
+    return this.db.query<{n:number},[number]>(`SELECT COUNT(DISTINCT a.episode_id) AS n
+      FROM ${tvPolicies} t JOIN ${episodes} a ON a.target_id=t.id WHERE t.entry_id=?`).get(entryId)!.n;
   }
   publishedEpisodeIds(entryId: number): number[] {
+    const {tvPolicies,episodes} = publicationReads(this.db);
     return this.db.query<{ id: number }, [number]>(`SELECT DISTINCT a.episode_id AS id
-      FROM tv_targets t JOIN tv_active_episodes a ON a.target_id=t.id WHERE t.entry_id=?`)
+      FROM ${tvPolicies} t JOIN ${episodes} a ON a.target_id=t.id WHERE t.entry_id=?`)
       .all(entryId).map(row => row.id);
   }
 
   publishedEpisodeKeys(keys: Iterable<string>): Set<string> {
     return new Set(this.db.query<{ key: string }, [string]>(`SELECT e.episode_key AS key
       FROM json_each(?) keys JOIN tv_episodes e ON e.episode_key=keys.value
-      WHERE EXISTS (SELECT 1 FROM tv_active_episodes a WHERE a.episode_id=e.id)`)
+      WHERE EXISTS (SELECT 1 FROM ${publicationReads(this.db).episodes} a WHERE a.episode_id=e.id)`)
       .all(JSON.stringify([...keys])).map(row => row.key));
   }
 
@@ -224,14 +227,14 @@ export class TvRepo {
 
   showRequests(entryId: number, userId: number): TvRequest[] {
     return this.db.query<TvRequest, [number, number]>(`SELECT r.* FROM ${requestReads(this.db).tv} r
-      JOIN tv_targets t ON t.id=r.target_id WHERE t.entry_id=? AND r.user_id=?
+      JOIN ${publicationReads(this.db).tvPolicies} t ON t.id=r.target_id WHERE t.entry_id=? AND r.user_id=?
       ORDER BY r.id DESC`).all(entryId, userId);
   }
 
   showRequestedEpisodeIds(entryId: number, userId: number): Map<number, number[]> {
     const history = requestReads(this.db);
     const rows = this.db.query<{ requestId: number; episodeId: number }, [number, number]>(`SELECT r.id AS requestId,
-      m.episode_id AS episodeId FROM tv_targets t JOIN ${history.tv} r ON r.target_id=t.id
+      m.episode_id AS episodeId FROM ${publicationReads(this.db).tvPolicies} t JOIN ${history.tv} r ON r.target_id=t.id
       JOIN ${history.wanted} m ON m.request_id=r.id WHERE t.entry_id=? AND r.user_id=? AND r.withdrawn_at IS NULL`).all(entryId, userId);
     const result = new Map<number, number[]>();
     for (const row of rows) {
@@ -243,28 +246,30 @@ export class TvRepo {
   }
 
   visibleShowId(tmdbId: number, userId: number): number | null {
+    const history = requestReads(this.db);
+    const publications = publicationSql(history.shared);
     const rows = this.db.query<{ id: number }, [number, number]>(`SELECT e.id FROM tv_entries e
       WHERE json_extract(e.metadata_json,'$.tmdbId')=? AND EXISTS (
-        SELECT 1 FROM tv_targets t WHERE t.entry_id=e.id AND (
-          EXISTS (SELECT 1 FROM tv_active_episodes a WHERE a.target_id=t.id)
-          OR EXISTS (SELECT 1 FROM ${requestReads(this.db).tv} r WHERE r.target_id=t.id AND r.user_id=?)))
+        SELECT 1 FROM ${publications.tvPolicies} t WHERE t.entry_id=e.id AND (
+          EXISTS (SELECT 1 FROM ${publications.episodes} a WHERE a.target_id=t.id)
+          OR EXISTS (SELECT 1 FROM ${history.tv} r WHERE r.target_id=t.id AND r.user_id=?)))
       LIMIT 2`).all(tmdbId, userId);
     return rows.length === 1 ? rows[0]!.id : null;
   }
 
   showAcquisitions(entryId: number): TvAcquisition[] {
-    return this.db.query<TvAcquisition, [number]>(`SELECT a.* FROM tv_targets t
+    return this.db.query<TvAcquisition, [number]>(`SELECT a.* FROM ${publicationReads(this.db).tvPolicies} t
       JOIN ${videoHistory(this.db,"tv").attempts} a ON a.target_id=t.id WHERE t.entry_id=? ORDER BY a.id DESC`).all(entryId);
   }
   showDownloadingAcquisitions(entryId: number) {
-    return this.db.query<{ id: number; job_id: number }, [number]>(`SELECT a.id,a.job_id FROM tv_targets t
+    return this.db.query<{ id: number; job_id: number }, [number]>(`SELECT a.id,a.job_id FROM ${publicationReads(this.db).tvPolicies} t
       JOIN ${videoHistory(this.db,"tv").attempts} a ON a.target_id=t.id WHERE t.entry_id=? AND a.finished_at IS NULL AND a.job_id IS NOT NULL
       AND (SELECT stage FROM tv_events e WHERE e.target_id=t.id AND e.acquisition_id=a.id ORDER BY e.id DESC LIMIT 1)='downloading'`).all(entryId);
   }
 
   showProgressEvents(entryId: number): TvEvent[] {
     return this.db.query<TvEvent, [number]>(`SELECT e.id,e.acquisition_id AS acquisitionId,e.stage,
-      '' AS message,e.created_at AS createdAt FROM tv_targets t JOIN tv_events e ON e.target_id=t.id
+      '' AS message,e.created_at AS createdAt FROM ${publicationReads(this.db).tvPolicies} t JOIN tv_events e ON e.target_id=t.id
       WHERE t.entry_id=? ORDER BY e.id`).all(entryId);
   }
 
@@ -341,15 +346,15 @@ export class TvRepo {
   }
 
   target(id: number): TvTarget | null {
-    return this.db.query("SELECT * FROM tv_targets WHERE id=?").get(id) as TvTarget | null;
+    return this.db.query(`SELECT * FROM ${publicationReads(this.db).tv} WHERE id=?`).get(id) as TvTarget | null;
   }
 
   targets(): TvTarget[] {
-    return this.db.query("SELECT * FROM tv_targets ORDER BY id").all() as TvTarget[];
+    return this.db.query(`SELECT * FROM ${publicationReads(this.db).tv} ORDER BY id`).all() as TvTarget[];
   }
 
   hasTargets(): boolean {
-    return Boolean(this.db.query("SELECT 1 FROM tv_targets LIMIT 1").get());
+    return Boolean(this.db.query(`SELECT 1 FROM ${publicationReads(this.db).tvPolicies} LIMIT 1`).get());
   }
 
   activeRequestCount(targetId: number): number {
@@ -561,6 +566,7 @@ export class TvRepo {
 
   feedInventory(includePromotion: boolean, targetId?: number) {
     const history = requestReads(this.db);
+    const publications = publicationSql(history.shared);
     const rows = this.db.query<TvTarget & RequestClaim & {
       episode_id: number; opted_in: 0 | 1; version_id: number | null;
       desired_presence: "present" | "evicted" | null; intent_revision: number | null;
@@ -578,9 +584,9 @@ export class TvRepo {
       )
       SELECT t.id,t.entry_id,t.policy_json,t.revision,t.created_at,${claimColumns},m.episode_id,
         allowed.id IS NOT NULL AS opted_in,active.version_id,intent.desired_presence,intent.revision AS intent_revision
-      FROM ${history.tvClaims} r JOIN ${history.wanted} m ON m.request_id=r.id JOIN tv_targets t ON t.id=r.target_id
+      FROM ${history.tvClaims} r JOIN ${history.wanted} m ON m.request_id=r.id JOIN ${publications.tv} t ON t.id=r.target_id
       LEFT JOIN allowed ON allowed.id=t.id
-      LEFT JOIN tv_active_episodes active ON active.target_id=t.id AND active.episode_id=m.episode_id
+      LEFT JOIN ${publications.episodes} active ON active.target_id=t.id AND active.episode_id=m.episode_id
       LEFT JOIN retention_resources intent ON intent.namespace='tv-target' AND intent.resource_id=CAST(t.id AS TEXT)
       ${targetId === undefined ? "" : "WHERE r.target_id=?"}
       ORDER BY r.target_id,r.id,m.episode_id`).all(...(targetId === undefined ?
@@ -604,6 +610,7 @@ export class TvRepo {
 
   requestCards(userId: number) {
     const history = requestReads(this.db);
+    const publications = publicationSql(history.shared);
     return this.db.query<{
       entryId: number; requestId: number; key: string; title: string; year: number | null; posterUrl: string | null; tmdbId: number | null;
       requestedEpisodes: number; availableEpisodes: number; futureEpisodes: number; evicted: 0 | 1; latestJobId: number | null;
@@ -617,10 +624,10 @@ export class TvRepo {
       COALESCE(p.desired_presence='evicted',0) OR COUNT(m.episode_id)=0 AS evicted,
       ${latestTvJob(this.db)} AS latestJobId,
       json_group_array(DISTINCT n.season) AS seasons
-      FROM ${history.tv} r JOIN tv_targets t ON t.id=r.target_id JOIN tv_entries e ON e.id=t.entry_id
+      FROM ${history.tv} r JOIN ${publications.tvPolicies} t ON t.id=r.target_id JOIN tv_entries e ON e.id=t.entry_id
       LEFT JOIN ${history.wanted} m ON m.request_id=r.id
       LEFT JOIN tv_episodes ep ON ep.id=m.episode_id
-      LEFT JOIN tv_active_episodes a ON a.target_id=t.id AND a.episode_id=m.episode_id
+      LEFT JOIN ${publications.episodes} a ON a.target_id=t.id AND a.episode_id=m.episode_id
       LEFT JOIN tv_episode_numbering n ON n.entry_id=t.entry_id AND n.episode_id=m.episode_id AND n.scheme='tvdb:aired'
       LEFT JOIN retention_resources p ON p.namespace='tv-target' AND p.resource_id=CAST(t.id AS TEXT)
       WHERE r.user_id=? AND r.withdrawn_at IS NULL GROUP BY r.id ORDER BY r.id DESC`)
@@ -827,7 +834,7 @@ export class TvRepo {
   }
 
   activeEpisodes(targetId: number): TvActiveEpisode[] {
-    return this.db.query("SELECT episode_id,version_id FROM tv_active_episodes WHERE target_id=? ORDER BY episode_id").all(targetId) as TvActiveEpisode[];
+    return this.db.query(`SELECT episode_id,version_id FROM ${publicationReads(this.db).episodes} WHERE target_id=? ORDER BY episode_id`).all(targetId) as TvActiveEpisode[];
   }
 
   publications(): TvPublication[] {
@@ -841,6 +848,8 @@ export class TvRepo {
       staged: 0 | 1; selected: 0 | 1; season: number | null; episode: number | null;
     };
     const members = videoMembership(this.db);
+    if (members.shared) checkSharedLinks(this.db,"tv",targetId,includeStaged);
+    const episodes = publicationSql(members.shared).episodes;
     const staged = members.shared
       ? `SELECT i.target_id, k.id AS version_id, i.episode_id FROM lifecycle_publications p
          JOIN lifecycle_tv_items i USING(item_id) JOIN tv_version_keys k ON k.version_id=p.version_id
@@ -852,7 +861,7 @@ export class TvRepo {
     return this.db.query<Row, [number | null, number]>(`
       WITH staged AS (${staged}), wanted_files AS (
         SELECT a.target_id,m.version_id,m.file_id
-        FROM tv_active_episodes a
+        FROM ${episodes} a
         JOIN ${members.tv} m ON m.version_id=a.version_id AND m.episode_id=a.episode_id
         WHERE (?1 IS NULL OR a.target_id=?1)
         UNION
@@ -871,7 +880,7 @@ export class TvRepo {
       JOIN ${members.files("tv")} vf ON vf.version_id=w.version_id AND vf.file_id=w.file_id
       JOIN tv_entries e ON e.id=vf.entry_id
       LEFT JOIN staged p ON ?2=1 AND p.target_id=w.target_id AND p.version_id=w.version_id AND p.episode_id=vf.episode_id
-      LEFT JOIN tv_active_episodes a ON a.target_id=w.target_id AND a.version_id=w.version_id AND a.episode_id=vf.episode_id
+      LEFT JOIN ${episodes} a ON a.target_id=w.target_id AND a.version_id=w.version_id AND a.episode_id=vf.episode_id
       LEFT JOIN tv_episode_numbering n ON n.entry_id=vf.entry_id AND n.episode_id=vf.episode_id AND n.scheme='tvdb:aired'
       ORDER BY w.target_id,w.version_id,vf.sequence,vf.episode_id
     `).all(targetId ?? null, includeStaged ? 1 : 0);
@@ -904,6 +913,7 @@ export class TvRepo {
 
   stagePublication(targetId: number, versionId: number, expectedRevision?: number, selected?: number[]): void {
     this.transaction(() => {
+      assertPublicationLinks(this.db,"tv",targetId);
       assertVersionContentAvailable(this.db, "tv", versionId);
       const { target, version } = this.ownedVersion(targetId, versionId);
       this.assertHealthyFiles(version);
@@ -1013,6 +1023,7 @@ export class TvRepo {
 
   promotePublication(targetId: number, versionId: number, expectedRevision: number, options?: { plexVerified: true; verifiedSeasonPack?: true }): void {
     this.transaction(() => {
+      assertPublicationLinks(this.db,"tv",targetId);
       assertVersionContentAvailable(this.db, "tv", versionId);
       const { target } = this.ownedVersion(targetId, versionId);
       const publication = this.publications().find((p) => p.target_id === targetId);
@@ -1062,7 +1073,7 @@ export class TvRepo {
       // A failed staged copy may be unreadable. Check ownership and active
       // use without relying on the file or episode joins that failed.
       const owned = this.db.query(`SELECT 1 FROM ${videoVersionKeys(this.db,"tv")} v
-        JOIN tv_targets t ON t.id=v.target_id AND t.entry_id=v.entry_id
+        JOIN ${publicationReads(this.db).tvPolicies} t ON t.id=v.target_id AND t.entry_id=v.entry_id
         WHERE v.id=? AND t.id=?`).get(versionId,targetId);
       if (!owned) throw new Error("TV version belongs to another target or entry");
       const active = usesLifecycle(this.db)

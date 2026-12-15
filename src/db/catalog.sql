@@ -773,18 +773,3 @@ CREATE VIEW media_torrents AS
       SELECT k.id,t.client_id,t.native_id,k.location_json,k.offer_key,k.observation_json,
         k.backend,k.root_path,k.root_token,k.ownership_tag,k.stewardship_binding_json
       FROM torrent_keys k JOIN lifecycle_transfers t ON t.id=k.transfer_id;
-
-CREATE VIEW movie_targets AS
-      SELECT k.id,k.movie_id,k.policy_key,k.policy_json,v.id AS active_version_id,s.revision,k.created_at
-      FROM movie_target_keys k JOIN lifecycle_publication_scopes s ON s.id=k.scope
-      LEFT JOIN lifecycle_publications p ON p.item_id='movie:' || k.id AND p.status='active'
-      LEFT JOIN movie_version_keys v ON v.version_id=p.version_id;
-
-CREATE VIEW tv_active_episodes AS
-      SELECT i.target_id,i.entry_id,i.episode_id,v.id AS version_id
-      FROM lifecycle_tv_items i JOIN lifecycle_publications p ON p.item_id=i.item_id AND p.status='active'
-      JOIN tv_version_keys v ON v.version_id=p.version_id AND v.target_id=i.target_id;
-
-CREATE VIEW tv_targets AS
-      SELECT k.id,k.entry_id,k.policy_key,k.policy_json,s.revision,k.created_at
-      FROM tv_target_keys k JOIN lifecycle_publication_scopes s ON s.id=k.scope;

@@ -77,9 +77,13 @@ test.each(["old","converted"])("TV view enumeration uses one data query and keep
       `Anime Sequel (2019) {tvdb-307375}/Season 02/Anime Sequel - S02E01-E02 - t${s.request.targetId}v${old}.mkv`,
       `Anime Sequel (2019) {tvdb-307375}/Season 02/Anime Sequel - S02E03 - t${s.request.targetId}v${pending}.mkv`,
     ]);
-    // A fixed installation check precedes enumeration, never one lookup per file.
-    expect(queries.filter(sql => !/FROM (sqlite_schema|lifecycle_installation)\b/.test(sql))).toHaveLength(1);
-    expect(queries.length).toBeLessThanOrEqual(3);
+    // Check raw selections before rendering, including those an inner join
+    // could hide. Both checks are fixed cost in round trips, not per file.
+    const data = queries.filter(sql => !/FROM (sqlite_schema|lifecycle_installation)\b/.test(sql));
+    if (storage === "converted") expect(data.shift()).toContain("SELECT 1 FROM lifecycle_publications p");
+    expect(data).toHaveLength(1);
+    expect(data[0]).toContain("wanted_files");
+    expect(queries.length).toBeLessThanOrEqual(storage === "converted" ? 4 : 3);
     expect(tvViewEntries(s.repo.tv, s.roots, { targetId: s.request.targetId, includeStaged: false })).toHaveLength(1);
     expect(tvViewEntries(s.repo.tv, s.roots, { targetId: s.request.targetId + 1, includeStaged: true })).toEqual([]);
 

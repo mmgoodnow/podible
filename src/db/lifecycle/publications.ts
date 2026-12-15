@@ -1,3 +1,4 @@
+import { assertPublicationLinks, checkSharedLinks, publicationReads } from "./publication-reads";
 import { videoMembers } from "./video-members";
 import { versionHistory } from "./video-versions";
 import type { Database } from "bun:sqlite";
@@ -172,23 +173,6 @@ export function pendingPublications(db: Database, family: Family) {
     JOIN ${family}_version_keys v ON v.version_id=f.version_id)`;
 }
 
-export function projectPublications(db: Database) {
-  db.exec(`
-    CREATE VIEW movie_targets AS
-      SELECT k.id,k.movie_id,k.policy_key,k.policy_json,v.id AS active_version_id,s.revision,k.created_at
-      FROM movie_target_keys k JOIN lifecycle_publication_scopes s ON s.id=k.scope
-      LEFT JOIN lifecycle_publications p ON p.item_id='movie:' || k.id AND p.status='active'
-      LEFT JOIN movie_version_keys v ON v.version_id=p.version_id;
-    CREATE VIEW tv_targets AS
-      SELECT k.id,k.entry_id,k.policy_key,k.policy_json,s.revision,k.created_at
-      FROM tv_target_keys k JOIN lifecycle_publication_scopes s ON s.id=k.scope;
-    CREATE VIEW tv_active_episodes AS
-      SELECT i.target_id,i.entry_id,i.episode_id,v.id AS version_id
-      FROM lifecycle_tv_items i JOIN lifecycle_publications p ON p.item_id=i.item_id AND p.status='active'
-      JOIN tv_version_keys v ON v.version_id=p.version_id AND v.target_id=i.target_id;
-  `);
-}
-
 export function publicationScope(db: Database, family: Family, work: number, key: string, policy: string, at: string) {
   const converted = usesLifecycle(db);
   const table = family + (converted ? "_target_keys" : "_targets");
@@ -242,6 +226,9 @@ export function stagePublication(db: Database, family: Family, target: number, i
     WHERE v.id=? AND a.target_id=?`).get(version,target)?.id;
   store.begin(scope,revision,at,version,selected ?? publicationItems(db,family,target,version),
     owner === undefined ? null : family + ":" + owner);
+  // Check the new links before this transaction commits, including the
+  // first publication for an item with no previous selection to validate.
+  checkSharedLinks(db,family,target);
 }
 
 export function stagedEpisodes(db: Database, version: number) {
@@ -271,6 +258,7 @@ export function selectMovie(db: Database, target: number, version: number | null
   if (verified || db.query("SELECT 1 FROM lifecycle_publication_intents WHERE scope=?").get(scope)) {
     if (version === null) throw new Error("Another publication is pending");
     store.promote("movie:" + version,[scope],[scope],{scope,revision});
+    checkSharedLinks(db,"movie",target);
     return {changes:1};
   }
   const changed = store.advance(scope,revision);
@@ -279,6 +267,7 @@ export function selectMovie(db: Database, target: number, version: number | null
     const id = version === null ? null : "movie:" + version;
     if (id !== null) coverMovie(db,id,item);
     store.publish(item,id);
+    if (id !== null) checkSharedLinks(db,"movie",target);
   }
   return changed;
 }
@@ -293,6 +282,7 @@ export function promoteEpisodes(db: Database, target: number, entry: number, epi
   const scope = "tv:" + target;
   const items = episodes.map(episode => scope + ":" + episode);
   new VersionStore(db).promote("tv:" + version,items,items,{scope,revision});
+  checkSharedLinks(db,"tv",target);
 }
 
 export function selectEpisode(db: Database, target: number, entry: number, episode: number, version: number, restore = false) {
@@ -306,6 +296,7 @@ export function selectEpisode(db: Database, target: number, entry: number, episo
   if (restore && db.query("SELECT 1 FROM lifecycle_publications WHERE item_id=? AND status='active'").get(item))
     throw new Error("TV season selection changed");
   new VersionStore(db).publish(item,"tv:" + version);
+  checkSharedLinks(db,"tv",target);
 }
 
 export function deselectEpisode(db: Database, target: number, episode: number, version: number) {
@@ -316,8 +307,9 @@ export function deselectEpisode(db: Database, target: number, episode: number, v
 }
 
 export function clearEpisodes(db: Database, target: number, file?: string) {
+  assertPublicationLinks(db,"tv",target);
   const selected = db.query<{ episode_id: number; version_id: number }, [number,string|null,string|null]>(`
-    SELECT episode_id,version_id FROM tv_active_episodes a WHERE target_id=? AND (? IS NULL OR EXISTS(
+    SELECT episode_id,version_id FROM ${publicationReads(db).episodes} a WHERE target_id=? AND (? IS NULL OR EXISTS(
       SELECT 1 FROM ${videoMembers(db,"tv")} f WHERE f.file_id=? AND f.version_id=a.version_id
         AND f.episode_id=a.episode_id))`).all(target,file ?? null,file ?? null);
   for (const row of selected) deselectEpisode(db,target,row.episode_id,row.version_id);

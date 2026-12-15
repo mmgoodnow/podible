@@ -1,4 +1,5 @@
 import { videoMembership } from "../db/lifecycle/video-members";
+import { publicationSql } from "../db/lifecycle/publication-reads";
 import { requestReads } from "../db/lifecycle/request-reads";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
@@ -31,10 +32,11 @@ export function readHomeRecent(db: Database, input: HomeRecentInput = {}): z.inf
     WHERE julianday(a.created_at)<=julianday(?) GROUP BY b.id
     ORDER BY julianday(publishedAt) DESC,b.id DESC LIMIT ?`).all(now, limit);
   const members = videoMembership(db);
+  const publication = publicationSql(members.shared);
   const movies = db.query(`SELECT m.tmdb_id AS tmdbId,json_extract(m.metadata_json,'$.title') AS title,
       json_extract(m.metadata_json,'$.year') AS year,json_extract(m.metadata_json,'$.posterUrl') AS posterUrl,
       MIN(e.created_at) AS publishedAt
-    FROM movies m JOIN movie_targets t ON t.movie_id=m.id JOIN movie_events e ON e.target_id=t.id
+    FROM movies m JOIN ${publication.movies} t ON t.movie_id=m.id JOIN movie_events e ON e.target_id=t.id
     WHERE t.active_version_id IS NOT NULL AND e.stage='available'
       AND e.event_key LIKE 'published:'||t.id||':%' AND julianday(e.created_at)<=julianday(?)
       AND EXISTS(SELECT 1 FROM ${members.movie} vf WHERE vf.version_id=t.active_version_id)
@@ -43,9 +45,9 @@ export function readHomeRecent(db: Database, input: HomeRecentInput = {}): z.inf
   const tv = db.query(`SELECT entry.id AS entryId,json_extract(entry.metadata_json,'$.title') AS title,
       json_extract(entry.metadata_json,'$.year') AS year,json_extract(entry.metadata_json,'$.posterUrl') AS posterUrl,
       MIN(e.created_at) AS publishedAt
-    FROM tv_entries entry JOIN tv_targets t ON t.entry_id=entry.id JOIN tv_events e ON e.target_id=t.id
+    FROM tv_entries entry JOIN ${publication.tvPolicies} t ON t.entry_id=entry.id JOIN tv_events e ON e.target_id=t.id
     WHERE e.stage='available' AND e.event_key LIKE 'tv-published:'||t.id||':%' AND julianday(e.created_at)<=julianday(?)
-      AND EXISTS(SELECT 1 FROM tv_active_episodes a JOIN ${members.tv} f
+      AND EXISTS(SELECT 1 FROM ${publication.episodes} a JOIN ${members.tv} f
         ON f.version_id=a.version_id AND f.episode_id=a.episode_id AND f.entry_id=a.entry_id
         WHERE a.target_id=t.id AND NOT EXISTS(SELECT 1 FROM media_content_losses l WHERE l.file_id=f.file_id))
     GROUP BY entry.id ORDER BY julianday(publishedAt) DESC,entry.id DESC LIMIT ?`).all(now, limit);
@@ -53,7 +55,7 @@ export function readHomeRecent(db: Database, input: HomeRecentInput = {}): z.inf
       json_extract(entry.metadata_json,'$.title') AS title,json_extract(entry.metadata_json,'$.posterUrl') AS posterUrl,
       json_extract(ep.metadata_json,'$.title') AS episodeTitle,json_extract(ep.metadata_json,'$.airDate') AS airDate,
       n.season,n.episode
-    FROM tv_active_episodes a JOIN tv_entries entry ON entry.id=a.entry_id JOIN tv_episodes ep ON ep.id=a.episode_id
+    FROM ${publication.episodes} a JOIN tv_entries entry ON entry.id=a.entry_id JOIN tv_episodes ep ON ep.id=a.episode_id
     JOIN ${members.tv} f ON f.version_id=a.version_id AND f.episode_id=a.episode_id AND f.entry_id=a.entry_id
     LEFT JOIN tv_episode_numbering n ON n.entry_id=a.entry_id AND n.episode_id=a.episode_id AND n.scheme='tvdb:aired'
     WHERE NOT EXISTS(SELECT 1 FROM media_content_losses l WHERE l.file_id=f.file_id)
@@ -67,14 +69,14 @@ export function readHomeRecent(db: Database, input: HomeRecentInput = {}): z.inf
     SELECT DISTINCT 'tv' AS kind,e.id AS entryId,ep.id AS episodeId,NULL AS tmdbId,
       json_extract(e.metadata_json,'$.title') AS title,json_extract(ep.metadata_json,'$.title') AS episodeTitle,
       json_extract(e.metadata_json,'$.posterUrl') AS posterUrl,substr(json_extract(ep.metadata_json,'$.airDate'),1,10) AS date
-    FROM ${history.tv} r JOIN tv_targets t ON t.id=r.target_id JOIN tv_entries e ON e.id=t.entry_id
+    FROM ${history.tv} r JOIN ${publication.tvPolicies} t ON t.id=r.target_id JOIN tv_entries e ON e.id=t.entry_id
     JOIN ${history.wanted} re ON re.request_id=r.id JOIN tv_episodes ep ON ep.id=re.episode_id
     WHERE r.user_id=? AND r.withdrawn_at IS NULL AND NOT EXISTS (
-      SELECT 1 FROM tv_active_episodes a WHERE a.entry_id=e.id AND a.episode_id=ep.id)
+      SELECT 1 FROM ${publication.episodes} a WHERE a.entry_id=e.id AND a.episode_id=ep.id)
     UNION ALL
     SELECT DISTINCT 'movie',NULL,NULL,m.tmdb_id,json_extract(m.metadata_json,'$.title'),NULL,
       json_extract(m.metadata_json,'$.posterUrl'),json_extract(m.metadata_json,'$.releaseDate')
-    FROM ${history.movie} r JOIN movie_targets t ON t.id=r.target_id JOIN movies m ON m.id=t.movie_id
+    FROM ${history.movie} r JOIN ${publication.movies} t ON t.id=r.target_id JOIN movies m ON m.id=t.movie_id
     WHERE r.user_id=? AND r.withdrawn_at IS NULL AND t.active_version_id IS NULL
   ) SELECT * FROM upcoming WHERE date(date,'+0 days')=date AND date>date(?) AND date<=date(?,'+14 days')
     ORDER BY date,title,entryId,episodeId,tmdbId LIMIT ?`).all(input.userId, input.userId, now, now, limit);
