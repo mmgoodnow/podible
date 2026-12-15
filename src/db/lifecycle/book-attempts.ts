@@ -40,6 +40,16 @@ export function migrateBookAttempts(db: Database) {
 }
 
 type BookOffer = Omit<DB["releases"], "snatched_at" | "status" | "error" | "updated_at">;
+
+// Retry reopens the attempt, but the failed source must stay hidden until
+// its files have passed verification and publication commits.
+export function importReopened(db: Database, releaseId: number, jobId: number) {
+  if (!usesLifecycle(db)) return true; // Legacy jobs have only the execution fence.
+  return !!db.query(`SELECT 1 FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
+    WHERE j.id=? AND j.type='import' AND j.release_id=? AND a.id='book:' || j.release_id
+      AND a.status='open' AND a.phase='failed'`).get(jobId, releaseId);
+}
+
 const sql = dbSql.withTables<{ book_offers: Omit<BookOffer, "provider" | "provider_guid"> }>();
 
 class BookAttempts {

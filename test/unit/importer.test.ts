@@ -5,7 +5,10 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { runMigrations } from "../../src/db";
+import { openDatabase, runMigrations } from "../../src/db";
+import { processImportJob } from "../../src/worker/imports";
+import { processReconcileJob } from "../../src/worker/maintenance";
+import { defaultSettings } from "../../src/settings";
 import { importReleaseFromPath } from "../../src/library/importer";
 import { BooksRepo } from "../../src/repo";
 import { bookViewEntries } from "../../src/library/book-storage";
@@ -32,6 +35,73 @@ function setupRepo(): { db: Database; repo: BooksRepo } {
   runMigrations(db);
   return { db, repo: new BooksRepo(db) };
 }
+
+for (const shared of [true, false]) test(`import status and file ownership commit together and replay without source (shared=${shared})`, async () => {
+  const root = tempDir("podible-book-commit-");
+  const file = path.join(root, "library.sqlite");
+  const source = path.join(root, "fixture.pdf");
+  writeFileSync(source, "%PDF-1.4\nfixture");
+  const settings = defaultSettings({ libraryRoot: path.join(root, "library") });
+  const open = () => shared ? openDatabase(file) : new Database(file);
+  const context = (repo: BooksRepo) => ({ repo, getSettings: () => settings, onLog() {} });
+  const db = open();
+  if (!shared) runMigrations(db);
+  const repo = new BooksRepo(db);
+  const { id: bookId } = repo.catalog.createBook({ title: "Test", author: "Author" });
+  const release = repo.bookReleases.create({ bookId, provider: "fixture", title: "Test PDF",
+    mediaType: "ebook", infoHash: "a".repeat(40), url: "https://example.test", status: "downloaded" });
+  const job = repo.createJob({ type: "import", bookId, releaseId: release.id,
+    payload: { basePath: source, selectedPaths: [source] } });
+  const [table, column] = shared ? ["lifecycle_acquisitions", "phase"] : ["releases", "status"];
+  db.exec(`CREATE TEMP TRIGGER stop_import BEFORE UPDATE OF ${column} ON ${table}
+    WHEN NEW.${column}='imported' BEGIN SELECT RAISE(ABORT,'completion blocked'); END;`);
+  await expect(processImportJob(context(repo), job)).rejects.toThrow("completion blocked");
+  expect(repo.assets.listAssetsByBook(bookId)).toHaveLength(0);
+  expect(repo.assets.listManifestationsByBook(bookId)).toHaveLength(0);
+  expect(repo.bookReleases.get(release.id)?.status).toBe("downloaded");
+  expect(repo.listJobsByType("acquire")).toHaveLength(0);
+  if (shared) expect(db.query("SELECT * FROM lifecycle_publications").all()).toEqual([]);
+  db.exec("DROP TRIGGER stop_import");
+  const run = repo.getJobExecution(job.id)!.run_id;
+  const claim = repo.operations.claim("import", { id: run, concurrency: 1, leaseMs: 10000 })!;
+  repo.operations.advance(claim, () => ({ to: "retry", reason: "fixture", limit: 1, at: Date.now() }));
+  expect(repo.getJob(job.id)?.status).toBe("failed");
+  await processReconcileJob(context(repo), repo.createJob({ type: "reconcile" }));
+  expect(repo.listJobsByType("import").map(row => row.id)).toEqual([job.id]);
+  repo.bookReleases.setStatus(release.id, "failed", "previous failure");
+  await expect(processImportJob(context(repo), job)).rejects.toThrow("Book release changed");
+  expect(repo.assets.listAssetsByBook(bookId)).toHaveLength(0);
+  const retry = repo.retryJob(job.id);
+  expect(retry.payload_json).toBe(job.payload_json);
+  // Interrupt between the commit and the job acknowledgment.
+  await expect(processImportJob({ ...context(repo), execution: {
+    key: "interrupt", assertActive() {}, async sleep() {},
+    async run<T>(name: string, handler: () => T | Promise<T>) {
+      const value = await handler();
+      if (name === "import:deterministic:publish") throw new Error("lost acknowledgement");
+      return value;
+    },
+  } }, retry)).rejects.toThrow("lost acknowledgement");
+  expect(repo.bookReleases.get(release.id)?.status).toBe("imported");
+  const asset = repo.assets.findAssetByImportKey(`import:${job.id}`)!;
+  expect(repo.assets.editions(bookId).ebookAsset?.id).toBe(asset.id);
+  db.close();
+  await unlink(source);
+  using restarted = open();
+  const resumed = new BooksRepo(restarted);
+  await processImportJob(context(resumed), resumed.getJob(job.id)!);
+  const replay = importReleaseFromPath(resumed, release, null, settings.libraryRoot, { importKey: `import:${job.id}` });
+  restarted.run("UPDATE assets SET sequence_in_manifestation=2 WHERE id=?", [asset.id]);
+  await expect(replay).rejects.toThrow("Import changed during recovery");
+  await expect(importReleaseFromPath(resumed, release, null, settings.libraryRoot, {
+    importKey: `import:${job.id}`, sequenceInManifestation: 0,
+  })).rejects.toThrow("Import replay belongs");
+  restarted.run("UPDATE assets SET sequence_in_manifestation=0 WHERE id=?", [asset.id]);
+  expect(resumed.assets.listAssetsByBook(bookId).map(row => row.id)).toEqual([asset.id]);
+  expect(resumed.assets.editions(bookId).ebookAsset?.id).toBe(asset.id);
+  expect(resumed.listJobsByType("acquire")).toHaveLength(0);
+  expect(restarted.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
 
 async function createMinimalEpub(filePath: string, text: string): Promise<void> {
   const zip = new JSZip();

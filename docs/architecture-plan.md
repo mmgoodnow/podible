@@ -261,12 +261,24 @@ Movie, TV and generic item operations return typed evidence to this loop.
 Only a confirmed rejection with an unambiguous position in a stable attempt
 list can advance to another release. Dynamic discovery cannot run during
 reconciliation. Book child jobs still resume at separate phase entry points.
-In particular, [book import](../src/worker/imports.ts) has four paths that call
-[the same file publisher](../src/library/importer.ts) and then separately mark
-the release imported. The import key reconciles a retry, but the two writes
-are not atomic. Test interruption after the file claim and before completion,
-including recovery and a requested multi-part edition. The engine should own
-the handoff; format-specific file selection should not own retry or cancellation.
+All four [book import choices](../src/worker/imports.ts) and manual imports
+now [commit the file claim, release status and copy dispatch](../src/library/importer.ts)
+in the same transaction. Previously a blocked status write left a claimed
+file, marked the release failed and started a replacement search. The
+[interruption tests](../test/unit/importer.test.ts) block that write on both
+layouts, then lose the acknowledgment after a successful commit. Reopening
+without the original download verifies the saved files and finishes the
+view without repeating selection. Changed parts stop recovery. In a local
+filesystem check, a regular file blocking the author directory survived
+untouched; retry after clearing the conflict kept one publication and no
+replacement job. Filesystem changes are not part of the SQLite transaction.
+Maintenance fills only missing handoffs, never replacing a terminal import
+with a job that lost its file selections. Explicit retry keeps the failed
+source hidden until verification succeeds. A [manual import](../test/unit/rpc.test.ts)
+with a blocked library folder now reports the committed edition and queues
+folder repair instead of asking the operator to import again.
+The book adapter still decides when a selection is rejected and creates
+the retry job. Move that policy to the engine, not a fourth family handler.
 
 **Next merge gate:** make the real family routes use this same engine, not
 a fourth parallel workflow. Move real catalog and release rules behind the

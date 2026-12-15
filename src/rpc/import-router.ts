@@ -62,6 +62,7 @@ export const importRouter = defineRouter({
       release: releaseRowSchema,
       assetId: positiveIntSchema,
       linkedFiles: z.array(z.string()),
+      viewRepair: z.enum(["queued", "required"]).optional(),
     }),
     async handler(ctx, params) {
       const sourcePath = params.path.trim();
@@ -84,18 +85,32 @@ export const importRouter = defineRouter({
       });
 
       try {
+        let viewRepair: "queued" | "required" | undefined;
         const imported = await importReleaseFromPath(ctx.repo, release, sourcePath, ctx.repo.getSettings().libraryRoot, {
           selectedPaths: params.selectedPaths,
+          onViewFailure() {
+            try {
+              ctx.repo.createJob({ type: "reconcile", payload: { bookViewOnly: true },
+                idempotencyKey: `manual:${release.id}:repair-view` });
+              viewRepair = "queued";
+            } catch {
+              // The import is already durable. Asking for another would duplicate it.
+              viewRepair = "required";
+            }
+          },
         });
-        const finalRelease = ctx.repo.bookReleases.setStatus(release.id, "imported", null);
+        const finalRelease = ctx.repo.bookReleases.get(release.id);
+        if (finalRelease?.status !== "imported") throw new Error("Import was not committed");
         return {
           release: finalRelease,
           assetId: imported.assetId,
           linkedFiles: imported.linkedFiles,
+          viewRepair,
         };
       } catch (error) {
         const message = (error as Error).message || "Manual import failed";
-        ctx.repo.bookReleases.setStatus(release.id, "failed", message);
+        if (ctx.repo.bookReleases.get(release.id)?.status !== "imported")
+          ctx.repo.bookReleases.setStatus(release.id, "failed", message);
         throw new RpcError(-32000, "Manual import failed", { message, sourcePath, mediaType: params.mediaType });
       }
     },

@@ -231,7 +231,13 @@ function ManualImport({
       ),
   });
   const importFiles = useMutation(
-    trpc.import.manual.mutationOptions({ onSuccess: refresh }),
+    trpc.import.manual.mutationOptions({
+      onSuccess() {
+        inspect.reset();
+        setPaths([]);
+        refresh();
+      },
+    }),
   );
   const validInspection = inspect.data?.path === sourcePath.trim();
   return (
@@ -242,6 +248,7 @@ function ManualImport({
         className="admin-search-form"
         onSubmit={(e) => {
           e.preventDefault();
+          importFiles.reset();
           inspect.mutate(sourcePath.trim());
         }}
       >
@@ -317,8 +324,12 @@ function ManualImport({
       {importFiles.isError && <Failure error={importFiles.error} />}
       {importFiles.isSuccess && (
         <p role="status">
-          Imported {importFiles.data.linkedFiles.length} file(s). Your edition
-          is ready.
+          Imported {importFiles.data.linkedFiles.length} file(s).{" "}
+          {importFiles.data.viewRepair === "queued"
+            ? "Podible will retry updating the library folder. No need to import again."
+            : importFiles.data.viewRepair === "required"
+              ? "The library folder needs repair. No need to import again."
+              : "Your edition is ready."}
         </p>
       )}
     </details>

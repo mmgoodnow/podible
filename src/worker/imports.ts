@@ -1,13 +1,13 @@
 import { bookJobs } from "../media/formats";
 import { importVersion, type Evidence } from "@podible/engine/acquisition";
 import { selectManualImportPaths } from "../library/agents";
-import { importReleaseFromPath, inspectImportPath, type ImportInspectionFile } from "../library/importer";
+import { ImportSelectionError, importReleaseFromPath, inspectImportPath, type ImportInspectionFile } from "../library/importer";
 import { bookDownloadClient } from "../media/book-torrents";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { finalizeBookUpgrade, stageBookRepair } from "../library/quality-state";
 import { audioEditionPart, finalizeAudioEdition } from "../library/audio-editions";
 import type { JobRow, ReleaseRow } from "../app-types";
-import { durableStep, workerLog, type WorkerContext } from "./context";
+import { assertWorkerActive, durableStep, workerLog, type WorkerContext } from "./context";
 
 type ImportJobPayload = {
   basePath?: string | null;
@@ -52,6 +52,8 @@ async function inspectBookSource(ctx: WorkerContext, job: JobRow, payload: Impor
         payload.userReportedIssue || payload.repairReviewJobId !== undefined)
       throw new Error("Import does not belong to the requested audiobook edition");
   }
+  if (ctx.repo.assets.findAssetByImportKey(`import:${job.id}`))
+    return { release, payload, settings, basePath: null, importSource: null };
   const client = bookDownloadClient(ctx.repo, settings, ctx.bookTorrentClient);
   const importSource = await durableStep(ctx, "import:source", async () => {
     const managed = ctx.repo.bookTorrents.get(release.info_hash);
@@ -80,6 +82,49 @@ async function inspectBookSource(ctx: WorkerContext, job: JobRow, payload: Impor
 
 async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<typeof inspectBookSource>): Promise<"done"> {
   const { release, payload, settings, importSource, basePath } = inspection;
+  const identity = {
+    importKey: `import:${job.id}`, manifestationId: payload.manifestationId,
+    sequenceInManifestation: payload.sequenceInManifestation, assertActive: () => assertWorkerActive(ctx),
+    canResumeFailed: () => {
+      const current = ctx.repo.getJob(job.id);
+      return current?.type === bookJobs.import && current.release_id === release.id &&
+        (current.status === "queued" || current.status === "running") &&
+        ctx.repo.bookReleases.importReopened(release.id, job.id);
+    },
+  };
+  if (!importSource) {
+    await importReleaseFromPath(ctx.repo, release, null, settings.libraryRoot, identity);
+    return "done";
+  }
+
+  async function publish(step: string, selectedPaths: string[], note: string, repairId?: number) {
+    await durableStep(ctx, step, () =>
+      importReleaseFromPath(ctx.repo, release, basePath, settings.libraryRoot, {
+        ...identity, selectedPaths, importNote: note,
+        ...(repairId === undefined ? {} : { manifestationId: repairId, sequenceInManifestation: 0 }),
+      }));
+  }
+
+  async function replaceRejectedRelease(step: string, terminalError: string, repairReviewJobId?: number) {
+    await durableStep(ctx, step, () => ctx.repo.transaction(() => {
+      assertWorkerActive(ctx);
+      if (ctx.repo.assets.findAssetByImportKey(identity.importKey))
+        throw new Error("Import committed during review; retry to reconcile it");
+      ctx.repo.bookReleases.setStatus(release.id, "failed", terminalError);
+      ctx.repo.createJob({
+        type: bookJobs.acquire, bookId: release.book_id, idempotencyKey: `import:${job.id}:recover`,
+        payload: {
+          bookId: release.book_id, media: [release.media_type], priorFailure: true,
+          forceAgent: true, repairReviewJobId,
+          rejectedUrls: [release.url],
+          rejectedGuids: release.provider_guid ? [release.provider_guid] : [],
+          rejectedInfoHashes: release.info_hash ? [release.info_hash] : [],
+        },
+      });
+      ctx.repo.markJobCancelled(job.id, `${terminalError}; recoveryQueued=true`);
+    }));
+  }
+
   if (payload.userReportedIssue === true) {
     let agentDecisionReason = "not_attempted";
     let agentDecisionError: string | null = null;
@@ -109,13 +154,6 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
 
         if (decision.selectedPaths.length > 0) {
           const repaired = await durableStep(ctx, "import:review:manifestation", () => {
-            // A pre-staging publish checkpoint may already own this import identity.
-            const published = ctx.repo.assets.findAssetByImportKey(`import:${job.id}`);
-            if (published) {
-              if (published.book_id !== release.book_id || published.source_release_id !== release.id || !published.manifestation_id)
-                throw new Error("Repair publication belongs to another book or release");
-              return published.manifestation_id;
-            }
             const candidate = ctx.repo.assets.ensureManifestation(`book-repair:${job.id}`, {
               bookId: release.book_id, kind: release.media_type, preferredScore: -1,
               selectionNote: importNote("wrong_file_review", decision),
@@ -124,16 +162,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
               candidateId: candidate.id, parts: 1, reviewJobId: job.id });
             return candidate.id;
           });
-          await durableStep(ctx, "import:review:publish", () =>
-            importReleaseFromPath(ctx.repo, release, basePath, settings.libraryRoot, {
-              selectedPaths: decision.selectedPaths,
-              manifestationId: repaired,
-              sequenceInManifestation: 0,
-              importNote: importNote("wrong_file_review", decision),
-              importKey: `import:${job.id}`
-            })
-          );
-          ctx.repo.bookReleases.setStatus(release.id, "imported", null);
+          await publish("import:review:publish", decision.selectedPaths, importNote("wrong_file_review", decision), repaired);
           workerLog(
             ctx,
             `[import] job=${job.id} release=${release.id} wrong_file_agent_reimport=success selected=${decision.selectedPaths.length}`
@@ -142,7 +171,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
         }
       }
     } catch (agentImportError) {
-      if (isExecutionInterruption(agentImportError)) throw agentImportError;
+      if (!(agentImportError instanceof ImportSelectionError)) throw agentImportError;
       agentDecisionError = (agentImportError as Error).message || "agent import failed";
       agentDecisionReason = "agent_import_exception";
       workerLog(
@@ -152,27 +181,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
     }
 
     const terminalError = `Wrong-file review failed to produce alternate import. decision=${agentDecisionReason}; agentError=${agentDecisionError ?? "none"}`;
-    await durableStep(ctx, "import:review:recover", () =>
-      ctx.repo.transaction(() => {
-        ctx.repo.bookReleases.setStatus(release.id, "failed", terminalError);
-        ctx.repo.createJob({
-          type: bookJobs.acquire,
-          bookId: release.book_id,
-          idempotencyKey: `import:${job.id}:recover`,
-          payload: {
-            bookId: release.book_id,
-            media: [release.media_type],
-            priorFailure: true,
-            repairReviewJobId: job.id,
-            forceAgent: true,
-            rejectedUrls: [release.url],
-            rejectedGuids: release.provider_guid ? [release.provider_guid] : [],
-            rejectedInfoHashes: release.info_hash ? [release.info_hash] : []
-          }
-        });
-        ctx.repo.markJobCancelled(job.id, `${terminalError}; recoveryQueued=true`);
-      })
-    );
+    await replaceRejectedRelease("import:review:recover", terminalError, job.id);
     workerLog(
       ctx,
       `[import] job=${job.id} release=${release.id} wrong_file_agent_reimport=none queued_acquire_forced_agent=1`
@@ -192,20 +201,14 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
         book: book ? { id: book.id, title: book.title, author: book.author } : null };
       const decision = await durableStep(ctx, "import:agent-first:select", () => selectManualImportPaths(settings, input, {
         modelProvider: ctx.modelProvider, freshImportDecisions: requireReviewedSelection && !ctx.modelProvider ? fetch : undefined,
+      }).catch(error => {
+        if (requireReviewedSelection || isExecutionInterruption(error)) throw error;
+        throw new ImportSelectionError((error as Error).message, { cause: error });
       }));
       if (decision.selectedPaths.length > 0) {
         if (requireReviewedSelection && decision.selectedPaths.some(file => !ownedPaths.has(file)))
           throw new Error("Book import review selected a file outside the owned torrent");
-        await durableStep(ctx, "import:agent-first:publish", () =>
-          importReleaseFromPath(ctx.repo, release, basePath, settings.libraryRoot, {
-            selectedPaths: decision.selectedPaths,
-            manifestationId: payload.manifestationId ?? null,
-            sequenceInManifestation: payload.sequenceInManifestation ?? null,
-            importNote: importNote("agent_first", decision),
-            importKey: `import:${job.id}`
-          })
-        );
-        ctx.repo.bookReleases.setStatus(release.id, "imported", null);
+        await publish("import:agent-first:publish", decision.selectedPaths, importNote("agent_first", decision));
         workerLog(
           ctx,
           `[import] job=${job.id} release=${release.id} agent_first=success mode=${decision.mode} selected=${decision.selectedPaths.length}`
@@ -218,7 +221,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
       );
       if (requireReviewedSelection) throw new Error("Book import review did not confirm a safe file; deterministic publish was not attempted");
     } catch (error) {
-      if (isExecutionInterruption(error) || requireReviewedSelection) throw error;
+      if (requireReviewedSelection || !(error instanceof ImportSelectionError)) throw error;
       const agentFirstError = (error as Error).message || "agent-first import failed";
       workerLog(
         ctx,
@@ -228,20 +231,10 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
   }
 
   try {
-    await durableStep(ctx, "import:deterministic:publish", () =>
-      importReleaseFromPath(ctx.repo, release, basePath, settings.libraryRoot, {
-        selectedPaths: importSource.selectedPaths,
-        manifestationId: payload.manifestationId ?? null,
-        sequenceInManifestation: payload.sequenceInManifestation ?? null,
-        importNote: importNote("deterministic", { selectedPaths: importSource.selectedPaths }),
-        importKey: `import:${job.id}`
-      })
-    );
-    ctx.repo.bookReleases.setStatus(release.id, "imported", null);
+    await publish("import:deterministic:publish", importSource.selectedPaths, importNote("deterministic", importSource));
     return "done";
   } catch (firstError) {
-    if (isExecutionInterruption(firstError)) throw firstError;
-    if (payload.audioEditionRequestId !== undefined) throw firstError;
+    if (!(firstError instanceof ImportSelectionError) || payload.audioEditionRequestId !== undefined) throw firstError;
     const deterministicMessage = (firstError as Error).message || "deterministic import failed";
     workerLog(
       ctx,
@@ -270,16 +263,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
       agentDecisionError = decision.error;
 
       if (decision.selectedPaths.length > 0) {
-        await durableStep(ctx, "import:recovery:publish", () =>
-          importReleaseFromPath(ctx.repo, release, basePath, settings.libraryRoot, {
-            selectedPaths: decision.selectedPaths,
-            manifestationId: payload.manifestationId ?? null,
-            sequenceInManifestation: payload.sequenceInManifestation ?? null,
-            importNote: importNote("agent_recovery", decision),
-            importKey: `import:${job.id}`
-          })
-        );
-        ctx.repo.bookReleases.setStatus(release.id, "imported", null);
+        await publish("import:recovery:publish", decision.selectedPaths, importNote("agent_recovery", decision));
         workerLog(
           ctx,
           `[import] job=${job.id} release=${release.id} agent_recovery=success selected=${decision.selectedPaths.length}`
@@ -287,34 +271,14 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
         return "done";
       }
     } catch (agentImportError) {
-      if (isExecutionInterruption(agentImportError)) throw agentImportError;
+      if (!(agentImportError instanceof ImportSelectionError)) throw agentImportError;
       agentDecisionError = (agentImportError as Error).message || "agent import failed";
       agentDecisionReason = "agent_import_exception";
       workerLog(ctx, `[import] job=${job.id} release=${release.id} agent_error=${JSON.stringify(agentDecisionError)}`);
     }
 
     const terminalError = `Import failed after deterministic+agent attempts. deterministic=${deterministicMessage}; decision=${agentDecisionReason}; agentError=${agentDecisionError ?? "none"}`;
-    await durableStep(ctx, "import:recovery:reacquire", () =>
-      ctx.repo.transaction(() => {
-        ctx.repo.bookReleases.setStatus(release.id, "failed", terminalError);
-        ctx.repo.createJob({
-          type: bookJobs.acquire,
-          bookId: release.book_id,
-          idempotencyKey: `import:${job.id}:recover`,
-          payload: {
-            bookId: release.book_id,
-            media: [release.media_type],
-            priorFailure: true,
-            forceAgent: true,
-            repairReviewJobId: payload.repairReviewJobId,
-            rejectedUrls: [release.url],
-            rejectedGuids: release.provider_guid ? [release.provider_guid] : [],
-            rejectedInfoHashes: release.info_hash ? [release.info_hash] : []
-          }
-        });
-        ctx.repo.markJobCancelled(job.id, `${terminalError}; recoveryQueued=true`);
-      })
-    );
+    await replaceRejectedRelease("import:recovery:reacquire", terminalError, payload.repairReviewJobId);
     workerLog(ctx, `[import] job=${job.id} release=${release.id} agent_recovery=none queued_acquire_forced_agent=1`);
     return "done";
   }
@@ -330,6 +294,7 @@ export async function processImportJob(ctx: WorkerContext, job: JobRow): Promise
   if (!release) {
     throw new Error(`Release ${job.release_id} not found`);
   }
+  if (job.book_id !== release.book_id) throw new Error("Import job does not own this book");
   const outcome = await importVersion({
     items: [{ media: release.media_type, id: release.book_id }],
     assertActive: ctx.assertOperationActive ?? (() => ctx.execution?.assertActive()),

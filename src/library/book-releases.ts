@@ -4,7 +4,7 @@ import type { Selectable } from "kysely";
 import { z } from "zod";
 import type { MediaType, ReleaseRow, ReleaseStatus } from "../app-types";
 import { nowIso } from "../db";
-import { writeBookRelease } from "../db/lifecycle/book-attempts";
+import { importReopened, writeBookRelease } from "../db/lifecycle/book-attempts";
 import type { DB } from "../db/schema";
 import { dbSql, typedAll, typedGet } from "../db/typed";
 
@@ -70,6 +70,10 @@ export class BookReleases {
     return row && release(row);
   }
 
+  importReopened(releaseId: number, jobId: number) {
+    return importReopened(this.db, id(releaseId), id(jobId));
+  }
+
   private requireRelease(releaseId: number) {
     const row = this.get(releaseId);
     if (!row) throw new Error("Unknown book release");
@@ -103,8 +107,12 @@ export class BookReleases {
   }
 
   private missingImports() {
+    // Only repair a missing handoff. Even a terminal job owns its edition,
+    // part and file selections; an explicit retry must resume that same job.
     return dbSql.selectFrom("releases as r").leftJoin("assets as a", "a.source_release_id", "r.id")
-      .where("r.status", "=", "downloaded").where("a.id", "is", null);
+      .leftJoin("jobs as j", join => join.onRef("j.release_id", "=", "r.id").on("j.type", "=", "import"))
+      .where("r.status", "=", "downloaded").where("r.provider", "!=", "manual")
+      .where("a.id", "is", null).where("j.id", "is", null);
   }
 
   downloadedWithoutAssets() {
@@ -112,10 +120,6 @@ export class BookReleases {
   }
 
   importCandidate(releaseId: number) {
-    const current = typedGet(this.db, this.missingImports().select("r.book_id").where("r.id", "=", id(releaseId)));
-    if (!current) return null;
-    const jobs = typedAll(this.db, dbSql.selectFrom("jobs").select("id")
-      .where("release_id", "=", releaseId).where("type", "=", "import"));
-    return { bookId: current.book_id, jobIds: jobs.map(job => job.id) };
+    return typedGet(this.db, this.missingImports().select("r.book_id as bookId").where("r.id", "=", id(releaseId)));
   }
 }

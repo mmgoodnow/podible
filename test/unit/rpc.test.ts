@@ -1810,6 +1810,34 @@ describe("json-rpc handler", () => {
     }
   });
 
+  test("import.manual queues folder repair without rejecting a committed import", async () => {
+    using db = new Database(":memory:");
+    runMigrations(db);
+    const repo = new BooksRepo(db);
+    const root = await mkdtemp(path.join(os.tmpdir(), "books-manual-repair-"));
+    try {
+      const libraryRoot = path.join(root, "library");
+      await mkdir(libraryRoot);
+      await writeFile(path.join(libraryRoot, "Author"), "do not replace");
+      const source = path.join(root, "fixture.pdf");
+      await writeFile(source, "%PDF-1.4\nfixture");
+      repo.updateSettings(defaultSettings({ libraryRoot, auth: { mode: "plex" } }));
+      const book = repo.catalog.createBook({ title: "Fixture", author: "Author" });
+      const result = await callRpc(repo, {
+        jsonrpc: "2.0", id: 1, method: "import.manual",
+        params: { bookId: book.id, mediaType: "ebook", path: source },
+      });
+      expect(result.result.release.status).toBe("imported");
+      expect(result.result.viewRepair).toBe("queued");
+      expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(1);
+      expect(repo.listJobsByType("import")).toHaveLength(0);
+      expect(repo.listJobsByType("reconcile").map(row => JSON.parse(row.payload_json!)))
+        .toEqual([{ bookViewOnly: true }]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("import.manual creates a release and imports local file", async () => {
     const db = new Database(":memory:");
     runMigrations(db);

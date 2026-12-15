@@ -18,8 +18,6 @@ export async function processReconcileJob(ctx: WorkerContext, job: JobRow): Prom
       assertWorkerActive(ctx);
       const current = ctx.repo.bookReleases.importCandidate(release.id);
       if (!current) return;
-      const statuses = ctx.repo.getJobStatuses(current.jobIds);
-      if ([...statuses.values()].some(status => status === "queued" || status === "running")) return;
       ctx.repo.createJob({
         type: "import",
         releaseId: release.id,
