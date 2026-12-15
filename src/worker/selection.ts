@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { rankedWindow, type CandidateHistory } from "@podible/engine/choices";
+import { recoveryReservation } from "@podible/engine/parts";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 
@@ -8,6 +9,22 @@ export function fingerprint(plan: unknown) {
 }
 
 export const rankingId = z.string().regex(/^[0-9a-f]{64}$/);
+const owner = z.enum(["parent","child","stop"]);
+const recoveryPrefix = "recover:choices:";
+export const recoveryKey = (id:string) => recoveryPrefix + rankingId.parse(id);
+export const recoveryRanking = (key:string|null) => key?.startsWith(recoveryPrefix)
+  ? rankingId.parse(key.slice(recoveryPrefix.length)) : undefined;
+
+// All children of this ranking position carry the same digest. A job
+// created before explicit reservations also counts as an existing handoff.
+export function choiceRecovery(repo:BooksRepo, id:string) {
+  const key = recoveryKey(id);
+  return recoveryReservation(() => {
+    const saved = repo.getJsonState(key);
+    if (saved !== null) return owner.parse(saved);
+    return repo.hasJobKey(key) ? "child" : undefined;
+  }, value => repo.reserveRecovery(key,value));
+}
 type PrivateState = Pick<BooksRepo,"getJsonState" | "setJsonState">;
 
 // Worker evidence can contain private download URLs. Reference immutable

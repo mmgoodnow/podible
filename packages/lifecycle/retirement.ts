@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { journalDigest, RegistrationJournal, type RegistrationRef } from "./registration";
 import { fileManifest } from "./versions";
-import { consumerManifest } from "./inventory";
+import { consumerManifest, sourcePairs, versionContributions } from "./inventory";
 import { incompleteClaims, reservationManifest } from "./attempts";
 
 type Registration = { id: string; clientId: string; nativeId: string };
@@ -163,14 +163,27 @@ const eligible = `
     WHERE i.work_id=?1 AND (?2 IS NULL OR t.id=?2) AND t.client_id<>'' AND t.native_id<>''
       AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds h
         WHERE h.client_id IS NULL OR h.native_id IS NULL OR (h.client_id=t.client_id AND h.native_id=t.native_id))
-  ), ${consumers}, blocked AS (
+  ), ${consumers}, contributions AS (
+    SELECT v.id,p.* FROM versions v JOIN (${versionContributions}) p ON p.versionId=v.version_id
+  ), grouped AS (
+    SELECT DISTINCT versionId FROM contributions WHERE isPart
+  ), blocked AS (
     SELECT id FROM incomplete
+    UNION ALL
+    SELECT id FROM contributions p JOIN grouped USING(versionId)
+      WHERE valid IS NOT 1 OR NOT EXISTS (SELECT 1 FROM (${sourcePairs})
+        WHERE acquisition_id=p.parent AND transfer_id=p.transferId AND release_id=p.key)
     UNION ALL
     SELECT b.id FROM bindings b LEFT JOIN lifecycle_acquisitions a ON a.id=b.acquisition_id
     LEFT JOIN lifecycle_acquisition_items i ON i.acquisition_id=b.acquisition_id
     WHERE a.status IS NOT 'finished' OR i.item_id IS NULL OR NOT (
       EXISTS (SELECT 1 FROM lifecycle_version_transfers o JOIN lifecycle_file_sources s USING(version_id,acquisition_id)
         WHERE o.transfer_id=b.transfer_id AND o.acquisition_id=b.acquisition_id AND s.item_id=i.item_id)
+      -- The parent reserves the union of the parts. Its transfer must
+      -- actually contribute to the same version as the reserved item.
+      OR EXISTS (SELECT 1 FROM contributions p JOIN grouped USING(versionId)
+        JOIN contributions sibling USING(id,versionId)
+        WHERE p.id=b.id AND p.parent=b.acquisition_id AND p.transferId=b.transfer_id AND sibling.itemId=i.item_id)
       OR EXISTS (SELECT 1 FROM lifecycle_seed_files s JOIN lifecycle_version_files f USING(file_id)
         WHERE s.transfer_id=b.transfer_id AND s.acquisition_id=b.acquisition_id AND f.item_id=i.item_id)
     )

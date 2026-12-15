@@ -4,7 +4,7 @@ import { searchWindow, type CandidateHistory, type Discovery } from "./choices";
 // These are in-memory transitions, not new journal entries. An exception (including
 // a suspended workflow) must escape, never become a reason to try another release.
 export const rejectionReasons = ["blocked","oversize","capacity","coverage","unsupported",
-  "reuse","stalled","invalid-files","wrong-file","not-improved"] as const;
+  "reuse","stalled","missing-transfer","invalid-files","wrong-file","not-improved"] as const;
 export type RejectionReason = typeof rejectionReasons[number];
 
 export class RejectedRelease {

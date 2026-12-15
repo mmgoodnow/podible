@@ -17,10 +17,13 @@ const publication = z.union([
 // Keep one seal for the full staged version, including members temporarily
 // withdrawn. A change in demand can shrink the projection, not rewrite files.
 export function publicationSnapshot(jobs:BooksRepo["itemJobs"], acquisition:string, version:string, items:readonly string[]) {
-  const source = jobs.versionSource(version,acquisition);
+  const sources = jobs.store.versionSources(version,acquisition);
+  const source = sources[0]!.source;
   const coverage = jobs.versionFiles(version,items);
   if (coverage.some(row => !row.files.length)) throw new Error("Incomplete staged publication");
-  return { source, coverage, seal:fingerprint([version,source,coverage]) };
+  // Preserve v3 receipts issued before multipart staging.
+  const seal = fingerprint([version,sources.length === 1 ? source : sources,coverage]);
+  return { source, sources, coverage, seal };
 }
 
 // The staged version is the durable intent. Only the publisher can say
@@ -38,6 +41,9 @@ export async function reconcilePublication(repo: BooksRepo, command: ItemCommand
   const compared = receipt.baseline ?? incumbents(scope);
   const wanted = new Set(scope.items.filter(item => item.wanted).map(item => item.id));
   let projection: ReturnType<typeof publicationSnapshot>;
+  const eligible = () => {
+    for (const {source} of projection.sources) repo.releaseHealth.assertEligible(source.key,source.infoHash);
+  };
   const done = {to:"done"} as const;
   return prepareActivation({
     batch:{ scope:[...wanted] },
@@ -51,13 +57,13 @@ export async function reconcilePublication(repo: BooksRepo, command: ItemCommand
     },
     bindings() {
       const staged = publicationSnapshot(jobs,command.id,versionId,items);
-      if (receipt.v === 3 && staged.seal !== receipt.seal)
+      if (receipt.v === 3 ? staged.seal !== receipt.seal : staged.sources.length !== 1)
         throw new Error("Publication changed since staging");
       const coverage = staged.coverage.filter(row => wanted.has(row.itemId));
       projection ??= {...staged,coverage};
       return coverage.map(row => ({itemId:row.itemId,identity:staged.seal}));
     },
-    eligible:() => repo.releaseHealth.assertEligible(projection.source.key,projection.source.infoHash),
+    eligible,
     publisher:{
       submit:ids => services.publish(versionId,projection.coverage.filter(row => ids.includes(row.itemId))),
       receipts:{
@@ -71,6 +77,8 @@ export async function reconcilePublication(repo: BooksRepo, command: ItemCommand
       },
     },
     async verify() {
+      // On resume the publisher may already have every binding, skipping submit.
+      eligible();
       const check = wait.begin("publication:" + versionId, receipt);
       const proof = await services.verify(versionId,projection.coverage);
       if (proof === "pending") return check.pending("Publication not verified");

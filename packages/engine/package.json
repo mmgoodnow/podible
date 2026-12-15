@@ -10,6 +10,7 @@
     "./retention": "./retention.ts",
     "./acquisition": "./acquisition.ts",
     "./choices": "./choices.ts",
+    "./parts": "./parts.ts",
     "./activation": "./activation.ts"
   }
 }

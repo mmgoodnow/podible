@@ -1,6 +1,52 @@
 import { expect, test } from "bun:test";
 import { acceptCandidate, admitItem, candidateRejection, fileClaims, resolveReleaseIndexes } from "@podible/engine/rules";
 import { bookDemand } from "../../src/worker/book-demand";
+import { rankedGroups } from "@podible/engine/choices";
+import { observeParts, recoveryReservation, submitParts, type RecoveryOwner } from "@podible/engine/parts";
+
+test("a group spends one position and a duplicate cannot shrink it into a partial choice", () => {
+  const choices = [["a","b"],["b","c"],["d"],["e"]];
+  const identities = (group:string[]) => group.map(key => ({key,transfer:key.toLowerCase()}));
+  expect(rankedGroups(choices,identities,1)).toEqual([["a","b"],["d"]]);
+  expect(() => rankedGroups([["a","A"]],identities)).toThrow("ambiguous");
+  expect(() => rankedGroups([[]],identities)).toThrow("Empty");
+});
+
+test("an interrupted choice must settle the pinned part before submitting more", async () => {
+  const submitted: string[] = [];
+  const group = {
+    parts:["finished","uncertain","later"],start:1,
+    submit:async (part:string) => { submitted.push(part); return "rejected"; },
+    rejected:(result:string) => result === "rejected",
+  };
+  await expect(submitParts(group)).resolves.toEqual(["rejected"]);
+  await expect(submitParts({...group,start:3})).rejects.toThrow("Invalid registration position");
+  expect(submitted).toEqual(["uncertain"]);
+});
+
+test("a changed subscription uses the entire second snapshot, never just its completed part", async () => {
+  const subscribed: number[] = [];
+  const group = {
+    parts:[0,1],subscribed:0,
+    snapshot:async (index:number) => {
+      subscribed.push(index);
+      return [{complete:index===0},{complete:index===1}];
+    },
+    validate() {},
+  };
+  await expect(observeParts(group)).resolves.toBe("waiting");
+  expect(subscribed).toEqual([0,1]);
+  await expect(observeParts({...group,snapshot:async () => [null]})).rejects.toThrow("Incomplete registration snapshot");
+});
+
+test("neither a sibling nor a restarted parent can override a fixed choice", () => {
+  let state: RecoveryOwner | undefined;
+  const open = () => recoveryReservation(() => state, owner => { state = owner; });
+  expect(open().claim("child","stop")).toBe("stop");
+  expect(open().claim("child","next")).toBe("stop");
+  expect(open().claim("parent","next")).toBe("stop");
+  expect(state).toBe("stop");
+});
 
 test("compare the former feed admission rules across presence, demand and manual choice", () => {
   const bits = [false, true];

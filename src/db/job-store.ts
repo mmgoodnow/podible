@@ -335,6 +335,14 @@ export class JobStore {
   hasJobKey(key:string) {
     return Boolean(this.db.query("SELECT 1 FROM jobs WHERE dedupe_key=?").get(key));
   }
+  reserveRecovery(key:string, owner:"parent"|"child"|"stop") {
+    if (!this.db.inTransaction) throw new Error("Recovery requires a decision transaction");
+    this.beforeWrite();
+    // Insert only: corrupt or unrecognized evidence must never be overwritten.
+    typedRun(this.db,dbSql.insertInto("app_state").values({
+      key,value_json:JSON.stringify(owner),updated_at:nowIso(),
+    }));
+  }
   listRecentJobs(limit = 25): JobRow[] {
     return this.jobRows("ORDER BY j.id DESC LIMIT ?", [Math.max(1, Math.trunc(limit))]);
   }

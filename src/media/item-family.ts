@@ -12,6 +12,11 @@ const transfer = z.strictObject({ id: key, clientId: key, nativeId: key });
 export const selection = z.strictObject({
   release: z.strictObject({ id: key, provider: key, externalId: key }), transfer,
 });
+export const releaseChoice = selection.extend({additional:selection.array().min(1).optional()});
+export type ReleaseChoice = z.infer<typeof releaseChoice>;
+export function choiceParts({release,transfer,additional}: ReleaseChoice): Selection[] {
+  return [{release,transfer}, ...additional ?? []];
+}
 export const itemCommand = z.strictObject({
   v: z.literal(1), workId: key, id: z.string().uuid(), action: z.enum(["initial","upgrade","reuse","retire"]),
 });
@@ -31,8 +36,8 @@ export type ItemScope = {
 export type ItemFamily = {
   family: string;
   resolve(catalogId: string): Promise<Work>;
-  rank(scope: ItemScope, offers: readonly Selection[]): readonly Selection[];
-  assess(item: ItemScope["items"][number], choice: Selection, evidence:
+  rank(scope: ItemScope, offers: readonly Selection[]): readonly (Selection | readonly Selection[])[];
+  assess(item: ItemScope["items"][number], choice: ReleaseChoice, evidence:
     { phase: "release" } | { phase: "imported"; files: readonly FileRecord[] }): CandidateEvidence;
   coverage(scope: ItemScope, files: readonly FileRecord[]): readonly { itemId: string; fileIds: readonly string[] }[];
 };
@@ -60,6 +65,9 @@ export type ItemServices = {
   discover(scope: ItemScope): Promise<Selection[]>;
   // Null means definitely absent. Throw if the client cannot confirm.
   observe(transfer: Transfer): Promise<Registration | null>;
+  // One consistent client snapshot, in the requested order. Never combine
+  // independent reads as proof of a complete group. Throw if unsupported.
+  observeGroup(transfers: readonly Transfer[]): Promise<readonly (Registration | null)[]>;
   register(selection: Selection, intent: { key: string; mode: "download" } |
     { key: string; mode: "seed-only"; files: readonly FileRecord[] }): Promise<void>;
   // Idempotent per (version, item): a crash can hide both the acknowledgement

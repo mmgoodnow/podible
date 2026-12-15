@@ -145,14 +145,14 @@ export class ItemJobs {
       throw new Error("Mismatched selection checkpoint");
   }
 
-  versionSource(version: string, acquisition: string) {
-    const rows = this.db.query<{ key:string; infoHash:string; transferId:string; clientId:string },[string,string]>(`
-      SELECT r.release_id AS key,t.native_id AS infoHash,t.id AS transferId,t.client_id AS clientId FROM lifecycle_version_releases r
-      JOIN lifecycle_version_transfers o USING(version_id,acquisition_id)
-      JOIN lifecycle_transfers t ON t.id=o.transfer_id
-      WHERE r.version_id=? AND r.acquisition_id=?`).all(version,acquisition);
-    if (rows.length !== 1) throw new Error("Missing or ambiguous staged source");
-    return rows[0]!;
+  assertPartPrefix(id: string, parts: readonly Selection[], through: number) {
+    if (!Number.isSafeInteger(through) || through < 0 || through >= parts.length)
+      throw new Error("Mismatched selection checkpoint");
+    for (let index = 0; index <= through; index++) this.assertSelection(id,parts[index]!);
+    const later = parts.slice(through + 1).map(part => part.transfer.id);
+    if (later.length && this.db.query(`SELECT 1 FROM lifecycle_acquisition_transfers
+      WHERE acquisition_id=? AND transfer_id IN (SELECT value FROM json_each(?)) LIMIT 1`).get(id,JSON.stringify(later)))
+      throw new Error("Mismatched selection checkpoint");
   }
 
   scope({ id, workId, action }: ItemCommand, phase: "acquire" | "reconcile" | "settle-add" = "acquire"): ItemScope {

@@ -2,16 +2,15 @@ import { bookFormats } from "../media/formats";
 import { createHash } from "node:crypto";
 import { acquire, RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import type { BookProgress } from "./book-operation";
-import { fingerprint, selectionCheckpoint } from "./selection";
+import { choiceRecovery, fingerprint, selectionCheckpoint } from "./selection";
 import { rankingDigest, readBookChoices, saveBookRanking } from "./book-selection";
 import { rankedChoices, reviewSequence } from "@podible/engine/choices";
 import { bookRegistration, reconcileBookRegistration } from "./book-registration";
-import { recoveryKey } from "./book-recovery";
 import { bookDemand, requestedForJob } from "./book-demand";
 import { acceptCandidate } from "@podible/engine/rules";
 import { rejectedBookOffer, selectSearchCandidates } from "../library/agents";
 import { retainedRegistration } from "../library/book-releases";
-import { runSnatchGroup } from "../library/service";
+import { rejectedSnatch, runSnatchGroup } from "../library/service";
 import { currentBookQualityBaseline, bookAutomaticUpgradeAllowed, validateBookRepair } from "../library/quality-state";
 import { assessBookUpgrade } from "../library/quality-agent";
 import { assessBookQuality, type BookQualityAssessment } from "../library/quality";
@@ -144,15 +143,23 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
         job.id, ctx.repo.jobExecutionGeneration(job.id), book.id, media, audioEdition, payload.repairReviewJobId,
         baseline?.fingerprint, settings.agents.editionPreference,
       ]);
-      // A part can fail before its siblings are queued. Its recovery job now
-      // owns advancement; settle pending adds but never advance here as well.
+      // A child may have failed while the parent was awaiting an add reply.
+      // Even a fixed choice that cannot queue a replacement closes the group.
       const delegated = () => {
         const current = progress?.read(media);
         const id = current && current !== "queued" && current.approved?.remainingChoices;
-        return !!id && ctx.repo.hasJobKey(recoveryKey(id));
+        return !!id && choiceRecovery(ctx.repo,id).delegated;
       };
+      // A child can reject its files while demand is absent. Settle any later
+      // add as observation only; renewed demand must advance the whole choice.
+      const failedPart = saved?.approved?.submitted?.some(({releaseId, cache}) => {
+        const part = ctx.repo.bookReleases.get(releaseId);
+        if (!part || part.book_id !== book.id || part.media_type !== media || part.info_hash !== cache.infoHash)
+          throw new Error("Submitted book part changed ownership");
+        return part.status === "failed" && !retainedRegistration(part);
+      });
       // An automatic retry can replace a user's choice even before the first import.
-      const replacement = !repair && !audioEdition && !!(baseline || payload.priorFailure || payload.remainingChoices);
+      const replacement = !repair && !audioEdition && !!(baseline || payload.priorFailure || payload.remainingChoices || failedPart);
       const allowed = () => {
         if (delegated() || !wanted(media) || !feedEligible) return false;
         if (!replacement || bookAutomaticUpgradeAllowed(ctx.repo, book.id, media)) return true;
@@ -160,7 +167,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
         return false;
       };
       const reconcile = () => progress && reconcileBookRegistration(ctx, progress, book.id, media,
-        registration.baseline, allowed, repair ? "recovery" : baseline ? "upgrade" : "initial");
+        registration.baseline, () => allowed() && !failedPart, repair ? "recovery" : baseline ? "upgrade" : "initial");
       const stopped = await reconcile();
       if (delegated()) {
         progress?.save(media,"queued");
@@ -407,7 +414,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
                 `[acquire] job=${job.id} book=${book.id} media=${media} selection=${selectionIndex} part=${partIndex} manifestation=${group.manifestationId ?? "auto"} snatch_release=${snatch.release.id} download_job=${snatch.jobId} idempotent=${snatch.idempotent}`
               );
             }
-            const failed = group.results.find(part => part.jobId === null && part.release.status === "failed");
+            const failed = group.results.find(rejectedSnatch);
             if (failed) {
               const {key,hash} = editionIdentity(parts);
               return new RejectedRelease("blocked",key,hash ?? (parts.length === 1 ? failed.release.info_hash : undefined));
@@ -424,8 +431,18 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
               attempt: (position: number) => position - first,
             },
             recovery: {
-              transaction: decide => ctx.repo.transaction(decide),
-              substitution, record:(r,action) => rejected.record(r,action),
+              transaction: decide => ctx.repo.transaction(() => delegated() ? "done" : decide()),
+              substitution,
+              record(r,action) {
+                const current = progress?.read(media);
+                const approval = current && current !== "queued" ? current.approved : undefined;
+                if (current && current !== "queued" && approval?.remainingChoices && approval.submitted?.length) {
+                  const parts = current.decision.selections[approval.position]!.parts;
+                  if (parts.length > 1 && editionIdentity(parts).key === r.key)
+                    action = choiceRecovery(ctx.repo,approval.remainingChoices).claim("parent",action);
+                }
+                rejected.record(r,action);
+              },
             },
             select: selectGroup, enqueueDownloads, exhausted: async () => { exhausted = true; return "done" as const; },
           });

@@ -6,8 +6,8 @@ import { IndexerSearchError } from "../media/indexer-errors";
 import { bookQualityAssessmentSchema } from "../library/quality";
 import { registrationCacheRef } from "../db/registration-cache";
 import { processAcquireJob } from "./acquire";
-import { restoreBookRanking, reviewedBooks, saveBookRanking } from "./book-selection";
-import { rankingId } from "./selection";
+import { readBookChoices, restoreBookRanking, reviewedBooks, saveBookRanking } from "./book-selection";
+import { rankingId, recoveryRanking } from "./selection";
 import { requestedForJob } from "./book-demand";
 import { registrationOnly, retainedRegistration } from "../library/book-releases";
 import type { AcquisitionAdapter } from "./acquisition-operation";
@@ -58,6 +58,25 @@ export const bookAcquisition: AcquisitionAdapter = {
     if (state.book !== job.book_id || state.book !== JSON.parse(job.payload_json!).bookId)
       throw new Error("Book request changed");
     repo.assertBookReservation(job);
+    // A child can win recovery while a sibling's add is still in flight.
+    // Only the original operation can settle it under the registration lock.
+    const recovery = claim.state_json === null && recoveryRanking(repo.jobDedupeKey(job.id));
+    if (recovery) {
+      const {sourceJob} = readBookChoices(repo,recovery);
+      const link = repo.getJobExecution(sourceJob);
+      const parent = link && repo.operations.get(link.run_id);
+      if (!parent || parent.kind !== claim.kind || parent.id === claim.id)
+        throw new Error("Missing registration owner");
+      if (parent.state_json) {
+        const prior = selection.parse(JSON.parse(parent.state_json));
+        if (prior.book !== state.book) throw new Error("Registration owner changed");
+        if ([prior.audio,prior.ebook].some(plan => plan && plan !== "queued" &&
+            plan.adding && plan.approved?.remainingChoices === recovery)) {
+          if (parent.status === "failed") throw new Error("Unresolved registration requires retry");
+          return {to:"waiting",stage:claim.stage,deadline:Date.now()+5000};
+        }
+      }
+    }
     delete state.waiting;
     const waits = new Map<MediaType, number>();
     let skipped: MediaType[] = [], cancelled = false;

@@ -25,7 +25,7 @@ No score substitutes for authorization or a successful restore.
 | Acceptance area | Weight | Estimate | What still needs to be true |
 |---|---:|---:|---|
 | One model | 20% | 75% | Fresh and converted databases have none of the 24 old relations. After a separately approved conversion, remove old writers, readers and layout switches from the application. |
-| One engine | 30% | 65% | Interrupted transfers, batch completion and publication waits are shared. Unify multipart handoffs, recovery, withdrawal and retirement. Keep only format and service rules in the families. |
+| One engine | 30% | 65% | Interrupted transfers, ordered group submission and publication waits are shared. Unify recovery after publication failures, withdrawal and retirement. Keep only format and service rules in the families. |
 | Ownership and safety | 15% | 80% | Require the same explicit file origins and holds everywhere, including repairs and reuse. An operation receipt must not substitute for ownership. |
 | Durable operations | 10% | 90% | Leases, waits, stalls and restart are shared. Prove the remaining publisher and cleanup effects end to end under interruption. |
 | Fourth family | 15% | 70% | The album uses the real RPC, dispatcher and verification gate. Eliminate the separate recovery and retirement paths before treating this as the recipe for a fourth family. |
@@ -39,9 +39,9 @@ replays the same situation across families. Delete the old decision paths.
 
 | Situation | What to consolidate | What should stay different |
 |---|---|---|
-| A choice needs multiple transfers | The [engine](../packages/engine/acquisition.ts) resumes a transfer, but [books](../src/worker/acquire.ts) still decide how to reserve a group, reconcile each submitted part, and hand off to child jobs without two siblings both starting a replacement. Make this capability available to any family. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
+| A choice needs multiple transfers | [Ordered submission and replacement ownership](../packages/engine/parts.ts) are shared. [Books](../src/worker/book-operation.ts) still use separate child jobs and a format-specific checkpoint while the [item worker](../src/worker/item-operation.ts) observes the whole group under one lease. A second family should not need a second handoff protocol. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
 | A staged version needs recovery | The [queue](../src/worker/publication-wait.ts) now owns waiting for a publisher. [Video](../src/worker/media-completion.ts) still repairs a committed view from the acquisition, [books](../src/worker/imports.ts) can resume from a separate import job, and [independent submissions](../src/worker/item-publication.ts) reconcile from their own job stage. The engine should choose between finishing the current attempt, repairing its output and scheduling missing work. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
-| The last requester leaves, or returns | Replace [video cancellation and reconciliation](../src/media/request-lifecycle.ts) and [item job scheduling](../src/db/lifecycle/item-jobs.ts) with one calculation of which jobs, transfers and publications remain wanted. A withdrawal is not a deletion request. | A request can cover one format, a whole season or an exact performance. |
+| The last requester leaves, or returns | [Video](../src/media/request-lifecycle.ts) cancels attempts and schedules reconciliation. [Item jobs](../src/db/lifecycle/item-jobs.ts) schedule retirement after grace only when there is no demand anywhere in the work. Decide once which jobs, transfers and publications are still wanted, including partially wanted packs. A withdrawal is not a deletion request. | A request can cover one format, a whole season or an exact performance. |
 | Cleanup is interrupted | Replace the independent [movie](../src/media/retention-execution.ts) and [TV](../src/media/tv-retention-execution.ts) staging and restore sequences and [item-only retirement loop](../src/worker/item-operation.ts). Separate removing a client registration from deleting files. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. |
 
 ### Implementation evidence
@@ -1135,12 +1135,54 @@ generated database types, runtime scripts, eight cross-build interruption
 runs and seven historical schema restores passed. The second review
 confirmed both fixes. No live deployment or database was inspected.
 
-**Next behavior gate:** Treat a multipart choice as one reservation. If
-one of two transfers fails and the other finishes during restart, exactly
-one owner can decide what remains usable and schedule a replacement.
-Prove this with a multipart book and a synthetic release group, including
-an explicit performance, withdrawal and a lost registration reply. Delete
-the duplicate coordination; moving just the polling helper is not enough.
+**Multipart choices (local):** A choice may require multiple transfers but
+uses one ranking position. [Ordered submission](../packages/engine/parts.ts)
+stops at the first rejection. A lost reply is not a rejection. Reconcile
+the specific pinned add before advancing, including after withdrawal.
+Where the parts run in separate jobs, the first decision reserves the
+remaining choices in the same transaction as rejection. A sibling can
+record its failure but cannot start another replacement. Book-specific
+checkpoints still describe how to recover an add. The item worker uses
+one operation lease instead of independent child jobs.
+
+[Book tests](../test/integration/book-quality.test.ts) run both parent-first
+and child-first failures, including giving the replacement a turn before
+the pending add settles, a finishing sibling, explicit narration and
+withdrawal. [The album](../test/integration/album-lifecycle.test.ts) exercises
+the server and dispatcher with a two-part choice and a single replacement.
+Each staged file has its own [contributing source](../packages/lifecycle/inventory.ts).
+Cleanup checks the whole version and the seed obligations of each transfer;
+it removes only the client records, not files. Missing ownership blocks it.
+
+Independent review reproduced a missing first transfer waiting indefinitely,
+an ownership change during observation and a crossed release/transfer
+pair at staging. Confirmed absence now rejects the choice; uncertain
+ownership fails closed. A second sequential read only reversed the race.
+Multipart inspection now requires a single consistent client snapshot.
+[Staging tests](../test/unit/lifecycle-multipart.test.ts)
+require the exact pair, not just two separate links to the same acquisition.
+
+Review also identified two races reproduced in the book dispatcher. Withdrawal
+during inspection must not turn a temporary lack of demand into a permanent
+veto if the reader returns before the reservation closes. And volume one
+must not become an incumbent that disqualifies its own second volume.
+Initial multipart imports now use the same [verified publication](../src/library/quality-state.ts)
+as upgrades, with no incumbent to beat and no extra model call. An incomplete
+or truncated edition cannot win, nor can it displace a concurrent selection.
+
+Local acceptance: 2,843 tests across 270 files, typecheck, web build,
+generated database types, runtime entrypoints, eight interrupted worker
+runs and seven previous-worker restores passed. The TV timer-only retry
+test passed 16 consecutive runs without synthetic transfer wakes. Independent
+rechecks found no remaining failures in the reproduced cases. This is
+fixture evidence, not a rehearsal on a frozen deployment backup.
+
+**Next behavior gate:** After a failed publication, use one decision for
+finishing the pending attempt, repairing its output or requesting missing
+work. Prove that a crash after acceptance cannot duplicate submission,
+that an indexing delay is not treated as a missing file, and that a partial
+withdrawal cannot promote the unwanted part. Keep service-specific proofs
+outside that decision.
 
 ### Migration and rollback
 

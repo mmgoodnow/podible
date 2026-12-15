@@ -58,12 +58,22 @@ export function* reviewSequence<T>(input:{
 export function rankedChoices<T>(options: readonly T[], identity: (option:T) => {
   key:string; transfer?:string | null;
 }, first = 0) {
-  const keys = new Set<string>(), transfers = new Set<string>();
+  return rankedGroups(options, option => [identity(option)], first);
+}
+
+// The same transfer cannot be both a member and its own replacement.
+// Never silently drop one part of a conflicting choice.
+export function rankedGroups<T>(options: readonly T[], members: (option:T) => readonly {
+  key:string; transfer?:string | null; id?:string;
+}[], first = 0) {
+  const used = new Set<string>();
   return options.filter(option => {
-    const {key, transfer} = identity(option);
-    if (keys.has(key) || (transfer && transfers.has(transfer))) return false;
-    keys.add(key);
-    if (transfer) transfers.add(transfer);
+    const keys = members(option).flatMap(({key,transfer,id}) => [
+      "release:" + key, ...(transfer ? ["client:" + transfer] : []), ...(id ? ["transfer:" + id] : []),
+    ]);
+    if (!keys.length || new Set(keys).size !== keys.length) throw new Error("Empty or ambiguous release group");
+    if (keys.some(key => used.has(key))) return false;
+    for (const key of keys) used.add(key);
     return true;
   }).slice(0,remainingPositions(first));
 }

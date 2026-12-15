@@ -7,25 +7,28 @@ import { bookTransferIntent } from "../media/book-search";
 import { bookAutomaticUpgradeAllowed } from "../library/quality-state";
 import { assertWorkerActive, workerLog, type WorkerContext } from "./context";
 import { requestedForJob } from "./book-demand";
-
-export const recoveryKey = (rankingId:string) => "recover:choices:" + rankingId;
+import { choiceRecovery, recoveryKey } from "./selection";
 
 export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRow,
   payload: { audioEditionRequestId?: number; repairReviewJobId?: number; userReportedIssue?: boolean },
   onCancelled?: () => void): RejectionPolicy {
   const { repo } = ctx;
+  const transfer = job.type === bookJobs.download ? bookTransferIntent.parse(JSON.parse(job.payload_json ?? "{}")) : undefined;
+  const ranking = transfer?.remainingChoices;
+  const group = ranking && choiceRecovery(repo,ranking);
+  function replacement() {
+    if (payload.audioEditionRequestId !== undefined || transfer?.audioEditionRequestId !== undefined) return "fixed";
+    if (group && group.decided) return "fixed";
+    if (ranking && !remainingPositions(readBookChoices(repo,ranking).first)) return "fixed";
+    // Explicit repairs may replace the bad copy, but a stall alone cannot lift a manual hold.
+    if (payload.userReportedIssue || payload.repairReviewJobId !== undefined) return "allowed";
+    if (!bookAutomaticUpgradeAllowed(repo, release.book_id, release.media_type)) return "fixed";
+    return requestedForJob(repo, job.id, release.book_id, release.media_type) ? "allowed" : "withdrawn";
+  }
   return {
     transaction: decide => repo.transaction(decide),
     get substitution(): RejectionPolicy["substitution"] {
-      if (payload.audioEditionRequestId !== undefined) return "fixed";
-      const ranking = job.type === bookJobs.download &&
-        bookTransferIntent.parse(JSON.parse(job.payload_json ?? "{}")).remainingChoices;
-      if (ranking && !remainingPositions(readBookChoices(repo,ranking).first)) return "fixed";
-      if (!payload.userReportedIssue && payload.repairReviewJobId === undefined &&
-          !requestedForJob(repo, job.id, release.book_id, release.media_type)) return "fixed";
-      // Explicit repairs may replace the bad copy, but a stall alone cannot lift a manual hold.
-      return payload.userReportedIssue || payload.repairReviewJobId !== undefined ||
-        bookAutomaticUpgradeAllowed(repo, release.book_id, release.media_type) ? "allowed" : "fixed";
+      return replacement() === "allowed" ? "allowed" : "fixed";
     },
     record({ key, reason, detail }, action) {
       assertWorkerActive(ctx);
@@ -39,13 +42,16 @@ export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRo
       if ((current.status === "imported" && reason !== "wrong-file") ||
           (reason === "stalled" && current.status === "downloaded") || repo.assets.findAssetByImportKey(`import:${job.id}`))
         throw new Error("Book release already advanced during recovery");
+      if (owner.payload_json !== job.payload_json) throw new Error("Book recovery changed parts");
+      // Stop this transfer, not the entire choice, when the last reader left.
+      // A returning reader can still join the parent before its terminal write.
+      if (group && (action === "next" || replacement() !== "withdrawn")) action = group.claim("child",action);
       repo.recordTransferRejection(owner,release.media_type+":"+release.book_id,reason,action);
       repo.bookReleases.setStatus(release.id, "failed", detail ?? reason);
-      const remainingChoices = owner.type === bookJobs.download && reason !== "wrong-file"
-        ? bookTransferIntent.parse(JSON.parse(owner.payload_json ?? "{}")).remainingChoices : undefined;
+      const remainingChoices = reason !== "wrong-file" ? ranking : undefined;
       if (action === "next") repo.createJob({
         type: bookJobs.acquire, bookId: release.book_id, previousJobId: owner.id,
-        idempotencyKey: remainingChoices ? recoveryKey(remainingChoices) :
+        idempotencyKey: ranking ? recoveryKey(ranking) :
           `${job.type}:${job.id}:${repo.jobExecutionGeneration(job.id)}:recover`,
         payload: {
           remainingChoices,

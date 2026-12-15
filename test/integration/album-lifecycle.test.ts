@@ -63,6 +63,13 @@ function albumClients(root: string) {
     async discover() {
       return ["unrelated", "original", "remaster", "mirror-a", "mirror-b"].map(offer);
     },
+    async observeGroup(transfers) {
+      return transfers.map(transfer => {
+        observations.push(transfer.nativeId);
+        const row = records.get(transfer.id);
+        return row ? structuredClone({...row,seedSeconds:state.seedSeconds}) : null;
+      });
+    },
     async observe(transfer) {
       observations.push(transfer.nativeId);
       const record = records.get(transfer.id);
@@ -420,13 +427,208 @@ test.each(["fresh","converted"] as const)("a completion signal racing an album r
   expect(f.published.size).toBe(1);
 });
 
-function blockOriginal(repo: BooksRepo) {
+function blockRelease(repo: BooksRepo, nativeId = "original") {
   repo.setJsonState("release-health:torrent:1", {
     version:1,status:"confirmed-nuked",
-    source:{id:1,clientId:"fixture",nativeId:"original",offerKey:""},
+    source:{id:1,clientId:"fixture",nativeId,offerKey:""},
     reports:[{reportId:crypto.randomUUID(),reportedByUserId:1,reason:"Damaged",reportedAt:new Date().toISOString()}],
   });
 }
+
+const parts = ["part-1", "part-2"];
+
+async function startMultipart(f: ReturnType<typeof fixture>, second: "lost" | "waiting") {
+  const family = f.services.families[0]!;
+  f.services.discover = async () => [...parts, "replacement"].map(offer);
+  family.rank = (_, offers) => [[offers[0]!, offers[1]!], offers[2]!];
+  const single = family.coverage;
+  family.coverage = (scope, files) => {
+    if (files[0]?.id === "disc:replacement") return single(scope, files);
+    expect(files.map(file => file.id).sort()).toEqual(parts.map(name => f.disc(name).id));
+    return tracks.map((track, i) => ({ itemId: track.id, fileIds: [f.disc(parts[i]!).id] }));
+  };
+  const register = f.services.register;
+  const keys = new Set<string>();
+  f.services.register = async (choice, intent) => {
+    expect(keys.has(intent.key)).toBe(false);
+    keys.add(intent.key);
+    const isSecond = choice.transfer.nativeId === "part-2";
+    f.state.interrupt = isSecond && second === "lost";
+    await register(choice, intent);
+    if (isSecond) f.records.get(choice.transfer.id)!.complete = false;
+  };
+  const first = await f.app.command("first");
+  const job = first.jobId!;
+  if (second === "lost") {
+    await expect(f.app.step(job)).rejects.toThrow("Lost register response");
+    expect(f.app.operation(job)).toMatchObject({ stage: "register", failures: 1 });
+  } else {
+    await f.app.step(job);
+    const op = f.app.operation(job);
+    expect(op).toMatchObject({ stage: "observe-transfer", status: "waiting" });
+    expect(JSON.parse(op.state_json!)).toMatchObject({ client: "fixture", native: "part-2" });
+  }
+  expect(f.registrations).toEqual(parts);
+  expect(f.records.has("transfer:part-2")).toBe(true);
+  f.app.expectTracks(1, null);
+  expect(f.published.size).toBe(0);
+  f.services.discover = async () => { throw new Error("Unexpected rediscovery"); };
+  f.observations.length = 0;
+  return { job, requestId: first.requestId };
+}
+
+test("multipart album reconciles the second add after restart and retires only its exact file origins", async () => {
+  using f = fixture();
+  const { job, requestId } = await startMultipart(f, "lost");
+  const app = f.restart();
+  await app.run(job);
+  expect(f.observations[0]).toBe("part-2");
+  expect(f.registrations).toEqual(parts);
+  expect([...f.published.values()]).toEqual([itemIds.map(itemId => ({
+    itemId, files: [f.disc(itemId.endsWith(":opening") ? "part-1" : "part-2")],
+  }))]);
+  const [version] = f.published.keys();
+  app.expectTracks(1, version!);
+  expect(app.db.query(`SELECT item_id,file_id,transfer_id,release_id FROM lifecycle_file_sources
+    JOIN lifecycle_version_transfers USING(version_id,acquisition_id)
+    JOIN lifecycle_version_releases USING(version_id,acquisition_id)
+    WHERE version_id=? ORDER BY file_id`).values(version!))
+    .toEqual(parts.map((name, i) => [tracks[i]!.id, f.disc(name).id, offer(name).transfer.id, offer(name).release.id]));
+  for (const name of parts) expect(app.repo.itemJobs.registrationFiles(offer(name).transfer.id)).toEqual([f.disc(name)]);
+  expect(app.repo.itemJobs.retirement.candidates(workId)).toEqual([]);
+
+  const retire = (await app.command("first", "withdraw", { requestId })).jobId!;
+  expireGrace(app.db, 1);
+  await app.step(retire);
+  expect(app.operation(retire).status).toBe("waiting");
+  expect(f.removals).toEqual([]);
+  f.state.seedSeconds = 30 * day;
+  await app.run(retire);
+  expect(f.removals.sort()).toEqual(parts);
+  for (const name of parts) expect(readFileSync(f.disc(name).path)).toEqual(Buffer.alloc(4096, name));
+});
+
+test("multipart album replaces a missing first registration once after losing the second add reply", async () => {
+  using f = fixture();
+  const { job } = await startMultipart(f, "lost");
+  expect(f.records.delete("transfer:part-1")).toBe(true);
+  const app = f.restart();
+  await app.run(job);
+  expect(f.observations[0]).toBe("part-2");
+  expect(f.observations).toContain("part-1");
+  expect(f.registrations).toEqual([...parts, "replacement"]);
+  expect([...f.published.values()]).toEqual([itemIds.map(itemId => ({ itemId, files: [f.disc("replacement")] }))]);
+  app.expectTracks(1, [...f.published.keys()][0]!);
+  expect(app.db.query("SELECT transfer_id,file_id FROM lifecycle_transfer_files").values())
+    .toEqual([["transfer:replacement", "disc:replacement"]]);
+});
+
+test.each(parts)("multipart album requires one snapshot with ownership of %s", async name => {
+  using f = fixture();
+  const {job} = await startMultipart(f, "waiting");
+  f.records.get("transfer:part-2")!.complete = true;
+  f.services.observe = async () => { throw new Error("Cannot assemble a group from sequential reads"); };
+  const snapshot = f.services.observeGroup;
+  f.services.observeGroup = async transfers => {
+    expect(transfers.map(t => t.nativeId)).toEqual(parts);
+    const key = offer(name).transfer.id;
+    f.records.set(key, {...f.records.get(key)!,owned:false,files:[]});
+    return snapshot(transfers);
+  };
+  const app = f.restart();
+  await expect(app.step(job)).rejects.toThrow("Unverified transfer ownership");
+  expect(f.records.get(offer(name).transfer.id)).toMatchObject({ owned:false, files:[] });
+  expect(f.registrations).toEqual(parts);
+  expect(f.published.size).toBe(0);
+  app.expectTracks(1, null);
+  expect(app.db.query("SELECT id FROM lifecycle_versions").all()).toEqual([]);
+  expect(app.db.query("SELECT 1 FROM lifecycle_events WHERE event='candidate-rejected'").all()).toEqual([]);
+});
+
+test.each(["origin", "attachment", "pair"])("multipart album protects both discs if the second %s is lost", async missing => {
+  using f = fixture();
+  const { job, requestId } = await startMultipart(f, "waiting");
+  f.records.get("transfer:part-2")!.complete = true;
+  const app = f.restart();
+  await app.run(job);
+  expect(f.registrations).toEqual(parts);
+  expect(f.published.size).toBe(1);
+  const [version] = f.published.keys();
+  app.expectTracks(1, version!);
+  const retire = (await app.command("first", "withdraw", { requestId })).jobId!;
+  // Leave the contributor's own binding intact when removing the reservation's attachment.
+  const sql = missing === "origin"
+    ? "DELETE FROM lifecycle_version_transfers WHERE transfer_id='transfer:part-2' AND version_id=?"
+    : missing === "pair"
+    ? `DELETE FROM lifecycle_events WHERE sequence=(SELECT e.sequence FROM lifecycle_events e
+       JOIN lifecycle_versions v ON v.id=? AND v.acquisition_id=e.reference ->> '$[0]'
+       WHERE e.event='source-pair' AND e.reference ->> '$[1]'='transfer:part-2' LIMIT 1)`
+    : `DELETE FROM lifecycle_acquisition_transfers WHERE transfer_id='transfer:part-2'
+       AND acquisition_id=(SELECT acquisition_id FROM lifecycle_versions WHERE id=?)`;
+  expect(app.db.query(sql).run(version!).changes).toBe(1);
+  expireGrace(app.db, 1);
+  f.state.seedSeconds = 30 * day;
+  expect(app.repo.itemJobs.retirement.candidates(workId)).toEqual([]);
+  await app.run(retire);
+  expect(f.removals).toEqual([]);
+  expect(f.records.size).toBe(2);
+  for (const name of parts) expect(readFileSync(f.disc(name).path)).toEqual(Buffer.alloc(4096, name));
+});
+
+test.each(parts)("multipart album replaces the whole choice once when %s is blocked during the second wait", async blocked => {
+  using f = fixture("fresh");
+  const { job, requestId } = await startMultipart(f, "waiting");
+  const second = await f.app.command("second");
+  expect(second.jobId).toBe(job);
+  f.records.get("transfer:part-2")!.complete = true;
+  blockRelease(f.app.repo, blocked);
+  const app = f.restart();
+  await app.run(job);
+  expect(f.registrations).toEqual([...parts, "replacement"]);
+  expect([...f.published.values()]).toEqual([itemIds.map(itemId => ({ itemId, files: [f.disc("replacement")] }))]);
+  app.expectTracks(2, [...f.published.keys()][0]!);
+  expect(app.db.query(`SELECT item_id,reference ->> '$.reason' FROM lifecycle_events
+    WHERE event='candidate-rejected' ORDER BY item_id`).values()).toEqual(itemIds.map(id => [id, "blocked"]));
+  expect(app.db.query("SELECT transfer_id,file_id FROM lifecycle_transfer_files").values())
+    .toEqual([["transfer:replacement", "disc:replacement"]]);
+  expect((await app.command("first", "withdraw", { requestId })).jobId).toBeNull();
+  const retire = (await app.command("second", "withdraw", { requestId: second.requestId })).jobId!;
+  expireGrace(app.db, 2);
+  f.state.seedSeconds = 30 * day;
+  await app.run(retire);
+  expect(f.removals).toEqual(["replacement"]);
+  expect([...f.records.keys()].sort()).toEqual(parts.map(name => offer(name).transfer.id));
+});
+
+test.each(["intact", "rewound"])("multipart album withdrawal settles only the pending second add (%s offset)", async offset => {
+  using f = fixture();
+  const { job, requestId } = await startMultipart(f, "lost");
+  const retire = (await f.app.command("first", "withdraw", { requestId })).jobId!;
+  const app = f.restart();
+  expect(app.operation(job).stage).toBe("settle-add");
+  if (offset === "rewound") {
+    const { id, state_json } = app.operation(job);
+    expect(JSON.parse(state_json!).part).toBe(1);
+    // The first add uses an omitted offset, not an invalid numeric index.
+    app.db.run("UPDATE operations SET state_json=json_remove(state_json,'$.part') WHERE id=?", [id]);
+    await expect(app.step(job)).rejects.toThrow("Mismatched selection checkpoint");
+    expect(app.operation(job)).toMatchObject({ id, stage: "settle-add", status: "ready" });
+    expect(f.observations).toEqual([]);
+    expect(f.registrations).toEqual(parts);
+    app.db.run("UPDATE operations SET state_json=? WHERE id=?", [state_json, id]);
+  }
+  await app.step(job);
+  expect(app.repo.getJobStatus(job)).toBe("cancelled");
+  expect(f.observations).toEqual(["part-2"]);
+  expect(f.registrations).toEqual(parts);
+  app.expectTracks(0, null);
+  expect(f.published.size).toBe(0);
+  expect(app.repo.itemJobs.retirement.candidates(workId)).toEqual([]);
+  expireGrace(app.db, 1);
+  f.state.seedSeconds = 30 * day;
+  await app.run(retire);
+  expect(f.removals).toEqual([]);
+});
 
 test.each(["waiting","absent","conflict"] as const)("a blocked album resumes only from its original checkpoint (%s)", async scenario => {
   using f = fixture("fresh");
@@ -448,7 +650,7 @@ test.each(["waiting","absent","conflict"] as const)("a blocked album resumes onl
     expect(f.app.operation(job)).toMatchObject({stage:"observe-transfer",status:"waiting"});
     f.services.observe = observe;
   }
-  blockOriginal(f.app.repo);
+  blockRelease(f.app.repo);
   f.services.discover = async () => { throw new Error("Unexpected rediscovery"); };
   f.observations.length = 0;
   const app = f.restart();
@@ -878,7 +1080,7 @@ test("a confirmed defect during verification prevents activation but does not bl
   const verify = f.services.verify;
   f.services.verify = async (version,coverage) => {
     const visible = await verify(version,coverage);
-    blockOriginal(f.app.repo);
+    blockRelease(f.app.repo);
     return visible;
   };
   await expect(f.app.run(first.jobId!)).rejects.toThrow("confirmed defective release");

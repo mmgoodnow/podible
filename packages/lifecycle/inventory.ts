@@ -5,6 +5,35 @@ import { assertVersionMembership } from "./versions";
 export const consumerManifest = `(SELECT json_group_array(x.acquisition_id ORDER BY x.acquisition_id)
   FROM lifecycle_acquisition_transfers x WHERE x.transfer_id=t.id)`;
 
+export const sourcePairs = `
+  SELECT t.acquisition_id,t.transfer_id,r.release_id FROM lifecycle_acquisition_transfers t
+  JOIN lifecycle_acquisition_releases r USING(acquisition_id)
+  WHERE NOT EXISTS (
+    SELECT 1 FROM lifecycle_acquisition_items m WHERE m.acquisition_id=t.acquisition_id AND m.reserved=1
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_events e WHERE e.item_id=m.item_id AND e.event='source-pair'
+        AND e.reference=json_array(t.acquisition_id,t.transfer_id,r.release_id))
+  )`;
+
+// Every file in a grouped choice needs two links: the contributor that
+// supplied it, and the reservation that authorized that transfer and release.
+// Start from version files so a missing link cannot shrink the proof.
+export const versionContributions = `
+  SELECT v.id AS versionId,v.acquisition_id AS parent,f.item_id AS itemId,
+    s.acquisition_id AS owner,f.file_id AS file,r.release_id AS key,
+    t.native_id AS infoHash,t.id AS transferId,t.client_id AS clientId,
+    a.reason='item-part' AS isPart,
+    (m.item_id IS NOT NULL AND pt.transfer_id IS NOT NULL AND pr.release_id IS NOT NULL
+      AND (a.id=v.acquisition_id OR (a.reason='item-part' AND a.status='finished'))) AS valid
+  FROM lifecycle_versions v JOIN lifecycle_version_files f ON f.version_id=v.id
+  LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
+  LEFT JOIN lifecycle_acquisitions a ON a.id=s.acquisition_id
+  LEFT JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id AND m.item_id=f.item_id AND m.reserved=1
+  LEFT JOIN lifecycle_version_transfers o ON o.version_id=v.id AND o.acquisition_id=a.id
+  LEFT JOIN lifecycle_version_releases r ON r.version_id=v.id AND r.acquisition_id=a.id
+  LEFT JOIN lifecycle_transfers t ON t.id=o.transfer_id
+  LEFT JOIN lifecycle_acquisition_transfers pt ON pt.acquisition_id=v.acquisition_id AND pt.transfer_id=t.id
+  LEFT JOIN lifecycle_acquisition_releases pr ON pr.acquisition_id=v.acquisition_id AND pr.release_id=r.release_id`;
+
 export function provenConsumers(db:Database, clientId:string, nativeId:string) {
   return !!db.query(`SELECT 1 FROM lifecycle_transfers t WHERE client_id=? AND native_id=?
     AND t.consumer_manifest=${consumerManifest}`).get(clientId,nativeId);

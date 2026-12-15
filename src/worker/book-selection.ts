@@ -69,12 +69,15 @@ export function restoreBookRanking(repo:BooksRepo, sourceJob:number, id:string, 
 export function readBookChoices(repo:BooksRepo, id:string, rules?:string) {
   if (plans.has(repo,id)) {
     const plan = plans.read(repo,id);
-    return { first:plan.position + 1, review:plan.baseline === rules && plan.remaining.length
+    const sourceJob = Number(plan.acquisitionId.slice("discovery:".length));
+    if (!Number.isSafeInteger(sourceJob) || sourceJob <= 0 || plan.acquisitionId !== "discovery:"+sourceJob)
+      throw new Error("Missing source of saved choices");
+    return { sourceJob, first:plan.position + 1, review:plan.baseline === rules && plan.remaining.length
       ? reviewOf(plan.context.review,plan.remaining) : undefined };
   }
   // A transfer already running before shared rankings can still fail.
   const next = remaining.parse(repo.getJsonState(key(id)));
   if (fingerprint(next) !== id) throw new Error("Mismatched book alternatives");
-  return { first:next.position + 1, review:rules === next.rules && next.decision.selections.length
+  return { sourceJob:next.sourceJob, first:next.position + 1, review:rules === next.rules && next.decision.selections.length
     ? reviewedBooks.parse(next) : undefined };
 }

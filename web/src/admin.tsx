@@ -77,6 +77,7 @@ const rejectionLabels: Record<NonNullable<Decision["reason"]>, string> = {
   reuse: "Could not reuse an existing download",
   stalled: "Download stalled",
   "invalid-files": "Files failed validation",
+  "missing-transfer": "Download no longer in the torrent client",
   "wrong-file": "File did not match the request",
   "not-improved": "No improvement over the current copy",
 };

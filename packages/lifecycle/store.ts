@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { DemandStore } from "./demand";
-import { AttemptStore } from "./attempts";
-import { InventoryStore } from "./inventory";
-import { retainedVersionFiles, VersionStore } from "./versions";
+import { AttemptStore, reservationManifest } from "./attempts";
+import { consumerManifest, InventoryStore, sourcePairs, versionContributions } from "./inventory";
+import { fileManifest, retainedVersionFiles, VersionStore } from "./versions";
 import { ReleaseStore } from "./releases";
 export { ReleaseStore };
 export { consumerManifest, provenConsumers } from "./inventory";
@@ -25,8 +25,15 @@ type Attachment = {
 };
 type Stage = {
   acquisitionId: string; transferId: string; versionId: string; releaseId: string;
+  sources?: readonly { transferId: string; releaseId: string; fileIds: readonly string[] }[];
   items: readonly { itemId: string; files: readonly { id: string; path: string; sizeBytes: number }[] }[];
 };
+
+// The first part retains the original acquisition and singleton layout.
+const contributor = (version: string, parent: string, index: number) =>
+  index === 0 ? parent : `item-part:${index}:${version}`;
+const sourcePair = (parent:string, transferId:string, releaseId:string) =>
+  JSON.stringify([parent,transferId,releaseId]);
 
 function equalCoverage(expected: readonly string[], actual: readonly string[]) {
   const ids = new Set(actual);
@@ -147,8 +154,34 @@ export class LifecycleStore {
       inventory.register(transfer);
       releases.attach(acquisitionId,release.id);
       inventory.attach(acquisitionId,transfer.id,at);
+      // The independent membership links cannot distinguish (A,B) from
+      // (A,C). Record the actual pairing without advancing the choice cursor.
+      this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
+        SELECT m.item_id,'source-pair',?2,?3 FROM lifecycle_acquisition_items m
+        WHERE m.acquisition_id=?1 AND m.reserved=1 AND NOT EXISTS (
+          SELECT 1 FROM lifecycle_events e WHERE e.item_id=m.item_id AND e.event='source-pair' AND e.reference=?2
+        )`,[acquisitionId,sourcePair(acquisitionId,transfer.id,release.id),at]);
     });
   }
+
+  private assertSourcePair(parent:string, transferId:string, releaseId:string, singleton:boolean) {
+    if (this.row(`SELECT 1 FROM (${sourcePairs}) WHERE acquisition_id=? AND transfer_id=? AND release_id=?`,
+      parent,transferId,releaseId)) return;
+    // In-flight singleton jobs may predate pairing evidence. Require the
+    // recorded selection, or the sole possible pair for a legacy job.
+    if (singleton && !this.row(`SELECT 1 FROM lifecycle_acquisition_items m JOIN lifecycle_events e USING(item_id)
+      WHERE m.acquisition_id=?1 AND e.event='source-pair' AND e.reference ->> '$[0]'=?1`,parent)) {
+      const choice = this.lastDecision(parent);
+      if (choice?.event === "candidate-selected") {
+        const ref = JSON.parse(choice.reference);
+        if (ref.releaseId === releaseId && ref.transferId === transferId) return;
+      } else if (!choice && !this.row(`SELECT 1 FROM lifecycle_acquisition_transfers WHERE acquisition_id=?1 AND transfer_id<>?2
+        UNION ALL SELECT 1 FROM lifecycle_acquisition_releases WHERE acquisition_id=?1 AND release_id<>?3`,
+        parent,transferId,releaseId)) return;
+    }
+    throw new Error("Unrelated staged source");
+  }
+
   decision(acquisitionId: string, choice: {
     releaseId: string; transferId: string; cursor: string; reason?: string; action?: "next" | "stop";
     rankingId?: string; position?: number;
@@ -171,7 +204,7 @@ export class LifecycleStore {
       new AttemptStore(this.db).finish(acquisitionId,at);
     });
   }
-  stage({ acquisitionId, transferId, releaseId, versionId, items }: Stage) {
+  stage({ acquisitionId, transferId, releaseId, versionId, items, sources }: Stage) {
     this.transaction(at => {
       const members = this.open(acquisitionId,transferId);
       if (this.row("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND reason='reuse'",acquisitionId))
@@ -179,18 +212,80 @@ export class LifecycleStore {
       equalCoverage(members,items.map(item => item.itemId));
       const inventory = new InventoryStore(this.db);
       const versions = new VersionStore(this.db);
-      for (const { files } of items) {
-        for (const file of files) {
-          inventory.claim(file);
-        }
+      const fileIds = [...new Set(items.flatMap(item => item.files.map(file => file.id)))];
+      const parts = sources ?? [{transferId,releaseId,fileIds}];
+      if (parts[0]?.transferId !== transferId || parts[0].releaseId !== releaseId ||
+          parts.some(part => !part.fileIds.length) || new Set(parts.map(part => part.transferId)).size !== parts.length ||
+          new Set(parts.map(part => part.releaseId)).size !== parts.length)
+        throw new Error("Missing or ambiguous staged source");
+      equalCoverage(fileIds,parts.flatMap(part => part.fileIds));
+      const owners = new Map<string,string>();
+      const attempts = new AttemptStore(this.db);
+      const releases = new ReleaseStore(this.db);
+      for (const [index,part] of parts.entries()) {
+        this.assertSourcePair(acquisitionId,part.transferId,part.releaseId,parts.length === 1);
+        const id = contributor(versionId,acquisitionId,index);
+        for (const file of part.fileIds) owners.set(file,id);
+        if (!index) continue;
+        const itemIds = items.filter(item => item.files.some(file => owners.get(file.id) === id)).map(item => item.itemId);
+        attempts.start({id,reason:"item-part",createdAt:at,itemIds});
+        releases.attach(id,part.releaseId);
+        inventory.attach(id,part.transferId,at);
+        attempts.finish(id,at);
       }
+      for (const { files } of items) for (const file of files) inventory.claim(file);
       versions.record({ id: versionId, acquisitionId, createdAt: at, items: items.map(({ itemId, files }) =>
-        ({ itemId, files: files.map(({ id }, sequence) => ({ id, sequence })) })) });
+        ({ itemId, files: files.map(({ id }, sequence) => ({ id, sequence, sourceId:owners.get(id)! })) })) });
       for (const item of members) versions.stage(item,versionId);
-      inventory.source(versionId,acquisitionId,transferId,releaseId);
+      for (const [index,part] of parts.entries())
+        inventory.source(versionId,contributor(versionId,acquisitionId,index),part.transferId,part.releaseId);
       this.record(members,"staged",versionId,at);
     });
   }
+
+  // Start with the files, not just the surviving origins. A lost contribution
+  // must never make a multipart version look like a healthy singleton.
+  versionSources(version: string, parent: string) {
+    type Origin = { key:string; infoHash:string; transferId:string; clientId:string };
+    const rows = this.db.query<Origin & { owner:string; file:string; valid:number },[string,string]>(`
+      SELECT owner,file,key,infoHash,transferId,clientId,valid FROM (${versionContributions})
+      WHERE versionId=?1 AND parent=?2 ORDER BY file`).all(version,parent);
+    const origins = new Map<string,{source:Origin; files:Set<string>}>();
+    for (const {owner,file,valid,...source} of rows) {
+      if (!valid) throw new Error("Missing or ambiguous staged source");
+      const part = origins.get(owner) ?? {source,files:new Set<string>()};
+      part.files.add(file);
+      origins.set(owner,part);
+    }
+    // A forward join cannot detect an extra origin with no files, or an
+    // item with no remaining file rows. Check the reverse edges as well.
+    if (!origins.size || !this.row(`SELECT 1 FROM lifecycle_versions v
+      WHERE v.id=?1 AND v.acquisition_id=?2 AND v.file_manifest=${fileManifest}
+        AND (SELECT count(*) FROM lifecycle_version_transfers WHERE version_id=v.id)=?3
+        AND (SELECT count(*) FROM lifecycle_version_releases WHERE version_id=v.id)=?3
+        AND (SELECT count(*) FROM lifecycle_version_files WHERE version_id=v.id)=?4
+        AND (SELECT count(*) FROM lifecycle_file_sources WHERE version_id=v.id)=?4
+        AND NOT EXISTS (
+          SELECT 1 FROM lifecycle_version_transfers o
+          JOIN lifecycle_acquisitions a ON a.id=o.acquisition_id
+          JOIN lifecycle_transfers t ON t.id=o.transfer_id
+          WHERE o.version_id=v.id AND (
+            a.reservation_manifest IS NOT ${reservationManifest}
+            OR (?3>1 AND t.consumer_manifest IS NOT ${consumerManifest})
+            OR a.reservation_manifest IS NOT (
+              SELECT json_group_array(DISTINCT s.item_id ORDER BY s.item_id) FROM lifecycle_file_sources s
+              WHERE s.version_id=v.id AND (a.id=?2 OR s.acquisition_id=a.id))
+          )
+        )`,version,parent,origins.size,rows.length))
+      throw new Error("Missing or ambiguous staged source");
+    return Array.from({length:origins.size},(_,index) => {
+      const part = origins.get(contributor(version,parent,index));
+      if (!part) throw new Error("Missing or ambiguous staged source");
+      this.assertSourcePair(parent,part.source.transferId,part.source.key,origins.size === 1);
+      return {source:part.source,fileIds:[...part.files]};
+    });
+  }
+
   activate(versionId: string, verifiedItems: readonly string[]) {
     this.transaction(at => {
       const id = this.row("SELECT acquisition_id FROM lifecycle_versions WHERE id=?",versionId)?.acquisition_id;
@@ -200,6 +295,7 @@ export class LifecycleStore {
       // requested. Never activate a member added back during verification.
       const wanted = new AttemptStore(this.db).wanted(id);
       equalCoverage(wanted,verifiedItems);
+      this.versionSources(versionId,id);
       new VersionStore(this.db).promote(versionId,members,wanted);
       this.record(wanted,"activated",versionId,at);
       new AttemptStore(this.db).finish(id,at);

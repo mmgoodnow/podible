@@ -1,6 +1,7 @@
 import { bookFormats, bookJobs } from "../media/formats";
 import { bookTransferIntent, directedSearch, type AutoAcquireOptions } from "../media/book-search";
 import { allocateItems } from "@podible/engine/demand";
+import { submitParts } from "@podible/engine/parts";
 import { BooksRepo } from "../repo";
 import { registerBookDownload, type BookTorrentBinding } from "../media/book-torrents";
 import type { TorrentClient } from "../media/torrent-client";
@@ -64,6 +65,8 @@ export type SnatchGroupRequest = {
 };
 
 export type SnatchResult = { release: ReleaseRow; jobId: number | null; idempotent: boolean };
+
+export const rejectedSnatch = (part: SnatchResult) => part.jobId === null && part.release.status === "failed";
 
 export type SnatchGroupResult = {
   manifestationId: number | null;
@@ -348,6 +351,7 @@ export async function runSnatch(
     }
   );
   snatchLog(`[snatch] fetch_torrent ok bytes=${torrentBytes.byteLength} cache_hit=${cacheHit}`);
+  runtime.assertWanted?.();
   const derivedHash = metadata.infoHash;
   repo.releaseHealth.assertEligible(offer.key, derivedHash);
   snatchLog(`[snatch] derived_hash=${derivedHash}`);
@@ -492,6 +496,8 @@ export async function runSnatchGroup(
   const language =
     normalizeLanguageCode(request.manifestation.language) ??
     inferLanguageFromReleaseTitles(request.parts.map((part) => part.title));
+  const initialParts = runtime.registration && request.parts.length > 1 &&
+    runtime.audioEditionRequestId === undefined && !runtime.bookUpgrade && !runtime.bookRepair;
   const createManifestation = () => repo.transaction(() => {
     const input = {
       bookId: request.bookId,
@@ -500,13 +506,15 @@ export async function runSnatchGroup(
       editionNote: request.manifestation.editionNote,
       selectionNote: request.manifestation.selectionNote ?? null,
       language,
-      preferredScore: runtime.audioEditionRequestId !== undefined ? PENDING_AUDIO_EDITION_SCORE :
+      preferredScore: runtime.audioEditionRequestId !== undefined || initialParts ? PENDING_AUDIO_EDITION_SCORE :
         runtime.bookUpgrade || runtime.bookRepair ? -1 : 0
     };
     const id = runtime.operationKey
       ? repo.assets.ensureManifestation(runtime.operationKey, input).id
       : repo.assets.addManifestation(input).id;
     if (runtime.audioEditionRequestId !== undefined) stageAudioEdition(repo, runtime.audioEditionRequestId, id, request.parts.length);
+    if (initialParts) stageBookUpgrade(repo, { bookId: request.bookId, media: request.mediaType,
+      candidateId: id, parts: request.parts.length, baseline: null, preflight: null });
     return id;
   });
   const prefix = runtime.stepPrefix ?? "snatch";
@@ -515,7 +523,7 @@ export async function runSnatchGroup(
       ? await runtime.execution.run(`${prefix}:manifestation`, createManifestation)
       : createManifestation()
     : null;
-  const results: SnatchResult[] = [];
+  let results: SnatchResult[];
   if (runtime.bookRepair && manifestationId !== null) {
     const repair = runtime.bookRepair, candidateId = manifestationId;
     const stage = () => stageBookRepair(repo, { bookId: request.bookId, media: request.mediaType,
@@ -531,9 +539,12 @@ export async function runSnatchGroup(
     else stage();
   }
   try {
-    for (const [index, part] of request.parts.entries()) {
-      const snatch = () =>
-        runSnatch(
+    results = await submitParts({
+      parts: request.parts,
+      before: () => runtime.assertWanted?.(),
+      rejected: rejectedSnatch,
+      submit(part, index) {
+        const snatch = () => runSnatch(
           repo,
           settings,
           {
@@ -547,8 +558,9 @@ export async function runSnatchGroup(
           { ...runtime, selectedCopies: runtime.selectedCopiesByPart?.[index] ?? runtime.selectedCopies,
             feedReleaseId: runtime.feedReleaseIdsByPart?.[index] }
         );
-      results.push(await (runtime.execution ? runtime.execution.run(`${prefix}:part:${index}`, snatch) : snatch()));
-    }
+        return runtime.execution ? runtime.execution.run(`${prefix}:part:${index}`, snatch) : snatch();
+      },
+    });
   } finally {
     if (runtime.audioEditionRequestId === undefined && !runtime.execution && manifestationId !== null && repo.assets.pruneEmptyManifestationIfUnreferenced(manifestationId)) {
       manifestationId = null;
