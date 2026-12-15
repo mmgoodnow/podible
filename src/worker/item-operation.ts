@@ -3,7 +3,6 @@ import { candidateRejection } from "@podible/engine/rules";
 import { ownedRegistration, retireRegistration, sameFiles } from "../media/transfer-controls";
 import { withRegistrationLock } from "../media/torrent-use";
 import { pastRequestGrace } from "@podible/engine/retention";
-import { z } from "zod";
 import { jobKey, type ItemJobs } from "../db/lifecycle/item-jobs";
 import type { Transition } from "../db/operations";
 import {
@@ -12,17 +11,8 @@ import {
 } from "../media/item-family";
 import type { WorkerContext } from "./context";
 import { runJobOperation, type JobClaim } from "./job-operation";
-import { baseline, checkBaseline, fingerprint, incumbents, selectionPlan } from "./item-selection";
-
-const publication = z.strictObject({
-  v:z.literal(1), versionId:z.string(), sent:z.array(z.string()), pending:z.array(z.string()),
-  baseline:baseline.optional(),
-});
-
-function complete(verified: string[], coverage: Coverage) {
-  const ids = new Set(verified);
-  return ids.size === verified.length && ids.size === coverage.length && coverage.every(c => ids.has(c.itemId));
-}
+import { checkBaseline, fingerprint, selectionPlan } from "./item-selection";
+import { complete, reconcilePublication } from "./item-publication";
 
 async function retire(jobs: ItemJobs, command: ItemCommand, services: ItemServices, active: () => void): Promise<Transition> {
   const { workId,id } = command;
@@ -59,6 +49,7 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
     jobs.assertJob(job.id,command);
     const family = familyFor(services.families,jobs.family(command.workId));
     if (command.action === "retire") return retire(jobs,command,services,active);
+    if (claim.stage === "verify") return reconcilePublication(repo,command,services,claim,active);
     const scope = jobs.scope(command);
     const items = scope.items.map(item => item.id);
     const store = jobs.store;
@@ -67,54 +58,6 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
       active();
       if (store.status(acquisitionId) !== "open") throw new Error("Acquisition closed");
     };
-    if (claim.stage === "verify") {
-      const receipt = publication.parse(claim.state_json === null ? {v:1,versionId,sent:[],pending:[]}
-        : JSON.parse(claim.state_json));
-      const compared = receipt.baseline ?? incumbents(scope);
-      checkBaseline(scope,compared);
-      if (receipt.versionId !== versionId || [...receipt.sent,...receipt.pending].some(id => !items.includes(id)))
-        throw new Error("Publication changed identity");
-      const coverage = scope.items.filter(item => item.wanted)
-        .map(({id:itemId}) => ({ itemId,files:jobs.files(versionId,itemId) }));
-      if (coverage.some(row => !row.files.length || store.item(row.itemId).staged !== versionId))
-        throw new Error("Incomplete staged publication");
-      let verified = await services.verify(versionId,coverage);
-      if (verified.some(id => !coverage.some(item => item.itemId === id))) throw new Error("Unexpected verified item");
-      // A crash can split a batch. A visible sibling proves neither delivery
-      // nor absence of another item still waiting for the index.
-      const sent = new Set([...receipt.sent,...verified]);
-      const uncertain = receipt.pending.filter(id => !sent.has(id));
-      if (uncertain.length) {
-        const accepted = await services.submitted(versionId,uncertain);
-        assertActive();
-        for (const id of accepted) {
-          if (!uncertain.includes(id)) throw new Error("Unexpected submitted item");
-          sent.add(id);
-        }
-        repo.operations.checkpoint(claim,{v:1,versionId,baseline:compared,sent:[...sent],pending:[]});
-      }
-      const missing = coverage.filter(item => !sent.has(item.itemId));
-      if (missing.length) {
-        assertActive();
-        const current = jobs.scope(command);
-        checkBaseline(current,compared);
-        const wanted = current.items.filter(item => item.wanted).map(item => item.id);
-        if (!complete(wanted,coverage)) throw new Error("Publication demand changed");
-        const pending = missing.map(item => item.itemId);
-        repo.operations.checkpoint(claim,{v:1,versionId,baseline:compared,sent:[...sent],pending});
-        await services.publish(versionId,missing);
-        assertActive();
-        repo.operations.checkpoint(claim,{v:1,versionId,baseline:compared,sent:[...sent,...pending],pending:[]});
-        verified = await services.verify(versionId,coverage);
-      }
-      if (!complete(verified,coverage)) throw new Error("Publication not verified");
-      return () => {
-        checkBaseline(jobs.scope(command),compared);
-        store.activate(versionId,verified);
-        return {to:"done"};
-      };
-    }
-
     const seedOnly = scope.action === "reuse";
     const plan = await selectionPlan(jobs,command,scope,family,services,claim);
     assertActive();
@@ -155,6 +98,7 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
             assertActive();
             checkCurrent();
             const key = plan.position === 0 ? acquisitionId : acquisitionId + ":" + plan.position;
+            repo.releaseHealth.assertEligible(choice.release.id,nativeId);
             await services.register(choice,seedOnly ? { key,mode:"seed-only",files } : { key,mode:"download" });
           }
         });
@@ -171,6 +115,8 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
         if (seedOnly) {
           if (!sameFiles(row.files,files)) throw new Error("Reuse requires the exact active files");
           commit = () => {
+            checkCurrent();
+            repo.releaseHealth.assertEligible(choice.release.id,choice.transfer.nativeId);
             store.reuse(acquisitionId,choice.transfer.id,files.map(f => f.id));
             return {to:"done"};
           };
@@ -196,8 +142,9 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
       async stageForPublication(evidence: {transferId:string;releaseId:string;items:Coverage}) {
         commit = () => {
           checkCurrent();
+          repo.releaseHealth.assertEligible(evidence.releaseId,plan.attempts[plan.position]!.transfer.nativeId);
           store.stage({acquisitionId,versionId,...evidence});
-          return {to:"ready",stage:"verify",state:{v:1,versionId,baseline:plan.baseline,sent:[],pending:[]}};
+          return {to:"ready",stage:"verify",state:{v:2,versionId,baseline:plan.baseline}};
         };
         return "done" as const;
       },

@@ -92,6 +92,11 @@ function albumClients(root: string) {
     async submitted(version, ids) {
       return ids.filter(id => published.get(version)?.some(row => row.itemId === id));
     },
+    async retract(version, ids) {
+      const keep = published.get(version)?.filter(row => !ids.includes(row.itemId));
+      if (keep?.length) published.set(version,keep);
+      else published.delete(version);
+    },
     async verify(version, coverage) {
       const visible = published.get(version);
       if (!visible) return [];
@@ -398,10 +403,101 @@ test("only the last withdrawal cancels a staged upgrade and neither unpublishes 
   const status = () => db.query("SELECT status FROM lifecycle_acquisitions WHERE reason='upgrade'").values();
   expect(status()).toEqual([["open"]]);
   expect((await command("second", "withdraw", { requestId: second.requestId })).jobId).toEqual(expect.any(Number));
-  expect(repo.getJobStatus(upgrade.jobId!)).toBe("cancelled");
+  expect(repo.getJobStatus(upgrade.jobId!)).not.toBe("cancelled");
+  expectTracks(0, original!, staged!);
+  await run(upgrade.jobId!);
+  expect([...f.published.keys()]).toEqual([original!]);
   expect(status()).toEqual([["cancelled"]]);
   expectTracks(0, original!);
   expect(f.removals).toEqual([]);
+});
+
+test("lost publish reply and partial withdrawal reconcile just the abandoned track on restart", async () => {
+  using f = fixture();
+  const first = await f.app.command("first");
+  f.services.families[0]!.resolve = async () => ({ workId,items:[tracks[0]!] });
+  await f.app.command("second");
+  const publish = f.services.publish;
+  f.services.publish = async (version,coverage) => {
+    await publish(version,coverage);
+    await f.app.command("first","withdraw",{requestId:first.requestId});
+    throw new Error("Lost publication response");
+  };
+  await expect(f.app.run(first.jobId!)).rejects.toThrow("Lost publication response");
+  const retract = f.services.retract;
+  let calls = 0;
+  f.services.retract = async (version,ids) => {
+    calls++;
+    expect(ids).toEqual([tracks[1]!.id]);
+    await retract(version,ids);
+    throw new Error("Lost retraction response");
+  };
+  await expect(f.restart().run(first.jobId!)).rejects.toThrow("Lost retraction response");
+  await f.restart().run(first.jobId!);
+  expect(calls).toBe(1);
+  expect([...f.published.values()][0]?.map(row => row.itemId)).toEqual([tracks[0]!.id]);
+  expect(f.removals).toEqual([]);
+});
+
+test("returning demand after an interrupted retraction restores publication without another transfer", async () => {
+  using f = fixture("fresh");
+  const first = await f.app.command("first");
+  f.state.missingEncore = true;
+  await expect(f.app.run(first.jobId!)).rejects.toThrow("Publication not verified");
+  await f.app.command("first","withdraw",{requestId:first.requestId});
+  const retract = f.services.retract;
+  f.services.retract = async (version,ids) => {
+    await retract(version,ids);
+    throw new Error("Lost retraction response");
+  };
+  await expect(f.app.run(first.jobId!)).rejects.toThrow("Lost retraction response");
+  expect(f.published.size).toBe(0);
+  const app = f.restart();
+  expect((await app.command("second")).jobId).toBe(first.jobId);
+  f.state.missingEncore = false;
+  await app.run(first.jobId!);
+  expect(f.registrations).toEqual(["original"]);
+  app.expectTracks(1,[...f.published.keys()][0]!);
+});
+
+test("a successful retraction response is not proof of absence", async () => {
+  using f = fixture();
+  const first = await f.app.command("first");
+  f.state.missingEncore = true;
+  await expect(f.app.run(first.jobId!)).rejects.toThrow("Publication not verified");
+  const staged = [...f.published.keys()][0]!;
+  await f.app.command("first","withdraw",{requestId:first.requestId});
+  const retract = f.services.retract;
+  f.services.retract = async () => {};
+  await expect(f.app.run(first.jobId!)).rejects.toThrow("Retraction not verified");
+  f.app.expectTracks(0,null,staged);
+  f.services.retract = retract;
+  const app = f.restart();
+  await app.run(first.jobId!);
+  app.expectTracks(0,null);
+  expect(f.published.size).toBe(0);
+});
+
+test("a confirmed defect during verification prevents activation but does not block cleanup", async () => {
+  using f = fixture();
+  const first = await f.app.command("first");
+  const verify = f.services.verify;
+  f.services.verify = async (version,coverage) => {
+    const visible = await verify(version,coverage);
+    f.app.db.run("INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)",[
+      "release-health:torrent:1",JSON.stringify({
+        version:1,status:"confirmed-nuked",
+        source:{id:1,clientId:"fixture",nativeId:"original",offerKey:""},
+        reports:[{reportId:crypto.randomUUID(),reportedByUserId:1,reason:"Damaged",reportedAt:new Date().toISOString()}],
+      }),new Date().toISOString(),
+    ]);
+    return visible;
+  };
+  await expect(f.app.run(first.jobId!)).rejects.toThrow("confirmed defective release");
+  f.app.expectTracks(1,null,[...f.published.keys()][0]!);
+  await f.app.command("first","withdraw",{requestId:first.requestId});
+  await f.restart().run(first.jobId!);
+  expect(f.published.size).toBe(0);
 });
 
 test("a shared pack survives partial withdrawal and publishes only the remaining listener's track", async () => {

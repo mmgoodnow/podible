@@ -59,6 +59,9 @@ export type ItemServices = {
   // Idempotent per (version, item): a crash can hide both the acknowledgement
   // and the external effect until the consumer's index catches up.
   publish(version: string, coverage: Coverage): Promise<void>;
+  // Remove only these staged bindings. Never remove a file, another version
+  // of the item, or another item sharing the same file.
+  retract(version: string, itemIds: readonly string[]): Promise<void>;
   // Reconcile interrupted writes at the publisher, not its downstream index.
   // Omission means definitely absent; throw if acceptance is unknown.
   submitted(version: string, itemIds: readonly string[]): Promise<string[]>;

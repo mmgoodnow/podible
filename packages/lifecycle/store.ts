@@ -83,10 +83,29 @@ export class LifecycleStore {
       if (!ids.length) throw new Error("No active request for this user");
       const attempts = new AttemptStore(this.db);
       for (const attempt of attempts.abandonedBy(requestId)) {
-        this.db.run(`DELETE FROM lifecycle_publications WHERE status='staged' AND scope IS NULL AND version_id IN
-          (SELECT id FROM lifecycle_versions WHERE acquisition_id=?)`, [attempt]);
+        // A staged binding may already exist outside SQLite. Its current
+        // writer owns reconciliation even after the last request leaves.
+        if (this.row(`SELECT 1 FROM lifecycle_publications p JOIN lifecycle_versions v ON v.id=p.version_id
+          WHERE v.acquisition_id=? AND p.status='staged' AND p.scope IS NULL`,attempt)) continue;
         attempts.finish(attempt,at,"cancelled");
       }
+    });
+  }
+  assertStaged(id: string, versionId: string) {
+    if (this.status(id) !== "open" ||
+        !this.row("SELECT 1 FROM lifecycle_versions WHERE id=? AND acquisition_id=?",versionId,id) ||
+        this.row("SELECT 1 FROM lifecycle_publications WHERE version_id=? AND status='active'",versionId))
+      throw new Error("Publication no longer staged");
+    equalCoverage(this.members(id),this.ids(
+      "SELECT item_id AS id FROM lifecycle_publications WHERE status='staged' AND scope IS NULL AND version_id=?",versionId));
+  }
+  cancelStaged(id: string, versionId: string) {
+    this.transaction(at => {
+      const attempts = new AttemptStore(this.db);
+      this.assertStaged(id,versionId);
+      if (attempts.wanted(id).length) throw new Error("Publication cancellation no longer authorized");
+      this.db.run("DELETE FROM lifecycle_publications WHERE status='staged' AND scope IS NULL AND version_id=?",[versionId]);
+      attempts.finish(id,at,"cancelled");
     });
   }
   private members(id: string) {

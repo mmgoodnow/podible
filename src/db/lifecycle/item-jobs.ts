@@ -133,7 +133,17 @@ export class ItemJobs {
       throw new Error("Mismatched selection checkpoint");
   }
 
-  scope({ id, workId, action }: ItemCommand): ItemScope {
+  versionSource(version: string, acquisition: string) {
+    const source = this.db.query<{ key:string; infoHash:string },[string,string]>(`
+      SELECT r.release_id AS key,t.native_id AS infoHash FROM lifecycle_version_releases r
+      JOIN lifecycle_version_transfers o USING(version_id,acquisition_id)
+      JOIN lifecycle_transfers t ON t.id=o.transfer_id
+      WHERE r.version_id=? AND r.acquisition_id=?`).get(version,acquisition);
+    if (!source) throw new Error("Missing staged source");
+    return source;
+  }
+
+  scope({ id, workId, action }: ItemCommand, phase: "acquire" | "reconcile" = "acquire"): ItemScope {
     const items = this.db.query<{ id:string; workId:string; format:string; policyKey:string; reason:string },[string]>(`
       SELECT i.id,i.work_id AS workId,i.format,i.policy_key AS policyKey,a.reason
       FROM lifecycle_acquisition_items m JOIN lifecycle_items i ON i.id=m.item_id
@@ -144,7 +154,7 @@ export class ItemJobs {
       const { active,claims,evicted } = this.store.item(id);
       return { id,format,policyKey,wanted:claims > 0 && !evicted,active,files:active ? this.files(active,id) : [] };
     });
-    if (!members.some(item => item.wanted)) throw new Error("Item demand changed");
+    if (phase === "acquire" && !members.some(item => item.wanted)) throw new Error("Item demand changed");
     return { workId,action,items: members };
   }
 }

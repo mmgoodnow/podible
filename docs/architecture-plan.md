@@ -253,7 +253,14 @@ transfer checkpoints and a request returning during publication. Complete
 pack provenance stays intact; publication and activation require current
 demand. After an interrupted batch, reconcile each unconfirmed item with
 the publisher before retrying. Index visibility is not a submission receipt.
-Publishers must also be idempotent by version and item.
+Publishers must also be idempotent by version and item. The generic
+[publication worker](../src/worker/item-publication.ts) reconciles the
+staged roster with the publisher even after the last request leaves. It
+retracts only abandoned staged bindings, confirms absence before cancellation
+and rechecks source health before submission and activation. Album tests
+exercise lost publish and retraction acknowledgements, returning demand,
+ineffective cleanup and a defect reported during verification. This does
+not establish equivalent behavior in the native publishers.
 
 The [acquisition engine](../packages/engine/acquisition.ts) now checks for
 publication recovery before restoring registration, transfer or inspection.
