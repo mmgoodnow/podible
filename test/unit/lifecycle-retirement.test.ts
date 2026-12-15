@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { assertNoRetirement, RetirementStore } from "@podible/lifecycle/retirement";
 import { installLifecycle } from "@podible/lifecycle/schema";
-import { AttemptStore, LifecycleStore, VersionStore } from "@podible/lifecycle/store";
+import { AttemptStore, DemandStore, LifecycleStore, VersionStore } from "@podible/lifecycle/store";
 
 const workId = "work";
 const item = (id: string) => ({ id,format: "unit",policyKey: id });
@@ -73,6 +73,19 @@ test("claim is exclusive, survives restart and retires the registration without 
   }
   expect(reopened.query("SELECT file_id FROM lifecycle_transfer_files ORDER BY file_id").values()).toEqual([["a"],["b"]]);
   expect(reopened.query("SELECT id FROM lifecycle_files ORDER BY id").values()).toEqual([["a"],["b"]]);
+});
+
+test("renewal cannot reactivate a retiring item omitted from the new coverage", () => {
+  using db = fixture();
+  const retirement = new RetirementStore(db);
+  const demand = new DemandStore(db);
+  expect(retirement.claim(workId,"source","op","1")).toBe(true);
+  const renewal = { ...request,source:"direct",items:[item("extra")] };
+  expect(() => demand.request(renewal,"2","renew")).toThrow(/retirement/);
+  expect(new LifecycleStore(db).item("a").claims).toBe(0);
+  retirement.finish(workId,"source","op","3");
+  demand.request(renewal,"4","renew");
+  for (const id of ["a","b","extra"]) expect(new LifecycleStore(db).item(id).claims).toBe(1);
 });
 
 test("pending recovers only the exact operation after restart, even when eligibility has changed", () => {

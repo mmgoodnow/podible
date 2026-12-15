@@ -34,6 +34,10 @@ export class DemandStore {
         this.db.run("INSERT INTO lifecycle_requests(id,user_id,source,created_at) VALUES(?,?,?,?)",
           [input.id,input.userId,input.source,at]);
       } else if (renewing) {
+        // Renewal reopens all prior membership, not only the new selection.
+        const priorItems = this.db.query<{item_id:string},[string]>(
+          "SELECT item_id FROM lifecycle_request_items WHERE id=?").all(input.id);
+        assertNoRetirement(this.db,priorItems.map(row => row.item_id));
         this.db.run("UPDATE lifecycle_requests SET withdrawn_at=NULL,created_at=? WHERE id=?", [at,input.id]);
         this.db.run("UPDATE lifecycle_items SET evicted=0 WHERE id IN (SELECT item_id FROM lifecycle_request_items WHERE id=?)", [input.id]);
         this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
