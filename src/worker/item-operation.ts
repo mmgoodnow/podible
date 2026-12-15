@@ -1,5 +1,6 @@
 import { acquire, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
 import { observeParts, submitParts } from "@podible/engine/parts";
+import { beginRetirementPass } from "@podible/engine/retirement";
 import { exactCoverage } from "@podible/engine/activation";
 import { candidateRejection } from "@podible/engine/rules";
 import { ownedRegistration, retireRegistration, sameFiles } from "../media/transfer-controls";
@@ -8,7 +9,7 @@ import { jobKey, type ItemJobs } from "../db/lifecycle/item-jobs";
 import type { Transition } from "../db/operations";
 import {
   choiceParts, orderedChoice, familyFor, itemCommand, type ReleaseChoice, type Coverage, type ItemCommand,
-  type ItemServices, type Registration, type Selection,
+  type ItemServices, type Registration, type Selection, type Transfer,
 } from "../media/item-family";
 import type { JobRow } from "../app-types";
 import type { WorkerContext } from "./context";
@@ -29,29 +30,21 @@ class BlockedRegistration extends ReconciledRejection {
 async function retire(jobs: ItemJobs, command: ItemCommand, services: ItemServices, active: () => void): Promise<Transition> {
   const { workId,id } = command;
   const store = jobs.retirement;
-  const pending = store.pending(workId,id);
-  const reviews = pending.length ? pending.map(transfer => ({transfer,due:0})) : store.reviews(workId);
-  let retryAt = Infinity;
-  for (const {transfer,due} of reviews) {
-    if (due > Date.now()) {
-      retryAt = Math.min(retryAt,due);
-      continue;
-    }
-    if (!pending.length && store.busy(transfer)) {
-      retryAt = Math.min(retryAt,Date.now()+3_600_000);
-      continue;
-    }
-    const removed = await retireRegistration(services,{
-      transfer,operationId:id,pending:pending.length > 0,assertActive:active,
+  const review = (transfer:Transfer,pending:boolean) => ({
+    clientId:transfer.clientId,nativeId:transfer.nativeId,
+    run:() => retireRegistration(services,{
+      transfer,operationId:id,pending,assertActive:active,
       seedOnly:() => store.seedOnly(transfer.id),
       files:() => jobs.registrationFiles(transfer.id),
       claim:authorize => store.claim(workId,transfer.id,id,new Date().toISOString(),authorize),
       finish:() => store.finish(workId,transfer.id,id,new Date().toISOString()),
-    });
-    if (!removed) retryAt = Math.min(retryAt,Date.now()+3_600_000);
-  }
-  if (Number.isFinite(retryAt)) return {to:"waiting",stage:"retire",deadline:retryAt};
-  return pending.length ? {to:"ready",stage:"retire"} : {to:"done"};
+    }),
+  });
+  const pass = await beginRetirementPass(store.pending(workId,id).map(transfer => review(transfer,true)));
+  active();
+  for (const {transfer,due} of store.reviews(workId))
+    await pass.consider({...review(transfer,false),due,busy:() => store.busy(transfer)});
+  return pass.deadline === null ? {to:"done"} : {to:"waiting",stage:"retire",deadline:pass.deadline};
 }
 
 function authorize({repo,itemServices:services}: WorkerContext, job: JobRow) {

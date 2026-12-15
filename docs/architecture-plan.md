@@ -25,7 +25,7 @@ No score substitutes for authorization or a successful restore.
 | Acceptance area | Weight | Estimate | What still needs to be true |
 |---|---:|---:|---|
 | One model | 20% | 75% | Fresh and converted databases have none of the 24 old relations. After a separately approved conversion, remove old writers, readers and layout switches from the application. |
-| One engine | 30% | 65% | Returning requests, interrupted transfers, ordered submission, lost add replies, publisher waits, recovery of committed files, withdrawal decisions and video file removal share behavior. Unify remaining part coordination, withdrawal execution and retirement of client registrations. Keep only format and service rules in the families. |
+| One engine | 30% | 65% | Ordered submission and resumption, lost add replies, publisher waits, recovery of committed files, withdrawal decisions and client removal share behavior. Unify remaining child dispatch, withdrawal execution and retirement intent storage. Keep only format and service rules in the families. |
 | Ownership and safety | 15% | 80% | Require the same explicit file origins and holds everywhere, including repairs and reuse. An operation receipt must not substitute for ownership. |
 | Durable operations | 10% | 90% | Leases, waits, stalls and restart are shared. Prove the remaining publisher and cleanup effects end to end under interruption. |
 | Fourth family | 15% | 70% | The album uses the real RPC, dispatcher and verification gate. Eliminate the separate recovery and retirement paths before treating this as the recipe for a fourth family. |
@@ -42,7 +42,7 @@ replays the same situation across families. Delete the old decision paths.
 | A choice needs multiple transfers | [Ordered submission, resumption and readiness](../packages/engine/parts.ts), [part ownership](../src/db/lifecycle/parts.ts), [settling lost replies](../src/worker/settle-add.ts) and [whether to try another choice](../packages/engine/acquisition.ts) are shared. [Books](../src/worker/book-operation.ts) still dispatch child jobs, while the [item worker](../src/worker/item-operation.ts) observes the group under one lease. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
 | A job restarts during publication | The [engine](../packages/engine/activation.ts) verifies accepted writes and repairs committed output. Shared installations use an [explicit producer](../src/db/lifecycle/book-outputs.ts) for imported book assets. Finding the right stage still differs for books, finished video acquisitions and item checkpoints. The durable publication should identify the responsible job and outstanding work without parsing a family decision. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
 | The last requester leaves, or returns | [One decision](../packages/engine/demand.ts) identifies jobs to stop and staged writes to reconcile. [Video](../src/media/request-lifecycle.ts) still schedules its own reconciliation, [books](../src/worker/book-operation.ts) wake a child job, and [item jobs](../src/db/lifecycle/item-jobs.ts) schedule a grace review. Move those commands to one owner. | A request can cover one format, a whole season or an exact performance. Withdrawal does not authorize file deletion. |
-| Cleanup is interrupted | [Movie](../src/media/retention-execution.ts) and [TV](../src/media/tv-retention-execution.ts) now use [one file removal and restoration sequence](../packages/engine/eviction.ts). The [item-only retirement loop](../src/worker/item-operation.ts) still owns when to revisit a busy torrent. Move scheduling, claiming and settling client removal into the same operation across families. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. Removing a torrent registration is not deleting files. |
+| Cleanup is interrupted | [Movies and TV share file removal and restoration](../packages/engine/eviction.ts). [Registration retirement](../packages/engine/retirement.ts) now orders pending work, gates removal and confirms absence. The maintenance and item adapters still discover candidates separately and record different intent shapes in the registration journal. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. Removing a torrent registration is not deleting files. |
 
 ### Implementation evidence
 
@@ -1433,11 +1433,33 @@ All three regressions failed before the change. Local acceptance passed:
 runtime entrypoints, eight interruption cases and eight previous-worker
 restores on fixtures. Independent review of this change is still pending.
 
-**Next behavior gate:** Eliminate the separate child dispatch policy.
-Remove fallbacks for unmapped historical imports only after proving ownership.
-Use one retirement operation to
-recheck obligations, defer a busy transfer and recover an uncertain removal.
-Keep client registration removal distinct from deleting files.
+**Record-only retirement (local):** [Maintenance](../src/media/torrent-retirement-worker.ts)
+and the [item worker](../src/worker/item-operation.ts) reconcile pending
+removals before considering new ones. A pass considers each client and
+native transfer ID once, and skips busy registrations. Item jobs schedule
+the next review at the earliest deadline; maintenance uses its existing
+periodic job and work budget.
+
+The [shared removal operation](../packages/engine/retirement.ts) requires a
+single synchronous authorization at dispatch, checks the observed proof
+and the last saved proof, and confirms absence before finishing. An existing
+dispatch can reconcile confirmed absence after restart. A client error is
+not absence. [Fault injection](../test/unit/torrent-retirement.test.ts)
+reproduced duplicate, skipped and late authorizations in the maintenance
+path before the change. [Operation tests](../test/unit/registration-removal.test.ts)
+cover conflicting claims, stale counters, lost lease, grace and duplicate
+nominations. The Transmission adapter still checks its session and numeric
+record identity. A pack replacement still requires its own Plex proof.
+Neither adapter may delete files. Local acceptance passed: 3,050 tests
+across 279 files, typecheck, web build, generated database types, runtime
+entrypoints, eight interruption cases and eight isolated previous-worker
+restores. Independent review of the new scheduling and dispatch rules is
+pending; these runs did not access production.
+
+**Next behavior gate:** Eliminate the separate child dispatch policy and
+move withdrawal commands to one owner. Converge the two intent formats and
+candidate inventories without losing existing claims. Remove fallbacks
+for unmapped historical imports only after proving ownership.
 
 ### Migration and rollback
 

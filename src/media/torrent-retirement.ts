@@ -1,7 +1,7 @@
 import { ownsMaintenance } from "../worker/maintenance-operation";
 import { testItemSchema, type TestItem } from "./torrent-retirement-types";
 import { completeDaemonRecord, daemonRemovalProof, RemovalNotSent } from "./torrent-retirement-transmission";
-import { permitsRemoval, unusedRegistration } from "@podible/engine/retirement";
+import { permitsRemoval, retireRecord, unusedRegistration } from "@podible/engine/retirement";
 import { assertWorkerActive } from "../worker/context";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
@@ -167,9 +167,11 @@ export class TorrentRetirement {
     if (!packNomination) { await verifyStewardshipDirectory(this.repo, binding); active(); }
     const snapshot = await daemon.read(binding, !!packNomination); active();
     if (intent) {
-      if (!snapshot.record && intent.phase !== "planned" &&
+      if (snapshot.record === null && intent.phase !== "planned" &&
           snapshot.clientId === intent.clientId && snapshot.identityDigest === intent.daemonIdentityDigest) {
-        intent = finish(intent, "retired", "Exact record is absent after record-only dispatch; files and bindings were retained.");
+        await retireRecord({active,record:null,dispatchedBefore:true,finish:() => {
+          intent = finish(intent!, "retired", "Exact record is absent after record-only dispatch; files and bindings were retained.");
+        }});
         return { status: "retired", intent: view(intent), blockers: [] };
       }
       if (testItem && intent.phase === "planned") {
@@ -286,39 +288,54 @@ export class TorrentRetirement {
         return { status: "pending", intent: view(intent), blockers: ["current-pack-proof-unavailable"] };
       }
     } else assertIntent(intent);
-    try { await daemon.removeRecord(binding, snapshot, obligation, checked => {
-      assertIntent(intent!);
-      if (originCancelled(intent!)) throw new Error("Dispatch origin cancelled");
-      if (!permitsRemoval(checked,proof,observedSeedFloor(this.repo,binding),obligation))
-        throw new Error("Final registration evidence changed");
-      if (retirementDigest(checked) !== retirementDigest(proof))
-        intent = transition(intent!, "dispatching", intent!.reason, false, checked);
-    }, packCheck ? async fresh => {
-      const pack = packCheck();
-      verifyPackCandidate(pack, fresh, Math.max(seedFloor, row.secondsSeeding));
-      if (await verifyPackAnchor(pack, fresh, daemon, active) !== intent!.packProof!.anchorDigest)
-        throw new Error("Pack daemon record changed immediately before dispatch");
-    } : undefined); }
-    catch (error) {
-      active();
-      if (firstDispatch && error instanceof RemovalNotSent) {
+    const result = await retireRecord({
+      active,dispatchedBefore:!firstDispatch,
+      record:{
+        observed:proof,obligation,seedFloor:() => Math.max(seedFloor,observedSeedFloor(this.repo,binding)),
+        claim:authorize => {
+          assertIntent(intent!);
+          if (originCancelled(intent!)) throw new Error("Dispatch origin cancelled");
+          const checked = authorize(intent!.removalProof ?? null);
+          if (!checked) return false;
+          if (retirementDigest(checked) !== retirementDigest(intent!.removalProof))
+            intent = transition(intent!, "dispatching", intent!.reason, false, checked);
+          return true;
+        },
+        remove:authorize => daemon.removeRecord(binding,snapshot,obligation,checked => {
+          if (!authorize(checked)) throw new Error("Final registration evidence changed");
+        }, packCheck ? async fresh => {
+          const pack = packCheck();
+          verifyPackCandidate(pack, fresh, Math.max(seedFloor, row.secondsSeeding));
+          if (await verifyPackAnchor(pack, fresh, daemon, active) !== intent!.packProof!.anchorDigest)
+            throw new Error("Pack daemon record changed immediately before dispatch");
+        } : undefined),
+        confirmAbsent: async () => {
+          await this.adapters.afterCheckpoint?.("remove-returned"); active();
+          const after = await daemon.read(binding); active();
+          if (!packCheck || after.record || after.clientId !== intent!.clientId || after.identityDigest !== intent!.daemonIdentityDigest)
+            assertSameDaemon(intent!, after);
+          return after.record === null;
+        },
+      },
+      finish:() => {
+        intent = finish(intent!, "retired", packCheck
+          ? "Exact superseded single-episode record is absent; files, original bindings and observation history were retained."
+          : "Exact record absence confirmed; files, original bindings and observation history were retained.");
+      },
+    });
+    if (result.status === "interrupted") {
+      if (firstDispatch && !result.authorized && result.error instanceof RemovalNotSent) {
         intent = finish(intent,"aborted","Client verification failed before any remove was sent.");
         return {status:"aborted",intent:view(intent),blockers:[]};
       }
       intent = transition(intent, "uncertain", "Remove acknowledgement unavailable; retain the durable fence and reconcile the exact record before replay.", !!packCheck || !!testItem);
       return { status: "pending", intent: view(intent), blockers: [] };
     }
-    await this.adapters.afterCheckpoint?.("remove-returned"); active();
-    const after = await daemon.read(binding); active();
-    if (!packCheck || after.record || after.clientId !== intent.clientId || after.identityDigest !== intent.daemonIdentityDigest)
-      assertSameDaemon(intent, after);
-    if (after.record) {
-      intent = transition(intent, "uncertain", "Record remains present after remove acknowledgement; reconcile before retrying.");
+    if (result.status !== "retired") {
+      intent = transition(intent, "uncertain", result.status === "defer" ? "Removal proof changed; reconcile before retrying."
+        : "Record remains present after remove acknowledgement; reconcile before retrying.");
       return { status: "pending", intent: view(intent), blockers: [] };
     }
-    intent = finish(intent, "retired", packCheck
-      ? "Exact superseded single-episode record is absent; files, original bindings and observation history were retained."
-      : "Exact record absence confirmed; files, original bindings and observation history were retained.");
     return { status: "retired", intent: view(intent), blockers: [] };
   }
 }

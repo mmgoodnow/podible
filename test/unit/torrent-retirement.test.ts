@@ -6,7 +6,7 @@ import { retirementFixture, retirementFixtureClient, retirementFixtureHash, reti
 import { TorrentRetirement } from "../../src/media/torrent-retirement";
 import { admitTorrentUse, assertTorrentDatabaseWritable, assertNoPendingTorrentRetirements, createOrphanRetirementFence, finishTorrentUse } from "../../src/media/torrent-retirement-admission";
 import { allTrackerRetirementEvidence, qualifiedRetirementEvidence, readRetirementEvidence, recordRetirementEvidence, retirementDigest } from "../../src/media/torrent-retirement-evidence";
-import { privateRetirementDaemon } from "../../src/media/torrent-retirement-transmission";
+import { daemonRemovalProof, privateRetirementDaemon } from "../../src/media/torrent-retirement-transmission";
 import { withTorrentUse } from "../../src/media/torrent-use";
 import { testWorker } from "../fixtures/native-worker";
 import { createTorrentRetirementRouter } from "../../src/rpc/torrent-retirement-router";
@@ -192,6 +192,29 @@ test("durable claim excludes the real producer wrapper and settings writer; safe
     expect(await s.service.execute(s.ctx, s.job, { ...s.locator, operationId })).toMatchObject({ status: "aborted" });
     expect(() => assertTorrentDatabaseWritable(s.db, s.ref)).not.toThrow();
     expect(s.repo.bookTorrents.get(retirementFixtureHash)).not.toBeNull();
+  } finally { await s.close(); }
+});
+
+test.each(["repeated","missing","late"] as const)("record removal refuses %s authorization and retains the claim", async fault => {
+  const s = await retirementFixture({converted:true});
+  try {
+    const operationId = randomUUID();
+    let send = () => {};
+    let dispatched = 0;
+    s.daemon.removeRecord = async (binding,snapshot,_,beforeSend) => {
+      send = () => {
+        beforeSend(daemonRemovalProof(binding,snapshot,s.now())!);
+        dispatched++;
+      };
+      if (fault === "repeated") { send(); send(); }
+      if (fault === "missing") s.setRecord(null);
+    };
+    const result = await s.service.execute(s.ctx,s.job,{...s.locator,operationId});
+    expect(dispatched).toBe(fault === "repeated" ? 1 : 0);
+    expect(result).toMatchObject({status:"pending",intent:{phase:"uncertain"}});
+    if (fault === "late") expect(send).toThrow();
+    expect(() => assertTorrentDatabaseWritable(s.db, s.ref)).toThrow("retiring");
+    expect(await fs.readFile(s.retainedFile, "utf8")).toBe("seed data must survive");
   } finally { await s.close(); }
 });
 
