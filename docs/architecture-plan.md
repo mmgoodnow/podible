@@ -2,7 +2,63 @@
 
 Make the shared media engine responsible for shared behavior. Keep one self-hosted service. Replace replay with small, explicit operations in the application database, without sacrificing crash recovery or seeding obligations.
 
-## Active plan: one lifecycle, one worker
+## Active decision: replace the family-specific lifecycle
+
+The previous plan shared a loop but left three different stores and several
+independent definitions of demand. **That is not consolidation.** This decision
+supersedes the plans below. The destination is one SQLite database, a single
+service, and statically linked private workspaces. No runtime plugins. Accept
+breaking internal changes; do not compromise rollback or seed obligations.
+
+The test of completion is deletion: adding an album must not require new
+acquisition, transfer, ownership, publication, scheduling or retention tables,
+or new conditionals in their owners. A passing isolated album test is evidence
+for one layer, not for integration with the server.
+
+| Owner | What it owns | Current evidence / remaining gate |
+|---|---|---|
+| [Lifecycle storage](../packages/lifecycle/schema.ts) | Work, item, demand, release, attempt, transfer, file, version, publication and the links between them | [Offline conversion](../src/db/lifecycle/convert.ts) and [transactional commands](../packages/lifecycle/store.ts) exist. **Not the server's store yet.** |
+| Engine | Shared selection loop and lifecycle decisions. A request is not ownership, and an eviction is not a withdrawal. | The running app shares withdrawal across movies and TV. Route all three families through the same command surface, including book library intent, episode subsets, grace and cancellation. Remove per-family acquisition writers. |
+| [Operations](../packages/operations/admission.ts) | Fair admission, leases, cancellation, progress, checkpoints, retry and recovery | The actual worker uses fair admission. Still move job-independent lease/transition code here, bound stalled effects without ever overlapping live writers, and expose stall and queue age. |
+| Transfer and storage | One registration per client identity, provenance, physical safety, publication and retirement | Move proof and registration behavior behind capabilities. Unknown lineage never authorizes deletion. Route defective releases through the same recovery path for all supported families. Retire direct per-family joins. |
+| Discovery, policy and families | Catalog identity, release interpretation, coverage, quality, inspection and presentation | Adapters must expose typed capabilities. Derive routing from the static composition root. Keep provider clients independent of lifecycle decisions. |
+| Server and clients | Compose dependencies, authenticate, expose commands and read models | Consume the same decision history for activity, operator diagnostics and metrics. No family fallback for an unknown key. |
+
+**Next merge gate:** start with a disposable converted mixed catalog, use
+the production request API and dispatcher to fulfill and upgrade an item from
+each family, restart between stage and activation, and prove there were no
+writes to the old lifecycle tables. Run a synthetic fourth family through that
+same route, not a bespoke runner. Then delete legacy writers and readers,
+including old worker fixture shortcuts, before selecting the new schema as
+the only startup path. No dual writes or indefinite compatibility mode.
+
+### Migration and rollback
+
+Run `bun run rehearse:lifecycle /path/to/closed-backup.sqlite` on a **closed
+backup of the current application schema**, never a live WAL database. Only
+the private temporary copy is opened. This is a read-back rehearsal, not an
+installation command. The destination is discarded. A failed conversion rolls
+back the schema and rows together; a valid conversion must reopen, pass SQLite
+integrity and foreign key checks, and match source counts. The source must be
+unchanged. [Mixed catalog and rollback tests](../test/integration/lifecycle-versions.test.ts).
+
+Do not equate a passing count check with cutover readiness. Review open
+attempts lacking exact coverage, transfers with no file proof, alternative
+book editions, unresolved provider IDs, and files already known to be missing.
+The legacy rows still hold catalog facts, client locations, source metadata,
+policy contents, command history, and publication/retirement fences. Preserve
+and verify those before dropping any tables. Keep historical IDs opaque;
+multiple releases can contribute to one edition and one file can cover many
+episodes. Do not infer every episode from a season request.
+
+Before rollout: rehearse on a frozen deployment backup, verify a restore with
+the previous binary, quiesce all writers, compare the final backup to the
+rehearsal, switch once, and verify library selection, access, transfers,
+in-flight work and seed obligations before enabling new effects. A restore
+after external effects requires reconciliation, not just a database swap.
+Old migrations before the supported baseline are not an import path.
+
+## Previous plan: one lifecycle, one worker
 
 This sequence supersedes the historical priority lists below. The goal is to add
 a format by supplying its catalog, selection, inspection and publication rules,

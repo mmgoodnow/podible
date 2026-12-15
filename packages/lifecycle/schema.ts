@@ -1,0 +1,97 @@
+import type { Database } from "bun:sqlite";
+
+// Install once on an isolated destination. IDs are opaque: family adapters
+// assign stable IDs to catalog objects; no query parses an ID to route work.
+export function installLifecycle(db: Database) {
+  if (!(db.query("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys)
+    throw new Error("Lifecycle storage requires foreign keys");
+  db.exec(`
+    CREATE TABLE lifecycle_works(
+      id TEXT PRIMARY KEY, family TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE lifecycle_items(
+      id TEXT PRIMARY KEY, work_id TEXT NOT NULL REFERENCES lifecycle_works,
+      format TEXT NOT NULL, policy_key TEXT NOT NULL,
+      evicted INTEGER NOT NULL DEFAULT 0 CHECK(evicted IN (0,1))
+    ) STRICT;
+    CREATE INDEX lifecycle_work_items ON lifecycle_items(work_id);
+    CREATE TABLE lifecycle_demands(
+      id TEXT NOT NULL, item_id TEXT NOT NULL REFERENCES lifecycle_items,
+      source TEXT NOT NULL, user_id INTEGER, created_at TEXT NOT NULL, withdrawn_at TEXT,
+      PRIMARY KEY(id,item_id)
+    ) STRICT;
+    CREATE INDEX lifecycle_item_claims ON lifecycle_demands(item_id,withdrawn_at);
+    CREATE TABLE lifecycle_releases(
+      id TEXT PRIMARY KEY, provider TEXT NOT NULL, external_id TEXT
+    ) STRICT;
+    CREATE TABLE lifecycle_acquisitions(
+      id TEXT PRIMARY KEY, reason TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('open','finished','cancelled')),
+      created_at TEXT NOT NULL, finished_at TEXT,
+      CHECK ((status='open') = (finished_at IS NULL))
+    ) STRICT;
+    CREATE TABLE lifecycle_acquisition_items(
+      acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions,
+      item_id TEXT NOT NULL REFERENCES lifecycle_items,
+      PRIMARY KEY(acquisition_id,item_id)
+    ) STRICT;
+    CREATE INDEX lifecycle_item_attempts ON lifecycle_acquisition_items(item_id);
+    CREATE TABLE lifecycle_transfers(
+      id TEXT PRIMARY KEY, client_id TEXT NOT NULL, native_id TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX lifecycle_transfer_identity ON lifecycle_transfers(client_id,native_id);
+    CREATE TABLE lifecycle_acquisition_transfers(
+      acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions,
+      transfer_id TEXT NOT NULL REFERENCES lifecycle_transfers,
+      PRIMARY KEY(acquisition_id,transfer_id)
+    ) STRICT;
+    CREATE INDEX lifecycle_transfer_attempts ON lifecycle_acquisition_transfers(transfer_id);
+    CREATE TABLE lifecycle_acquisition_releases(
+      acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions,
+      release_id TEXT NOT NULL REFERENCES lifecycle_releases,
+      PRIMARY KEY(acquisition_id,release_id)
+    ) STRICT;
+    CREATE INDEX lifecycle_release_attempts ON lifecycle_acquisition_releases(release_id);
+    CREATE TABLE lifecycle_files(
+      id TEXT PRIMARY KEY, path TEXT NOT NULL, size_bytes INTEGER NOT NULL CHECK(size_bytes>=0)
+    ) STRICT;
+    CREATE TABLE lifecycle_transfer_files(
+      transfer_id TEXT NOT NULL REFERENCES lifecycle_transfers,
+      file_id TEXT NOT NULL REFERENCES lifecycle_files,
+      PRIMARY KEY(transfer_id,file_id)
+    ) STRICT;
+    CREATE INDEX lifecycle_file_transfers ON lifecycle_transfer_files(file_id);
+    CREATE TABLE lifecycle_versions(
+      id TEXT PRIMARY KEY, acquisition_id TEXT REFERENCES lifecycle_acquisitions, created_at TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE lifecycle_version_items(
+      version_id TEXT NOT NULL REFERENCES lifecycle_versions,
+      item_id TEXT NOT NULL REFERENCES lifecycle_items,
+      PRIMARY KEY(version_id,item_id)
+    ) STRICT;
+    CREATE INDEX lifecycle_item_versions ON lifecycle_version_items(item_id);
+    CREATE TABLE lifecycle_version_files(
+      version_id TEXT NOT NULL, item_id TEXT NOT NULL,
+      file_id TEXT NOT NULL REFERENCES lifecycle_files, sequence INTEGER NOT NULL,
+      PRIMARY KEY(version_id,item_id,file_id),
+      FOREIGN KEY(version_id,item_id) REFERENCES lifecycle_version_items
+    ) STRICT;
+    CREATE INDEX lifecycle_file_versions ON lifecycle_version_files(file_id);
+    CREATE TABLE lifecycle_file_sources(
+      version_id TEXT NOT NULL, item_id TEXT NOT NULL, file_id TEXT NOT NULL,
+      acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions,
+      PRIMARY KEY(version_id,item_id,file_id),
+      FOREIGN KEY(version_id,item_id,file_id) REFERENCES lifecycle_version_files
+    ) STRICT;
+    CREATE TABLE lifecycle_publications(
+      item_id TEXT NOT NULL, version_id TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('active','staged')),
+      PRIMARY KEY(item_id,status),
+      FOREIGN KEY(version_id,item_id) REFERENCES lifecycle_version_items
+    ) STRICT;
+    CREATE TABLE lifecycle_events(
+      sequence INTEGER PRIMARY KEY, item_id TEXT NOT NULL REFERENCES lifecycle_items,
+      event TEXT NOT NULL, reference TEXT NOT NULL, occurred_at TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX lifecycle_history ON lifecycle_events(item_id,sequence);
+  `);
+}

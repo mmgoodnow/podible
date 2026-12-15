@@ -1,6 +1,8 @@
 import { MINIMUM_SEED_SECONDS, seedObligation, unusedRegistration } from "@podible/engine/retirement";
 import { dispatchCopies } from "../../src/media/selected-copies";
-import { desiredAvailability } from "@podible/engine/demand";
+import { itemKey } from "@podible/engine/item";
+import { LifecycleStore } from "@podible/lifecycle/store";
+import { installLifecycle } from "@podible/lifecycle/schema";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -37,7 +39,21 @@ test("a test-only format shares transfer wakeups, crash recovery and verified ac
   const hash = "a".repeat(40);
   const client = new Set<string>();
   let searches = 0, adds = 0, probes = 0, observations = 0, complete = false;
-  let now = Date.now(), selected: string | null = null;
+  let now = Date.now();
+  const itemIds = tracks.map(itemKey);
+  const request = { family: "album", workId: "album:1",
+    items: itemIds.map(id => ({ id, format: "music", policyKey: "lossless" })) };
+  const lifecycle = (db: Database) => {
+    db.exec("PRAGMA foreign_keys=ON");
+    return new LifecycleStore(db, () => new Date(now).toISOString());
+  };
+  function selected() {
+    using db = new Database(file);
+    const store = lifecycle(db);
+    const versions = new Set(itemIds.map(id => store.item(id).active));
+    expect(versions.size).toBe(1);
+    return [...versions][0];
+  }
   const original = "b".repeat(40);
   const work = (kind: string, stages: string[], ids: string[]): IndependentWork => ({
     kind, concurrency: 1, leaseMs: 1000,
@@ -53,6 +69,7 @@ test("a test-only format shares transfer wakeups, crash recovery and verified ac
   };
   async function tick() {
     using db = new Database(file);
+    const store = lifecycle(db);
     const ops = open(db);
     const claim = ops.claimIndependent(album)!;
     const replacing = claim.id === "upgrade";
@@ -70,6 +87,8 @@ test("a test-only format shares transfer wakeups, crash recovery and verified ac
             if (replacing) throw new Error("Lost add acknowledgement");
           }
           const bound = { ...release, clientId: "fixture" };
+          store.attach({ acquisitionId: claim.id, release: { id: claim.id, provider: "fixture", externalId: release.hash },
+            transfer: { id: claim.id, clientId: bound.clientId, nativeId: bound.hash } });
           progress.bind(bound);
           return bound;
         },
@@ -101,13 +120,18 @@ test("a test-only format shares transfer wakeups, crash recovery and verified ac
         async claim(trackIds: number[]) {
           const files = trackIds.map(id => ({ id, name: id + ".flac" }));
           const assign = fileClaims(tracks, files, file => file.id);
-          return tracks.map(track => assign(track.id, [track]).name);
+          const names = tracks.map(track => assign(track.id, [track]).name);
+          store.stage({ acquisitionId: claim.id, transferId: claim.id, versionId: claim.id,
+            items: itemIds.map((itemId, i) => ({ itemId, files: [
+              { id: claim.id + ":" + names[i], path: claim.id + "/" + names[i], sizeBytes: 100 },
+            ] })) });
+          return names;
         },
         async publish(files: string[]) {
           return activateVerified({
             assertActive,
             async verify() { return files.join(",") === "11.flac,12.flac"; },
-            promote() { selected = claim.id; return "done" as const; },
+            promote() { store.activate(claim.id, itemIds); return "done" as const; },
             unverified() { throw new Error("Do not replace the original"); },
           });
         },
@@ -122,7 +146,7 @@ test("a test-only format shares transfer wakeups, crash recovery and verified ac
       return acquire({ ...stages, attempts: [1],
         async select() {
           for (const item of tracks) expect(admitItem({ item, claims, evicted: false },
-            { available: selected !== null, allowReplacement: () => true })?.purpose).toBe(replacing ? "replacement" : "initial");
+            { available: store.item(itemKey(item)).active !== null, allowReplacement: () => true })?.purpose).toBe(replacing ? "replacement" : "initial");
           searches++;
           return registration.parse(JSON.parse(claim.input_json));
         },
@@ -136,15 +160,21 @@ test("a test-only format shares transfer wakeups, crash recovery and verified ac
     {
       using db = new Database(file);
       runMigrations(db);
+      db.exec("PRAGMA foreign_keys=ON");
+      installLifecycle(db);
+      const store = lifecycle(db);
+      store.request({ ...request, id: "first", userId: 8 });
+      store.begin({ id: "original", reason: "initial", itemIds });
       open(db).enqueue("original", "album", "search", { hash: original });
       expect(() => initializeJobs(db)).toThrow("Unconverted");
     }
     expect(await tick()).toBe("ready");
     expect(await tick()).toBe("done");
-    expect(String(selected)).toBe("original");
+    expect(selected()).toBe("original");
     complete = false;
     {
       using db = new Database(file);
+      lifecycle(db).begin({ id: "upgrade", reason: "upgrade", itemIds });
       open(db).enqueue("upgrade", "album", "search", { hash });
     }
     await expect(tick()).rejects.toThrow("Lost add acknowledgement");
@@ -158,10 +188,10 @@ test("a test-only format shares transfer wakeups, crash recovery and verified ac
       expect(new OperationStore(db, () => {}, () => now).signalTransfers("torrent:" + hash)).toBe(1);
     }
     await expect(tick()).rejects.toThrow("Interrupted between tracks");
-    expect(String(selected)).toBe("original");
+    expect(selected()).toBe("original");
     now += 1001;
     expect(await tick()).toBe("done");
-    expect({ selected: String(selected), searches, probes, observations, adds })
+    expect({ selected: selected(), searches, probes, observations, adds })
       .toEqual({ selected: "upgrade", searches: 2, probes: 4, observations: 3, adds: 2 });
     const use = (ok: boolean) => {
       using db = new Database(file);
@@ -198,15 +228,17 @@ test("a test-only format shares transfer wakeups, crash recovery and verified ac
       }
       expect(ops.claimIndependent(reuse)).toBeNull();
     }
-    const remaining = [...claims, {...claims[0]!,userId:9}];
-    remaining.shift();
+    using reader = new Database(file);
+    const store = lifecycle(reader);
+    store.request({ ...request, id: "second", userId: 9 });
+    store.withdraw("first", 8);
     const inventory = (binding = hash) => ({
       completeInventory: true, bindingDigest: binding, activeConsumers: 0,
-      domainBindings: tracks.filter(item => desiredAvailability({item,claims:remaining,evicted:false}) !== "unrequested").length,
+      domainBindings: itemIds.filter(id => store.item(id).claims > 0).length,
       activeAcquisitions: 0, activePublications: 0,
     });
     expect(unusedRegistration(hash,inventory())).toBe(false);
-    remaining.pop();
+    store.withdraw("second", 9);
     expect(unusedRegistration(hash,{...inventory(), completeInventory:false})).toBe(false);
     expect(unusedRegistration(hash,{...inventory(), activeConsumers:1})).toBe(false);
     expect(unusedRegistration("other",inventory())).toBe(false);

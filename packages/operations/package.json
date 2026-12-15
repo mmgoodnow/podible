@@ -1,0 +1,8 @@
+{
+  "name": "@podible/operations",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./admission": "./admission.ts"
+  }
+}

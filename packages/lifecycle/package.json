@@ -1,0 +1,9 @@
+{
+  "name": "@podible/lifecycle",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./schema": "./schema.ts",
+    "./store": "./store.ts"
+  }
+}
