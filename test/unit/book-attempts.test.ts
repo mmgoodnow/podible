@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { BookReleases } from "../../src/library/book-releases";
+import { BooksRepo } from "../../src/repo";
 
 const offer = { bookId: 7, provider: "fixture", providerGuid: "guid", title: "Atlas",
   mediaType: "ebook" as const, infoHash: "A".repeat(40), url: "fixture" };
@@ -13,6 +14,20 @@ function setup(db: Database) {
   finalizeJobJournalMigration(db);
   db.exec("INSERT INTO books(id,title,author,added_at,updated_at) VALUES(7,'Atlas','Author','then','then')");
 }
+
+test("download and import jobs share an acquisition link before and after conversion", () => {
+  using db = new Database(":memory:");
+  setup(db);
+  const repo = new BooksRepo(db);
+  const release = repo.bookReleases.create(offer);
+  const download = repo.createJob({ type:"download", releaseId:release.id,bookId:offer.bookId });
+  convertApplication(db);
+  const imported = repo.createJob({ type:"import", releaseId:release.id,bookId:offer.bookId });
+  expect(db.query("SELECT id,acquisition_id FROM jobs ORDER BY id").values()).toEqual([
+    [download.id,"book:" + release.id],[imported.id,"book:" + release.id],
+  ]);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
 
 test("converted releases project shared progress and preserve the offer key", () => {
   using db = new Database(":memory:");

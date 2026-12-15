@@ -19,7 +19,7 @@ function rehearseApplication(source: string, copy: string, inventory: string) {
       db.query("PRAGMA foreign_key_check").get()) throw new Error("Application rehearsal failed integrity checks");
   db.query("ATTACH DATABASE ? AS inventory").run(inventory);
   verifyConversion(db);
-  for (const table of ["lifecycle_transfers","lifecycle_acquisition_transfers","lifecycle_files","lifecycle_transfer_files",
+  for (const table of ["jobs","lifecycle_transfers","lifecycle_acquisition_transfers","lifecycle_files","lifecycle_transfer_files",
     "lifecycle_releases","lifecycle_acquisition_releases","lifecycle_versions","lifecycle_version_items",
     "lifecycle_version_files","lifecycle_file_sources","lifecycle_publications","lifecycle_version_transfers",
     "lifecycle_seed_files","lifecycle_origin_holds"]) {

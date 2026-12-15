@@ -11,6 +11,7 @@ import { migrateTransfers } from "./transfers";
 import { importTransferFiles } from "./file-proofs";
 import { migrateBindings } from "./bindings";
 import { migrateBookAttempts } from "./book-attempts";
+import { migrateVideoAttemptKeys } from "./job-links";
 
 // Numeric IDs referenced by Seerr, jobs and clients stay in the catalog.
 // Only the shared store holds lifetimes, source and episode coverage.
@@ -80,21 +81,7 @@ export function convertApplication(db: Database) {
     migrateFiles(db);
     db.exec(projections);
     migrateBookAttempts(db);
-    for (const kind of ["movie", "tv"]) {
-      // A terminal job may have supplied the missing completion timestamp.
-      db.exec(`
-        UPDATE original_${kind}_acquisitions AS o SET finished_at=a.finished_at
-        FROM lifecycle_acquisitions a WHERE a.id='${kind}:' || o.id AND o.finished_at IS NULL;
-        ALTER TABLE ${kind}_acquisitions RENAME TO ${kind}_attempt_keys;
-        ALTER TABLE ${kind}_attempt_keys DROP COLUMN reason;
-        ALTER TABLE ${kind}_attempt_keys DROP COLUMN created_at;
-        ALTER TABLE ${kind}_attempt_keys DROP COLUMN finished_at;
-        CREATE VIEW ${kind}_acquisitions AS
-          SELECT k.id,k.target_id,${kind === "tv" ? "k.request_id," : ""}
-            a.reason,k.job_id,k.decision_json,a.finished_at,a.created_at
-          FROM ${kind}_attempt_keys k JOIN lifecycle_acquisitions a ON a.id='${kind}:' || k.id;
-      `);
-    }
+    for (const kind of ["movie", "tv"] as const) migrateVideoAttemptKeys(db,kind);
     migrateBookVersions(db);
     preparePublications(db);
     migrateVideoVersions(db);
@@ -107,6 +94,6 @@ export function convertApplication(db: Database) {
         throw new Error("Lifecycle conversion mismatch: " + name);
       db.exec(`DROP TABLE temp.${old}`);
     }
-    db.exec("CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL) STRICT; INSERT INTO lifecycle_installation VALUES(4)");
+    db.exec("CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL) STRICT; INSERT INTO lifecycle_installation VALUES(5)");
   });
 }

@@ -38,6 +38,8 @@ test("converted TV decisions add only proven batch coverage and replay without d
   const { targetId, requestId, episodeIds } = repo.tv.request(user.id, fixtureTvEntry(), policy, ["tvdb:7001", "tvdb:7002"]);
   const { acquisition } = queueTvAcquisition(repo, requestId);
   const { id } = acquisition;
+  expect(db.query("SELECT acquisition_id FROM jobs WHERE id=?").values(acquisition.job_id!)).toEqual([["tv:" + id]]);
+  expect(db.query("SELECT 1 FROM pragma_table_info('tv_attempt_keys') WHERE name='job_id'").get()).toBeNull();
   expect(acquisition.request_id).toBe(requestId);
   expect(repo.getJob(acquisition.job_id!)).toMatchObject({
     type: "tv_acquire", payload_json: JSON.stringify({ acquisitionId: id }),

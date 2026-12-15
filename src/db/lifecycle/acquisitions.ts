@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { importJobLinks } from "./job-links";
 import { movieEvidence, supportedProvider, tvEvidence } from "./releases";
 
 export function importAttempts(db: Database): void {
@@ -38,6 +39,7 @@ export function importAttempts(db: Database): void {
 
   `);
   importEpisodeScope(db);
+  importJobLinks(db);
 }
 
 export function importTransfers(db: Database): void {

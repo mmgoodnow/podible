@@ -77,6 +77,7 @@ test("movie attempts share offers without assigning every attempted torrent to t
     INSERT INTO app_state(key,value_json,updated_at)
     VALUES('release-health:movie-version-source:9','{"id":2,"clientId":"b","nativeId":"hash","offerKey":"key"}','${end}');
   `);
+  expect(db.query("SELECT id,acquisition_id FROM jobs ORDER BY id").values()).toEqual([[3,"movie:2"],[4,"movie:3"]]);
   expect(db.query("SELECT id,reason,status,finished_at FROM lifecycle_acquisitions ORDER BY id").values())
     .toEqual([["movie:1","initial","finished",end],["movie:2","upgrade","cancelled",end],
       ["movie:3","recovery","cancelled",end]]);

@@ -1,6 +1,7 @@
 import { AttemptStore } from "@podible/lifecycle/store";
 import { recordDecisionReleases } from "./releases";
 import { usesLifecycle } from "./installation";
+import { linkJob } from "./job-links";
 import { refreshProofs } from "./file-proofs";
 import type { Database } from "bun:sqlite";
 import type { DB } from "../schema";
@@ -12,7 +13,7 @@ type Start = {
   reason: "initial" | "upgrade" | "recovery";
 } & ({ kind: "movie" } | { kind: "tv"; requestId?: number });
 
-type Lifetime = "reason" | "created_at" | "finished_at";
+type Lifetime = "reason" | "created_at" | "finished_at" | "job_id";
 const sql = dbSql.withTables<{
   movie_attempt_keys: Omit<DB["movie_acquisitions"], Lifetime>;
   tv_attempt_keys: Omit<DB["tv_acquisitions"], Lifetime>;
@@ -40,7 +41,8 @@ export function startVideoAttempt(db: Database, input: Start, enqueue: (id: numb
   const { id } = row;
   store?.start({ id: `${kind}:${id}`, reason, createdAt, itemIds: kind === "movie" ? [`movie:${targetId}`] : [] });
   const jobId = enqueue(id);
-  typedRun(db, sql.updateTable(table).set({ job_id: jobId }).where("id", "=", id));
+  if (store) linkJob(db,jobId,`${kind}:${id}`);
+  else typedRun(db, sql.updateTable(table).set({ job_id: jobId }).where("id", "=", id));
   return id;
 }
 

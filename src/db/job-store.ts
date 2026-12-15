@@ -2,6 +2,8 @@ import type { Database } from "bun:sqlite";
 import { assertPositiveInt } from "./positive-id";
 import { dbSql, typedGet, typedRun } from "./typed";
 import { operationJobs } from "./operation-jobs";
+import { linkJob } from "./lifecycle/job-links";
+import { usesLifecycle } from "./lifecycle/installation";
 import { OperationStore } from "./operations";
 import type { JobWait } from "./job-status";
 import { jobPolicy } from "../job-types";
@@ -140,6 +142,7 @@ export class JobStore {
         row.release_id !== (input.releaseId ?? null)
       )
         throw new Error("Job identity reused for another operation");
+      if (input.releaseId != null && usesLifecycle(this.db)) linkJob(this.db,row.id,"book:" + input.releaseId);
       if (!this.getJobExecution(row.id)) this.lifecycle.control(row.id, "enqueue", input.nextRunAt);
       return this.getJob(row.id)!;
     });
