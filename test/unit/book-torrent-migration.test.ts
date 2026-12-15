@@ -104,7 +104,7 @@ async function fixture(multi = false) {
   client.resume = async (ref) => {
     hit("resume");
     expect(events).toContain("verify");
-    expect(repo.bookTorrents.get(metadata.infoHash)?.release_id).toBe(release.id);
+    expect(repo.bookTorrents.get(metadata.infoHash)?.releaseIds).toEqual([release.id]);
     return resume(ref);
   };
   const repository = migrationRepository(db);
@@ -196,7 +196,7 @@ for (const multi of [false, true]) {
     expect(f.events.indexOf("verify")).toBeLessThan(f.events.indexOf("commit"));
     expect(f.events.indexOf("commit")).toBeLessThan(f.events.indexOf("resume"));
     const binding = f.repo.bookTorrents.get(f.metadata.infoHash)!;
-    expect(binding.release_id).toBe(f.release.id);
+    expect(binding.releaseIds).toEqual([f.release.id]);
     for (let i = 0; i < f.files.length; i++) {
       const destination = path.join(binding.root_path, binding.relative_path, f.metadata.files[i]!.path);
       expect((await fs.stat(destination)).ino).toBe((await fs.stat(f.files[i]!)).ino);
@@ -314,7 +314,7 @@ test("uncertain committed cutover is safely rechecked instead of trusting the re
   const commit = f.deps.repository.commit;
   f.deps.repository.commit = (...args) => { commit(...args); throw new Error("lost commit receipt"); };
   expect((await f.run())[0]?.phase).toBe("failed");
-  expect(f.repo.bookTorrents.get(f.metadata.infoHash)?.release_id).toBe(f.release.id);
+  expect(f.repo.bookTorrents.get(f.metadata.infoHash)?.releaseIds).toEqual([f.release.id]);
   f.deps.repository.commit = commit;
   f.allowExistingOnRetry();
   f.deps.journal.report = structuredClone(f.persisted.at(-1)!);

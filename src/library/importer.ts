@@ -1,3 +1,4 @@
+import { supportsAudio, supportsEbook } from "@podible/books/files";
 import { fileClaims } from "@podible/engine/rules";
 import { activateVerified } from "@podible/engine/activation";
 import { physicalFileProof } from "../media/file-inventory";
@@ -96,14 +97,6 @@ async function collectFiles(basePath: string, contentRoot?: string): Promise<Fil
     });
   }
   return out;
-}
-
-function supportsAudio(ext: string): boolean {
-  return ext === ".mp3" || ext === ".m4b" || ext === ".m4a" || ext === ".mp4";
-}
-
-function supportsEbook(ext: string): boolean {
-  return ext === ".epub" || ext === ".pdf";
 }
 
 function selectDiscoveredFiles(

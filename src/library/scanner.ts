@@ -1,3 +1,4 @@
+import { supportsAudio, supportsEbook } from "@podible/books/files";
 import { assertWorkerActive } from "../worker/context";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -92,8 +93,8 @@ export async function scanLibraryRoot(repo: BooksRepo, libraryRoot: string, ctx?
       const bookPath = path.join(authorPath, title);
       const sourcePrefix = `${prefix}:${JSON.stringify([author, title])}`;
       const files = await run(`${sourcePrefix}:files`, () => listFiles(bookPath));
-      const hasAudio = files.some((file) => [".m4b", ".m4a", ".mp4", ".mp3"].includes(file.ext));
-      const hasEbook = files.some((file) => file.ext === ".epub" || file.ext === ".pdf");
+      const hasAudio = files.some(file => supportsAudio(file.ext));
+      const hasEbook = files.some(file => supportsEbook(file.ext));
       if (!hasAudio && !hasEbook) {
         continue;
       }

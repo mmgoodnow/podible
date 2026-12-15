@@ -171,7 +171,7 @@ test("typed book RPC creates ordered manual editions through the private client 
     for (const [index, entry] of result.results.entries()) {
       expect(entry.idempotent).toBe(false);
       expect(data.repo.bookTorrents.get(entry.release.info_hash)).toMatchObject({
-        book_id: data.book.id, release_id: entry.release.id, client_id: bookTorrentClient.id,
+        book_id: data.book.id, releaseIds: [entry.release.id], client_id: bookTorrentClient.id,
       });
       expect(entry.jobId).not.toBeNull();
       expect(JSON.parse(data.repo.getJob(entry.jobId!)!.payload_json!)).toMatchObject({

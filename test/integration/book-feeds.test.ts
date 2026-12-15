@@ -16,9 +16,10 @@ import {
 } from "../../src/media/indexer-gateway";
 import { feedIdentity } from "../../src/media/release-inbox";
 import { inspectMetainfo } from "../../src/media/metainfo";
-import type {
-  DownloadLocation,
-  TorrentClient,
+import {
+  type DownloadLocation,
+  type TorrentClient,
+  TorrentNotFoundError,
 } from "../../src/media/torrent-client";
 import {
   syncIndexerFeeds,
@@ -858,9 +859,11 @@ test("multipart RSS replay completes remaining parts after its first part has al
       locations.set(hash, location);
       return { clientId: client.id, nativeId: hash };
     },
-    inspect: async (ref) => ({
-      ref,
-      location: locations.get(ref.nativeId)!,
+    inspect: async (ref) => {
+      const location = locations.get(ref.nativeId);
+      if (!location) throw new TorrentNotFoundError();
+      return {
+      ref, location,
       state: "seeding",
       complete: true,
       bytesDone: 100,
@@ -868,7 +871,8 @@ test("multipart RSS replay completes remaining parts after its first part has al
       downloadBytesPerSecond: 0,
       message: null,
       observedAt: new Date().toISOString(),
-    }),
+      };
+    },
     files: async () => [],
     resume: async () => {},
     quiesce: async () => {},

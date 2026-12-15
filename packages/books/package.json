@@ -1,0 +1,8 @@
+{
+  "name": "@podible/books",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./files": "./files.ts"
+  }
+}

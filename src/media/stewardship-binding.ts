@@ -9,6 +9,14 @@ export type Binding = { key: string; media: RootId; label: string; hash: string;
   clientId: string; directory: string; root: string; rootToken: string | null; bindingDigest: string };
 export const stewardshipPrivateIdSchema = z.string().regex(/^transmission:[a-f0-9-]{36}$/);
 const hashSchema = z.string().regex(/^[a-f0-9]{40}$/);
+
+// Preserve historical zero/one-consumer digests. Include every consumer of
+// a shared registration so that a change invalidates prior permission.
+function consumerContext(row: Record<string, unknown>) {
+  if (Array.isArray(row.releaseIds))
+    return row.releaseIds.length > 1 ? JSON.stringify(row.releaseIds) : row.releaseIds[0] ?? null;
+  return "release_context" in row ? row.release_context : row.release_id;
+}
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 function safeRelative(value: unknown): value is string {
   return typeof value === "string" && !path.isAbsolute(value) && !/[\\\x00-\x1f]/.test(value) &&
@@ -52,7 +60,7 @@ export function stewardshipBindingFromSettings(settings: AppSettings | null, sou
   }
   return { key: digest([source, privateId, hash]), media, label, hash: String(hash), clientId: privateId, root, directory, rootToken,
     bindingDigest: digest([source, privateId, hash, root, directory, rootToken,
-      source === "books" ? [row.book_id, row.release_id, settings.libraryRoot] : row.id]) };
+      source === "books" ? [row.book_id, consumerContext(row), settings.libraryRoot] : row.id]) };
 }
 
 export const stewardshipIndexPrefix = "torrent-stewardship:v1:binding-index:";
@@ -60,7 +68,7 @@ export function stewardshipIndexKey(source: StewardshipSource, clientId: string,
   return stewardshipIndexPrefix + source + ":" + clientId + ":" + hash;
 }
 export function stewardshipIndexContext(settings: AppSettings, source: StewardshipSource, row: Record<string, unknown>) {
-  if (source === "books") return JSON.stringify([source, row.client_id, row.info_hash, row.book_id, row.release_id,
+  if (source === "books") return JSON.stringify([source, row.client_id, row.info_hash, row.book_id, consumerContext(row),
     row.backend, row.root_path, row.root_token, row.root_id, row.relative_path, settings.libraryRoot]);
   const location = screenLocation.safeParse(JSON.parse(String(row.location_json)));
   return JSON.stringify([source, row.client_id, row.native_id, row.id, row.location_json,

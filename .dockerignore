@@ -5,6 +5,8 @@ node_modules
 tmp
 data
 books
+!packages/books
+!packages/books/**
 /library/
 web/dist
 .playwright-cli

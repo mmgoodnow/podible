@@ -30,6 +30,7 @@ test("runtime modules form an acyclic graph after TypeScript erasure", async () 
   for (const file of files) visit(file);
 });
 const edges: Record<string, string[]> = {
+  books: [],
   engine: [],
   lifecycle: [],
   operations: [],
@@ -76,7 +77,7 @@ test("package dependencies are explicit and only point toward shared policy", as
     for (const dependency of violations(file, await Bun.file(path.join(root, file)).text()))
       errors.push({ file, dependency });
   }
-  for (const file of ["src/tv/acquisition.ts", "src/movies/acquisition.ts", "packages/engine/acquisition.ts", "packages/video/probe.ts", "packages/tv/episodes.ts", "web/src/main.tsx"])
+  for (const file of ["src/tv/acquisition.ts", "src/movies/acquisition.ts", "packages/engine/acquisition.ts", "packages/video/probe.ts", "packages/books/files.ts", "packages/tv/episodes.ts", "web/src/main.tsx"])
     expect(scanned.has(file)).toBe(true);
   expect(errors).toEqual([]);
 });

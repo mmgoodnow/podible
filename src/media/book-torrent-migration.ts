@@ -51,7 +51,7 @@ const hashSchema = z.string().regex(/^[a-f0-9]{40}$/);
 const bindingSchema = z.object({
   info_hash: hashSchema,
   book_id: z.number().int().positive(),
-  release_id: z.number().int().positive().nullable(),
+  releaseIds: z.array(z.number().int().positive()).max(1),
   backend: z.literal("transmission"),
   client_id: z.string().min(1),
   root_path: z.string(),
@@ -70,7 +70,9 @@ const entrySchema = z.object({
   ]),
   reason: z.string().optional(),
   failedAt: z.string().optional(),
-  binding: bindingSchema.optional(),
+  binding: z.union([bindingSchema, bindingSchema.omit({releaseIds:true}).extend({
+    release_id:z.number().int().positive().nullable(),
+  }).transform(({release_id,...row}) => ({...row, releaseIds:release_id === null ? [] : [release_id]}))]).optional(),
   metainfoDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   metainfoSource: z.literal("cache").optional(),
   oldRecord: z.enum(["retained", "stopped-retained"]).default("retained"),
@@ -100,7 +102,7 @@ function missing(error: unknown) {
 }
 function sameBinding(a: BookTorrentBinding, b: BookTorrentBinding) {
   return a.info_hash === b.info_hash && a.book_id === b.book_id &&
-    a.release_id === b.release_id && a.client_id === b.client_id &&
+    a.releaseIds.length === b.releaseIds.length && a.releaseIds[0] === b.releaseIds[0] && a.client_id === b.client_id &&
     a.root_path === b.root_path && a.root_token === b.root_token &&
     a.root_id === b.root_id && a.relative_path === b.relative_path;
 }
@@ -378,7 +380,7 @@ export async function migrateBookTorrents(deps: MigrationDependencies, options: 
       const target = await deps.prepareTarget();
       requireSafe(target.clientId === client.id, "client-identity-changed");
       const binding: BookTorrentBinding = {
-        info_hash: release.infoHash, book_id: release.bookId, release_id: release.id,
+        info_hash: release.infoHash, book_id: release.bookId, releaseIds: [release.id],
         backend: "transmission", client_id: client.id, root_path: target.rootPath,
         root_token: target.rootToken, root_id: "books", relative_path: release.infoHash,
         created_at: previous?.binding?.created_at ?? new Date(now()).toISOString(),

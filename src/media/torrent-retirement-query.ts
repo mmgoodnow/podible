@@ -1,5 +1,5 @@
 import { pendingPublications } from "../db/lifecycle/publications";
-import { videoTransfers } from "../db/lifecycle/transfer-links";
+import { bookRegistrations, videoTransfers } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { bookFilesUnder } from "./file-inventory";
 import { usesLifecycle } from "../db/lifecycle/installation";
@@ -27,16 +27,11 @@ export function readConsumerCount(db: Database, binding: RetirementBinding): Tor
       return { complete: false, count, jobIds, activePublications };
     count += bookFilesUnder(db, binding.directory);
     if (binding.media === "books") {
-      if (converted && get(`SELECT 1 FROM lifecycle_transfers t JOIN lifecycle_acquisition_transfers a
-        ON a.transfer_id=t.id WHERE t.client_id=? AND t.native_id=? AND a.acquisition_id NOT GLOB 'book:*' LIMIT 1`,
-        binding.clientId,binding.hash)) return { complete: false, count, jobIds, activePublications };
-      const common = !!get("SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name='book_torrent_bindings'");
-      const row = get(common ? `SELECT b.book_id,b.release_id FROM book_torrent_bindings b
-        JOIN media_torrents t ON t.id=b.torrent_id WHERE t.client_id=? AND t.native_id=?`
-        : "SELECT book_id,release_id FROM book_torrents WHERE client_id=? AND info_hash=?", binding.clientId, binding.hash);
+      const row = get(`SELECT b.book_id,json_array_length(b.release_ids) AS consumers FROM ${bookRegistrations(db)} b
+        JOIN media_torrents t ON t.id=b.torrent_id WHERE b.consumers_complete AND t.client_id=? AND t.native_id=?`, binding.clientId, binding.hash);
       if (!row) return { complete: false, count, jobIds, activePublications };
       count += number("SELECT EXISTS(SELECT 1 FROM books WHERE id=?) AS n", Number(row.book_id));
-      count += Number(row.release_id !== null);
+      count += Number(row.consumers);
       count += number("SELECT COUNT(*) AS n FROM releases WHERE info_hash=?", binding.hash);
       count += number(`SELECT COUNT(*) AS n FROM assets WHERE book_id=? OR source_release_id IN
         (SELECT id FROM releases WHERE info_hash=?)`, Number(row.book_id), binding.hash);
@@ -52,7 +47,7 @@ export function readConsumerCount(db: Database, binding: RetirementBinding): Tor
           JOIN lifecycle_seed_files x ON x.file_id=f.file_id WHERE f.version_id=? LIMIT 1`, "tv:" + candidateVersionId))
           return { complete: false, count, jobIds, activePublications };
         const relative = JSON.parse(String(row.location_json)).relativePath;
-        const conflict = get(`SELECT 1 FROM book_torrent_bindings WHERE torrent_id=?
+        const conflict = get(`SELECT 1 FROM ${bookRegistrations(db)} WHERE torrent_id=?
           UNION ALL SELECT 1 FROM releases WHERE info_hash=?
           UNION ALL SELECT 1 FROM tv_active_episodes a JOIN tv_version_file_episodes f
             ON f.version_id=a.version_id AND f.episode_id=a.episode_id WHERE f.file_id IN

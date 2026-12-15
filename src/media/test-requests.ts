@@ -1,5 +1,5 @@
 import { requestReads } from "../db/lifecycle/request-reads";
-import { videoTransfers } from "../db/lifecycle/transfer-links";
+import { bookRegistrations, videoTransfers } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import type { Database } from "bun:sqlite";
 import { pendingPublications, advanceTv, clearEpisodes, selectMovie } from "../db/lifecycle/publications";
@@ -76,7 +76,7 @@ export class TestRequests {
       if (done && exists(type === "movie" ? "SELECT 1 FROM movie_targets WHERE id=? AND active_version_id IS NOT NULL"
         : "SELECT 1 FROM tv_active_episodes WHERE target_id=?", itemId)) return null;
     }
-    const select = type === "book" ? "SELECT torrent_id FROM book_torrent_bindings WHERE book_id=?"
+    const select = type === "book" ? `SELECT torrent_id FROM ${bookRegistrations(this.db)} WHERE book_id=?`
       : `SELECT d.torrent_id FROM ${videoTransfers(this.db,type)} d WHERE d.target_id=?`;
     const rows = this.db.query(`SELECT id,client_id clientId,native_id hash FROM media_torrents WHERE id IN (${select}) ORDER BY id LIMIT 65`).all(itemId);
     // No result is also a test outcome. Never infer "nothing downloaded" from
@@ -87,7 +87,7 @@ export class TestRequests {
     const parsed = z.array(registration).max(64).safeParse(rows);
     if (!parsed.success || (done && JSON.stringify(parsed.data) !== JSON.stringify(test.registrations))) return null;
     for (const row of parsed.data) {
-      if (row.id <= test.afterTorrent || exists("SELECT 1 FROM book_torrent_bindings WHERE torrent_id=? AND book_id<>?", row.id, type === "book" ? itemId : -1)
+      if (row.id <= test.afterTorrent || exists(`SELECT 1 FROM ${bookRegistrations(this.db)} WHERE torrent_id=? AND book_id<>?`, row.id, type === "book" ? itemId : -1)
         || exists("SELECT 1 FROM releases WHERE info_hash=(SELECT native_id FROM media_torrents WHERE id=?) AND book_id<>?", row.id, type === "book" ? itemId : -1)) return null;
       for (const format of ["movie", "tv"] as const) {
         if (exists(`SELECT 1 FROM ${videoTransfers(this.db,format)} d

@@ -14,7 +14,7 @@ import { migrateBookAttempts } from "./book-attempts";
 import { migrateVideoAttemptKeys } from "./job-links";
 import { markInstalled } from "./installation";
 import { videoHistory } from "./video-attempts";
-import { videoTransfers } from "./transfer-links";
+import { bookEdges, videoTransfers } from "./transfer-links";
 import { requestReads } from "./request-reads";
 
 // Numeric IDs referenced by Seerr, jobs and clients stay in the catalog.
@@ -81,6 +81,7 @@ export function convertApplication(db: Database) {
     markInstalled(db);
     const history = requestReads(db);
     const replacements = new Map<string,string>([
+      ["book_torrent_bindings",bookEdges],
       ["manifestations",originalEditionShape],
       ["book_requests",history.book], ["movie_requests",history.movie],
       ["tv_requests",history.tv], ["tv_request_episodes",history.episodes],

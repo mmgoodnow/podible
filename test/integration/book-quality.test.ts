@@ -440,7 +440,7 @@ for (const outcome of ["blocked", "changed-location", "manual-hold", "listing-re
       const protections = () => f.db.query(`SELECT json_array_length(value_json, '$.users')
         FROM app_state WHERE key GLOB 'torrent-retirement:admission:v1:*'`).values();
       expect(protections()).toEqual([[1]]);
-      expect(f.repo.bookTorrents.get(infoHash)?.release_id).toBeNull();
+      expect(f.repo.bookTorrents.get(infoHash)?.releaseIds).toEqual([]);
       if (outcome === "listing-replaced") {
         const changed = bencode.encode({info:{name:"different.pdf",length:100,"piece length":16384,pieces:Buffer.alloc(20)}});
         f.repo.registrationCache.put({...source,key:torrentCacheKeyFor(source),torrentBytes:changed,infoHash:inspectMetainfo(changed).infoHash});
@@ -465,12 +465,12 @@ for (const outcome of ["blocked", "changed-location", "manual-hold", "listing-re
       if (outcome === "changed-location") {
         await expect(tick()).rejects.toThrow("identity or layout");
         expect(protections()).toEqual([[1]]);
-        expect(f.repo.bookTorrents.get(infoHash)?.release_id).toBeNull();
+        expect(f.repo.bookTorrents.get(infoHash)?.releaseIds).toEqual([]);
       } else {
         expect(await tick()).toBe(true);
         const record = f.repo.bookReleases.byInfoHash(infoHash);
         expect(record).toMatchObject({status:"failed",book_id:f.book.id});
-        expect(f.repo.bookTorrents.get(infoHash)?.release_id).toBe(record!.id);
+        expect(f.repo.bookTorrents.get(infoHash)?.releaseIds).toEqual([record!.id]);
         expect(protections()).toEqual([[0]]);
         expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
       }

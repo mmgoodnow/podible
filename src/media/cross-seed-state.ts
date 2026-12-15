@@ -1,4 +1,4 @@
-import { videoTransfers, hasPrimaryOwner } from "../db/lifecycle/transfer-links";
+import { bookConsumers, videoTransfers, hasPrimaryOwner } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { FileInventory, inventoryScopeSchema, isBookFormat } from "./file-inventory";
 import { formatJobs, managedRoots } from "./formats";
@@ -292,7 +292,7 @@ export class CrossSeedRepo {
   owns(scope: CrossSeedScope, clientId: string, nativeId: string): boolean {
     crossSeedScopeSchema.parse(scope);
     if (isBookFormat(scope.media)) return !!this.db.query(`SELECT 1 FROM media_torrents t
-      JOIN book_torrent_bindings b ON b.torrent_id=t.id JOIN releases r ON r.id=b.release_id
+      JOIN ${bookConsumers(this.db)} b ON b.torrent_id=t.id JOIN releases r ON r.id=b.release_id
       WHERE b.book_id=? AND r.book_id=b.book_id AND r.media_type=? AND t.client_id=? AND t.native_id=? LIMIT 1`)
       .get(scope.targetId, scope.media, clientId, nativeId);
     return !!this.db.query(`SELECT 1 FROM media_torrents t
@@ -320,7 +320,7 @@ export class CrossSeedRepo {
     const media = scope.media;
     const book = isBookFormat(media);
     const query = this.db.query<TorrentRecord, (number | string)[]>(book ? `SELECT DISTINCT t.* FROM media_torrents t
-      JOIN book_torrent_bindings b ON b.torrent_id=t.id JOIN releases r ON r.id=b.release_id
+      JOIN ${bookConsumers(this.db)} b ON b.torrent_id=t.id JOIN releases r ON r.id=b.release_id
       WHERE b.book_id=? AND r.book_id=b.book_id AND r.media_type=? AND t.id>? ORDER BY t.id LIMIT 128`
       : `SELECT DISTINCT t.* FROM media_torrents t
       JOIN ${videoTransfers(this.db,media)} d ON d.torrent_id=t.id

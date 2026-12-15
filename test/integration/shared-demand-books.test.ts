@@ -146,7 +146,7 @@ test("a requested book keeps both format claims through download and ebook impor
     expectDemand(db, book.id, reader.id);
     expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(repo.catalog.deleteBook(book.id)).toBe(true);
-    expect(repo.bookTorrents.get(infoHash)).toMatchObject({ book_id:book.id,release_id:null });
+    expect(repo.bookTorrents.get(infoHash)).toMatchObject({ book_id:book.id,releaseIds: [] });
     expect(db.query("SELECT native_id FROM lifecycle_transfers").values()).toEqual([[infoHash]]);
     expect(db.query("SELECT * FROM lifecycle_acquisition_transfers").all()).toEqual([]);
     expect(db.query("SELECT * FROM lifecycle_transfer_files").all()).toEqual([]);

@@ -26,6 +26,7 @@
     "typecheck": "bun check && bun check -p web"
   },
   "dependencies": {
+    "@podible/books": "workspace:*",
     "@podible/engine": "workspace:*",
     "@podible/lifecycle": "workspace:*",
     "@podible/operations": "workspace:*",

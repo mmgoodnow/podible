@@ -623,8 +623,7 @@ CREATE TABLE "users" (
 
 CREATE UNIQUE INDEX asset_file_inventory ON asset_file_keys(inventory_id);
 
-CREATE UNIQUE INDEX book_attempt_per_transfer ON lifecycle_acquisition_transfers(transfer_id)
-      WHERE acquisition_id GLOB 'book:*';
+CREATE UNIQUE INDEX book_format_hash ON book_offers(info_hash,media_type);
 
 CREATE UNIQUE INDEX book_offer_by_attempt ON book_offers('book:' || id);
 
@@ -763,8 +762,6 @@ CREATE INDEX tv_events_target ON tv_events(target_id,id);
 
 CREATE UNIQUE INDEX tv_key_by_attempt ON tv_attempt_keys('tv:' || id);
 
-CREATE UNIQUE INDEX ux_releases_info_hash ON "book_offers"(info_hash);
-
 CREATE UNIQUE INDEX ux_sessions_token_hash ON sessions(token_hash);
 
 CREATE UNIQUE INDEX ux_users_provider_user ON users(provider, provider_user_id);
@@ -789,13 +786,6 @@ BEGIN SELECT RAISE(ABORT, 'TV shadow evidence is immutable'); END;
 
 CREATE VIEW asset_files AS
       SELECT k."id",k."asset_id",f.path,k."source_path",f.size_bytes AS size,k."start",k."end",k."duration_ms",k."title",k."updated_at",k."identity_path" FROM asset_file_keys k JOIN lifecycle_files f ON f.id=k.inventory_id;
-
-CREATE VIEW book_torrent_bindings AS
-      SELECT b.torrent_id,b.book_id,o.id AS release_id,b.created_at
-      FROM book_torrent_owners b
-      LEFT JOIN lifecycle_acquisition_transfers x
-        ON x.transfer_id='torrent:' || b.torrent_id AND x.acquisition_id GLOB 'book:*'
-      LEFT JOIN book_offers o ON 'book:' || o.id=x.acquisition_id;
 
 CREATE VIEW lifecycle_seed_consumers AS
     SELECT DISTINCT k.id AS file_id, x.transfer_id

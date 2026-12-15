@@ -102,10 +102,10 @@ test("mixed catalog reopens with only one writable request and attempt history",
     expect(db.query(`SELECT name FROM sqlite_schema WHERE name IN
       ('movie_acquisitions','tv_acquisitions','movie_acquisition_downloads','tv_acquisition_downloads')`).all()).toEqual([]);
     expect(db.query(`SELECT name FROM sqlite_schema WHERE name IN
-      ('book_requests','movie_requests','tv_requests','tv_request_episodes','movie_publications','tv_publications','manifestations')`).all()).toEqual([]);
+      ('book_requests','movie_requests','tv_requests','tv_request_episodes','movie_publications','tv_publications','manifestations','book_torrent_bindings')`).all()).toEqual([]);
     for (const name of [
       "releases","media_torrents","managed_content_files",
-      "asset_files","book_torrent_bindings",
+      "asset_files",
       "movie_targets","movie_versions","movie_version_files",
       "tv_targets","tv_versions","tv_version_files","tv_version_file_episodes","tv_active_episodes"]) {
       expect(() => db.exec("DELETE FROM " + name)).toThrow(/view/);

@@ -113,7 +113,7 @@ describe("podible http", () => {
       expect(bookTorrentClient.adds).toEqual([hash]);
       expect(bookTorrentClient.resumes).toEqual([hash]);
       expect(repo.bookTorrents.get(hash)).toMatchObject({
-        book_id: book.id, release_id: result.result.release.id, client_id: bookTorrentClient.id,
+        book_id: book.id, releaseIds: [result.result.release.id], client_id: bookTorrentClient.id,
       });
       expect(repo.bookReleases.forBook(book.id)).toHaveLength(1);
       expect(repo.assets.listManifestationsByBook(book.id)).toHaveLength(1);

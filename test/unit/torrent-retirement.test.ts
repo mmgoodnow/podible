@@ -15,6 +15,27 @@ import type { RpcContext } from "../../src/rpc/shared";
 import { readConsumerCount } from "../../src/media/torrent-retirement-query";
 import { stewardshipBinding } from "../../src/media/torrent-stewardship";
 import { hashSessionToken } from "../../src/auth";
+import { convertApplication } from "../../src/db/lifecycle/application";
+
+test("a transfer consumer with no matching catalog key prevents retirement and reassignment", async () => {
+  const s = await retirementFixture();
+  try {
+    convertApplication(s.db);
+    expect(readConsumerCount(s.db,s.binding)).toMatchObject({complete:true,count:0});
+    const previous = s.repo.bookTorrents.get(s.binding.hash)!;
+    const next = s.repo.catalog.createBook({ title: "Replacement", author: "Fixture" });
+    s.db.exec("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at) VALUES('book:900','initial','open','now')");
+    s.db.run(`INSERT INTO lifecycle_acquisition_transfers SELECT 'book:900',id
+      FROM lifecycle_transfers WHERE client_id=? AND native_id=?`,[s.binding.clientId,s.binding.hash]);
+    expect(s.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(readConsumerCount(s.db,s.binding).complete).toBe(false);
+    expect(s.service.preview().items[0]?.eligible).toBe(false);
+    expect(() => s.repo.bookTorrents.reclaimOrphan(previous, next.id)).toThrow("unknown consumer");
+    s.db.run("DELETE FROM lifecycle_acquisition_transfers WHERE acquisition_id='book:900'");
+    expect(s.repo.bookTorrents.get(s.binding.hash)).toEqual(previous);
+    expect(s.removeCount()).toBe(0);
+  } finally { await s.close(); }
+});
 
 test("default orphan fence retires only the daemon record, with durable intent before I/O and a non-expiring re-add tombstone", async () => {
   const s = await retirementFixture();

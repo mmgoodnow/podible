@@ -10,6 +10,7 @@
         "@openai/agents": "^0.11.4",
         "@openai/agents-core": "0.11.4",
         "@openai/agents-openai": "0.11.4",
+        "@podible/books": "workspace:*",
         "@podible/engine": "workspace:*",
         "@podible/lifecycle": "workspace:*",
         "@podible/operations": "workspace:*",
@@ -41,6 +42,9 @@
         "playwright": "1.60.0-alpha-1775237291000",
         "typescript": "^7.0.2",
       },
+    },
+    "packages/books": {
+      "name": "@podible/books",
     },
     "packages/engine": {
       "name": "@podible/engine",
@@ -85,6 +89,8 @@
     "@openai/agents-realtime": ["@openai/agents-realtime@0.11.4", "", { "dependencies": { "@openai/agents-core": "0.11.4", "@types/ws": "^8.18.1", "debug": "^4.4.0", "ws": "^8.18.1" }, "peerDependencies": { "zod": "^4.0.0" } }, "sha512-SZS22YbsKilfPpsVJmHwigYbNX3W+ZHZFTm5+uDdV3OnziodCQu2P/cMag2dcpwmJq/fW0lANUzD+YC4l0qwoA=="],
 
     "@playwright/cli": ["@playwright/cli@0.1.5", "", { "dependencies": { "minimist": "^1.2.5", "playwright": "1.60.0-alpha-1775237291000" }, "bin": { "playwright-cli": "playwright-cli.js" } }, "sha512-UsvKLL3f3vqDJg/nbmTCXnpj5l92ma75Rl1r8G4Y3qIBMC7kitZV3bc52JtbPe1kaFSU/flJzpdwAVykSRm43w=="],
+
+    "@podible/books": ["@podible/books@workspace:packages/books"],
 
     "@podible/engine": ["@podible/engine@workspace:packages/engine"],
 

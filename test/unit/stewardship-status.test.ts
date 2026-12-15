@@ -71,14 +71,34 @@ test.each(["legacy","converted"])("%s title projection uses one bounded catalog 
   } finally { f.db.close(); }
 });
 
-test("the display reader remains compatible before ownership-table consolidation", () => {
-  using db = new Database(":memory:");
-  db.exec(`CREATE TABLE book_torrents(info_hash TEXT,client_id TEXT);
-    CREATE TABLE media_torrents(id INTEGER,location_json TEXT);
-    CREATE TABLE movie_acquisition_downloads(torrent_id INTEGER);
-    CREATE TABLE tv_acquisition_downloads(torrent_id INTEGER);
-    INSERT INTO book_torrents VALUES('a','private');
-    INSERT INTO media_torrents VALUES(1,'{"rootId":"movies","relativePath":"one"}');`);
-  const page = readStewardshipInventory(db, { source: "all", offset: 0, limit: 25 });
-  expect(page.total).toBe(2); expect(page.rows.map(row => row.source)).toEqual(["books", "screen"]);
+test("conversion preserves observation identity; adding a consumer invalidates it without duplicating the torrent", () => {
+  const {db,repo,settings} = fixture();
+  try {
+    const book = repo.catalog.createBook({title:"Bundle",author:"Writer"});
+    const infoHash = "a".repeat(40);
+    repo.bookTorrents.reserve({infoHash, bookId:book.id, clientId, rootPath:"/fixture/books/.podible/downloads",
+      rootToken:"11111111-1111-4111-8111-111111111111"});
+    const attach = (mediaType:"audio"|"ebook") => {
+      const item = repo.bookReleases.create({bookId:book.id,mediaType,infoHash,title:"Bundle",provider:"fixture",url:"fixture"});
+      repo.bookTorrents.attach(infoHash,item.id);
+    };
+    const snapshot = () => {
+      const binding = stewardshipBinding(repo,"books",repo.bookTorrents.get(infoHash)!,clientId)!;
+      expect(stewardshipBindingPage(repo,"books",0,25,clientId).bindings).toEqual([binding]);
+      const attention = readStewardshipInventory(db, {source:"all",offset:0,limit:25,attention:{
+        clientId,now:new Date().toISOString(),libraryRoot:settings.libraryRoot,movieRoot:null,tvRoot:null,
+      }});
+      expect(attention.total).toBe(1);
+      expect(stewardshipBinding(repo,"books",attention.rows[0]!.row,clientId)).toEqual(binding);
+      return binding;
+    };
+    attach("audio");
+    const before = snapshot();
+    convertApplication(db);
+    expect(snapshot()).toEqual(before);
+    attach("ebook");
+    const after = snapshot();
+    expect(after.key).toEqual(before.key);
+    expect(after.bindingDigest).not.toEqual(before.bindingDigest);
+  } finally { db.close(); }
 });

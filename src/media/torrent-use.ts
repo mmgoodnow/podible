@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 import { randomUUID } from "node:crypto";
 import { withKeyedMutex } from "../runtime/keyed-mutex";
-import { effectCheckpoint, effectOperationId, runEffectId } from "../runtime/execution-effects";
+import { effectCheckpoint, effectOperationId, manualEffectId, runEffectId } from "../runtime/execution-effects";
 import { admitTorrentUse, assertTorrentBindingWritable, assertTorrentDatabaseWritable, finishTorrentUse, type TorrentRecordRef } from "./torrent-retirement-admission";
 
 function store(db: Database, beforeWrite: () => void) {
@@ -47,16 +47,21 @@ export function beginDownloadAdd(repo: Parameters<typeof admitTorrentUse>[0], re
 
 /** Hold durable admission across async daemon I/O and binding acknowledgement. Unknown outcomes retain the token. */
 export async function withTorrentUse<T>(repo: Parameters<typeof admitTorrentUse>[0], ref: TorrentRecordRef,
-  action: () => Promise<T>, operation?: string): Promise<T> {
-  if (!privateRef(ref)) return action();
+  action: (settle: () => void) => Promise<T>, operation?: string): Promise<T> {
+  if (!privateRef(ref)) return action(() => {});
   effectCheckpoint();
   // A failed step resumes the same admission, but sibling calls and new runs
   // retain independent protection. Ambiguous effects never expire by age.
   const operationId = operation ?? effectOperationId(JSON.stringify(["torrent-use", ref.clientId, ref.infoHash])) ?? randomUUID();
   const token = admitTorrentUse(repo, ref, operationId);
-  const result = await action();
-  effectCheckpoint();
-  finishTorrentUse(repo, ref, token);
+  let settled = false;
+  const settle = () => {
+    effectCheckpoint();
+    finishTorrentUse(repo, ref, token);
+    settled = true;
+  };
+  const result = await action(settle);
+  if (!settled) settle();
   return result;
 }
 
@@ -72,8 +77,8 @@ export function withRegistrationLock<T>(ref: TorrentRecordRef, action: () => Pro
 }
 
 export function withDatabaseTorrentUse<T>(db: Database, beforeWrite: () => void, ref: TorrentRecordRef,
-  action: () => Promise<T>, identity?: string) {
-  const operation = identity && runEffectId([identity, ref.clientId, ref.infoHash]);
-  if (!operation) return withTorrentUse(store(db, beforeWrite), ref, action);
-  return withRegistrationLock(ref, () => withTorrentUse(store(db, beforeWrite), ref, action, operation));
+  action: (settle: () => void) => Promise<T>, identity?: string) {
+  const key = identity && [identity, ref.clientId, ref.infoHash];
+  const operation = key ? runEffectId(key) ?? manualEffectId(key) : undefined;
+  return withTorrentUse(store(db, beforeWrite), ref, action, operation);
 }

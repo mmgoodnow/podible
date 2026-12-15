@@ -37,12 +37,12 @@ function fixture(legacy = false) {
   const release = repo.bookReleases.create({ bookId: book.id, provider: "fixture", title: "Consolidation", mediaType: "audio",
     infoHash: hash, url: "https://fixture.invalid", status: "downloading" });
   const reserve = { infoHash: hash, bookId: book.id, clientId, rootPath: "/library/.podible/downloads", rootToken };
-  const binding: BookTorrentBinding = { info_hash: hash, book_id: book.id, release_id: release.id, backend: "transmission",
+  const binding: BookTorrentBinding = { info_hash: hash, book_id: book.id, releaseIds: [release.id], backend: "transmission",
     client_id: clientId, root_path: reserve.rootPath, root_token: rootToken, root_id: "books", relative_path: hash,
     created_at: "2026-01-01T00:00:00.000Z" };
   const seedBook = (row = binding) => db.query(`INSERT INTO book_torrents
     (info_hash,book_id,release_id,backend,client_id,root_path,root_token,root_id,relative_path,created_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?)`).run(row.info_hash,row.book_id,row.release_id,row.backend,row.client_id,
+    VALUES(?,?,?,?,?,?,?,?,?,?)`).run(row.info_hash,row.book_id,row.releaseIds[0] ?? null,row.backend,row.client_id,
       row.root_path,row.root_token,row.root_id,row.relative_path,row.created_at);
   const records = new TorrentRecordsRepo(db);
   return { db, repo, book, release, reserve, binding, seedBook, records };
@@ -64,7 +64,7 @@ test("migration 53 preserves book bindings, media IDs, associations, health, evi
   const f = fixture(true);
   try {
     f.seedBook();
-    f.seedBook({ ...f.binding, info_hash: "b".repeat(40), relative_path: "b".repeat(40), book_id: 999, release_id: null });
+    f.seedBook({ ...f.binding, info_hash: "b".repeat(40), relative_path: "b".repeat(40), book_id: 999, releaseIds: [] });
     const acq = screenAcquisitions(f.repo);
     const location = '{"relativePath":"existing","rootId":"movies"}';
     f.db.query(`INSERT INTO media_torrents(id,client_id,native_id,location_json,offer_key,observation_json)
@@ -88,7 +88,7 @@ test("migration 53 preserves book bindings, media IDs, associations, health, evi
     expect(f.repo.movies.downloads(acq.movie.target_id)[0]?.id).toBe(91);
     expect(f.repo.tv.downloads(acq.tv.target_id)[0]?.id).toBe(92);
     expect(f.db.query("SELECT id FROM media_torrents WHERE native_id=?").get(hash)).toEqual({ id: 93 });
-    expect(f.repo.bookTorrents.get("b".repeat(40))).toMatchObject({ book_id: 999, release_id: null });
+    expect(f.repo.bookTorrents.get("b".repeat(40))).toMatchObject({ book_id: 999, releaseIds: [] });
     expect(f.db.query("SELECT name FROM sqlite_master WHERE name='book_torrents'").get()).toBeNull();
     expect(f.db.query("SELECT COUNT(*) AS n FROM media_torrents").get()).toEqual({ n: 4 });
     expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
@@ -112,7 +112,7 @@ test("migration reuses an agreeing common record without replacing its ID, offer
     expect(f.db.query("SELECT * FROM book_torrent_bindings").all()).toEqual([{ torrent_id: 77, book_id: f.book.id,
       release_id: f.release.id, created_at: f.binding.created_at }]);
     f.repo.catalog.deleteBook(f.book.id);
-    expect(f.repo.bookTorrents.get(hash)).toEqual({ ...f.binding, release_id: null });
+    expect(f.repo.bookTorrents.get(hash)).toEqual({ ...f.binding, releaseIds: [] });
     expect(f.records.get(clientId,hash)?.id).toBe(77);
   } finally { f.db.close(); }
 });
@@ -127,7 +127,8 @@ test("conflicting legacy merge rolls back every schema/data change and migration
     f.repo.setJsonState("torrent-retirement:tombstone", { retired: true });
     expect(() => runMigrations(f.db)).toThrow("another layout");
     expect(f.db.query("SELECT * FROM media_torrents").all()).toEqual(before);
-    expect(f.db.query("SELECT * FROM book_torrents").all()).toEqual([f.binding]);
+    const { releaseIds, ...original } = f.binding;
+    expect(f.db.query("SELECT * FROM book_torrents").all()).toEqual([{ ...original, release_id: releaseIds[0] }]);
     expect(f.db.query("SELECT name FROM sqlite_master WHERE name='book_torrent_bindings'").get()).toBeNull();
     expect(f.db.query("SELECT id FROM schema_migrations WHERE id IN (53,54)").all()).toEqual([]);
     expect(f.repo.getJsonState<{ retired: boolean }>("torrent-retirement:tombstone")).toEqual({ retired: true });
@@ -139,7 +140,7 @@ test("invalid legacy ownership fails closed and leaves the old binding available
   try {
     f.seedBook();
     const badHash = "b".repeat(40);
-    f.seedBook({ ...f.binding, info_hash: badHash, relative_path: badHash, release_id: null, root_path: "relative-root" });
+    f.seedBook({ ...f.binding, info_hash: badHash, relative_path: badHash, releaseIds: [], root_path: "relative-root" });
     expect(() => runMigrations(f.db)).toThrow("invalid legacy");
     expect(f.db.query("SELECT root_path FROM book_torrents WHERE info_hash=?").get(badHash)).toEqual({ root_path: "relative-root" });
     expect(f.db.query("SELECT COUNT(*) AS n FROM book_torrents").get()).toEqual({ n: 2 });
@@ -155,13 +156,13 @@ test("book facade writes only the common identity and association, preserving pi
     const record = f.records.get(clientId,hash)!;
     expect(record).toMatchObject({ backend: "transmission", root_path: f.reserve.rootPath, root_token: rootToken,
       ownership_tag: "Podible Books", location_json: JSON.stringify({ rootId: "books", relativePath: hash }) });
-    expect(f.repo.bookTorrents.reserve(f.reserve)).toEqual({ ...binding, release_id: f.release.id });
+    expect(f.repo.bookTorrents.reserve(f.reserve)).toEqual({ ...binding, releaseIds: [f.release.id] });
     expect(() => f.repo.bookTorrents.reserve({ ...f.reserve, rootPath: "/replacement" })).toThrow("root_path");
     expect(() => f.repo.bookTorrents.reserve({ ...f.reserve, rootToken: randomUUID() })).toThrow("root_token");
     expect(f.db.query("SELECT COUNT(*) AS n FROM media_torrents").get()).toEqual({ n: 1 });
     expect(f.db.query("SELECT COUNT(*) AS n FROM book_torrent_bindings").get()).toEqual({ n: 1 });
     f.repo.catalog.deleteBook(f.book.id);
-    expect(f.repo.bookTorrents.get(hash)).toEqual({ ...binding, release_id: null });
+    expect(f.repo.bookTorrents.get(hash)).toEqual({ ...binding, releaseIds: [] });
     const next = f.repo.catalog.createBook({ title: "Reclaimed", author: "Fixture" });
     expect(f.repo.bookTorrents.reclaimOrphan(f.repo.bookTorrents.get(hash)!,next.id).book_id).toBe(next.id);
     expect(f.records.get(clientId,hash)).toEqual(record);

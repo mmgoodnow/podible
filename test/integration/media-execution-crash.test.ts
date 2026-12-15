@@ -79,7 +79,7 @@ for (const { boundary, mode, shared } of scenarios.flatMap(scenario =>
       if (boundary === "external-snatch") {
         expect(bookTorrentClient.adds).toEqual([hashes[0]!]);
         expect(repo.bookReleases.forBook(book.id)).toHaveLength(0);
-        expect(repo.bookTorrents.get(hashes[0]!)).toMatchObject({ book_id: book.id, release_id: null });
+        expect(repo.bookTorrents.get(hashes[0]!)).toMatchObject({ book_id: book.id, releaseIds: [] });
         expect(await bookTorrentClient.inspect({ clientId: bookTorrentClient.id, nativeId: hashes[0]! }))
           .toMatchObject({ state: "inactive", complete: false });
       }

@@ -17,15 +17,9 @@ export function migrateBindings(db: Database) {
     CREATE INDEX book_owner_by_book ON book_torrent_owners(book_id);
     CREATE UNIQUE INDEX book_transfer_per_attempt ON lifecycle_acquisition_transfers(acquisition_id)
       WHERE acquisition_id GLOB 'book:*';
-    CREATE UNIQUE INDEX book_attempt_per_transfer ON lifecycle_acquisition_transfers(transfer_id)
-      WHERE acquisition_id GLOB 'book:*';
     CREATE UNIQUE INDEX book_offer_by_attempt ON book_offers('book:' || id);
-    CREATE VIEW book_torrent_bindings AS
-      SELECT b.torrent_id,b.book_id,o.id AS release_id,b.created_at
-      FROM book_torrent_owners b
-      LEFT JOIN lifecycle_acquisition_transfers x
-        ON x.transfer_id='torrent:' || b.torrent_id AND x.acquisition_id GLOB 'book:*'
-      LEFT JOIN book_offers o ON 'book:' || o.id=x.acquisition_id;
+    DROP INDEX ux_releases_info_hash;
+    CREATE UNIQUE INDEX book_format_hash ON book_offers(info_hash,media_type);
   `);
   for (const kind of ["movie", "tv"]) {
     db.exec(`

@@ -23,6 +23,7 @@ const offer = z.object({
     part:z.number().int().nonnegative(), key:z.string().min(1), cache:registrationCacheRef,
     clientId:z.string().min(1), rootToken:z.string().min(1), rootPath:z.string().min(1),
     baseline:z.string().length(64),
+    admissionFormat: z.enum(["audio","ebook"]).optional(),
   }).optional(),
   handedOff: z.number().int().nonnegative().optional(),
   approved: z.object({

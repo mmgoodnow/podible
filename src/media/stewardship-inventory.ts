@@ -1,7 +1,7 @@
-import { screenRegistrations } from "../db/lifecycle/transfer-links";
+import { bookRegistrations, screenRegistrations } from "../db/lifecycle/transfer-links";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
-import { bookInventory, readStewardshipAttention } from "./stewardship-attention-query";
+import { bookInventory, bookContext, readStewardshipAttention } from "./stewardship-attention-query";
 import type { StewardshipStatus } from "./torrent-stewardship-types";
 import { tvPackRetirementNominationPrefix as nominationPrefix } from "../tv/pack-retirement-nominations";
 
@@ -24,18 +24,16 @@ export function readStewardshipInventory(db: Database, input: StewardshipInvento
     return { rows: [], total: keys.length, packNominationKeys: keys };
   }
   if (parsed.attention) return readStewardshipAttention(db, parsed, parsed.attention);
-  const common = !!db.query("SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name='book_torrent_bindings'").get();
-  const screenWhere = common ? `NOT EXISTS(SELECT 1 FROM book_torrent_bindings book WHERE book.torrent_id=t.id) AND ${screenDomain}` : screenDomain;
-  const counts = db.query(`SELECT (SELECT COUNT(*) FROM ${common ? bookInventory : "book_torrents"}) AS books,
+  const screenWhere = `NOT EXISTS(SELECT 1 FROM ${bookRegistrations(db)} book WHERE book.torrent_id=t.id) AND ${screenDomain}`;
+  const counts = db.query(`SELECT (SELECT COUNT(*) FROM ${bookInventory(db)}) AS books,
     (SELECT COUNT(*) FROM media_torrents t WHERE ${screenWhere}) AS screen`).get() as { books: number; screen: number };
   const rows: StewardshipInventoryPage["rows"] = [];
   const bookLimit = source !== "screen" && offset < counts.books ? Math.min(limit, counts.books - offset) : 0;
   if (bookLimit) {
-    const bookSelect = common ? `SELECT t.native_id AS info_hash,b.book_id,b.release_id,t.backend,t.client_id,t.root_path,t.root_token,b.torrent_id IS NULL AS reuse,
+    const bookSelect = `SELECT t.native_id AS info_hash,b.book_id,${bookContext} AS release_context,t.backend,t.client_id,t.root_path,t.root_token,b.torrent_id IS NULL AS reuse,
       CASE WHEN json_valid(t.location_json) THEN json_extract(t.location_json,'$.rootId') END AS root_id,
       CASE WHEN json_valid(t.location_json) THEN json_extract(t.location_json,'$.relativePath') END AS relative_path,b.created_at
-      FROM ${bookInventory} ORDER BY t.native_id,t.client_id`
-      : "SELECT * FROM book_torrents ORDER BY info_hash,client_id";
+      FROM ${bookInventory(db)} ORDER BY t.native_id,t.client_id`;
     const books = db.query(`${bookSelect} LIMIT ? OFFSET ?`).all(bookLimit, offset) as Record<string, unknown>[];
     rows.push(...books.map(row => ({ source: "books" as const, row })));
   }

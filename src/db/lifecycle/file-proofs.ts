@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { usesLifecycle } from "./installation";
+import { bookEdges } from "./transfer-links";
 
 type Version = { movieVersionId: number } | { tvVersionId: number } | { bookVersionId: number };
 type Scope = Version | { family: "movie" | "tv" | "book"; attempt: number } | { torrentId: number } | { managedFileId: string };
@@ -43,7 +44,7 @@ function origins(family: "movie" | "tv" | "book", all = false) {
     SELECT DISTINCT s.version_id,s.acquisition_id,'torrent:' || b.torrent_id
     FROM ${all ? "manifestations" : "manifestation_keys"} v JOIN lifecycle_file_sources s ON s.version_id='book:' || v.id
     JOIN releases r ON 'book:' || r.id=+s.acquisition_id AND r.book_id=v.book_id AND r.media_type=v.kind
-    JOIN book_torrent_bindings b ON b.release_id=r.id AND b.book_id=r.book_id
+    JOIN ${all ? "book_torrent_bindings" : bookEdges} b ON b.release_id=r.id AND b.book_id=r.book_id
     JOIN media_torrents t ON t.id=b.torrent_id AND t.native_id=lower(r.info_hash)
     WHERE 1 ${where}`;
   if (family === "tv") return `${insert}

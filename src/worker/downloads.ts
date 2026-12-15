@@ -55,7 +55,7 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
     await importVersion(stages, release);
     return "done";
   }
-  const client = bookDownloadClient(ctx.repo, settings, ctx.bookTorrentClient);
+  const client = bookDownloadClient(ctx.repo, settings, ctx.bookTorrentClient, release.id);
   await receiveDownload({
     ...stages,
     async download(binding) {

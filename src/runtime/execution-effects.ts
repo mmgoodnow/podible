@@ -55,6 +55,12 @@ function effectId(parts: unknown[]) {
   return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
 }
 
+/** Serialized manual requests have no worker run. Scope their retry identity
+ * to a single durable registration, not to an individual HTTP connection. */
+export function manualEffectId(identity: readonly (string | number)[]) {
+  return effectId(["manual", identity]);
+}
+
 export function validateStallMs(timeoutMs: number) {
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647)
     throw new Error("Invalid effect inactivity timeout");

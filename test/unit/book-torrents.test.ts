@@ -329,7 +329,7 @@ test("book deletion retains an ownership tombstone and never removes a seeding t
     expect(f.repo.bookReleases.get(release.id)).toBeNull();
     expect(f.repo.bookTorrents.get(binding.info_hash)).toMatchObject({
       book_id: f.book.id,
-      release_id: null,
+      releaseIds: [],
     });
     expect(record.snapshot.state).toBe("seeding");
     expect(f.client.controls).toHaveLength(0);
@@ -391,7 +391,7 @@ test("delete and re-add reclaims only an orphaned owned torrent without another 
     expect(reclaimed).toMatchObject({
       info_hash: binding.info_hash,
       book_id: book.id,
-      release_id: null,
+      releaseIds: [],
       client_id: binding.client_id,
       root_path: binding.root_path,
       root_token: binding.root_token,

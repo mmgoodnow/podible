@@ -22,8 +22,8 @@ export function bookRegistration(ctx: WorkerContext, progress: BookProgress, med
       if (submitted) {
         const { releaseId, key, cache } = submitted;
         const binding = ctx.repo.bookTorrents.get(cache.infoHash);
-        if (key !== offer.key || binding?.release_id !== releaseId ||
-            ctx.repo.bookReleases.byInfoHash(cache.infoHash)?.id !== releaseId)
+        if (key !== offer.key || !binding?.releaseIds.includes(releaseId) ||
+            ctx.repo.bookReleases.get(releaseId)?.info_hash !== cache.infoHash)
           throw new Error("Submitted book part changed ownership");
         return ctx.repo.registrationCache.resolve(cache, offer.provider);
       }
@@ -43,7 +43,7 @@ export function bookRegistration(ctx: WorkerContext, progress: BookProgress, med
       ctx.repo.transaction(() => {
         const cache = registrationReference(ctx.repo, offer, bytes, binding.info_hash);
         if (!cache) throw new Error("Cannot pin book registration metadata");
-        progress.save(media, {...current, adding:{part, key:offer.key, cache, baseline,
+        progress.save(media, {...current, adding:{part, key:offer.key, cache, baseline, admissionFormat:media,
           clientId:binding.client_id, rootToken:binding.root_token, rootPath:binding.root_path}});
       });
     },
@@ -72,6 +72,7 @@ export async function reconcileBookRegistration(ctx: WorkerContext, progress: Bo
     throw new Error("Book registration no longer matches selection");
   const {repo} = ctx;
   let stopped = false;
+  if (adding.admissionFormat && adding.admissionFormat !== media) throw new Error("Registration format changed");
   await reconcileBookAdd(repo, ctx.bookTorrentClient, bookId, {...adding, infoHash},
     () => assertWorkerActive(ctx), present => repo.transaction(() => {
       if (!present) {
@@ -83,7 +84,7 @@ export async function reconcileBookRegistration(ctx: WorkerContext, progress: Bo
 
       // Account for a confirmed add even when we must not resume it or
       // publish it. A prior binding belongs to its original consumer.
-      const existing = repo.bookReleases.byInfoHash(infoHash);
+      const existing = repo.bookReleases.byInfoHash(infoHash,media);
       if (existing && (existing.book_id !== bookId || existing.media_type !== media))
         throw new Error("Book registration already belongs to another item");
       const release = existing ?? repo.bookReleases.create({

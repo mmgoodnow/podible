@@ -54,6 +54,15 @@ runs all nine scenarios against both pre-cutover and fresh shared SQLite
 databases. The worker suspends itself at the file-read boundary outside the
 write transaction, not on an arbitrary timer tick during a database write.
 
+**Shared revision 13:** one torrent can supply an audiobook and an ebook
+of the same book. Each has its own acquisition and publication. The
+[acquisition links](../src/db/lifecycle/transfer-links.ts) replace the
+single-consumer book binding view. Count the transfer once, invalidate
+stale observations when consumers change, and block retirement if any
+acquisition cannot be accounted for. The [upgrade](../src/db/lifecycle/upgrade.ts)
+applies to shared installations only. Pre-conversion installations still
+refuse a second format on the same transfer.
+
 **Shared revision 12:** book playback, availability, feeds, chapter jobs,
 upgrade comparisons, activity and counts now use the
 [active edition](../src/db/lifecycle/book-editions.ts). Ranking decides what
@@ -377,16 +386,25 @@ The release, child job and part checkpoint commit together.
 a replaced provider listing, changed directory, newly blocked release,
 manual hold and a second-part interruption with the indexer offline. The last
 case queues two jobs with one edition review. These results cover a resumed
-operation, not adoption of uncertain effects after cancellation or sharing a
-single registration across independent book formats.
+operation, not adoption of uncertain effects after cancellation.
 
-**Sharing gate:** [book_attempt_per_transfer](../src/db/lifecycle/bindings.ts)
-assumes a registration has one book acquisition. Do not just drop the index:
-the [retirement check](../src/media/torrent-retirement-query.ts) reads one
-book binding. Replace that assumption with the complete set of consumers.
-Prove that a combined release can supply two independently verified items
-with one client add, and withdrawing either one cannot stop the other's
-transfer. A matching hash alone must not mark the other item fulfilled.
+**Bundle sharing (local):** [dispatcher tests](../test/unit/service.test.ts)
+use synthetic audio and PDF files, including concurrent requests and restart.
+One add and one resume supply two versions. Missing files or a changed
+location block a join. A failed sibling does not invalidate the other
+version. Two readers can share a book and one can withdraw. That is not a
+test of independent format withdrawal or of sharing between different books.
+
+Review exposed three gaps: a late join after sealing, an unknown acquisition
+hidden from [retirement](../test/unit/torrent-retirement.test.ts), and a crash
+between saving the job and releasing the registration lock. A late reader
+now requires both a sealed manifest and fresh client completion before
+reading seed-only files. Unknown consumers veto removal and reassignment:
+the [same query](../src/db/lifecycle/transfer-links.ts) distinguishes a
+genuine orphan from a transfer with missing catalog evidence. Local binding, job
+and admission release commit together. A concurrent retry after a lost
+reply inspects the prior reservation instead of submitting another add.
+These are local tests, not live client or playback evidence.
 
 **Discovery (local):** books, movies and TV use the [same search loop](../packages/engine/choices.ts).
 A partial result can win. A miss waits for deferred sources, including

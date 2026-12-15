@@ -2,7 +2,7 @@ import { bookFormats, bookJobs } from "../media/formats";
 import { directedSearch, type AutoAcquireOptions } from "../media/book-search";
 import { allocateItems } from "@podible/engine/demand";
 import { BooksRepo } from "../repo";
-import { ensureBookTorrentAdded, type BookTorrentBinding } from "../media/book-torrents";
+import { registerBookDownload, type BookTorrentBinding } from "../media/book-torrents";
 import type { TorrentClient } from "../media/torrent-client";
 import { getOrFetchCachedTorrentBytes } from "../media/torrent-cache";
 import { normalizeInfoHash } from "../media/torrent";
@@ -320,7 +320,7 @@ export async function runSnatch(
   );
 
   const existingByGuid = providerGuid ? repo.bookReleases.byProviderGuid(request.provider, providerGuid) : null;
-  const existingByClaimedHash = explicitHash ? repo.bookReleases.byInfoHash(explicitHash) : null;
+  const knownHash = explicitHash && repo.bookReleases.forHash(explicitHash).length > 0;
 
   snatchLog(`[snatch] fetch_torrent start`);
   const partIndex = sequenceInManifestation ?? 0;
@@ -339,7 +339,7 @@ export async function runSnatch(
     {
       onLog: (line) => snatchLog(line),
       // Reacquisition must still check mutable provider listings for changed content.
-      revalidate: existingByGuid !== null || existingByClaimedHash !== null,
+      revalidate: existingByGuid !== null || !!knownHash,
     }
   );
   snatchLog(`[snatch] fetch_torrent ok bytes=${torrentBytes.byteLength} cache_hit=${cacheHit}`);
@@ -364,11 +364,11 @@ export async function runSnatch(
     if (release.book_id !== request.bookId) throw new Error(`Infohash already linked to book ${release.book_id}`);
     if (release.media_type !== request.mediaType) throw new Error("Infohash belongs to another book format");
     if (release.status !== "failed" || release.error !== registrationOnly) return false;
-    if (repo.bookTorrents.get(derivedHash)?.release_id !== release.id || repo.listReleaseDownloadJobs(release.id).length)
+    if (!repo.bookTorrents.get(derivedHash)?.releaseIds.includes(release.id) || repo.listReleaseDownloadJobs(release.id).length)
       throw new Error("Retained book registration changed ownership");
     return true;
   };
-  const existingByDerived = repo.bookReleases.byInfoHash(derivedHash);
+  const existingByDerived = repo.bookReleases.byInfoHash(derivedHash,request.mediaType);
   if (existingByDerived && !held(existingByDerived)) {
     snatchLog(
       `[snatch] dedupe reason=derived_hash release=${existingByDerived.id} info_hash=${existingByDerived.info_hash} provider_guid=${JSON.stringify(existingByDerived.provider_guid)}`
@@ -384,26 +384,10 @@ export async function runSnatch(
     });
   }
 
-  snatchLog(`[snatch] private Transmission add begin`);
-  try {
-    await ensureBookTorrentAdded(repo, settings, request.bookId, torrentBytes, {
-      offerKey: offer.key,
-      alreadyAdded: !!restored || !!existingByDerived,
-      beforeAdd: registration && (binding => registration.pin(partIndex, offer, binding, torrentBytes)),
-      currentMetainfo: () => repo.trackerAnnounces.currentMetainfo(request.provider, torrentBytes),
-      bookTorrentClient: runtime.bookTorrentClient,
-      assertActive: runtime.assertActive ?? (() => runtime.execution?.assertActive()),
-    });
-    snatchLog(`[snatch] private Transmission add ok`);
-  } catch (error) {
-    snatchLog(`[snatch] private Transmission add error=${JSON.stringify((error as Error).message)}`);
-    throw error;
-  }
-
-  return repo.transaction(() => {
+  const commit = () => repo.transaction(() => {
     repo.releaseHealth.assertEligible(offer.key, derivedHash);
     retainManualChoice();
-    const existing = repo.bookReleases.byInfoHash(derivedHash);
+    const existing = repo.bookReleases.byInfoHash(derivedHash,request.mediaType);
     if (existing && !held(existing)) {
       checkEditionReplay(existing);
       for (const evidence of retainedEvidence) retainBookSelectedCopies(repo, existing, evidence);
@@ -466,6 +450,14 @@ export async function runSnatch(
       idempotent: false
     };
   });
+  return registerBookDownload(repo, settings, request.bookId, torrentBytes, {
+    offerKey: offer.key,
+    alreadyAdded: !!restored || !!existingByDerived,
+    beforeAdd: registration && (binding => registration.pin(partIndex, offer, binding, torrentBytes)),
+    currentMetainfo: () => repo.trackerAnnounces.currentMetainfo(request.provider, torrentBytes),
+    bookTorrentClient: runtime.bookTorrentClient,
+    assertActive: runtime.assertActive ?? (() => runtime.execution?.assertActive()),
+  }, commit, request.mediaType);
 }
 
 export async function runSnatchGroup(

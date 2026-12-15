@@ -1,4 +1,6 @@
 books/
+!packages/books/
+!packages/books/**
 /library/
 !src/books/
 !src/books/**
