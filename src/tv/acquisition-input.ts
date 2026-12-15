@@ -1,5 +1,4 @@
 import type { TvInspectionStore } from "./inspection";
-import { allocateItems } from "@podible/engine/demand";
 import { formatJobs } from "../media/formats";
 import { createHash, randomUUID } from "node:crypto";
 import type { JobRow } from "../app-types";
@@ -26,7 +25,7 @@ export function queueTvAcquisition(repo: BooksRepo, requestId: number, reason: "
 type StalledPack = { key: string; hash: string };
 export function queueTvPackFallback(repo: BooksRepo, requestId: number, ids: number[], stalledPacks: StalledPack[]) {
   const work = queueTvAcquisition(repo, requestId, "recovery", ids);
-  if (!work.shared) repo.tv.decision(work.acquisition.id, { batchEpisodeIds: ids, stalledPacks });
+  if (!work.shared) repo.tv.decision(work.acquisition.id, { ...JSON.parse(work.acquisition.decision_json!), stalledPacks });
 }
 /** Explicit requests/retries fan out once. A failed season waits for RSS, not a title-search timer. */
 export function queueTvSeasons(repo: BooksRepo, requestId: number, reason: "initial" | "recovery" = "initial", episodeIds?: number[]) {
@@ -35,10 +34,7 @@ export function queueTvSeasons(repo: BooksRepo, requestId: number, reason: "init
     if (!request || request.withdrawn_at) throw new Error("Unknown active TV request");
     const missing = repo.tv.missingEpisodes(requestId).filter(ep => (!episodeIds || episodeIds.includes(ep.id)) && ep.airDate && Date.parse(ep.airDate) <= Date.now());
     const requested = missing.map(ep => ep.id);
-    const { joined, needed } = allocateItems(requested,repo.tv.acquisitions(request.target_id).flatMap(job => {
-      const reservation = repo.tv.reservation(job,requestId);
-      return reservation ? [{ job,items: reservation.items ?? requested }] : [];
-    }));
+    const { joined, needed } = repo.tv.allocate(request.target_id,requestId,requested);
     const queued: ReturnType<typeof queueTvAcquisition>[] = joined.map(acquisition => ({ acquisition, shared:true }));
     const uncovered = new Set(needed);
     let remaining = missing.filter(ep => uncovered.has(ep.id));

@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { runMigrations } from "../../src/db";
+import { openDatabase, runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
@@ -31,8 +31,9 @@ scenarios.push(
   { boundary: "audio:selection", mode: "cancel-retry" },
   { boundary: "asset-publication", mode: "cancel-retry" }
 );
-for (const { boundary, mode } of scenarios) {
-  test(`real media pipeline survives ${mode} at ${boundary}`, async () => {
+for (const { boundary, mode, shared } of scenarios.flatMap(scenario =>
+  [false,true].map(shared => ({...scenario,shared})))) {
+  test(`real media pipeline survives ${mode} at ${boundary} (${shared ? "shared" : "legacy"})`, async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "podible-media-crash-"));
     const a = bookTorrentMetainfo("part-a.mp3"),
       b = bookTorrentMetainfo("part-b.mp3");
@@ -48,9 +49,10 @@ for (const { boundary, mode } of scenarios) {
     const bookTorrentClient = new FakeBookTorrentClient(path.join(root, "library"));
     const torrentServer = startBookTorrentFixture(bookTorrentClient);
     await writeFile(`${root}/book-torrent-url`, torrentServer.url);
-    const db = new Database(path.join(root, "domain.sqlite"));
+    const file = path.join(root,"domain.sqlite");
+    const db = shared ? openDatabase(file) : new Database(file);
     db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000");
-    runMigrations(db);
+    if (!shared) runMigrations(db);
     const repo = new BooksRepo(db);
     repo.updateSettings(
       defaultSettings({
@@ -103,7 +105,8 @@ for (const { boundary, mode } of scenarios) {
         if (mode === "cancel") return;
         repo.retryJob(target);
       }
-      first.kill(mode === "takeover" ? "SIGSTOP" : "SIGKILL");
+      // Takeover boundaries suspend the first worker at the checkpoint itself.
+      if (mode !== "takeover") first.kill("SIGKILL");
       if (mode !== "takeover") await first.exited;
       if (mode !== "takeover") await writeFile(`${root}/resume`, "yes");
       second = launch("");
@@ -141,6 +144,11 @@ for (const { boundary, mode } of scenarios) {
       ).toEqual(hashes);
       expect(repo.listJobsByType("import")).toHaveLength(2);
       expect(repo.listRecentJobs(100).every((job) => job.status === "succeeded")).toBe(true);
+      if (shared) {
+        expect(repo.bookReservations(book.id,["audio"])).toEqual([]);
+        expect(db.query("SELECT id FROM lifecycle_acquisitions WHERE status='open'").all()).toEqual([]);
+        expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+      }
       const events = (await readFile(`${root}/events`, "utf8")).split("\n");
       expect(events.filter((event) => event === "audio:selection")).toHaveLength(researchCount);
     } finally {

@@ -3,6 +3,7 @@ import { reuseFailure } from "../media/reuse-failure";
 import { isJobStage, isOperationJob, JOB_TYPES, jobPolicy } from "../job-types";
 import { terminalHistoryReader } from "./terminal-history";
 import { sql } from "kysely";
+import { validExecutionLink } from "./execution-link";
 import { z } from "zod";
 import { operationStatuses, type IndependentWork, type Operations } from "@podible/operations/store";
 import { metricsId } from "./operations";
@@ -43,20 +44,9 @@ export function operationJobs(db: Database, ops: JobOperations, extra: readonly 
   const foreign = typedGet(db, dbSql.selectFrom("jobs as j")
     .leftJoin("job_executions as e","e.job_id","j.id").leftJoin("operations as o","o.id","e.run_id")
     .select("j.id")
-    .$if(!!archive, q => q.where(sql<boolean>`NOT (o.id IS NULL AND e.owner_token IS NULL AND EXISTS (
-      SELECT 1 FROM terminal_history h WHERE h.job_id=j.id AND h.type=j.type AND h.generation=j.execution_generation
-        AND h.run_id=e.run_id AND h.status IN ('succeeded','failed','cancelled')))`))
     .where(eb => eb.or([
-      eb("o.id", "is", null), eb("e.owner_token", "is not", null),
-      eb("o.kind", "not in", JOB_TYPES), eb("o.kind", "!=", eb.ref("j.type")),
-      sql<boolean>`o.id IS NOT ('job:' || j.type || ':' || j.id || ':' || j.execution_generation)
-        OR json_type(o.input_json, '$.v') IS NOT 'integer'
-        OR json_type(o.input_json, '$.jobId') IS NOT 'integer'
-        OR json_type(o.input_json, '$.generation') IS NOT 'integer'
-        OR (SELECT count(*) FROM json_each(o.input_json)) != 3
-        OR json_extract(o.input_json, '$.v') IS NOT 1
-        OR json_extract(o.input_json, '$.jobId') IS NOT j.id
-        OR json_extract(o.input_json, '$.generation') IS NOT j.execution_generation`,
+      eb("o.kind", "not in", JOB_TYPES),
+      sql<boolean>`NOT ${sql.raw(validExecutionLink(!!archive))}`,
     ])).limit(1));
   // A format can supply independent work, but never take over a job or reserved lane.
   // An allowlist of job kinds would silently ignore unknown pending work.

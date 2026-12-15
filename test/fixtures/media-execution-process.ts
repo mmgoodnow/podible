@@ -13,6 +13,12 @@ db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000");
 const repo = new BooksRepo(db);
 async function checkpoint(name: string) {
   appendFileSync(`${root}/events`, `${name}\n`);
+  // Stop synchronously at the file read. A signal from the parent can
+  // otherwise freeze a later timer tick holding SQLite's writer lock.
+  if (name === "before-publication" && name === boundary && !existsSync(`${root}/resume`)) {
+    if (db.inTransaction) throw new Error("Cannot suspend inside a write transaction");
+    process.kill(process.pid,"SIGSTOP");
+  }
   while (name === boundary && !existsSync(`${root}/resume`)) await Bun.sleep(20);
 }
 const readdir = fs.readdir.bind(fs);

@@ -1,4 +1,5 @@
 import { wantedTvEpisodes } from "./media/tv-demand";
+import { videoHistory } from "./db/lifecycle/video-attempts";
 import type { MovieStage } from "./movies/types";
 import type { Database } from "bun:sqlite";
 
@@ -46,16 +47,17 @@ export class ActivityReads {
   }
 
   movieAcquisitions(jobIds: number[]) {
+    const {attempts,keys} = videoHistory(this.db,"movie");
     return this.db.query<MovieActivity, [string]>(`SELECT a.id,a.job_id,a.target_id,a.finished_at,
       CASE WHEN a.finished_at IS NULL THEN a.decision_json END AS decision_json, json_extract(m.metadata_json,'$.title') AS title, m.tmdb_id,
       t.active_version_id IS NOT NULL AS available, a.id=latest.id AS latest,
       EXISTS(SELECT 1 FROM movie_requests r WHERE r.target_id=t.id AND r.withdrawn_at IS NULL) AS active_request,
       COALESCE(rr.desired_presence='evicted',0) AS evicted,
       (SELECT e.stage FROM movie_events e WHERE e.target_id=t.id AND e.acquisition_id=a.id ORDER BY e.id DESC LIMIT 1) AS stage
-      FROM movie_targets t JOIN movie_acquisitions latest ON latest.id=(
-        SELECT id FROM movie_acquisitions WHERE target_id=t.id ORDER BY id DESC LIMIT 1
+      FROM movie_targets t JOIN ${keys} latest ON latest.id=(
+        SELECT id FROM ${keys} WHERE target_id=t.id ORDER BY id DESC LIMIT 1
       )
-      JOIN movie_acquisitions a ON a.target_id=t.id
+      JOIN ${attempts} a ON a.target_id=t.id
       JOIN movies m ON m.id=t.movie_id
       LEFT JOIN retention_resources rr ON rr.namespace='movie-target' AND rr.resource_id=CAST(t.id AS TEXT)
       WHERE a.job_id IN (SELECT value FROM json_each(?))
@@ -64,6 +66,7 @@ export class ActivityReads {
   }
 
   tvAcquisitions(jobIds: number[]) {
+    const {attempts,keys} = videoHistory(this.db,"tv");
     return this.db.query<TvActivity, [string]>(`SELECT a.id,a.job_id,a.target_id,a.finished_at,a.decision_json,
       json_extract(e.metadata_json,'$.title') AS title, t.entry_id, r.user_id AS request_user_id, r.id AS request_id,
       a.id=latest.id AS latest,
@@ -76,10 +79,10 @@ export class ActivityReads {
         WHERE live.target_id=t.id AND live.withdrawn_at IS NULL AND NOT EXISTS (
           SELECT 1 FROM tv_active_episodes active WHERE active.target_id=t.id AND active.episode_id=re.episode_id
         )) AS missing_dates
-      FROM tv_targets t JOIN tv_acquisitions latest ON latest.id=(
-        SELECT id FROM tv_acquisitions WHERE target_id=t.id ORDER BY id DESC LIMIT 1
+      FROM tv_targets t JOIN ${keys} latest ON latest.id=(
+        SELECT id FROM ${keys} WHERE target_id=t.id ORDER BY id DESC LIMIT 1
       )
-      JOIN tv_acquisitions a ON a.target_id=t.id
+      JOIN ${attempts} a ON a.target_id=t.id
       JOIN tv_entries e ON e.id=t.entry_id
       LEFT JOIN tv_requests r ON r.id=a.request_id AND r.target_id=t.id
       LEFT JOIN tv_publications p ON p.target_id=t.id
@@ -95,7 +98,7 @@ export class ActivityReads {
     if (!jobIds.length) return [];
     return this.db.query<{ id: number; client_id: string; native_id: string; location_json: string; job_id: number }, [string]>(
       `SELECT t.id,t.client_id,t.native_id,t.location_json,a.job_id
-      FROM ${media}_acquisitions a JOIN ${media}_acquisition_downloads d ON d.acquisition_id=a.id
+      FROM ${videoHistory(this.db,media).attempts} a JOIN ${media}_acquisition_downloads d ON d.acquisition_id=a.id
       JOIN media_torrents t ON t.id=d.torrent_id
       WHERE a.job_id IN (SELECT value FROM json_each(?)) ORDER BY a.id,t.id DESC`).all(JSON.stringify(jobIds));
   }

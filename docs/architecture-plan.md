@@ -33,6 +33,28 @@ converted database. The album and mixed catalog tests exercise both paths.
 Pre-cutover installations still need the old writers until an authorized
 offline migration. An inventory copy is never an application installation.
 
+**Admission and activity:** Movie and TV requests, feeds and withdrawal use
+the [same open attempts](../src/db/lifecycle/video-attempts.ts) and the
+[execution link](../src/db/lifecycle/job-links.ts) used for books and the
+synthetic family. The allocator separates shared items from new work.
+A stalled pack fallback reserves only the remainder. An approved promotion
+cannot shrink, and a feed waits before writing a whole-batch receipt.
+[Local tests](../test/unit/video-attempts.test.ts) drop both video acquisition
+views before exercising admission, Activity reads and withdrawal. They also
+check a missing reservation and two viewers with different scopes.
+The [RSS tests](../test/unit/tv-feed.test.ts) exercise partial overlap.
+The views are still used by other readers including retention and seeding.
+Unscoped old TV jobs stay with the originating request.
+
+Removing an execution link during a local admission check used to allow
+a second movie job. Startup and reservation reads now validate the same
+[execution identity](../src/db/execution-link.ts). Missing links, altered
+inputs and stale generations block admission for books, movies and TV.
+The [book worker crash suite](../test/integration/media-execution-crash.test.ts)
+runs all nine scenarios against both pre-cutover and fresh shared SQLite
+databases. The worker suspends itself at the file-read boundary outside the
+write transaction, not on an arbitrary timer tick during a database write.
+
 **Shared revision 8:** a book search now reserves its requested formats
 before a release is chosen. [Admission](../src/db/lifecycle/discovery.ts)
 uses the shared item and job links for ordinary requests and feed checks.

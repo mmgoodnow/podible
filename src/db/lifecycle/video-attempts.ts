@@ -2,12 +2,69 @@ import { AttemptStore, attemptDemand } from "@podible/lifecycle/store";
 import { recordDecisionReleases } from "./releases";
 import { usesLifecycle } from "./installation";
 import { linkJob } from "./job-links";
+import { executionJoin, liveExecution } from "../execution-link";
 import { refreshProofs } from "./file-proofs";
 import type { Database } from "bun:sqlite";
 import type { DB } from "../schema";
 import { dbSql, typedGet, typedRun } from "../typed";
+import type { VideoAttempt } from "../../media/video-attempt";
 
 type Video = "movie" | "tv";
+
+// Read the key and job binding once per attempt, not once per pack member.
+// Job creation can inspect an attempt before its job has been attached.
+function attemptSource(db: Database, kind: Video, includeExecution: boolean) {
+  if (!usesLifecycle(db)) return {
+    query: `SELECT k.* FROM ${kind}_acquisitions k`,
+    keys: kind + "_acquisitions",
+    open: "k.finished_at IS NULL",
+  };
+  const validMembership = kind === "movie" ? `EXISTS(
+      SELECT 1 FROM lifecycle_acquisition_items m
+      WHERE m.acquisition_id=a.id AND m.item_id='movie:' || k.target_id AND m.reserved=1
+    )` : "1";
+  return {
+    query: `SELECT k.id,k.target_id,${kind === "tv" ? "k.request_id," : ""}
+      a.reason,j.id AS job_id,k.decision_json,a.finished_at,a.created_at
+      ${includeExecution ? `,CASE ${liveExecution(db)}
+        WHEN 0 THEN 'inactive' WHEN 1 THEN CASE WHEN ${validMembership} THEN 'active' ELSE 'missing-reservation' END
+        ELSE 'unlinked' END AS execution` : ""}
+      FROM ${kind}_attempt_keys k
+      JOIN lifecycle_acquisitions a ON a.id='${kind}:' || k.id
+      LEFT JOIN jobs j ON j.acquisition_id=a.id
+      ${includeExecution ? executionJoin : ""}`,
+    keys: kind + "_attempt_keys",
+    open: "a.status='open'",
+  };
+}
+
+export function videoHistory(db: Database, kind: Video) {
+  const { query,keys } = attemptSource(db,kind,false);
+  return { attempts: "(" + query + ")",keys };
+}
+
+export function videoAttempts<K extends Video>(db: Database, kind: K, filter:
+  { id: number } | { targetId: number; latest?: boolean }) {
+  const { query } = attemptSource(db,kind,false);
+  const where = "id" in filter ? "k.id=?" : "k.target_id=? ORDER BY k.id DESC" + (filter.latest ? " LIMIT 1" : "");
+  return db.query<VideoAttempt<K>,[number]>(`${query} WHERE ${where}`).all("id" in filter ? filter.id : filter.targetId);
+}
+
+export function openVideoJobs<K extends Video>(db: Database, kind: K, targetId: number,
+  readLegacy: (id:number) => {status:string} | null) {
+  const { query,open } = attemptSource(db,kind,true);
+  type Row = VideoAttempt<K> & { execution?: "active" | "inactive" | "missing-reservation" | "unlinked" };
+  const rows = db.query<Row,[number]>(`${query} WHERE k.target_id=? AND ${open} ORDER BY k.id DESC`).all(targetId);
+  return rows.map(attempt => {
+    const { execution } = attempt;
+    delete attempt.execution;
+    if (execution === "unlinked") throw new Error("Invalid reservation execution link");
+    if (execution === "missing-reservation") throw new Error("Missing active acquisition reservation");
+    if (execution) return {attempt,active:execution === "active"};
+    const status = attempt.job_id === null ? null : readLegacy(attempt.job_id)?.status;
+    return {attempt,active:!status || status === "queued" || status === "running"};
+  });
+}
 
 export function abandonedAttempts(db: Database, kind: Video, requestId: number) {
   if (!usesLifecycle(db)) return null;
@@ -17,12 +74,13 @@ export function abandonedAttempts(db: Database, kind: Video, requestId: number) 
 }
 
 export function latestTvJob(db: Database) {
-  const own = "(SELECT job_id FROM tv_acquisitions WHERE request_id=r.id ORDER BY id DESC LIMIT 1)";
-  if (!usesLifecycle(db)) return own;
+  if (!usesLifecycle(db)) return "(SELECT job_id FROM tv_acquisitions WHERE request_id=r.id ORDER BY id DESC LIMIT 1)";
   return `coalesce((SELECT j.id FROM (${attemptDemand}) m
     JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id AND a.status='open' AND a.reason!='upgrade'
     JOIN jobs j ON j.acquisition_id=a.id
-    WHERE m.request_id='tv:' || r.id ORDER BY j.id DESC LIMIT 1),${own})`;
+    WHERE m.request_id='tv:' || r.id ORDER BY j.id DESC LIMIT 1),
+    (SELECT j.id FROM tv_attempt_keys k LEFT JOIN jobs j ON j.acquisition_id='tv:' || k.id
+      WHERE k.request_id=r.id ORDER BY k.id DESC LIMIT 1))`;
 }
 
 // Translate catalog keys at the boundary. The person who first requested

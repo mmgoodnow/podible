@@ -34,7 +34,7 @@ function requestView(ctx: RpcContext, requestId: number, userSafe = false, detai
   const episodes = entry.episodes.filter(episode=>requestedIds.has(episode.id));
   const active = new Set(repo.activeEpisodes(target.id).map((episode) => episode.episode_id));
   const all = repo.acquisitions(target.id);
-  const own = all.filter(a => a.request_id === requestId || repo.reservation(a,requestId));
+  const own = repo.requestHistory(all,request);
   const acquisitions = userSafe ? own : all;
   const jobs = ctx.repo.getJobs(acquisitions.flatMap(a => a.job_id ? [a.job_id] : []));
   const jobStatuses = new Map([...jobs].map(([id, job]) => [id, job.status] as const));

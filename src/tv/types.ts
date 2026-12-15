@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { backdropUrlSchema } from "../media/tmdb-artwork";
+import type { VideoAttempt } from "../media/video-attempt";
 
 /** Only public provider artwork, never credentialed/local Sonarr media-cover URLs. */
 export function tvPosterUrl(value: unknown): string | null {
@@ -132,16 +133,7 @@ export type TvRequestResult = {
   entryId: number;
   episodeIds: number[];
 };
-export type TvAcquisition = {
-  id: number;
-  target_id: number;
-  request_id: number | null;
-  reason: "initial" | "upgrade" | "recovery";
-  job_id: number | null;
-  decision_json: string | null;
-  finished_at: string | null;
-  created_at: string;
-};
+export type TvAcquisition = VideoAttempt<"tv">;
 export const tvContentFileSchema = z.object({
   id: z.string().min(1),
   relativePath: z.string().min(1).refine(

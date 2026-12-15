@@ -7,7 +7,8 @@ import { advanceTv, publicationScope, selectEpisode, stagePublication, clearPubl
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { recordTvVersion } from "../db/lifecycle/video-versions";
 import { recordTvRejectionRelease, recordTvVersionReleases } from "../db/lifecycle/releases";
-import { abandonedAttempts, finishVideoAttempt, latestTvJob, recordVideoDecision, startVideoAttempt, tvAttemptDemand } from "../db/lifecycle/video-attempts";
+import { abandonedAttempts, finishVideoAttempt, latestTvJob, openVideoJobs, recordVideoDecision, startVideoAttempt, tvAttemptDemand, videoAttempts, videoHistory } from "../db/lifecycle/video-attempts";
+import { allocateItems } from "@podible/engine/demand";
 import { bindTransfer } from "../db/lifecycle/bindings";
 import { refreshProofs } from "../db/lifecycle/file-proofs";
 import { versionDownloads } from "../db/lifecycle/origins";
@@ -240,11 +241,11 @@ export class TvRepo {
 
   showAcquisitions(entryId: number): TvAcquisition[] {
     return this.db.query<TvAcquisition, [number]>(`SELECT a.* FROM tv_targets t
-      JOIN tv_acquisitions a ON a.target_id=t.id WHERE t.entry_id=? ORDER BY a.id DESC`).all(entryId);
+      JOIN ${videoHistory(this.db,"tv").attempts} a ON a.target_id=t.id WHERE t.entry_id=? ORDER BY a.id DESC`).all(entryId);
   }
   showDownloadingAcquisitions(entryId: number) {
     return this.db.query<{ id: number; job_id: number }, [number]>(`SELECT a.id,a.job_id FROM tv_targets t
-      JOIN tv_acquisitions a ON a.target_id=t.id WHERE t.entry_id=? AND a.finished_at IS NULL AND a.job_id IS NOT NULL
+      JOIN ${videoHistory(this.db,"tv").attempts} a ON a.target_id=t.id WHERE t.entry_id=? AND a.finished_at IS NULL AND a.job_id IS NOT NULL
       AND (SELECT stage FROM tv_events e WHERE e.target_id=t.id AND e.acquisition_id=a.id ORDER BY e.id DESC LIMIT 1)='downloading'`).all(entryId);
   }
 
@@ -630,11 +631,15 @@ export class TvRepo {
   }
 
   acquisition(id: number): TvAcquisition | null {
-    return this.db.query("SELECT * FROM tv_acquisitions WHERE id=?").get(id) as TvAcquisition | null;
+    return videoAttempts(this.db,"tv",{id})[0] ?? null;
   }
 
   acquisitions(targetId: number): TvAcquisition[] {
-    return this.db.query("SELECT * FROM tv_acquisitions WHERE target_id=? ORDER BY id DESC").all(targetId) as TvAcquisition[];
+    return videoAttempts(this.db,"tv",{targetId});
+  }
+
+  openJobs(targetId: number) {
+    return openVideoJobs(this.db,"tv",targetId,this.getJob);
   }
 
   sharesBatches() { return usesLifecycle(this.db); }
@@ -645,10 +650,7 @@ export class TvRepo {
     return tvAttemptDemand(this.db,a.id,a.target_id);
   }
 
-  reservation(a: TvAcquisition, requestId: number | null) {
-    if (a.finished_at) return null;
-    const job = a.job_id === null ? null : this.getJob(a.job_id);
-    if (job && job.status !== "queued" && job.status !== "running") return null;
+  private reservedEpisodes(a: TvAcquisition, requestId: number | null) {
     const batch = this.batchDemand(a);
     if (batch) {
       const items = [...batch].filter(([,claims]) => requestId !== null && claims.includes(requestId)).map(([id]) => id);
@@ -656,6 +658,22 @@ export class TvRepo {
     }
     if (a.request_id !== requestId) return null;
     return { items: a.decision_json ? decisionEpisodes(JSON.parse(a.decision_json)) : undefined };
+  }
+
+  reservations(targetId: number, requestId: number | null) {
+    return this.openJobs(targetId).flatMap(({attempt,active}) => {
+      const reservation = active && this.reservedEpisodes(attempt,requestId);
+      return reservation ? [{job:attempt,items:reservation.items}] : [];
+    });
+  }
+
+  requestHistory(attempts: TvAcquisition[], request: {id:number;target_id:number}) {
+    const shared = new Set(this.reservations(request.target_id,request.id).map(({job}) => job.id));
+    return attempts.filter(a => a.request_id === request.id || shared.has(a.id));
+  }
+
+  allocate(targetId: number, requestId: number | null, ids: number[]) {
+    return allocateItems(ids,this.reservations(targetId,requestId).map(({job,items}) => ({job,items:items ?? ids})));
   }
 
   startAcquisition(targetId: number, reason: TvAcquisition["reason"], enqueue: (id: number) => number, requestId?: number, batchEpisodeIds?: number[]) {
@@ -671,11 +689,16 @@ export class TvRepo {
         const requested = new Set(requestId ? this.wantedEpisodeIds(requestId) : []);
         if (batchEpisodeIds.some(id => !requested.has(id))) throw new Error("Episode batch is outside this request");
       }
-      const existing = this.acquisitions(targetId).find(a => {
-        const reserved = this.reservation(a,requestId ?? null);
-        return reserved && (!batchEpisodeIds || !reserved.items || reserved.items.some(id => batchEpisodeIds!.includes(id)));
-      });
-      if (existing) return { acquisition: existing, shared: true };
+      if (batchEpisodeIds) {
+        const {joined,needed} = this.allocate(targetId,requestId ?? null,batchEpisodeIds);
+        // A promotion is a single approved roster, never a smaller pack.
+        if (!needed.length || (reason === "upgrade" && joined.length))
+          return { acquisition: joined[0]!, shared: true };
+        batchEpisodeIds = needed;
+      } else {
+        const existing = this.reservations(targetId,requestId ?? null)[0];
+        if (existing) return { acquisition: existing.job, shared: true };
+      }
       const id = startVideoAttempt(this.db, { kind: "tv", targetId, reason, requestId },
         key => z.number().int().positive().parse(enqueue(key)));
       if (batchEpisodeIds) this.decision(id, { batchEpisodeIds });

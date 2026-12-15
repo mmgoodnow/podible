@@ -57,17 +57,7 @@ export async function matchMovieFeed(
       const target = ctx.repo.movies.target(targetId);
       const nuke = ctx.repo.releaseHealth.currentMovieNuke(targetId);
       if (!target || !demand(target)) continue;
-      const unfinished = ctx.repo.movies
-        .acquisitions(targetId)
-        .some(
-          (a) =>
-            !a.finished_at &&
-            a.job_id &&
-            ["queued", "running"].includes(
-              ctx.repo.getJob(a.job_id)?.status ?? "",
-            ),
-        );
-      if (unfinished) {
+      if (ctx.repo.movies.currentAcquisition(targetId)) {
         busy.push(targetId);
         continue;
       }

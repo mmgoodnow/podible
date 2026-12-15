@@ -94,7 +94,7 @@ export const createCatalogRouter = (transmission?: AdminTransmissionReader | nul
           const scope = new Set(requested.get(r.id) ?? []);
           const episodes = entry.episodes.filter(ep => scope.has(ep.id));
           const own = tvRequestProgress({ episodes, available, events,
-            acquisitions: acquisitions.filter(a => a.request_id === r.id || (a.target_id === r.target_id && tv.reservation(a,r.id))), jobStatuses });
+            acquisitions: tv.requestHistory(acquisitions,r), jobStatuses });
           return { id: r.id, seasons: nativeTvRequestSeasonNumbers(nativeTvRequestScope(r)) ?? own.seasons.map(s => s.seasonNumber),
             searchable: own.searchableAiredEpisodes > 0 };
         }),

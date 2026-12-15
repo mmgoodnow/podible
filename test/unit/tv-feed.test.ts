@@ -196,6 +196,23 @@ test("RSS allocates a shared episode once and keeps it for the remaining viewer"
   expect(f.repo.getJobStatus(job.job_id!)).toBe("cancelled");
 }));
 
+test("a partial overlap defers a whole RSS receipt until both episodes can be considered", () => fixture(async f => {
+  convertApplication(f.db);
+  const both = f.repo.tv.request(f.users[1]!.id,f.input,f.settings.movies.qualityPolicy,["tvdb:101","tvdb:102"]);
+  const first = queueTvAcquisition(f.repo,f.requested.requestId,"initial",[both.episodeIds[0]!]).acquisition;
+  const run = execution(f,() => {
+    expect(f.receipts()).toHaveLength(0);
+    expect(f.acquisitions()).toHaveLength(1);
+    f.repo.tv.finishAcquisition(first.id);
+  });
+  await matchTvFeed(f.ctx,f.job(),f.matches);
+  expect(run.sleeps).toHaveLength(1);
+  const dispatched = f.acquisitions().filter(a => a.id !== first.id);
+  const items = dispatched.flatMap(a => JSON.parse(a.decision_json!).feedEvidence.requestedEpisodeIds);
+  expect(items.sort()).toEqual([...both.episodeIds].sort());
+  expect(f.receipts()).toHaveLength(2);
+}));
+
 test("published coverage, withdrawn requests, future/undated episodes never trigger feed acquisitions", () => fixture(async f => {
   publish(f, [f.requested.episodeIds[0]!]);
   const before = f.acquisitions().length;

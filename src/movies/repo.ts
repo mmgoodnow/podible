@@ -4,7 +4,9 @@ import { publicationScope, selectMovie, stagePublication, clearPublication } fro
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { recordMovieVersion } from "../db/lifecycle/video-versions";
 import { refreshProofs } from "../db/lifecycle/file-proofs";
-import { abandonedAttempts, finishVideoAttempt, recordVideoDecision, startVideoAttempt } from "../db/lifecycle/video-attempts";
+import { abandonedAttempts, finishVideoAttempt, openVideoJobs, recordVideoDecision, startVideoAttempt, videoAttempts } from "../db/lifecycle/video-attempts";
+import type { VideoAttempt } from "../media/video-attempt";
+import { allocateItems } from "@podible/engine/demand";
 import { bindTransfer } from "../db/lifecycle/bindings";
 import type { ItemDemand, RequestClaim } from "@podible/engine/demand";
 import { releaseOfferSchema } from "../media/release-offer";
@@ -46,15 +48,7 @@ export type MovieTarget = {
   active_version_id: number | null;
   revision: number;
 };
-export type MovieAcquisition = {
-  id: number;
-  target_id: number;
-  reason: "initial" | "upgrade" | "recovery";
-  job_id: number | null;
-  decision_json: string | null;
-  finished_at: string | null;
-  created_at: string;
-};
+export type MovieAcquisition = VideoAttempt<"movie">;
 export class MovieRepo {
   constructor(
     private db: Database,
@@ -305,25 +299,25 @@ export class MovieRepo {
     });
   }
   acquisition(id: number): MovieAcquisition | null {
-    return this.db
-      .query("SELECT * FROM movie_acquisitions WHERE id=?")
-      .get(id) as MovieAcquisition | null;
+    return videoAttempts(this.db,"movie",{id})[0] ?? null;
   }
   importedVersion(acquisitionId: number) {
     return typedGet(this.db, dbSql.selectFrom("movie_versions").select("id")
       .where("acquisition_id", "=", acquisitionId))?.id ?? null;
   }
   acquisitions(targetId: number): MovieAcquisition[] {
-    return this.db
-      .query(
-        "SELECT * FROM movie_acquisitions WHERE target_id=? ORDER BY id DESC",
-      )
-      .all(targetId) as MovieAcquisition[];
+    return videoAttempts(this.db,"movie",{targetId});
   }
   latestAcquisition(targetId: number): MovieAcquisition | null {
-    return this.db.query<MovieAcquisition, [number]>(
-      "SELECT * FROM movie_acquisitions WHERE target_id=? ORDER BY id DESC LIMIT 1",
-    ).get(targetId);
+    return videoAttempts(this.db,"movie",{targetId,latest:true})[0] ?? null;
+  }
+  openJobs(targetId: number) {
+    return openVideoJobs(this.db,"movie",targetId,this.getJob);
+  }
+  currentAcquisition(targetId: number, exclude?: number) {
+    const reservations = this.openJobs(targetId).flatMap(({attempt,active}) =>
+      active && attempt.id !== exclude ? [{job:attempt,items:[targetId]}] : []);
+    return allocateItems([targetId],reservations).joined[0];
   }
   latestTransferStage(targetId: number, acquisitionId: number): MovieStage | undefined {
     return this.db.query<{ stage: MovieStage }, [number, number]>(
@@ -338,12 +332,7 @@ export class MovieRepo {
   ) {
     return this.transaction(() => {
       if (!this.target(targetId)) throw new Error("Unknown movie target");
-      const existing = this.acquisitions(targetId).find((entry) => {
-        if (entry.id === excludeAcquisitionId) return false;
-        if (entry.finished_at) return false;
-        const job = entry.job_id === null ? null : this.getJob(entry.job_id);
-        return !job || job.status === "queued" || job.status === "running";
-      });
+      const existing = this.currentAcquisition(targetId,excludeAcquisitionId);
       if (existing) return { acquisition: existing, shared: true };
       const id = startVideoAttempt(this.db, { kind: "movie", targetId, reason }, enqueue);
       return { acquisition: this.acquisition(id)!, shared: false };

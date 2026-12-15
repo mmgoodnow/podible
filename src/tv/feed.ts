@@ -201,24 +201,18 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
         eligibleFeedSeason(current.promotionSeasons, seasonHints[i] ?? null));
       if (!unseen.length) continue;
       const batches = acquisitionBatches(current,ctx.repo.tv.sharesBatches());
-      const active = ctx.repo.tv.acquisitions(targetId).filter(a => !a.finished_at);
-      const statuses = ctx.repo.getJobStatuses(active.flatMap(a => a.job_id === null ? [] : [a.job_id]));
-      const unfinished = active.some(a => {
-        if (a.job_id !== null && !["queued", "running"].includes(statuses.get(a.job_id) ?? "")) return false;
-        if (current.promotionSeasons) return true;
-        return batches.some(batch => {
-          const reserved = ctx.repo.tv.reservation(a,batch.requestId);
-          return reserved && (!reserved.items || batch.ids.some(id => reserved.items!.includes(id)));
-        });
-      });
+      // The receipt covers the whole revision. Don't consume it if any
+      // covered episode needs to wait for an earlier search to settle.
+      const unfinished = current.promotionSeasons
+        ? ctx.repo.tv.openJobs(targetId).some(row => row.active)
+        : batches.some(batch => ctx.repo.tv.allocate(targetId,batch.requestId,batch.ids).joined.length);
       if (unfinished) { busy.push(targetId); continue; }
       await durableStep(ctx, `tv-rss:dispatch:${releaseRevision}:${targetId}:${current.revision}`, () => ctx.repo.transaction(() => {
         assertWorkerActive(ctx);
         const latest = currentScope(targetId);
         if (!latest) return;
         if (latest.revision !== current.revision) throw new Error("TV target changed while dispatching RSS candidates");
-        if (latest.promotionSeasons && ctx.repo.tv.acquisitions(targetId).some(a => !a.finished_at &&
-            (a.job_id === null || ["queued", "running"].includes(ctx.repo.getJob(a.job_id)?.status ?? ""))))
+        if (latest.promotionSeasons && ctx.repo.tv.openJobs(targetId).some(row => row.active))
           throw new Error("TV acquisition became active before season pack dispatch");
         const stillUnseen = unseen.filter(i => !seen(i, latest));
         if (!stillUnseen.length) return;
@@ -226,6 +220,8 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
         const queuedJobs: number[] = [];
         const jobsByOffer = new Map<number, number>();
         for (const batch of batches) {
+          if (ctx.repo.tv.allocate(targetId,batch.requestId,batch.ids).joined.length)
+            throw new Error("TV acquisition became active before RSS dispatch");
           const matchingOffers = stillUnseen.filter(index => !batch.promotion || seasonHints[index] === batch.promotion.season);
           if (!matchingOffers.length) continue;
           const feedOffers = refreshFeedOffers(ctx.repo, "tv", matchingOffers.map(i => offers[i]!));

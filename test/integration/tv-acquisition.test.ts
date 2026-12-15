@@ -331,7 +331,8 @@ test("overlapping TV requests share only covered items; the last interested view
     s.reopen();
     withdrawTvRequest(s.repo,s.request.requestId);
     for (const { acquisition } of joined) expect(s.repo.getJobStatus(acquisition.job_id!)).toBe("queued");
-    expect(s.repo.tv.reservation(pack!.acquisition,second.requestId)?.items).toEqual([second.episodeIds[0]!]);
+    expect(s.repo.tv.reservations(pack!.acquisition.target_id,second.requestId)
+      .find(row => row.job.id === pack!.acquisition.id)?.items).toEqual([second.episodeIds[0]!]);
     withdrawTvRequest(s.repo,second.requestId);
     for (const { acquisition } of joined) expect(s.repo.getJobStatus(acquisition.job_id!)).toBe("cancelled");
     expect(s.db.query("SELECT status FROM lifecycle_acquisitions").values()).toEqual([["cancelled"],["cancelled"]]);
