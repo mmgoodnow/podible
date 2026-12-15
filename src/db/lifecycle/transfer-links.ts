@@ -84,6 +84,28 @@ export const endedTransferClaims = `NOT EXISTS (
   SELECT 1 FROM torrent_keys t JOIN (${transferClaims}) d USING(transfer_id)
   WHERE t.id=?1 AND d.withdrawn_at IS NULL)`;
 
+export function canPauseWithdrawnBook(db: Database, torrent: number, book: number) {
+  if (!usesLifecycle(db)) return !!db.query(`SELECT 1 FROM book_torrent_bindings b
+    WHERE b.torrent_id=?1 AND b.book_id=?2 AND b.release_id IS NOT NULL
+      AND EXISTS (SELECT 1 FROM book_requests WHERE book_id=?2)
+      AND NOT EXISTS (SELECT 1 FROM book_requests WHERE book_id=?2 AND withdrawn_at IS NULL)
+      AND NOT EXISTS (SELECT 1 FROM movie_acquisition_downloads WHERE torrent_id=?1)
+      AND NOT EXISTS (SELECT 1 FROM tv_acquisition_downloads WHERE torrent_id=?1)
+      AND NOT EXISTS (SELECT 1 FROM cross_seed_file_history WHERE torrent_id=?1)`).get(torrent,book);
+  // Every attached format must have handed off an automatic download.
+  // A manual choice, repair or pre-existing job is independent authority.
+  return !!db.query(`SELECT 1 FROM book_torrent_owners b JOIN torrent_keys t ON t.id=b.torrent_id
+    WHERE b.torrent_id=?1 AND b.book_id=?2 AND ${endedTransferClaims}
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_seed_files s WHERE s.transfer_id=t.transfer_id)
+      AND NOT EXISTS (SELECT 1 FROM book_request_keys k LEFT JOIN lifecycle_requests r ON r.id='book:' || k.id
+        WHERE k.book_id=?2 AND r.withdrawn_at IS NULL)
+      AND NOT EXISTS (
+        SELECT 1 FROM lifecycle_acquisition_transfers x
+        LEFT JOIN jobs j ON j.acquisition_id=x.acquisition_id AND j.type='download'
+        WHERE x.transfer_id=t.transfer_id AND (j.payload_json ->> '$.requiresDemand') IS NOT 1
+      )`).get(torrent,book);
+}
+
 export function canPauseWithdrawnVideo(db: Database, kind: Video, torrent: number) {
   const proof = `${controlEvidence(db, kind)} AND EXISTS (SELECT 1 FROM consumers)`;
   if (!usesLifecycle(db)) return !!db.query(`${proof}

@@ -108,8 +108,11 @@ export function pauseIfUnneeded(client: Pick<TorrentClient, "id" | "inspect" | "
     });
     if (!fresh) return;
     assertIdentity(client, input, fresh);
-    if (fresh.seedOnly || fresh.complete || fresh.state !== "downloading") return;
+    if (fresh.seedOnly || fresh.complete || fresh.state === "seeding" || fresh.state === "inactive") return;
     if ("observed" in input) {
+      // Verification is not a stall. Withdrawal, however, must revoke a
+      // deferred start before the client begins fetching missing pieces.
+      if (fresh.state === "checking") return;
       assertIdentity(client, input, input.observed);
       if (input.observed.seedOnly || fresh.bytesDone === null || fresh.bytesDone !== input.observed.bytesDone ||
         (fresh.downloadBytesPerSecond ?? 0) > 0) return;

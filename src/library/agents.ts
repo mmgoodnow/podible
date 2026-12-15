@@ -11,6 +11,7 @@ import { rankSearchResults } from "./service";
 import { inferLanguageFromReleaseTitles, normalizeLanguageCode } from "@podible/policy/language";
 import type { TorznabResult } from "./torznab";
 import { getOrFetchCachedTorrentBytes } from "../media/torrent-cache";
+import { retainedRegistration } from "./book-releases";
 import { normalizeInfoHash } from "../media/torrent";
 import { type inspectMetainfo, METAINFO_INSPECTION_FAILED } from "../media/metainfo";
 import type { AppSettings, MediaType, ReleaseRow } from "../app-types";
@@ -627,7 +628,8 @@ export async function selectSearchCandidates(
   runtime: SearchSelectionRuntime = {}
 ): Promise<SearchSelectionResult> {
   const mediaReleases = runtime.repo && input.book
-    ? runtime.repo.bookReleases.forBook(input.book.id).filter(release => release.media_type === input.media)
+    ? runtime.repo.bookReleases.forBook(input.book.id).filter(release =>
+        release.media_type === input.media && !retainedRegistration(release))
     : [];
   const knownFailedReleases = mediaReleases.filter(release => release.status === "failed");
   const noEditionMatch: SearchSelectionResult = {

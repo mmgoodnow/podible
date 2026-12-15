@@ -1,5 +1,5 @@
 import { bookFormats, bookJobs } from "../media/formats";
-import { directedSearch, type AutoAcquireOptions } from "../media/book-search";
+import { bookTransferIntent, directedSearch, type AutoAcquireOptions } from "../media/book-search";
 import { allocateItems } from "@podible/engine/demand";
 import { BooksRepo } from "../repo";
 import { registerBookDownload, type BookTorrentBinding } from "../media/book-torrents";
@@ -15,7 +15,7 @@ import type { AppSettings, MediaType, ReleaseRow } from "../app-types";
 import type { WorkerContext } from "../worker/context";
 import { releaseOfferFromResult, type ReleaseOffer } from "../media/release-offer";
 import { inspectMetainfo } from "../media/metainfo";
-import { registrationOnly } from "./book-releases";
+import { retainedRegistration } from "./book-releases";
 import { rememberSelectedCopies } from "../media/selected-copies";
 import { bookSelectionKey, scheduleBookCopies } from "../media/reuse-dispatch";
 import { z } from "zod";
@@ -81,6 +81,7 @@ type SnatchRuntimeOptions = {
   assertWanted?: () => void;
   /** Worker-owned acquisition only; public/manual snatches establish a replacement hold. */
   automatic?: boolean;
+  requiresDemand?: boolean;
   bookUpgrade?: { baseline: BookUpgradeBaseline; preflight: BookQualityAssessment };
   bookRepair?: { reviewJobId: number };
   audioEditionRequestId?: number;
@@ -164,10 +165,11 @@ function resolveInfoHash(explicitHash?: string | null): string | null {
   return normalizeInfoHash(explicitHash);
 }
 
-function idempotentResult(repo: BooksRepo, existing: ReleaseRow): SnatchResult {
+function idempotentResult(repo: BooksRepo, existing: ReleaseRow, requiresDemand: boolean | undefined): SnatchResult {
   const existingJob = repo
     .listReleaseDownloadJobs(existing.id)
     .find((job) => job.status === "queued" || job.status === "running");
+  if (existingJob && !requiresDemand) repo.authorizeDownload(existingJob.id,existing.id);
   return {
     release: existing,
     jobId: existingJob?.id ?? null,
@@ -364,8 +366,9 @@ export async function runSnatch(
   const held = (release: ReleaseRow) => {
     if (release.book_id !== request.bookId) throw new Error(`Infohash already linked to book ${release.book_id}`);
     if (release.media_type !== request.mediaType) throw new Error("Infohash belongs to another book format");
-    if (release.status !== "failed" || release.error !== registrationOnly) return false;
-    if (!repo.bookTorrents.get(derivedHash)?.releaseIds.includes(release.id) || repo.listReleaseDownloadJobs(release.id).length)
+    if (!retainedRegistration(release)) return false;
+    if (!repo.bookTorrents.get(derivedHash)?.releaseIds.includes(release.id) ||
+        repo.listReleaseDownloadJobs(release.id).some(job => job.status !== "cancelled"))
       throw new Error("Retained book registration changed ownership");
     return true;
   };
@@ -381,7 +384,7 @@ export async function runSnatch(
       if (repo.assets.listAssetsByBook(existingByDerived.book_id).some(asset => asset.source_release_id === existingByDerived.id))
         scheduleBookCopies(repo, existingByDerived);
       registration?.bound(partIndex, existingByDerived.id);
-      return idempotentResult(repo, existingByDerived);
+      return idempotentResult(repo, existingByDerived, runtime.requiresDemand);
     });
   }
 
@@ -396,7 +399,7 @@ export async function runSnatch(
       if (repo.assets.listAssetsByBook(existing.book_id).some(asset => asset.source_release_id === existing.id))
         scheduleBookCopies(repo, existing);
       registration?.bound(partIndex, existing.id);
-      return idempotentResult(repo, existing);
+      return idempotentResult(repo, existing, runtime.requiresDemand);
     }
     if (manifestationId === null) {
       manifestationId = repo.assets.addManifestation({
@@ -433,6 +436,7 @@ export async function runSnatch(
       bookId: release.book_id,
       payload: {
         infoHash: release.info_hash,
+        ...(runtime.requiresDemand ? { requiresDemand:true } : {}),
         preferAgentImport: runtime.preferAgentImport === true,
         manifestationId,
         sequenceInManifestation,
@@ -555,6 +559,34 @@ export async function runSnatchGroup(
   return { manifestationId, results };
 }
 
+// A format reservation may represent several ordered files. If a request
+// returns between two withdrawals, rejoin the exact edition as a unit.
+function rejoinParts(repo: BooksRepo, bookId: number, jobs: readonly number[]) {
+  const editions = new Set<number>();
+  for (const id of jobs) {
+    const job = repo.getJob(id);
+    if (!job || job.type !== bookJobs.download || job.book_id !== bookId) continue;
+    const part = bookTransferIntent.parse(JSON.parse(job.payload_json ?? "{}"));
+    if (part.requiresDemand && part.manifestationId && part.sequenceInManifestation != null)
+      editions.add(part.manifestationId);
+  }
+  if (!editions.size) return;
+  for (const release of repo.bookReleases.forBook(bookId).filter(retainedRegistration)) {
+    const job = repo.listReleaseDownloadJobs(release.id)[0];
+    if (!job || job.status !== "cancelled") continue;
+    const part = bookTransferIntent.parse(JSON.parse(job.payload_json ?? "{}"));
+    if (!part.requiresDemand || !part.manifestationId || !editions.has(part.manifestationId)) continue;
+    const edition = repo.assets.getManifestation(part.manifestationId);
+    if (!edition || edition.book_id !== bookId || edition.kind !== release.media_type ||
+        job.book_id !== bookId || part.sequenceInManifestation == null || part.infoHash !== release.info_hash ||
+        !repo.bookTorrents.get(release.info_hash)?.releaseIds.includes(release.id))
+      throw new Error("Cannot prove ownership of a withdrawn part");
+    repo.releaseHealth.assertEligible("", release.info_hash);
+    repo.retryJob(job.id);
+    repo.bookReleases.setStatus(release.id,"snatched");
+  }
+}
+
 export function triggerAutoAcquire(
   repo: BooksRepo,
   bookId: number,
@@ -565,6 +597,7 @@ export function triggerAutoAcquire(
     const requested = media.length ? media : bookFormats;
     const pending = directedSearch(options) ? [] : repo.bookReservations(bookId,requested) ?? [];
     const { needed,joined } = allocateItems(requested,pending.filter(job => !job.specific));
+    rejoinParts(repo,bookId,joined);
     if (!needed.length) return joined[0]!;
     return repo.createJob({
       type: bookJobs.acquire,

@@ -253,6 +253,15 @@ export class JobStore {
   listReleaseDownloadJobs(releaseId: number): JobRow[] {
     return this.jobRows("WHERE j.release_id=? AND j.type='download' ORDER BY j.id DESC", [releaseId]);
   }
+  // A direct choice joining a background download grants independent
+  // permission to finish. Never revoke it when an automatic search joins.
+  authorizeDownload(jobId: number, releaseId: number) {
+    this.transaction(() => {
+      this.db.run(`UPDATE jobs SET payload_json=json_remove(payload_json,'$.requiresDemand')
+        WHERE id=? AND release_id=? AND type='download' AND payload_json ->> '$.requiresDemand'=1`,
+        [jobId,releaseId]);
+    });
+  }
   latestJobByType(type: JobType): JobRow | null {
     return this.jobRows("WHERE j.type = ? ORDER BY j.id DESC LIMIT 1", [type])[0] ?? null;
   }

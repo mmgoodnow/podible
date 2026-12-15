@@ -13,6 +13,7 @@ import {
 import type { TorznabResult } from "../library/torznab";
 import { assertWorkerActive, durableStep, type WorkerContext } from "./context";
 import { bookDemand } from "./book-demand";
+import { retainedRegistration } from "../library/book-releases";
 
 export type BookFeedContext = WorkerContext & {
   bookFeedMatcher?: BookFeedMatcher;
@@ -215,7 +216,7 @@ export async function matchBookFeed(
               .filter(
                 (release) =>
                   release.media_type === target.media &&
-                  release.status === "failed",
+                  release.status === "failed" && !retainedRegistration(release),
               );
             const acquire = ctx.repo.createJob({
               type: bookJobs.acquire,

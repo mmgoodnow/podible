@@ -1,5 +1,14 @@
 import { z } from "zod";
 
+export const bookTransferIntent = z.object({
+  requiresDemand: z.boolean().optional(),
+  manifestationId: z.number().int().positive().nullish(),
+  sequenceInManifestation: z.number().int().nonnegative().nullish(),
+  infoHash: z.string().optional(),
+  audioEditionRequestId: z.number().optional(),
+  repairReviewJobId: z.number().optional(),
+});
+
 export const bookSearchOptions = z.object({
   oneShot: z.boolean().optional(),
   forceAgent: z.boolean().optional(),

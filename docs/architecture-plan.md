@@ -77,8 +77,7 @@ and renew after discovery observes an empty reservation but before it closes.
 Admission and the intent commit together. Client start belongs to the
 download job, after its binding commits. A returning reader can retain the
 original job without spending a retry. [Bundle tests](../test/unit/service.test.ts)
-exercise two observers and a lost start acknowledgement. This is not
-general cancellation of already committed downloads. The [stall tests](../test/unit/book-torrents.test.ts)
+exercise two observers and a lost start acknowledgement. The [stall tests](../test/unit/book-torrents.test.ts)
 verify that a stalled transfer no longer authorizes a replacement on its own.
 
 **Withdrawal at the client (local):** movie and TV maintenance use one
@@ -89,6 +88,21 @@ one catalog. A missing link, unknown consumer or seed blocks intervention.
 an abandoned batch, a late viewer, an overlapping request, an unrelated
 episode, an unproven scope and a seed-only registration. Reconciliation
 pauses incomplete downloads only; it does not retire files or records.
+
+New automatic book downloads carry the request requirement through handoff.
+Withdrawal wakes the observer. Before inspection it can cancel the job,
+retaining the registration for reuse. The same client control checks all
+consumers again after reading the torrent. Once inspection has committed,
+finish reconciling that import. Do not infer cancellation authority for
+old jobs, explicit choices or repairs from a lack of current demand.
+
+An independent review led to five local [regression cases](../test/unit/service.test.ts):
+a manual choice joining automatic work, withdrawal during a client check,
+renewal partway through multipart cancellation, an unknown consumer, and
+retry of a retained registration. [Worker tests](../test/integration/book-quality.test.ts)
+also cover lost pause acknowledgement and renewal during reconciliation.
+This is not yet a single persisted authorization model: book jobs still
+carry intent in their payload and video uses a maintenance job.
 
 **Shared revision 13:** one torrent can supply an audiobook and an ebook
 of the same book. Each has its own acquisition and publication. The

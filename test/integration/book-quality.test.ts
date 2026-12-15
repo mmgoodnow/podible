@@ -413,7 +413,8 @@ for (const storage of ["original", "converted"]) test(`RSS acquisition stages an
   } finally { await f.close(); }
 });
 
-for (const at of ["queued", "search", "add", "lost-reply", "pin", "renew", "second-reader", "one-shot"] as const) {
+for (const at of ["queued", "search", "add", "lost-reply", "pin", "renew", "second-reader", "one-shot",
+  "handoff", "resume-read", "running", "late-reader", "pause-retry"] as const) {
   test(`automatic book acquisition rechecks demand around external work: ${at}`, async () => {
     const f = await fixture("ebook");
     const search = spyOn(service, "runSearchBatch");
@@ -483,12 +484,76 @@ for (const at of ["queued", "search", "add", "lost-reply", "pin", "renew", "seco
         f.db.run("UPDATE operations SET due_ms=0 WHERE kind='acquire'");
       }
       expect(await operationDispatcher({...ctx,repo:new BooksRepo(f.db)})()).toBe(true);
-      const wanted = at === "second-reader" || at === "one-shot" || at === "renew";
+      const child = ["handoff","resume-read","running","late-reader","pause-retry"].includes(at);
+      const wanted = child || at === "second-reader" || at === "one-shot" || at === "renew";
       expect(repo.getJobStatus(jobId)).toBe(wanted ? "succeeded" : "cancelled");
       expect(search).toHaveBeenCalledTimes(at === "queued" ? 0 : 1);
       expect(client.adds).toHaveLength(at === "queued" || at === "search" || at === "pin" ? 0 : 1);
       expect(client.resumes).toHaveLength(0);
       expect(repo.listJobsByType("download")).toHaveLength(wanted ? 1 : 0);
+      if (child) {
+        const download = repo.listJobsByType("download")[0]!;
+        const tick = () => operationDispatcher({...ctx,repo:new BooksRepo(f.db)})();
+        expect(await tick()).toBe(true); // subscribe
+        const inspect = client.inspect.bind(client);
+        if (at === "handoff") withdraw();
+        else if (at === "resume-read") {
+          let reads = 0;
+          client.inspect = async ref => {
+            const snapshot = await inspect(ref);
+            if (++reads === 2) withdraw();
+            return snapshot;
+          };
+        } else {
+          expect(await tick()).toBe(true);
+          expect(client.resumes).toEqual([infoHash]);
+          withdraw();
+          if (at === "late-reader") client.inspect = async ref => {
+            const snapshot = await inspect(ref);
+            repo.catalog.recordRequest(book.id,reader.id);
+            return snapshot;
+          };
+          if (at === "pause-retry") {
+            const pause = client.quiesce.bind(client);
+            client.quiesce = async ref => { await pause(ref); throw new Error("Lost pause reply"); };
+            await expect(tick()).rejects.toThrow("Lost pause reply");
+            f.db.run("UPDATE operations SET due_ms=0 WHERE kind='download'");
+          }
+        }
+        expect(await tick()).toBe(true);
+        if (at === "late-reader") {
+          expect(repo.getJobStatus(download.id)).toBe("queued");
+          expect(client.controls).toEqual([]);
+          expect(service.triggerAutoAcquire(repo,book.id,["ebook"])).toBe(download.id);
+          expect(await tick()).toBe(true);
+          expect(client.resumes).toEqual([infoHash]);
+          expect(repo.operations.signalTransfers("torrent:" + infoHash)).toBe(1);
+          return;
+        }
+        expect(repo.getJobStatus(download.id)).toBe("cancelled");
+        expect(client.controls).toEqual(at === "running" || at === "pause-retry" ? ["quiesce"] : []);
+        expect(client.resumes).toHaveLength(at === "running" || at === "pause-retry" ? 1 : 0);
+        expect(repo.catalog.getBook(book.id)?.ebookStatus).toBe("wanted");
+        expect(repo.bookTorrents.get(infoHash)?.releaseIds).toEqual([download.release_id!]);
+        expect(repo.assets.listAssetsByBook(book.id)).toEqual([]);
+        if (at === "running") {
+          repo.catalog.recordRequest(book.id,reader.id);
+          const upstream = spyOn(globalThis,"fetch").mockResolvedValue(new Response(torrentBytes));
+          try {
+            const next = service.triggerAutoAcquire(repo,book.id,["ebook"]);
+            const again = model([{primaryQuery:"A complete book Author",alternateQuery:null},
+              {selections:[{parts:[0]}],confidence:1,reason:"Complete edition"}]);
+            await operationDispatcher({...ctx,modelProvider:again.provider})();
+            expect(repo.getJobStatus(next)).toBe("succeeded");
+            expect(repo.listReleaseDownloadJobs(download.release_id!)).toHaveLength(2);
+            await tick();
+            await tick();
+            expect(client.resumes).toEqual([infoHash,infoHash]);
+            expect(client.adds).toEqual([infoHash]);
+          } finally { upstream.mockRestore(); }
+        }
+        return;
+      }
       if (wanted) {
         const tick = operationDispatcher({...ctx,repo:new BooksRepo(f.db)});
         expect(await tick()).toBe(true);

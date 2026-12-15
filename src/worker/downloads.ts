@@ -30,7 +30,7 @@ function decodeBookPoll(value: unknown, hash: string) {
 }
 
 export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
-  progress?: { inspecting: boolean; inspect(): void }): Promise<"done"> {
+  progress?: { inspecting: boolean; assertWanted(): void; inspect(): void }): Promise<"done"> {
   if (!job.release_id) {
     throw new Error("Download job missing release_id");
   }
@@ -55,17 +55,19 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
     await importVersion(stages, release);
     return "done";
   }
+  progress?.assertWanted();
   const client = bookDownloadClient(ctx.repo, settings, ctx.bookTorrentClient, release.id);
   await receiveDownload({
     ...stages,
     async download(binding) {
       const stagnantSince = Date.parse(payload.telemetry?.stagnantSince ?? "");
-      const resume = () => client.resumeDownload(hash, active);
+      const resume = () => client.resumeDownload(hash, () => { active(); progress?.assertWanted(); });
       const { complete, seen: state } = await waitForTorrentCompletion(ctx, "download", {
         ref: { clientId: binding?.client_id ?? "legacy-rtorrent", nativeId: binding?.info_hash ?? hash },
         location: { rootId: binding?.root_id ?? "legacy", relativePath: binding?.relative_path ?? hash },
         observe: () => client.inspect(hash),
         onObservation: seen => {
+          progress?.assertWanted();
           if (!seen.complete && ctx.repo.bookReleases.get(release.id)?.status === "snatched")
             ctx.repo.bookReleases.setStatus(release.id, "downloading");
           ctx.onAcquisitionChange?.();
@@ -78,6 +80,7 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
         } : undefined,
         legacyPoll: value => decodeBookPoll(value, hash),
       });
+      progress?.assertWanted();
       if (!state) throw new Error("Missing book download observation");
       if (!complete) return new RejectedRelease("stalled", String(release.id), hash,
         `Torrent stopped making progress; state=${state.state}; leftBytes=${downloadRemainingBytes(state)}`);

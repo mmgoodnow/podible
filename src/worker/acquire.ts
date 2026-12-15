@@ -98,8 +98,9 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
   }
   const mediaList: MediaType[] = payload.media?.length ? [...new Set(payload.media)] : [...bookFormats];
   const skipped = new Set<MediaType>();
+  const requiresDemand = payload.oneShot !== true && !audioEdition && payload.repairReviewJobId === undefined;
   const wanted = (media: MediaType) => {
-    if (payload.oneShot === true || !!audioEdition || payload.repairReviewJobId !== undefined) return true;
+    if (!requiresDemand) return true;
     if (skipped.has(media)) return false;
     if (requestedForJob(ctx.repo, job.id, book.id, media)) return true;
     skipped.add(media);
@@ -302,6 +303,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
             },
             {
               automatic: true,
+              requiresDemand,
               assertWanted() {
                 if (!wanted(media)) throw new DemandEnded();
               },

@@ -9,7 +9,7 @@ import { sql } from "kysely";
 import { z } from "zod";
 import type { IdentityStore } from "../db/identity-store";
 import type { BookAssets } from "./book-assets";
-import { BookReleases } from "./book-releases";
+import { BookReleases, retainedRegistration } from "./book-releases";
 import { Database } from "bun:sqlite";
 import path from "node:path";
 import { nowIso } from "../db";
@@ -112,7 +112,8 @@ export class BookCatalog {
     private readonly assets: Pick<BookAssets, "editions">,
     private readonly identity: Pick<IdentityStore, "getUserById">,
     private readonly activeWork: (bookId: number) => boolean,
-    private readonly retireJobs: (bookId: number) => void) {}
+    private readonly retireJobs: (bookId: number) => void,
+    private readonly wakeTransfers: (hash: string) => void) {}
 
   createReleaseSearch(input: CreateReleaseSearchInput): ReleaseSearchRow {
     assertPositiveInt(input.bookId);
@@ -159,7 +160,12 @@ export class BookCatalog {
       const shared = requests(this.db);
       const request = this.db.query<{id:number},[number,number]>(
         `SELECT id FROM ${requestReads(this.db).book} WHERE book_id=? AND user_id=?`).get(bookId,userId);
-      return !!request && shared.withdraw("books", request.id, nowIso());
+      if (!request || !shared.withdraw("books", request.id, nowIso())) return false;
+      const transfers = this.bookReleases.forBook(bookId)
+        .filter(row => row.status === "snatched" || row.status === "downloading")
+        .map(row => row.info_hash);
+      for (const hash of new Set(transfers)) this.wakeTransfers(hash);
+      return true;
     });
   }
 
@@ -376,7 +382,7 @@ export class BookCatalog {
   }
 
   private toLibraryBook(row: BookRow): LibraryBook {
-    const releases = this.bookReleases.forBook(row.id);
+    const releases = this.bookReleases.forBook(row.id).filter(release => !retainedRegistration(release));
     const addedByUser = row.added_by_user_id ? this.identity.getUserById(row.added_by_user_id) : null;
 
     const audioStatuses = releases.filter((release) => release.media_type === "audio").map((release) => release.status);

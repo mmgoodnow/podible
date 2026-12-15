@@ -13,7 +13,7 @@ import { bookDownloadClient } from "../../src/media/book-torrents";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
-import { runSearch, runSnatch, runSnatchGroup } from "../../src/library/service";
+import { runSearch, runSnatch, runSnatchGroup, triggerAutoAcquire } from "../../src/library/service";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 
@@ -169,6 +169,83 @@ describe("snatch transport", () => {
       async close() { globalThis.fetch = originalFetch; db.close(); await fs.rm(root, { recursive: true, force: true }); },
     };
   }
+
+  for (const scenario of ["explicit","checking","unknown","retry","multipart"] as const)
+    test("handoff withdrawal: " + scenario, async () => {
+      const f = await fixture();
+      try {
+        convertApplication(f.db);
+        const {repo,client,book} = f;
+        const reader = repo.identity.upsertUser({provider:"local",providerUserId:"one",username:"one"});
+        repo.catalog.recordRequest(book.id,reader.id);
+        const parts = (scenario === "multipart" ? [1,2] : [1]).map(i => ({
+          provider:"fixture",title:"Red Rising",url:"https://fixture.invalid/part-" + i + ".mp3",
+        }));
+        const group = await runSnatchGroup(repo,f.settings,{
+          bookId:book.id,mediaType:"audio",manifestation:{label:null,editionNote:null},parts,
+        },{automatic:true,requiresDemand:true,bookTorrentClient:client});
+        const first = group.results[0]!;
+        const hash = first.release.info_hash;
+        const tick = () => operationDispatcher({repo:new BooksRepo(f.db),getSettings:()=>f.settings,bookTorrentClient:client})();
+        for (let i=0;i<parts.length*2;i++) expect(await tick()).toBe(true);
+        if (scenario === "checking") client.records.get(hash)!.snapshot.state = "checking";
+        if (scenario === "unknown") {
+          f.db.exec("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at) VALUES('other','test','open','now')");
+          f.db.exec("INSERT INTO lifecycle_acquisition_transfers SELECT 'other',id FROM lifecycle_transfers");
+        }
+        if (scenario === "explicit") expect((await f.snatch(parts[0])).jobId).toBe(first.jobId);
+        repo.catalog.withdrawRequest(book.id,reader.id);
+        expect(await tick()).toBe(true);
+        if (scenario === "explicit") {
+          expect(repo.getJobStatus(first.jobId!)).toBe("queued");
+          expect(client.controls).toEqual([]);
+          return;
+        }
+        expect(repo.getJobStatus(first.jobId!)).toBe("cancelled");
+        expect(client.controls).toEqual(scenario === "unknown" ? [] : ["quiesce"]);
+        if (scenario === "retry") {
+          repo.retryJob(first.jobId!);
+          expect(await tick()).toBe(true);
+          expect(repo.getJobStatus(first.jobId!)).toBe("cancelled");
+        }
+        if (scenario === "multipart") {
+          repo.catalog.recordRequest(book.id,reader.id);
+          triggerAutoAcquire(repo,book.id,["audio"]);
+          expect(repo.getJobStatus(first.jobId!)).toBe("queued");
+          for (let i=0;i<3;i++) expect(await tick()).toBe(true);
+          expect(client.resumes.filter(h => h===hash)).toHaveLength(2);
+          expect(client.adds).toHaveLength(2);
+          expect(repo.listJobsByType("download")).toHaveLength(2);
+        }
+      } finally { await f.close(); }
+    });
+
+  for (const explicit of [true,false]) test(`withdrawing a bundle protects an explicit sibling (explicit: ${explicit})`, async () => {
+    const f = await fixture();
+    try {
+      convertApplication(f.db);
+      const { repo, book, client } = f;
+      const url = "https://fixture.invalid/both";
+      f.torrents.set(url, bencode.encode({info:{name:"Bundle", "piece length":16384,
+        pieces:Buffer.alloc(20),files:["Book.mp3","Book.pdf"].map(name => ({length:10,path:[name]}))}}));
+      const reader = repo.identity.upsertUser({provider:"local",providerUserId:"one",username:"one"});
+      repo.catalog.recordRequest(book.id,reader.id);
+      const automatic = (mediaType: "audio" | "ebook") => runSnatch(repo,f.settings,
+        { bookId:book.id,provider:"fixture",title:book.title,mediaType,url },
+        { automatic:true,requiresDemand:true,bookTorrentClient:client });
+      const a = await automatic("audio");
+      const b = explicit ? await f.snatch({url,mediaType:"ebook"}) : await automatic("ebook");
+      const tick = operationDispatcher({repo:new BooksRepo(f.db),getSettings:()=>f.settings,bookTorrentClient:client});
+      for (let i=0;i<4;i++) expect(await tick()).toBe(true);
+      expect(client.resumes).toEqual([a.release.info_hash]);
+      repo.catalog.withdrawRequest(book.id,reader.id);
+      for (let i=0;i<2;i++) expect(await tick()).toBe(true);
+      expect(repo.getJobStatus(a.jobId!)).toBe("cancelled");
+      expect(repo.getJobStatus(b.jobId!)).toBe(explicit ? "queued" : "cancelled");
+      expect(client.controls).toEqual(explicit ? [] : ["quiesce"]);
+      expect(repo.bookTorrents.get(a.release.info_hash)?.releaseIds).toHaveLength(2);
+    } finally { await f.close(); }
+  });
 
   for (const concurrent of [false,true]) test(`two formats share one registration and retain independent jobs (concurrent: ${concurrent})`, async () => {
     const f = await fixture();

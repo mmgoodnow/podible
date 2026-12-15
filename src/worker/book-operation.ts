@@ -8,6 +8,8 @@ import { bookQualityAssessmentSchema } from "../library/quality";
 import { registrationCacheRef } from "../db/registration-cache";
 import { processAcquireJob } from "./acquire";
 import { requestedForJob } from "./book-demand";
+import { registrationOnly, retainedRegistration } from "../library/book-releases";
+import { bookTransferIntent } from "../media/book-search";
 import type { WorkerContext } from "./context";
 import { runJobOperation } from "./job-operation";
 import { processDownloadJob } from "./downloads";
@@ -121,13 +123,36 @@ export function advanceBookDownload(ctx: BookContext & Pick<WorkerContext, "down
     if (inspecting) z.object({
       v: z.literal(1), release: z.literal(receipt.release), hash: z.literal(receipt.hash),
     }).strict().parse(JSON.parse(claim.state_json ?? "null"));
-    const result = await withTransferWait(repo.operations, claim, transferWait =>
-      processDownloadJob({ repo, transferWait, getSettings: ctx.getSettings, onLog: ctx.onLog,
-        bookTorrentClient: ctx.bookTorrentClient, downloadNetworkAvailable: ctx.downloadNetworkAvailable,
-        onAcquisitionChange: ctx.onAcquisitionChange, modelProvider: ctx.modelProvider, assertOperationActive: active }, job, {
-        inspecting, inspect: () => repo.operations.checkpoint(claim, receipt, "inspect"),
-      }));
-    if (result.parked || ctx.repo.operations.get(claim.id)?.status === "cancelled") return "parked";
-    return { to: "done" };
+    const wanted = () => {
+      const live = repo.getJob(job.id);
+      if (!live || live.release_id !== release.id) throw new Error("Missing download authorization");
+      return !bookTransferIntent.parse(JSON.parse(live.payload_json ?? "{}")).requiresDemand ||
+        requestedForJob(repo,job.id,release.book_id,release.media_type);
+    };
+    const withdrawn = new Error("Download no longer requested");
+    try {
+      const result = await withTransferWait(repo.operations, claim, transferWait =>
+        processDownloadJob({ repo, transferWait, getSettings: ctx.getSettings, onLog: ctx.onLog,
+          bookTorrentClient: ctx.bookTorrentClient, downloadNetworkAvailable: ctx.downloadNetworkAvailable,
+          onAcquisitionChange: ctx.onAcquisitionChange, modelProvider: ctx.modelProvider, assertOperationActive: active }, job, {
+          inspecting, inspect: () => repo.operations.checkpoint(claim, receipt, "inspect"),
+          assertWanted() { if (!wanted()) throw withdrawn; },
+        }));
+      if (result.parked || ctx.repo.operations.get(claim.id)?.status === "cancelled") return "parked";
+      return { to: "done" };
+    } catch (error) {
+      if (error !== withdrawn) throw error;
+      await repo.bookTorrents.pauseWithdrawn(release.info_hash,release.id,ctx.bookTorrentClient,active);
+      return () => {
+        if (wanted()) return { to:"ready", stage:claim.stage,
+          state:claim.state_json === null ? undefined : z.json().parse(JSON.parse(claim.state_json)) };
+        const current = repo.bookReleases.get(release.id);
+        if (!current || current.info_hash !== receipt.hash ||
+            (!retainedRegistration(current) && !["snatched","downloading"].includes(current.status)))
+          throw new Error("Download ownership changed before withdrawal");
+        repo.bookReleases.setStatus(release.id,"failed",registrationOnly);
+        return { to:"cancelled" };
+      };
+    }
   });
 }

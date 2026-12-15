@@ -2,14 +2,11 @@ import { AttemptStore } from "@podible/lifecycle/store";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { bookFormats, bookJobs, type BookFormat } from "../../media/formats";
-import { bookSearchOptions, directedSearch } from "../../media/book-search";
+import { bookSearchOptions, bookTransferIntent, directedSearch } from "../../media/book-search";
 import { usesLifecycle } from "./installation";
 import { linkJob, reservedJobs } from "./job-links";
 
-const attachment = z.object({
-  audioEditionRequestId: z.number().optional(),
-  repairReviewJobId: z.number().optional(),
-});
+const attachment = bookTransferIntent.pick({audioEditionRequestId:true,repairReviewJobId:true});
 const request = bookSearchOptions.extend({
   ...attachment.shape,
   media: z.array(z.enum(bookFormats)).optional(),
