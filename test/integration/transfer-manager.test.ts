@@ -6,6 +6,8 @@ import path from "node:path";
 import { runMigrations } from "../../src/db";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { registerLibraryDownload, registerTransfer } from "../../src/media/transfer-manager";
+import { idleTorrentUseRevision } from "../../src/media/torrent-retirement-admission";
+import { withExecutionEffects } from "../../src/runtime/execution-effects";
 import { pauseIfUnneeded, recheckDownload, resumeDownload } from "../../src/media/transfer-controls";
 import type { TorrentSnapshot } from "../../src/media/torrent-client";
 import { BooksRepo } from "../../src/repo";
@@ -32,7 +34,7 @@ async function fixture() {
     acquisitionId: acquisition.id, offerKey: offer.key,
     intent: { location: { rootId: "movies", relativePath: "one" } },
     metainfo, metadata: inspectMetainfo(metainfo), currentMetainfo: () => metainfo,
-    assertActive() {}, async checkStorage() {}, recordPick() {},
+    assertActive() {}, blocked: () => false, async checkStorage() {}, recordPick() {},
   };
   return { repo, input, stats, request, async [Symbol.asyncDispose]() {
     db.close();
@@ -60,6 +62,37 @@ test("a failed pick rolls back the binding; replay adopts the client's existing 
   expect(f.repo.movies.torrent(client.id, metadata.infoHash)).toBeNull();
   await registerLibraryDownload(f.repo, f.input);
   expect(f.repo.movies.torrent(client.id, metadata.infoHash)).not.toBeNull();
+  expect(f.stats.snatches).toBe(1);
+});
+
+test("a blocked add can reconcile a lost reply but cannot register, move or start a torrent", async () => {
+  await using f = await fixture();
+  const { client:base, metadata, intent } = f.input;
+  const id = "transmission:" + crypto.randomUUID();
+  const client = { ...base,id,async ensureAdded(input: Parameters<typeof base.ensureAdded>[0]) {
+    return { ...await base.ensureAdded(input),clientId:id };
+  }};
+  const scope = { jobId:1,runId:crypto.randomUUID(),stepName:"add",signal:new AbortController().signal };
+  const add = (options: Partial<typeof f.input>) => withExecutionEffects(scope,() =>
+    registerLibraryDownload(f.repo,{...f.input,client,...options}));
+  const idle = () => idleTorrentUseRevision(f.repo,{clientId:id,infoHash:metadata.infoHash});
+  const blocked = () => true;
+  const pinned = intent.location;
+  const noAdd = { ...client, async ensureAdded(): Promise<never> { throw new Error("Unexpected add"); } };
+  expect(await add({client:noAdd,blocked})).toEqual({blocked:true});
+  await expect(add({recordPick() { throw new Error("Interrupted"); }}))
+    .rejects.toThrow("Interrupted");
+  expect(idle()).toBeNull();
+  const moved = { ...noAdd, async inspect(ref: Parameters<typeof client.inspect>[0]) {
+    return { ...await client.inspect(ref),location:{...pinned,relativePath:"elsewhere"} };
+  }};
+  await expect(add({blocked,pinned,client:moved}))
+    .rejects.toThrow("changed identity or layout");
+  expect(idle()).toBeNull();
+  expect(f.repo.movies.torrent(client.id,metadata.infoHash)).toBeNull();
+  expect(await add({blocked,pinned,client:noAdd})).toEqual({blocked:true});
+  expect(idle()).not.toBeNull();
+  expect(f.repo.movies.torrent(client.id,metadata.infoHash)).not.toBeNull();
   expect(f.stats.snatches).toBe(1);
 });
 

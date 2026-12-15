@@ -24,7 +24,7 @@ export function transfer(run: MovieRun) {
     const { attempt, prefix, offer } = release;
     const { metainfo, metadata } = await downloadDescriptor(ctx, "movie", prefix, release, current => services.fetchMetainfo(current));
     active();
-    if (ctx.repo.releaseHealth.isOfferBlocked({ key: offer.key, infoHash: metadata.infoHash })) {
+    if (!("cache" in release) && ctx.repo.releaseHealth.isOfferBlocked({ key: offer.key, infoHash: metadata.infoHash })) {
       emit(`${attempt}:nuked-metainfo`, "replacing", "Torrent identity belongs to a confirmed defective release; trying another source");
       return new RejectedRelease("blocked", offer.key);
     }
@@ -35,6 +35,7 @@ export function transfer(run: MovieRun) {
     const registered = await attachDownload(ctx, {
       prefix, attempt, client: services.client, records: repo, layout,
       acquisitionId: acquisition.id, offerKey: offer.key, metainfo, metadata, assertActive: active,
+      pinned:"cache" in release ? release.location : undefined,
       checkStorage: () => assertVideoStorage(ctx.repo, roots.contentRoot),
       currentMetainfo: () => ctx.repo.trackerAnnounces.currentMetainfo(offer.provider, metainfo),
       beforeAdd: location => {
@@ -55,6 +56,7 @@ export function transfer(run: MovieRun) {
         repo.decision(acquisition.id, { ...manual, attempt, selection: release.selection, transfer });
       },
     });
+    if ("blocked" in registered) return new RejectedRelease("blocked",offer.key,metadata.infoHash);
     if ("promotionSkipped" in registered) throw new Error("Unexpected reuse requirement for a movie download");
     if ("noSpace" in registered) {
       emit(`${attempt}:disk-space`, "replacing", registered.noSpace);

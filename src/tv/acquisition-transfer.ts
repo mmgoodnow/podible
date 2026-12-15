@@ -37,10 +37,11 @@ export function transfer(run: TvRun, packs: ReturnType<typeof search>) {
   const attach = async (release: Evidence<ReturnType<typeof search>["select"]> | Registering) => {
     if (release.kind === "reuse") return release;
     const { plan: { prefix, attempt }, offer } = release;
-    if (ctx.repo.releaseHealth.isOfferBlocked(offer)) return new RejectedRelease("blocked", offer.key, offer.infoHash ?? undefined);
+    if (!("cache" in release) && ctx.repo.releaseHealth.isOfferBlocked(offer))
+      return new RejectedRelease("blocked", offer.key, offer.infoHash ?? undefined);
     const { metainfo, metadata } = await downloadDescriptor(ctx, "tv", prefix, release, current => services.fetchMetainfo(current));
     active();
-    if (ctx.repo.releaseHealth.isOfferBlocked({ key: offer.key, infoHash: metadata.infoHash }))
+    if (!("cache" in release) && ctx.repo.releaseHealth.isOfferBlocked({ key: offer.key, infoHash: metadata.infoHash }))
       return new RejectedRelease("blocked", offer.key, metadata.infoHash);
     if (metadata.size > (settings.tv.maximumReleaseBytes ?? Infinity)) {
       emit(`${attempt}:oversize`, "replacing", "Release exceeds the configured size limit; selecting another release"); return new RejectedRelease("oversize", offer.key);
@@ -77,10 +78,7 @@ export function transfer(run: TvRun, packs: ReturnType<typeof search>) {
       prefix, attempt,
       client: services.client, records: repo, layout,
       acquisitionId: acquisition.id, offerKey: offer.key, metainfo, metadata,
-      assertActive() {
-        active();
-        ctx.repo.releaseHealth.assertEligible(offer.key, metadata.infoHash);
-      },
+      assertActive:active, pinned:"cache" in release ? release.location : undefined,
       checkStorage: () => assertVideoStorage(ctx.repo, roots.contentRoot),
       currentMetainfo: () => ctx.repo.trackerAnnounces.currentMetainfo(offer.provider, metainfo),
       requireReuse: promotion ? {
@@ -116,6 +114,7 @@ export function transfer(run: TvRun, packs: ReturnType<typeof search>) {
         }
       },
     });
+    if ("blocked" in registered) return new RejectedRelease("blocked",offer.key,metadata.infoHash);
     if ("promotionSkipped" in registered) {
       emit(`${prefix}:prefill-unavailable`, "retained", "Could not safely prefill this season pack; existing episodes retained");
       return new RejectedRelease("reuse", offer.key, metadata.infoHash);

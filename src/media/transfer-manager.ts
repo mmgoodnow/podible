@@ -4,7 +4,8 @@ import { prepareCanonicalDownload } from "./canonical-download";
 import { downloadCapacityProblem } from "./download-capacity";
 import { inspectMetainfo } from "./metainfo";
 import type { ReuseSourceFile } from "./reuse-plan";
-import type { DownloadLocation, TorrentClient, TorrentRef } from "./torrent-client";
+import { TorrentNotFoundError, type DownloadLocation, type TorrentClient, type TorrentRef } from "./torrent-client";
+import { matchesTorrent } from "./download-lifecycle";
 import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
 import { beginDownloadAdd, checkDownloadAdmission, withRegistrationLock } from "./torrent-use";
 
@@ -45,7 +46,9 @@ export function downloadDirectory(layout: Layout, location: DownloadLocation) {
 }
 
 type Download = {
-  client: Client & Pick<TorrentClient, "capabilities">;
+  client: Client & Pick<TorrentClient, "capabilities" | "inspect">;
+  blocked(): boolean;
+  pinned?: DownloadLocation;
   records: Records;
   layout: Layout;
   intent: Intent;
@@ -73,14 +76,54 @@ type Registered = { ref: TorrentRef; location: DownloadLocation; existingId: num
 export function registerLibraryDownload(
   store: Parameters<typeof beginDownloadAdd>[0],
   input: Download,
-): Promise<Registered | { noSpace: string } | { skipped: true }> {
+): Promise<Registered | { noSpace: string } | { skipped: true } | { blocked: true }> {
   const { client, records, intent, layout, requireReuse, assertActive } = input;
   const { infoHash, files } = input.metadata;
   return withRegistrationLock({ clientId: client.id, infoHash }, async () => {
     assertActive();
-    checkDownloadAdmission(store, { clientId: client.id, infoHash });
+    const identity = { clientId: client.id, infoHash };
+    checkDownloadAdmission(store, identity);
+    const begin = (location: DownloadLocation) =>
+      beginDownloadAdd(store,identity,layout.owner,input.acquisitionId,location.relativePath);
+    const settle = (ref: TorrentRef | null, location: DownloadLocation, acknowledge: () => void) => {
+      assertActive();
+      store.transaction(() => {
+        if (ref) {
+          const id = records.bindDownload(input.acquisitionId,ref,location,input.offerKey);
+          input.recordPick(ref,location,id);
+        }
+        acknowledge();
+      });
+    };
+    // Eligibility gates new writes, not our responsibility for a previous
+    // add. A pinned add can have succeeded even if its reply was lost.
+    const rejected = async () => {
+      const location = input.pinned;
+      if (location) {
+        const sourceRoot = downloadDirectory(layout,location);
+        if (await fs.realpath(sourceRoot) !== sourceRoot) throw new Error("Interrupted registration directory changed");
+        assertActive();
+        const ref = { clientId:client.id, nativeId:infoHash };
+        const seen = await client.inspect(ref).catch(error => {
+          if (error instanceof TorrentNotFoundError) return null;
+          throw error;
+        });
+        assertActive();
+        const existing = records.torrent(client.id,infoHash);
+        if (existing && existing.ownership_tag !== layout.owner)
+          throw new Error("Torrent ownership conflicts with another domain");
+        if (existing && downloadDirectory(layout,torrentLocation(JSON.parse(existing.location_json))) !== sourceRoot)
+          throw new Error("Interrupted registration moved");
+        if (seen && (seen.seedOnly || !matchesTorrent(seen,ref,location)))
+          throw new Error("Interrupted registration changed identity or layout");
+        settle(seen ? ref : null,location,begin(location));
+      }
+      return {blocked:true} as const;
+    };
+    if (input.blocked()) return rejected();
     await input.checkStorage();
     assertActive();
+    if (input.blocked()) return rejected();
     // The saved intent may predate another request registering this same torrent.
     const existing = records.torrent(client.id, infoHash);
     if (requireReuse && (!requireReuse.eligible() || existing &&
@@ -113,18 +156,13 @@ export function registerLibraryDownload(
       allowCreate: canonical, prefill, assertActive: requireReuse?.assertActive ?? assertActive });
     assertActive();
     if (requireReuse && !requireReuse.eligible()) return { skipped: true } as const;
+    if (input.blocked()) return rejected();
     input.beforeAdd?.(location);
-    const acknowledge = beginDownloadAdd(store, { clientId: client.id, infoHash }, layout.owner,
-      input.acquisitionId, location.relativePath);
+    const acknowledge = begin(location);
     const ref = await registerTransfer(client, {
       mode: "download", infoHash, location, metainfo: input.currentMetainfo(),
     });
-    assertActive();
-    store.transaction(() => {
-      const id = records.bindDownload(input.acquisitionId, ref, location, input.offerKey);
-      input.recordPick(ref, location, id);
-      acknowledge();
-    });
+    settle(ref,location,acknowledge);
     return { ref, location, existingId: existing?.id ?? null };
   });
 }

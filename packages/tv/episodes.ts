@@ -42,7 +42,8 @@ export function plausibleEpisodes(title: string, wanted: readonly Episode[]) {
   if (hints.length !== 1) return null;
   const hint = hints[0]!;
   const suffix = title.slice(hint.index + hint[0].length);
-  if (/^[ ._]*(?:e|[-+][ ._]*[se]?)\d+/i.test(suffix)) return null;
+  if (/^[ ._]*(?:e|(?:[-+,&/]|and\b|to\b)[ ._]*[se]?)\d+/i.test(suffix) ||
+      /(?:^|[^\p{L}\p{N}])(?:e|ep|episode)[ ._-]*\d+/iu.test(suffix)) return null;
   const season = hint[2] ? Number(hint[1]) : tvSeasonPackHint(title);
   if (season === null) return null;
   const matched = wanted.filter(item => item.numbering.some(n =>

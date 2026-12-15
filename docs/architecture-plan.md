@@ -312,6 +312,15 @@ never prove coverage. A whole-season promotion still requires its exact
 roster. Local tests on both layouts cover 66 episodes across two seasons,
 ambiguous and alternate numbering, and replay without duplicate jobs.
 
+**Independent follow-up:** a confirmed defect can veto a new add, not
+discard the record of one already issued. The shared video registration
+path checks eligibility under the lock, records a successful add before
+rejecting a newly blocked release, and reconciles a blocked pinned retry
+by inspecting the exact registration without adding it. Local tests cover
+binding rollback, changed directory, TV restart with a newly blocked source,
+and multi-episode feed titles across a batch boundary. The item worker also
+rechecks eligibility at registration, reuse, staging and publication.
+
 **Next merge gate:** make the real family routes use this same engine, not
 a fourth parallel workflow. Move real catalog and release rules behind the
 typed family contract, replace family job, recovery and retirement decisions,

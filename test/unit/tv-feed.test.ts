@@ -404,7 +404,8 @@ test("a TV title may narrow routing on any explicit numbering, not prove episode
   const episodes = catalog().episodes.map((ep,i) => ({...ep,id:i+1}));
   expect(plausibleEpisodes("Alias S01E01",episodes)).toEqual(new Set([1]));
   expect(plausibleEpisodes("Alias S02E13",episodes)).toEqual(new Set([1]));
-  for (const name of ["S02E13-E14","S02E13E14","S02E13 + S01E02","S02E13 + 14","Season 1-2","S04E99","vol. 3"])
+  for (const name of ["S02E13-E14","S02E13E14","S02E13 + S01E02","S02E13 + 14","S02E13 & E14",
+    "S02E13,E14","S02E13 and 14","Season 1-2","S04E99","vol. 3"])
     expect(plausibleEpisodes(name,episodes)).toBeNull();
 });
 

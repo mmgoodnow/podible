@@ -8,13 +8,13 @@ import type { DownloadClaim } from "../media/transfer-controls";
 import { durableStep, type WorkerContext } from "./context";
 
 type Registration = Parameters<typeof registerLibraryDownload>[1];
-type Attachment = Omit<Registration, "intent" | "records"> & {
+type Attachment = Omit<Registration, "intent" | "records" | "blocked"> & {
   records: Registration["records"] & DownloadClaim["records"] & { observeDownload(id: number, seen: TorrentSnapshot): void };
   attempt: number;
   prefix: string;
 };
 type Receipt = TorrentRef | { ref: TorrentRef; location: DownloadLocation; shared?: boolean }
-  | { noSpace: string } | { promotionSkipped: true };
+  | { noSpace: string } | { promotionSkipped: true } | { blocked: true };
 
 // A daemon may accept an add even when its reply never reaches us. Pin the
 // exact metadata and destination before the call, not a renewable provider URL.
@@ -35,7 +35,7 @@ export function pinRegistration(repo: Pick<BooksRepo, "registrationCache" | "tra
 }
 
 export async function attachDownload(ctx: Pick<WorkerContext, "execution"> & {
-  repo: Parameters<typeof registerLibraryDownload>[0];
+  repo: Parameters<typeof registerLibraryDownload>[0] & Pick<BooksRepo,"releaseHealth">;
 }, input: Attachment) {
   const { prefix, attempt, records, client, metadata, layout, acquisitionId, assertActive } = input;
   const saved = await durableStep<Registration["intent"] | DownloadLocation>(ctx, `${prefix}:download-intent`, () => {
@@ -46,14 +46,17 @@ export async function attachDownload(ctx: Pick<WorkerContext, "execution"> & {
   });
   // Older jobs saved the bare location and the bare daemon reference.
   const intent = "location" in saved ? saved : { location: saved };
+  const blocked = () => ctx.repo.releaseHealth.isOfferBlocked({key:input.offerKey,infoHash:metadata.infoHash});
   const receipt = await durableStep<Receipt>(ctx, `${prefix}:snatch`, async () => {
-    const result = await registerLibraryDownload(ctx.repo, { ...input, intent });
+    const result = await registerLibraryDownload(ctx.repo, { ...input, intent, blocked });
+    if ("blocked" in result) return result;
     if ("skipped" in result) return { promotionSkipped: true };
     if ("noSpace" in result) return result;
     const { ref, location, existingId } = result;
     const shared = existingId !== null && records.hasOtherUnfinishedDownload(existingId, acquisitionId);
     return { ref, location, shared };
   });
+  if ("blocked" in receipt || blocked()) return {blocked:true} as const;
   if ("noSpace" in receipt || "promotionSkipped" in receipt) return receipt;
   const ref = "ref" in receipt ? receipt.ref : receipt;
   const location = "ref" in receipt ? receipt.location : intent.location;

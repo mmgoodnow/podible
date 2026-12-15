@@ -542,6 +542,32 @@ test("TV skips a confirmed pack and its hashless alias before registration", asy
   } finally { await s.close(); }
 });
 
+test("a TV defect during registration preserves the binding and selects another release", async () => {
+  const s = await setup(["tvdb:201"]);
+  try {
+    convertApplication(s.db);
+    const a = s.enqueue();
+    const bad = s.fixture.addPack("damaged",["tvdb:201"]);
+    s.fixture.addPack("good",["tvdb:201"]);
+    const sourceTorrentId = s.repo.tv.bindDownload(a.id,{clientId:"previous",nativeId:bad.infoHash},
+      {rootId:"tv",relativePath:"previous"},bad.key);
+    const admin = s.repo.identity.upsertUser({provider:"local",providerUserId:"admin",username:"admin",isAdmin:true});
+    const {client} = s.fixture.services;
+    const add = client.ensureAdded.bind(client);
+    client.ensureAdded = async input => {
+      const ref = await add(input);
+      if (ref.nativeId === bad.infoHash)
+        s.repo.releaseHealth.recordConfirmedNuke({reportId:randomUUID(),sourceTorrentId,reason:"Bad pack"},admin.id);
+      return ref;
+    };
+    await acquireTv(s.context,s.repo.getJob(a.job_id!)!,s.fixture.services);
+    expect(s.repo.tv.torrent(client.id,bad.infoHash)).not.toBeNull();
+    expect(s.fixture.sourceAdds).toBe(2);
+    expect(s.fixture.inspections.map(row => row.key)).toEqual(["good"]);
+    expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(1);
+  } finally { await s.close(); }
+});
+
 test("TV fetch resolves the current inbox URL even when it rotates after selection", async () => {
   const s = await setup(["tvdb:201"]);
   try {
@@ -2020,11 +2046,13 @@ test("wrong Plex episode GUID blocks activation despite correct aired ordinals a
   } finally { await s.close(); }
 });
 
-test("SQLite restart replays a checkpointed TV snatch without extra source adds or content versions", async () => {
+for (const blocked of [false,true]) test("SQLite restart replays a checkpointed TV snatch: " +
+    (blocked ? "replace a newly reported defect" : "no extra source adds or content versions"), async () => {
   const s = await setup(["tvdb:201"]);
   let runtime: Runtime | undefined;
   try {
     s.fixture.addRelease("replayed", ["tvdb:201"]);
+    if (blocked) s.fixture.addPack("replacement",["tvdb:201"]);
     const acquisition = s.enqueue();
     const jobId = acquisition.job_id!;
     const inspect = s.fixture.services.client.inspect;
@@ -2043,6 +2071,11 @@ test("SQLite restart replays a checkpointed TV snatch without extra source adds 
     expect(s.db.query("SELECT COUNT(*) AS n FROM tv_versions").get()).toEqual({ n: 0 });
     await runtime.stop(); runtime = undefined;
     s.reopen();
+    if (blocked) {
+      const admin = s.repo.identity.upsertUser({provider:"local",providerUserId:"admin",username:"admin",isAdmin:true});
+      const sourceTorrentId = s.repo.tv.acquisitionDownloads(acquisition.id)[0]!.id;
+      s.repo.releaseHealth.recordConfirmedNuke({reportId:randomUUID(),sourceTorrentId,reason:"Bad release"},admin.id);
+    }
     s.repo.retryJob(jobId);
     runtime = await testWorker(s.context);
     await runtime.reconcile();
@@ -2052,8 +2085,10 @@ test("SQLite restart replays a checkpointed TV snatch without extra source adds 
       return current?.status === "succeeded";
     }, () => JSON.stringify(s.repo.getJob(jobId)));
     expect(s.repo.getJobExecution(jobId)!.run_id).toBe(runId);
-    expect(s.fixture.sourceAdds).toBe(1);
-    expect(s.fixture.stats.snatches).toBe(1);
+    const expectedAdds = blocked ? 2 : 1;
+    expect(s.fixture.sourceAdds).toBe(expectedAdds);
+    expect(s.fixture.stats.snatches).toBe(expectedAdds);
+    if (blocked) expect(s.fixture.inspections.map(row => row.key)).toEqual(["replacement"]);
     expect(s.repo.tv.missingEpisodes(s.request.requestId)).toEqual([]);
     expect(s.db.query("SELECT COUNT(*) AS n FROM tv_versions").get()).toEqual({ n: 1 });
     expect(s.db.query("SELECT COUNT(*) AS n FROM managed_content_files").get()).toEqual({ n: 1 });
@@ -2061,7 +2096,7 @@ test("SQLite restart replays a checkpointed TV snatch without extra source adds 
     await runtime.stop(); runtime = undefined;
     runtime = await testWorker(s.context);
     await runtime.reconcile();
-    expect(s.fixture.sourceAdds).toBe(1);
+    expect(s.fixture.sourceAdds).toBe(expectedAdds);
     expect(s.db.query("SELECT COUNT(*) AS n FROM tv_versions").get()).toEqual({ n: 1 });
   } finally { await runtime?.stop(); await s.close(); }
 }, 15_000);
