@@ -9,7 +9,7 @@ import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
-import { publishSharedVersion } from "../fixtures/shared-version";
+import { publishSharedVersion, requestSharedItem } from "../fixtures/shared-version";
 import { BooksRepo } from "../../src/repo";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { prepareVideoStorage } from "../../src/media/video-storage";
@@ -156,6 +156,32 @@ for (const converted of [false, true]) test(`TV cleanup ignores completed histor
   f.repo.tvRetention.assert(queued.evictionId!);
   setJob(f.repo, jobId, { status: "queued" });
   expect(() => f.repo.tvRetention.assert(queued.evictionId!)).toThrow(/acquisition/);
+});
+
+test("fresh shared demand reverses a queued season cleanup", async () => {
+  await using f = await fixture();
+  convertApplication(f.db);
+  const queued = await f.queue();
+  requestSharedItem(f.db, `tv:${f.scope.targetId}:${f.request.episodeIds[0]}`);
+  await f.start();
+  await f.wait(queued.jobId!, "succeeded");
+  expect(f.repo.tvRetention.eviction(queued.evictionId!)!.result).toMatchObject({ outcome: "superseded" });
+  for (const file of f.files) expect(await fs.readFile(file.canonical)).toEqual(file.bytes);
+}, integrationTimeoutMs);
+
+for (const added of [1, 2]) test(`extending an old Seerr request for season ${added} checks grace by episode`, async () => {
+  await using f = await fixture();
+  const request = { userId: f.user.id, entry: catalog, policy: defaultVideoQualityPolicy,
+    origin: { instance: "fixture", externalRequestId: 7, source: {} } };
+  const old = f.repo.tv.requestApproved({ ...request, episodeKeys: [added === 1 ? "tvdb:7004" : "tvdb:7001"] });
+  f.db.run("UPDATE tv_requests SET created_at='2020-01-01' WHERE id=?", [old.requestId]);
+  convertApplication(f.db);
+  expect((await f.service().audit(f.scope)).eligible).toBe(true);
+  f.repo.tv.requestApproved({ ...request, episodeKeys: ["tvdb:7004","tvdb:7001"] });
+  const seasonOne = await f.service().audit(f.scope);
+  if (added === 1) expect(codes(seasonOne)).toContain("fresh-or-unknown-request");
+  else expect(seasonOne.eligible).toBe(true);
+  expect(f.repo.tv.requestById(old.requestId)?.created_at).toBe("2020-01-01");
 });
 
 test("TV cleanup protects the view while a library rebuild is queued", async () => {

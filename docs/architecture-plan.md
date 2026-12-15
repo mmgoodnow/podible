@@ -120,6 +120,17 @@ live retry. An open attempt without an execution owner remains a hold.
 File and seed evidence limits still apply. This does not enable eviction
 for families without a safe removal policy.
 
+**Demand during eviction (local):** The [demand store](../packages/lifecycle/demand.ts)
+reads current item claims, including requests with no catalog key. Extending
+an old request adds grace only for the added items. Movie cleanup checks
+against both the plan date and the current time. When demand returns after
+queuing, cancel that exact pending eviction and restore only files still
+proven present. The [restart test](../test/integration/retention-execution.test.ts)
+uses a 45-day-old plan and a 40-day-old request. Both movie and TV tests
+use isolated SQLite copies and local files, not a live deletion. The older
+layout has no item-level extension history. Its catalog timestamps remain
+the only available evidence until conversion.
+
 **Shared revision 13:** one torrent can supply an audiobook and an ebook
 of the same book. Each has its own acquisition and publication. The
 [acquisition links](../src/db/lifecycle/transfer-links.ts) replace the

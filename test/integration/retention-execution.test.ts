@@ -9,7 +9,7 @@ import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
-import { publishSharedVersion } from "../fixtures/shared-version";
+import { publishSharedVersion, requestSharedItem } from "../fixtures/shared-version";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import { refreshProofs } from "../../src/db/lifecycle/file-proofs";
 import { BooksRepo } from "../../src/repo";
@@ -377,12 +377,40 @@ test.each(["staging-created", "staging-initialized", "view-retired", "file-stage
   } finally { await runtime.stop(); }
 }, 20_000);
 
-for (const storage of ["original","converted"]) test.each(["file-staged", "file-unlinked"])(`new demand at %s restores proven bytes or preserves honest missing recovery (${storage})`, async (checkpoint) => {
+test("a stale cleanup cannot outlive newer shared demand across restart", async () => {
+  await using f = await fixture();
+  const movie = await f.add(1);
+  convertApplication(f.db);
+  const targetId = movie.requested.targetId;
+  const now = Date.now(), day = 86_400_000;
+  const queued = await queueMovieEviction(f.repo, { targetId, expectedRevision: 1, reason: "Interrupted cleanup" },
+    { ...f.adapters, now: () => now - 45 * day });
+  requestSharedItem(f.db, "movie:" + targetId, new Date(now - 40 * day).toISOString());
+  await f.reopen();
+  expect(() => f.repo.retention.assertEviction(queued.evictionId)).toThrow(/demand/);
+  await runRetentionCleanup({ ...f.context, execution: f.execution }, f.repo.getJob(queued.jobId)!, f.adapters);
+  expect(f.repo.retention.eviction(queued.evictionId)!.result).toMatchObject({ outcome: "superseded", selectionRestored: true });
+  expect(f.repo.movies.target(targetId)?.active_version_id).toBe(movie.versionId);
+  expect(await fs.readFile(movie.canonical)).toEqual(await fs.readFile(movie.seed));
+});
+
+test("fresh shared demand protects a movie before cleanup", async () => {
+  await using f = await fixture();
+  const movie = await f.add(1);
+  convertApplication(f.db);
+  requestSharedItem(f.db, "movie:" + movie.requested.targetId);
+  const preview = await inspectRetentionCandidate(f.repo, movie.requested.targetId, f.adapters);
+  expect(preview.candidate.blockers).toContain("fresh-or-unknown-request");
+});
+
+for (const storage of ["original","converted","shared demand"]) test.each(["file-staged", "file-unlinked"])(`new demand at %s restores proven bytes or preserves honest missing recovery (${storage})`, async (checkpoint) => {
   await using f = await fixture(); const movie = await f.add(1);
-  if (storage === "converted") convertApplication(f.db);
+  if (storage !== "original") convertApplication(f.db);
   const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Demand race" }, f.adapters);
   f.adapters.afterCheckpoint = async (name) => {
-    if (name === checkpoint) f.repo.movies.request(f.user.id, movie.movie, defaultVideoQualityPolicy);
+    if (name !== checkpoint) return;
+    if (storage === "shared demand") requestSharedItem(f.db, "movie:" + movie.requested.targetId);
+    else f.repo.movies.request(f.user.id, movie.movie, defaultVideoQualityPolicy);
   };
   await expect(runRetentionCleanup({ ...f.context, execution: f.execution }, f.repo.getJob(queued.jobId)!, f.adapters)).resolves.toBe("done");
   const restored = checkpoint === "file-staged", result = f.repo.retention.eviction(queued.evictionId)!;

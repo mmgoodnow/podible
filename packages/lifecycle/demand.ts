@@ -16,6 +16,24 @@ export type ClaimInput = {
 export class DemandStore {
   constructor(private readonly db: Database) {}
 
+  // An extension adds membership without renewing every other item in
+  // the request. New claims and renewals update the request itself.
+  latestRequestAt(itemIds: readonly string[]): string | null {
+    if (!itemIds.length) return null;
+    const result = this.db.query<{ at: string }, [string]>(`
+      WITH items AS (SELECT value FROM json_each(?)), dates(at) AS (
+        SELECT created_at FROM lifecycle_demands WHERE item_id IN items AND withdrawn_at IS NULL
+        UNION ALL
+        SELECT e.occurred_at FROM lifecycle_events e
+        JOIN lifecycle_demands d ON d.id=e.reference AND d.item_id=e.item_id
+        WHERE e.item_id IN items AND e.event='extended' AND d.withdrawn_at IS NULL
+      )
+      SELECT at FROM dates ORDER BY julianday(at) IS NULL DESC, julianday(at) DESC LIMIT 1
+    `).get(JSON.stringify(itemIds));
+    if (result && !Number.isFinite(Date.parse(result.at))) throw new Error("Unknown request date");
+    return result?.at ?? null;
+  }
+
   private event(item: string, event: string, id: string, at: string) {
     this.db.run("INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES(?,?,?,?)", [item,event,id,at]);
   }

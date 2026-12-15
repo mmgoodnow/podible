@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { DemandStore } from "@podible/lifecycle/store";
 import { usesLifecycle } from "./installation";
 import type { Claim } from "@podible/engine/demand";
 
@@ -54,6 +55,20 @@ const legacy = {
 
 export function requestReads(db: Database) {
   return usesLifecycle(db) ? shared : legacy;
+}
+
+// Keep explicit requests for an evicted resource, including those that
+// reuse an existing claim. Also cover claims without a catalog request key.
+export function latestRetentionRequest(db: Database, prior: string | null,
+  scope: { movie: number } | { series: number; episodes: number[] }) {
+  if (!usesLifecycle(db)) return prior;
+  const items = "movie" in scope ? ["movie:" + scope.movie] :
+    db.query<{ item: string }, [string,number]>(`
+      SELECT 'tv:' || k.id || ':' || e.value AS item
+      FROM tv_target_keys k CROSS JOIN json_each(?) e WHERE k.entry_id=?
+    `).all(JSON.stringify(scope.episodes), scope.series).map(row => row.item);
+  const date = new DemandStore(db).latestRequestAt(items);
+  return date && (prior === null || Date.parse(date) > Date.parse(prior)) ? date : prior;
 }
 
 // Format-level book membership is stored once per item. A library claim

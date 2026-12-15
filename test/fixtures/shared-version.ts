@@ -1,5 +1,14 @@
 import type { Database } from "bun:sqlite";
-import { VersionStore } from "@podible/lifecycle/store";
+import { DemandStore, VersionStore } from "@podible/lifecycle/store";
+
+// Exercise real demand without relying on a catalog-specific request key.
+export function requestSharedItem(db: Database, id: string, at = new Date().toISOString()) {
+  const item = db.query<{ format: string; policyKey: string; workId: string; family: string }, [string]>(`
+    SELECT i.format,i.policy_key AS policyKey,i.work_id AS workId,w.family FROM lifecycle_items i
+    JOIN lifecycle_works w ON w.id=i.work_id WHERE i.id=?`).get(id)!;
+  new DemandStore(db).request({ id: "independent", userId: null, source: "library", family: item.family,
+    workId: item.workId, items: [{ id, format: item.format, policyKey: item.policyKey }] }, at);
+}
 
 // A published consumer with no movie, TV or book projection.
 export function publishSharedVersion(db: Database, fileId: string) {

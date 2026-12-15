@@ -1,16 +1,15 @@
-import { requestReads } from "../db/lifecycle/request-reads";
+import { latestRetentionRequest, requestReads } from "../db/lifecycle/request-reads";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { retentionRelations, sharedVersionFiles } from "../db/retention-relations";
 import { managedFile, bookUsesPath } from "./file-inventory";
 import type { Database } from "bun:sqlite";
 import { pendingPublications, selectMovie } from "../db/lifecycle/publications";
 import { retentionClaims } from "../db/lifecycle/retention-claims";
-import { assertRetentionIdle } from "@podible/engine/retention";
+import { assertRetentionIdle, pastRequestGrace } from "@podible/engine/retention";
 import { fileOrigins } from "../db/lifecycle/origins";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { parseSettings } from "../settings";
-import { pastRequestGrace } from "@podible/engine/retention";
 import { retentionEvictionPlanSchema, type RetentionEviction, type RetentionEvictionPlan } from "./retention-policy-types";
 import { dbSql, typedAll, typedGet } from "../db/typed";
 import {
@@ -167,7 +166,26 @@ export class RetentionRepo implements TransactionalRepository {
       SELECT created_at FROM ${requestReads(this.db).movie} WHERE target_id=?
       UNION ALL SELECT created_at FROM retention_events WHERE namespace='movie-target' AND resource_id=? AND action='requested'
     )`).get(targetId, String(targetId)) as { requested: string | null };
-    return row.requested;
+    return latestRetentionRequest(this.db, row.requested, { movie: targetId });
+  }
+
+  // A direct item request need not have changed the catalog's intent.
+  // Retract only this pending plan. Restoration still has to prove each
+  // file before selecting it, just as for a catalog request.
+  reconcileDemand(id: string) {
+    return this.transaction(() => {
+      const eviction = this.eviction(id);
+      if (!eviction) throw new Error("Unknown eviction intent");
+      const { plan } = eviction;
+      const key = { namespace: "movie-target", id: String(plan.targetId) };
+      const current = this.get(key);
+      if (eviction.finishedAt || current?.desiredPresence !== "evicted" || current.revision !== plan.intentRevision)
+        return current;
+      const latest = this.lastRequestAt(plan.targetId);
+      if (!latest || !Number.isFinite(Date.parse(latest)) || Date.parse(latest) < Date.parse(plan.createdAt))
+        return current;
+      return this.abortPendingEviction(key, { expectedRevision: plan.intentRevision, reason: "New demand for this item" });
+    });
   }
 
   seedDownloads(targetId: number, fileIds: string[]) {
@@ -284,7 +302,8 @@ export class RetentionRepo implements TransactionalRepository {
   }
 
   private guardMovieReferences(plan: RetentionEvictionPlan) {
-    if (!pastRequestGrace([this.lastRequestAt(plan.targetId)], Date.now())) throw new Error("Fresh or unknown movie demand protects this resource");
+    if (!pastRequestGrace([this.lastRequestAt(plan.targetId)], Math.min(Date.now(), Date.parse(plan.createdAt))))
+      throw new Error("Fresh or unknown movie demand protects this resource");
     assertRetentionIdle(retentionClaims(this.db, { movie: plan.targetId }));
     const versions = (this.db.query(`SELECT v.id FROM movie_versions v JOIN ${videoHistory(this.db,"movie").keys} a ON a.id=v.acquisition_id
       WHERE a.target_id=?`).all(plan.targetId) as { id: number }[]).map((row) => row.id);

@@ -1,5 +1,5 @@
 import { retentionClaims } from "../db/lifecycle/retention-claims";
-import { requestReads } from "../db/lifecycle/request-reads";
+import { latestRetentionRequest, requestReads } from "../db/lifecycle/request-reads";
 import { bookUsesPath } from "./file-inventory";
 import { retentionRelations, sharedVersionFiles } from "../db/retention-relations";
 import { tvSeedBindings } from "../db/lifecycle/origins";
@@ -88,7 +88,8 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
         references: shared.has(String(file.id)) ? "shared" as const : referencesKnown ? "verified-unshared" as const : "unknown" as const,
         lost: losses.some((row) => row.file_id === file.id) })),
       claims: retentionClaims(db, { series: entryId }), downloads: [...grouped.values()], lossInventoryKnown: hasLossTable,
-      lastRequestedAt: latest?.latest == null ? null : String(latest.latest),
+      lastRequestedAt: latestRetentionRequest(db, latest?.latest == null ? null : String(latest.latest),
+        { series: entryId, episodes: ids }),
       overflow: episodes.length > 50 || requests.length > 100 || requested.length > 5000 || files.length > 20 || fileIds.length > 20 ||
         coverage.length > 1000 || associations.length > 1000 || selected.length > 500 || allSelected.length > 500 || allRequested.length > 500 ||
         grouped.size > 20 || downloads.length > 400,

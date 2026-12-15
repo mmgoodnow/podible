@@ -31,7 +31,8 @@ async function verifyMount(ctx: WorkerContext, eviction: RetentionEviction, root
 }
 
 async function restoreSupersededDemand(ctx: WorkerContext, eviction: RetentionEviction, adapters: RetentionAdapters, root: string, proofs: Proofs) {
-  const key = { namespace: "movie-target", id: String(eviction.plan.targetId) }, demand = ctx.repo.retention.get(key);
+  assertWorkerActive(ctx);
+  const key = { namespace: "movie-target", id: String(eviction.plan.targetId) }, demand = ctx.repo.retention.reconcileDemand(eviction.id);
   if (demand?.desiredPresence !== "present" || demand.revision <= eviction.plan.intentRevision) return null;
   const active = () => {
     assertWorkerActive(ctx);
@@ -202,7 +203,7 @@ async function executeEviction(ctx: WorkerContext, eviction: RetentionEviction, 
   const configuration = retentionConfiguration(ctx.repo), root = path.join(configuration.movies.managedRoot, "objects");
   const proofIntent = () => {
     assertWorkerActive(ctx);
-    const current = ctx.repo.retention.get({ namespace: "movie-target", id: String(eviction.plan.targetId) });
+    const current = ctx.repo.retention.reconcileDemand(eviction.id);
     // New demand may arrive before proof capture, while every canonical name is
     // still present. Read-only proofs are needed to safely restore that selection.
     if (current?.desiredPresence === "present" && current.revision > eviction.plan.intentRevision) return;
