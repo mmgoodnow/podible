@@ -1,0 +1,196 @@
+type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
+
+export type Operation = {
+  id: string;
+  kind: string;
+  stage: string;
+  input_json: string;
+  state_json: string | null;
+  status: string;
+  due_ms: number;
+  updated_ms: number;
+  failures: number;
+  failure: string | null;
+  wake_seq: number;
+  lease: string | null;
+};
+
+export type IndependentWork = {
+  kind: string;
+  concurrency: number;
+  leaseMs: number;
+  accepts(row: Pick<Operation, "id" | "kind" | "stage" | "input_json">): boolean;
+};
+export type Claim = Operation & { lease: string };
+export type Transition =
+  | { to: "done" }
+  | { to: "ready"; stage: string; state?: Json }
+  | { to: "waiting"; stage: string; deadline: number; state?: Json }
+  | { to: "retry"; reason: string; at: number; limit: number };
+
+export const live = ["ready", "waiting", "running"] as const;
+export const operationStatuses = [...live, "failed", "cancelled", "done"] as const;
+type Status = typeof operationStatuses[number];
+type Change = Pick<Operation, "updated_ms"> & Partial<Pick<Operation,
+  "due_ms" | "stage" | "state_json" | "failures" | "failure" | "lease">> & { status?: Status };
+
+type Fence =
+  | { id: string; lease: string; unexpiredAt: number }
+  | { id: string; statuses: readonly Status[] }
+  | { id: string; kind: string; status: "failed" };
+
+function leaseFence({ id, lease }: Claim, now: number) {
+  return { id, lease, unexpiredAt: now };
+}
+
+/** All methods use the same SQLite connection. write acquires the writer lock
+ * before reads, joins outer transactions and rolls back on any exception. */
+export interface OperationRows {
+  write<T>(action: () => T): T;
+  get(id: string): Operation | null;
+  remove(id: string): void;
+  insert(row: Pick<Operation, "id" | "kind" | "stage" | "input_json" | "due_ms" | "updated_ms"> & { status: "ready" }): void;
+  firstDue(kind: string, now: number, id?: string): Operation | null;
+  runningAtOffset(kind: string, now: number, offset: number): boolean;
+  start(id: string, change: Pick<Claim, "lease" | "due_ms" | "updated_ms"> & { status: "running" }): void;
+  update(where: Fence, change: Change): number;
+  wake(id: string, now: number): number;
+}
+
+export interface OperationPolicy {
+  checkStage(id: string, kind: string, stage: string): void;
+  isIndependent(row: Operation): boolean;
+  encodeState(state: Json): string;
+  LostLease: new (message: string) => Error;
+}
+
+/** due_ms is the next runnable time, including the expiry of an in-flight lease. */
+export class Operations {
+  constructor(private readonly rows: OperationRows, private readonly policy: OperationPolicy,
+    protected readonly clock = Date.now) {}
+
+  get(id: string) {
+    return this.rows.get(id);
+  }
+
+  enqueue(id: string, kind: string, stage: string, input: unknown,
+    { repeatCompleted, notBefore }: { repeatCompleted?: boolean; notBefore?: number } = {}) {
+    this.policy.checkStage(id, kind, stage);
+    if (notBefore !== undefined && !Number.isSafeInteger(notBefore)) throw new Error("Invalid operation schedule");
+    const input_json = JSON.stringify(input);
+    return this.rows.write(() => {
+      const now = this.clock();
+      const prior = this.get(id);
+      if (prior) {
+        if (prior.kind !== kind || prior.input_json !== input_json) throw new Error("Conflicting operation identity");
+        if (!repeatCompleted || prior.status !== "done") return false;
+        this.rows.remove(id);
+      }
+      this.rows.insert({
+        // Scheduled starts are not subscriptions. A wake must not bypass the minimum start time.
+        id, kind, stage, input_json, status: "ready", due_ms: Math.max(notBefore ?? now, now), updated_ms: now,
+      });
+      return true;
+    });
+  }
+
+  claimIndependent(work: IndependentWork, id?: string) {
+    return this.claim(work.kind, { ...work, id });
+  }
+
+  claim(kind: string, options: { leaseMs: number; concurrency: number; id?: string; accepts?: IndependentWork["accepts"] }): Claim | null {
+    const { id, concurrency, leaseMs } = options;
+    if (!Number.isSafeInteger(leaseMs) || leaseMs < 1 || !Number.isSafeInteger(concurrency) || concurrency < 1)
+      throw new Error("Invalid operation limits");
+    return this.rows.write(() => {
+      const now = this.clock();
+      // A running row becomes eligible for recovery exactly at expiry.
+      const row = this.rows.firstDue(kind, now, id);
+      if (!row) return null;
+      if (options.accepts && (!this.policy.isIndependent(row) || !options.accepts(row)))
+        throw new Error("Invalid independent operation");
+      if (this.rows.runningAtOffset(kind, now, concurrency - 1)) return null;
+      const change = { status: "running", lease: crypto.randomUUID(), updated_ms: now, due_ms: now + leaseMs } as const;
+      this.rows.start(row.id, change);
+      return { ...row, ...change };
+    });
+  }
+
+  renew(claim: Claim, leaseMs: number) {
+    if (!Number.isSafeInteger(leaseMs) || leaseMs < 1) throw new Error("Invalid lease");
+    return this.rows.write(() => {
+      const now = this.clock();
+      return this.rows.update(leaseFence(claim, now), { due_ms: now + leaseMs, updated_ms: now }) === 1;
+    });
+  }
+
+  /** Signal by durable operation ID. A wake racing with a running observer prevents it parking. */
+  wake(id: string) {
+    return this.rows.write(() => this.rows.wake(id, this.clock()) === 1);
+  }
+
+  cancel(id: string) {
+    return this.rows.write(() => this.rows.update({ id, statuses: live }, {
+      status: "cancelled", lease: null, updated_ms: this.clock(),
+    }) === 1);
+  }
+
+  /** External I/O happens outside this call. Only synchronous domain writes may join the commit. */
+  advance(claim: Claim, apply: () => Transition) {
+    return this.rows.write(() => {
+      const current = this.get(claim.id);
+      if (!current || current.lease !== claim.lease || current.due_ms <= this.clock())
+        throw new this.policy.LostLease("Operation lease expired or revoked");
+      const step = apply();
+      if ("stage" in step) this.policy.checkStage(current.id, current.kind, step.stage);
+      const now = this.clock();
+      const failures = step.to === "retry" ? current.failures + 1 : 0;
+      let status: Status, due = now;
+      switch (step.to) {
+        case "retry":
+          status = failures >= step.limit ? "failed" : "ready";
+          due = step.at;
+          break;
+        case "waiting":
+          status = "waiting";
+          if (current.wake_seq === claim.wake_seq) due = step.deadline;
+          break;
+        case "ready": case "done": status = step.to; break;
+        default: throw new Error("Invalid operation transition");
+      }
+      if (!Number.isSafeInteger(due) || (step.to === "retry" && (!Number.isSafeInteger(step.limit) || step.limit < 1)))
+        throw new Error("Invalid operation timing or retry limit");
+      // Never carry one stage's cursor into a different handler. A retry, in
+      // contrast, must resume the exact input and cursor that failed.
+      const state_json = step.to === "retry" ? current.state_json :
+        step.to === "done" || step.state === undefined ? null : this.policy.encodeState(step.state);
+      const changed = this.rows.update(leaseFence(claim, now), {
+        state_json,
+        stage: "stage" in step ? step.stage : current.stage, status, failures,
+        failure: step.to === "retry" ? step.reason : null, due_ms: due, updated_ms: now, lease: null,
+      });
+      if (!changed) throw new this.policy.LostLease("Operation lease lost during commit");
+      return status;
+    });
+  }
+
+  /** Save work completed by a parallel child without releasing the parent lease. */
+  checkpoint(claim: Claim, state: Json, stage = claim.stage) {
+    return this.rows.write(() => {
+      this.policy.checkStage(claim.id, claim.kind, stage);
+      const state_json = this.policy.encodeState(state);
+      const now = this.clock();
+      const changed = this.rows.update(leaseFence(claim, now), { state_json, stage, updated_ms: now });
+      if (!changed) throw new this.policy.LostLease("Operation checkpoint lost ownership");
+    });
+  }
+
+  retryFailed(kind: string, id: string) {
+    return this.rows.write(() => {
+      const now = this.clock();
+      return this.rows.update({ kind, id, status: "failed" }, {
+        status: "ready", due_ms: now, updated_ms: now, failures: 0, failure: null,
+      }) === 1;
+    });
+  }
+}

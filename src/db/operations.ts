@@ -1,93 +1,78 @@
+import { live, Operations, type OperationPolicy, type OperationRows } from "@podible/operations/store";
 import { isJobStage, JOB_TYPES, jobPolicy } from "../job-types";
 import { sql } from "kysely";
 import { LostLease } from "../runtime/lease";
-import { randomUUID } from "node:crypto";
 import type { Database } from "bun:sqlite";
-import type { Selectable } from "kysely";
 import { z } from "zod";
-import type { DB } from "./schema";
 import { dbSql, typedAll, typedGet, typedRun } from "./typed";
-import { immediateTransaction } from "../db-transaction";
+import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 
-type Operation = Selectable<DB["operations"]>;
-export type IndependentWork = {
-  kind: string;
-  concurrency: number;
-  leaseMs: number;
-  accepts(row: Pick<Operation, "id" | "kind" | "stage" | "input_json">): boolean;
-};
-export type Claim = Operation & { lease: string };
-export type Transition =
-  | { to: "done" }
-  | { to: "ready"; stage: string; state?: z.infer<ReturnType<typeof z.json>> }
-  | { to: "waiting"; stage: string; deadline: number; state?: z.infer<ReturnType<typeof z.json>> }
-  | { to: "retry"; reason: string; at: number; limit: number };
-
+export type { Claim, IndependentWork, Transition } from "@podible/operations/store";
 export const metricsId = "periodic:transfer-metrics";
-const live = ["ready", "waiting", "running"] as const;
 const terminal = ["done", "cancelled"] as const;
 
-function checkStage(id: string, kind: string, stage: string) {
-  if (id.startsWith("job:") && !isJobStage(kind, stage)) throw new Error("Invalid job stage");
+const policy: OperationPolicy = {
+  checkStage(id, kind, stage) {
+    if (id.startsWith("job:") && !isJobStage(kind, stage)) throw new Error("Invalid job stage");
+  },
+  isIndependent: row => !row.id.startsWith("job:"),
+  encodeState: state => JSON.stringify(z.json().parse(state)),
+  LostLease,
+};
+
+function wakeQuery(now: number) {
+  return dbSql.updateTable("operations").set(eb => ({
+    updated_ms: now, wake_seq: eb("wake_seq", "+", 1),
+    due_ms: eb.case().when("status", "=", "waiting").then(now).else(eb.ref("due_ms")).end(),
+  }));
 }
 
-/** due_ms is the next runnable time, including the expiry of an in-flight lease. */
-export class OperationStore {
-  constructor(private db: Database, private guard: () => void, private clock = Date.now) {}
-
-  get(id: string) {
-    return typedGet(this.db, dbSql.selectFrom("operations").selectAll().where("id", "=", id));
-  }
-
-  enqueue(id: string, kind: string, stage: string, input: unknown,
-    { repeatCompleted, notBefore }: { repeatCompleted?: boolean; notBefore?: number } = {}) {
-    checkStage(id, kind, stage);
-    if (notBefore !== undefined && !Number.isSafeInteger(notBefore)) throw new Error("Invalid operation schedule");
-    const input_json = JSON.stringify(input);
-    return immediateTransaction(this.db, this.guard, () => {
-      const now = this.clock();
-      const prior = this.get(id);
-      if (prior) {
-        if (prior.kind !== kind || prior.input_json !== input_json) throw new Error("Conflicting operation identity");
-        if (!repeatCompleted || prior.status !== "done") return false;
-        typedRun(this.db, dbSql.deleteFrom("operations").where("id", "=", id));
-      }
-      typedRun(this.db, dbSql.insertInto("operations").values({
-        // Scheduled starts are not subscriptions. A wake must not bypass the minimum start time.
-        id, kind, stage, input_json, status: "ready", due_ms: Math.max(notBefore ?? now, now), updated_ms: now,
-      }));
-      return true;
-    });
-  }
-
-  claimIndependent(work: IndependentWork, id?: string) {
-    return this.claim(work.kind, { ...work, id });
-  }
-
-  claim(kind: string, options: { leaseMs: number; concurrency: number; id?: string; accepts?: IndependentWork["accepts"] }): Claim | null {
-    const { id, concurrency, leaseMs } = options;
-    if (!Number.isSafeInteger(leaseMs) || leaseMs < 1 || !Number.isSafeInteger(concurrency) || concurrency < 1)
-      throw new Error("Invalid operation limits");
-    return immediateTransaction(this.db, this.guard, () => {
-      const now = this.clock();
+function operationRows(db: Database, guard: () => void): OperationRows {
+  return {
+    write<T>(action: SyncTransactionCallback<T>) {
+      return immediateTransaction(db, guard, action);
+    },
+    get: id => typedGet(db, dbSql.selectFrom("operations").selectAll().where("id", "=", id)),
+    remove: id => typedRun(db, dbSql.deleteFrom("operations").where("id", "=", id)),
+    insert: row => typedRun(db, dbSql.insertInto("operations").values(row)),
+    firstDue(kind, now, id) {
       let due = dbSql.selectFrom("operations").selectAll().where("kind", "=", kind)
         .where("status", "in", live).where("due_ms", "<=", now);
       if (id !== undefined) due = due.where("id", "=", id);
-      const row = typedGet(this.db, due.orderBy("due_ms").orderBy("id").limit(1));
-      if (!row) return null;
-      if (options.accepts && (row.id.startsWith("job:") || !options.accepts(row)))
-        throw new Error("Invalid independent operation");
-      const busy = typedGet(this.db, dbSql.selectFrom("operations").select("id")
-        .where("kind", "=", kind).where("status", "=", "running").where("due_ms", ">", now)
-        .limit(1).offset(concurrency - 1));
-      if (busy) return null;
-      const lease = randomUUID();
-      const claimed = { ...row, status: "running", lease, updated_ms: now, due_ms: now + leaseMs };
-      typedRun(this.db, dbSql.updateTable("operations").set({
-        status: claimed.status, lease, updated_ms: now, due_ms: claimed.due_ms,
-      }).where("id", "=", row.id));
-      return claimed;
-    });
+      return typedGet(db, due.orderBy("due_ms").orderBy("id").limit(1));
+    },
+    runningAtOffset: (kind, now, offset) => !!typedGet(db, dbSql.selectFrom("operations").select("id")
+      .where("kind", "=", kind).where("status", "=", "running").where("due_ms", ">", now)
+      .limit(1).offset(offset)),
+    start: (id, change) => typedRun(db, dbSql.updateTable("operations").set(change).where("id", "=", id)),
+    update(where, change) {
+      const query = dbSql.updateTable("operations").set(change);
+      if ("kind" in where) return typedRun(db, query.where("kind", "=", where.kind)
+        .where("id", "=", where.id).where("status", "=", where.status)).changes;
+      const row = query.where("id", "=", where.id);
+      return typedRun(db, "lease" in where
+        ? row.where("lease", "=", where.lease).where("due_ms", ">", where.unexpiredAt)
+        : row.where("status", "in", where.statuses)).changes;
+    },
+    wake: (id, now) => typedRun(db, wakeQuery(now).where("id", "=", id).where("status", "in", live)).changes,
+  };
+}
+
+export class OperationStore extends Operations {
+  constructor(private db: Database, private guard: () => void, clock = Date.now) {
+    super(operationRows(db, guard), policy, clock);
+  }
+
+  // Include expired leases and due wakeups, not scheduled starts,
+  // sleeping retries or independent observation timers.
+  queueAgeSeconds(now = this.clock()) {
+    const row = typedGet(this.db, dbSql.selectFrom("operations as o")
+      .innerJoin("job_executions as e", "e.run_id", "o.id")
+      .select(eb => eb.fn.min("o.due_ms").as("oldest"))
+      .where("e.owner_token", "is", null)
+      .where("o.status", "in", live)
+      .where("o.due_ms", "<=", now));
+    return (now - (row?.oldest ?? now)) / 1000;
   }
 
   // The hint can go stale. Eligibility is checked again under the writer lock.
@@ -122,109 +107,18 @@ export class OperationStore {
     });
   }
 
-  renew(claim: Claim, leaseMs: number) {
-    if (!Number.isSafeInteger(leaseMs) || leaseMs < 1) throw new Error("Invalid lease");
-    return immediateTransaction(this.db, this.guard, () => {
-      const now = this.clock();
-      return typedRun(this.db, dbSql.updateTable("operations").set({ due_ms: now + leaseMs, updated_ms: now })
-        .where("id", "=", claim.id).where("lease", "=", claim.lease).where("due_ms", ">", now)).changes === 1;
-    });
-  }
-
-  /** Signal by durable operation ID. A wake racing with a running observer prevents it parking. */
-  wake(id: string) {
-    return immediateTransaction(this.db, this.guard, () => {
-      const now = this.clock();
-      return typedRun(this.db, dbSql.updateTable("operations").set(eb => ({
-        updated_ms: now, wake_seq: eb("wake_seq", "+", 1),
-        due_ms: eb.case().when("status", "=", "waiting").then(now).else(eb.ref("due_ms")).end(),
-      })).where("id", "=", id).where("status", "in", live)).changes === 1;
-    });
-  }
-
-  cancel(id: string) {
-    return immediateTransaction(this.db, this.guard, () =>
-      typedRun(this.db, dbSql.updateTable("operations").set({
-        status: "cancelled", lease: null, updated_ms: this.clock(),
-      }).where("id", "=", id).where("status", "in", live)).changes === 1);
-  }
-
   /** Completion is a hint. Running readers keep their lease and observe the
    * changed sequence when they try to park; sleepers become immediately due. */
   signalTransfers(source?: string) {
     const now = this.clock();
-    let query = dbSql.updateTable("operations").set(eb => ({
-      updated_ms: now, wake_seq: eb("wake_seq", "+", 1),
-      due_ms: eb.case().when("status", "=", "waiting").then(now).else(eb.ref("due_ms")).end(),
-    })).where("stage", "=", "observe-transfer").where("status", "in", ["waiting", "running"]);
+    let query = wakeQuery(now).where("stage", "=", "observe-transfer").where("status", "in", ["waiting", "running"]);
     if (source !== undefined) query = query.where(sql<string>`json_extract(state_json, '$.source')`, "=", source);
     return immediateTransaction(this.db, this.guard, () => typedRun(this.db, query).changes);
-  }
-
-  /** External I/O happens outside this call. Only synchronous domain writes may join the commit. */
-  advance(claim: Claim, apply: () => Transition) {
-    return immediateTransaction(this.db, this.guard, () => {
-      const current = this.get(claim.id);
-      if (!current || current.lease !== claim.lease || current.due_ms <= this.clock())
-        throw new LostLease("Operation lease expired or revoked");
-      const step = apply();
-      if ("stage" in step) checkStage(current.id, current.kind, step.stage);
-      const now = this.clock();
-      const failures = step.to === "retry" ? current.failures + 1 : 0;
-      let status: string, due = now;
-      switch (step.to) {
-        case "retry":
-          status = failures >= step.limit ? "failed" : "ready";
-          due = step.at;
-          break;
-        case "waiting":
-          status = "waiting";
-          if (current.wake_seq === claim.wake_seq) due = step.deadline;
-          break;
-        case "ready": case "done": status = step.to; break;
-        default: throw new Error("Invalid operation transition");
-      }
-      if (!Number.isSafeInteger(due) || (step.to === "retry" && (!Number.isSafeInteger(step.limit) || step.limit < 1)))
-        throw new Error("Invalid operation timing or retry limit");
-      // Never carry one stage's cursor into a different handler. A retry, in
-      // contrast, must resume the exact input and cursor that failed.
-      const state_json = step.to === "retry" ? current.state_json :
-        step.to === "done" || step.state === undefined ? null : JSON.stringify(z.json().parse(step.state));
-      const changed = typedRun(this.db, dbSql.updateTable("operations").set({
-        state_json,
-        stage: "stage" in step ? step.stage : current.stage, status, failures,
-        failure: step.to === "retry" ? step.reason : null, due_ms: due, updated_ms: now, lease: null,
-      }).where("id", "=", claim.id).where("lease", "=", claim.lease).where("due_ms", ">", now));
-      if (!changed.changes) throw new LostLease("Operation lease lost during commit");
-      return status;
-    });
   }
 
   failed(kind: string) {
     return typedAll(this.db, dbSql.selectFrom("operations").select(["id", "input_json", "failure", "failures"])
       .where("kind", "=", kind).where("status", "=", "failed").orderBy("updated_ms", "desc").limit(101));
-  }
-
-  /** Save work completed by a parallel child without releasing the parent lease. */
-  checkpoint(claim: Claim, state: z.infer<ReturnType<typeof z.json>>, stage = claim.stage) {
-    return immediateTransaction(this.db, this.guard, () => {
-      checkStage(claim.id, claim.kind, stage);
-      const state_json = JSON.stringify(z.json().parse(state));
-      const now = this.clock();
-      const result = typedRun(this.db, dbSql.updateTable("operations").set({ state_json, stage, updated_ms: now })
-        .where("id", "=", claim.id)
-        .where("lease", "=", claim.lease).where("due_ms", ">", now));
-      if (!result.changes) throw new LostLease("Operation checkpoint lost ownership");
-    });
-  }
-
-  retryFailed(kind: string, id: string) {
-    return immediateTransaction(this.db, this.guard, () => {
-      const now = this.clock();
-      return typedRun(this.db, dbSql.updateTable("operations").set({
-        status: "ready", due_ms: now, updated_ms: now, failures: 0, failure: null,
-      }).where("kind", "=", kind).where("id", "=", id).where("status", "=", "failed")).changes === 1;
-    });
   }
 
   /** Only disposable scheduler ticks. Actual sync results live in domain

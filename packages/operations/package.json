@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
-    "./admission": "./admission.ts"
+    "./admission": "./admission.ts",
+    "./store": "./store.ts"
   }
 }

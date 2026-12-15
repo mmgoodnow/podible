@@ -4,7 +4,8 @@ import { isJobStage, isOperationJob, JOB_TYPES, jobPolicy } from "../job-types";
 import { terminalHistoryReader } from "./terminal-history";
 import { sql } from "kysely";
 import { z } from "zod";
-import { metricsId, type IndependentWork, type OperationStore } from "./operations";
+import { operationStatuses, type IndependentWork, type Operations } from "@podible/operations/store";
+import { metricsId } from "./operations";
 import type { Database } from "bun:sqlite";
 import type { JobStatus } from "../app-types";
 import type { JobReader, JobLifecycle } from "./job-status";
@@ -15,9 +16,9 @@ import { dbSql, typedAll, typedRun, typedGet } from "./typed";
 const statuses = {
   ready: "queued", waiting: "queued", running: "running", done: "succeeded",
   cancelled: "cancelled", failed: "failed",
-} as const satisfies Record<string, JobStatus>;
+} as const satisfies Record<typeof operationStatuses[number], JobStatus>;
 
-const operationStatus = z.enum(["ready", "waiting", "running", "done", "cancelled", "failed"]);
+const operationStatus = z.enum(operationStatuses);
 export const jobOperationInput = z.object({
   v: z.literal(1), jobId: z.number().int().positive(), generation: z.number().int().nonnegative(),
 }).strict();
@@ -33,7 +34,9 @@ export const metricsWork: IndependentWork = {
   accepts: row => row.id === metricsId && row.stage === "observe" && row.input_json === '{"v":1}',
 };
 
-export function operationJobs(db: Database, ops: OperationStore, extra: readonly IndependentWork[] = []) {
+type JobOperations = Pick<Operations, "get" | "enqueue" | "cancel" | "retryFailed">;
+
+export function operationJobs(db: Database, ops: JobOperations, extra: readonly IndependentWork[] = []) {
   const pending = typedGet(db, dbSql.selectFrom("job_commands").select("id").limit(1));
   const archive = db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='terminal_history'").get()
     ? terminalHistoryReader(db) : undefined;
