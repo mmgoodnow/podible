@@ -1,4 +1,4 @@
-import { acquire, ReconciledBlock, RejectedRelease } from "@podible/engine/acquisition";
+import { acquire, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
 import { observeParts, submitParts } from "@podible/engine/parts";
 import { exactCoverage } from "@podible/engine/activation";
 import { candidateRejection } from "@podible/engine/rules";
@@ -169,7 +169,7 @@ export const itemAcquisition: AcquisitionAdapter = {
         const result = results.at(-1)!;
         if (result !== "submitted") {
           const original = parts[start]!;
-          return new ReconciledBlock(original.release.id,original.transfer.nativeId,
+          return new ReconciledRejection("blocked",original.release.id,original.transfer.nativeId,
             results.length === 1 ? result : "bound");
         }
         return choice;

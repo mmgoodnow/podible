@@ -27,6 +27,7 @@ export function queueMovieAcquisition(
           idempotencyKey: `movie-acquisition:${id}`,
         }).id,
       excludeAcquisitionId,
+      actions => repo.resumeWriters(actions),
     );
     if (!queued.shared) {
       repo.movies.event(

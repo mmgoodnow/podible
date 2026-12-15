@@ -2,9 +2,9 @@ import { AttemptStore } from "@podible/lifecycle/store";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { bookFormats, bookJobs, type BookFormat } from "../../media/formats";
-import { bookSearchOptions, bookTransferIntent, directedSearch } from "../../media/book-search";
+import { bookSearchOptions, bookTransferIntent, directedSearch, hasPendingBookAdd } from "../../media/book-search";
 import { usesLifecycle } from "./installation";
-import { linkJob, reservedJobs } from "./job-links";
+import { linkJob, reservationWriter, reservedJobs } from "./job-links";
 import type { AcquisitionParts } from "./parts";
 import type { JobRow } from "../../app-types";
 
@@ -86,7 +86,8 @@ export function importDiscovery(db: Database) {
     for (const row of rows) {
       linkDiscovery(db,row);
       if (row.state_json) releaseHandedOff(db,"discovery:" + row.id,row.book_id,row.state_json);
-      if (row.status && ["succeeded","done","cancelled","failed"].includes(row.status))
+      if (row.status === "succeeded" || row.status === "done" || row.status === "cancelled" ||
+          (row.status === "failed" && !hasPendingBookAdd(row.state_json)))
         attempts.finish("discovery:" + row.id,row.at ?? row.created_at,row.status === "cancelled" ? "cancelled" : "finished");
       cursor = row.id;
     }
@@ -111,13 +112,21 @@ export function syncDiscovery(db: Database, runId: string, kind: string,
   if (!link) return;
   if (change.state_json) releaseHandedOff(db,link.id,link.book_id,change.state_json);
   const { status } = change;
+  if (status === "failed") {
+    const checkpoint = change.state_json === undefined
+      ? db.query<{state_json:string|null},[string]>("SELECT state_json FROM operations WHERE id=?").get(runId)!.state_json
+      : change.state_json;
+    if (hasPendingBookAdd(checkpoint)) return;
+  }
   if (status === "done" || status === "failed" || status === "cancelled")
     new AttemptStore(db).finish(link.id,new Date(change.updated_ms).toISOString(),status === "cancelled" ? "cancelled" : "finished");
 }
 
+type ChoiceJob = Pick<JobRow,"id"|"type"|"book_id"|"release_id"|"payload_json">;
+
 // The worker's serialized instructions are not authority to change a
 // durable writer's destination, or to reclaim a slot after replacement.
-export function bookChoice(db:Database, choices:AcquisitionParts|null, job:JobRow) {
+export function bookChoice(db:Database, choices:AcquisitionParts|null, job:ChoiceJob) {
   if (!choices || job.type !== bookJobs.download) return null;
   const current = choices.delegateFor("book:"+job.release_id);
   if (current && current.writer !== job.id) throw new Error("Ordered part has been replaced");
@@ -133,6 +142,57 @@ export function bookChoice(db:Database, choices:AcquisitionParts|null, job:JobRo
         .get(job.release_id,job.book_id,intent.infoHash,slot.transfer,group.version))
     throw new Error("Ordered part no longer owns this destination");
   return group;
+}
+
+// A handoff records ancestry, not permission to join any past selection.
+// Only the current checkpoint's delegated part can coexist with its search.
+function ownPart(db:Database, choices:AcquisitionParts|null, parent:JobRow,
+  attempt:{id:string;state_json:string|null}, row:ReturnType<typeof reservedJobs>[number]) {
+  if (!choices || parent.type !== bookJobs.acquire || parent.status !== "failed" ||
+      attempt.id !== "discovery:"+parent.id || !attempt.state_json || row.kind !== bookJobs.download) return false;
+  const child = db.query<ChoiceJob,[number,number,string,number|null]>(`
+    SELECT j.id,j.type,j.book_id,j.release_id,j.payload_json FROM jobs j
+    JOIN lifecycle_job_handoffs h ON h.job_id=j.id
+    WHERE j.id=? AND h.previous_job_id=? AND h.item_id=? AND j.book_id=?
+      AND j.acquisition_id='book:'||j.release_id`).get(row.jobId,parent.id,row.item,parent.book_id);
+  if (!child) return false;
+  const group = bookChoice(db,choices,child);
+  if (!group || group.owner !== parent.id || group.id !== group.version) return false;
+  const position = group.slots.findIndex(slot => slot.writer === child.id && slot.role === "delegate");
+  return !!db.query(`SELECT 1 FROM book_offers b
+    JOIN lifecycle_version_items v ON v.item_id=b.media_type||':'||b.book_id
+    JOIN json_each(?, '$.'||b.media_type||'.approved.submitted') s
+    WHERE b.id=? AND v.version_id=? AND v.item_id=?
+      AND s.value ->> '$.releaseId'=b.id AND s.value ->> '$.cache.infoHash'=b.info_hash
+      AND s.value ->> '$.part'=? AND s.value ->> '$.key'=?`)
+    .get(attempt.state_json,child.release_id,group.version,row.item,position,group.slots[position]!.offer);
+}
+
+// A request-backed search checks reserved membership before starting a format.
+// Never surrender a saved selection or an unresolved registration to a different writer.
+function canYieldFormat(db:Database, store:AttemptStore, choices:AcquisitionParts|null, parent:JobRow,
+  attempt:{id:string;state_json:string|null}, items:readonly string[], row:ReturnType<typeof reservedJobs>[number]) {
+  if (parent.type !== bookJobs.acquire || parent.status !== "failed" || attempt.id !== "discovery:"+parent.id ||
+      !attempt.state_json || row.kind !== bookJobs.download || store.authority(attempt.id) !== "request") return false;
+  const state = z.record(z.string(),z.unknown()).parse(JSON.parse(attempt.state_json));
+  const format = bookFormats.find(media => media+":"+parent.book_id === row.item);
+  if (!format || state.v !== 1 || state.book !== parent.book_id || state[format] !== undefined ||
+      !bookFormats.some(media => {
+        const plan = state[media];
+        return items.includes(media+":"+parent.book_id) && typeof plan === "object" && plan !== null && "adding" in plan;
+      })) return false;
+  const writer = db.query<ChoiceJob & {hash:string},[number,string,number|null,string]>(`
+    SELECT j.id,j.type,j.book_id,j.release_id,j.payload_json,b.info_hash AS hash
+    FROM jobs j JOIN book_offers b ON b.id=j.release_id AND b.book_id=j.book_id
+    JOIN lifecycle_acquisition_releases r ON r.acquisition_id=j.acquisition_id AND r.release_id='book:'||b.id
+    JOIN lifecycle_acquisition_transfers x ON x.acquisition_id=j.acquisition_id
+    JOIN lifecycle_transfers t ON t.id=x.transfer_id AND t.native_id=b.info_hash
+    WHERE j.id=? AND j.acquisition_id=? AND j.acquisition_id=r.release_id AND j.book_id=? AND b.media_type=?`)
+    .get(row.jobId,row.attempt,parent.book_id,format);
+  if (!writer || bookTransferIntent.parse(JSON.parse(writer.payload_json ?? "{}")).infoHash !== writer.hash ||
+      store.authority(row.attempt) === "unknown") return false;
+  bookChoice(db,choices,writer);
+  return true;
 }
 
 export function retryReservation(db: Database, job: JobRow, choices:AcquisitionParts|null, at: string) {
@@ -155,7 +215,8 @@ export function retryReservation(db: Database, job: JobRow, choices:AcquisitionP
   }
   const items = db.query<{item_id:string},[string]>(`
     SELECT item_id FROM lifecycle_acquisition_items WHERE acquisition_id=? AND reserved=1`).all(attempt.id);
-  const competing = reservedJobs(db,items.map(row => row.item_id)).filter(row => row.live && row.jobId !== jobId);
+  const itemIds = items.map(row => row.item_id);
+  const competing = reservedJobs(db,itemIds).filter(row => row.live && row.jobId !== jobId);
   if (!search) {
     // Sharing an item does not imply that two releases belong together.
     if (competing.some(row => row.attempt === attempt.id || (!specificTransfer(db,jobId) && !specificJob(db,row) &&
@@ -164,9 +225,16 @@ export function retryReservation(db: Database, job: JobRow, choices:AcquisitionP
     if (attempt.phase === "failed" && attempt.status === "finished") store.reopen(attempt.id,at);
     return;
   }
-  if (attempt.reason === "discovery" && competing.some(row => !specificJob(db,row)))
-    throw new Error("Another job already owns this item");
-  store.reopen(attempt.id,at);
+  if (attempt.reason === "discovery") {
+    const released = new Set<string>();
+    for (const row of competing) {
+      if (specificJob(db,row) || ownPart(db,choices,job,attempt,row)) continue;
+      if (!canYieldFormat(db,store,choices,job,attempt,itemIds,row)) throw new Error("Another job already owns this item");
+      released.add(row.item);
+    }
+    if (released.size) store.handoff(attempt.id,[...released]);
+  }
+  if (attempt.status !== "open") store.reopen(attempt.id,at);
 }
 
 function specificTransfer(db: Database, jobId: number) {
@@ -178,13 +246,28 @@ function specificJob(db: Database, row: {kind:string;reason:string;jobId:number}
   return row.kind === bookJobs.acquire ? row.reason === "specific-discovery" : specificTransfer(db,row.jobId);
 }
 
-export function bookReservations(db: Database, bookId:number, formats:readonly BookFormat[]) {
-  if (!usesLifecycle(db)) return null;
+export function bookWriters(db: Database, bookId:number, formats:readonly BookFormat[]) {
+  if (!usesLifecycle(db)) {
+    // Before conversion there is no reservation proof for an automatic
+    // restart. Do not create a competing search over an unresolved add.
+    const failed = db.query<{id:number; checkpoint:string},[number]>(`
+      SELECT j.id,o.state_json AS checkpoint FROM jobs j
+      JOIN job_executions e ON e.job_id=j.id JOIN operations o ON o.id=e.run_id
+      WHERE j.type='acquire' AND j.book_id=? AND o.status='failed' AND o.state_json IS NOT NULL`).all(bookId);
+    const held = failed.flatMap(row => {
+      const items = formats.filter(format => hasPendingBookAdd(row.checkpoint,[format]));
+      return items.length ? [{ job:row.id,items,specific:false,writer:null }] : [];
+    });
+    return held.length ? held : null;
+  }
   const keys = new Map(formats.map(format => [format + ":" + bookId,format]));
   const jobs = reservedJobs(db,[...keys.keys()]);
   return jobs.flatMap(row => {
     const {kind} = row;
-    if (!row.live || (kind !== bookJobs.acquire && kind !== bookJobs.download && kind !== bookJobs.import)) return [];
-    return [{job:row.jobId,items:[keys.get(row.item)!],specific:specificJob(db,row)}];
+    if (kind !== bookJobs.acquire && kind !== bookJobs.download && kind !== bookJobs.import) return [];
+    const writer = row.live ? {id:row.jobId,state:"live" as const,outstanding:false}
+      : reservationWriter(db,row.jobId,row.attempt,{ pending:kind === bookJobs.acquire ? hasPendingBookAdd : undefined });
+    if (!row.live && (writer.state !== "failed" || !writer.outstanding)) return [];
+    return [{job:row.jobId,items:[keys.get(row.item)!],specific:specificJob(db,row),writer}];
   });
 }

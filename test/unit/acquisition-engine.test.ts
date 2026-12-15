@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { discover, reviewSequence } from "@podible/engine/choices";
-import { acquire, importVersion, receiveDownload, registerRelease, ReconciledBlock, RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
+import { acquire, importVersion, receiveDownload, registerRelease, ReconciledRejection, RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
 import { acquisitionRoot, formatJobs, libraryFormats, managedRoots, type LibraryFormat } from "../../src/media/formats";
 import { isMediaJob } from "../../src/worker/media-adapters";
 import { managedPaths } from "../../src/media/managed-storage";
@@ -244,7 +244,7 @@ test("only a confirmed rejection can advance past the recovered attempt", async 
       .rejects.toThrow("Cannot reconcile pending registration");
   }
   for (const [key,hash] of [["different","hash"],["offer","different"]] as const)
-    await expect(acquire({...adapter,async attach():Promise<RejectedRelease> { return new ReconciledBlock(key,hash,"absent"); }}))
+    await expect(acquire({...adapter,async attach():Promise<RejectedRelease> { return new ReconciledRejection("blocked",key,hash,"absent"); }}))
       .rejects.toThrow("Cannot reconcile pending registration");
   await expect(acquire({ ...adapter, async attach() { throw new Error("Interrupted"); } }))
     .rejects.toThrow("Interrupted");
@@ -265,7 +265,7 @@ test("a settled blocked registration follows policy before trying any later atte
         ...adapter,
         checkpoints:{isBlocked:() => true,registration:receipt(1)},
         async attach(input) {
-          return input.id === 2 ? new ReconciledBlock("offer", "hash", proof) : adapter.attach(input);
+          return input.id === 2 ? new ReconciledRejection("blocked", "offer", "hash", proof) : adapter.attach(input);
         },
         recovery: { transaction, substitution, record({ reason, key, hash }, action) {
           events.push([action, reason, key, hash].join(":"));

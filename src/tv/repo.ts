@@ -11,8 +11,7 @@ import { pendingPublications, promoteEpisodes, publicationScope, stagePublicatio
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { attributedVideoVersions, recordTvVersion, versionHistory, videoVersionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import { recordTvRejectionRelease, recordTvVersionReleases } from "../db/lifecycle/releases";
-import { finishVideoAttempt, latestTvJob, openVideoJobs, recordVideoDecision, sharedVideoHistory, startVideoAttempt, tvAttemptDemand, videoAttempts, videoHistory } from "../db/lifecycle/video-attempts";
-import { allocateItems } from "@podible/engine/demand";
+import { allocateVideo, finishVideoAttempt, latestTvJob, openVideoJobs, recordVideoDecision, sharedVideoHistory, startVideoAttempt, tvAttemptDemand, videoAttempts, videoHistory, type ResumeVideo } from "../db/lifecycle/video-attempts";
 import { bindTransfer } from "../db/lifecycle/bindings";
 import { bindTvSource } from "../db/lifecycle/file-proofs";
 import { versionDownloads } from "../db/lifecycle/origins";
@@ -717,11 +716,18 @@ export class TvRepo {
     return attempts.filter(a => a.request_id === request.id || shared.has(a.id));
   }
 
-  allocate(targetId: number, requestId: number | null, ids: number[]) {
-    return allocateItems(ids,this.reservations(targetId,requestId).map(({job,items}) => ({job,items:items ?? ids})));
+  allocate(targetId: number, requestId: number | null, ids: number[] | undefined, resume?: ResumeVideo) {
+    // An unscoped search joins one existing reservation for this request.
+    const requested = ids ?? [targetId];
+    return allocateVideo(this.db, "tv", targetId, this.getJob, requested, attempt => {
+      const reservation = this.reservedEpisodes(attempt, requestId);
+      if (!reservation) return null;
+      return ids && reservation.items ? reservation.items : requested;
+    }, resume);
   }
 
-  startAcquisition(targetId: number, reason: TvAcquisition["reason"], enqueue: (id: number) => number, requestId?: number, batchEpisodeIds?: number[]) {
+  startAcquisition(targetId: number, reason: TvAcquisition["reason"], enqueue: (id: number) => number,
+    requestId?: number, batchEpisodeIds?: number[], resume?: ResumeVideo) {
     return this.transaction(() => {
       if (!this.target(targetId)) throw new Error("Unknown TV target");
       if (requestId !== undefined) {
@@ -734,16 +740,11 @@ export class TvRepo {
         const requested = new Set(requestId ? this.wantedEpisodeIds(requestId) : []);
         if (batchEpisodeIds.some(id => !requested.has(id))) throw new Error("Episode batch is outside this request");
       }
-      if (batchEpisodeIds) {
-        const {joined,needed} = this.allocate(targetId,requestId ?? null,batchEpisodeIds);
-        // A promotion is a single approved roster, never a smaller pack.
-        if (!needed.length || (reason === "upgrade" && joined.length))
-          return { acquisition: joined[0]!, shared: true };
-        batchEpisodeIds = needed;
-      } else {
-        const existing = this.reservations(targetId,requestId ?? null)[0];
-        if (existing) return { acquisition: existing.job, shared: true };
-      }
+      const { joined, needed } = this.allocate(targetId, requestId ?? null, batchEpisodeIds, resume);
+      // A promotion is a single approved roster, never a smaller pack.
+      if (!needed.length || (reason === "upgrade" && joined.length))
+        return { acquisition: joined[0]!, shared: true };
+      if (batchEpisodeIds) batchEpisodeIds = needed;
       const id = startVideoAttempt(this.db, { kind: "tv", targetId, reason, requestId },
         key => z.number().int().positive().parse(enqueue(key)));
       if (batchEpisodeIds) this.decision(id, { batchEpisodeIds });

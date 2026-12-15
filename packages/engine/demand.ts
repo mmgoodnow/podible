@@ -44,6 +44,71 @@ export function allocateItems<Id, Job>(ids: readonly Id[], reservations: Iterabl
   return { needed: [...needed], joined: [...joined] };
 }
 
+// A failed search need not run again. An owner that already touched the
+// client or the publisher, however, cannot be replaced by another search.
+export type Writer = {
+  id: number;
+  state: "live" | "failed" | "complete" | "cancelled" | "archived";
+  outstanding: boolean;
+  retained?: boolean;
+};
+export type Admission<Id, Job> = {
+  job: Job;
+  items: readonly Id[];
+  // A viewer may only request one item, but a retry affects the entire pack.
+  footprint?: readonly string[];
+  writers: readonly Writer[];
+};
+export type Resume = { id: number; action: "wake" | "retry" | "restart" };
+
+function resumeAction(writer: Writer): Resume["action"] | "complete" | "unavailable" {
+  if (writer.state === "live") return "wake";
+  if (writer.state === "complete") return "complete";
+  if (writer.state === "failed" && writer.outstanding) return "retry";
+  if (writer.state === "cancelled" && writer.retained) return "restart";
+  return "unavailable";
+}
+
+/** Allocate by item, resume by writer. One worker can own many items and
+ * one item can require several workers. Never wake just part of a choice. */
+export function planAdmission<Id, Job>(ids: readonly Id[], candidates: readonly Admission<Id, Job>[]) {
+  const live: Admission<Id,Job>[] = [];
+  const pending: Admission<Id,Job>[] = [];
+  for (const row of candidates) {
+    const actions = row.writers.map(resumeAction);
+    if (actions.includes("unavailable")) continue;
+    if (actions.includes("wake")) live.push(row);
+    else if (actions.includes("retry")) pending.push(row);
+  }
+  // A live owner takes precedence over an older, failed attempt. A failed
+  // batch cannot be restarted for a subset another worker doesn't own.
+  const allocation = allocateItems(ids,live.map(row => ({job:row,items:row.items})));
+  const needed = new Set(allocation.needed);
+  const joined = allocation.joined;
+  const occupied = new Set(live.flatMap(row => row.items));
+  const reserved = new Set(live.flatMap(row => row.footprint ?? []));
+  for (const row of pending) {
+    if (!row.items.some(item => needed.has(item))) continue;
+    if (row.items.some(item => occupied.has(item)) || row.footprint?.some(key => reserved.has(key)))
+      throw new Error("Overlapping acquisition reservations");
+    for (const key of row.footprint ?? []) reserved.add(key);
+    for (const item of row.items) {
+      occupied.add(item);
+      needed.delete(item);
+    }
+    joined.push(row);
+  }
+  const actions = new Map<number, Resume>();
+  for (const { writers } of joined) for (const writer of writers) {
+    const action = resumeAction(writer);
+    if (action === "complete" || action === "unavailable") continue;
+    const previous = actions.get(writer.id);
+    if (previous && previous.action !== action) throw new Error("Conflicting reservation actions");
+    actions.set(writer.id, { id: writer.id, action });
+  }
+  return { needed: [...needed], joined: [...new Set(joined.map(row => row.job))], actions: [...actions.values()] };
+}
+
 export type RequestLifetime = Readonly<{ createdAt: string; withdrawnAt: string | null }>;
 
 /** Only a new lifetime restarts retention grace. Replays preserve both timestamps. */

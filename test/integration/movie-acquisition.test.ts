@@ -4,7 +4,7 @@ import bencode from "bencode";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { openDatabase, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { BooksRepo } from "../../src/repo";
@@ -14,7 +14,8 @@ import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { acquireMovie } from "../../src/movies/acquisition";
 import { movieRoots, prepareMovie } from "../../src/movies/acquisition-input";
 import { movieViewEntries } from "../../src/movies/publication";
-import { queueMovieAcquisition } from "../../src/movies/service";
+import { movieRequestView, queueMovieAcquisition } from "../../src/movies/service";
+import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
 import { testWorker } from "../fixtures/native-worker";
 import { crossSeedOffer, queueSelectedCrossSeeds } from "../../src/media/cross-seed";
 import { rememberSelectedCopies, selectedCopies } from "../../src/media/selected-copies";
@@ -27,12 +28,13 @@ import {
   fixtureMovie,
 } from "../fixtures/movie-services";
 
-async function setup(requestedPolicy = policy) {
+async function setup(requestedPolicy = policy, store: "legacy" | "converted" | "fresh" = "legacy") {
   const root = await fs.realpath(
     await fs.mkdtemp(path.join(os.tmpdir(), "movie-acquire-")),
   );
-  const db = new Database(path.join(root, "app.sqlite"));
-  runMigrations(db);
+  const file = path.join(root, "app.sqlite");
+  const db = store === "fresh" ? openDatabase(file) : new Database(file);
+  if (store !== "fresh") runMigrations(db);
   const repo = new BooksRepo(db);
   const settings = defaultSettings();
   settings.movies = {
@@ -48,6 +50,7 @@ async function setup(requestedPolicy = policy) {
     isAdmin: false,
   });
   const request = repo.movies.request(user.id, fixtureMovie, requestedPolicy);
+  if (store === "converted") convertApplication(db);
   const fixture = createFixtureMovieServices(root);
   const context = {
     repo,
@@ -184,6 +187,101 @@ test.each(["lost lease", "finish failure"] as const)("movie promotion and acquis
       .toEqual({ beforeRestart: committed, afterRestart: committed, effects });
   } finally { await s.close(); }
 });
+
+for (const store of ["converted", "fresh"] as const) {
+  test.each(["staged publication", "unresolved registration"] as const)(
+    `a movie request rejoins the failed writer after %s (${store})`, async fault => {
+      const s = await setup(policy, store);
+      try {
+        const { repo, fixture, request: { targetId } } = s;
+        const viewer = repo.identity.upsertUser({ provider: "local", providerUserId: "second", username: "second" });
+        const returning = fault === "staged publication";
+        // Leave a live claimant when the first viewer withdraws so the writer stays open.
+        if (returning) repo.movies.request(viewer.id, fixtureMovie, policy);
+        const offer = fixture.addOffer("only-movie", 1280);
+        // Use a managed client identity so a lost reply also holds durable add admission.
+        const clientId = "transmission:11111111-1111-4111-8111-111111111111";
+        const daemon = fixture.services.client;
+        fixture.services.client = { ...daemon, id: clientId,
+          ensureAdded: async input => ({ ...await daemon.ensureAdded(input), clientId }) };
+        const registration = () => repo.registrations.state({ clientId, infoHash: offer.infoHash! });
+        const { client, library } = fixture.services;
+        const add = client.ensureAdded, verify = library.verify;
+        const failure = new Error(fault);
+        if (returning) library.verify = async () => { throw failure; };
+        else client.ensureAdded = async input => {
+          await add(input);
+          throw failure; // The daemon accepted the add but the reply never reached the writer.
+        };
+        const original = queueMovieAcquisition(repo, targetId, "initial").acquisition;
+        const job = original.job_id!;
+        // A second automatic attempt would reconcile the landed add before the viewer returns.
+        if (fault === "unresolved registration") s.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job]);
+        const run = repo.getJobExecution(job)!.run_id;
+        const tick = operationDispatcher(s.context);
+        for (let step = 0; step < 12 && repo.getJobStatus(job) !== "failed"; step++) {
+          s.db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run]);
+          try { expect(await tick()).toBe(true); }
+          catch (error) { if (error !== failure) throw error; }
+        }
+        expect(repo.getJobStatus(job)).toBe("failed");
+        expect(repo.movies.acquisition(original.id)!.finished_at).toBeNull();
+        expect(repo.movies.target(targetId)!.active_version_id).toBeNull();
+        expect(fixture.stats.snatches).toBe(1);
+        const staged = repo.movies.importedVersion(original.id);
+        if (returning) {
+          expect(staged).not.toBeNull();
+          expect(repo.movies.publicationAcquisitionId(targetId)).toBe(original.id);
+          withdrawMediaRequest(repo, "movies", s.request.requestId);
+          expect(repo.movies.requestById(s.request.requestId)!.withdrawn_at).not.toBeNull();
+        } else {
+          expect(registration().users).toHaveLength(1);
+          expect(repo.movies.downloads(targetId)).toHaveLength(0);
+          expect(JSON.parse(repo.movies.acquisition(original.id)!.decision_json!).adding).toMatchObject({
+            jobId: job, acquisitionId: original.id, cache: { infoHash: offer.infoHash },
+          });
+        }
+        client.ensureAdded = async () => { throw new Error("Must not repeat the original add"); };
+        library.verify = verify;
+        expect(repo.movies.currentAcquisition(targetId)?.id).toBe(original.id);
+        expect(repo.getJobStatus(job)).toBe("failed");
+        const { request, joined } = repo.transaction(() => {
+          const next = repo.movies.request(returning ? s.user.id : viewer.id, fixtureMovie, policy);
+          expect(next.targetId).toBe(targetId);
+          expect(movieRequestView(repo, next.requestId).available).toBe(false);
+          return { request: next, joined: queueMovieAcquisition(repo, next.targetId, "initial") };
+        });
+        expect(joined.acquisition).toMatchObject({ id: original.id, job_id: job });
+        expect(joined.shared).toBe(true);
+        expect(repo.getJobExecution(job)!.run_id).toBe(run);
+        expect(repo.getJobStatus(job)).toBe("queued");
+        for (let step = 0; step < 8 && repo.getJobStatus(job) !== "succeeded"; step++) {
+          repo.operations.signalTransfers();
+          expect(await tick()).toBe(true);
+        }
+        expect(repo.getJobStatus(job)).toBe("succeeded");
+        expect(repo.listJobsByType("movie_acquire").map(row => row.id)).toEqual([job]);
+        expect(repo.movies.acquisitions(targetId).map(row => row.id)).toEqual([original.id]);
+        expect(repo.movies.acquisition(original.id)!.finished_at).not.toBeNull();
+        expect(movieRequestView(repo, request.requestId).available).toBe(true);
+        expect(repo.movies.target(targetId)!.active_version_id).toBe(staged ?? repo.movies.importedVersion(original.id));
+        expect(repo.movies.publications()).toHaveLength(0);
+        expect(repo.movies.events(targetId).filter(event => event.stage === "available")).toHaveLength(1);
+        expect(repo.movies.downloads(targetId, original.id).map(row => row.native_id)).toEqual([offer.infoHash!]);
+        expect(fixture.stats).toMatchObject({ snatches: 1, searches: 1, removals: 0 });
+        const roots = movieRoots(s.root, repo.getSettings().movies.plexViewPath);
+        const entries = movieViewEntries(repo.movies, roots);
+        expect(entries).toHaveLength(1);
+        const [entry] = entries;
+        expect(await fs.realpath(path.join(roots.viewRoot, entry!.relativePath))).toBe(entry!.contentPath);
+        const links = await fs.readdir(roots.viewRoot, { recursive: true });
+        expect(links.filter(name => name.endsWith(".mkv"))).toEqual([entry!.relativePath]);
+        const files = await fs.readdir(roots.contentRoot, { recursive: true });
+        expect(files.filter(name => name.endsWith(".mkv"))).toEqual([path.relative(roots.contentRoot, entry!.contentPath)]);
+        expect(registration().users).toHaveLength(0);
+      } finally { await s.close(); }
+    });
+}
 
 test("lost acknowledgement of a reused movie repairs the missing target view without republishing", async () => {
   const s = await setup();

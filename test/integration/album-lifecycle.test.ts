@@ -310,6 +310,65 @@ test.each(["fresh", "converted"] as const)("listeners share a disc through resta
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 }, 15_000);
 
+test("album admission resumes a failed registration without another search or add", async () => {
+  using f = fixture("fresh");
+  const job = (await f.app.command("first")).jobId!;
+  f.app.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job]);
+  f.state.interrupt = true;
+  await expect(f.app.step(job)).rejects.toThrow("Lost register response");
+  const { id, state_json } = f.app.operation(job);
+  expect(f.app.operation(job)).toMatchObject({ stage: "register", status: "failed" });
+
+  const app = f.restart();
+  f.services.discover = async () => { throw new Error("Unexpected rediscovery"); };
+  expect((await app.command("second")).jobId).toBe(job);
+  expect(app.operation(job)).toMatchObject({ id, state_json, stage: "register", status: "ready" });
+  await app.run(job);
+  app.expectTracks(2, [...f.published.keys()][0]!);
+  expect(f.registrations).toEqual(["original"]);
+});
+
+test.each(["album", "opening", "archived"])("album admission replaces effect-free failed discovery for %s", async scope => {
+  using f = fixture();
+  const first = await f.app.command("first");
+  const job = first.jobId!;
+  f.app.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job]);
+  const discover = f.services.discover;
+  f.services.discover = async () => { throw new Error("Search unavailable"); };
+  await expect(f.app.step(job)).rejects.toThrow("Search unavailable");
+  expect(f.app.operation(job)).toMatchObject({ stage: "discover", status: "failed" });
+  if (scope === "archived") {
+    const run = f.app.operation(job).id;
+    f.app.db.run(`CREATE TABLE terminal_history AS
+      SELECT j.id AS job_id,e.run_id,j.execution_generation AS generation,j.type,'failed' AS status,
+        j.created_at AS updated_at,NULL AS error,1 AS attempt_count,NULL AS failure_json
+      FROM jobs j JOIN job_executions e ON e.job_id=j.id WHERE j.id=?`, [job]);
+    f.app.db.run("DELETE FROM operations WHERE id=?", [run]);
+  }
+
+  const app = f.restart();
+  f.services.discover = discover;
+  const family = f.services.families[0]!, resolve = family.resolve;
+  if (scope === "opening") family.resolve = async () => ({ workId, items: [tracks[0]!] });
+  const replacement = (await app.command("second")).jobId!;
+  expect(replacement).not.toBe(job);
+  expect(app.repo.getJobStatus(job)).toBe("failed");
+  const reservations = () => app.db.query(`SELECT m.item_id,j.id FROM lifecycle_acquisition_items m
+    JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id JOIN jobs j USING(acquisition_id)
+    WHERE a.status='open' AND m.reserved=1 ORDER BY m.item_id`).values();
+  expect(reservations()).toEqual(itemIds.map(id => [id, scope === "opening" && id === tracks[1]!.id ? job : replacement]));
+  await app.run(replacement);
+  if (scope === "opening") {
+    family.resolve = resolve;
+    const remaining = (await app.command("first")).jobId!;
+    expect(reservations()).toEqual([[tracks[1]!.id, remaining]]);
+    await app.run(remaining);
+  }
+  expect(reservations()).toEqual([]);
+  expect(app.db.query("SELECT status FROM lifecycle_acquisitions WHERE id=(SELECT acquisition_id FROM jobs WHERE id=?)")
+    .values(job)).toEqual([["finished"]]);
+});
+
 test.each(["fresh","converted"] as const)("only the last withdrawal settles a lost album registration reply after restart (%s)", async storage => {
   using f = fixture(storage);
   const first = await f.app.command("first");
@@ -1618,6 +1677,38 @@ test("last withdrawal during album verification survives restart without spendin
   expect(f.published.size).toBe(0);
   expect(f.registrations).toEqual(["original"]);
   expect(f.removals).toEqual([]);
+});
+
+test("album admission resumes failed upgrade retraction despite an active original", async () => {
+  using f = fixture();
+  const first = await f.app.command("first");
+  await f.app.run(first.jobId!);
+  const owner = { requestId: first.requestId };
+  const job = (await f.app.command("first", "upgrade", owner)).jobId!;
+  f.state.missingEncore = true;
+  await expect(f.app.run(job)).rejects.toThrow("Publication not verified");
+  const [original, remaster] = f.published.keys();
+  await f.app.command("first", "withdraw", owner);
+  f.app.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job]);
+  const retract = f.services.retract;
+  f.services.retract = async (version, ids) => {
+    await retract(version, ids);
+    throw new Error("Lost retraction response");
+  };
+  await expect(f.app.step(job)).rejects.toThrow("Lost retraction response");
+  const { id } = f.app.operation(job);
+  expect(f.app.operation(job).status).toBe("failed");
+  f.app.expectTracks(0, original!, remaster!);
+
+  const app = f.restart();
+  f.state.missingEncore = false;
+  f.services.retract = retract;
+  expect((await app.command("second")).jobId).toBe(job);
+  expect(app.operation(job)).toMatchObject({ id, status: "ready" });
+  app.expectTracks(1, original!, remaster!);
+  await app.run(job);
+  app.expectTracks(1, remaster!);
+  expect(f.registrations).toEqual(["original", "remaster"]);
 });
 
 test("returning album demand revives a terminally failed staged publisher after withdrawal", async () => {

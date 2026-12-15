@@ -144,7 +144,7 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
       );
       expect(contents.sort()).toEqual(Array.from({ length: 8 }, (_, i) => "tvdb:" + (901 + i)));
       if (fault === "adding") {
-        expect(after.filter(e => e === "ensure")).toHaveLength(2);
+        expect(after.filter(e => e === "ensure")).toHaveLength(1);
         expect(after.filter(e => e === "metainfo")).toHaveLength(1);
       }
       for (const call of ["search", "select", "map", "add", "seal", "verify"])

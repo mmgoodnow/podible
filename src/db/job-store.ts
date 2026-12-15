@@ -1,14 +1,14 @@
 import type { Database } from "bun:sqlite";
-import { reservationAction } from "@podible/engine/demand";
+import { reservationAction, type Resume } from "@podible/engine/demand";
 import { AttemptStore } from "@podible/lifecycle/store";
 import { assertPositiveInt } from "./positive-id";
 import { dbSql, typedGet, typedRun } from "./typed";
 import { operationId, operationJobs } from "./operation-jobs";
 import { z } from "zod";
-import { handoff, linkJob } from "./lifecycle/job-links";
+import { handoff, linkJob, pendingRegistration } from "./lifecycle/job-links";
 import { AcquisitionParts } from "./lifecycle/parts";
 import { bookReleaseRows, reviewProducer } from "./lifecycle/book-attempts";
-import { assertDiscovery, bookChoice, bookReservations, linkDiscovery, retryReservation } from "./lifecycle/discovery";
+import { assertDiscovery, bookChoice, bookWriters, linkDiscovery, retryReservation } from "./lifecycle/discovery";
 import { bookJobs, type BookFormat } from "../media/formats";
 import { usesLifecycle } from "./lifecycle/installation";
 import { candidateHistory } from "./lifecycle/decisions";
@@ -202,8 +202,15 @@ export class JobStore {
     });
   }
 
+  bookWriters(bookId: number, formats: readonly BookFormat[]) {
+    return bookWriters(this.db,bookId,formats)?.map(({writer,...row}) => {
+      if (!writer) throw new Error("Download may already exist. Retry job " + row.job + " before searching again.");
+      return {...row,writer};
+    }) ?? null;
+  }
+
   bookReservations(bookId: number, formats: readonly BookFormat[]) {
-    return bookReservations(this.db,bookId,formats);
+    return bookWriters(this.db,bookId,formats)?.map(({job,items,specific}) => ({job,items,specific})) ?? null;
   }
 
   bookChoice(job:JobRow) {
@@ -361,14 +368,23 @@ export class JobStore {
     return this.jobRows("ORDER BY j.id DESC LIMIT ?", [Math.max(1, Math.trunc(limit))]);
   }
 
-  resumeReservation(jobId: number) {
+  resumeWriters(actions: readonly Resume[], restart?: (job: JobRow) => void) {
     if (!this.db.inTransaction) throw new Error("Expected reservation transaction");
-    const link = this.getJobExecution(jobId);
     const ops = new OperationStore(this.db,this.beforeWrite);
-    const current = link && ops.get(link.run_id);
-    if (!current || link?.owner_token !== null) throw new Error("Missing reservation checkpoint");
-    if (current.status === "failed") this.retryJob(jobId);
-    else if (!ops.wake(current.id)) throw new Error("Invalid reservation state");
+    for (const { id, action } of actions) {
+      const link = this.getJobExecution(id);
+      const current = link && ops.get(link.run_id);
+      if (!current || link?.owner_token !== null || current.stage === "settle-add" ||
+          current.id !== operationId(current.kind,id,this.jobExecutionGeneration(id)!))
+        throw new Error("Missing reservation checkpoint");
+      if (action === "retry" && current.status === "failed") this.retryJob(id);
+      else if (action === "restart" && current.status === "cancelled" && restart) restart(this.retryJob(id));
+      else if (action === "wake" && ["ready","running","waiting"].includes(current.status)) {
+        // Joining work must not bypass an indexer cooldown or a retry delay.
+        if (current.stage !== "wait-provider" && current.failure === null && !ops.wake(current.id))
+          throw new Error("Invalid reservation state");
+      } else throw new Error("Reservation writer changed during admission");
+    }
   }
 
   cancelAcquisition(jobId: number, decision?: string | null) {
@@ -387,9 +403,9 @@ export class JobStore {
       const registration = jobPolicy[job.type].registration;
       if (!current || current.kind !== job.type || !registration) throw new Error("Invalid acquisition operation");
       if (current.stage === "settle-add") return;
-      const add = registration === "decision" && decision ? JSON.parse(decision)?.adding : undefined;
-      if (registration === "decision" ? add !== undefined : current.stage === registration.stage) {
-        ops.redirect(current.id,current.stage,"settle-add",add === undefined ? undefined : z.json().parse(add));
+      const pending = pendingRegistration(job.type,current.stage,decision);
+      if (pending) {
+        ops.redirect(current.id,current.stage,"settle-add",pending.add === undefined ? undefined : z.json().parse(pending.add));
       } else if (job.status !== "failed") this.markJobCancelled(jobId);
     });
   }

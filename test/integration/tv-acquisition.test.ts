@@ -402,6 +402,99 @@ test("overlapping TV requests share only covered items; the last interested view
   } finally { await s.close(); }
 });
 
+test("a request for one episode cannot restart a failed pack overlapping another viewer's live episode", async () => {
+  const keys = ["tvdb:201", "tvdb:202"];
+  const s = await setup(keys);
+  try {
+    const request = (id: string, key: string) => {
+      const user = s.repo.identity.upsertUser({ provider: "local", providerUserId: id, username: id });
+      return s.repo.tv.request(user.id, catalog(), defaultVideoQualityPolicy, [key]);
+    };
+    // Request-local legacy jobs can arrive at cutover with overlapping reservations.
+    const pack = queueTvSeasons(s.repo, s.request.requestId)[0]!.acquisition;
+    const first = request("first", keys[0]!);
+    const live = queueTvSeasons(s.repo, first.requestId)[0]!.acquisition;
+    expect(live.id).not.toBe(pack.id);
+    convertApplication(s.db);
+    s.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [pack.job_id!]);
+    s.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now() + 60_000, s.repo.getJobExecution(live.job_id!)!.run_id]);
+    s.fixture.addPack("overlap", keys);
+    const { client } = s.fixture.services;
+    const add = client.ensureAdded.bind(client);
+    client.ensureAdded = async input => {
+      await add(input);
+      throw new Error("Lost TV registration reply");
+    };
+    await expect(finishTvJob(s, pack.job_id!)).rejects.toThrow("Lost TV registration reply");
+    expect(s.repo.getJobStatus(pack.job_id!)).toBe("failed");
+    const second = request("second", keys[1]!);
+    expect(s.repo.tv.allocate(first.targetId, first.requestId, first.episodeIds)).toMatchObject({ joined: [{ id: live.id }], needed: [] });
+    expect(s.repo.tv.allocate(second.targetId, second.requestId, first.episodeIds)).toEqual({ joined: [], needed: first.episodeIds });
+    expect(() => queueTvSeasons(s.repo, second.requestId)).toThrow("Overlapping acquisition reservations");
+    expect(() => queueTvAcquisition(s.repo, second.requestId)).toThrow("Overlapping acquisition reservations");
+    expect(s.repo.getJobStatus(pack.job_id!)).toBe("failed");
+    expect(s.repo.getJobStatus(live.job_id!)).toBe("queued");
+    expect(s.repo.listJobsByType("tv_acquire")).toHaveLength(2);
+  } finally { await s.close(); }
+});
+
+test.each(["verify-publication", "adding"])("a new TV season request retries the open writer terminally failed at %s", async stage => {
+  const entry = { ...seasonCatalog(2), key: "tvdb:307375", tmdbId: 4294 };
+  const keys = entry.episodes.map(ep => ep.key);
+  const s = await setup(keys, entry, 2);
+  try {
+    convertApplication(s.db);
+    const { acquisition } = queueTvSeasons(s.repo, s.request.requestId)[0]!;
+    const job = acquisition.job_id!;
+    const run = s.repo.getJobExecution(job)!.run_id;
+    s.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job]);
+    s.fixture.addPack("rejoin", keys);
+    const { client, library } = s.fixture.services;
+    const add = client.ensureAdded.bind(client);
+    const verify = library.verify;
+    if (stage === "adding") {
+      client.ensureAdded = async input => {
+        await add(input);
+        throw new Error("Lost TV registration reply");
+      };
+    } else {
+      library.verify = async () => { throw new Error("Interrupted TV verification"); };
+    }
+    await expect(finishTvJob(s, job)).rejects.toThrow(stage === "adding" ? "Lost TV registration reply" : "Interrupted TV verification");
+    expect(s.repo.getJobStatus(job)).toBe("failed");
+    expect(s.repo.operations.get(run)).toMatchObject({ stage, status: "failed" });
+    expect(s.repo.itemJobs.store.status("tv:" + acquisition.id)).toBe("open");
+    expect(s.repo.tv.publications()).toHaveLength(stage === "adding" ? 0 : 1);
+    expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual([]);
+    expect(s.fixture.sourceAdds).toBe(1);
+    client.ensureAdded = add;
+    library.verify = verify;
+    s.reopen();
+
+    const viewer = s.repo.identity.upsertUser({ provider: "local", providerUserId: "other", username: "other" });
+    const joined = s.repo.tv.requestSeasons(viewer.id, entry, defaultVideoQualityPolicy, [2]);
+    expect(s.repo.tv.allocate(joined.targetId, joined.requestId, joined.episodeIds).joined).toMatchObject([{ id: acquisition.id }]);
+    expect(s.repo.getJobStatus(job)).toBe("failed");
+    expect(s.repo.tv.reservations(joined.targetId, joined.requestId)).toEqual([]);
+    expect(queueTvSeasons(s.repo, joined.requestId)).toMatchObject([
+      { shared: true, acquisition: { id: acquisition.id, job_id: job } },
+    ]);
+    expect(s.repo.getJobStatus(job)).toBe("queued");
+    expect(s.repo.getJobExecution(job)!.run_id).toBe(run);
+    expect(s.repo.tv.reservations(joined.targetId, joined.requestId)).toMatchObject([
+      { job: { id: acquisition.id }, items: joined.episodeIds },
+    ]);
+    await finishTvJob(s, job);
+    expect(s.repo.tv.publications()).toEqual([]);
+    expect(s.repo.tv.activeEpisodes(joined.targetId).map(row => row.episode_id).sort()).toEqual([...joined.episodeIds].sort());
+    expect(s.repo.tv.acquisitions(joined.targetId)).toHaveLength(1);
+    expect(s.repo.listJobsByType("tv_acquire")).toHaveLength(1);
+    expect(s.fixture.stats.searches).toBe(1);
+    expect(s.fixture.stats.snatches).toBe(1);
+    expect(s.fixture.sourceAdds).toBe(1);
+  } finally { await s.close(); }
+}, publicationTestTimeoutMs);
+
 test.each(["queued","verifying"])("shared TV batch publishes only wanted episodes after restart and withdrawal while %s", async phase => {
   const s = await setup(["tvdb:201","tvdb:202"]);
   try {
@@ -1203,9 +1296,9 @@ if (process.env.PODIBLE_BENCH_TV_ADOPTION === "1") test("benchmark serial and gr
 
 const engine = "sqlite";
 for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch", "revoked-during-plex", "equivalent", "better",
-  "crash-after-promotion", "dispatch-write-failure", "token-rotated-while-parked",
+  "crash-after-promotion", "dispatch-write-failure", "token-rotated-while-parked", "revoked-during-add-recovery",
   "lower-quality", "partial-coverage", "partial-reuse", "lost-resume-ack", "previously-downloaded", "unmatched-layout", "unmatched-content", "below-half-reuse", "unchecked-content", "roster-race"] as const) {
-  for (const storage of ["better", "revoked-during-plex", "crash-after-promotion", "dispatch-write-failure", "token-rotated-while-parked"].includes(variant) ?
+  for (const storage of ["better", "revoked-during-plex", "crash-after-promotion", "dispatch-write-failure", "token-rotated-while-parked", "revoked-during-add-recovery"].includes(variant) ?
     ["original", "converted"] : ["original"]) test(`TV feed season-pack promotion: ${engine} ${variant} (${storage})`, async () => {
     const entry = { ...seasonCatalog(2), key: "tvdb:307375", tmdbId: 4294 };
     const s = await setup(entry.episodes.map(episode => episode.key), entry, 2);
@@ -1408,6 +1501,27 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
       if (!upgrade) throw new Error("Expected opted-in season-pack acquisition");
       expect(JSON.parse(upgrade.decision_json!).batchEpisodeIds).toEqual(s.request.episodeIds);
       const dispatchId = copyId(JSON.stringify({ scope, acquisitionId: upgrade.id, selectedKey: pack.key }));
+      let addAttempts = 0, addChecks = 0;
+      if (variant === "revoked-during-add-recovery") {
+        const clientId = "transmission:" + randomUUID();
+        const users = () => s.repo.registrations.state({ clientId, infoHash: pack.infoHash! }).users.length;
+        s.fixture.services.client = { ...s.fixture.services.client, id: clientId,
+          async ensureAdded() { addAttempts++; throw new Error("Interrupted promotion add"); },
+          async inspect(ref) {
+            expect(ref).toEqual({ clientId, nativeId: pack.infoHash! });
+            addChecks++;
+            optIn(s.repo, []);
+            throw new TorrentNotFoundError();
+          },
+        };
+        await expect(until(runtime, () => addAttempts > 0, () => "waiting for promotion add")).rejects.toThrow("Interrupted promotion add");
+        const run = s.repo.getJobExecution(upgrade.job_id!)!.run_id;
+        expect(s.repo.operations.get(run)?.stage).toBe("adding");
+        expect(users()).toBe(1);
+        s.db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run]);
+        await until(runtime, () => addChecks > 0, () => "waiting for registration recovery");
+        expect(users()).toBe(0);
+      }
       if (variant === "crash-after-promotion") {
         s.context.onPlexChange = () => () => { throw new LostLease("Interrupted after promotion"); };
       }
@@ -1473,7 +1587,12 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
           expect(crossSeedOffer(s.repo, receipts[0]!.command).key).toBe(releaseOfferFromResult(batch[1]!).key);
         }
       }
-      const noRegistration = variant === "revoked-before-snatch" || variant === "unmatched-layout";
+      if (variant === "revoked-during-add-recovery") {
+        expect([addAttempts, addChecks, scans]).toEqual([1, 1, 0]);
+        expect(s.repo.tv.acquisitionDownloads(upgrade.id)).toEqual([]);
+        expect(s.repo.tv.acquisition(upgrade.id)!.finished_at).not.toBeNull();
+      }
+      const noRegistration = variant === "revoked-before-snatch" || variant === "unmatched-layout" || variant === "revoked-during-add-recovery";
       expect(s.fixture.sourceAdds).toBe(sourceAdds + (noRegistration ? 0 : 1));
       const [pick] = s.repo.releaseInbox.releaseFeedPage({ media: "tv", pickedOnly: true, limit: 5 }).items;
       if (noRegistration) expect(pick).toBeUndefined();

@@ -64,16 +64,22 @@ test.each(["before", "during"])("movie replaces a release blocked %s reconciliat
       },
     })).rejects.toThrow("Cannot reconcile pending registration");
     expect(repo.movies.torrent(client.id, bad.infoHash!)).toBeNull();
+  } else {
+    const inspect = client.inspect;
+    client.inspect = async (ref, files) => {
+      const seen = await inspect(ref, files);
+      expect(ref.nativeId).toBe(bad.infoHash!);
+      client.inspect = inspect;
+      block();
+      return seen;
+    };
   }
+  const good = addOffer("replacement", 1920);
   client.ensureAdded = async input => {
     const ref = await ensure(input);
-    if (ref.nativeId === bad.infoHash) {
-      expect(timing).toBe("during");
-      block();
-    }
+    expect(ref.nativeId).toBe(good.infoHash!);
     return ref;
   };
-  const good = addOffer("replacement", 1920);
   await run();
   expect(repo.movies.torrent(client.id, bad.infoHash!)).not.toBeNull();
   expect(downloads.get(bad.infoHash!)?.resumed).toBe(false);

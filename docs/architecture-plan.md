@@ -25,7 +25,7 @@ No score substitutes for authorization or a successful restore.
 | Acceptance area | Weight | Estimate | What still needs to be true |
 |---|---:|---:|---|
 | One model | 20% | 75% | Fresh and converted databases have none of the 24 old relations. After a separately approved conversion, remove old writers, readers and layout switches from the application. |
-| One engine | 30% | 65% | Interrupted transfers, ordered submission, publisher waits, recovery of committed files, withdrawal decisions and video file removal now share behavior. Unify job handoffs, withdrawal execution and retirement of client registrations. Keep only format and service rules in the families. |
+| One engine | 30% | 65% | Returning requests, interrupted transfers, ordered submission, publisher waits, recovery of committed files, withdrawal decisions and video file removal share behavior. Unify handoff settlement, withdrawal execution and retirement of client registrations. Keep only format and service rules in the families. |
 | Ownership and safety | 15% | 80% | Require the same explicit file origins and holds everywhere, including repairs and reuse. An operation receipt must not substitute for ownership. |
 | Durable operations | 10% | 90% | Leases, waits, stalls and restart are shared. Prove the remaining publisher and cleanup effects end to end under interruption. |
 | Fourth family | 15% | 70% | The album uses the real RPC, dispatcher and verification gate. Eliminate the separate recovery and retirement paths before treating this as the recipe for a fourth family. |
@@ -39,7 +39,7 @@ replays the same situation across families. Delete the old decision paths.
 
 | Situation | What to consolidate | What should stay different |
 |---|---|---|
-| A choice needs multiple transfers | [Ordered submission](../packages/engine/parts.ts) and the [record of who owns each part](../src/db/lifecycle/parts.ts) are shared. [Books](../src/worker/book-operation.ts) still dispatch child jobs, while the [item worker](../src/worker/item-operation.ts) observes the group under one lease. The engine should own waking and settling either arrangement. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
+| A choice needs multiple transfers | [Ordered submission](../packages/engine/parts.ts), [part ownership](../src/db/lifecycle/parts.ts) and [rejoining work](../packages/engine/demand.ts) are shared. [Books](../src/worker/book-operation.ts) still dispatch child jobs, while the [item worker](../src/worker/item-operation.ts) observes the group under one lease. Settlement and deciding which job may try an alternative still depend on that split. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
 | A job restarts during publication | The [engine](../packages/engine/activation.ts) now verifies accepted writes and repairs committed output. Finding the right stage still depends on a book import key, a finished video acquisition or an item operation checkpoint. The durable publication should identify the responsible job and the outstanding work without parsing a family decision. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
 | The last requester leaves, or returns | [One decision](../packages/engine/demand.ts) identifies jobs to stop and staged writes to reconcile. [Video](../src/media/request-lifecycle.ts) still schedules its own reconciliation, [books](../src/worker/book-operation.ts) wake a child job, and [item jobs](../src/db/lifecycle/item-jobs.ts) schedule a grace review. Move those commands to one owner. | A request can cover one format, a whole season or an exact performance. Withdrawal does not authorize file deletion. |
 | Cleanup is interrupted | [Movie](../src/media/retention-execution.ts) and [TV](../src/media/tv-retention-execution.ts) now use [one file removal and restoration sequence](../packages/engine/eviction.ts). The [item-only retirement loop](../src/worker/item-operation.ts) still owns when to revisit a busy torrent. Move scheduling, claiming and settling client removal into the same operation across families. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. Removing a torrent registration is not deleting files. |
@@ -1302,9 +1302,47 @@ tests across 272 files, typecheck, web build, generated database types,
 runtime entrypoints, eight cross-build interruption tests and seven isolated
 previous-worker restores passed. No deployment backup or live cutover was used.
 
-**Next behavior gate:** Give the same durable reservation responsibility for
-waking, retrying or settling the writer, independent of where a job was
-created. Remove the separate book handoff and recovery protocol, including
+**Returning requests (local):** [Admission](../packages/engine/demand.ts)
+separates what the request needs from what restarting a job would affect.
+An idle search can be replaced after failure. If a registration or a write
+to a publisher remains unresolved, resume its exact checkpoint instead.
+Never restart half a pack over another viewer's live episode. Never join an
+incomplete edition on the strength of one volume. [Job control](../src/db/job-store.ts)
+applies the resulting actions inside the request transaction, preserving
+cooldowns and retry delays. Reading feed eligibility does not run the plan.
+
+The [movie](../test/integration/movie-acquisition.test.ts),
+[TV](../test/integration/tv-acquisition.test.ts), [multipart book](../test/integration/book-quality.test.ts)
+and [album](../test/integration/album-lifecycle.test.ts) cases cover lost
+replies, interrupted publishing and competing requests. A confirmed add is
+bound without repeating it. A missing reply is not proof of absence.
+[Revision 26](../src/db/lifecycle/upgrade.ts) restores reservations closed
+by earlier shared workers despite a pending book add. It does not start
+jobs. [Startup tests](../test/integration/lifecycle-startup.test.ts) cover
+interruption, rollback, reopening and conversion. Before conversion an
+unresolved book add holds off another search and requires explicit retry.
+
+**Book proof correction:** The intermittent import failure noted above
+reproduced under concurrent macOS hardlink lookups (5 failures in 8 runs).
+[File proof](../src/media/file-inventory.ts) checks the canonical parent
+and inspects the leaf without following a symlink, just as adoption does.
+All 40 repeated imports and promotions passed despite 9 peer-name lookups.
+[Proof tests](../test/unit/media-publication.test.ts) reject symlinked
+parents, symlink leaves, and inheriting a replaced file's proof.
+
+**Review and acceptance (local):** Independent review reproduced a failed
+book search blocked by another format, loss of an unsettled add on older
+databases and a TV upgrade that lost its settlement evidence. The book
+worker now yields only an unstarted format to a proven owner. A refusal
+after [registration](../src/media/transfer-manager.ts) carries the result
+through [replay](../src/worker/attach-download.ts), including loss of reuse
+eligibility or capacity. Re-review confirmed the book cases and replayed
+the TV refusal with one inspection, zero adds and no outstanding claim.
+2,972 tests across 273 files, typecheck, web build, generated database types,
+runtime entrypoints, eight cross-build interruption cases and seven prior
+worker restores passed. No deployment backup or live cutover was tested.
+
+**Next behavior gate:** Remove the separate book handoff and recovery protocol, including
 fallbacks for unmapped historical imports. Use one retirement operation to
 recheck obligations, defer a busy transfer and recover an uncertain removal.
 Keep client registration removal distinct from deleting files.

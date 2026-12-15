@@ -181,6 +181,37 @@ function readers(db: Database) {
   return { repo, id:book.id, second:reader("second").id };
 }
 
+test("revision 25 restores only unsettled discovery and rolls back interrupted repair", () => {
+  using f = fixture();
+  using db = openDatabase(f.file);
+  const { repo,id } = readers(db);
+  const search = triggerAutoAcquire(repo,id,["ebook"]);
+  const empty = triggerAutoAcquire(repo,id,["audio"]);
+  for (const job of [search,empty]) {
+    const run = repo.getJobExecution(job)!.run_id;
+    const claim = repo.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000})!;
+    if (job === search) repo.operations.checkpoint(claim,{ebook:{adding:{key:"pending"}}});
+    repo.operations.advance(claim,() => ({ to:"retry",reason:"fixture",limit:1,at:Date.now() }));
+  }
+  db.exec(`UPDATE lifecycle_acquisitions SET status='finished',finished_at='old';
+    UPDATE lifecycle_installation SET revision=25;
+    CREATE TRIGGER interrupt BEFORE UPDATE OF revision ON lifecycle_installation
+      BEGIN SELECT RAISE(ABORT,'interrupted'); END;`);
+  expect(() => openDatabase(f.file)).toThrow("interrupted");
+  expect(db.query("SELECT status FROM lifecycle_acquisitions").values()).toEqual([["finished"],["finished"]]);
+  db.exec("DROP TRIGGER interrupt");
+  using reopened = openDatabase(f.file);
+  const next = new BooksRepo(reopened);
+  expect(next.getJobStatus(search)).toBe("failed");
+  expect(triggerAutoAcquire(next,id,["ebook"])).toBe(search);
+  expect(next.getJobStatus(search)).toBe("queued");
+  expect(triggerAutoAcquire(next,id,["audio"])).not.toBe(empty);
+  using worker = openDatabase(f.file);
+  expect(triggerAutoAcquire(new BooksRepo(worker),id,["ebook"])).toBe(search);
+  expect(worker.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
+  expect(worker.query("PRAGMA foreign_key_check").values()).toEqual([]);
+});
+
 test("another reader joins the active format after restart and only searches for missing formats", () => {
   using f = fixture();
   using db = openDatabase(f.file);
@@ -206,6 +237,23 @@ test("another reader joins the active format after restart and only searches for
   expect(repo.catalog.deleteBook(id)).toBe(true);
   expect(worker.query("SELECT id FROM lifecycle_acquisitions").all()).toEqual([]);
   expect(worker.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
+test.each(["cooldown","retry"])("another reader joins without bypassing an existing %s", reason => {
+  using f = fixture();
+  using db = openDatabase(f.file);
+  const { repo,id,second } = readers(db);
+  const job = triggerAutoAcquire(repo,id,["audio"]);
+  const run = repo.getJobExecution(job)!.run_id;
+  const claim = repo.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000})!;
+  const deadline = Date.now() + 60_000;
+  repo.operations.advance(claim,() => reason === "cooldown"
+    ? {to:"waiting",stage:"wait-provider",deadline}
+    : {to:"retry",reason:"temporary",limit:2,at:deadline});
+  const before = repo.operations.get(run);
+  repo.catalog.recordRequest(id,second);
+  expect(triggerAutoAcquire(repo,id,["audio"])).toBe(job);
+  expect(repo.operations.get(run)).toEqual(before);
 });
 
 test("ending a discovery and handing its item to a transfer are fenced by the same transaction", () => {
@@ -236,6 +284,29 @@ test("ending a discovery and handing its item to a transfer are fenced by the sa
   repo.operations.advance(retry,() => ({to:"done"}));
   expect(triggerAutoAcquire(repo,id,["ebook"])).toBe(download.id);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
+test("a lost book add prevents duplicate searches before conversion and resumes afterward", () => {
+  using db = new Database(":memory:");
+  db.exec("PRAGMA foreign_keys=ON");
+  runMigrations(db);
+  finalizeJobJournalMigration(db);
+  const { repo,id } = readers(db);
+  const search = triggerAutoAcquire(repo,id,["ebook"]);
+  const run = repo.getJobExecution(search)!.run_id;
+  const claim = repo.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000})!;
+  repo.operations.checkpoint(claim,{v:1,book:id,ebook:{adding:{key:"pending"}}},"select");
+  repo.operations.advance(claim,() => ({to:"retry",reason:"fixture",limit:1,at:Date.now()}));
+  expect(repo.bookReservations(id,["ebook"])).toEqual([{job:search,items:["ebook"],specific:false}]);
+  expect(() => triggerAutoAcquire(repo,id,["ebook"])).toThrow("Retry job " + search);
+  expect(repo.listJobsByType("acquire")).toHaveLength(1);
+  const audio = triggerAutoAcquire(repo,id,["audio"]);
+  convertApplication(db);
+  const next = new BooksRepo(db);
+  expect(triggerAutoAcquire(next,id,["ebook"])).toBe(search);
+  expect(next.getJobExecution(search)!.run_id).toBe(run);
+  expect(triggerAutoAcquire(next,id,["audio"])).toBe(audio);
+  expect(next.listJobsByType("acquire")).toHaveLength(2);
 });
 
 test("a checkpointed format is not reserved by its waiting sibling, even across conversion and retry", () => {

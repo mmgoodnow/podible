@@ -1,16 +1,20 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { registerRelease, type RejectedRelease } from "@podible/engine/acquisition";
+import { lstat, mkdir, mkdtemp, realpath, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { runMigrations } from "../../src/db";
 import { inspectMetainfo } from "../../src/media/metainfo";
+import { captureReuseFile, captureReuseRoot } from "../../src/media/reuse-layout";
 import { registerLibraryDownload, registerTransfer } from "../../src/media/transfer-manager";
 import { idleTorrentUseRevision } from "../../src/media/torrent-retirement-admission";
 import { withExecutionEffects } from "../../src/runtime/execution-effects";
 import { pauseIfUnneeded, recheckDownload, resumeDownload } from "../../src/media/transfer-controls";
 import { TorrentNotFoundError, type TorrentSnapshot } from "../../src/media/torrent-client";
 import { BooksRepo } from "../../src/repo";
+import { attachDownload } from "../../src/worker/attach-download";
+import type { WorkerContext } from "../../src/worker/context";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 
 async function fixture() {
@@ -65,6 +69,120 @@ test("a failed pick rolls back the binding; replay adopts the client's existing 
   expect(f.stats.snatches).toBe(1);
 });
 
+test("an eligible pinned retry binds a lost add reply without a second add, but not on conflict", async () => {
+  await using f = await fixture();
+  const { client: base, metadata, intent } = f.input;
+  const id = "transmission:" + crypto.randomUUID();
+  const scope = { jobId: 1, runId: crypto.randomUUID(), stepName: "add", signal: new AbortController().signal };
+  const pinned = intent.location;
+  let adds = 0;
+  const client = { ...base, id, async ensureAdded(input: Parameters<typeof base.ensureAdded>[0]): Promise<never> {
+    adds++;
+    await base.ensureAdded(input);
+    throw new Error("Lost reply");
+  } };
+  const add = (options: Partial<typeof f.input>) => withExecutionEffects(scope, () =>
+    registerLibraryDownload(f.repo, { ...f.input, client, ...options }));
+  const idle = () => idleTorrentUseRevision(f.repo, { clientId: id, infoHash: metadata.infoHash });
+  await expect(add({})).rejects.toThrow("Lost reply");
+  expect(f.stats.snatches).toBe(1);
+  const moved = { ...client, async inspect(ref: Parameters<typeof base.inspect>[0]) {
+    return { ...await base.inspect(ref), location: { ...pinned, relativePath: "elsewhere" } };
+  } };
+  await expect(add({ pinned, client: moved })).rejects.toThrow("changed identity or layout");
+  expect(idle()).toBeNull();
+  expect(f.repo.movies.torrent(id, metadata.infoHash)).toBeNull();
+
+  const ref = { clientId: id, nativeId: metadata.infoHash };
+  const picks: number[] = [];
+  const result = await add({ pinned, recordPick(_, __, downloadId) { picks.push(downloadId); },
+    client: { ...client, async inspect(expected, files) {
+      expect(expected).toEqual(ref);
+      expect(files).toEqual(metadata.files);
+      return base.inspect(expected);
+    } },
+  });
+  expect(result).toEqual({ ref, location: pinned, existingId: null, reconciliation: "bound" });
+  expect(picks).toEqual([f.repo.movies.torrent(id, metadata.infoHash)!.id]);
+  expect(idle()).not.toBeNull();
+  expect(adds).toBe(1);
+});
+
+test.each(["accepted", "absent"])("a promotion losing eligibility during inspection settles its %s add without new writes", async outcome => {
+  await using f = await fixture();
+  const { client: base, metadata, intent, layout } = f.input;
+  const file = metadata.files[0]!;
+  const sourcePath = path.join(layout.contentRoot, "original.mkv");
+  const markerName = ".podible-content.json";
+  await writeFile(path.join(layout.contentRoot, markerName), JSON.stringify({ id: crypto.randomUUID() }));
+  await writeFile(sourcePath, Buffer.alloc(file.size));
+  const root = await captureReuseRoot({ rootPath: layout.contentRoot, markerName });
+  const source = await captureReuseFile({ root, sourceId: "original", sourcePath });
+  const id = "transmission:" + crypto.randomUUID();
+  const scope = { jobId: 1, runId: crypto.randomUUID(), stepName: "add", signal: new AbortController().signal };
+  const users = () => f.repo.registrations.state({ clientId: id, infoHash: metadata.infoHash }).users.length;
+  let eligible = true, active = true, loseLease = false;
+  let adds = 0, plans = 0, picks = 0;
+  const register = (retry = false) => withExecutionEffects(scope, () => registerLibraryDownload(f.repo, {
+    ...f.input, intent: { ...intent, canonicalDownload: true }, pinned: retry ? intent.location : undefined,
+    assertActive() { if (!active) throw new Error("Lost lease"); },
+    recordPick() { picks++; },
+    requireReuse: {
+      eligible: () => eligible, mayRejoin: () => false,
+      assertActive() { if (!eligible) throw new Error("Unexpected prefill"); },
+      async plan() { plans++; return new Map([[file.path, source]]); },
+    },
+    client: { ...base, id,
+      async ensureAdded(input): Promise<never> {
+        adds++;
+        if (outcome === "accepted") await base.ensureAdded(input);
+        throw new Error("Lost reply");
+      },
+      async inspect(ref) {
+        const seen = outcome === "accepted" && await base.inspect(ref);
+        eligible = false;
+        active = !loseLease;
+        if (!seen) throw new TorrentNotFoundError();
+        return seen;
+      },
+    },
+  }));
+  await expect(register()).rejects.toThrow("Lost reply");
+  const view = path.join(layout.downloadRoot, intent.location.relativePath, file.path);
+  await unlink(view);
+  loseLease = true;
+  await expect(register(true)).rejects.toThrow("Lost lease");
+  expect(users()).toBe(1);
+  expect(f.repo.movies.torrent(id, metadata.infoHash)).toBeNull();
+
+  active = eligible = true;
+  loseLease = false;
+  expect(await register(true)).toEqual({ skipped: true, reconciliation: outcome === "accepted" ? "bound" : "absent" });
+  expect(users()).toBe(0);
+  expect(Boolean(f.repo.movies.torrent(id, metadata.infoHash))).toBe(outcome === "accepted");
+  expect({ adds, plans, picks }).toEqual({ adds: 1, plans: 1, picks: outcome === "accepted" ? 1 : 0 });
+  await expect(lstat(view)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+test("an eligible pinned retry adds only after definitive absence", async () => {
+  await using f = await fixture();
+  const { client: base, intent } = f.input;
+  const calls: string[] = [];
+  const client = { ...base, async ensureAdded(input: Parameters<typeof base.ensureAdded>[0]) {
+    calls.push("add");
+    if (calls.length === 1) throw new Error("Interrupted before acceptance");
+    return base.ensureAdded(input);
+  }, async inspect(): Promise<never> {
+    calls.push("inspect");
+    throw new TorrentNotFoundError();
+  } };
+  await expect(registerLibraryDownload(f.repo, { ...f.input, client })).rejects.toThrow("Interrupted");
+  expect(await registerLibraryDownload(f.repo, { ...f.input, client, pinned: intent.location }))
+    .toMatchObject({ location: intent.location, reconciliation: "bound" });
+  expect(calls).toEqual(["add", "inspect", "add"]);
+  expect(f.stats.snatches).toBe(1);
+});
+
 test("a blocked add can reconcile a lost reply but cannot register, move or start a torrent", async () => {
   await using f = await fixture();
   const { client:base, metadata, intent } = f.input;
@@ -100,20 +218,79 @@ test("a blocked add can reconcile a lost reply but cannot register, move or star
   expect(f.stats.snatches).toBe(1);
 });
 
-test("a pinned blocked add can settle as absent only after a definitive not-found", async () => {
+test.each(["blocked","no space"])("a pinned add settles after a definitive not-found: %s", async reason => {
   await using f = await fixture();
   const { intent, metadata } = f.input;
-  const client = { ...f.input.client,
+  const client = { ...f.input.client, id:"transmission:" + crypto.randomUUID(),
     async ensureAdded(): Promise<never> { throw new Error("Lost reply"); },
     async inspect(): Promise<never> { throw new TorrentNotFoundError(); },
   };
-  await expect(registerLibraryDownload(f.repo, { ...f.input, client })).rejects.toThrow("Lost reply");
-  const result = await registerLibraryDownload(f.repo, {
-    ...f.input, client, pinned: intent.location, blocked: () => true,
+  const scope = { jobId:1,runId:crypto.randomUUID(),stepName:"add",signal:new AbortController().signal };
+  const idle = () => idleTorrentUseRevision(f.repo,{clientId:client.id,infoHash:metadata.infoHash});
+  const add = (options: Partial<typeof f.input>) => withExecutionEffects(scope, () =>
+    registerLibraryDownload(f.repo, { ...f.input, client, ...options }));
+  await expect(add({})).rejects.toThrow("Lost reply");
+  expect(idle()).toBeNull();
+  const result = await add({
+    pinned: intent.location, blocked: () => reason === "blocked",
+    metadata: { ...metadata,files: metadata.files.map(file => ({ ...file,size:Number.MAX_SAFE_INTEGER })) },
     recordPick() { throw new Error("Unexpected pick"); },
   });
-  expect(result).toEqual({ blocked: true, reconciliation: "absent" });
+  if (reason === "blocked") expect(result).toEqual({ blocked: true, reconciliation: "absent" });
+  else expect(result).toMatchObject({ noSpace: expect.any(String), reconciliation: "absent" });
+  expect(idle()).not.toBeNull();
   expect(f.repo.movies.torrent(client.id, metadata.infoHash)).toBeNull();
+});
+
+test.each(["reuse", "capacity"] as const)("a settled %s refusal survives receipt replay only for the pinned source", async reason => {
+  await using f = await fixture();
+  const { metadata, offerKey, acquisitionId } = f.input;
+  const source = { key: offerKey, infoHash: metadata.infoHash };
+  const scope = { jobId: 1, runId: crypto.randomUUID(), stepName: "add", signal: new AbortController().signal };
+  let adds = 0, checks = 0;
+  const client = { ...f.input.client, id: "transmission:" + crypto.randomUUID(),
+    async ensureAdded(): Promise<never> { adds++; throw new Error("Interrupted add"); },
+    async inspect(): Promise<never> { checks++; throw new TorrentNotFoundError(); },
+  };
+  const receipts = new Map<string, string>();
+  const execution: WorkerContext["execution"] = {
+    key: scope.runId, assertActive() {}, async sleep() { throw new Error("Unexpected wait"); },
+    async run(name, handler) {
+      if (!receipts.has(name)) receipts.set(name, JSON.stringify(await handler()));
+      return JSON.parse(receipts.get(name)!);
+    },
+  };
+  const attach = (retry: boolean) => attachDownload({ repo: f.repo, execution }, {
+    ...f.input, records: f.repo.movies, client, prefix: "fixture", attempt: 0,
+    pinned: retry ? { rootId: f.input.layout.rootId, relativePath: `acquisition-${acquisitionId}-0` } : undefined,
+    metadata: retry && reason === "capacity" ? { ...metadata,
+      files: metadata.files.map(file => ({ ...file, size: Number.MAX_SAFE_INTEGER })) } : metadata,
+    requireReuse: retry && reason === "reuse" ? {
+      eligible: () => false, mayRejoin: () => false, assertActive() {}, plan: async () => null,
+    } : undefined,
+  });
+  await expect(withExecutionEffects(scope, () => attach(false))).rejects.toThrow("Interrupted add");
+  const rejected: RejectedRelease[] = [];
+  const unexpected = async (): Promise<never> => { throw new Error("Unexpected transfer"); };
+  const retry = () => withExecutionEffects(scope, () => registerRelease({
+    items: ["item"], assertActive() {}, attach, download: unexpected, inspect: unexpected, stageForPublication: unexpected,
+    recovery: { substitution: "fixed", transaction: decide => decide(), record: rejection => rejected.push(rejection) },
+  }, true, source));
+  expect(await retry()).toBe("done");
+  expect(await retry()).toBe("done");
+  expect(rejected).toHaveLength(2);
+  for (const rejection of rejected) {
+    expect(rejection).toMatchObject({ reason, key: offerKey, hash: metadata.infoHash, reconciliation: "absent" });
+    if (reason === "capacity") expect(rejection.detail).toContain("disk space");
+  }
+  const saved = JSON.parse(receipts.get("fixture:snatch")!);
+  for (const change of [{ key: "other" }, { infoHash: "f".repeat(40) }, { reconciliation: undefined }]) {
+    receipts.set("fixture:snatch", JSON.stringify({ ...saved, ...change }));
+    await expect(retry()).rejects.toThrow();
+  }
+  expect(rejected).toHaveLength(2);
+  expect([adds, checks]).toEqual([1, 1]);
+  expect(f.repo.registrations.state({ clientId: client.id, infoHash: metadata.infoHash }).users).toHaveLength(0);
 });
 
 test("a client identity mismatch cannot bind or record a pick", async () => {

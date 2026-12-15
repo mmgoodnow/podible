@@ -1,14 +1,14 @@
 import type { Database } from "bun:sqlite";
-import { allocateItems } from "@podible/engine/demand";
+import { planAdmission, type Writer } from "@podible/engine/demand";
 import { AttemptStore, LifecycleStore, retainedVersionFiles } from "@podible/lifecycle/store";
 import { RetirementStore } from "@podible/lifecycle/retirement";
 import type { JobStore } from "../job-store";
 import type { RetentionRepo } from "../../media/retention-repo";
 import { usesLifecycle } from "./installation";
-import { linkJob, reservedJobs } from "./job-links";
+import { linkJob, reservationWriter, reservedJobs } from "./job-links";
 import type { FileRecord, ItemCommand, ItemScope, Selection, Work } from "../../media/item-family";
 
-type Jobs = Pick<JobStore,"transaction" | "createJob" | "cancelAcquisition" | "resumeReservation" | "acquisitionParts">;
+type Jobs = Pick<JobStore,"transaction" | "createJob" | "cancelAcquisition" | "resumeWriters" | "acquisitionParts">;
 type OrderedChoice = {id:string; writer:number};
 type Action = ItemCommand["action"];
 export const jobKey = (id: string) => "item-job:" + id;
@@ -54,10 +54,40 @@ export class ItemJobs {
     return reservedJobs(this.db,itemIds).filter(job => job.kind === "item_lifecycle");
   }
 
-  private wakeOwners(jobs: ReturnType<ItemJobs["open"]>) {
-    // A failed publisher still owns the staged output. Retry that exact
-    // checkpoint rather than joining an inert job or making a second writer.
-    for (const job of new Set(jobs.map(row => row.jobId))) this.jobs.resumeReservation(job);
+  private admit(rows: ReturnType<ItemJobs["open"]>, requested: string[]) {
+    const scope = new Set(requested);
+    const batches = new Map<number, { job: number; attempt: string; items: string[]; writers: [Writer] }>();
+    for (const { jobId, attempt, item } of rows) {
+      let batch = batches.get(jobId);
+      if (!batch) {
+        batch = { job: jobId, attempt, items: [], writers: [reservationWriter(this.db,jobId,attempt)] };
+        batches.set(jobId,batch);
+      }
+      batch.items.push(item);
+      // An incumbent satisfies the request, but doesn't resolve an upgrade's
+      // interrupted registration or publication.
+      if (batch.writers[0].outstanding) scope.add(item);
+    }
+    const plan = planAdmission([...scope], [...batches.values()]);
+    this.jobs.resumeWriters(plan.actions);
+    if (!plan.needed.length) return plan;
+
+    const needed = new Set(plan.needed);
+    const attempts = new AttemptStore(this.db);
+    for (const { attempt, items, writers: [writer] } of batches.values()) {
+      const replaced = items.filter(id => needed.has(id));
+      if (!replaced.length) continue;
+      if (writer.outstanding || (writer.state !== "failed" && writer.state !== "archived"))
+        throw new Error("Cannot replace unresolved item writer");
+      const reservation = attempts.reservation(attempt);
+      if (reservation.authority !== "request" || reservation.uncertain) throw new Error("Incomplete acquisition authorization");
+      // A single-track request cannot close the rest of a failed album.
+      if (this.db.query(`SELECT 1 FROM lifecycle_acquisition_items WHERE acquisition_id=? AND reserved=1
+        AND item_id NOT IN (SELECT value FROM json_each(?)) LIMIT 1`).get(attempt,JSON.stringify(replaced)))
+        attempts.handoff(attempt,replaced);
+      else attempts.finish(attempt,new Date().toISOString());
+    }
+    return plan;
   }
 
   request(userId: number, family: string, work: Work) {
@@ -80,9 +110,7 @@ export class ItemJobs {
           this.retention.request(key, { expectedRevision: intent.revision, reason: "Explicit item request" });
       }
       const missing = itemIds.filter(id => !this.store.item(id).active);
-      const pending = this.open(missing).filter(row => row.reason !== "reuse");
-      this.wakeOwners(pending);
-      const { needed, joined } = allocateItems(missing,pending.map(row => ({ job: row.jobId, items: [row.item] })));
+      const { needed, joined } = this.admit(this.open(itemIds).filter(row => row.reason !== "reuse"),missing);
       const jobId = needed.length ? this.enqueue(work.workId,"initial",needed) : joined[0] ?? null;
       return { requestId,jobId };
     });
@@ -93,13 +121,11 @@ export class ItemJobs {
       const { workId,itemIds } = this.owned(requestId,userId);
       const open = this.open(itemIds);
       if (action !== "withdraw") {
-        const pending = open.filter(row => row.reason === action);
-        this.wakeOwners(pending);
-        const { needed, joined } = allocateItems(itemIds,pending.map(row => ({ job: row.jobId, items: [row.item] })));
+        const { needed, joined } = this.admit(open.filter(row => row.reason === action),itemIds);
         return { requestId,jobId: needed.length ? this.enqueue(workId,action,needed) : joined[0]! };
       }
       const plan = this.store.withdraw(requestId,userId);
-      this.wakeOwners(open.filter(row => plan.reconcile.has(row.attempt)));
+      this.admit(open.filter(row => plan.reconcile.has(row.attempt)),[]);
       for (const [jobId,attempt] of new Map(open.map(row => [row.jobId,row.attempt])))
         if (plan.cancel.has(attempt)) this.jobs.cancelAcquisition(jobId);
       const jobId = plan.reviewAt === null ? null : this.enqueue(workId,"retire",[],plan.reviewAt);

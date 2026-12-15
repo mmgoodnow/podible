@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { readFileSync } from "node:fs";
 import { expect, test } from "bun:test";
 import { assertNoRetirement, importItemRetirements, RetirementStore } from "@podible/lifecycle/retirement";
 import { installLifecycle } from "@podible/lifecycle/schema";
@@ -102,11 +103,17 @@ test.each(["missing","different"])("cannot repeat a removal with %s evidence for
   assertNoRetirement(db,["a","b"]);
 });
 
+function installApplication(db: Database, revision: number) {
+  db.exec(readFileSync(new URL("../../src/db/catalog.sql",import.meta.url),"utf8"));
+  db.exec("CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL)");
+  db.run("INSERT INTO lifecycle_installation VALUES(?)",[revision]);
+}
+
 test("revision 15 recovery keeps pending and retired registrations distinct and resumes the recorded proof", () => {
   using db = fixture(true);
   historicalClaim(db);
   historicalClaim(db,"seed",true);
-  db.exec("CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL); INSERT INTO lifecycle_installation VALUES(15)");
+  installApplication(db,15);
   upgradeInstallation(db);
   using reopened = Database.deserialize(db.serialize());
   upgradeInstallation(reopened);
@@ -126,8 +133,8 @@ test("revision 16 drops only projections and never reimports an in-flight retire
   using db = fixture();
   const store = new RetirementStore(db);
   expect(store.claim(workId,"source","op","1",authorize)).toBe(true);
-  db.exec(`CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL);
-    INSERT INTO lifecycle_installation VALUES(16);
+  installApplication(db,16);
+  db.exec(`
     CREATE VIEW movie_version_files AS SELECT * FROM lifecycle_version_files;
     CREATE VIEW tv_version_files AS SELECT * FROM lifecycle_version_files;
     CREATE VIEW tv_version_file_episodes AS SELECT * FROM lifecycle_version_files;
@@ -154,7 +161,7 @@ test("upgrade rolls back if the old worker and a producer both claim the same re
   using db = fixture();
   historicalClaim(db);
   const ref = {clientId:"client",infoHash:"native:source"};
-  db.exec("CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL); INSERT INTO lifecycle_installation VALUES(15)");
+  installApplication(db,15);
   db.transaction(() => new RegistrationJournal(db).admit(ref,crypto.randomUUID()))();
   expect(() => upgradeInstallation(db)).toThrow("in use");
   expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[15]]);

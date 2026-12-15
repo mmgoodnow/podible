@@ -7,9 +7,8 @@ import { requests } from "../db/lifecycle/demand";
 import { pendingPublications, publicationScope, selectMovie, stagePublication, clearPublication, publicationOwner, publicationRecovery, type PendingPublication } from "../db/lifecycle/publications";
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { attributedVideoVersions, recordMovieVersion, videoVersionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
-import { finishVideoAttempt, openVideoJobs, recordVideoDecision, startVideoAttempt, videoAttempts } from "../db/lifecycle/video-attempts";
+import { allocateVideo, finishVideoAttempt, openVideoJobs, recordVideoDecision, startVideoAttempt, videoAttempts, type ResumeVideo } from "../db/lifecycle/video-attempts";
 import type { VideoAttempt } from "../media/video-attempt";
-import { allocateItems } from "@podible/engine/demand";
 import { bindTransfer } from "../db/lifecycle/bindings";
 import type { ItemDemand, RequestClaim } from "@podible/engine/demand";
 import { releaseOfferSchema } from "../media/release-offer";
@@ -312,10 +311,9 @@ export class MovieRepo {
   openJobs(targetId: number) {
     return openVideoJobs(this.db,"movie",targetId,this.getJob);
   }
-  currentAcquisition(targetId: number, exclude?: number) {
-    const reservations = this.openJobs(targetId).flatMap(({attempt,active}) =>
-      active && attempt.id !== exclude ? [{job:attempt,items:[targetId]}] : []);
-    return allocateItems([targetId],reservations).joined[0];
+  currentAcquisition(targetId: number, exclude?: number, resume?: ResumeVideo) {
+    return allocateVideo(this.db, "movie", targetId, this.getJob, [targetId],
+      attempt => attempt.id === exclude ? null : [targetId], resume).joined[0];
   }
   latestTransferStage(targetId: number, acquisitionId: number): MovieStage | undefined {
     return this.db.query<{ stage: MovieStage }, [number, number]>(
@@ -327,10 +325,11 @@ export class MovieRepo {
     reason: MovieAcquisition["reason"],
     enqueue: (acquisitionId: number) => number,
     excludeAcquisitionId?: number,
+    resume?: ResumeVideo,
   ) {
     return this.transaction(() => {
       if (!this.target(targetId)) throw new Error("Unknown movie target");
-      const existing = this.currentAcquisition(targetId,excludeAcquisitionId);
+      const existing = this.currentAcquisition(targetId, excludeAcquisitionId, resume);
       if (existing) return { acquisition: existing, shared: true };
       const id = startVideoAttempt(this.db, { kind: "movie", targetId, reason }, enqueue);
       return { acquisition: this.acquisition(id)!, shared: false };

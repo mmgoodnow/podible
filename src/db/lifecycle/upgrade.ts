@@ -1,4 +1,7 @@
 import type { Database } from "bun:sqlite";
+import { AttemptStore } from "@podible/lifecycle/store";
+import { hasPendingBookAdd } from "../../media/book-search";
+import { validExecutionLink } from "../execution-link";
 import { importItemRetirements } from "@podible/lifecycle/retirement";
 import { indexRegistrationClaims } from "@podible/lifecycle/registration";
 import { authorizationColumn, authorizationIndex, authorityColumn, coverageColumn, installPendingSources, installVersionReleases, publisherColumn, reservationColumn } from "@podible/lifecycle/schema";
@@ -45,7 +48,7 @@ export function upgradeInstallation(db: Database) {
       installPendingSources(db);
       importPendingSources(db);
     }
-    db.exec(`DROP VIEW IF EXISTS media_torrents;
+    if (row.revision < 25) db.exec(`DROP VIEW IF EXISTS media_torrents;
       DROP VIEW IF EXISTS tv_active_episodes;
       DROP VIEW IF EXISTS tv_targets;
       DROP VIEW IF EXISTS movie_targets;
@@ -57,9 +60,29 @@ export function upgradeInstallation(db: Database) {
       DROP VIEW IF EXISTS tv_version_file_episodes;
       DROP VIEW IF EXISTS tv_version_files;
       DROP VIEW IF EXISTS movie_version_files;`);
+    if (row.revision < 26) restoreUnsettledDiscovery(db);
     db.run("UPDATE lifecycle_installation SET revision=? WHERE revision=?",[revision,row.revision]);
     if (!usesLifecycle(db)) throw new Error("Incomplete lifecycle installation");
   }).immediate();
+}
+
+// Older workers closed discovery on every terminal error. Restore the
+// reservation, not the job: only a subsequent request or retry may run it.
+function restoreUnsettledDiscovery(db: Database) {
+  const attempts = new AttemptStore(db);
+  const rows = db.query<{id:string; checkpoint:string; finished_at:string; valid:number},[]>(`
+    SELECT a.id,o.state_json AS checkpoint,a.finished_at,${validExecutionLink(false)} AS valid
+    FROM lifecycle_acquisitions a JOIN jobs j ON j.acquisition_id=a.id
+    JOIN job_executions e ON e.job_id=j.id JOIN operations o ON o.id=e.run_id
+    WHERE a.status='finished' AND a.reason IN ('discovery','specific-discovery')
+      AND a.id='discovery:'||j.id AND j.type='acquire' AND o.status='failed'
+      AND o.state_json IS NOT NULL`).all();
+  for (const row of rows) {
+    if (!hasPendingBookAdd(row.checkpoint)) continue;
+    if (!row.valid || attempts.authority(row.id) === "unknown")
+      throw new Error("Cannot restore unsettled discovery without a valid owner");
+    attempts.reopen(row.id,row.finished_at);
+  }
 }
 
 function upgradeToThirteen(db: Database, previous: number) {

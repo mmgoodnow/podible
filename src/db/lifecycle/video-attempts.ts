@@ -1,7 +1,9 @@
-import { AttemptStore, attemptDemand } from "@podible/lifecycle/store";
+import { AttemptStore, attemptDemand, reservationManifest } from "@podible/lifecycle/store";
+import { allocateItems, planAdmission, type Admission, type Resume } from "@podible/engine/demand";
 import { recordDecisionReleases } from "./releases";
 import { usesLifecycle } from "./installation";
-import { linkJob } from "./job-links";
+import { linkJob, reservationWriter } from "./job-links";
+import { formatJobs } from "../../media/formats";
 import { executionJoin, liveExecution } from "../execution-link";
 import type { Database } from "bun:sqlite";
 import { dbSql, preCutoverSql, typedGet, typedRun } from "../typed";
@@ -28,7 +30,7 @@ function tvCoverage(target: string) {
     LEFT JOIN tv_request_keys viewer ON 'tv:' || viewer.id=m.request_id AND viewer.target_id=${target}`;
 }
 
-function sharedAttempts(kind: Video, executionDb?: Database) {
+function sharedAttempts(kind: Video, executionDb?: Database | "admission") {
   const validMembership = kind === "movie" ? `EXISTS(
       SELECT 1 FROM lifecycle_acquisition_items m
       WHERE m.acquisition_id=a.id AND m.item_id='movie:' || k.target_id AND m.reserved=1
@@ -40,13 +42,16 @@ function sharedAttempts(kind: Video, executionDb?: Database) {
   return {
     query: `SELECT k.id,k.target_id,${kind === "tv" ? "k.request_id," : ""}
       a.reason,j.id AS job_id,k.decision_json,a.finished_at,a.created_at
-      ${executionDb ? `,CASE ${liveExecution(executionDb)}
+      ${executionDb === "admission" ? `,j.type AS kind,
+        CASE WHEN ${validMembership} AND a.authority!='unknown' AND a.reservation_manifest IS ${reservationManifest}
+          THEN a.reservation_manifest END AS footprint`
+        : executionDb ? `,CASE ${liveExecution(executionDb)}
         WHEN 0 THEN 'inactive' WHEN 1 THEN CASE WHEN ${validMembership} THEN 'active' ELSE 'missing-reservation' END
         ELSE 'unlinked' END AS execution` : ""}
       FROM ${kind}_attempt_keys k
       JOIN lifecycle_acquisitions a ON a.id='${kind}:' || k.id
       LEFT JOIN jobs j ON j.acquisition_id=a.id
-      ${executionDb ? executionJoin : ""}`,
+      ${executionDb && executionDb !== "admission" ? executionJoin : ""}`,
     keys: kind + "_attempt_keys",
     open: "a.status='open'",
   };
@@ -82,6 +87,42 @@ export function openVideoJobs<K extends Video>(db: Database, kind: K, targetId: 
     const status = attempt.job_id === null ? null : readLegacy(attempt.job_id)?.status;
     return {attempt,active:!status || status === "queued" || status === "running"};
   });
+}
+
+export type ResumeVideo = (actions: readonly Resume[]) => void;
+
+// Feed previews use the same reservations as explicit admission, without
+// touching the execution. History and withdrawal still use openVideoJobs.
+export function allocateVideo<K extends Video>(db: Database, kind: K, targetId: number,
+  readLegacy: (id: number) => { status: string } | null, ids: number[],
+  coverage: (attempt: VideoAttempt<K>) => number[] | null, resume?: ResumeVideo) {
+  if (!usesLifecycle(db)) {
+    return allocateItems(ids, openVideoJobs(db,kind,targetId,readLegacy).flatMap(({ attempt, active }) => {
+      const items = active && coverage(attempt);
+      return items ? [{ job: attempt, items }] : [];
+    }));
+  }
+  const { query, open } = sharedAttempts(kind, "admission");
+  type Row = VideoAttempt<K> & { kind?: string | null; footprint?: string | null };
+  const rows = db.query<Row,[number]>(`${query} WHERE k.target_id=? AND ${open} ORDER BY k.id DESC`).all(targetId);
+  const candidates: Admission<number, VideoAttempt<K>>[] = [];
+  const seen = new Set<number>();
+  for (const attempt of rows) {
+    if (attempt.job_id === null || attempt.kind !== formatJobs[kind].acquire || seen.has(attempt.id))
+      throw new Error("Invalid reservation execution link");
+    seen.add(attempt.id);
+    const writer = reservationWriter(db, attempt.job_id, kind + ":" + attempt.id, { decision:attempt.decision_json });
+    const footprint = attempt.footprint;
+    if (!footprint && (writer.state === "live" || writer.outstanding))
+      throw new Error("Missing acquisition reservation or authorization");
+    delete attempt.kind;
+    delete attempt.footprint;
+    candidates.push({ job: attempt, items: coverage(attempt) ?? [],
+      footprint: footprint ? JSON.parse(footprint) : [], writers: [writer] });
+  }
+  const { joined, needed, actions } = planAdmission(ids, candidates);
+  if (actions.length) resume?.(actions);
+  return { joined, needed };
 }
 
 export function latestTvJob(db: Database) {

@@ -14,9 +14,12 @@ export class RejectedRelease {
 }
 
 // Only after settling the pinned add, never from a release-health check alone.
-export class ReconciledBlock extends RejectedRelease {
-  constructor(key: string, hash: string, readonly reconciliation: "bound" | "absent") {
-    super("blocked", key, hash);
+export class ReconciledRejection extends RejectedRelease {
+  constructor(reason: "blocked" | "reuse" | "capacity", key: string, hash: string,
+    readonly reconciliation: "bound" | "absent", detail?: string) {
+    super(reason, key, hash, detail);
+    if (reconciliation !== "absent" && (reconciliation !== "bound" || reason === "capacity"))
+      throw new Error("Invalid registration reconciliation");
   }
 }
 
@@ -144,7 +147,7 @@ export async function registerRelease<R, D, S, I, V>(adapter: Registration<R, D,
   const attachment = await adapter.attach(release);
   if (attachment === "done") return "done";
   if (attachment instanceof RejectedRelease) {
-    if (mode !== "new" && (!(attachment instanceof ReconciledBlock) || attachment.key !== mode.key ||
+    if (mode !== "new" && (!(attachment instanceof ReconciledRejection) || attachment.key !== mode.key ||
         attachment.hash?.toLowerCase() !== mode.infoHash.toLowerCase()))
       throw new Error("Cannot reconcile pending registration");
     return recover(adapter, attachment);

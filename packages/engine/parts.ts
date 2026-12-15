@@ -57,21 +57,6 @@ export async function observeParts<P, R extends {complete:boolean}>(group: {
 
 export type RecoveryOwner = "parent" | "child" | "stop";
 
-// A live member is a reservation for the whole choice only if every other
-// position is accounted for. Retry cancelled writers together, or let the
-// selection owner repair the missing handoff instead of joining a fragment.
-export function rejoinChoice(slots:readonly {writer:number|null}[],
-  status:(writer:number)=>"active"|"complete"|"withdrawn"|"unavailable") {
-  const resume = new Set<number>();
-  for (const {writer} of slots) {
-    if (writer === null) return null;
-    const state = status(writer);
-    if (state === "unavailable") return null;
-    if (state === "withdrawn") resume.add(writer);
-  }
-  return resume;
-}
-
 // Inline transfers already have a single writer: the operation lease. If
 // parts are delegated to separate jobs, serialize their recovery with the
 // parent in the same transaction as the rejection and any new work.

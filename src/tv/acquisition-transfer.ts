@@ -131,13 +131,12 @@ export function transfer(run: TvRun, packs: ReturnType<typeof search>) {
         }
       },
     });
-    if (registered instanceof RejectedRelease) return registered;
-    if ("promotionSkipped" in registered) {
-      emit(`${prefix}:prefill-unavailable`, "retained", "Could not safely prefill this season pack; existing episodes retained");
-      return new RejectedRelease("reuse", offer.key, metadata.infoHash);
-    }
-    if ("noSpace" in registered) {
-      emit(`${attempt}:disk-space`, "replacing", registered.noSpace); return new RejectedRelease("capacity", offer.key, metadata.infoHash, registered.noSpace);
+    if (registered instanceof RejectedRelease) {
+      if (registered.reason === "reuse")
+        emit(`${prefix}:prefill-unavailable`, "retained", "Could not safely prefill this season pack; existing episodes retained");
+      if (registered.reason === "capacity" && registered.detail)
+        emit(`${attempt}:disk-space`, "replacing", registered.detail);
+      return registered;
     }
     return { ...release, ...registered, metadata };
   };

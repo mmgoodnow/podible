@@ -1,7 +1,7 @@
 import { bookFormats, bookJobs } from "../media/formats";
 import { bookTransferIntent, directedSearch, type AutoAcquireOptions } from "../media/book-search";
-import { allocateItems } from "@podible/engine/demand";
-import { rejoinChoice, submitParts } from "@podible/engine/parts";
+import { planAdmission, type Writer } from "@podible/engine/demand";
+import { submitParts } from "@podible/engine/parts";
 import { BooksRepo } from "../repo";
 import { registerBookDownload, type BookTorrentBinding } from "../media/book-torrents";
 import type { TorrentClient } from "../media/torrent-client";
@@ -713,27 +713,32 @@ export async function runSnatchGroup(
 
 // An incomplete handoff cannot fulfill a request by itself. Leave the
 // uncovered item for discovery, which can recover the original selection.
-function joinableParts(repo: BooksRepo, bookId: number, writer: number) {
-  const job = repo.getJob(writer);
-  const group = job && repo.bookChoice(job);
-  if (!group) return new Set<number>();
-  if (group.slots.some(slot => slot.role === "replaced")) return null;
+function choiceWriters(repo: BooksRepo, bookId: number, writer: Writer, pending: Map<number,Writer>): Writer[] {
+  const job = repo.getJob(writer.id);
+  if (!job || job.book_id !== bookId) throw new Error("Missing reservation owner");
+  const group = repo.bookChoice(job);
+  if (!group) return [writer];
+  if (group.slots.some(slot => slot.role !== "delegate" || slot.writer === null)) return [];
   const edition = repo.assets.getManifestation(Number(group.version?.slice("book:".length)));
   if (!edition || edition.book_id !== bookId || group.version !== "book:"+edition.id)
     throw new Error("Missing edition for ordered choice");
-  return rejoinChoice(group.slots, id => {
+  return group.slots.map(slot => {
+    const id = slot.writer!;
     const job = repo.getJob(id);
-    if (!job || job.type !== bookJobs.download || !job.release_id || job.book_id !== bookId)
+    if (!job || job.type !== bookJobs.download || !job.release_id || job.book_id !== bookId ||
+        repo.bookChoice(job)?.id !== group.id)
       throw new Error("Missing part writer");
-    if (job.status === "succeeded") return "complete";
-    if (job.status === "queued" || job.status === "running") return "active";
-    if (job.status !== "cancelled" || !repo.requiresRequest(job)) return "unavailable";
+    const current = pending.get(id);
+    if (current) return current;
+    if (job.status === "succeeded") return {id,state:"complete",outstanding:false};
+    if (job.status !== "cancelled" || !repo.requiresRequest(job))
+      return {id,state:"archived",outstanding:false};
     const release = repo.bookReleases.get(job.release_id);
     if (!release || !retainedRegistration(release) || release.media_type !== edition.kind ||
         !repo.bookTorrents.get(release.info_hash)?.releaseIds.includes(release.id))
       throw new Error("Cannot prove ownership of a withdrawn part");
     repo.releaseHealth.assertEligible("",release.info_hash);
-    return "withdrawn";
+    return {id,state:"cancelled",retained:true,outstanding:false};
   });
 }
 
@@ -745,19 +750,15 @@ export function triggerAutoAcquire(
 ): number {
   return repo.transaction(() => {
     const requested = media.length ? media : bookFormats;
-    const pending = directedSearch(options) ? [] : repo.bookReservations(bookId,requested) ?? [];
-    const resume = new Map<number,Set<number>>();
-    const { needed,joined } = allocateItems(requested,pending.filter(row => {
-      if (row.specific) return false;
-      const siblings = joinableParts(repo,bookId,row.job);
-      if (!siblings) return false;
-      resume.set(row.job,siblings);
-      return true;
+    const pending = directedSearch(options) ? [] : (repo.bookWriters(bookId,requested) ?? []).filter(row => !row.specific);
+    const byId = new Map(pending.map(row => [row.job,row.writer]));
+    const groups = new Map<number,Writer[]>();
+    const { needed,joined,actions } = planAdmission(requested,pending.map(({job,items,writer}) => {
+      const writers = groups.get(job) ?? choiceWriters(repo,bookId,writer,byId);
+      for (const member of writers) groups.set(member.id,writers);
+      return {job,items,writers};
     }));
-    for (const writer of joined) for (const id of resume.get(writer)!) {
-      const job = repo.retryJob(id);
-      repo.bookReleases.setStatus(job.release_id!,"snatched");
-    }
+    repo.resumeWriters(actions,job => repo.bookReleases.setStatus(job.release_id!,"snatched"));
     if (!needed.length) return joined[0]!;
     return repo.createJob({
       type: bookJobs.acquire,

@@ -2,7 +2,7 @@ import { registrationReference, type ReleaseOffer } from "../media/offers";
 import type { BooksRepo } from "../repo";
 import { realpath } from "node:fs/promises";
 import { torrentLocation, type TorrentRecord } from "../media/torrent-records-schema";
-import { ReconciledBlock, RejectedRelease } from "@podible/engine/acquisition";
+import { ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
 import { downloadDirectory, registerLibraryDownload, type BlockedRegistration } from "../media/transfer-manager";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
 import type { DownloadClaim } from "../media/transfer-controls";
@@ -16,7 +16,9 @@ type Attachment = Omit<Registration, "intent" | "records" | "blocked"> & {
   prefix: string;
 };
 type Receipt = TorrentRef | { ref: TorrentRef; location: DownloadLocation; shared?: boolean; reconciliation?: "bound" }
-  | { noSpace: string } | { promotionSkipped: true } | BlockedRegistration;
+  | BlockedRegistration
+  | (({ noSpace: string; reconciliation?: "absent" } | { promotionSkipped: true; reconciliation?: "bound" | "absent" })
+    & { key?: string; infoHash?: string });
 
 // A daemon may accept an add even when its reply never reaches us. Pin the
 // exact metadata and destination before the call, not a renewable provider URL.
@@ -52,21 +54,30 @@ export async function attachDownload(ctx: Pick<WorkerContext, "execution"> & {
   const receipt = await durableStep<Receipt>(ctx, `${prefix}:snatch`, async () => {
     const result = await registerLibraryDownload(ctx.repo, { ...input, intent, blocked });
     if ("blocked" in result) return result;
-    if ("skipped" in result) return { promotionSkipped: true };
-    if ("noSpace" in result) return result;
+    const source = { key: input.offerKey, infoHash: metadata.infoHash };
+    if ("skipped" in result) return { promotionSkipped: true, ...source, reconciliation: result.reconciliation };
+    if ("noSpace" in result) return { ...result, ...source };
     const { ref, location, existingId } = result;
     const shared = existingId !== null && !records.canInterruptDownload(existingId, acquisitionId);
     return { ref, location, shared, reconciliation: result.reconciliation };
   });
-  if ("blocked" in receipt || blocked()) {
-    // A block can arrive during the add. Legacy receipts and pre-add refusals
-    // carry no proof that a pending registration was settled.
+  const reject = (reason: "blocked" | "reuse" | "capacity", detail?: string) => {
+    // Legacy refusals and pre-add skips cannot settle an interrupted add.
     const proof = "reconciliation" in receipt && receipt.reconciliation;
-    if (input.pinned && (proof === "bound" || proof === "absent"))
-      return new ReconciledBlock(input.offerKey, metadata.infoHash, proof);
-    return new RejectedRelease("blocked", input.offerKey, metadata.infoHash);
+    if (input.pinned && (proof === "bound" || proof === "absent")) {
+      if (("promotionSkipped" in receipt || "noSpace" in receipt) &&
+          (receipt.key !== input.offerKey || receipt.infoHash !== metadata.infoHash))
+        throw new Error("Registration receipt changed identity");
+      return new ReconciledRejection(reason, input.offerKey, metadata.infoHash, proof, detail);
+    }
+    return new RejectedRelease(reason, input.offerKey, metadata.infoHash, detail);
+  };
+  if ("blocked" in receipt || blocked()) return reject("blocked");
+  if ("noSpace" in receipt) return reject("capacity", receipt.noSpace);
+  if ("promotionSkipped" in receipt) {
+    if (!input.requireReuse) throw new Error("Unexpected promotion receipt");
+    return reject("reuse");
   }
-  if ("noSpace" in receipt || "promotionSkipped" in receipt) return receipt;
   const ref = "ref" in receipt ? receipt.ref : receipt;
   const location = "ref" in receipt ? receipt.location : intent.location;
   const sourceRoot = downloadDirectory(layout, location);

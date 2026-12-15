@@ -335,9 +335,9 @@ for (const mode of modes) {
         const after = await s.state();
         expect(after.stats.searches).toBe(before.stats.searches);
         expect(after.stats.probes).toBe(2);
-        // If the daemon accepted but did not acknowledge, ensureAdded must
-        // reconcile the same hash. Count real adds separately from lookups.
-        expect(after.addCalls).toEqual(boundary === "daemon-accepted"
+        // Only the pinned rollback binary sends another add to reconcile.
+        // Current workers inspect the transfer and must never repeat it.
+        expect(after.addCalls).toEqual(boundary === "daemon-accepted" && process.env.PODIBLE_ROLLBACK_WORKER
           ? [...before.addCalls, before.addCalls[1]!] : before.addCalls);
         expect(after.stats.snatches).toBe(2);
         expect(after.downloads).toHaveLength(2);
