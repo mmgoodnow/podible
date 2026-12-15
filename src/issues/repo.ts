@@ -1,3 +1,4 @@
+import { videoMembers } from "../db/lifecycle/video-members";
 import { requestReads } from "../db/lifecycle/request-reads";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import type { JobRow } from "../app-types";
@@ -159,7 +160,7 @@ export class ScreenIssuesRepo {
           WHERE t.entry_id=? AND EXISTS (
             SELECT 1 FROM ${history.tv} r JOIN ${history.wanted} ep ON ep.request_id=r.id AND ep.entry_id=t.entry_id
             WHERE r.target_id=t.id AND r.user_id=? AND r.withdrawn_at IS NULL AND (? IS NULL OR ep.episode_id=?)
-              AND EXISTS (SELECT 1 FROM tv_versions v JOIN tv_version_file_episodes f ON f.version_id=v.id
+              AND EXISTS (SELECT 1 FROM tv_versions v JOIN ${videoMembers(this.db,"tv")} f ON f.version_id=v.id
                 WHERE v.target_id=t.id AND f.file_id=l.file_id AND f.episode_id=ep.episode_id))
           LIMIT 1`).get(titleId, userId, episodeId, episodeId);
     return lost ? "content-loss-recorded" : "no-publication-recorded";

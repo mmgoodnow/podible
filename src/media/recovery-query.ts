@@ -1,3 +1,4 @@
+import { videoMembers } from "../db/lifecycle/video-members";
 import { pendingPublications } from "../db/lifecycle/publications";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { requestReads } from "../db/lifecycle/request-reads";
@@ -35,11 +36,11 @@ function queryRecoveryInventory(db: Database, input: RecoveryReadInput) {
   const entry = target ? all(movie ? "SELECT * FROM movies WHERE id=?" : "SELECT * FROM tv_entries WHERE id=?",
     Number(target[movie ? "movie_id" : "entry_id"]))[0] ?? null : null;
   const versionJoin = movie ? `JOIN ${videoHistory(db,"movie").keys} a ON a.id=v.acquisition_id WHERE a.target_id=?` : "WHERE v.target_id=?";
-  const fileJoin = `JOIN ${prefix}_version_files f ON f.version_id=v.id ${versionJoin}`;
+  const fileJoin = `JOIN ${videoMembers(db,prefix)} f ON f.version_id=v.id ${versionJoin}`;
   const historyLimit = input.fence ? 21 : 101, fileLimit = input.fence ? 21 : 501;
   const versions = all(`SELECT v.* FROM ${prefix}_versions v ${versionJoin} ORDER BY v.id LIMIT ${historyLimit}`, id);
-  const links = all(`SELECT f.* FROM ${prefix}_versions v ${fileJoin} ORDER BY f.version_id,f.sequence LIMIT ${fileLimit}`, id);
-  const files = all(`SELECT DISTINCT c.* FROM managed_content_files c JOIN ${prefix}_version_files f ON f.file_id=c.id
+  const links = all(`SELECT DISTINCT f.version_id,f.file_id,f.sequence${movie ? '' : ',f.entry_id'} FROM ${prefix}_versions v ${fileJoin} ORDER BY f.version_id,f.sequence LIMIT ${fileLimit}`, id);
+  const files = all(`SELECT DISTINCT c.* FROM managed_content_files c JOIN ${videoMembers(db,prefix)} f ON f.file_id=c.id
     JOIN ${prefix}_versions v ON v.id=f.version_id ${versionJoin} ORDER BY c.id LIMIT ${fileLimit}`, id);
   const history = requestReads(db);
   const requests = all(`SELECT * FROM ${history[prefix]} WHERE target_id=? ORDER BY id LIMIT 21`, id);
@@ -56,7 +57,7 @@ function queryRecoveryInventory(db: Database, input: RecoveryReadInput) {
       SELECT a.episode_id FROM tv_active_episodes a WHERE a.target_id=? UNION
       SELECT q.episode_id FROM ${history.wanted} q JOIN ${history.tv} r ON r.id=q.request_id WHERE r.target_id=?)
     ORDER BY n.episode_id LIMIT 501`, id, id, id);
-  const coverage = movie ? [] : all(`SELECT f.* FROM tv_version_file_episodes f JOIN tv_versions v ON v.id=f.version_id
+  const coverage = movie ? [] : all(`SELECT f.version_id,f.file_id,f.entry_id,f.episode_id FROM ${videoMembers(db,"tv")} f JOIN tv_versions v ON v.id=f.version_id
     WHERE v.target_id=? ORDER BY f.version_id,f.file_id,f.episode_id LIMIT 501`, id);
   const snapshot: RecoveryDatabase = { target, entry, requests, acquisitions, versions, files, links, publications,
     activeEpisodes, requestEpisodes, episodeMetadata, numbering, coverage,

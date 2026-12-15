@@ -15,7 +15,7 @@ import { BookVersions } from "./book-versions";
 // it. Only already-converted installations may receive this online upgrade.
 export function upgradeInstallation(db: Database) {
   if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_installation'").get()) return;
-  const previous = () => db.query<{revision:number},[]>("SELECT revision FROM lifecycle_installation WHERE revision BETWEEN 5 AND 15").get();
+  const previous = () => db.query<{revision:number},[number]>("SELECT revision FROM lifecycle_installation WHERE revision>=5 AND revision<?").get(revision);
   if (!previous()) return;
   db.transaction(() => {
     const row = previous();
@@ -27,8 +27,13 @@ export function upgradeInstallation(db: Database) {
     if (!db.query("SELECT 1 FROM pragma_table_info('lifecycle_publication_intents') WHERE name='publisher_id'").get())
       db.exec(`ALTER TABLE lifecycle_publication_intents ADD COLUMN ${publisherColumn}`);
     if (row.revision < 14) bindPublishers(db,true);
-    indexRegistrationClaims(db);
-    importItemRetirements(db);
+    if (row.revision < 16) {
+      indexRegistrationClaims(db);
+      importItemRetirements(db);
+    }
+    db.exec(`DROP VIEW IF EXISTS tv_version_file_episodes;
+      DROP VIEW IF EXISTS tv_version_files;
+      DROP VIEW IF EXISTS movie_version_files;`);
     db.run("UPDATE lifecycle_installation SET revision=? WHERE revision=?",[revision,row.revision]);
     if (!usesLifecycle(db)) throw new Error("Incomplete lifecycle installation");
   }).immediate();

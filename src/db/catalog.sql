@@ -800,11 +800,6 @@ CREATE VIEW movie_targets AS
       LEFT JOIN lifecycle_publications p ON p.item_id='movie:' || k.id AND p.status='active'
       LEFT JOIN movie_version_keys v ON v.version_id=p.version_id;
 
-CREATE VIEW movie_version_files AS
-        SELECT DISTINCT k.id AS version_id,m.id AS file_id,f.sequence
-        FROM movie_version_keys k JOIN lifecycle_version_files f ON f.version_id=k.version_id
-        JOIN managed_content_file_keys m ON m.inventory_id=f.file_id;
-
 CREATE VIEW movie_versions AS
         SELECT k.id,k.movie_id,a.id AS acquisition_id,k.facts_json,v.created_at
         FROM movie_version_keys k JOIN lifecycle_versions v ON v.id=k.version_id
@@ -828,17 +823,6 @@ CREATE VIEW tv_active_episodes AS
 CREATE VIEW tv_targets AS
       SELECT k.id,k.entry_id,k.policy_key,k.policy_json,s.revision,k.created_at
       FROM tv_target_keys k JOIN lifecycle_publication_scopes s ON s.id=k.scope;
-
-CREATE VIEW tv_version_file_episodes AS
-      SELECT k.id AS version_id,m.id AS file_id,k.entry_id,i.episode_id
-      FROM tv_version_keys k JOIN lifecycle_version_files f ON f.version_id=k.version_id
-      JOIN managed_content_file_keys m ON m.inventory_id=f.file_id
-      JOIN lifecycle_tv_items i ON i.item_id=f.item_id AND i.target_id=k.target_id AND i.entry_id=k.entry_id;
-
-CREATE VIEW tv_version_files AS
-        SELECT DISTINCT k.id AS version_id,k.entry_id,m.id AS file_id,f.sequence
-        FROM tv_version_keys k JOIN lifecycle_version_files f ON f.version_id=k.version_id
-        JOIN managed_content_file_keys m ON m.inventory_id=f.file_id;
 
 CREATE VIEW tv_versions AS
         SELECT k.id,k.entry_id,k.target_id,a.id AS acquisition_id,k.facts_json,v.created_at

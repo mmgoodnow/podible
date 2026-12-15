@@ -1,3 +1,4 @@
+import { videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import { canInterruptDownload, canPauseWithdrawnVideo, videoTransfers, withdrawalCandidates } from "../db/lifecycle/transfer-links";
 import { dbSql, typedGet } from "../db/typed";
@@ -121,8 +122,8 @@ export class MovieRepo {
   publishedVersionsForMovie(movieId: number): { id: number; facts: VideoFacts }[] {
     return (this.db.query(`SELECT v.id,v.facts_json FROM movie_versions v WHERE v.movie_id=?
       AND EXISTS(SELECT 1 FROM movie_targets t WHERE t.active_version_id=v.id)
-      AND EXISTS(SELECT 1 FROM movie_version_files f WHERE f.version_id=v.id)
-      AND NOT EXISTS(SELECT 1 FROM movie_version_files f JOIN media_content_losses l ON l.file_id=f.file_id WHERE f.version_id=v.id)
+      AND EXISTS(SELECT 1 FROM ${videoMembers(this.db,"movie")} f WHERE f.version_id=v.id)
+      AND NOT EXISTS(SELECT 1 FROM ${videoMembers(this.db,"movie")} f JOIN media_content_losses l ON l.file_id=f.file_id WHERE f.version_id=v.id)
       ORDER BY v.id`).all(movieId) as { id: number; facts_json: string }[])
       .map(row => ({ id: row.id, facts: videoFactsSchema.parse(JSON.parse(row.facts_json)) }));
   }
@@ -384,26 +385,10 @@ export class MovieRepo {
       .query("SELECT id,facts_json FROM movie_versions WHERE id=?")
       .get(id) as { id: number; facts_json: string } | null;
     if (!row) return null;
-    const files = this.db
-      .query(
-        `SELECT f.* FROM managed_content_files f JOIN movie_version_files v ON v.file_id=f.id
-      WHERE v.version_id=? ORDER BY v.sequence`,
-      )
-      .all(id) as {
-      id: string;
-      relative_path: string;
-      size_bytes: number;
-      probe_json: string;
-    }[];
     return {
       id: row.id,
       facts: videoFactsSchema.parse(JSON.parse(row.facts_json)),
-      files: files.map((f) => ({
-        id: f.id,
-        relativePath: f.relative_path,
-        sizeBytes: f.size_bytes,
-        probe: JSON.parse(f.probe_json),
-      })),
+      files: videoFiles(this.db,"movie",id),
     };
   }
   recordVersion(
@@ -425,7 +410,7 @@ export class MovieRepo {
       const prior = this.db
         .query("SELECT id FROM movie_versions WHERE acquisition_id=?")
         .get(acquisitionId) as { id: number } | null;
-      if (prior) return prior.id;
+      if (prior) return verifyRecordedVersion(this.db,"movie",this.version(prior.id)!,facts,files);
       const now = new Date().toISOString();
       if (usesLifecycle(this.db)) {
         for (const file of files) claimManagedFile(this.db, file, now);

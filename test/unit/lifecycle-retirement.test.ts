@@ -122,6 +122,34 @@ test("revision 15 recovery keeps pending and retired registrations distinct and 
   expect(reopened.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
+test("revision 16 drops only projections and never reimports an in-flight retirement", () => {
+  using db = fixture();
+  const store = new RetirementStore(db);
+  expect(store.claim(workId,"source","op","1",authorize)).toBe(true);
+  db.exec(`CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL);
+    INSERT INTO lifecycle_installation VALUES(16);
+    CREATE VIEW movie_version_files AS SELECT * FROM lifecycle_version_files;
+    CREATE VIEW tv_version_files AS SELECT * FROM lifecycle_version_files;
+    CREATE VIEW tv_version_file_episodes AS SELECT * FROM lifecycle_version_files;
+    CREATE TRIGGER stop_upgrade BEFORE UPDATE ON lifecycle_installation
+      BEGIN SELECT RAISE(ABORT,'interrupt'); END;`);
+  const views = () => db.query("SELECT name FROM sqlite_schema WHERE type='view' AND name GLOB '*_version_file*'").all();
+  const claims = () => db.query("SELECT * FROM app_state ORDER BY key").all();
+  const before = claims();
+  expect(() => upgradeInstallation(db)).toThrow("interrupt");
+  expect(views()).toHaveLength(3);
+  expect(claims()).toEqual(before);
+  db.exec("DROP TRIGGER stop_upgrade");
+  upgradeInstallation(db);
+  expect(views()).toEqual([]);
+  expect(claims()).toEqual(before);
+  expect(store.pending(workId,"op")).toEqual([registration("source")]);
+  expect(store.claim(workId,"source","op","2",proof => {
+    expect(proof).toEqual(authorize());
+    return proof;
+  })).toBe(true);
+});
+
 test("upgrade rolls back if the old worker and a producer both claim the same registration", () => {
   using db = fixture();
   historicalClaim(db);

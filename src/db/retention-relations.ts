@@ -32,8 +32,8 @@ export function retentionRelations(db: Database) {
   if (names.length > 256) throw new Error("Retention reference schema exceeds budget");
   if (!converted) return names;
   const projections = ["managed_content_files",
-    "asset_files", "lifecycle_seed_consumers", "movie_targets", "movie_versions", "movie_version_files",
-    "tv_targets", "tv_versions", "tv_version_files", "tv_version_file_episodes", "tv_active_episodes"];
+    "asset_files", "lifecycle_seed_consumers", "movie_targets", "movie_versions",
+    "tv_targets", "tv_versions", "tv_active_episodes"];
   for (const name of projections) {
     if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='view' AND name=?").get(name))
       throw new Error("Retention projection is missing: " + name);

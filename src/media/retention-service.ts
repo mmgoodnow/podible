@@ -101,7 +101,7 @@ const objectRowSchema = z.object({ id: z.string(), relative_path: z.string(), si
 type ObjectRow = z.infer<typeof objectRowSchema>;
 type Inventory = ReturnType<BooksRepo["retentionInventory"]>;
 const rows = (tables: Inventory["tables"], name: string) => tables.get(name)?.rows ?? [];
-const fingerprint = (snapshot: Inventory) => JSON.stringify([snapshot.claims, ...snapshot.tables]);
+const fingerprint = (snapshot: Inventory) => JSON.stringify([snapshot.claims, snapshot.associations, ...snapshot.tables]);
 
 function movieSettings(repo: BooksRepo) {
   // getSettings() creates a defaults row; audit reads must never initialize configuration.
@@ -202,9 +202,9 @@ export class RetentionService {
     const versionIds = new Set(tables ? rows(tables, "movie_versions").filter(v => v.owned === 1).map(v => v.id) : []);
     const ownsSelected = target.active_version_id === null || versionIds.has(target.active_version_id);
     if (target.active_version_id !== null) versionIds.add(target.active_version_id);
-    const associations = tables ? rows(tables, "movie_version_files") : [];
+    const associations = snapshot?.associations ?? [];
     const fileIds = new Set(associations.filter((a) => versionIds.has(a.version_id)).map((a) => a.file_id));
-    const objectRows = tables ? rows(tables, "managed_content_files").filter((f) => fileIds.has(f.id)) : [];
+    const objectRows = tables ? rows(tables, "managed_content_files").filter((f) => fileIds.has(String(f.id))) : [];
     if (fileIds.size !== objectRows.length) reasons.push("Canonical object records are missing from the database inventory.");
     let mountVerified = false;
     let contentId: string | null = null;
@@ -227,7 +227,8 @@ export class RetentionService {
         id: String(raw.id), relativePath: typeof raw.relative_path === "string" ? raw.relative_path : "",
         presence: "unknown", ownership: "unknown", physicalId: null, linkCount: null,
         databaseReferences: tables ? [...tables.values()].reduce((total, table) => total +
-          (table.columns.includes("file_id") ? table.rows.filter((row) => row.file_id === raw.id).length : 0), 0) : 0,
+          (table.columns.includes("file_id") ? table.rows.filter((row) => row.file_id === raw.id).length : 0),
+          associations.filter(row => row.file_id === raw.id).length) : 0,
         references: "unknown", allocatedBytes: null, verifiedReclaimableBytes: null, mtimeNs: null, ctimeNs: null, reasons: [],
       };
       files.push(detail);
@@ -257,8 +258,8 @@ export class RetentionService {
         let shared = actual.linkCount !== 1 || (options.wholeResource
           ? associations.some((association) => association.file_id === file.id && !versionIds.has(association.version_id))
           : detail.databaseReferences !== 1 || Boolean(views?.has(file.relative_path)));
-        for (const [name, table] of tables!) {
-          if (name !== "movie_version_files" && table.columns.includes("file_id") && table.rows.some((row) => row.file_id === file.id)) shared = true;
+        for (const table of tables!.values()) {
+          if (table.columns.includes("file_id") && table.rows.some((row) => row.file_id === file.id)) shared = true;
         }
         if (rows(tables!, "movie_targets").some((row) => row.id !== targetId && versionIds.has(row.active_version_id))) shared = true;
         if (rows(tables!, "movie_publications").some((row) => versionIds.has(row.version_id))) shared = true;

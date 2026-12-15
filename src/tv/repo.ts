@@ -1,3 +1,4 @@
+import { videoMembership, videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
 import { canInterruptDownload, canPauseWithdrawnVideo, videoTransfers, withdrawalCandidates } from "../db/lifecycle/transfer-links";
 import { claimManagedFile } from "../media/file-inventory";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
@@ -271,7 +272,7 @@ export class TvRepo {
     return this.db.query<{ acquisitionId: number; episodeId: number }, [string]>(`
       SELECT v.acquisition_id AS acquisitionId, f.episode_id AS episodeId
       FROM json_each(?) ids JOIN tv_versions v ON v.acquisition_id=ids.value
-      JOIN tv_version_file_episodes f ON f.version_id=v.id
+      JOIN ${videoMembers(this.db,"tv")} f ON f.version_id=v.id
     `).all(JSON.stringify(acquisitionIds));
   }
   entries(): TvEntry[] {
@@ -753,14 +754,7 @@ export class TvRepo {
       id: number; entry_id: number; target_id: number; acquisition_id: number; facts_json: string;
     } | null;
     if (!row) return null;
-    const files = (this.db.query(`SELECT f.* FROM managed_content_files f JOIN tv_version_files v ON v.file_id=f.id
-      WHERE v.version_id=? ORDER BY v.sequence`).all(id) as {
-        id: string; relative_path: string; size_bytes: number; probe_json: string;
-      }[]).map((f) => ({
-        id: f.id, relativePath: f.relative_path, sizeBytes: f.size_bytes, probe: JSON.parse(f.probe_json) as unknown,
-        episodeIds: (this.db.query("SELECT episode_id FROM tv_version_file_episodes WHERE version_id=? AND file_id=? ORDER BY episode_id")
-          .all(id, f.id) as { episode_id: number }[]).map((r) => r.episode_id),
-      }));
+    const files = videoFiles(this.db,"tv",id);
     return { id, entryId: row.entry_id, targetId: row.target_id, acquisitionId: row.acquisition_id,
       facts: JSON.parse(row.facts_json) as unknown, files, episodeIds: ids(files.flatMap((f) => f.episodeIds)) };
   }
@@ -789,19 +783,14 @@ export class TvRepo {
       const target = acquisition && this.target(acquisition.target_id);
       if (!target) throw new Error("Unknown TV acquisition");
       const prior = this.db.query("SELECT id FROM tv_versions WHERE acquisition_id=?").get(acquisitionId) as { id: number } | null;
-      if (prior) {
-        const version = this.version(prior.id)!;
-        if (json(version.facts) !== json(facts) || json(version.files) !== json(files))
-          throw new Error("Acquisition already has a different verified version");
-        return prior.id;
-      }
+      if (prior) return verifyRecordedVersion(this.db,"tv",this.version(prior.id)!,facts,files);
       for (const file of files) {
         for (const ep of file.episodeIds)
           if (!this.episode(ep, target.entry_id)) throw new Error("Content episode belongs to another entry");
-        if (this.db.query("SELECT 1 FROM movie_version_files WHERE file_id=?").get(file.id) ||
-          this.db.query("SELECT 1 FROM tv_version_files WHERE file_id=? AND entry_id<>?").get(file.id, target.entry_id))
+        if (this.db.query(`SELECT 1 FROM ${videoMembers(this.db,"movie")} WHERE file_id=?`).get(file.id) ||
+          this.db.query(`SELECT 1 FROM ${videoMembers(this.db,"tv")} WHERE file_id=? AND entry_id<>?`).get(file.id, target.entry_id))
           throw new Error("Content file is owned by another media entry");
-        const previousCoverage = ids((this.db.query("SELECT DISTINCT episode_id FROM tv_version_file_episodes WHERE file_id=?")
+        const previousCoverage = ids((this.db.query(`SELECT DISTINCT episode_id FROM ${videoMembers(this.db,"tv")} WHERE file_id=?`)
           .all(file.id) as { episode_id: number }[]).map((r) => r.episode_id));
         if (previousCoverage.length && json(previousCoverage) !== json(file.episodeIds))
           throw new Error("Content file already has different episode coverage");
@@ -842,7 +831,8 @@ export class TvRepo {
       title: string; year: number | null; tvdbId: number | null;
       staged: 0 | 1; selected: 0 | 1; season: number | null; episode: number | null;
     };
-    const staged = usesLifecycle(this.db)
+    const members = videoMembership(this.db);
+    const staged = members.shared
       ? `SELECT i.target_id, k.id AS version_id, i.episode_id FROM lifecycle_publications p
          JOIN lifecycle_tv_items i USING(item_id) JOIN tv_version_keys k ON k.version_id=p.version_id
          WHERE p.status='staged'`
@@ -854,11 +844,11 @@ export class TvRepo {
       WITH staged AS (${staged}), wanted_files AS (
         SELECT a.target_id,m.version_id,m.file_id
         FROM tv_active_episodes a
-        JOIN tv_version_file_episodes m ON m.version_id=a.version_id AND m.episode_id=a.episode_id
+        JOIN ${members.tv} m ON m.version_id=a.version_id AND m.episode_id=a.episode_id
         WHERE (?1 IS NULL OR a.target_id=?1)
         UNION
         SELECT p.target_id,vf.version_id,vf.file_id
-        FROM staged p JOIN tv_version_file_episodes vf ON vf.version_id=p.version_id AND vf.episode_id=p.episode_id
+        FROM staged p JOIN ${members.tv} vf ON vf.version_id=p.version_id AND vf.episode_id=p.episode_id
         WHERE ?2=1 AND (?1 IS NULL OR p.target_id=?1)
       )
       SELECT w.target_id AS targetId,w.version_id AS versionId,w.file_id AS fileId,
@@ -869,14 +859,13 @@ export class TvRepo {
         (p.version_id IS NOT NULL) AS staged,
         (a.version_id IS NOT NULL) AS selected,n.season,n.episode
       FROM wanted_files w
-      JOIN tv_version_files vf ON vf.version_id=w.version_id AND vf.file_id=w.file_id
+      JOIN ${members.tv} vf ON vf.version_id=w.version_id AND vf.file_id=w.file_id
       JOIN tv_entries e ON e.id=vf.entry_id
       JOIN managed_content_files f ON f.id=w.file_id
-      LEFT JOIN tv_version_file_episodes m ON m.version_id=w.version_id AND m.file_id=w.file_id
-      LEFT JOIN staged p ON ?2=1 AND p.target_id=w.target_id AND p.version_id=w.version_id AND p.episode_id=m.episode_id
-      LEFT JOIN tv_active_episodes a ON a.target_id=w.target_id AND a.version_id=w.version_id AND a.episode_id=m.episode_id
-      LEFT JOIN tv_episode_numbering n ON n.entry_id=vf.entry_id AND n.episode_id=m.episode_id AND n.scheme='tvdb:aired'
-      ORDER BY w.target_id,w.version_id,vf.sequence,m.episode_id
+      LEFT JOIN staged p ON ?2=1 AND p.target_id=w.target_id AND p.version_id=w.version_id AND p.episode_id=vf.episode_id
+      LEFT JOIN tv_active_episodes a ON a.target_id=w.target_id AND a.version_id=w.version_id AND a.episode_id=vf.episode_id
+      LEFT JOIN tv_episode_numbering n ON n.entry_id=vf.entry_id AND n.episode_id=vf.episode_id AND n.scheme='tvdb:aired'
+      ORDER BY w.target_id,w.version_id,vf.sequence,vf.episode_id
     `).all(targetId ?? null, includeStaged ? 1 : 0);
   }
 
@@ -939,9 +928,8 @@ export class TvRepo {
 
   private publicationFiles(versionIds: number[]) {
     const rows = this.db.query<{ version_id: number; id: string; size_bytes: number; episode_id: number | null }, [string]>(`
-      SELECT vf.version_id,f.id,f.size_bytes,e.episode_id FROM tv_version_files vf JOIN managed_content_files f ON f.id=vf.file_id
-      LEFT JOIN tv_version_file_episodes e ON e.version_id=vf.version_id AND e.file_id=vf.file_id
-      WHERE vf.version_id IN (SELECT value FROM json_each(?)) ORDER BY vf.version_id,vf.sequence,e.episode_id
+      SELECT vf.version_id,f.id,f.size_bytes,vf.episode_id FROM ${videoMembers(this.db,"tv")} vf JOIN managed_content_files f ON f.id=vf.file_id
+      WHERE vf.version_id IN (SELECT value FROM json_each(?)) ORDER BY vf.version_id,vf.sequence,vf.episode_id
     `).all(json(versionIds));
     const versions = new Map<number, TvPublicationFile[]>();
     for (const row of rows) {

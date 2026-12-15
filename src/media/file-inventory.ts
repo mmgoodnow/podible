@@ -1,3 +1,4 @@
+import { videoMembers } from "../db/lifecycle/video-members";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { libraryFormats } from "./formats";
 import { InventoryStore } from "@podible/lifecycle/store";
@@ -129,7 +130,7 @@ export class FileInventory {
     if (isBookFormat(scope.media)) return !!this.db.query(`SELECT 1 FROM asset_files f
       JOIN assets a ON a.id=f.asset_id JOIN ${editionKeys(this.db)} m ON m.id=a.manifestation_id AND m.book_id=a.book_id
       WHERE a.book_id=? AND m.kind=? LIMIT 1`).get(scope.targetId, scope.media);
-    return !!this.db.query(`SELECT 1 FROM ${scope.media}_versions v JOIN ${scope.media}_version_files f ON f.version_id=v.id
+    return !!this.db.query(`SELECT 1 FROM ${scope.media}_versions v JOIN ${videoMembers(this.db,scope.media)} f ON f.version_id=v.id
       JOIN ${videoHistory(this.db,scope.media).keys} a ON a.id=v.acquisition_id
       WHERE a.target_id=? AND NOT EXISTS(SELECT 1 FROM media_content_losses l WHERE l.file_id=f.file_id) LIMIT 1`).get(scope.targetId);
   }
@@ -142,7 +143,7 @@ export class FileInventory {
       return createHash("sha256").update(JSON.stringify(rows)).digest("hex");
     }
     const row = this.db.query(`SELECT COALESCE(MAX(v.id),0) AS newest, COUNT(DISTINCT f.file_id) AS files
-      FROM ${scope.media}_versions v JOIN ${scope.media}_version_files f ON f.version_id=v.id
+      FROM ${scope.media}_versions v JOIN ${videoMembers(this.db,scope.media)} f ON f.version_id=v.id
       JOIN ${videoHistory(this.db,scope.media).keys} a ON a.id=v.acquisition_id
       WHERE a.target_id=? AND NOT EXISTS(SELECT 1 FROM media_content_losses l WHERE l.file_id=f.file_id)`)
       .get(scope.targetId) as { newest: number; files: number };
@@ -164,7 +165,7 @@ export class FileInventory {
       JOIN assets a ON a.id=f.asset_id JOIN ${editionKeys(this.db)} m ON m.id=a.manifestation_id AND m.book_id=a.book_id
       WHERE a.book_id=? AND m.kind=? AND f.size IN (${params}) AND f.id>?
       ORDER BY f.id LIMIT 250` : `SELECT DISTINCT f.id,f.relative_path,f.size_bytes FROM managed_content_files f
-      JOIN ${scope.media}_version_files vf ON vf.file_id=f.id
+      JOIN ${videoMembers(this.db,media)} vf ON vf.file_id=f.id
       JOIN ${scope.media}_versions v ON v.id=vf.version_id
       JOIN ${videoHistory(this.db,media).keys} a ON a.id=v.acquisition_id
       WHERE a.target_id=? AND f.size_bytes IN (${params}) AND f.id>?

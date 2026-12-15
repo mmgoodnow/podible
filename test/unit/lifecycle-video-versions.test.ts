@@ -71,11 +71,13 @@ test("conversion preserves numeric references, shared movie files and overlappin
     INSERT INTO movie_versions VALUES(80,2,6,'{}','then');
     DELETE FROM movie_versions WHERE id=80;
   `);
-  const views = ["movie_versions", "movie_version_files", "tv_versions", "tv_version_files", "tv_version_file_episodes"];
+  const views = ["movie_versions", "tv_versions"];
   const snapshot = () => views.map(name => db.query(`SELECT * FROM ${name} ORDER BY 1,2,3`).all());
   const before = snapshot();
   convertApplication(db);
   expect(snapshot()).toEqual(before);
+  for (const name of ["movie_version_files","tv_version_files","tv_version_file_episodes"])
+    expect(db.query("SELECT type FROM sqlite_schema WHERE name=?").get(name)).toBeNull();
   for (const name of views) expect(() => db.exec("DELETE FROM " + name)).toThrow("view");
   expect(db.query(`SELECT DISTINCT "table" FROM pragma_foreign_key_list('receipts') ORDER BY 1`).values())
     .toEqual([["movie_version_keys"], ["tv_version_keys"]]);
@@ -166,6 +168,10 @@ test("recording after conversion uses shared membership, sources and timestamps 
   const movie = movies.recordVersion(5, facts, [file("film")]);
   const show = tv.recordVersion(5, facts, pack);
   expect(movies.recordVersion(5, facts, [file("film")])).toBe(movie);
+  const importReceipt = { ...file("film"), sha256:"not a stored version field" };
+  expect(movies.recordVersion(5, facts, [importReceipt])).toBe(movie);
+  expect(() => movies.recordVersion(5, facts, [file("other")])).toThrow("different verified version");
+  expect(() => movies.recordVersion(5, facts, [{...file("film"),sizeBytes:999}])).toThrow("different verified version");
   expect(tv.recordVersion(5, facts, pack)).toBe(show);
   expect(() => tv.recordVersion(5, facts, pack.slice(1))).toThrow("different verified version");
   expect(tv.version(show)?.files).toEqual(pack);
@@ -185,6 +191,42 @@ test("recording after conversion uses shared membership, sources and timestamps 
   db.transaction(() => new VersionStore(db).remove("tv:" + show))();
   expect(tv.version(show)).toBeNull();
   expect(db.query("SELECT * FROM tv_version_keys").all()).toEqual([]);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
+test("a second policy sharing an episode does not change the recording policy's pack", () => {
+  using db = new Database(":memory:");
+  const { tv } = setup(db);
+  db.exec("INSERT INTO tv_targets(id,entry_id,policy_key,policy_json,created_at) VALUES(9,7,'sd','{}','then')");
+  convertApplication(db);
+  const id = tv.recordVersion(5,facts,pack);
+  db.transaction(() => new VersionStore(db).share("tv:" + id,"tv:8:11","tv:9:11"))();
+  expect(tv.version(id)?.files).toEqual(pack);
+  expect(tv.recordVersion(5,facts,pack)).toBe(id);
+  tv.stagePublication(8,id);
+  expect(db.query("SELECT item_id FROM lifecycle_publications ORDER BY 1").values()).toEqual([["tv:8:11"],["tv:8:12"]]);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
+test("lost pack membership cannot pass replay, staging or promotion with partial coverage", () => {
+  using db = new Database(":memory:");
+  const { tv, movies } = setup(db);
+  convertApplication(db);
+  const id = tv.recordVersion(5,facts,pack);
+  const movie = movies.recordVersion(5,facts,[file("film")]);
+  db.transaction(() => new VersionStore(db).share("movie:" + movie,"movie:3","movie:4"))();
+  db.run("DELETE FROM lifecycle_version_files WHERE item_id='movie:3'");
+  expect(() => movies.recordVersion(5,facts,[file("film")])).toThrow("Incomplete version membership");
+  const damage = () => db.run("DELETE FROM lifecycle_version_files WHERE item_id='tv:8:12' AND file_id='managed:double'");
+  db.exec("SAVEPOINT before_loss");
+  damage();
+  expect(() => tv.recordVersion(5,facts,[{...file("double"),episodeIds:[11]},pack[1]!])).toThrow("Incomplete version membership");
+  expect(() => tv.stagePublication(8,id)).toThrow("Incomplete version membership");
+  db.exec("ROLLBACK TO before_loss; RELEASE before_loss");
+  tv.stagePublication(8,id);
+  damage();
+  expect(() => tv.promotePublication(8,id,0)).toThrow("Incomplete version membership");
+  expect(tv.activeEpisodes(8)).toEqual([]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 

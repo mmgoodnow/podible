@@ -7,6 +7,8 @@ import { unlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
+import { VersionStore } from "@podible/lifecycle/store";
 import { RecoveryService } from "../../src/media/recovery";
 import { recoveryDigest } from "../../src/media/recovery-filesystem";
 import { RECOVERY_OPERATION_LIMIT, recoveryPreviewSchema, type RecoveryKey } from "../../src/media/recovery-types";
@@ -146,9 +148,36 @@ for (const [kind, index] of [["movies", 0], ["tv", 1]] as const) {
     expect(f.repo.listJobsByType(kind === "movies" ? "movie_acquire" : "tv_acquire")).toHaveLength(0);
   });
 
-  test(`${kind}: lost selected canonical bytes invalidate selection and atomically queue replacement without losing demand`, async () => {
+  for (const status of ["staged","active","incomplete"]) test(`${kind}: album publication blocks single-catalog loss recovery (${status})`, async () => {
     await using f = await fixture();
     const version = await f.addVersion(kind), key = f.keys[index]!;
+    convertApplication(f.db);
+    await fs.unlink(version.canonical);
+    expect(f.preview(key).action).toBe("queue-acquisition");
+    const command = f.command(key, "queue-acquisition");
+    f.db.transaction(() => {
+      f.db.exec(`INSERT INTO lifecycle_works VALUES('album:1','album');
+        INSERT INTO lifecycle_items VALUES('track:1','album:1','track','default')`);
+      const store = new VersionStore(f.db);
+      store.record({ id:"mix:1", acquisitionId:null, createdAt:new Date().toISOString(),
+        items:[{ itemId:"track:1", files:[{ id:"managed:" + version.file.id, sequence:0 }] }] });
+      if (status === "active") store.publish("track:1","mix:1");
+      else {
+        store.ensureScope("album:1");
+        store.begin("album:1",0,"now","mix:1",["track:1"]);
+        if (status === "incomplete") f.db.run("DELETE FROM lifecycle_publications WHERE scope='album:1'");
+      }
+    })();
+    expect(codes(f.preview(key))).toContain("loss-invalidation-blocked");
+    expect(f.service.recover(command).results[0]!.status).toBe("blocked");
+    expect(f.db.query("SELECT * FROM media_content_losses").all()).toEqual([]);
+    expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  });
+
+  for (const shared of [false,true]) test(`${kind}: lost selected canonical bytes invalidate selection and atomically queue replacement without losing demand (shared=${shared})`, async () => {
+    await using f = await fixture();
+    const version = await f.addVersion(kind), key = f.keys[index]!;
+    if (shared) convertApplication(f.db);
     await fs.unlink(version.canonical);
     const resource = f.preview(key);
     expect(resource.canonical.state).toBe("missing");
@@ -326,6 +355,25 @@ test("a missing file restored before command is not invalidated or reacquired", 
   expect(codes(f.service.recover(recorded.command).results[0]!)).toContain("stale-revision");
   expect(f.repo.movies.target(f.requestedMovie.targetId)!.active_version_id).toBe(version.versionId);
   expect(f.db.query("SELECT * FROM media_content_losses").all()).toEqual([]);
+});
+
+test("TV recovery cannot claim an episode publication outside its catalog version keys", async () => {
+  await using f = await fixture();
+  const version = await f.addVersion("tv"), key = f.keys[1]!;
+  convertApplication(f.db);
+  await fs.unlink(version.canonical);
+  expect(f.preview(key).action).toBe("queue-acquisition");
+  const item = "tv:" + key.id + ":" + f.requestedTv.episodeIds[1];
+  f.db.transaction(() => {
+    const store = new VersionStore(f.db);
+    store.record({ id:"independent", acquisitionId:null, createdAt:new Date().toISOString(),
+      items:[{ itemId:item, files:[{ id:"managed:" + version.file.id, sequence:0 }] }] });
+    store.publish(item,"independent");
+  })();
+  const revision = f.repo.tv.target(Number(key.id))!.revision;
+  expect(() => f.repo.contentLoss.invalidate(key,revision,[version.file.id],randomUUID())).toThrow("joint invalidation");
+  expect(f.db.query("SELECT * FROM media_content_losses").all()).toEqual([]);
+  expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
 test("loss shared by another selected target blocks single-target invalidation", async () => {

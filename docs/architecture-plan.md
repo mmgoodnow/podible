@@ -54,6 +54,30 @@ runs all nine scenarios against both pre-cutover and fresh shared SQLite
 databases. The worker suspends itself at the file-read boundary outside the
 write transaction, not on an arbitrary timer tick during a database write.
 
+**Shared revision 17 (local):** The movie and TV version-file views and
+TV episode-file view are gone on fresh, converted and upgraded installations.
+[Catalog reads](../src/db/lifecycle/video-members.ts) follow item membership
+once, retaining file order and all episodes without counting shared bytes
+twice. Repeating an acquisition with conflicting files, coverage or facts
+is rejected for both catalogs. Older unconverted installations still need
+their original tables; startup does not convert them.
+
+[Recovery](../test/integration/recovery.test.ts) now checks all active and
+staged publications of a missing file before invalidating it. Tests add a
+synthetic album after preview and confirm neither video selection can then
+record the loss alone. The [revision 16 interruption test](../test/unit/lifecycle-retirement.test.ts)
+rolls back the view removal and checks that retry preserves a pending
+registration and its proof without replaying the revision 15 import.
+
+Independent review exposed four cases: a second policy's valid membership
+confused the original TV read; losing one item link let a retry shrink the
+pack; a non-catalog publication for the same show escaped invalidation; and
+a staged batch missing a row escaped the loss check. [Version tests](../test/unit/lifecycle-video-versions.test.ts)
+exercise policy sharing and damaged membership before replay, staging and
+promotion. Recovery compares exact clearable selections and checks pending
+batches even when their publication rows are missing. This is local
+evidence, not a production cutover.
+
 **Shared revision 15 (local):** [Retirement](../packages/lifecycle/retirement.ts)
 now follows the same registration, version, file and seed links for item
 retirement, displaced versions and test cleanup. Only the nominated old
@@ -392,7 +416,7 @@ and switch the presence read in one transaction. Unknown origin holds stay
 in place. This is not the offline migration for pre-cutover libraries.
 
 **Proved locally:** the [mixed catalog](../test/integration/lifecycle-versions.test.ts)
-reopens with 13 former write tables replaced by read-only views and eleven
+reopens with nine former write tables replaced by read-only views and fifteen
 removed without views. Existing
 numeric IDs, policy and decision data remain in catalog tables. On converted
 copies [job ownership](../src/db/lifecycle/job-links.ts) is an indexed foreign
@@ -628,7 +652,7 @@ Run `bun run rehearse:lifecycle /path/to/closed-backup.sqlite` on a **closed
 backup of the current application schema**, never a live WAL database. Budget
 space for two private copies plus SQLite working space. One checks complete
 inventory parity. The other compares all 24 original relations against
-13 read-only views and eleven direct queries. After reopening both copies, the rehearsal compares catalog
+nine read-only views and fifteen direct queries. After reopening both copies, the rehearsal compares catalog
 identity, request membership, job reservations, additional file coverage, transfer
 and file identities, acquisition and job bindings, releases, suspended items,
 version coverage, contributing releases, file sources, video publications,

@@ -1,3 +1,4 @@
+import { videoMembers } from "../db/lifecycle/video-members";
 import { latestRetentionRequest, requestReads } from "../db/lifecycle/request-reads";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { retentionRelations, sharedVersionFiles } from "../db/retention-relations";
@@ -275,7 +276,7 @@ export class RetentionRepo implements TransactionalRepository {
         throw new Error("Supersession evidence must partition the exact planned object identities");
       const target = this.db.query("SELECT active_version_id,revision FROM movie_targets WHERE id=?").get(plan.targetId) as { active_version_id: number | null; revision: number } | null;
       if (!target) throw new Error("Unknown movie target");
-      const required = (this.db.query("SELECT file_id FROM movie_version_files WHERE version_id=?").all(plan.activeVersionId) as { file_id: string }[]).map((row) => row.file_id);
+      const required = (this.db.query(`SELECT DISTINCT file_id FROM ${videoMembers(this.db,"movie")} WHERE version_id=?`).all(plan.activeVersionId) as { file_id: string }[]).map((row) => row.file_id);
       const available = required.length > 0 && required.every((fileId) => evidence.verifiedPresentObjectIds.includes(fileId));
       let selectionRestored = false;
       if (available && target.active_version_id === null && target.revision === plan.targetRevision &&
@@ -307,7 +308,7 @@ export class RetentionRepo implements TransactionalRepository {
     assertRetentionIdle(retentionClaims(this.db, { movie: plan.targetId }));
     const versions = (this.db.query(`SELECT v.id FROM movie_versions v JOIN ${videoHistory(this.db,"movie").keys} a ON a.id=v.acquisition_id
       WHERE a.target_id=?`).all(plan.targetId) as { id: number }[]).map((row) => row.id);
-    const references = this.db.query(`SELECT f.file_id,f.version_id FROM movie_version_files f
+    const references = this.db.query(`SELECT f.file_id,f.version_id FROM ${videoMembers(this.db,"movie")} f
       JOIN movie_versions v ON v.id=f.version_id JOIN ${videoHistory(this.db,"movie").keys} a ON a.id=v.acquisition_id WHERE a.target_id=?`).all(plan.targetId) as { file_id: string; version_id: number }[];
     const retired = new Set(this.retiredFileIds(plan.targetId));
     const actual = [...new Set(references.map((row) => row.file_id))].filter((id) => !retired.has(id) || plan.files.some((file) => file.id === id)).sort(), expected = plan.files.map((file) => file.id).sort();
@@ -321,7 +322,7 @@ export class RetentionRepo implements TransactionalRepository {
     for (const file of plan.files) {
       const row = managedFile(this.db, file.id);
       if (row?.relative_path !== file.relativePath || row.size_bytes !== file.sizeBytes) throw new Error("Canonical movie identity changed");
-      const links = this.db.query("SELECT version_id FROM movie_version_files WHERE file_id=?").all(file.id) as { version_id: number }[];
+      const links = this.db.query(`SELECT version_id FROM ${videoMembers(this.db,"movie")} WHERE file_id=?`).all(file.id) as { version_id: number }[];
       if (links.some((link) => !versions.includes(link.version_id))) throw new Error("Movie object is shared outside the eviction set");
       for (const { name } of fileTables) {
         if (this.db.query(`SELECT 1 FROM "${name}" WHERE file_id=? LIMIT 1`).get(file.id))

@@ -1,3 +1,4 @@
+import { videoMembers } from "../db/lifecycle/video-members";
 import { bookConsumers, videoTransfers, hasPrimaryOwner } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { FileInventory, inventoryScopeSchema, isBookFormat } from "./file-inventory";
@@ -254,7 +255,7 @@ export class CrossSeedRepo {
         SELECT DISTINCT m.file_id,m.episode_id,f.relative_path
         FROM tv_targets target
         JOIN tv_versions v ON v.target_id=target.id
-        JOIN tv_version_file_episodes m ON m.version_id=v.id
+        JOIN ${videoMembers(this.db,"tv")} m ON m.version_id=v.id
         JOIN managed_content_files f ON f.id=m.file_id
         WHERE target.entry_id=$entryId
       ), members AS (

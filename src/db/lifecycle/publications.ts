@@ -1,3 +1,4 @@
+import { videoMembers } from "./video-members";
 import type { Database } from "bun:sqlite";
 import { IncompletePublication, VersionStore } from "@podible/lifecycle/store";
 import { executionJoin, liveExecution } from "../execution-link";
@@ -316,7 +317,7 @@ export function deselectEpisode(db: Database, target: number, episode: number, v
 export function clearEpisodes(db: Database, target: number, file?: string) {
   const selected = db.query<{ episode_id: number; version_id: number }, [number,string|null,string|null]>(`
     SELECT episode_id,version_id FROM tv_active_episodes a WHERE target_id=? AND (? IS NULL OR EXISTS(
-      SELECT 1 FROM tv_version_file_episodes f WHERE f.file_id=? AND f.version_id=a.version_id
+      SELECT 1 FROM ${videoMembers(db,"tv")} f WHERE f.file_id=? AND f.version_id=a.version_id
         AND f.episode_id=a.episode_id))`).all(target,file ?? null,file ?? null);
   for (const row of selected) deselectEpisode(db,target,row.episode_id,row.version_id);
 }

@@ -41,21 +41,8 @@ export function migrateVideoVersions(db: Database) {
         -- Remove TEXT affinity to use the attempt key expression index.
         JOIN ${kind}_attempt_keys a ON '${kind}:' || a.id=+v.acquisition_id
         WHERE v.acquisition_id GLOB '${kind}:*';
-
-      -- Membership is per item, but the original file order is per version.
-      CREATE VIEW ${kind}_version_files AS
-        SELECT DISTINCT k.id AS version_id,${movie ? "" : "k.entry_id,"}m.id AS file_id,f.sequence
-        FROM ${keys} k JOIN lifecycle_version_files f ON f.version_id=k.version_id
-        JOIN managed_content_file_keys m ON m.inventory_id=f.file_id;
     `);
   }
-  db.exec(`
-    CREATE VIEW tv_version_file_episodes AS
-      SELECT k.id AS version_id,m.id AS file_id,k.entry_id,i.episode_id
-      FROM tv_version_keys k JOIN lifecycle_version_files f ON f.version_id=k.version_id
-      JOIN managed_content_file_keys m ON m.inventory_id=f.file_id
-      JOIN lifecycle_tv_items i ON i.item_id=f.item_id AND i.target_id=k.target_id AND i.entry_id=k.entry_id;
-  `);
 }
 
 export function recordMovieVersion(db: Database, target: { id: number; movie_id: number },

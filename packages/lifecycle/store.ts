@@ -8,7 +8,7 @@ export { ReleaseStore };
 export { attemptDemand, transferClaims } from "./attempts";
 export { IncompletePublication } from "./versions";
 export { DemandStore, AttemptStore, InventoryStore, VersionStore };
-export { fileManifest } from "./versions";
+export { assertVersionMembership, fileManifest, publicationFileUse } from "./versions";
 
 type Request = {
   id: string; userId: number; workId: string; family: string;

@@ -1,3 +1,4 @@
+import { videoMembers } from "../db/lifecycle/video-members";
 import { retentionClaims } from "../db/lifecycle/retention-claims";
 import { latestRetentionRequest, requestReads } from "../db/lifecycle/request-reads";
 import { bookUsesPath } from "./file-inventory";
@@ -38,16 +39,16 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
       ...targetIds.map(String), ...seasonKeys)[0];
     const requested = all(`SELECT request_id,episode_id FROM ${history.episodes} WHERE request_id IN (${requestMarks}) ORDER BY request_id,episode_id LIMIT 5001`, ...requestIds);
     const selected = all(`SELECT a.episode_id,f.file_id,a.version_id FROM tv_active_episodes a
-      JOIN tv_version_file_episodes f ON f.version_id=a.version_id AND f.episode_id=a.episode_id
+      JOIN ${videoMembers(db,"tv")} f ON f.version_id=a.version_id AND f.episode_id=a.episode_id
       WHERE a.target_id=? AND a.episode_id IN (${marks}) ORDER BY a.episode_id,f.file_id LIMIT 501`, scope.targetId, ...ids);
     const allSelected = all("SELECT episode_id FROM tv_active_episodes WHERE target_id=? ORDER BY episode_id LIMIT 501", scope.targetId);
     const allRequested = all(`SELECT DISTINCT e.episode_id FROM ${history.episodes} e JOIN ${history.tv} r ON r.id=e.request_id
       WHERE r.target_id=? ORDER BY e.episode_id LIMIT 501`, scope.targetId);
     const fileIds = [...new Set(selected.map((row) => String(row.file_id)))], fileMarks = fileIds.map(() => "?").join(",") || "NULL";
     const files = all(`SELECT * FROM managed_content_files WHERE id IN (${fileMarks}) ORDER BY id LIMIT 21`, ...fileIds);
-    const coverage = all(`SELECT DISTINCT file_id,episode_id FROM tv_version_file_episodes
+    const coverage = all(`SELECT DISTINCT file_id,episode_id FROM ${videoMembers(db,"tv")}
       WHERE file_id IN (${fileMarks}) ORDER BY file_id,episode_id LIMIT 1001`, ...fileIds);
-    const associations = all(`SELECT DISTINCT f.file_id,v.target_id FROM tv_version_files f
+    const associations = all(`SELECT DISTINCT f.file_id,v.target_id FROM ${videoMembers(db,"tv")} f
       JOIN tv_versions v ON v.id=f.version_id WHERE f.file_id IN (${fileMarks}) LIMIT 1001`, ...fileIds);
     const downloads = tvSeedBindings(db, fileIds);
     const hasLossTable = !!all("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_content_losses'").length;

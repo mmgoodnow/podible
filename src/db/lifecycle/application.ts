@@ -4,6 +4,7 @@ import { importCatalog } from "./catalog";
 import { importAttempts, importTransfers, importReleases } from "./acquisitions";
 import { importVersions } from "./versions";
 import { migrateVideoVersions } from "./video-versions";
+import { videoMembers } from "./video-members";
 import { migrateBookVersions } from "./book-versions";
 import { preparePublications, projectPublications, pendingPublications } from "./publications";
 import { migrateFiles } from "./files";
@@ -82,6 +83,9 @@ export function convertApplication(db: Database) {
     markInstalled(db);
     const history = requestReads(db);
     const replacements = new Map<string,string>([
+      ["movie_version_files",`(SELECT DISTINCT version_id,file_id,sequence FROM ${videoMembers(db,"movie")})`],
+      ["tv_version_files",`(SELECT DISTINCT version_id,entry_id,file_id,sequence FROM ${videoMembers(db,"tv")})`],
+      ["tv_version_file_episodes",`(SELECT version_id,file_id,entry_id,episode_id FROM ${videoMembers(db,"tv")})`],
       ["book_torrent_bindings",bookEdges],
       ["manifestations",originalEditionShape],
       ["book_requests",history.bookHistory], ["movie_requests",history.movie],

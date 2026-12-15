@@ -4,12 +4,40 @@ import { AttemptStore } from "./attempts";
 type FileRef = { id: string; sequence: number; sourceId?: string | null };
 type Coverage = { itemId: string; files: readonly FileRef[] };
 
+// A missing file may be invalidated for one selection only when every file
+// is selected there and no other active or staged publication uses it.
+export function publicationFileUse(db: Database, fileIds: readonly string[],
+  selections: readonly { item:string; version:string }[]) {
+  if (!fileIds.length || !selections.length) return "unselected";
+  const rows = db.query<{ selected:number|null; shared:number|null },[string,string]>(`
+    WITH requested AS (SELECT value FROM json_each(?1)), owned AS (
+      SELECT value ->> '$.item' AS item_id,value ->> '$.version' AS version_id FROM json_each(?2)
+    )
+    SELECT max(p.status='active' AND o.item_id IS NOT NULL) AS selected,
+      max(b.version_id IS NOT NULL OR p.status='staged' OR
+        (p.status='active' AND o.item_id IS NULL)) AS shared
+    FROM requested LEFT JOIN lifecycle_version_files f ON f.file_id=requested.value
+    LEFT JOIN lifecycle_publications p USING(version_id,item_id)
+    LEFT JOIN lifecycle_publication_intents b ON b.version_id=f.version_id
+    LEFT JOIN owned o ON o.item_id=p.item_id AND o.version_id=p.version_id
+    GROUP BY requested.value`).all(JSON.stringify(fileIds),JSON.stringify(selections));
+  if (rows.some(row => !row.selected)) return "unselected";
+  return rows.some(row => row.shared) ? "shared" : "exclusive";
+}
+
 // Evidence of the entire recorded set, never a second source of file links.
 // An inner join on the surviving files cannot detect a missing final part.
 export const fileManifest = `(SELECT json_group_array(json_array(i.item_id,f.file_id,f.sequence,s.acquisition_id)
     ORDER BY i.item_id,f.sequence,f.file_id)
   FROM lifecycle_version_items i LEFT JOIN lifecycle_version_files f USING(version_id,item_id)
   LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id) WHERE i.version_id=v.id)`;
+
+// Older installations may lack a seal. Never turn their surviving links
+// into proof, and never accept a known mismatch as a smaller version.
+export function assertVersionMembership(db: Database, version: string) {
+  if (db.query(`SELECT 1 FROM lifecycle_versions v WHERE id=? AND file_manifest IS NOT NULL
+    AND file_manifest<>${fileManifest}`).get(version)) throw new Error("Incomplete version membership");
+}
 
 export class IncompletePublication extends Error {
   constructor(readonly scope: string) {
@@ -31,10 +59,11 @@ export class VersionStore {
   // worker must not promote even part of a group after eviction or repair.
   begin(scope: string, revision: number, at: string, version: string, items: readonly string[], publisher: string | null = null) {
     if (!items.length) throw new Error("Missing publication coverage");
+    assertVersionMembership(this.db,version);
     if (!this.db.run(`INSERT INTO lifecycle_publication_intents
       SELECT id,revision,?,?,?,? FROM lifecycle_publication_scopes WHERE id=? AND revision=?`,
       [at,version,items.length,publisher,scope,revision]).changes) throw new Error("Stale publication revision");
-    for (const item of items) this.stage(item,version,scope);
+    for (const item of items) this.stageItem(item,version,scope);
   }
 
   advance(scope: string, revision: number) {
@@ -85,8 +114,9 @@ export class VersionStore {
     if (!verified.length || expected.size !== members.length || staged.length !== members.length ||
         staged.some(id => !expected.has(id)) || new Set(verified).size !== verified.length || verified.some(id => !expected.has(id)))
       throw new Error("Incomplete or ambiguous item coverage");
+    assertVersionMembership(this.db,version);
     if (fence && !this.advance(fence.scope,fence.revision).changes) throw new Error("Scope changed during publication");
-    for (const item of verified) this.publish(item,version);
+    for (const item of verified) this.publishItem(item,version);
     if (!fence) this.db.run("DELETE FROM lifecycle_publications WHERE version_id=? AND status='staged' AND scope IS NULL",[version]);
   }
 
@@ -148,6 +178,11 @@ export class VersionStore {
   }
 
   stage(item: string, version: string, scope: string | null = null) {
+    assertVersionMembership(this.db,version);
+    this.stageItem(item,version,scope);
+  }
+
+  private stageItem(item: string, version: string, scope: string | null) {
     this.requireFiles(item,version);
     this.db.run("INSERT INTO lifecycle_publications VALUES(?,?,'staged',?)",[item,version,scope]);
   }
@@ -157,6 +192,11 @@ export class VersionStore {
       this.db.run("DELETE FROM lifecycle_publications WHERE item_id=? AND status='active'",[item]);
       return;
     }
+    assertVersionMembership(this.db,version);
+    this.publishItem(item,version);
+  }
+
+  private publishItem(item: string, version: string) {
     this.requireFiles(item,version);
     this.db.run(`INSERT INTO lifecycle_publications(item_id,version_id,status) VALUES(?,?,'active')
       ON CONFLICT(item_id,status) DO UPDATE SET version_id=excluded.version_id`,[item,version]);

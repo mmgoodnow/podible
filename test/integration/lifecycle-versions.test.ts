@@ -106,8 +106,8 @@ test("mixed catalog reopens with only one writable request and attempt history",
     for (const name of [
       "releases","media_torrents","managed_content_files",
       "asset_files",
-      "movie_targets","movie_versions","movie_version_files",
-      "tv_targets","tv_versions","tv_version_files","tv_version_file_episodes","tv_active_episodes"]) {
+      "movie_targets","movie_versions",
+      "tv_targets","tv_versions","tv_active_episodes"]) {
       expect(() => db.exec("DELETE FROM " + name)).toThrow(/view/);
     }
     const store = new LifecycleStore(db);

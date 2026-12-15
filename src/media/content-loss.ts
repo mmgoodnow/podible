@@ -4,6 +4,9 @@ import { videoHistory } from "../db/lifecycle/video-attempts";
 import type { Database } from "bun:sqlite";
 import { pendingPublications, advanceTv, clearEpisodes, selectMovie } from "../db/lifecycle/publications";
 import { lostFileDownloads } from "../db/lifecycle/origins";
+import { usesLifecycle } from "../db/lifecycle/installation";
+import { publicationFileUse } from "@podible/lifecycle/store";
+import { videoMembers } from "../db/lifecycle/video-members";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
 import type { RecoveryKey } from "./recovery-types";
@@ -43,6 +46,18 @@ export class ContentLossRepo {
     if (acquisitions.length > 100) return "Loss recovery acquisition history exceeds its bound";
     if (acquisitions.some(a => { const job = a.job_id === null ? null : this.getJob(a.job_id);
       return job ? ["queued", "running"].includes(job.status) : !a.finished_at; })) return "An acquisition still owns this target";
+    if (usesLifecycle(this.db)) {
+      // Only claim selections the matching catalog operation can actually clear.
+      const selections = this.db.query<{item:string;version:string},[number]>(movie
+        ? `SELECT 'movie:' || id AS item,'movie:' || active_version_id AS version
+           FROM movie_targets WHERE id=? AND active_version_id IS NOT NULL`
+        : `SELECT i.item_id AS item,'tv:' || a.version_id AS version FROM tv_active_episodes a
+           JOIN lifecycle_tv_items i USING(target_id,entry_id,episode_id) WHERE a.target_id=?`).all(id);
+      const use = publicationFileUse(this.db,fileIds.map(file => "managed:" + file),selections);
+      if (use === "unselected") return "Lost file is not part of this exact selected target";
+      if (use === "shared") return "Another selected target shares this lost file; joint invalidation is required";
+      return null;
+    }
     for (const fileId of fileIds) {
       const selected = movie
         ? this.db.query(`SELECT 1 FROM movie_targets t JOIN movie_version_files f ON f.version_id=t.active_version_id
@@ -103,6 +118,6 @@ export class ContentLossRepo {
 }
 
 export function assertVersionContentAvailable(db: Database, kind: "movie" | "tv", versionId: number) {
-  if (db.query(`SELECT 1 FROM ${kind}_version_files f JOIN media_content_losses l ON l.file_id=f.file_id WHERE f.version_id=? LIMIT 1`).get(versionId))
+  if (db.query(`SELECT 1 FROM ${videoMembers(db,kind)} f JOIN media_content_losses l ON l.file_id=f.file_id WHERE f.version_id=? LIMIT 1`).get(versionId))
     throw new Error("Version contains confirmed missing content; reacquire into new canonical identities");
 }

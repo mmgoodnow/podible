@@ -1,3 +1,4 @@
+import { videoMembers } from "../db/lifecycle/video-members";
 import { retentionRelations, sharedVersionFiles } from "../db/retention-relations";
 import { assertRetentionIdle } from "@podible/engine/retention";
 import { managedFile, bookUsesPath } from "./file-inventory";
@@ -122,10 +123,10 @@ export class TvRetentionRepo {
       const object = managedFile(this.db, file.id);
       if (object?.relative_path !== file.relativePath || object.size_bytes !== file.sizeBytes ||
           this.db.query("SELECT 1 FROM media_content_losses WHERE file_id=?").get(file.id)) throw new Error("TV retained canonical identity changed or was lost");
-      if (this.db.query(`SELECT 1 FROM tv_version_files f JOIN tv_versions v ON v.id=f.version_id WHERE f.file_id=? AND v.target_id<>? LIMIT 1`)
-        .get(file.id, plan.scope.targetId) || this.db.query("SELECT 1 FROM movie_version_files WHERE file_id=? LIMIT 1").get(file.id))
+      if (this.db.query(`SELECT 1 FROM ${videoMembers(this.db,"tv")} f JOIN tv_versions v ON v.id=f.version_id WHERE f.file_id=? AND v.target_id<>? LIMIT 1`)
+        .get(file.id, plan.scope.targetId) || this.db.query(`SELECT 1 FROM ${videoMembers(this.db,"movie")} WHERE file_id=? LIMIT 1`).get(file.id))
         throw new Error("TV object is shared across targets/domains");
-      const coverage = this.db.query("SELECT DISTINCT episode_id FROM tv_version_file_episodes WHERE file_id=? LIMIT 51").all(file.id) as { episode_id: number }[];
+      const coverage = this.db.query(`SELECT DISTINCT episode_id FROM ${videoMembers(this.db,"tv")} WHERE file_id=? LIMIT 51`).all(file.id) as { episode_id: number }[];
       if (!coverage.length || coverage.length > 50 || coverage.some((row) => !plan.episodes.some((episode) => episode.id === row.episode_id)))
         throw new Error("TV file crosses the whole-season boundary");
       const canonical = `${root}/objects/${file.relativePath}`;
@@ -220,7 +221,7 @@ export class TvRetentionRepo {
       const restoredEpisodeIds: number[] = [];
       if (target.revision === plan.retiredRevision && !this.selected(plan.scope.targetId, plan.episodes).length) {
         const restorable = plan.selected.filter((selected) => {
-          const files = this.db.query("SELECT file_id FROM tv_version_file_episodes WHERE version_id=? AND episode_id=? LIMIT 21")
+          const files = this.db.query(`SELECT file_id FROM ${videoMembers(this.db,"tv")} WHERE version_id=? AND episode_id=? LIMIT 21`)
             .all(selected.versionId, selected.episodeId) as { file_id: string }[];
           return files.length > 0 && files.length <= 20 && files.every((file) => presentFileIds.includes(file.file_id));
         });
