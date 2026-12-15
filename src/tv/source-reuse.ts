@@ -69,7 +69,8 @@ export async function reusableTvSources(repo: BooksRepo, targetId: number, acqui
       const archived = repo.getJsonState(tvVersionProofKey(version.id, acquisition.job_id, generation));
       if (archived) source = tvSourceSchema.parse(archived);
     }
-    if (source && bound(source, downloads)) {
+    if (source && bound(source, downloads) &&
+        !repo.releaseHealth.isOfferBlocked({ key: source.offerKey, infoHash: source.ref.nativeId })) {
       const key = `${source.ref.clientId}:${source.ref.nativeId}`;
       const saved = sources.get(key) ?? { source, accounted: new Map<number, Set<number>>() };
       const plan = z.object({ plan: z.object({ files: z.array(z.object({ fileIndex: count, episodeIds: z.array(z.number().int().positive()) })) }) }).safeParse(version.facts);

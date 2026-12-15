@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import type { JobRow } from "../../src/app-types";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
@@ -460,6 +461,22 @@ test("reporting a failed earlier attempt does not misidentify the successfully i
     expect(s.repo.releaseHealth.currentMovieNuke(s.request.targetId)).toBeNull();
     expect(s.repo.releaseHealth.isContentFileBlocked(s.repo.movies.version(old.versionId)!.files[0].id)).toBe(false);
     expect(s.report(old.source.id).replacements).toHaveLength(1);
+  } finally { await s.close(); }
+});
+
+test("a confirmed hash on another client blocks converted movie bytes without granting replacement", async () => {
+  const s = await setup();
+  try {
+    convertApplication(s.db);
+    const old = await s.initial();
+    const file = s.repo.movies.version(old.versionId)!.files[0]!;
+    const alias = s.repo.bookTorrents.reserve({ bookId: s.repo.catalog.createBook({ title: "Other", author: "Fixture" }).id,
+      clientId: "another-client", infoHash: old.source.native_id, rootPath: s.root, rootToken: randomUUID() });
+    const source = s.repo.reuseTorrent({ clientId: alias.client_id, nativeId: alias.info_hash })!;
+    expect(s.report(source.id).replacements).toEqual([]);
+    expect(s.repo.releaseHealth.isContentFileBlocked(file.id)).toBe(true);
+    expect(s.repo.releaseHealth.currentMovieNuke(s.request.targetId)).toBeNull();
+    expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
   } finally { await s.close(); }
 });
 

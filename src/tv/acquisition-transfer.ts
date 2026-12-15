@@ -37,8 +37,11 @@ export function transfer(run: TvRun, packs: ReturnType<typeof search>) {
   const attach = async (release: Evidence<ReturnType<typeof search>["select"]> | Registering) => {
     if (release.kind === "reuse") return release;
     const { plan: { prefix, attempt }, offer } = release;
+    if (ctx.repo.releaseHealth.isOfferBlocked(offer)) return new RejectedRelease("blocked", offer.key, offer.infoHash ?? undefined);
     const { metainfo, metadata } = await downloadDescriptor(ctx, "tv", prefix, release, current => services.fetchMetainfo(current));
     active();
+    if (ctx.repo.releaseHealth.isOfferBlocked({ key: offer.key, infoHash: metadata.infoHash }))
+      return new RejectedRelease("blocked", offer.key, metadata.infoHash);
     if (metadata.size > (settings.tv.maximumReleaseBytes ?? Infinity)) {
       emit(`${attempt}:oversize`, "replacing", "Release exceeds the configured size limit; selecting another release"); return new RejectedRelease("oversize", offer.key);
     }
@@ -73,7 +76,11 @@ export function transfer(run: TvRun, packs: ReturnType<typeof search>) {
     const registered = await attachDownload(ctx, {
       prefix, attempt,
       client: services.client, records: repo, layout,
-      acquisitionId: acquisition.id, offerKey: offer.key, metainfo, metadata, assertActive: active,
+      acquisitionId: acquisition.id, offerKey: offer.key, metainfo, metadata,
+      assertActive() {
+        active();
+        ctx.repo.releaseHealth.assertEligible(offer.key, metadata.infoHash);
+      },
       checkStorage: () => assertVideoStorage(ctx.repo, roots.contentRoot),
       currentMetainfo: () => ctx.repo.trackerAnnounces.currentMetainfo(offer.provider, metainfo),
       requireReuse: promotion ? {
@@ -130,6 +137,8 @@ export function transfer(run: TvRun, packs: ReturnType<typeof search>) {
     if (attachment.kind === "reuse") {
       const { reusable } = attachment;
       active();
+      if (ctx.repo.releaseHealth.isOfferBlocked({ key: reusable.offerKey, infoHash: reusable.ref.nativeId }))
+        return new RejectedRelease("blocked", reusable.offerKey, reusable.ref.nativeId);
       const observation = await services.client.inspect(reusable.ref).catch(error => {
         if (error instanceof TorrentNotFoundError) return null;
         throw error;
@@ -153,11 +162,14 @@ export function transfer(run: TvRun, packs: ReturnType<typeof search>) {
         return new RejectedRelease("reuse", reusable.offerKey, reusable.ref.nativeId);
       }
       active();
+      ctx.repo.releaseHealth.assertEligible(reusable.offerKey, reusable.ref.nativeId);
       const id = repo.bindDownload(acquisition.id, reusable.ref, reusable.location, reusable.offerKey);
       repo.observeDownload(id, observation);
       releaseEvidence = { key: reusable.offerKey, title: reusable.title, provider: reusable.provider };
     } else {
       const { ref, location, sourceRoot, shared, control, metadata, offer, reason } = attachment;
+      if (ctx.repo.releaseHealth.isOfferBlocked({ key: offer.key, infoHash: ref.nativeId }))
+        return new RejectedRelease("blocked", offer.key, ref.nativeId);
       releaseEvidence = offer;
       const observeDownload = async () => {
         const seen = await services.client.inspect(ref);

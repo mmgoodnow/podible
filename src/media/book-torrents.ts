@@ -199,7 +199,7 @@ export function legacyBookSnapshot(state: RtorrentDownloadState, hash: string): 
   };
 }
 
-type BookRepo = Pick<BooksRepo, "bookReleases"> & { catalog: Pick<BooksRepo["catalog"], "getBookRow"> } & {
+type BookRepo = Pick<BooksRepo, "bookReleases" | "releaseHealth"> & { catalog: Pick<BooksRepo["catalog"], "getBookRow"> } & {
   readonly bookTorrents: BookTorrentsRepo;
 };
 const locationFor = (binding: BookTorrentBinding): DownloadLocation => ({
@@ -381,6 +381,7 @@ export async function ensureBookTorrentAdded(
   bookId: number,
   metainfo: Uint8Array,
   options: {
+    offerKey?: string;
     bookTorrentClient?: TorrentClient;
     assertActive?: () => void;
     currentMetainfo?: () => Uint8Array;
@@ -395,13 +396,17 @@ export async function ensureBookTorrentAdded(
     )
   )
     throw new Error("Metainfo collides with the book torrent ownership marker");
-  options.assertActive?.();
+  const assertActive = () => {
+    options.assertActive?.();
+    repo.releaseHealth.assertEligible(options.offerKey ?? "", metadata.infoHash);
+  };
+  assertActive();
   let binding = repo.bookTorrents.get(metadata.infoHash);
   if (!binding) {
     const { rootPath, rootToken } = await managedRoot(settings.libraryRoot);
     const client =
       options.bookTorrentClient ?? managedBookTransmission(rootPath);
-    options.assertActive?.();
+    assertActive();
     binding = repo.bookTorrents.reserve({
       infoHash: metadata.infoHash,
       bookId,
@@ -430,11 +435,11 @@ export async function ensureBookTorrentAdded(
   await prepareCanonicalDownload({ contentRoot, sourceRoot: directory, clientId: client.id, metainfo,
     allowCreate: repo.bookTorrents.usesCanonicalDownload(binding), assertActive: options.assertActive });
   await validateDownloadTree(directory, metadata, contentRoot);
-  options.assertActive?.();
+  assertActive();
   if (reclaim) {
     const snapshot = await client.inspect(refFor(binding));
     validateSnapshot(binding, snapshot);
-    options.assertActive?.();
+    assertActive();
     binding = repo.bookTorrents.reclaimOrphan(binding, bookId);
   }
   const ref = await registerTransfer(client, {
@@ -444,7 +449,7 @@ export async function ensureBookTorrentAdded(
   });
   const snapshot = await client.inspect(ref);
   validateSnapshot(binding, snapshot);
-  await resumeDownload(client, { ref, location: locationFor(binding), assertActive: () => options.assertActive?.() }, snapshot, "start");
+  await resumeDownload(client, { ref, location: locationFor(binding), assertActive }, snapshot, "start");
   return binding;
   });
 }
@@ -483,9 +488,13 @@ export function bookDownloadClient(
       // Historical rTorrent records remain read-only; never adopt/control them.
       if (!binding) return;
       const client = clientFor(binding, override);
-      await resumeDownload(client, { ref: refFor(binding), location: locationFor(binding), assertActive });
+      await resumeDownload(client, { ref: refFor(binding), location: locationFor(binding), assertActive() {
+        assertActive();
+        repo.releaseHealth.assertEligible("", hash);
+      } });
     },
     async getImportSource(hash, assertActive) {
+      repo.releaseHealth.assertEligible("", hash);
       const binding = bindingFor(hash);
       if (!binding) return legacy.getImportSource(hash);
       const client = clientFor(binding, override);
@@ -519,6 +528,7 @@ export function bookDownloadClient(
         if (expected?.relativePath) await finalizeCanonicalDownloadFile(contentRoot, directory, file.path, expected.size);
         selectedPaths.push(file.path);
       }
+      repo.releaseHealth.assertEligible("", hash);
       return { basePath: directory, selectedPaths };
     },
   };

@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
 import { runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import type { TorrentClient, TorrentSnapshot } from "../../src/media/torrent-client";
@@ -65,6 +66,34 @@ test("complete TV sources tolerate explicit tracker failures, never storage faul
       { location: { ...snapshot.location, rootId: "foreign" } },
       { location: { ...snapshot.location, relativePath: "foreign" } },
     ]) expect(completeTvSource(f.source, { ...tracker, ...partial })).toBe(false);
+  } finally { await f.close(); }
+});
+
+test.each([true, false])("TV file defects respect exact origins and deny ambiguous reuse (source proof: %s)", async withSource => {
+  const f = await fixture();
+  try {
+    const failed = f.bind("a".repeat(40), "failed");
+    const actual = f.repo.tv.downloads(f.request.targetId).find(row => row.native_id === f.source.ref.nativeId)!;
+    const version = f.record(withSource);
+    f.repo.tv.finishAcquisition(f.acquisition.id);
+    const admin = f.repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
+    const report = (sourceTorrentId: number) => f.repo.releaseHealth.recordConfirmedNuke(
+      { reportId: randomUUID(), sourceTorrentId, reason: "Confirmed bad pack" }, admin.id);
+    const blocked = () => f.repo.releaseHealth.isContentFileBlocked("verified-0");
+    expect(blocked()).toBe(false);
+    report(failed);
+    expect(blocked()).toBe(!withSource);
+    convertApplication(f.db);
+    expect(blocked()).toBe(!withSource);
+    const reuse = () => reusableTvSources(f.repo, f.request.targetId, -1, [f.request.episodeIds[1]!]);
+    expect((await reuse()).sources).toHaveLength(withSource ? 1 : 0);
+    if (withSource) f.repo.tv.stagePublication(f.request.targetId, version);
+    report(actual.id);
+    expect(blocked()).toBe(true);
+    expect((await reuse()).sources).toEqual([]);
+    if (withSource) expect(() => f.repo.tv.promotePublication(f.request.targetId, version,
+      f.repo.tv.target(f.request.targetId)!.revision)).toThrow("confirmed defective");
+    expect(f.repo.tv.activeEpisodes(f.request.targetId)).toEqual([]);
   } finally { await f.close(); }
 });
 

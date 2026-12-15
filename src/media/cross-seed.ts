@@ -149,6 +149,7 @@ export async function crossSeedPlan(repo: BooksRepo, settings: AppSettings, comm
       const members: ReuseSourceFile[] = [];
       for (const file of page) {
         effectCheckpoint();
+        if (repo.releaseHealth.isContentFileBlocked(file.id)) continue;
         try {
           let sourcePath: string;
           if (isBookCrossSeedScope(command.scope)) {
@@ -162,7 +163,6 @@ export async function crossSeedPlan(repo: BooksRepo, settings: AppSettings, comm
             if (await adoptBookContent(settings.libraryRoot, sourcePath) !== sourcePath)
               throw new Error("Reuse book source ownership changed");
           } else {
-            if (repo.releaseHealth.isContentFileBlocked(file.id)) continue;
             z.string().uuid().parse(file.id);
             if (!file.relative_path.startsWith(`files/${file.id.slice(0, 2)}/${file.id}.`)) throw new Error("Reuse source is not in its registered UUID layout");
             sourcePath = path.resolve(contentRoot, file.relative_path);
@@ -230,6 +230,9 @@ async function runSeed(ctx: WorkerContext, job: JobRow, adapters: CrossSeedAdapt
   active();
   const services = command.scope.media === "movie" ? ctx.movieServices : command.scope.media === "tv" ? ctx.tvServices : undefined;
   const offer = crossSeedOffer(ctx.repo, command);
+  const blocked = (plan: ReusePlan) =>
+    ctx.repo.releaseHealth.isOfferBlocked({ key: offer.key, infoHash: plan.candidate.identity.v1 ?? null }) ||
+    plan.files.some(({ source }) => source && ctx.repo.releaseHealth.isContentFileBlocked(source.id, source.sourceTorrentId));
   const client = adapters.client?.(command.scope) ?? services?.client ?? await configuredClient(settings, command.scope);
   const native: Cursor | undefined = ctx.execution ? undefined : {
     v: 1, config: expected, client: client.id, offer: reuseDigest([offer.key, receipt.commandHash]), layout: null, poll: 0,
@@ -313,8 +316,7 @@ async function runSeed(ctx: WorkerContext, job: JobRow, adapters: CrossSeedAdapt
   // Preserve any completed legacy plan and its layout identity across upgrades.
   const saved = await durableStep<ReusePlan | null>(ctx, "reuse:plan", () => null);
   const plan = saved ?? await crossSeedPlan(ctx.repo, settings, command, bytes, ctx);
-  const sourceBlocked = () => plan.files.some(file => file.source && ctx.repo.releaseHealth.isContentFileBlocked(file.source.id));
-  if (sourceBlocked()) return finish({ kind: "skipped", reason: "Reuse source was confirmed nuked after planning" });
+  if (blocked(plan)) return finish({ kind: "skipped", reason: "Reuse source was confirmed nuked after planning" });
   if (plan.status === "rejected" || !plan.summary.likelyReuseBytes) return finish({ kind: "skipped", reason: plan.reasons.join("; ") || "No reusable registered files" });
   const { downloadRoot, contentRoot } = await storageRoots(settings, command.scope);
   const destination = path.join(downloadRoot, "reuse");
@@ -372,7 +374,7 @@ async function runSeed(ctx: WorkerContext, job: JobRow, adapters: CrossSeedAdapt
     if (wait > 0) await ctx.execution!.sleep("reuse:optimistic:older-files", wait);
     const ref = await durableStep(ctx, "reuse:optimistic:add", () => withTorrentRegistration(ctx.repo, { clientId: client.id, infoHash: metadata.infoHash }, async () => {
       active();
-      if (ctx.repo.crossSeed.isIncompatible(metadata.infoHash, plan.id) || sourceBlocked()) throw new Error("Optimistic reuse source is no longer eligible");
+      if (ctx.repo.crossSeed.isIncompatible(metadata.infoHash, plan.id) || blocked(plan)) throw new Error("Optimistic reuse source is no longer eligible");
       const owner = ctx.repo.crossSeed.registrationOwner(identity);
       if (ctx.repo.reuseTorrent(identity) && owner !== operationId) return { skipped: true as const };
       if (native && owner === operationId && ctx.repo.reuseTorrent(identity)) {
@@ -403,16 +405,16 @@ async function runSeed(ctx: WorkerContext, job: JobRow, adapters: CrossSeedAdapt
     if (!torrent || torrent.id !== registration.torrentId || plan.id !== registration.planId ||
         ref.clientId !== client.id || plan.candidate.identity.v1 !== ref.nativeId)
       throw new Error("Seed registration changed");
-    const sourceBlocked = () => plan.files.some(file => file.source && ctx.repo.releaseHealth.isContentFileBlocked(file.source.id));
     const controls = seedControls(client, ctx.repo.crossSeed, registration, active);
     const check = async (requireSeedOnly = true) => {
       active();
       if (ctx.repo.crossSeed.registrationOwner(ref) !== operationId) throw new Error("Optimistic registration ownership changed");
-      if (sourceBlocked() || ctx.repo.crossSeed.isIncompatible(metadata.infoHash, plan.id)) throw new Error("Optimistic registration is no longer eligible");
       const observation = await client.inspect(ref);
       if (!matchesTorrent(observation, ref, location) || observation.sizeBytes !== metadata.size)
         throw new Error("Optimistic registration lost its identity or layout");
       if (requireSeedOnly && observation.seedOnly !== true) throw new Error("Shared torrent lost its no-download file selection");
+      if (requireSeedOnly && (blocked(plan) || ctx.repo.crossSeed.isIncompatible(metadata.infoHash, plan.id)))
+        throw new Error("Optimistic registration is no longer eligible");
       return observation;
     };
     try {

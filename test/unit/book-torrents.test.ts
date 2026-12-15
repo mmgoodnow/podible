@@ -7,6 +7,9 @@ import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
+import { runSnatch } from "../../src/library/service";
+import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
+import { randomUUID } from "node:crypto";
 import { defaultSettings } from "../../src/settings";
 import { RtorrentClient } from "../../src/rtorrent";
 import {
@@ -89,6 +92,27 @@ async function fixture(native = false) {
     },
   };
 }
+
+test("a confirmed book defect blocks advertised and derived aliases, resume and import, not unrelated blank keys", async () => {
+  const f = await fixture();
+  try {
+    const { binding } = await f.attach();
+    const admin = f.repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
+    const torrent = f.repo.reuseTorrent({ clientId: binding.client_id, nativeId: binding.info_hash })!;
+    f.repo.releaseHealth.recordConfirmedNuke({ reportId: randomUUID(), sourceTorrentId: torrent.id, reason: "Corrupt" }, admin.id);
+    expect(f.repo.releaseHealth.isOfferBlocked({ key: "", infoHash: "f".repeat(40) })).toBe(false);
+    const request = { bookId: f.book.id, provider: "alias", title: "Other", mediaType: "audio" as const, url: "https://fixture.invalid/alias" };
+    f.repo.registrationCache.put({ ...request, key: torrentCacheKeyFor(request), infoHash: binding.info_hash, torrentBytes: metainfo() });
+    for (const infoHash of [binding.info_hash.toUpperCase(), null]) {
+      await expect(runSnatch(f.repo, f.settings, { ...request, infoHash }, { bookTorrentClient: f.client }))
+        .rejects.toThrow("confirmed defective");
+    }
+    await expect(f.reserve()).rejects.toThrow("confirmed defective");
+    const downloads = bookDownloadClient(f.repo, f.settings, f.client);
+    await expect(downloads.resumeDownload(binding.info_hash, () => {})).rejects.toThrow("confirmed defective");
+    await expect(downloads.getImportSource(binding.info_hash)).rejects.toThrow("confirmed defective");
+  } finally { await f.close(); }
+});
 
 test.each(["complete", "ordinary stall", "explicit stall", "manual stall"])("application-owned book transfer: %s", async scenario => {
   const f = await fixture(true);

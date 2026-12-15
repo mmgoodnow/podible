@@ -18,6 +18,7 @@ import { immediateTransaction, type SyncTransactionCallback } from "../db-transa
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { assertVersionContentAvailable } from "../media/content-loss";
+import { ReleaseHealthRepo } from "../media/release-health";
 import { backdropUrlSchema } from "../media/tmdb-artwork";
 import { NotificationsRepo } from "../notifications/repo";
 import { TV_SEASON_PACK_PROMOTION_MAX_TARGETS, TV_SEASON_PACK_PROMOTION_PILOT } from "./season-promotion-pilot";
@@ -901,6 +902,7 @@ export class TvRepo {
     this.transaction(() => {
       assertVersionContentAvailable(this.db, "tv", versionId);
       const { target, version } = this.ownedVersion(targetId, versionId);
+      this.assertHealthyFiles(version);
       if (selected) selectVersionFiles(version,selected);
       const prior = this.publications().find((p) => p.target_id === targetId);
       if (prior) {
@@ -913,6 +915,12 @@ export class TvRepo {
       if (target.revision !== revision) throw new Error("TV target changed during publication");
       stagePublication(this.db, "tv", targetId, versionId, revision, selected?.map(id => `tv:${targetId}:${id}`));
     });
+  }
+
+  private assertHealthyFiles(version: TvVersion) {
+    const health = new ReleaseHealthRepo(this.db);
+    if (version.files.some(file => health.isContentFileBlocked(file.id)))
+      throw new Error("Cannot publish a TV file from a confirmed defective release");
   }
 
   packRetirementNomination(targetId: number, packVersionId: number) {
@@ -1007,6 +1015,7 @@ export class TvRepo {
       const version = this.stagedVersion(versionId);
       const active = this.activeEpisodes(targetId);
       if (target.revision === expectedRevision + 1 && version.episodeIds.every((id) => active.some((a) => a.episode_id === id && a.version_id === versionId))) return;
+      this.assertHealthyFiles(version);
       const next = new Map(active.map((ep) => [ep.episode_id, ep.version_id]));
       for (const ep of version.episodeIds) next.set(ep, versionId);
       const previousFiles = this.publicationFiles([...new Set(active.map(ep => ep.version_id))].filter(id => id !== versionId));

@@ -6,6 +6,7 @@ import os from "node:os";
 import bencode from "bencode";
 import { createHash, randomUUID } from "node:crypto";
 import { runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { stewardshipBindingPage, TorrentStewardship, verifyStewardshipDirectory } from "../../src/media/torrent-stewardship";
 import { adoptBookContent, bookContentRoot } from "../../src/library/book-storage";
@@ -21,7 +22,7 @@ import { jobLockKeys, lockSetsConflict } from "../../src/worker/locks";
 import type { DownloadLocation, TorrentClient } from "../../src/media/torrent-client";
 import type { WorkerContext } from "../../src/worker/context";
 
-async function fixture(media: "audio" | "ebook") {
+async function fixture(media: "audio" | "ebook", withRelease = false) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "book-reuse-")));
   const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
@@ -31,7 +32,9 @@ async function fixture(media: "audio" | "ebook") {
   await fs.writeFile(source, "abcdefgh");
   const canonical = await adoptBookContent(settings.libraryRoot, source);
   const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: media });
-  const asset = repo.assets.addAsset({ bookId: book.id, manifestationId: manifestation.id,
+  const release = withRelease ? repo.bookReleases.create({ bookId: book.id, mediaType: media, provider: "Original",
+    title: book.title, infoHash: "1".repeat(40), url: "https://fixture.invalid/original" }) : undefined;
+  const asset = repo.assets.addAsset({ bookId: book.id, manifestationId: manifestation.id, sourceReleaseId: release?.id,
     kind: "single", mime: media === "audio" ? "audio/mpeg" : "application/epub+zip",
     totalSize: 8, files: [{ path: canonical, sourcePath: source, size: 8, start: 0, end: 7, durationMs: 1000 }] });
   const other = repo.assets.addManifestation({ bookId: book.id, kind: media === "audio" ? "ebook" : "audio" });
@@ -69,6 +72,31 @@ async function fixture(media: "audio" | "ebook") {
   return { root, db, repo, settings, book, scope, asset, manifestation, canonical, source, metainfo, metadata, command, result, ctx, client,
     counts: () => ({ adds, resumes }), close: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
+
+for (const media of ["audio", "ebook"] as const) test(`${media} cross-seed excludes the defective contribution, not the entire edition`, async () => {
+  const f = await fixture(media, true);
+  try {
+    const release = f.repo.bookReleases.forBook(f.book.id)[0]!;
+    const rootPath = path.join(f.settings.libraryRoot, ".podible", "downloads");
+    await fs.mkdir(rootPath, { recursive: true });
+    f.repo.bookTorrents.reserve({ bookId: f.book.id, infoHash: release.info_hash, clientId: f.client.id, rootPath, rootToken: randomUUID() });
+    f.repo.bookTorrents.attach(release.info_hash, release.id);
+    const torrent = f.repo.reuseTorrent({ clientId: f.client.id, nativeId: release.info_hash })!;
+    const admin = f.repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
+    const plan = () => crossSeedPlan(f.repo, f.settings, f.command, f.metainfo);
+    expect((await plan()).sources).toHaveLength(1);
+    f.repo.releaseHealth.recordConfirmedNuke({ reportId: randomUUID(), sourceTorrentId: torrent.id, reason: "Bad part" }, admin.id);
+    expect((await plan()).sources).toEqual([]);
+    convertApplication(f.db);
+    expect((await plan()).sources).toEqual([]);
+    const file = path.join(f.root, "second.mp3");
+    await fs.writeFile(file, "other123");
+    const healthy = await adoptBookContent(f.settings.libraryRoot, file);
+    f.repo.assets.addAsset({ bookId: f.book.id, manifestationId: f.manifestation.id, kind: "single", mime: "audio/mpeg",
+      totalSize: 8, sequenceInManifestation: 1, files: [{ path: healthy, size: 8, start: 0, end: 7, durationMs: 1000 }] });
+    expect((await plan()).sources.map(source => source.path)).toEqual([healthy]);
+  } finally { await f.close(); }
+});
 
 for (const media of ["audio", "ebook"] as const) test(`${media} reuses owned hardlinked book content through the durable shared executor`, async () => {
   const f = await fixture(media);

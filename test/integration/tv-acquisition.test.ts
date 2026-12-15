@@ -515,6 +515,33 @@ test("resuming a waiting TV batch clears temporary pack status on publication", 
   } finally { await s.close(); }
 });
 
+test("TV skips a confirmed pack and its hashless alias before registration", async () => {
+  const s = await setup(["tvdb:201"]);
+  try {
+    convertApplication(s.db);
+    const a = s.enqueue();
+    const bad = s.fixture.addPack("bad", ["tvdb:201"]);
+    const alias = s.fixture.addPack("alias", ["tvdb:201"]);
+    const good = s.fixture.addPack("good", ["tvdb:201"]);
+    const sourceTorrentId = s.repo.tv.bindDownload(a.id, { clientId: "previous", nativeId: bad.infoHash },
+      { rootId: "tv", relativePath: "previous" }, bad.key);
+    const admin = s.repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
+    s.repo.releaseHealth.recordConfirmedNuke({ reportId: randomUUID(), sourceTorrentId, reason: "Bad pack" }, admin.id);
+    const fetched: string[] = [];
+    const services = s.fixture.services;
+    services.search = async () => ({ offers: [bad, { ...alias, infoHash: null }, good], warnings: [] });
+    services.fetchMetainfo = async offer => {
+      fetched.push(offer.key);
+      return s.fixture.packs.get(offer.key === "alias" ? bad.infoHash : offer.infoHash!)!.metainfo;
+    };
+    await acquireTv(s.context, s.repo.getJob(a.job_id!)!, services);
+    expect(fetched).toEqual(["alias", "good"]);
+    expect(s.fixture.sourceAdds).toBe(1);
+    expect(s.fixture.inspections.map(row => row.key)).toEqual(["good"]);
+    expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(1);
+  } finally { await s.close(); }
+});
+
 test("TV fetch resolves the current inbox URL even when it rotates after selection", async () => {
   const s = await setup(["tvdb:201"]);
   try {

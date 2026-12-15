@@ -35,6 +35,8 @@ export function importStages(run: TvRun) {
         return prepared.source;
       })
       : prepared.source;
+    if (ctx.repo.releaseHealth.isOfferBlocked({ key: source.offerKey, infoHash: source.ref.nativeId }))
+      return new RejectedRelease("blocked", source.offerKey, source.ref.nativeId);
     const { sourceRoot } = await tvSourceFiles(source, services.client, settings.tv.managedRoot);
     const { ref } = source;
     const state: TvInspection | undefined = inspections && (prior ?? {
@@ -121,6 +123,7 @@ export function importStages(run: TvRun) {
 
   const claim = async (inspection: Evidence<typeof inspect>) => {
     const { source, sourceRoot, ref, prefix, files, eligible, plan, releaseEvidence, prepared } = inspection;
+    ctx.repo.releaseHealth.assertEligible(source.offerKey, ref.nativeId);
     if (inspection.state) checkBinding(inspection.state);
     const adoptionSource = await tvSourceFiles(source, services.client, settings.tv.managedRoot);
     const sourceByIndex = new Map(adoptionSource.files.map(file => [file.index, file]));
@@ -182,6 +185,7 @@ export function importStages(run: TvRun) {
       content.push({ ...stored, probe: candidate.probe, episodeIds: mapping.episodeIds });
     }
     await tvSourceFiles(source, services.client, settings.tv.managedRoot);
+    ctx.repo.releaseHealth.assertEligible(source.offerKey, ref.nativeId);
     if (inspection.state) checkBinding(inspection.state);
     const facts = {
       identityVerified: true, plan, provider: releaseEvidence.provider, releaseTitle: releaseEvidence.title, selectedOfferKey: releaseEvidence.key,

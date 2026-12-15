@@ -61,7 +61,11 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     const plan = resumePlan(attempt);
     if (!plan || source.ref.clientId !== services.client.id) throw new Error("TV transfer changed");
     const attachment = await restoreDownload({
-      records: repo, client: services.client, layout, acquisitionId: acquisition.id, assertActive: active,
+      records: repo, client: services.client, layout, acquisitionId: acquisition.id,
+      assertActive() {
+        active();
+        ctx.repo.releaseHealth.assertEligible(source.offerKey, source.ref.nativeId);
+      },
       linked: () => repo.acquisitionDownloads(acquisition.id), downloadId: pending.downloadId,
       location: source.location, infoHash: source.ref.nativeId, shared: pending.shared,
     });

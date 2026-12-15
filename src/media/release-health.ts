@@ -2,7 +2,7 @@ import { videoTransfers } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import type { Database } from "bun:sqlite";
 import { refreshProofs } from "../db/lifecycle/file-proofs";
-import { versionDownloads } from "../db/lifecycle/origins";
+import { fileDefectCandidates, versionDownloads } from "../db/lifecycle/origins";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
@@ -59,7 +59,7 @@ export class ReleaseHealthRepo {
   isOfferBlocked(offer: Pick<ReleaseOffer, "key" | "infoHash">): boolean {
     const hash = offer.infoHash?.toLowerCase() ?? "";
     const rows = this.db.query(`SELECT value_json FROM app_state WHERE key>=? AND key<? AND
-      (json_extract(value_json,'$.source.offerKey')=? OR (?<>'' AND lower(json_extract(value_json,'$.source.nativeId'))=?))`)
+      (nullif(json_extract(value_json,'$.source.offerKey'),'')=? OR (?<>'' AND lower(json_extract(value_json,'$.source.nativeId'))=?))`)
       .all(PREFIX, PREFIX + "~", offer.key, hash, hash) as { value_json: string }[];
     return rows.some((row) => evidenceSchema.parse(JSON.parse(row.value_json)).status === "confirmed-nuked");
   }
@@ -121,18 +121,59 @@ export class ReleaseHealthRepo {
     return evidence && target.acquisition_id ? { versionId: target.active_version_id, acquisitionId: target.acquisition_id, evidence } : null;
   }
 
-  isContentFileBlocked(fileId: string): boolean {
+  assertEligible(key: string, infoHash: string) {
+    if (this.isOfferBlocked({ key, infoHash })) throw new Error("Source is a confirmed defective release");
+  }
+
+  isContentFileBlocked(fileId: string, sourceTorrentId?: string): boolean {
+    // Sealed pack members can be reused before any version claims them.
+    if (sourceTorrentId !== undefined) {
+      const source = this.source(Number(sourceTorrentId));
+      if (!source || this.isOfferBlocked({ key: source.offerKey, infoHash: source.nativeId })) return true;
+    }
+    if (!this.db.query("SELECT 1 FROM app_state WHERE key>=? AND key<? LIMIT 1").get(PREFIX, PREFIX + "~")) return false;
+    const asset = fileId.startsWith("book-file:") ? fileId.slice("book-file:".length) : null;
+    if (asset !== null) {
+      // Historical book imports can have a release hash but no managed registration.
+      const release = this.db.query<{ info_hash: string }, [string]>(`SELECT r.info_hash FROM asset_files f
+        JOIN assets a ON a.id=f.asset_id JOIN releases r ON r.id=a.source_release_id WHERE f.id=?`).get(asset);
+      if (release && this.isOfferBlocked({ key: "", infoHash: release.info_hash })) return true;
+    }
+    const candidates = fileDefectCandidates(this.db, asset === null ? "managed:" + fileId : "asset:" + asset);
+    if (candidates) return candidates.some(row => this.isOfferBlocked(row) ||
+      !!row.heldHash && this.isOfferBlocked({ key: "", infoHash: row.heldHash }));
+    if (asset !== null) return false;
+    const episodes = this.db.query<{ id: number }, [string]>("SELECT version_id AS id FROM tv_version_files WHERE file_id=?").all(fileId);
+    if (episodes.some(row => this.legacyTvVersionBlocked(row.id))) return true;
     const versions = this.db.query("SELECT version_id FROM movie_version_files WHERE file_id=?").all(fileId) as { version_id: number }[];
     return versions.some((version) => this.isMovieVersionBlocked(version.version_id));
   }
 
+  private legacyTvVersionBlocked(versionId: number) {
+    const version = this.db.query<{ acquisition_id: number; facts_json: string }, [number]>(
+      "SELECT acquisition_id,facts_json FROM tv_versions WHERE id=?").get(versionId)!;
+    const source = JSON.parse(version.facts_json)?.source;
+    if (typeof source?.ref?.nativeId === "string" &&
+        this.isOfferBlocked({ key: source.offerKey ?? "", infoHash: source.ref.nativeId })) return true;
+    const rows = this.db.query<{ key: string; infoHash: string; client: string }, [number]>(`
+      SELECT t.offer_key AS key,t.native_id AS infoHash,t.client_id AS client
+      FROM tv_acquisition_downloads d JOIN media_torrents t ON t.id=d.torrent_id
+      WHERE d.acquisition_id=?`).all(version.acquisition_id);
+    const exact = rows.find(row => row.client === source?.ref?.clientId && row.infoHash === source?.ref?.nativeId &&
+      (source.offerKey ?? row.key) === row.key && (source.manifest?.infoHash ?? row.infoHash) === row.infoHash);
+    return exact ? this.isOfferBlocked(exact) : rows.some(row => this.isOfferBlocked(row));
+  }
+
   isMovieVersionBlocked(versionId: number): boolean {
     const sources = this.versionSources(versionId);
-    if (sources.length) return sources.some((source) => this.evidence(source.id));
+    if (sources.length) return sources.some(source => this.evidence(source.id) ||
+      this.isOfferBlocked({ key: source.offerKey, infoHash: source.nativeId }));
     // Ambiguous legacy lineage must not launder bytes from a known nuked attempt.
-    return (this.db.query(`SELECT d.torrent_id AS id FROM movie_versions v
-      JOIN ${videoTransfers(this.db,"movie")} d ON d.acquisition_id=v.acquisition_id WHERE v.id=?`)
-      .all(id.parse(versionId)) as { id: number }[]).some((source) => this.evidence(source.id));
+    return this.db.query<{ key: string; infoHash: string }, [number]>(`
+      SELECT t.offer_key AS key,t.native_id AS infoHash FROM movie_versions v
+      JOIN ${videoTransfers(this.db,"movie")} d ON d.acquisition_id=v.acquisition_id
+      JOIN media_torrents t ON t.id=d.torrent_id WHERE v.id=?`)
+      .all(id.parse(versionId)).some(source => this.isOfferBlocked(source));
   }
 
   activeMovieTargets(torrentId: number): number[] {

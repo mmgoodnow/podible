@@ -16,6 +16,7 @@ import { z } from "zod";
 import type { TorznabResult } from "../library/torznab";
 import { audioEditionLabels, audioEditionSchema, markAudioEditionNoMatch, requireAudioEditionRequest, type AudioEdition } from "../library/audio-editions";
 import { normalizeInfoHash } from "../media/torrent";
+import { releaseOfferFromResult } from "../media/release-offer";
 
 export type AcquirePayload = {
   bookId?: number;
@@ -105,7 +106,9 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
       if (!repair && baseline && !bookAutomaticUpgradeAllowed(ctx.repo, book.id, media)) return result;
 
       const query = `${book.title} ${book.author}`.trim();
+      const blocked = (candidate: TorznabResult) => ctx.repo.releaseHealth.isOfferBlocked(releaseOfferFromResult(candidate));
       const select = (results: TorznabResult[], completeFreshBatch = false) => {
+        results = results.filter(candidate => !blocked(candidate));
         const owned = audioEdition ? ctx.repo.bookReleases.forBook(book.id) : [];
         const tryDecisions = completeFreshBatch && !audioEdition && !repair && !baseline &&
           !payload.feedCandidateIds && !payload.considerUpgrade && !payload.forceAgent && !payload.priorFailure && !ctx.modelProvider;
@@ -176,6 +179,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
             ? feedSelection.partIds[selectionIndex].map((id) =>
                 currentFeedCandidates(ctx, [id], media)[0].result)
             : selection.parts;
+          if (parts.some(blocked)) throw new Error("Book selection contains a confirmed defective release");
           workerLog(
             ctx,
             `[acquire] job=${job.id} book=${book.id} media=${media} selection=${selectionIndex} mode=${decision.mode} confidence=${decision.confidence.toFixed(

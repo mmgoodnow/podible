@@ -286,6 +286,11 @@ export async function runSnatch(
 
   const providerGuid = request.providerGuid?.trim() || null;
   const explicitHash = resolveInfoHash(request.infoHash);
+  const offer = releaseOfferFromResult(evidence?.selected ?? {
+    ...request, guid: providerGuid, infoHash: request.infoHash ?? null, sizeBytes: request.sizeBytes ?? null,
+    seeders: null, leechers: null, raw: {},
+  });
+  repo.releaseHealth.assertEligible(offer.key, explicitHash ?? "");
   let manifestationId = request.manifestationId ?? null;
   let sequenceInManifestation = request.sequenceInManifestation ?? null;
   if (sequenceInManifestation !== null && (!Number.isInteger(sequenceInManifestation) || sequenceInManifestation < 0)) {
@@ -325,6 +330,7 @@ export async function runSnatch(
   );
   snatchLog(`[snatch] fetch_torrent ok bytes=${torrentBytes.byteLength} cache_hit=${cacheHit}`);
   const derivedHash = metadata.infoHash;
+  repo.releaseHealth.assertEligible(offer.key, derivedHash);
   snatchLog(`[snatch] derived_hash=${derivedHash}`);
 
   if (runtime.audioEditionRequestId !== undefined) {
@@ -361,6 +367,7 @@ export async function runSnatch(
   snatchLog(`[snatch] private Transmission add begin`);
   try {
     await ensureBookTorrentAdded(repo, settings, request.bookId, torrentBytes, {
+      offerKey: offer.key,
       currentMetainfo: () => repo.trackerAnnounces.currentMetainfo(request.provider, torrentBytes),
       bookTorrentClient: runtime.bookTorrentClient,
       assertActive: runtime.assertActive ?? (() => runtime.execution?.assertActive()),
@@ -372,6 +379,7 @@ export async function runSnatch(
   }
 
   return repo.transaction(() => {
+    repo.releaseHealth.assertEligible(offer.key, derivedHash);
     retainManualChoice();
     const existing = repo.bookReleases.byInfoHash(derivedHash);
     if (existing) {

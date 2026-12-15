@@ -129,6 +129,28 @@ test.each(["http", "network", "inventory"])("detached Activity explains a failed
   } finally { await f.cleanup(); }
 });
 
+test("a defect confirmed during seed admission prevents resume of the registered layout", async () => {
+  const f = await fixture(undefined, undefined, "", true);
+  try {
+    await fs.utimes(f.canonical, 1, 1);
+    const admin = f.repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
+    const client = f.adapters.client!(f.command.scope);
+    const inspect = client.inspect.bind(client);
+    client.inspect = async ref => {
+      const seen = await inspect(ref);
+      const source = f.repo.reuseTorrent(ref)!;
+      if (!f.repo.releaseHealth.evidence(source.id))
+        f.repo.releaseHealth.recordConfirmedNuke({ reportId: randomUUID(), sourceTorrentId: source.id, reason: "Bad copy" }, admin.id);
+      return seen;
+    };
+    queueCrossSeed(f.repo, f.command);
+    const tick = operationDispatcher(f.ctx);
+    expect(await tick()).toBe(true);
+    await expect(tick()).rejects.toThrow("no longer eligible");
+    expect(f.counts()).toEqual({ adds: 1, resumes: 0, stops: 1 });
+  } finally { await f.cleanup(); }
+});
+
 test.each(["lost acknowledgement", "changed client", "cooldown", "hold then cooldown", "revoked"])("isolated reuse: %s", async scenario => {
   const f = await fixture(undefined, undefined, "", true);
   try {

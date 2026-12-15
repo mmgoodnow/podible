@@ -112,17 +112,18 @@ export function search(run: TvRun) {
     let selection: Awaited<ReturnType<TvDecider["select"]>>;
     for (let wave = 0; ; wave++) {
       selection = await durableStep(ctx, `${prefix}:select:${wave}`, async () => {
+        const offers = search.offers.filter(offer => !ctx.repo.releaseHealth.isOfferBlocked(offer));
         const result: Awaited<ReturnType<TvDecider["select"]>> = promotion
-          ? { offer: search.offers.find(offer => !excluded.has(offer.key) && (offer.sizeBytes ?? 0) <= (settings.tv.maximumReleaseBytes ?? Infinity)) ?? null,
+          ? { offer: offers.find(offer => !excluded.has(offer.key) && (offer.sizeBytes ?? 0) <= (settings.tv.maximumReleaseBytes ?? Infinity)) ?? null,
             reason: "Checking season pack from the release inbox" }
           : await services.decider(entry).select({ entry, episodes, policy, excludedOfferKeys: [...excluded],
-            maximumReleaseBytes: settings.tv.maximumReleaseBytes ?? undefined, offers: search.offers,
+            maximumReleaseBytes: settings.tv.maximumReleaseBytes ?? undefined, offers,
             allowDecisions: attempt === 0 && wave === 0 && !intake.feedOffers?.length && !search.deferred?.length && !search.warnings.length });
         if (result.offer && excluded.has(result.offer.key)) throw new Error("TV selector repeated a retained failed release");
         if (result.offer && !promotion) {
           active();
           rememberSelectedCopies(ctx.repo, { media: "tv", targetId: target.id }, acquisition.id, result.offer,
-            (result.matchingOffers ?? []).filter(copy => !excluded.has(copy.key) &&
+            (result.matchingOffers ?? []).filter(copy => !excluded.has(copy.key) && !ctx.repo.releaseHealth.isOfferBlocked(copy) &&
               (copy.sizeBytes === null || copy.sizeBytes <= (settings.tv.maximumReleaseBytes ?? Infinity))));
         }
         active(); repo.decision(acquisition.id, { ...intake, selection: { title: result.offer?.title ?? null, provider: result.offer?.provider ?? null, reason: result.reason }, attempt });
@@ -168,7 +169,8 @@ export function search(run: TvRun) {
           const parsed = tvSourceSchema.safeParse(JSON.parse(row.source_json));
           if (!parsed.success) continue;
           const source = parsed.data;
-          if (source.ref.clientId !== services.client.id || triedSources.has(`${source.ref.clientId}:${source.ref.nativeId}`) ||
+          if (ctx.repo.releaseHealth.isOfferBlocked({ key: source.offerKey, infoHash: source.ref.nativeId }) ||
+              source.ref.clientId !== services.client.id || triedSources.has(`${source.ref.clientId}:${source.ref.nativeId}`) ||
               (retry.scopedRecovery && excludedHashes.has(source.ref.nativeId))) continue;
           const seen = await observePack(source);
           if (seen && (completeTvSource(source, seen) || canWaitForPack(seen))) viable.push({ id: row.torrent_id, source, observation: seen });
@@ -176,6 +178,7 @@ export function search(run: TvRun) {
         return viable;
       });
       for (const { id, source, observation } of pack) {
+        if (ctx.repo.releaseHealth.isOfferBlocked({ key: source.offerKey, infoHash: source.ref.nativeId })) continue;
         const coverage = await coverPack(`${prefix}:pack-coverage:${id}`, source);
         if (coverage.length !== episodes.length) continue;
         if (!await waitForPack(`${prefix}:sibling-pack:${id}`, source, observation, coverage, selection.reason)) continue;

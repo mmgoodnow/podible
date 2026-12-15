@@ -7,6 +7,29 @@ import { usesLifecycle } from "./installation";
 const versionOffer = `JOIN lifecycle_version_releases r
   ON r.version_id=o.version_id AND r.acquisition_id=o.acquisition_id AND r.release_id GLOB 'offer:?*'`;
 
+// Denial evidence only. Without a proved origin, any attempt for this
+// contribution could have supplied the bytes. Never use these rows to
+// authorize replacement, retirement, or control of a registration.
+export function fileDefectCandidates(db: Database, fileId: string) {
+  if (!usesLifecycle(db)) return null;
+  return db.query<{ key: string; infoHash: string; heldHash: string | null }, [string]>(`
+    SELECT DISTINCT coalesce(substr(r.release_id,length('offer:')+1),k.offer_key,'') AS key,
+      coalesce(t.native_id,'') AS infoHash,h.native_id AS heldHash
+    FROM lifecycle_version_files f
+    JOIN lifecycle_versions v ON v.id=f.version_id
+    LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
+    LEFT JOIN lifecycle_origin_holds h USING(version_id)
+    LEFT JOIN lifecycle_version_transfers o ON o.version_id=f.version_id
+      AND o.acquisition_id=coalesce(s.acquisition_id,v.acquisition_id) AND h.version_id IS NULL
+    LEFT JOIN lifecycle_version_releases r ON r.version_id=o.version_id
+      AND r.acquisition_id=o.acquisition_id AND r.release_id GLOB 'offer:?*'
+    LEFT JOIN lifecycle_acquisition_transfers a ON a.acquisition_id=coalesce(s.acquisition_id,v.acquisition_id)
+      AND (o.transfer_id IS NULL OR a.transfer_id=o.transfer_id)
+    LEFT JOIN lifecycle_transfers t ON t.id=a.transfer_id
+    LEFT JOIN torrent_keys k ON k.transfer_id=a.transfer_id
+    WHERE f.file_id=?`).all(fileId);
+}
+
 // null means an unconverted installation; an empty result is deliberately
 // different: no verified download, even if an attempt has one candidate.
 export function versionDownloads(db: Database, versionId: string) {
