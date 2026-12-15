@@ -1,10 +1,12 @@
 import { type Alternatives } from "@podible/engine/acquisition";
+import { searchPositions } from "@podible/engine/choices";
+import { z } from "zod";
 import { matchesTorrent, DOWNLOAD_STALL_MS } from "../media/download-lifecycle";
 import { waitForTorrentCompletion } from "../worker/media-completion";
 import path from "node:path";
 import { durableStep } from "../worker/context";
 import { providerStep, waitForIndexers } from "../worker/provider-step";
-import { rememberSelectedCopies } from "../media/selected-copies";
+import { reviewedSelection } from "../worker/video-selection";
 import { type TvDecider } from "./agents";
 import { refreshFeedOffers } from "../media/feed-offers";
 import { completeTvSource, reusableTvSources, tvSourceSchema, type TvSource } from "./source-reuse";
@@ -26,6 +28,9 @@ export function search(run: TvRun) {
     roots, active, emit, promotionScope, stopPromotion, sharedSearch, snapshot, episodes,
     packProbes, policy, excluded, retry, excludedHashes, history, stalledPacks,
   } = run;
+  const choices = reviewedSelection(ctx.repo,history,{media:"tv",targetId:target.id},acquisition.id,
+    [run.expected,snapshot.episodeIds,policy,promotion?.fingerprint,intake.feedOffers?.map(o => o.key)],
+    z.object({reason:z.string()}));
   const splitStalledBatch = async () => {
     if (promotion || !stalledPacks.length || intake.stalledPacks || retry.capacityProblem || episodes.length < 2) return false;
     const handedOff = await durableStep(ctx, "tv:split-stalled-pack", () => ctx.repo.transaction(() => {
@@ -85,7 +90,7 @@ export function search(run: TvRun) {
   };
   const attempts = [
     ...(snapshot.sourceReuse ? snapshot.reuseSources ?? [] : []).map(({ source, skipFileIndexes }, attempt) => ({ source: source as TvSource | null, skipFileIndexes, attempt, prefix: `tv:reuse:${attempt}` })),
-    ...Array.from({ length: 3 }, (_, attempt) => ({ source: null as TvSource | null, skipFileIndexes: [] as number[], attempt, prefix: `tv:attempt:${attempt}` })),
+    ...searchPositions.map((attempt: number) => ({ source: null as TvSource | null, skipFileIndexes: [] as number[], attempt, prefix: `tv:attempt:${attempt}` })),
   ];
   const triedSources=new Set((snapshot.reuseSources??[]).map(item=>`${item.source.ref.clientId}:${item.source.ref.nativeId}`));
   let reuseSequence=(snapshot.reuseSources??[]).length;
@@ -107,6 +112,9 @@ export function search(run: TvRun) {
     }
     const probe = packProbes[attempt];
     if (packProbes.length && !probe) return exhausted();
+    const saved = choices.resume(attempt);
+    if (saved === "skip") return "retry" as const;
+    if (saved) return {kind:"new" as const,plan,offer:saved.offer,reason:saved.review.reason};
     const searchEpisodes = probe ? [probe] : episodes;
     emit(`${attempt}:searching`, "searching", `Searching releases for ${entry.title}`);
     let search = await providerStep(ctx, `${prefix}:search`, () => promotion || (attempt === 0 && intake.feedOffers?.length)
@@ -124,13 +132,16 @@ export function search(run: TvRun) {
             maximumReleaseBytes: settings.tv.maximumReleaseBytes ?? undefined, offers,
             allowDecisions: attempt === 0 && wave === 0 && !intake.feedOffers?.length && !search.deferred?.length && !search.warnings.length });
         if (result.offer && excluded.has(result.offer.key)) throw new Error("TV selector repeated a retained failed release");
-        if (result.offer && !promotion) {
+        ctx.repo.transaction(() => {
           active();
-          rememberSelectedCopies(ctx.repo, { media: "tv", targetId: target.id }, acquisition.id, result.offer,
-            (result.matchingOffers ?? []).filter(copy => !excluded.has(copy.key) && !history.find(copy.key,copy.infoHash) && !ctx.repo.releaseHealth.isOfferBlocked(copy) &&
-              (copy.sizeBytes === null || copy.sizeBytes <= (settings.tv.maximumReleaseBytes ?? Infinity))));
-        }
-        active(); repo.decision(acquisition.id, { ...intake, selection: { title: result.offer?.title ?? null, provider: result.offer?.provider ?? null, reason: result.reason }, attempt });
+          if (result.offer) {
+            const copies = promotion ? [] : (result.matchingOffers ?? []).filter(copy =>
+              !excluded.has(copy.key) && !history.find(copy.key,copy.infoHash) && !ctx.repo.releaseHealth.isOfferBlocked(copy) &&
+              (copy.sizeBytes === null || copy.sizeBytes <= (settings.tv.maximumReleaseBytes ?? Infinity)));
+            choices.save(attempt,result.offer,result,copies);
+          }
+          repo.decision(acquisition.id, { ...intake, selection: { title: result.offer?.title ?? null, provider: result.offer?.provider ?? null, reason: result.reason }, attempt });
+        });
         return result;
       });
       const deferred = [...search.deferred ?? [], ...selection.deferred ?? []];

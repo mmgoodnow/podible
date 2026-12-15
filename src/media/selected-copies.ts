@@ -12,6 +12,7 @@ const copySchema = z.object({
 });
 const groupSchema = z.object({
   selected: offerSchema,
+  review: z.json().optional(),
   copies: z.array(z.object({ id: z.string().uuid(), ...copySchema.shape })).max(2000),
 });
 const copyKey = (id: string) => `cross-seed:selected-copy:${z.string().uuid().parse(id)}`;
@@ -27,7 +28,7 @@ export function selectedCopyId(value: string): string {
 
 /** Server-owned search evidence, captured before downloading, independent of RSS retention. */
 export function rememberSelectedCopies(repo: Pick<BooksRepo, "bookReleases" | "transaction" | "getJsonState" | "setJsonState">, scope: CrossSeedScope, acquisitionId: number,
-  selected: ReleaseOffer, alternatives: ReleaseOffer[] = []) {
+  selected: ReleaseOffer, alternatives: ReleaseOffer[] = [], review?: unknown) {
   crossSeedScopeSchema.parse(scope);
   z.number().int().positive().parse(acquisitionId);
   if (isBookCrossSeedScope(scope)) {
@@ -38,9 +39,17 @@ export function rememberSelectedCopies(repo: Pick<BooksRepo, "bookReleases" | "t
   const key = groupKey(scope, acquisitionId, selected.key);
   return repo.transaction(() => {
     const previous = repo.getJsonState<unknown>(key);
-    if (previous) return groupSchema.parse(previous);
+    if (previous) {
+      const group = groupSchema.parse(previous);
+      if (review === undefined) return group;
+      if (group.selected.key !== selected.key || group.selected.provider !== selected.provider ||
+          group.selected.infoHash !== selected.infoHash) throw new Error("Selection identity changed");
+      const refreshed = groupSchema.parse({ ...group,selected,review });
+      repo.setJsonState(key,refreshed);
+      return refreshed;
+    }
     const unique = [...new Map(alternatives.filter(offer => offer.key !== selected.key).map(offer => [offer.key, offer])).values()];
-    const group = groupSchema.parse({ selected, copies: unique.map(offer => ({
+    const group = groupSchema.parse({ selected, review, copies: unique.map(offer => ({
       id: selectedCopyId(JSON.stringify([scope, acquisitionId, selected.key, offer.key])),
       scope, acquisitionId, selectedOfferKey: selected.key, offer,
     })) });
@@ -51,6 +60,12 @@ export function rememberSelectedCopies(repo: Pick<BooksRepo, "bookReleases" | "t
     repo.setJsonState(source, [...new Set([...ids, ...group.copies.map(copy => copy.id)])]);
     return group;
   });
+}
+
+export function readSelection(repo: Pick<BooksRepo,"getJsonState">, scope: CrossSeedScope, acquisitionId: number, key: string) {
+  const group = groupSchema.parse(repo.getJsonState(groupKey(scope,acquisitionId,key)));
+  if (group.selected.key !== key) throw new Error("Selection identity changed");
+  return group;
 }
 
 export function selectedCopyOffer(repo: Pick<BooksRepo, "getJsonState">, scope: CrossSeedScope, id: string): ReleaseOffer {

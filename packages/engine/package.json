@@ -9,7 +9,7 @@
     "./rules": "./rules.ts",
     "./retention": "./retention.ts",
     "./acquisition": "./acquisition.ts",
-    "./rejections": "./rejections.ts",
+    "./choices": "./choices.ts",
     "./activation": "./activation.ts"
   }
 }

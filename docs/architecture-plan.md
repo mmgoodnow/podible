@@ -331,7 +331,7 @@ manual additions and a report arriving during upgrade review.
 
 **Acquisition decisions (local):** the [attempt store](../packages/lifecycle/attempts.ts)
 writes a choice to each reserved item's history. Movie, TV and book discovery
-now use the [same exclusions](../packages/engine/rejections.ts) on shared
+now use the [same exclusions](../packages/engine/choices.ts) on shared
 storage. A rejection follows the acquisition, not the whole library. Review
 an edition as a group, not as a veto on every contributing file. Explicit
 movie choices stop; automatic searches may substitute. An interrupted
@@ -343,7 +343,12 @@ two interruptions around a [TV inspection](../test/integration/tv-acquisition.te
 and an [ebook search](../test/integration/book-quality.test.ts) that queues
 one edition before rejecting another. A [conversion regression](../test/integration/blocked-registration.test.ts)
 exercises an unbatched pending TV add and a second interruption after proven
-absence. No provider URLs or review text are needed to replay these choices.
+absence. On shared storage both video workers resume the exact reviewed
+offer before fetching metainfo, without another indexer or model call.
+The [checkpoint](../src/worker/selection.ts) links a search position to
+private review evidence without putting provider URLs or review text in
+item history. A changed size limit triggers a new search; altered review
+evidence fails closed. Matching copies are not approved substitutes.
 
 This is not yet a common ranked queue: real video searches still regenerate
 alternatives and book download recovery can start another acquisition.

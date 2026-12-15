@@ -1904,6 +1904,10 @@ test("a rejected TV inspection after restart advances exactly once and never len
     await expect(run(false)).rejects.toThrow("Shutdown before replacement");
     s.reopen();
     s.repo.retryJob(job);
+    s.fixture.services.search = async () => { throw new Error("Restart repeated search"); };
+    const decider = s.fixture.services.decider;
+    s.fixture.services.decider = entry => ({ ...decider(entry),
+      select:async () => { throw new Error("Restart repeated selection"); } });
     await run(false);
     expect(s.repo.getJobStatus(job)).toBe("succeeded");
     expect(s.repo.tv.missingEpisodes(s.request.requestId)).toEqual([]);

@@ -478,7 +478,7 @@ test("a rejected ebook upgrade survives replay without disqualifying a new searc
     expect(client.adds).toHaveLength(0);
     expect(f.chosen()).toBe(old.id);
     const next = f.repo.createJob({type:"acquire",bookId:f.book.id,payload:{bookId:f.book.id,media:["ebook"]}});
-    expect(f.repo.rejectedOffers(next.id,"discovery:"+next.id,"ebook:"+f.book.id).entries).toEqual([]);
+    expect(f.repo.candidateHistory(next.id,"discovery:"+next.id,"ebook:"+f.book.id).entries).toEqual([]);
   } finally { await f.close(); }
 });
 

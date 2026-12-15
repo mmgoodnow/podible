@@ -1,4 +1,5 @@
 import { restoreDownload } from "../worker/attach-download";
+import { searchPositions } from "@podible/engine/choices";
 import { acquire, RejectedRelease, type Evidence, type Recovery } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import { durableStep, type WorkerContext } from "../worker/context";
@@ -76,7 +77,7 @@ export async function acquireMovie(
         if (reason === "stalled" || reason === "invalid-files") retry.feedDownloadFailed = Boolean(run.manual?.feedOffers);
       },
     },
-    attempts: [0, 1, 2], select, attach, resumePublication: resume, restore,
+    attempts: searchPositions, select, attach, resumePublication: resume, restore,
     async exhausted() {
       emit(
         "blocked",

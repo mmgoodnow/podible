@@ -1,21 +1,29 @@
 import { acceptCandidate } from "@podible/engine/rules";
 import { durableStep } from "../worker/context";
-import { evaluateVideoQuality } from "@podible/video/quality";
+import { evaluateVideoQuality, videoFactsSchema } from "@podible/video/quality";
+import { z } from "zod";
 import type { ReleaseSearch } from "../media/offers";
 import { RejectedRelease } from "@podible/engine/acquisition";
 import { providerStep, waitForIndexers } from "../worker/provider-step";
 import { refreshFeedOffer } from "../media/feed-offers";
-import { rememberSelectedCopies } from "../media/selected-copies";
+import { reviewedSelection } from "../worker/video-selection";
 
 import type { MovieRun } from "./acquisition-input";
+
+const review = z.object({facts:videoFactsSchema,reason:z.string()});
 
 export function search(run: MovieRun) {
   const {
     ctx, services, repo, acquisition, target, movie, settings, active, manual, initial, policy,
     current, replacingNukedCurrent, improvesOrRepairs, emit, priorKeys, excluded, retry,
   } = run;
+  const choices = reviewedSelection(ctx.repo,excluded,{media:"movie",targetId:target.id},acquisition.id,
+    [run.configuration,target.revision,initial.currentVersionId,policy,settings.movies.maximumReleaseBytes,
+      manual.manualOffer?.key,manual.feedOffers?.map(o => o.key)],review);
   const select = async (attempt: number) => {
     const prefix = `movie:attempt:${attempt}`;
+    const saved = choices.resume(attempt);
+    if (saved === "skip") return "retry" as const;
     const useFeed = Boolean(
       manual?.feedOffers &&
         (!retry.feedDownloadFailed ||
@@ -33,6 +41,9 @@ export function search(run: MovieRun) {
             : "Searching movie releases",
     );
     const { offer, selection, selectedInfoHash } = await (async () => {
+      if (saved) return {
+        offer:saved.offer,selection:{...saved.review,offerKey:saved.offer.key},selectedInfoHash:saved.offer.infoHash,
+      };
       for (let wave = 0; ; wave++) {
         const phase = wave ? `${prefix}:indexer-wave:${wave}` : prefix;
         const search = await providerStep<ReleaseSearch>(
@@ -102,20 +113,18 @@ export function search(run: MovieRun) {
               !candidates.some((offer) => offer.key === selected.offerKey)
             )
               throw new Error("Selection references an unknown release");
-            if (selected.offerKey) {
+            ctx.repo.transaction(() => {
               active();
-              const selectedOffer = candidates.find(offer => offer.key === selected.offerKey)!;
-              const copies = (selected.matchingOffers ?? []).map(copy => {
-                const known = candidates.find(offer => offer.key === copy.key);
-                if (!known) throw new Error("Selection copy references an unknown release");
-                return known;
-              });
-              rememberSelectedCopies(ctx.repo, { media: "movie", targetId: target.id }, acquisition.id, selectedOffer, copies);
-            }
-            repo.decision(acquisition.id, {
-              ...manual,
-              selection: selected,
-              attempt,
+              if (selected.offerKey) {
+                const selectedOffer = candidates.find(offer => offer.key === selected.offerKey)!;
+                const copies = (selected.matchingOffers ?? []).map(copy => {
+                  const known = candidates.find(offer => offer.key === copy.key);
+                  if (!known) throw new Error("Selection copy references an unknown release");
+                  return known;
+                });
+                choices.save(attempt,selectedOffer,selected,copies);
+              }
+              repo.decision(acquisition.id, { ...manual,selection:selected,attempt });
             });
             return selected;
           },

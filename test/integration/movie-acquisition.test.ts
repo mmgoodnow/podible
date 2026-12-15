@@ -203,6 +203,38 @@ for (const issue of ["missing", "duplicated"] as const) {
     } finally { await s.close(); }
   });
 }
+for (const change of ["review", "limit"] as const) {
+  test(`a movie restart rechecks the saved ${change} before using a selection`, async () => {
+    const s = await setup();
+    try {
+      convertApplication(s.db);
+      const {services, addOffer} = s.fixture;
+      const offer = addOffer("chosen", 1920);
+      const acquisition = s.enqueue();
+      let fetched = 0;
+      services.fetchMetainfo = async () => {
+        fetched++;
+        throw new Error("Interrupted after selection");
+      };
+      await expect(operationDispatcher(s.context)()).rejects.toThrow("Interrupted after selection");
+      if (change === "review") {
+        expect(s.db.query(`UPDATE app_state SET value_json=json_set(value_json,'$.review.reason','altered')
+          WHERE key GLOB 'release-selection:movie:*'`).run().changes).toBe(1);
+      } else {
+        const settings = s.repo.getSettings();
+        settings.movies.maximumReleaseBytes = offer.sizeBytes! - 1;
+        s.repo.updateSettings(settings);
+      }
+      services.search = async () => { throw new Error("New search under changed rules"); };
+      const repo = new BooksRepo(s.db);
+      repo.retryJob(acquisition.job_id!);
+      await expect(operationDispatcher({...s.context,repo})()).rejects.toThrow(
+        change === "review" ? "Mismatched selection checkpoint" : "New search under changed rules",
+      );
+      expect(fetched).toBe(1);
+    } finally { await s.close(); }
+  });
+}
 test("a rejected movie and its torrent aliases stay rejected across worker restart, only for this attempt", async () => {
   const s = await setup();
   try {
@@ -233,6 +265,8 @@ test("a rejected movie and its torrent aliases stay rejected across worker resta
       ({...offer,infoHash:offer.infoHash?.toLowerCase() ?? null})) });
     const acquisition = s.enqueue();
     await expect(operationDispatcher(s.context)()).rejects.toThrow("Fixture interruption");
+    services.search = async () => { throw new Error("Restart repeated search"); };
+    services.decider.select = async () => { throw new Error("Restart repeated selection"); };
     const repo = new BooksRepo(s.db);
     repo.retryJob(acquisition.job_id!);
     const tick = operationDispatcher({...s.context,repo});
@@ -242,6 +276,10 @@ test("a rejected movie and its torrent aliases stay rejected across worker resta
     }
     expect(repo.getJobStatus(acquisition.job_id!)).toBe("succeeded");
     expect(fetched).toEqual([large.key,good.key,good.key]);
+    expect(s.db.query(`SELECT reference ->> '$.position',reference ->> '$.releaseId' FROM lifecycle_events
+      WHERE event='candidate-selected' AND reference ->> '$.acquisitionId'=? ORDER BY sequence`).values("movie:"+acquisition.id))
+      .toEqual([[0,"offer:"+large.key],[1,"offer:"+good.key]]);
+    expect(JSON.stringify(s.db.query("SELECT reference FROM lifecycle_events").values())).not.toContain("fixture.invalid");
     expect(s.db.query(`SELECT reference ->> '$.reason' FROM lifecycle_events
       WHERE event='candidate-rejected' AND reference ->> '$.acquisitionId'=?`).values("movie:"+acquisition.id))
       .toEqual([["oversize"]]);

@@ -11,7 +11,8 @@ import {
 } from "../media/item-family";
 import type { WorkerContext } from "./context";
 import { runJobOperation, type JobClaim } from "./job-operation";
-import { checkBaseline, fingerprint, selectionPlan } from "./item-selection";
+import { checkBaseline, selectionPlan } from "./item-selection";
+import { fingerprint } from "./selection";
 import { complete, reconcilePublication } from "./item-publication";
 
 async function retire(jobs: ItemJobs, command: ItemCommand, services: ItemServices, active: () => void): Promise<Transition> {

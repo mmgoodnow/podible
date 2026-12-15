@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { fingerprint } from "./selection";
 import { z } from "zod";
 import { resolveReleaseIndexes } from "@podible/engine/rules";
 import type { ItemJobs } from "../db/lifecycle/item-jobs";
@@ -21,10 +21,6 @@ export function checkBaseline(scope: ItemScope, expected: Cursor["baseline"]) {
   if (JSON.stringify(incumbents(scope)) !== JSON.stringify(expected) ||
       scope.items.some(item => (scope.action === "initial") !== (item.active === null)))
     throw new Error("Candidate comparison baseline changed");
-}
-
-export function fingerprint(plan: Cursor) {
-  return createHash("sha256").update(JSON.stringify(plan)).digest("hex");
 }
 
 function distinct(options: Selection[]) {

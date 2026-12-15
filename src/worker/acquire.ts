@@ -116,7 +116,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
       if (!repair && baseline && !bookAutomaticUpgradeAllowed(ctx.repo, book.id, media)) return result;
 
       const query = `${book.title} ${book.author}`.trim();
-      const rejected = ctx.repo.rejectedOffers(job.id,"discovery:"+job.id,media+":"+book.id);
+      const rejected = ctx.repo.candidateHistory(job.id,"discovery:"+job.id,media+":"+book.id);
       const blocked = (candidate: TorznabResult) => ctx.repo.releaseHealth.isOfferBlocked(releaseOfferFromResult(candidate));
       const select = (results: TorznabResult[], completeFreshBatch = false) => {
         results = results.filter(candidate => !blocked(candidate));

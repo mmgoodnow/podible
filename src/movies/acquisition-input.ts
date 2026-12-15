@@ -120,7 +120,7 @@ export async function prepareMovie(
     ctx.onAcquisitionChange?.();
   };
   const priorKeys = new Set(initial.priorKeys);
-  const excluded = ctx.repo.rejectedOffers(job.id,"movie:"+acquisition.id);
+  const excluded = ctx.repo.candidateHistory(job.id,"movie:"+acquisition.id);
   const retry: { capacityProblem?: string; feedDownloadFailed: boolean } = {
     feedDownloadFailed: Boolean(manual?.feedOffers && excluded.entries.some(r => r.reason === "stalled" || r.reason === "invalid-files")),
   };

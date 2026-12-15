@@ -21,7 +21,7 @@ export class AttemptStore {
   // A job searching independently for several formats can narrow it to one.
   decision(id: string, choice: {
     releaseId: string; transferId?: string; cursor?: string; reason?: string;
-    hash?: string; action?: "next" | "stop";
+    hash?: string; action?: "next" | "stop"; position?: number; baseline?: string;
   }, at: string, itemId: string | null = null) {
     if (!this.db.inTransaction) throw new Error("Expected acquisition decision transaction");
     const result = this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
@@ -32,13 +32,13 @@ export class AttemptStore {
     if (!result.changes) throw new Error("Decision requires a reserved item in an open acquisition");
   }
 
-  rejections(id: string, itemId: string | null = null) {
-    return this.db.query<{reference:string},[string,string|null]>(`
-      SELECT e.reference FROM lifecycle_acquisition_items m
+  decisions(id: string, itemId: string | null = null) {
+    return this.db.query<{event:string;reference:string},[string,string|null]>(`
+      SELECT e.event,e.reference FROM lifecycle_acquisition_items m
       JOIN lifecycle_events e ON e.item_id=m.item_id
       WHERE m.acquisition_id=?1 AND m.reserved=1 AND (?2 IS NULL OR m.item_id=?2)
-        AND e.event='candidate-rejected' AND e.reference ->> '$.acquisitionId'=?1
-      GROUP BY e.reference ORDER BY min(e.sequence)`).all(id,itemId).map(row => row.reference);
+        AND e.event IN ('candidate-rejected','candidate-selected') AND e.reference ->> '$.acquisitionId'=?1
+      GROUP BY e.event,e.reference ORDER BY max(e.sequence)`).all(id,itemId);
   }
 
   /** Called in the withdrawal transaction. Unrelated suspended jobs must

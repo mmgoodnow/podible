@@ -229,7 +229,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const retry: { capacityProblem?: string; scopedRecovery: boolean } = { scopedRecovery: snapshot.scopedRecovery === true };
   const excludedHashes = new Set(snapshot.priorHashes ?? []);
 
-  const history = ctx.repo.rejectedOffers(job.id,"tv:"+acquisition.id);
+  const history = ctx.repo.candidateHistory(job.id,"tv:"+acquisition.id);
   for (const row of intake.unsupported ?? []) { excluded.add(row.key); excludedHashes.add(row.hash); }
   const stalledPacks: StalledPack[] = [];
   for (const stalled of intake.stalledPacks ?? []) {
