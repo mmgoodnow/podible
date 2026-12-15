@@ -8,6 +8,7 @@
     "./demand": "./demand.ts",
     "./rules": "./rules.ts",
     "./retention": "./retention.ts",
+    "./eviction": "./eviction.ts",
     "./acquisition": "./acquisition.ts",
     "./choices": "./choices.ts",
     "./parts": "./parts.ts",

@@ -1,7 +1,7 @@
-import { constants, type BigIntStats } from "node:fs";
-import { promises as fs } from "node:fs";
+import { constants, promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { currentEffects } from "../runtime/execution-effects";
 import type { RetentionDisk, RetentionFilePlan } from "./retention-policy-types";
 import type { PhysicalFile } from "./retention-service";
 
@@ -91,14 +91,51 @@ export function matchesRetentionFile(stat: BigIntStats, file: RetentionFilePlan,
     stat.blocks * 512n === BigInt(file.allocatedBytes);
 }
 
-export async function retentionDigest(file: string) {
-  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+export type RetentionHashBudget = {
+  remainingBytes: number;
+  deadline: number;
+  onBytesRead?: (file: string, bytes: number) => void;
+};
+
+export function sameRetentionDigestFile(before: BigIntStats, after: BigIntStats) {
+  return before.isFile() && after.isFile() && before.dev === after.dev && before.ino === after.ino &&
+    before.size === after.size && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs &&
+    before.nlink === after.nlink;
+}
+
+/** Read the entire regular file, without following a replacement symlink or blocking on a FIFO. */
+export async function retentionDigest(file: string, budget?: RetentionHashBudget) {
+  const effects = currentEffects();
+  function check(remaining = 0n) {
+    effects?.check();
+    if (!budget) return;
+    if (!(performance.now() < budget.deadline)) throw new Error("Retention proof deadline exhausted");
+    if (!Number.isSafeInteger(budget.remainingBytes) || remaining > BigInt(budget.remainingBytes))
+      throw new Error("Retention byte-proof budget exhausted");
+  }
+  check();
+  const hash = createHash("sha256");
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
-    const before = await handle.stat({ bigint: true }), hash = createHash("sha256"), bytes = Buffer.alloc(1024 * 1024);
-    for (;;) { const read = await handle.read(bytes); if (!read.bytesRead) break; hash.update(bytes.subarray(0, read.bytesRead)); }
+    const before = await handle.stat({ bigint: true });
+    if (!before.isFile()) throw new Error("Retention object is not a regular file");
+    let remaining = before.size;
+    const buffer = Buffer.alloc(1024 * 1024);
+    while (remaining > 0n) {
+      check(remaining);
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, Number(remaining)));
+      if (!bytesRead) throw new Error("Retention object changed during byte verification");
+      remaining -= BigInt(bytesRead);
+      if (budget) {
+        budget.remainingBytes -= bytesRead;
+        budget.onBytesRead?.(file, bytesRead);
+      }
+      hash.update(buffer.subarray(0, bytesRead));
+    }
     const after = await handle.stat({ bigint: true });
-    if (!before.isFile() || after.dev !== before.dev || after.ino !== before.ino || after.size !== before.size ||
-        after.ctimeNs !== before.ctimeNs || after.mtimeNs !== before.mtimeNs) throw new Error("Retention object changed during byte verification");
-    return hash.digest("hex");
+    if (!sameRetentionDigestFile(before, after) || !sameRetentionDigestFile(before, await fs.lstat(file, { bigint: true })))
+      throw new Error("Retention object changed during byte verification");
   } finally { await handle.close(); }
+  check();
+  return hash.digest("hex");
 }

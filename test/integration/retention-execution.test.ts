@@ -18,6 +18,7 @@ import { movieViewEntries, reconcileMovieView } from "../../src/movies/publicati
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { testWorker } from "../fixtures/native-worker";
 import type { WorkerContext } from "../../src/worker/context";
+import { LostLease } from "../../src/runtime/lease";
 import { DEFAULT_RETENTION_POLICY, retentionPreviewSchema } from "../../src/media/retention-policy-types";
 import { RETENTION_EXECUTION_SCHEMA_SQL } from "../../src/media/retention-execution-schema";
 import { inspectRetentionCandidate, previewRetention, queueMovieEviction, type RetentionAdapters } from "../../src/media/retention-policy";
@@ -587,6 +588,57 @@ test.each(["file-staged", "file-unlinked", "file-restored-linked", "demand-super
   } finally { await runtime.stop(); }
 }, 20_000);
 
+test.each(["original", "same-size replacement"])("movie view repair after demand-superseded checks canonical bytes: %s", async kind => {
+  await using f = await fixture(true);
+  const movie = await f.add(1);
+  for (const job of f.repo.listJobsByType("metadata_hydration")) f.repo.markJobCancelled(job.id);
+  convertApplication(f.db);
+  const entry = movieViewEntries(f.repo.movies, f.roots).find(row => row.contentPath === movie.canonical)!;
+  const link = path.join(f.roots.viewRoot, entry.relativePath);
+  const target = await fs.readlink(link);
+  const original = await fs.readFile(movie.canonical);
+  const { evictionId, jobId } = await queueMovieEviction(f.repo, {
+    targetId: movie.requested.targetId, expectedRevision: 1, reason: "Interrupted view repair",
+  }, f.adapters);
+  f.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [jobId]);
+  const tick = () => operationDispatcher({ ...f.context, retentionAdapters: f.adapters })();
+  const interruption = new Error("Interrupted before movie view repair");
+  f.adapters.afterCheckpoint = async name => {
+    if (name === "file-staged") f.repo.movies.request(f.user.id, movie.movie, defaultVideoQualityPolicy);
+    if (name === "demand-superseded") throw interruption;
+  };
+  await expect(tick()).rejects.toBe(interruption);
+  await f.reopen();
+  delete f.adapters.afterCheckpoint;
+  expect(f.repo.getJobStatus(jobId)).toBe("failed");
+  expect(f.repo.retention.eviction(evictionId)!.result).toMatchObject({
+    outcome: "superseded", selectionRestored: true, verifiedPresentObjectIds: [movie.fileId],
+  });
+  await expect(fs.lstat(link)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await fs.readFile(movie.canonical)).toEqual(original);
+  const foreign = Buffer.alloc(original.length, 99);
+  if (kind === "same-size replacement") {
+    await fs.rename(movie.canonical, movie.canonical + ".original");
+    await fs.writeFile(movie.canonical, foreign, { flag: "wx" });
+  }
+  f.repo.retryJob(jobId);
+  if (kind === "original") {
+    expect(await tick()).toBe(true);
+    expect(f.repo.getJobStatus(jobId)).toBe("succeeded");
+    expect(await fs.readlink(link)).toBe(target);
+  } else {
+    const [retry] = await Promise.allSettled([tick()]);
+    const repaired = await fs.readlink(link).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    expect(await fs.readFile(movie.canonical)).toEqual(foreign);
+    expect({ retry: retry.status, job: f.repo.getJobStatus(jobId), link: repaired })
+      .toEqual({ retry: "rejected", job: "failed", link: null });
+  }
+  expect(await fs.readFile(movie.seed)).toEqual(original);
+});
+
 test.each(["file-staged", "file-unlinked", "demand-superseded"])("pressure job restart resumes its existing plan after %s", async (checkpoint) => {
   await using f = await fixture(); const movie = await f.add(1);
   const job = f.repo.createJob({ type: "retention_cleanup", payload: {}, maxAttempts: 1 });
@@ -627,6 +679,59 @@ test.each(["file-staged", "file-unlinked", "demand-superseded"])("pressure job r
   } finally { await runtime.stop(); }
 }, 20_000);
 
+test.each(["canonical", "staged"])("movie eviction rejects a %s file reappearing during final disk observation", async kind => {
+  await using f = await fixture();
+  const movie = await f.add(1);
+  convertApplication(f.db);
+  const { evictionId, jobId } = await queueMovieEviction(f.repo, {
+    targetId: movie.requested.targetId, expectedRevision: 1, reason: "Final absence check",
+  }, f.adapters);
+  const staged = path.join(f.contentRoot, ".podible-retention", `${evictionId}-${movie.fileId}.mkv`);
+  const destination = kind === "canonical" ? movie.canonical : staged;
+  const original = await fs.readFile(movie.canonical);
+  const foreign = Buffer.alloc(original.length, 99);
+  const observe = f.adapters.observeDisk!;
+  let unlinked = false, injected = false;
+  f.adapters.afterCheckpoint = async name => {
+    if (name === "file-unlinked") unlinked = true;
+  };
+  f.adapters.observeDisk = async directory => {
+    const disk = await observe(directory);
+    if (unlinked && !injected) {
+      await fs.writeFile(destination, foreign, { flag: "wx" });
+      injected = true;
+    }
+    return disk;
+  };
+  const [cleanup] = await Promise.allSettled([
+    runRetentionCleanup({ ...f.context, execution: f.execution }, f.repo.getJob(jobId)!, f.adapters),
+  ]);
+  expect(injected).toBe(true);
+  expect(await fs.readFile(destination)).toEqual(foreign);
+  expect(await fs.readFile(movie.seed)).toEqual(original);
+  const eviction = f.repo.retention.eviction(evictionId)!;
+  expect({ cleanup: cleanup.status, finished: eviction.finishedAt !== null, result: eviction.result })
+    .toEqual({ cleanup: "rejected", finished: false, result: null });
+});
+
+test("movie eviction cannot publish staging after lease loss at staging-initialized", async () => {
+  await using f = await fixture();
+  const movie = await f.add(1);
+  convertApplication(f.db);
+  const { evictionId, jobId } = await queueMovieEviction(f.repo, {
+    targetId: movie.requested.targetId, expectedRevision: 1, reason: "Staging lease fence",
+  }, f.adapters);
+  const lost = new LostLease();
+  f.adapters.afterCheckpoint = async name => {
+    if (name === "staging-initialized") f.execution.assertActive = () => { throw lost; };
+  };
+  await expect(runRetentionCleanup({ ...f.context, execution: f.execution }, f.repo.getJob(jobId)!, f.adapters))
+    .rejects.toBe(lost);
+  await expect(fs.lstat(path.join(f.contentRoot, ".podible-retention"))).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await fs.readFile(movie.canonical)).toEqual(await fs.readFile(movie.seed));
+  expect(f.repo.retention.eviction(evictionId)).toMatchObject({ finishedAt: null, result: null });
+});
+
 test.each(["bytes", "inode", "hardlink", "proof", "missing-proof", "mount", "seed"])("staged %s corruption is blocked without unlink or false completion", async (kind) => {
   await using f = await fixture(); const movie = await f.add(1);
   const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Corruption fence" }, f.adapters);
@@ -666,6 +771,56 @@ test("supersession never overwrites a new canonical file or restores corrupted s
   }
 });
 
+test.each(["staged replacement", "owner swap", "lost lease"])("movie supersession stops after file-restored-linked: %s", async kind => {
+  await using f = await fixture();
+  const movie = await f.add(1);
+  convertApplication(f.db);
+  const queued = await queueMovieEviction(f.repo, {
+    targetId: movie.requested.targetId, expectedRevision: 1, reason: "Recovery ownership",
+  }, f.adapters);
+  const directory = path.join(f.contentRoot, ".podible-retention");
+  const staged = path.join(directory, `${queued.evictionId}-${movie.fileId}.mkv`);
+  const marker = path.join(directory, ".owner.json");
+  const original = await fs.stat(movie.canonical, { bigint: true });
+  const bytes = await fs.readFile(movie.canonical);
+  const foreign = Buffer.alloc(bytes.length, 99);
+  const otherOwner = JSON.stringify({ contentId: randomUUID() });
+  let injected = false;
+  f.adapters.afterCheckpoint = async name => {
+    if (name === "file-staged") f.repo.movies.request(f.user.id, movie.movie, defaultVideoQualityPolicy);
+    if (name !== "file-restored-linked") return;
+    if (kind === "staged replacement") {
+      // Keep both original links intact while substituting a foreign inode at the staging name.
+      await fs.rename(staged, staged + ".original");
+      await fs.writeFile(staged, foreign, { flag: "wx" });
+    } else if (kind === "owner swap") {
+      await fs.writeFile(marker + ".new", otherOwner, { flag: "wx" });
+      await fs.rename(marker + ".new", marker);
+    } else {
+      f.execution.assertActive = () => { throw new LostLease(); };
+    }
+    injected = true;
+  };
+  const [cleanup] = await Promise.allSettled([
+    runRetentionCleanup({ ...f.context, execution: f.execution }, f.repo.getJob(queued.jobId)!, f.adapters),
+  ]);
+  expect(injected).toBe(true);
+  const eviction = f.repo.retention.eviction(queued.evictionId)!;
+  expect({
+    cleanup: cleanup.status, staged: await Bun.file(staged).exists(),
+    finished: eviction.finishedAt !== null, result: eviction.result,
+  }).toEqual({ cleanup: "rejected", staged: true, finished: false, result: null });
+  const linked = kind === "staged replacement" ? staged + ".original" : staged;
+  for (const file of [movie.canonical, linked]) {
+    expect(await fs.lstat(file, { bigint: true })).toMatchObject({ dev: original.dev, ino: original.ino, nlink: 2n });
+    expect(await fs.readFile(file)).toEqual(bytes);
+  }
+  if (kind === "staged replacement") expect(await fs.readFile(staged)).toEqual(foreign);
+  if (kind === "owner swap") expect(await fs.readFile(marker, "utf8")).toBe(otherOwner);
+  expect(await fs.readFile(movie.seed)).toEqual(bytes);
+  expect(f.repo.movies.target(movie.requested.targetId)!.active_version_id).toBeNull();
+});
+
 test.each(["unmarked", "wrong-owner", "symlink"])("foreign %s staging is never adopted or removed", async (kind) => {
   await using f = await fixture(); const movie = await f.add(1);
   const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Staging ownership" }, f.adapters);
@@ -681,7 +836,7 @@ test.each(["unmarked", "wrong-owner", "symlink"])("foreign %s staging is never a
   expect((await fs.lstat(staging)).isSymbolicLink()).toBe(kind === "symlink");
 });
 
-test.each([1, 2])("request immediately before filesystem fence %d prevents stale destructive intent", async (boundary) => {
+test.each([1, 2, 3, 4])("request immediately before filesystem fence %d prevents stale destructive intent", async (boundary) => {
   await using f = await fixture(); const movie = await f.add(1);
   const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Writer fence" }, f.adapters);
   const original = RetentionRepo.prototype.withEvictionFence;
@@ -692,8 +847,14 @@ test.each([1, 2])("request immediately before filesystem fence %d prevents stale
   });
   try {
     await expect(runRetentionCleanup({ ...f.context, execution: f.execution }, f.repo.getJob(queued.jobId)!, f.adapters)).resolves.toBe("done");
-    expect(await fs.readFile(movie.canonical)).toEqual(await fs.readFile(movie.seed));
-    expect(f.repo.retention.get(movie.key)).toMatchObject({ desiredPresence: "present", actualPresence: "present" });
+    expect(calls).toBe(boundary);
+    if (boundary === 4) {
+      await expect(fs.stat(movie.canonical)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(f.repo.retention.get(movie.key)).toMatchObject({ desiredPresence: "present", actualPresence: "missing" });
+    } else {
+      expect(await fs.readFile(movie.canonical)).toEqual(await fs.readFile(movie.seed));
+      expect(f.repo.retention.get(movie.key)).toMatchObject({ desiredPresence: "present", actualPresence: "present" });
+    }
     expect(f.repo.retention.eviction(queued.evictionId)!.result).toMatchObject({ outcome: "superseded" });
   } finally { fence.mockRestore(); }
 });

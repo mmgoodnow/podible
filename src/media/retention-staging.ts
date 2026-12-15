@@ -1,4 +1,4 @@
-import { constants, promises as fs, lstatSync, realpathSync, readFileSync } from "node:fs";
+import { constants, promises as fs, lstatSync, realpathSync, readFileSync, renameSync } from "node:fs";
 import path from "node:path";
 
 export async function syncDirectory(directory: string) {
@@ -17,7 +17,10 @@ export function assertStagingOwner(directory: string, contentId: string) {
 }
 
 export async function stagingDirectory(root: string, name: ".podible-retention" | ".podible-tv-retention", contentId: string,
-  adapters: { afterCheckpoint?: (stage: "staging-created" | "staging-initialized") => unknown }) {
+  adapters: {
+    afterCheckpoint?: (stage: "staging-created" | "staging-initialized") => unknown;
+    removeFence: (effect: () => void) => void;
+  }) {
   const directory = path.join(root, name);
   const exists = async () => {
     try { await fs.lstat(directory); }
@@ -34,8 +37,14 @@ export async function stagingDirectory(root: string, name: ".podible-retention" 
   try { await marker.writeFile(JSON.stringify({ contentId })); await marker.sync(); } finally { await marker.close(); }
   await syncDirectory(temporary);
   await adapters.afterCheckpoint?.("staging-initialized");
-  if (await exists()) return directory;
-  await fs.rename(temporary, directory);
+  adapters.removeFence(() => {
+    assertStagingOwner(temporary, contentId);
+    if (lstatSync(directory, { throwIfNoEntry: false })) {
+      assertStagingOwner(directory, contentId);
+      return;
+    }
+    renameSync(temporary, directory);
+  });
   await syncDirectory(root);
   assertStagingOwner(directory, contentId);
   return directory;

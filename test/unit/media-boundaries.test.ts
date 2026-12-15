@@ -17,7 +17,7 @@ test("engine decisions do not import format workflows or application storage", a
     "transfer-controls", "transfer-manager", "file-inventory", "publication"];
   for (const file of [
     ...units.map(unit => "media/" + unit + ".ts"),
-    ...["acquisition", "parts", "choices", "item", "activation", "rules", "retention", "retirement"].map(unit => "../packages/engine/" + unit + ".ts"),
+    ...["acquisition", "parts", "choices", "item", "activation", "rules", "retention", "retirement", "eviction"].map(unit => "../packages/engine/" + unit + ".ts"),
   ]) {
     const source = await Bun.file(path.join(src, file)).text();
     const dependencies = [...source.matchAll(/(?:from\s+|import\s*\(\s*|import\s+)["']([^"']+)["']/g)]
@@ -72,6 +72,22 @@ test("media workflows share the attempt loop and screen registration checkpoints
   expect(downloads).toContain("bookImportStages(");
   expect(downloads).not.toContain("createJob(");
   expect(await Bun.file(path.join(src, "worker/imports.ts")).text()).toContain("importVersion(bookImportStages(");
+});
+
+test("eviction policies cannot stage, remove or restore canonical media on their own", async () => {
+  for (const file of ["retention-execution", "tv-retention-execution"]) {
+    const source = await Bun.file(path.join(src, "media", file + ".ts")).text();
+    expect(source).toContain("executeFileEviction(ctx,");
+    expect(source).not.toMatch(/\b(?:stagingDirectory|evictionFiles|retentionProof|renameSync|linkSync)\s*\(/);
+  }
+  const callers: string[] = [];
+  for await (const file of new Bun.Glob("**/*.ts").scan(src)) {
+    const source = await Bun.file(path.join(src, file)).text();
+    if (/\b(?:evictionFiles|stagingDirectory|retentionProof)\s*\(/.test(source)) callers.push(file);
+  }
+  expect(callers.sort()).toEqual([
+    "media/eviction-files.ts", "media/eviction.ts", "media/retention-staging.ts", "worker/maintenance-operation.ts",
+  ]);
 });
 
 test("only execution adapters import Reflow", async () => {

@@ -99,7 +99,11 @@ export async function prepareMovie(
   const initial = await durableStep(ctx, "movie:target-snapshot", () => {
     const repairs = ctx.repo.contentLoss.retryDownloads({ namespace: "movie-target", id: String(target.id) });
     const retry = new Set(repairs.map(d => d.offer_key));
-    const prior = repo.downloads(target.id).filter(download => !retry.has(download.offer_key));
+    // Eviction permits selection again, not missing-seed recovery.
+    const retired = target.active_version_id === null
+      ? ctx.repo.releaseHealth.importedMovieSources(target.id, ctx.repo.retention.retiredFileIds(target.id))
+      : null;
+    const prior = repo.downloads(target.id).filter(download => !retry.has(download.offer_key) && !retired?.has(download.id));
     return {
     policy: JSON.parse(target.policy_json),
     current: target.active_version_id

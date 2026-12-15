@@ -1,41 +1,18 @@
-import { constants, promises as fs } from "node:fs";
+import { promises as fs } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { PhysicalFile } from "./retention-service";
 import type { TvRetentionAudit, TvRetentionInventory, TvRetentionSeedProof } from "./tv-retention-types";
-import { inspectRetentionFile } from "./retention-filesystem";
+import { inspectRetentionFile, retentionDigest, sameRetentionDigestFile, type RetentionHashBudget } from "./retention-filesystem";
 import { recoveryContained, recoveryDirectory } from "./recovery-filesystem";
 import { observeSeedRecords, seedReader, type SeedReader } from "./retention-seeds";
 
 export type TvRetentionTransmission = SeedReader;
-export type TvRetentionHashBudget = { remainingBytes: number; deadline: number; onBytesRead?: (file: string, bytes: number) => void };
-const digestIdentity = (stat: import("node:fs").BigIntStats) => [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String).join(":");
-
-/** No cached byte proof, pathname/size equality, or torrent completion counter substitutes for this read. */
-export async function tvRetentionDigest(file: string, budget: TvRetentionHashBudget) {
-  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    const before = await handle.stat({ bigint: true });
-    if (!before.isFile() || before.size > BigInt(budget.remainingBytes)) throw new Error("TV retention byte-proof budget exhausted");
-    const buffer = Buffer.alloc(1024 * 1024), hash = createHash("sha256");
-    for (;;) {
-      if (performance.now() >= budget.deadline) throw new Error("TV retention proof deadline exhausted");
-      const read = await handle.read(buffer);
-      if (!read.bytesRead) break;
-      budget.remainingBytes -= read.bytesRead;
-      budget.onBytesRead?.(file, read.bytesRead);
-      if (budget.remainingBytes < 0) throw new Error("TV retention byte-proof budget exhausted");
-      hash.update(buffer.subarray(0, read.bytesRead));
-    }
-    if (digestIdentity(await handle.stat({ bigint: true })) !== digestIdentity(before)) throw new Error("TV proof file changed");
-    return hash.digest("hex");
-  } finally { await handle.close(); }
-}
 
 export async function observeTvRetentionSeeds(input: {
   root: string; objects: PhysicalFile[]; downloads: TvRetentionInventory["downloads"];
-  budget: TvRetentionHashBudget; transmission?: TvRetentionTransmission | null;
+  budget: RetentionHashBudget; transmission?: TvRetentionTransmission | null;
   memberProofs?: TvRetentionSeedProof[];
   onVerifiedMembers?: (proofs: TvRetentionSeedProof[]) => void;
 }): Promise<TvRetentionAudit["seeding"]> {
@@ -54,7 +31,7 @@ export async function observeTvRetentionSeeds(input: {
         !download.fileIds.length || download.fileIds.some((id) => !input.objects.some((object) => object.id === id)))) return unknown();
     const hashes = new Map<string, string>();
     for (const object of input.objects) {
-      const proof = object.sha256 ?? await tvRetentionDigest(object.canonicalPath, input.budget);
+      const proof = object.sha256 ?? await retentionDigest(object.canonicalPath, input.budget);
       if (!/^[a-f0-9]{64}$/.test(proof)) return unknown();
       hashes.set(object.id!, proof);
     }
@@ -76,9 +53,9 @@ export async function observeTvRetentionSeeds(input: {
         const found = await inspectRetentionFile(root, { relativePath: `${location.relativePath}/${file.name}` });
         if (!found || found.stat.size !== BigInt(file.length) || input.objects.some((object) => object.device === String(found.stat.dev) && object.inode === String(found.stat.ino))) return unknown();
         if (!input.objects.some((object) => object.sizeBytes === file.length)) continue;
-        const hash = await tvRetentionDigest(found.path, input.budget);
+        const hash = await retentionDigest(found.path, input.budget);
         const after = await inspectRetentionFile(root, { relativePath: `${location.relativePath}/${file.name}` });
-        if (!after || digestIdentity(after.stat) !== digestIdentity(found.stat)) return unknown();
+        if (!after || !sameRetentionDigestFile(found.stat, after.stat)) return unknown();
         for (const id of download.fileIds) if (!matchesForBinding.has(id) && hashes.get(id) === hash && (!proofs || proofs.some((proof) => proof.fileId === id && proof.memberName === file.name && proof.sha256 === hash))) {
           matchesForBinding.add(id);
           verified.push({ fileId: id, bindingId: download.id, memberName: file.name, sha256: hash });

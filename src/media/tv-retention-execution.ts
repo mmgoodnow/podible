@@ -1,27 +1,21 @@
-import { syncDirectory, stagingDirectory, assertStagingOwner } from "./retention-staging";
-import { ownsMaintenance, retentionProof, retentionDisk } from "../worker/maintenance-operation";
-import { assertWorkerActive } from "../worker/context";
-import { promises as fs, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync, readlinkSync as readFileLink, openSync, fsyncSync, closeSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { ownsMaintenance } from "../worker/maintenance-operation";
+import { lstatSync, readFileSync, unlinkSync, readlinkSync as readFileLink, openSync, fsyncSync, closeSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
 import type { WorkerContext } from "../worker/context";
-import { durableStep } from "../worker/context";
-import { observeRecoveryMount, recoveryContained, recoveryDirectory, observeRecoveryView, repairRecoveryView } from "./recovery-filesystem";
-import { inspectRetentionFile, matchesRetentionFile, ext4ReclaimableAllocation, observeRetentionDisk } from "./retention-filesystem";
+import { executeFileEviction } from "./eviction";
+import { recoveryContained, recoveryDirectory } from "./recovery-filesystem";
+import { retentionDigest } from "./retention-filesystem";
 import { TvRetentionService, type TvRetentionAdapters } from "./tv-retention";
-import { tvRetentionDigest, observeTvRetentionSeeds } from "./tv-retention-seeds";
+import { observeTvRetentionSeeds } from "./tv-retention-seeds";
 import { createTvRetentionPlexReader } from "./tv-retention-plex";
 import type { TvRetentionPlan } from "./tv-retention-types";
 import { TV_RETENTION_DEFAULT_HASH_BYTES, TV_RETENTION_DEFAULT_TIMEOUT_MS } from "./tv-retention-types";
 import { tvEvictionKey, type TvRetentionRepo } from "./tv-retention-repo";
 import { tvRoots, tvViewEntries } from "../tv/publication";
 
-const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const plex = createTvRetentionPlexReader();
-const staged = (plan: TvRetentionPlan, file: TvRetentionPlan["files"][number]) => `.podible-tv-retention/${plan.id}-${file.id}${path.extname(file.relativePath)}`;
-
 
 function retireView(plan: TvRetentionPlan, root: string, fence: (action: () => void) => void) {
   const viewRoot = path.join(root, "views", "plex", "tv"), manifestPath = path.join(viewRoot, ".podible-view.json");
@@ -62,151 +56,53 @@ export async function runTvRetentionCleanup(ctx: WorkerContext, job: JobRow, ada
   const plan = eviction.plan, root = ctx.repo.readSettings()?.tv.managedRoot;
   if (!root) throw new Error("TV storage configuration missing");
   const contentRoot = path.join(root, "objects");
-  const verifyMount = () => {
-    assertWorkerActive(ctx);
-    if (hash(ctx.repo.readSettings()) !== plan.settingsHash) throw new Error("TV retention configuration changed");
-    const mount = observeRecoveryMount(ctx.repo, root, "tv");
-    if (mount.state !== "verified" || mount.contentId !== plan.contentId || String(lstatSync(contentRoot, { bigint: true }).dev) !== plan.device)
-      throw new Error("TV retention mount changed");
-  };
-  const fence = (action: () => void) => repository.withFence(plan.id, () => { verifyMount(); action(); });
-  const active = () => { verifyMount(); repository.assert(plan.id); };
   const budget = () => ({ remainingBytes: Math.max(0, Math.min(TV_RETENTION_DEFAULT_HASH_BYTES, adapters.maxHashBytes ?? TV_RETENTION_DEFAULT_HASH_BYTES)),
     deadline: performance.now() + Math.max(1, Math.min(120_000, adapters.timeoutMs ?? TV_RETENTION_DEFAULT_TIMEOUT_MS)), onBytesRead: adapters.onHashBytes });
-  const proofs = new Map<string, string>();
-  const superseded = () => {
-    const intent = ctx.repo.retention.get(tvEvictionKey(plan));
-    return (intent?.desiredPresence === "present" && intent.revision > plan.intentRevision) ||
-      (!eviction.finishedAt && repository.demandChanged(plan));
-  };
-  const restoreViews = () => {
-    const target = ctx.repo.tv.target(plan.scope.targetId);
-    if (!target || !superseded()) return;
-    const settings = ctx.repo.readSettings()!, entries = tvViewEntries(ctx.repo.tv, tvRoots(root, settings.tv.plexViewPath),
-      { targetId: target.id, includeStaged: false });
-    const mount = observeRecoveryMount(ctx.repo, root, "tv"), view = observeRecoveryView(mount, entries);
-    if (entries.length && ["present", "missing"].includes(view.state)) repairRecoveryView(mount, entries, view);
-  };
-  if (eviction.finishedAt) { verifyMount(); if ((eviction.result as { outcome?: string })?.outcome === "superseded") restoreViews(); return "done"; }
-  const before = await retentionDisk(ctx, `tv-retention:${plan.id}:disk-before`, async () => { verifyMount(); return observeRetentionDisk(root); });
-  for (const file of plan.files) {
-    const proof = await retentionProof(ctx, `tv-retention:${plan.id}:proof:${file.id}`, async () => {
-      verifyMount();
-      try { repository.assert(plan.id); }
-      catch (error) { if (!superseded()) throw error; }
-      const source = await inspectRetentionFile(contentRoot, file);
-      if (!source || !matchesRetentionFile(source.stat, file)) throw new Error("TV object changed before durable proof");
-      const sha256 = await tvRetentionDigest(source.path, budget()), after = await inspectRetentionFile(contentRoot, file);
-      if (!after || !matchesRetentionFile(after.stat, file) || !plan.seedProofs.some((proof) => proof.fileId === file.id && proof.sha256 === sha256))
+  await executeFileEviction(ctx, eviction, {
+    root, view: "tv", checkpoint: "tv-retention", directory: ".podible-tv-retention",
+    afterCheckpoint: adapters.afterCheckpoint, reclaimableAllocation: adapters.reclaimableAllocation,
+    digest: name => retentionDigest(name, budget()),
+    checkProof(file, sha256) {
+      if (!plan.seedProofs.some(proof => proof.fileId === file.id && proof.sha256 === sha256))
         throw new Error("TV object changed during durable proof");
-      return { sha256 };
-    });
-    proofs.set(file.id, z.string().regex(/^[a-f0-9]{64}$/).parse(proof.sha256));
-  }
-  const restore = async () => {
-    if (!superseded()) return false;
-    verifyMount(); const present: string[] = [];
-    for (const file of plan.files) {
-      let canonical = await inspectRetentionFile(contentRoot, file);
-      const moved = await inspectRetentionFile(contentRoot, { relativePath: staged(plan, file) });
-      if (moved) {
-        assertStagingOwner(path.join(contentRoot, ".podible-tv-retention"), plan.contentId);
-        const ownRecoveryLink = canonical && canonical.stat.dev === moved.stat.dev && canonical.stat.ino === moved.stat.ino &&
-          canonical.stat.nlink === 2n && moved.stat.nlink === 2n;
-        if (!matchesRetentionFile(ownRecoveryLink ? { ...moved.stat, nlink: 1n } : moved.stat, file, true) || await tvRetentionDigest(moved.path, budget()) !== proofs.get(file.id))
-          throw new Error("TV staged restoration proof changed");
-        if (canonical && !ownRecoveryLink) throw new Error("TV restoration refuses to overwrite a canonical path");
-        verifyMount();
-        if (!canonical) {
-          await fs.link(moved.path, path.join(contentRoot, file.relativePath)); await syncDirectory(path.dirname(path.join(contentRoot, file.relativePath)));
-          await adapters.afterCheckpoint?.("file-restored-linked");
-        }
-        canonical = await inspectRetentionFile(contentRoot, file);
-        if (!canonical || canonical.stat.ino !== moved.stat.ino || canonical.stat.dev !== moved.stat.dev || canonical.stat.nlink !== 2n)
-          throw new Error("TV restoration identity changed");
-        await fs.unlink(moved.path); await syncDirectory(path.dirname(moved.path));
-        canonical = await inspectRetentionFile(contentRoot, file);
-      }
-      if (canonical) {
-        if (!matchesRetentionFile(canonical.stat, file, true) || await tvRetentionDigest(canonical.path, budget()) !== proofs.get(file.id))
-          throw new Error("TV restored canonical proof changed");
-        present.push(file.id);
-      }
-    }
-    verifyMount(); repository.supersede(plan.id, present); restoreViews();
-    await adapters.afterCheckpoint?.("demand-superseded"); return true;
-  };
-  await durableStep(ctx, `tv-retention:${plan.id}:execute`, async () => {
-    try {
-      active(); retireView(plan, root, fence); await adapters.afterCheckpoint?.("view-retired");
-      const staging = await stagingDirectory(contentRoot, ".podible-tv-retention", plan.contentId, adapters);
-      const revalidate = async (currentFile: TvRetentionPlan["files"][number]) => {
-        active();
-        const membership = await new TvRetentionService(ctx.repo, adapters).membership(plan.work, plan.scope);
-        if (!membership.complete || !membership.fullyAired || membership.workKey !== plan.work.key || membership.episodeKeys.length !== plan.episodes.length ||
-            plan.episodes.some((episode) => !membership.episodeKeys.includes(episode.key))) throw new Error("Whole TV season membership changed");
-        const seeds = await observeTvRetentionSeeds({ root, objects: [currentFile].map((file) => ({ ...file, canonicalPath: path.join(contentRoot, file.relativePath),
-          sizeBytes: file.sizeBytes, allocatedBytes: file.allocatedBytes, linkCount: 1, sha256: proofs.get(file.id)! })),
-          downloads: plan.downloads.filter((download) => download.fileIds.includes(currentFile.id)).map((download) => ({ ...download, fileIds: [currentFile.id] })),
-          memberProofs: plan.seedProofs.filter((proof) => proof.fileId === currentFile.id), budget: budget(), transmission: adapters.transmission });
-        if (seeds.state !== "verified-independent-seed-store") throw new Error("TV independent seed bytes no longer verified");
-        const settings = ctx.repo.readSettings()!;
-        const watch = await (adapters.watchHistory ?? plex)({ tvdbId: plan.work.tvdbId ?? 0,
-          episodes: plan.episodes.map((episode) => ({ ...episode, providerId: /^tvdb:([1-9]\d*)$/.exec(episode.key)?.[1] ?? "" })),
-          plexUrl: settings.movies.plexUrl, plexToken: settings.movies.plexToken, plexSectionId: settings.tv.plexSectionId });
-        if (watch.state !== "watched" || watch.coverage !== "global-all-users" || watch.activePlayback !== "none" || watch.episodes.length !== plan.episodes.length ||
-            plan.episodes.some((episode) => !watch.episodes.some((watched) => watched.episodeId === episode.id && watched.episodeKey === episode.key &&
-              watched.state === "watched" && Number.isSafeInteger(watched.playCount) && (watched.playCount ?? 0) > 0 && watched.lastViewedAt &&
-              Number.isFinite(Date.parse(watched.lastViewedAt)) && Date.parse(watched.lastViewedAt) <= Date.now() + 300_000)))
-          throw new Error("Whole-season global history/playback is no longer eligible");
-        active();
-      };
-      for (const file of plan.files) {
-        active();
-        let source = await inspectRetentionFile(contentRoot, file), moved = await inspectRetentionFile(contentRoot, { relativePath: staged(plan, file) });
-        if (!source && !moved) continue;
-        if (source && moved) throw new Error("TV canonical and staged paths both exist");
-        if (source && !matchesRetentionFile(source.stat, file)) throw new Error("TV canonical identity changed");
-        if (moved && !matchesRetentionFile(moved.stat, file, true)) throw new Error("TV staged identity changed");
-        await revalidate(file);
-        if (source) {
-          const destination = path.join(staging, path.basename(staged(plan, file)));
-          fence(() => {
-            assertStagingOwner(path.join(contentRoot, ".podible-tv-retention"), plan.contentId);
-            if (!recoveryDirectory(path.dirname(source!.path)) || !matchesRetentionFile(lstatSync(source!.path, { bigint: true }), file)) throw new Error("TV object changed at staging fence");
-            try { lstatSync(destination); throw new Error("TV staging path already exists"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-            if (!recoveryDirectory(staging)) throw new Error("TV staging directory changed");
-            renameSync(source!.path, destination);
-          });
-          await syncDirectory(path.dirname(source.path)); await syncDirectory(staging); await adapters.afterCheckpoint?.("file-staged");
-        }
-        moved = await inspectRetentionFile(contentRoot, { relativePath: staged(plan, file) });
-        if (!moved || !matchesRetentionFile(moved.stat, file, true) || await tvRetentionDigest(moved.path, budget()) !== proofs.get(file.id)) throw new Error("TV staged bytes differ from durable proof");
-        const allocation = await (adapters.reclaimableAllocation ?? ext4ReclaimableAllocation)({ ...file, canonicalPath: moved.path,
-          sizeBytes: file.sizeBytes, allocatedBytes: Number(moved.stat.blocks * 512n), linkCount: Number(moved.stat.nlink),
-          device: String(moved.stat.dev), inode: String(moved.stat.ino), mtimeNs: String(moved.stat.mtimeNs), ctimeNs: String(moved.stat.ctimeNs) });
-        if (allocation === null || !Number.isSafeInteger(allocation) || allocation < file.reclaimableBytes || allocation > file.allocatedBytes)
-          throw new Error("TV staged reclaimability changed");
-        await revalidate(file);
-        const latest = await inspectRetentionFile(contentRoot, { relativePath: staged(plan, file) });
-        if (!latest || !matchesRetentionFile(latest.stat, file, true) || latest.stat.ctimeNs !== moved.stat.ctimeNs) throw new Error("TV staged object changed before unlink");
-        fence(() => {
-          assertStagingOwner(path.join(contentRoot, ".podible-tv-retention"), plan.contentId);
-          const current = lstatSync(latest.path, { bigint: true });
-          if (!current.isFile() || !matchesRetentionFile(current, file, true) || current.ctimeNs !== latest.stat.ctimeNs || realpathSync(latest.path) !== latest.path)
-            throw new Error("TV staged object changed at unlink fence");
-          assertStagingOwner(staging, plan.contentId);
-      unlinkSync(latest.path);
-        });
-        await syncDirectory(staging); await adapters.afterCheckpoint?.("file-unlinked");
-      }
-      active();
-      for (const file of plan.files) if (await inspectRetentionFile(contentRoot, file) || await inspectRetentionFile(contentRoot, { relativePath: staged(plan, file) }))
-        throw new Error("TV whole-season absence is not verified");
-      const after = await observeRetentionDisk(root); active();
-      repository.finish(plan.id, { outcome: "evicted", verifiedAbsentFileIds: plan.files.map((file) => file.id),
-        diskBefore: before, diskAfter: after, attributedFreedBytes: null });
-    } catch (error) { if (!(await restore())) throw error; }
+    },
+    assertCurrent: () => repository.assert(plan.id),
+    removalFence: effect => repository.withFence(plan.id, effect),
+    supersedingRevision() {
+      const intent = ctx.repo.retention.get(tvEvictionKey(plan));
+      if (intent?.desiredPresence === "present" && intent.revision > plan.intentRevision) return intent.revision;
+      return repository.demandChanged(plan) ? plan.intentRevision : null;
+    },
+    retireView: fence => retireView(plan, root, fence),
+    async revalidate(currentFile, proofs) {
+      const membership = await new TvRetentionService(ctx.repo, adapters).membership(plan.work, plan.scope);
+      if (!membership.complete || !membership.fullyAired || membership.workKey !== plan.work.key || membership.episodeKeys.length !== plan.episodes.length ||
+          plan.episodes.some((episode) => !membership.episodeKeys.includes(episode.key))) throw new Error("Whole TV season membership changed");
+      const seeds = await observeTvRetentionSeeds({ root, objects: [currentFile].map((file) => ({ ...file, canonicalPath: path.join(contentRoot, file.relativePath),
+        sizeBytes: file.sizeBytes, allocatedBytes: file.allocatedBytes, linkCount: 1, sha256: proofs.get(file.id)! })),
+        downloads: plan.downloads.filter((download) => download.fileIds.includes(currentFile.id)).map((download) => ({ ...download, fileIds: [currentFile.id] })),
+        memberProofs: plan.seedProofs.filter((proof) => proof.fileId === currentFile.id), budget: budget(), transmission: adapters.transmission });
+      if (seeds.state !== "verified-independent-seed-store") throw new Error("TV independent seed bytes no longer verified");
+      const settings = ctx.repo.readSettings()!;
+      const watch = await (adapters.watchHistory ?? plex)({ tvdbId: plan.work.tvdbId ?? 0,
+        episodes: plan.episodes.map((episode) => ({ ...episode, providerId: /^tvdb:([1-9]\d*)$/.exec(episode.key)?.[1] ?? "" })),
+        plexUrl: settings.movies.plexUrl, plexToken: settings.movies.plexToken, plexSectionId: settings.tv.plexSectionId });
+      if (watch.state !== "watched" || watch.coverage !== "global-all-users" || watch.activePlayback !== "none" || watch.episodes.length !== plan.episodes.length ||
+          plan.episodes.some((episode) => !watch.episodes.some((watched) => watched.episodeId === episode.id && watched.episodeKey === episode.key &&
+            watched.state === "watched" && Number.isSafeInteger(watched.playCount) && (watched.playCount ?? 0) > 0 && watched.lastViewedAt &&
+            Number.isFinite(Date.parse(watched.lastViewedAt)) && Date.parse(watched.lastViewedAt) <= Date.now() + 300_000)))
+        throw new Error("Whole-season global history/playback is no longer eligible");
+    },
+    restoredIds: result => z.object({ verifiedPresentFileIds: z.array(z.string().uuid()) }).parse(result).verifiedPresentFileIds,
+    supersede: ({ present }) => repository.supersede(plan.id, present),
+    finish: (absent, before, after) => repository.finish(plan.id, {
+      outcome: "evicted", verifiedAbsentFileIds: absent, diskBefore: before, diskAfter: after, attributedFreedBytes: null,
+    }),
+    selectedEntries() {
+      const settings = ctx.repo.readSettings()!;
+      return tvViewEntries(ctx.repo.tv, tvRoots(root, settings.tv.plexViewPath),
+        { targetId: plan.scope.targetId, includeStaged: false });
+    },
   });
   return "done";
 }

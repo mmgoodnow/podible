@@ -2,7 +2,9 @@ import { videoTransferSource } from "../db/lifecycle/transfer-links";
 import { torrentReads } from "../db/lifecycle/transfers";
 import { TorrentRecordsRepo, type TorrentRecord } from "./torrent-records";
 import { publicationReads } from "../db/lifecycle/publication-reads";
-import { versionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
+import { attributedVideoVersions, versionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
+import { videoMembers } from "../db/lifecycle/video-members";
+import { videoHistory } from "../db/lifecycle/video-attempts";
 import type { Database } from "bun:sqlite";
 import { versionDownloads } from "../db/lifecycle/origins";
 import { blockedFile, blockedOffer, evidenceSchema, sourceSchema, stateKey } from "../db/lifecycle/release-evidence";
@@ -63,6 +65,23 @@ export class ReleaseHealthRepo {
     const origins = versionDownloads(this.db, "movie:" + id.parse(versionId));
     if (origins) return origins.map(releaseSource);
     return this.legacyMovieSources(versionId);
+  }
+
+  /** A successful version proves its source, not every transfer tried by that acquisition. */
+  importedMovieSources(targetId: number, fileIds: string[]): Set<number> {
+    const sources = new Set<number>();
+    if (!fileIds.length) return sources;
+    const versions = this.db.query<{ version: number }, [number, string]>(`
+      SELECT DISTINCT v.version_id AS version FROM ${attributedVideoVersions(this.db, "movie")} v
+      JOIN ${videoMembers(this.db, "movie")} f USING(version_id)
+      JOIN ${videoHistory(this.db, "movie").attempts} a ON a.id=v.acquisition_id
+      WHERE a.target_id=? AND a.finished_at IS NOT NULL AND f.file_id IN (SELECT value FROM json_each(?))
+    `).all(targetId, JSON.stringify(fileIds));
+    for (const { version } of versions) {
+      const origins = this.versionSources(version);
+      if (origins.length === 1) sources.add(origins[0]!.id);
+    }
+    return sources;
   }
 
   private legacyMovieSources(versionId: number): ReleaseHealthSource[] {

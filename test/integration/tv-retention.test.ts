@@ -471,6 +471,154 @@ for (const checkpoint of ["file-staged", "file-unlinked"] as const) {
   }, integrationTimeoutMs);
 }
 
+test("TV restoration repairs only the superseded season, not an unverified episode in another season", async () => {
+  await using f = await fixture({ native: true, multi: true });
+  const { repo, roots, scope } = f;
+  for (const job of repo.listJobsByType("metadata_hydration")) repo.markJobCancelled(job.id);
+  const views = tvViewEntries(repo.tv, roots);
+  const other = f.files[3]!;
+  const link = views.find(entry => entry.contentPath === other.canonical)!;
+  const otherView = path.join(roots.viewRoot, link.relativePath);
+  const queued = await f.queue();
+  let requested = false;
+  f.adapters.afterCheckpoint = async name => {
+    if (name !== "file-staged" || requested) return;
+    expect(await fs.realpath(otherView)).toBe(other.canonical);
+    await fs.unlink(otherView);
+    await fs.truncate(other.canonical, 1);
+    repo.tvRetention.restoreDemand(scope.targetId, f.request.episodeIds.slice(0, 3));
+    requested = true;
+  };
+  await operationDispatcher({ repo, getSettings: () => repo.getSettings(), tvRetentionAdapters: f.adapters })();
+  expect(requested).toBe(true);
+  expect(repo.getJobStatus(queued.jobId!)).toBe("succeeded");
+  expect(repo.tvRetention.eviction(queued.evictionId!)!.result).toMatchObject({ outcome: "superseded" });
+  expect(repo.tv.activeEpisodes(scope.targetId).map(row => row.episode_id)).toContain(other.episodeIds[0]!);
+  const restored = views.filter(entry => entry !== link);
+  expect(restored).toHaveLength(3);
+  for (const entry of restored) expect(await fs.realpath(path.join(roots.viewRoot, entry.relativePath))).toBe(entry.contentPath);
+  await expect(fs.lstat(otherView)).rejects.toMatchObject({ code: "ENOENT" });
+  expect((await fs.stat(other.canonical)).size).toBe(1);
+  expect(await fs.readFile(other.seed)).toEqual(other.bytes);
+}, integrationTimeoutMs);
+
+test.each(["settings drift", "retry with replaced bytes", "retry with intact bytes"])(
+  "TV restoration after returning demand: %s", async scenario => {
+    await using f = await fixture({ native: true });
+    for (const job of f.repo.listJobsByType("metadata_hydration")) f.repo.markJobCancelled(job.id);
+    const views = tvViewEntries(f.repo.tv, f.roots);
+    const queued = await f.queue();
+    const jobId = queued.jobId!;
+    f.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [jobId]);
+    const eviction = () => f.repo.tvRetention.eviction(queued.evictionId!)!;
+    const file = f.files.find(entry => entry.id === eviction().plan.files[0]!.id)!;
+    const view = path.join(f.roots.viewRoot, views.find(entry => entry.contentPath === file.canonical)!.relativePath);
+    const tick = (repo: BooksRepo) => operationDispatcher({ repo, getSettings: () => repo.getSettings(),
+      tvRetentionAdapters: f.adapters })();
+    let requested = false, interrupted = false;
+    f.adapters.afterCheckpoint = name => {
+      if (name === "file-staged" && !requested) {
+        requested = true;
+        f.repo.tvRetention.restoreDemand(f.scope.targetId, f.request.episodeIds);
+        if (scenario === "settings drift") {
+          const settings = f.repo.readSettings()!;
+          settings.polling.rtorrentMs += 1000;
+          f.repo.updateSettings(settings);
+        }
+      }
+      if (name === "demand-superseded" && scenario !== "settings drift") {
+        interrupted = true;
+        throw new Error("Interrupted before TV view repair");
+      }
+    };
+    if (scenario === "settings drift") {
+      await tick(f.repo);
+    } else {
+      await expect(tick(f.repo)).rejects.toThrow();
+      expect(interrupted).toBe(true);
+      expect(eviction().result).toMatchObject({ outcome: "superseded" });
+      expect(f.repo.getJobStatus(jobId)).toBe("failed");
+      expect(await fs.readFile(file.canonical)).toEqual(file.bytes);
+      await expect(fs.lstat(view)).rejects.toMatchObject({ code: "ENOENT" });
+      delete f.adapters.afterCheckpoint;
+      const repo = new BooksRepo(f.db);
+      repo.retryJob(jobId);
+      if (scenario === "retry with replaced bytes") {
+        const foreign = Buffer.alloc(file.sizeBytes, 97);
+        await fs.rename(file.canonical, file.canonical + ".original");
+        await fs.writeFile(file.canonical, foreign, { flag: "wx" });
+        await expect(tick(repo)).rejects.toThrow();
+        expect(repo.getJobStatus(jobId)).not.toBe("succeeded");
+        await expect(fs.lstat(view)).rejects.toMatchObject({ code: "ENOENT" });
+        expect(await fs.readFile(file.canonical)).toEqual(foreign);
+        expect(await fs.readFile(file.seed)).toEqual(file.bytes);
+        return;
+      }
+      await tick(repo);
+    }
+    expect(requested).toBe(true);
+    expect(f.repo.getJobStatus(jobId)).toBe("succeeded");
+    expect(eviction().result).toMatchObject({ outcome: "superseded" });
+    expect(f.repo.tv.missingEpisodes(f.request.requestId)).toEqual([]);
+    for (const entry of views) expect(await fs.realpath(path.join(f.roots.viewRoot, entry.relativePath))).toBe(entry.contentPath);
+    for (const entry of f.files) {
+      expect(await fs.readFile(entry.canonical)).toEqual(entry.bytes);
+      expect(await fs.readFile(entry.seed)).toEqual(entry.bytes);
+    }
+  }, integrationTimeoutMs);
+
+test.each(["staged file", "owner marker", "lease"])(
+  "superseded TV eviction preserves staging when the %s changes at file-restored-linked", async race => {
+    await using f = await fixture({ native: true });
+    for (const job of f.repo.listJobsByType("metadata_hydration")) f.repo.markJobCancelled(job.id);
+    const queued = await f.queue();
+    const jobId = queued.jobId!;
+    f.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [jobId]);
+    const runId = f.repo.getJobExecution(jobId)!.run_id;
+    const plan = f.repo.tvRetention.eviction(queued.evictionId!)!.plan;
+    const file = f.files.find(entry => entry.id === plan.files[0]!.id)!;
+    const staging = path.join(f.roots.contentRoot, ".podible-tv-retention");
+    const marker = path.join(staging, ".owner.json");
+    const staged = path.join(staging, plan.id + "-" + file.id + ".mkv");
+    const moved = path.join(staging, randomUUID());
+    const foreign = Buffer.alloc(file.sizeBytes, 97);
+    const owner = JSON.stringify({ contentId: randomUUID() });
+    let injected = false;
+    f.adapters.afterCheckpoint = async name => {
+      if (name === "file-staged") f.repo.tvRetention.restoreDemand(f.scope.targetId, f.request.episodeIds);
+      if (name !== "file-restored-linked" || injected) return;
+      const original = await fs.lstat(file.canonical);
+      expect(original.nlink).toBe(2);
+      expect((await fs.lstat(staged)).ino).toBe(original.ino);
+      if (race === "staged file") {
+        // Keep both links to the original inode while a foreign file takes its old name.
+        await fs.rename(staged, moved);
+        await fs.writeFile(staged, foreign, { flag: "wx" });
+      } else if (race === "owner marker") {
+        await fs.rename(marker, moved);
+        await fs.writeFile(marker, owner, { flag: "wx" });
+      } else {
+        expect(f.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='running'", [runId]).changes).toBe(1);
+      }
+      injected = true;
+    };
+    const tick = operationDispatcher({ repo: f.repo, getSettings: () => f.settings, tvRetentionAdapters: f.adapters });
+    const error = await tick().catch(error => error);
+    expect(injected).toBe(true);
+    expect(await fs.readFile(staged)).toEqual(race === "staged file" ? foreign : file.bytes);
+    const original = await fs.lstat(file.canonical);
+    expect(original.nlink).toBe(2);
+    expect((await fs.lstat(race === "staged file" ? moved : staged)).ino).toBe(original.ino);
+    if (race === "owner marker") expect(await fs.readFile(marker, "utf8")).toBe(owner);
+    for (const entry of f.files) {
+      expect(await fs.readFile(entry.canonical)).toEqual(entry.bytes);
+      expect(await fs.readFile(entry.seed)).toEqual(entry.bytes);
+    }
+    expect(error).toBeInstanceOf(Error);
+    expect(f.repo.getJobStatus(jobId)).not.toBe("succeeded");
+    expect(f.repo.tvRetention.eviction(plan.id)!.finishedAt).toBeNull();
+  }, integrationTimeoutMs);
+
 test("withdrawing one of two claims restores the other viewer's season without renewing grace", async () => {
   await using f = await fixture();
   const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: "second", username: "second", isAdmin: false });

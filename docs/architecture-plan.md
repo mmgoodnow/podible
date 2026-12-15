@@ -25,7 +25,7 @@ No score substitutes for authorization or a successful restore.
 | Acceptance area | Weight | Estimate | What still needs to be true |
 |---|---:|---:|---|
 | One model | 20% | 75% | Fresh and converted databases have none of the 24 old relations. After a separately approved conversion, remove old writers, readers and layout switches from the application. |
-| One engine | 30% | 65% | Interrupted transfers, ordered submission, publisher waits, recovery of committed files and withdrawal decisions are shared. Unify job handoffs and the execution of withdrawal and retirement. Keep only format and service rules in the families. |
+| One engine | 30% | 65% | Interrupted transfers, ordered submission, publisher waits, recovery of committed files, withdrawal decisions and video file removal now share behavior. Unify job handoffs, withdrawal execution and retirement of client registrations. Keep only format and service rules in the families. |
 | Ownership and safety | 15% | 80% | Require the same explicit file origins and holds everywhere, including repairs and reuse. An operation receipt must not substitute for ownership. |
 | Durable operations | 10% | 90% | Leases, waits, stalls and restart are shared. Prove the remaining publisher and cleanup effects end to end under interruption. |
 | Fourth family | 15% | 70% | The album uses the real RPC, dispatcher and verification gate. Eliminate the separate recovery and retirement paths before treating this as the recipe for a fourth family. |
@@ -42,7 +42,7 @@ replays the same situation across families. Delete the old decision paths.
 | A choice needs multiple transfers | [Ordered submission](../packages/engine/parts.ts) and the [record of who owns each part](../src/db/lifecycle/parts.ts) are shared. [Books](../src/worker/book-operation.ts) still dispatch child jobs, while the [item worker](../src/worker/item-operation.ts) observes the group under one lease. The engine should own waking and settling either arrangement. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
 | A job restarts during publication | The [engine](../packages/engine/activation.ts) now verifies accepted writes and repairs committed output. Finding the right stage still depends on a book import key, a finished video acquisition or an item operation checkpoint. The durable publication should identify the responsible job and the outstanding work without parsing a family decision. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
 | The last requester leaves, or returns | [One decision](../packages/engine/demand.ts) identifies jobs to stop and staged writes to reconcile. [Video](../src/media/request-lifecycle.ts) still schedules its own reconciliation, [books](../src/worker/book-operation.ts) wake a child job, and [item jobs](../src/db/lifecycle/item-jobs.ts) schedule a grace review. Move those commands to one owner. | A request can cover one format, a whole season or an exact performance. Withdrawal does not authorize file deletion. |
-| Cleanup is interrupted | Replace the independent [movie](../src/media/retention-execution.ts) and [TV](../src/media/tv-retention-execution.ts) staging and restore sequences and [item-only retirement loop](../src/worker/item-operation.ts). Separate removing a client registration from deleting files. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. |
+| Cleanup is interrupted | [Movie](../src/media/retention-execution.ts) and [TV](../src/media/tv-retention-execution.ts) now use [one file removal and restoration sequence](../packages/engine/eviction.ts). The [item-only retirement loop](../src/worker/item-operation.ts) still owns when to revisit a busy torrent. Move scheduling, claiming and settling client removal into the same operation across families. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. Removing a torrent registration is not deleting files. |
 
 ### Implementation evidence
 
@@ -1278,12 +1278,36 @@ It did not recur in 40 isolated cases, 120 mixed inspection/withdrawal cases
 or the full rerun. The test now checks the saved publication verdict too;
 the cause of that intermittent failure is still unknown.
 
+**Interrupted cleanup:** The [shared worker](../src/media/eviction.ts) now
+records original file evidence before staging. The [filesystem adapter](../src/media/eviction-files.ts)
+checks both paths, staging ownership and file identity at mutation time.
+Only deletion requires the unchanged policy. A returning request can restore
+verified survivors despite an unrelated configuration change, never on a
+different mount. On restart after the database commit, original evidence
+is mandatory before repairing links for selected survivors. A missing file
+remains missing. A movie requested again can reuse its [proven original
+transfer](../src/media/release-health.ts), not every transfer attempted.
+That permission does not authorize modifying or deleting a seed.
+
+Independent review found three gaps: creating a staging directory after
+losing the lease, recording absence after a foreign file reappeared during
+disk observation, and restoring a link for an unverified episode in a
+different season. [Movie](../test/integration/retention-execution.test.ts)
+and [TV](../test/integration/tv-retention.test.ts) regression tests reproduce
+those cases and now pass. [Movie re-request tests](../test/integration/movie-acquisition.test.ts)
+cover both database layouts and a rejected alternative. The retained torrent
+was reused without adding, pausing, rechecking or removing it in the fixture.
+Independent re-review confirmed all three fixes. Local acceptance: 2,936
+tests across 272 files, typecheck, web build, generated database types,
+runtime entrypoints, eight cross-build interruption tests and seven isolated
+previous-worker restores passed. No deployment backup or live cutover was used.
+
 **Next behavior gate:** Give the same durable reservation responsibility for
 waking, retrying or settling the writer, independent of where a job was
 created. Remove the separate book handoff and recovery protocol, including
-fallbacks for unmapped historical imports. Run interrupted cleanup and return of demand through
-one sequence for staging, restoration and client retirement. Keep client
-registration removal distinct from deleting files.
+fallbacks for unmapped historical imports. Use one retirement operation to
+recheck obligations, defer a busy transfer and recover an uncertain removal.
+Keep client registration removal distinct from deleting files.
 
 ### Migration and rollback
 

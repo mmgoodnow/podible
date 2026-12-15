@@ -20,6 +20,7 @@ import { crossSeedOffer, queueSelectedCrossSeeds } from "../../src/media/cross-s
 import { rememberSelectedCopies, selectedCopies } from "../../src/media/selected-copies";
 import { MetainfoHttpError } from "../../src/media/metainfo-client";
 import { readCanonicalDownload } from "../../src/media/canonical-download";
+import { queueMovieEviction, type RetentionAdapters } from "../../src/media/retention-policy";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import {
   createFixtureMovieServices,
@@ -70,6 +71,7 @@ async function setup(requestedPolicy = policy) {
     db,
     repo,
     fixture,
+    user,
     request,
     context,
     enqueue,
@@ -645,6 +647,86 @@ for (const shared of [false,true]) test("a finished manual rejection is terminal
     expect(await operationDispatcher({...s.context,repo})()).toBe(true);
     expect(repo.getJobStatus(row.job_id!)).toBe("succeeded");
     expect(stats.snatches).toBe(0);
+  } finally { await s.close(); }
+});
+
+test.each([
+  { store: "original", rejected: false },
+  { store: "converted", rejected: false },
+  { store: "converted", rejected: true },
+])("a movie re-request after eviction republishes only the imported seed (%o)", async ({ store, rejected }) => {
+  const s = await setup();
+  try {
+    const { repo, fixture, request: { targetId } } = s;
+    if (rejected) {
+      fixture.addOffer("wrong-movie", 1920);
+      const inspect = fixture.services.decider.inspect;
+      fixture.services.decider.inspect = async input => {
+        const result = await inspect(input);
+        return input.offer.key === "wrong-movie" ? { ...result, fileIndex: null, reason: "Different movie" } : result;
+      };
+    }
+    const offer = fixture.addOffer("only-release", 1280);
+    const clientId = "transmission:11111111-1111-4111-8111-111111111111";
+    const client = fixture.services.client;
+    fixture.services.client = { ...client, id: clientId,
+      ensureAdded: async input => ({ ...await client.ensureAdded(input), clientId }) };
+    const tick = operationDispatcher(s.context);
+    const acquire = async () => {
+      const { acquisition } = queueMovieAcquisition(repo, targetId, "initial");
+      const job = acquisition.job_id!;
+      for (let step = 0; step < 8 && repo.getJobStatus(job) !== "succeeded"; step++) {
+        repo.operations.signalTransfers();
+        expect(await tick()).toBe(true);
+      }
+      expect(repo.getJobStatus(job)).toBe("succeeded");
+      return acquisition.id;
+    };
+    await acquire();
+    const { snatches } = fixture.stats;
+    expect(snatches).toBe(rejected ? 2 : 1);
+    const original = repo.movies.version(repo.movies.target(targetId)!.active_version_id!)!.files[0]!;
+    const canonical = path.join(s.root, "objects", original.relativePath);
+    const bytes = await fs.readFile(canonical);
+    const source = repo.movies.torrent(clientId, offer.infoHash!)!;
+    const [seed] = await client.files({ clientId, nativeId: offer.infoHash! });
+    const old = new Date(Date.now() - 90 * 86_400_000).toISOString();
+    s.db.run("UPDATE movie_requests SET created_at=? WHERE target_id=?", [old, targetId]);
+    s.db.run("UPDATE retention_events SET created_at=? WHERE namespace='movie-target' AND resource_id=?", [old, String(targetId)]);
+    if (store === "converted") convertApplication(s.db);
+    const retentionAdapters: RetentionAdapters = {
+      watchHistory: async () => ({ state: "watched", coverage: "global-all-users", playCount: 1,
+        lastViewedAt: old, activePlayback: "none" }),
+      reclaimableAllocation: async file => file.allocatedBytes,
+      transmission: { clientId, rpc: { call: async () => ({ torrents: [{
+        hashString: offer.infoHash, downloadDir: path.dirname(seed!.path), labels: ["Podible Movies"],
+        files: [{ name: path.basename(seed!.path), length: bytes.length, bytesCompleted: bytes.length }],
+        leftUntilDone: 0, secondsSeeding: 0, error: 0, status: 6,
+      }] }) } },
+    };
+    const key = { namespace: "movie-target", id: String(targetId) };
+    const eviction = await queueMovieEviction(repo, { targetId, expectedRevision: repo.retention.get(key)!.revision,
+      reason: "Watched movie" }, retentionAdapters);
+    await operationDispatcher({ ...s.context, retentionAdapters })();
+    expect(repo.getJobStatus(eviction.jobId)).toBe("succeeded");
+    expect(repo.movies.target(targetId)!.active_version_id).toBeNull();
+    await expect(fs.stat(canonical)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await fs.readFile(seed!.path)).toEqual(bytes);
+
+    expect(repo.movies.request(s.user.id, fixtureMovie, policy).targetId).toBe(targetId);
+    const select = fixture.services.decider.select;
+    fixture.services.decider.select = async input => {
+      expect(input.offers.map(item => item.key)).toEqual([offer.key]);
+      return select(input);
+    };
+    const retry = await acquire();
+    expect(repo.movies.downloads(targetId, retry).map(row => row.id)).toEqual([source.id]);
+    const selected = repo.movies.target(targetId)!.active_version_id;
+    expect(selected).not.toBeNull();
+    const restored = repo.movies.version(selected!)!.files[0]!;
+    expect(restored.id).not.toBe(original.id);
+    expect(await fs.readFile(path.join(s.root, "objects", restored.relativePath))).toEqual(bytes);
+    expect(fixture.stats).toMatchObject({ snatches, rechecks: 0, removals: 0, quiesces: 0 });
   } finally { await s.close(); }
 });
 

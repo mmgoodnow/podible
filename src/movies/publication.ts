@@ -35,7 +35,7 @@ function safeTitle(value: string) {
 }
 
 // Profiles may share a version, so a content path cannot identify a Plex link.
-function movieProjection(repo: MovieView, roots: MovieViewRoots, targetId: number, versionId: number) {
+export function movieProjection(repo: MovieView, roots: MovieViewRoots, targetId: number, versionId: number) {
   const movie = repo.movie(repo.target(targetId)!.movie_id)!;
   const title = safeTitle(movie.title);
   const folder = `${title}${movie.year ? ` (${movie.year})` : ""} {tmdb-${movie.tmdbId}}`;
