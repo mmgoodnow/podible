@@ -45,6 +45,7 @@ export function advanceBook(ctx: BookContext & Pick<WorkerContext, "modelProvide
     const state = selection.parse(claim.state_json ? JSON.parse(claim.state_json) : { v: 1, book: job.book_id });
     if (state.book !== job.book_id || state.book !== JSON.parse(job.payload_json!).bookId)
       throw new Error("Book request changed");
+    repo.assertBookReservation(job);
     delete state.waiting;
     const waits = new Map<MediaType, number>();
     const progress: BookProgress = {

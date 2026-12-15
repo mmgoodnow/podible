@@ -79,4 +79,13 @@ export class AttemptStore {
         SELECT item_id,?,acquisition_id,? FROM lifecycle_acquisition_items WHERE acquisition_id=?`, [status,at,id]);
     }).immediate();
   }
+
+  reopen(id: string, at: string) {
+    this.db.transaction(() => {
+      if (!this.db.run("UPDATE lifecycle_acquisitions SET status='open',finished_at=NULL WHERE id=? AND status!='open'",[id]).changes)
+        throw new Error("Expected a closed acquisition");
+      this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
+        SELECT item_id,'retried',acquisition_id,? FROM lifecycle_acquisition_items WHERE acquisition_id=? AND reserved=1`, [at,id]);
+    }).immediate();
+  }
 }

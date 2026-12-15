@@ -68,6 +68,8 @@ function activeAcquisition(
   bookId: number,
   media: MediaType,
 ): boolean {
+  const reserved = ctx.repo.bookReservations(bookId,[media]);
+  if (reserved) return reserved.length > 0;
   const active = (job: JobRow) =>
     job.status === "queued" || job.status === "running";
   if (

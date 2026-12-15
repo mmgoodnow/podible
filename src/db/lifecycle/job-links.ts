@@ -1,5 +1,20 @@
 import type { Database } from "bun:sqlite";
 
+/** An admission check needs only the requested items, never every job or
+ * its payload. The execution determines whether a worker can still run. */
+export function reservedJobs(db: Database, itemIds: readonly string[]) {
+  if (!itemIds.length) return [];
+  return db.query<{ attempt:string; item:string; reason:string; jobId:number; kind:string; live:number },[string]>(`
+    SELECT a.id AS attempt,m.item_id AS item,a.reason,j.id AS jobId,j.type AS kind,
+      o.id IS NOT NULL AS live
+    FROM lifecycle_acquisition_items m
+    JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id AND a.status='open'
+    JOIN jobs j ON j.acquisition_id=a.id
+    LEFT JOIN job_executions e ON e.job_id=j.id
+    LEFT JOIN operations o ON o.id=e.run_id AND o.status IN ('ready','running','waiting')
+    WHERE m.reserved=1 AND m.item_id IN (SELECT value FROM json_each(?)) ORDER BY j.id`).all(JSON.stringify(itemIds));
+}
+
 /** Several jobs (e.g. download and import) can advance one acquisition.
  * Never parse payloads or idempotency keys to discover ownership. */
 export function linkJob(db: Database, jobId: number, acquisitionId: string) {

@@ -3,6 +3,8 @@ import { assertPositiveInt } from "./positive-id";
 import { dbSql, typedGet, typedRun } from "./typed";
 import { operationJobs } from "./operation-jobs";
 import { linkJob } from "./lifecycle/job-links";
+import { assertDiscovery, bookReservations, linkDiscovery, retryReservation } from "./lifecycle/discovery";
+import { bookJobs, type BookFormat } from "../media/formats";
 import { usesLifecycle } from "./lifecycle/installation";
 import { OperationStore } from "./operations";
 import type { JobWait } from "./job-status";
@@ -143,9 +145,22 @@ export class JobStore {
       )
         throw new Error("Job identity reused for another operation");
       if (input.releaseId != null && usesLifecycle(this.db)) linkJob(this.db,row.id,"book:" + input.releaseId);
-      if (!this.getJobExecution(row.id)) this.lifecycle.control(row.id, "enqueue", input.nextRunAt);
+      if (!this.getJobExecution(row.id)) {
+        if (row.type === bookJobs.acquire && row.book_id !== null && row.release_id === null && usesLifecycle(this.db))
+          linkDiscovery(this.db,{...row,book_id:row.book_id});
+        this.lifecycle.control(row.id, "enqueue", input.nextRunAt);
+      }
       return this.getJob(row.id)!;
     });
+  }
+
+  bookReservations(bookId: number, formats: readonly BookFormat[]) {
+    return bookReservations(this.db,bookId,formats);
+  }
+
+  assertBookReservation(job: JobRow) {
+    if (job.book_id === null) throw new Error("Missing book search identity");
+    assertDiscovery(this.db, { ...job, book_id:job.book_id });
   }
 
   findQueuedOrRunningJobByAsset(type: JobType, assetId: number): JobRow | null {
@@ -251,6 +266,8 @@ export class JobStore {
       if (!job) throw new Error(`Job ${jobId} not found`);
       if (!["failed", "cancelled"].includes(job.status)) return job;
       this.lifecycle.control(jobId, "retry");
+      if (job.type === bookJobs.acquire || job.type === bookJobs.download || job.type === bookJobs.import)
+        retryReservation(this.db,jobId,nowIso());
       return this.getJob(jobId)!;
     });
   }

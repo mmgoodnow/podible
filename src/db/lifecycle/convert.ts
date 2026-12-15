@@ -9,7 +9,8 @@ const parity = {
   works: "(SELECT count(*) FROM books)+(SELECT count(*) FROM movies)+(SELECT count(*) FROM tv_entries)",
   items: "2*(SELECT count(*) FROM books)+(SELECT count(*) FROM movie_targets)+(SELECT count(*) FROM tv_targets JOIN tv_entry_episodes USING(entry_id))",
   demands: "2*(SELECT count(*) FROM books b LEFT JOIN book_requests r ON b.id=r.book_id)+(SELECT count(*) FROM movie_requests)+(SELECT count(*) FROM tv_request_episodes)",
-  acquisitions: "(SELECT count(*) FROM releases)+(SELECT count(*) FROM movie_acquisitions)+(SELECT count(*) FROM tv_acquisitions)",
+  acquisitions: `(SELECT count(*) FROM releases)+(SELECT count(*) FROM movie_acquisitions)+(SELECT count(*) FROM tv_acquisitions)
+    +(SELECT count(*) FROM jobs WHERE type='acquire' AND book_id IS NOT NULL AND release_id IS NULL)`,
   transfers: "(SELECT count(*) FROM media_torrents)",
   files: "(SELECT count(*) FROM asset_files)+(SELECT count(*) FROM managed_content_files)",
   versions: "(SELECT count(*) FROM manifestations)+(SELECT count(*) FROM movie_versions)+(SELECT count(*) FROM tv_versions)",

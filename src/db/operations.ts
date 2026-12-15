@@ -6,6 +6,7 @@ import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { dbSql, typedAll, typedGet, typedRun } from "./typed";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
+import { syncDiscovery } from "./lifecycle/discovery";
 
 export type { Claim, IndependentWork, Transition } from "@podible/operations/store";
 export const metricsId = "periodic:transfer-metrics";
@@ -50,9 +51,14 @@ function operationRows(db: Database, guard: () => void): OperationRows {
       if ("kind" in where) return typedRun(db, query.where("kind", "=", where.kind)
         .where("id", "=", where.id).where("status", "=", where.status)).changes;
       const row = query.where("id", "=", where.id);
-      return typedRun(db, "lease" in where
+      const fenced = "lease" in where
         ? row.where("lease", "=", where.lease).where("due_ms", ">", where.unexpiredAt)
-        : row.where("status", "in", where.statuses)).changes;
+        : row.where("status", "in", where.statuses);
+      if (!change.status && !change.state_json) return typedRun(db,fenced).changes;
+      const applied = typedGet(db,fenced.returning("kind"));
+      if (!applied) return 0;
+      syncDiscovery(db,where.id,applied.kind,change);
+      return 1;
     },
     wake: (id, now) => typedRun(db, wakeQuery(now).where("id", "=", id).where("status", "in", live)).changes,
   };

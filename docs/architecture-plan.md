@@ -33,6 +33,22 @@ converted database. The album and mixed catalog tests exercise both paths.
 Pre-cutover installations still need the old writers until an authorized
 offline migration. An inventory copy is never an application installation.
 
+**Shared revision 8:** a book search now reserves its requested formats
+before a release is chosen. [Admission](../src/db/lifecycle/discovery.ts)
+uses the shared item and job links for ordinary requests and feed checks.
+A reader asking for both formats can join the existing audio job and start
+only an ebook search. An RSS shortlist, explicit performance, repair or
+operator override is not a substitute for a full search. A transfer takes
+over its format at the saved handoff, even if the other format is waiting.
+Offline conversion and upgrades of already shared databases retain job IDs.
+
+Independent review exposed overlapping retries, invisible transfer retries,
+stale reservations after partial handoff and duplicate formats in history.
+[Local regressions](../test/integration/lifecycle-startup.test.ts) cover
+both retry orders, rollback on a failed reservation write, partial progress
+across conversion and repeated startup. Reservations are not proof of file
+ownership. The pre-cutover feed reader still uses its old job scan.
+
 **Shared revision 7:** [attempt membership](../packages/lifecycle/attempts.ts)
 distinguishes reserved items from additional file evidence. Only a reservation
 can absorb a new request. Both still count for ownership checks. Offline
@@ -44,7 +60,7 @@ the remaining episodes again, keep all file evidence, and never split a
 combined file. Last withdrawal revokes the worker lease and queues view
 cleanup. [RSS](../test/unit/tv-feed.test.ts) and direct requests use the
 same item allocation rule as the album. Explicit promotion consent still
-belongs to the approving request. Book admission, historical unscoped jobs
+belongs to the approving request. Historical unscoped jobs
 and the parallel family execution paths remain separate gates.
 
 Independent review found three failures reproduced in the local worker:

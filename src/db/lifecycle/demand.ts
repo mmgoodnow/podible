@@ -103,7 +103,8 @@ class CatalogDemand {
 
   removeBook(bookId: number) {
     const work = "book:" + bookId;
-    const attempts = "SELECT 'book:' || id FROM book_offers WHERE book_id=?";
+    const attempts = `SELECT 'book:' || id FROM book_offers WHERE book_id=?1
+      UNION SELECT acquisition_id FROM jobs WHERE type='acquire' AND book_id=?1 AND release_id IS NULL`;
     this.db.run(`DELETE FROM lifecycle_versions WHERE id IN (
       SELECT v.version_id FROM lifecycle_version_items v JOIN lifecycle_items i ON i.id=v.item_id WHERE i.work_id=?)`,[work]);
     removeBookReleases(this.db, bookId);

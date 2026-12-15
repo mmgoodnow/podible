@@ -1,0 +1,166 @@
+import { AttemptStore } from "@podible/lifecycle/store";
+import type { Database } from "bun:sqlite";
+import { z } from "zod";
+import { bookFormats, bookJobs, type BookFormat } from "../../media/formats";
+import { bookSearchOptions, directedSearch } from "../../media/book-search";
+import { usesLifecycle } from "./installation";
+import { linkJob, reservedJobs } from "./job-links";
+
+const attachment = z.object({
+  audioEditionRequestId: z.number().optional(),
+  repairReviewJobId: z.number().optional(),
+});
+const request = bookSearchOptions.extend({
+  ...attachment.shape,
+  media: z.array(z.enum(bookFormats)).optional(),
+  audioEdition: z.unknown().optional(),
+  feedCandidateIds: z.unknown().optional(),
+});
+type Search = { id:number; book_id:number; payload_json:string|null; created_at:string };
+
+function specificAttachment(input: z.infer<typeof attachment>) {
+  return input.audioEditionRequestId !== undefined || input.repairReviewJobId !== undefined;
+}
+
+function scope(payload: string|null) {
+  const input = request.parse(JSON.parse(payload ?? "{}"));
+  return {
+    media: input.media?.length ? [...new Set(input.media)] : bookFormats,
+    specific: directedSearch(input) || specificAttachment(input) || input.audioEdition !== undefined ||
+      input.feedCandidateIds !== undefined,
+  };
+}
+
+function reservation(job: Pick<Search, "id" | "book_id" | "payload_json">) {
+  const { media, specific } = scope(job.payload_json);
+  return {
+    id: "discovery:" + job.id,
+    reason: specific ? "specific-discovery" : "discovery",
+    itemIds: media.map(format => format + ":" + job.book_id),
+  };
+}
+
+// The search precedes any chosen release. Multipart downloads each keep
+// their own transfer attempt; selection ends when the handoff commits.
+export function linkDiscovery(db: Database, job: Search) {
+  const attempt = reservation(job);
+  new AttemptStore(db).start({ ...attempt, createdAt:job.created_at });
+  linkJob(db,job.id,attempt.id);
+}
+
+export function assertDiscovery(db: Database, job: Search) {
+  if (!usesLifecycle(db)) return;
+  const { id, reason, itemIds } = reservation(job);
+  const rows = db.query<{item_id:string},[number,string,string]>(`
+    SELECT m.item_id FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
+    JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id
+    WHERE j.id=? AND a.id=? AND a.reason=? AND a.status='open'`).all(job.id,id,reason);
+  if (rows.length !== itemIds.length || rows.some(row => !itemIds.includes(row.item_id)))
+    throw new Error("Book search no longer matches its reservation");
+}
+
+export function importDiscovery(db: Database) {
+  // The old client could retry a transfer without changing the last failed
+  // release phase. Preserve that diagnostic but restore its live ownership.
+  db.exec(`UPDATE lifecycle_acquisitions SET status='open',finished_at=NULL
+    WHERE status='finished' AND phase='failed' AND id IN (
+      SELECT j.acquisition_id FROM jobs j JOIN job_executions e ON e.job_id=j.id
+      JOIN operations o ON o.id=e.run_id AND o.status IN ('ready','running','waiting')
+      WHERE j.type IN ('download','import') AND j.release_id IS NOT NULL)`);
+  const archive = db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='terminal_history'").get();
+  const batch = db.query<Search & { status:string|null; at:string|null; state_json:string|null },[number]>(`
+    SELECT j.id,j.book_id,j.payload_json,j.created_at,o.state_json,
+      coalesce(o.status,${archive ? "h.status" : "NULL"}) AS status,
+      coalesce(strftime('%Y-%m-%dT%H:%M:%fZ',o.updated_ms/1000.0,'unixepoch'),${archive ? "h.updated_at" : "NULL"}) AS at
+    FROM jobs j LEFT JOIN job_executions e ON e.job_id=j.id LEFT JOIN operations o ON o.id=e.run_id
+    ${archive ? "LEFT JOIN terminal_history h ON h.job_id=j.id AND h.run_id=e.run_id AND h.generation=j.execution_generation AND h.type=j.type" : ""}
+    WHERE j.type='acquire' AND j.book_id IS NOT NULL AND j.release_id IS NULL AND j.acquisition_id IS NULL
+      AND j.id>?
+    ORDER BY j.id LIMIT 256`);
+  const attempts = new AttemptStore(db);
+  let cursor = 0;
+  for (;;) {
+    const rows = batch.all(cursor);
+    if (!rows.length) return;
+    for (const row of rows) {
+      linkDiscovery(db,row);
+      if (row.state_json) releaseHandedOff(db,"discovery:" + row.id,row.book_id,row.state_json);
+      if (row.status && ["succeeded","done","cancelled","failed"].includes(row.status))
+        attempts.finish("discovery:" + row.id,row.at ?? row.created_at,row.status === "cancelled" ? "cancelled" : "finished");
+      cursor = row.id;
+    }
+  }
+}
+
+// A waiting sibling can leave the parent alive for hours. The queued
+// format belongs to its transfer now, even if that transfer later fails.
+function releaseHandedOff(db: Database, id: string, book: number, checkpoint: string) {
+  const state = z.record(z.string(),z.unknown()).parse(JSON.parse(checkpoint));
+  for (const format of bookFormats) {
+    if (state[format] === "queued")
+      db.run("UPDATE lifecycle_acquisition_items SET reserved=0 WHERE acquisition_id=? AND item_id=? AND reserved=1",
+        [id,format + ":" + book]);
+  }
+}
+
+export function syncDiscovery(db: Database, runId: string, kind: string,
+  change: { status?:string; updated_ms:number; state_json?:string|null }) {
+  if (kind !== bookJobs.acquire || !usesLifecycle(db)) return;
+  const link = db.query<{id:string;book_id:number},[string]>(`
+    SELECT a.id,j.book_id FROM job_executions e JOIN jobs j ON j.id=e.job_id
+    JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
+    WHERE e.run_id=? AND a.reason IN ('discovery','specific-discovery')`).get(runId);
+  if (!link) return;
+  if (change.state_json) releaseHandedOff(db,link.id,link.book_id,change.state_json);
+  const { status } = change;
+  if (status === "done" || status === "failed" || status === "cancelled")
+    new AttemptStore(db).finish(link.id,new Date(change.updated_ms).toISOString(),status === "cancelled" ? "cancelled" : "finished");
+}
+
+export function retryReservation(db: Database, jobId: number, at: string) {
+  if (!usesLifecycle(db)) return;
+  const attempt = db.query<{id:string;reason:string;phase:string|null;status:string;state_json:string|null},[number]>(`
+    SELECT a.id,a.reason,a.phase,a.status,o.state_json FROM jobs j
+    JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
+    JOIN job_executions e ON e.job_id=j.id JOIN operations o ON o.id=e.run_id
+    WHERE j.id=?`).get(jobId);
+  if (!attempt) return;
+  const store = new AttemptStore(db);
+  const search = attempt.reason === "discovery" || attempt.reason === "specific-discovery";
+  // Failed jobs resume their checkpoint. Cancelled jobs start a new generation.
+  if (search && !attempt.state_json)
+    db.run("UPDATE lifecycle_acquisition_items SET reserved=1 WHERE acquisition_id=?",[attempt.id]);
+  const items = db.query<{item_id:string},[string]>(`
+    SELECT item_id FROM lifecycle_acquisition_items WHERE acquisition_id=? AND reserved=1`).all(attempt.id);
+  const competing = reservedJobs(db,items.map(row => row.item_id)).filter(row => row.live && row.jobId !== jobId);
+  if (!search) {
+    // Two different releases can be parts of the same audiobook.
+    if (competing.some(row => row.attempt === attempt.id || (row.reason === "discovery" && !specificTransfer(db,jobId))))
+      throw new Error("Another job already owns this item");
+    if (attempt.phase === "failed" && attempt.status === "finished") store.reopen(attempt.id,at);
+    return;
+  }
+  if (attempt.reason === "discovery" && competing.some(row => !specificJob(db,row)))
+    throw new Error("Another job already owns this item");
+  store.reopen(attempt.id,at);
+}
+
+function specificTransfer(db: Database, jobId: number) {
+  const job = db.query<{payload_json:string|null},[number]>("SELECT payload_json FROM jobs WHERE id=?").get(jobId)!;
+  return specificAttachment(attachment.parse(JSON.parse(job.payload_json ?? "{}")));
+}
+
+function specificJob(db: Database, row: {kind:string;reason:string;jobId:number}) {
+  return row.kind === bookJobs.acquire ? row.reason === "specific-discovery" : specificTransfer(db,row.jobId);
+}
+
+export function bookReservations(db: Database, bookId:number, formats:readonly BookFormat[]) {
+  if (!usesLifecycle(db)) return null;
+  const keys = new Map(formats.map(format => [format + ":" + bookId,format]));
+  const jobs = reservedJobs(db,[...keys.keys()]);
+  return jobs.flatMap(row => {
+    const {kind} = row;
+    if (!row.live || (kind !== bookJobs.acquire && kind !== bookJobs.download && kind !== bookJobs.import)) return [];
+    return [{job:row.jobId,items:[keys.get(row.item)!],specific:specificJob(db,row)}];
+  });
+}

@@ -81,7 +81,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
   if (!book) {
     return "done";
   }
-  const mediaList: MediaType[] = payload.media && payload.media.length > 0 ? payload.media : [...bookFormats];
+  const mediaList: MediaType[] = payload.media?.length ? [...new Set(payload.media)] : [...bookFormats];
   const pending = mediaList.map(async (media) => {
       const result: {
         snatchSucceeded: boolean;

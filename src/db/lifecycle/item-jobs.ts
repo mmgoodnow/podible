@@ -6,7 +6,7 @@ import { RetirementStore } from "@podible/lifecycle/retirement";
 import type { JobStore } from "../job-store";
 import type { RetentionRepo } from "../../media/retention-repo";
 import { usesLifecycle } from "./installation";
-import { linkJob } from "./job-links";
+import { linkJob, reservedJobs } from "./job-links";
 import type { FileRecord, ItemCommand, ItemScope, Selection, Work } from "../../media/item-family";
 
 type Jobs = Pick<JobStore,"transaction" | "createJob" | "getJob" | "markJobCancelled">;
@@ -51,11 +51,7 @@ export class ItemJobs {
   }
 
   private open(itemIds: string[]) {
-    return this.db.query<{ attempt: string; item: string; reason: string; jobId: number },[string]>(`
-      SELECT a.id AS attempt,m.item_id AS item,a.reason,j.id AS jobId FROM lifecycle_acquisition_items m
-      JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id AND a.status='open'
-      JOIN jobs j ON j.acquisition_id=a.id AND j.type='item_lifecycle'
-      WHERE m.reserved=1 AND m.item_id IN (SELECT value FROM json_each(?)) ORDER BY j.id`).all(JSON.stringify(itemIds));
+    return reservedJobs(this.db,itemIds).filter(job => job.kind === "item_lifecycle");
   }
 
   request(userId: number, family: string, work: Work) {

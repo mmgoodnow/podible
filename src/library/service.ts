@@ -1,4 +1,6 @@
 import { bookFormats, bookJobs } from "../media/formats";
+import { directedSearch, type AutoAcquireOptions } from "../media/book-search";
+import { allocateItems } from "@podible/engine/demand";
 import { BooksRepo } from "../repo";
 import { ensureBookTorrentAdded } from "../media/book-torrents";
 import type { TorrentClient } from "../media/torrent-client";
@@ -64,17 +66,6 @@ export type SnatchResult = { release: ReleaseRow; jobId: number | null; idempote
 export type SnatchGroupResult = {
   manifestationId: number | null;
   results: SnatchResult[];
-};
-
-type AutoAcquireOptions = {
-  forceAgent?: boolean;
-  priorFailure?: boolean;
-  requireResult?: boolean;
-  notifyOnFailure?: boolean;
-  failureContext?: string;
-  rejectedUrls?: string[];
-  rejectedGuids?: string[];
-  rejectedInfoHashes?: string[];
 };
 
 type SnatchRuntimeOptions = {
@@ -544,22 +535,26 @@ export function triggerAutoAcquire(
   media: MediaType[] = [...bookFormats],
   options: AutoAcquireOptions = {}
 ): number {
-  const mediaList = media.length > 0 ? Array.from(new Set(media)) : [...bookFormats];
-  const acquireJob = repo.createJob({
-    type: bookJobs.acquire,
-    bookId,
-    payload: {
+  return repo.transaction(() => {
+    const requested = media.length ? media : bookFormats;
+    const pending = directedSearch(options) ? [] : repo.bookReservations(bookId,requested) ?? [];
+    const { needed,joined } = allocateItems(requested,pending.filter(job => !job.specific));
+    if (!needed.length) return joined[0]!;
+    return repo.createJob({
+      type: bookJobs.acquire,
       bookId,
-      media: mediaList,
-      forceAgent: options.forceAgent === true,
-      priorFailure: options.priorFailure === true,
-      requireResult: options.requireResult === true,
-      notifyOnFailure: options.notifyOnFailure === true,
-      failureContext: options.failureContext ?? null,
-      rejectedUrls: options.rejectedUrls ?? [],
-      rejectedGuids: options.rejectedGuids ?? [],
-      rejectedInfoHashes: options.rejectedInfoHashes ?? []
-    }
+      payload: {
+        bookId,
+        media: needed,
+        forceAgent: options.forceAgent === true,
+        priorFailure: options.priorFailure === true,
+        requireResult: options.requireResult === true,
+        notifyOnFailure: options.notifyOnFailure === true,
+        failureContext: options.failureContext ?? null,
+        rejectedUrls: options.rejectedUrls ?? [],
+        rejectedGuids: options.rejectedGuids ?? [],
+        rejectedInfoHashes: options.rejectedInfoHashes ?? []
+      }
+    }).id;
   });
-  return acquireJob.id;
 }

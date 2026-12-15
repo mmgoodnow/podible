@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { importJobLinks } from "./job-links";
+import { importDiscovery } from "./discovery";
 import { movieEvidence, supportedProvider, tvEvidence } from "./releases";
 
 export function importAttempts(db: Database): void {
@@ -41,6 +42,7 @@ export function importAttempts(db: Database): void {
   importEpisodeScope(db);
   classifyReservations(db);
   importJobLinks(db);
+  importDiscovery(db);
 }
 
 // File coverage and rejected candidates are useful for provenance but never
