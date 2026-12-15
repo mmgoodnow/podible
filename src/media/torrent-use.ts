@@ -47,13 +47,20 @@ export function beginDownloadAdd(repo: Parameters<typeof admitTorrentUse>[0], re
 
 /** Hold durable admission across async daemon I/O and binding acknowledgement. Unknown outcomes retain the token. */
 export async function withTorrentUse<T>(repo: Parameters<typeof admitTorrentUse>[0], ref: TorrentRecordRef,
-  action: (settle: () => void) => Promise<T>, operation?: string): Promise<T> {
-  if (!privateRef(ref)) return action(() => {});
+  action: (settle: () => void) => Promise<T>, operation?: string, pin?: () => void): Promise<T> {
+  if (!privateRef(ref)) {
+    pin?.();
+    return action(() => {});
+  }
   effectCheckpoint();
   // A failed step resumes the same admission, but sibling calls and new runs
   // retain independent protection. Ambiguous effects never expire by age.
   const operationId = operation ?? effectOperationId(JSON.stringify(["torrent-use", ref.clientId, ref.infoHash])) ?? randomUUID();
-  const token = admitTorrentUse(repo, ref, operationId);
+  const token = pin ? repo.transaction(() => {
+    const admitted = admitTorrentUse(repo, ref, operationId);
+    pin();
+    return admitted;
+  }) : admitTorrentUse(repo, ref, operationId);
   let settled = false;
   const settle = () => {
     effectCheckpoint();
@@ -77,8 +84,8 @@ export function withRegistrationLock<T>(ref: TorrentRecordRef, action: () => Pro
 }
 
 export function withDatabaseTorrentUse<T>(db: Database, beforeWrite: () => void, ref: TorrentRecordRef,
-  action: (settle: () => void) => Promise<T>, identity?: string) {
+  action: (settle: () => void) => Promise<T>, identity?: string, pin?: () => void) {
   const key = identity && [identity, ref.clientId, ref.infoHash];
   const operation = key ? runEffectId(key) ?? manualEffectId(key) : undefined;
-  return withTorrentUse(store(db, beforeWrite), ref, action, operation);
+  return withTorrentUse(store(db, beforeWrite), ref, action, operation, pin);
 }

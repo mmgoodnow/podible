@@ -106,7 +106,7 @@ async function rpc(
 }
 
 describe("books e2e", () => {
-  test("audio and ebook flows including reconcile (Reflow)", async () => {
+  test("audio and ebook flows including completion signals and reconcile", async () => {
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "books-e2e-"));
     const downloadAudio = path.join(tempRoot, "downloads-audio");
     const downloadEbook = path.join(tempRoot, "downloads-ebook");
@@ -274,6 +274,13 @@ describe("books e2e", () => {
         }
       );
       expect(snatchEbook.result.idempotent).toBe(false);
+
+      // The fake client completes on its first observation after resume, but
+      // has no Transmission hook to wake the subscribed workers.
+      await eventually(() => bookTorrentClient.resumes, hashes => hashes.length >= 2, "both transfer starts");
+      expect([...bookTorrentClient.resumes].sort()).toEqual([audioHash, ebookHash].sort());
+      for (const hash of [audioHash, ebookHash])
+        expect(repo.operations.signalTransfers("torrent:" + hash)).toBe(1);
 
       const isEbookMime = (mime: string) => mime === "application/epub+zip" || mime === "application/pdf";
       await eventually(

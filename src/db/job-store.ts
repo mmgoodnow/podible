@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { AttemptStore } from "@podible/lifecycle/store";
 import { assertPositiveInt } from "./positive-id";
 import { dbSql, typedGet, typedRun } from "./typed";
 import { operationJobs } from "./operation-jobs";
@@ -161,6 +162,16 @@ export class JobStore {
 
   bookReservations(bookId: number, formats: readonly BookFormat[]) {
     return bookReservations(this.db,bookId,formats);
+  }
+
+  // Query live item membership, never the requester who happened to queue the job.
+  reservationWanted(jobId: number, item: string) {
+    if (!usesLifecycle(this.db)) return null;
+    const attempt = this.db.query<{ id: string }, [number]>(`
+      SELECT a.id FROM lifecycle_acquisitions a JOIN jobs j ON j.acquisition_id=a.id
+      WHERE j.id=? AND a.status='open'`).get(jobId);
+    if (!attempt) throw new Error("Missing open acquisition for job");
+    return new AttemptStore(this.db).wanted(attempt.id).includes(item);
   }
 
   assertBookReservation(job: JobRow) {

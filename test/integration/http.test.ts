@@ -111,7 +111,8 @@ describe("podible http", () => {
       expect(again.error).toBeUndefined();
       expect(again.result).toMatchObject({ idempotent: true, jobId: result.result.jobId });
       expect(bookTorrentClient.adds).toEqual([hash]);
-      expect(bookTorrentClient.resumes).toEqual([hash]);
+      expect(bookTorrentClient.resumes).toEqual([]);
+      expect(repo.listJobsByType("download").map(job => job.id)).toEqual([result.result.jobId]);
       expect(repo.bookTorrents.get(hash)).toMatchObject({
         book_id: book.id, releaseIds: [result.result.release.id], client_id: bookTorrentClient.id,
       });

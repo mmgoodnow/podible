@@ -31,6 +31,7 @@ import type { MediaType } from "../../src/app-types";
 import { libraryRouter } from "../../src/rpc/library-router";
 import { RtorrentClient } from "../../src/rtorrent";
 import * as service from "../../src/library/service";
+import { OperationStore } from "../../src/db/operations";
 
 const good: BookQualityAssessment = {
   requirements: { work: "compatible", language: "compatible", translation: "compatible", narration: "compatible", abridgement: "compatible", edition: "compatible" },
@@ -411,6 +412,100 @@ for (const storage of ["original", "converted"]) test(`RSS acquisition stages an
     expect(review.calls).toHaveLength(4);
   } finally { await f.close(); }
 });
+
+for (const at of ["queued", "search", "add", "lost-reply", "pin", "renew", "second-reader", "one-shot"] as const) {
+  test(`automatic book acquisition rechecks demand around external work: ${at}`, async () => {
+    const f = await fixture("ebook");
+    const search = spyOn(service, "runSearchBatch");
+    try {
+      convertApplication(f.db);
+      const {repo,book} = f;
+      const reader = repo.identity.upsertUser({provider:"local",providerUserId:"reader",username:"reader"});
+      repo.catalog.recordRequest(book.id,reader.id);
+      if (at === "second-reader") {
+        const other = repo.identity.upsertUser({provider:"local",providerUserId:"other",username:"other"});
+        repo.catalog.recordRequest(book.id,other.id);
+      }
+      const withdraw = () => expect(repo.catalog.withdrawRequest(book.id,reader.id)).toBe(true);
+      const torrentBytes = bencode.encode({info:{name:"book.pdf",length:100,"piece length":16384,pieces:Buffer.alloc(20)}});
+      const infoHash = inspectMetainfo(torrentBytes).infoHash;
+      const source = {provider:"Fixture",providerGuid:"edition",url:"https://fixture.invalid/edition",infoHash};
+      repo.registrationCache.put({...source,key:torrentCacheKeyFor(source),torrentBytes});
+      search.mockImplementation(async () => {
+        if (at === "search") withdraw();
+        return {results:[{...source,title:"A complete book Author English PDF",mediaType:"ebook" as const,
+          guid:"edition",sizeBytes:100,seeders:5,leechers:0,raw:{}}],failures:[]};
+      });
+      const review = model([{primaryQuery:"A complete book Author",alternateQuery:null},
+        {selections:[{parts:[0]}],confidence:1,reason:"Complete edition"}]);
+      const client = new MockBookTorrentClient(path.join(f.root,".podible","downloads"), "transmission:" + randomUUID());
+      const ctx = {repo,getSettings:()=>f.settings,modelProvider:review.provider,bookTorrentClient:client,onLog() {}};
+      const add = client.ensureAdded.bind(client);
+      client.ensureAdded = async input => {
+        const ref = await add(input);
+        if (at === "add" || at === "second-reader") withdraw();
+        if (at === "lost-reply") throw new Error("Lost acknowledgement");
+        return ref;
+      };
+      if (at === "one-shot") withdraw();
+      const jobId = at === "one-shot" ? (await libraryRouter.routes.acquire.handler({
+        repo,startTime:0,request:new Request("http://fixture.invalid"),session:null,
+      }, { bookId:book.id,media:["ebook"] })).jobId : service.triggerAutoAcquire(repo,book.id,["ebook"]);
+      if (at === "queued" || at === "renew") withdraw();
+      if (at === "pin") {
+        f.db.exec(`CREATE TRIGGER reject_pin BEFORE UPDATE OF state_json ON operations
+          WHEN NEW.kind='acquire' AND json_type(NEW.state_json,'$.ebook.adding')='object'
+          BEGIN SELECT raise(ABORT,'pin interrupted'); END`);
+        await expect(operationDispatcher(ctx)()).rejects.toThrow("pin interrupted");
+        expect(f.db.query("SELECT 1 FROM app_state WHERE key GLOB 'torrent-retirement:admission:v1:*'").get()).toBeNull();
+        withdraw();
+        f.db.exec("DROP TRIGGER reject_pin; UPDATE operations SET due_ms=0 WHERE kind='acquire'");
+      }
+      if (at === "renew") {
+        const advance = repo.operations.advance.bind(repo.operations);
+        const finish = spyOn(OperationStore.prototype,"advance").mockImplementationOnce((claim,apply) => {
+          // The other request joins after the worker observes no demand,
+          // but before it takes the write lock to close the reservation.
+          repo.catalog.recordRequest(book.id,reader.id);
+          expect(service.triggerAutoAcquire(repo,book.id,["ebook"])).toBe(jobId);
+          return advance(claim,apply);
+        });
+        try {
+          expect(await operationDispatcher(ctx)()).toBe(true);
+          expect(finish).toHaveBeenCalledTimes(1);
+          expect(search).not.toHaveBeenCalled();
+          expect(repo.getJobStatus(jobId)).toBe("queued");
+        } finally { finish.mockRestore(); }
+      }
+      if (at === "lost-reply") {
+        await expect(operationDispatcher(ctx)()).rejects.toThrow("Lost acknowledgement");
+        withdraw();
+        f.db.run("UPDATE operations SET due_ms=0 WHERE kind='acquire'");
+      }
+      expect(await operationDispatcher({...ctx,repo:new BooksRepo(f.db)})()).toBe(true);
+      const wanted = at === "second-reader" || at === "one-shot" || at === "renew";
+      expect(repo.getJobStatus(jobId)).toBe(wanted ? "succeeded" : "cancelled");
+      expect(search).toHaveBeenCalledTimes(at === "queued" ? 0 : 1);
+      expect(client.adds).toHaveLength(at === "queued" || at === "search" || at === "pin" ? 0 : 1);
+      expect(client.resumes).toHaveLength(0);
+      expect(repo.listJobsByType("download")).toHaveLength(wanted ? 1 : 0);
+      if (wanted) {
+        const tick = operationDispatcher({...ctx,repo:new BooksRepo(f.db)});
+        expect(await tick()).toBe(true);
+        expect(await tick()).toBe(true);
+        expect(client.resumes).toEqual([infoHash]);
+      }
+      if (at === "add" || at === "lost-reply") {
+        const release = repo.bookReleases.byInfoHash(infoHash)!;
+        expect(release.status).toBe("failed");
+        expect(repo.bookTorrents.get(infoHash)?.releaseIds).toEqual([release.id]);
+        expect(f.db.query(`SELECT json_array_length(value_json,'$.users') FROM app_state
+          WHERE key GLOB 'torrent-retirement:admission:v1:*'`).values()).toEqual([[0]]);
+      }
+      expect(repo.catalog.claims(repo.catalog.getBook(book.id)!)).toHaveLength(at === "second-reader" || at === "renew" ? 1 : 0);
+    } finally { search.mockRestore(); await f.close(); }
+  });
+}
 
 for (const outcome of ["blocked", "changed-location", "manual-hold", "listing-replaced"] as const) {
   test(`book registration reconciles a lost acknowledgement before changing course: ${outcome}`, async () => {

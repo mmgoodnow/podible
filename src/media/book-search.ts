@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 export const bookSearchOptions = z.object({
+  oneShot: z.boolean().optional(),
   forceAgent: z.boolean().optional(),
   priorFailure: z.boolean().optional(),
   requireResult: z.boolean().optional(),
@@ -15,6 +16,6 @@ export type AutoAcquireOptions = z.infer<typeof bookSearchOptions>;
 
 // Operator overrides and recovery searches have different success criteria.
 export function directedSearch(options: AutoAcquireOptions) {
-  return Boolean(options.forceAgent || options.priorFailure || options.requireResult || options.notifyOnFailure ||
+  return Boolean(options.oneShot || options.forceAgent || options.priorFailure || options.requireResult || options.notifyOnFailure ||
     options.failureContext || options.rejectedUrls?.length || options.rejectedGuids?.length || options.rejectedInfoHashes?.length);
 }

@@ -59,7 +59,7 @@ export function bookRegistration(ctx: WorkerContext, progress: BookProgress, med
 }
 
 export async function reconcileBookRegistration(ctx: WorkerContext, progress: BookProgress, bookId: number,
-  media: MediaType, baseline: string, allowed: boolean, reason: "initial" | "upgrade" | "recovery") {
+  media: MediaType, baseline: string, allowed: () => boolean, reason: "initial" | "upgrade" | "recovery") {
   const plan = progress.read(media);
   if (!plan || plan === "queued" || !plan.adding) return;
   const {adding, ...rest} = plan;
@@ -79,7 +79,7 @@ export async function reconcileBookRegistration(ctx: WorkerContext, progress: Bo
         progress.save(media, rest);
         return;
       }
-      if (allowed && adding.baseline === baseline && !repo.releaseHealth.isOfferBlocked({key:adding.key, infoHash}) &&
+      if (allowed() && adding.baseline === baseline && !repo.releaseHealth.isOfferBlocked({key:adding.key, infoHash}) &&
           !group.parts.some(p => repo.releaseHealth.isOfferBlocked(releaseOfferFromResult(p)))) return;
 
       // Account for a confirmed add even when we must not resume it or

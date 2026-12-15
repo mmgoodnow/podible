@@ -27,9 +27,12 @@ function legacyClaims(kind: "movie" | "tv") {
 
 export const claimColumns = "r.id AS requestId,r.user_id AS userId,r.created_at AS createdAt,r.source";
 
+const bookHistory = `(SELECT k.id,k.book_id,k.user_id,r.source,r.created_at,r.withdrawn_at FROM book_request_keys k
+  JOIN lifecycle_requests r ON r.id='book:' || k.id AND r.user_id=k.user_id)`;
+
 const shared = {
-  book: `(SELECT k.id,k.book_id,k.user_id,r.source,r.created_at FROM book_request_keys k
-    JOIN lifecycle_requests r ON r.id='book:' || k.id AND r.user_id=k.user_id WHERE r.withdrawn_at IS NULL)`,
+  bookHistory,
+  book: `(SELECT * FROM ${bookHistory} WHERE withdrawn_at IS NULL)`,
   movie: history("movie"),
   tv: history("tv"),
   movieClaims: claims("movie"),
@@ -42,7 +45,8 @@ const shared = {
 const legacy = {
   movieClaims: legacyClaims("movie"),
   tvClaims: legacyClaims("tv"),
-  book: "book_requests", movie: "movie_requests", tv: "tv_requests", episodes: "tv_request_episodes",
+  bookHistory: "book_requests", book: "(SELECT * FROM book_requests WHERE withdrawn_at IS NULL)",
+  movie: "movie_requests", tv: "tv_requests", episodes: "tv_request_episodes",
   wanted: `(SELECT m.* FROM tv_request_episodes m JOIN tv_requests owner ON owner.id=m.request_id
     WHERE NOT EXISTS (SELECT 1 FROM tv_episode_absences a
       WHERE a.target_id=owner.target_id AND a.episode_id=m.episode_id))`,
@@ -56,17 +60,17 @@ export function requestReads(db: Database) {
 // has no catalog request key, but still represents real demand.
 export function bookClaims(db: Database, bookId: number): Claim[] | null {
   if (!usesLifecycle(db)) return null;
-  const claims = db.query<{ requestId:number|null; source:string; userId:number|null; createdAt:string },[string,number]>(`
-    SELECT DISTINCT k.id AS requestId,d.source,d.user_id AS userId,d.created_at AS createdAt
+  const history = db.query<{ requestId:number|null; source:string; userId:number|null; createdAt:string; withdrawn:string|null },[string,number]>(`
+    SELECT DISTINCT k.id AS requestId,d.source,d.user_id AS userId,d.created_at AS createdAt,d.withdrawn_at AS withdrawn
     FROM lifecycle_items i JOIN lifecycle_demands d ON d.item_id=i.id
     LEFT JOIN book_request_keys k ON 'book:' || k.id=d.id AND k.book_id=?2 AND k.user_id=d.user_id
-    WHERE i.work_id=?1 AND d.withdrawn_at IS NULL ORDER BY k.id`).all("book:" + bookId,bookId)
+    WHERE i.work_id=?1 ORDER BY k.id`).all("book:" + bookId,bookId);
+  if (!history.length) throw new Error("Missing book demand");
+  return history.filter(row => row.withdrawn === null)
     .map(({source,userId,createdAt,requestId}): Claim => {
       if (source === "library" && requestId === null) return {source,userId,createdAt};
       if (requestId === null || userId === null || (source !== "direct" && source !== "adopted" && source !== "seerr"))
         throw new Error("Invalid book demand");
       return {source,userId,createdAt,requestId};
     });
-  if (!claims.length) throw new Error("Missing book demand");
-  return claims;
 }

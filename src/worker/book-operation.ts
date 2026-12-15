@@ -7,6 +7,7 @@ import { IndexerSearchError } from "../media/indexer-errors";
 import { bookQualityAssessmentSchema } from "../library/quality";
 import { registrationCacheRef } from "../db/registration-cache";
 import { processAcquireJob } from "./acquire";
+import { requestedForJob } from "./book-demand";
 import type { WorkerContext } from "./context";
 import { runJobOperation } from "./job-operation";
 import { processDownloadJob } from "./downloads";
@@ -50,6 +51,7 @@ const selection = z.object({ v: z.literal(1), book: z.number().int().positive(),
   audio: format.optional(), ebook: format.optional() }).strict();
 
 export interface BookProgress {
+  withdrawn(formats: MediaType[], all: boolean): void;
   failed(media: MediaType, reason: unknown): void;
   read(media: MediaType): z.infer<typeof format> | undefined;
   save(media: MediaType, value: unknown): void;
@@ -66,7 +68,9 @@ export function advanceBook(ctx: BookContext & Pick<WorkerContext, "modelProvide
     repo.assertBookReservation(job);
     delete state.waiting;
     const waits = new Map<MediaType, number>();
+    let skipped: MediaType[] = [], cancelled = false;
     const progress: BookProgress = {
+      withdrawn(formats, all) { skipped = formats; cancelled = all; },
       failed(media, reason) {
         if (!(reason instanceof IndexerSearchError) || reason.retryAfterMs === null) throw reason;
         waits.set(media, reason.retryAfterMs);
@@ -88,7 +92,14 @@ export function advanceBook(ctx: BookContext & Pick<WorkerContext, "modelProvide
         const plan = state[media];
         if (plan && plan !== "queued" && plan.adding) throw new Error("Unsettled book registration");
       }
-      return { to: "done" };
+      // A new request can join right up to the terminal write. Recheck under
+      // the operation's write lock and preserve the same approved selections.
+      return () => {
+        if (skipped.some(media => requestedForJob(repo,job.id,state.book,media)))
+          return { to:"ready", stage:"select", state:z.json().parse(state) };
+        if (cancelled) return { to:"cancelled" };
+        return { to:"done" };
+      };
     } catch (error) {
       if (!(error instanceof IndexerSearchError) || error.retryAfterMs === null) throw error;
       state.waiting = [...waits.keys()];

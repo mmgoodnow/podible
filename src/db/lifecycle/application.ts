@@ -26,6 +26,7 @@ const requestKeys = `
   ALTER TABLE book_requests RENAME TO book_request_keys;
   ALTER TABLE book_request_keys DROP COLUMN source;
   ALTER TABLE book_request_keys DROP COLUMN created_at;
+  ALTER TABLE book_request_keys DROP COLUMN withdrawn_at;
   ALTER TABLE movie_request_keys DROP COLUMN created_at;
   ALTER TABLE movie_request_keys DROP COLUMN withdrawn_at;
   ALTER TABLE tv_request_keys DROP COLUMN withdrawn_at;
@@ -48,6 +49,7 @@ const requestKeys = `
  * authority. Never dispatch this from application startup during rehearsal. */
 export function convertApplication(db: Database) {
   rebuildInventory(db, () => {
+    importCatalog(db);
     const relations = {
       book_requests: "*", movie_requests: "*", tv_requests: "*", tv_request_episodes: "*",
       releases: "id,book_id,provider,provider_guid,title,media_type,info_hash,size_bytes,url,snatched_at,status,error,updated_at",
@@ -61,7 +63,6 @@ export function convertApplication(db: Database) {
     };
     for (const [name, columns] of Object.entries(relations))
       db.exec(`CREATE TEMP TABLE original_${name} AS SELECT ${columns} FROM ${name}`);
-    importCatalog(db);
     importAttempts(db);
     importTransfers(db);
     importReleases(db);
@@ -83,7 +84,7 @@ export function convertApplication(db: Database) {
     const replacements = new Map<string,string>([
       ["book_torrent_bindings",bookEdges],
       ["manifestations",originalEditionShape],
-      ["book_requests",history.book], ["movie_requests",history.movie],
+      ["book_requests",history.bookHistory], ["movie_requests",history.movie],
       ["tv_requests",history.tv], ["tv_request_episodes",history.episodes],
     ]);
     for (const kind of ["movie","tv"] as const) {

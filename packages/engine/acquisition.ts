@@ -24,8 +24,9 @@ type Selection<T> = Promise<T | "retry" | "done">;
 export type Evidence<F extends (...args: never[]) => unknown> = Exclude<Awaited<ReturnType<F>>, string | RejectedRelease>;
 
 export type RejectionPolicy = {
+  transaction(decide: () => "done" | "retry"): "done" | "retry";
   substitution: "fixed" | "allowed";
-  record(rejection: RejectedRelease, action: "next" | "stop"): void | Promise<void>;
+  record(rejection: RejectedRelease, action: "next" | "stop"): void;
 };
 
 type Scope = {
@@ -35,12 +36,16 @@ type Scope = {
 };
 
 async function recover(scope: Scope, rejection: RejectedRelease): Promise<"done" | "retry"> {
-  scope.assertActive();
   const policy = scope.recovery;
   if (!policy) throw new Error("No replacement policy for this acquisition");
-  const action = policy.substitution === "allowed" ? "next" : "stop";
-  await policy.record(rejection, action);
-  return action === "next" ? "retry" : "done";
+  // A returning request must either join the surviving reservation or see
+  // it already released. Never read permission outside the decision write.
+  return policy.transaction(() => {
+    scope.assertActive();
+    const action = policy.substitution === "allowed" ? "next" : "stop";
+    policy.record(rejection, action);
+    return action === "next" ? "retry" : "done";
+  });
 }
 
 type Import<S, I, V> = {

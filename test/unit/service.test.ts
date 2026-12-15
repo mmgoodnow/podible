@@ -196,7 +196,7 @@ describe("snatch transport", () => {
       expect(b.release.info_hash).toBe(hash);
       expect(b.release.id).not.toBe(a.release.id);
       expect(adds).toBe(1);
-      expect(client.resumes).toEqual([hash]);
+      expect(client.resumes).toEqual([]);
       expect(repo.listJobsByType("download")).toHaveLength(2);
       const releases = [a.release.id,b.release.id].sort((x,y)=>x-y);
       expect(repo.bookTorrents.get(hash)?.releaseIds).toEqual(releases);
@@ -205,6 +205,11 @@ describe("snatch transport", () => {
       expect(rows).toHaveLength(1);
       expect(repo.transferMetrics.contents(rows[0]!).map(item => item.media)).toEqual(["audio","ebook"]);
       expect(repo.catalog.withdrawRequest(book.id, readers[0]!.id)).toBe(true);
+      const tick = operationDispatcher({repo:new BooksRepo(f.db),getSettings:()=>f.settings,
+        bookTorrentClient:client,onLog() {}});
+      // Each observer subscribes before reading the client.
+      for (let i=0; i<4; i++) expect(await tick()).toBe(true);
+      expect(client.resumes).toEqual([hash]);
       for (const {release} of [a,b]) {
         expect((await f.snatch({url,mediaType:release.media_type})).release.id).toBe(release.id);
         expect(repo.crossSeed.owns({media:release.media_type,targetId:book.id},client.id,hash)).toBe(true);
@@ -217,8 +222,7 @@ describe("snatch transport", () => {
         await fs.writeFile(file.path, "0123456789");
       }
       Object.assign(record.snapshot,{complete:true,state:"seeding",bytesDone:20});
-      const tick = operationDispatcher({repo:new BooksRepo(f.db),getSettings:()=>f.settings,
-        bookTorrentClient:client,onLog() {}});
+      f.db.run("UPDATE operations SET due_ms=0 WHERE kind='download'");
       for (let i=0; i<6 && releases.some(id=>repo.bookReleases.get(id)?.status!=="imported"); i++)
         expect(await tick()).toBe(true);
       expect(releases.map(id=>repo.bookReleases.get(id)?.status)).toEqual(["imported","imported"]);
@@ -248,7 +252,7 @@ describe("snatch transport", () => {
         pieces:Buffer.alloc(20),files:["Book.mp3","Book.pdf"].map(name => ({length:10,path:[name]}))}}));
       let adds = 0;
       f.client.beforeAdd = () => { adds++; };
-      f.client.failResumeOnce = true;
+      f.client.failAddReplyOnce = true;
       const results = await Promise.allSettled([f.snatch({url}),f.snatch({url,mediaType:"ebook"})]);
       expect(results.filter(r=>r.status==="rejected")).toHaveLength(1);
       await f.snatch({url,mediaType:results[0]!.status==="rejected" ? "audio" : "ebook"});
@@ -284,7 +288,7 @@ describe("snatch transport", () => {
       for (let i=0; i<4 && repo.bookReleases.get(second.release.id)?.status!=="imported"; i++) expect(await tick()).toBe(true);
       expect(repo.bookReleases.get(second.release.id)?.status).toBe("imported");
       expect(seals).toBe(1);
-      expect(client.resumes).toEqual([hash]);
+      expect(client.resumes).toEqual([]);
       expect(client.controls).toEqual([]);
     } finally { await f.close(); }
   });
@@ -370,8 +374,17 @@ describe("snatch transport", () => {
       const result = await f.snatch();
       expect(result.idempotent).toBe(false);
       expect(f.client.adds).toEqual([result.release.info_hash]);
-      expect(f.client.resumes).toEqual([result.release.info_hash]);
+      expect(f.client.resumes).toEqual([]);
       expect(f.repo.bookTorrents.get(result.release.info_hash)?.releaseIds).toEqual([result.release.id]);
+      const tick = operationDispatcher({repo:f.repo,getSettings:()=>f.settings,bookTorrentClient:f.client,onLog() {}});
+      expect(await tick()).toBe(true);
+      f.client.failResumeOnce = true;
+      await expect(tick()).rejects.toThrow("Lost resume acknowledgment");
+      expect(f.repo.listJobsByType("download")).toHaveLength(1);
+      f.db.run("UPDATE operations SET due_ms=0 WHERE kind='download'");
+      expect(await tick()).toBe(true);
+      expect(f.client.resumes).toEqual([result.release.info_hash]);
+      expect(f.client.adds).toEqual([result.release.info_hash]);
       expect(f.requests()).toBe(1);
     } finally { await f.close(); }
   });
@@ -400,8 +413,8 @@ describe("snatch transport", () => {
     try {
       let attempts = 0;
       f.client.beforeAdd = () => { attempts++; };
-      f.client.failResumeOnce = true;
-      await expect(f.snatch()).rejects.toThrow("Lost resume acknowledgment");
+      f.client.failAddReplyOnce = true;
+      await expect(f.snatch()).rejects.toThrow("Lost add acknowledgment");
       expect(f.repo.bookReleases.forBook(f.book.id)).toHaveLength(0);
       const hash = f.client.adds[0]!;
       expect(f.repo.bookTorrents.get(hash)?.releaseIds).toEqual([]);

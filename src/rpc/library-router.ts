@@ -307,6 +307,8 @@ export const libraryRouter = defineRouter({
       const rejectedGuids = params.rejectedGuids ?? [];
       const rejectedInfoHashes = params.rejectedInfoHashes ?? [];
       const jobId = await triggerAutoAcquire(ctx.repo, params.bookId, media, {
+        // An explicit search after withdrawal does not resubscribe the reader.
+        oneShot: !ctx.repo.catalog.claims({id:book.id, addedAt:book.added_at}).length,
         forceAgent,
         priorFailure,
         rejectedUrls,

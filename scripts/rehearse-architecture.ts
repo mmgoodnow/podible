@@ -38,8 +38,8 @@ function inventory(domain: string, execution: string) {
   check(app);
   check(journal);
   const schema = app.query<{ id: number }, []>("SELECT max(id) AS id FROM schema_migrations").get()?.id;
-  if (!schema || schema < 69 || schema > 73 || !app.query("SELECT 1 FROM schema_migrations WHERE id=34").get())
-    throw new Error("Unsupported baseline schema; expected a finalized journal and schema 69 through 73");
+  if (!schema || schema < 69 || schema > 74 || !app.query("SELECT 1 FROM schema_migrations WHERE id=34").get())
+    throw new Error("Unsupported baseline schema; expected a finalized journal and schema 69 through 74");
 
   // Digest rows in deterministic primary key order. Never emit private row contents.
   const digest = createHash("sha256");
@@ -62,9 +62,10 @@ function inventory(domain: string, execution: string) {
 
   // Compare the expected claims before upgrading with the actual rows afterward.
   const claims = schema >= 73
-    ? "SELECT book_id,user_id,source,created_at FROM book_requests ORDER BY book_id,user_id"
+    ? `SELECT book_id,user_id,source,created_at,${schema >= 74 ? "withdrawn_at" : "NULL AS withdrawn_at"}
+       FROM book_requests ORDER BY book_id,user_id`
     : `SELECT b.id AS book_id, u.id AS user_id,
-        CASE WHEN original.id IS NULL THEN 'adopted' ELSE 'direct' END AS source,b.added_at AS created_at
+        CASE WHEN original.id IS NULL THEN 'adopted' ELSE 'direct' END AS source,b.added_at AS created_at,NULL AS withdrawn_at
       FROM books b LEFT JOIN users original ON original.id=b.added_by_user_id JOIN users u ON u.id=COALESCE(original.id,
         (SELECT MIN(id) FROM users WHERE is_admin=1 HAVING COUNT(*)=1)) ORDER BY b.id,u.id`;
   counts.book_requests = 0;

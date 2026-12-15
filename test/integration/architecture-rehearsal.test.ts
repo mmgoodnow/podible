@@ -32,7 +32,7 @@ test("offline rehearsal migrates a previous snapshot, preserves pending work and
   using f = snapshots();
   const app = readFileSync(f.domain), journal = readFileSync(f.execution);
   const report = rehearse(f.domain, f.execution);
-  expect(report).toMatchObject({ from: 69, to: 73, restored: 69,
+  expect(report).toMatchObject({ from: 69, to: 74, restored: 69,
     executionStates: { waiting: 1 }, commands: { enqueue: 1 },
     statuses: { movie_acquire: { outbox: 1 }, tv_acquire: { queued: 1 } },
     latency: { tv: { complete_to_ready: { sum: 50, count: 2 } } }, cost: { estimatedUsd: 1.1, calls: 5 } });
@@ -54,7 +54,7 @@ test("existing dispatches survive the stage cursor migration unchanged", () => {
       VALUES ('a', 'dispatch-selected-copies', 'enqueue', '{}', 'ready', 100, 90)`);
   }
   expect(rehearse(f.domain, f.execution)).toMatchObject({
-    from: 70, to: 73, restored: 70, operations: [{ status: "ready", n: 1 }],
+    from: 70, to: 74, restored: 70, operations: [{ status: "ready", n: 1 }],
   });
 });
 
@@ -66,13 +66,23 @@ test("release lookup upgrade restores schema 71 and avoids scanning unrelated jo
     db.exec("DROP TABLE book_requests; DROP TABLE tv_episode_absences; DROP INDEX jobs_by_release; DELETE FROM schema_migrations WHERE id>=72");
   }
   const original = readFileSync(f.domain);
-  expect(rehearse(f.domain, f.execution)).toMatchObject({ from: 71, to: 73, restored: 71 });
+  expect(rehearse(f.domain, f.execution)).toMatchObject({ from: 71, to: 74, restored: 71 });
   expect(readFileSync(f.domain).equals(original)).toBe(true);
   using db = new Database(f.domain);
   runMigrations(db);
   const plan = db.query("EXPLAIN QUERY PLAN SELECT id FROM jobs WHERE release_id=? AND type=?").all(1, "import");
   expect(JSON.stringify(plan)).toContain("jobs_by_release");
-  expect(rehearse(f.domain, f.execution)).toMatchObject({ from: 73, to: 73, restored: 73 });
+  expect(rehearse(f.domain, f.execution)).toMatchObject({ from: 74, to: 74, restored: 74 });
+});
+
+test("request history migration restores schema 73 without changing active demand", () => {
+  using f = snapshots();
+  {
+    using db = new Database(f.domain);
+    runMigrations(db);
+    db.exec("ALTER TABLE book_requests DROP COLUMN withdrawn_at; DELETE FROM schema_migrations WHERE id=74");
+  }
+  expect(rehearse(f.domain, f.execution)).toMatchObject({ from: 73, to: 74, restored: 73 });
 });
 
 test("season absence migration restores schema 72 without inventing any evictions", () => {
@@ -80,9 +90,9 @@ test("season absence migration restores schema 72 without inventing any eviction
   {
     using db = new Database(f.domain);
     runMigrations(db);
-    db.exec("DROP TABLE book_requests; DROP TABLE tv_episode_absences; DELETE FROM schema_migrations WHERE id=73");
+    db.exec("DROP TABLE book_requests; DROP TABLE tv_episode_absences; DELETE FROM schema_migrations WHERE id>=73");
   }
-  expect(rehearse(f.domain, f.execution)).toMatchObject({ from: 72, to: 73, restored: 72 });
+  expect(rehearse(f.domain, f.execution)).toMatchObject({ from: 72, to: 74, restored: 72 });
   using db = new Database(f.domain);
   runMigrations(db);
   expect(db.query("SELECT * FROM tv_episode_absences").all()).toEqual([]);
@@ -109,7 +119,7 @@ for (const admins of [0, 1, 2]) test(`book intake preserves known claims and onl
   const legacy = repo.catalog.createBook({ title: "Imported", author: "Fixture" });
   const orphan = repo.catalog.createBook({ title: "Former user", author: "Fixture" });
   db.query("UPDATE books SET added_by_user_id=9999 WHERE id=?").run(orphan.id);
-  db.exec("DROP TABLE book_requests; DROP TABLE tv_episode_absences; DELETE FROM schema_migrations WHERE id=73");
+  db.exec("DROP TABLE book_requests; DROP TABLE tv_episode_absences; DELETE FROM schema_migrations WHERE id>=73");
   runMigrations(db);
   runMigrations(db);
   const claims = (id: number) => repo.catalog.claims(repo.catalog.getBook(id)!);

@@ -159,9 +159,7 @@ export class BookCatalog {
       const shared = requests(this.db);
       const request = this.db.query<{id:number},[number,number]>(
         `SELECT id FROM ${requestReads(this.db).book} WHERE book_id=? AND user_id=?`).get(bookId,userId);
-      if (!request || !shared.withdraw("books", request.id, nowIso())) return false;
-      shared.ensureBook(bookId);
-      return true;
+      return !!request && shared.withdraw("books", request.id, nowIso());
     });
   }
 
@@ -171,8 +169,9 @@ export class BookCatalog {
     const current = bookClaims(this.db,book.id);
     if (current) return current;
     const requests = this.db.query<RequestClaim, [number]>(`SELECT id AS requestId,user_id AS userId,created_at AS createdAt,source
-      FROM book_requests WHERE book_id=? ORDER BY id`).all(book.id);
-    return requests.length ? requests : [{ source: "library", userId: null, createdAt: book.addedAt }];
+      FROM book_requests WHERE book_id=? AND withdrawn_at IS NULL ORDER BY id`).all(book.id);
+    if (requests.length || this.db.query("SELECT 1 FROM book_requests WHERE book_id=?").get(book.id)) return requests;
+    return [{ source: "library", userId: null, createdAt: book.addedAt }];
   }
 
   findBookByTitleAuthor(title: string, author: string): BookRow | null {

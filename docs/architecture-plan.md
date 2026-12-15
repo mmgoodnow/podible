@@ -54,6 +54,33 @@ runs all nine scenarios against both pre-cutover and fresh shared SQLite
 databases. The worker suspends itself at the file-read boundary outside the
 write transaction, not on an arbitrary timer tick during a database write.
 
+**Withdrawal and handoff (local):** an empty request history and a history
+of ended requests are different. Library intake with no requester still has
+library intent. Withdrawing the last reader does not manufacture that intent
+or remove the book. Pre-conversion migration 74 stores the withdrawal date
+instead of deleting the request. [Conversion](../src/db/lifecycle/application.ts)
+preserves the ID and date, then drops the legacy lifetime columns. Older
+snapshots cannot recover withdrawals already deleted. Do not infer them.
+Restore the pre-upgrade backup rather than running an old binary against
+new withdrawals it cannot interpret.
+
+[Discovery](../src/worker/acquire.ts) checks the same reserved item membership
+used for video. It settles a pending add even after demand ends. An explicit
+one-time search after withdrawal does not re-subscribe the reader. A repair
+or targeted performance has its own authorization. [Recovery decisions](../packages/engine/acquisition.ts)
+for books, movies, TV and the test family now read substitution permission
+inside the transaction that records the outcome.
+
+Independent review identified three races. The [worker tests](../test/integration/book-quality.test.ts)
+interrupt the intent write, withdraw during an add, lose the add response,
+and renew after discovery observes an empty reservation but before it closes.
+Admission and the intent commit together. Client start belongs to the
+download job, after its binding commits. A returning reader can retain the
+original job without spending a retry. [Bundle tests](../test/unit/service.test.ts)
+exercise two observers and a lost start acknowledgement. This is not
+general cancellation of already committed downloads. The [stall tests](../test/unit/book-torrents.test.ts)
+verify that a stalled transfer no longer authorizes a replacement on its own.
+
 **Shared revision 13:** one torrent can supply an audiobook and an ebook
 of the same book. Each has its own acquisition and publication. The
 [acquisition links](../src/db/lifecycle/transfer-links.ts) replace the

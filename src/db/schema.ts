@@ -73,6 +73,7 @@ export interface DB {
     "user_id": number;
     "source": string;
     "created_at": string;
+    "withdrawn_at": string | null;
   };
 
   "book_torrent_bindings": {

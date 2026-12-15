@@ -11,6 +11,7 @@ import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { processDownloadJob } from "../../src/worker/downloads";
+import { bookDemand } from "../../src/worker/book-demand";
 import { bookTorrentMetainfo, FakeBookTorrentClient } from "../mocks/book-torrent";
 
 function migrate(db: Database) {
@@ -27,6 +28,38 @@ function fixture(db: Database) {
   const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "reader" });
   return { repo, reader };
 }
+
+test("last withdrawal stops discovery without losing the book, even across offline conversion", () => {
+  using db = new Database(":memory:");
+  migrate(db);
+  const repo = new BooksRepo(db);
+  const reader = repo.identity.upsertUser({ provider:"local", providerUserId:"reader", username:"reader" });
+  const { id } = repo.catalog.createBook({ title:"Atlas", author:"A", addedByUserId:reader.id });
+  const check = (current: BooksRepo) => {
+    const book = current.catalog.getBook(id)!;
+    expect(book.title).toBe("Atlas");
+    expect(current.catalog.claims(book)).toEqual([]);
+    for (const media of ["ebook","audio"] as const) expect(bookDemand(current, book, media, true)).toBeFalsy();
+    expect(current.catalog.withdrawRequest(id, reader.id)).toBe(false);
+  };
+  const [original] = repo.catalog.claims(repo.catalog.getBook(id)!);
+  expect(repo.catalog.withdrawRequest(id, reader.id)).toBe(true);
+  check(repo);
+  repo.catalog.recordRequest(id, reader.id);
+  if (original?.source !== "direct") throw new Error("Expected original direct request");
+  expect(repo.catalog.claims(repo.catalog.getBook(id)!)).toMatchObject([{ requestId:original.requestId, userId:reader.id }]);
+  expect(repo.catalog.withdrawRequest(id, reader.id)).toBe(true);
+  const timestamp = db.query("SELECT withdrawn_at FROM book_requests").get();
+  convertApplication(db);
+  const converted = new BooksRepo(db);
+  check(converted);
+  expect(db.query("SELECT withdrawn_at FROM lifecycle_requests WHERE source='direct'").get()).toEqual(timestamp);
+  converted.catalog.recordRequest(id,reader.id);
+  expectDemand(db,id,reader.id);
+  expect(converted.catalog.withdrawRequest(id,reader.id)).toBe(true);
+  check(converted);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
 
 test("missing imported book membership is not an implicit withdrawal", () => {
   using db = new Database(":memory:");
@@ -73,7 +106,7 @@ test("a direct request takes over a migrated adopted claim without replacing its
   expectDemand(db, book.id, 1);
 });
 
-test("books fall back to library demand only after the last withdrawal and can be requested again", () => {
+test("books keep other readers' demand, stop after the last withdrawal and can be requested again", () => {
   using db = new Database(":memory:");
   const { repo, reader } = fixture(db);
   const other = repo.identity.upsertUser({ provider: "local", providerUserId: "other", username: "other" });
@@ -88,8 +121,8 @@ test("books fall back to library demand only after the last withdrawal and can b
   expect(repo.catalog.withdrawRequest(book.id, reader.id)).toBe(false);
   expectDemand(db, book.id, other.id);
   expect(repo.catalog.withdrawRequest(book.id, other.id)).toBe(true);
-  expect(claims()).toEqual([{ source: "library", userId: null, createdAt: book.added_at }]);
-  expectDemand(db, book.id, null);
+  expect(claims()).toEqual([]);
+  expect(db.query("SELECT id FROM lifecycle_demands WHERE withdrawn_at IS NULL").all()).toEqual([]);
 
   const renewed = "2030-01-01T00:00:00.000Z";
   repo.catalog.recordRequest(book.id, reader.id, renewed);
@@ -114,7 +147,7 @@ test("a requested book keeps both format claims through download and ebook impor
   expectDemand(db, book.id, reader.id);
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "shared-demand-books-")));
   try {
-    const settings = defaultSettings({ libraryRoot: root, agents: { apiKey: "" } });
+    const settings = defaultSettings({ libraryRoot: root, agents: { apiKey: "" }, polling: { rtorrentMs: 500 } });
     repo.ensureSettings();
     repo.updateSettings(settings);
     const contents = "%PDF-1.4\nThe Atlas";
@@ -129,7 +162,9 @@ test("a requested book keeps both format claims through download and ebook impor
     const { jobId, release } = await runSnatch(repo, settings, {
       ...offer, bookId: book.id, mediaType: "ebook", title: "The Atlas PDF",
     }, { bookTorrentClient });
+    expect(bookTorrentClient.resumes).toEqual([]);
     await processDownloadJob(ctx, repo.getJob(jobId!)!);
+    expect(bookTorrentClient.resumes).toEqual([infoHash]);
     expect(repo.listJobsByType("import")).toHaveLength(0);
 
     expect(bookTorrentClient.adds).toEqual([infoHash]);

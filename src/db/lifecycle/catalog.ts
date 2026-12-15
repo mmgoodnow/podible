@@ -25,6 +25,10 @@ export function installCatalogSuspensions(db: Database) {
 
 /** Import into empty lifecycle tables on the caller's offline copy and transaction. */
 export function importCatalog(db: Database): void {
+  // An offline snapshot can predate migration 74. A missing old request
+  // cannot be distinguished from library intake; do not guess a withdrawal.
+  if (!db.query("SELECT 1 FROM pragma_table_info('book_requests') WHERE name='withdrawn_at'").get())
+    db.exec("ALTER TABLE book_requests ADD COLUMN withdrawn_at TEXT");
   db.exec(`
     INSERT INTO lifecycle_works(id, family)
       SELECT 'book:' || id, 'books' FROM books
@@ -47,7 +51,7 @@ export function importCatalog(db: Database): void {
     -- request set retains library intent, not a guess based on added_by_user_id.
     INSERT INTO lifecycle_requests(id, source, user_id, created_at, withdrawn_at)
       SELECT COALESCE('book:' || r.id, 'library:' || b.id),
-        COALESCE(r.source, 'library'), r.user_id, COALESCE(r.created_at, b.added_at), NULL
+        COALESCE(r.source, 'library'), r.user_id, COALESCE(r.created_at, b.added_at), r.withdrawn_at
       FROM books b
       LEFT JOIN book_requests r ON r.book_id=b.id;
 

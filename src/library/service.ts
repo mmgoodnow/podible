@@ -78,6 +78,7 @@ export interface BookRegistration {
 
 type SnatchRuntimeOptions = {
   registration?: BookRegistration;
+  assertWanted?: () => void;
   /** Worker-owned acquisition only; public/manual snatches establish a replacement hold. */
   automatic?: boolean;
   bookUpgrade?: { baseline: BookUpgradeBaseline; preflight: BookQualityAssessment };
@@ -385,6 +386,7 @@ export async function runSnatch(
   }
 
   const commit = () => repo.transaction(() => {
+    runtime.assertWanted?.();
     repo.releaseHealth.assertEligible(offer.key, derivedHash);
     retainManualChoice();
     const existing = repo.bookReleases.byInfoHash(derivedHash,request.mediaType);
@@ -451,6 +453,7 @@ export async function runSnatch(
     };
   });
   return registerBookDownload(repo, settings, request.bookId, torrentBytes, {
+    assertWanted: runtime.assertWanted,
     offerKey: offer.key,
     alreadyAdded: !!restored || !!existingByDerived,
     beforeAdd: registration && (binding => registration.pin(partIndex, offer, binding, torrentBytes)),
@@ -569,6 +572,7 @@ export function triggerAutoAcquire(
       payload: {
         bookId,
         media: needed,
+        ...(options.oneShot ? { oneShot:true } : {}),
         forceAgent: options.forceAgent === true,
         priorFailure: options.priorFailure === true,
         requireResult: options.requireResult === true,

@@ -978,7 +978,7 @@ function initializeApplication(db: Database) {
       db.exec(schema);
       // This baseline already includes the finalized job journal and the
       // complete historical migration series through the last legacy release.
-      db.run(`WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<73)
+      db.run(`WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<74)
         INSERT INTO schema_migrations(id,applied_at) SELECT n,? FROM ids`, [nowIso()]);
       markInstalled(db);
     }).immediate();
@@ -1365,6 +1365,7 @@ export function runMigrations(db: Database): void {
       CROSS JOIN (SELECT MIN(id) AS id FROM users WHERE is_admin=1 HAVING COUNT(*)=1) owner
       WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.id=b.added_by_user_id);
   `));
+  apply(74, () => db.exec("ALTER TABLE book_requests ADD COLUMN withdrawn_at TEXT"));
 }
 
 /** Finalize an empty schema, or the schema of a staged historical database. */

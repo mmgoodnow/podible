@@ -9,8 +9,8 @@ export class LegacyRequests {
   request({ family, scopeId, userId, requestKey, episodeIds, at }: Request) {
     if (family === "books") {
       this.db.query(`INSERT INTO book_requests(book_id,user_id,source,created_at) VALUES(?,?,'direct',?)
-        ON CONFLICT(book_id,user_id) DO UPDATE SET source='direct',created_at=excluded.created_at
-        WHERE book_requests.source='adopted'`).run(scopeId, userId, at);
+        ON CONFLICT(book_id,user_id) DO UPDATE SET source='direct',created_at=excluded.created_at,withdrawn_at=NULL
+        WHERE book_requests.source='adopted' OR book_requests.withdrawn_at IS NOT NULL`).run(scopeId, userId, at);
       return this.db.query<{ id: number }, [number, number]>(
         "SELECT id FROM book_requests WHERE book_id=? AND user_id=?").get(scopeId,userId)!.id;
     }
@@ -35,8 +35,7 @@ export class LegacyRequests {
   }
 
   withdraw(family: Request["family"], id: number, at: string) {
-    if (family === "books") return this.db.run("DELETE FROM book_requests WHERE id=?", [id]).changes === 1;
-    const table = family === "tv" ? "tv_requests" : "movie_requests";
+    const table = family === "books" ? "book_requests" : family === "tv" ? "tv_requests" : "movie_requests";
     return this.db.run(`UPDATE ${table} SET withdrawn_at=? WHERE id=? AND withdrawn_at IS NULL`, [at,id]).changes === 1;
   }
 

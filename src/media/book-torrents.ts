@@ -185,7 +185,7 @@ export class BookTorrentsRepo {
     }).immediate();
   }
 
-  use<T>(binding: BookTorrentBinding, prepare: () => Promise<() => T>, identity?: string) {
+  use<T>(binding: BookTorrentBinding, prepare: () => Promise<() => T>, identity?: string, pin?: () => void) {
     return withDatabaseTorrentUse(this.db, this.beforeWrite, { clientId: binding.client_id, infoHash: binding.info_hash },
       async settle => {
         const bind = await prepare();
@@ -196,7 +196,7 @@ export class BookTorrentsRepo {
           settle();
           return result;
         }).immediate();
-      }, identity);
+      }, identity, pin);
   }
 }
 
@@ -423,6 +423,7 @@ export function reconcileBookAdd(repo: BookRepo, client: TorrentClient | undefin
 }
 
 type AddOptions = {
+  assertWanted?: () => void;
   offerKey?: string;
   beforeAdd?: (binding: BookTorrentBinding) => void;
   alreadyAdded?: boolean;
@@ -482,6 +483,7 @@ export async function registerBookDownload<T>(
   const reserved = binding;
   const register = async () => {
     assertActive();
+    options.assertWanted?.();
     const binding = repo.bookTorrents.get(metadata.infoHash);
     if (!binding || binding.client_id !== reserved.client_id || binding.root_token !== reserved.root_token ||
         binding.root_path !== reserved.root_path) throw new Error("Book torrent ownership changed");
@@ -518,37 +520,46 @@ export async function registerBookDownload<T>(
         throw new Error("Shared book registration changed during inspection");
       return commit(fresh);
     }
-    const original = binding;
-    return repo.bookTorrents.use(original, async () => {
-      let binding = original;
-      const directory = await validateDirectory(binding, !reclaim);
-      const originalLibraryRoot = path.resolve(binding.root_path, "../..");
-      const contentRoot = repo.bookTorrents.usesCanonicalDownload(binding)
-        ? await prepareBookStorage(originalLibraryRoot) : bookContentRoot(originalLibraryRoot);
-      await prepareCanonicalDownload({ contentRoot, sourceRoot: directory, clientId: client.id, metainfo,
-        allowCreate: repo.bookTorrents.usesCanonicalDownload(binding), assertActive: options.assertActive });
-      await validateDownloadTree(directory, metadata, contentRoot);
+    const directory = await validateDirectory(binding, !reclaim);
+    const originalLibraryRoot = path.resolve(binding.root_path, "../..");
+    const contentRoot = repo.bookTorrents.usesCanonicalDownload(binding)
+      ? await prepareBookStorage(originalLibraryRoot) : bookContentRoot(originalLibraryRoot);
+    await prepareCanonicalDownload({ contentRoot, sourceRoot: directory, clientId: client.id, metainfo,
+      allowCreate: repo.bookTorrents.usesCanonicalDownload(binding), assertActive: options.assertActive });
+    await validateDownloadTree(directory, metadata, contentRoot);
+    assertActive();
+    if (reclaim) {
+      const snapshot = await client.inspect(refFor(binding));
+      validateSnapshot(binding, snapshot);
       assertActive();
-      if (reclaim) {
-        const snapshot = await client.inspect(refFor(binding));
-        validateSnapshot(binding, snapshot);
-        assertActive();
-        binding = repo.bookTorrents.reclaimOrphan(binding, bookId);
-      }
-      options.beforeAdd?.(binding);
+      options.assertWanted?.();
+    }
+    const owner = reclaim ? repo.bookTorrents.reclaimOrphan(binding, bookId) : binding;
+    return repo.bookTorrents.use(owner, async () => {
       const present = options.alreadyAdded || (media && priorReservation &&
-        await observePinnedDownload(client,refFor(binding),locationFor(binding),assertActive) !== "absent");
-      const ref = present ? refFor(binding) : await registerTransfer(client, {
-        mode: "download", infoHash: binding.info_hash,
+        await observePinnedDownload(client,refFor(owner),locationFor(owner),assertActive) !== "absent");
+      options.assertWanted?.();
+      const ref = present ? refFor(owner) : await registerTransfer(client, {
+        mode: "download", infoHash: owner.info_hash,
         metainfo: options.currentMetainfo?.() ?? metainfo,
-        location: locationFor(binding),
+        location: locationFor(owner),
       });
       const snapshot = await client.inspect(ref);
-      validateSnapshot(binding, snapshot);
+      validateSnapshot(owner, snapshot);
       if (snapshot.seedOnly) throw new Error("Cannot resume a seed-only registration as a book download");
-      await resumeDownload(client, { ref, location: locationFor(binding), assertActive }, snapshot, present ? "recover" : "start");
-      return () => commit(binding);
-    }, media ? "book-add:" + media : undefined);
+      // A job-backed registration stays paused until the binding and the
+      // observing job commit. Standalone maintenance has no child worker.
+      if (!media) await resumeDownload(client, { ref, location: locationFor(owner), assertActive },
+        snapshot, present ? "recover" : "start");
+      return () => commit(owner);
+    }, media ? "book-add:" + media : undefined, media ? () => {
+      options.assertWanted?.();
+      const fresh = repo.bookTorrents.get(metadata.infoHash);
+      if (!fresh || fresh.book_id !== bookId || fresh.client_id !== client.id ||
+          fresh.root_token !== owner.root_token || fresh.root_path !== owner.root_path)
+        throw new Error("Book registration changed before admission");
+      options.beforeAdd?.(fresh);
+    } : undefined);
   };
   return media ? withRegistrationLock({clientId:reserved.client_id,infoHash:metadata.infoHash}, register) : register();
 }
@@ -587,10 +598,15 @@ export function bookDownloadClient(
       // Historical rTorrent records remain read-only; never adopt/control them.
       if (!binding) return;
       const client = clientFor(binding, override);
-      await resumeDownload(client, { ref: refFor(binding), location: locationFor(binding), assertActive() {
-        assertActive();
-        repo.releaseHealth.assertEligible("", hash);
-      } });
+      await withRegistrationLock({clientId:client.id, infoHash:hash}, async () => {
+        const current = bindingFor(hash);
+        if (!current || current.client_id !== client.id || current.root_token !== binding.root_token ||
+            current.root_path !== binding.root_path) throw new Error("Book transfer moved before resume");
+        await resumeDownload(client, { ref: refFor(current), location: locationFor(current), assertActive() {
+          assertActive();
+          repo.releaseHealth.assertEligible("", hash);
+        } });
+      });
     },
     async getImportSource(hash, assertActive) {
       repo.releaseHealth.assertEligible("", hash);

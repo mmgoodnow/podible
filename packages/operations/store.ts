@@ -24,6 +24,7 @@ export type IndependentWork = {
 export type Claim = Operation & { lease: string };
 export type Transition =
   | { to: "done" }
+  | { to: "cancelled" }
   | { to: "ready"; stage: string; state?: Json }
   | { to: "waiting"; stage: string; deadline: number; state?: Json }
   | { to: "retry"; reason: string; at: number; limit: number };
@@ -155,7 +156,7 @@ export class Operations {
           status = "waiting";
           if (current.wake_seq === claim.wake_seq) due = step.deadline;
           break;
-        case "ready": case "done": status = step.to; break;
+        case "ready": case "done": case "cancelled": status = step.to; break;
         default: throw new Error("Invalid operation transition");
       }
       if (!Number.isSafeInteger(due) || (step.to === "retry" && (!Number.isSafeInteger(step.limit) || step.limit < 1)))
@@ -163,7 +164,7 @@ export class Operations {
       // Never carry one stage's cursor into a different handler. A retry, in
       // contrast, must resume the exact input and cursor that failed.
       const state_json = step.to === "retry" ? current.state_json :
-        step.to === "done" || step.state === undefined ? null : this.policy.encodeState(step.state);
+        step.to === "done" || step.to === "cancelled" || step.state === undefined ? null : this.policy.encodeState(step.state);
       const changed = this.rows.update(leaseFence(claim, now), {
         state_json,
         stage: "stage" in step ? step.stage : current.stage, status, failures,

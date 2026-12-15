@@ -155,15 +155,14 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
       ...adapter,
       attempts:plan.attempts.slice(plan.position),
       recovery: {
+        transaction: decide => repo.transaction(decide),
         substitution:"allowed",
         record(rejection,action) {
           const choice = plan.attempts[plan.position];
           if (!choice || choice.release.id !== rejection.key) throw new Error("Mismatched candidate rejection");
-          repo.transaction(() => {
-            plan.position++;
-            decision(choice,rejection.reason,action);
-            repo.operations.checkpoint(claim,plan,"discover");
-          });
+          plan.position++;
+          decision(choice,rejection.reason,action);
+          repo.operations.checkpoint(claim,plan,"discover");
         },
       },
       async restore() {

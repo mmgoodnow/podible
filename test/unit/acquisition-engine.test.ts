@@ -5,6 +5,8 @@ import { acquisitionRoot, formatJobs, libraryFormats, managedRoots, type Library
 import { isMediaJob } from "../../src/worker/media-adapters";
 import { managedPaths } from "../../src/media/managed-storage";
 
+const transaction = <T>(decide: () => T) => decide();
+
 test("a choice can end an incomplete search, but a negative decision waits for missing providers", async () => {
   const events: string[] = [];
   const result = await discover({
@@ -46,7 +48,7 @@ function example(media: LibraryFormat, events: string[]) {
   };
   return {
     items: [{ media, id: 1 }], assertActive() {},
-    recovery: { substitution: "allowed" as const, record() {} },
+    recovery: { transaction, substitution: "allowed" as const, record() {} },
     attempts: [1, 2, 3],
     async select(id: number) { events.push("select" + id); return { id }; },
     attach: phase("attach"),
@@ -87,7 +89,7 @@ for (const media of libraryFormats) {
       const adapter = example(media, events);
       await acquire({
         ...adapter,
-        recovery: { substitution, record({ key }, action) { events.push(action + key); } },
+        recovery: { transaction, substitution, record({ key }, action) { events.push(action + key); } },
         async download(input) {
           return input.id === 1 ? new RejectedRelease("stalled", "1") : adapter.download(input);
         },
@@ -154,7 +156,7 @@ test("only a confirmed rejection can advance past the recovered attempt", async 
     async restore() {
       return {stage:"register" as const,release:{id:2},resumeAfter:2};
     },
-    recovery: { substitution:"allowed" as const, record() { events.push("rejected"); } },
+    recovery: { transaction, substitution:"allowed" as const, record() { events.push("rejected"); } },
   };
   for (const reason of ["blocked", "capacity", "reuse"] as const) {
     await expect(acquire({ ...adapter, async attach() { return new RejectedRelease(reason, "offer", "hash"); } }))
@@ -181,7 +183,7 @@ test("a settled blocked registration follows policy before trying any later atte
         async attach(input) {
           return input.id === 2 ? new ReconciledBlock("offer", "hash", proof) : adapter.attach(input);
         },
-        recovery: { substitution, record({ reason, key, hash }, action) {
+        recovery: { transaction, substitution, record({ reason, key, hash }, action) {
           events.push([action, reason, key, hash].join(":"));
         } },
       });

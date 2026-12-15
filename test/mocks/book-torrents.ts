@@ -19,6 +19,7 @@ export class MockBookTorrentClient implements TorrentClient {
   } as const;
   readonly adds: string[] = [];
   readonly resumes: string[] = [];
+  failAddReplyOnce = false;
   readonly controls: string[] = [];
   readonly records = new Map<
     string,
@@ -74,6 +75,10 @@ export class MockBookTorrentClient implements TorrentClient {
       JSON.stringify(input.location)
     )
       throw new Error("Fixture torrent location changed");
+    if (this.failAddReplyOnce) {
+      this.failAddReplyOnce = false;
+      throw new Error("Lost add acknowledgment");
+    }
     return ref;
   }
   private record(ref: TorrentRef) {

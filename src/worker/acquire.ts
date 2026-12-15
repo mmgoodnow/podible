@@ -4,7 +4,7 @@ import { acquire, RejectedRelease, type Evidence } from "@podible/engine/acquisi
 import type { BookProgress } from "./book-operation";
 import { selectionCheckpoint } from "./selection";
 import { bookRegistration, reconcileBookRegistration } from "./book-registration";
-import { bookDemand } from "./book-demand";
+import { bookDemand, requestedForJob } from "./book-demand";
 import { acceptCandidate } from "@podible/engine/rules";
 import { selectSearchCandidates } from "../library/agents";
 import { runSnatchGroup } from "../library/service";
@@ -22,6 +22,7 @@ import { normalizeInfoHash } from "../media/torrent";
 import { releaseOfferFromResult } from "../media/release-offer";
 
 export type AcquirePayload = {
+  oneShot?: boolean;
   bookId?: number;
   media?: MediaType[];
   forceAgent?: boolean;
@@ -43,6 +44,7 @@ export type AcquirePayload = {
 };
 
 const feedCandidateSchema = z.array(z.number().int().positive()).min(1).max(1000);
+class DemandEnded extends Error {}
 
 // Quality applies to the whole edition. A part of a losing group can still
 // contribute to a different edition, even in this same search.
@@ -95,6 +97,14 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
     return "done";
   }
   const mediaList: MediaType[] = payload.media?.length ? [...new Set(payload.media)] : [...bookFormats];
+  const skipped = new Set<MediaType>();
+  const wanted = (media: MediaType) => {
+    if (payload.oneShot === true || !!audioEdition || payload.repairReviewJobId !== undefined) return true;
+    if (skipped.has(media)) return false;
+    if (requestedForJob(ctx.repo, job.id, book.id, media)) return true;
+    skipped.add(media);
+    return false;
+  };
   const pending = mediaList.map(async (media) => {
       const result: {
         snatchSucceeded: boolean;
@@ -108,6 +118,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
 
       const saved = progress?.read(media);
       if (saved === "queued") return { ...result, snatchSucceeded: true };
+      if (!saved?.adding && !wanted(media)) return result;
       const feedEligible = payload.feedCandidateIds
         ? await durableStep(ctx, `${media}:feed-eligibility`, () => feedNeedsBook(ctx, book.id, media, payload.considerUpgrade))
         : true;
@@ -119,15 +130,17 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
         job.id, ctx.repo.jobExecutionGeneration(job.id), book.id, media, audioEdition, payload.repairReviewJobId,
         baseline?.fingerprint, settings.agents.editionPreference,
       ]);
-      const allowed = feedEligible && (!!repair || !baseline || bookAutomaticUpgradeAllowed(ctx.repo, book.id, media));
-      const stopped = progress && await reconcileBookRegistration(ctx, progress, book.id, media,
+      const allowed = () => wanted(media) && feedEligible &&
+        (!!repair || !baseline || bookAutomaticUpgradeAllowed(ctx.repo, book.id, media));
+      const reconcile = () => progress && reconcileBookRegistration(ctx, progress, book.id, media,
         checkpoint.baseline, allowed, repair ? "recovery" : baseline ? "upgrade" : "initial");
-      if (!allowed) return result;
+      const stopped = await reconcile();
+      if (!allowed()) return result;
 
       const query = `${book.title} ${book.author}`.trim();
       const blocked = (candidate: TorznabResult) => ctx.repo.releaseHealth.isOfferBlocked(releaseOfferFromResult(candidate));
       const select = (results: TorznabResult[], completeFreshBatch = false) => {
-        results = results.filter(candidate => !blocked(candidate));
+        results = wanted(media) ? results.filter(candidate => !blocked(candidate)) : [];
         const owned = audioEdition ? ctx.repo.bookReleases.forBook(book.id) : [];
         const tryDecisions = completeFreshBatch && !audioEdition && !repair && !baseline &&
           !payload.feedCandidateIds && !payload.considerUpgrade && !payload.forceAgent && !payload.priorFailure && !ctx.modelProvider;
@@ -169,6 +182,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
         ctx, { query, media, jobId: job.id, bookId: book.id },
         (results, stepName, completeFreshBatch) => durableStep(ctx, stepName, () => select(results, completeFreshBatch)),
       );
+      if (!wanted(media)) return result;
       if (progress && !saved && decision.selections.length)
         progress.save(media, { decision, partIds: feedSelection?.partIds ?? null });
       if (decision.error) {
@@ -261,6 +275,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
           return { selectionIndex, selection, parts, bookUpgrade };
         };
         const enqueueDownloads = async (release: Evidence<typeof selectGroup>) => {
+          if (!wanted(media)) return "done" as const;
           const { selectionIndex, selection, parts, bookUpgrade } = release;
           const group = await runSnatchGroup(
             ctx.repo,
@@ -287,6 +302,9 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
             },
             {
               automatic: true,
+              assertWanted() {
+                if (!wanted(media)) throw new DemandEnded();
+              },
               registration: progress && bookRegistration(ctx,progress,media,checkpoint.baseline),
               bookUpgrade,
               bookRepair: repair ? { reviewJobId: payload.repairReviewJobId! } : undefined,
@@ -319,7 +337,10 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
         await acquire({
           items: [{ media, id: book.id }], assertActive: ctx.assertOperationActive ?? (() => ctx.execution?.assertActive()),
           attempts: decision.selections.map((_, index) => index),
-          recovery: { substitution:audioEdition ? "fixed" : "allowed", record:(r,action) => rejected.record(r,action) },
+          recovery: {
+            transaction: decide => ctx.repo.transaction(decide),
+            substitution:audioEdition ? "fixed" : "allowed", record:(r,action) => rejected.record(r,action),
+          },
           select: selectGroup, enqueueDownloads, exhausted: async () => "done" as const,
         });
         // Only release the format reservation after the last group. Each
@@ -327,6 +348,10 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
         if (result.snatchSucceeded) progress?.save(media,"queued");
       } catch (error) {
         if (isExecutionInterruption(error)) throw error;
+        if (error instanceof DemandEnded) {
+          await reconcile();
+          return result;
+        }
         const message = (error as Error).message;
         workerLog(ctx, `[acquire] job=${job.id} book=${book.id} media=${media} snatch_error=${JSON.stringify(message)}`);
         result.snatchError = `${media}: ${message}`;
@@ -353,6 +378,10 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
     throw new Error(`${prefix} for book ${book.id}; ${snatchErrors.join(" | ")}`);
   }
 
+  if (skipped.size) {
+    progress?.withdrawn([...skipped], !snatchSucceeded && skipped.size === mediaList.length);
+    return "done";
+  }
   if (!snatchSucceeded && payload.requireResult === true) {
     const detail = noResultReasons.length > 0 ? noResultReasons.join(" | ") : "no candidate selected";
     throw new Error(`Auto-acquire found no usable release for book ${book.id}; ${detail}`);

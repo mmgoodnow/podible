@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { runSnatch } from "../../src/library/service";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
@@ -725,9 +726,11 @@ test.each([false, true])("old book recovery checkpoints replay without changing 
   } finally { await f.close(); }
 });
 
-test("stalled private downloads queue recovery without stopping or deleting the original torrent", async () => {
-  const f = await fixture();
+for (const demand of ["library", "withdrawn", "shared", "renewed", "legacy-withdrawn"] as const)
+test(`stalled private downloads only replace a wanted item and never stop or delete the original: ${demand}`, async () => {
+  const f = await fixture(true);
   try {
+    if (demand !== "legacy-withdrawn") convertApplication(f.db);
     const { release, record } = await f.attach();
     const job = f.repo.createJob({
       type: "download",
@@ -735,6 +738,16 @@ test("stalled private downloads queue recovery without stopping or deleting the 
       bookId: f.book.id,
       payload: { telemetry: { stagnantSince: new Date(Date.now() - 11 * 60_000).toISOString() } },
     });
+    if (demand !== "library") {
+      const reader = f.repo.identity.upsertUser({provider:"local",providerUserId:"1",username:"Reader"});
+      f.repo.catalog.recordRequest(f.book.id,reader.id);
+      if (demand === "shared") {
+        const other = f.repo.identity.upsertUser({provider:"local",providerUserId:"2",username:"Other"});
+        f.repo.catalog.recordRequest(f.book.id,other.id);
+      }
+      expect(f.repo.catalog.withdrawRequest(f.book.id,reader.id)).toBe(true);
+      if (demand === "renewed") f.repo.catalog.recordRequest(f.book.id,reader.id);
+    }
     await processDownloadJob(
       {
         repo: f.repo,
@@ -747,10 +760,9 @@ test("stalled private downloads queue recovery without stopping or deleting the 
     expect(
       f.repo.getJobStatus(job.id) === "cancelled",
     ).toBe(true);
-    const recovery = JSON.parse(
-      f.repo.listJobsByType("acquire")[0]!.payload_json!,
-    );
-    expect(recovery.rejectedInfoHashes).toEqual([release.info_hash]);
+    const jobs = f.repo.listJobsByType("acquire");
+    expect(jobs).toHaveLength(demand.endsWith("withdrawn") ? 0 : 1);
+    if (jobs.length) expect(JSON.parse(jobs[0]!.payload_json!).rejectedInfoHashes).toEqual([release.info_hash]);
     expect(f.client.controls).toHaveLength(0);
     expect(record.snapshot.state).toBe("downloading");
   } finally {

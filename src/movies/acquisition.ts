@@ -62,16 +62,15 @@ export async function acquireMovie(
   return acquire({
     ...stages,
     recovery: {
+      transaction: decide => ctx.repo.transaction(decide),
       substitution: run.manual.manualOffer ? "fixed" : "allowed",
       record(rejection,action) {
-        ctx.repo.transaction(() => {
-          excluded.record(rejection,action);
-          if (action === "stop") {
-            emit("manual-rejected",current ? "retained" : "blocked",
-              "The selected release couldn't be used. Choose another release to try again.");
-            repo.finishAcquisition(acquisition.id);
-          }
-        });
+        excluded.record(rejection,action);
+        if (action === "stop") {
+          emit("manual-rejected",current ? "retained" : "blocked",
+            "The selected release couldn't be used. Choose another release to try again.");
+          repo.finishAcquisition(acquisition.id);
+        }
         const { reason, detail } = rejection;
         if (reason === "capacity") retry.capacityProblem = detail;
         if (reason === "stalled" || reason === "invalid-files") retry.feedDownloadFailed = Boolean(run.manual?.feedOffers);

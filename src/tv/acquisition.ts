@@ -82,6 +82,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
   }
   return acquire({ ...stages, attempts, select, attach, exhausted, resumePublication:resume, restore,
     recovery: {
+      transaction: decide => ctx.repo.transaction(decide),
       substitution: "allowed",
       record(rejection,action) {
         history.record(rejection,action);
