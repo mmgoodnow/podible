@@ -66,9 +66,9 @@ type Managed = Binding & {
 
 export type DownloadClaim = Managed & {
   acquisitionId: number;
-  records: { hasOtherUnfinishedDownload(id: number, acquisitionId: number): boolean };
+  records: { canInterruptDownload(id: number, acquisitionId: number): boolean };
 };
-type Withdrawal = Managed & { records: { activeTorrentDemand(id: number): number } };
+type Withdrawal = Managed & { records: { canPauseWithdrawnDownload(id: number): boolean } };
 
 function exclusive(input: DownloadClaim | Withdrawal) {
   const { ref, location, records, downloadId } = input;
@@ -78,8 +78,8 @@ function exclusive(input: DownloadClaim | Withdrawal) {
   const current = torrentLocation(JSON.parse(row.location_json));
   if (current.rootId !== location.rootId || current.relativePath !== location.relativePath) return false;
   return "acquisitionId" in input
-    ? !input.records.hasOtherUnfinishedDownload(downloadId, input.acquisitionId)
-    : !input.records.activeTorrentDemand(downloadId);
+    ? input.records.canInterruptDownload(downloadId, input.acquisitionId)
+    : input.records.canPauseWithdrawnDownload(downloadId);
 }
 
 type Pause = (DownloadClaim & { observed: TorrentSnapshot }) | Withdrawal;

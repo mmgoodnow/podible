@@ -26,7 +26,7 @@ export async function reconcileMovies(ctx: WorkerContext): Promise<"done"> {
     for (const torrent of ctx.repo.movies.downloads(target.id)) {
       if (
         torrent.client_id !== services.client.id ||
-        ctx.repo.movies.activeTorrentDemand(torrent.id)
+        !ctx.repo.movies.canPauseWithdrawnDownload(torrent.id)
       )
         continue;
       await durableStep(

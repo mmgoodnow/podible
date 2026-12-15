@@ -42,6 +42,50 @@ export function videoTransfers(db: Database, kind: Video) {
   return videoTransferSource(db)(kind);
 }
 
+// Start with every consumer, not the subset visible in a catalog. An
+// unrecognized edge must veto control even if the client tag still matches.
+function controlEvidence(db: Database, kind: Video) {
+  if (!usesLifecycle(db)) {
+    const other = kind === "movie" ? "tv" : "movie";
+    return `WITH consumers AS (
+      SELECT a.id,a.target_id,a.finished_at FROM ${kind}_acquisition_downloads d
+      LEFT JOIN ${kind}_acquisitions a ON a.id=d.acquisition_id WHERE d.torrent_id=?1
+    ) SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM ${other}_acquisition_downloads WHERE torrent_id=?1)
+      AND NOT EXISTS (SELECT 1 FROM book_torrent_bindings WHERE torrent_id=?1)
+      AND NOT EXISTS (SELECT 1 FROM cross_seed_file_history WHERE torrent_id=?1)`;
+  }
+  return `WITH consumers AS (
+    SELECT k.id,k.target_id,a.finished_at FROM torrent_keys t
+    JOIN lifecycle_acquisition_transfers x USING(transfer_id)
+    LEFT JOIN lifecycle_acquisitions a ON a.id=x.acquisition_id
+    LEFT JOIN ${kind}_attempt_keys k ON '${kind}:' || k.id=a.id WHERE t.id=?1
+  ) SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM book_torrent_owners WHERE torrent_id=?1)
+    AND NOT EXISTS (SELECT 1 FROM torrent_keys t JOIN lifecycle_seed_files s USING(transfer_id) WHERE t.id=?1)`;
+}
+
+export function canInterruptDownload(db: Database, kind: Video, torrent: number, attempt: number) {
+  return !!db.query(`${controlEvidence(db,kind)}
+    AND EXISTS (SELECT 1 FROM consumers WHERE id=?2 AND finished_at IS NULL)
+    AND NOT EXISTS (SELECT 1 FROM consumers WHERE id IS NULL OR (id<>?2 AND finished_at IS NULL))`
+  ).get(torrent,attempt);
+}
+
+export function canPauseWithdrawnMovie(db: Database, torrent: number) {
+  // A missing demand link is not a withdrawal. Require ended requests for
+  // every owner, including any claim without a numeric catalog request key.
+  const proof = `${controlEvidence(db, "movie")} AND EXISTS (SELECT 1 FROM consumers)`;
+  if (!usesLifecycle(db)) return !!db.query(`${proof}
+    AND NOT EXISTS (SELECT 1 FROM consumers c LEFT JOIN movie_requests r ON r.target_id=c.target_id
+      WHERE c.id IS NULL OR r.withdrawn_at IS NULL)`).get(torrent);
+  return !!db.query(`${proof}
+    AND NOT EXISTS (SELECT 1 FROM consumers c
+      LEFT JOIN lifecycle_demands d ON d.item_id='movie:' || c.target_id
+      WHERE c.id IS NULL OR d.withdrawn_at IS NULL)
+    AND NOT EXISTS (SELECT 1 FROM consumers c JOIN movie_request_keys k ON k.target_id=c.target_id
+      LEFT JOIN lifecycle_demands d ON d.id='movie:' || k.id AND d.item_id='movie:' || c.target_id AND d.user_id=k.user_id
+      WHERE d.withdrawn_at IS NULL)`).get(torrent);
+}
+
 export function videoTransferSource(db: Database) {
   if (!usesLifecycle(db)) return (kind: Video) => `(SELECT d.acquisition_id,d.torrent_id,k.target_id
     FROM ${kind}_acquisition_downloads d JOIN ${kind}_acquisitions k ON k.id=d.acquisition_id)`;

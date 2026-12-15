@@ -113,7 +113,7 @@ export function transfer(run: TvRun, packs: ReturnType<typeof search>) {
           if (!proof.success) throw new Error("Invalid TV transfer evidence");
           inspections.bind({ v: 1, revision: target.revision, configuration: expected, episodeIds: snapshot.episodeIds,
             acquisitionId: acquisition.id, downloadId: id, source: proof.data, attempt,
-            shared: repo.hasOtherUnfinishedDownload(id, acquisition.id), reason: release.reason });
+            shared: !repo.canInterruptDownload(id, acquisition.id), reason: release.reason });
         }
       },
     });

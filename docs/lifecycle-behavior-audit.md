@@ -9,6 +9,7 @@ An old test of a job count is not evidence that the user needs that many jobs.
 
 | Same situation | Previously | Common behavior |
 | --- | --- | --- |
+| A second consumer appears while inspecting a stalled transfer | Movie and TV controls only saw other attempts from their own catalog | [Check every binding](../src/db/lifecycle/transfer-links.ts) before and after inspection. Require an open owner for recovery. A missing owner, unrecognized consumer or seed link blocks pause and recheck. Movie withdrawal also requires evidence that requests ended. |
 | No results yet and an indexer is unavailable | Books waited, video could review nothing, and TV could cache the outage | [Wait for missing results](../packages/engine/choices.ts) without spending a review on an empty batch. Accept a good result without waiting for every indexer. |
 | No completion events, 90 seconds left, 5 second poll setting | Ebook checked every second, audiobook every two, video every five | [Use remaining bytes and speed](../src/worker/media-completion.ts) for all: two seconds. Event-driven waits are unaffected. |
 | Download finished | Books scheduled a separate import, video continued | [Checkpoint inspection](../src/worker/downloads.ts) and continue. If the worker dies, resume without another transfer. Keep the requested edition and part order. |
@@ -36,7 +37,7 @@ each with the same inputs across consumers before marking it fixed.
 | Situation | Difference to eliminate | Product rule to test |
 | --- | --- | --- |
 | Seed retirement | [Transfer controls](../src/media/transfer-controls.ts) and [torrent retirement](../src/media/torrent-retirement.ts) require different evidence | Verify identity, ownership, actual seeding time and tracker state before removal. |
-| Withdrawal after handoff | [Movie maintenance](../src/movies/maintenance.ts) can pause an unneeded transfer. Books and TV can have shared downloads with existing jobs. | Reconcile issued effects as in [item publication](../src/worker/item-publication.ts). Never pause a shared transfer. |
+| Withdrawal after handoff | [Movie maintenance](../src/movies/maintenance.ts) checks transfer ownership and ended requests. Books and TV can have shared downloads with existing jobs. | Reconcile issued effects as in [item publication](../src/worker/item-publication.ts). Never pause a shared transfer. |
 | Partial withdrawal | TV can share a season pack; books still have a book-level registration owner | Prove that removing demand for just one item cannot stop another item's transfer. Don't infer shared ownership across books from a hash. |
 | Upgrade or rejected release | [Books](../src/worker/acquire.ts) can discard alternatives and video has separate bounded attempts | Move existing families to the [durable choices](../src/worker/item-selection.ts) tested with the album. Compare against the existing version before and after inspection without repeating rejected choices on restart. |
 | Same files, different discovery trigger | [Backfill](../src/media/cross-seed-backfill.ts), RSS, explicit performances and season promotions do not always retain or use the same matches | Use retained files and proven coverage, regardless of discovery path. A seed-only registration never authorizes downloading missing pieces. |

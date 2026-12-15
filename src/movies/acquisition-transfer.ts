@@ -56,7 +56,7 @@ export function transfer(run: MovieRun) {
         ctx.repo.releaseInbox.recordPick(offer.inboxId, "movie", target.id, acquisition.reason);
         const transfer = transferIntent.parse({ v: 1, jobId: job.id, acquisitionId: acquisition.id,
           targetId: target.id, downloadId, configuration, revision: target.revision, attempt, fileId: randomUUID(),
-          shared: repo.hasOtherUnfinishedDownload(downloadId, acquisition.id), location, offer,
+          shared: !repo.canInterruptDownload(downloadId, acquisition.id), location, offer,
           selection: release.selection, metadata });
         repo.decision(acquisition.id, { ...manual, attempt, selection: release.selection, transfer });
       },

@@ -192,7 +192,7 @@ test("a late join, resumed progress or loss of ownership revokes a stale pause",
     async quiesce() { pauses++; }, async recheck() { rechecks++; } };
   const claim = { ref, location, downloadId, owner: f.input.layout.owner, acquisitionId: f.input.acquisitionId,
     assertActive() {}, records: { torrent: f.repo.movies.torrent.bind(f.repo.movies),
-      hasOtherUnfinishedDownload: () => joined } };
+      canInterruptDownload: () => !joined } };
   const pause = () => pauseIfUnneeded(client, { ...claim, observed });
   joinDuringRead = true;
   await pause();

@@ -24,7 +24,7 @@ test("source recovery rejects symlink/wrong-size ambiguity and waits past stale 
   const location = { rootId: "movies", relativePath: "recovery" };
   const claim = { ref, location, owner: "Podible Movies", acquisitionId: 1, downloadId: 1, assertActive() {},
     records: { torrent: () => ({ id: 1, ownership_tag: "Podible Movies", location_json: JSON.stringify(location) }),
-      hasOtherUnfinishedDownload: () => false } };
+      canInterruptDownload: () => true } };
   const input = { ctx, client: fixture.services.client, claim, metadata, sourceRoot, prefix: "recovery" };
   try {
     await fs.writeFile(full, "wrong size");

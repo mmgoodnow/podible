@@ -1,6 +1,5 @@
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
-import { videoTransfers } from "../db/lifecycle/transfer-links";
-import { videoHistory } from "../db/lifecycle/video-attempts";
+import { canInterruptDownload, canPauseWithdrawnMovie, videoTransfers } from "../db/lifecycle/transfer-links";
 import { dbSql, typedGet } from "../db/typed";
 import { requests } from "../db/lifecycle/demand";
 import { pendingPublications, publicationScope, selectMovie, stagePublication, clearPublication } from "../db/lifecycle/publications";
@@ -264,20 +263,11 @@ export class MovieRepo {
   observeDownload(id: number, snapshot: TorrentSnapshot): void {
     new TorrentRecordsRepo(this.db, this.beforeWrite).observe(id, snapshot);
   }
-  hasOtherUnfinishedDownload(torrentId: number, acquisitionId: number): boolean {
-    return Boolean(this.db.query(`SELECT 1 FROM ${videoTransfers(this.db,"movie")} d JOIN ${videoHistory(this.db,"movie").attempts} a ON a.id=d.acquisition_id
-      WHERE d.torrent_id=? AND a.id<>? AND a.finished_at IS NULL LIMIT 1`).get(torrentId, acquisitionId));
+  canInterruptDownload(torrentId: number, acquisitionId: number): boolean {
+    return canInterruptDownload(this.db, "movie", torrentId, acquisitionId);
   }
-  activeTorrentDemand(id: number): number {
-    return (
-      this.db
-        .query(
-          `SELECT COUNT(DISTINCT r.id) AS n FROM ${requestReads(this.db).movie} r
-      JOIN ${videoTransfers(this.db,"movie")} d ON d.target_id=r.target_id
-      WHERE d.torrent_id=? AND r.withdrawn_at IS NULL`,
-        )
-        .get(id) as { n: number }
-    ).n;
+  canPauseWithdrawnDownload(torrentId: number): boolean {
+    return canPauseWithdrawnMovie(this.db, torrentId);
   }
   downloads(targetId: number, acquisitionId?: number) {
     return this.db

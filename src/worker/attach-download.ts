@@ -54,7 +54,7 @@ export async function attachDownload(ctx: Pick<WorkerContext, "execution"> & {
     if ("skipped" in result) return { promotionSkipped: true };
     if ("noSpace" in result) return result;
     const { ref, location, existingId } = result;
-    const shared = existingId !== null && records.hasOtherUnfinishedDownload(existingId, acquisitionId);
+    const shared = existingId !== null && !records.canInterruptDownload(existingId, acquisitionId);
     return { ref, location, shared, reconciliation: result.reconciliation };
   });
   if ("blocked" in receipt || blocked()) {
@@ -106,5 +106,5 @@ export async function restoreDownload(input: Pick<Attachment, "records" | "clien
   const ref = { clientId: client.id, nativeId: input.infoHash };
   const control = { ref, location, records, owner: layout.owner, assertActive, acquisitionId, downloadId };
   return { ref, sourceRoot, control, location,
-    shared: input.shared || records.hasOtherUnfinishedDownload(downloadId, acquisitionId) };
+    shared: input.shared || !records.canInterruptDownload(downloadId, acquisitionId) };
 }

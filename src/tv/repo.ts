@@ -1,4 +1,4 @@
-import { videoTransfers } from "../db/lifecycle/transfer-links";
+import { canInterruptDownload, videoTransfers } from "../db/lifecycle/transfer-links";
 import { claimManagedFile } from "../media/file-inventory";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import type { RequestClaim } from "@podible/engine/demand";
@@ -405,9 +405,8 @@ export class TvRepo {
       .run(torrentId, json(source));
   }
 
-  hasOtherUnfinishedDownload(torrentId: number, acquisitionId: number): boolean {
-    return Boolean(this.db.query(`SELECT 1 FROM ${videoTransfers(this.db,"tv")} d JOIN ${videoHistory(this.db,"tv").attempts} a ON a.id=d.acquisition_id
-      WHERE d.torrent_id=? AND a.id<>? AND a.finished_at IS NULL LIMIT 1`).get(torrentId, acquisitionId));
+  canInterruptDownload(torrentId: number, acquisitionId: number): boolean {
+    return canInterruptDownload(this.db, "tv", torrentId, acquisitionId);
   }
 
   siblingPackEvidence(targetId: number, acquisitionId: number) {
