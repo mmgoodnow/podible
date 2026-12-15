@@ -143,6 +143,21 @@ test("recheck sibling policy demand, even if evicted, and fence all shared items
   assertNoRetirement(db,["sibling"]);
 });
 
+test("a batch still holds the source and every sibling seed if its staged selection is lost", () => {
+  using db = fixture(true);
+  const store = new RetirementStore(db);
+  expect(store.candidates(workId)).toHaveLength(2);
+  db.transaction(() => {
+    const versions = new VersionStore(db);
+    versions.ensureScope("second-policy");
+    versions.begin("second-policy",0,"now","pack",["b"]);
+  })();
+  db.exec("DELETE FROM lifecycle_publications WHERE status='staged'");
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(store.candidates(workId)).toEqual([]);
+  expect(store.claim(workId,"source","op","4")).toBe(false);
+});
+
 test("other open attempts and staged selections block the pack until cleared", () => {
   using db = fixture();
   const store = new RetirementStore(db);

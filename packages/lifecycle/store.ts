@@ -6,6 +6,7 @@ import { VersionStore } from "./versions";
 import { ReleaseStore } from "./releases";
 export { ReleaseStore };
 export { attemptDemand } from "./attempts";
+export { IncompletePublication } from "./versions";
 export { DemandStore, AttemptStore, InventoryStore, VersionStore };
 
 type Request = {
@@ -82,7 +83,7 @@ export class LifecycleStore {
       if (!ids.length) throw new Error("No active request for this user");
       const attempts = new AttemptStore(this.db);
       for (const attempt of attempts.abandonedBy(requestId)) {
-        this.db.run(`DELETE FROM lifecycle_publications WHERE status='staged' AND version_id IN
+        this.db.run(`DELETE FROM lifecycle_publications WHERE status='staged' AND scope IS NULL AND version_id IN
           (SELECT id FROM lifecycle_versions WHERE acquisition_id=?)`, [attempt]);
         attempts.finish(attempt,at,"cancelled");
       }
@@ -156,12 +157,8 @@ export class LifecycleStore {
       // requested. Never activate a member added back during verification.
       const wanted = new AttemptStore(this.db).wanted(id);
       equalCoverage(wanted,verifiedItems);
-      equalCoverage(members,this.ids("SELECT item_id AS id FROM lifecycle_publications WHERE version_id=? AND status='staged'",versionId));
-      for (const item of wanted) {
-        new VersionStore(this.db).publish(item,versionId);
-        this.record([item],"activated",versionId,at);
-      }
-      this.db.run("DELETE FROM lifecycle_publications WHERE version_id=? AND status='staged'",[versionId]);
+      new VersionStore(this.db).promote(versionId,members,wanted);
+      this.record(wanted,"activated",versionId,at);
       new AttemptStore(this.db).finish(id,at);
     });
   }

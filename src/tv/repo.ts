@@ -4,7 +4,7 @@ import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import type { RequestClaim } from "@podible/engine/demand";
 import type { Database } from "bun:sqlite";
 import { requests } from "../db/lifecycle/demand";
-import { advanceTv, publicationScope, selectEpisode, stagePublication, clearPublication, stagedEpisodes } from "../db/lifecycle/publications";
+import { pendingPublications, promoteEpisodes, publicationScope, stagePublication, clearPublication, stagedEpisodes } from "../db/lifecycle/publications";
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { recordTvVersion } from "../db/lifecycle/video-versions";
 import { recordTvRejectionRelease, recordTvVersionReleases } from "../db/lifecycle/releases";
@@ -827,7 +827,7 @@ export class TvRepo {
   }
 
   publications(): TvPublication[] {
-    return this.db.query("SELECT * FROM tv_publications ORDER BY target_id").all() as TvPublication[];
+    return this.db.query(`SELECT * FROM ${pendingPublications(this.db,"tv")} ORDER BY target_id`).all() as TvPublication[];
   }
 
   publicationViewRows(targetId?: number, includeStaged = true) {
@@ -875,7 +875,7 @@ export class TvRepo {
   }
 
   publicationAcquisitionId(targetId: number): number | null {
-    const row = this.db.query(`SELECT v.acquisition_id FROM tv_publications p
+    const row = this.db.query(`SELECT v.acquisition_id FROM ${pendingPublications(this.db,"tv")} p
       JOIN tv_versions v ON v.id=p.version_id WHERE p.target_id=?`).get(targetId) as { acquisition_id: number } | null;
     return row?.acquisition_id ?? null;
   }
@@ -1018,10 +1018,7 @@ export class TvRepo {
             throw new Error("TV promotion would partially invalidate an active multi-episode file");
         }
       }
-      const changed = advanceTv(this.db, targetId, expectedRevision);
-      if (changed.changes !== 1) throw new Error("TV target changed during publication");
-      for (const ep of version.episodeIds)
-        selectEpisode(this.db, targetId, target.entry_id, ep, versionId);
+      promoteEpisodes(this.db,targetId,target.entry_id,version.episodeIds,versionId,expectedRevision);
       if (options?.plexVerified) {
         const previouslyActive = new Set(active.map(ep => ep.episode_id));
         new NotificationsRepo(this.db, this.beforeWrite).tvPublished(targetId, expectedRevision + 1,

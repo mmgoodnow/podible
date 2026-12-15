@@ -5,6 +5,7 @@ import { movieRoots } from "./acquisition";
 import { configuredMovieServices } from "./runtime";
 import { prepareVideoStorage, assertVideoStorage } from "../media/video-storage";
 import { publishMovieVersion, reconcileMovieView } from "./publication";
+import { recoverPublications } from "../media/publication";
 
 export async function reconcileMovies(ctx: WorkerContext): Promise<"done"> {
   const settings = ctx.getSettings();
@@ -42,7 +43,7 @@ export async function reconcileMovies(ctx: WorkerContext): Promise<"done"> {
   const pending = await durableStep(ctx, "movies:pending", () =>
     ctx.repo.movies.publications(),
   );
-  for (const publication of pending) {
+  await recoverPublications(pending, async publication => {
     const target = ctx.repo.movies.target(publication.target_id)!;
     const owners = ctx.repo.movies.acquisitions(target.id);
     const activeOwner = owners.some(
@@ -54,7 +55,7 @@ export async function reconcileMovies(ctx: WorkerContext): Promise<"done"> {
         ),
     );
     if (activeOwner && target.active_version_id !== publication.version_id)
-      continue;
+      return;
     await durableStep(
       ctx,
       `movies:recover-publication:${target.id}`,
@@ -76,14 +77,13 @@ export async function reconcileMovies(ctx: WorkerContext): Promise<"done"> {
           ctx.repo.movies.abortPublication(target.id, publication.version_id);
       },
     );
-  }
-  await durableStep(ctx, "movies:views", async () => {
+  }, () => durableStep(ctx, "movies:views", async () => {
     active();
     await assertVideoStorage(ctx.repo, roots.contentRoot);
     await reconcileMovieView(ctx.repo.movies, roots, active);
     active();
     await services.library.scan();
-  });
+  }));
   // Source discovery is event-driven via RSS; reconciliation only repairs existing views.
   return "done";
 }

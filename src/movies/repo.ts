@@ -3,7 +3,7 @@ import { videoTransfers } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { dbSql, typedGet } from "../db/typed";
 import { requests } from "../db/lifecycle/demand";
-import { publicationScope, selectMovie, stagePublication, clearPublication } from "../db/lifecycle/publications";
+import { pendingPublications, publicationScope, selectMovie, stagePublication, clearPublication } from "../db/lifecycle/publications";
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { recordMovieVersion } from "../db/lifecycle/video-versions";
 import { refreshProofs } from "../db/lifecycle/file-proofs";
@@ -472,7 +472,7 @@ export class MovieRepo {
         throw new Error("Version belongs to another movie");
       if (target.active_version_id === versionId) return;
       canReplaceConfirmedNuke(this.db, targetId, versionId);
-      const changed = selectMovie(this.db, targetId, versionId, expectedRevision);
+      const changed = selectMovie(this.db, targetId, versionId, expectedRevision, options?.plexVerified);
       if (changed.changes !== 1)
         throw new Error("Movie target changed during publication");
       if (options?.plexVerified && target.active_version_id === null)
@@ -485,7 +485,7 @@ export class MovieRepo {
   publications() {
     return this.db
       .query(
-        "SELECT target_id,version_id,expected_revision FROM movie_publications ORDER BY target_id",
+        `SELECT target_id,version_id,expected_revision FROM ${pendingPublications(this.db,"movie")} ORDER BY target_id`,
       )
       .all() as {
       target_id: number;

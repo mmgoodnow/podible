@@ -12,6 +12,7 @@ import { queueMovieAcquisition } from "../../src/movies/service";
 import { triggerAutoAcquire } from "../../src/library/service";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { fixtureTvEntry } from "../fixtures/tv-catalog";
+import { previousPublications } from "../fixtures/previous-publications";
 
 function setup(db: Database) {
   runMigrations(db);
@@ -151,6 +152,7 @@ for (const storage of ["shared","offline conversion","revision 9"]) {
     const unscoped = queueTvAcquisition(repo,other.requestId).acquisition;
     if (storage === "offline conversion") convertApplication(db);
     if (storage === "revision 9") {
+      previousPublications(db);
       db.exec(`DROP INDEX lifecycle_required_request;
         ALTER TABLE lifecycle_acquisitions DROP COLUMN required_request_id;
         CREATE VIEW movie_requests AS SELECT 1;
@@ -194,6 +196,7 @@ test("a revision 6 pack retains evidence for extra items without reserving them"
     expect(db.query("SELECT reserved FROM lifecycle_acquisition_items WHERE item_id=?").values(extra)).toEqual([[0]]);
   };
   check();
+  previousPublications(db);
   db.exec(`DROP INDEX lifecycle_required_request; ALTER TABLE lifecycle_acquisitions DROP COLUMN required_request_id;
     ALTER TABLE lifecycle_acquisition_items DROP COLUMN reserved; UPDATE lifecycle_installation SET revision=6`);
   upgradeInstallation(db);

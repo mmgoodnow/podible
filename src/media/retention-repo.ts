@@ -3,7 +3,7 @@ import { videoHistory } from "../db/lifecycle/video-attempts";
 import { retentionRelations } from "../db/retention-relations";
 import { managedFile, bookUsesPath } from "./file-inventory";
 import type { Database } from "bun:sqlite";
-import { selectMovie } from "../db/lifecycle/publications";
+import { pendingPublications, selectMovie } from "../db/lifecycle/publications";
 import { fileOrigins } from "../db/lifecycle/origins";
 import { createHash } from "node:crypto";
 import path from "node:path";
@@ -259,7 +259,7 @@ export class RetentionRepo implements TransactionalRepository {
       const available = required.length > 0 && required.every((fileId) => evidence.verifiedPresentObjectIds.includes(fileId));
       let selectionRestored = false;
       if (available && target.active_version_id === null && target.revision === plan.targetRevision &&
-          !this.db.query("SELECT 1 FROM movie_publications WHERE target_id=? LIMIT 1").get(plan.targetId)) {
+          !this.db.query(`SELECT 1 FROM ${pendingPublications(this.db,"movie")} WHERE target_id=? LIMIT 1`).get(plan.targetId)) {
         selectMovie(this.db, plan.targetId, plan.activeVersionId, plan.targetRevision);
         selectionRestored = true;
       }
@@ -284,7 +284,7 @@ export class RetentionRepo implements TransactionalRepository {
   private guardMovieReferences(plan: RetentionEvictionPlan) {
     if (!pastRequestGrace([this.lastRequestAt(plan.targetId)], Date.now())) throw new Error("Fresh or unknown movie demand protects this resource");
     if (this.db.query(`SELECT 1 FROM ${videoHistory(this.db,"movie").attempts} WHERE target_id=? AND finished_at IS NULL LIMIT 1`).get(plan.targetId) ||
-        this.db.query("SELECT 1 FROM movie_publications WHERE target_id=? LIMIT 1").get(plan.targetId))
+        this.db.query(`SELECT 1 FROM ${pendingPublications(this.db,"movie")} WHERE target_id=? LIMIT 1`).get(plan.targetId))
       throw new Error("Movie acquisition or publication is still pending");
     const versions = (this.db.query(`SELECT v.id FROM movie_versions v JOIN ${videoHistory(this.db,"movie").keys} a ON a.id=v.acquisition_id
       WHERE a.target_id=?`).all(plan.targetId) as { id: number }[]).map((row) => row.id);
@@ -311,7 +311,7 @@ export class RetentionRepo implements TransactionalRepository {
         throw new Error("Movie object is referenced by book content");
     }
     for (const version of versions) if (this.db.query("SELECT 1 FROM movie_targets WHERE id<>? AND active_version_id=? LIMIT 1").get(plan.targetId, version) ||
-      this.db.query("SELECT 1 FROM movie_publications WHERE version_id=? LIMIT 1").get(version)) throw new Error("Movie version remains selected outside the eviction set");
+      this.db.query(`SELECT 1 FROM ${pendingPublications(this.db,"movie")} WHERE version_id=? LIMIT 1`).get(version)) throw new Error("Movie version remains selected outside the eviction set");
   }
 
   private change(

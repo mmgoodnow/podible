@@ -1,4 +1,5 @@
 import { activateVerified } from "@podible/engine/activation";
+import { IncompletePublication } from "@podible/lifecycle/store";
 import path from "node:path";
 import { measurePublicationPhase, recordPublicationPhase } from "./acquisition-latency";
 import { effectPhase } from "../runtime/execution-effects";
@@ -6,6 +7,22 @@ import { withKeyedMutex } from "../runtime/keyed-mutex";
 
 export function withPublicationLock<T>(root: string, action: () => Promise<T>): Promise<T> {
   return withKeyedMutex({ kind: "publication", key: path.resolve(root) }, action);
+}
+
+// A damaged batch is a hold on its scope, not on recovery of every other
+// title. Never catch cancellation, lost leases, storage or provider errors.
+export async function recoverPublications<T>(pending: readonly T[], recover: (row:T) => Promise<void>,
+  reconcile: () => Promise<void>) {
+  const held: IncompletePublication[] = [];
+  for (const row of pending) {
+    try { await recover(row); }
+    catch (error) {
+      if (!(error instanceof IncompletePublication)) throw error;
+      held.push(error);
+    }
+  }
+  await reconcile();
+  if (held.length) throw new AggregateError(held, "Incomplete staged publications: " + held.map(e => e.scope).join(", "));
 }
 
 export function publishToPlex<E>(input: {
@@ -19,7 +36,7 @@ export function publishToPlex<E>(input: {
   verify(evidence: E): Promise<boolean>;
   pendingIsExpected?: boolean;
   failure: string;
-  promote(revision: number): Promise<void>;
+  promote(revision: number, evidence: E): Promise<void>;
   rollback?: () => Promise<void>;
   complete(): void;
 }) {
@@ -48,7 +65,7 @@ export function publishToPlex<E>(input: {
           },
           async promote() {
             effectPhase("publication:promote");
-            await input.promote(revision);
+            await input.promote(revision,evidence);
             return true;
           },
         });

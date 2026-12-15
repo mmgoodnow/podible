@@ -33,6 +33,11 @@ export function verifyConversion(db: Database) {
     SELECT 1 FROM lifecycle_version_files f WHERE f.item_id=p.item_id AND f.version_id=p.version_id
   ) LIMIT 1`).get()) throw new Error("Publication lacks files");
 
+  if (db.query(`SELECT 1 FROM lifecycle_publication_intents f WHERE item_count<>(
+    SELECT count(*) FROM lifecycle_publications p WHERE p.scope=f.scope AND p.version_id=f.version_id AND p.status='staged')
+    UNION ALL SELECT 1 FROM lifecycle_publications WHERE status='staged' AND scope IS NULL LIMIT 1`).get())
+    throw new Error("Publication batch mismatch");
+
   // An unmatched historical record is not evidence that bytes may be removed.
   // Surface unresolved identities separately from row-count parity.
   const unresolved = {

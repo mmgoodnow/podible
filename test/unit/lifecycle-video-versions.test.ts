@@ -5,6 +5,9 @@ import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { MovieRepo } from "../../src/movies/repo";
 import { TvRepo } from "../../src/tv/repo";
+import { previousPublications } from "../fixtures/previous-publications";
+import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
+import { drainBlocker } from "../../src/runtime/drain-blocker";
 
 const facts = {
   identityVerified: true, cut: null, source: null, width: null, height: null, videoCodec: null,
@@ -71,6 +74,72 @@ test("conversion preserves numeric references, shared movie files and overlappin
   expect(db.query("SELECT item_id FROM lifecycle_publications WHERE status='staged' ORDER BY 1").values())
     .toEqual([["movie:3"], ["tv:8:11"], ["tv:8:12"]]);
   expect(movies.recordVersion(6, facts, [file("upgrade")])).toBe(81);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
+test("revision 10 resumes two pending policies on the same version without crossing their fences", () => {
+  using db = new Database(":memory:");
+  const { movies } = setup(db);
+  const movie = movies.recordVersion(5, facts, [file("film")]);
+  const replacement = movies.recordVersion(6, facts, [file("other")]);
+  db.run("INSERT INTO movie_publications VALUES(3,?,0,'first'),(4,?,0,'second')",[movie,movie]);
+  convertApplication(db);
+  const prior = movies.publications();
+  expect(prior).toHaveLength(2);
+  previousPublications(db);
+  db.exec("UPDATE lifecycle_installation SET revision=10");
+  upgradeInstallation(db);
+  upgradeInstallation(db);
+  expect(movies.publications()).toEqual(prior);
+  expect(() => movies.selectVersion(3,replacement,0)).toThrow("Another publication is pending");
+  expect(movies.target(3)?.revision).toBe(0);
+  movies.selectVersion(4,movie,0,{plexVerified:true});
+  movies.clearPublication(4,movie);
+  expect(movies.publications()).toEqual(prior.slice(0,1));
+  expect(movies.target(3)?.active_version_id).toBeNull();
+  movies.selectVersion(3,movie,0,{plexVerified:true});
+  movies.clearPublication(3,movie);
+  expect(movies.publications()).toEqual([]);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
+test("revision 10 rejects an orphaned intent and rolls back the schema before retry", () => {
+  using db = new Database(":memory:");
+  const { tv } = setup(db);
+  const show = tv.recordVersion(5,facts,pack);
+  db.run("INSERT INTO tv_publications VALUES(8,?,0,'then')",[show]);
+  convertApplication(db);
+  previousPublications(db);
+  db.exec("UPDATE lifecycle_installation SET revision=10; DELETE FROM lifecycle_publications");
+  expect(() => upgradeInstallation(db)).toThrow("ambiguous pending publication");
+  expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[10]]);
+  expect(db.query("SELECT * FROM lifecycle_publication_intents").values()).toEqual([["tv:8",0,"then"]]);
+  expect(db.query("SELECT * FROM tv_publications").all()).toEqual([]);
+  db.run("INSERT INTO lifecycle_publications SELECT item_id,version_id,'staged' FROM lifecycle_version_items");
+  upgradeInstallation(db);
+  expect(tv.publications()).toMatchObject([{version_id:show,expected_revision:0}]);
+  tv.promotePublication(8,show,0);
+  tv.clearPublication(8,show);
+  expect(tv.activeEpisodes(8)).toHaveLength(2);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
+test("losing staged pack members never grants a smaller promotion or clears the cleanup hold", () => {
+  using db = new Database(":memory:");
+  const { tv } = setup(db);
+  convertApplication(db);
+  const show = tv.recordVersion(5,facts,[
+    {...file("one"),episodeIds:[11]}, {...file("two"),episodeIds:[12]},
+  ]);
+  tv.stagePublication(8,show);
+  db.run("DELETE FROM lifecycle_publications WHERE item_id='tv:8:12'");
+  expect(() => tv.promotePublication(8,show,0)).toThrow("Incomplete staged publication");
+  expect(tv.target(8)?.revision).toBe(0);
+  expect(tv.activeEpisodes(8)).toEqual([]);
+  db.run("DELETE FROM lifecycle_publications");
+  expect(tv.publications()).toMatchObject([{target_id:8,version_id:show}]);
+  expect(() => tv.abortPublication(8,show)).toThrow("Incomplete staged publication");
+  expect(drainBlocker(db)).toBe("publication or cleanup");
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 

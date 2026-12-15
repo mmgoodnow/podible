@@ -22,7 +22,7 @@ export function publication(run: TvRun) {
     const wanted = () => {
       const batch = repo.batchDemand(acquisition);
       if (!batch) return undefined;
-      return version.files.flatMap(file => file.episodeIds.every(id => batch.get(id)?.length) ? file.episodeIds : []);
+      return [...new Set(version.files.flatMap(file => file.episodeIds.every(id => batch.get(id)?.length) ? file.episodeIds : []))];
     };
     const selectedKey = facts?.selectedOfferKey ?? facts?.source?.offerKey;
     if (selectedKey && !promotion) await durableStep(ctx, `${prefix}:cross-seed-copies`, () => {

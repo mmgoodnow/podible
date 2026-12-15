@@ -1,3 +1,4 @@
+import { pendingPublications } from "../db/lifecycle/publications";
 import { videoTransfers } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { bookFilesUnder } from "./file-inventory";
@@ -56,7 +57,7 @@ export function readConsumerCount(db: Database, binding: RetirementBinding): Tor
           UNION ALL SELECT 1 FROM tv_active_episodes a JOIN tv_version_file_episodes f
             ON f.version_id=a.version_id AND f.episode_id=a.episode_id WHERE f.file_id IN
               (SELECT file_id FROM tv_version_files WHERE version_id=?)
-          UNION ALL SELECT 1 FROM tv_publications p JOIN tv_version_files f ON f.version_id=p.version_id WHERE f.file_id IN
+          UNION ALL SELECT 1 FROM ${pendingPublications(db,"tv")} p JOIN tv_version_files f ON f.version_id=p.version_id WHERE f.file_id IN
               (SELECT file_id FROM tv_version_files WHERE version_id=?)
           UNION ALL SELECT 1 FROM movie_version_files f WHERE f.file_id IN
               (SELECT file_id FROM tv_version_files WHERE version_id=?)
@@ -74,14 +75,27 @@ export function readConsumerCount(db: Database, binding: RetirementBinding): Tor
       if (converted) {
         count += number("SELECT count(*) AS n FROM lifecycle_acquisition_transfers WHERE transfer_id=?", "torrent:" + id);
         count += number("SELECT count(*) AS n FROM lifecycle_version_transfers WHERE transfer_id=?", "torrent:" + id);
+        // A second policy may stage the same version, even when the original
+        // acquisition was never bound to that policy's catalog key.
+        activePublications = number(`WITH bindings AS (
+          SELECT acquisition_id FROM lifecycle_acquisition_transfers WHERE transfer_id=?1
+        )
+        SELECT count(*) AS n FROM lifecycle_publication_intents p WHERE
+          p.version_id IN (SELECT version_id FROM lifecycle_version_transfers WHERE transfer_id=?1)
+          OR p.version_id IN (SELECT id FROM lifecycle_versions WHERE acquisition_id IN bindings)
+          OR p.version_id IN (SELECT version_id FROM lifecycle_version_files JOIN lifecycle_transfer_files USING(file_id)
+            WHERE transfer_id=?1)
+          OR p.scope IN (SELECT 'movie:' || target_id FROM movie_attempt_keys WHERE 'movie:' || id IN bindings
+            UNION SELECT 'tv:' || target_id FROM tv_attempt_keys WHERE 'tv:' || id IN bindings)`, "torrent:" + id);
       }
       for (const media of ["movie", "tv"] as const) {
-        activePublications += number(`SELECT COUNT(*) AS n FROM ${media}_publications p WHERE EXISTS (
-          SELECT 1 FROM ${videoHistory(db,media).attempts} a JOIN ${videoTransfers(db,media)} d ON d.acquisition_id=a.id
-          WHERE d.torrent_id=? AND a.target_id=p.target_id)`, id);
         jobIds.push(...ids(`SELECT a.job_id FROM ${videoHistory(db,media).attempts} a JOIN ${videoTransfers(db,media)} d ON d.acquisition_id=a.id
           WHERE d.torrent_id=? ORDER BY a.id LIMIT 101`, id));
         if (converted) continue;
+        activePublications += number(`SELECT COUNT(*) AS n FROM ${media}_publications p
+          JOIN ${media}_versions v ON v.id=p.version_id WHERE EXISTS (
+            SELECT 1 FROM ${media}_acquisitions a JOIN ${media}_acquisition_downloads d ON d.acquisition_id=a.id
+            WHERE d.torrent_id=? AND (a.target_id=p.target_id OR a.id=v.acquisition_id))`, id);
         count += number(`SELECT COUNT(*) AS n FROM ${media}_acquisition_downloads WHERE torrent_id=?`, id);
         // Before conversion the only evidence of an unbound version is the import receipt.
         count += number(`SELECT COUNT(*) AS n FROM ${media}_versions WHERE json_valid(facts_json)

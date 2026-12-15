@@ -4,6 +4,12 @@ import { AttemptStore } from "./attempts";
 type FileRef = { id: string; sequence: number; sourceId?: string | null };
 type Coverage = { itemId: string; files: readonly FileRef[] };
 
+export class IncompletePublication extends Error {
+  constructor(readonly scope: string) {
+    super("Incomplete staged publication: " + scope);
+  }
+}
+
 // Called inside the same transaction as the catalog facts or workflow change.
 export class VersionStore {
   constructor(private db: Database) {
@@ -19,9 +25,9 @@ export class VersionStore {
   begin(scope: string, revision: number, at: string, version: string, items: readonly string[]) {
     if (!items.length) throw new Error("Missing publication coverage");
     if (!this.db.run(`INSERT INTO lifecycle_publication_intents
-      SELECT id,revision,? FROM lifecycle_publication_scopes WHERE id=? AND revision=?`,
-      [at,scope,revision]).changes) throw new Error("Stale publication revision");
-    for (const item of items) this.stage(item,version);
+      SELECT id,revision,?,?,? FROM lifecycle_publication_scopes WHERE id=? AND revision=?`,
+      [at,version,items.length,scope,revision]).changes) throw new Error("Stale publication revision");
+    for (const item of items) this.stage(item,version,scope);
   }
 
   advance(scope: string, revision: number) {
@@ -29,12 +35,40 @@ export class VersionStore {
       [scope,revision]);
   }
 
-  clear(scope: string, version: string, items: readonly string[]) {
-    let removed = 0;
-    for (const item of items)
-      removed += this.db.run("DELETE FROM lifecycle_publications WHERE item_id=? AND version_id=? AND status='staged'",
-        [item,version]).changes;
-    if (removed) this.db.run("DELETE FROM lifecycle_publication_intents WHERE scope=?",[scope]);
+  private batch(scope: string, version: string) {
+    const intent = this.db.query<{ version_id:string; expected_revision:number; item_count:number },[string]>(
+      "SELECT version_id,expected_revision,item_count FROM lifecycle_publication_intents WHERE scope=?").get(scope);
+    if (!intent) return null;
+    if (intent.version_id !== version) throw new Error("Another publication is pending");
+    const rows = this.db.query<{ item_id:string; version_id:string },[string]>(
+      "SELECT item_id,version_id FROM lifecycle_publications WHERE scope=?").all(scope);
+    if (rows.length !== intent.item_count || rows.some(row => row.version_id !== version))
+      throw new IncompletePublication(scope);
+    return { revision:intent.expected_revision, items:rows.map(row => row.item_id) };
+  }
+
+  clear(scope: string, version: string) {
+    if (!this.batch(scope,version)) return;
+    this.db.run("DELETE FROM lifecycle_publications WHERE scope=?",[scope]);
+    this.db.run("DELETE FROM lifecycle_publication_intents WHERE scope=?",[scope]);
+  }
+
+  // Verification can cover a subset of a pack after withdrawal. The staged
+  // inventory itself must still match what was inspected before the wait.
+  promote(version: string, members: readonly string[], verified: readonly string[],
+    fence?: { scope:string; revision:number }) {
+    const batch = fence && this.batch(fence.scope,version);
+    if (fence && batch?.revision !== fence.revision) throw new Error("Scope changed during publication");
+    const staged = batch?.items ?? this.db.query<{item_id:string},[string]>(
+      "SELECT item_id FROM lifecycle_publications WHERE version_id=? AND status='staged' AND scope IS NULL")
+      .all(version).map(row => row.item_id);
+    const expected = new Set(members);
+    if (!verified.length || expected.size !== members.length || staged.length !== members.length ||
+        staged.some(id => !expected.has(id)) || new Set(verified).size !== verified.length || verified.some(id => !expected.has(id)))
+      throw new Error("Incomplete or ambiguous item coverage");
+    if (fence && !this.advance(fence.scope,fence.revision).changes) throw new Error("Scope changed during publication");
+    for (const item of verified) this.publish(item,version);
+    if (!fence) this.db.run("DELETE FROM lifecycle_publications WHERE version_id=? AND status='staged' AND scope IS NULL",[version]);
   }
 
   record(input: { id: string; acquisitionId: string | null; createdAt: string; items: readonly Coverage[] }) {
@@ -86,9 +120,9 @@ export class VersionStore {
       throw new Error("Missing item files");
   }
 
-  stage(item: string, version: string) {
+  stage(item: string, version: string, scope: string | null = null) {
     this.requireFiles(item,version);
-    this.db.run("INSERT INTO lifecycle_publications VALUES(?,?,'staged')",[item,version]);
+    this.db.run("INSERT INTO lifecycle_publications VALUES(?,?,'staged',?)",[item,version,scope]);
   }
 
   publish(item: string, version: string | null) {
@@ -97,7 +131,7 @@ export class VersionStore {
       return;
     }
     this.requireFiles(item,version);
-    this.db.run(`INSERT INTO lifecycle_publications VALUES(?,?,'active')
+    this.db.run(`INSERT INTO lifecycle_publications(item_id,version_id,status) VALUES(?,?,'active')
       ON CONFLICT(item_id,status) DO UPDATE SET version_id=excluded.version_id`,[item,version]);
   }
 

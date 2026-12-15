@@ -152,6 +152,16 @@ export function installVersionReleases(db: Database) {
   `);
 }
 
+export const publicationScopeColumn = "scope TEXT REFERENCES lifecycle_publication_intents(scope) CHECK(scope IS NULL OR status='staged')";
+export const publicationBatches = `
+    CREATE TABLE lifecycle_publication_intents(
+      scope TEXT PRIMARY KEY REFERENCES lifecycle_publication_scopes,
+      expected_revision INTEGER NOT NULL CHECK(expected_revision>=0), created_at TEXT NOT NULL,
+      version_id TEXT NOT NULL REFERENCES lifecycle_versions,
+      item_count INTEGER NOT NULL CHECK(item_count>0)
+    ) STRICT;
+    CREATE INDEX lifecycle_staged_scope ON lifecycle_publications(scope) WHERE scope IS NOT NULL;`;
+
 function installVersions(db: Database) {
   db.exec(`
     CREATE TABLE lifecycle_releases(
@@ -211,6 +221,7 @@ function installVersions(db: Database) {
     CREATE TABLE lifecycle_publications(
       item_id TEXT NOT NULL, version_id TEXT NOT NULL,
       status TEXT NOT NULL CHECK(status IN ('active','staged')),
+      ${publicationScopeColumn},
       PRIMARY KEY(item_id,status),
       FOREIGN KEY(version_id,item_id) REFERENCES lifecycle_version_items ON DELETE CASCADE
     ) STRICT;
@@ -218,10 +229,7 @@ function installVersions(db: Database) {
     CREATE TABLE lifecycle_publication_scopes(
       id TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0 CHECK(revision>=0)
     ) STRICT;
-    CREATE TABLE lifecycle_publication_intents(
-      scope TEXT PRIMARY KEY REFERENCES lifecycle_publication_scopes,
-      expected_revision INTEGER NOT NULL CHECK(expected_revision>=0), created_at TEXT NOT NULL
-    ) STRICT;
+    ${publicationBatches}
   `);
   installVersionReleases(db);
 }

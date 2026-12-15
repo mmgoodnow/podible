@@ -15,10 +15,52 @@ import {
 } from "../../src/movies/service";
 import { acquireMovie } from "../../src/movies/acquisition";
 import { reconcileMovies } from "../../src/movies/maintenance";
+import { convertApplication } from "../../src/db/lifecycle/application";
+import { readConsumerCount } from "../../src/media/torrent-retirement-query";
 import {
   createFixtureMovieServices,
   fixtureMovie,
 } from "../fixtures/movie-services";
+test("a damaged sibling policy holds the original torrent without stopping other recovery", async () => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"movie-policy-")));
+  try {
+    using db = new Database(":memory:");
+    runMigrations(db);
+    finalizeJobJournalMigration(db);
+    const repo = new BooksRepo(db);
+    const settings = repo.ensureSettings();
+    settings.movies = { ...settings.movies, managedRoot:root, plexViewPath:"/view" };
+    repo.updateSettings(settings);
+    const user = repo.identity.upsertUser({provider:"local",providerUserId:"request",username:"test"});
+    const {targetId} = repo.movies.request(user.id,fixtureMovie,settings.movies.qualityPolicy);
+    const fixture = createFixtureMovieServices(root);
+    const ctx = {repo,getSettings:() => settings,movieServices:fixture.services};
+    fixture.addOffer("original",1280);
+    const initial = queueMovieAcquisition(repo,targetId,"initial").acquisition;
+    await acquireMovie(ctx,repo.getJob(initial.job_id!)!,fixture.services);
+    const source = repo.movies.downloads(targetId)[0]!;
+    const binding = {key:"fixture",media:"movies" as const,label:"fixture",hash:source.native_id,
+      clientId:source.client_id,directory:root,root,rootToken:null,bindingDigest:"fixture"};
+    for (const key of ["damaged","healthy"]) {
+      db.run(`INSERT INTO movie_targets(movie_id,policy_key,policy_json,created_at)
+        SELECT movie_id,?,policy_json,created_at FROM movie_targets WHERE id=?`,[key,targetId]);
+      db.run(`INSERT INTO movie_publications SELECT last_insert_rowid(),active_version_id,0,created_at
+        FROM movie_targets WHERE id=?`,[targetId]);
+    }
+    expect(readConsumerCount(db,binding).activePublications).toBe(2);
+    convertApplication(db);
+    const [damaged] = repo.movies.publications();
+    expect(readConsumerCount(db,binding).activePublications).toBe(2);
+    db.run("DELETE FROM lifecycle_publications WHERE scope=?",["movie:" + damaged!.target_id]);
+    const before = fixture.stats.scans;
+    await expect(reconcileMovies(ctx)).rejects.toThrow("Incomplete staged publications");
+    expect(fixture.stats.scans).toBeGreaterThan(before);
+    expect(repo.movies.publications()).toEqual([damaged!]);
+    expect(readConsumerCount(db,binding)).toMatchObject({complete:true,activePublications:1});
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  } finally { await fs.rm(root,{recursive:true,force:true}); }
+});
+
 test.each(["manual", "feed"] as const)("SIGKILL during Plex verification resumes a %s upgrade with no journal", async mode => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "movie-crash-")));
   const filename = path.join(root, "app.sqlite");

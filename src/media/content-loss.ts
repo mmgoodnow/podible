@@ -2,7 +2,7 @@ import { requestReads } from "../db/lifecycle/request-reads";
 import { videoTransfers } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import type { Database } from "bun:sqlite";
-import { advanceTv, clearEpisodes, selectMovie } from "../db/lifecycle/publications";
+import { pendingPublications, advanceTv, clearEpisodes, selectMovie } from "../db/lifecycle/publications";
 import { lostFileDownloads } from "../db/lifecycle/origins";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
@@ -36,7 +36,7 @@ export class ContentLossRepo {
     if (intent?.desired_presence !== "present") return "Loss recovery requires retained present intent";
     if (!this.db.query(`SELECT 1 FROM ${requestReads(this.db)[prefix]} WHERE target_id=? AND withdrawn_at IS NULL LIMIT 1`).get(id))
       return "Loss recovery requires an active request";
-    if (this.db.query(`SELECT 1 FROM ${prefix}_publications WHERE target_id=? LIMIT 1`).get(id))
+    if (this.db.query(`SELECT 1 FROM ${pendingPublications(this.db,prefix)} WHERE target_id=? LIMIT 1`).get(id))
       return "A publication still owns this selection";
     const acquisitions = this.db.query(`SELECT job_id,finished_at FROM ${videoHistory(this.db,prefix).attempts} WHERE target_id=? ORDER BY id DESC LIMIT 101`)
       .all(id) as { job_id: number | null; finished_at: string | null }[];

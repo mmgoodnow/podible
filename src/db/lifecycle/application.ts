@@ -5,7 +5,7 @@ import { importAttempts, importTransfers, importReleases } from "./acquisitions"
 import { importVersions } from "./versions";
 import { migrateVideoVersions } from "./video-versions";
 import { migrateBookVersions } from "./book-versions";
-import { preparePublications, projectPublications } from "./publications";
+import { preparePublications, projectPublications, pendingPublications } from "./publications";
 import { migrateFiles } from "./files";
 import { migrateTransfers } from "./transfers";
 import { importTransferFiles } from "./file-proofs";
@@ -86,6 +86,7 @@ export function convertApplication(db: Database) {
     ]);
     for (const kind of ["movie","tv"] as const) {
       replacements.set(kind + "_acquisitions", videoHistory(db,kind).attempts);
+      replacements.set(kind + "_publications", pendingPublications(db,kind));
       replacements.set(kind + "_acquisition_downloads", `(SELECT acquisition_id,torrent_id FROM ${videoTransfers(db,kind)})`);
     }
     for (const [name, columns] of Object.entries(relations)) {

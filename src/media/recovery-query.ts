@@ -1,3 +1,4 @@
+import { pendingPublications } from "../db/lifecycle/publications";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { requestReads } from "../db/lifecycle/request-reads";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
@@ -43,7 +44,7 @@ function queryRecoveryInventory(db: Database, input: RecoveryReadInput) {
   const history = requestReads(db);
   const requests = all(`SELECT * FROM ${history[prefix]} WHERE target_id=? ORDER BY id LIMIT 21`, id);
   const acquisitions = all(`SELECT * FROM ${videoHistory(db,prefix).attempts} WHERE target_id=? ORDER BY id DESC LIMIT ${historyLimit}`, id);
-  const publications = all(`SELECT * FROM ${prefix}_publications WHERE target_id=? LIMIT 2`, id);
+  const publications = all(`SELECT * FROM ${pendingPublications(db,prefix)} WHERE target_id=? LIMIT 2`, id);
   const activeEpisodes = movie ? [] : all("SELECT * FROM tv_active_episodes WHERE target_id=? ORDER BY episode_id LIMIT 501", id);
   const requestEpisodes = movie ? [] : all(`SELECT e.* FROM ${history.wanted} e JOIN ${history.tv} r ON r.id=e.request_id
     WHERE r.target_id=? ORDER BY e.request_id,e.episode_id LIMIT 501`, id);

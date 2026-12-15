@@ -2,7 +2,7 @@ import { requestReads } from "../db/lifecycle/request-reads";
 import { videoTransfers } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import type { Database } from "bun:sqlite";
-import { advanceTv, clearEpisodes, selectMovie } from "../db/lifecycle/publications";
+import { pendingPublications, advanceTv, clearEpisodes, selectMovie } from "../db/lifecycle/publications";
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
@@ -70,7 +70,7 @@ export class TestRequests {
         || exists(`SELECT 1 FROM ${history[type]} WHERE target_id=? AND id<>?`, itemId, requestId)
         || exists(`SELECT 1 FROM ${type}_targets WHERE ${parent}=(SELECT ${parent} FROM ${type}_targets WHERE id=?) AND id<>?`, itemId, itemId)
         || exists(`SELECT 1 FROM ${videoHistory(this.db,type).attempts} WHERE target_id=? AND finished_at IS NULL`, itemId)
-        || exists(`SELECT 1 FROM ${type}_publications WHERE target_id=?`, itemId)
+        || exists(`SELECT 1 FROM ${pendingPublications(this.db,type)} WHERE target_id=?`, itemId)
         || exists(`SELECT 1 FROM ${type}_request_origins WHERE request_id=?`, requestId)) return null;
       if (done && exists(type === "movie" ? "SELECT 1 FROM movie_targets WHERE id=? AND active_version_id IS NOT NULL"
         : "SELECT 1 FROM tv_active_episodes WHERE target_id=?", itemId)) return null;

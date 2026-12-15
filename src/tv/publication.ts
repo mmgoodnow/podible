@@ -101,7 +101,12 @@ export async function publishTvVersion(input: { repo: TvPublicationStore; roots:
     const staged = new Set(repo.stagedVersion(versionId).episodeIds);
     return staged.size === ids.length && ids.every(id => staged.has(id));
   };
-  const promote = (expectedRevision: number, verifiedSeasonPack?: true) => {
+  let original: number[] | undefined;
+  const remember = () => { original = repo.stagedVersion(versionId).episodeIds; };
+  const promote = (expectedRevision: number, verified: number[], verifiedSeasonPack?: true) => {
+    // Another writer can restage the same version at the same revision while
+    // we await Plex. Neither promote nor roll back that writer's selection.
+    if (!matches(verified)) throw new Error("Staged episodes changed during verification");
     active(); repo.promotePublication(targetId, versionId, expectedRevision, { plexVerified: true, verifiedSeasonPack });
     active(); repo.clearPublication(targetId, versionId);
   };
@@ -120,8 +125,12 @@ export async function publishTvVersion(input: { repo: TvPublicationStore; roots:
         alreadyPromoted = repo.target(targetId)?.revision === guard.expectedRevision + 1 && !!version &&
           version.episodeIds.every(id => activeRows.some(row => row.episode_id === id && row.version_id === versionId));
         if (!alreadyPromoted) {
+          if (pending()?.version_id === versionId) remember();
           guard.validate();
           repo.stagePublication(targetId, versionId, guard.expectedRevision);
+          if (!version || !matches(version.episodeIds))
+            throw new TvPromotionRejected("Season promotion requires the entire staged pack");
+          remember();
         }
       });
       else guarded(() => {
@@ -129,6 +138,7 @@ export async function publishTvVersion(input: { repo: TvPublicationStore; roots:
           alreadyPromoted = true;
           return;
         }
+        if (pending()?.version_id === versionId) remember();
         const ids = input.wanted?.();
         if (ids && !ids.length) throw new TvDemandChanged();
         if (ids && pending()?.version_id === versionId && !matches(ids)) {
@@ -136,14 +146,17 @@ export async function publishTvVersion(input: { repo: TvPublicationStore; roots:
           repo.abortPublication(targetId,versionId);
         }
         repo.stagePublication(targetId,versionId,undefined,ids);
+        remember();
       });
       if (alreadyPromoted) return "already-promoted" as const;
       recheckUnchangedPaths = new Set(readVersionPaths().files.map(file => file.relativePath));
       return pending()!.expected_revision;
     },
     evidence() {
+      if (!original || !matches(original)) throw new Error("Staged episodes changed during reconciliation");
       const { entry, files } = readVersionPaths();
-      return { entry, files: files.map(file => ({
+      const episodeIds = [...new Set(files.flatMap(file => file.episodes.map(ep => ep.id)))];
+      return { entry, episodeIds, files: files.map(file => ({
         serverPath: path.posix.join(roots.serverViewRoot, file.relativePath), episodes: file.episodes,
       })) };
     },
@@ -151,7 +164,7 @@ export async function publishTvVersion(input: { repo: TvPublicationStore; roots:
     verify: ({ entry, files }) => library.verify(entry, files),
     pendingIsExpected: input.pendingIsExpected,
     failure: "Plex has not verified the exact TV episodes and paths; existing episodes remain selected",
-    async promote(expectedRevision) {
+    async promote(expectedRevision, { episodeIds }) {
       if (guard) {
         try {
           if (!await measurePublicationPhase("tv", "verify_roster", () => guard.verifyRoster()))
@@ -160,12 +173,12 @@ export async function publishTvVersion(input: { repo: TvPublicationStore; roots:
         // Request/numbering changes need not bump the target revision. Read them under the same write lock.
         guarded(() => {
           guard.validate();
-          promote(guard.expectedRevision, true);
+          promote(guard.expectedRevision, episodeIds, true);
         });
       } else guarded(() => {
         const ids = input.wanted?.();
         if (ids && !matches(ids)) throw new TvDemandChanged();
-        promote(expectedRevision);
+        promote(expectedRevision,episodeIds);
       });
     },
     async rollback() {
@@ -174,7 +187,8 @@ export async function publishTvVersion(input: { repo: TvPublicationStore; roots:
         effectPhase("publication:rollback");
         repo.transaction(() => {
           active();
-          if (pending()?.version_id === versionId && !selected()) repo.abortPublication(targetId, versionId);
+          if (pending()?.version_id === versionId && !selected() && original && matches(original))
+            repo.abortPublication(targetId, versionId);
         });
         await reconcile();
         await library.scan();

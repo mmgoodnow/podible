@@ -24,6 +24,7 @@ function rehearseApplication(source: string, copy: string, inventory: string) {
     "lifecycle_transfers","lifecycle_acquisition_transfers","lifecycle_files","lifecycle_transfer_files",
     "lifecycle_releases","lifecycle_acquisition_releases","lifecycle_versions","lifecycle_version_items",
     "lifecycle_version_files","lifecycle_file_sources","lifecycle_publications","lifecycle_version_transfers",
+    "lifecycle_publication_intents","lifecycle_publication_scopes",
     "lifecycle_seed_files","lifecycle_origin_holds","lifecycle_version_releases","lifecycle_suspensions"]) {
     // Only the application selects among competing book editions. The raw
     // inventory deliberately leaves that decision to the library selector.

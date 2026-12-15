@@ -1,3 +1,4 @@
+import { pendingPublications } from "../db/lifecycle/publications";
 import { requestReads } from "../db/lifecycle/request-reads";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { bookUsesPath } from "./file-inventory";
@@ -51,7 +52,7 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
       JOIN tv_versions v ON v.id=f.version_id WHERE f.file_id IN (${fileMarks}) LIMIT 1001`, ...fileIds);
     const acquisitions = all(`SELECT a.id,a.job_id,a.finished_at FROM ${videoHistory(db,"tv").attempts} a JOIN tv_targets t ON t.id=a.target_id
       WHERE t.entry_id=? ORDER BY a.id LIMIT 101`, entryId);
-    const publications = all("SELECT p.target_id FROM tv_publications p JOIN tv_targets t ON t.id=p.target_id WHERE t.entry_id=? LIMIT 101", entryId);
+    const publications = all(`SELECT p.target_id FROM ${pendingPublications(db,"tv")} p JOIN tv_targets t ON t.id=p.target_id WHERE t.entry_id=? LIMIT 101`, entryId);
     const downloads = tvSeedBindings(db, fileIds);
     const hasLossTable = !!all("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_content_losses'").length;
     const losses = hasLossTable ? all(`SELECT file_id FROM media_content_losses WHERE file_id IN (${fileMarks}) LIMIT 21`, ...fileIds) : [];

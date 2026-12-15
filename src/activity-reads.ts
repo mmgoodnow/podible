@@ -1,3 +1,4 @@
+import { pendingPublications } from "./db/lifecycle/publications";
 import { videoTransfers } from "./db/lifecycle/transfer-links";
 import { requestReads } from "./db/lifecycle/request-reads";
 import { videoHistory } from "./db/lifecycle/video-attempts";
@@ -87,7 +88,7 @@ export class ActivityReads {
       JOIN ${attempts} a ON a.target_id=t.id
       JOIN tv_entries e ON e.id=t.entry_id
       LEFT JOIN ${history.tv} r ON r.id=a.request_id AND r.target_id=t.id
-      LEFT JOIN tv_publications p ON p.target_id=t.id
+      LEFT JOIN ${pendingPublications(this.db,"tv")} p ON p.target_id=t.id
       LEFT JOIN tv_versions v ON v.id=p.version_id
       LEFT JOIN retention_resources rr ON rr.namespace='tv-target' AND rr.resource_id=CAST(t.id AS TEXT)
       WHERE EXISTS (SELECT 1 FROM ${history.tv} WHERE target_id=t.id)

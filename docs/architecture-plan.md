@@ -54,6 +54,44 @@ runs all nine scenarios against both pre-cutover and fresh shared SQLite
 databases. The worker suspends itself at the file-read boundary outside the
 write transaction, not on an arbitrary timer tick during a database write.
 
+**Shared revision 11:** a pending publication names its version, item count
+and expected revision. Each staged movie or episode belongs to that batch.
+Activity, cleanup and recovery read the pending intent, not an inference
+from the files that happen to remain. Neither movie nor TV publication
+views remain. [Batch tests](../test/unit/lifecycle-video-versions.test.ts)
+cover independent policies staging the same version, an incomplete pack
+blocking promotion and drain, and rollback of a revision 10 upgrade with
+an orphaned intent. Older shared installations can recover only the
+membership they actually recorded, not a missing episode's prior intent.
+
+[Promotion](../packages/lifecycle/versions.ts) checks the staged set for
+movie, TV and generic item jobs inside the write transaction. Generic jobs
+can activate the verified subset still wanted; video keeps the whole
+staged group until acknowledgement. A [Plex race test](../test/unit/tv-publication.test.ts)
+replaces one episode with another from the same pack during reconciliation
+and during verification. The first worker must neither activate nor discard
+the replacement. Independent review also showed why season promotion must
+check the full approved roster after an upgrade from revision 10. A partial
+old selection is valid for an ordinary request, never for a season promotion.
+
+[Restart recovery](../test/integration/movie-maintenance.test.ts) finishes
+unrelated batches and scans the library before reporting damaged scopes.
+The [retirement gate](../test/unit/lifecycle-retirement.test.ts) keeps the
+source and sibling seeds while a batch references their version, even if
+the staged rows are gone or another policy requested publication. The
+external publishers, book edition selection and recovery paths are not
+yet one implementation. These are local checks, not live migration evidence.
+
+**Open book selection defect:** in a local conversion with one complete
+audiobook and a higher-ranked edition whose only file record was missing,
+the active publication was the complete version. `buildLibraryPlayback`
+instead selected and offered the fileless edition. After disabling the
+complete edition, no active publication remained, but the catalog still
+reported `imported` and playback still chose the fileless one. Make the active selection
+authoritative for playback, availability, chapter analysis and quality
+comparisons. Keep explicit edition choice separate from the default.
+Exercise multiple containers and non-downloadable ebooks as well.
+
 **Shared revision 10:** book, movie and TV request history and TV episode
 membership now read [shared requests](../src/db/lifecycle/request-reads.ts)
 without four compatibility views. Catalog keys still identify the original
@@ -136,7 +174,7 @@ and switch the presence read in one transaction. Unknown origin holds stay
 in place. This is not the offline migration for pre-cutover libraries.
 
 **Proved locally:** the [mixed catalog](../test/integration/lifecycle-versions.test.ts)
-reopens with 16 former write tables replaced by read-only views and eight
+reopens with 14 former write tables replaced by read-only views and ten
 removed without views. Existing
 numeric IDs, policy and decision data remain in catalog tables. On converted
 copies [job ownership](../src/db/lifecycle/job-links.ts) is an indexed foreign
@@ -225,10 +263,11 @@ Run `bun run rehearse:lifecycle /path/to/closed-backup.sqlite` on a **closed
 backup of the current application schema**, never a live WAL database. Budget
 space for two private copies plus SQLite working space. One checks complete
 inventory parity. The other compares all 24 original relations against
-16 read-only views and eight direct queries. After reopening both copies, the rehearsal compares catalog
+14 read-only views and ten direct queries. After reopening both copies, the rehearsal compares catalog
 identity, request membership, job reservations, additional file coverage, transfer
 and file identities, acquisition and job bindings, releases, suspended items,
-version coverage, contributing releases, file sources and video publications
+version coverage, contributing releases, file sources, video publications,
+publication scopes and pending batches
 in both directions. The raw inventory does
 not choose between book alternatives; application tests check those choices.
 This is a rehearsal, not an installation command.

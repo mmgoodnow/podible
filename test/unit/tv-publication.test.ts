@@ -6,6 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
+import { previousPublications } from "../fixtures/previous-publications";
+import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
 import { BooksRepo } from "../../src/repo";
 import { adoptContentFile } from "../../src/media/content-store";
 import { prepareVideoStorage } from "../../src/media/video-storage";
@@ -85,6 +87,71 @@ test.each(["old","converted"])("TV view enumeration uses one data query and keep
     if (storage === "converted") s.db.run("DELETE FROM lifecycle_publications WHERE item_id=? AND status='active'",[`tv:${s.request.targetId}:${two}`]);
     else s.db.query("DELETE FROM tv_active_episodes WHERE target_id=? AND episode_id=?").run(s.request.targetId, two!);
     expect(() => tvViewEntries(s.repo.tv, s.roots)).toThrow("Cannot partially replace a combined episode file");
+  } finally { await s.close(); }
+});
+
+test("Plex verification cannot authorize a different episode restaged from the same pack", async () => {
+  const s = await setup();
+  try {
+    convertApplication(s.db);
+    const { targetId,episodeIds } = s.request;
+    const [first,second] = episodeIds;
+    const versionId = await s.makeVersion([[first!],[second!]]);
+    const repo = s.repo.tv;
+    let wanted = first!;
+    await expect(publishTvVersion({ repo,roots:s.roots,targetId,versionId,wanted:() => [wanted],library:{
+      async scan() {},
+      async verify(_,files) {
+        expect(files.flatMap(f => f.episodes.map(e => e.id))).toEqual([first!]);
+        repo.abortPublication(targetId,versionId);
+        repo.stagePublication(targetId,versionId,0,[second!]);
+        wanted = second!;
+        return true;
+      },
+    }})).rejects.toThrow("Staged episodes changed during verification");
+    expect(repo.stagedVersion(versionId).episodeIds).toEqual([second!]);
+    expect(repo.activeEpisodes(targetId)).toEqual([]);
+    expect(repo.target(targetId)?.revision).toBe(0);
+  } finally { await s.close(); }
+});
+
+test("a replacement during reconciliation stays staged and is never sent for verification", async () => {
+  const s = await setup();
+  try {
+    convertApplication(s.db);
+    const { targetId,episodeIds:[first,second] } = s.request;
+    const versionId = await s.makeVersion([[first!],[second!]]);
+    const repo = s.repo.tv;
+    let checked = false;
+    await expect(publishTvVersion({repo,roots:s.roots,targetId,versionId,wanted:() => [first!],
+      onReconcile() {
+        repo.abortPublication(targetId,versionId);
+        repo.stagePublication(targetId,versionId,0,[second!]);
+      },
+      library:{ async scan() {}, async verify() { checked = true; return true; } },
+    })).rejects.toThrow("Staged episodes changed during reconciliation");
+    expect(checked).toBe(false);
+    expect(repo.stagedVersion(versionId).episodeIds).toEqual([second!]);
+    expect(repo.activeEpisodes(targetId)).toEqual([]);
+  } finally { await s.close(); }
+});
+
+test("a revision 10 subset cannot stand in for an approved full season", async () => {
+  const s = await setup();
+  try {
+    convertApplication(s.db);
+    const { targetId,episodeIds:[first,second] } = s.request;
+    const versionId = await s.makeVersion([[first!],[second!]]);
+    const repo = s.repo.tv;
+    repo.stagePublication(targetId,versionId,0,[first!]);
+    previousPublications(s.db);
+    s.db.run("UPDATE lifecycle_installation SET revision=10");
+    upgradeInstallation(s.db);
+    await expect(publishTvVersion({repo,roots:s.roots,targetId,versionId,library:verifiedLibrary,
+      guard:{ expectedRevision:0, validate() {}, async verifyRoster() { return true; } },
+    })).rejects.toThrow("entire staged pack");
+    expect(repo.activeEpisodes(targetId)).toEqual([]);
+    expect(repo.target(targetId)?.revision).toBe(0);
   } finally { await s.close(); }
 });
 

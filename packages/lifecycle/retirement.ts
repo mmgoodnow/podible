@@ -60,6 +60,8 @@ const eligible = `
     UNION ALL
     SELECT id FROM sources WHERE file_id IS NULL
     UNION ALL
+    SELECT v.id FROM versions v JOIN lifecycle_publication_intents p USING(version_id)
+    UNION ALL
     SELECT s.id FROM seeds s WHERE NOT EXISTS (
       SELECT 1 FROM lifecycle_acquisition_items i JOIN lifecycle_version_files f USING(item_id)
       WHERE i.acquisition_id=s.acquisition_id AND f.file_id=s.file_id

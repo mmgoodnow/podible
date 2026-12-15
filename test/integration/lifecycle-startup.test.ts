@@ -8,6 +8,7 @@ import { convertApplication } from "../../src/db/lifecycle/application";
 import { usesLifecycle } from "../../src/db/lifecycle/installation";
 import { BooksRepo } from "../../src/repo";
 import { triggerAutoAcquire } from "../../src/library/service";
+import { previousPublications } from "../fixtures/previous-publications";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "podible-first-boot-"));
@@ -200,6 +201,7 @@ test("revision 8 retires acquisition views without replaying discovery", () => {
   const job = triggerAutoAcquire(repo,id,["audio"]);
   const names = ["movie_acquisitions","tv_acquisitions","movie_acquisition_downloads","tv_acquisition_downloads"];
   for (const name of names) db.exec(`CREATE VIEW ${name} AS SELECT 1`);
+  previousPublications(db);
   db.exec(`DROP INDEX lifecycle_required_request; ALTER TABLE lifecycle_acquisitions DROP COLUMN required_request_id;
     UPDATE lifecycle_installation SET revision=8`);
   using worker = openDatabase(f.file);
@@ -216,6 +218,7 @@ test("revision 7 backfills discovery and already retried transfers once without 
   const release = repo.bookReleases.create({bookId:id,mediaType:"audio",title:"Atlas",provider:"fixture",
     infoHash:"a".repeat(40),url:"fixture",status:"failed"});
   const download = repo.createJob({type:"download",bookId:id,releaseId:release.id});
+  previousPublications(db);
   db.exec(`DELETE FROM lifecycle_events WHERE reference LIKE 'discovery:%';
     DELETE FROM lifecycle_acquisition_items WHERE acquisition_id LIKE 'discovery:%';
     DELETE FROM lifecycle_acquisitions WHERE reason='discovery';
@@ -233,6 +236,7 @@ test("revision 7 backfills discovery and already retried transfers once without 
 test("revision 5 upgrades atomically and stale eviction snapshots never override current intent", () => {
   using f = fixture();
   using db = openDatabase(f.file);
+  previousPublications(db);
   db.exec(`
     DROP INDEX lifecycle_movie_suspensions;
     DROP TABLE lifecycle_version_releases;
@@ -257,7 +261,7 @@ test("revision 5 upgrades atomically and stale eviction snapshots never override
   expect(store.item("first").evicted).toBe(false);
   expect(store.item("second").evicted).toBe(true);
   using worker = openDatabase(f.file);
-  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[10]]);
+  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[11]]);
   expect(worker.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 

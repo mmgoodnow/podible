@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { VersionStore } from "@podible/lifecycle/store";
+import { publicationBatches, publicationScopeColumn } from "@podible/lifecycle/schema";
 import { usesLifecycle } from "./installation";
 
 type Family = "movie" | "tv";
@@ -8,12 +9,6 @@ type Family = "movie" | "tv";
 // when a season pack has one staged publication per episode.
 export function preparePublications(db: Database) {
   db.exec(`
-    INSERT INTO lifecycle_publication_scopes
-      SELECT 'movie:' || id,revision FROM movie_targets
-      UNION ALL SELECT 'tv:' || id,revision FROM tv_targets;
-    INSERT INTO lifecycle_publication_intents
-      SELECT 'movie:' || target_id,expected_revision,created_at FROM movie_publications
-      UNION ALL SELECT 'tv:' || target_id,expected_revision,created_at FROM tv_publications;
     DROP TABLE movie_publications;
     DROP TABLE tv_publications;
     DROP TABLE tv_active_episodes;
@@ -29,6 +24,60 @@ export function preparePublications(db: Database) {
   db.exec("ALTER TABLE movie_target_keys DROP COLUMN active_version_id");
 }
 
+// Only a migration may infer a batch from its staged rows. Reject missing,
+// orphaned or mixed-version groups rather than resuming the wrong release.
+function bindBatches(db: Database) {
+  db.exec(`
+    CREATE TEMP TABLE pending_members AS
+      SELECT p.item_id,p.version_id,t.scope FROM lifecycle_publications p
+        JOIN movie_target_keys t ON t.scope=p.item_id
+        JOIN movie_version_keys v ON v.version_id=p.version_id AND v.movie_id=t.movie_id
+        WHERE p.status='staged'
+      UNION ALL
+      SELECT p.item_id,p.version_id,t.scope FROM lifecycle_publications p
+        JOIN lifecycle_tv_items i ON i.item_id=p.item_id JOIN tv_target_keys t ON t.id=i.target_id
+        JOIN tv_version_keys v ON v.version_id=p.version_id AND v.target_id=t.id
+        WHERE p.status='staged';
+  `);
+  if (db.query(`
+      SELECT 1 FROM previous_publication_intents f LEFT JOIN pending_members m USING(scope)
+        GROUP BY f.scope HAVING count(DISTINCT m.version_id)<>1
+      UNION ALL SELECT 1 FROM pending_members m LEFT JOIN previous_publication_intents f USING(scope) WHERE f.scope IS NULL
+      UNION ALL SELECT 1 FROM lifecycle_publications p WHERE p.status='staged'
+        AND (p.version_id IN (SELECT version_id FROM tv_version_keys) OR p.version_id IN (SELECT version_id FROM movie_version_keys))
+        AND NOT EXISTS(SELECT 1 FROM pending_members m WHERE m.item_id=p.item_id)
+      LIMIT 1`).get()) throw new Error("Incomplete or ambiguous pending publication");
+  db.exec(`
+    INSERT INTO lifecycle_publication_intents
+      SELECT scope,expected_revision,created_at,version_id,count(*)
+      FROM previous_publication_intents JOIN pending_members USING(scope)
+      GROUP BY scope,expected_revision,created_at,version_id;
+    UPDATE lifecycle_publications AS p SET scope=m.scope FROM pending_members m
+      WHERE p.status='staged' AND p.item_id=m.item_id AND p.version_id=m.version_id;
+    DROP TABLE temp.pending_members;
+    DROP TABLE previous_publication_intents;
+  `);
+}
+
+export function upgradeBatches(db: Database) {
+  db.exec(`
+    DROP VIEW movie_publications;
+    DROP VIEW tv_publications;
+    ALTER TABLE lifecycle_publication_intents RENAME TO previous_publication_intents;
+    ALTER TABLE lifecycle_publications ADD COLUMN ${publicationScopeColumn};
+    ${publicationBatches}
+  `);
+  bindBatches(db);
+}
+
+export function pendingPublications(db: Database, family: Family) {
+  if (!usesLifecycle(db)) return family + "_publications";
+  return `(SELECT t.id AS target_id,v.id AS version_id,f.expected_revision,f.created_at
+    FROM lifecycle_publication_intents f
+    JOIN ${family}_target_keys t ON f.scope=t.scope
+    JOIN ${family}_version_keys v ON v.version_id=f.version_id)`;
+}
+
 export function projectPublications(db: Database) {
   db.exec(`
     CREATE VIEW movie_targets AS
@@ -36,11 +85,6 @@ export function projectPublications(db: Database) {
       FROM movie_target_keys k JOIN lifecycle_publication_scopes s ON s.id=k.scope
       LEFT JOIN lifecycle_publications p ON p.item_id='movie:' || k.id AND p.status='active'
       LEFT JOIN movie_version_keys v ON v.version_id=p.version_id;
-    CREATE VIEW movie_publications AS
-      SELECT k.id AS target_id,v.id AS version_id,f.expected_revision,f.created_at
-      FROM movie_target_keys k JOIN lifecycle_publications p ON p.item_id='movie:' || k.id AND p.status='staged'
-      JOIN movie_version_keys v ON v.version_id=p.version_id
-      JOIN lifecycle_publication_intents f ON f.scope=p.item_id;
     CREATE VIEW tv_targets AS
       SELECT k.id,k.entry_id,k.policy_key,k.policy_json,s.revision,k.created_at
       FROM tv_target_keys k JOIN lifecycle_publication_scopes s ON s.id=k.scope;
@@ -48,10 +92,6 @@ export function projectPublications(db: Database) {
       SELECT i.target_id,i.entry_id,i.episode_id,v.id AS version_id
       FROM lifecycle_tv_items i JOIN lifecycle_publications p ON p.item_id=i.item_id AND p.status='active'
       JOIN tv_version_keys v ON v.version_id=p.version_id AND v.target_id=i.target_id;
-    CREATE VIEW tv_publications AS
-      SELECT v.target_id,v.id AS version_id,f.expected_revision,f.created_at FROM tv_version_keys v
-      JOIN lifecycle_publication_intents f ON f.scope='tv:' || v.target_id
-      WHERE EXISTS(SELECT 1 FROM lifecycle_publications p WHERE p.version_id=v.version_id AND p.status='staged');
   `);
 }
 
@@ -117,21 +157,40 @@ export function clearPublication(db: Database, family: Family, target: number, i
   }
   const scope = family + ":" + target;
   const version = family + ":" + id;
-  new VersionStore(db).clear(scope,version,publicationItems(db,family,target,version));
+  new VersionStore(db).clear(scope,version);
 }
 
-export function selectMovie(db: Database, target: number, version: number | null, revision: number) {
+export function selectMovie(db: Database, target: number, version: number | null, revision: number, verified = false) {
   if (!usesLifecycle(db))
     return db.run("UPDATE movie_targets SET active_version_id=?,revision=revision+1 WHERE id=? AND revision=?",
       [version,target,revision]);
-  const changed = new VersionStore(db).advance("movie:" + target,revision);
+  const scope = "movie:" + target;
+  const store = new VersionStore(db);
+  if (verified || db.query("SELECT 1 FROM lifecycle_publication_intents WHERE scope=?").get(scope)) {
+    if (version === null) throw new Error("Another publication is pending");
+    store.promote("movie:" + version,[scope],[scope],{scope,revision});
+    return {changes:1};
+  }
+  const changed = store.advance(scope,revision);
   if (changed.changes) {
     const item = "movie:" + target;
     const id = version === null ? null : "movie:" + version;
     if (id !== null) coverMovie(db,id,item);
-    new VersionStore(db).publish(item,id);
+    store.publish(item,id);
   }
   return changed;
+}
+
+export function promoteEpisodes(db: Database, target: number, entry: number, episodes: readonly number[],
+  version: number, revision: number) {
+  if (!usesLifecycle(db)) {
+    if (!advanceTv(db,target,revision).changes) throw new Error("TV target changed during publication");
+    for (const episode of episodes) selectEpisode(db,target,entry,episode,version);
+    return;
+  }
+  const scope = "tv:" + target;
+  const items = episodes.map(episode => scope + ":" + episode);
+  new VersionStore(db).promote("tv:" + version,items,items,{scope,revision});
 }
 
 export function selectEpisode(db: Database, target: number, entry: number, episode: number, version: number, restore = false) {

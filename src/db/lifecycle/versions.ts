@@ -127,6 +127,19 @@ export function importVersions(db: Database): void {
   importBooks(db);
   importMovies(db);
   importTv(db);
+  db.exec(`
+    INSERT INTO lifecycle_publication_scopes
+      SELECT 'movie:' || id,revision FROM movie_targets
+      UNION ALL SELECT 'tv:' || id,revision FROM tv_targets;
+    INSERT INTO lifecycle_publication_intents
+      SELECT 'movie:' || target_id,expected_revision,created_at,'movie:' || version_id,1 FROM movie_publications
+      UNION ALL SELECT 'tv:' || t.target_id,t.expected_revision,t.created_at,'tv:' || t.version_id,
+        (SELECT count(*) FROM lifecycle_publications p WHERE p.version_id='tv:' || t.version_id AND p.status='staged')
+      FROM tv_publications t;
+    UPDATE lifecycle_publications AS p SET scope=f.scope
+      FROM lifecycle_publication_intents f WHERE p.status='staged' AND f.version_id=p.version_id
+        AND (f.scope=p.item_id OR f.scope GLOB 'tv:*');
+  `);
   db.exec(`INSERT INTO lifecycle_file_sources(version_id,item_id,file_id,acquisition_id)
     SELECT f.version_id,f.item_id,f.file_id,v.acquisition_id FROM lifecycle_version_files f
     JOIN lifecycle_versions v ON f.version_id=v.id

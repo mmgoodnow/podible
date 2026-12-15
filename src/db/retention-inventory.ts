@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { retentionRelations } from "./retention-relations";
 import { videoHistory } from "./lifecycle/video-attempts";
+import { pendingPublications } from "./lifecycle/publications";
 
 const required = ["managed_content_files", "movie_targets", "movie_versions", "movie_acquisitions",
   "movie_version_files", "movie_publications", "asset_files"];
@@ -27,11 +28,12 @@ export function retentionInventory(db: Database, targetId: number, root: string,
       ["asset_files", "path IN paths OR identity_path IN paths"],
     ]);
     const sources = new Map(retentionRelations(db).map(({name}) => [name, '"' + name.replaceAll('"','""') + '"']));
+    sources.set("movie_publications",pendingPublications(db,"movie"));
     for (const kind of ["movie","tv"] as const)
       sources.set(kind + "_acquisitions", videoHistory(db,kind).attempts);
     for (const [name,table] of sources) {
       const video = name === "movie_acquisitions" || name === "tv_acquisitions";
-      const columns = video
+      const columns = name === "movie_publications" ? ["target_id","version_id","expected_revision","created_at"] : video
         ? ["id","target_id","job_id","finished_at"]
         : db.query<{ name: string }, [string]>("SELECT name FROM pragma_table_info(?)").all(name).map(row => row.name);
       if (!required.includes(name) && !columns.includes("file_id") && !name.endsWith("_acquisitions")) continue;
