@@ -16,6 +16,7 @@ export function bookRegistration(ctx: WorkerContext, progress: BookProgress, med
     return { ...current, approved: current.approved };
   };
   return {
+    remainingChoices: plan().approved.remainingChoices,
     restore(part, offer) {
       const { adding, approved } = plan();
       const submitted = approved.submitted?.find(entry => entry.part === part);

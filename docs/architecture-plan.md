@@ -54,6 +54,25 @@ runs all nine scenarios against both pre-cutover and fresh shared SQLite
 databases. The worker suspends itself at the file-read boundary outside the
 write transaction, not on an arbitrary timer tick during a database write.
 
+**Ranked recovery (local):** The [engine](../packages/engine/acquisition.ts)
+stops after the first accepted edition, not after starting every alternative.
+[Ranking](../packages/engine/choices.ts) deduplicates offers and transfers.
+An explicitly requested performance or manual choice stays fixed. A possible
+cross-seed is separate evidence, not a backup. Switching requires a rejection,
+not just an interrupted operation. Recheck quality, demand and release health.
+
+The [movie](../test/integration/movie-acquisition.test.ts) and
+[TV](../test/integration/tv-acquisition.test.ts) dispatcher tests exercise
+reviewed replacements without reranking, including a restart and changed
+evidence. An independent review reproduced four problems with book handoff.
+[SQLite regressions](../test/integration/book-quality.test.ts) now check that
+a failed release without a live download cannot consume the ranking; sibling
+failures share a recovery even after a catalog correction; a changed backup
+is rejected and changed preferences require a new review; and exhausted
+backups fall through to a fresh search excluding failed choices.
+These use local clients and model fixtures. Sharing the ranking rules does
+not yet unify the storage of the remaining choices or remove family runners.
+
 **Transfers across restarts (local):** [Dispatcher tests](../test/integration/tv-acquisition.test.ts)
 reproduced a second batch searching past a matching download in SQLite
 even though a simulated worker waited. The second batch now attaches without

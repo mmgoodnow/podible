@@ -370,11 +370,13 @@ test("TV expanded research candidates participate in the shared evidence tool an
 test("ineligible optional copies cannot poison a valid TV primary selection", async () => {
   const copies = [{ ...offer, key: "excluded" }, { ...offer, key: "oversized", sizeBytes: 5000 },
     { ...offer, key: "eligible", provider: "Other" }];
-  const fake = provider([{ index: 0, matchingIndexes: [0, 0, 1, 2, 3, 3, 999], reason: "Copies of the same episode release." }]);
+  const fake = provider([{ index: 0, matchingIndexes: [0, 0, 1, 2, 3, 3, 999], reason: "Copies of the same episode release.",
+    alternatives:[{index:1,reason:"Already tried"},{index:2,reason:"Too large"}] }]);
   const result = await createTvDecider(defaultSettings(), fake.model).select({ entry, episodes: [episode],
     policy: defaultVideoQualityPolicy, offers: [offer, ...copies], excludedOfferKeys: ["excluded"], maximumReleaseBytes: 2000 });
   expect(result.offer).toBe(offer);
   expect(result.matchingOffers).toEqual([copies[2]!]);
+  expect(result.alternatives).toEqual([]);
   expect(fake.calls).toHaveLength(1);
 });
 

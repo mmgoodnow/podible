@@ -7,7 +7,7 @@ import type { AppSettings } from "../app-types";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import { meterAgentProvider } from "../agent-usage";
 import { inspectMetainfo, METAINFO_INSPECTION_FAILED } from "../media/metainfo";
-import { createCrossSeedabilityTool, matchingIndexesSchema, matchingSelectionOffers, releaseSelectionInstructions } from "../media/release-selection";
+import { alternativeSchema, reviewedAlternatives, createCrossSeedabilityTool, matchingIndexesSchema, matchingSelectionOffers, releaseSelectionInstructions } from "../media/release-selection";
 import { fetchReleaseMetainfo, type ReleaseOffer, type ReleaseSearch } from "../media/offers";
 import { videoFactsSchema, evaluateVideoQuality, type VideoQualityPolicy } from "@podible/video/quality";
 import { factsFromVideoProbe, type VideoProbe } from "@podible/video/probe";
@@ -28,7 +28,10 @@ export type TvFileCandidate = { index: number; name: string; sizeBytes: number; 
 export type TvImportPlan = z.infer<typeof tvImportPlanSchema>;
 export interface TvDecider {
   select(input: { entry: TvEntry; episodes: TvEpisode[]; policy: VideoQualityPolicy; offers: ReleaseOffer[];
-    excludedOfferKeys?: string[]; excludedHashes?: string[]; maximumReleaseBytes?: number; allowDecisions?: boolean }): Promise<{ offer: ReleaseOffer | null; reason: string; matchingOffers?: ReleaseOffer[]; deferred?: ReleaseSearch["deferred"] }>;
+    excludedOfferKeys?: string[]; excludedHashes?: string[]; maximumReleaseBytes?: number; allowDecisions?: boolean }): Promise<{
+      offer: ReleaseOffer | null; reason: string; matchingOffers?: ReleaseOffer[]; deferred?: ReleaseSearch["deferred"];
+      alternatives?: {offer:ReleaseOffer;review:{reason:string}}[];
+    }>;
   inspect(input: { entry: TvEntry; episodes: TvEpisode[]; policy: VideoQualityPolicy; offer: Pick<ReleaseOffer, "key" | "title" | "provider">; files: TvFileCandidate[]; allowDecisions?: boolean }): Promise<TvImportPlan>;
   matchPack?(input: { entry: TvEntry; episodes: TvEpisode[]; title: string; files: { path: string; size: number }[] }): Promise<number[]>;
 }
@@ -156,7 +159,8 @@ export function createTvDecider(settings: AppSettings, modelProvider?: ModelProv
           return { candidates: listing(firstNewIndex,20), firstNewIndex, addedCount:offers.length-firstNewIndex,
             knownCandidates: offers.length, warningCount: found.warnings.length, deferredCount: found.deferred?.length ?? 0 };
         } });
-      const result = await run("TvReleaseSelector", z.object({ index: z.number().int().nonnegative().nullable(), matchingIndexes: matchingIndexesSchema, reason: z.string().min(1).max(2000) }),
+      const result = await run("TvReleaseSelector", z.object({ index: z.number().int().nonnegative().nullable(), matchingIndexes: matchingIndexesSchema,
+        alternatives:z.array(alternativeSchema).max(2).default([]), reason: z.string().min(1).max(2000) }),
         `Choose one eligible release covering some or all requested episodes, or index:null. Packs and combined files are allowed; extra episodes won't be published.
 Initial evidence is an overview. Use listReleases, getRequestedEpisodes and paginated inspectRelease to compare candidates and filenames against titles/numbering. Manifest pages are cached. Before returning null, inspect plausible matches and try a useful alias/numbering query with searchReleases if available.
 Never invent an index or select a policy-blocked release. Archive-only torrents have no directly playable video and cannot be imported; do not select a no-playable-video candidate. Distinguish unsupported packaging, size exclusions, prior attempts and uncertainty from no release found. Prefer viable complete coverage; weigh size against coverage, quality and availability.
@@ -173,6 +177,7 @@ Omit previously-attempted or release-size-limit copies; optional copies can't ju
         .filter(index => offers[index] && allowed(offers[index]!));
       return { offer: result.index === null ? null : offers[result.index]!, reason: result.reason,
         matchingOffers: matchingSelectionOffers(offers, result.index, matchingIndexes),
+        alternatives: reviewedAlternatives(offers,result.index,result.alternatives,allowed),
         ...(deferred.length ? { deferred } : {}) };
     },
     async matchPack({ entry, episodes, title, files }) {

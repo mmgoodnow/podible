@@ -264,7 +264,7 @@ for (const change of ["review", "limit"] as const) {
     } finally { await s.close(); }
   });
 }
-test("a rejected movie and its torrent aliases stay rejected across worker restart, only for this attempt", async () => {
+for (const ranked of [false,true]) test("a rejected movie and its torrent aliases stay rejected across worker restart, ranked: "+ranked, async () => {
   const s = await setup();
   try {
     convertApplication(s.db);
@@ -290,10 +290,18 @@ test("a rejected movie and its torrent aliases stay rejected across worker resta
       return fetch(offer.key === alias.key ? large : offer);
     };
     const select = services.decider.select;
-    services.decider.select = input => select({ ...input,offers:input.offers.map(offer =>
-      ({...offer,infoHash:offer.infoHash?.toLowerCase() ?? null})) });
+    let reviews = 0;
+    services.decider.select = async input => {
+      reviews++;
+      const result = await select({ ...input,offers:input.offers.map(offer =>
+        ({...offer,infoHash:offer.infoHash?.toLowerCase() ?? null})) });
+      if (!ranked) return result;
+      const review = await select({...input,offers:[good]});
+      return {...result,alternatives:[{offer:alias,review:result},{offer:good,review}]};
+    };
     const acquisition = s.enqueue();
     await expect(operationDispatcher(s.context)()).rejects.toThrow("Fixture interruption");
+    expect(reviews).toBe(ranked ? 1 : 2);
     services.search = async () => { throw new Error("Restart repeated search"); };
     services.decider.select = async () => { throw new Error("Restart repeated selection"); };
     const repo = new BooksRepo(s.db);

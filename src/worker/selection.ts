@@ -16,11 +16,11 @@ export function selectionCheckpoint(history: CandidateHistory, rules: unknown) {
     save(position: number, key: string, evidence: unknown) {
       history.select({key, position, baseline, cursor:cursor(position, key, evidence)});
     },
-    restoreChoice<T extends object>(position: number, load: (key: string) => T) {
-      const choice = history.restoreChoice(position,baseline);
+    restoreChoice<T extends object>(position: number, load: (key: string) => T, fromRejected = false): T | "skip" | undefined {
+      const choice = fromRejected ? history.predecessor(position,baseline) : history.restoreChoice(position,baseline);
       if (!choice || choice === "skip") return choice;
       const evidence = load(choice.key);
-      if (cursor(position, choice.key, evidence) !== choice.cursor) throw new Error("Mismatched selection checkpoint");
+      if (cursor(choice.position, choice.key, evidence) !== choice.cursor) throw new Error("Mismatched selection checkpoint");
       return evidence;
     },
   };

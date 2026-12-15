@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 export const bookTransferIntent = z.object({
+  remainingChoices: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   requiresDemand: z.boolean().optional(),
   manifestationId: z.number().int().positive().nullish(),
   sequenceInManifestation: z.number().int().nonnegative().nullish(),

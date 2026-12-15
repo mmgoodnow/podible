@@ -115,12 +115,14 @@ test("movie selector executes distinct-tracker evidence tool and retains all sem
     { ...selectionOffer, key: "different-cut", title: "Film extended alternate encode" }];
   const fake = selectionProvider([assessment([0, 1, 2]), {
     index: 2, matchingIndexes: [0, 1, 2], facts: fixtureFacts(), reason: "Equal quality/coverage; two trackers and a viable freeleech source.",
+    alternatives: [{index:3, facts:fixtureFacts(1280),reason:"Eligible other encode"}, {index:99,facts:fixtureFacts(),reason:"Unknown"}],
   }]);
   const result = await createMovieDecider(defaultSettings(), fake.model).select({ movie: fixtureMovie,
     policy: defaultVideoQualityPolicy, current: null, offers });
   expect(result.offerKey).toBe("free-copy");
   expect(result.matchingOffers).toEqual([offers[0]!, offers[1]!]);
   expect(result.matchingOffers?.[0]).toBe(offers[0]!);
+  expect(result.alternatives).toEqual([{offer:offers[3],review:{facts:fixtureFacts(1280),reason:"Eligible other encode"}}]);
   expect(fake.requests).toHaveLength(2);
   expect(assessmentOutputs(fake.requests[1]!)[0]).toMatchObject({ distinctTrackerCount: 2,
     sizeEvidence: { distinctCount: 1 }, hashEvidence: { distinctCount: 3 } });

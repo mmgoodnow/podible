@@ -1,6 +1,7 @@
 import type { RejectionPolicy } from "@podible/engine/acquisition";
 import type { JobRow, ReleaseRow } from "../app-types";
 import { bookJobs } from "../media/formats";
+import { bookTransferIntent } from "../media/book-search";
 import { bookAutomaticUpgradeAllowed } from "../library/quality-state";
 import { assertWorkerActive, workerLog, type WorkerContext } from "./context";
 import { requestedForJob } from "./book-demand";
@@ -31,10 +32,14 @@ export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRo
           (reason === "stalled" && current.status === "downloaded") || repo.assets.findAssetByImportKey(`import:${job.id}`))
         throw new Error("Book release already advanced during recovery");
       repo.bookReleases.setStatus(release.id, "failed", detail ?? reason);
+      const remainingChoices = owner.type === bookJobs.download && reason !== "wrong-file"
+        ? bookTransferIntent.parse(JSON.parse(owner.payload_json ?? "{}")).remainingChoices : undefined;
       if (action === "next") repo.createJob({
         type: bookJobs.acquire, bookId: release.book_id,
-        idempotencyKey: `${job.type}:${job.id}:${repo.jobExecutionGeneration(job.id)}:recover`,
+        idempotencyKey: remainingChoices ? "recover:choices:" + remainingChoices :
+          `${job.type}:${job.id}:${repo.jobExecutionGeneration(job.id)}:recover`,
         payload: {
+          remainingChoices,
           bookId: release.book_id, media: [release.media_type], priorFailure: true, forceAgent: true,
           repairReviewJobId: reason === "wrong-file" ? job.id : payload.repairReviewJobId,
           requireResult: true, notifyOnFailure: true,
@@ -46,7 +51,7 @@ export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRo
       });
       repo.markJobCancelled(job.id);
       workerLog(ctx, `[${job.type}] job=${job.id} release=${release.id} ` +
-        (action === "stop" ? "action=retain" : "action=recover queued_acquire_forced_agent=1"));
+        (action === "stop" ? "action=retain" : remainingChoices ? "action=recover ranked_backups=1" : "action=recover queued_acquire_forced_agent=1"));
     },
   };
 }

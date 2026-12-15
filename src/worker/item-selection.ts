@@ -1,8 +1,9 @@
 import { fingerprint } from "./selection";
+import { rankedChoices } from "@podible/engine/choices";
 import { z } from "zod";
 import { resolveReleaseIndexes } from "@podible/engine/rules";
 import type { ItemJobs } from "../db/lifecycle/item-jobs";
-import { selection, type ItemCommand, type ItemScope, type ItemServices, type ItemFamily, type Selection } from "../media/item-family";
+import { selection, type ItemCommand, type ItemScope, type ItemServices, type ItemFamily } from "../media/item-family";
 
 export const baseline = z.array(z.strictObject({
   id:z.string(), format:z.string(), policyKey:z.string(), active:z.string().nullable(),
@@ -23,17 +24,6 @@ export function checkBaseline(scope: ItemScope, expected: Cursor["baseline"]) {
     throw new Error("Candidate comparison baseline changed");
 }
 
-function distinct(options: Selection[]) {
-  const releases = new Set<string>(), transfers = new Set<string>();
-  return options.filter(({release,transfer}) => {
-    const key = JSON.stringify([transfer.clientId,transfer.nativeId]);
-    if (releases.has(release.id) || transfers.has(key)) return false;
-    releases.add(release.id);
-    transfers.add(key);
-    return true;
-  });
-}
-
 export async function selectionPlan(jobs: ItemJobs, command: ItemCommand, scope: ItemScope, family: ItemFamily,
   services: ItemServices, claim: {stage:string; state_json:string|null}): Promise<Cursor> {
   const last = jobs.store.lastDecision(command.id);
@@ -41,7 +31,9 @@ export async function selectionPlan(jobs: ItemJobs, command: ItemCommand, scope:
   if (discovering && claim.state_json === null && !last) {
     const offers = selection.array().parse(await services.discover(scope));
     const ranked = resolveReleaseIndexes(offers,family.rank(scope,offers).map(offer => offers.indexOf(offer)));
-    return { v:2, baseline:incumbents(scope), attempts:distinct(ranked), position:0 };
+    const attempts = rankedChoices(ranked, ({release,transfer}) =>
+      ({key:release.id, transfer:JSON.stringify([transfer.clientId,transfer.nativeId])}));
+    return { v:2, baseline:incumbents(scope), attempts, position:0 };
   }
   const raw = JSON.parse(claim.state_json ?? "null");
   // A pre-cutover job knows exactly one selection. Never invent alternatives

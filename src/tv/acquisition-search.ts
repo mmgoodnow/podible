@@ -105,7 +105,9 @@ export function search(run: TvRun) {
     }
     const probe = packProbes[attempt];
     if (packProbes.length && !probe) return exhausted();
-    const saved = choices.restoreChoice(attempt);
+    const saved = choices.restoreChoice(attempt, offer => !promotion && !excluded.has(offer.key) &&
+      !(offer.infoHash && excludedHashes.has(offer.infoHash.toLowerCase())) &&
+      (offer.sizeBytes === null || offer.sizeBytes <= (settings.tv.maximumReleaseBytes ?? Infinity)));
     if (saved === "skip" || (saved && (excluded.has(saved.offer.key) ||
         (saved.offer.infoHash && excludedHashes.has(saved.offer.infoHash.toLowerCase()))))) return "retry" as const;
     if (saved) return {kind:"new" as const,plan,offer:saved.offer,reason:saved.review.reason,restored:true};
@@ -134,7 +136,7 @@ export function search(run: TvRun) {
               const copies = promotion ? [] : (result.matchingOffers ?? []).filter(copy =>
                 !excluded.has(copy.key) && !history.find(copy.key,copy.infoHash) && !ctx.repo.releaseHealth.isOfferBlocked(copy) &&
                 (copy.sizeBytes === null || copy.sizeBytes <= (settings.tv.maximumReleaseBytes ?? Infinity)));
-              choices.save(attempt,result.offer,result,copies);
+              choices.save(attempt,result.offer,result,copies,promotion ? [] : result.alternatives);
             }
             repo.decision(acquisition.id, { ...intake, selection: { title: result.offer?.title ?? null, provider: result.offer?.provider ?? null, reason: result.reason }, attempt });
           });

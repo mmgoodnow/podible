@@ -24,7 +24,8 @@ export function search(run: MovieRun) {
   const alreadyTried = (key: string) => priorKeys.has(key) && manual.manualOffer?.key !== key;
   const select = async (attempt: number) => {
     const prefix = `movie:attempt:${attempt}`;
-    const saved = choices.restoreChoice(attempt);
+    const saved = choices.restoreChoice(attempt, offer => !manual.manualOffer && !alreadyTried(offer.key) &&
+      (offer.sizeBytes === null || offer.sizeBytes <= (settings.movies.maximumReleaseBytes ?? Infinity)));
     if (saved === "skip" || (saved && alreadyTried(saved.offer.key))) return "retry" as const;
     const useFeed = Boolean(
       manual?.feedOffers &&
@@ -116,6 +117,7 @@ export function search(run: MovieRun) {
                 !candidates.some((offer) => offer.key === selected.offerKey)
               )
                 throw new Error("Selection references an unknown release");
+              const {alternatives: backups,...selection} = selected;
               ctx.repo.transaction(() => {
                 active();
                 if (selected.offerKey) {
@@ -125,11 +127,16 @@ export function search(run: MovieRun) {
                     if (!known) throw new Error("Selection copy references an unknown release");
                     return known;
                   });
-                  choices.save(attempt,selectedOffer,selected,copies);
+                  const alternatives = manual.manualOffer ? [] : (backups ?? []).map(({offer,review}) => {
+                    const known = candidates.find(candidate => candidate.key === offer.key);
+                    if (!known) throw new Error("Selection alternative references an unknown release");
+                    return {offer:known,review};
+                  });
+                  choices.save(attempt,selectedOffer,selection,copies,alternatives);
                 }
-                repo.decision(acquisition.id, { ...manual,selection:selected,attempt });
+                repo.decision(acquisition.id, { ...manual,selection,attempt });
               });
-              return selected;
+              return selection;
             },
           );
           // A report arriving during selection invalidates the old "no upgrade" decision.

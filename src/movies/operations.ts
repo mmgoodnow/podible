@@ -11,6 +11,7 @@ export type MovieSelection = {
   facts: VideoFacts;
   reason: string;
   matchingOffers?: ReleaseOffer[];
+  alternatives?: { offer:ReleaseOffer; review:{facts:VideoFacts;reason:string} }[];
 };
 export type MovieFileCandidate = {
   index: number;

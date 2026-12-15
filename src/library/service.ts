@@ -71,6 +71,7 @@ export type SnatchGroupResult = {
 };
 
 export interface BookRegistration {
+  remainingChoices?: string;
   restore(part: number, offer: ReleaseOffer): Uint8Array | undefined;
   pin(part: number, offer: ReleaseOffer, binding: BookTorrentBinding, bytes: Uint8Array): void;
   bound(part: number, releaseId: number): void;
@@ -436,6 +437,7 @@ export async function runSnatch(
       bookId: release.book_id,
       payload: {
         infoHash: release.info_hash,
+        remainingChoices: registration?.remainingChoices,
         ...(runtime.requiresDemand ? { requiresDemand:true } : {}),
         preferAgentImport: runtime.preferAgentImport === true,
         manifestationId,

@@ -230,7 +230,7 @@ test("independent book jobs resume without running earlier phases or exhausting 
       return "queued" as const;
     },
   });
-  expect(events).toEqual(["select1", "queue1", "select2", "select3", "queue3"]);
+  expect(events).toEqual(["select1", "queue1"]);
   events.length = 0;
   await receiveDownload({ ...scope, download, inspect, claim, publish }, { id: 3 });
   expect(events).toEqual(["download3", "inspect3", "claim3", "publish3"]);

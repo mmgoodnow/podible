@@ -7,7 +7,7 @@ import { meterAgentProvider } from "../agent-usage";
 import { feedEvidenceTable } from "../media/agent-tables";
 import type { IdentityAdapter } from "../media/feed-identity";
 import { inspectMetainfo, METAINFO_INSPECTION_FAILED } from "../media/metainfo";
-import { createCrossSeedabilityTool, matchingIndexesSchema, matchingSelectionOffers, releaseSelectionInstructions } from "../media/release-selection";
+import { alternativeSchema, reviewedAlternatives, createCrossSeedabilityTool, matchingIndexesSchema, matchingSelectionOffers, releaseSelectionInstructions } from "../media/release-selection";
 import { videoFactsSchema, evaluateVideoQuality } from "@podible/video/quality";
 import { factsFromVideoProbe } from "@podible/video/probe";
 import { fetchReleaseMetainfo } from "../media/offers";
@@ -27,6 +27,7 @@ const fileEvidence = ({ index, name, sizeBytes }: { index: number; name: string;
 const selectionSchema = z.object({
   index: z.number().int().nonnegative().nullable(),
   matchingIndexes: matchingIndexesSchema,
+  alternatives: z.array(alternativeSchema.extend({facts:videoFactsSchema})).max(2).default([]),
   facts: videoFactsSchema,
   reason: z.string().min(1).max(2000),
 });
@@ -163,6 +164,7 @@ ${releaseSelectionInstructions}`,
         facts: result.facts,
         reason: result.reason,
         matchingOffers: matchingSelectionOffers(input.offers, result.index, result.matchingIndexes),
+        alternatives: reviewedAlternatives(input.offers,result.index,result.alternatives),
       };
     },
     async inspect(input) {

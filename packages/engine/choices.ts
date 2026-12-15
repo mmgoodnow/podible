@@ -2,6 +2,21 @@ import type { RejectedRelease } from "./acquisition";
 
 export const searchPositions = [0,1,2] as const;
 
+// An alternative is a whole way to fulfill the request, not another part
+// of the selected edition or a possible cross-seed.
+export function rankedChoices<T>(options: readonly T[], identity: (option:T) => {
+  key:string; transfer?:string | null;
+}) {
+  const keys = new Set<string>(), transfers = new Set<string>();
+  return options.filter(option => {
+    const {key, transfer} = identity(option);
+    if (keys.has(key) || (transfer && transfers.has(transfer))) return false;
+    keys.add(key);
+    if (transfer) transfers.add(transfer);
+    return true;
+  });
+}
+
 // A provider cooldown is not a failed acquisition attempt. A usable choice
 // can end a partial search, but a negative decision needs the missing sources.
 export async function discover<Batch extends { offers: readonly unknown[] }, Failure, Result>(input: {
@@ -60,6 +75,14 @@ export class CandidateHistory {
     if (!choice || choice.baseline !== baseline || position > choice.position) return;
     if (position < choice.position || this.find(choice.key)) return "skip";
     return choice;
+  }
+
+  // Only a confirmed rejection advances the saved ranking. Timeouts and
+  // unknown registration outcomes must resume the same choice.
+  predecessor(position: number, baseline: string) {
+    const choice = this.latest;
+    if (choice && choice.position + 1 === position && choice.baseline === baseline && this.find(choice.key))
+      return choice;
   }
 
   select(choice: Choice) {

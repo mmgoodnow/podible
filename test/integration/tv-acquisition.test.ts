@@ -1551,6 +1551,45 @@ test.each(["unrelated", "stalled", "stops", "matching"] as const)("sibling pack 
   } finally { await s.close(); }
 });
 
+test.each(["resume","tamper"] as const)("TV uses only reviewed fallback downloads after a restart: %s", async scenario => {
+  const s = await setup(["tvdb:201"]);
+  try {
+    convertApplication(s.db);
+    const bad = s.fixture.addRelease("bad",["tvdb:201"],{invalid:true});
+    const copy = s.fixture.addRelease("cross-seed-only",["tvdb:201"]);
+    const good = s.fixture.addRelease("second",["tvdb:201"]);
+    const {services} = s.fixture;
+    const decider = services.decider;
+    services.decider = entry => ({...decider(entry),select:async () => ({
+      offer:bad,reason:"First",matchingOffers:[copy],alternatives:[{offer:good,review:{reason:"Second"}}],
+    })});
+    const job = s.enqueue().job_id!;
+    expect(await operationDispatcher(s.context)()).toBe(true);
+    s.reopen();
+    services.search = async () => { throw new Error("Repeated search"); };
+    services.decider = entry => ({...decider(entry),select:async () => { throw new Error("Repeated selection"); }});
+    const tick = operationDispatcher(s.context);
+    if (scenario === "tamper") expect(s.db.query(`UPDATE app_state SET value_json=json_set(value_json,
+      '$.review.alternatives[0].offer.url','https://changed.invalid/') WHERE key GLOB 'release-selection:tv:*'`).run().changes).toBe(1);
+    const finish = async () => {
+      for (let i=0; i<10 && s.repo.getJobStatus(job)==="queued"; i++) {
+        s.repo.operations.signalTransfers();
+        await tick();
+      }
+    };
+    if (scenario === "tamper") {
+      await expect(finish()).rejects.toThrow("Mismatched selection checkpoint");
+      expect(s.fixture.stats.snatches).toBe(1);
+      return;
+    }
+    await finish();
+    expect(s.repo.getJobStatus(job)).toBe("succeeded");
+    expect(s.fixture.inspections.map(i => i.key)).toEqual([bad.key,good.key]);
+    expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(1);
+    expect(s.fixture.stats.snatches).toBe(2);
+  } finally { await s.close(); }
+});
+
 test("a rejected TV torrent remains eligible for a different episode range and is not downloaded twice", async () => {
   const entry = seasonCatalog(2);
   entry.episodes.forEach((ep, i) => { ep.numbering[0]!.season = i + 1; });

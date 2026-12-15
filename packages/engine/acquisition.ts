@@ -86,7 +86,7 @@ export type MediaAdapter<A, R, D, S, I, V> = Scope & {
   exhausted(): Promise<"done">;
 } & (
   // A multipart request can submit several independent, durable child jobs.
-  { enqueueDownloads(release: R): Selection<"queued"> } |
+  { enqueueDownloads(release: R): Selection<"queued" | RejectedRelease> } |
   (Registration<R, D, S, I, V> & {
     resumePublication?(): Promise<"done" | undefined>;
     restore?(): Promise<Recovery<A, R, D, S> | undefined>;
@@ -174,7 +174,6 @@ export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S
   adapter.assertActive();
   const attempts = typeof adapter.attempts === "function" ? await adapter.attempts() : adapter.attempts;
   const queue = attempts.slice(start);
-  let queued = false;
   for (let position = 0; position < queue.length; position++) {
     adapter.assertActive();
     const release = await adapter.select(queue[position]!, {
@@ -190,14 +189,17 @@ export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S
     if ("enqueueDownloads" in adapter) {
       adapter.assertActive();
       const outcome = await adapter.enqueueDownloads(release);
-      if (outcome === "done") return "done";
-      if (outcome === "queued") queued = true;
+      if (outcome instanceof RejectedRelease) {
+        if (await recover(adapter, outcome) === "done") return "done";
+        continue;
+      }
+      // A handoff includes all its parts. Later choices are replacements,
+      // not more downloads to launch in parallel.
+      if (outcome !== "retry") return "done";
       continue;
     }
     if (await registerRelease(adapter, release, "new") === "done") return "done";
   }
-  adapter.assertActive();
-  if (queued) return "done";
   adapter.assertActive();
   return adapter.exhausted();
 }

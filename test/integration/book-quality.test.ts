@@ -23,6 +23,7 @@ import { inspectMetainfo } from "../../src/media/metainfo";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { feedIdentity } from "../../src/media/release-inbox";
 import { processAcquireJob } from "../../src/worker/acquire";
+import { bookRecovery } from "../../src/worker/book-recovery";
 import { processDownloadJob } from "../../src/worker/downloads";
 import { processImportJob } from "../../src/worker/imports";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
@@ -654,9 +655,10 @@ for (const outcome of ["blocked", "changed-location", "manual-hold", "listing-re
   });
 }
 
-for (const scenario of [null, 0, 1, "multipart"] as const) test(`book discovery keeps the format reservation until all selected groups have a decision (interrupt: ${scenario})`, async () => {
-  const multipart = scenario === "multipart";
-  const interrupt = multipart ? 1 : scenario;
+for (const scenario of [null, 0, 1, "multipart","multipart-only","stalled","tampered","failed","exhausted","changed"] as const) test(`book discovery queues one complete edition at a time (interrupt: ${scenario})`, async () => {
+  const multipart = scenario === "multipart" || scenario === "multipart-only";
+  const interrupt = multipart ? 1 : scenario === "tampered" ? 0 : typeof scenario === "number" ? scenario : null;
+  const firstRejected = scenario === 1 || scenario === "failed";
   const f = await fixture("ebook");
   try {
     const old = f.manifestation();
@@ -664,7 +666,7 @@ for (const scenario of [null, 0, 1, "multipart"] as const) test(`book discovery 
     convertApplication(f.db);
     const feed = feedIdentity({name:"Fixture",baseUrl:"https://fixture.invalid/api"},"ebook");
     f.repo.releaseInbox.ensureFeed(feed,"Fixture","ebook",new Date().toISOString());
-    const offers = ["illustrated","standard"].map(guid => {
+    const offers = ["illustrated","standard","later"].map(guid => {
       const torrentBytes = bencode.encode({info:{name:guid+".pdf",length:100,"piece length":16384,pieces:Buffer.alloc(20)}});
       const infoHash = inspectMetainfo(torrentBytes).infoHash;
       const source = {provider:"Fixture",providerGuid:guid,url:"https://fixture.invalid/"+guid,infoHash};
@@ -672,12 +674,22 @@ for (const scenario of [null, 0, 1, "multipart"] as const) test(`book discovery 
       return {...source,title:"A complete book Author English "+guid+" PDF",guid,mediaType:"ebook" as const,
         sizeBytes:100,seeders:5,leechers:0,raw:{}};
     });
-    const ids = f.repo.releaseInbox.ingest(feed,offers,new Date().toISOString());
+    if (scenario === "failed") {
+      // A different listing without an advertised hash resolves to an old failed transfer.
+      f.repo.bookReleases.create({ bookId:f.book.id, mediaType:"ebook", title:"Old copy", provider:"Other",
+        url:"https://fixture.invalid/old", infoHash:offers[0]!.infoHash, status:"failed" });
+    }
+    const ids = f.repo.releaseInbox.ingest(feed,offers.slice(0,multipart ? 3 : 2).map((offer,i) =>
+      scenario === "failed" && i === 0 ? {...offer, infoHash:null} : offer),new Date().toISOString());
     const job = f.repo.createJob({type:"acquire",bookId:f.book.id,payload:{
       bookId:f.book.id,media:["ebook"],feedCandidateIds:ids,considerUpgrade:true,
     }});
-    const review = model([{selections:multipart ? [{parts:[0,1]}] : [{parts:[0]},{parts:[1]}],confidence:1,reason:"Complete editions"},
-      good,interrupt === 1 ? good : {...good,improvement:"equal"}]);
+    const selections = scenario === "multipart-only" ? [{parts:[0,1]}] :
+      multipart ? [{parts:[0,1]},{parts:[2]}] : [{parts:[0]},{parts:[1]}];
+    const review = model([{selections,confidence:1,reason:"Complete editions"},
+      scenario === 1 ? {...good,improvement:"equal"} : good,scenario === "exhausted" ? {...good,improvement:"equal"} : good,
+      {primaryQuery:"A complete book Author",alternateQuery:null},
+      {selections:[{parts:[0]}],confidence:1,reason:"New edition"},good]);
     const client = new MockBookTorrentClient(path.join(f.root,".podible","downloads"));
     const ctx = {repo:f.repo,getSettings:()=>f.settings,modelProvider:review.provider,bookTorrentClient:client,onLog() {}};
     if (interrupt !== null) {
@@ -689,6 +701,14 @@ for (const scenario of [null, 0, 1, "multipart"] as const) test(`book discovery 
       client.beforeAdd = hash => { expect(hash).toBe(offers[interrupt]!.infoHash); };
       ctx.repo = new BooksRepo(f.db);
       f.db.run("UPDATE operations SET due_ms=0 WHERE kind='acquire'");
+      if (multipart) f.db.run("UPDATE books SET author='Corrected author' WHERE id=?", [f.book.id]);
+      if (scenario === "tampered") {
+        f.db.run(`UPDATE operations SET state_json=json_set(state_json,
+          '$.ebook.decision.selections[1].parts[0].url','https://fixture.invalid/changed') WHERE kind='acquire'`);
+        await expect(operationDispatcher(ctx)()).rejects.toThrow("Mismatched book ranking");
+        expect(client.adds).toHaveLength(0);
+        return;
+      }
     }
     const tick = operationDispatcher(ctx);
     const offline = multipart ? spyOn(globalThis, "fetch").mockRejectedValue(new Error("Indexer offline")) : undefined;
@@ -697,17 +717,59 @@ for (const scenario of [null, 0, 1, "multipart"] as const) test(`book discovery 
       if (offline) expect(offline).not.toHaveBeenCalled();
     } finally { offline?.mockRestore(); }
     expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
-    const selected = offers.slice(0,interrupt === 1 ? 2 : 1);
+    const selected = multipart ? offers.slice(0,2) : [offers[firstRejected ? 1 : 0]!];
     expect(client.adds).toEqual(selected.map(offer => offer.infoHash));
-    expect(review.calls).toHaveLength(multipart ? 2 : 3);
+    expect(review.calls).toHaveLength(firstRejected ? 3 : 2);
     expect(f.repo.listJobsByType("download")).toHaveLength(selected.length);
+    if (multipart) {
+      const ids = f.repo.listJobsByType("download").map(job => JSON.parse(job.payload_json!).remainingChoices);
+      expect(ids[0]).toMatch(/^[a-f0-9]{64}$/);
+      expect(ids[0]).toEqual(ids[1]);
+      for (const child of f.repo.listJobsByType("download")) {
+        const release = f.repo.bookReleases.get(child.release_id!)!;
+        const policy = bookRecovery(ctx,child,release,{});
+        policy.transaction(() => {
+          policy.record({key:String(release.id),reason:"stalled"},"next");
+          return "retry";
+        });
+      }
+      expect(f.repo.listJobsByType("acquire").filter(j => j.id !== job.id)).toHaveLength(1);
+    }
     expect(f.db.query(`SELECT item_id,reference ->> '$.position' FROM lifecycle_events
       WHERE event='candidate-selected' AND reference ->> '$.acquisitionId'=? ORDER BY sequence`).values("discovery:"+job.id))
-      .toEqual((multipart ? [selected[0]] : selected).map((_,index) => ["ebook:"+f.book.id,index]));
+      .toEqual((scenario === "failed" ? [0,1] : [firstRejected ? 1 : 0]).map(position => ["ebook:"+f.book.id,position]));
     expect(JSON.stringify(f.db.query("SELECT reference FROM lifecycle_events").values())).not.toContain("fixture.invalid");
     expect(f.db.query(`SELECT item_id,reference ->> '$.reason' FROM lifecycle_events
       WHERE event='candidate-rejected' AND reference ->> '$.acquisitionId'=?`).values("discovery:"+job.id))
-      .toEqual(interrupt === 1 ? [] : [["ebook:"+f.book.id,"not-improved"]]);
+      .toEqual(firstRejected ? [["ebook:"+f.book.id,scenario === "failed" ? "blocked" : "not-improved"]] : []);
+    if (scenario === "stalled" || scenario === "exhausted" || scenario === "changed") {
+      const resume = () => operationDispatcher({...ctx,repo:new BooksRepo(f.db),downloadNetworkAvailable:async () => true})();
+      expect(await resume()).toBe(true);
+      expect(await resume()).toBe(true);
+      const hash = offers[0]!.infoHash;
+      const record = client.records.get(hash)!;
+      record.snapshot.observedAt = new Date(Date.parse(record.snapshot.observedAt)+11*60_000).toISOString();
+      expect(f.repo.operations.signalTransfers("torrent:"+hash)).toBe(1);
+      expect(await resume()).toBe(true);
+      const recovery = f.repo.listJobsByType("acquire")[0]!;
+      expect(recovery.id).not.toBe(job.id);
+      const search = spyOn(service,"runSearchBatch").mockResolvedValue({results:offers,failures:[]});
+      try {
+        if (scenario === "changed") {
+          client.beforeAdd = () => { throw new Error("Interrupted backup"); };
+          await expect(resume()).rejects.toThrow("Interrupted backup");
+          client.beforeAdd = () => {};
+          f.settings.agents.editionPreference = "Prefer the new edition";
+          f.db.run("UPDATE operations SET due_ms=0 WHERE kind='acquire'");
+          search.mockResolvedValue({results:[offers[2]!],failures:[]});
+        }
+        expect(await resume()).toBe(true);
+        expect(search).toHaveBeenCalledTimes(scenario === "stalled" ? 0 : 1);
+      } finally { search.mockRestore(); }
+      expect(f.repo.getJobStatus(recovery.id)).toBe("succeeded");
+      expect(review.calls).toHaveLength(scenario === "stalled" ? 3 : 6);
+      expect(client.adds).toEqual([offers[0]!.infoHash,offers[scenario === "stalled" ? 1 : 2]!.infoHash]);
+    }
     expect(f.chosen()).toBe(old.id);
   } finally { await f.close(); }
 });
