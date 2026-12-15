@@ -6,7 +6,8 @@ import type { BooksRepo } from "../repo";
 import { durableStep, type WorkerContext } from "../worker/context";
 import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage";
 import { videoQualityPolicySchema } from "@podible/video/quality";
-import { tvRoots } from "./publication";
+import { reconcileTvView, tvRoots } from "./publication";
+import { recoverPublishedView } from "../worker/media-completion";
 import { type TvServices } from "./runtime";
 import type { TvEpisode } from "./types";
 import { tvIntakeSchema } from "./decision";
@@ -123,9 +124,16 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
       intake.feedOffers.some(offer => !offer.inboxId || tvSeasonPackHint(offer.title) !== promotion.season) ||
       JSON.stringify(intake.batchEpisodeIds) !== JSON.stringify(promotion.episodeIds)))
     throw new Error("Invalid feed season promotion intent");
-  if (acquisition.finished_at) return null;
   const settings = ctx.getSettings();
   const configuredRoots = () => tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath);
+  if (acquisition.finished_at) {
+    const version = repo.attemptVersionId(acquisition.id);
+    if (version && repo.activeEpisodes(target.id).some(row => row.version_id === version)) {
+      const roots = configuredRoots();
+      await recoverPublishedView(ctx, roots.contentRoot, active => reconcileTvView(repo, roots, active));
+    }
+    return null;
+  }
   const roots = promotion ? await durableStep(ctx, "tv:promotion-roots", configuredRoots) : configuredRoots();
   const { configuration, scope } = registrationIdentity(ctx,services,requestId,target,promotion,!!inspections);
 

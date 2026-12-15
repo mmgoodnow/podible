@@ -188,6 +188,7 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
   }
 
   return activateVerified({
+    batch: { scope:[media + ":" + bookId] },
     assertActive,
     transaction: commit => repo.transaction(commit),
     bindings() {

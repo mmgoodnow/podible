@@ -1,4 +1,5 @@
 import { publishWhenVerified } from "../worker/media-completion";
+import { reconcileBatch, type PublicationBatch } from "@podible/engine/activation";
 import { recordPublicationLatency, recordViewLatency, savedCompletionTime } from "../media/acquisition-latency";
 import { durableStep } from "../worker/context";
 import { publishTvVersion, TvDemandChanged, TvPromotionRejected, type TvPublicationGuard } from "./publication";
@@ -26,6 +27,24 @@ export function publication(run: TvRun, readRanking: ReturnType<typeof search>["
       return [...new Set(version.files.flatMap(file => file.episodeIds.every(id => batch.get(id)?.length) ? file.episodeIds : []))];
     };
     const selectedKey = facts?.selectedOfferKey ?? facts?.source?.offerKey;
+    const key = (id: number) => `tv:${target.id}:${id}`;
+    const members = new Map((intake.batchEpisodeIds ?? repo.requestedEpisodeIds(run.requestId)).map(id => [key(id),id]));
+    const batch: PublicationBatch = {
+      scope: [...members.keys()],
+      finish() { active(); repo.finishAcquisition(acquisition.id); },
+      partial: promotion ? undefined : {
+        joined: intake.batchEpisodeIds ? undefined : () => {
+          // An unbounded reservation follows the request until settlement.
+          for (const id of repo.requestedEpisodeIds(run.requestId)) members.set(key(id),id);
+          return [...members.keys()];
+        },
+        missing() {
+          const now = Date.now();
+          return run.missing().filter(ep => ep.airDate && Date.parse(ep.airDate) <= now).map(ep => key(ep.id));
+        },
+        enqueue(ids) { run.recover(ids.map(id => members.get(id)!), intake.stalledPacks); },
+      },
+    };
     const scope = { media: "tv" as const, targetId: target.id };
     if (selectedKey && !promotion) await durableStep(ctx, `${prefix}:cross-seed-copies`, () => {
       active();
@@ -64,24 +83,30 @@ export function publication(run: TvRun, readRanking: ReturnType<typeof search>["
           rememberSelectedCopies(ctx.repo, scope, acquisition.id, offer, review.matchingOffers);
         }
         dispatchId = scheduleVideoCopies(ctx.repo, scope, acquisition.id, selectedKey);
-        // The revision advances here. A restart must not try to validate
-        // the old approval against the now-promoted pack.
-        repo.finishAcquisition(acquisition.id);
       },
     } : undefined;
     let skipped = false;
+    let retained = false;
     const publishAttempt = async (scan?: boolean, pendingIsExpected = false, retry = true): Promise<boolean> => {
       try {
         return await publishTvVersion({ repo, roots, library: services.library, targetId: target.id, versionId,
-          assertActive: active, scan, pendingIsExpected, onReconcile, guard, wanted: promotion ? undefined : wanted });
+          assertActive: active, scan, pendingIsExpected, onReconcile, guard, batch, wanted: promotion ? undefined : wanted });
       } catch (error) {
         if (error instanceof TvDemandChanged) {
           // Verification can race a withdrawal. Never promote a different set than Plex checked.
-          if (wanted()?.length === 0) { skipped = true; return true; }
+          skipped = ctx.repo.transaction(() => {
+            active();
+            const projection = wanted();
+            if (!projection || projection.length) return false;
+            reconcileBatch(batch, {withdrawn:true});
+            return true;
+          });
+          if (skipped) return true;
           if (retry) return publishAttempt(true,pendingIsExpected,false);
         }
         if (!guard || !(error instanceof TvPromotionRejected)) throw error;
         stopPromotion(error.message);
+        retained = true;
         return true;
       }
     };
@@ -95,18 +120,11 @@ export function publication(run: TvRun, readRanking: ReturnType<typeof search>["
         return publishAttempt(scan, pendingIsExpected);
       },
     });
+    if (retained) return "done" as const;
     if (dispatchId) runCopyDispatch(ctx.repo, dispatchId);
-    else if (promotion && repo.acquisition(acquisition.id)?.finished_at) return "done" as const;
     if (!skipped) recordPublicationLatency(ctx.repo, { media: "tv", acquisitionId: acquisition.id, queuedAt: acquisition.created_at,
       completeAt, publishingEvent: `tv-acquisition:${acquisition.id}:${eventKey}:publishing`,
       publicationEvent: `tv-published:${target.id}:${versionId}` });
-    if (!dispatchId) await durableStep(ctx, "tv:finish", () => ctx.repo.transaction(() => {
-      active(); repo.finishAcquisition(acquisition.id);
-      if (promotion) return;
-      const remaining = run.missing().filter(episode =>
-        (!intake.batchEpisodeIds || intake.batchEpisodeIds.includes(episode.id)) && episode.airDate && Date.parse(episode.airDate) <= Date.now());
-      if (remaining.length) run.recover(remaining.map(ep => ep.id),intake.stalledPacks);
-    }));
     ctx.onAcquisitionChange?.();
     return "done" as const;
   };

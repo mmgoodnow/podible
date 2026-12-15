@@ -1,5 +1,6 @@
-import { activateVerified, type PublicationBinding } from "@podible/engine/activation";
+import { activateVerified, reconcileBatch, type PublicationBatch, type PublicationBinding } from "@podible/engine/activation";
 import { IncompletePublication } from "@podible/lifecycle/store";
+import type { SyncTransactionCallback } from "../db-transaction";
 import path from "node:path";
 import { measurePublicationPhase, recordPublicationPhase } from "./acquisition-latency";
 import { effectPhase } from "../runtime/execution-effects";
@@ -33,7 +34,7 @@ export async function recoverPublications<T>(pending: readonly T[], recover: (ro
   if (held.length) throw new AggregateError(held, "Incomplete staged publications: " + held.map(e => e.scope).join(", "));
 }
 
-type Stage = () => number | "already-promoted";
+type Stage = () => number | { selected: readonly string[] };
 export type PublicationRecovery = {
   stage(action: Stage): ReturnType<Stage> | false;
   finish(): boolean;
@@ -44,7 +45,8 @@ export function publishToPlex<E>(input: {
   viewRoot: string;
   assertActive(): void;
   recovery?: PublicationRecovery;
-  transaction(commit: () => boolean): boolean;
+  batch?: PublicationBatch;
+  transaction<T>(commit: SyncTransactionCallback<T>): T;
   stage: Stage;
   reconcile(): Promise<unknown>;
   evidence(phase: "reconciliation" | "verification"): { value:E; bindings:PublicationBinding[] };
@@ -54,23 +56,33 @@ export function publishToPlex<E>(input: {
   pendingIsExpected?: boolean;
   failure: string;
   promote(revision: number): undefined;
-  afterPromotion?: () => Promise<void>;
   rollback?: () => Promise<void>;
   complete(): void;
 }) {
   const { media } = input;
+  if (input.batch && input.recovery) throw new Error("Recovery cannot close an acquisition");
   effectPhase("publication:mutex-wait");
   const queued = performance.now();
   return withPublicationLock(input.viewRoot, async () => {
     recordPublicationPhase(media, "lock_wait", performance.now() - queued);
     try {
       effectPhase("publication:stage");
-      const revision = input.recovery ? input.recovery.stage(input.stage) : input.stage();
+      const stage = () => {
+        const result = input.stage();
+        if (typeof result !== "number") {
+          input.assertActive();
+          if (input.batch) reconcileBatch(input.batch, result);
+          input.complete();
+        }
+        return result;
+      };
+      const revision = input.recovery ? input.recovery.stage(stage) : input.transaction(stage);
       if (revision === false) return false;
-      if (revision !== "already-promoted") {
+      if (typeof revision === "number") {
         let evidence: E;
         let verifying = false;
         const promoted = await activateVerified<boolean>({
+          batch: input.batch,
           assertActive: input.assertActive,
           transaction: input.transaction,
           bindings() {
@@ -101,14 +113,17 @@ export function publishToPlex<E>(input: {
           },
           promote() {
             // Recovery acknowledges a previous promotion; it must never select again.
-            if (input.recovery) return input.recovery.finish();
-            effectPhase("publication:promote");
-            input.promote(revision);
+            if (input.recovery) {
+              if (!input.recovery.finish()) return false;
+            } else {
+              effectPhase("publication:promote");
+              input.promote(revision);
+            }
+            input.complete();
             return true;
           },
         });
         if (!promoted) return false;
-        if (!input.recovery) await input.afterPromotion?.();
       }
     } catch (error) {
       await input.rollback?.();
@@ -118,7 +133,6 @@ export function publishToPlex<E>(input: {
     input.assertActive();
     await input.reconcile();
     input.assertActive();
-    input.complete();
     effectPhase("publication:complete");
     return true;
   });

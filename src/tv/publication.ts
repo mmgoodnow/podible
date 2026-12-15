@@ -1,3 +1,5 @@
+import type { PublicationBatch } from "@podible/engine/activation";
+import type { SyncTransactionCallback } from "../db-transaction";
 import { isVideoExtension } from "@podible/video/containers";
 import path from "node:path";
 import { measurePublicationPhase, measureView } from "../media/acquisition-latency";
@@ -90,7 +92,7 @@ export type TvPublicationGuard = {
   onPromote?(): void;
 };
 
-export async function publishTvVersion(input: { repo: TvPublicationStore; roots: TvRoots; library: TvLibrary; targetId: number; versionId: number; assertActive?: () => void; scan?: boolean; pendingIsExpected?: boolean; onReconcile?: (ms: number) => void; guard?: TvPublicationGuard; wanted?: () => number[] | undefined; recovery?: PublicationRecovery }) {
+export async function publishTvVersion(input: { repo: TvPublicationStore; roots: TvRoots; library: TvLibrary; targetId: number; versionId: number; assertActive?: () => void; scan?: boolean; pendingIsExpected?: boolean; onReconcile?: (ms: number) => void; guard?: TvPublicationGuard; wanted?: () => number[] | undefined; recovery?: PublicationRecovery; batch?: PublicationBatch }) {
   const { repo, roots, targetId, versionId, library, guard } = input;
   const active = input.assertActive ?? (() => {});
   let recheckUnchangedPaths: ReadonlySet<string> | undefined;
@@ -114,13 +116,13 @@ export async function publishTvVersion(input: { repo: TvPublicationStore; roots:
     active(); repo.clearPublication(targetId, versionId);
   };
   let fenceFailed = false;
-  const guarded = (action: () => boolean | void) => {
+  const guarded = <T>(action: SyncTransactionCallback<T>) => {
     try { return repo.transaction(() => { active(); return action(); }); }
     catch (error) { fenceFailed = true; throw error; }
   };
   return publishToPlex({
-    media: "tv", viewRoot: roots.viewRoot, assertActive: active, reconcile, recovery: input.recovery,
-    transaction: commit => guarded(commit) === true,
+    media: "tv", viewRoot: roots.viewRoot, assertActive: active, reconcile, recovery: input.recovery, batch: input.batch,
+    transaction: guarded,
     stage() {
       let alreadyPromoted = false;
       if (guard) guarded(() => {
@@ -152,7 +154,8 @@ export async function publishTvVersion(input: { repo: TvPublicationStore; roots:
         repo.stagePublication(targetId,versionId,undefined,ids);
         remember();
       });
-      if (alreadyPromoted) return "already-promoted" as const;
+      if (alreadyPromoted) return { selected:repo.activeEpisodes(targetId)
+        .filter(row => row.version_id === versionId).map(row => `tv:${targetId}:${row.episode_id}`) };
       return pending()!.expected_revision;
     },
     evidence(phase) {

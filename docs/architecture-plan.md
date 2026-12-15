@@ -40,7 +40,7 @@ replays the same situation across families. Delete the old decision paths.
 | Situation | What to consolidate | What should stay different |
 |---|---|---|
 | A choice needs multiple transfers | The [engine](../packages/engine/acquisition.ts) resumes a transfer, but [books](../src/worker/acquire.ts) still decide how to reserve a group, reconcile each submitted part, and hand off to child jobs without two siblings both starting a replacement. Make this capability available to any family. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
-| A version is ready or the publisher stopped responding | Move the decision to resume publication, finish the acquisition or find missing members out of [movie](../src/movies/acquisition-publication.ts), [TV](../src/tv/acquisition-publication.ts) and [book](../src/worker/imports.ts) handoffs. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. |
+| The publisher stopped responding | The [engine](../packages/engine/activation.ts) now closes verified batches and allocates missing work together. Still unify how [movie](../src/movies/acquisition-publication.ts), [TV](../src/tv/acquisition-publication.ts) and [book](../src/worker/imports.ts) recover a staged version before searching again. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. |
 | The last requester leaves, or returns | Replace [video cancellation and reconciliation](../src/media/request-lifecycle.ts) and [item job scheduling](../src/db/lifecycle/item-jobs.ts) with one calculation of which jobs, transfers and publications remain wanted. A withdrawal is not a deletion request. | A request can cover one format, a whole season or an exact performance. |
 | Cleanup is interrupted | Replace the independent [movie](../src/media/retention-execution.ts) and [TV](../src/media/tv-retention-execution.ts) staging and restore sequences and [item-only retirement loop](../src/worker/item-operation.ts). Separate removing a client registration from deleting files. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. |
 
@@ -1039,8 +1039,8 @@ them in the transaction that selects the version. No publisher call holds
 the transaction open. Book imports, repairs and upgrades, Plex and the test
 album use the gate. The album also saves a fingerprint of the file mapping
 and source at staging, not a hash of the media. An interrupted worker cannot
-approve a changed mapping on restart. This does not unify the earlier
-decision to stage a version or the later decision to finish an acquisition.
+approve a changed mapping on restart. Staging and restart remain separate
+from the verification and completion transaction.
 
 Independent review reproduced three regressions. A rejected [book
 selection](../test/unit/importer.test.ts) cannot fall back to a different
@@ -1066,6 +1066,31 @@ Withdrawal also cancels a job with unknown co-owners without stopping their
 transfer. Local acceptance: 2,783 tests, typecheck, web build, generated
 database types, runtime scripts and previous-worker upgrade/restore checks
 for revisions 18 and 20 through 25 passed. No live rehearsal or cutover.
+
+**Completing publication (local):** Previously a crash after selecting a
+movie could repeat the scan and verify calls. A partial pack could become
+available with no job for the missing episodes. The [engine](../packages/engine/activation.ts)
+checks the batch scope, then selects, records availability, closes the
+reservation and queues still-wanted gaps in the same SQLite transaction.
+An indivisible group must be complete. A withdrawal can remove a staged
+part without authorizing a new publication. This does not make filesystem
+changes or external service calls transactional.
+
+The [movie](../test/integration/movie-acquisition.test.ts) and
+[partial TV](../test/integration/tv-acquisition.test.ts) dispatcher tests
+interrupt the worker on both sides of that commit. A failed finish rolls
+back selection. A lost acknowledgement after commit resumes without another
+Plex scan, download or successor. A [repair reported immediately afterwards](../test/integration/release-health.test.ts)
+gets its own job instead of joining the completed one.
+
+Independent review reproduced two missing recovery paths. A restarted
+worker now reconciles the live view if the committed version is still
+selected, including after an obstruction prevented removal of the old link.
+It does not submit or select again. An unbounded reservation on a pre-cutover
+database can gain another member during verification. That member can join
+the successor but never the already verified selection. Local checks:
+2,793 tests, typecheck, web build, generated database types, runtime
+scripts and the seven previous-worker restore rehearsals passed.
 
 ### Migration and rollback
 

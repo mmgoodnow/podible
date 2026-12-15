@@ -144,7 +144,10 @@ test("movie publication atomically queues email and Pushover once, including a w
     expect(repo.notifications.watchStatus(watcher.id, title)).toBe("watching");
     expect(pendingDeliveries(db)).toEqual([]);
     db.exec("DROP TRIGGER fail_delivery_write");
-    await expect(publishMovieVersion({ ...input, afterPromotion: () => { throw new Error("interrupted"); } })).rejects.toThrow("interrupted");
+    await expect(publishMovieVersion({ ...input, onReconcile() {
+      if (repo.movies.target(request.targetId)?.active_version_id === versionId) throw new Error("interrupted");
+    } })).rejects.toThrow("interrupted");
+    expect(repo.movies.publications()).toHaveLength(0);
 
     expect(repo.notifications.watchStatus(watcher.id, title)).toBe("unavailable");
     expect(db.query("SELECT key FROM app_state WHERE key GLOB 'notifications:inbox:*'").all()).toEqual([]);

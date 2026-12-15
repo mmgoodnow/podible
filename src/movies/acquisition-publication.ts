@@ -32,6 +32,7 @@ export function publication(run: MovieRun) {
       async attempt(scan, pendingIsExpected) {
         await assertVideoStorage(ctx.repo, roots.contentRoot);
         return publishMovieVersion({ repo, roots, library: services.library, targetId: target.id, versionId,
+          batch: { scope:["movie:" + target.id], finish() { active(); repo.finishAcquisition(acquisition.id); } },
           publisherId: acquisition.id, assertActive: active, scan, pendingIsExpected, onReconcile });
       },
     });
@@ -64,10 +65,6 @@ export function publication(run: MovieRun) {
       "Publishing to Plex; the previous version stays available until verification",
     );
     await publish(versionId, `${attempt}:publish`, savedCompletionTime(repo.torrent(ref.clientId, ref.nativeId)?.observation_json));
-    await durableStep(ctx, "movie:finish", () => {
-      active();
-      repo.finishAcquisition(acquisition.id);
-    });
     ctx.onAcquisitionChange?.();
     return "done" as const;
   };
@@ -101,7 +98,6 @@ export function publication(run: MovieRun) {
         importDecision: { reason: "An already published canonical version satisfies this target; no download needed" } });
       emit("existing:publish", "publishing", "Adding the existing matching version to this target; no new download");
       await publish(reusable, "existing:publish");
-      await durableStep(ctx, "movie:finish", () => { active(); repo.finishAcquisition(acquisition.id); });
       ctx.onAcquisitionChange?.();
       return "done";
     }

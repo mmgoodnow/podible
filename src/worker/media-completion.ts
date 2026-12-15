@@ -4,10 +4,24 @@ import { TorrentNotFoundError, type TorrentClient } from "../media/torrent-clien
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
 import { advanceDownloadProgress, downloadComplete, downloadDeadline, DOWNLOAD_STALL_MS, assertDownloadObservation, downloadPollDecision,
   type DownloadProgress } from "../media/download-lifecycle";
-import { durableStep, type WorkerContext } from "./context";
+import { assertWorkerActive, durableStep, type WorkerContext } from "./context";
+import { assertVideoStorage } from "../media/video-storage";
 import { currentEffects, effectPhaseReceipt } from "../runtime/execution-effects";
 
 type SavedProgress = { progress: DownloadProgress; offline: boolean };
+
+// A committed publication no longer holds a reservation. On a lost
+// acknowledgement only reconcile today's links, never replay the old plan.
+export async function recoverPublishedView(ctx: WorkerContext, contentRoot: string,
+  reconcile: (active: () => void) => Promise<unknown>) {
+  const active = () => assertWorkerActive(ctx);
+  active();
+  await assertVideoStorage(ctx.repo,contentRoot);
+  active();
+  await reconcile(active);
+  active();
+}
+
 export type TransferWait = {
   begin(name: string, ref: TorrentRef, location: DownloadLocation): SavedProgress | undefined;
   park(saved: SavedProgress, delay: number): never;

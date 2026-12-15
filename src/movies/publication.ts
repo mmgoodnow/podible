@@ -1,4 +1,5 @@
 import { isVideoExtension } from "@podible/video/containers";
+import type { PublicationBatch } from "@podible/engine/activation";
 import path from "node:path";
 import { measureView } from "../media/acquisition-latency";
 import type { MovieRepo } from "./repo";
@@ -99,9 +100,9 @@ export async function publishMovieVersion(input: {
   targetId: number;
   versionId: number;
   publisherId?: number;
+  batch?: PublicationBatch;
   recovery?: PublicationRecovery;
   assertActive?: () => void;
-  afterPromotion?: () => void | Promise<void>;
   scan?: boolean;
   pendingIsExpected?: boolean;
   onReconcile?: (ms: number) => void;
@@ -110,7 +111,7 @@ export async function publishMovieVersion(input: {
   const active = input.assertActive ?? (() => {});
   let recheckUnchangedPaths: ReadonlySet<string> | undefined;
   return publishToPlex({
-    media: "movie", viewRoot: roots.viewRoot, assertActive: active, recovery: input.recovery,
+    media: "movie", viewRoot: roots.viewRoot, assertActive: active, recovery: input.recovery, batch: input.batch,
     transaction: commit => repo.transaction(commit),
     stage() {
       active();
@@ -135,9 +136,6 @@ export async function publishMovieVersion(input: {
     failure: "Plex has not verified the expected movie and content paths; previous version remains active",
     promote(revision) {
       repo.selectVersion(targetId, versionId, revision, { plexVerified: true });
-    },
-    async afterPromotion() {
-      await input.afterPromotion?.();
       active();
       repo.clearPublication(targetId, versionId);
     },

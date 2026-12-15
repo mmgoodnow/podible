@@ -2,6 +2,48 @@
 // existence of a file. Identity includes the ordered paths and media keys.
 export type PublicationBinding = {itemId:string; identity:string};
 
+// A staged version may cover less than the request, but never more. Only
+// splittable batches may reserve a successor for still-unfulfilled members.
+export type PublicationBatch = {
+  scope: readonly string[];
+  finish?(): undefined;
+  partial?: {
+    // Late reservations may need work but cannot inherit an earlier proof.
+    joined?(): readonly string[];
+    missing(): readonly string[];
+    enqueue(items: string[]): undefined;
+  };
+};
+
+function assertScope(batch: PublicationBatch, projected: readonly string[]) {
+  const scope = new Set(batch.scope);
+  if (!scope.size || scope.size !== batch.scope.length || batch.scope.some(id => !id) ||
+      projected.length !== new Set(projected).size ||
+      projected.some(id => !scope.has(id)) || (!batch.partial && projected.length !== scope.size))
+    throw new Error("Publication outside the acquisition scope");
+}
+
+// Runs under the same write lock as promotion. Read demand before closing
+// the reservation, release it before allocating the remaining work.
+function settle(batch: PublicationBatch, verified: readonly string[]) {
+  const missing = new Set(batch.partial?.missing());
+  if (verified.some(id => missing.has(id))) throw new Error("Verified publication still missing");
+  const reserved = new Set([...batch.scope, ...(batch.partial?.joined?.() ?? [])]);
+  const remaining = [...reserved].filter(id => missing.has(id));
+  batch.finish?.();
+  if (batch.partial && remaining.length) batch.partial.enqueue(remaining);
+}
+
+// When the operation outlived a previously committed projection, use the
+// actual active members under the lock. A withdrawal is never a proof.
+export function reconcileBatch(batch: PublicationBatch, result:
+  { selected: readonly string[] } | { withdrawn: true }) {
+  const verified = "selected" in result ? result.selected : [];
+  if ("selected" in result && !verified.length) throw new Error("Missing selected publication");
+  assertScope(batch, verified);
+  settle(batch, verified);
+}
+
 export function exactCoverage(expected: readonly string[], actual: readonly string[]) {
   const ids = new Set(actual);
   return ids.size === actual.length && ids.size === expected.length &&
@@ -22,6 +64,7 @@ type Publisher<T> = {
 };
 
 type Publication<T> = {
+  batch?: PublicationBatch;
   bindings(): readonly PublicationBinding[];
   assertActive?(): void;
   eligible?(): void;
@@ -47,6 +90,7 @@ function snapshot(bindings: readonly PublicationBinding[]) {
 // and, for dispatched work, acknowledgement of the operation.
 export async function prepareActivation<T>(input: Publication<T>): Promise<() => T> {
   const {publisher, assertActive} = input;
+  const batch = input.batch && {...input.batch, scope:[...input.batch.scope]};
   const receipts = publisher?.receipts;
   assertActive?.();
   // Retracting a staged item needs proof of scope and withdrawal, not a
@@ -83,6 +127,7 @@ export async function prepareActivation<T>(input: Publication<T>): Promise<() =>
   const expected = snapshot(input.bindings());
   const wanted = [...expected.keys()];
   if (!wanted.length) throw new Error("Empty publication");
+  if (batch) assertScope(batch, wanted);
   if (receipts && !exactCoverage(receipts.wanted,wanted)) throw new Error("Publication changed coverage");
   function unchanged() {
     assertActive?.();
@@ -104,7 +149,9 @@ export async function prepareActivation<T>(input: Publication<T>): Promise<() =>
     }
     if (!verified) return input.unverified();
     input.eligible?.();
-    return input.promote(wanted);
+    const result = input.promote([...wanted]);
+    if (batch) settle(batch, wanted);
+    return result;
   };
 }
 

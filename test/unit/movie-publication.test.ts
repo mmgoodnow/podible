@@ -176,18 +176,9 @@ test("movie upgrade keeps the old playable view until verified and recovers a cr
       "movie 1",
     );
     expect(movieViewEntries(repo.movies, roots)).toHaveLength(2);
-    await expect(
-      publishMovieVersion({
-        repo: repo.movies,
-        roots,
-        library,
-        targetId: requested.targetId,
-        versionId: second,
-        afterPromotion: () => {
-          throw new Error("process crash");
-        },
-      }),
-    ).rejects.toThrow("process crash");
+    // Older workers could commit selection and crash before clearing the intent.
+    const staged = repo.movies.publications()[0]!;
+    repo.movies.selectVersion(requested.targetId, second, staged.expected_revision, { plexVerified:true });
     expect(repo.movies.target(requested.targetId)?.active_version_id).toBe(
       second,
     );

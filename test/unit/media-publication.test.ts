@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { activateVerified, prepareActivation } from "@podible/engine/activation";
+import { activateVerified, prepareActivation, reconcileBatch } from "@podible/engine/activation";
 import { publishToPlex } from "../../src/media/publication";
 import { bookFilesUnder, bookReferences, claimAssetFiles, claimManagedFile, managedFile, physicalFileProof } from "../../src/media/file-inventory";
 
@@ -103,6 +103,79 @@ test("invalid publisher receipts cannot cause writes, even if an obsolete item n
   }
 });
 
+test("a publication cannot include another batch or silently drop part of an indivisible group", async () => {
+  for (const projected of [["one"], ["one", "foreign"], ["one", "two", "foreign"]]) {
+    const effects: string[] = [];
+    await expect(prepareActivation({
+      batch: { scope:["one","two"], finish() { effects.push("finish"); } },
+      bindings: () => projected.map(itemId => ({itemId,identity:"file"})),
+      publisher: { async submit() { effects.push("publish"); } },
+      async verify() { return projected; },
+      promote() { effects.push("select"); },
+      unverified() {},
+    })).rejects.toThrow("acquisition scope");
+    expect(effects).toEqual([]);
+  }
+});
+
+test("reserve only live gaps in the original batch, atomically with activation and completion", async () => {
+  using db = new Database(":memory:");
+  db.run("CREATE TABLE actions(action TEXT)");
+  const write = (value:string) => db.run("INSERT INTO actions VALUES (?)", [value]);
+  const actions = () => db.query("SELECT action FROM actions ORDER BY rowid").values().flat();
+  const scope = ["a","b","withdrawn","c"];
+  let fail = true;
+  const publish = () => activateVerified({
+    batch:{
+      scope,
+      finish() { write("finish"); },
+      partial:{
+        missing() {
+          expect(db.inTransaction).toBe(true);
+          expect(actions()).toEqual(["select"]);
+          return ["c","unrelated","b","b"];
+        },
+        enqueue(ids) {
+          for (const id of ids) write("queue:" + id);
+          if (fail) throw new Error("no space");
+        },
+      },
+    },
+    transaction:commit => db.transaction(commit)(),
+    bindings:() => [{itemId:"a",identity:"path"}],
+    async verify() {
+      expect(db.inTransaction).toBe(false);
+      scope.push("unrelated");
+      return ["a"];
+    },
+    promote() { write("select"); },
+    unverified() { throw new Error("Unexpected failure"); },
+  });
+  await expect(publish()).rejects.toThrow("no space");
+  expect(actions()).toEqual([]);
+  scope.pop();
+  fail = false;
+  await publish();
+  expect(actions()).toEqual(["select","finish","queue:b","queue:c"]);
+});
+
+test("an old selection must prove its members; withdrawing a projection may leave unrelated work", () => {
+  const writes:string[] = [];
+  const batch = {
+    scope:["a","b"],
+    finish():undefined { writes.push("finish"); },
+    partial:{
+      missing:() => ["b","unrelated"],
+      enqueue(ids:string[]):undefined { writes.push(...ids); },
+    },
+  };
+  for (const selected of [[],["foreign"],["a","a"],["b"]])
+    expect(() => reconcileBatch(batch,{selected})).toThrow();
+  expect(writes).toEqual([]);
+  reconcileBatch(batch,{withdrawn:true});
+  expect(writes).toEqual(["finish","b"]);
+});
+
 test("losing ownership while verifying prevents selection", async () => {
   let active = true, promoted = false;
   await expect(activateVerified({
@@ -131,5 +204,5 @@ for (const media of ["movie", "tv"] as const) test(media + " pending verificatio
   expect(await attempt(false)).toBe(false);
   expect(calls.splice(0)).toEqual(["stage", "view", "check:new-path"]);
   expect(await attempt(true)).toBe(true);
-  expect(calls).toEqual(["stage", "view", "check:new-path", "select:7", "view", "ready"]);
+  expect(calls).toEqual(["stage", "view", "check:new-path", "select:7", "ready", "view"]);
 });

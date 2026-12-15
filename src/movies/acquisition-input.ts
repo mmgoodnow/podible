@@ -8,6 +8,8 @@ import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage"
 import { assessVideoUpgrade, evaluateVideoQuality, videoQualityPolicySchema } from "@podible/video/quality";
 import type { MovieServices } from "./operations";
 import { assessConfirmedNukeReplacement } from "../media/release-health";
+import { reconcileMovieView } from "./publication";
+import { recoverPublishedView } from "../worker/media-completion";
 
 export const movieAcquisitionPayloadSchema = z.object({
   acquisitionId: z.number().int().positive(),
@@ -50,10 +52,14 @@ export async function prepareMovie(
   const movie = target && repo.movie(target.movie_id);
   if (!acquisition || !target || !movie || acquisition.job_id !== job.id)
     throw new Error("Invalid movie acquisition identity");
-  // Domain completion can commit before the operation acknowledges it.
-  // Replay may acknowledge that result, never make a new selection.
-  if (acquisition.finished_at) return null;
   const settings = ctx.getSettings();
+  if (acquisition.finished_at) {
+    if (target.active_version_id && repo.importedVersion(acquisition.id) === target.active_version_id) {
+      const roots = movieRoots(settings.movies.managedRoot, settings.movies.plexViewPath);
+      await recoverPublishedView(ctx, roots.contentRoot, active => reconcileMovieView(repo, roots, active));
+    }
+    return null;
+  }
   const roots = movieRoots(
     settings.movies.managedRoot,
     settings.movies.plexViewPath,

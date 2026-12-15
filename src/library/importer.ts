@@ -239,6 +239,7 @@ export async function importReleaseFromPath(
   if (existing) {
     let files: ReturnType<BooksRepo["assets"]["getAssetFiles"]>;
     const dispatchId = await activateVerified({
+      batch: { scope:[itemId] },
       assertActive,
       transaction: commit => repo.transaction(commit),
       bindings() {
@@ -320,6 +321,7 @@ export async function importReleaseFromPath(
   // Publish the container, files, and derived book metadata together. The
   // import identity reconciles a crash after commit but before step checkpoint.
   const { asset, dispatchId } = await activateVerified({
+    batch: { scope:[itemId] },
     assertActive,
     transaction: commit => repo.transaction(commit),
     bindings() {

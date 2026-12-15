@@ -39,6 +39,7 @@ export async function reconcilePublication(repo: BooksRepo, command: ItemCommand
   let projection: ReturnType<typeof publicationSnapshot>;
   const done = {to:"done"} as const;
   return prepareActivation({
+    batch:{ scope:[...wanted] },
     assertActive() {
       active();
       const current = jobs.scope(command,"reconcile");

@@ -282,22 +282,19 @@ test("a candidate reported nuked during Plex verification is fenced at final pro
   } finally { await s.close(); }
 });
 
-test("a nuke after promotion queues a follow-up instead of attaching repair to the finishing job", async () => {
+test.each([false,true])("a nuke after promotion queues a follow-up instead of attaching repair to the finishing job (converted=%s)", async converted => {
   const s = await setup();
   try {
+    if (converted) convertApplication(s.db);
     const old = await s.initial();
     s.fixture.addOffer("replacement", 1920);
     const firstReport = s.report(old.source.id);
     let followup: ReturnType<typeof s.report> | null = null;
-    const context = { ...s.context, execution: {
-      key: "nuke-after-promotion", assertActive() {}, sleep: async () => {},
-      run: async <T>(name: string, action: () => T | Promise<T>): Promise<T> => {
-        if (name === "movie:finish") {
-          const source = s.repo.movies.downloads(s.request.targetId).find((entry) => entry.offer_key === "replacement")!;
-          followup = s.report(source.id, "Defect confirmed just after promotion");
-        }
-        return action();
-      },
+    const context = { ...s.context, onPlexChange: () => () => {
+      if (s.repo.movies.target(s.request.targetId)?.active_version_id === old.versionId) return;
+      expect(s.repo.movies.acquisition(firstReport.replacements[0].acquisitionId)?.finished_at).toBeTruthy();
+      const source = s.repo.movies.downloads(s.request.targetId).find((entry) => entry.offer_key === "replacement")!;
+      followup = s.report(source.id, "Defect confirmed just after promotion");
     } };
     await acquireMovie(context, s.repo.getJob(firstReport.replacements[0].jobId)!, s.fixture.services);
     expect(followup).not.toBeNull();

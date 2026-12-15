@@ -490,6 +490,33 @@ test("a late viewer does not join a narrowed search for other episodes", async (
   } finally { await s.close(); }
 });
 
+test("legacy unbatched TV publication preserves a job for an episode added during verification", async () => {
+  const s = await setup(["tvdb:201"]);
+  try {
+    const { requestId, targetId, episodeIds } = s.request;
+    const viewer = s.repo.tv.requestById(requestId)!.user_id;
+    const initial = s.enqueue();
+    s.fixture.addRelease("first", ["tvdb:201"]);
+    s.fixture.services.library.verify = async () => {
+      const extended = s.repo.tv.request(viewer, catalog(), defaultVideoQualityPolicy, ["tvdb:201", "tvdb:202"]);
+      expect(extended.requestId).toBe(requestId);
+      queueTvSeasons(s.repo, requestId);
+      return true;
+    };
+    await acquireTv(s.context, s.repo.getJob(initial.job_id!)!, s.fixture.services);
+    s.reopen();
+    expect(s.repo.tv.acquisition(initial.id)!.finished_at).toBeTruthy();
+    expect(s.repo.tv.activeEpisodes(targetId).map(row => row.episode_id)).toEqual(episodeIds);
+    const missing = s.repo.tv.missingEpisodes(requestId);
+    expect(missing.map(ep => ep.key)).toEqual(["tvdb:202"]);
+    const remaining = s.repo.tv.openJobs(targetId);
+    expect(remaining).toHaveLength(1);
+    const { attempt } = remaining[0]!;
+    expect(s.repo.getJobStatus(attempt.job_id!)).toBe("queued");
+    expect(JSON.parse(attempt.decision_json!).batchEpisodeIds).toEqual([missing[0]!.id]);
+  } finally { await s.close(); }
+}, publicationTestTimeoutMs);
+
 test.each(["interrupted","combined"])("partial TV publication hands off uncovered episodes (%s)", async scenario => {
   const keys = ["tvdb:201","tvdb:202","tvdb:203"];
   const s = await setup(keys);
@@ -514,9 +541,10 @@ test.each(["interrupted","combined"])("partial TV publication hands off uncovere
       s.db.exec(`CREATE TRIGGER interrupt_finish BEFORE UPDATE OF status ON lifecycle_acquisitions
         WHEN NEW.status='finished' BEGIN SELECT RAISE(ABORT,'interrupt finish'); END`);
     }
-    let checks = 0;
-    s.fixture.services.library.verify = async () => {
-      if (++checks === 1) withdrawTvRequest(s.repo,s.request.requestId);
+    const verified: number[][] = [];
+    s.fixture.services.library.verify = async (_entry, files) => {
+      verified.push(files.flatMap(file => file.episodes.map(ep => ep.id)));
+      if (verified.length === 1) withdrawTvRequest(s.repo,s.request.requestId);
       return true;
     };
     const job = pack!.acquisition.job_id!;
@@ -528,15 +556,30 @@ test.each(["interrupted","combined"])("partial TV publication hands off uncovere
         if (!await tick()) await Bun.sleep(5);
       }
     };
+    let recorded: number | undefined;
     if (!combined) {
       await expect(drive()).rejects.toThrow("interrupt finish");
-      expect(s.repo.tv.activeEpisodes(second.targetId)).toHaveLength(1);
+      expect(s.repo.tv.activeEpisodes(second.targetId)).toEqual([]);
+      expect(s.repo.tv.target(second.targetId)?.revision).toBe(0);
+      expect(s.repo.tv.acquisition(pack!.acquisition.id)!.finished_at).toBeNull();
+      expect(s.repo.tv.acquisitions(second.targetId)).toHaveLength(1);
+      recorded = s.repo.tv.attemptVersionId(pack!.acquisition.id);
+      expect(s.repo.tv.version(recorded!)?.episodeIds).toEqual(s.request.episodeIds.slice(0, 2));
+      expect(verified).toEqual([s.request.episodeIds.slice(0, 2), [second.episodeIds[0]!]]);
+      expect(s.fixture.stats.searches).toBe(1);
       s.reopen();
       s.db.exec("DROP TRIGGER interrupt_finish; UPDATE operations SET due_ms=0 WHERE kind='tv_acquire'");
     }
     await drive();
     expect(s.repo.getJobStatus(job)).toBe("succeeded");
-    expect(checks).toBe(2);
+    expect(s.repo.tv.acquisition(pack!.acquisition.id)!.finished_at).not.toBeNull();
+    expect(verified).toHaveLength(combined ? 2 : 3);
+    if (!combined) {
+      expect(verified[2]).toEqual([second.episodeIds[0]!]);
+      expect(s.repo.tv.activeEpisodes(second.targetId)[0]!.version_id).toBe(recorded!);
+      expect(s.fixture.stats.searches).toBe(1);
+      expect(s.fixture.selections).toHaveLength(1);
+    }
     expect(s.repo.tv.target(second.targetId)?.revision).toBe(1);
     expect(s.repo.tv.activeEpisodes(second.targetId).map(row => row.episode_id)).toEqual([second.episodeIds[combined ? 1 : 0]!]);
     const remaining = s.repo.tv.acquisitions(second.targetId).filter(a => !a.finished_at);
@@ -2198,6 +2241,80 @@ test.each([false, true])("SQLite restart publishes a recorded reused pack withou
     expect((await assertOwnedViews(s)).find((view) => view.relativePath === original.relativePath)?.contentPath).toBe(original.contentPath);
   } finally { await runtime?.stop(); await s.close(); }
 }, 15_000);
+
+test("ordinary TV partial-pack settlement survives lease loss after Plex publication without replaying effects", async () => {
+  const s = await setup();
+  try {
+    convertApplication(s.db);
+    const {targetId, requestId, episodeIds} = s.request;
+    s.fixture.addRelease("partial", ["tvdb:201", "tvdb:202"]);
+    const initial = s.enqueue();
+    const job = initial.job_id!;
+    const run = s.repo.getJobExecution(job)!.run_id;
+    const revision = s.repo.tv.target(targetId)!.revision;
+    let verifications = 0;
+    const {library} = s.fixture.services;
+    const verify = library.verify;
+    library.verify = async (...args) => { verifications++; return verify(...args); };
+    // Unsubscribe runs after publication returns, before the worker acknowledges the operation.
+    s.context.onPlexChange = () => () => {
+      expect(s.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='running'", [run]).changes).toBe(1);
+    };
+    await expect(finishTvJob(s, job)).rejects.toBeInstanceOf(LostLease);
+    delete s.context.onPlexChange;
+    s.reopen();
+    expect(s.repo.operations.get(run)?.status).toBe("running");
+    const version = s.repo.tv.attemptVersionId(initial.id)!;
+    const active = episodeIds.slice(0, 2).map(episode_id => ({episode_id, version_id:version}));
+    const settled = () => {
+      expect(s.repo.tv.activeEpisodes(targetId)).toEqual(active);
+      expect(s.repo.tv.target(targetId)!.revision).toBe(revision + 1);
+      const successors = s.repo.tv.acquisitions(targetId).filter(row => row.id !== initial.id);
+      expect({finished: s.repo.tv.acquisition(initial.id)!.finished_at !== null, successors: successors.length})
+        .toEqual({finished:true, successors:1});
+      expect(s.repo.tv.publications()).toEqual([]);
+      expect(s.repo.tv.missingEpisodes(requestId).map(ep => ep.id)).toEqual(episodeIds.slice(2));
+      const next = successors[0]!;
+      expect(next.reason).toBe("recovery");
+      expect(JSON.parse(next.decision_json!).batchEpisodeIds).toEqual([episodeIds[2]]);
+      const nextJob = next.job_id!;
+      expect(s.repo.getJobStatus(nextJob)).toBe("queued");
+      expect(s.db.query("SELECT job_id,item_id FROM lifecycle_job_handoffs WHERE previous_job_id=?").values(job))
+        .toEqual([[nextJob, `tv:${targetId}:${episodeIds[2]}`]]);
+      return nextJob;
+    };
+    const successor = settled();
+    const effects = () => ({...s.fixture.stats, verifications, adds:s.fixture.sourceAdds,
+      observations:s.fixture.inspectedHashes.length, inspections:s.fixture.inspections.length});
+    const before = effects();
+    expect(before).toMatchObject({scans:1, verifications:1, adds:1});
+    expect(await operationDispatcher(s.context)()).toBe(true);
+    expect(s.repo.operations.get(run)?.status).toBe("done");
+    expect(s.repo.getJobStatus(job)).toBe("succeeded");
+    expect(settled()).toBe(successor);
+    expect(effects()).toEqual(before);
+  } finally { await s.close(); }
+}, publicationTestTimeoutMs);
+
+test("ordinary TV partial-pack settlement rolls back promotion when finishing the acquisition fails", async () => {
+  const s = await setup();
+  try {
+    convertApplication(s.db);
+    s.fixture.addRelease("partial", ["tvdb:201", "tvdb:202"]);
+    const initial = s.enqueue();
+    const revision = s.repo.tv.target(s.request.targetId)!.revision;
+    s.db.exec(`CREATE TEMP TRIGGER fail_tv_finish AFTER UPDATE OF status ON lifecycle_acquisitions
+      WHEN NEW.id='tv:${initial.id}' AND NEW.status='finished'
+      BEGIN SELECT RAISE(ABORT,'Failed TV settlement'); END`);
+    await expect(finishTvJob(s, initial.job_id!)).rejects.toThrow("Failed TV settlement");
+    s.reopen();
+    expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual([]);
+    expect(s.repo.tv.target(s.request.targetId)!.revision).toBe(revision);
+    expect(s.repo.tv.acquisition(initial.id)!.finished_at).toBeNull();
+    expect(s.repo.tv.acquisitions(s.request.targetId)).toHaveLength(1);
+    expect(s.db.query("SELECT job_id FROM lifecycle_job_handoffs WHERE previous_job_id=?").values(initial.job_id!)).toEqual([]);
+  } finally { await s.close(); }
+}, publicationTestTimeoutMs);
 
 test("SQLite publishes anime partial packs by stable IDs, continues only missing aired episodes and preserves future intent", async () => {
   const s = await setup();

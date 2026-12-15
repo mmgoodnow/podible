@@ -8,10 +8,12 @@ import { runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { BooksRepo } from "../../src/repo";
+import { LostLease } from "../../src/runtime/lease";
 import { defaultSettings } from "../../src/settings";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { acquireMovie } from "../../src/movies/acquisition";
-import { prepareMovie } from "../../src/movies/acquisition-input";
+import { movieRoots, prepareMovie } from "../../src/movies/acquisition-input";
+import { movieViewEntries } from "../../src/movies/publication";
 import { testWorker } from "../fixtures/native-worker";
 import { crossSeedOffer, queueSelectedCrossSeeds } from "../../src/media/cross-seed";
 import { rememberSelectedCopies, selectedCopies } from "../../src/media/selected-copies";
@@ -51,7 +53,7 @@ async function setup(requestedPolicy = policy) {
     onLog: () => {},
     movieServices: fixture.services,
   };
-  const enqueue = (reason: "initial" | "upgrade" = "initial") =>
+  const enqueue = (reason: "initial" | "upgrade" = "initial", maxAttempts = 1) =>
     repo.movies.startAcquisition(
       request.targetId,
       reason,
@@ -59,7 +61,7 @@ async function setup(requestedPolicy = policy) {
         repo.createJob({
           type: "movie_acquire",
           payload: { acquisitionId: id },
-          maxAttempts: 1,
+          maxAttempts,
         }).id,
     ).acquisition;
   return {
@@ -115,6 +117,123 @@ test("new movie downloads write straight into canonical objects and publish the 
     expect(s.fixture.stats.snatches).toBe(1);
   } finally { await s.close(); }
 });
+test.each(["lost lease", "finish failure"] as const)("movie promotion and acquisition completion commit together: %s", async fault => {
+  const s = await setup();
+  try {
+    convertApplication(s.db);
+    const { targetId } = s.request;
+    const revision = s.repo.movies.target(targetId)!.revision;
+    s.fixture.addOffer("atomic-publication", 1920);
+    const acquisition = s.enqueue();
+    const job = acquisition.job_id!;
+    const run = s.repo.getJobExecution(job)!.run_id;
+    const { library } = s.fixture.services;
+    const verify = library.verify;
+    let verifications = 0;
+    library.verify = async (...args) => {
+      const verified = await verify(...args);
+      if (verified) verifications++;
+      return verified;
+    };
+    if (fault === "finish failure") {
+      s.db.run(`CREATE TEMP TRIGGER fail_movie_finish BEFORE UPDATE OF status ON lifecycle_acquisitions
+        WHEN OLD.id='movie:${acquisition.id}' AND NEW.status='finished'
+        BEGIN SELECT RAISE(ABORT, 'Movie finish failed'); END`);
+    }
+    const tick = operationDispatcher({
+      ...s.context,
+      onPlexChange: () => () => {
+        if (fault === "lost lease") throw new LostLease("Interrupted after movie publication");
+      },
+    });
+    async function publish() {
+      for (let i = 0; i < 10; i++) {
+        s.db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run]);
+        expect(await tick()).toBe(true);
+      }
+    }
+    await expect(publish()).rejects.toThrow(fault === "lost lease" ? "Interrupted after movie publication" : "Movie finish failed");
+    expect(verifications).toBe(1);
+    const version = s.repo.movies.importedVersion(acquisition.id);
+    expect(version).not.toBeNull();
+    using db = new Database(path.join(s.root, "app.sqlite"));
+    const repo = new BooksRepo(db);
+    const publication = () => ({
+      selected: repo.movies.target(targetId)!.active_version_id,
+      revision: repo.movies.target(targetId)!.revision,
+      finished: !!repo.movies.acquisition(acquisition.id)!.finished_at,
+      available: repo.movies.events(targetId).filter(event => event.stage === "available").length,
+    });
+    if (fault === "finish failure") {
+      expect(publication()).toEqual({ selected: null, revision, finished: false, available: 0 });
+      return;
+    }
+
+    const beforeRestart = publication();
+    expect(repo.operations.get(run)?.status).toBe("running");
+    const effects = { ...s.fixture.stats, verifications };
+    db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run]);
+    const resume = operationDispatcher({ ...s.context, repo, getSettings: () => repo.getSettings() });
+    expect(await resume()).toBe(true);
+    expect(repo.getJobStatus(job)).toBe("succeeded");
+    const committed = { selected: version, revision: revision + 1, finished: true, available: 1 };
+    expect({ beforeRestart, afterRestart: publication(), effects: { ...s.fixture.stats, verifications } })
+      .toEqual({ beforeRestart: committed, afterRestart: committed, effects });
+  } finally { await s.close(); }
+});
+
+test("movie upgrade retry retires the old Plex link after post-selection cleanup fails", async () => {
+  const s = await setup();
+  try {
+    convertApplication(s.db);
+    const { targetId } = s.request;
+    const roots = movieRoots(s.root, s.repo.getSettings().movies.plexViewPath);
+    const tick = operationDispatcher(s.context);
+    async function drive(job: number) {
+      const run = s.repo.getJobExecution(job)!.run_id;
+      for (let i = 0; i < 10 && s.repo.getJobStatus(job) !== "succeeded"; i++) {
+        s.db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run]);
+        expect(await tick()).toBe(true);
+      }
+      expect(s.repo.getJobStatus(job)).toBe("succeeded");
+    }
+    s.fixture.addOffer("original", 1280);
+    await drive(s.enqueue().job_id!);
+    const oldLink = path.join(roots.viewRoot, movieViewEntries(s.repo.movies, roots)[0]!.relativePath);
+    const savedLink = path.join(s.root, "saved-link");
+    s.fixture.addOffer("upgrade", 1920);
+    const upgrade = s.enqueue("upgrade", 2);
+    const { library } = s.fixture.services;
+    const verify = library.verify;
+    library.verify = async (...args) => {
+      const verified = await verify(...args);
+      // Only retirement should encounter the foreign file, not initial staging.
+      await fs.rename(oldLink, savedLink);
+      await fs.writeFile(oldLink, "foreign");
+      return verified;
+    };
+    await expect(drive(upgrade.job_id!)).rejects.toThrow("Refusing to replace a regular file");
+    const selected = s.repo.movies.target(targetId)!;
+    expect(selected.active_version_id).toBe(s.repo.movies.importedVersion(upgrade.id));
+    expect(selected.active_version_id).not.toBeNull();
+    await fs.rename(savedLink, oldLink);
+    library.verify = verify;
+
+    using db = new Database(path.join(s.root, "app.sqlite"));
+    const repo = new BooksRepo(db);
+    const run = repo.getJobExecution(upgrade.job_id!)!.run_id;
+    db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run]);
+    const resume = operationDispatcher({ ...s.context, repo, getSettings: () => repo.getSettings() });
+    expect(await resume()).toBe(true);
+    expect(repo.getJobStatus(upgrade.job_id!)).toBe("succeeded");
+    expect(repo.movies.target(targetId)!.revision).toBe(selected.revision);
+    expect(s.fixture.stats.snatches).toBe(2);
+    await expect(fs.lstat(oldLink)).rejects.toMatchObject({ code: "ENOENT" });
+    const [current] = movieViewEntries(repo.movies, roots);
+    expect(await fs.realpath(path.join(roots.viewRoot, current!.relativePath))).toBe(current!.contentPath);
+  } finally { await s.close(); }
+});
+
 test("movie completion queues selected tracker copies before Plex, without duplicate dispatch", async () => {
   const s = await setup();
   try {
