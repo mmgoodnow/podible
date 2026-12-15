@@ -7,7 +7,6 @@ import { durableStep, type WorkerContext } from "../worker/context";
 import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage";
 import { assessVideoUpgrade, evaluateVideoQuality, videoQualityPolicySchema } from "@podible/video/quality";
 import type { MovieServices } from "./operations";
-import { readTransmissionIdentity } from "../media/managed-transmission";
 import { assessConfirmedNukeReplacement } from "../media/release-health";
 
 export const movieAcquisitionPayloadSchema = z.object({
@@ -22,14 +21,13 @@ export function movieRoots(root: string, serverViewRoot: string) {
     serverViewRoot,
   };
 }
-export function movieConfigurationIdentity(ctx: WorkerContext): string {
+export function movieConfigurationIdentity(ctx: WorkerContext, services: MovieServices): string {
   const settings = ctx.getSettings();
   return createHash("sha256")
     .update(
       JSON.stringify([
         settings.movies.managedRoot,
-        ctx.movieServices?.client.id ??
-          `transmission:${readTransmissionIdentity().id}`,
+        services.client.id,
         settings.movies.plexUrl,
         settings.movies.plexSectionId,
         settings.movies.plexViewPath,
@@ -61,12 +59,12 @@ export async function prepareMovie(
     settings.movies.plexViewPath,
   );
   const configuration = await durableStep(ctx, "movie:configuration", () =>
-    movieConfigurationIdentity(ctx),
+    movieConfigurationIdentity(ctx,services),
   );
   const active = () => {
     ctx.assertOperationActive?.();
     ctx.execution?.assertActive();
-    if (movieConfigurationIdentity(ctx) !== configuration)
+    if (movieConfigurationIdentity(ctx,services) !== configuration)
       throw new Error(
         "Movie storage/client configuration changed; start a new acquisition",
       );

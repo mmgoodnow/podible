@@ -10,8 +10,7 @@ import { TorrentNotFoundError, type DownloadLocation, type TorrentClient } from 
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { BooksRepo } from "../../src/repo";
 import { LostLease } from "../../src/runtime/lease";
-import { advanceMovie } from "../../src/worker/movie-operation";
-import { advanceTv } from "../../src/worker/tv-operation";
+import { machineHandlers } from "../../src/worker/operation-dispatcher";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { createPackJob, packServices } from "../fixtures/parallel-pilot/pack";
 
@@ -122,8 +121,8 @@ async function exercise(root: string, media: Media, storage: "shared" | "legacy"
       const claim = repo.operations.claim(operation().kind, { id: runId, leaseMs: 30_000, concurrency: 1 });
       expect(claim).not.toBeNull();
       const ctx = { repo, getSettings: () => repo.getSettings() };
-      if (media === "movies") await advanceMovie(ctx, claim!, { ...movie.services, client });
-      else await advanceTv(ctx, claim!, { ...tv, client });
+      if (media === "movies") await machineHandlers({...ctx,movieServices:{...movie.services,client}}).movie_acquire(claim!);
+      else await machineHandlers({...ctx,tvServices:{...tv,client}}).tv_acquire(claim!);
     }
     function pending() {
       expect(repo.getJobExecution(jobId)?.run_id).toBe(runId);

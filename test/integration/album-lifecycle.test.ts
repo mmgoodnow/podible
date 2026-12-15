@@ -160,7 +160,7 @@ function host(db: Database, services: ItemServices) {
       FROM lifecycle_items i WHERE work_id=? ORDER BY i.id`).all(workId))
       .toEqual(itemIds.map(id => ({ id, claims, active, staged })));
   }
-  return { db, repo, rpc, command, operation, step, run, expectTracks };
+  return { db, repo, rpc, command, operation, tick, step, run, expectTracks };
 }
 
 function fixture(storage: "fresh" | "converted" = "converted") {
@@ -393,6 +393,49 @@ test("withdrawal fences in-flight reuse and settlement waits for the registratio
   expect(f.published.size).toBe(1);
 });
 
+test.each(["fresh","converted"] as const)("a completion signal racing an album read survives restart (%s)", async storage => {
+  using f = fixture(storage);
+  const {jobId} = await f.app.command("first");
+  const observe = f.services.observe;
+  let delivered = false;
+  f.services.observe = async transfer => {
+    const record = await observe(transfer);
+    if (!record || delivered) return record;
+    expect(f.app.repo.operations.signalTransfers("torrent:other")).toBe(0);
+    expect(f.app.repo.operations.signalTransfers("torrent:original")).toBe(1);
+    delivered = true;
+    return {...record,complete:false};
+  };
+  expect(await f.app.tick()).toBe(true);
+  expect(delivered).toBe(true);
+  expect(f.app.operation(jobId!)).toMatchObject({status:"waiting",stage:"observe-transfer",failures:0});
+  expect(f.app.operation(jobId!).due_ms).toBeLessThanOrEqual(Date.now());
+  const resumed = f.restart();
+  expect(await resumed.tick()).toBe(true);
+  expect(resumed.operation(jobId!)).toMatchObject({status:"ready",stage:"verify"});
+  expect(await resumed.tick()).toBe(true);
+  expect(resumed.operation(jobId!).status).toBe("done");
+  expect(f.registrations).toEqual(["original"]);
+  expect(f.observations).toEqual(["original","original","original"]);
+  expect(f.published.size).toBe(1);
+});
+
+test("an external withdrawal during observation fences the stale worker instead of parking it", async () => {
+  using f = fixture();
+  const {jobId,requestId} = await f.app.command("first");
+  const observe = f.services.observe;
+  f.services.observe = async transfer => {
+    const row = await observe(transfer);
+    if (!row) return null;
+    await f.app.command("first","withdraw",{requestId});
+    return {...row,complete:false};
+  };
+  await expect(f.app.tick()).rejects.toBeInstanceOf(LostLease);
+  expect(f.app.operation(jobId!)).toMatchObject({status:"cancelled",lease:null});
+  expect(f.registrations).toEqual(["original"]);
+  expect(f.published.size).toBe(0);
+});
+
 test("withdrawal before selection or while waiting for progress cancels without another observation", async () => {
   using f = fixture();
   const { command,step,operation } = f.app;
@@ -406,7 +449,7 @@ test("withdrawal before selection or while waiting for progress cancels without 
     f.records.get(choice.transfer.id)!.complete = false;
   };
   await step(next.jobId!);
-  expect(operation(next.jobId!)).toMatchObject({stage:"observe",status:"waiting"});
+  expect(operation(next.jobId!)).toMatchObject({stage:"observe-transfer",status:"waiting"});
   await command("second","withdraw",{requestId:next.requestId});
   expect(operation(next.jobId!).status).toBe("cancelled");
   expect(f.observations).toEqual(["original","original"]);

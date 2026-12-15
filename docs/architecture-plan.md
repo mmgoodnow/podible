@@ -952,11 +952,38 @@ to explicit provenance and shared history. Delete the temporary schema
 selector, legacy writers and projections before selecting the new schema as
 the only startup path. No dual writes or indefinite compatibility mode.
 
-Specifically, [the dispatcher](../src/worker/operation-dispatcher.ts) routes
-the album through [advanceItems](../src/worker/item-operation.ts), but books,
-movies and TV still enter different handlers. Sharing the inner acquisition
-loop does not meet this gate. A new format must need only catalog and media
-rules, not a new operation runner or a separate implementation of recovery.
+**Acquisition operation boundary (local):** [the dispatcher](../src/worker/operation-dispatcher.ts)
+binds book selection, child downloads, movies, TV and the synthetic album to
+[one operation handler](../src/worker/acquisition-operation.ts). The handler
+checks the route, isolates a withdrawn add from normal acquisition and owns
+the decision to yield. Adapters supply registration evidence; they no longer
+run a lease or release it to wait. The registration lock still spans the
+final cancellation write. A pending add is not permission to download again.
+
+Previously a transfer wait made a job runnable while the first reader was
+still unwinding. A provider wait also released its lease before cleanup.
+[Two SQLite connections](../test/unit/operations.test.ts) reproduced both.
+Now the wait is a proposed transition until the handler returns. The album
+subscribes by registration identity before reading instead of relying only
+on a timer. On both fresh and converted databases a completion that races a
+stale read survives [restart](../test/integration/album-lifecycle.test.ts):
+the dispatcher verifies and publishes without forcing a deadline or adding
+the torrent again. Isolated previous-worker restore checks passed for
+revisions 18 and 20 through 25. No live rehearsal or cutover.
+
+Independent review caught two regressions in this change. The [movie
+configuration](../test/integration/movie-acquisition.test.ts) now identifies
+the actual client registering the transfer, not a second lookup. A withdrawal
+during observation must fence the previous worker even when its last read
+would have put it to sleep. Only explicit cancellation by the worker's own
+recovery transaction can acknowledge a cancelled operation. Both cases
+failed locally before the fix.
+
+This is **not** the end of the engine gate. [Adapters](../src/worker/media-adapters.ts)
+still call family orchestration for preparing a search, recovering selections
+and handing off publication. The [item adapter](../src/worker/item-operation.ts)
+still owns separate verification and retirement routing. A new format must
+need only catalog and media rules, not a second implementation of recovery.
 
 ### Migration and rollback
 

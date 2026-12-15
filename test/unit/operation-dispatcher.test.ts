@@ -7,7 +7,7 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { machineHandlers, operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
 import { claimJob } from "../../src/worker/operation-admission";
 import { startOperationWorker } from "../../src/worker/operations";
@@ -206,6 +206,18 @@ test("paid calls still count after cancellation and do not leak into unrelated w
   expect(repo.getJobStatus(job.id)).toBe("cancelled");
   expect(agentUsagePrometheus(new BooksRepo(db))).toContain(
     'podible_agent_model_calls_total{workflow="book-selection",api="responses",model="gpt-6-luna"} 1\n');
+});
+
+test("acquisition adapters cannot consume another route's lease", async () => {
+  using db = new Database(":memory:");
+  const {ctx,repo} = setup(db);
+  const handlers = machineHandlers(ctx);
+  repo.createJob({type:"metadata_hydration"});
+  const claim = claimJob(repo,"metadata_hydration")!;
+  for (const kind of ["acquire","download","item_lifecycle","movie_acquire","tv_acquire"] as const) {
+    await expect(handlers[kind](claim)).rejects.toThrow("does not match its handler");
+    expect(repo.operations.get(claim.id)).toEqual(claim);
+  }
 });
 
 test("new acquisitions wait under pressure without spending retries, then resume on fresh evidence", async () => {

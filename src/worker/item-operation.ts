@@ -9,9 +9,10 @@ import {
   familyFor, itemCommand, type Coverage, type ItemCommand,
   type ItemServices, type Registration, type Selection,
 } from "../media/item-family";
+import type { JobRow } from "../app-types";
 import type { WorkerContext } from "./context";
-import { runJobOperation, type JobClaim } from "./job-operation";
-import { settleRegistration } from "./settle-add";
+import type { AcquisitionAdapter } from "./acquisition-operation";
+import { transferAttachment, transferStage } from "./transfer-wait";
 import { checkBaseline, restorePlan, saveItemPlan, selectionPlan } from "./item-selection";
 import { complete, reconcilePublication } from "./item-publication";
 
@@ -45,31 +46,39 @@ async function retire(jobs: ItemJobs, command: ItemCommand, services: ItemServic
   return deferred ? wait : {to:"done"};
 }
 
-export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
-  return runJobOperation(ctx.repo,claim,"item-lifecycle-failed",async (repo,job,active) => {
-    const services = ctx.itemServices;
-    const command = itemCommand.parse(JSON.parse(job.payload_json ?? "null"));
-    if (!services || repo.jobDedupeKey(job.id) !== jobKey(command.id)) throw new Error("Unconfigured item job");
-    const jobs = repo.itemJobs;
-    jobs.assertJob(job.id,command);
-    const family = familyFor(services.families,jobs.family(command.workId));
-    if (claim.stage === "settle-add") {
-      // A cancelled reservation identifies the pending call, not an owned
-      // registration. Never enter acquisition or create retirement evidence.
-      const check = () => {
-        active();
-        jobs.assertJob(job.id,command);
-        const scope = jobs.scope(command,"settle-add");
-        const plan = restorePlan(repo,jobs,command,scope,claim);
-        // New demand may already have published a replacement. The old call still needs an answer.
-        return plan.attempts[plan.position]!.transfer;
-      };
-      const transfer = check();
-      return settleRegistration(repo,claim,{clientId:transfer.clientId,infoHash:transfer.nativeId},check,async () => {
+function authorize({repo,itemServices:services}: WorkerContext, job: JobRow) {
+  const command = itemCommand.parse(JSON.parse(job.payload_json ?? "null"));
+  if (!services || repo.jobDedupeKey(job.id) !== jobKey(command.id)) throw new Error("Unconfigured item job");
+  const jobs = repo.itemJobs;
+  jobs.assertJob(job.id,command);
+  const family = familyFor(services.families,jobs.family(command.workId));
+  return {command,jobs,family,services};
+}
+
+export const itemAcquisition: AcquisitionAdapter = {
+  failure:"item-lifecycle-failed",
+  settlement({ctx,claim,job,active}) {
+    const { jobs, command, services } = authorize(ctx,job);
+    // New demand may already have published a replacement. The old call still needs an answer.
+    const validate = () => {
+      active();
+      jobs.assertJob(job.id,command);
+      const scope = jobs.scope(command,"settle-add");
+      const plan = restorePlan(ctx.repo,jobs,command,scope,claim);
+      return plan.attempts[plan.position]!.transfer;
+    };
+    const transfer = validate();
+    return {
+      identity:{clientId:transfer.clientId,infoHash:transfer.nativeId},validate,
+      async observe() {
         const row = await services.observe(transfer);
         if (row !== null) ownedRegistration(row,transfer,command.action === "reuse");
-      });
-    }
+      },
+    };
+  },
+  async run({ctx,claim,job,active},waits) {
+    const { repo } = ctx;
+    const { jobs,command,family,services } = authorize(ctx,job);
     if (command.action === "retire") return retire(jobs,command,services,active);
     if (claim.stage === "verify") return reconcilePublication(repo,command,services,claim,active);
     const scope = jobs.scope(command);
@@ -81,7 +90,9 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
       if (store.status(acquisitionId) !== "open") throw new Error("Acquisition closed");
     };
     const seedOnly = scope.action === "reuse";
-    const plan = await selectionPlan(repo,jobs,command,scope,family,services,claim);
+    const cursor = claim.stage === transferStage
+      ? {stage:claim.stage,state_json:JSON.stringify(transferAttachment(claim))} : claim;
+    const plan = await selectionPlan(repo,jobs,command,scope,family,services,cursor);
     assertActive();
     const checkCurrent = () => checkBaseline(jobs.scope(command),plan.baseline);
     checkCurrent();
@@ -131,15 +142,13 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
           }
         });
         assertActive();
-        repo.operations.checkpoint(claim,state,"observe");
         return choice;
       },
       async download(choice: Selection) {
+        waits.observeRegistration(choice.transfer,state);
         const row = await services.observe(choice.transfer);
-        if (!row || !ownedRegistration(row,choice.transfer,seedOnly).complete) {
-          commit = () => ({ to:"waiting",stage:"observe",deadline:Date.now()+5000,state });
-          return "done" as const;
-        }
+        if (!row || !ownedRegistration(row,choice.transfer,seedOnly).complete)
+          return waits.waitForSignal(5000);
         if (seedOnly) {
           if (!sameFiles(row.files,files)) throw new Error("Reuse requires the exact active files");
           commit = () => {
@@ -195,7 +204,7 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
         if (claim.stage === "discover") return;
         const choice = plan.attempts[plan.position]!;
         if (claim.stage === "register") return { stage:"register",release:choice,resumeAfter:choice };
-        if (claim.stage === "observe") return { stage:"observe",attachment:choice,resumeAfter:choice };
+        if (claim.stage === transferStage || claim.stage === "observe") return { stage:"observe",attachment:choice,resumeAfter:choice };
         throw new Error("Unexpected item job stage");
       },
       async select(choice) {
@@ -219,5 +228,5 @@ export function advanceItems(ctx: WorkerContext, claim: JobClaim) {
     });
     if (!commit) throw new Error("Missing lifecycle transition");
     return commit;
-  });
-}
+  },
+};

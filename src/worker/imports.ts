@@ -275,10 +275,11 @@ export async function processImportJob(ctx: WorkerContext, job: JobRow): Promise
   return "done";
 }
 
-export function bookImportStages(ctx: WorkerContext, job: JobRow, release: ReleaseRow, payload: ImportJobPayload) {
+export function bookImportStages(ctx: WorkerContext, job: JobRow, release: ReleaseRow, payload: ImportJobPayload,
+  onCancelled?: () => void) {
   return {
     items: [{ media: release.media_type, id: release.book_id }],
-    assertActive: () => assertWorkerActive(ctx), recovery: bookRecovery(ctx, job, release, payload),
+    assertActive: () => assertWorkerActive(ctx), recovery: bookRecovery(ctx, job, release, payload, onCancelled),
     inspect: (source: ReleaseRow) => inspectBookSource(ctx, job, payload, source),
     async claim(inspection: Evidence<typeof inspectBookSource>) {
       const result = await importBook(ctx, job, inspection);

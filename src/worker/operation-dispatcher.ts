@@ -13,7 +13,6 @@ import { createAdmission, resources } from "./operation-admission";
 import { runJobOperation, type JobClaim } from "./job-operation";
 import { mediaOperations } from "./media-adapters";
 import { processJob } from "./dispatcher";
-import { advanceItems } from "./item-operation";
 import { feedDecisions } from "./feed-matching";
 import { periodicPrefix } from "./periodic";
 import { z } from "zod";
@@ -47,7 +46,6 @@ type Handler = (claim: JobClaim) => Promise<void>;
 
 export function machineHandlers(ctx: WorkerContext, options: Options = {}): Record<MachineJob, Handler> {
   return {
-    item_lifecycle: claim => advanceItems(ctx,claim),
     ...mediaOperations(ctx, options.afterBatch),
     torrent_reuse_backfill: claim => advanceBackfill(ctx, claim, options.backfill),
     torrent_reuse: claim => runJobOperation(ctx.repo, claim,

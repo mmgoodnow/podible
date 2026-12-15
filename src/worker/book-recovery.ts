@@ -11,7 +11,8 @@ import { requestedForJob } from "./book-demand";
 export const recoveryKey = (rankingId:string) => "recover:choices:" + rankingId;
 
 export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRow,
-  payload: { audioEditionRequestId?: number; repairReviewJobId?: number; userReportedIssue?: boolean }): RejectionPolicy {
+  payload: { audioEditionRequestId?: number; repairReviewJobId?: number; userReportedIssue?: boolean },
+  onCancelled?: () => void): RejectionPolicy {
   const { repo } = ctx;
   return {
     transaction: decide => repo.transaction(decide),
@@ -58,6 +59,7 @@ export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRo
         },
       });
       repo.markJobCancelled(job.id);
+      onCancelled?.();
       workerLog(ctx, `[${job.type}] job=${job.id} release=${release.id} ` +
         (action === "stop" ? "action=retain" : remainingChoices ? "action=recover ranked_backups=1" : "action=recover queued_acquire_forced_agent=1"));
     },

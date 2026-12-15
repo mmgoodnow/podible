@@ -18,7 +18,7 @@ import { runMigrations } from "../../src/db";
 import { initializeJobs } from "../../src/db/job-store";
 import { OperationStore, type IndependentWork } from "../../src/db/operations";
 import { libraryFormats } from "../../src/media/formats";
-import { withAcquisitionProgress } from "../../src/worker/transfer-wait";
+import { acquisitionProgress, acquisitionTurn } from "../../src/worker/transfer-wait";
 import { waitForTorrentCompletion } from "../../src/worker/media-completion";
 
 // A catalog track is the item. One release supplies both tracks. Nothing
@@ -76,7 +76,8 @@ test("a test-only format shares transfer wakeups, crash recovery and verified ac
     const assertActive = () => {
       if (ops.get(claim.id)?.lease !== claim.lease) throw new Error("Lost album lease");
     };
-    const next = await withAcquisitionProgress(ops, claim, schemas, async (waits, progress) => {
+    const next = await acquisitionTurn(ops,claim,async waits => {
+      const progress = acquisitionProgress(ops,claim,waits,schemas);
       const stages = {
         items: tracks, assertActive,
         async attach(release: Release) {
@@ -153,7 +154,7 @@ test("a test-only format shares transfer wakeups, crash recovery and verified ac
         async exhausted() { throw new Error("No album"); },
       });
     });
-    if (next !== "parked") ops.advance(claim, () => next);
+    ops.advance(claim, () => next.parked ? next.next : {to:next.result});
     return ops.get(claim.id)!.status;
   }
   try {

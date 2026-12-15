@@ -1,6 +1,7 @@
 import { providerStep } from "../../src/worker/provider-step";
 import { ProviderFailure } from "../../src/media/provider-failure";
-import { withTransferWait, withAcquisitionWaits } from "../../src/worker/transfer-wait";
+import { acquisitionTurn } from "../../src/worker/transfer-wait";
+import type { TransferWait } from "../../src/worker/media-completion";
 import { waitForTorrentCompletion } from "../../src/worker/media-completion";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
@@ -9,10 +10,40 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runMigrations } from "../../src/db";
 import { LostLease } from "../../src/runtime/lease";
-import { OperationStore } from "../../src/db/operations";
+import { OperationStore, type Claim } from "../../src/db/operations";
+
+async function withTransferWait<T>(store: OperationStore, claim: Claim, read: (wait: TransferWait) => Promise<T>, now: () => number) {
+  const outcome = await acquisitionTurn(store, claim, waits => read(waits.transferWait), now);
+  if (!outcome.parked) return outcome;
+  store.advance(claim, () => outcome.next);
+  return {parked:true};
+}
 
 const limits = { concurrency: 1, leaseMs: 10 };
 const kind = "fixture";
+test.each(["transfer","provider"] as const)("a %s wait keeps its lease until the last effect exits", async reason => {
+  using f = fixture();
+  const claim = f.a.claim(kind,limits)!;
+  let status: string | undefined;
+  let competing;
+  const result = await acquisitionTurn(f.a,claim,async waits => {
+    try {
+      if (reason === "transfer") waits.transferWait.begin("copy",
+        {clientId:"client",nativeId:"id"}, {rootId:"root",relativePath:"path"});
+      return waits.deferProvider(1000);
+    } finally {
+      await Promise.resolve();
+      status = f.b.get(claim.id)?.status;
+      competing = f.b.claim(kind,limits);
+    }
+  });
+  expect(status).toBe("running");
+  expect(competing).toBeNull();
+  if (!result.parked) throw new Error("Expected suspension");
+  f.a.advance(claim,() => result.next);
+  expect(f.b.get(claim.id)).toMatchObject({status:reason === "transfer" ? "ready" : "waiting",lease:null});
+});
+
 test("stage state survives retry and lease loss but never bleeds into another stage", () => {
   using f = fixture();
   const first = f.a.claim(kind, limits)!;
@@ -189,11 +220,12 @@ test("provider cooldown parks the job without spending attempts or holding the s
   const claim = f.a.claim(kind, limits)!;
   const start = Date.now();
   let calls = 0;
-  const result = await withAcquisitionWaits(f.a, claim, waits => providerStep(waits, "search", async () => {
+  const result = await acquisitionTurn(f.a, claim, waits => providerStep(waits, "search", async () => {
     calls++;
     throw new ProviderFailure("temporary", 90_000, true);
   }));
-  expect(result).toBe("parked");
+  if (!result.parked) throw new Error("Expected suspension");
+  f.a.advance(claim, () => result.next);
   expect(calls).toBe(1);
   const row = f.b.get(claim.id)!;
   expect(row).toMatchObject({ stage: "wait-provider", status: "waiting", failures: 0, lease: null });

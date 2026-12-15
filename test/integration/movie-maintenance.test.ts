@@ -1,7 +1,6 @@
-import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { operationDispatcher, machineHandlers } from "../../src/worker/operation-dispatcher";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import { claimJob } from "../../src/worker/operation-admission";
-import { advanceMovie } from "../../src/worker/movie-operation";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
@@ -477,8 +476,8 @@ test("SQLite owns a movie through registration, a database reopen, a torrent wak
       expect(queueMovieAcquisition(repo, targetId, "initial").shared).toBe(true);
       expect(repo.listExecutionJobs().every(job => repo.getJobExecution(job.id) !== null)).toBe(true);
       id = repo.getJobExecution(jobId)!.run_id;
-      const advance = () => advanceMovie({ repo, getSettings: () => repo.getSettings() },
-        repo.operations.claim(kind,limits)!, fixture.services);
+      const handlers = machineHandlers({repo,getSettings:() => repo.getSettings(),movieServices:fixture.services});
+      const advance = () => handlers.movie_acquire(repo.operations.claim(kind,limits)!);
       await advance();
       expect(repo.operations.get(id)).toMatchObject({ stage: "observe-transfer", status: "ready" });
       await advance();
@@ -497,12 +496,12 @@ test("SQLite owns a movie through registration, a database reopen, a torrent wak
       if (++checks === 1) { notify!(); return false; }
       return true;
     };
-    const resume = () => advanceMovie({ repo, getSettings: () => repo.getSettings(),
+    const resume = () => machineHandlers({ repo, movieServices:fixture.services, getSettings: () => repo.getSettings(),
       onPlexChange(_section, wake) {
         notify = wake;
         return () => { notify = undefined; };
       },
-    }, next, fixture.services);
+    }).movie_acquire(next);
     db.exec("UPDATE job_executions SET owner_token='other'");
     await expect(resume()).rejects.toThrow("exclusive ownership");
     expect(() => repo.markJobCancelled(jobId)).toThrow("another execution owner");
@@ -541,9 +540,9 @@ test("an indexer wait frees its slot; cancellation fences the old claim and retr
     const first = claim()!;
     const services = createFixtureMovieServices(root).services;
     const retryAt = new Date(Date.now() + 180_000).toISOString();
-    await advanceMovie(ctx, first, { ...services, search: async () => ({
+    await machineHandlers({...ctx,movieServices:{ ...services, search: async () => ({
       offers: [], warnings: [], deferred: [{ provider: "fixture", retryAt }],
-    }) });
+    }) }}).movie_acquire(first);
     expect(repo.operations.get(first.id)).toMatchObject({ status: "waiting", stage: "wait-provider", lease: null });
     expect(repo.operations.signalTransfers()).toBe(0);
     expect(claim()).toBeNull();
@@ -551,11 +550,11 @@ test("an indexer wait frees its slot; cancellation fences the old claim and retr
     expect(repo.retryJob(jobId).status).toBe("queued");
     const next = claim()!;
     expect(next.id).not.toBe(first.id);
-    await expect(advanceMovie(ctx, first, services)).rejects.toThrow("exclusive ownership");
+    await expect(machineHandlers({...ctx,movieServices:services}).movie_acquire(first)).rejects.toThrow("exclusive ownership");
     db.exec("UPDATE jobs SET max_attempts=1");
-    await expect(advanceMovie(ctx, next, { ...services, search: async () => {
+    await expect(machineHandlers({...ctx,movieServices:{ ...services, search: async () => {
       throw new Error("offline");
-    } })).rejects.toThrow("offline");
+    } }}).movie_acquire(next)).rejects.toThrow("offline");
     expect(repo.getJobStatus(jobId)).toBe("failed");
     expect(repo.retryJob(jobId).status).toBe("queued");
     expect(claim()?.id).toBe(next.id);

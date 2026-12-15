@@ -1,8 +1,6 @@
-import { notifyJobFailure } from "./failure";
 import { operationFailure } from "../job-outcome";
 import { z } from "zod";
 import type { MediaType } from "../app-types";
-import type { Claim } from "../db/operations";
 import { IndexerSearchError } from "../media/indexer-errors";
 import { bookQualityAssessmentSchema } from "../library/quality";
 import { registrationCacheRef } from "../db/registration-cache";
@@ -11,10 +9,8 @@ import { restoreBookRanking, reviewedBooks, saveBookRanking } from "./book-selec
 import { rankingId } from "./selection";
 import { requestedForJob } from "./book-demand";
 import { registrationOnly, retainedRegistration } from "../library/book-releases";
-import type { WorkerContext } from "./context";
-import { runJobOperation } from "./job-operation";
+import type { AcquisitionAdapter } from "./acquisition-operation";
 import { processDownloadJob } from "./downloads";
-import { withTransferWait } from "./transfer-wait";
 
 const offer = reviewedBooks.extend({
   ranking: z.strictObject({
@@ -52,11 +48,10 @@ export interface BookProgress {
   save(media: MediaType, value: unknown): void;
 }
 
-type BookContext = Pick<WorkerContext, "repo" | "getSettings" | "onLog" | "bookTorrentClient">;
-
-export function advanceBook(ctx: BookContext & Pick<WorkerContext, "modelProvider">, claim: Claim) {
-  return runJobOperation(ctx.repo, claim, "book-acquisition-failed", async (repo, job, active) => {
-    if (claim.kind !== "acquire") throw new Error("Invalid book operation");
+export const bookAcquisition: AcquisitionAdapter = {
+  failure:"book-acquisition-failed",
+  async run({ctx,claim,job,active}, waitsFor) {
+    const {repo} = ctx;
     const state = selection.parse(claim.state_json ? JSON.parse(claim.state_json) : { v: 1, book: job.book_id });
     if (state.book !== job.book_id || state.book !== JSON.parse(job.payload_json!).bookId)
       throw new Error("Book request changed");
@@ -98,8 +93,7 @@ export function advanceBook(ctx: BookContext & Pick<WorkerContext, "modelProvide
       },
     };
     try {
-      await processAcquireJob({ repo, getSettings: ctx.getSettings, onLog: ctx.onLog, modelProvider: ctx.modelProvider,
-        bookTorrentClient: ctx.bookTorrentClient, assertOperationActive: active }, job, progress);
+      await processAcquireJob(ctx, job, progress);
       for (const media of ["audio","ebook"] as const) {
         const plan = state[media];
         if (plan && plan !== "queued" && plan.adding) throw new Error("Unsettled book registration");
@@ -115,17 +109,16 @@ export function advanceBook(ctx: BookContext & Pick<WorkerContext, "modelProvide
     } catch (error) {
       if (!(error instanceof IndexerSearchError) || error.retryAfterMs === null) throw error;
       state.waiting = [...waits.keys()];
-      return { to: "waiting", deadline: Date.now() + Math.ceil(Math.max(1000, error.retryAfterMs, ...waits.values())),
-        stage: "wait-provider", state: z.json().parse(state) };
+      return waitsFor.deferProvider(Math.max(1000,error.retryAfterMs,...waits.values()),z.json().parse(state));
     }
-  }, (job, code) => notifyJobFailure(ctx, job, code));
-}
+  },
+};
 
-export function advanceBookDownload(ctx: BookContext & Pick<WorkerContext, "downloadNetworkAvailable" | "onAcquisitionChange" | "modelProvider">, claim: Claim) {
-  const failure = (error: unknown) => operationFailure(error,
-    ctx.repo.operations.get(claim.id)?.stage === "inspect" ? "import-failed" : "book-transfer-failed");
-  return runJobOperation(ctx.repo, claim, failure, async (repo, job, active) => {
-    if (claim.kind !== "download") throw new Error("Invalid book transfer");
+export const bookDownload: AcquisitionAdapter = {
+  failure: (ctx,claim,error) => operationFailure(error,
+    ctx.repo.operations.get(claim.id)?.stage === "inspect" ? "import-failed" : "book-transfer-failed"),
+  async run({ctx,claim,job,active}, {transferWait}) {
+    const {repo} = ctx;
     const release = job.release_id && repo.bookReleases.get(job.release_id);
     if (!release) throw new Error("Missing book transfer");
     const receipt = { v: 1, release: release.id, hash: release.info_hash };
@@ -141,15 +134,13 @@ export function advanceBookDownload(ctx: BookContext & Pick<WorkerContext, "down
     };
     const withdrawn = new Error("Download no longer requested");
     try {
-      const result = await withTransferWait(repo.operations, claim, transferWait =>
-        processDownloadJob({ repo, transferWait, getSettings: ctx.getSettings, onLog: ctx.onLog,
-          bookTorrentClient: ctx.bookTorrentClient, downloadNetworkAvailable: ctx.downloadNetworkAvailable,
-          onAcquisitionChange: ctx.onAcquisitionChange, modelProvider: ctx.modelProvider, assertOperationActive: active }, job, {
-          inspecting, inspect: () => repo.operations.checkpoint(claim, receipt, "inspect"),
-          assertWanted() { if (!wanted()) throw withdrawn; },
-        }));
-      if (result.parked || ctx.repo.operations.get(claim.id)?.status === "cancelled") return "parked";
-      return { to: "done" };
+      let cancelled = false;
+      await processDownloadJob({...ctx,transferWait},job,{
+        inspecting, inspect: () => repo.operations.checkpoint(claim, receipt, "inspect"),
+        assertWanted() { if (!wanted()) throw withdrawn; },
+        cancelled() { cancelled = true; },
+      });
+      return cancelled ? "cancelled-by-recovery" : "done";
     } catch (error) {
       if (error !== withdrawn) throw error;
       await repo.bookTorrents.pauseWithdrawn(release.info_hash,release.id,ctx.bookTorrentClient,active);
@@ -164,5 +155,5 @@ export function advanceBookDownload(ctx: BookContext & Pick<WorkerContext, "down
         return { to:"cancelled" };
       };
     }
-  });
-}
+  },
+};

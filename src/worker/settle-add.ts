@@ -7,10 +7,15 @@ import { settleDownloadAdd, withRegistrationLock } from "../media/torrent-use";
 import { assertVideoStorage } from "../media/video-storage";
 import type { BooksRepo } from "../repo";
 
+export type RegistrationCheck = {
+  identity: { clientId:string; infoHash:string };
+  validate(): void;
+  observe(): Promise<void | (() => void)>;
+};
+
 /** Keep the original registration lock through the final fenced write.
  * Observation can contribute a binding, but cannot restart acquisition. */
-export function settleRegistration(repo: BooksRepo, claim: Claim, identity: {clientId:string; infoHash:string},
-  validate: () => void, observe: () => Promise<void | (() => void)>) {
+export function settleRegistration(repo: BooksRepo, claim: Claim, {identity,validate,observe}: RegistrationCheck) {
   function guard() {
     validate();
     const current = repo.operations.get(claim.id);
@@ -40,9 +45,9 @@ type PendingAdd = {
 
 // Withdrawal ends demand, not responsibility for a daemon request already sent.
 // Never re-enter selection or issue another add on this path.
-export function settleWithdrawnAdd(repo: BooksRepo, job: JobRow, claim: Claim, active: () => void,
+export function withdrawnRegistration(repo: BooksRepo, job: JobRow, active: () => void,
   input: { pin: PendingAdd; client: TorrentClient; records: BooksRepo["movies"|"tv"];
-    root: string; owner: string; validate(targetId: number): void }) {
+    root: string; owner: string; validate(targetId: number): void }): RegistrationCheck {
   const { pin, client, records, root, owner } = input;
   const { acquisitionId, location, offer, cache } = pin;
   const identity = { clientId: client.id, infoHash: cache.infoHash };
@@ -55,7 +60,7 @@ export function settleWithdrawnAdd(repo: BooksRepo, job: JobRow, claim: Claim, a
       throw new Error("Interrupted registration does not match the withdrawn acquisition");
     input.validate(attempt.target_id);
   }
-  return settleRegistration(repo,claim,identity,guard,async () => {
+  async function observe() {
     const { metadata } = repo.registrationCache.pinned(cache,offer.provider);
     await assertVideoStorage(repo,layout.contentRoot);
     const ref = await inspectPinnedDownload({ layout, client, records, assertActive: guard },location,metadata);
@@ -63,5 +68,6 @@ export function settleWithdrawnAdd(repo: BooksRepo, job: JobRow, claim: Claim, a
       if (ref) records.bindDownload(acquisitionId,ref,location,offer.key);
       settleDownloadAdd(repo,identity,owner,acquisitionId,location.relativePath,!!ref);
     };
-  });
+  }
+  return {identity,validate:guard,observe};
 }

@@ -1,8 +1,8 @@
 import { z } from "zod";
-import type { OperationStore, Claim } from "../db/operations";
+import type { OperationStore, Claim, Transition } from "../db/operations";
 import type { TransferWait } from "./media-completion";
 
-const subscription = z.object({
+const located = z.object({
   v: z.literal(1), name: z.string(), source: z.string(), client: z.string(),
   root: z.string(), path: z.string(),
   attachment: z.json().optional(),
@@ -12,97 +12,119 @@ const subscription = z.object({
   }).optional(),
 }).strict();
 
-const stage = "observe-transfer";
+const registered = z.strictObject({
+  v:z.literal(2), name:z.string(), source:z.string(), client:z.string(), native:z.string(), attachment:z.json(),
+});
+const subscription = z.discriminatedUnion("v",[located,registered]);
+export const transferStage = "observe-transfer";
+const stage = transferStage;
+type Json = z.infer<ReturnType<typeof z.json>>;
+type Wait = Extract<Transition,{to:"waiting"|"ready"}>;
 
 export function transferAttachment(claim: Claim) {
   if (claim.stage !== stage) return;
   return subscription.parse(JSON.parse(claim.state_json ?? "null")).attachment;
 }
 
-type AcquisitionWaits = { transferWait: TransferWait; deferProvider(delay: number): never };
+export type AcquisitionWaits = {
+  transferWait: TransferWait;
+  deferProvider(delay: number, state?: Json): never;
+  carry(attachment: Json): void;
+  // Registrations without a filesystem location carry an exact transfer ID.
+  observeRegistration(transfer: {id:string;clientId:string;nativeId:string}, attachment: Json): void;
+  waitForSignal(delay: number): never;
+};
 
 // The adapter owns the evidence; the worker owns where to persist it and
 // how to carry the exact attachment through a sleeping transfer.
-export function withAcquisitionProgress<R, A, I>(ops: OperationStore, claim: Claim,
-  schemas: { registration: z.ZodType<R>; attachment: z.ZodType<A>; inspection: z.ZodType<I> },
-  run: (waits: AcquisitionWaits, progress: {
-    adding?: R; attachment?: A; resume?: I;
-    beforeAdd(value: R): void;
-    bind(value: A): void;
-    save(value: I): void;
-  }) => Promise<"done">) {
+export function acquisitionProgress<R, A, I>(ops: OperationStore, claim: Claim, waits: AcquisitionWaits,
+  schemas: { registration: z.ZodType<R>; attachment: z.ZodType<A>; inspection: z.ZodType<I> }) {
   const saved = claim.state_json ? JSON.parse(claim.state_json) : null;
   let attachment = claim.stage === "attached" ? schemas.attachment.parse(saved)
     : claim.stage === stage ? schemas.attachment.parse(transferAttachment(claim)) : undefined;
-  return withAcquisitionWaits(ops, claim, waits => run(waits, {
+  if (attachment !== undefined) waits.carry(z.json().parse(attachment));
+  return {
     adding: claim.stage === "adding" ? schemas.registration.parse(saved) : undefined,
     get attachment() { return attachment; },
     resume: claim.stage === "inspect" ? schemas.inspection.parse(saved) : undefined,
-    beforeAdd(value) {
+    beforeAdd(value: R) {
       ops.checkpoint(claim, z.json().parse(schemas.registration.parse(value)), "adding");
     },
-    bind(value) {
+    bind(value: A) {
       attachment = schemas.attachment.parse(value);
-      ops.checkpoint(claim, z.json().parse(attachment), "attached");
+      const receipt = z.json().parse(attachment);
+      ops.checkpoint(claim, receipt, "attached");
+      waits.carry(receipt);
     },
-    save(value) {
+    save(value: I) {
       ops.checkpoint(claim, z.json().parse(schemas.inspection.parse(value)), "inspect");
     },
-  }), () => attachment === undefined ? undefined : z.json().parse(attachment));
+  };
 }
 
-// Entering a new transfer commits its subscription and yields a runnable
-// operation. The next claim is subscribed before the first client read.
-export async function withTransferWait<T>(ops: OperationStore, claim: Claim, run: (wait: TransferWait) => Promise<T>,
-  now = Date.now, attachment?: () => z.infer<ReturnType<typeof z.json>> | undefined): Promise<{ parked: true } | { parked: false; result: T }> {
-  const suspended = new Error("Transfer parked");
-  let current: z.infer<typeof subscription> | undefined;
-  const port: TransferWait = {
+// Request suspension without giving up the lease. Only the operation owner
+// commits the transition, after the effect and all its cleanup have exited.
+export async function acquisitionTurn<T>(ops: Pick<OperationStore,"checkpoint">, claim: Claim,
+  run: (waits: AcquisitionWaits) => Promise<T>, now = Date.now
+): Promise<{ parked: true; next: Wait } | { parked: false; result: T }> {
+  const suspended = new Error("Acquisition suspended");
+  let next: Wait | undefined;
+  let attachment: Json | undefined;
+  let current: z.infer<typeof located> | undefined;
+  let registration: z.infer<typeof registered> | undefined;
+  function suspend(step: Wait): never {
+    if (next) throw new Error("Conflicting acquisition waits");
+    next = step;
+    throw suspended;
+  }
+  const deadline = (delay:number) => now() + Math.max(1,Math.ceil(delay));
+  const transferWait: TransferWait = {
     begin(name, ref, location) {
-      const next = subscription.parse({ v: 1, name, source: "torrent:" + ref.nativeId.toLowerCase(),
-        client: ref.clientId, root: location.rootId, path: location.relativePath, ...(attachment ? { attachment: attachment() } : {}) });
-      const previous = claim.stage === stage ? subscription.parse(JSON.parse(claim.state_json ?? "null")) : null;
-      if (!previous || previous.name !== name) {
-        ops.advance(claim, () => ({ to: "ready", stage, state: next }));
-        throw suspended;
-      }
-      if (previous.source !== next.source || previous.client !== next.client ||
-          previous.root !== next.root || previous.path !== next.path)
+      const value = located.parse({ v: 1, name, source: "torrent:" + ref.nativeId.toLowerCase(),
+        client: ref.clientId, root: location.rootId, path: location.relativePath,
+        ...(attachment === undefined ? {} : {attachment}) });
+      const previous = claim.stage === stage ? located.parse(JSON.parse(claim.state_json ?? "null")) : null;
+      if (!previous || previous.name !== name) return suspend({to:"ready",stage,state:value});
+      if (previous.source !== value.source || previous.client !== value.client ||
+          previous.root !== value.root || previous.path !== value.path)
         throw new Error("Transfer subscription changed identity");
-      current = next;
+      current = value;
       return previous.saved;
     },
     park(saved, delay) {
       if (!current) throw new Error("Missing transfer subscription");
-      const state = subscription.parse({ ...current, saved });
-      ops.advance(claim, () => ({ to: "waiting", stage, state, deadline: now() + Math.max(1, Math.ceil(delay)) }));
-      throw suspended;
+      return suspend({to:"waiting",stage,state:located.parse({...current,saved}),deadline:deadline(delay)});
     },
   };
-  try { return { parked: false, result: await run(port) }; }
-  catch (error) {
-    if (error === suspended) return { parked: true };
-    throw error;
-  }
-}
-
-/** Provider outages are waits, not failed attempts. Release the same slot
- * used for transfer waits and preserve the provider's retry deadline. */
-export async function withAcquisitionWaits(ops: OperationStore, claim: Claim,
-  run: (waits: AcquisitionWaits) => Promise<"done">,
-  attachment?: () => z.infer<ReturnType<typeof z.json>> | undefined) {
-  const deferred = new Error("Provider deferred");
   try {
-    const outcome = await withTransferWait(ops, claim, transferWait => run({
+    const result = await run({
       transferWait,
-      deferProvider(delay) {
-        ops.advance(claim, () => ({ to: "waiting", stage: "wait-provider", deadline: Date.now() + Math.ceil(delay) }));
-        throw deferred;
+      carry(value) { attachment = value; },
+      deferProvider(delay,state) {
+        return suspend({to:"waiting",stage:"wait-provider",deadline:deadline(delay),state});
       },
-    }), Date.now, attachment);
-    return outcome.parked ? "parked" as const : { to: "done" as const };
+      observeRegistration({id,clientId,nativeId},receipt) {
+        const value = registered.parse({v:2,name:id,client:clientId,native:nativeId,
+          source:"torrent:"+nativeId.toLowerCase(),attachment:receipt});
+        if (claim.stage === stage && !registration) {
+          const prior = registered.parse(JSON.parse(claim.state_json ?? "null"));
+          if (prior.name !== id || prior.client !== clientId || prior.native !== nativeId || prior.source !== value.source)
+            throw new Error("Transfer subscription changed identity");
+        }
+        // Checkpoint under the running lease before the first read. A signal
+        // racing that read increments wake_seq and defeats a stale wait.
+        ops.checkpoint(claim,value,stage);
+        registration = value;
+      },
+      waitForSignal(delay) {
+        if (!registration) throw new Error("Missing transfer subscription");
+        return suspend({to:"waiting",stage,state:registration,deadline:deadline(delay)});
+      },
+    });
+    if (next) throw new Error("Acquisition ignored a pending wait");
+    return {parked:false,result};
   } catch (error) {
-    if (error === deferred) return "parked" as const;
-    throw error;
+    if (error !== suspended || !next) throw error;
+    return {parked:true,next};
   }
 }

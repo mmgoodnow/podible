@@ -20,7 +20,7 @@ type DownloadJobPayload = {
 };
 
 export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
-  progress?: { inspecting: boolean; assertWanted(): void; inspect(): void }): Promise<"done"> {
+  progress?: { inspecting: boolean; assertWanted(): void; inspect(): void; cancelled(): void }): Promise<"done"> {
   if (!job.release_id) {
     throw new Error("Download job missing release_id");
   }
@@ -40,7 +40,7 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
     preferAgentFirst: payload.preferAgentImport, manifestationId: payload.manifestationId,
     sequenceInManifestation: payload.sequenceInManifestation, repairReviewJobId: payload.repairReviewJobId,
     audioEditionRequestId: payload.audioEditionRequestId,
-  });
+  },progress?.cancelled);
   if (progress?.inspecting || ctx.repo.assets.findAssetByImportKey(`import:${job.id}`)) {
     await importVersion(stages, release);
     return "done";

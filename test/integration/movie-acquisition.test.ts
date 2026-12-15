@@ -11,6 +11,7 @@ import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { acquireMovie } from "../../src/movies/acquisition";
+import { prepareMovie } from "../../src/movies/acquisition-input";
 import { testWorker } from "../fixtures/native-worker";
 import { crossSeedOffer, queueSelectedCrossSeeds } from "../../src/media/cross-seed";
 import { rememberSelectedCopies, selectedCopies } from "../../src/media/selected-copies";
@@ -74,6 +75,21 @@ async function setup(requestedPolicy = policy) {
     },
   };
 }
+test("the movie configuration pins the client that will actually register the transfer", async () => {
+  const s = await setup();
+  try {
+    const job = s.repo.getJob(s.enqueue().job_id!)!;
+    const selected = s.fixture.services;
+    const other = {...selected,client:{...selected.client,id:"different-client"}};
+    const original = await prepareMovie(s.context,job,selected);
+    const resolved = await prepareMovie({...s.context,movieServices:other},job,selected);
+    const changed = await prepareMovie(s.context,job,other);
+    expect(original?.configuration).toBeDefined();
+    expect(resolved?.configuration).toBe(original!.configuration);
+    expect(changed?.configuration).not.toBe(original!.configuration);
+  } finally { await s.close(); }
+});
+
 test("new movie downloads write straight into canonical objects and publish the same inode", async () => {
   const s = await setup();
   try {
