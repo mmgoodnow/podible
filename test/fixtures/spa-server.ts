@@ -228,7 +228,9 @@ if (process.env.TV_FIXTURE) {
 }
 const fixture = createFixtureMovieServices(root);
 let acquisitionEvents = new AcquisitionEvents();
-const runtime = process.env.TV_FIXTURE ? null : await testWorker({
+// These fixtures assert queued receipts. testWorker starts its own dispatch timer.
+const queueOnly = process.env.TV_FIXTURE || process.env.ADMIN_FIXTURE || process.env.AUTH_FIXTURE;
+const runtime = queueOnly ? null : await testWorker({
     repo,
     getSettings: () => repo.getSettings(),
     movieServices: fixture.services,
@@ -238,17 +240,6 @@ const runtime = process.env.TV_FIXTURE ? null : await testWorker({
     onLog() {},
   });
 if (process.env.OPS_SCALE_FIXTURE) seedActivityHistory(db);
-let pumping = false;
-const interval = setInterval(async () => {
-  // TV browser actions exercise real queue receipts, never external acquisition.
-  if (!runtime || pumping || process.env.ADMIN_FIXTURE || process.env.AUTH_FIXTURE) return;
-  pumping = true;
-  try {
-    await runtime.reconcile();
-  } finally {
-    pumping = false;
-  }
-}, 30);
 const user = repo.identity.upsertUser({
   provider: "local",
   providerUserId: "spa-fixture",
@@ -345,7 +336,6 @@ const server = Bun.serve({
 });
 console.log(`SPA_FIXTURE_URL=${server.url}`);
 process.on("SIGTERM", async () => {
-  clearInterval(interval);
   server.stop(true);
   await runtime?.stop();
   db.close();
