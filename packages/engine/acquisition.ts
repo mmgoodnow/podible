@@ -87,7 +87,10 @@ type Transfer<D, S, I, V> = {
   download(attachment: D): Outcome<S>;
 } & Import<S, I, V>;
 
-type Registration<R, D, S, I, V> = Scope & { attach(release: R): Outcome<D> } & Transfer<D, S, I, V>;
+// Register first, then either continue under this lease or acknowledge the
+// committed writers. Delegating observation must not bypass reconciliation.
+type Registration<R, D, S, I, V> = Scope & { attach(release: R): Outcome<D> } &
+  (Transfer<D, S, I, V> | { handoff(attachment: D): void });
 
 type Source = { key: string; infoHash: string };
 type Eligibility = {
@@ -114,17 +117,12 @@ export type Alternatives<A> = {
   insertRetained(...attempts: A[]): void;
 };
 
-export type MediaAdapter<A, R, D, S, I, V> = Scope & {
+export type MediaAdapter<A, R, D, S, I, V> = Registration<R, D, S, I, V> & {
   discovery: Discovery<A>;
   select(attempt: A, alternatives: Alternatives<A>): Selection<R | RejectedRelease>;
   exhausted(): Promise<"done">;
-} & (
-  // A multipart request can submit several independent, durable child jobs.
-  { enqueueDownloads(release: R): Selection<"queued" | RejectedRelease> } |
-  (Registration<R, D, S, I, V> & {
-    checkpoints?: Checkpoints<A,R,D,S>;
-  })
-);
+  checkpoints?: Checkpoints<A,R,D,S>;
+};
 
 function checkScope(scope: Scope) {
   const keys = new Set(scope.items.map(item => typeof item === "string" ? item : itemKey(item)));
@@ -168,6 +166,11 @@ export async function registerRelease<R, D, S, I, V>(adapter: Registration<R, D,
       throw new Error("Cannot reconcile pending registration");
     return recover(adapter, attachment);
   }
+  if ("handoff" in adapter) {
+    adapter.assertActive();
+    adapter.handoff(attachment);
+    return "done";
+  }
   return receiveDownload(adapter, attachment);
 }
 
@@ -192,7 +195,7 @@ export async function continueTransfer<D, S, I, V>(
 export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S, I, V>): Promise<"done"> {
   checkScope(adapter);
   const substitution = adapter.recovery?.substitution ?? "allowed";
-  const checkpoints = "attach" in adapter ? adapter.checkpoints : undefined;
+  const {checkpoints} = adapter;
   const {registration,transfer,inspection} = checkpoints ?? {};
   if ([registration,transfer,inspection].filter(Boolean).length > 1)
     throw new Error("Conflicting acquisition checkpoints");
@@ -214,7 +217,7 @@ export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S
   const pinned = typeof location === "number" ? location : undefined;
   const attempts = searchWindow(adapter.discovery,substitution,pinned);
   let start = 0;
-  if (saved && checkpoints && "attach" in adapter) {
+  if (saved && checkpoints) {
     if (!saved.key?.trim() || !saved.infoHash?.trim()) throw new Error("Missing recovery identity");
     if (pinned !== undefined) {
       if (attempts[0] == null || attempts.lastIndexOf(attempts[0]!) !== 0)
@@ -234,6 +237,8 @@ export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S
     let outcome: "done" | "retry";
     if (registration) {
       outcome = await registerRelease(adapter,await registration.read(attempts[0]!),registration);
+    } else if ("handoff" in adapter) {
+      throw new Error("Transfer belongs to its delegated writer");
     } else if (transfer) {
       const attachment = await transfer.read(attempts[0]!);
       outcome = await continueTransfer(adapter,checkpoints,{key:transfer.key,infoHash:transfer.infoHash,attachment});
@@ -256,18 +261,6 @@ export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S
     if (release === "retry") continue;
     if (release instanceof RejectedRelease) {
       if (await recover(adapter,release) === "done") return "done";
-      continue;
-    }
-    if ("enqueueDownloads" in adapter) {
-      adapter.assertActive();
-      const outcome = await adapter.enqueueDownloads(release);
-      if (outcome instanceof RejectedRelease) {
-        if (await recover(adapter, outcome) === "done") return "done";
-        continue;
-      }
-      // A handoff includes all its parts. Later choices are replacements,
-      // not more downloads to launch in parallel.
-      if (outcome !== "retry") return "done";
       continue;
     }
     if (await registerRelease(adapter, release, "new") === "done") return "done";

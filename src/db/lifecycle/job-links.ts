@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { Writer } from "@podible/engine/demand";
 import { AttemptStore } from "@podible/lifecycle/store";
 import { jobPolicy, type JobName } from "../../job-types";
+import { hasPendingBookAdd } from "../../media/book-search";
 
 import { executionJoin, liveExecution } from "../execution-link";
 import { installParts } from "./parts";
@@ -60,8 +61,9 @@ export function reservedJobs(db: Database, itemIds: readonly string[]) {
 }
 
 // Retry and withdrawal must agree on whether an add may have landed.
-export function pendingRegistration(kind: JobName, stage: string | null, decision?: string | null) {
+export function pendingRegistration(kind: JobName, stage: string | null, decision?: string | null, checkpoint?:string|null) {
   const registration = jobPolicy[kind].registration;
+  if (registration === "parts") return hasPendingBookAdd(checkpoint ?? null) ? {add:undefined} : null;
   if (registration === "decision") {
     const add: unknown = decision ? JSON.parse(decision)?.adding : undefined;
     return add === undefined ? null : { add };
@@ -73,7 +75,6 @@ export function pendingRegistration(kind: JobName, stage: string | null, decisio
 // not. Treat the latter as history, never as a resumable operation.
 export function reservationWriter(db: Database, id: number, attempt: string, evidence: {
   decision?: string | null;
-  pending?: (checkpoint: string | null) => boolean;
 } = {}): Writer {
   const row = db.query<{
     live: number | null; status: string | null; stage: string | null; kind: JobName; effect: number; state_json: string | null;
@@ -87,8 +88,7 @@ export function reservationWriter(db: Database, id: number, attempt: string, evi
     WHERE j.id=? AND a.id=? AND a.status='open'`).get(id, attempt);
   if (!row || row.live === null) throw new Error("Invalid reservation execution link");
   if (row.stage === "settle-add") throw new Error("Settlement cannot own an open acquisition");
-  const outstanding = !!row.effect || !!pendingRegistration(row.kind,row.stage,evidence.decision)
-    || !!evidence.pending?.(row.state_json);
+  const outstanding = !!row.effect || !!pendingRegistration(row.kind,row.stage,evidence.decision,row.state_json);
   if (row.status === "failed" && outstanding && new AttemptStore(db).authority(attempt) === "unknown")
     throw new Error("Missing acquisition authorization");
   if (row.status === null && outstanding) throw new Error("Unresolved reservation has no checkpoint");

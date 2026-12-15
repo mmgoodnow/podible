@@ -1,7 +1,7 @@
 type Resource = "none" | "exclusive" | "stewardship" | "metrics" | "reuse" | "tv" | "movie" | "book" | "release" | "chapters" | "work";
 type Options = {
   resume?: readonly string[];
-  registration?: "decision" | { stage: string };
+  registration?: "decision" | "parts" | { stage: string };
   exclusive?: boolean;
   periodic?: readonly string[];
   expireRoutineSuccess?: boolean;
@@ -28,7 +28,7 @@ export const jobPolicy = {
   movie_acquire: job("machine", "acquire", 2, "movie", { ...video, registration:"decision", resume: ["wait-provider", "observe-transfer", "verify-publication"] }),
   tv_acquire: job("machine", "acquire", 2, "tv", { ...video, registration:{stage:"adding"},
     resume: ["wait-provider", "attached", "observe-transfer", "inspect", "verify-publication"] }),
-  acquire: job("machine", "select", 1, "book", { resume: ["wait-provider"], activity: "acquisition" }),
+  acquire: job("machine", "select", 1, "book", { registration:"parts", resume: ["wait-provider"], activity: "acquisition" }),
   download: job("machine", "download", 16, "release", { resume: ["observe-transfer", "inspect"], activity: "download", completionEvents: true, refreshLibrary: true }),
   import: job("handler", "import", 2, "release", { activity: "acquisition" }),
   torrent_reuse_backfill: job("machine", "inventory", 1, "none", { resume: ["providers"] }),
@@ -79,5 +79,5 @@ export function isJobStage(kind: string, stage: string) {
   const policy = jobPolicy[kind];
   return policy.stage === stage || policy.resume?.includes(stage) === true ||
     (policy.registration !== undefined && (stage === "settle-add" ||
-      (policy.registration !== "decision" && stage === policy.registration.stage)));
+      (typeof policy.registration === "object" && stage === policy.registration.stage)));
 }

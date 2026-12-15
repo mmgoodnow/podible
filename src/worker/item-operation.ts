@@ -78,9 +78,10 @@ export const itemAcquisition: AcquisitionAdapter = {
     const transfer = validate();
     return {
       identity:{clientId:transfer.clientId,infoHash:transfer.nativeId},validate,
-      async observe() {
+      async observe(commit) {
         const row = await services.observe(transfer);
         if (row !== null) ownedRegistration(row,transfer,command.action === "reuse");
+        commit();
       },
     };
   },

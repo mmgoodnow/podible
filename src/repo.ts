@@ -125,7 +125,8 @@ export class BooksRepo extends JobStore {
     this.catalog = this.scope(new BookCatalog(db, beforeWrite, this.bookReleases, this.assets, this.identity,
       id => this.jobRows("WHERE j.book_id = ?", [id]).some(job =>
         ["queued", "running"].includes(job.status) && ["acquire", "download", "import", "reconcile"].includes(job.type)),
-      id => this.retireBookJobs(id), hash => this.operations.signalTransfers("torrent:" + hash)));
+      id => this.retireBookJobs(id), hash => this.operations.signalTransfers("torrent:" + hash),
+      jobId => this.cancelAcquisition(jobId)));
   }
 
   forExecution(beforeWrite: () => void): BooksRepo {

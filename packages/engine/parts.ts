@@ -1,3 +1,22 @@
+type RegistrationIdentity = {clientId:string; nativeId:string};
+
+// Called inside the binding transaction under the registration lock. Loss of
+// demand or of eligibility may prevent a handoff, never erase a client effect.
+export function settleObservedAdd<T>(intent:RegistrationIdentity, observed:RegistrationIdentity | null,
+  bind:(ref:RegistrationIdentity) => T,
+  acknowledge:(result:{kind:"bound"; ref:RegistrationIdentity; binding:T} | {kind:"absent"}) => void) {
+  if (observed === null) {
+    acknowledge({kind:"absent"});
+    return "absent" as const;
+  }
+  if (!observed || !intent.clientId || !intent.nativeId || intent.clientId !== observed.clientId ||
+      intent.nativeId !== observed.nativeId) throw new Error("Registration changed during settlement");
+  const binding = bind(observed);
+  if (binding instanceof Promise) throw new Error("Registration binding must be synchronous");
+  acknowledge({kind:"bound",ref:observed,binding});
+  return "bound" as const;
+}
+
 // One position covers the whole choice. Submit in order, never
 // past an unresolved call. The first part on resume may already exist at
 // the client: submit must reconcile it before making another external call.
@@ -67,6 +86,15 @@ type Reservation = {
 };
 type Origin = {file:string; release:string|null; transfer:string|null};
 
+export function ownsPart(choice:Reservation, role:"inline"|"delegate", position:number,
+  part:{writer:number|null; release:string; offer?:string; transfer?:string}) {
+  const slot = choice.slots[position];
+  return !!slot && slot.role === role && !!slot.transfer && part.writer !== null && slot.writer === part.writer &&
+    slot.release === part.release && (part.offer === undefined || slot.offer === part.offer) &&
+    (role === "inline" ? slot.writer === choice.owner && slot.offer === part.release && slot.transfer === part.transfer
+      : slot.writer !== choice.owner);
+}
+
 // The reservation says who should supply each part. The output says who
 // actually did, and the file inventory must independently agree with both.
 export function completeParts(choice:Reservation, role:"inline"|"delegate", outputs:readonly PartOutput[],
@@ -75,10 +103,7 @@ export function completeParts(choice:Reservation, role:"inline"|"delegate", outp
   const expected = new Map<string,Reservation["slots"][number]>();
   for (const [i,output] of outputs.entries()) {
     const slot = choice.slots[i]!;
-    if (!output.files.length || output.writer === null || output.writer !== slot.writer ||
-        slot.role !== role || !slot.transfer || slot.release !== output.release ||
-        (role === "inline" ? slot.writer !== choice.owner || slot.offer !== output.release ||
-          slot.transfer !== output.transfer : slot.writer === choice.owner)) return false;
+    if (!output.files.length || !ownsPart(choice,role,i,output)) return false;
     for (const file of output.files) {
       if (expected.has(file)) return false;
       expected.set(file,slot);

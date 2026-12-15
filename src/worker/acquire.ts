@@ -329,7 +329,8 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
           if (plan === "queued") throw new Error("Book discovery already queued");
           const checkpoint = plan?.ranking
             ? selectionCheckpoint(rejected,[registration.baseline,plan.ranking.rules,backup]) : registration;
-          let handedOff = plan?.handedOff;
+          // Older workers wrote an intermediate receipt before releasing the reservation.
+          const handedOff = plan?.handedOff;
           result.snatchSucceeded = handedOff !== undefined;
           const selectGroup = async (selectionIndex: number) => {
             if (delegated()) return "done" as const;
@@ -342,7 +343,8 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
             if (!groupEligible) return "done" as const;
             // Resolve server-owned IDs again after agent work/replay: feed polling may
             // have refreshed expiring URLs while this acquisition was pending.
-            const pinned = plan?.adding && plan.approved?.position === selectionIndex;
+            const pinned = plan?.approved?.position === selectionIndex &&
+              (plan.adding || plan.approved.submitted?.length);
             const parts = feedSelection && !pinned
               ? feedSelection.partIds[selectionIndex].map((id) =>
                   currentFeedCandidates(ctx, [id], media)[0].result)
@@ -413,7 +415,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
             });
             return { selectionIndex, selection, parts, bookUpgrade };
           };
-          const enqueueDownloads = async (release: Evidence<typeof selectGroup>) => {
+          const attach = async (release: Evidence<typeof selectGroup>) => {
             if (!allowed()) return "done" as const;
             const { selectionIndex, selection, parts, bookUpgrade } = release;
             const group = await runSnatchGroup(
@@ -472,12 +474,9 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
             const failed = group.results.find(rejectedSnatch);
             if (failed) {
               const {key,hash} = editionIdentity(parts);
-              return new RejectedRelease("blocked",key,hash ?? (parts.length === 1 ? failed.release.info_hash : undefined));
+              return new RejectedRelease(failed.conflict ? "coverage" : "blocked",key,hash ?? (parts.length === 1 ? failed.release.info_hash : undefined));
             }
-            handedOff = selectionIndex;
-            if (plan) progress?.save(media, {decision:plan.decision, partIds:plan.partIds, ...(plan.ranking && {ranking:plan.ranking}), handedOff});
-            result.snatchSucceeded = true;
-            return "queued" as const;
+            return group;
           };
           await acquire({
             items: [{ media, id: book.id }], assertActive: ctx.assertOperationActive ?? (() => ctx.execution?.assertActive()),
@@ -501,10 +500,15 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
               },
               record: (r,action) => rejected.record(r,action),
             },
-            select: selectGroup, enqueueDownloads, exhausted: async () => { exhausted = true; return "done" as const; },
+            select: selectGroup, attach,
+            handoff() {
+              progress?.save(media,"queued");
+              result.snatchSucceeded = true;
+            },
+            exhausted: async () => { exhausted = true; return "done" as const; },
           });
           // The child jobs now own the chosen edition, including all its parts.
-          if (result.snatchSucceeded) progress?.save(media,"queued");
+          if (handedOff !== undefined && progress?.read(media) !== "queued") progress?.save(media,"queued");
         } catch (error) {
           if (isExecutionInterruption(error)) throw error;
           if (error instanceof DemandEnded) {

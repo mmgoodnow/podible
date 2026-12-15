@@ -1,4 +1,5 @@
 import { promises as fs } from "node:fs";
+import { settleObservedAdd } from "@podible/engine/parts";
 import path from "node:path";
 import { prepareCanonicalDownload } from "./canonical-download";
 import { downloadCapacityProblem } from "./download-capacity";
@@ -121,13 +122,12 @@ export function registerLibraryDownload(
       beginDownloadAdd(store,identity,layout.owner,input.acquisitionId,location.relativePath);
     const settle = (ref: TorrentRef | null, location: DownloadLocation, acknowledge: () => void) => {
       assertActive();
-      store.transaction(() => {
-        if (ref) {
-          const id = records.bindDownload(input.acquisitionId,ref,location,input.offerKey);
-          input.recordPick(ref,location,id);
-        }
-        acknowledge();
-      });
+      return store.transaction(() => settleObservedAdd({clientId:client.id,nativeId:infoHash},ref,
+        seen => records.bindDownload(input.acquisitionId,seen,location,input.offerKey),
+        result => {
+          if (result.kind === "bound") input.recordPick(result.ref,location,result.binding);
+          acknowledge();
+        }));
     };
     // Eligibility gates new writes, not our responsibility for a previous
     // add. A pinned add can have succeeded even if its reply was lost.
@@ -137,8 +137,7 @@ export function registerLibraryDownload(
     const rejected = async (observed?: TorrentRef | null): Promise<BlockedRegistration> => {
       if (!pinned) return { blocked: true };
       const ref = observed === undefined ? await inspectPinnedDownload(input, pinned, input.metadata) : observed;
-      reconcile(ref, pinned);
-      return { blocked: true, reconciliation: ref ? "bound" : "absent" };
+      return { blocked: true, reconciliation:reconcile(ref, pinned) };
     };
     if (input.blocked()) return rejected();
     await input.checkStorage();
@@ -157,8 +156,7 @@ export function registerLibraryDownload(
       throw new Error("Registration moved before reconciliation");
     const skipPromotion = () => {
       if (!pinned || landed === undefined) return { skipped: true } as const;
-      reconcile(landed, pinned);
-      return { skipped: true, reconciliation: landed ? "bound" : "absent" } as const;
+      return { skipped: true, reconciliation:reconcile(landed, pinned) } as const;
     };
     if (requireReuse && (!requireReuse.eligible() || existing && !requireReuse.mayRejoin(existing.id)))
       return skipPromotion();

@@ -1,5 +1,6 @@
 import { assertPositiveInt } from "../db/positive-id";
 import { requests } from "../db/lifecycle/demand";
+import { withdrawnBookAdds } from "../db/lifecycle/discovery";
 import { keepRequestedItem } from "../media/test-requests";
 import { editionKeys } from "../db/lifecycle/book-editions";
 import { bookPathClaims } from "../db/lifecycle/files";
@@ -115,7 +116,8 @@ export class BookCatalog {
     private readonly identity: Pick<IdentityStore, "getUserById">,
     private readonly activeWork: (bookId: number) => boolean,
     private readonly retireJobs: (bookId: number) => void,
-    private readonly wakeTransfers: (hash: string) => void) {}
+    private readonly wakeTransfers: (hash: string) => void,
+    private readonly cancelAcquisition: (jobId: number) => void) {}
 
   createReleaseSearch(input: CreateReleaseSearchInput): ReleaseSearchRow {
     assertPositiveInt(input.bookId);
@@ -175,7 +177,12 @@ export class BookCatalog {
       const shared = requests(this.db);
       const request = this.db.query<{id:number},[number,number]>(
         `SELECT id FROM ${requestReads(this.db).book} WHERE book_id=? AND user_id=?`).get(bookId,userId);
-      if (!request || !shared.withdraw("books", request.id, nowIso())) return false;
+      if (!request) return false;
+      const plan = shared.withdraw("books", request.id, nowIso());
+      if (!plan) return false;
+      if (plan !== true) {
+        for (const writer of withdrawnBookAdds(this.db, bookId, plan.cancel)) this.cancelAcquisition(writer);
+      }
       this.wakeBookTransfers(bookId);
       return true;
     });

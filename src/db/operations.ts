@@ -6,7 +6,7 @@ import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { dbSql, typedAll, typedGet, typedRun } from "./typed";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
-import { syncDiscovery } from "./lifecycle/discovery";
+import { syncDiscovery, withdrawnAtFailure } from "./lifecycle/discovery";
 import { verificationStage, publicationCursor } from "../media/publication-cursor";
 
 export type { Claim, IndependentWork, Transition } from "@podible/operations/store";
@@ -72,7 +72,7 @@ function operationRows(db: Database, guard: () => void): OperationRows {
 
 export class OperationStore extends Operations {
   constructor(private db: Database, private guard: () => void, clock = Date.now) {
-    super(operationRows(db, guard), policy, clock);
+    super(operationRows(db, guard), {...policy,failureHandoff:row => withdrawnAtFailure(db,row)}, clock);
   }
 
   // Include expired leases and due wakeups, not scheduled starts,

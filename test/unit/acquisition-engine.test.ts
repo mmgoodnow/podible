@@ -100,7 +100,7 @@ for (const media of libraryFormats) {
   });
 }
 
-for (const stage of ["select","enqueue"] as const) test("a fixed choice cannot substitute after a "+stage+" skip",async () => {
+for (const stage of ["select","attach"] as const) test("a fixed choice cannot substitute after a "+stage+" skip",async () => {
   const events:string[] = [];
   const adapter = example("audio",events);
   await acquire({
@@ -110,13 +110,14 @@ for (const stage of ["select","enqueue"] as const) test("a fixed choice cannot s
       events.push("select"+id);
       return stage === "select" && id === 1 ? "retry" as const : {id};
     },
-    async enqueueDownloads({id}) {
+    async attach({id}) {
       events.push("submit"+id);
-      return id === 1 ? "retry" as const : "queued" as const;
+      return id === 1 ? new RejectedRelease("blocked","1") : {id};
     },
+    handoff() { throw new Error("Unexpected handoff"); },
     exhausted:adapter.exhausted,
   });
-  expect(events).toEqual(stage === "select" ? ["select1","exhausted"] : ["select1","submit1","exhausted"]);
+  expect(events).toEqual(stage === "select" ? ["select1","exhausted"] : ["select1","submit1"]);
 });
 
 test("reviewed backups can hand off only the unspent budget, never repeat the search", () => {
@@ -329,16 +330,35 @@ test("publication failure propagates without selecting another release", async (
   expect(events).toEqual(["select1", "attach1", "download1", "inspect1", "claim1"]);
 });
 
+test("delegating observation cannot bypass the original registration or hand off under a lost lease", async () => {
+  const events:string[] = [];
+  const {items,assertActive,discovery,select,exhausted,recovery} = example("audio",events);
+  const adapter = {
+    items,assertActive,discovery,select,exhausted,recovery,
+    checkpoints:{...eligible,registration:receipt(1)},
+    handoff({id}:{id:number}) { events.push("handoff" + id); },
+  };
+  await expect(acquire({...adapter,async attach() { return new RejectedRelease("blocked","offer"); }}))
+    .rejects.toThrow("Cannot reconcile pending registration");
+  let revoked = false;
+  await expect(acquire({...adapter,assertActive() { if (revoked) throw new Error("Lost lease"); },
+    async attach(input) { revoked = true; return input; }})).rejects.toThrow("Lost lease");
+  expect(events).toEqual([]);
+  await acquire({...adapter,async attach(input) {
+    return input.id === 2 ? new ReconciledRejection("blocked",offer.key,offer.infoHash,"absent") : input;
+  }});
+  expect(events).toEqual(["select3","handoff3"]);
+});
+
 test("independent book jobs resume without running earlier phases or exhausting a queued request", async () => {
   const events: string[] = [];
   const { items, assertActive, discovery, select, exhausted, download, inspect, claim, publish } = example("audio", events);
   const scope = { items, assertActive };
   await acquire({
     ...scope, discovery, select, exhausted,
-    async enqueueDownloads({ id }) {
-      if (id === 2) return "retry" as const;
+    async attach(input) { return input; },
+    handoff({id}) {
       events.push("queue" + id);
-      return "queued" as const;
     },
   });
   expect(events).toEqual(["select1", "queue1"]);

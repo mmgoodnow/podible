@@ -219,7 +219,7 @@ export class BookTorrentsRepo {
     }).immediate();
   }
 
-  use<T>(binding: BookTorrentBinding, prepare: () => Promise<() => T>, identity?: string, pin?: () => void) {
+  use<T>(binding: BookTorrentBinding, prepare: () => Promise<() => T>, identity?: string, pin?: () => void, after?:()=>void) {
     return withDatabaseTorrentUse(this.db, this.beforeWrite, { clientId: binding.client_id, infoHash: binding.info_hash },
       async settle => {
         const bind = await prepare();
@@ -228,6 +228,7 @@ export class BookTorrentsRepo {
         return this.db.transaction(() => {
           const result = bind();
           settle();
+          after?.();
           return result;
         }).immediate();
       }, identity, pin);
@@ -434,9 +435,11 @@ async function sealedBundle(binding: BookTorrentBinding, directory: string) {
   return plan?.ready && plan.sealed && plan.clientId === binding.client_id && plan.infoHash === binding.info_hash;
 }
 
+// The caller holds the registration lock until the observation commits.
 export function reconcileBookAdd(repo: BookRepo, client: TorrentClient | undefined, bookId: number,
   intent: { infoHash:string; clientId:string; rootToken:string; rootPath:string; admissionFormat?:MediaType },
-  active: () => void, settle: (present: boolean) => void, files: import("./torrent-client").TorrentManifest) {
+  active: () => void, settle: (observed: TorrentRef | null) => void, files: import("./torrent-client").TorrentManifest,
+  after:()=>void) {
   const current = () => {
     active();
     const row = repo.bookTorrents.get(intent.infoHash);
@@ -446,21 +449,21 @@ export function reconcileBookAdd(repo: BookRepo, client: TorrentClient | undefin
     return row;
   };
   const binding = current();
-  return withRegistrationLock(intent, () => repo.bookTorrents.use(binding, async () => {
+  return repo.bookTorrents.use(binding, async () => {
     await validateDirectory(binding);
     const seen = await observePinnedDownload(clientFor(binding,client),refFor(binding),locationFor(binding),active,files);
     return () => {
       current();
-      settle(seen !== "absent");
+      settle(seen === "absent" ? null : refFor(binding));
     };
-  }, intent.admissionFormat ? "book-add:" + intent.admissionFormat : "book-add"));
+  }, intent.admissionFormat ? "book-add:" + intent.admissionFormat : "book-add", undefined, after);
 }
 
 type AddOptions = {
   assertWanted?: () => void;
   offerKey?: string;
   beforeAdd?: (binding: BookTorrentBinding) => void;
-  alreadyAdded?: boolean;
+  retainedReleaseId?: number;
   bookTorrentClient?: TorrentClient;
   assertActive?: () => void;
   currentMetainfo?: () => Uint8Array;
@@ -538,7 +541,9 @@ export async function registerBookDownload<T>(
         `Torrent intent already belongs to book ${binding.book_id}`,
       );
     const client = clientFor(binding, options.bookTorrentClient);
-    if (media && binding.releaseIds.length && !options.alreadyAdded) {
+    if (options.retainedReleaseId !== undefined && !binding.releaseIds.includes(options.retainedReleaseId))
+      throw new Error("Retained book registration changed ownership");
+    if (media && binding.releaseIds.some(id => id !== options.retainedReleaseId)) {
       // The sibling already owns this transfer. Joining is observation-only:
       // never re-add or resume a paused transfer to create another consumer.
       const directory = await validateDirectory(binding);
@@ -570,15 +575,18 @@ export async function registerBookDownload<T>(
     }
     const owner = reclaim ? repo.bookTorrents.reclaimOrphan(binding, bookId) : binding;
     return repo.bookTorrents.use(owner, async () => {
-      const present = options.alreadyAdded || (media && priorReservation &&
-        await observePinnedDownload(client,refFor(owner),locationFor(owner),assertActive) !== "absent");
+      // A binding proves ownership, not that the torrent still exists.
+      // Only an explicit not-found under this lock permits another add.
+      const seen = media && priorReservation
+        ? await observePinnedDownload(client,refFor(owner),locationFor(owner),assertActive,metadata.files) : "absent";
+      const present = seen !== "absent";
       options.assertWanted?.();
       const ref = present ? refFor(owner) : await registerTransfer(client, {
         mode: "download", infoHash: owner.info_hash,
         metainfo: options.currentMetainfo?.() ?? metainfo,
         location: locationFor(owner),
       });
-      const snapshot = await client.inspect(ref);
+      const snapshot = present ? seen : await client.inspect(ref);
       validateSnapshot(owner, snapshot);
       if (snapshot.seedOnly) throw new Error("Cannot resume a seed-only registration as a book download");
       // A job-backed registration stays paused until the binding and the

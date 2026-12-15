@@ -14,6 +14,8 @@ import { registrationOnly, retainedRegistration } from "../library/book-releases
 import type { AcquisitionAdapter } from "./acquisition-operation";
 import { bookDownloadAction, DownloadNotWanted, processDownloadJob } from "./downloads";
 import type { BookTorrentBinding } from "../media/book-torrents";
+import { bookFormats } from "../media/formats";
+import { pendingBookRegistration } from "./book-registration";
 
 const offer = reviewedBooks.extend({
   ranking: z.strictObject({
@@ -48,11 +50,37 @@ export interface BookProgress {
   withdrawn(formats: MediaType[], all: boolean): void;
   failed(media: MediaType, reason: unknown): void;
   read(media: MediaType): z.infer<typeof format> | undefined;
-  save(media: MediaType, value: unknown): void;
+  save(media: MediaType, value: unknown, settled?: z.infer<typeof offer>["adding"]): void;
+}
+
+function readSelection(repo:Parameters<typeof restoreBookRanking>[0], jobId:number, media:MediaType,
+  saved:z.infer<typeof stored> | undefined) {
+  if (!saved || saved === "queued" || !("rankingId" in saved)) return saved;
+  const position = saved.approved?.position ?? saved.handedOff ?? 0;
+  const plan = restoreBookRanking(repo,jobId,saved.rankingId,position);
+  if (plan.decision.selections.some(group => group.parts.some(p => p.mediaType !== media)))
+    throw new Error("Wrong format selected");
+  return offer.parse({...saved,...plan});
 }
 
 export const bookAcquisition: AcquisitionAdapter = {
   failure:"book-acquisition-failed",
+  settlement({ctx,claim,job}) {
+    const state = selection.parse(JSON.parse(claim.state_json ?? "null"));
+    const payload = JSON.parse(job.payload_json!);
+    if (state.book !== job.book_id || state.book !== payload.bookId) throw new Error("Book request changed");
+    const pins = bookFormats.filter(media => {
+      const plan = state[media];
+      return plan && plan !== "queued" && plan.adding;
+    });
+    const media = pins[0];
+    const plan = media && readSelection(ctx.repo,job.id,media,state[media]);
+    if (!media || !plan || plan === "queued") throw new Error("Missing pending registration");
+    const reason = payload.repairReviewJobId ? "recovery" : plan.approved?.assessment ? "upgrade" : "initial";
+    const check = pendingBookRegistration(ctx,state.book,media,plan,reason);
+    delete state[media];
+    return pins.length > 1 ? {...check,remaining:z.json().parse(state)} : check;
+  },
   async run({ctx,claim,job,active}, waitsFor) {
     const {repo} = ctx;
     const state = selection.parse(claim.state_json ? JSON.parse(claim.state_json) : { v: 1, book: job.book_id });
@@ -75,7 +103,7 @@ export const bookAcquisition: AcquisitionAdapter = {
         if (prior.book !== state.book) throw new Error("Registration owner changed");
         if ([prior.audio,prior.ebook].some(plan => plan && plan !== "queued" &&
             plan.adding && plan.approved?.remainingChoices === recovery.ranking)) {
-          if (parent.status === "failed") throw new Error("Unresolved registration requires retry");
+          if (!["ready","running","waiting"].includes(parent.status)) throw new Error("Unresolved registration requires retry");
           return {to:"waiting",stage:claim.stage,deadline:Date.now()+5000};
         }
       }
@@ -90,17 +118,14 @@ export const bookAcquisition: AcquisitionAdapter = {
         waits.set(media, reason.retryAfterMs);
       },
       read(media) {
-        const saved = state[media];
-        if (!saved || saved === "queued" || !("rankingId" in saved)) return saved;
-        const position = saved.approved?.position ?? saved.handedOff ?? 0;
-        const plan = restoreBookRanking(repo,job.id,saved.rankingId,position);
-        if (plan.decision.selections.some(group => group.parts.some(p => p.mediaType !== media)))
-          throw new Error("Wrong format selected");
-        return offer.parse({...saved,...plan});
+        return readSelection(repo,job.id,media,state[media]);
       },
-      save(media, value) {
+      save(media, value, settled) {
         active();
         const selected = format.parse(value);
+        const prior = state[media];
+        const pending = prior && prior !== "queued" ? prior.adding : undefined;
+        if (!isDeepStrictEqual(pending,settled)) throw new Error("Unsettled book registration");
         if (selected !== "queued" && selected.decision.selections.some(group =>
           group.parts.some(p => p.mediaType !== media))) throw new Error("Wrong format selected");
         repo.transaction(() => {

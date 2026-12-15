@@ -1,6 +1,7 @@
 import path from "node:path";
+import { settleObservedAdd } from "@podible/engine/parts";
 import type { JobRow } from "../app-types";
-import type { Claim } from "../db/operations";
+import type { Claim, Transition } from "../db/operations";
 import { inspectPinnedDownload } from "../media/transfer-manager";
 import type { DownloadLocation, TorrentClient } from "../media/torrent-client";
 import { settleDownloadAdd, withRegistrationLock } from "../media/torrent-use";
@@ -10,12 +11,13 @@ import type { BooksRepo } from "../repo";
 export type RegistrationCheck = {
   identity: { clientId:string; infoHash:string };
   validate(): void;
-  observe(): Promise<void | (() => void)>;
+  observe(commit:(bind?:()=>void) => void): Promise<void>;
+  remaining?: Extract<Transition,{to:"ready"}>["state"];
 };
 
 /** Keep the original registration lock through the final fenced write.
  * Observation can contribute a binding, but cannot restart acquisition. */
-export function settleRegistration(repo: BooksRepo, claim: Claim, {identity,validate,observe}: RegistrationCheck) {
+export function settleRegistration(repo: BooksRepo, claim: Claim, {identity,validate,observe,remaining}: RegistrationCheck) {
   function guard() {
     validate();
     const current = repo.operations.get(claim.id);
@@ -25,12 +27,18 @@ export function settleRegistration(repo: BooksRepo, claim: Claim, {identity,vali
   }
   return withRegistrationLock(identity,async () => {
     guard();
-    const bind = await observe();
-    repo.operations.advance(claim,() => {
-      guard();
-      bind?.();
-      return { to: "cancelled" };
+    let committed = false;
+    await observe(bind => {
+      repo.operations.advance(claim,() => {
+        guard();
+        bind?.();
+        // Keep only unfinished pins. A restart can never return to selection
+        // or repeat the settlement of an earlier member of the group.
+        return remaining === undefined ? { to:"cancelled" } : { to:"ready",stage:"settle-add",state:remaining };
+      });
+      committed = true;
     });
+    if (!committed) throw new Error("Missing registration observation");
     return "parked" as const;
   });
 }
@@ -60,14 +68,13 @@ export function withdrawnRegistration(repo: BooksRepo, job: JobRow, active: () =
       throw new Error("Interrupted registration does not match the withdrawn acquisition");
     input.validate(attempt.target_id);
   }
-  async function observe() {
+  const observe: RegistrationCheck["observe"] = async commit => {
     const { metadata } = repo.registrationCache.pinned(cache,offer.provider);
     await assertVideoStorage(repo,layout.contentRoot);
     const ref = await inspectPinnedDownload({ layout, client, records, assertActive: guard },location,metadata);
-    return () => {
-      if (ref) records.bindDownload(acquisitionId,ref,location,offer.key);
-      settleDownloadAdd(repo,identity,owner,acquisitionId,location.relativePath,!!ref);
-    };
-  }
+    commit(() => settleObservedAdd({clientId:pin.clientId,nativeId:cache.infoHash},ref,
+      seen => records.bindDownload(acquisitionId,seen,location,offer.key),
+      result => settleDownloadAdd(repo,identity,owner,acquisitionId,location.relativePath,result.kind === "bound")));
+  };
   return {identity,validate:guard,observe};
 }

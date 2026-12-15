@@ -1,9 +1,11 @@
 import { AttemptStore } from "@podible/lifecycle/store";
+import { reservationAction } from "@podible/engine/demand";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { bookFormats, bookJobs, type BookFormat } from "../../media/formats";
 import { bookSearchOptions, bookTransferIntent, directedSearch, hasPendingBookAdd } from "../../media/book-search";
 import { usesLifecycle } from "./installation";
+import { validExecutionLink } from "../execution-link";
 import { linkJob, reservationWriter, reservedJobs } from "./job-links";
 import type { AcquisitionParts } from "./parts";
 import type { JobRow } from "../../app-types";
@@ -102,21 +104,55 @@ function releaseHandedOff(db: Database, id: string, book: number, checkpoint: st
     .map(format => format + ":" + book));
 }
 
+const registrationOwners = `SELECT j.id AS writer,a.id AS attempt,o.state_json
+  FROM jobs j JOIN job_executions e ON e.job_id=j.id
+  JOIN operations o ON o.id=e.run_id JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
+  WHERE j.type='acquire' AND a.status='open' AND a.id='discovery:' || j.id
+    AND ${validExecutionLink(false)} AND o.state_json ->> '$.v'=1 AND o.state_json ->> '$.book'=j.book_id`;
+
+// The withdrawal plan has already applied reservationAction to the whole
+// attempt. Only the original operation can observe its per-format pins.
+export function withdrawnBookAdds(db: Database, bookId: number, cancel: ReadonlySet<string>) {
+  if (!db.inTransaction) throw new Error("Expected withdrawal transaction");
+  if (!cancel.size) return [];
+  const failed = db.query<{writer:number; state_json:string},[number,string]>(`${registrationOwners}
+    AND j.book_id=?1 AND a.id IN (SELECT value FROM json_each(?2)) AND o.status='failed'`)
+    .all(bookId,JSON.stringify([...cancel]));
+  return failed.filter(row => hasPendingBookAdd(row.state_json)).map(row => row.writer);
+}
+
+// Withdrawal and the last failed daemon call can commit in either order.
+// Never take a live lease away. The losing transaction hands the pin to
+// observation, without resetting the budget of an already failing observer.
+export function withdrawnAtFailure(db:Database, row:{id:string;kind:string;stage:string;state_json:string|null}) {
+  if (row.kind !== bookJobs.acquire || row.stage === "settle-add" ||
+      !usesLifecycle(db) || !hasPendingBookAdd(row.state_json)) return;
+  const owner = db.query<{attempt:string},[string]>(`${registrationOwners} AND o.id=?`).get(row.id);
+  if (owner && reservationAction(new AttemptStore(db).reservation(owner.attempt)) === "cancel") return "settle-add";
+}
+
 export function syncDiscovery(db: Database, runId: string, kind: string,
-  change: { status?:string; updated_ms:number; state_json?:string|null }) {
+  change: { status?:string; updated_ms:number; state_json?:string|null; stage?:string }) {
   if (kind !== bookJobs.acquire || !usesLifecycle(db)) return;
   const link = db.query<{id:string;book_id:number},[string]>(`
     SELECT a.id,j.book_id FROM job_executions e JOIN jobs j ON j.id=e.job_id
     JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
     WHERE e.run_id=? AND a.reason IN ('discovery','specific-discovery')`).get(runId);
   if (!link) return;
+  if (change.stage === "settle-add" && change.status === "ready") {
+    new AttemptStore(db).finish(link.id,new Date(change.updated_ms).toISOString(),"cancelled");
+    return;
+  }
   if (change.state_json) releaseHandedOff(db,link.id,link.book_id,change.state_json);
   const { status } = change;
-  if (status === "failed") {
+  if (status === "failed" || status === "cancelled") {
     const checkpoint = change.state_json === undefined
       ? db.query<{state_json:string|null},[string]>("SELECT state_json FROM operations WHERE id=?").get(runId)!.state_json
       : change.state_json;
-    if (hasPendingBookAdd(checkpoint)) return;
+    if (hasPendingBookAdd(checkpoint)) {
+      if (status === "cancelled") throw new Error("Unsettled book registration");
+      return;
+    }
   }
   if (status === "done" || status === "failed" || status === "cancelled")
     new AttemptStore(db).finish(link.id,new Date(change.updated_ms).toISOString(),status === "cancelled" ? "cancelled" : "finished");
@@ -195,12 +231,12 @@ export function retryReservation(db: Database, job: JobRow, choices:AcquisitionP
   if (!usesLifecycle(db)) return;
   const jobId = job.id;
   const siblings = bookChoice(db,choices,job)?.slots;
-  const attempt = db.query<{id:string;reason:string;phase:string|null;status:string;state_json:string|null},[number]>(`
-    SELECT a.id,a.reason,a.phase,a.status,o.state_json FROM jobs j
+  const attempt = db.query<{id:string;reason:string;phase:string|null;status:string;state_json:string|null;stage:string},[number]>(`
+    SELECT a.id,a.reason,a.phase,a.status,o.state_json,o.stage FROM jobs j
     JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
     JOIN job_executions e ON e.job_id=j.id JOIN operations o ON o.id=e.run_id
     WHERE j.id=?`).get(jobId);
-  if (!attempt) return;
+  if (!attempt || attempt.stage === "settle-add") return;
   const store = new AttemptStore(db);
   const search = attempt.reason === "discovery" || attempt.reason === "specific-discovery";
   // Failed jobs resume their checkpoint. Cancelled jobs start a new generation.
@@ -262,7 +298,7 @@ export function bookWriters(db: Database, bookId:number, formats:readonly BookFo
     const {kind} = row;
     if (kind !== bookJobs.acquire && kind !== bookJobs.download && kind !== bookJobs.import) return [];
     const writer = row.live ? {id:row.jobId,state:"live" as const,outstanding:false}
-      : reservationWriter(db,row.jobId,row.attempt,{ pending:kind === bookJobs.acquire ? hasPendingBookAdd : undefined });
+      : reservationWriter(db,row.jobId,row.attempt);
     if (!row.live && (writer.state !== "failed" || !writer.outstanding)) return [];
     return [{job:row.jobId,items:[keys.get(row.item)!],specific:specificJob(db,row),writer}];
   });

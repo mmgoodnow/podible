@@ -1,7 +1,7 @@
 import { bookFormats, bookJobs } from "../media/formats";
 import { bookTransferIntent, directedSearch, type AutoAcquireOptions } from "../media/book-search";
 import { planAdmission, type Writer } from "@podible/engine/demand";
-import { submitParts } from "@podible/engine/parts";
+import { ownsPart, submitParts } from "@podible/engine/parts";
 import { BooksRepo } from "../repo";
 import { registerBookDownload, type BookTorrentBinding } from "../media/book-torrents";
 import type { TorrentClient } from "../media/torrent-client";
@@ -12,7 +12,7 @@ import { bookIndexerSources } from "./indexer-discovery";
 import { IndexerError, IndexerSearchError } from "../media/indexer-errors";
 import { inferLanguageFromReleaseTitles, normalizeLanguageCode } from "@podible/policy/language";
 import type { IndexerSearchBatch, TorznabResult } from "./torznab";
-import type { AppSettings, MediaType, ReleaseRow } from "../app-types";
+import type { AppSettings, JobRow, MediaType, ReleaseRow } from "../app-types";
 import type { WorkerContext } from "../worker/context";
 import { releaseOfferFromResult, type ReleaseOffer } from "../media/release-offer";
 import { inspectMetainfo } from "../media/metainfo";
@@ -65,9 +65,10 @@ export type SnatchGroupRequest = {
   }>;
 };
 
-export type SnatchResult = { release: ReleaseRow; jobId: number | null; idempotent: boolean };
+export type SnatchResult = { release: ReleaseRow; jobId: number | null; idempotent: boolean; conflict?: "other-edition" };
 
-export const rejectedSnatch = (part: SnatchResult) => part.jobId === null && part.release.status === "failed";
+export const rejectedSnatch = (part: SnatchResult) =>
+  !!part.conflict || (part.jobId === null && part.release.status === "failed");
 
 export type SnatchGroupResult = {
   manifestationId: number | null;
@@ -171,6 +172,25 @@ function isMagnet(url: string): boolean {
 function resolveInfoHash(explicitHash?: string | null): string | null {
   if (!explicitHash) return null;
   return normalizeInfoHash(explicitHash);
+}
+
+// An exhausted worker is not a rejected release. Rejoining a selection
+// and replaying one of its slots must recognize the same surviving writer.
+function holdsPart(repo: BooksRepo, release: ReleaseRow, writer: JobRow) {
+  if (writer.release_id !== release.id || writer.book_id !== release.book_id) return false;
+  if (writer.status === "queued" || writer.status === "running") return true;
+  if (writer.status !== "failed" || release.status === "failed") return false;
+  return !!repo.bookReservations(release.book_id,[release.media_type])?.some(row => row.job === writer.id);
+}
+
+// The asset commits before the worker acknowledges the job. Check the
+// actual producer and slot, not the outcome of that later acknowledgement.
+function committedPart(repo: BooksRepo, release: ReleaseRow, writer: JobRow, edition: number | null, index: number) {
+  if (release.status !== "imported" || edition === null ||
+      writer.release_id !== release.id || writer.book_id !== release.book_id) return;
+  const asset = repo.assets.findAssetByProducer(writer.id);
+  if (asset?.book_id === release.book_id && asset.source_release_id === release.id &&
+      asset.manifestation_id === edition && asset.sequence_in_manifestation === index) return asset;
 }
 
 function idempotentResult(repo: BooksRepo, existing: ReleaseRow, requiresDemand: boolean | undefined): SnatchResult {
@@ -386,6 +406,29 @@ export async function runSnatch(
       throw new Error("Retained book registration changed ownership");
     return true;
   };
+  // An existing torrent is not a handoff. Its writer must actually be
+  // supplying this position, including when it finished before we resumed.
+  const join = (existing:ReleaseRow): SnatchResult => {
+    checkEditionReplay(existing);
+    if (runtime.choiceId && repo.acquisitionParts) {
+      const choice = repo.acquisitionParts.get(runtime.choiceId);
+      const id = choice?.slots[partIndex]?.writer;
+      const writer = id && repo.getJob(id);
+      if (!choice || !writer || writer.release_id !== existing.id ||
+          !ownsPart(choice,"delegate",partIndex,{writer:writer.id,release:"book:"+existing.id,offer:offer.key}) ||
+          !(existing.status === "imported" ? committedPart(repo,existing,writer,manifestationId,partIndex)
+            : holdsPart(repo,existing,writer))) {
+        if (!runtime.automatic) throw new Error("This release already belongs to a different edition");
+        return {release:existing,jobId:null,idempotent:true,conflict:"other-edition"};
+      }
+    }
+    retainManualChoice();
+    for (const evidence of retainedEvidence) retainBookSelectedCopies(repo, existing, evidence);
+    if (repo.assets.listAssetsByBook(existing.book_id).some(asset => asset.source_release_id === existing.id))
+      scheduleBookCopies(repo, existing);
+    registration?.bound(partIndex, existing.id);
+    return idempotentResult(repo, existing, runtime.requiresDemand);
+  };
   const existingByDerived = repo.bookReleases.byInfoHash(derivedHash,request.mediaType);
   if (runtime.returningPart && existingByDerived?.id !== runtime.returningPart.releaseId)
     throw new Error("Returning book part changed ownership");
@@ -393,32 +436,17 @@ export async function runSnatch(
     snatchLog(
       `[snatch] dedupe reason=derived_hash release=${existingByDerived.id} info_hash=${existingByDerived.info_hash} provider_guid=${JSON.stringify(existingByDerived.provider_guid)}`
     );
-    return repo.transaction(() => {
-      checkEditionReplay(existingByDerived);
-      retainManualChoice();
-      for (const evidence of retainedEvidence) retainBookSelectedCopies(repo, existingByDerived, evidence);
-      if (repo.assets.listAssetsByBook(existingByDerived.book_id).some(asset => asset.source_release_id === existingByDerived.id))
-        scheduleBookCopies(repo, existingByDerived);
-      registration?.bound(partIndex, existingByDerived.id);
-      return idempotentResult(repo, existingByDerived, runtime.requiresDemand);
-    });
+    return repo.transaction(() => join(existingByDerived));
   }
 
   const commit = () => repo.transaction(() => {
     runtime.assertWanted?.();
     repo.releaseHealth.assertEligible(offer.key, derivedHash);
-    retainManualChoice();
     const existing = repo.bookReleases.byInfoHash(derivedHash,request.mediaType);
     if (runtime.returningPart && existing?.id !== runtime.returningPart.releaseId)
       throw new Error("Returning book part changed ownership");
-    if (existing && !held(existing)) {
-      checkEditionReplay(existing);
-      for (const evidence of retainedEvidence) retainBookSelectedCopies(repo, existing, evidence);
-      if (repo.assets.listAssetsByBook(existing.book_id).some(asset => asset.source_release_id === existing.id))
-        scheduleBookCopies(repo, existing);
-      registration?.bound(partIndex, existing.id);
-      return idempotentResult(repo, existing, runtime.requiresDemand);
-    }
+    if (existing && !held(existing)) return join(existing);
+    retainManualChoice();
     if (manifestationId === null) {
       manifestationId = repo.assets.addManifestation({
         bookId: request.bookId,
@@ -482,7 +510,7 @@ export async function runSnatch(
   return registerBookDownload(repo, settings, request.bookId, torrentBytes, {
     assertWanted: runtime.assertWanted,
     offerKey: offer.key,
-    alreadyAdded: !!pinned || !!existingByDerived,
+    retainedReleaseId: existingByDerived?.id,
     beforeAdd: registration && (binding => registration.pin(partIndex, offer, binding, torrentBytes)),
     currentMetainfo: () => repo.trackerAnnounces.currentMetainfo(request.provider, torrentBytes),
     bookTorrentClient: runtime.bookTorrentClient,
@@ -539,13 +567,12 @@ function returningEdition(repo: BooksRepo, request: SnatchGroupRequest, runtime:
       id = saved.manifestationId;
     }
     if (release.status === "imported") {
-      const asset = repo.assets.findAssetByProducer(job.id);
-      if (job.status !== "succeeded" || asset?.manifestation_id !== id || asset.book_id !== bookId || asset.source_release_id !== release.id ||
-          asset.sequence_in_manifestation !== index) return;
+      const asset = committedPart(repo,release,job,id,index);
+      if (!asset) return;
       imports.add(asset.id);
     } else if (retainedRegistration(release)) {
       if (job.status !== "cancelled") return;
-    } else if (job.status !== "queued" && job.status !== "running") return;
+    } else if (!holdsPart(repo,release,job)) return;
     matched.push(release);
   }
   if (!id || (!imports.size && !choice) || imports.size === parts.length) return;

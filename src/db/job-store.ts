@@ -397,7 +397,7 @@ export class JobStore {
       const registration = jobPolicy[job.type].registration;
       if (!current || current.kind !== job.type || !registration) throw new Error("Invalid acquisition operation");
       if (current.stage === "settle-add") return;
-      const pending = pendingRegistration(job.type,current.stage,decision);
+      const pending = pendingRegistration(job.type,current.stage,decision,current.state_json);
       if (pending) {
         ops.redirect(current.id,current.stage,"settle-add",pending.add === undefined ? undefined : z.json().parse(pending.add));
       } else if (job.status !== "failed") this.markJobCancelled(jobId);
