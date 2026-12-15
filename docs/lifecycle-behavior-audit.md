@@ -9,6 +9,8 @@ An old test of a job count is not evidence that the user needs that many jobs.
 
 | Same situation | Previously | Common behavior |
 | --- | --- | --- |
+| A request ends after another person or a manual choice joins | Book downloads read a job flag; video maintenance checked request membership | [Check the acquisition](../packages/lifecycle/attempts.ts) and the complete transfer before intervening. A manual choice can keep a download alive while the request still identifies the other parts to resume. Missing members are not withdrawals. |
+| A transfer loses a consumer link | A surviving owner could look exclusive, or an empty registration could look abandoned | [Check the exact set](../packages/lifecycle/inventory.ts) before pause, recheck, reassignment or retirement. Intentional detachment updates that set; missing evidence blocks control. |
 | Restart after selecting a release | Books copied the tail into a separate record, video embedded it in cross-seed evidence and album jobs carried it inline | [One private ranking](../src/worker/selection.ts) binds the position and complete choices to the acquisition and baseline. Ordered parts belong to one choice. An interrupted registration is not permission to advance. |
 | Exhausted ranking | A failed book transfer could start another three attempts | [One search budget](../packages/engine/choices.ts) follows the choice across jobs. Duplicate offers and parts are not extra attempts. A child recovery job and its interrupted parent cannot independently advance the same submitted edition. |
 | The client reports that a seed doesn't match the local files | The feed entry disappeared before the client stopped, so a failed stop could make the source look safe to retire | [Keep the file links](../src/media/cross-seed-state.ts) until confirmed removal. A pending download add, another owner or unresolved source blocks the operation. Confirmation releases only that operation's links, even after restart. |
@@ -53,7 +55,6 @@ each with the same inputs across consumers before marking it fixed.
 
 | Situation | Difference to eliminate | Product rule to test |
 | --- | --- | --- |
-| Withdrawal authority | New automatic book jobs carry intent in the payload; movie and TV maintenance read request membership | Represent independent manual and request-backed authorization together. Never infer authority for historical jobs or other books from a shared hash. Test missing individual membership in an otherwise known pack. |
 | Same files, different discovery trigger | [Backfill](../src/media/cross-seed-backfill.ts), RSS, explicit performances and season promotions do not always retain or use the same matches | Use retained files and proven coverage, regardless of discovery path. A seed-only registration never authorizes downloading missing pieces. |
 
 Keep ordered book parts, explicit performances, independent formats and

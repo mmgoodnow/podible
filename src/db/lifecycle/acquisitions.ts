@@ -1,4 +1,6 @@
 import type { Database } from "bun:sqlite";
+import { consumerManifest } from "@podible/lifecycle/store";
+import { importAuthority } from "./authority";
 import { importJobLinks } from "./job-links";
 import { importDiscovery } from "./discovery";
 import { movieEvidence, supportedProvider, tvEvidence } from "./releases";
@@ -44,6 +46,7 @@ export function importAttempts(db: Database): void {
   importAuthorizations(db,"tv_acquisitions");
   importJobLinks(db);
   importDiscovery(db);
+  importAuthority(db,"catalog");
 }
 
 // Until the batch is known only the originating request can authorize
@@ -80,6 +83,7 @@ export function importTransfers(db: Database): void {
     SELECT 'movie:' || acquisition_id,'torrent:' || torrent_id FROM movie_acquisition_downloads
     UNION ALL
     SELECT 'tv:' || acquisition_id,'torrent:' || torrent_id FROM tv_acquisition_downloads;
+    UPDATE lifecycle_transfers AS t SET consumer_manifest=${consumerManifest};
   `);
 }
 

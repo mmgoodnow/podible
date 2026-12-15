@@ -2,6 +2,14 @@ import type { Database } from "bun:sqlite";
 import { RegistrationJournal } from "./registration";
 import { assertVersionMembership } from "./versions";
 
+export const consumerManifest = `(SELECT json_group_array(x.acquisition_id ORDER BY x.acquisition_id)
+  FROM lifecycle_acquisition_transfers x WHERE x.transfer_id=t.id)`;
+
+export function provenConsumers(db:Database, clientId:string, nativeId:string) {
+  return !!db.query(`SELECT 1 FROM lifecycle_transfers t WHERE client_id=? AND native_id=?
+    AND t.consumer_manifest=${consumerManifest}`).get(clientId,nativeId);
+}
+
 /** Identity, participation in an attempt and proof of file membership are
  * separate facts. Reserving a transfer alone proves neither of the others. */
 export class InventoryStore {
@@ -17,20 +25,36 @@ export class InventoryStore {
   }
 
   register({ id, clientId, nativeId }: { id: string; clientId: string; nativeId: string }) {
-    this.db.run("INSERT INTO lifecycle_transfers VALUES(?,?,?) ON CONFLICT DO NOTHING", [id,clientId,nativeId]);
+    this.db.run("INSERT INTO lifecycle_transfers(id,client_id,native_id,consumer_manifest) VALUES(?,?,?,'[]') ON CONFLICT DO NOTHING", [id,clientId,nativeId]);
     if (!this.db.query("SELECT 1 FROM lifecycle_transfers WHERE id=? AND client_id=? AND native_id=?")
       .get(id,clientId,nativeId)) throw new Error("Transfer identity conflict");
   }
 
   attach(acquisitionId: string, transferId: string, at: string) {
     this.writable(transferId);
+    // Only extend a proven set. Pre-existing transfers without a witness
+    // remain usable but cannot authorize an automatic interruption.
+    const intact = this.db.query(`SELECT 1 FROM lifecycle_transfers t
+      WHERE t.id=? AND t.consumer_manifest=${consumerManifest}`).get(transferId);
     const added = this.db.run(`INSERT INTO lifecycle_acquisition_transfers VALUES(?,?)
       ON CONFLICT(acquisition_id,transfer_id) DO NOTHING`, [acquisitionId,transferId]);
     if (!added.changes) return false;
+    this.db.run(`UPDATE lifecycle_transfers AS t SET consumer_manifest=${intact ? consumerManifest : "NULL"} WHERE id=?`,[transferId]);
     this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
       SELECT item_id,'attached',?,? FROM lifecycle_acquisition_items WHERE acquisition_id=?`,
       [transferId,at,acquisitionId]);
     return true;
+  }
+
+  detach(acquisitionId:string) {
+    const affected = this.db.query<{id:string;intact:number|null},[string]>(`
+      SELECT t.id,t.consumer_manifest=${consumerManifest} AS intact
+      FROM lifecycle_acquisition_transfers x JOIN lifecycle_transfers t ON t.id=x.transfer_id
+      WHERE x.acquisition_id=?`).all(acquisitionId);
+    for (const row of affected) this.writable(row.id);
+    this.db.run("DELETE FROM lifecycle_acquisition_transfers WHERE acquisition_id=?",[acquisitionId]);
+    for (const row of affected)
+      this.db.run(`UPDATE lifecycle_transfers AS t SET consumer_manifest=${row.intact ? consumerManifest : "NULL"} WHERE id=?`,[row.id]);
   }
 
   source(version: string, acquisition: string, transfer: string, release: string) {

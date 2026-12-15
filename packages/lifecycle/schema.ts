@@ -67,6 +67,8 @@ function createDemand(db: Database) {
 
 export const reservationColumn = "reserved INTEGER NOT NULL DEFAULT 1 CHECK(reserved IN (0,1))";
 export const authorizationColumn = "required_request_id TEXT REFERENCES lifecycle_requests(id)";
+export const authorityColumn = "authority TEXT NOT NULL DEFAULT 'unknown' CHECK (authority IN ('request','independent','both','unknown'))";
+export const coverageColumn = "reservation_manifest TEXT CHECK(reservation_manifest IS NULL OR json_type(reservation_manifest)='array')";
 export const authorizationIndex = "CREATE INDEX lifecycle_required_request ON lifecycle_acquisitions(required_request_id) WHERE required_request_id IS NOT NULL";
 
 export function installAttempts(db: Database) {
@@ -76,6 +78,8 @@ export function installAttempts(db: Database) {
       created_at TEXT NOT NULL, finished_at TEXT,
       phase TEXT, error TEXT, updated_at TEXT,
       ${authorizationColumn},
+      ${authorityColumn},
+      ${coverageColumn},
       CHECK ((status='open') = (finished_at IS NULL))
     ) STRICT;
     ${authorizationIndex};
@@ -114,7 +118,7 @@ export function rebuildInventory(db: Database, convert: () => void) {
 function installInventory(db: Database) {
   db.exec(`
     CREATE TABLE lifecycle_transfers(
-      id TEXT PRIMARY KEY, client_id TEXT NOT NULL, native_id TEXT NOT NULL
+      id TEXT PRIMARY KEY, client_id TEXT NOT NULL, native_id TEXT NOT NULL, consumer_manifest TEXT
     ) STRICT;
     CREATE UNIQUE INDEX lifecycle_transfer_identity ON lifecycle_transfers(client_id,native_id);
     CREATE TABLE lifecycle_acquisition_transfers(

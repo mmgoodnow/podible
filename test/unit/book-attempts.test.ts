@@ -61,10 +61,13 @@ test("offer, shared attempt and progress use one guarded transaction", () => {
     expect(db.inTransaction).toBe(true);
     if (!owned) throw new Error("lease lost");
   });
+  const history = db.query("SELECT * FROM lifecycle_events ORDER BY sequence");
+  const before = history.all();
   db.exec(`CREATE TEMP TRIGGER fail_progress BEFORE UPDATE OF phase ON lifecycle_acquisitions
     BEGIN SELECT RAISE(ABORT,'progress blocked'); END`);
   expect(() => releases.create(offer)).toThrow("progress blocked");
-  for (const table of ["book_offers", "lifecycle_acquisitions", "lifecycle_acquisition_items", "lifecycle_events"])
+  expect(history.all()).toEqual(before);
+  for (const table of ["book_offers", "lifecycle_acquisitions", "lifecycle_acquisition_items"])
     expect(db.query("SELECT * FROM " + table).all()).toEqual([]);
   db.exec("DROP TRIGGER fail_progress");
   const row = releases.create({ ...offer, status: "imported" });

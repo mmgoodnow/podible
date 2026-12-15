@@ -46,6 +46,45 @@ test("first boot and offline conversion install identical application objects an
   expect(usesLifecycle(worker)).toBe(true);
 });
 
+test("revision 19 recovers explicit download requirements but not guesses, even after interrupted DDL", () => {
+  using f = fixture();
+  using db = openDatabase(f.file);
+  const repo = new BooksRepo(db);
+  const book = repo.catalog.createBook({title:"History",author:"Fixture"});
+  const jobs = ["request","unmarked","mixed"].map((authority,index) => {
+    const release = repo.bookReleases.create({bookId:book.id,mediaType:"audio",title:"History",provider:"fixture",
+      infoHash:String(index).repeat(40),url:"fixture",status:"snatched"});
+    const input = {type:"download" as const,bookId:book.id,releaseId:release.id};
+    const job = repo.createJob({...input,payload:authority === "unmarked" ? {} : {requiresDemand:true}});
+    if (authority === "mixed") repo.createJob(input);
+    return job;
+  });
+  const missing = repo.bookReleases.create({bookId:book.id,mediaType:"audio",title:"Missing",provider:"fixture",
+    infoHash:"f".repeat(40),url:"fixture",status:"snatched"});
+  const damaged = repo.createJob({type:"download",bookId:book.id,releaseId:missing.id,payload:{requiresDemand:true}});
+  db.run("DELETE FROM lifecycle_acquisition_items WHERE acquisition_id=?",["book:"+missing.id]);
+  db.exec(`ALTER TABLE lifecycle_transfers DROP COLUMN consumer_manifest;
+    ALTER TABLE lifecycle_acquisitions DROP COLUMN authority;
+    ALTER TABLE lifecycle_acquisitions DROP COLUMN reservation_manifest;
+    UPDATE lifecycle_installation SET revision=19;
+    CREATE TRIGGER interrupt BEFORE UPDATE ON lifecycle_installation BEGIN SELECT RAISE(ABORT,'interrupted'); END;`);
+  const before = schema(db);
+  expect(() => openDatabase(f.file)).toThrow("interrupted");
+  expect(schema(db)).toEqual(before);
+  db.exec("DROP TRIGGER interrupt");
+  using upgraded = openDatabase(f.file);
+  const current = new BooksRepo(upgraded);
+  expect(() => current.requiresRequest(damaged)).toThrow("Incomplete acquisition authorization");
+  expect(jobs.map(job => current.jobAuthority(job))).toEqual(["request","unknown","unknown"]);
+  expect(jobs.map(job => current.requiresRequest(job))).toEqual([true,true,true]);
+  db.run("UPDATE jobs SET payload_json='{}' WHERE type='download'");
+  using restarted = openDatabase(f.file);
+  const next = new BooksRepo(restarted);
+  expect(jobs.map(job => next.jobAuthority(job))).toEqual(["request","unknown","unknown"]);
+  expect(restarted.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(restarted.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
+});
+
 test("revision 18 combines history and independent seed obligations atomically across restart", () => {
   using f = fixture();
   using db = openDatabase(f.file);
@@ -71,7 +110,7 @@ test("revision 18 combines history and independent seed obligations atomically a
       FROM managed_content_file_keys k JOIN lifecycle_seed_files x ON x.file_id=k.inventory_id;
     CREATE TABLE cross_seed_file_history(source_id TEXT NOT NULL,torrent_id INTEGER NOT NULL,
       operation_id TEXT NOT NULL,seeded_at TEXT NOT NULL,PRIMARY KEY(source_id,torrent_id)) WITHOUT ROWID;
-    INSERT INTO lifecycle_transfers VALUES('torrent:1','a','aa');
+    INSERT INTO lifecycle_transfers(id,client_id,native_id) VALUES('torrent:1','a','aa');
     INSERT INTO torrent_keys(id,location_json,offer_key) VALUES(1,'{}','key');
     INSERT INTO lifecycle_files VALUES('managed:ready','a',10),('other','b',20);
     INSERT INTO lifecycle_acquisitions(id,reason,status,created_at) VALUES('mirror','reuse','open','then');
@@ -328,7 +367,7 @@ test("revision 5 upgrades atomically and stale eviction snapshots never override
   expect(store.item("first").evicted).toBe(false);
   expect(store.item("second").evicted).toBe(true);
   using worker = openDatabase(f.file);
-  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[19]]);
+  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[20]]);
   expect(worker.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 

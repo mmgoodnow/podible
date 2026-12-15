@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { transferClaims } from "@podible/lifecycle/store";
+import { consumerManifest, transferClaims } from "@podible/lifecycle/store";
 import type { TorrentRecord } from "../../media/torrent-records-schema";
 import { requestReads } from "./request-reads";
 import { usesLifecycle } from "./installation";
@@ -47,6 +47,9 @@ export function videoTransfers(db: Database, kind: Video) {
 
 // Start with every consumer, not the subset visible in a catalog. An
 // unrecognized edge must veto control even if the client tag still matches.
+const intactConsumers = `EXISTS (SELECT 1 FROM lifecycle_transfers t JOIN torrent_keys k ON k.transfer_id=t.id
+  WHERE k.id=?1 AND t.consumer_manifest=${consumerManifest})`;
+
 function controlEvidence(db: Database, kind: Video) {
   if (!usesLifecycle(db)) {
     const other = kind === "movie" ? "tv" : "movie";
@@ -62,7 +65,7 @@ function controlEvidence(db: Database, kind: Video) {
     JOIN lifecycle_acquisition_transfers x USING(transfer_id)
     LEFT JOIN lifecycle_acquisitions a ON a.id=x.acquisition_id
     LEFT JOIN ${kind}_attempt_keys k ON '${kind}:' || k.id=a.id WHERE t.id=?1
-  ) SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM book_torrent_owners WHERE torrent_id=?1)
+  ) SELECT 1 WHERE ${intactConsumers} AND NOT EXISTS (SELECT 1 FROM book_torrent_owners WHERE torrent_id=?1)
     AND NOT EXISTS (SELECT 1 FROM torrent_keys t JOIN lifecycle_seed_files s USING(transfer_id) WHERE t.id=?1)`;
 }
 
@@ -82,7 +85,7 @@ export function withdrawalCandidates(db: Database, kind: Video, client: string) 
 // Check all item claims, including those without a catalog request key.
 export const endedTransferClaims = `NOT EXISTS (
   SELECT 1 FROM torrent_keys t JOIN (${transferClaims}) d USING(transfer_id)
-  WHERE t.id=?1 AND d.withdrawn_at IS NULL)`;
+  WHERE t.id=?1 AND (d.withdrawn_at IS NULL OR d.proven IS NOT 1))`;
 
 export function canPauseWithdrawnBook(db: Database, torrent: number, book: number) {
   if (!usesLifecycle(db)) return !!db.query(`SELECT 1 FROM book_torrent_bindings b
@@ -92,17 +95,17 @@ export function canPauseWithdrawnBook(db: Database, torrent: number, book: numbe
       AND NOT EXISTS (SELECT 1 FROM movie_acquisition_downloads WHERE torrent_id=?1)
       AND NOT EXISTS (SELECT 1 FROM tv_acquisition_downloads WHERE torrent_id=?1)
       AND NOT EXISTS (SELECT 1 FROM cross_seed_file_history WHERE torrent_id=?1)`).get(torrent,book);
-  // Every attached format must have handed off an automatic download.
-  // A manual choice, repair or pre-existing job is independent authority.
+  // The lifecycle checks authorization. The catalog proves identity only.
   return !!db.query(`SELECT 1 FROM book_torrent_owners b JOIN torrent_keys t ON t.id=b.torrent_id
-    WHERE b.torrent_id=?1 AND b.book_id=?2 AND ${endedTransferClaims}
+    WHERE b.torrent_id=?1 AND b.book_id=?2 AND ${intactConsumers} AND ${endedTransferClaims}
       AND NOT EXISTS (SELECT 1 FROM lifecycle_seed_files s WHERE s.transfer_id=t.transfer_id)
       AND NOT EXISTS (SELECT 1 FROM book_request_keys k LEFT JOIN lifecycle_requests r ON r.id='book:' || k.id
         WHERE k.book_id=?2 AND r.withdrawn_at IS NULL)
       AND NOT EXISTS (
-        SELECT 1 FROM lifecycle_acquisition_transfers x
-        LEFT JOIN jobs j ON j.acquisition_id=x.acquisition_id AND j.type='download'
-        WHERE x.transfer_id=t.transfer_id AND (j.payload_json ->> '$.requiresDemand') IS NOT 1
+        SELECT 1 FROM lifecycle_acquisition_transfers x WHERE x.transfer_id=t.transfer_id AND NOT EXISTS (
+          SELECT 1 FROM book_offers o JOIN lifecycle_acquisition_items m ON m.acquisition_id='book:' || o.id
+          WHERE m.acquisition_id=x.acquisition_id AND o.book_id=b.book_id
+            AND m.item_id=o.media_type || ':' || o.book_id AND m.reserved=1)
       )`).get(torrent,book);
 }
 
@@ -144,6 +147,7 @@ export function hasOtherOwner(db: Database, torrent: number, operation: string) 
     UNION ALL SELECT 1 FROM tv_acquisition_downloads WHERE torrent_id=?1
     UNION ALL SELECT 1 FROM cross_seed_file_history WHERE torrent_id=?1 AND operation_id IS NOT ?2 LIMIT 1`).get(torrent,operation);
   return !!db.query(`SELECT 1 FROM book_torrent_owners WHERE torrent_id=?1
+    UNION ALL SELECT 1 WHERE NOT ${intactConsumers}
     UNION ALL SELECT 1 FROM lifecycle_origin_holds h JOIN lifecycle_transfers t ON t.id='torrent:' || ?1
       WHERE h.client_id IS NULL OR h.native_id IS NULL OR h.expected_transfer=t.id
         OR (h.client_id=t.client_id AND h.native_id=t.native_id)

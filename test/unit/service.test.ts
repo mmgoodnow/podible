@@ -170,7 +170,7 @@ describe("snatch transport", () => {
     };
   }
 
-  for (const scenario of ["explicit","checking","unknown","retry","multipart"] as const)
+  for (const scenario of ["explicit","checking","unknown","retry","multipart","multipart-manual"] as const)
     test("handoff withdrawal: " + scenario, async () => {
       const f = await fixture();
       try {
@@ -178,13 +178,15 @@ describe("snatch transport", () => {
         const {repo,client,book} = f;
         const reader = repo.identity.upsertUser({provider:"local",providerUserId:"one",username:"one"});
         repo.catalog.recordRequest(book.id,reader.id);
-        const parts = (scenario === "multipart" ? [1,2] : [1]).map(i => ({
+        const parts = (scenario.startsWith("multipart") ? [1,2] : [1]).map(i => ({
           provider:"fixture",title:"Red Rising",url:"https://fixture.invalid/part-" + i + ".mp3",
         }));
         const group = await runSnatchGroup(repo,f.settings,{
           bookId:book.id,mediaType:"audio",manifestation:{label:null,editionNote:null},parts,
         },{automatic:true,requiresDemand:true,bookTorrentClient:client});
         const first = group.results[0]!;
+        expect(repo.jobAuthority(repo.getJob(first.jobId!)!)).toBe("request");
+        expect(JSON.parse(repo.getJob(first.jobId!)!.payload_json!)).not.toHaveProperty("requiresDemand");
         const hash = first.release.info_hash;
         const tick = () => operationDispatcher({repo:new BooksRepo(f.db),getSettings:()=>f.settings,bookTorrentClient:client})();
         for (let i=0;i<parts.length*2;i++) expect(await tick()).toBe(true);
@@ -193,9 +195,16 @@ describe("snatch transport", () => {
           f.db.exec("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at) VALUES('other','test','open','now')");
           f.db.exec("INSERT INTO lifecycle_acquisition_transfers SELECT 'other',id FROM lifecycle_transfers");
         }
-        if (scenario === "explicit") expect((await f.snatch(parts[0])).jobId).toBe(first.jobId);
+        if (scenario === "explicit" || scenario === "multipart-manual") {
+          expect((await f.snatch(parts[0])).jobId).toBe(first.jobId);
+          const child = repo.getJob(first.jobId!)!;
+          expect(repo.jobAuthority(child)).toBe("both");
+          // A stale pre-conversion payload cannot revoke an explicit grant.
+          f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.requiresDemand',json('true')) WHERE id=?",[child.id]);
+        }
         repo.catalog.withdrawRequest(book.id,reader.id);
         expect(await tick()).toBe(true);
+        if (scenario === "multipart-manual") expect(await tick()).toBe(true);
         if (scenario === "explicit") {
           expect(repo.getJobStatus(first.jobId!)).toBe("queued");
           expect(client.controls).toEqual([]);
@@ -210,11 +219,12 @@ describe("snatch transport", () => {
           expect(await tick()).toBe(true);
           expect(repo.getJobStatus(first.jobId!)).toBe("cancelled");
         }
-        if (scenario === "multipart") {
+        if (scenario.startsWith("multipart")) {
           repo.catalog.recordRequest(book.id,reader.id);
           triggerAutoAcquire(repo,book.id,["audio"]);
           expect(repo.getJobStatus(stopped.jobId!)).toBe("queued");
-          for (let i=0;i<3;i++) expect(await tick()).toBe(true);
+          for (let i=0;i<3 && client.resumes.filter(h => h===stopped.release.info_hash).length<2;i++)
+            expect(await tick()).toBe(true);
           expect(client.resumes.filter(h => h===stopped.release.info_hash)).toHaveLength(2);
           expect(client.adds).toHaveLength(2);
           expect(repo.listJobsByType("download")).toHaveLength(2);
@@ -222,7 +232,8 @@ describe("snatch transport", () => {
       } finally { await f.close(); }
     });
 
-  for (const explicit of [true,false]) test(`withdrawing a bundle protects an explicit sibling (explicit: ${explicit})`, async () => {
+  for (const sibling of ["manual","automatic","lost"] as const) test(`withdrawing a bundle protects a sibling: ${sibling}`, async () => {
+    const explicit = sibling !== "automatic";
     const f = await fixture();
     try {
       convertApplication(f.db);
@@ -240,6 +251,14 @@ describe("snatch transport", () => {
       const tick = operationDispatcher({repo:new BooksRepo(f.db),getSettings:()=>f.settings,bookTorrentClient:client});
       for (let i=0;i<4;i++) expect(await tick()).toBe(true);
       expect(client.resumes).toEqual([a.release.info_hash]);
+      if (sibling === "lost") {
+        expect(f.db.run("DELETE FROM lifecycle_acquisition_transfers WHERE acquisition_id=?",["book:"+b.release.id]).changes).toBe(1);
+        repo.catalog.withdrawRequest(book.id,reader.id);
+        expect(await tick()).toBe(true);
+        expect(repo.getJobStatus(a.jobId!)).toBe("cancelled");
+        expect(client.controls).toEqual([]);
+        return;
+      }
       repo.catalog.withdrawRequest(book.id,reader.id);
       for (let i=0;i<2;i++) expect(await tick()).toBe(true);
       expect(repo.getJobStatus(a.jobId!)).toBe("cancelled");

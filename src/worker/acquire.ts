@@ -103,7 +103,10 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
   }
   const mediaList: MediaType[] = payload.media?.length ? [...new Set(payload.media)] : [...bookFormats];
   const skipped = new Set<MediaType>();
-  const requiresDemand = payload.oneShot !== true && !audioEdition && payload.repairReviewJobId === undefined;
+  const authority = ctx.repo.jobAuthority(job);
+  const requiresDemand = authority === null
+    ? payload.oneShot !== true && !audioEdition && payload.repairReviewJobId === undefined
+    : authority !== "independent" && authority !== "both";
   const wanted = (media: MediaType) => {
     if (!requiresDemand) return true;
     if (skipped.has(media)) return false;

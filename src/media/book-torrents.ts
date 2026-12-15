@@ -1,5 +1,6 @@
 import path from "node:path";
 import { isBookBundle } from "@podible/books/files";
+import { provenConsumers } from "@podible/lifecycle/store";
 import { promises as fs } from "node:fs";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
@@ -185,7 +186,8 @@ export class BookTorrentsRepo {
         binding.root_path !== expected.root_path ||
         binding.root_token !== expected.root_token ||
         binding.book_id !== expected.book_id ||
-        binding.releaseIds.length !== 0
+        binding.releaseIds.length !== 0 ||
+        (usesLifecycle(this.db) && !provenConsumers(this.db,binding.client_id,binding.info_hash))
       )
         throw new Error(
           "Orphan book torrent ownership changed during reclamation",

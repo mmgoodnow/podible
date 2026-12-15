@@ -24,6 +24,7 @@ type CreateJobInput = {
   maxAttempts?: number;
   nextRunAt?: string | null;
   idempotencyKey?: string;
+  authorization?: "independent" | "request";
 };
 
 // Never infer that an existing journal is idle. Only initialize an empty
@@ -128,6 +129,10 @@ export class JobStore {
   createJob(input: CreateJobInput): JobRow {
     return this.transaction(() => {
       const now = nowIso();
+      if (input.authorization && (input.type !== "download" || !input.releaseId))
+        throw new Error("Download authorization requires a release");
+      const payload = input.authorization === "request" && !usesLifecycle(this.db)
+        ? Object.assign({},input.payload,{requiresDemand:true}) : input.payload;
       if (input.status && input.status !== "queued")
         throw new Error("New jobs must be enqueued, not assigned an execution status");
       const row = (this.db
@@ -139,7 +144,7 @@ export class JobStore {
               input.type,
               input.bookId ?? null,
               input.releaseId ?? null,
-              input.payload === undefined ? null : JSON.stringify(input.payload),
+              payload === undefined ? null : JSON.stringify(payload),
               input.maxAttempts ?? jobPolicy[input.type]?.attempts ?? 5,
               now,
               input.idempotencyKey ?? null
@@ -150,7 +155,11 @@ export class JobStore {
         row.release_id !== (input.releaseId ?? null)
       )
         throw new Error("Job identity reused for another operation");
-      if (input.releaseId != null && usesLifecycle(this.db)) linkJob(this.db,row.id,"book:" + input.releaseId);
+      if (input.releaseId != null && usesLifecycle(this.db)) {
+        const id = "book:" + input.releaseId;
+        linkJob(this.db,row.id,id);
+        if (input.authorization) new AttemptStore(this.db).authorize(id,input.authorization);
+      }
       if (!this.getJobExecution(row.id)) {
         if (row.type === bookJobs.acquire && row.book_id !== null && row.release_id === null && usesLifecycle(this.db))
           linkDiscovery(this.db,{...row,book_id:row.book_id});
@@ -253,10 +262,31 @@ export class JobStore {
   listReleaseDownloadJobs(releaseId: number): JobRow[] {
     return this.jobRows("WHERE j.release_id=? AND j.type='download' ORDER BY j.id DESC", [releaseId]);
   }
+  jobAuthority(job:JobRow) {
+    if (!usesLifecycle(this.db)) return null;
+    const row = this.db.query<{id:string},[number,string,number|null,number|null]>(`
+      SELECT acquisition_id AS id FROM jobs WHERE id=? AND type=? AND book_id IS ? AND release_id IS ?
+        AND acquisition_id IS NOT NULL`).get(job.id,job.type,job.book_id,job.release_id);
+    if (!row || (job.release_id !== null && row.id !== "book:"+job.release_id))
+      throw new Error("Missing acquisition authorization for job");
+    return new AttemptStore(this.db).authority(row.id);
+  }
+  requiresRequest(job:JobRow) {
+    const authority = this.jobAuthority(job);
+    if (authority !== null) return authority !== "independent" && authority !== "both";
+    return JSON.parse(job.payload_json ?? "{}").requiresDemand === true;
+  }
   // A direct choice joining a background download grants independent
   // permission to finish. Never revoke it when an automatic search joins.
   authorizeDownload(jobId: number, releaseId: number) {
     this.transaction(() => {
+      if (usesLifecycle(this.db)) {
+        const job = this.getJob(jobId);
+        if (!job || job.type !== "download" || job.release_id !== releaseId || !this.jobAuthority(job))
+          throw new Error("Invalid download authorization");
+        new AttemptStore(this.db).authorize("book:"+releaseId,"independent");
+        return;
+      }
       this.db.run(`UPDATE jobs SET payload_json=json_remove(payload_json,'$.requiresDemand')
         WHERE id=? AND release_id=? AND type='download' AND payload_json ->> '$.requiresDemand'=1`,
         [jobId,releaseId]);

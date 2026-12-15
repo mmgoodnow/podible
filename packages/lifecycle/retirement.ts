@@ -2,6 +2,8 @@ import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { journalDigest, RegistrationJournal, type RegistrationRef } from "./registration";
 import { fileManifest } from "./versions";
+import { consumerManifest } from "./inventory";
+import { incompleteClaims, reservationManifest } from "./attempts";
 
 type Registration = { id: string; clientId: string; nativeId: string };
 const proofSchema = z.object({
@@ -64,6 +66,14 @@ const consumers = `sources AS (
     SELECT b.id,i.item_id FROM bindings b JOIN lifecycle_acquisition_items i USING(acquisition_id)
     UNION SELECT v.id,i.item_id FROM versions v JOIN lifecycle_version_items i USING(version_id)
   ), incomplete AS (
+    SELECT b.id FROM bindings b JOIN lifecycle_transfers t ON t.id=b.transfer_id
+      WHERE t.consumer_manifest IS NOT ${consumerManifest}
+    UNION ALL
+    SELECT b.id FROM bindings b JOIN lifecycle_acquisitions a ON a.id=b.acquisition_id
+      WHERE a.reservation_manifest IS NOT ${reservationManifest}
+    UNION ALL
+    SELECT m.id FROM members m WHERE ${incompleteClaims}
+    UNION ALL
     SELECT b.id FROM bindings b JOIN lifecycle_seed_files s USING(transfer_id) WHERE s.file_id IS NULL
     UNION ALL
     SELECT x.id FROM versions x JOIN lifecycle_versions v ON v.id=x.version_id

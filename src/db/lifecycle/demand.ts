@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { DemandStore } from "@podible/lifecycle/store";
+import { DemandStore, InventoryStore } from "@podible/lifecycle/store";
 import { removeBookReleases } from "./releases";
 import { LegacyRequests } from "./legacy-requests";
 import { usesLifecycle } from "./installation";
@@ -114,7 +114,9 @@ class CatalogDemand {
     this.db.run(`DELETE FROM lifecycle_versions WHERE id IN (
       SELECT v.version_id FROM lifecycle_version_items v JOIN lifecycle_items i ON i.id=v.item_id WHERE i.work_id=?)`,[work]);
     removeBookReleases(this.db, bookId);
-    this.db.run(`DELETE FROM lifecycle_acquisition_transfers WHERE acquisition_id IN (${attempts})`,[bookId]);
+    const inventory = new InventoryStore(this.db);
+    for (const {id} of this.db.query<{id:string},[number]>(
+      `SELECT id FROM lifecycle_acquisitions WHERE id IN (${attempts})`).all(bookId)) inventory.detach(id);
     this.db.run(`DELETE FROM lifecycle_acquisition_items WHERE acquisition_id IN (${attempts})`,[bookId]);
     this.db.run(`DELETE FROM lifecycle_acquisitions WHERE id IN (${attempts})`,[bookId]);
     this.db.run(`DELETE FROM lifecycle_requests WHERE id=? OR id IN

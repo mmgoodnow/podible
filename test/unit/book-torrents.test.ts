@@ -366,6 +366,21 @@ test("unsafe metainfo and symlinked roots are rejected before an external add", 
   }
 });
 
+for (const lost of [false,true]) test("reassignment requires proven detachment (lost link: "+lost+")", async () => {
+  const f = await fixture(true);
+  try {
+    convertApplication(f.db);
+    const {binding} = await f.attach();
+    if (lost) expect(f.db.run("DELETE FROM lifecycle_acquisition_transfers").changes).toBe(1);
+    f.repo.catalog.deleteBook(f.book.id);
+    const replacement = f.repo.catalog.createBook({title:"Replacement",author:"Fixture"});
+    const reclaim = () => f.repo.bookTorrents.reclaimOrphan(binding,replacement.id);
+    if (lost) expect(reclaim).toThrow("ownership changed");
+    else expect(reclaim().book_id).toBe(replacement.id);
+    expect(f.client.controls).toEqual([]);
+  } finally { await f.close(); }
+});
+
 test("delete and re-add reclaims only an orphaned owned torrent without another add", async () => {
   const f = await fixture();
   try {

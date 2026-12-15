@@ -86,7 +86,7 @@ test("converted reservations register atomically and only update matching metada
     { observation_json: null, stewardship_binding_json: null },
     { observation_json: JSON.stringify(snapshot), stewardship_binding_json: JSON.stringify(proof) },
   ]);
-  db.exec("INSERT INTO lifecycle_transfers VALUES('external','other','taken')");
+  db.exec("INSERT INTO lifecycle_transfers(id,client_id,native_id) VALUES('external','other','taken')");
   expect(() => records.reserve({ clientId: "other", nativeId: "taken" }, location, "conflict")).toThrow("identity conflict");
   expect(db.query("SELECT id FROM torrent_keys ORDER BY id").values()).toEqual([[old.id], [next.id]]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);

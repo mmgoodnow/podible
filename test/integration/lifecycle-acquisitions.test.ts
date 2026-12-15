@@ -49,7 +49,7 @@ test("book attempts preserve distinct releases, format, and orphaned transfer hi
     { id: "book:3", provider: "index", external_id: null },
   ]);
   expect(db.query("SELECT * FROM lifecycle_transfers ORDER BY id").values())
-    .toEqual([["torrent:4","client","aa"],["torrent:5","old","cc"]]);
+    .toEqual([["torrent:4","client","aa",'["book:1"]'],["torrent:5","old","cc","[]"]]);
   expect(db.query("SELECT * FROM lifecycle_acquisition_transfers").values()).toEqual([["book:1","torrent:4"]]);
   expect(db.query("SELECT * FROM lifecycle_transfer_files").values()).toEqual([["torrent:4","asset:9"]]);
 });

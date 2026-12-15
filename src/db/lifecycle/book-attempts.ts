@@ -60,7 +60,7 @@ class BookAttempts {
     const row = typedGet(this.db, sql.insertInto("book_offers").values(offer).returning("id"));
     if (!row) throw new Error("Failed to record book offer");
     const id = "book:" + row.id;
-    this.store.start({ id, reason, createdAt,
+    this.store.start({ id, reason, createdAt, authority:"unknown",
       itemIds: [offer.media_type + ":" + offer.book_id] });
     const releases = new ReleaseStore(this.db);
     releases.register({ id, provider, externalId: provider_guid });

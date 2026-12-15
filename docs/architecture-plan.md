@@ -54,6 +54,23 @@ runs all nine scenarios against both pre-cutover and fresh shared SQLite
 databases. The worker suspends itself at the file-read boundary outside the
 write transaction, not on an arbitrary timer tick during a database write.
 
+**Shared revision 20 (local):** [Authorization](../packages/lifecycle/attempts.ts)
+belongs to an acquisition, not a job payload. A deliberate choice can join
+request-backed work without erasing either reason to finish. Unknown intent
+does not grant independent execution or permission to pause. The reservation
+and [transfer consumer set](../packages/lifecycle/inventory.ts) have separate
+integrity checks. Adding a consumer cannot certify a previously damaged set.
+Only an intentional detach can make a previously occupied transfer an orphan.
+
+The [conversion](../src/db/lifecycle/authority.ts) uses original catalog
+membership during offline import. Upgrading an already shared installation
+cannot reconstruct every historical TV request from the series key. Where
+original membership is unknown, an active viewer can veto cancellation but
+does not gain a new episode request. Transfers predating consumer evidence
+remain readable; automatic pauses, rechecks, reassignment and retirement
+require positive proof. Review these holds before cutover. No automatic
+conversion of a legacy installation or live cutover is authorized.
+
 **Shared revision 19 (local):** The shared installation no longer has a
 `cross_seed_file_history` table. The [seed writer](../packages/lifecycle/inventory.ts)
 records which files a registration depends on before checking the client's
@@ -282,8 +299,14 @@ a manual choice joining automatic work, withdrawal during a client check,
 renewal partway through multipart cancellation, an unknown consumer, and
 retry of a retained registration. [Worker tests](../test/integration/book-quality.test.ts)
 also cover lost pause acknowledgement and renewal during reconciliation.
-This is not yet a single persisted authorization model: book jobs still
-carry intent in their payload and video uses a maintenance job.
+Revision 20 supersedes the payload flag on fresh and converted installations.
+Independent review also reproduced a damaged pack being re-certified, missing
+consumer and viewer links, ambiguous historical jobs executing without demand,
+and a manual join preventing the other parts of a book from resuming.
+[Upgrade](../test/unit/video-attempts.test.ts), [handoff](../test/unit/service.test.ts)
+and [retirement](../test/unit/lifecycle-retirement.test.ts) tests exercise
+these cases locally. Book observers and video maintenance still schedule
+the check separately. The legacy installation still uses the old job payload.
 
 **Eviction writers (local):** Movie and TV previews and the transactional
 checks around file changes now use the same [engine rule](../packages/engine/retention.ts)

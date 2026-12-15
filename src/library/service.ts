@@ -435,10 +435,10 @@ export async function runSnatch(
       type: bookJobs.download,
       releaseId: release.id,
       bookId: release.book_id,
+      authorization:runtime.requiresDemand ? "request" : "independent",
       payload: {
         infoHash: release.info_hash,
         remainingChoices: registration?.remainingChoices,
-        ...(runtime.requiresDemand ? { requiresDemand:true } : {}),
         preferAgentImport: runtime.preferAgentImport === true,
         manifestationId,
         sequenceInManifestation,
@@ -569,7 +569,9 @@ function rejoinParts(repo: BooksRepo, bookId: number, jobs: readonly number[]) {
     const job = repo.getJob(id);
     if (!job || job.type !== bookJobs.download || job.book_id !== bookId) continue;
     const part = bookTransferIntent.parse(JSON.parse(job.payload_json ?? "{}"));
-    if (part.requiresDemand && part.manifestationId && part.sequenceInManifestation != null)
+    const authority = repo.jobAuthority(job);
+    const participant = authority === null ? repo.requiresRequest(job) : authority === "request" || authority === "both";
+    if (participant && part.manifestationId && part.sequenceInManifestation != null)
       editions.add(part.manifestationId);
   }
   if (!editions.size) return;
@@ -577,7 +579,7 @@ function rejoinParts(repo: BooksRepo, bookId: number, jobs: readonly number[]) {
     const job = repo.listReleaseDownloadJobs(release.id)[0];
     if (!job || job.status !== "cancelled") continue;
     const part = bookTransferIntent.parse(JSON.parse(job.payload_json ?? "{}"));
-    if (!part.requiresDemand || !part.manifestationId || !editions.has(part.manifestationId)) continue;
+    if (!repo.requiresRequest(job) || !part.manifestationId || !editions.has(part.manifestationId)) continue;
     const edition = repo.assets.getManifestation(part.manifestationId);
     if (!edition || edition.book_id !== bookId || edition.kind !== release.media_type ||
         job.book_id !== bookId || part.sequenceInManifestation == null || part.infoHash !== release.info_hash ||

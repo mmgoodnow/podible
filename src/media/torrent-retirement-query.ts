@@ -5,6 +5,7 @@ import { bookFilesUnder } from "./file-inventory";
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { executionJoin, liveExecution } from "../db/execution-link";
 import { retainedHistory, type WithdrawalHistory } from "@podible/lifecycle/retirement";
+import { provenConsumers } from "@podible/lifecycle/store";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import type { RetirementBinding } from "./torrent-retirement-types";
 
@@ -21,6 +22,8 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
     let count = 0, jobIds: number[] = [], activePublications = 0;
     let history: TorrentRetirementConsumers["history"];
     const converted = usesLifecycle(db);
+    if (converted && !provenConsumers(db,binding.clientId,binding.hash))
+      return { complete:false, count, jobIds, activePublications };
     if (withdrawal && (!withdrawal.withdrawn || binding.packHistory || binding.media === "books"))
       return { complete:false, count, jobIds, activePublications };
     const records = converted ? `(SELECT k.id,k.location_json,t.client_id,t.native_id

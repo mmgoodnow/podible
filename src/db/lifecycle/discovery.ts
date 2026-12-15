@@ -25,14 +25,16 @@ function scope(payload: string|null) {
     media: input.media?.length ? [...new Set(input.media)] : bookFormats,
     specific: directedSearch(input) || specificAttachment(input) || input.audioEdition !== undefined ||
       input.feedCandidateIds !== undefined,
+    independent: input.oneShot === true || specificAttachment(input) || input.audioEdition !== undefined,
   };
 }
 
-function reservation(job: Pick<Search, "id" | "book_id" | "payload_json">) {
-  const { media, specific } = scope(job.payload_json);
+export function reservation(job: Pick<Search, "id" | "book_id" | "payload_json">) {
+  const { media, specific, independent } = scope(job.payload_json);
   return {
     id: "discovery:" + job.id,
     reason: specific ? "specific-discovery" : "discovery",
+    authority: independent ? "independent" as const : "request" as const,
     itemIds: media.map(format => format + ":" + job.book_id),
   };
 }
@@ -93,11 +95,8 @@ export function importDiscovery(db: Database) {
 // format belongs to its transfer now, even if that transfer later fails.
 function releaseHandedOff(db: Database, id: string, book: number, checkpoint: string) {
   const state = z.record(z.string(),z.unknown()).parse(JSON.parse(checkpoint));
-  for (const format of bookFormats) {
-    if (state[format] === "queued")
-      db.run("UPDATE lifecycle_acquisition_items SET reserved=0 WHERE acquisition_id=? AND item_id=? AND reserved=1",
-        [id,format + ":" + book]);
-  }
+  new AttemptStore(db).handoff(id,bookFormats.filter(format => state[format] === "queued")
+    .map(format => format + ":" + book));
 }
 
 export function syncDiscovery(db: Database, runId: string, kind: string,
@@ -125,8 +124,11 @@ export function retryReservation(db: Database, jobId: number, at: string) {
   const store = new AttemptStore(db);
   const search = attempt.reason === "discovery" || attempt.reason === "specific-discovery";
   // Failed jobs resume their checkpoint. Cancelled jobs start a new generation.
-  if (search && !attempt.state_json)
-    db.run("UPDATE lifecycle_acquisition_items SET reserved=1 WHERE acquisition_id=?",[attempt.id]);
+  if (search && !attempt.state_json) {
+    const job = db.query<Pick<Search,"id"|"book_id"|"payload_json">,[number]>(
+      "SELECT id,book_id,payload_json FROM jobs WHERE id=?").get(jobId)!;
+    store.reserve(attempt.id,reservation(job).itemIds);
+  }
   const items = db.query<{item_id:string},[string]>(`
     SELECT item_id FROM lifecycle_acquisition_items WHERE acquisition_id=? AND reserved=1`).all(attempt.id);
   const competing = reservedJobs(db,items.map(row => row.item_id)).filter(row => row.live && row.jobId !== jobId);

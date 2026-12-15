@@ -1,11 +1,37 @@
 import type { Database } from "bun:sqlite";
 
+export type Authority = "request" | "independent" | "both" | "unknown";
+
+// Evidence discovered after the handoff is not part of the reservation.
+// Compare the exact identities, not just the number of surviving members.
+export const reservationManifest = `(SELECT json_group_array(m.item_id ORDER BY m.item_id)
+  FROM lifecycle_acquisition_items m WHERE m.acquisition_id=a.id AND m.reserved=1)`;
+
+// A second viewer can still have other items in the same request after a
+// damaged membership row disappears. Its surviving rows do not prove a
+// withdrawal of this one. This is intentionally independent of suspension.
+const missingClaim = `EXISTS (
+  SELECT 1 FROM lifecycle_events e WHERE e.item_id=m.item_id
+    AND e.event IN ('requested','extended','withdrawn','imported-request')
+    AND NOT EXISTS (SELECT 1 FROM lifecycle_demands d WHERE d.id=e.reference AND d.item_id=e.item_id)
+)`;
+
+const uncertainClaim = `EXISTS (
+  SELECT 1 FROM lifecycle_events e JOIN lifecycle_requests r ON r.id=e.reference
+    WHERE e.item_id=m.item_id AND e.event='unconfirmed-scope' AND r.withdrawn_at IS NULL
+)`;
+
+export const incompleteClaims = `(${missingClaim} OR ${uncertainClaim})`;
+
 // Unlike acquisition eligibility, withdrawal requires positive history for
 // every owner. A suspended request is still a claim, and a missing reservation
 // or request must produce a null row rather than disappear from the proof.
 export const transferClaims = `
-  SELECT x.transfer_id,x.acquisition_id,m.item_id,d.id AS request_id,d.withdrawn_at
+  SELECT x.transfer_id,x.acquisition_id,m.item_id,d.id AS request_id,d.withdrawn_at,
+    a.authority='request' AND a.reservation_manifest=${reservationManifest}
+      AND NOT ${incompleteClaims} AS proven
   FROM lifecycle_acquisition_transfers x
+  LEFT JOIN lifecycle_acquisitions a ON a.id=x.acquisition_id
   LEFT JOIN lifecycle_acquisition_items m ON m.acquisition_id=x.acquisition_id AND m.reserved=1
   LEFT JOIN lifecycle_demands d ON d.item_id=m.item_id`;
 
@@ -25,6 +51,29 @@ export const attemptDemand = `
  * been identified; a request for a season does not prove a pack's contents. */
 export class AttemptStore {
   constructor(private readonly db: Database) {}
+
+  private sealReservation(id:string) {
+    if (!this.db.inTransaction) throw new Error("Expected reservation transaction");
+    this.db.run(`UPDATE lifecycle_acquisitions AS a SET reservation_manifest=${reservationManifest} WHERE id=?`,[id]);
+  }
+
+  authority(id:string) {
+    const row = this.db.query<{authority:Authority; intact:number},[string]>(`
+      SELECT a.authority, a.reservation_manifest IS ${reservationManifest}
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_items m
+          WHERE m.acquisition_id=a.id AND m.reserved=1 AND ${missingClaim}) AS intact
+      FROM lifecycle_acquisitions a WHERE a.id=?`).get(id);
+    if (!row || !row.intact) throw new Error("Incomplete acquisition authorization");
+    return row.authority;
+  }
+
+  authorize(id:string, authority:"request"|"independent") {
+    if (!this.db.inTransaction) throw new Error("Expected authorization transaction");
+    // Joining an existing manual choice cannot revoke its independent grant.
+    const prior = this.authority(id);
+    if (prior !== authority && prior !== "both")
+      this.db.run("UPDATE lifecycle_acquisitions SET authority=? WHERE id=?", [prior === "unknown" ? authority : "both",id]);
+  }
 
   // A batch has one decision, visible in each participating item's history.
   // A job searching independently for several formats can narrow it to one.
@@ -67,7 +116,9 @@ export class AttemptStore {
       WHERE r.id=?1 AND NOT EXISTS (
         SELECT 1 FROM (${attemptDemand}) live WHERE live.acquisition_id=a.id AND live.request_id IS NOT NULL
       )`).all(request);
-    return new Set(rows.map(row => row.id));
+    const uncertain = this.db.query(`SELECT 1 FROM lifecycle_acquisition_items m
+      WHERE m.acquisition_id=? AND m.reserved=1 AND ${uncertainClaim}`);
+    return new Set(rows.filter(row => this.authority(row.id) === "request" && !uncertain.get(row.id)).map(row => row.id));
   }
 
   wanted(id: string) {
@@ -76,14 +127,14 @@ export class AttemptStore {
       .all(id).map(row => row.item_id);
   }
 
-  start(input: { id: string; reason: string; createdAt: string; itemIds: readonly string[]; requiredRequest?: string }) {
+  start(input: { id: string; reason: string; createdAt: string; itemIds: readonly string[]; requiredRequest?: string; authority?:Authority }) {
     this.db.transaction(() => {
       if (input.requiredRequest !== undefined && !this.db.query(
         "SELECT 1 FROM lifecycle_requests WHERE id=? AND withdrawn_at IS NULL").get(input.requiredRequest))
         throw new Error("Missing active acquisition authorization");
-      this.db.run("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at,required_request_id) VALUES(?,?,'open',?,?)",
-        [input.id,input.reason,input.createdAt,input.requiredRequest ?? null]);
-      this.cover(input.id,input.itemIds);
+      this.db.run("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at,required_request_id,authority) VALUES(?,?,'open',?,?,?)",
+        [input.id,input.reason,input.createdAt,input.requiredRequest ?? null,input.authority ?? "request"]);
+      this.addItems(input.id,input.itemIds,"reservation");
     }).immediate();
   }
 
@@ -91,17 +142,31 @@ export class AttemptStore {
   // history, but let another job reserve them if demand returns.
   reserve(id: string, itemIds: readonly string[], authorization: "keep" | "share" = "keep") {
     this.db.transaction(() => {
+      this.authority(id);
       if (authorization === "share") {
         if (!itemIds.length) throw new Error("Cannot share an empty reservation");
         this.db.run("UPDATE lifecycle_acquisitions SET required_request_id=NULL WHERE id=?",[id]);
       }
       this.db.run(`UPDATE lifecycle_acquisition_items SET reserved=0 WHERE acquisition_id=? AND reserved=1
         AND item_id NOT IN (SELECT value FROM json_each(?))`,[id,JSON.stringify(itemIds)]);
-      this.cover(id,itemIds);
+      this.addItems(id,itemIds,"reservation");
     }).immediate();
   }
 
-  cover(id: string, itemIds: readonly string[], purpose: "reservation" | "evidence" = "reservation") {
+  handoff(id:string, items:readonly string[]) {
+    if (!this.db.inTransaction) throw new Error("Expected handoff transaction");
+    if (!items.length) return;
+    this.authority(id);
+    const result = this.db.run(`UPDATE lifecycle_acquisition_items SET reserved=0
+      WHERE acquisition_id=? AND reserved=1 AND item_id IN (SELECT value FROM json_each(?))`,[id,JSON.stringify(items)]);
+    if (result.changes) this.sealReservation(id);
+  }
+
+  cover(id:string, itemIds:readonly string[], purpose:"evidence") {
+    this.addItems(id,itemIds,purpose);
+  }
+
+  private addItems(id: string, itemIds: readonly string[], purpose: "reservation" | "evidence") {
     this.db.transaction(() => {
       for (const itemId of itemIds) {
         const added = this.db.run(`INSERT INTO lifecycle_acquisition_items(acquisition_id,item_id,reserved)
@@ -111,6 +176,7 @@ export class AttemptStore {
         if (added.changes) this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
           SELECT ?,reason,id,created_at FROM lifecycle_acquisitions WHERE id=?`,[itemId,id]);
       }
+      if (purpose === "reservation") this.sealReservation(id);
     }).immediate();
   }
 

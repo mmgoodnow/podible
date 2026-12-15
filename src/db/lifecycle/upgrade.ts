@@ -1,7 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { importItemRetirements } from "@podible/lifecycle/retirement";
 import { indexRegistrationClaims } from "@podible/lifecycle/registration";
-import { authorizationColumn, authorizationIndex, installPendingSources, installVersionReleases, publisherColumn, reservationColumn } from "@podible/lifecycle/schema";
+import { authorizationColumn, authorizationIndex, authorityColumn, coverageColumn, installPendingSources, installVersionReleases, publisherColumn, reservationColumn } from "@podible/lifecycle/schema";
+import { importAuthority } from "./authority";
 import { classifyReservations, importAuthorizations } from "./acquisitions";
 import { importDiscovery } from "./discovery";
 import { upgradeSeedFiles } from "./seed-files";
@@ -24,7 +25,14 @@ export function upgradeInstallation(db: Database) {
     // Never certify a partial inventory by snapshotting the surviving rows.
     if (!db.query("SELECT 1 FROM pragma_table_info('lifecycle_versions') WHERE name='file_manifest'").get())
       db.exec("ALTER TABLE lifecycle_versions ADD COLUMN file_manifest TEXT");
+    const needsAuthority = !db.query("SELECT 1 FROM pragma_table_info('lifecycle_acquisitions') WHERE name='authority'").get();
+    if (needsAuthority)
+      db.exec(`ALTER TABLE lifecycle_acquisitions ADD COLUMN ${authorityColumn};
+        ALTER TABLE lifecycle_acquisitions ADD COLUMN ${coverageColumn}`);
+    if (!db.query("SELECT 1 FROM pragma_table_info('lifecycle_transfers') WHERE name='consumer_manifest'").get())
+      db.exec("ALTER TABLE lifecycle_transfers ADD COLUMN consumer_manifest TEXT");
     if (row.revision < 13) upgradeToThirteen(db, row.revision);
+    if (needsAuthority) importAuthority(db,"shared");
     upgradeSeedFiles(db);
     if (!db.query("SELECT 1 FROM pragma_table_info('lifecycle_publication_intents') WHERE name='publisher_id'").get())
       db.exec(`ALTER TABLE lifecycle_publication_intents ADD COLUMN ${publisherColumn}`);

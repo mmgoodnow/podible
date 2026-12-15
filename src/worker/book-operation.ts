@@ -11,7 +11,6 @@ import { restoreBookRanking, reviewedBooks, saveBookRanking } from "./book-selec
 import { rankingId } from "./selection";
 import { requestedForJob } from "./book-demand";
 import { registrationOnly, retainedRegistration } from "../library/book-releases";
-import { bookTransferIntent } from "../media/book-search";
 import type { WorkerContext } from "./context";
 import { runJobOperation } from "./job-operation";
 import { processDownloadJob } from "./downloads";
@@ -137,7 +136,7 @@ export function advanceBookDownload(ctx: BookContext & Pick<WorkerContext, "down
     const wanted = () => {
       const live = repo.getJob(job.id);
       if (!live || live.release_id !== release.id) throw new Error("Missing download authorization");
-      return !bookTransferIntent.parse(JSON.parse(live.payload_json ?? "{}")).requiresDemand ||
+      return !repo.requiresRequest(live) ||
         requestedForJob(repo,job.id,release.book_id,release.media_type);
     };
     const withdrawn = new Error("Download no longer requested");

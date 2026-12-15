@@ -171,6 +171,56 @@ for (const damage of ["reservation","viewer"]) test("TV withdrawal rolls back on
   expect(repo.getJobStatus(acquisition.job_id!)).toBe("queued");
 });
 
+test("one lost episode of another viewer's request cannot authorize withdrawal", () => {
+  using db = new Database(":memory:");
+  const {repo,user} = setup(db);
+  const owner = repo.tv.request(user.id,fixtureTvEntry(),policy,["tvdb:7001"]);
+  const {acquisition} = queueTvAcquisition(repo,owner.requestId,"initial",owner.episodeIds);
+  const other = repo.identity.upsertUser({provider:"local",providerUserId:"other",username:"other"});
+  const viewer = repo.tv.request(other.id,fixtureTvEntry(),policy,["tvdb:7001","tvdb:7002"]);
+  expect(db.run("DELETE FROM lifecycle_request_items WHERE id=? AND item_id=?",
+    ["tv:"+viewer.requestId,"tv:"+owner.targetId+":"+owner.episodeIds[0]]).changes).toBe(1);
+  expect(() => withdrawMediaRequest(repo,"tv",owner.requestId)).toThrow(/authorization/);
+  expect(repo.tv.requestById(owner.requestId)?.withdrawn_at).toBeNull();
+  expect(repo.getJobStatus(acquisition.job_id!)).toBe("queued");
+});
+
+for (const damage of ["membership","reservation","transfer"] as const)
+  test("revision 19 cannot certify an incomplete " + damage, () => {
+    using db = new Database(":memory:");
+    const {repo,user} = setup(db);
+    const other = repo.identity.upsertUser({provider:"local",providerUserId:"other",username:"other"});
+    const owner = repo.tv.request(user.id,fixtureTvEntry(),policy,["tvdb:7001"]);
+    const viewer = repo.tv.request(other.id,fixtureTvEntry(),policy,["tvdb:7001","tvdb:7002"]);
+    const ids = damage === "reservation" ? viewer.episodeIds : owner.episodeIds;
+    const {acquisition} = queueTvAcquisition(repo,damage === "reservation" ? viewer.requestId : owner.requestId,"initial",ids);
+    const transfer = repo.tv.bindDownload(acquisition.id,{clientId:"fixture",nativeId:"a".repeat(40)},
+      {rootId:"tv",relativePath:"download"},"offer");
+    if (damage === "membership") {
+      db.run("DELETE FROM lifecycle_request_items WHERE id=? AND item_id=?",
+        ["tv:"+viewer.requestId,"tv:"+owner.targetId+":"+owner.episodeIds[0]]);
+      db.exec("DELETE FROM lifecycle_events WHERE event='requested'");
+    } else if (damage === "reservation") {
+      expect(db.run("DELETE FROM lifecycle_acquisition_items WHERE item_id=?",
+        ["tv:"+owner.targetId+":"+viewer.episodeIds[1]]).changes).toBe(1);
+    } else {
+      withdrawMediaRequest(repo,"tv",viewer.requestId);
+      db.exec("ALTER TABLE lifecycle_transfers DROP COLUMN consumer_manifest");
+    }
+    db.exec(`ALTER TABLE lifecycle_acquisitions DROP COLUMN authority;
+      ALTER TABLE lifecycle_acquisitions DROP COLUMN reservation_manifest;
+      UPDATE lifecycle_installation SET revision=19`);
+    upgradeInstallation(db);
+    if (damage === "reservation") {
+      expect(() => repo.tv.decision(acquisition.id,{batchEpisodeIds:owner.episodeIds})).toThrow(/authorization/);
+    } else {
+      withdrawMediaRequest(repo,"tv",owner.requestId);
+      expect(repo.getJobStatus(acquisition.job_id!)).toBe(damage === "membership" ? "queued" : "cancelled");
+      expect(repo.tv.canPauseWithdrawnDownload(transfer)).toBe(false);
+    }
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  });
+
 test("a stalled pack fallback only reserves the remainder after another viewer takes one episode", () => {
   using db = new Database(":memory:");
   const {repo,user} = setup(db);

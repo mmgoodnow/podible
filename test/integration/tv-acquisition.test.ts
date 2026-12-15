@@ -316,7 +316,7 @@ type Runtime = Awaited<ReturnType<typeof testWorker>>;
 const publicationWaitMs = 25_000;
 const publicationTestTimeoutMs = 40_000;
 
-for (const scenario of ["withdrawn", "shared", "renewed", "unrelated", "unknown", "seed"] as const) {
+for (const scenario of ["withdrawn", "shared", "renewed", "unrelated", "unknown", "seed", "lost-member", "lost-viewer"] as const) {
   test("TV transfer withdrawal after restart: " + scenario, async () => {
     const s = await setup(["tvdb:201","tvdb:202"]);
     try {
@@ -334,6 +334,19 @@ for (const scenario of ["withdrawn", "shared", "renewed", "unrelated", "unknown"
       if (scenario === "unrelated") s.repo.tv.request(other.id,catalog(),defaultVideoQualityPolicy,["tvdb:203"]);
       withdrawTvRequest(s.repo,s.request.requestId);
       if (scenario === "unknown") s.db.run("UPDATE lifecycle_acquisition_items SET reserved=0");
+      if (scenario === "lost-member" || scenario === "lost-viewer") {
+        const viewer = s.repo.tv.request(other.id,catalog(),defaultVideoQualityPolicy,["tvdb:202","tvdb:203"]);
+        const member = "tv:"+viewer.targetId+":"+s.request.episodeIds[1];
+        const damage = scenario === "lost-member"
+          ? s.db.run("UPDATE lifecycle_acquisition_items SET reserved=0 WHERE item_id=? AND acquisition_id=?",
+            [member,"tv:"+batch!.acquisition.id])
+          : s.db.run("DELETE FROM lifecycle_request_items WHERE id=? AND item_id=?",["tv:"+viewer.requestId,member]);
+        expect(damage.changes).toBe(1);
+        if (scenario === "lost-member")
+          expect(() => s.repo.tv.decision(batch!.acquisition.id,{batchEpisodeIds:[s.request.episodeIds[0]]}))
+            .toThrow("Incomplete acquisition authorization");
+        expect(s.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+      }
       s.reopen();
       const inspect = client.inspect.bind(client);
       let renewed = false;
