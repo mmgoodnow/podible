@@ -3,6 +3,7 @@ import { InventoryStore } from "@podible/lifecycle/store";
 import { bindRelease } from "./releases";
 import { usesLifecycle } from "./installation";
 import { bindBookSources } from "./file-proofs";
+import { installSeedConsumers } from "./seed-files";
 
 /** The book owner survives withdrawal and even catalog deletion. It is not
  * itself an acquisition or evidence that any particular file was downloaded. */
@@ -27,13 +28,7 @@ export function migrateBindings(db: Database) {
       CREATE UNIQUE INDEX ${kind}_key_by_attempt ON ${kind}_attempt_keys('${kind}:' || id);
     `);
   }
-  // The normal source download is audited separately for independent seed
-  // bytes. Any other registration may rely on the library file itself.
-  db.exec(`
-    CREATE VIEW lifecycle_seed_consumers AS
-    SELECT DISTINCT k.id AS file_id, x.transfer_id
-    FROM managed_content_file_keys k JOIN lifecycle_seed_files x ON x.file_id=k.inventory_id;
-  `);
+  installSeedConsumers(db);
 }
 
 export function bookOwners(db: Database) {

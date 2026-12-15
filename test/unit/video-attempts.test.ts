@@ -55,7 +55,7 @@ for (const kind of ["movie", "tv"] as const) {
     await recheckDownload(client, claim);
     expect(effects).toEqual(["recheck"]);
     db.exec("INSERT INTO lifecycle_files VALUES('seed','file',100)");
-    db.run("INSERT INTO lifecycle_seed_files VALUES(?,'seed',NULL)", ["torrent:" + downloadId]);
+    db.run("INSERT INTO lifecycle_seed_files(transfer_id,file_id,acquisition_id) VALUES(?,'seed',NULL)", ["torrent:" + downloadId]);
     await expect(recheckDownload(client, claim)).rejects.toThrow("exclusively owned");
     db.exec("DELETE FROM lifecycle_seed_files");
     db.exec("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at) VALUES('another','test','open','now')");

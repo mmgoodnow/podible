@@ -1,5 +1,5 @@
 import { videoMembers } from "../db/lifecycle/video-members";
-import { bookConsumers, videoTransfers, hasPrimaryOwner } from "../db/lifecycle/transfer-links";
+import { bookConsumers, videoTransfers, hasOtherOwner } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { FileInventory, inventoryScopeSchema, isBookFormat } from "./file-inventory";
 import { formatJobs, managedRoots } from "./formats";
@@ -10,7 +10,9 @@ import type { TorrentRef } from "./torrent-client";
 import type { TorrentRecord } from "./torrent-records-schema";
 import type { DownloadLocation } from "./torrent-client";
 import { immediateTransaction } from "../db-transaction";
-import { refreshProofs } from "../db/lifecycle/file-proofs";
+import { usesLifecycle } from "../db/lifecycle/installation";
+import { InventoryStore } from "@podible/lifecycle/store";
+import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { torrentMetadataTable } from "../db/lifecycle/transfers";
 import { reuseDigest, type ReusePlan } from "./reuse-plan";
 
@@ -73,6 +75,13 @@ export const crossSeedCommandHash = (command: CrossSeedCommand) => createHash("s
 
 export type TvLayoutCoverageCandidate = { operationId: string; torrentId: number; clientId: string; nativeId: string; locationJson: string };
 
+const seedRef = (ref: TorrentRef) => ({clientId:ref.clientId,infoHash:ref.nativeId});
+const sourceFiles = (plan: ReusePlan) =>
+  new Set(plan.files.flatMap(file => file.role === "content" && file.source ? [file.source.id] : []));
+const seedFiles = (ids: Iterable<string>) => Array.from(ids,key => key.startsWith("book-file:")
+  ? {key,id:"asset:" + key.slice("book-file:".length),mayArriveLater:false}
+  : {key,id:"managed:" + key,mayArriveLater:true});
+
 /** Domain intent/results only. Attempts, sleeps and leases belong to operations. */
 export class CrossSeedRepo {
   constructor(private db: Database, private beforeWrite: () => void = () => {}) {}
@@ -83,11 +92,24 @@ export class CrossSeedRepo {
   }
   recordOutcome(receipt: CrossSeedReceipt, outcome: CrossSeedOutcome, sourceIds: string[]) {
     immediateTransaction(this.db, this.beforeWrite, () => {
-      if (outcome.kind === "seeding" && outcome.torrentId !== undefined && sourceIds.length) {
+      if (outcome.kind === "seeding" && usesLifecycle(this.db)) {
+        const operation = receipt.command.operationId;
+        const registration = this.optimisticRegistration(operation);
+        if (outcome.torrentId === undefined || !this.hasRegistration({ ...receipt, outcome }) ||
+            (registration && (registration.status !== "monitoring" || registration.torrentId !== outcome.torrentId ||
+              (outcome.planId !== undefined && registration.planId !== outcome.planId) ||
+              (outcome.infoHash !== undefined && registration.ref.nativeId !== outcome.infoHash))))
+          throw new Error("Seed registration no longer belongs to this operation");
+        if (registration) {
+          const planned = sourceFiles(registration.plan);
+          if (planned.size!==new Set(sourceIds).size || sourceIds.some(key => !planned.has(key)))
+            throw new Error("Seed operation changed its registration or files");
+        }
+        new InventoryStore(this.db).recordSeed("torrent:" + outcome.torrentId,outcome.torrentId,operation,outcome.at,seedFiles(sourceIds));
+      } else if (outcome.kind === "seeding" && outcome.torrentId !== undefined && sourceIds.length) {
         this.db.query(`INSERT OR IGNORE INTO cross_seed_file_history(source_id,torrent_id,operation_id,seeded_at)
           SELECT value,?,?,? FROM json_each(?)`)
           .run(outcome.torrentId, receipt.command.operationId, outcome.at, JSON.stringify(sourceIds));
-        refreshProofs(this.db, { torrentId: outcome.torrentId });
       }
       this.save(crossSeedStateKey(receipt.command.operationId), { ...receipt, outcome });
     });
@@ -97,25 +119,22 @@ export class CrossSeedRepo {
     return !!this.db.query("SELECT 1 FROM app_state WHERE key=?")
       .get("cross-seed:incompatible:" + reuseDigest([candidateHash, planId]));
   }
-  markIncompatible(candidateHash: string, planId: string, reason: string): void {
+  markIncompatible(candidateHash: string, planId: string, reason: string, operationId: string): void {
     hashSchema.parse(candidateHash); planIdSchema.parse(planId); z.string().trim().min(1).max(500).parse(reason);
     immediateTransaction(this.db, this.beforeWrite, () => {
+      const registration = this.optimisticRegistration(operationId);
+      if (!registration || registration.ref.nativeId!==candidateHash || registration.planId!==planId ||
+          !this.ownsOptimisticRegistration(operationId)) throw new Error("Optimistic removal ownership changed");
+      new RegistrationJournal(this.db).beginSeedRemoval(seedRef(registration.ref),operationId);
+      if (registration.status==="removing" && this.isIncompatible(candidateHash,planId)) return;
       const at = new Date().toISOString();
       this.save("cross-seed:incompatible:" + reuseDigest([candidateHash, planId]), { candidateHash, planId, reason, at });
-      const rows = this.db.query(`SELECT value_json FROM app_state WHERE key>=? AND key<?
-        AND json_extract(value_json,'$.ref.nativeId')=? AND json_extract(value_json,'$.planId')=?
-        AND json_extract(value_json,'$.status')!='removed'`).all(optimisticPrefix, optimisticPrefix + "~", candidateHash, planId) as { value_json: string }[];
-      for (const row of rows) {
-        const registration = JSON.parse(row.value_json) as OptimisticRegistration;
-        this.save(optimisticPrefix + registration.operationId, { ...registration, status: "removing" });
-        this.db.query("DELETE FROM cross_seed_file_history WHERE operation_id=?").run(registration.operationId);
-        refreshProofs(this.db, { torrentId: registration.torrentId });
-        const receipt = this.receipt(registration.operationId);
-        if (receipt) this.save(crossSeedStateKey(registration.operationId), { ...receipt, outcome: {
-          ...receipt.outcome, kind: "incompatible", reason, at, planId, verification: "assumed",
-          torrentId: registration.torrentId, infoHash: candidateHash
-        } });
-      }
+      this.save(optimisticPrefix + operationId, { ...registration, status: "removing" });
+      const receipt = this.receipt(operationId)!;
+      this.save(crossSeedStateKey(operationId), { ...receipt, outcome: {
+        ...receipt.outcome, kind: "incompatible", reason, at, planId, verification: "assumed",
+        torrentId: registration.torrentId, infoHash: candidateHash
+      } });
     });
   }
   recordOptimistic(operationId: string, input: { planId: string; ref: TorrentRef; location: DownloadLocation; plan: ReusePlan }): void {
@@ -137,6 +156,9 @@ export class CrossSeedRepo {
           operationId, torrentId: record.id, status: "monitoring", recordedAt: "" })) throw new Error("Optimistic registration intent changed");
         return;
       }
+      // Protect adopted bytes during the wait for the first client observation.
+      if (usesLifecycle(this.db)) new InventoryStore(this.db).recordSeed("torrent:" + record.id,record.id,
+        operationId,null,seedFiles(sourceFiles(input.plan)));
       this.save(optimisticPrefix + operationId, { ...input, operationId, torrentId: record.id,
         status: this.isIncompatible(input.ref.nativeId, input.planId) ? "removing" : "monitoring", recordedAt: new Date().toISOString() });
     });
@@ -163,7 +185,8 @@ export class CrossSeedRepo {
     if (registration.location.rootId !== rootId || row.backend !== "transmission" || row.ownership_tag !== managedRoots[rootId].label ||
       row.client_id !== registration.ref.clientId || row.native_id !== registration.ref.nativeId ||
       reuseDigest(JSON.parse(row.location_json)) !== reuseDigest(registration.location)) return false;
-    return !hasPrimaryOwner(this.db,registration.torrentId);
+    return new RegistrationJournal(this.db).canRemoveSeed(seedRef(registration.ref),operationId) &&
+      !hasOtherOwner(this.db,registration.torrentId,operationId);
   }
   completeOptimisticRemoval(operationId: string): void {
     immediateTransaction(this.db, this.beforeWrite, () => {
@@ -174,8 +197,13 @@ export class CrossSeedRepo {
       const row = this.db.query("SELECT * FROM media_torrents WHERE id=?").get(registration.torrentId) as TorrentRecord | null;
       if (row && (row.client_id !== registration.ref.clientId || row.native_id !== registration.ref.nativeId ||
         reuseDigest(JSON.parse(row.location_json)) !== reuseDigest(registration.location))) throw new Error("Optimistic removal registry changed");
-      if (hasPrimaryOwner(this.db,registration.torrentId))
+      if (hasOtherOwner(this.db,registration.torrentId,operationId))
         throw new Error("Primary torrent cannot be removed by optimistic monitoring");
+      new RegistrationJournal(this.db).finishSeedRemoval(seedRef(registration.ref),operationId);
+      if (usesLifecycle(this.db))
+        new InventoryStore(this.db).retractSeed("torrent:" + registration.torrentId,operationId);
+      else this.db.query("DELETE FROM cross_seed_file_history WHERE operation_id=? AND torrent_id=?")
+        .run(operationId,registration.torrentId);
       if (row) this.db.query(`DELETE FROM ${torrentMetadataTable(this.db)} WHERE id=?`).run(registration.torrentId);
       this.db.query("DELETE FROM app_state WHERE key=?").run(crossSeedRegistrationKey(registration.ref));
       this.save(optimisticPrefix + operationId, { ...registration, status: "removed" });

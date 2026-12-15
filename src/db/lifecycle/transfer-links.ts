@@ -138,13 +138,19 @@ export function sharedVideoTransfers(kind: Video) {
 
 // A standalone seed must never remove a primary registration. Include
 // acquisitions without a video key and book owners retained after deletion.
-export function hasPrimaryOwner(db: Database, torrent: number) {
+export function hasOtherOwner(db: Database, torrent: number, operation: string) {
   if (!usesLifecycle(db)) return !!db.query(`SELECT 1 FROM book_torrent_bindings WHERE torrent_id=?1
     UNION ALL SELECT 1 FROM movie_acquisition_downloads WHERE torrent_id=?1
-    UNION ALL SELECT 1 FROM tv_acquisition_downloads WHERE torrent_id=?1 LIMIT 1`).get(torrent);
+    UNION ALL SELECT 1 FROM tv_acquisition_downloads WHERE torrent_id=?1
+    UNION ALL SELECT 1 FROM cross_seed_file_history WHERE torrent_id=?1 AND operation_id IS NOT ?2 LIMIT 1`).get(torrent,operation);
   return !!db.query(`SELECT 1 FROM book_torrent_owners WHERE torrent_id=?1
+    UNION ALL SELECT 1 FROM lifecycle_origin_holds h JOIN lifecycle_transfers t ON t.id='torrent:' || ?1
+      WHERE h.client_id IS NULL OR h.native_id IS NULL OR h.expected_transfer=t.id
+        OR (h.client_id=t.client_id AND h.native_id=t.native_id)
     UNION ALL SELECT 1 FROM lifecycle_acquisition_transfers x JOIN torrent_keys t USING(transfer_id)
-    WHERE t.id=?1 LIMIT 1`).get(torrent);
+    WHERE t.id=?1
+    UNION ALL SELECT 1 FROM lifecycle_seed_files s WHERE s.transfer_id='torrent:' || ?1
+      AND (s.operation_id IS NOT ?2 OR s.acquisition_id IS NOT NULL) LIMIT 1`).get(torrent,operation);
 }
 
 export function screenRegistrations(db: Database) {

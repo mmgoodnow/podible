@@ -191,7 +191,7 @@ test.each(["unknown source","partial source","cross-seeded file","shared file","
     if (fault === "unknown source") s.db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?",[version]);
     if (fault === "partial source") expect(s.db.run("DELETE FROM lifecycle_file_sources WHERE version_id=? AND file_id=?",
       ["tv:" + s.pack.versionId,"managed:" + s.pack.files[0]!.id]).changes).toBeGreaterThan(0);
-    if (fault === "cross-seeded file") s.db.run("INSERT INTO lifecycle_seed_files VALUES(?,?,NULL)",
+    if (fault === "cross-seeded file") s.db.run("INSERT INTO lifecycle_seed_files(transfer_id,file_id,acquisition_id) VALUES(?,?,NULL)",
       ["torrent:" + s.pack.torrentId,"managed:" + displaced.files[0]!.id]);
     if (fault === "stale claim") s.db.run("INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES(?,?,?)",
       ["tv:" + s.pack.versionId,displaced.ref.clientId,displaced.ref.nativeId]);

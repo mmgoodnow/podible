@@ -12,7 +12,7 @@ import type { TorrentClient } from "./torrent-client";
 import type { CrossSeedScope, OptimisticRegistration } from "./cross-seed-state";
 import { captureReuseFile, captureReuseRoot, publishedReuseLayoutCapabilities } from "./reuse-layout";
 import { assertReusePath, reuseDigest } from "./reuse-plan";
-import { withTorrentRegistration } from "./torrent-use";
+import { withRegistrationLock } from "./torrent-use";
 
 const cursorKey = "cross-seed:optimistic-monitor-cursor";
 const coverageCursorKey = "cross-seed:tv-layout-coverage-cursor";
@@ -154,7 +154,7 @@ export async function processOptimisticCrossSeeds(ctx: WorkerContext, adapters: 
   const cursor = ctx.repo.getJsonState<string>(cursorKey) ?? "";
   const batch = await durableStep(ctx, "optimistic-monitor:batch", () => ctx.repo.crossSeed.optimisticRegistrations(25, cursor));
   for (const registration of batch) {
-    await durableStep(ctx, `optimistic-monitor:${registration.operationId}`, () => withTorrentRegistration(ctx.repo,
+    await durableStep(ctx, `optimistic-monitor:${registration.operationId}`, () => withRegistrationLock(
       { clientId: registration.ref.clientId, infoHash: registration.ref.nativeId }, async () => {
         const active = () => assertWorkerActive(ctx);
         active();

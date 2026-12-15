@@ -20,7 +20,7 @@ for one layer, not for integration with the server.
 | [Lifecycle storage](../packages/lifecycle/schema.ts) | Work, item, demand, release, attempt, transfer, file, version, publication and the links between them | Fresh and [converted application databases](../src/db/lifecycle/application.ts) use all nine shared records. Family keys and read-only projections still support old readers. **Startup does not convert production.** |
 | Engine | Shared selection loop and lifecycle decisions. A request is not ownership, and an eviction is not a withdrawal. | All three families use the same [request](../packages/lifecycle/demand.ts) and [acquisition](../packages/lifecycle/attempts.ts) writers on converted databases. Selection, job sharing, cancellation policy and grace are not yet unified. |
 | [Operations](../packages/operations/store.ts) | Fair admission, leases, cancellation, progress, checkpoints, retry and recovery | Shared transitions run through the app's typed SQLite adapter. Cooperative inactivity abort keeps the lease until the handler settles. Stall count, current stalls and runnable queue age are exported. |
-| Transfer and storage | One registration per client identity, provenance, physical safety, publication and retirement | [Shared inventory](../packages/lifecycle/inventory.ts) records [version origins](../src/db/lifecycle/origins.ts) separately from other seed registrations. Imported seed links still depend on cross-seed history; defective release handling still needs shared recovery. |
+| Transfer and storage | One registration per client identity, provenance, physical safety, publication and retirement | [Shared inventory](../packages/lifecycle/inventory.ts) records [version origins](../src/db/lifecycle/origins.ts) separately from seed obligations. The same seed records supply release-feed ordering and block unsafe retirement. Cross-seed jobs still have separate operation receipts; defective release handling still needs shared recovery. |
 | Discovery, policy and families | Catalog identity, release interpretation, coverage, quality, inspection and presentation | Adapters must expose typed capabilities. Derive routing from the static composition root. Keep provider clients independent of lifecycle decisions. |
 | Server and clients | Compose dependencies, authenticate, expose commands and read models | Consume the same decision history for activity, operator diagnostics and metrics. No family fallback for an unknown key. |
 
@@ -53,6 +53,32 @@ The [book worker crash suite](../test/integration/media-execution-crash.test.ts)
 runs all nine scenarios against both pre-cutover and fresh shared SQLite
 databases. The worker suspends itself at the file-read boundary outside the
 write transaction, not on an arbitrary timer tick during a database write.
+
+**Shared revision 19 (local):** The shared installation no longer has a
+`cross_seed_file_history` table. The [seed writer](../packages/lifecycle/inventory.ts)
+records which files a registration depends on before checking the client's
+first result. Only a confirmed result earns a [feed ordinal](../src/media/release-feed-history.ts).
+A pending file protects the registration but does not count as known content.
+Adoption resolves the exact inventory key, never a similar path or size.
+An acquisition's independent reuse obligations survive a failed registration.
+
+[Conversion](../src/db/lifecycle/seed-files.ts) compares the old history in
+both directions, preserves independent links, and imports active registrations
+that predate confirmation or were interrupted during removal. Historical
+results without a registration remain visible without creating a transfer.
+The [upgrade test](../test/integration/lifecycle-startup.test.ts) interrupts
+the schema change, retries and compares against fresh install. The
+[previous-worker rehearsal](../scripts/check-worker-upgrade.ts) exercises four
+crash points in each direction and separately creates a revision 18 database,
+upgrades a copy and reopens a restored backup with the old code.
+
+Independent review reproduced missed source holds, conflicting producer
+admissions, unplanned file IDs and premature release of files on a mismatch.
+The [registration journal](../packages/lifecycle/registration.ts) now reserves
+exclusive removal until the client confirms absence. [Restart tests](../test/integration/cross-seed-monitor.test.ts)
+interrupt the stop and then lose the removal reply. They observe one removal
+and keep the seed links until confirmation. These are isolated local fixtures,
+not live client verification. Legacy startup does not run this conversion.
 
 **Shared revision 18 (local):** A version records the transfer and release
 that supplied each contribution together. An edited decision or a second
@@ -668,7 +694,9 @@ Run `bun run rehearse:lifecycle /path/to/closed-backup.sqlite` on a **closed
 backup of the current application schema**, never a live WAL database. Budget
 space for two private copies plus SQLite working space. One checks complete
 inventory parity. The other compares all 24 original relations against
-nine read-only views and fifteen direct queries. After reopening both copies, the rehearsal compares catalog
+nine read-only views and fifteen direct queries, plus a separate comparison
+of the original cross-seed file history with the shared seed records.
+After reopening both copies, the rehearsal compares catalog
 identity, request membership, job reservations, additional file coverage, transfer
 and file identities, acquisition and job bindings, releases, suspended items,
 version coverage, contributing releases, file sources, video publications,

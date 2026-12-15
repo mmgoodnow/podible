@@ -115,14 +115,6 @@ CREATE TABLE chapter_analysis (
   FOREIGN KEY (manifestation_id) REFERENCES "manifestation_keys"(id) ON DELETE CASCADE
 );
 
-CREATE TABLE cross_seed_file_history (
-  source_id TEXT NOT NULL,
-  torrent_id INTEGER NOT NULL,
-  operation_id TEXT NOT NULL,
-  seeded_at TEXT NOT NULL,
-  PRIMARY KEY(source_id,torrent_id)
-) WITHOUT ROWID;
-
 CREATE TABLE indexer_feeds (
   id TEXT PRIMARY KEY NOT NULL,
   provider TEXT NOT NULL,
@@ -628,12 +620,6 @@ CREATE UNIQUE INDEX book_release_owner ON lifecycle_acquisition_releases(release
 
 CREATE UNIQUE INDEX book_transfer_per_attempt ON lifecycle_acquisition_transfers(acquisition_id)
       WHERE acquisition_id GLOB 'book:*';
-
-CREATE INDEX cross_seed_file_by_operation ON cross_seed_file_history(operation_id);
-
-CREATE INDEX cross_seed_file_by_time ON cross_seed_file_history(source_id,seeded_at,torrent_id);
-
-CREATE INDEX cross_seed_files_by_torrent ON cross_seed_file_history(torrent_id,source_id);
 
 CREATE INDEX cross_seed_operations_by_show ON app_state(
       json_extract(value_json,'$.command.scope.targetId'),updated_at DESC,key

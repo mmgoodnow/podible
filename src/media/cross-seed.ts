@@ -25,7 +25,7 @@ import { assertVideoStorage } from "../media/video-storage";
 import { seedControls } from "./transfer-controls";
 import { validateSeedLayout } from "./cross-seed-monitor";
 import type { TorrentClient } from "./torrent-client";
-import { withTorrentRegistration } from "./torrent-use";
+import { withRegistrationLock, withTorrentRegistration } from "./torrent-use";
 import { registerTransfer } from "./transfer-manager";
 import { crossSeedCommandSchema, crossSeedCommandHash, crossSeedStateKey, isBookCrossSeedScope, optimisticRegistrationFits,
   type OptimisticRegistration, type CrossSeedCommand, type CrossSeedReceipt, type CrossSeedScope, type CrossSeedOutcome, type CrossSeedOrigin } from "./cross-seed-state";
@@ -421,7 +421,7 @@ async function runSeed(ctx: WorkerContext, job: JobRow, adapters: CrossSeedAdapt
       for (let poll = resume?.poll ?? 0; poll < (adapters.maxPolls ?? 1200); poll++) {
         const observed = await check();
         if (observed.integrityError === "piece-mismatch") {
-          await durableStep(ctx, "reuse:optimistic:incompatible", () => withTorrentRegistration(ctx.repo, { clientId: ref.clientId, infoHash: ref.nativeId }, async () => {
+          await durableStep(ctx, "reuse:optimistic:incompatible", () => withRegistrationLock({ clientId: ref.clientId, infoHash: ref.nativeId }, async () => {
             await controls.reconcileMismatch(() => validateSeedLayout(ctx, registration), observed);
           }));
           return finish({ kind: "incompatible", reason: "Client reported a piece mismatch; only the incompatible registration was removed",

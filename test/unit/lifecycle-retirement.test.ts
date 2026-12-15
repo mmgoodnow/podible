@@ -297,7 +297,9 @@ for (const [reason,sql] of Object.entries({
   "partial reuse": "DELETE FROM lifecycle_seed_files WHERE file_id='b'",
   "unproven sibling of the source": "INSERT INTO lifecycle_items VALUES('c','work','unit','c'); INSERT INTO lifecycle_acquisition_items VALUES('attempt','c',0)",
   "cancelled owner": "UPDATE lifecycle_acquisitions SET status='cancelled' WHERE id='attempt'",
-  "unowned seed": "INSERT INTO lifecycle_seed_files VALUES('seed','a',NULL)",
+  "unowned seed": "INSERT INTO lifecycle_seed_files(transfer_id,file_id,acquisition_id) VALUES('seed','a',NULL)",
+  "outstanding seed file": `INSERT INTO lifecycle_seed_files(transfer_id,operation_id,seeded_at,source_key,registration_no,pending_file)
+    VALUES('seed','extra','then','missing',1,'missing')`,
   "foreign sibling": "INSERT INTO lifecycle_works VALUES('foreign','fixture'); UPDATE lifecycle_items SET work_id='foreign' WHERE id='b'",
 })) {
   test("rejects " + reason + " at claim time", () => {

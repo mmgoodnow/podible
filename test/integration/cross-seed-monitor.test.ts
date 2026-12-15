@@ -6,6 +6,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { crossSeedCommandSchema, crossSeedCommandHash, crossSeedRegistrationKey, crossSeedStateKey } from "../../src/media/cross-seed-state";
 import { planContentReuse, reuseDigest } from "../../src/media/reuse-plan";
@@ -130,6 +131,40 @@ test("scheduled monitoring blacklists an exact candidate/plan before record-only
   } finally { guarded.mockRestore(); await f.close(); }
 });
 
+test.each(["monitoring","removing"])("a failed stop protects seed files and admission until confirmed absent (converted while %s)", async status => {
+  const f = await fixture();
+  try {
+    f.db.exec("INSERT INTO managed_content_files VALUES('source','source.mkv',15,'{}','now')");
+    if (status === "removing") {
+      const previous = f.repo.crossSeed.optimisticRegistration(f.command.operationId)!;
+      f.repo.setJsonState("cross-seed:optimistic:" + f.command.operationId,{...previous,status});
+      f.repo.setJsonState("cross-seed:incompatible:" + reuseDigest([f.ref.nativeId,f.plan.id]),{});
+    }
+    convertApplication(f.db);
+    const receipt = f.repo.crossSeed.receipt(f.command.operationId)!;
+    expect(f.db.query("SELECT file_id FROM lifecycle_seed_files WHERE seeded_at IS NULL").values()).toEqual([["managed:source"]]);
+    if (status === "monitoring") f.repo.crossSeed.recordOutcome(receipt,receipt.outcome!,["source"]);
+    const links = () => f.db.query("SELECT file_id FROM lifecycle_transfer_files").values();
+    const identity = { clientId:f.ref.clientId, infoHash:f.ref.nativeId };
+    const stop = f.client.quiesce;
+    f.client.quiesce = async () => { throw new Error("interrupted stop"); };
+    await f.collect();
+    await f.restart();
+    expect(f.repo.crossSeed.optimisticRegistration(f.command.operationId)?.status).toBe("removing");
+    expect(links()).toEqual([["managed:source"]]);
+    expect(() => f.repo.registrations.assertWritable(identity)).toThrow("admission is blocked");
+    f.client.quiesce = stop;
+    f.loseAck();
+    await f.collect();
+    await f.restart();
+    expect(links()).toEqual([["managed:source"]]);
+    await f.collect();
+    expect(f.counts()).toEqual({stops:1,removals:1});
+    expect(links()).toEqual([]);
+    expect(f.repo.registrations.state(identity).users).toEqual([]);
+  } finally { await f.close(); }
+});
+
 test("tracker errors never blacklist or remove optimistic candidates", async () => {
   const f = await fixture();
   try {
@@ -171,7 +206,7 @@ test("cross-seed mutations use the execution repository beforeWrite guard", asyn
   const f = await fixture();
   try {
     const fenced = f.repo.forExecution(() => { throw new Error("Execution no longer owns writes"); });
-    expect(() => fenced.crossSeed.markIncompatible(f.ref.nativeId, f.plan.id, "Mismatch")).toThrow("Execution no longer owns writes");
+    expect(() => fenced.crossSeed.markIncompatible(f.ref.nativeId, f.plan.id, "Mismatch",f.command.operationId)).toThrow("Execution no longer owns writes");
     expect(() => fenced.crossSeed.recordOptimistic(f.command.operationId,
       { planId: f.plan.id, plan: f.plan, ref: f.ref, location: f.location })).toThrow("Execution no longer owns writes");
     expect(() => fenced.crossSeed.completeOptimisticRemoval(f.command.operationId)).toThrow("Execution no longer owns writes");

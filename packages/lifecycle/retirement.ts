@@ -64,6 +64,8 @@ const consumers = `sources AS (
     SELECT b.id,i.item_id FROM bindings b JOIN lifecycle_acquisition_items i USING(acquisition_id)
     UNION SELECT v.id,i.item_id FROM versions v JOIN lifecycle_version_items i USING(version_id)
   ), incomplete AS (
+    SELECT b.id FROM bindings b JOIN lifecycle_seed_files s USING(transfer_id) WHERE s.file_id IS NULL
+    UNION ALL
     SELECT x.id FROM versions x JOIN lifecycle_versions v ON v.id=x.version_id
       WHERE v.file_manifest IS NOT ${fileManifest}
     UNION ALL

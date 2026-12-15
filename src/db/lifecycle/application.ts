@@ -69,6 +69,7 @@ export function convertApplication(db: Database) {
     importReleases(db);
     importVersions(db);
     importTransferFiles(db);
+    db.exec("DROP TABLE cross_seed_file_history");
     db.exec("CREATE UNIQUE INDEX lifecycle_managed_path ON lifecycle_files(path) WHERE id LIKE 'managed:%'");
     migrateTransfers(db);
     migrateFiles(db);

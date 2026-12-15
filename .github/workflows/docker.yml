@@ -47,6 +47,7 @@ jobs:
       - name: Resume native operations across upgrade and rollback
         run: |
           git fetch --no-tags --depth=1 origin dfd14bdbd7e486788e44cfa388a1b2f9767aa8fe
+          git fetch --no-tags --depth=1 origin 1f76ea0be4bf8881ebefe45bab0b27c16898be40
           bun run scripts/check-worker-upgrade.ts
 
   build:

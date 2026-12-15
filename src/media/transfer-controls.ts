@@ -204,9 +204,14 @@ export function seedControls(client: TorrentClient, records: Pick<CrossSeedRepo,
       if (seen.state === "inactive" && seen.complete && !seen.integrityError &&
         seen.errorKind !== "storage" && seen.errorKind !== "unknown") await client.resumeSeedOnly(ref);
     },
-    /** Caller holds registration admission. Only a proven mismatch authorizes record-only removal. */
+    /** Caller holds the registration lock. Only a proven mismatch authorizes record-only removal. */
     async reconcileMismatch(validateLayout: () => Promise<unknown>, mismatch?: TorrentSnapshot) {
       const pending = registration.status === "removing" && records.isIncompatible(ref.nativeId, planId);
+      const claim = () => {
+        owned();
+        records.markIncompatible(ref.nativeId, planId, "Client reported a piece mismatch for this source layout",operationId);
+      };
+      if (pending) claim();
       let seen;
       try { seen = await inspect(); }
       catch (error) {
@@ -216,8 +221,7 @@ export function seedControls(client: TorrentClient, records: Pick<CrossSeedRepo,
       if (mismatch) validate(mismatch);
       if (!pending) {
         if ((mismatch ?? seen).integrityError !== "piece-mismatch") return;
-        owned();
-        records.markIncompatible(ref.nativeId, planId, "Client reported a piece mismatch for this source layout");
+        claim();
       }
       owned();
       await client.quiesce(ref);

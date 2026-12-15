@@ -46,6 +46,59 @@ test("first boot and offline conversion install identical application objects an
   expect(usesLifecycle(worker)).toBe(true);
 });
 
+test("revision 18 combines history and independent seed obligations atomically across restart", () => {
+  using f = fixture();
+  using db = openDatabase(f.file);
+  const latest = schema(db);
+  db.exec(`UPDATE lifecycle_installation SET revision=18;
+    DROP VIEW lifecycle_seed_consumers;
+    DROP VIEW lifecycle_transfer_files;
+    DROP TABLE lifecycle_seed_files;
+    CREATE TABLE lifecycle_seed_files(
+      transfer_id TEXT NOT NULL REFERENCES lifecycle_transfers ON DELETE CASCADE,
+      file_id TEXT NOT NULL REFERENCES lifecycle_files ON DELETE CASCADE,
+      acquisition_id TEXT,
+      FOREIGN KEY(acquisition_id,transfer_id) REFERENCES lifecycle_acquisition_transfers,
+      UNIQUE(transfer_id,file_id,acquisition_id)
+    ) STRICT;
+    CREATE UNIQUE INDEX lifecycle_imported_seeds ON lifecycle_seed_files(transfer_id,file_id) WHERE acquisition_id IS NULL;
+    CREATE INDEX lifecycle_seed_consumers_by_file ON lifecycle_seed_files(file_id);
+    CREATE VIEW lifecycle_transfer_files AS
+      SELECT t.transfer_id,s.file_id FROM lifecycle_version_transfers t
+      JOIN lifecycle_file_sources s USING(version_id,acquisition_id)
+      UNION SELECT transfer_id,file_id FROM lifecycle_seed_files;
+    CREATE VIEW lifecycle_seed_consumers AS SELECT DISTINCT k.id AS file_id,x.transfer_id
+      FROM managed_content_file_keys k JOIN lifecycle_seed_files x ON x.file_id=k.inventory_id;
+    CREATE TABLE cross_seed_file_history(source_id TEXT NOT NULL,torrent_id INTEGER NOT NULL,
+      operation_id TEXT NOT NULL,seeded_at TEXT NOT NULL,PRIMARY KEY(source_id,torrent_id)) WITHOUT ROWID;
+    INSERT INTO lifecycle_transfers VALUES('torrent:1','a','aa');
+    INSERT INTO torrent_keys(id,location_json,offer_key) VALUES(1,'{}','key');
+    INSERT INTO lifecycle_files VALUES('managed:ready','a',10),('other','b',20);
+    INSERT INTO lifecycle_acquisitions(id,reason,status,created_at) VALUES('mirror','reuse','open','then');
+    INSERT INTO lifecycle_acquisition_transfers VALUES('mirror','torrent:1');
+    INSERT INTO lifecycle_seed_files VALUES('torrent:1','managed:ready',NULL),
+      ('torrent:1','managed:ready','mirror'),('torrent:1','other',NULL);
+    INSERT INTO cross_seed_file_history VALUES('ready',1,'seed','then'),('late',1,'seed','then'),
+      ('gone',99,'removed','before');
+    CREATE TRIGGER interrupt BEFORE UPDATE ON lifecycle_installation BEGIN SELECT RAISE(ABORT,'upgrade interrupted'); END;`);
+  const old = schema(db);
+  expect(() => openDatabase(f.file)).toThrow("upgrade interrupted");
+  expect(schema(db)).toEqual(old);
+  expect(db.query("SELECT count(*) FROM cross_seed_file_history").values()).toEqual([[3]]);
+  expect(db.query("SELECT count(*) FROM lifecycle_seed_files").values()).toEqual([[3]]);
+  db.exec("DROP TRIGGER interrupt");
+  using upgraded = openDatabase(f.file);
+  expect(schema(upgraded)).toEqual(latest);
+  expect(upgraded.query("SELECT pending_file FROM lifecycle_seed_files WHERE pending_file IS NOT NULL").values())
+    .toEqual([["managed:late"]]);
+  expect(upgraded.query("SELECT source_key FROM lifecycle_seed_files WHERE transfer_id IS NULL").values()).toEqual([["gone"]]);
+  expect(upgraded.query("SELECT file_id FROM lifecycle_transfer_files ORDER BY file_id").values()).toEqual([["managed:ready"],["other"]]);
+  using worker = openDatabase(f.file);
+  expect(worker.query("SELECT count(*) FROM lifecycle_seed_files").values()).toEqual([[5]]);
+  expect(worker.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
+  expect(worker.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
 test("opening revision 14 preserves history without treating surviving links as a complete file manifest", () => {
   using f = fixture();
   const db = openDatabase(f.file);
@@ -275,7 +328,7 @@ test("revision 5 upgrades atomically and stale eviction snapshots never override
   expect(store.item("first").evicted).toBe(false);
   expect(store.item("second").evicted).toBe(true);
   using worker = openDatabase(f.file);
-  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[18]]);
+  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[19]]);
   expect(worker.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 

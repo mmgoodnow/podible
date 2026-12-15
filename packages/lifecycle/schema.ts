@@ -126,17 +126,45 @@ function installInventory(db: Database) {
     CREATE TABLE lifecycle_files(
       id TEXT PRIMARY KEY, path TEXT NOT NULL, size_bytes INTEGER NOT NULL CHECK(size_bytes>=0)
     ) STRICT;
+  `);
+  installSeedFiles(db);
+}
+
+// A seed may precede adoption of a file. Preserve the historical order even
+// for missing catalog keys, but never expose a pending claim as a file link.
+export function installSeedFiles(db: Database) {
+  db.exec(`
     CREATE TABLE lifecycle_seed_files(
-      transfer_id TEXT NOT NULL REFERENCES lifecycle_transfers ON DELETE CASCADE,
-      file_id TEXT NOT NULL REFERENCES lifecycle_files ON DELETE CASCADE,
-      -- Only imported registrations lack a lifecycle acquisition.
+      transfer_id TEXT REFERENCES lifecycle_transfers,
+      file_id TEXT REFERENCES lifecycle_files ON DELETE SET NULL,
       acquisition_id TEXT,
+      operation_id TEXT, seeded_at TEXT, source_key TEXT, registration_no INTEGER,
+      pending_file TEXT,
+      CHECK((operation_id IS NULL AND seeded_at IS NULL AND source_key IS NULL AND registration_no IS NULL
+          AND transfer_id IS NOT NULL AND file_id IS NOT NULL AND pending_file IS NULL)
+        OR (operation_id IS NOT NULL AND source_key IS NOT NULL AND registration_no IS NOT NULL)),
+      CHECK(pending_file IS NULL OR (file_id IS NULL AND transfer_id IS NOT NULL)),
+      CHECK(acquisition_id IS NULL OR (transfer_id IS NOT NULL AND file_id IS NOT NULL)),
       FOREIGN KEY(acquisition_id,transfer_id) REFERENCES lifecycle_acquisition_transfers,
+      UNIQUE(source_key,registration_no),
       UNIQUE(transfer_id,file_id,acquisition_id)
     ) STRICT;
     CREATE UNIQUE INDEX lifecycle_imported_seeds ON lifecycle_seed_files(transfer_id,file_id)
       WHERE acquisition_id IS NULL;
     CREATE INDEX lifecycle_seed_consumers_by_file ON lifecycle_seed_files(file_id);
+    CREATE INDEX lifecycle_seed_operations ON lifecycle_seed_files(operation_id);
+    CREATE INDEX lifecycle_seed_order ON lifecycle_seed_files(source_key,seeded_at,registration_no);
+    CREATE INDEX lifecycle_pending_seed_files ON lifecycle_seed_files(pending_file) WHERE pending_file IS NOT NULL;
+  `);
+}
+
+export function installTransferFiles(db: Database) {
+  db.exec(`
+    CREATE VIEW lifecycle_transfer_files AS
+      SELECT t.transfer_id,s.file_id FROM lifecycle_version_transfers t
+      JOIN lifecycle_file_sources s USING(version_id,acquisition_id)
+      UNION SELECT transfer_id,file_id FROM lifecycle_seed_files
+        WHERE transfer_id IS NOT NULL AND file_id IS NOT NULL;
   `);
 }
 
@@ -231,10 +259,6 @@ function installVersions(db: Database) {
       client_id TEXT, native_id TEXT
     ) STRICT;
     CREATE INDEX lifecycle_held_transfers ON lifecycle_origin_holds(client_id,native_id);
-    CREATE VIEW lifecycle_transfer_files AS
-      SELECT t.transfer_id,s.file_id FROM lifecycle_version_transfers t
-      JOIN lifecycle_file_sources s USING(version_id,acquisition_id)
-      UNION SELECT transfer_id,file_id FROM lifecycle_seed_files;
     CREATE TABLE lifecycle_publications(
       item_id TEXT NOT NULL, version_id TEXT NOT NULL,
       status TEXT NOT NULL CHECK(status IN ('active','staged')),
@@ -249,5 +273,6 @@ function installVersions(db: Database) {
     ${publicationBatches}
   `);
   installVersionReleases(db);
+  installTransferFiles(db);
   installPendingSources(db);
 }

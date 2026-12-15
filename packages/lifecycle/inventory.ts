@@ -74,13 +74,48 @@ export class InventoryStore {
 
   seed(acquisition: string, transfer: string, file: string) {
     this.writable(transfer);
-    this.db.run("INSERT INTO lifecycle_seed_files VALUES(?,?,?) ON CONFLICT DO NOTHING",[transfer,file,acquisition]);
+    this.db.run("INSERT INTO lifecycle_seed_files(transfer_id,file_id,acquisition_id) VALUES(?,?,?) ON CONFLICT DO NOTHING",
+      [transfer,file,acquisition]);
+  }
+
+  // Registration order is feed history, not permission to attach another
+  // file. An operation replay must describe exactly the same contribution.
+  recordSeed(transfer: string, registration: number, operation: string, at: string | null,
+    files: { key: string; id: string; mayArriveLater: boolean }[]) {
+    this.writable(transfer);
+    if (!files.length || !operation || at==="") throw new Error("Missing seed evidence");
+    const sources = new Map(files.map(file => [file.key,file]));
+    const previous = this.db.query<{transfer_id:string|null;source_key:string;registration_no:number;expected:string|null},[string]>(
+      `SELECT transfer_id,source_key,registration_no,coalesce(file_id,pending_file) AS expected
+        FROM lifecycle_seed_files WHERE operation_id=?`).all(operation);
+    if (previous.length) {
+      if (previous.length !== sources.size || previous.some(row => row.transfer_id !== transfer ||
+        row.registration_no !== registration || sources.get(row.source_key)?.id !== row.expected))
+        throw new Error("Seed operation changed its registration or files");
+      if (at) this.db.run("UPDATE lifecycle_seed_files SET seeded_at=? WHERE operation_id=? AND seeded_at IS NULL",[at,operation]);
+      return;
+    }
+    this.db.run(`INSERT INTO lifecycle_seed_files(transfer_id,file_id,operation_id,seeded_at,source_key,registration_no,pending_file)
+      SELECT ?1,f.id,?2,?3,s.value ->> '$.key',?4,
+        CASE WHEN f.id IS NULL AND s.value ->> '$.mayArriveLater' THEN s.value ->> '$.id' END
+      FROM json_each(?5) s LEFT JOIN lifecycle_files f ON f.id=s.value ->> '$.id'`,
+      [transfer,operation,at,registration,JSON.stringify([...sources.values()])]);
+  }
+
+  retractSeed(transfer: string, operation: string) {
+    this.writable(transfer);
+    this.db.run(`DELETE FROM lifecycle_seed_files WHERE operation_id=? AND transfer_id=? AND acquisition_id IS NULL`,
+      [operation,transfer]);
   }
 
   claim({ id, path, sizeBytes }: { id: string; path: string; sizeBytes: number }) {
     this.db.run("INSERT INTO lifecycle_files VALUES(?,?,?) ON CONFLICT(id) DO NOTHING", [id,path,sizeBytes]);
     if (!this.db.query("SELECT 1 FROM lifecycle_files WHERE id=? AND path=? AND size_bytes=?")
       .get(id,path,sizeBytes)) throw new Error("File identity conflict");
+    const pending = this.db.query<{transfer_id:string},[string]>(
+      "SELECT transfer_id FROM lifecycle_seed_files WHERE pending_file=?").all(id);
+    for (const seed of pending) this.writable(seed.transfer_id);
+    if (pending.length) this.db.run("UPDATE lifecycle_seed_files SET file_id=?1,pending_file=NULL WHERE pending_file=?1",[id]);
   }
 
   relocate(id: string, oldPath: string, path: string) {

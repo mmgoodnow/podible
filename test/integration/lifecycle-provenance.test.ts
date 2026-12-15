@@ -89,7 +89,10 @@ for (const storage of ["fresh", "converted", "convert after import"] as const) {
     f.adopt(0, "first");
     const late = f.files[1]!.id;
     const mirror = f.seed(late);
-    if (storage !== "convert after import") expect(db.query("SELECT * FROM lifecycle_seed_files").all()).toEqual([]);
+    if (storage !== "convert after import") {
+      expect(db.query("SELECT pending_file FROM lifecycle_seed_files WHERE file_id IS NULL").values()).toEqual([["managed:" + late]]);
+      expect(db.query("SELECT file_id FROM lifecycle_transfer_files WHERE transfer_id=?").all("torrent:" + mirror)).toEqual([]);
+    }
     f.adopt(1, "first");
     if (storage === "convert after import") convertApplication(db);
     expect(db.query("SELECT file_id,transfer_id FROM lifecycle_seed_consumers").values()).toEqual([[late, "torrent:" + mirror]]);
@@ -135,7 +138,7 @@ test.each(["hash", "offer", "location", "original offer", "original location"])(
   expect(db.query("SELECT version_id FROM lifecycle_origin_holds").values()).toEqual([["tv:" + second.versionId]]);
 });
 
-test("shared-install backfill repairs missed seed consumers and held TV aliases atomically and idempotently", () => {
+test("shared-install backfill repairs held TV aliases without rewriting independent seed consumers", () => {
   using db = database("converted");
   const f = pack(db);
   const first = f.adopt(0, "first");
@@ -144,7 +147,6 @@ test("shared-install backfill repairs missed seed consumers and held TV aliases 
   const second = f.adopt(1, "second");
   const held = "tv:" + second.versionId;
   // Restore the pre-fix projection, retaining the original facts and seed receipt.
-  db.run("DELETE FROM lifecycle_seed_files WHERE file_id=?", ["managed:" + late]);
   db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?", [held]);
   db.run("INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES(?,?,?)", [held, f.ref.clientId, f.ref.nativeId]);
   db.run("INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES(?,NULL,NULL)", ["tv:" + first.versionId]);
@@ -156,7 +158,7 @@ test("shared-install backfill repairs missed seed consumers and held TV aliases 
     expect(downloads()).toHaveLength(1);
     throw new Error("Abort upgrade");
   })()).toThrow("Abort upgrade");
-  expect(links()).toEqual([]);
+  expect(links()).toEqual([[late, "torrent:" + mirror]]);
   expect(downloads()).toEqual([]);
 
   for (let i = 0; i < 2; i++) {

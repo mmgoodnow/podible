@@ -4,6 +4,7 @@ import { indexRegistrationClaims } from "@podible/lifecycle/registration";
 import { authorizationColumn, authorizationIndex, installPendingSources, installVersionReleases, publisherColumn, reservationColumn } from "@podible/lifecycle/schema";
 import { classifyReservations, importAuthorizations } from "./acquisitions";
 import { importDiscovery } from "./discovery";
+import { upgradeSeedFiles } from "./seed-files";
 import { installCatalogSuspensions } from "./catalog";
 import { backfillFileProofs, importPendingSources } from "./file-proofs";
 import { revision, usesLifecycle } from "./installation";
@@ -24,6 +25,7 @@ export function upgradeInstallation(db: Database) {
     if (!db.query("SELECT 1 FROM pragma_table_info('lifecycle_versions') WHERE name='file_manifest'").get())
       db.exec("ALTER TABLE lifecycle_versions ADD COLUMN file_manifest TEXT");
     if (row.revision < 13) upgradeToThirteen(db, row.revision);
+    upgradeSeedFiles(db);
     if (!db.query("SELECT 1 FROM pragma_table_info('lifecycle_publication_intents') WHERE name='publisher_id'").get())
       db.exec(`ALTER TABLE lifecycle_publication_intents ADD COLUMN ${publisherColumn}`);
     if (row.revision < 14) bindPublishers(db,true);

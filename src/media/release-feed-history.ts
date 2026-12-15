@@ -1,4 +1,5 @@
 import { videoHistory } from "../db/lifecycle/video-attempts";
+import { usesLifecycle } from "../db/lifecycle/installation";
 import type { Database } from "bun:sqlite";
 import type { IndexerMedia } from "./indexer-gateway";
 
@@ -81,6 +82,8 @@ WHERE s.media='tv';
 `;
 
 export function releaseActions(db: Database, ids: number[]) {
+  const seeds = usesLifecycle(db) ? `(SELECT source_key AS source_id,registration_no AS torrent_id,operation_id,seeded_at
+    FROM lifecycle_seed_files WHERE seeded_at IS NOT NULL)` : "cross_seed_file_history";
   type Row = Omit<ReleaseAction, "href" | "seedOrdinal"> & {
     releaseId: number; tmdbId: number | null; entryId: number | null; minOrdinal: number | null; maxOrdinal: number | null;
   };
@@ -111,11 +114,11 @@ export function releaseActions(db: Database, ids: number[]) {
       FROM activities GROUP BY release_id,kind,target_id,purpose,status,operation_id
     ), ranks AS (
       SELECT a.operation_id,(
-        SELECT count(*) FROM cross_seed_file_history earlier
+        SELECT count(*) FROM ${seeds} earlier
         WHERE earlier.source_id=f.source_id AND (earlier.seeded_at,earlier.torrent_id)<=(f.seeded_at,f.torrent_id)
       ) AS ordinal
       FROM (SELECT DISTINCT operation_id FROM deduped WHERE status='cross-seeded') a
-      CROSS JOIN cross_seed_file_history f USING(operation_id)
+      CROSS JOIN ${seeds} f USING(operation_id)
     ), ordinals AS (
       SELECT operation_id,min(ordinal) AS first,max(ordinal) AS last FROM ranks GROUP BY operation_id
     )

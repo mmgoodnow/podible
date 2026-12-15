@@ -12,7 +12,7 @@ const claimSchema = z.strictObject({
 type Claim = z.infer<typeof claimSchema>;
 const stateSchema = z.strictObject({
   useRevision:z.number().int().nonnegative(), generation:z.number().int().nonnegative(), retired:z.boolean(),
-  users:z.array(z.strictObject({token:z.string().uuid(),operationId:z.string().uuid()})).max(128),
+  users:z.array(z.strictObject({token:z.string().uuid(),operationId:z.string().uuid(),removing:z.literal(true).optional()})).max(128),
   claim:claimSchema.nullable(),
 });
 type State = z.infer<typeof stateSchema>;
@@ -78,11 +78,36 @@ export class RegistrationJournal {
 
   assertWritable(ref: RegistrationRef, token?: string) {
     const state = this.state(ref);
-    if (state.claim || state.retired)
+    if (state.claim || state.retired || state.users.some(user => user.removing))
       throw new Error("Torrent record is retiring or retired; admission is blocked");
     if (token !== undefined && !state.users.some(user => user.token===token))
       throw new Error("Torrent binding is fenced against retirement or has no valid producer admission");
     return state;
+  }
+
+  // A mismatch is record-only cleanup, not a permanent retirement. Keep
+  // exclusive admission across a lost daemon reply until absence is proven.
+  canRemoveSeed(ref: RegistrationRef, operationId: string) {
+    const state = this.state(ref);
+    return !state.claim && !state.retired && state.users.length<=1 &&
+      state.users.every(user => user.removing && user.operationId===operationId);
+  }
+
+  beginSeedRemoval(ref: RegistrationRef, operationId: string) {
+    if (!this.canRemoveSeed(ref,operationId)) throw new Error("Seed registration still in use");
+    const state = this.state(ref);
+    if (state.users.length) return;
+    state.users.push({operationId:z.string().uuid().parse(operationId),token:crypto.randomUUID(),removing:true});
+    state.useRevision++;
+    this.write(key(ref),state);
+  }
+
+  finishSeedRemoval(ref: RegistrationRef, operationId: string) {
+    const state = this.state(ref);
+    if (state.users.length!==1 || !this.canRemoveSeed(ref,operationId)) throw new Error("Missing seed removal claim");
+    state.users = [];
+    state.useRevision++;
+    this.write(key(ref),state);
   }
 
   admit(ref: RegistrationRef, operationId: string) {

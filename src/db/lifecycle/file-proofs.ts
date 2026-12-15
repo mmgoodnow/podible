@@ -1,8 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { usesLifecycle } from "./installation";
 import { InventoryStore } from "@podible/lifecycle/store";
-
-type Scope = { torrentId: number } | { managedFileId: string };
+import { importSeedFiles } from "./seed-files";
 
 // SQLite compares booleans and numeric strings equal to integer IDs.
 // Resolve the claimed identity *before* checking acquisition membership:
@@ -95,26 +94,6 @@ function holds(family: "movie" | "tv", all = false) {
     ON CONFLICT(version_id) DO UPDATE SET client_id=NULL,native_id=NULL`;
 }
 
-const managedSeedRows = `
-  SELECT 'torrent:' || t.id,'managed:' || f.id FROM cross_seed_file_history h
-  JOIN media_torrents t ON t.id=h.torrent_id JOIN managed_content_files f ON f.id=h.source_id`;
-
-function managedSeeds(all = false) {
-  return `INSERT INTO lifecycle_seed_files(transfer_id,file_id)
-    ${managedSeedRows} WHERE ${all ? "1" : "h.source_id=?1"}
-    ON CONFLICT(transfer_id,file_id) WHERE acquisition_id IS NULL DO NOTHING`;
-}
-
-function seeds(all = false) {
-  const where = all ? "" : " WHERE h.torrent_id=?1";
-  return `INSERT INTO lifecycle_seed_files(transfer_id,file_id)
-    SELECT 'torrent:' || t.id,'asset:' || f.id FROM cross_seed_file_history h
-    JOIN media_torrents t ON t.id=h.torrent_id
-    JOIN asset_files f ON 'book-file:' || f.id=h.source_id
-      AND f.id=substr(h.source_id,length('book-file:')+1) ${where}
-    UNION ${managedSeedRows} ${where}`;
-}
-
 // Only materialize an offer after proving a version's exact registration.
 // The original torrent offer remains the fallback for older ref-only facts.
 function captureReleases(db: Database, version?: string, importing = false) {
@@ -140,18 +119,16 @@ function captureReleases(db: Database, version?: string, importing = false) {
 }
 
 export function importTransferFiles(db: Database) {
-  db.exec("CREATE INDEX IF NOT EXISTS cross_seed_files_by_torrent ON cross_seed_file_history(torrent_id,source_id)");
   for (const family of ["book","movie","tv"] as const) db.exec(origins(family,true));
   captureReleases(db, undefined, true);
   for (const family of ["movie","tv"] as const) db.exec(holds(family,true));
   importPendingSources(db,true);
-  db.exec(seeds(true));
+  importSeedFiles(db);
 }
 
 /** Run inside the shared-install upgrade, before advancing its revision. */
 export function backfillFileProofs(db: Database) {
   if (!db.inTransaction) throw new Error("Backfilling file proofs requires a transaction");
-  db.exec(managedSeeds(true));
   captureReleases(db);
   // Recheck only held TV references with a matching registration. Do not
   // clear unknown holds or replace an existing source during the upgrade.
@@ -168,23 +145,6 @@ export function backfillFileProofs(db: Database) {
     captureReleases(db, "tv:" + id);
     db.run(`DELETE FROM lifecycle_origin_holds WHERE version_id=?1 AND EXISTS
       (SELECT 1 FROM lifecycle_version_releases WHERE version_id=?1)`,["tv:" + id]);
-  }
-}
-
-export function refreshProofs(db: Database, scope: Scope): void {
-  if (!usesLifecycle(db)) return;
-  if (!db.inTransaction) throw new Error("Refreshing file proofs requires a transaction");
-  if ("managedFileId" in scope) {
-    // A sealed pack member can supply a seed before the library adopts it.
-    db.query(managedSeeds()).run(scope.managedFileId);
-    return;
-  }
-  if ("torrentId" in scope) {
-    // An optimistic seed may disappear while the same registration remains
-    // an exact source. Neither role can erase or manufacture the other.
-    db.run("DELETE FROM lifecycle_seed_files WHERE transfer_id=? AND acquisition_id IS NULL",["torrent:" + scope.torrentId]);
-    db.query(seeds()).run(scope.torrentId);
-    return;
   }
 }
 

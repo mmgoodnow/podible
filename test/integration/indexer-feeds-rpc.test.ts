@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { runMigrations } from "../../src/db";
+import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
@@ -183,6 +184,12 @@ test("picked-only feed seeks past skips, links the titles and counts completed c
   const older = repo.releaseInbox.releaseFeedPage({ media: "audio", pickedOnly: true, cursor: rows.nextCursor!, limit: 2 });
   expect(older.items.map(item => [item.id, item.actions[0]?.seedOrdinal])).toEqual([[first, { min: 1, max: 1 }]]);
   expect(older.nextCursor).toBeNull();
+  finalizeJobJournalMigration(db);
+  convertApplication(db);
+  expect(db.query("SELECT count(*) FROM lifecycle_seed_files WHERE transfer_id IS NULL").values()).toEqual([[3]]);
+  expect(db.query("SELECT * FROM lifecycle_transfer_files").all()).toEqual([]);
+  expect(repo.releaseInbox.releaseFeedPage({ pickedOnly: true, limit: 2 })).toEqual(rows);
+  expect(repo.releaseInbox.releaseFeedPage({ media: "audio", pickedOnly: true, cursor: rows.nextCursor!, limit: 2 })).toEqual(older);
   expect(repo.releaseInbox.releaseFeedPage({ media: "tv", pickedOnly: true, limit: 50 }).items).toEqual([]);
   expect(repo.releaseInbox.releaseFeedPage({ limit: 50 }).items.find(item => item.id === ignored)?.actions).toEqual([]);
 });

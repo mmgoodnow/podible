@@ -9,7 +9,6 @@ import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
 import { readConsumerCount } from "../../src/media/torrent-retirement-query";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
-import { refreshProofs } from "../../src/db/lifecycle/file-proofs";
 import { bindTransfer } from "../../src/db/lifecycle/bindings";
 import { BookVersions } from "../../src/db/lifecycle/book-versions";
 import { fileOrigins, versionDownloads } from "../../src/db/lifecycle/origins";
@@ -33,11 +32,10 @@ function links(db: Database) {
   return db.query("SELECT transfer_id,file_id FROM lifecycle_transfer_files ORDER BY 1,2").values();
 }
 
-test("refresh skips legacy databases and requires the converted writer's transaction", () => {
-  using legacy = new Database(":memory:");
-  refreshProofs(legacy, { torrentId: 1 });
+test("recording a seed requires the writer's transaction and no history table", () => {
   using db = converted("");
-  expect(() => refreshProofs(db, { torrentId: 1 })).toThrow("transaction");
+  expect(db.query("SELECT 1 FROM sqlite_schema WHERE name='cross_seed_file_history'").get()).toBeNull();
+  expect(() => new InventoryStore(db)).toThrow("transaction");
 });
 
 function movie(extra = "") {
@@ -184,8 +182,7 @@ test("forgetting imported cross-seed history cannot remove a finished reuse obli
   store.reuse("mirror","torrent:3",["managed:film"]);
   expect(db.query("SELECT count(*) FROM lifecycle_seed_files").values()).toEqual([[2]]);
   db.transaction(() => {
-    db.exec("DELETE FROM cross_seed_file_history");
-    refreshProofs(db,{torrentId:3});
+    new InventoryStore(db).retractSeed("torrent:3","seed");
   })();
   expect(db.query("SELECT acquisition_id FROM lifecycle_seed_files").values()).toEqual([["mirror"]]);
   expect(links(db)).toEqual([["torrent:3","managed:film"]]);
@@ -223,8 +220,7 @@ test("neither attached alternatives nor mutable catalog receipts replace recorde
   // inventory must not hide the second obligation from the retention audit.
   expect(db.query("SELECT file_id FROM lifecycle_seed_consumers ORDER BY file_id").values()).toEqual([["movie"],["shared"]]);
   db.transaction(() => {
-    db.exec("DELETE FROM cross_seed_file_history WHERE torrent_id=1");
-    refreshProofs(db, { torrentId: 1 });
+    new InventoryStore(db).retractSeed("torrent:1","seed");
     expect(links(db)).toEqual([original,tv,reuse]);
     expect(db.query("SELECT file_id FROM lifecycle_seed_consumers").values()).toEqual([["shared"]]);
 
@@ -240,8 +236,7 @@ test("neither attached alternatives nor mutable catalog receipts replace recorde
     expect(links(db)).toEqual([original,tv,reuse]);
     expect(versionDownloads(db,"movie:5")?.map(t => t.id)).toEqual([1]);
     expect(versionDownloads(db,"tv:7")?.map(t => t.id)).toEqual([1]);
-    db.exec("DELETE FROM cross_seed_file_history WHERE torrent_id=3");
-    refreshProofs(db, { torrentId: 3 });
+    inventory.retractSeed("torrent:3","seed");
     expect(links(db)).toEqual([original,tv]);
   })();
 });
@@ -306,10 +301,9 @@ test("asset and torrent refresh require exact book evidence and remove only stal
     db.exec("UPDATE assets SET source_release_id=1 WHERE id=8");
     versions.refresh(edition);
     expect(links(db)).toEqual([source,reuse]);
-    db.exec("DELETE FROM cross_seed_file_history WHERE torrent_id=3");
-    refreshProofs(db, { torrentId: 1 });
+    new InventoryStore(db).retractSeed("torrent:1","reuse");
     expect(links(db)).toEqual([source,reuse]);
-    refreshProofs(db, { torrentId: 3 });
+    new InventoryStore(db).retractSeed("torrent:3","reuse");
     expect(links(db)).toEqual([source]);
     new RegistrationJournal(db).claim({clientId:"a",infoHash:"aa"},{
       operationId:crypto.randomUUID(),bindingDigest:"b",configurationDigest:"c",consumerRevision:"1",

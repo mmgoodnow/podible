@@ -11,7 +11,7 @@ import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { publishSharedVersion, requestSharedItem } from "../fixtures/shared-version";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
-import { refreshProofs } from "../../src/db/lifecycle/file-proofs";
+import { InventoryStore } from "@podible/lifecycle/store";
 import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { reconcileMovieView } from "../../src/movies/publication";
@@ -183,9 +183,8 @@ test("converted retention protects a movie used by an additional seed", async ()
   const extra = new TorrentRecordsRepo(f.db).reserve({ clientId, nativeId: "f".repeat(40) },
     { rootId: "movies", relativePath: "extra" }, "extra");
   f.db.transaction(() => {
-    f.db.run("INSERT INTO cross_seed_file_history(source_id,torrent_id,operation_id,seeded_at) VALUES(?,?,?,?)",
-      [movie.fileId,extra.id,randomUUID(),new Date().toISOString()]);
-    refreshProofs(f.db, { torrentId: extra.id });
+    new InventoryStore(f.db).recordSeed("torrent:" + extra.id,extra.id,randomUUID(),new Date().toISOString(),
+      [{key:movie.fileId,id:"managed:" + movie.fileId,mayArriveLater:true}]);
   })();
   expect(f.db.query("SELECT file_id FROM lifecycle_seed_consumers").values()).toEqual([[movie.fileId]]);
   expect((await previewRetention(f.repo, f.adapters)).candidates[0]?.eligible).toBe(false);
