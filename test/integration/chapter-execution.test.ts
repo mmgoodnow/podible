@@ -4,8 +4,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { runMigrations } from "../../src/db";
-import { loadStoredManifestationTranscriptPayload, processChapterAnalysisJob } from "../../src/library/chapter-analysis";
+import { openDatabase, runMigrations } from "../../src/db";
+import { loadStoredManifestationTranscriptPayload, queueChapterAnalysisForManifestation } from "../../src/library/chapter-analysis";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { testWorker } from "../fixtures/native-worker";
@@ -17,6 +17,47 @@ async function until(check: () => Promise<boolean>) {
     await Bun.sleep(15);
   }
 }
+
+test("worker transcribes a requested alternate with the active EPUB at execution", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "podible-chapter-alternate-"));
+  using db = openDatabase(path.join(root, "books.sqlite"));
+  const repo = new BooksRepo(db);
+  const { id: bookId } = repo.catalog.createBook({ title: "Alternate", author: "Fixture" });
+  async function add(file: string, kind: "audio" | "ebook", preferredScore: number) {
+    const { id } = repo.assets.addManifestation({ bookId, kind, preferredScore });
+    const source = path.join(root, file);
+    await writeFile(source, "fixture");
+    repo.assets.addAsset({ bookId, manifestationId: id, kind: "single",
+      mime: kind === "audio" ? "audio/mpeg" : "application/epub+zip", totalSize: 7, durationMs: 60000,
+      files: [{ path: source, size: 7, start: 0, end: 6, durationMs: 60000 }] });
+    return id;
+  }
+  const primary = await add("main.mp3", "audio", 1);
+  const alternate = await add("alternate.mp3", "audio", -1);
+  const stale = await add("wrong.epub", "ebook", 0);
+  const job = await queueChapterAnalysisForManifestation(repo, bookId, alternate);
+  repo.assets.setManifestationPreference(stale, -1);
+  await add("current.epub", "ebook", 0);
+  expect((await queueChapterAnalysisForManifestation(repo, bookId, alternate))?.id).toBe(job!.id);
+  const reads: string[] = [];
+  const runtime = await testWorker({ repo,
+    getSettings: () => defaultSettings({ agents: { apiKey: "fake", timeoutMs: 1000 } }), onLog() {},
+  }, { chapterDeps: {
+    extractChunkClip: async () => path.join(root, "clip.mp3"),
+    transcribeChunk: async () => ({ words: [{ raw: "hello", token: "hello", startMs: 1000, endMs: 2000 }], segments: [] }),
+    loadEpubEntries: async file => { reads.push(path.basename(file)); return []; },
+  } });
+  try {
+    await runtime.reconcile();
+    await until(async () => repo.getJob(job!.id)?.status === "succeeded");
+    expect(repo.chapters.analysis(alternate)?.status).toBe("succeeded");
+    expect(repo.chapters.analysis(primary)).toBeNull();
+    expect(new Set(reads)).toEqual(new Set(["current.epub"]));
+  } finally {
+    await runtime.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
 
 test("SQLite resumes parallel chapter chunks across file-backed runtime restart", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-chapter-execution-"));

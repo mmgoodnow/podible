@@ -6,12 +6,14 @@ import { installCatalogSuspensions } from "./catalog";
 import { backfillFileProofs } from "./file-proofs";
 import { revision, usesLifecycle } from "./installation";
 import { upgradeBatches } from "./publications";
+import { invalidActiveEditions } from "./book-editions";
+import { BookVersions } from "./book-versions";
 
 // Revision 5 had a snapshot column. Leave it untouched but never consult
 // it. Only already-converted installations may receive this online upgrade.
 export function upgradeInstallation(db: Database) {
   if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_installation'").get()) return;
-  const previous = () => db.query<{revision:number},[]>("SELECT revision FROM lifecycle_installation WHERE revision BETWEEN 5 AND 10").get();
+  const previous = () => db.query<{revision:number},[]>("SELECT revision FROM lifecycle_installation WHERE revision BETWEEN 5 AND 11").get();
   if (!previous()) return;
   db.transaction(() => {
     const row = previous();
@@ -39,7 +41,11 @@ export function upgradeInstallation(db: Database) {
       DROP VIEW IF EXISTS tv_requests;
       DROP VIEW IF EXISTS movie_requests;
       DROP VIEW IF EXISTS book_requests;`);
-    upgradeBatches(db);
+    if (row.revision < 11) upgradeBatches(db);
+    db.exec("DROP VIEW IF EXISTS manifestations");
+    // Never re-elect a deliberately unpublished item or override a valid choice.
+    const books = new BookVersions(db);
+    for (const item of invalidActiveEditions(db)) books.publish(item);
     db.run("UPDATE lifecycle_installation SET revision=? WHERE revision=?",[revision,row.revision]);
     if (!usesLifecycle(db)) throw new Error("Incomplete lifecycle installation");
   }).immediate();

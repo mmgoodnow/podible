@@ -1,5 +1,6 @@
 import { assertPositiveInt } from "../db/positive-id";
 import { requests } from "../db/lifecycle/demand";
+import { editionKeys } from "../db/lifecycle/book-editions";
 import { bookClaims, requestReads } from "../db/lifecycle/request-reads";
 import { immediateTransaction } from "../db-transaction";
 import type { Claim, RequestClaim } from "@podible/engine/demand";
@@ -14,7 +15,6 @@ import path from "node:path";
 import { nowIso } from "../db";
 import { pseudoProgressForBook } from "./progress";
 import { deriveBookStatus, deriveMediaStatus, MediaStatus } from "./status";
-import { selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset } from "./asset-selection";
 import type { BookRow, BookSeriesMembership, LibraryBook, MediaType, ReleaseSearchRow } from "../app-types";
 
 type CreateBookInput = {
@@ -109,7 +109,7 @@ function seriesPositionSortKey(
 export class BookCatalog {
   constructor(private readonly db: Database, private readonly beforeWrite: () => void,
     private readonly bookReleases: Pick<BookReleases, "forBook">,
-    private readonly assets: Pick<BookAssets, "listManifestationsByBook" | "listAssetsByBook">,
+    private readonly assets: Pick<BookAssets, "editions">,
     private readonly identity: Pick<IdentityStore, "getUserById">,
     private readonly activeWork: (bookId: number) => boolean,
     private readonly retireJobs: (bookId: number) => void) {}
@@ -342,7 +342,7 @@ export class BookCatalog {
       .query(
         `SELECT DISTINCT mt.transcript_path AS path
          FROM manifestation_transcripts mt
-         INNER JOIN manifestations m ON m.id = mt.manifestation_id
+         INNER JOIN ${editionKeys(this.db)} m ON m.id = mt.manifestation_id
          WHERE m.book_id = ?
            AND mt.transcript_path IS NOT NULL
            AND mt.transcript_path <> ''`
@@ -378,31 +378,22 @@ export class BookCatalog {
 
   private toLibraryBook(row: BookRow): LibraryBook {
     const releases = this.bookReleases.forBook(row.id);
-    const manifestations = this.assets.listManifestationsByBook(row.id);
     const addedByUser = row.added_by_user_id ? this.identity.getUserById(row.added_by_user_id) : null;
 
     const audioStatuses = releases.filter((release) => release.media_type === "audio").map((release) => release.status);
     const ebookStatuses = releases.filter((release) => release.media_type === "ebook").map((release) => release.status);
 
-    const assets = this.assets.listAssetsByBook(row.id);
-    const hasAudioAsset =
-      selectPreferredAudioManifestation(
-        manifestations.map((manifestation) => ({
-          manifestation,
-          containers: assets.filter((asset) => asset.manifestation_id === manifestation.id)
-        }))
-      ) !== null;
-    const hasEbookAsset = selectPreferredDownloadableEbookAsset(assets) !== null;
+    const { audio, ebookAsset } = this.assets.editions(row.id);
 
     const audioStatus = deriveMediaStatus({
       mediaType: "audio",
       releases: audioStatuses,
-      hasAsset: hasAudioAsset
+      hasAsset: audio !== null
     });
     const ebookStatus = deriveMediaStatus({
       mediaType: "ebook",
       releases: ebookStatuses,
-      hasAsset: hasEbookAsset
+      hasAsset: ebookAsset !== null
     });
 
     return {

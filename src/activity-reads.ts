@@ -1,4 +1,5 @@
 import { pendingPublications } from "./db/lifecycle/publications";
+import { publishedBooks } from "./db/lifecycle/book-editions";
 import { videoTransfers } from "./db/lifecycle/transfer-links";
 import { requestReads } from "./db/lifecycle/request-reads";
 import { videoHistory } from "./db/lifecycle/video-attempts";
@@ -37,12 +38,10 @@ export class ActivityReads {
     if (!jobIds.length) return new Map();
     const rows = this.db.query<{
       job_id: number; title: string | null; media_type: string | null; audio_ready: number; ebook_ready: number;
-    }, [string]>(`SELECT j.id AS job_id,b.title,r.media_type,
-      EXISTS(SELECT 1 FROM assets a JOIN manifestations m ON m.id=a.manifestation_id AND m.book_id=b.id
-        WHERE a.book_id=b.id AND m.kind='audio' AND m.preferred_score>=0) AS audio_ready,
-      EXISTS(SELECT 1 FROM assets a LEFT JOIN manifestations m ON m.id=a.manifestation_id
-        WHERE a.book_id=b.id AND COALESCE(m.preferred_score,0)>=0
-          AND a.mime IN ('application/epub+zip','application/pdf')) AS ebook_ready
+    }, [string]>(`WITH published AS (${publishedBooks(this.db)})
+      SELECT j.id AS job_id,b.title,r.media_type,
+      EXISTS(SELECT 1 FROM published WHERE book_id=b.id AND kind='audio') AS audio_ready,
+      EXISTS(SELECT 1 FROM published WHERE book_id=b.id AND kind='ebook') AS ebook_ready
       FROM json_each(?) ids JOIN jobs j ON j.id=ids.value
       LEFT JOIN books b ON b.id=j.book_id LEFT JOIN releases r ON r.id=j.release_id`).all(JSON.stringify(jobIds));
     return new Map(rows.map(row => [row.job_id, row]));

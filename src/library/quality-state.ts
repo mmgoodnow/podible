@@ -7,11 +7,10 @@ import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import type { AppSettings, MediaType, ManifestationRow } from "../app-types";
 import type { ModelProvider } from "@openai/agents-core";
-import { selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset } from "./asset-selection";
 import { assessBookQuality, bookQualityAssessmentSchema, type BookQualityAssessment } from "./quality";
 import { assessBookUpgrade } from "./quality-agent";
 
-type BookQualityStore = Pick<BooksRepo, "getJob" | "bookReleases" | "transaction" | "getJsonState" | "setJsonState"> & { assets: Pick<BooksRepo["assets"], "getManifestation" | "setManifestationPreference" | "listAssetsByManifestation" | "getAssetFiles" | "listManifestationsByBook" | "listAssetsByBook"> } & { catalog: Pick<BooksRepo["catalog"], "getBookRow"> };
+type BookQualityStore = Pick<BooksRepo, "getJob" | "bookReleases" | "transaction" | "getJsonState" | "setJsonState"> & { assets: Pick<BooksRepo["assets"], "getManifestation" | "setManifestationPreference" | "listAssetsByManifestation" | "getAssetFiles" | "listManifestationsByBook" | "editions"> } & { catalog: Pick<BooksRepo["catalog"], "getBookRow"> };
 
 export const bookManualSelectionKey = (bookId: number, media: MediaType) => `book-quality-manual:${bookId}:${media}`;
 export const bookUpgradeKey = (id: number) => `book-quality-upgrade:${id}`;
@@ -72,7 +71,7 @@ function assetsFor(repo: BookQualityStore, manifestation: ManifestationRow) {
 }
 
 function factsFor(repo: BookQualityStore, manifestation: ManifestationRow) {
-  const assets = assetsFor(repo, manifestation);
+  const assets = assetsFor(repo, manifestation).filter(asset => asset.files.length > 0);
   return {
     label: manifestation.label, editionNote: manifestation.edition_note,
     selectionNote: manifestation.selection_note, language: manifestation.language,
@@ -93,15 +92,10 @@ function fingerprint(repo: BookQualityStore, manifestation: ManifestationRow) {
 }
 
 export function currentBookQualityBaseline(repo: BookQualityStore, bookId: number, media: MediaType): BookUpgradeBaseline | null {
-  const manifestations = repo.assets.listManifestationsByBook(bookId).filter(row => row.kind === media &&
-    assetsFor(repo, row).some(asset => !asset.release || asset.release.status !== "failed"));
-  const eligible = new Set(manifestations.map(row => row.id));
-  const id = media === "audio"
-    ? selectPreferredAudioManifestation(manifestations.map(manifestation => ({ manifestation, containers: repo.assets.listAssetsByManifestation(manifestation.id) })))?.manifestation.id
-    : selectPreferredDownloadableEbookAsset(repo.assets.listAssetsByBook(bookId).filter(asset =>
-      asset.manifestation_id !== null && eligible.has(asset.manifestation_id)))?.manifestation_id;
-  const manifestation = manifestations.find(row => row.id === id);
-  return manifestation ? { id: manifestation.id, fingerprint: fingerprint(repo, manifestation), facts: factsFor(repo, manifestation) } : null;
+  const manifestation = repo.assets.editions(bookId)[media]?.manifestation;
+  if (!manifestation || !assetsFor(repo, manifestation).some(asset => !asset.release || asset.release.status !== "failed"))
+    return null;
+  return { id: manifestation.id, fingerprint: fingerprint(repo, manifestation), facts: factsFor(repo, manifestation) };
 }
 
 export function bookAutomaticUpgradeAllowed(repo: Pick<BookQualityStore, "getJsonState">, bookId: number, media: MediaType): boolean {

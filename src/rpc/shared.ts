@@ -4,9 +4,9 @@ import { rm } from "node:fs/promises";
 
 import { z } from "zod";
 
-import { hasStoredManifestationTranscriptPayload, selectPreferredDownloadableEbookAsset } from "../library/chapter-analysis";
+import { hasStoredManifestationTranscriptPayload } from "../library/chapter-analysis";
 import { PENDING_AUDIO_EDITION_SCORE } from "../library/audio-editions";
-import { selectPreferredAudioManifestation, streamExtensionForManifestation } from "../library/media";
+import { streamExtensionForManifestation } from "../library/media";
 import { computeDownloadFraction, pseudoProgressForMediaStatus, pseudoProgressForRelease } from "../library/progress";
 import { BooksRepo } from "../repo";
 import type { BookDownloadClient } from "../media/book-torrents";
@@ -239,15 +239,7 @@ function requestOrigin(request: Request): string {
 
 export function buildLibraryPlayback(repo: BooksRepo, request: Request, bookId: number): LibraryPlayback {
   const origin = requestOrigin(request);
-  const manifestations = repo.assets.listManifestationsByBook(bookId);
-  const audioCandidates = manifestations.map((manifestation) => ({
-    manifestation,
-    containers: repo.assets.listAssetsByManifestation(manifestation.id),
-  }));
-  const audioChoice = selectPreferredAudioManifestation(audioCandidates);
-  const audioContainers = audioChoice
-    ? audioChoice.containers.map((asset) => ({ asset, files: repo.assets.getAssetFiles(asset.id) }))
-    : [];
+  const { audio: audioChoice, options: audioCandidates, ebookAsset } = repo.assets.editions(bookId);
   const buildAudioOption = (candidate: (typeof audioCandidates)[number]): LibraryPlaybackAudio | null => {
     if (candidate.manifestation.kind !== "audio" || candidate.manifestation.preferred_score === PENDING_AUDIO_EDITION_SCORE ||
         candidate.containers.length === 0) return null;
@@ -271,7 +263,6 @@ export function buildLibraryPlayback(repo: BooksRepo, request: Request, bookId: 
   const audioOptions = audioCandidates.map(buildAudioOption).filter((option): option is LibraryPlaybackAudio => option !== null);
   const audio = audioChoice ? (audioOptions.find((option) => option.manifestationId === audioChoice.manifestation.id) ?? null) : null;
 
-  const ebookAsset = selectPreferredDownloadableEbookAsset(repo.assets.listAssetsByBook(bookId));
   const ebook = ebookAsset
     ? {
         assetId: ebookAsset.id,

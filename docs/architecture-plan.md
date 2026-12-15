@@ -54,6 +54,29 @@ runs all nine scenarios against both pre-cutover and fresh shared SQLite
 databases. The worker suspends itself at the file-read boundary outside the
 write transaction, not on an arbitrary timer tick during a database write.
 
+**Shared revision 12:** book playback, availability, feeds, chapter jobs,
+upgrade comparisons, activity and counts now use the
+[active edition](../src/db/lifecycle/book-editions.ts). Ranking decides what
+to publish when writing a version, not what a reader should see. A recording
+selected explicitly can differ from the default. File ownership here means
+database evidence, not a guarantee that the device is online or bytes are intact.
+The old `manifestations` view is gone. The upgrade repairs broken active
+selections, not unpublished items. Legacy installations still need the
+authorized offline conversion.
+
+[Local regressions](../test/integration/book-publication-reads.test.ts)
+cover a fileless favorite, missing recording parts, a missing version link,
+an unsupported ebook, a saved lower-ranked selection, no active selection
+and transactional rollback. Independent review exposed additional problems:
+a failed alternate could overwrite the default, an invalidated requested
+recording could remain ready, and a replacement could retain the original's
+size and quality facts. [Failure tests](../test/integration/book-quality.test.ts)
+and [edition tests](../test/integration/book-audio-editions.test.ts) cover those
+paths. A [worker test](../test/integration/chapter-execution.test.ts) exercises
+explicit alternate transcription and an EPUB replacement between enqueue
+and execution, with fake transcription. Browser checks cover range playback
+and PDF download. None of this verifies a live conversion.
+
 **Shared revision 11:** a pending publication names its version, item count
 and expected revision. Each staged movie or episode belongs to that batch.
 Activity, cleanup and recovery read the pending intent, not an inference
@@ -79,18 +102,8 @@ unrelated batches and scans the library before reporting damaged scopes.
 The [retirement gate](../test/unit/lifecycle-retirement.test.ts) keeps the
 source and sibling seeds while a batch references their version, even if
 the staged rows are gone or another policy requested publication. The
-external publishers, book edition selection and recovery paths are not
+external publishers and recovery paths are not
 yet one implementation. These are local checks, not live migration evidence.
-
-**Open book selection defect:** in a local conversion with one complete
-audiobook and a higher-ranked edition whose only file record was missing,
-the active publication was the complete version. `buildLibraryPlayback`
-instead selected and offered the fileless edition. After disabling the
-complete edition, no active publication remained, but the catalog still
-reported `imported` and playback still chose the fileless one. Make the active selection
-authoritative for playback, availability, chapter analysis and quality
-comparisons. Keep explicit edition choice separate from the default.
-Exercise multiple containers and non-downloadable ebooks as well.
 
 **Shared revision 10:** book, movie and TV request history and TV episode
 membership now read [shared requests](../src/db/lifecycle/request-reads.ts)
@@ -174,7 +187,7 @@ and switch the presence read in one transaction. Unknown origin holds stay
 in place. This is not the offline migration for pre-cutover libraries.
 
 **Proved locally:** the [mixed catalog](../test/integration/lifecycle-versions.test.ts)
-reopens with 14 former write tables replaced by read-only views and ten
+reopens with 13 former write tables replaced by read-only views and eleven
 removed without views. Existing
 numeric IDs, policy and decision data remain in catalog tables. On converted
 copies [job ownership](../src/db/lifecycle/job-links.ts) is an indexed foreign
@@ -248,6 +261,12 @@ Movie, TV and generic item operations return typed evidence to this loop.
 Only a confirmed rejection with an unambiguous position in a stable attempt
 list can advance to another release. Dynamic discovery cannot run during
 reconciliation. Book child jobs still resume at separate phase entry points.
+In particular, [book import](../src/worker/imports.ts) has four paths that call
+[the same file publisher](../src/library/importer.ts) and then separately mark
+the release imported. The import key reconciles a retry, but the two writes
+are not atomic. Test interruption after the file claim and before completion,
+including recovery and a requested multi-part edition. The engine should own
+the handoff; format-specific file selection should not own retry or cancellation.
 
 **Next merge gate:** make the real family routes use this same engine, not
 a fourth parallel workflow. Move real catalog and release rules behind the
@@ -263,7 +282,7 @@ Run `bun run rehearse:lifecycle /path/to/closed-backup.sqlite` on a **closed
 backup of the current application schema**, never a live WAL database. Budget
 space for two private copies plus SQLite working space. One checks complete
 inventory parity. The other compares all 24 original relations against
-14 read-only views and ten direct queries. After reopening both copies, the rehearsal compares catalog
+13 read-only views and eleven direct queries. After reopening both copies, the rehearsal compares catalog
 identity, request membership, job reservations, additional file coverage, transfer
 and file identities, acquisition and job bindings, releases, suspended items,
 version coverage, contributing releases, file sources, video publications,

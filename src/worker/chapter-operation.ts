@@ -1,10 +1,9 @@
 import { z } from "zod";
 import type { Claim } from "../db/operations";
-import { computeManifestationFingerprint, processChapterAnalysisJob } from "../library/chapter-analysis";
+import { chapterInputs, computeManifestationFingerprint, processChapterAnalysisJob } from "../library/chapter-analysis";
 import type { WorkerContext } from "./context";
 import { runJobOperation } from "./job-operation";
 
-const payload = z.object({ manifestationId: z.number().int().positive(), ebookAssetId: z.number().int().positive().nullish() });
 const cursor = z.object({
   v: z.literal(1), fingerprint: z.string(), ebook: z.string().nullable(),
   transcript: z.string().nullable(), decisions: z.record(z.string(), z.json()),
@@ -15,12 +14,9 @@ export async function advanceChapters(ctx: Pick<WorkerContext, "repo" | "getSett
   if (claim.kind !== "chapter_analysis")
     throw new Error("Invalid chapter operation");
   await runJobOperation(ctx.repo, claim, "chapter-analysis-failed", async (repo, job, active) => {
-    const { manifestationId, ebookAssetId } = payload.parse(JSON.parse(job.payload_json ?? "null"));
-    const audio = repo.assets.getManifestationWithContainers(manifestationId);
-    if (!audio?.containers.length) return { to: "done" };
-    const text = ebookAssetId ? repo.assets.getAssetWithFiles(ebookAssetId) : null;
-    if (audio.containers.some(c => c.asset.book_id !== job.book_id) ||
-        (ebookAssetId && text?.asset.book_id !== job.book_id)) throw new Error("Chapter input ownership changed");
+    const inputs = chapterInputs(repo, job);
+    if (!inputs) return { to: "done" };
+    const { audio, text } = inputs;
     const fingerprint = await computeManifestationFingerprint(audio.containers);
     const ebook = text ? await computeManifestationFingerprint([text]) : null;
     if (claim.stage === "identify")
@@ -32,7 +28,7 @@ export async function advanceChapters(ctx: Pick<WorkerContext, "repo" | "getSett
     await processChapterAnalysisJob({
       repo, getSettings: ctx.getSettings, onLog: ctx.onLog, modelProvider: ctx.modelProvider,
       assertOperationActive: active,
-      chapterStage: { fingerprint, transcript: state.transcript, ready(path) {
+      chapterStage: { fingerprint, ebookAssetId: text?.asset.id ?? null, transcript: state.transcript, ready(path) {
         state.transcript = path;
         ready = true;
       } },

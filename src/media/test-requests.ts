@@ -4,6 +4,7 @@ import { videoHistory } from "../db/lifecycle/video-attempts";
 import type { Database } from "bun:sqlite";
 import { pendingPublications, advanceTv, clearEpisodes, selectMovie } from "../db/lifecycle/publications";
 import { usesLifecycle } from "../db/lifecycle/installation";
+import { editionKeys } from "../db/lifecycle/book-editions";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import type { RetirementBinding } from "./torrent-retirement-types";
@@ -81,7 +82,7 @@ export class TestRequests {
     // No result is also a test outcome. Never infer "nothing downloaded" from
     // missing bindings if there is any evidence of an import or release.
     if (!rows.length && !done && (type === "book"
-      ? exists("SELECT 1 FROM releases WHERE book_id=? UNION ALL SELECT 1 FROM manifestations WHERE book_id=?", itemId, itemId)
+      ? exists(`SELECT 1 FROM releases WHERE book_id=? UNION ALL SELECT 1 FROM ${editionKeys(this.db)} WHERE book_id=?`, itemId, itemId)
       : exists(`SELECT 1 FROM ${type}_versions v JOIN ${videoHistory(this.db,type).keys} a ON a.id=v.acquisition_id WHERE a.target_id=?`, itemId))) return null;
     const parsed = z.array(registration).max(64).safeParse(rows);
     if (!parsed.success || (done && JSON.stringify(parsed.data) !== JSON.stringify(test.registrations))) return null;

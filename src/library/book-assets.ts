@@ -1,6 +1,7 @@
 import { assertPositiveInt } from "../db/positive-id";
 import { InventoryStore } from "@podible/lifecycle/store";
-import { BookVersions } from "../db/lifecycle/book-versions";
+import { BookVersions, editionRows } from "../db/lifecycle/book-versions";
+import { editionKeys, readBookEditions } from "../db/lifecycle/book-editions";
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { dbSql, typedGet, typedAll } from "../db/typed";
 import { z } from "zod";
@@ -145,7 +146,7 @@ export class BookAssets {
 
   getManifestation(manifestationId: number): ManifestationRow | null {
     assertPositiveInt(manifestationId);
-    const row = typedGet(this.db, dbSql.selectFrom("manifestations").selectAll().where("id", "=", manifestationId));
+    const row = typedGet(this.db, dbSql.selectFrom(editionRows(this.db)).selectAll().where("id", "=", manifestationId));
     return row && edition(row);
   }
 
@@ -164,7 +165,7 @@ export class BookAssets {
 
   ensureManifestation(key: string, input: AddManifestationInput): ManifestationRow {
     return immediateTransaction(this.db, this.beforeWrite, () => {
-      const saved = typedGet(this.db, dbSql.selectFrom("manifestations").selectAll().where("acquisition_key", "=", key));
+      const saved = typedGet(this.db, dbSql.selectFrom(editionRows(this.db)).selectAll().where("acquisition_key", "=", key));
       const existing = saved && edition(saved);
       if (existing) {
         if (existing.book_id !== input.bookId || existing.kind !== input.kind)
@@ -172,15 +173,20 @@ export class BookAssets {
         return existing;
       }
       const manifestation = this.addManifestation(input);
-      const table = usesLifecycle(this.db) ? "manifestation_keys" : "manifestations";
+      const table = editionKeys(this.db);
       this.db.query(`UPDATE ${table} SET acquisition_key = ? WHERE id = ?`).run(key, manifestation.id);
       return manifestation;
     });
   }
 
+  editions(bookId: number) {
+    assertPositiveInt(bookId);
+    return readBookEditions(this.db, bookId);
+  }
+
   listManifestationsByBook(bookId: number): ManifestationRow[] {
     assertPositiveInt(bookId);
-    return typedAll(this.db, dbSql.selectFrom("manifestations").selectAll().where("book_id", "=", bookId)
+    return typedAll(this.db, dbSql.selectFrom(editionRows(this.db)).selectAll().where("book_id", "=", bookId)
       .orderBy("preferred_score", "desc").orderBy("created_at", "desc").orderBy("id", "desc")).map(edition);
   }
 
@@ -195,9 +201,10 @@ export class BookAssets {
   ): { manifestation: ManifestationRow; containers: Array<{ asset: AssetRow; files: AssetFileRow[] }> } | null {
     const manifestation = this.getManifestation(manifestationId);
     if (!manifestation) return null;
-    const assets = this.listAssetsByManifestation(manifestationId);
-    const containers = assets.map((asset) => ({ asset, files: this.getAssetFiles(asset.id) }));
-    return { manifestation, containers };
+    const option = this.editions(manifestation.book_id).options.find(entry => entry.manifestation.id === manifestationId);
+    if (!option) return null;
+    const containers = option.containers.map((asset) => ({ asset, files: this.getAssetFiles(asset.id) }));
+    return { manifestation: option.manifestation, containers };
   }
 
   // Sums duration / size across the manifestation's containers and writes
@@ -266,7 +273,7 @@ export class BookAssets {
 
   listAssetsByBook(bookId: number): AssetRow[] {
     assertPositiveInt(bookId);
-    return typedAll(this.db, dbSql.selectFrom("assets as a").leftJoin("manifestations as m", "m.id", "a.manifestation_id")
+    return typedAll(this.db, dbSql.selectFrom("assets as a").leftJoin(editionRows(this.db), "m.id", "a.manifestation_id")
       .selectAll("a").select("m.preferred_score as manifestation_preferred_score")
       .where("a.book_id", "=", bookId).orderBy("a.created_at", "desc").orderBy("a.id", "desc")).map(assetRow);
   }

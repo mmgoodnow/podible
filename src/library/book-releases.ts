@@ -1,3 +1,4 @@
+import { BookVersions } from "../db/lifecycle/book-versions";
 import type { Database } from "bun:sqlite";
 import type { Selectable } from "kysely";
 import { z } from "zod";
@@ -85,7 +86,12 @@ export class BookReleases {
       const phase = state.parse(status);
       const now = nowIso();
       if (attempts) {
+        const previous = this.requireRelease(releaseId);
         attempts.progress(id(releaseId), phase, error ?? null, now);
+        if ((previous.status === "failed") !== (phase === "failed")) {
+          new BookVersions(this.db).sourceChanged({ book_id: previous.book_id, kind: previous.media_type },
+            releaseId, phase === "failed");
+        }
         return this.requireRelease(releaseId);
       }
       const row = typedGet(this.db, dbSql.updateTable("releases")

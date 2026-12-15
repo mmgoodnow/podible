@@ -191,14 +191,41 @@ test("quality reviewer without credentials declines safely instead of trusting a
     media: "audio", editionPreference: "", current: {}, candidate: {}, phase: "release" })).toBeNull();
 });
 
-test("an invalid preferred ebook does not hide the remaining valid upgrade baseline", async () => {
+test("failure of an alternate recording does not rerank a saved publication", async () => {
+  const f = await fixture();
+  try {
+    const choice = f.manifestation();
+    await f.add(choice.id, "audio/mpeg");
+    await f.add(f.manifestation().id, "audio/mp4");
+    const alternate = await f.add(f.manifestation().id, "audio/mpeg");
+    convertApplication(f.db);
+    f.db.run("UPDATE lifecycle_publications SET version_id=?", ["book:" + choice.id]);
+    f.repo.bookReleases.setStatus(alternate.source_release_id!, "failed");
+    expect(currentBookQualityBaseline(f.repo, f.book.id, "audio")?.id).toBe(choice.id);
+  } finally { await f.close(); }
+});
+
+for (const storage of ["original", "converted"]) test(`an invalid preferred ebook does not hide the remaining valid upgrade baseline (${storage})`, async () => {
   const f = await fixture("ebook");
   try {
     const valid = f.manifestation(); await f.add(valid.id, "application/pdf");
     const invalid = f.manifestation(), invalidAsset = await f.add(invalid.id, "application/epub+zip");
     f.repo.assets.setManifestationPreference(invalid.id, 10);
+    if (storage === "converted") {
+      convertApplication(f.db);
+      f.db.exec(`CREATE TEMP TRIGGER no_fallback BEFORE INSERT ON lifecycle_publications
+        BEGIN SELECT RAISE(ABORT,'blocked fallback'); END;`);
+      expect(() => f.repo.bookReleases.setStatus(invalidAsset.source_release_id!, "failed")).toThrow("blocked fallback");
+      expect(f.repo.bookReleases.get(invalidAsset.source_release_id!)?.status).toBe("imported");
+      expect(f.repo.assets.editions(f.book.id).ebook?.manifestation.id).toBe(invalid.id);
+      f.db.exec("DROP TRIGGER no_fallback");
+    }
     f.repo.bookReleases.setStatus(invalidAsset.source_release_id!, "failed", "Wrong imported ebook");
     expect(currentBookQualityBaseline(f.repo, f.book.id, "ebook")?.id).toBe(valid.id);
+    expect(f.repo.assets.editions(f.book.id).ebookAsset?.mime).toBe("application/pdf");
+    f.repo.bookReleases.setStatus(invalidAsset.source_release_id!, "imported");
+    // Recovery of an alternate must not displace a working publication.
+    expect(f.repo.assets.editions(f.book.id).ebook?.manifestation.id).toBe(storage === "converted" ? valid.id : invalid.id);
   } finally { await f.close(); }
 });
 

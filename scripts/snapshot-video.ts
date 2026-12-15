@@ -8,7 +8,7 @@ export function snapshotVideo(db: Database, media: "movie" | "tv") {
     const rows = db.query<{revision:number},[]>("SELECT revision FROM lifecycle_installation LIMIT 2").all();
     if (rows.length === 1 && [5,6,7,8].includes(rows[0]!.revision))
       return { attempts: media + "_acquisitions", transfers: media + "_acquisition_downloads" };
-    if (rows.length === 1 && [9,10].includes(rows[0]!.revision))
+    if (rows.length === 1 && [9,10,11].includes(rows[0]!.revision))
       return { attempts: sharedVideoHistory(media), transfers: sharedVideoTransfers(media) };
   }
   return { attempts: videoHistory(db,media).attempts, transfers: videoTransfers(db,media) };

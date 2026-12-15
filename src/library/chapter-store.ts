@@ -1,7 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import type { ChapterAnalysisRow, ManifestationTranscriptRow } from "../app-types";
-import { dbSql, typedAll, typedGet } from "../db/typed";
+import { dbSql, typedGet } from "../db/typed";
+import { editionKeys, readBookEditions } from "../db/lifecycle/book-editions";
 import { immediateTransaction } from "../db-transaction";
 
 const status = z.enum(["pending", "succeeded", "failed"]);
@@ -47,18 +48,17 @@ export class ChapterStore {
   }
 
   booksNeedingCuration(): number[] {
-    return typedAll(this.db, dbSql.selectFrom("manifestations as audio")
-      .innerJoin("chapter_analysis as analysis", "analysis.manifestation_id", "audio.id")
-      .select("audio.book_id").distinct()
-      .where("analysis.status", "=", "succeeded")
-      .where("analysis.chapters_json", "is", null)
-      .where(eb => eb.exists(eb.selectFrom("manifestations as sibling")
-        .innerJoin("assets as epub", "epub.manifestation_id", "sibling.id")
-        .select("sibling.book_id")
-        .whereRef("sibling.book_id", "=", "audio.book_id")
-        .where("sibling.kind", "=", "ebook")
-        .where("epub.mime", "=", "application/epub+zip"))))
-      .map(row => row.book_id);
+    const candidates = this.db.query<{ book_id: number }, []>(`
+      SELECT DISTINCT m.book_id FROM chapter_analysis a
+      JOIN ${editionKeys(this.db)} m ON m.id=a.manifestation_id
+      WHERE a.status='succeeded' AND a.chapters_json IS NULL AND m.kind='audio'
+        AND EXISTS (SELECT 1 FROM assets WHERE book_id=m.book_id AND mime='application/epub+zip')`).all();
+    return candidates.map(row => row.book_id).filter(id => {
+      const { audio, ebookAsset } = readBookEditions(this.db, id);
+      if (!audio || ebookAsset?.mime !== "application/epub+zip") return false;
+      const analysis = this.analysis(audio.manifestation.id);
+      return analysis?.status === "succeeded" && analysis.chapters_json === null;
+    });
   }
 
   saveTranscript(input: Evidence & { transcriptPath?: string | null }): ManifestationTranscriptRow {

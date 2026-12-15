@@ -154,6 +154,9 @@ test("reader requests both performances, publishes ordered parts, and preserves 
     expect(f.prompts).toHaveLength(2);
     expect(f.prompts[0]).not.toContain("GraphicAudio Part");
     expect(f.prompts.join("\n")).not.toContain("global preference must not appear");
+    f.repo.bookReleases.setStatus(ready.containers[0]!.asset.source_release_id!, "failed", "Incorrect part");
+    expect((await f.status("dramatized")).status).toBe("failed");
+    expect((await f.queue("dramatized")).jobId).not.toBe(drama.jobId);
   } finally { await f.close(); }
 }, 15_000);
 

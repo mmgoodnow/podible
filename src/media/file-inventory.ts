@@ -3,6 +3,7 @@ import { libraryFormats } from "./formats";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { refreshProofs } from "../db/lifecycle/file-proofs";
 import { usesLifecycle } from "../db/lifecycle/installation";
+import { editionKeys } from "../db/lifecycle/book-editions";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import type { Database } from "bun:sqlite";
@@ -126,7 +127,7 @@ export class FileInventory {
   hasFiles(scope: InventoryScope): boolean {
     inventoryScopeSchema.parse(scope);
     if (isBookFormat(scope.media)) return !!this.db.query(`SELECT 1 FROM asset_files f
-      JOIN assets a ON a.id=f.asset_id JOIN manifestations m ON m.id=a.manifestation_id AND m.book_id=a.book_id
+      JOIN assets a ON a.id=f.asset_id JOIN ${editionKeys(this.db)} m ON m.id=a.manifestation_id AND m.book_id=a.book_id
       WHERE a.book_id=? AND m.kind=? LIMIT 1`).get(scope.targetId, scope.media);
     return !!this.db.query(`SELECT 1 FROM ${scope.media}_versions v JOIN ${scope.media}_version_files f ON f.version_id=v.id
       JOIN ${videoHistory(this.db,scope.media).keys} a ON a.id=v.acquisition_id
@@ -136,7 +137,7 @@ export class FileInventory {
     inventoryScopeSchema.parse(scope);
     if (isBookFormat(scope.media)) {
       const rows = this.db.query(`SELECT f.id,f.path,f.size,f.updated_at FROM asset_files f
-        JOIN assets a ON a.id=f.asset_id JOIN manifestations m ON m.id=a.manifestation_id AND m.book_id=a.book_id
+        JOIN assets a ON a.id=f.asset_id JOIN ${editionKeys(this.db)} m ON m.id=a.manifestation_id AND m.book_id=a.book_id
         WHERE a.book_id=? AND m.kind=? ORDER BY f.id`).all(scope.targetId, scope.media);
       return createHash("sha256").update(JSON.stringify(rows)).digest("hex");
     }
@@ -160,7 +161,7 @@ export class FileInventory {
       const book = isBookFormat(media);
       const query = this.db.query<File, (number | string)[]>(book ? `SELECT 'book-file:' || f.id AS id,
       f.path AS relative_path,f.size AS size_bytes FROM asset_files f
-      JOIN assets a ON a.id=f.asset_id JOIN manifestations m ON m.id=a.manifestation_id AND m.book_id=a.book_id
+      JOIN assets a ON a.id=f.asset_id JOIN ${editionKeys(this.db)} m ON m.id=a.manifestation_id AND m.book_id=a.book_id
       WHERE a.book_id=? AND m.kind=? AND f.size IN (${params}) AND f.id>?
       ORDER BY f.id LIMIT 250` : `SELECT DISTINCT f.id,f.relative_path,f.size_bytes FROM managed_content_files f
       JOIN ${scope.media}_version_files vf ON vf.file_id=f.id

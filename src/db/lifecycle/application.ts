@@ -73,7 +73,7 @@ export function convertApplication(db: Database) {
     db.exec(requestKeys);
     migrateBookAttempts(db);
     for (const kind of ["movie", "tv"] as const) migrateVideoAttemptKeys(db,kind);
-    migrateBookVersions(db);
+    const originalEditionShape = migrateBookVersions(db);
     preparePublications(db);
     migrateVideoVersions(db);
     projectPublications(db);
@@ -81,6 +81,7 @@ export function convertApplication(db: Database) {
     markInstalled(db);
     const history = requestReads(db);
     const replacements = new Map<string,string>([
+      ["manifestations",originalEditionShape],
       ["book_requests",history.book], ["movie_requests",history.movie],
       ["tv_requests",history.tv], ["tv_request_episodes",history.episodes],
     ]);

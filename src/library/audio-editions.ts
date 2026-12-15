@@ -1,7 +1,6 @@
 import { bookJobs } from "../media/formats";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import { selectPreferredAudioManifestation } from "./asset-selection";
 
 export const audioEditionSchema = z.enum(["dramatized", "narrated"]);
 export type AudioEdition = z.infer<typeof audioEditionSchema>;
@@ -44,8 +43,11 @@ export function readAudioEditionStatus(repo: BooksRepo, bookId: number, edition:
   if (jobId === null) return status("idle");
   const request = getRequest(repo, jobId);
   const candidate = request.candidate;
-  if (candidate?.ready && repo.assets.getManifestation(candidate.id) &&
-      repo.assets.listAssetsByManifestation(candidate.id).length === candidate.count) return status("ready", candidate.id);
+  if (candidate?.ready) {
+    const option = repo.assets.editions(bookId).options.find(entry => entry.manifestation.id === candidate.id);
+    return option?.manifestation.kind === "audio" && option.manifestation.preferred_score !== PENDING_AUDIO_EDITION_SCORE &&
+      option.containers.length === candidate.count ? status("ready", candidate.id) : status("failed");
+  }
   const parent = repo.getJobStatus(jobId);
   if (parent === "queued") return status("queued");
   if (parent === "running") return status(candidate ? "importing" : "searching");
@@ -119,9 +121,7 @@ export function finalizeAudioEdition(repo: BooksRepo, jobId: number, manifestati
         !asset.mime.startsWith("audio/") || files.length === 0 || files.some((file) => file.size <= 0 || file.duration_ms <= 0);
     })) throw new Error("Requested audiobook does not contain playable audio for all ordered parts");
     if (assets.some((asset) => repo.bookReleases.get(asset.source_release_id!)?.status !== "imported")) return;
-    const incumbent = selectPreferredAudioManifestation(repo.assets.listManifestationsByBook(request.bookId)
-      .filter((row) => row.id !== manifestationId && row.kind === "audio" && row.preferred_score >= 0)
-      .map((row) => ({ manifestation: row, containers: repo.assets.listAssetsByManifestation(row.id) })));
+    const incumbent = repo.assets.editions(request.bookId).audio;
     repo.assets.setManifestationPreference(manifestationId, incumbent ? -1 : 0);
     candidate.ready = true;
     repo.setJsonState(requestKey(jobId), request);

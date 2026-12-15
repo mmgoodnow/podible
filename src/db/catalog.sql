@@ -805,9 +805,6 @@ CREATE VIEW managed_content_files AS
       SELECT k.id,f.path AS relative_path,f.size_bytes,k.probe_json,k.created_at
       FROM managed_content_file_keys k JOIN lifecycle_files f ON f.id=k.inventory_id;
 
-CREATE VIEW manifestations AS
-      SELECT k."id",k."book_id",k."kind",k."label",k."edition_note",k."selection_note",k."language",k."duration_ms",k."total_size",k."preferred_score",v.created_at,k."updated_at",k."acquisition_key" FROM manifestation_keys k JOIN lifecycle_versions v ON v.id=k.version_id;
-
 CREATE VIEW media_torrents AS
       SELECT k.id,t.client_id,t.native_id,k.location_json,k.offer_key,k.observation_json,
         k.backend,k.root_path,k.root_token,k.ownership_tag,k.stewardship_binding_json

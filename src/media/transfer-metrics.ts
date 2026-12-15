@@ -1,3 +1,4 @@
+import { publishedBooks } from "../db/lifecycle/book-editions";
 import { videoTransfers } from "../db/lifecycle/transfer-links";
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
@@ -194,10 +195,7 @@ export class TransferMetricsRepo {
     return { ...sample, stale: sample.stale || !(age >= 0 && age <= 180_000) };
   }
   publishedCounts() {
-    return this.db.query(`WITH published_books AS (
-      SELECT m.book_id,m.kind FROM manifestations m JOIN assets a ON a.manifestation_id=m.id
-      JOIN asset_files f ON f.asset_id=a.id WHERE m.preferred_score>=0 GROUP BY m.book_id,m.kind
-    )
+    return this.db.query(`WITH published_books AS (${publishedBooks(this.db)})
     SELECT (SELECT count(DISTINCT book_id) FROM published_books) AS books,
       (SELECT count(*) FROM published_books WHERE kind='ebook') AS ebooks,
       (SELECT count(*) FROM published_books WHERE kind='audio') AS audiobooks,

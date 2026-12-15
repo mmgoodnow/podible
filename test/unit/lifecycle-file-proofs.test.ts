@@ -9,7 +9,7 @@ import { refreshProofs } from "../../src/db/lifecycle/file-proofs";
 import { bindTransfer } from "../../src/db/lifecycle/bindings";
 import { BookVersions } from "../../src/db/lifecycle/book-versions";
 import { fileOrigins, versionDownloads } from "../../src/db/lifecycle/origins";
-import type { ManifestationRow } from "../../src/app-types";
+import { BookAssets } from "../../src/library/book-assets";
 
 function converted(fixture: string) {
   const db = new Database(":memory:");
@@ -230,7 +230,7 @@ test("asset and torrent refresh require exact book evidence and remove only stal
   const reuse = ["torrent:3","asset:9"];
   expect(links(db)).toEqual([reuse]);
   db.transaction(() => {
-    const edition = db.query<ManifestationRow, []>("SELECT * FROM manifestations WHERE id=1").get()!;
+    const edition = new BookAssets(db, () => {}, () => false).getManifestation(1)!;
     const versions = new BookVersions(db);
     db.exec("UPDATE assets SET source_release_id=1 WHERE id=8");
     versions.refresh(edition);

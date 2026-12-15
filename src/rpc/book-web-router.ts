@@ -261,33 +261,30 @@ export const bookWebRouter = defineRouter({
     handler(ctx, { bookId }) {
       if (!ctx.repo.catalog.getBookRow(bookId))
         throw new RpcError(-32000, "Book not found", { error: "not_found" });
+      const { options } = ctx.repo.assets.editions(bookId);
       return {
-        audio: ctx.repo
-          .assets.listManifestationsByBook(bookId)
-          .filter((edition) => edition.kind === "audio" && edition.preferred_score !== PENDING_AUDIO_EDITION_SCORE)
-          .map((edition) => ({
+        audio: options
+          .filter(({ manifestation }) => manifestation.kind === "audio" && manifestation.preferred_score !== PENDING_AUDIO_EDITION_SCORE)
+          .map(({ manifestation: edition, containers }) => ({
             manifestationId: edition.id,
             releaseIds: Array.from(
               new Set(
-                ctx.repo
-                  .assets.listAssetsByManifestation(edition.id)
-                  .flatMap((asset) =>
+                containers.flatMap((asset) =>
                     asset.source_release_id ? [asset.source_release_id] : [],
                   ),
               ),
             ),
           })),
-        ebooks: ctx.repo
-          .assets.listAssetsByBook(bookId)
+        ebooks: options
+          .filter(({ manifestation }) => manifestation.kind === "ebook")
+          .flatMap(({ containers }) => containers)
           .filter(
             (asset) =>
               asset.mime === "application/epub+zip" ||
               asset.mime === "application/pdf",
           )
           .map((asset) => {
-            const manifestation = asset.manifestation_id
-              ? ctx.repo.assets.getManifestation(asset.manifestation_id)
-              : null;
+            const manifestation = options.find(entry => entry.manifestation.id === asset.manifestation_id)?.manifestation;
             return {
               assetId: asset.id,
               manifestationId: asset.manifestation_id,

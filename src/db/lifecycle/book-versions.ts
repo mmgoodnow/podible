@@ -1,16 +1,29 @@
 import { VersionStore } from "@podible/lifecycle/store";
 import type { Database } from "bun:sqlite";
 import type { Insertable } from "kysely";
-import type { AssetRow, ManifestationRow } from "../../app-types";
-import { selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset } from "../../library/asset-selection";
+import type { ManifestationRow } from "../../app-types";
+import { chooseBookPublications } from "./book-editions";
 import type { DB } from "../schema";
 import { dbSql, typedGet } from "../typed";
 import { refreshProofs } from "./file-proofs";
+import { usesLifecycle } from "./installation";
 
 type Facts = Omit<DB["manifestations"], "created_at">;
 type Item = Pick<ManifestationRow, "book_id" | "kind">;
 const sql = dbSql.withTables<{ manifestation_keys: Facts }>();
 const itemId = (item: Item) => item.kind + ":" + item.book_id;
+
+export function editionRows(db: Database) {
+  if (!usesLifecycle(db)) return dbSql.selectFrom("manifestations").selectAll().as("m");
+  return dbSql.withTables<{
+    manifestation_keys: Facts & { version_id: string };
+    lifecycle_versions: { id: string; created_at: string };
+  }>().selectFrom("manifestation_keys as k")
+    .innerJoin("lifecycle_versions as v", "k.version_id", "v.id")
+    .select(["k.id", "k.book_id", "k.kind", "k.label", "k.edition_note", "k.selection_note",
+      "k.language", "k.duration_ms", "k.total_size", "k.preferred_score", "v.created_at",
+      "k.updated_at", "k.acquisition_key"]).as("m");
+}
 
 /** After importVersions, before the application installation marker exists. */
 export function migrateBookVersions(db: Database) {
@@ -26,12 +39,11 @@ export function migrateBookVersions(db: Database) {
     ALTER TABLE manifestation_keys ADD COLUMN version_id TEXT AS ('book:' || id)
       REFERENCES lifecycle_versions(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED;
     CREATE UNIQUE INDEX manifestation_version ON manifestation_keys(version_id);
-    CREATE VIEW manifestations AS
-      SELECT ${columns} FROM manifestation_keys k JOIN lifecycle_versions v ON v.id=k.version_id;
   `);
   const versions = new BookVersions(db);
   for (const item of db.query<Item, []>("SELECT DISTINCT book_id,kind FROM manifestation_keys").all())
     versions.publish(item);
+  return `(SELECT ${columns} FROM manifestation_keys k JOIN lifecycle_versions v ON v.id=k.version_id)`;
 }
 
 export class BookVersions {
@@ -79,21 +91,18 @@ export class BookVersions {
     this.publish(edition);
   }
 
+  sourceChanged(item: Item, releaseId: number, failed: boolean) {
+    // A change to an alternate must not silently override a saved selection.
+    const affected = this.db.query(`
+      SELECT 1 FROM assets a LEFT JOIN lifecycle_publications p ON p.item_id=? AND p.status='active'
+      WHERE a.source_release_id=? AND
+        CASE WHEN ? THEN p.version_id='book:' || a.manifestation_id ELSE p.version_id IS NULL END LIMIT 1
+    `).get(itemId(item), releaseId, Number(failed));
+    if (affected) this.publish(item);
+  }
+
   publish(item: Item) {
-    const editions = this.db.query<ManifestationRow, [number, string]>(`
-      SELECT m.* FROM manifestations m WHERE m.book_id=? AND m.kind=?
-        AND EXISTS (SELECT 1 FROM lifecycle_version_files f WHERE f.version_id='book:' || m.id)
-    `).all(item.book_id, item.kind);
-    const assets = this.db.query<AssetRow, [number, number]>(`
-      SELECT *, ? AS manifestation_preferred_score FROM assets WHERE manifestation_id=?
-      ORDER BY sequence_in_manifestation,id
-    `);
-    const candidates = editions.map(manifestation => ({
-      manifestation, containers: assets.all(manifestation.preferred_score, manifestation.id),
-    }));
-    const winner = item.kind === "audio"
-      ? selectPreferredAudioManifestation(candidates)?.manifestation.id
-      : selectPreferredDownloadableEbookAsset(candidates.flatMap(entry => entry.containers))?.manifestation_id;
+    const winner = chooseBookPublications(this.db, item.book_id)[item.kind]?.manifestation.id;
     this.store.publish(itemId(item), winner == null ? null : "book:" + winner);
   }
 }

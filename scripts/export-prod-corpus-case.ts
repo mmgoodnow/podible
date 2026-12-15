@@ -95,6 +95,7 @@ function listCandidates(): Candidate[] {
     remoteEval(`
       import { Database } from "bun:sqlite";
       const db = new Database("/config/podible.sqlite", { readonly: true });
+      const editions = db.query("SELECT 1 FROM sqlite_schema WHERE name='manifestation_keys'").get() ? "manifestation_keys" : "manifestations";
       const rows = db.query(\`
         SELECT
           b.id AS book_id,
@@ -132,10 +133,10 @@ function listCandidates(): Candidate[] {
           ca.status AS chapter_status,
           ca.chapters_json IS NOT NULL AS has_chapters
         FROM books b
-        JOIN manifestations em ON em.book_id = b.id AND em.kind = 'ebook'
+        JOIN \${editions} em ON em.book_id = b.id AND em.kind = 'ebook'
         JOIN assets ea ON ea.manifestation_id = em.id AND ea.mime = 'application/epub+zip'
         JOIN asset_files af ON af.asset_id = ea.id
-        JOIN manifestations am ON am.book_id = b.id AND am.kind = 'audio'
+        JOIN \${editions} am ON am.book_id = b.id AND am.kind = 'audio'
         LEFT JOIN manifestation_transcripts mt ON mt.manifestation_id = am.id
         LEFT JOIN chapter_analysis ca ON ca.manifestation_id = am.id
         WHERE mt.status = 'succeeded'
@@ -156,6 +157,7 @@ function exportManifestation(manifestationId: number): ExportPayload {
       import { spawnSync } from "node:child_process";
       const manifestationId = ${JSON.stringify(manifestationId)};
       const db = new Database("/config/podible.sqlite", { readonly: true });
+      const editions = db.query("SELECT 1 FROM sqlite_schema WHERE name='manifestation_keys'").get() ? "manifestation_keys" : "manifestations";
       const candidate = db.query(\`
         SELECT
           b.id AS book_id,
@@ -192,9 +194,9 @@ function exportManifestation(manifestationId: number): ExportPayload {
           mt.error AS transcript_error,
           ca.status AS chapter_status,
           ca.chapters_json IS NOT NULL AS has_chapters
-        FROM manifestations am
+        FROM \${editions} am
         JOIN books b ON b.id = am.book_id
-        JOIN manifestations em ON em.book_id = b.id AND em.kind = 'ebook'
+        JOIN \${editions} em ON em.book_id = b.id AND em.kind = 'ebook'
         JOIN assets ea ON ea.manifestation_id = em.id AND ea.mime = 'application/epub+zip'
         JOIN asset_files af ON af.asset_id = ea.id
         LEFT JOIN manifestation_transcripts mt ON mt.manifestation_id = am.id

@@ -1,0 +1,106 @@
+import type { Database } from "bun:sqlite";
+import type { AssetRow, ManifestationRow } from "../../app-types";
+import { selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset,
+  type ManifestationWithContainers } from "../../library/asset-selection";
+import { usesLifecycle } from "./installation";
+
+export function editionKeys(db: Database) {
+  return usesLifecycle(db) ? "manifestation_keys" : "manifestations";
+}
+
+// A container without files can survive a failed import. A replacement at the
+// same position repairs it; a different part of a recording does not.
+function availableEditions(shared: boolean) {
+  const files = shared ? "asset_file_keys" : "asset_files";
+  const source = shared ? `manifestation_keys m JOIN lifecycle_versions v ON v.id=m.version_id
+    LEFT JOIN lifecycle_publications p ON p.item_id=m.kind || ':' || m.book_id
+      AND p.version_id=m.version_id AND p.status='active'` : "manifestations m";
+  return `SELECT m.id,m.book_id,m.kind,m.label,m.edition_note,m.selection_note,m.language,
+    m.duration_ms,m.total_size,m.preferred_score,m.updated_at,${shared ? "v" : "m"}.created_at,
+    ${shared ? "p.version_id IS NOT NULL AND " : ""}m.preferred_score>=0 AS published
+    FROM ${source}
+    WHERE EXISTS (SELECT 1 FROM assets a JOIN ${files} f ON f.asset_id=a.id
+      WHERE a.manifestation_id=m.id AND a.book_id=m.book_id
+        AND (m.kind='audio' OR a.mime IN ('application/epub+zip','application/pdf')))
+    AND NOT EXISTS (SELECT 1 FROM assets a JOIN ${files} f ON f.asset_id=a.id
+      JOIN ${shared ? "lifecycle_acquisitions r ON r.id='book:' || a.source_release_id" : "releases r ON r.id=a.source_release_id"}
+      WHERE a.manifestation_id=m.id AND ${shared ? "r.phase" : "r.status"}='failed')
+    AND NOT EXISTS (SELECT 1 FROM assets part WHERE part.manifestation_id=m.id AND NOT EXISTS (
+      SELECT 1 FROM assets a JOIN ${files} f ON f.asset_id=a.id
+      WHERE a.manifestation_id=m.id AND a.book_id=m.book_id
+        AND a.sequence_in_manifestation=part.sequence_in_manifestation))
+    AND NOT EXISTS (SELECT 1 FROM assets part WHERE part.manifestation_id=m.id
+      GROUP BY part.manifestation_id
+      HAVING MAX(part.sequence_in_manifestation)-MIN(part.sequence_in_manifestation)+1
+        <> COUNT(DISTINCT part.sequence_in_manifestation))
+    AND NOT EXISTS (SELECT 1 FROM assets a JOIN asset_files f ON f.asset_id=a.id
+      WHERE a.manifestation_id=m.id AND a.kind='multi'
+      GROUP BY a.id HAVING SUM(f.size)<>a.total_size)
+    ${shared ? `AND NOT EXISTS (SELECT 1 FROM assets a JOIN asset_file_keys f ON f.asset_id=a.id
+      WHERE a.manifestation_id=m.id AND NOT EXISTS (SELECT 1 FROM lifecycle_version_files vf
+        WHERE vf.version_id=m.version_id AND vf.item_id=m.kind || ':' || m.book_id
+          AND vf.file_id=f.inventory_id))` : ""}`;
+}
+
+export function publishedBooks(db: Database) {
+  return `SELECT DISTINCT book_id,kind FROM (${availableEditions(usesLifecycle(db))}) WHERE published`;
+}
+
+export function invalidActiveEditions(db: Database) {
+  return db.query<Pick<ManifestationRow, "book_id" | "kind">, []>(`
+    SELECT m.book_id,m.kind FROM lifecycle_publications p
+    JOIN manifestation_keys m ON m.version_id=p.version_id AND p.item_id=m.kind || ':' || m.book_id
+    WHERE p.status='active' AND NOT EXISTS (
+      SELECT 1 FROM (${availableEditions(true)}) valid WHERE valid.id=m.id AND valid.published
+    )`).all();
+}
+
+function editions(db: Database, bookId: number, shared: boolean) {
+  const rows = db.query<ManifestationRow & { published: number }, [number]>(`
+    SELECT * FROM (${availableEditions(shared)}) WHERE book_id=?
+    ORDER BY preferred_score DESC,created_at DESC,id DESC`).all(bookId);
+  const choices = new Map<number, ManifestationWithContainers & { published: boolean }>();
+  for (const { published, ...manifestation } of rows)
+    choices.set(manifestation.id, { manifestation, published: !!published, containers: [] });
+  if (choices.size) {
+    const assets = db.query<AssetRow, [number]>(`SELECT * FROM assets a WHERE book_id=?
+      AND EXISTS (SELECT 1 FROM ${shared ? "asset_file_keys" : "asset_files"} f WHERE f.asset_id=a.id)
+      ORDER BY sequence_in_manifestation,id`).all(bookId);
+    for (const asset of assets) {
+      if (asset.manifestation_id === null) continue;
+      const choice = choices.get(asset.manifestation_id);
+      if (choice) choice.containers.push({ ...asset, manifestation_preferred_score: choice.manifestation.preferred_score });
+    }
+  }
+  for (const { manifestation, containers } of choices.values()) {
+    manifestation.total_size = containers.reduce((total, asset) => total + asset.total_size, 0);
+    manifestation.duration_ms = containers.reduce((total, asset) => total + (asset.duration_ms ?? 0), 0) || null;
+  }
+  return [...choices.values()];
+}
+
+function preferred(candidates: ManifestationWithContainers[]) {
+  const audio = selectPreferredAudioManifestation(candidates);
+  const ebookAsset = selectPreferredDownloadableEbookAsset(candidates
+    .filter(entry => entry.manifestation.kind === "ebook").flatMap(entry => entry.containers));
+  const ebook = candidates.find(entry => entry.manifestation.id === ebookAsset?.manifestation_id) ?? null;
+  return { audio, ebook, ebookAsset };
+}
+
+// Only the writer elects a new version. Conversion calls this before installation.
+export function chooseBookPublications(db: Database, bookId: number) {
+  return preferred(editions(db, bookId, true));
+}
+
+export function readBookEditions(db: Database, bookId: number) {
+  const shared = usesLifecycle(db);
+  const read = () => {
+    const options = editions(db, bookId, shared);
+    if (!shared) return { options, ...preferred(options) };
+    const audio = options.find(entry => entry.published && entry.manifestation.kind === "audio") ?? null;
+    const ebook = options.find(entry => entry.published && entry.manifestation.kind === "ebook") ?? null;
+    const ebookAsset = selectPreferredDownloadableEbookAsset(ebook?.containers ?? []);
+    return { options, audio, ebook, ebookAsset };
+  };
+  return db.inTransaction ? read() : db.transaction(read)();
+}

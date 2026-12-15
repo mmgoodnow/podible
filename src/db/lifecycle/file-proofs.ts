@@ -41,7 +41,7 @@ function origins(family: "movie" | "tv" | "book", all = false) {
   const insert = "INSERT INTO lifecycle_version_transfers(version_id,acquisition_id,transfer_id)";
   if (family === "book") return `${insert}
     SELECT DISTINCT s.version_id,s.acquisition_id,'torrent:' || b.torrent_id
-    FROM manifestations v JOIN lifecycle_file_sources s ON s.version_id='book:' || v.id
+    FROM ${all ? "manifestations" : "manifestation_keys"} v JOIN lifecycle_file_sources s ON s.version_id='book:' || v.id
     JOIN releases r ON 'book:' || r.id=+s.acquisition_id AND r.book_id=v.book_id AND r.media_type=v.kind
     JOIN book_torrent_bindings b ON b.release_id=r.id AND b.book_id=r.book_id
     JOIN media_torrents t ON t.id=b.torrent_id AND t.native_id=lower(r.info_hash)

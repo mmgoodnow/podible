@@ -41,7 +41,7 @@ test("conversion preserves edition facts and keys and publishes the preferred pl
   convertApplication(db);
   expect(assets.listManifestationsByBook(7)).toEqual(before);
   expect(assets.ensureManifestation("parts", audio).id).toBe(parts.id);
-  expect(() => db.exec("UPDATE manifestations SET preferred_score=0")).toThrow(/view/);
+  expect(db.query("SELECT name FROM sqlite_schema WHERE name='manifestations'").all()).toEqual([]);
   expect(() => db.exec("SELECT created_at FROM manifestation_keys")).toThrow(/created_at/);
   db.run("UPDATE lifecycle_versions SET created_at='changed' WHERE id=?", ["book:" + parts.id]);
   expect(assets.getManifestation(parts.id)?.created_at).toBe("changed");
