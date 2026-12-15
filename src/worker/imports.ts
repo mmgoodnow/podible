@@ -83,6 +83,8 @@ async function inspectBookSource(ctx: WorkerContext, job: JobRow, payload: Impor
   return { release, payload, settings, importSource, basePath };
 }
 
+class ImportReviewUnavailable extends Error {}
+
 async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<typeof inspectBookSource>): Promise<"done" | RejectedRelease> {
   const { release, payload, settings, importSource, basePath } = inspection;
   const identity = {
@@ -100,10 +102,11 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
     return "done";
   }
 
-  async function publish(step: string, selectedPaths: string[], note: string, repairId?: number) {
+  async function publish(step: string, selectedPaths: string[], note: string,
+    { repairId, selection = "parts" }: { repairId?: number; selection?: "parts" | "inventory" } = {}) {
     await durableStep(ctx, step, () =>
       importReleaseFromPath(ctx.repo, release, basePath, settings.libraryRoot, {
-        ...identity, selectedPaths, importNote: note,
+        ...identity, selectedPaths, selection, importNote: note,
         ...(repairId === undefined ? {} : { manifestationId: repairId, sequenceInManifestation: 0 }),
       }));
   }
@@ -145,7 +148,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
               candidateId: candidate.id, parts: 1, reviewJobId: job.id });
             return candidate.id;
           });
-          await publish("import:review:publish", decision.selectedPaths, importNote("wrong_file_review", decision), repaired);
+          await publish("import:review:publish", decision.selectedPaths, importNote("wrong_file_review", decision), { repairId: repaired });
           workerLog(
             ctx,
             `[import] job=${job.id} release=${release.id} wrong_file_agent_reimport=success selected=${decision.selectedPaths.length}`
@@ -181,7 +184,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
         modelProvider: ctx.modelProvider, freshImportDecisions: requireReviewedSelection && !ctx.modelProvider ? fetch : undefined,
       }).catch(error => {
         if (requireReviewedSelection || isExecutionInterruption(error)) throw error;
-        throw new ImportSelectionError((error as Error).message, { cause: error });
+        throw new ImportReviewUnavailable((error as Error).message, { cause: error });
       }));
       if (decision.selectedPaths.length > 0) {
         if (requireReviewedSelection && decision.selectedPaths.some(file => !ownedPaths.has(file)))
@@ -199,7 +202,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
       );
       if (requireReviewedSelection) throw new Error("Book import review did not confirm a safe file; deterministic publish was not attempted");
     } catch (error) {
-      if (requireReviewedSelection || !(error instanceof ImportSelectionError)) throw error;
+      if (!(error instanceof ImportReviewUnavailable)) throw error;
       const agentFirstError = (error as Error).message || "agent-first import failed";
       workerLog(
         ctx,
@@ -209,7 +212,9 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
   }
 
   try {
-    await publish("import:deterministic:publish", importSource.selectedPaths, importNote("deterministic", importSource));
+    await publish("import:deterministic:publish", importSource.selectedPaths, importNote("deterministic", importSource), {
+      selection: "inventory",
+    });
     return "done";
   } catch (firstError) {
     if (!(firstError instanceof ImportSelectionError) || payload.audioEditionRequestId !== undefined) throw firstError;

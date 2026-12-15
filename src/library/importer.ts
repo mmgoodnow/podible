@@ -5,7 +5,6 @@ import { physicalFileProof } from "../media/file-inventory";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { isDeepStrictEqual } from "node:util";
 
 import { getDurationSeconds } from "../media/probe-cache";
 import { normalizeAudioExt } from "../media/metadata";
@@ -51,6 +50,7 @@ type ImportReleaseOptions = {
   canResumeFailed?: () => boolean;
   onViewFailure?: () => void;
   selectedPaths?: string[];
+  selection?: "inventory" | "parts";
   manifestationId?: number | null;
   sequenceInManifestation?: number | null;
   importNote?: string | null;
@@ -129,35 +129,11 @@ function selectDiscoveredFiles(
   return chosen;
 }
 
-function pickAudioCandidates(files: FileInfo[]): { kind: AssetKind; files: FileInfo[]; mime: string } | null {
-  const m4 = files.filter((file) => [".m4b", ".m4a", ".mp4"].includes(file.ext));
-  if (m4.length > 0) {
-    const chosen = [...m4].sort((a, b) => b.size - a.size)[0];
-    if (!chosen) return null;
-    const ext = normalizeAudioExt(chosen.ext);
-    return {
-      kind: "single",
-      files: [chosen],
-      mime: ext === "m4a" ? "audio/mp4" : "audio/mpeg"
-    };
-  }
-
-  const mp3s = files.filter((file) => file.ext === ".mp3").sort((a, b) => a.sourcePath.localeCompare(b.sourcePath));
-  if (mp3s.length === 0) return null;
-
-  if (mp3s.length === 1) {
-    return {
-      kind: "single",
-      files: mp3s,
-      mime: "audio/mpeg"
-    };
-  }
-
-  return {
-    kind: "multi",
-    files: mp3s,
-    mime: "audio/mpeg"
-  };
+function pickAudioCandidates(files: FileInfo[]): FileInfo[] {
+  const largest = files.filter(file => normalizeAudioExt(file.ext) === "m4a")
+    .sort((a, b) => b.size - a.size)[0];
+  return largest ? [largest] : files.filter(file => file.ext === ".mp3")
+    .sort((a, b) => a.sourcePath.localeCompare(b.sourcePath));
 }
 
 function pickEbookCandidate(files: FileInfo[]): { kind: AssetKind; files: FileInfo[]; mime: string } | null {
@@ -186,13 +162,25 @@ export class ImportSelectionError extends Error {}
 
 function chooseFilesForMedia(
   mediaType: MediaType,
-  files: FileInfo[]
+  discovered: FileInfo[],
+  selectionRoot: string,
+  options: ImportReleaseOptions
 ): { kind: AssetKind; files: FileInfo[]; mime: string } {
+  const files = selectDiscoveredFiles(discovered, options.selectedPaths, selectionRoot);
+  // The deterministic worker supplies the downloader's inventory (including
+  // sidecars and other formats), not a manual or reviewed part list.
+  const explicit = !!options.selectedPaths?.length && options.selection !== "inventory";
   if (mediaType === "audio") {
-    const picked = pickAudioCandidates(files);
-    if (!picked) throw new ImportSelectionError("No supported audio files found for import");
-    return picked;
+    // Explicit paths are ordered parts of one asset, not competing editions.
+    const parts = explicit ? files : pickAudioCandidates(files);
+    if (!parts.length) throw new ImportSelectionError("No supported audio files found for import");
+    const format = normalizeAudioExt(parts[0]!.ext);
+    if (parts.some(file => !supportsAudio(file.ext) || normalizeAudioExt(file.ext) !== format))
+      throw new ImportSelectionError("Select only MP3 files or only MPEG-4 audio files");
+    return { kind: parts.length === 1 ? "single" : "multi", files: parts,
+      mime: format === "m4a" ? "audio/mp4" : "audio/mpeg" };
   }
+  if (explicit && files.length !== 1) throw new ImportSelectionError("Select exactly one ebook file");
   const picked = pickEbookCandidate(files);
   if (!picked) throw new ImportSelectionError("No supported ebook files found for import");
   return picked;
@@ -229,7 +217,7 @@ export async function importReleaseFromPath(
   const finish = () => {
     assertActive();
     const current = repo.bookReleases.get(release.id);
-    if (!current || current.book_id !== book.id || current.media_type !== release.media_type ||
+    if (!current || current.book_id !== book.id || current.media_type !== release.media_type || current.info_hash !== release.info_hash ||
         (current.status === "failed" && (release.status !== "failed" || !options.canResumeFailed?.())))
       throw new Error("Book release changed during import");
     if (current.status !== "imported") repo.bookReleases.setStatus(current.id, "imported");
@@ -246,18 +234,28 @@ export async function importReleaseFromPath(
     assertActive();
     runCopyDispatch(repo, dispatchId);
   };
+  const itemId = `${release.media_type}:${book.id}`;
   const existing = committed();
   if (existing) {
-    const files = repo.assets.getAssetFiles(existing.id);
-    if (files.reduce((sum, file) => sum + file.size, 0) !== existing.total_size ||
-        await physicalFileProof(files) === null) throw new Error("Committed import files are unavailable");
-    const dispatchId = repo.transaction(() => {
-      if (!isDeepStrictEqual(committed(), existing) || !isDeepStrictEqual(repo.assets.getAssetFiles(existing.id), files))
-        throw new Error("Import changed during recovery");
-      return finish();
+    let files: ReturnType<BooksRepo["assets"]["getAssetFiles"]>;
+    const dispatchId = await activateVerified({
+      assertActive,
+      transaction: commit => repo.transaction(commit),
+      bindings() {
+        const asset = committed();
+        if (!asset || asset.id !== existing.id) throw new Error("Import changed during recovery");
+        const current = repo.assets.getAssetFiles(asset.id);
+        files ??= current;
+        return [{ itemId, identity: JSON.stringify([asset, current]) }];
+      },
+      verify: async () => files.reduce((sum, file) => sum + file.size, 0) === existing.total_size &&
+        await physicalFileProof(files) !== null,
+      changed() { throw new Error("Import changed during recovery"); },
+      unverified() { throw new Error("Committed import files are unavailable"); },
+      promote: finish,
     });
     await afterCommit(dispatchId);
-    return { assetId: existing.id, linkedFiles: files.map(file => file.path) };
+    return { assetId: existing.id, linkedFiles: files!.map(file => file.path) };
   }
   if (!basePath) throw new Error("Missing committed import");
 
@@ -265,8 +263,7 @@ export async function importReleaseFromPath(
   if ((await fs.lstat(basePath)).isSymbolicLink()) throw new Error("Import source must not be a symlink");
   const discovered = await collectFiles(basePath, await prepareBookStorage(libraryRoot));
   const selectionRoot = baseStat.isFile() ? path.dirname(basePath) : basePath;
-  const candidateFiles = selectDiscoveredFiles(discovered, options.selectedPaths, selectionRoot);
-  const selected = chooseFilesForMedia(release.media_type, candidateFiles);
+  const selected = chooseFilesForMedia(release.media_type, discovered, selectionRoot, options);
 
   const item = { media: release.media_type, id: book.id };
   const claim = fileClaims([item], discovered, file => file.sourcePath, { multipart: true });
@@ -324,9 +321,17 @@ export async function importReleaseFromPath(
   // import identity reconciles a crash after commit but before step checkpoint.
   const { asset, dispatchId } = await activateVerified({
     assertActive,
+    transaction: commit => repo.transaction(commit),
+    bindings() {
+      const source = repo.bookReleases.get(release.id);
+      return [{ itemId, identity: JSON.stringify([
+        source?.book_id, source?.media_type, source?.info_hash,
+        options.manifestationId, options.sequenceInManifestation, assetFiles.map(file => [file.path, file.size]),
+      ]) }];
+    },
     verify: async () => await physicalFileProof(assetFiles) !== null,
     unverified() { throw new Error("Book files changed before import"); },
-    promote: () => repo.transaction(() => {
+    promote() {
       if (committed()) throw new Error("Another import committed during verification; retry to verify its files");
       const manifestationId =
         options.manifestationId ??
@@ -353,7 +358,7 @@ export async function importReleaseFromPath(
         repo.catalog.updateBookMetadata(book.id, { wordCount });
       }
       return { asset, dispatchId: finish() };
-    }),
+    },
   });
 
   await afterCommit(dispatchId);

@@ -105,9 +105,16 @@ export class ItemJobs {
   }
 
   files(versionId: string, itemId: string) {
-    return this.db.query<FileRecord,[string,string]>(`
-      SELECT id,path,size_bytes AS sizeBytes FROM (${retainedVersionFiles}) WHERE version_id=?2 ORDER BY sequence`)
-      .all(JSON.stringify([itemId]),versionId);
+    return this.versionFiles(versionId,[itemId])[0]!.files;
+  }
+
+  versionFiles(versionId: string, items: readonly string[]) {
+    const files = new Map(items.map(id => [id,[] as FileRecord[]]));
+    const rows = this.db.query<FileRecord & {item_id:string},[string,string]>(`
+      SELECT item_id,id,path,size_bytes AS sizeBytes FROM (${retainedVersionFiles})
+      WHERE version_id=?2 ORDER BY item_id,sequence`).all(JSON.stringify(items),versionId);
+    for (const {item_id,...file} of rows) files.get(item_id)!.push(file);
+    return items.map(itemId => ({itemId,files:files.get(itemId)!}));
   }
 
   registrationFiles(transferId: string) {
@@ -139,13 +146,13 @@ export class ItemJobs {
   }
 
   versionSource(version: string, acquisition: string) {
-    const source = this.db.query<{ key:string; infoHash:string },[string,string]>(`
-      SELECT r.release_id AS key,t.native_id AS infoHash FROM lifecycle_version_releases r
+    const rows = this.db.query<{ key:string; infoHash:string; transferId:string; clientId:string },[string,string]>(`
+      SELECT r.release_id AS key,t.native_id AS infoHash,t.id AS transferId,t.client_id AS clientId FROM lifecycle_version_releases r
       JOIN lifecycle_version_transfers o USING(version_id,acquisition_id)
       JOIN lifecycle_transfers t ON t.id=o.transfer_id
-      WHERE r.version_id=? AND r.acquisition_id=?`).get(version,acquisition);
-    if (!source) throw new Error("Missing staged source");
-    return source;
+      WHERE r.version_id=? AND r.acquisition_id=?`).all(version,acquisition);
+    if (rows.length !== 1) throw new Error("Missing or ambiguous staged source");
+    return rows[0]!;
   }
 
   scope({ id, workId, action }: ItemCommand, phase: "acquire" | "reconcile" | "settle-add" = "acquire"): ItemScope {

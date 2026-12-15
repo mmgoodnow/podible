@@ -443,19 +443,15 @@ function streamFileWithRange(request: Request, filePath: string, size: number, m
   return new Response(payload.slice(range.start, range.end + 1), { status: 206, headers });
 }
 
-function isMp4AudioManifestation(containers: Array<{ asset: AssetRow; files: AssetFileRow[] }>): boolean {
-  return containers.length > 1 && containers.every((container) => container.asset.mime === "audio/mp4");
-}
-
-function remuxCacheFingerprint(manifestation: ManifestationRow, containers: Array<{ asset: AssetRow; files: AssetFileRow[] }>): string {
+function remuxCacheFingerprint(owner: ManifestationRow | AssetRow, containers: PreferredManifestation["containers"]): string {
   const hash = createHash("sha256");
   hash.update(
     JSON.stringify({
       manifestation: {
-        id: manifestation.id,
-        updatedAt: manifestation.updated_at,
-        durationMs: manifestation.duration_ms,
-        totalSize: manifestation.total_size,
+        id: owner.id,
+        updatedAt: owner.updated_at,
+        durationMs: owner.duration_ms,
+        totalSize: owner.total_size,
       },
       containers: containers.map((container) => ({
         asset: {
@@ -501,11 +497,11 @@ async function runProcess(command: string, args: string[]): Promise<void> {
   });
 }
 
-async function pruneOldRemuxes(cacheDir: string, manifestationId: number, keepPath: string): Promise<void> {
+async function pruneOldRemuxes(cacheDir: string, key: string, keepPath: string): Promise<void> {
   const entries = await fs.readdir(cacheDir).catch(() => []);
   await Promise.all(
     entries
-      .filter((entry) => entry.startsWith(`m${manifestationId}-`) && entry.endsWith(".m4b"))
+      .filter((entry) => entry.startsWith(`${key}-`) && entry.endsWith(".m4b"))
       .map(async (entry) => {
         const candidate = path.join(cacheDir, entry);
         if (candidate === keepPath) return;
@@ -514,24 +510,25 @@ async function pruneOldRemuxes(cacheDir: string, manifestationId: number, keepPa
   );
 }
 
-async function ensureRemuxedMp4Manifestation(
-  manifestation: ManifestationRow,
-  containers: Array<{ asset: AssetRow; files: AssetFileRow[] }>
+async function ensureRemuxedMp4(
+  owner: ManifestationRow | AssetRow,
+  containers: PreferredManifestation["containers"]
 ): Promise<{ path: string; size: number }> {
   const inputFiles = containers.flatMap((container) => container.files);
-  if (inputFiles.length === 0) throw new Error("Manifestation has no audio files to remux");
+  if (inputFiles.length === 0) throw new Error("No audio files to remux");
 
   const cacheDir = process.env.PODIBLE_DERIVED_DIR ?? path.join(configDir, "derived", "manifestations");
   await fs.mkdir(cacheDir, { recursive: true });
 
-  const fingerprint = remuxCacheFingerprint(manifestation, containers);
-  const finalPath = path.join(cacheDir, `m${manifestation.id}-${fingerprint}.m4b`);
+  const key = "mime" in owner ? `a${owner.id}` : `m${owner.id}`;
+  const fingerprint = remuxCacheFingerprint(owner, containers);
+  const finalPath = path.join(cacheDir, `${key}-${fingerprint}.m4b`);
   const existing = await fs.stat(finalPath).catch(() => null);
   if (existing?.isFile() && existing.size > 0) {
     return { path: finalPath, size: existing.size };
   }
 
-  const tempDir = await fs.mkdtemp(path.join(cacheDir, `m${manifestation.id}-work-`));
+  const tempDir = await fs.mkdtemp(path.join(cacheDir, `${key}-work-`));
   const concatPath = path.join(tempDir, "concat.txt");
   const outputPath = path.join(tempDir, "output.m4b");
   try {
@@ -555,11 +552,21 @@ async function ensureRemuxedMp4Manifestation(
       outputPath,
     ]);
     await fs.rename(outputPath, finalPath);
-    await pruneOldRemuxes(cacheDir, manifestation.id, finalPath);
+    await pruneOldRemuxes(cacheDir, key, finalPath);
     const stat = await fs.stat(finalPath);
     return { path: finalPath, size: stat.size };
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+async function streamRemuxedMp4(request: Request, owner: ManifestationRow | AssetRow, containers: PreferredManifestation["containers"]) {
+  try {
+    const remuxed = await ensureRemuxedMp4(owner, containers);
+    return streamFileWithRange(request, remuxed.path, remuxed.size, "audio/mp4");
+  } catch (error) {
+    console.error(`Failed to prepare ${"mime" in owner ? "asset" : "manifestation"} ${owner.id} MP4 stream: ${(error as Error).message}`);
+    return new Response("Unable to prepare audio stream", { status: 500 });
   }
 }
 
@@ -570,7 +577,9 @@ export async function streamAudioAsset(
   files: AssetFileRow[],
   coverPath?: string | null
 ): Promise<Response> {
-  if (asset.kind === "single") {
+  if (asset.kind === "single" || asset.mime === "audio/mp4") {
+    if (asset.kind === "multi" && files.length > 1)
+      return streamRemuxedMp4(request, asset, [{ asset, files }]);
     const file = files[0];
     if (!file) return new Response("Not found", { status: 404 });
     return streamFileWithRange(request, file.path, file.size, asset.mime);
@@ -602,15 +611,8 @@ export async function streamAudioManifestation(
     return streamAudioAsset(request, repo, container.asset, container.files, coverPath);
   }
 
-  if (isMp4AudioManifestation(audioContainers)) {
-    try {
-      const remuxed = await ensureRemuxedMp4Manifestation(manifestation, audioContainers);
-      return streamFileWithRange(request, remuxed.path, remuxed.size, "audio/mp4");
-    } catch (error) {
-      console.error(`Failed to prepare manifestation ${manifestation.id} MP4 stream: ${(error as Error).message}`);
-      return new Response("Unable to prepare audio stream", { status: 500 });
-    }
-  }
+  if (audioContainers.every(container => container.asset.mime === "audio/mp4"))
+    return streamRemuxedMp4(request, manifestation, audioContainers);
 
   const primary = audioContainers[0]!.asset;
   return streamTaggedAudioSegments(

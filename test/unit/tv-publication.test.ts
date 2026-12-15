@@ -94,6 +94,31 @@ test.each(["old","converted"])("TV view enumeration uses one data query and keep
   } finally { await s.close(); }
 });
 
+test.each(["old","converted"])("a catalog rename cannot inherit Plex verification for the previous path (%s)", async storage => {
+  const s = await setup();
+  try {
+    if (storage === "converted") convertApplication(s.db);
+    const {targetId,episodeIds:[first]} = s.request;
+    const versionId = await s.makeVersion([[first!]]);
+    const repo = s.repo.tv;
+    await expect(publishTvVersion({repo,roots:s.roots,targetId,versionId,library:{
+      async scan() {},
+      async verify(_,files) {
+        expect(files[0]!.serverPath).not.toContain("Renamed");
+        repo.upsertEntry({...catalog,title:"Renamed"});
+        return true;
+      },
+    }})).rejects.toThrow("Publication changed");
+    expect(repo.activeEpisodes(targetId)).toEqual([]);
+    expect(repo.publications()).toHaveLength(1);
+    await publishTvVersion({repo,roots:s.roots,targetId,versionId,library:{
+      async scan() {},
+      async verify(_,files) { return files.length === 1 && files[0]!.serverPath.includes("Renamed"); },
+    }});
+    expect(repo.activeEpisodes(targetId)).toEqual([{episode_id:first,version_id:versionId}]);
+  } finally { await s.close(); }
+});
+
 test("Plex verification cannot authorize a different episode restaged from the same pack", async () => {
   const s = await setup();
   try {

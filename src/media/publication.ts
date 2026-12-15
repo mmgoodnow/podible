@@ -1,4 +1,4 @@
-import { activateVerified } from "@podible/engine/activation";
+import { activateVerified, type PublicationBinding } from "@podible/engine/activation";
 import { IncompletePublication } from "@podible/lifecycle/store";
 import path from "node:path";
 import { measurePublicationPhase, recordPublicationPhase } from "./acquisition-latency";
@@ -36,7 +36,7 @@ export async function recoverPublications<T>(pending: readonly T[], recover: (ro
 type Stage = () => number | "already-promoted";
 export type PublicationRecovery = {
   stage(action: Stage): ReturnType<Stage> | false;
-  finish(validate?: () => void): boolean;
+  finish(): boolean;
 };
 
 export function publishToPlex<E>(input: {
@@ -44,15 +44,17 @@ export function publishToPlex<E>(input: {
   viewRoot: string;
   assertActive(): void;
   recovery?: PublicationRecovery;
-  validateRecovery?: () => void;
+  transaction(commit: () => boolean): boolean;
   stage: Stage;
   reconcile(): Promise<unknown>;
-  evidence(): E;
+  evidence(phase: "reconciliation" | "verification"): { value:E; bindings:PublicationBinding[] };
   scan?: (evidence: E) => Promise<void>;
   verify(evidence: E): Promise<boolean>;
+  confirm?(): Promise<void>;
   pendingIsExpected?: boolean;
   failure: string;
-  promote(revision: number, evidence: E): Promise<void>;
+  promote(revision: number): undefined;
+  afterPromotion?: () => Promise<void>;
   rollback?: () => Promise<void>;
   complete(): void;
 }) {
@@ -66,36 +68,56 @@ export function publishToPlex<E>(input: {
       const revision = input.recovery ? input.recovery.stage(input.stage) : input.stage();
       if (revision === false) return false;
       if (revision !== "already-promoted") {
-        effectPhase("publication:reconcile");
-        await input.reconcile();
-        input.assertActive();
-        const evidence = input.evidence();
-        effectPhase("publication:scan");
-        if (input.scan) await measurePublicationPhase(media, "scan_request", () => input.scan!(evidence));
-        effectPhase("publication:verify");
-        const promoted = await activateVerified({
+        let evidence: E;
+        let verifying = false;
+        const promoted = await activateVerified<boolean>({
           assertActive: input.assertActive,
-          verify: () => measurePublicationPhase(media, "verify_catalog", () => input.verify(evidence)),
+          transaction: input.transaction,
+          bindings() {
+            const projection = input.evidence(verifying ? "verification" : "reconciliation");
+            evidence = projection.value;
+            return projection.bindings;
+          },
+          publisher: { submit() {
+            effectPhase("publication:reconcile");
+            return input.reconcile();
+          } },
+          async verify() {
+            verifying = true;
+            effectPhase("publication:scan");
+            if (input.scan) await measurePublicationPhase(media, "scan_request", () => input.scan!(evidence));
+            input.assertActive();
+            effectPhase("publication:verify");
+            const verified = await measurePublicationPhase(media, "verify_catalog", () => input.verify(evidence));
+            if (verified && input.confirm && !input.recovery) {
+              input.assertActive();
+              await input.confirm();
+            }
+            return verified;
+          },
           unverified() {
             if (input.pendingIsExpected) return false;
             throw new Error(input.failure);
           },
-          async promote() {
+          promote() {
             // Recovery acknowledges a previous promotion; it must never select again.
-            if (input.recovery) return input.recovery.finish(input.validateRecovery);
+            if (input.recovery) return input.recovery.finish();
             effectPhase("publication:promote");
-            await input.promote(revision,evidence);
+            input.promote(revision);
             return true;
           },
         });
         if (!promoted) return false;
+        if (!input.recovery) await input.afterPromotion?.();
       }
     } catch (error) {
       await input.rollback?.();
       throw error;
     }
     effectPhase("publication:cleanup");
+    input.assertActive();
     await input.reconcile();
+    input.assertActive();
     input.complete();
     effectPhase("publication:complete");
     return true;

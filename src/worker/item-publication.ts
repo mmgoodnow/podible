@@ -1,18 +1,25 @@
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import type { Coverage, ItemCommand, ItemServices } from "../media/item-family";
+import { prepareActivation } from "@podible/engine/activation";
+import { fingerprint } from "./selection";
+import type { ItemCommand, ItemServices } from "../media/item-family";
 import type { JobClaim } from "./job-operation";
 import { baseline, checkBaseline, incumbents } from "./item-selection";
 
 const publication = z.union([
+  z.strictObject({ v:z.literal(3),versionId:z.string(),baseline,seal:z.string().length(64) }),
   z.strictObject({ v:z.literal(2),versionId:z.string(),baseline }),
   z.strictObject({ v:z.literal(1),versionId:z.string(),baseline:baseline.optional(),
     sent:z.array(z.string()),pending:z.array(z.string()) }),
 ]);
 
-export function complete(verified: string[], coverage: Coverage) {
-  const ids = new Set(verified);
-  return ids.size === verified.length && ids.size === coverage.length && coverage.every(c => ids.has(c.itemId));
+// Keep one seal for the full staged version, including members temporarily
+// withdrawn. A change in demand can shrink the projection, not rewrite files.
+export function publicationSnapshot(jobs:BooksRepo["itemJobs"], acquisition:string, version:string, items:readonly string[]) {
+  const source = jobs.versionSource(version,acquisition);
+  const coverage = jobs.versionFiles(version,items);
+  if (coverage.some(row => !row.files.length)) throw new Error("Incomplete staged publication");
+  return { source, coverage, seal:fingerprint([version,source,coverage]) };
 }
 
 // The staged version is the durable intent. Only the publisher can say
@@ -28,53 +35,44 @@ export async function reconcilePublication(repo: BooksRepo, command: ItemCommand
       [...receipt.sent,...receipt.pending].some(id => !items.includes(id)))
     throw new Error("Publication changed identity");
   const compared = receipt.baseline ?? incumbents(scope);
-  const coverage = scope.items.filter(item => item.wanted)
-    .map(({id:itemId}) => ({itemId,files:jobs.files(versionId,itemId)}));
-  if (coverage.some(row => !row.files.length)) throw new Error("Incomplete staged publication");
-  const wanted = new Set(coverage.map(row => row.itemId));
-  function eligible() {
-    const source = jobs.versionSource(versionId,command.id);
-    repo.releaseHealth.assertEligible(source.key,source.infoHash);
-  }
-  function check() {
-    active();
-    const current = jobs.scope(command,"reconcile");
-    checkBaseline(current,compared);
-    if (current.items.some(item => item.wanted !== wanted.has(item.id)))
-      throw new Error("Publication demand changed coverage");
-    jobs.store.assertStaged(command.id,versionId);
-  }
-  async function submitted() {
-    const ids = await services.submitted(versionId,items);
-    check();
-    if (ids.some(id => !items.includes(id))) throw new Error("Unexpected submitted item");
-    return new Set(ids);
-  }
-  check();
-  let accepted = await submitted();
-  const obsolete = [...accepted].filter(id => !wanted.has(id));
-  if (obsolete.length) {
-    check();
-    await services.retract(versionId,obsolete);
-    check();
-    accepted = await submitted();
-    if ([...accepted].some(id => !wanted.has(id))) throw new Error("Retraction not verified");
-  }
-  const missing = coverage.filter(row => !accepted.has(row.itemId));
-  if (missing.length) {
-    check();
-    eligible();
-    await services.publish(versionId,missing);
-    check();
-  }
-  const verified = coverage.length ? await services.verify(versionId,coverage) : [];
-  if (!complete(verified,coverage)) throw new Error("Publication not verified");
-  return () => {
-    check();
-    if (wanted.size) {
-      eligible();
+  const wanted = new Set(scope.items.filter(item => item.wanted).map(item => item.id));
+  let projection: ReturnType<typeof publicationSnapshot>;
+  const done = {to:"done"} as const;
+  return prepareActivation({
+    assertActive() {
+      active();
+      const current = jobs.scope(command,"reconcile");
+      checkBaseline(current,compared);
+      if (current.items.some(item => item.wanted !== wanted.has(item.id)))
+        throw new Error("Publication demand changed coverage");
+      jobs.store.assertStaged(command.id,versionId);
+    },
+    bindings() {
+      const staged = publicationSnapshot(jobs,command.id,versionId,items);
+      if (receipt.v === 3 && staged.seal !== receipt.seal)
+        throw new Error("Publication changed since staging");
+      const coverage = staged.coverage.filter(row => wanted.has(row.itemId));
+      projection ??= {...staged,coverage};
+      return coverage.map(row => ({itemId:row.itemId,identity:staged.seal}));
+    },
+    eligible:() => repo.releaseHealth.assertEligible(projection.source.key,projection.source.infoHash),
+    publisher:{
+      submit:ids => services.publish(versionId,projection.coverage.filter(row => ids.includes(row.itemId))),
+      receipts:{
+        scope:items, wanted:[...wanted],
+        submitted:() => services.submitted(versionId,items),
+        retract:ids => services.retract(versionId,ids),
+        cancel() {
+          jobs.store.cancelStaged(command.id,versionId);
+          return done;
+        },
+      },
+    },
+    verify:() => services.verify(versionId,projection.coverage),
+    unverified() { throw new Error("Publication not verified"); },
+    promote(verified) {
       jobs.store.activate(versionId,verified);
-    } else jobs.store.cancelStaged(command.id,versionId);
-    return {to:"done"} as const;
-  };
+      return done;
+    },
+  });
 }

@@ -45,7 +45,7 @@ function model(replies: unknown[] | ((request: ModelRequest) => unknown)) {
   const provider: ModelProvider = { getModel: () => ({
     async getResponse(request) {
       calls.push(request);
-      const reply = typeof replies === "function" ? replies(request) : replies.shift();
+      const reply = typeof replies === "function" ? await replies(request) : replies.shift();
       if (!reply) throw new Error("Unexpected reviewer call");
       return { usage: new Usage(), output: [{ type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: JSON.stringify(reply) }] }] };
     }, async *getStreamedResponse() { throw new Error("No streaming"); },
@@ -312,6 +312,73 @@ test("bad file sizes never invoke the reviewer or activate a candidate", async (
   } finally { await f.close(); }
 });
 
+test("relocation during the first physical proof cannot activate an unverified book file", async () => {
+  const f = await fixture("audio", true);
+  try {
+    convertApplication(f.db);
+    const old = f.manifestation(); await f.add(old.id, "audio/mpeg");
+    const candidate = await f.stage();
+    const asset = await f.add(candidate.id, "audio/mp4");
+    const file = f.repo.assets.getAssetFiles(asset.id)[0]!;
+    const pending = finalizeBookUpgrade(f.repo, f.settings, candidate.id, model([good]).provider);
+    // Leave the verified bytes intact; only the database binding changes.
+    f.repo.assets.relocateAssetFile(file.id, file.path, file.path + ".missing");
+    expect(await pending).toBe("retained");
+    f.reopen();
+    expect(f.chosen()).toBe(old.id);
+    expect(f.repo.getJsonState(bookUpgradeKey(candidate.id))).toMatchObject({ status: "retained" });
+  } finally { await f.close(); }
+});
+
+test.each([
+  ["active", "better"], ["retained", "better"], ["retained", "equal"],
+] as const)("a late book review preserves the first %s decision (late: %s)", async (winner, late) => {
+  const f = await fixture("audio", true);
+  try {
+    convertApplication(f.db);
+    const old = f.manifestation(); await f.add(old.id, "audio/mpeg");
+    const candidate = await f.stage(); await f.add(candidate.id, "audio/mp4");
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const slow = model(async () => {
+      entered.resolve();
+      await release.promise;
+      return { ...good, improvement: late };
+    });
+    const pending = finalizeBookUpgrade(f.repo, f.settings, candidate.id, slow.provider);
+    await entered.promise;
+    const first = model([{ ...good, improvement: winner === "active" ? "better" : "equal", reason: "First decision" }]);
+    const result = await finalizeBookUpgrade(f.repo, f.settings, candidate.id, first.provider);
+    const saved = f.repo.getJsonState<object>(bookUpgradeKey(candidate.id));
+    const changes = f.db.query("SELECT total_changes()").values();
+    release.resolve();
+    expect(await pending).toBe(winner);
+    expect(result).toBe(winner);
+    expect(f.db.query("SELECT total_changes()").values()).toEqual(changes);
+    f.reopen();
+    expect(f.chosen()).toBe(winner === "active" ? candidate.id : old.id);
+    expect(f.repo.getJsonState<object>(bookUpgradeKey(candidate.id))).toEqual(saved);
+  } finally { await f.close(); }
+});
+
+test("overlapping book repairs commit the verified preference only once", async () => {
+  const f = await fixture("audio", true);
+  try {
+    convertApplication(f.db);
+    const { repo, book } = f;
+    const original = await f.add(f.manifestation().id, "audio/mpeg");
+    const report = repo.createJob({ type: "import", bookId: book.id, releaseId: original.source_release_id,
+      payload: { userReportedIssue: true } });
+    const candidate = f.manifestation();
+    stageBookRepair(repo, { bookId: book.id, media: "audio", candidateId: candidate.id, parts: 1, reviewJobId: report.id });
+    await f.add(candidate.id, "audio/mp4");
+    const finalize = () => finalizeBookUpgrade(repo, f.settings, candidate.id);
+    expect(await Promise.all([finalize(), finalize()])).toEqual(["active", "active"]);
+    f.reopen();
+    expect(f.repo.assets.getManifestation(candidate.id)?.preferred_score).toBe(1);
+    expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id)).toBe("active");
+  } finally { await f.close(); }
+});
+
 test("same-size canonical replacement during the awaited reviewer cannot activate an upgrade", async () => {
   const f = await fixture();
   try {
@@ -345,6 +412,20 @@ test("quality reviewer without credentials declines safely instead of trusting a
   const settings = defaultSettings(); settings.agents.apiKey = "";
   expect(await assessBookUpgrade(settings, { title: "Book", author: "Author", description: null,
     media: "audio", editionPreference: "", current: {}, candidate: {}, phase: "release" })).toBeNull();
+});
+
+test("an imported upgrade without a reviewer stays retained", async () => {
+  const f = await fixture();
+  try {
+    const old = f.manifestation(); await f.add(old.id, "audio/mpeg");
+    const candidate = await f.stage(); await f.add(candidate.id, "audio/mp4");
+    f.settings.agents.apiKey = "";
+    expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id)).toBe("retained");
+    expect(f.repo.getJsonState(bookUpgradeKey(candidate.id))).toMatchObject({
+      status: "retained", reason: "No quality reviewer available", assessment: null,
+    });
+    expect(f.chosen()).toBe(old.id);
+  } finally { await f.close(); }
 });
 
 test("failure of an alternate recording does not rerank a saved publication", async () => {

@@ -17,7 +17,7 @@ for one layer, not for integration with the server.
 
 ### Progress against acceptance (local, 2026-12-15)
 
-**About 65% overall.** These are weighted engineering estimates of how
+**About 67% overall.** These are weighted engineering estimates of how
 much of the design is in place, not test pass rates or a prediction of
 time remaining. The largest weight is for deleting duplicate decisions.
 No score substitutes for authorization or a successful restore.
@@ -25,11 +25,24 @@ No score substitutes for authorization or a successful restore.
 | Acceptance area | Weight | Estimate | What still needs to be true |
 |---|---:|---:|---|
 | One model | 20% | 75% | Fresh and converted databases have none of the 24 old relations. After a separately approved conversion, remove old writers, readers and layout switches from the application. |
-| One engine | 30% | 50% | A common loop is not enough. Move remaining handoffs, recovery, publication, withdrawal and retirement decisions out of family workers. Keep only format and service rules there. |
+| One engine | 30% | 55% | One activation decision now checks what was actually verified. Move remaining handoffs, recovery, withdrawal and retirement decisions out of family workers. Keep only format and service rules there. |
 | Ownership and safety | 15% | 80% | Require the same explicit file origins and holds everywhere, including repairs and reuse. An operation receipt must not substitute for ownership. |
 | Durable operations | 10% | 90% | Leases, waits, stalls and restart are shared. Prove the remaining publisher and cleanup effects end to end under interruption. |
-| Fourth family | 15% | 65% | The album runs through RPC and the dispatcher. Prove the existing families use the same implementation, especially verification and retirement, not just the same dispatcher. |
+| Fourth family | 15% | 70% | The album uses the real RPC, dispatcher and verification gate. Eliminate the separate recovery and retirement paths before treating this as the recipe for a fourth family. |
 | Migration and rollback | 10% | 40% | Synthetic previous-worker upgrades and restores pass. Rehearse on an isolated frozen deployment backup, reconcile exceptions, verify restore with the actual previous binary and obtain explicit approval before switching. |
+
+### Which decisions still have multiple owners?
+
+The next unit of work is a decision, not a family. Keep one durable record
+of what happened, one transition that acts on it and one set of tests that
+replays the same situation across families. Delete the old decision paths.
+
+| Situation | What to consolidate | What should stay different |
+|---|---|---|
+| Restart between choosing and importing | Replace the separate restore branches in [movies](../src/movies/acquisition.ts), [TV](../src/tv/acquisition.ts), [books](../src/worker/book-operation.ts) and [items](../src/worker/item-operation.ts) with one way to resume the saved choice, registration and inspection. A lost reply must not start a second download. | Ordered parts, episode coverage, explicit user choices and how to inspect files. |
+| A version is ready or the publisher stopped responding | Move the decision to resume publication, finish the acquisition or find missing members out of [movie](../src/movies/acquisition-publication.ts), [TV](../src/tv/acquisition-publication.ts) and [book](../src/worker/imports.ts) handoffs. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. |
+| The last requester leaves, or returns | Replace [video cancellation and reconciliation](../src/media/request-lifecycle.ts) and [item job scheduling](../src/db/lifecycle/item-jobs.ts) with one calculation of which jobs, transfers and publications remain wanted. A withdrawal is not a deletion request. | A request can cover one format, a whole season or an exact performance. |
+| Cleanup is interrupted | Replace the independent [movie](../src/media/retention-execution.ts) and [TV](../src/media/tv-retention-execution.ts) staging and restore sequences and [item-only retirement loop](../src/worker/item-operation.ts). Separate removing a client registration from deleting files. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. |
 
 ### Implementation evidence
 
@@ -1020,11 +1033,21 @@ would have put it to sleep. Only explicit cancellation by the worker's own
 recovery transaction can acknowledge a cancelled operation. Both cases
 failed locally before the fix.
 
-This is **not** the end of the engine gate. [Adapters](../src/worker/media-adapters.ts)
-still call family orchestration for preparing a search, recovering selections
-and handing off publication. The [item adapter](../src/worker/item-operation.ts)
-still owns separate verification and retirement routing. A new format must
-need only catalog and media rules, not a second implementation of recovery.
+**Publication (local):** [One engine gate](../packages/engine/activation.ts)
+captures the exact items and ordered files before verification and rechecks
+them in the transaction that selects the version. No publisher call holds
+the transaction open. Book imports, repairs and upgrades, Plex and the test
+album use the gate. The album also saves a fingerprint of the file mapping
+and source at staging, not a hash of the media. An interrupted worker cannot
+approve a changed mapping on restart. This does not unify the earlier
+decision to stage a version or the later decision to finish an acquisition.
+
+Independent review reproduced three regressions. A rejected [book
+selection](../test/unit/importer.test.ts) cannot fall back to a different
+file. [Album tests](../test/integration/album-lifecycle.test.ts) reject a
+blanket acknowledgement in place of verified item IDs and allow withdrawal
+of abandoned submissions even if a changed file blocks activation. Partial
+withdrawal keeps the still-wanted track. No live publisher was used.
 
 ### Migration and rollback
 

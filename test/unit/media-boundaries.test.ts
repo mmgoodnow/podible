@@ -43,8 +43,9 @@ test("only inventory writes claims, the release store saves book releases and pu
   expect(releases).toEqual(["library/book-releases.ts"]);
   expect(promotions.sort()).toEqual(["movies/publication.ts", "tv/publication.ts"]);
   for (const file of promotions) expect(await Bun.file(path.join(src, file)).text()).toContain("publishToPlex(");
-  for (const file of ["library/importer.ts", "library/quality-state.ts"])
-    expect(await Bun.file(path.join(src, file)).text()).toContain("activateVerified(");
+  for (const file of ["library/importer.ts", "library/quality-state.ts", "media/publication.ts"])
+    expect(await Bun.file(path.join(src, file)).text()).toMatch(/\bactivateVerified(?:<boolean>)?\(/);
+  expect(await Bun.file(path.join(src, "worker/item-publication.ts")).text()).toContain("prepareActivation(");
 });
 
 test("media workflows share the attempt loop and screen registration checkpoints", async () => {

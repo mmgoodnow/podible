@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import JSZip from "jszip";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -9,9 +9,10 @@ import { openDatabase, runMigrations } from "../../src/db";
 import { processImportJob } from "../../src/worker/imports";
 import { processReconcileJob } from "../../src/worker/maintenance";
 import { defaultSettings } from "../../src/settings";
-import { importReleaseFromPath } from "../../src/library/importer";
+import { ImportSelectionError, importReleaseFromPath } from "../../src/library/importer";
 import { BooksRepo } from "../../src/repo";
 import { bookViewEntries } from "../../src/library/book-storage";
+import * as probe from "../../src/media/probe-cache";
 import { lstat, readFile, stat, unlink } from "node:fs/promises";
 
 const tempDirs: string[] = [];
@@ -35,6 +36,97 @@ function setupRepo(): { db: Database; repo: BooksRepo } {
   runMigrations(db);
   return { db, repo: new BooksRepo(db) };
 }
+
+describe("importer file selection", () => {
+  function fixture(mediaType: "audio" | "ebook", shared = true) {
+    const source = tempDir("books-selection-");
+    const library = tempDir("books-library-");
+    const db = shared ? openDatabase(":memory:") : new Database(":memory:");
+    if (!shared) runMigrations(db);
+    const repo = new BooksRepo(db);
+    const { id: bookId } = repo.catalog.createBook({ title: "Test", author: "Author" });
+    const release = repo.bookReleases.create({ bookId, provider: "fixture", title: "Test", mediaType,
+      infoHash: "a".repeat(40), url: "https://example.test", status: "downloaded" });
+    const run = (selectedPaths?: string[]) => importReleaseFromPath(repo, release, source, library, { selectedPaths });
+    const duration = spyOn(probe, "getDurationSeconds").mockReturnValue(1);
+    return { source, library, repo, release, run, [Symbol.dispose]() { duration.mockRestore(); db.close(); } };
+  }
+
+  test.each([true, false])("explicit M4B parts retain selection order and exact coverage (shared=%s)", async shared => {
+    using f = fixture("audio", shared);
+    const first = path.join(f.source, "z.m4b");
+    const second = path.join(f.source, "a.m4b");
+    writeFileSync(first, "one");
+    writeFileSync(second, "second");
+    writeFileSync(path.join(f.source, "alternate.m4b"), "another edition");
+    const { assetId, linkedFiles } = await f.run(["z.m4b", second]);
+    expect(f.repo.assets.listAssetsByBook(f.release.book_id)).toMatchObject([
+      { id: assetId, kind: "multi", mime: "audio/mp4", total_size: 9, duration_ms: 2000 },
+    ]);
+    expect(f.repo.assets.getAssetFiles(assetId)).toMatchObject([
+      { source_path: first, start: 0, end: 2, title: "Part 1" },
+      { source_path: second, start: 3, end: 8, title: "Part 2" },
+    ]);
+    expect(await Promise.all(linkedFiles.map(file => readFile(file, "utf8")))).toEqual(["one", "second"]);
+  });
+
+  test("automatic audio selection still prefers the largest MPEG-4 file", async () => {
+    using f = fixture("audio");
+    writeFileSync(path.join(f.source, "sample.m4b"), "one");
+    writeFileSync(path.join(f.source, "full.m4b"), "complete");
+    writeFileSync(path.join(f.source, "other.mp3"), "a larger MP3");
+    const { linkedFiles } = await f.run();
+    expect(linkedFiles).toHaveLength(1);
+    expect(await readFile(linkedFiles[0]!, "utf8")).toBe("complete");
+  });
+
+  test("automatic worker selection stays within the downloader's inventory for a bundle", async () => {
+    using f = fixture("audio");
+    const audio = path.join(f.source, "book.mp3");
+    const ebook = path.join(f.source, "book.pdf");
+    writeFileSync(audio, "audio");
+    writeFileSync(ebook, "ebook");
+    writeFileSync(path.join(f.source, "unowned.m4b"), "not in the download");
+    const job = f.repo.createJob({ type: "import", bookId: f.release.book_id, releaseId: f.release.id,
+      payload: { basePath: f.source, selectedPaths: [audio, ebook] } });
+    await processImportJob({ repo: f.repo, getSettings: () => defaultSettings({ libraryRoot: f.library }), onLog() {} }, job);
+    const [asset] = f.repo.assets.listAssetsByBook(f.release.book_id);
+    expect(f.repo.assets.getAssetFiles(asset!.id).map(file => file.source_path)).toEqual([audio]);
+  });
+
+  test("an incompatible agent selection cannot fall back to an unreviewed ebook", async () => {
+    using f = fixture("ebook");
+    const inventory = ["a.epub", "b.epub", "c.epub"].map(name => path.join(f.source, name));
+    for (const file of inventory) await createMinimalEpub(file, path.basename(file));
+    const job = f.repo.createJob({ type: "import", bookId: f.release.book_id, releaseId: f.release.id,
+      payload: { basePath: f.source, selectedPaths: inventory, preferAgentFirst: true } });
+    await expect(processImportJob({
+      repo: f.repo, getSettings: () => defaultSettings({ libraryRoot: f.library }), onLog() {},
+      execution: {
+        key: "fixture", assertActive() {}, async sleep() { throw new Error("Unexpected wait"); },
+        async run<T>(name: string, handler: () => T | Promise<T>) {
+          if (name === "import:agent-first:select")
+            return { selectedPaths: inventory.slice(1), mode: "agent", reason: "Reviewed B and C" } as T;
+          return handler();
+        },
+      },
+    }, job)).rejects.toThrow("Select exactly one ebook file");
+    expect(f.repo.assets.listAssetsByBook(f.release.book_id)).toEqual([]);
+    expect(f.repo.bookReleases.get(f.release.id)?.status).toBe("downloaded");
+  });
+
+  for (const [media, paths] of [
+    ["audio", ["part.m4b", "part.mp3"]],
+    ["audio", ["part.m4b", "cover.jpg"]],
+    ["ebook", ["book.epub", "book.pdf"]],
+  ] as const) test(`rejects incompatible explicit files: ${paths.join(", ")}`, async () => {
+    using f = fixture(media);
+    for (const file of paths) writeFileSync(path.join(f.source, file), "fixture");
+    await expect(f.run([...paths])).rejects.toBeInstanceOf(ImportSelectionError);
+    expect(f.repo.assets.listAssetsByBook(f.release.book_id)).toEqual([]);
+    expect(f.repo.bookReleases.get(f.release.id)?.status).toBe("downloaded");
+  });
+});
 
 for (const shared of [true, false]) test(`import status and file ownership commit together and replay without source (shared=${shared})`, async () => {
   const root = tempDir("podible-book-commit-");

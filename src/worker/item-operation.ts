@@ -1,4 +1,5 @@
 import { acquire, RejectedRelease } from "@podible/engine/acquisition";
+import { exactCoverage } from "@podible/engine/activation";
 import { candidateRejection } from "@podible/engine/rules";
 import { ownedRegistration, retireRegistration, sameFiles } from "../media/transfer-controls";
 import { withRegistrationLock } from "../media/torrent-use";
@@ -14,7 +15,7 @@ import type { WorkerContext } from "./context";
 import type { AcquisitionAdapter } from "./acquisition-operation";
 import { transferAttachment, transferStage } from "./transfer-wait";
 import { checkBaseline, restorePlan, saveItemPlan, selectionPlan } from "./item-selection";
-import { complete, reconcilePublication } from "./item-publication";
+import { publicationSnapshot, reconcilePublication } from "./item-publication";
 
 async function retire(jobs: ItemJobs, command: ItemCommand, services: ItemServices, active: () => void): Promise<Transition> {
   const { workId,id } = command;
@@ -171,7 +172,7 @@ export const itemAcquisition: AcquisitionAdapter = {
             return file;
           }),
         }));
-        if (!complete(items,coverage) || coverage.some(c => !c.files.length ||
+        if (!exactCoverage(items,coverage.map(c => c.itemId)) || coverage.some(c => !c.files.length ||
             new Set(c.files.map(file => file.id)).size !== c.files.length))
           throw new Error("Incomplete or ambiguous item coverage");
         return assess(row.choice,coverage) ?? { transferId:row.transfer.id,releaseId:row.choice.release.id,items:coverage };
@@ -181,7 +182,8 @@ export const itemAcquisition: AcquisitionAdapter = {
           checkCurrent();
           repo.releaseHealth.assertEligible(evidence.releaseId,plan.attempts[plan.position]!.transfer.nativeId);
           store.stage({acquisitionId,versionId,...evidence});
-          return {to:"ready",stage:"verify",state:{v:2,versionId,baseline:plan.baseline}};
+          const {seal} = publicationSnapshot(jobs,acquisitionId,versionId,items);
+          return {to:"ready",stage:"verify",state:{v:3,versionId,baseline:plan.baseline,seal}};
         };
         return "done" as const;
       },

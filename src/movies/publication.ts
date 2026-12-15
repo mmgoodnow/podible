@@ -10,7 +10,7 @@ import {
 } from "../media/library-view";
 
 type MovieView = Pick<MovieRepo, "targets" | "publications" | "target" | "movie" | "version">;
-type MoviePublication = MovieView & Pick<MovieRepo, "stagePublication" | "selectVersion" | "clearPublication" | "event">;
+type MoviePublication = MovieView & Pick<MovieRepo, "stagePublication" | "selectVersion" | "clearPublication" | "event" | "transaction">;
 
 export interface MovieLibrary {
   scan(paths?: string[]): Promise<void>;
@@ -32,6 +32,28 @@ function safeTitle(value: string) {
       .slice(0, 100) || "Movie"
   );
 }
+
+// Profiles may share a version, so a content path cannot identify a Plex link.
+function movieProjection(repo: MovieView, roots: MovieViewRoots, targetId: number, versionId: number) {
+  const movie = repo.movie(repo.target(targetId)!.movie_id)!;
+  const title = safeTitle(movie.title);
+  const folder = `${title}${movie.year ? ` (${movie.year})` : ""} {tmdb-${movie.tmdbId}}`;
+  const files = repo.version(versionId)!.files;
+  const entries = files.map((file, index) => {
+    const extension = path.extname(file.relativePath).toLowerCase();
+    if (!isVideoExtension(extension))
+      throw new Error("Unsupported movie container");
+    const contentPath = path.resolve(roots.contentRoot, file.relativePath);
+    if (!contentPath.startsWith(`${path.resolve(roots.contentRoot)}${path.sep}`))
+      throw new Error("Content file escapes root");
+    return {
+      relativePath: `${folder}/${title} - t${targetId}v${versionId}${index ? ` - pt${index + 1}` : ""}${extension}`,
+      contentPath,
+    };
+  });
+  return { movie, entries, files };
+}
+
 /** A pure desired-state renderer: code/naming changes are applied by reconciliation. */
 export function movieViewEntries(
   repo: MovieView,
@@ -49,26 +71,8 @@ export function movieViewEntries(
       targetId: publication.target_id,
       versionId: publication.version_id,
     });
-  return [...versions.values()].flatMap(({ targetId, versionId }) => {
-    const target = repo.target(targetId)!;
-    const movie = repo.movie(target.movie_id)!;
-    const title = safeTitle(movie.title);
-    const folder = `${title}${movie.year ? ` (${movie.year})` : ""} {tmdb-${movie.tmdbId}}`;
-    return repo.version(versionId)!.files.map((file, index) => {
-      const extension = path.extname(file.relativePath).toLowerCase();
-      if (!isVideoExtension(extension))
-        throw new Error("Unsupported movie container");
-      const contentPath = path.resolve(roots.contentRoot, file.relativePath);
-      if (
-        !contentPath.startsWith(`${path.resolve(roots.contentRoot)}${path.sep}`)
-      )
-        throw new Error("Content file escapes root");
-      return {
-        relativePath: `${folder}/${title} - t${targetId}v${versionId}${index ? ` - pt${index + 1}` : ""}${extension}`,
-        contentPath,
-      };
-    });
-  });
+  return [...versions.values()].flatMap(({ targetId, versionId }) =>
+    movieProjection(repo, roots, targetId, versionId).entries);
 }
 
 export async function reconcileMovieView(
@@ -104,8 +108,10 @@ export async function publishMovieVersion(input: {
 }) {
   const { repo, roots, library, targetId, versionId } = input;
   const active = input.assertActive ?? (() => {});
+  let recheckUnchangedPaths: ReadonlySet<string> | undefined;
   return publishToPlex({
     media: "movie", viewRoot: roots.viewRoot, assertActive: active, recovery: input.recovery,
+    transaction: commit => repo.transaction(commit),
     stage() {
       active();
       repo.stagePublication(targetId, versionId, input.publisherId);
@@ -113,21 +119,24 @@ export async function publishMovieVersion(input: {
     },
     reconcile: () => measureView(() => reconcileLibraryView({
       ...roots, entries: movieViewEntries(repo, roots), assertActive: active, onLinkApplied: active,
+      recheckUnchangedPaths,
     }), input.onReconcile),
     evidence() {
-      const movie = repo.movie(repo.target(targetId)!.movie_id)!;
-      const content = new Set(repo.version(versionId)!.files.map(file => path.resolve(roots.contentRoot, file.relativePath)));
-      const paths = movieViewEntries(repo, roots)
-        .filter(entry => content.has(entry.contentPath))
-        .map(entry => path.posix.join(roots.serverViewRoot, entry.relativePath));
-      return { movie, paths };
+      const {movie,entries,files} = movieProjection(repo, roots, targetId, versionId);
+      if (!entries.length) throw new Error("Missing movie publication files");
+      recheckUnchangedPaths = new Set(entries.map(entry => entry.relativePath));
+      const paths = entries.map(entry => path.posix.join(roots.serverViewRoot, entry.relativePath));
+      const identity = JSON.stringify([versionId,movie.tmdbId,paths,files.map(f => [f.id,f.relativePath,f.sizeBytes])]);
+      return { value:{movie,paths}, bindings:[{itemId:"movie:"+targetId,identity}] };
     },
     scan: input.scan === false ? undefined : ({ paths }) => library.scan(paths),
     verify: ({ movie, paths }) => library.verify(movie, paths),
     pendingIsExpected: input.pendingIsExpected,
     failure: "Plex has not verified the expected movie and content paths; previous version remains active",
-    async promote(revision) {
+    promote(revision) {
       repo.selectVersion(targetId, versionId, revision, { plexVerified: true });
+    },
+    async afterPromotion() {
       await input.afterPromotion?.();
       active();
       repo.clearPublication(targetId, versionId);

@@ -15,6 +15,7 @@ import {
   pickTranscriptLabelForWindow,
   selectPreferredAudioAsset,
   selectPreferredAudioManifestation,
+  streamAudioAsset,
   streamAudioManifestation,
 } from "../../src/library/media";
 import { selectPreferredDownloadableEbookAsset, selectPreferredEpubAsset } from "../../src/library/chapter-analysis";
@@ -471,7 +472,7 @@ describe("manifestation media", () => {
     }
   });
 
-  test("remuxes multi-container mp4 manifestations into a valid ranged m4b stream", async () => {
+  test.each(["one asset", "separate assets"])("remuxes MP4 audio parts in %s into a valid ranged M4B stream", async layout => {
     if (!(await commandSucceeds("ffmpeg", ["-version"]))) return;
 
     const root = await mkdtemp(path.join(os.tmpdir(), "podible-manifestation-mp4-stream-"));
@@ -479,8 +480,9 @@ describe("manifestation media", () => {
     process.env.PODIBLE_DERIVED_DIR = path.join(root, "derived");
     const { db, repo } = setupRepo();
     try {
-      const partOnePath = path.join(root, "part-one.m4a");
-      const partTwoPath = path.join(root, "part-two.m4a");
+      const ext = layout === "one asset" ? "m4b" : "m4a";
+      const partOnePath = path.join(root, `part-one.${ext}`);
+      const partTwoPath = path.join(root, `part-two.${ext}`);
       await runCommand("ffmpeg", [
         "-hide_banner",
         "-loglevel",
@@ -510,26 +512,17 @@ describe("manifestation media", () => {
 
       const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
       const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio", label: "Two-part M4B" });
-      repo.assets.addAsset({
-        bookId: book.id,
-        kind: "single",
-        mime: "audio/mp4",
-        totalSize: partOneSize,
-        durationMs: 100,
-        manifestationId: manifestation.id,
-        sequenceInManifestation: 0,
-        files: [{ path: partOnePath, size: partOneSize, start: 0, end: partOneSize - 1, durationMs: 100, title: "Part One" }],
-      });
-      repo.assets.addAsset({
-        bookId: book.id,
-        kind: "single",
-        mime: "audio/mp4",
-        totalSize: partTwoSize,
-        durationMs: 100,
-        manifestationId: manifestation.id,
-        sequenceInManifestation: 1,
-        files: [{ path: partTwoPath, size: partTwoSize, start: 0, end: partTwoSize - 1, durationMs: 100, title: "Part Two" }],
-      });
+      const first = { path: partOnePath, size: partOneSize, start: 0, end: partOneSize - 1, durationMs: 100, title: "Part One" };
+      const second = { path: partTwoPath, size: partTwoSize, start: 0, end: partTwoSize - 1, durationMs: 100, title: "Part Two" };
+      const common = { bookId: book.id, mime: "audio/mp4", manifestationId: manifestation.id };
+      if (layout === "one asset") {
+        const totalSize = partOneSize + partTwoSize;
+        repo.assets.addAsset({ ...common, kind: "multi", totalSize, durationMs: 200,
+          files: [first, { ...second, start: partOneSize, end: totalSize - 1 }] });
+      } else {
+        for (const [sequenceInManifestation, file] of [first, second].entries())
+          repo.assets.addAsset({ ...common, kind: "single", totalSize: file.size, durationMs: 100, sequenceInManifestation, files: [file] });
+      }
 
       const target = repo.assets.getManifestationWithContainers(manifestation.id);
       expect(target).toBeTruthy();
@@ -540,6 +533,25 @@ describe("manifestation media", () => {
       expect(response.status).toBe(200);
       expect(response.headers.get("content-type")).toBe("audio/mp4");
       expect(typeBox).toBe("ftyp");
+
+      // Decode the served bytes, not just the MP4 header. Each 50 ms window
+      // should contain the corresponding input tone (440 Hz then 660 Hz).
+      const decoded = Bun.spawnSync(["ffmpeg", "-v", "error", "-i", "pipe:0", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"], { stdin: bytes });
+      expect(decoded.exitCode).toBe(0);
+      const pcm = new Int16Array(decoded.stdout.buffer, decoded.stdout.byteOffset, decoded.stdout.byteLength / 2);
+      expect(pcm.length).toBeGreaterThanOrEqual(1600);
+      const cycles = (samples: Int16Array) => samples.filter((sample, i) => sample > 0 && samples[i - 1]! <= 0).length;
+      expect(cycles(pcm.slice(320, 720))).toBeWithin(20, 25);
+      expect(cycles(pcm.slice(-720, -320))).toBeWithin(31, 36);
+
+      if (layout === "one asset") {
+        const { asset, files } = target!.containers[0]!;
+        const direct = await streamAudioAsset(new Request("http://localhost/stream", {
+          headers: { Range: `bytes=${bytes.length - 32}-` },
+        }), repo, asset, files);
+        expect(direct.status).toBe(206);
+        expect(new Uint8Array(await direct.arrayBuffer())).toEqual(bytes.slice(-32));
+      }
 
       const rangeResponse = await streamAudioManifestation(
         new Request("http://localhost/stream/m/1.m4a", { headers: { Range: "bytes=0-15" } }),

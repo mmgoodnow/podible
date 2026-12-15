@@ -35,9 +35,8 @@ export async function reconcileVideoLibrary(ctx: WorkerContext, input: Maintenan
     } else if (action === "verify") {
       return () => input.verify({targetId,versionId,assertActive:active,recovery:{
         stage: stage => repo.transaction(() => decision() === "verify" ? stage() : false),
-        finish: validate => repo.transaction(() => {
+        finish: () => repo.transaction(() => {
           if (decision() !== "verify") return false;
-          validate?.();
           repo.clearPublication(targetId,versionId);
           return true;
         }),

@@ -11,7 +11,8 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { runMigrations } from "../../src/db";
+import { openDatabase, runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { initializeManagedContent } from "../../src/media/library-view";
 import {
@@ -21,6 +22,68 @@ import {
 } from "../../src/movies/publication";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { factsFromVideoProbe } from "@podible/video/probe";
+import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
+
+test.each(["fresh", "converted"])("movie publication checks only the staged profile's paths for a shared version (%s)", async storage => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "movie-profiles-")));
+  try {
+    using db = storage === "fresh" ? openDatabase(path.join(root, "app.sqlite")) : new Database(":memory:");
+    if (storage === "converted") runMigrations(db);
+    const repo = new BooksRepo(db);
+    const movies = repo.movies;
+    const user = repo.identity.upsertUser({ provider: "local", providerUserId: "profiles", username: "tester", isAdmin: false });
+    const initial = movies.request(user.id, fixtureMovie, policy);
+    const roots = { contentRoot: path.join(root, "objects"), viewRoot: path.join(root, "view"), serverViewRoot: "/plex" };
+    await initializeManagedContent(roots.contentRoot);
+    const files = ["first.mkv", "second.mp4"].map(relativePath => ({ id: relativePath, relativePath, sizeBytes: 5, probe: {} }));
+    for (const file of files) await writeFile(path.join(roots.contentRoot, file.relativePath), "movie");
+    const start = (targetId: number) => movies.startAcquisition(targetId, "initial", acquisitionId =>
+      repo.createJob({ type: "movie_acquire", payload: { acquisitionId } }).id).acquisition;
+    const source = start(initial.targetId);
+    const versionId = movies.recordVersion(source.id, fixtureFacts(), files);
+    await publishMovieVersion({ repo: movies, roots, targetId: initial.targetId, versionId,
+      library: { async scan() {}, async verify() { return true; } } });
+    movies.finishAcquisition(source.id);
+    if (storage === "converted") convertApplication(db);
+
+    const { targetId } = movies.request(user.id, fixtureMovie, { ...policy, minimumPreferenceGain: policy.minimumPreferenceGain + 1 });
+    expect(targetId).not.toBe(initial.targetId);
+    const publisher = start(targetId);
+    movies.decision(publisher.id, { reusedVersionId: versionId });
+    const publish = (library: Parameters<typeof publishMovieVersion>[0]["library"]) => publishMovieVersion({
+      repo: movies, roots, targetId, versionId, publisherId: publisher.id, library, pendingIsExpected: true,
+    });
+    const prefix = (id: number) => `A Fixture Film (2024) {tmdb-101}/A Fixture Film - t${id}v${versionId}`;
+    const expected = [`/plex/${prefix(targetId)}.mkv`, `/plex/${prefix(targetId)} - pt2.mp4`];
+    const seen: string[][] = [];
+    expect(await publish({
+      async scan(paths) { seen.push(paths!); },
+      async verify(_, paths) { seen.push(paths); return false; },
+    })).toBe(false);
+    expect(seen).toEqual([expected, expected]);
+    expect(movieViewEntries(movies, roots)).toHaveLength(4);
+
+    // Both links are unchanged in the manifest. Only the staged link needs
+    // repair before Plex verification, even though they point at the same file.
+    const alias = path.join(roots.viewRoot, prefix(initial.targetId) + " - pt2.mp4");
+    const staged = path.join(roots.viewRoot, prefix(targetId) + " - pt2.mp4");
+    await rm(alias);
+    await rm(staged);
+    expect(await publish({
+      async scan(paths) { expect(paths).toEqual(expected); },
+      async verify(_, paths) {
+        expect(paths).toEqual(expected);
+        expect(await realpath(staged)).toBe(path.join(roots.contentRoot, "second.mp4"));
+        return true;
+      },
+    })).toBe(true);
+    await expect(readlink(alias)).rejects.toThrow("ENOENT");
+    await reconcileMovieView(movies, roots);
+    expect(await realpath(alias)).toBe(await realpath(staged));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("movie upgrade keeps the old playable view until verified and recovers a crash after promotion", async () => {
   const root = await realpath(

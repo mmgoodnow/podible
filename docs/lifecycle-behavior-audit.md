@@ -51,6 +51,8 @@ An old test of a job count is not evidence that the user needs that many jobs.
 | Two workers want the same torrent | Item retirement and maintenance had separate pending lists and could miss each other's work. | [Claim the registration once](../packages/lifecycle/registration.ts). Wait for producers, block reuse until removal is settled, and recover from the claim itself after restart. |
 | A retry submits different files for the same acquisition | TV refused the conflict; movies returned the old ID. | [Compare the recorded version](../src/db/lifecycle/video-members.ts), including order, coverage and facts. Only identical retries may reuse the ID. |
 | Another publication uses a lost file | Recovery checked only selected movies and episodes. | [Check the published items](../packages/lifecycle/versions.ts), including other families and staged versions, before invalidating a selection. |
+| Files or catalog paths change during verification | A check of the old paths could approve a different projection. | [Check the exact bindings again](../packages/engine/activation.ts) inside the activation transaction. Withdraw abandoned submissions by version and item even if their files are no longer usable. |
+| A reviewed download contains several files | Publication could silently drop an ordered part or use a different file when the review was incompatible. | [Keep the selected parts](../src/library/importer.ts) in order, or reject the selection. An inventory is a set of candidates, not a reviewed selection. |
 
 On isolated converted databases, a [synthetic published version](../test/fixtures/shared-version.ts)
 used a movie or episode file and its exact transfer. Both previews still

@@ -711,6 +711,68 @@ test("a successful retraction response is not proof of absence", async () => {
   expect(f.published.size).toBe(0);
 });
 
+for (const layout of ["fresh","converted"] as const)
+test("a changed staged file cannot inherit an earlier publication proof across restart: "+layout,async () => {
+  using f = fixture(layout);
+  const request = await f.app.command("first");
+  const verify = f.services.verify;
+  const disc = f.disc("original");
+  f.services.verify = async (version,coverage) => {
+    const visible = await verify(version,coverage);
+    expect(f.app.db.run("UPDATE lifecycle_files SET path=? WHERE id=?",[disc.path+".changed",disc.id]).changes).toBe(1);
+    return visible;
+  };
+  await expect(f.app.run(request.jobId!)).rejects.toThrow("Publication changed");
+  const [staged] = f.published.keys();
+  f.app.expectTracks(1,null,staged);
+  f.services.verify = verify;
+  const app = f.restart();
+  await expect(app.run(request.jobId!)).rejects.toThrow("Publication changed");
+  app.expectTracks(1,null,staged);
+  app.db.run("UPDATE lifecycle_files SET path=? WHERE id=?",[disc.path,disc.id]);
+  await app.run(request.jobId!);
+  app.expectTracks(1,staged!);
+  expect(f.registrations).toEqual(["original"]);
+});
+
+test("a batch acknowledgement cannot stand in for the verified track IDs", async () => {
+  using f = fixture();
+  const first = await f.app.command("first");
+  // Simulate a service returning a malformed acknowledgement over the wire.
+  Reflect.set(f.services, "verify", async () => true);
+  await expect(f.app.run(first.jobId!)).rejects.toThrow("Publication not verified");
+  f.app.expectTracks(1,null,[...f.published.keys()][0]!);
+});
+
+for (const partial of [false,true])
+test("changed files block activation but not withdrawal of abandoned publications: partial="+partial,async () => {
+  using f = fixture();
+  const first = await f.app.command("first");
+  if (partial) {
+    f.services.families[0]!.resolve = async () => ({ workId,items:[tracks[0]!] });
+    await f.app.command("second");
+  }
+  f.state.missingEncore = true;
+  await expect(f.app.run(first.jobId!)).rejects.toThrow("Publication not verified");
+  const disc = f.disc("original");
+  expect(f.app.db.run("UPDATE lifecycle_files SET path=? WHERE id=?",[disc.path+".changed",disc.id]).changes).toBe(1);
+  await f.app.command("first","withdraw",{requestId:first.requestId});
+  const app = f.restart();
+  f.state.missingEncore = false;
+  if (partial) {
+    await expect(app.run(first.jobId!)).rejects.toThrow("Publication changed");
+    expect([...f.published.values()][0]?.map(row => row.itemId)).toEqual([tracks[0]!.id]);
+    app.db.run("UPDATE lifecycle_files SET path=? WHERE id=?",[disc.path,disc.id]);
+    await app.run(first.jobId!);
+  } else {
+    await app.run(first.jobId!);
+    app.expectTracks(0,null);
+    expect(f.published.size).toBe(0);
+  }
+  expect(f.registrations).toEqual(["original"]);
+  expect(f.removals).toEqual([]);
+});
+
 test("a confirmed defect during verification prevents activation but does not block cleanup", async () => {
   using f = fixture();
   const first = await f.app.command("first");

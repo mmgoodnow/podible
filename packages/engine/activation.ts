@@ -1,13 +1,116 @@
-// Verification can yield to another request. Recheck ownership before the
-// synchronous selection transaction, including on the negative path.
-export async function activateVerified<T>(input: {
-  verify(): Promise<boolean>;
+// The publisher proves these exact bindings, not just the title or the
+// existence of a file. Identity includes the ordered paths and media keys.
+export type PublicationBinding = {itemId:string; identity:string};
+
+export function exactCoverage(expected: readonly string[], actual: readonly string[]) {
+  const ids = new Set(actual);
+  return ids.size === actual.length && ids.size === expected.length &&
+    new Set(expected).size === expected.length && expected.every(id => ids.has(id));
+}
+
+type Publisher<T> = {
+  // An idempotent projection (for instance a directory of links) reconciles
+  // all desired bindings. Independent writes need authoritative receipts.
+  submit(missing: readonly string[]): Promise<unknown>;
+  receipts?: {
+    scope: readonly string[];
+    wanted: readonly string[];
+    submitted(): Promise<readonly string[]>;
+    retract(obsolete: readonly string[]): Promise<void>;
+    cancel(): T;
+  };
+};
+
+type Publication<T> = {
+  bindings(): readonly PublicationBinding[];
   assertActive?(): void;
-  promote(): T | Promise<T>;
+  eligible?(): void;
+  publisher?: Publisher<T>;
+  // Independent writes require individual confirmations. Only an atomic
+  // projection can acknowledge the batch with a boolean.
+  verify(): Promise<boolean | readonly string[]>;
+  promote(verified: string[]): T;
   unverified(): T;
+  changed?(): T;
+};
+
+function snapshot(bindings: readonly PublicationBinding[]) {
+  const proof = new Map<string,string>();
+  for (const {itemId,identity} of bindings) {
+    if (!itemId || !identity || proof.has(itemId)) throw new Error("Ambiguous publication bindings");
+    proof.set(itemId,identity);
+  }
+  return proof;
+}
+
+// The returned action belongs in the same write transaction as activation
+// and, for dispatched work, acknowledgement of the operation.
+export async function prepareActivation<T>(input: Publication<T>): Promise<() => T> {
+  const {publisher, assertActive} = input;
+  const receipts = publisher?.receipts;
+  assertActive?.();
+  // Retracting a staged item needs proof of scope and withdrawal, not a
+  // healthy file. Never retract by path or outside this publisher's scope.
+  let accepted = new Set<string>();
+  if (receipts) {
+    const scope = new Set(receipts.scope);
+    const wanted = new Set(receipts.wanted);
+    if (!scope.size || scope.size !== receipts.scope.length || wanted.size !== receipts.wanted.length ||
+        receipts.wanted.some(id => !id || !scope.has(id)) || receipts.scope.some(id => !id))
+      throw new Error("Invalid publication scope");
+    const submitted = async () => {
+      const ids = await receipts.submitted();
+      if (!Array.isArray(ids) || ids.some(id => !scope.has(id)) || new Set(ids).size !== ids.length)
+        throw new Error("Unexpected submitted item");
+      return new Set<string>(ids);
+    };
+    accepted = await submitted();
+    assertActive?.();
+    const obsolete = [...accepted].filter(id => !wanted.has(id));
+    if (obsolete.length) {
+      await receipts.retract(obsolete);
+      assertActive?.();
+      accepted = await submitted();
+      assertActive?.();
+      if ([...accepted].some(id => !wanted.has(id))) throw new Error("Retraction not verified");
+    }
+    if (!wanted.size) return () => {
+      assertActive?.();
+      return receipts.cancel();
+    };
+  }
+
+  const expected = snapshot(input.bindings());
+  const wanted = [...expected.keys()];
+  if (!wanted.length) throw new Error("Empty publication");
+  if (receipts && !exactCoverage(receipts.wanted,wanted)) throw new Error("Publication changed coverage");
+  function unchanged() {
+    assertActive?.();
+    const current = snapshot(input.bindings());
+    return current.size === expected.size && wanted.every(id => current.get(id) === expected.get(id));
+  }
+  const missing = wanted.filter(id => !accepted.has(id));
+  if (publisher && missing.length) {
+    input.eligible?.();
+    await publisher.submit(missing);
+    if (!unchanged()) throw new Error("Publication changed during reconciliation");
+  }
+  const proof = await input.verify();
+  const verified = Array.isArray(proof) ? exactCoverage(wanted,proof) : !receipts && proof === true;
+  return () => {
+    if (!unchanged()) {
+      if (input.changed) return input.changed();
+      throw new Error("Publication changed during verification");
+    }
+    if (!verified) return input.unverified();
+    input.eligible?.();
+    return input.promote(wanted);
+  };
+}
+
+export async function activateVerified<T>(input: Publication<T> & {
+  transaction(commit: () => T): T;
 }): Promise<T> {
-  input.assertActive?.();
-  const verified = await input.verify();
-  input.assertActive?.();
-  return verified ? input.promote() : input.unverified();
+  const commit = await prepareActivation(input);
+  return input.transaction(commit);
 }

@@ -131,6 +131,8 @@ test("a test-only format shares transfer wakeups, crash recovery and verified ac
         async publish(files: string[]) {
           return activateVerified({
             assertActive,
+            bindings:() => itemIds.map((itemId,i) => ({itemId,identity:files[i]!})),
+            transaction:commit => commit(),
             async verify() { return files.join(",") === "11.flac,12.flac"; },
             promote() { store.activate(claim.id, itemIds); return "done" as const; },
             unverified() { throw new Error("Do not replace the original"); },
