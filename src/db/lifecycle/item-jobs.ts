@@ -1,0 +1,143 @@
+import type { Database } from "bun:sqlite";
+import { requestGrace } from "@podible/engine/retention";
+import { LifecycleStore } from "@podible/lifecycle/store";
+import { RetirementStore } from "@podible/lifecycle/retirement";
+import type { JobStore } from "../job-store";
+import { usesLifecycle } from "./installation";
+import { linkJob } from "./job-links";
+import type { FileRecord, ItemCommand, ItemScope, Selection, Work } from "../../media/item-family";
+
+type Jobs = Pick<JobStore,"transaction" | "createJob" | "getJob" | "markJobCancelled">;
+type Action = ItemCommand["action"];
+export const jobKey = (id: string) => "item-job:" + id;
+
+/** Job identity and request membership are committed with the lifecycle
+ * command. A caller cannot supply a user, file, transfer or attempt ID. */
+export class ItemJobs {
+  readonly store: LifecycleStore;
+  readonly retirement: RetirementStore;
+  constructor(private db: Database, private jobs: Jobs, guard: () => void) {
+    if (!usesLifecycle(db)) throw new Error("Shared lifecycle storage is not installed");
+    this.store = new LifecycleStore(db);
+    this.retirement = new RetirementStore(db,guard);
+  }
+
+  family(workId: string) {
+    const work = this.db.query<{ family: string },[string]>("SELECT family FROM lifecycle_works WHERE id=?").get(workId);
+    if (!work) throw new Error("Unknown work");
+    return work.family;
+  }
+
+  owned(requestId: string, userId: number) {
+    const rows = this.db.query<{ workId: string; id: string },[string,number]>(`
+      SELECT i.work_id AS workId,i.id FROM lifecycle_demands d JOIN lifecycle_items i ON d.item_id=i.id
+      WHERE d.id=? AND d.user_id=? AND d.withdrawn_at IS NULL ORDER BY i.id`).all(requestId,userId);
+    const workId = rows[0]?.workId;
+    if (!workId || rows.some(row => row.workId !== workId)) throw new Error("Active request not found");
+    return { workId, itemIds: rows.map(row => row.id) };
+  }
+
+  private enqueue(workId: string, action: Action, itemIds: string[]) {
+    const id = crypto.randomUUID();
+    if (action !== "retire") this.store.begin({ id, reason: action, itemIds });
+    const command: ItemCommand = { v:1, id, workId, action };
+    const job = this.jobs.createJob({ type: "item_lifecycle", payload: command, idempotencyKey: jobKey(id),
+      nextRunAt: action === "retire" ? new Date(Date.now()+requestGrace).toISOString() : undefined }).id;
+    if (action !== "retire") linkJob(this.db,job,id);
+    return job;
+  }
+
+  private open(itemIds: string[]) {
+    return this.db.query<{ attempt: string; item: string; reason: string; jobId: number },[string]>(`
+      SELECT a.id AS attempt,m.item_id AS item,a.reason,j.id AS jobId FROM lifecycle_acquisition_items m
+      JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id AND a.status='open'
+      JOIN jobs j ON j.acquisition_id=a.id AND j.type='item_lifecycle'
+      WHERE m.item_id IN (SELECT value FROM json_each(?)) ORDER BY j.id`).all(JSON.stringify(itemIds));
+  }
+
+  request(userId: number, family: string, work: Work) {
+    return this.jobs.transaction(() => {
+      const itemIds = work.items.map(item => item.id);
+      const prior = this.db.query<{ id: string },[number,string]>(`
+        SELECT d.id FROM lifecycle_demands d WHERE d.user_id=? AND d.withdrawn_at IS NULL AND d.source='direct'
+        GROUP BY d.id HAVING count(*)=json_array_length(?2)
+          AND count(*)=sum(d.item_id IN (SELECT value FROM json_each(?2))) LIMIT 1`).get(userId,JSON.stringify(itemIds));
+      const requestId = prior?.id ?? crypto.randomUUID();
+      if (!prior) this.store.request({ ...work, family, id: requestId, userId });
+      if (this.family(work.workId) !== family || this.owned(requestId,userId).workId !== work.workId)
+        throw new Error("Conflicting work identity");
+      const missing = itemIds.filter(id => !this.store.item(id).active);
+      const pending = this.open(missing).filter(row => row.reason !== "reuse");
+      const needed = missing.filter(id => !pending.some(row => row.item === id));
+      const jobId = needed.length ? this.enqueue(work.workId,"initial",needed) : pending[0]?.jobId ?? null;
+      return { requestId,jobId };
+    });
+  }
+
+  change(requestId: string, userId: number, action: "upgrade" | "reuse" | "withdraw") {
+    return this.jobs.transaction(() => {
+      const { workId,itemIds } = this.owned(requestId,userId);
+      const open = this.open(itemIds);
+      if (action !== "withdraw") {
+        const pending = open.filter(row => row.reason === action);
+        const needed = itemIds.filter(id => !pending.some(row => row.item === id));
+        return { requestId,jobId: needed.length ? this.enqueue(workId,action,needed) : pending[0]!.jobId };
+      }
+      this.store.withdraw(requestId,userId);
+      for (const { attempt,jobId } of open) if (this.store.status(attempt) === "cancelled")
+        this.jobs.markJobCancelled(jobId);
+      const jobId = this.withdrawals(workId).includes(null) ? null : this.enqueue(workId,"retire",[]);
+      return { requestId,jobId };
+    });
+  }
+
+  withdrawals(workId: string) {
+    return this.db.query<{ withdrawn_at: string | null },[string]>(`
+      SELECT DISTINCT d.withdrawn_at FROM lifecycle_demands d JOIN lifecycle_items i ON i.id=d.item_id
+      WHERE i.work_id=?`).all(workId).map(row => row.withdrawn_at);
+  }
+
+  files(versionId: string, itemId: string) {
+    return this.db.query<FileRecord,[string,string]>(`
+      SELECT f.id,f.path,f.size_bytes AS sizeBytes FROM lifecycle_version_files v
+      JOIN lifecycle_files f ON f.id=v.file_id WHERE v.version_id=? AND v.item_id=? ORDER BY v.sequence`)
+      .all(versionId,itemId);
+  }
+
+  registrationFiles(transferId: string) {
+    return this.db.query<FileRecord,[string]>(`
+      SELECT f.id,f.path,f.size_bytes AS sizeBytes FROM lifecycle_transfer_files x
+      JOIN lifecycle_files f ON f.id=x.file_id WHERE x.transfer_id=?`).all(transferId);
+  }
+
+  assertJob(jobId: number, command: ItemCommand) {
+    const attempt = command.action === "retire" ? null : command.id;
+    if (!this.db.query("SELECT 1 FROM jobs WHERE id=? AND type='item_lifecycle' AND acquisition_id IS ?")
+      .get(jobId,attempt)) throw new Error("Mismatched job acquisition");
+  }
+
+  assertSelection(id: string, {release,transfer}: Selection) {
+    if (!this.db.query(`
+      SELECT 1 FROM lifecycle_acquisition_transfers t JOIN lifecycle_transfers client ON client.id=t.transfer_id
+      JOIN lifecycle_acquisition_releases r USING(acquisition_id) JOIN lifecycle_releases offer ON offer.id=r.release_id
+      WHERE t.acquisition_id=? AND client.id=? AND client.client_id=? AND client.native_id=?
+        AND offer.id=? AND offer.provider=? AND offer.external_id=?`)
+      .get(id,transfer.id,transfer.clientId,transfer.nativeId,release.id,release.provider,release.externalId))
+      throw new Error("Mismatched selection checkpoint");
+  }
+
+  scope({ id, workId, action }: ItemCommand): ItemScope {
+    const items = this.db.query<{ id:string; workId:string; format:string; policyKey:string; reason:string },[string]>(`
+      SELECT i.id,i.work_id AS workId,i.format,i.policy_key AS policyKey,a.reason
+      FROM lifecycle_acquisition_items m JOIN lifecycle_items i ON i.id=m.item_id
+      JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id WHERE a.id=? AND a.status='open' ORDER BY i.id`).all(id);
+    if (action === "retire" || !items.length || items.some(item => item.workId !== workId || item.reason !== action))
+      throw new Error("Missing or mismatched acquisition coverage");
+    const members = items.map(({ id,format,policyKey }) => {
+      const { active,claims,evicted } = this.store.item(id);
+      return { id,format,policyKey,wanted:claims > 0 && !evicted,active,files:active ? this.files(active,id) : [] };
+    });
+    if (!members.some(item => item.wanted)) throw new Error("Item demand changed");
+    return { workId,action,items: members };
+  }
+}

@@ -4,6 +4,7 @@ import type { AppSettings } from "../app-types";
 import type { BooksRepo } from "../repo";
 
 export type WorkerContext = {
+  itemServices?: import("../media/item-family").ItemServices;
   repo: BooksRepo;
   getSettings: () => AppSettings;
   onLog?: (message: string) => void;

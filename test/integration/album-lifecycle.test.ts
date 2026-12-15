@@ -1,152 +1,496 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { acquire } from "@podible/engine/acquisition";
-import { itemKey } from "@podible/engine/item";
-import { fileClaims } from "@podible/engine/rules";
-import { installLifecycle } from "@podible/lifecycle/schema";
-import { LifecycleStore } from "@podible/lifecycle/store";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { hashSessionToken } from "../../src/auth";
+import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
+import { createPodibleFetchHandler } from "../../src/http";
+import type { Coverage, ItemServices, Registration, Selection } from "../../src/media/item-family";
+import { BooksRepo } from "../../src/repo";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 
-const tracks = [1, 2].map(id => ({ media: "album-track", id }));
-const itemIds = tracks.map(itemKey);
-const album = {
-  family: "album", workId: "live-set",
-  items: tracks.map(track => ({ id: itemKey(track), format: track.media, policyKey: "lossless" })),
-};
+const album = { family: "album", catalogId: "live-set" };
+const workId = "album:live-set";
+const tracks = ["opening", "encore"].map(name => ({
+  id: `${workId}:track:${name}`, format: "album-track", policyKey: "lossless",
+}));
+const itemIds = tracks.map(track => track.id).sort();
+const day = 86_400;
 
-function open(snapshot?: Uint8Array) {
-  const db = snapshot ? Database.deserialize(snapshot) : new Database(":memory:");
+function offer(name: string): Selection {
+  return {
+    release: { id: `release:${name}`, provider: "fixture", externalId: name },
+    transfer: { id: `transfer:${name}`, clientId: "fixture", nativeId: name },
+  };
+}
+
+function albumClients(root: string) {
+  const disc = (name: string) => ({ id: `disc:${name}`, path: join(root, name + ".flac"), sizeBytes: 4096 });
+  const records = new Map<string, Registration>();
+  const registrations: string[] = [];
+  const published = new Map<string, Coverage>();
+  const observations: string[] = [];
+  const removals: string[] = [];
+  const state = { interrupt: false, missingEncore: false, mirror: "mirror-a", wrongDisc: false, seedSeconds: 30 * day - 1 };
+  const services: ItemServices = {
+    families: [{
+      family: album.family,
+      async resolve(catalogId) {
+        expect(catalogId).toBe(album.catalogId);
+        return { workId, items: tracks };
+      },
+      rank(scope, offers) {
+        const wanted = { initial: "original", upgrade: "remaster", reuse: state.mirror }[scope.action];
+        return offers.filter(candidate => candidate.release.externalId === wanted);
+      },
+      coverage(scope, files) {
+        // Both cue points are on the same continuous recording.
+        expect(files).toHaveLength(1);
+        return scope.items.map(item => ({ itemId: item.id, fileIds: [files[0]!.id] }));
+      },
+    }],
+    async discover() {
+      return ["unrelated", "original", "remaster", "mirror-a", "mirror-b"].map(offer);
+    },
+    async observe(transfer) {
+      observations.push(transfer.nativeId);
+      const record = records.get(transfer.id);
+      if (!record) return null;
+      const files = record.seedOnly && state.wrongDisc ? [disc("original")] : record.files;
+      return { ...record, files, seedSeconds: state.seedSeconds };
+    },
+    async register({ transfer }, intent) {
+      const name = transfer.nativeId;
+      registrations.push(name);
+      const seedOnly = intent.mode === "seed-only";
+      expect(seedOnly).toBe(name.startsWith("mirror-"));
+      const files = intent.mode === "seed-only" ? [...intent.files] : [disc(name)];
+      if (seedOnly) {
+        expect(files).toEqual([disc("remaster")]);
+      } else {
+        writeFileSync(files[0]!.path, Buffer.alloc(4096, name));
+      }
+      records.set(transfer.id, { transfer, owned: true, complete: true, seedOnly, files, seedSeconds: state.seedSeconds });
+      if (state.interrupt) {
+        state.interrupt = false;
+        throw new Error("Lost register response");
+      }
+    },
+    async publish(version, coverage) {
+      const prior = published.get(version) ?? [];
+      expect(coverage.some(row => prior.some(old => old.itemId === row.itemId))).toBe(false);
+      published.set(version, [...prior,...structuredClone(coverage)]);
+    },
+    async submitted(version, ids) {
+      return ids.filter(id => published.get(version)?.some(row => row.itemId === id));
+    },
+    async verify(version, coverage) {
+      const visible = published.get(version);
+      if (!visible) return [];
+      return coverage.filter(entry => visible.some(old => old.itemId === entry.itemId))
+        .map(entry => entry.itemId).filter(id => !state.missingEncore || !id.endsWith(":encore"));
+    },
+    async removeRecord(transfer, operationId) {
+      expect(operationId).toEqual(expect.any(String));
+      removals.push(transfer.nativeId);
+      expect(records.delete(transfer.id)).toBe(true);
+    },
+  };
+  return { services, state, disc, records, registrations, published, observations, removals };
+}
+
+type Result = { requestId: string; jobId: number | null };
+
+function host(db: Database, services: ItemServices) {
   db.exec("PRAGMA foreign_keys=ON");
-  if (!snapshot) installLifecycle(db);
-  return db;
+  const repo = new BooksRepo(db);
+  const handler = createPodibleFetchHandler(repo, Date.now(), null, { itemFamilies: services.families });
+  const tick = operationDispatcher({ repo, getSettings: () => repo.ensureSettings(), itemServices: services });
+
+  async function rpc(user: string, action: string, params: object) {
+    const response = await handler(new Request("http://localhost/rpc", {
+      method: "POST",
+      headers: { cookie: `podible_session=${user}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "items." + action, params }),
+    }));
+    return await response.json() as { error?: { code: number; message: string }; result?: Result };
+  }
+  async function command(user: string, action = "request", params: object = album) {
+    const { result, error } = await rpc(user, action, params);
+    expect(error).toBeUndefined();
+    expect(result?.requestId).toEqual(expect.any(String));
+    if ("requestId" in params) expect(params.requestId).toBe(result!.requestId);
+    return result!;
+  }
+
+  const operation = (jobId: number) => repo.operations.get(repo.getJobExecution(jobId)!.run_id)!;
+  async function step(jobId: number) {
+    db.query("UPDATE operations SET due_ms=0 WHERE id=?").run(operation(jobId).id);
+    expect(await tick()).toBe(true);
+  }
+  async function run(jobId: number) {
+    expect(jobId).toEqual(expect.any(Number));
+    for (let n = 0; n < 30 && repo.getJobStatus(jobId) !== "succeeded"; n++) await step(jobId);
+    expect(repo.getJob(jobId)).toMatchObject({ status: "succeeded" });
+  }
+  function expectTracks(claims: number, active: string | null, staged: string | null = null) {
+    expect(db.query(`SELECT i.id,
+      (SELECT count(*) FROM lifecycle_demands d WHERE d.item_id=i.id AND withdrawn_at IS NULL) AS claims,
+      (SELECT version_id FROM lifecycle_publications WHERE item_id=i.id AND status='active') AS active,
+      (SELECT version_id FROM lifecycle_publications WHERE item_id=i.id AND status='staged') AS staged
+      FROM lifecycle_items i WHERE work_id=? ORDER BY i.id`).all(workId))
+      .toEqual(itemIds.map(id => ({ id, claims, active, staged })));
+  }
+  return { db, repo, rpc, command, operation, step, run, expectTracks };
 }
 
-const release = (name: string) => ({ id: "release:" + name, provider: "fixture", externalId: name });
-const transfer = (name: string) => ({ id: "transfer:" + name, clientId: "fixture", nativeId: name });
-const disc = (name: string) => ({ id: "disc:" + name, path: name + ".flac", sizeBytes: 4096 });
-
-function acquireAlbum(store: LifecycleStore, id: string, reason: "initial" | "upgrade", interrupt = false) {
-  store.begin({ id, reason, itemIds });
-  return acquire({
-    items: tracks, attempts: [release(id)],
-    assertActive() {
-      if (store.status(id) !== "open") throw new Error("Album acquisition closed");
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(), "album-lifecycle-"));
+  const path = join(root, "app.sqlite");
+  const clients = albumClients(root);
+  let db = new Database(path);
+  runMigrations(db);
+  finalizeJobJournalMigration(db);
+  convertApplication(db);
+  const app = host(db, clients.services);
+  for (const username of ["first", "second"]) {
+    const user = app.repo.identity.upsertUser({ provider: "local", providerUserId: username, username, isAdmin: false });
+    app.repo.identity.createSession(user.id, hashSessionToken(username), null, "browser");
+  }
+  return {
+    ...clients, app,
+    restart() {
+      db.close();
+      db = new Database(path);
+      return host(db, clients.services);
     },
-    async select(candidate) { return candidate; },
-    async attach(candidate) {
-      const bound = transfer(candidate.externalId);
-      store.attach({ acquisitionId: id, release: candidate, transfer: bound });
-      return bound;
+    [Symbol.dispose]() {
+      db.close();
+      rmSync(root, { recursive: true, force: true });
     },
-    async download(bound) {
-      return { transferId: bound.id, file: disc(bound.nativeId) };
-    },
-    async inspect({ transferId, file }) {
-      // A continuous recording covers both cue points with one physical file.
-      const claim = fileClaims(tracks, [file], entry => entry.id);
-      const recording = claim(file.id, tracks);
-      return { transferId, items: itemIds.map(itemId => ({ itemId, files: [recording] })) };
-    },
-    async claim(inspection) {
-      const versionId = "version:" + id;
-      store.stage({ acquisitionId: id, versionId, ...inspection });
-      return { versionId };
-    },
-    async publish({ versionId }) {
-      if (interrupt) throw new Error("Interrupted after staging");
-      store.activate(versionId, itemIds);
-      return "done" as const;
-    },
-    async exhausted() { throw new Error("No album release"); },
-  });
+  };
 }
 
-test("two listeners share a disc; a staged upgrade survives restart without replacing the verified edition", async () => {
-  let snapshot: Uint8Array;
-  {
-    using db = open();
-    const store = new LifecycleStore(db);
-    store.request({ ...album, id: "first", userId: 1 });
-    store.request({ ...album, id: "second", userId: 2 });
-    expect(await acquireAlbum(store, "original", "initial")).toBe("done");
-    expect(store.status("original")).toBe("finished");
-    await expect(acquireAlbum(store, "remaster", "upgrade", true)).rejects.toThrow("Interrupted after staging");
-    snapshot = db.serialize();
-  }
+function expireGrace(db: Database, withdrawals: number) {
+  const expired = new Date(Date.now() - 31 * day * 1000).toISOString();
+  const result = db.query("UPDATE lifecycle_requests SET withdrawn_at=? WHERE withdrawn_at IS NOT NULL").run(expired);
+  expect(result.changes).toBe(withdrawals);
+}
 
-  using db = open(snapshot);
-  const store = new LifecycleStore(db);
-  const version = store.item(itemIds[0]!).staged!;
-  expect(version).toBe("version:remaster");
-  expect(store.status("remaster")).toBe("open");
-  const history = itemIds.map(id => store.history(id));
-  expect(() => store.activate(version, itemIds.slice(0, 1))).toThrow();
-  expect(itemIds.map(id => store.history(id))).toEqual(history);
+test("listeners share a disc through restart, verified upgrade, seed-only reuse and record-only retirement", async () => {
+  using f = fixture();
+  const { rpc, command } = f.app;
+  expect((await rpc("invalid", "request", album)).error?.code).toBe(-32001);
+  expect((await rpc("first", "request", { ...album, family: "unknown" })).error?.message)
+    .toContain("Unsupported");
+  expect(f.app.db.query("SELECT id FROM lifecycle_requests").all()).toEqual([]);
+
+  const first = await command("first");
+  expect(await command("first")).toEqual(first);
+  const second = await command("second");
+  expect(second.requestId).not.toBe(first.requestId);
+  expect(second.jobId).toBe(first.jobId);
+  const owner = { requestId: first.requestId };
+  for (const action of ["upgrade", "reuse", "withdraw"]) {
+    expect((await rpc("second", action, owner)).error?.message).toContain("Active request not found");
+  }
+  f.app.expectTracks(2, null);
+
+  f.state.interrupt = true;
+  await expect(f.app.run(first.jobId!)).rejects.toThrow("Lost register response");
+  expect(f.app.operation(first.jobId!)).toMatchObject({ stage: "register", failures: 1 });
+  expect(f.records.size).toBe(1);
+  f.app.expectTracks(2, null);
+
+  const app = f.restart();
+  const { db, run, expectTracks } = app;
+  await run(first.jobId!);
+  expect(f.registrations).toEqual(["original"]);
+  const [original] = f.published.keys();
+  expect(f.published.get(original!)).toEqual(itemIds.map(itemId => ({ itemId, files: [f.disc("original")] })));
+  expectTracks(2, original!);
+
+  const upgrade = await app.command("first", "upgrade", owner);
+  f.state.missingEncore = true;
+  await expect(run(upgrade.jobId!)).rejects.toThrow("Publication not verified");
+  expect(app.operation(upgrade.jobId!)).toMatchObject({ stage: "verify", failures: 1 });
+  await expect(run(upgrade.jobId!)).rejects.toThrow("Publication not verified");
+  expect(app.operation(upgrade.jobId!)).toMatchObject({ stage: "verify", failures: 2 });
+  const [, remaster] = f.published.keys();
+  expect(f.published.get(remaster!)).toEqual(itemIds.map(itemId => ({ itemId, files: [f.disc("remaster")] })));
+  expectTracks(2, original!, remaster!);
+  f.state.missingEncore = false;
+  await run(upgrade.jobId!);
+  expectTracks(2, remaster!);
+
+  const mirrors = ["mirror-a", "mirror-b"];
+  for (const mirror of mirrors) {
+    f.state.mirror = mirror;
+    const reuse = await app.command("first", "reuse", owner);
+    if (mirror === "mirror-a") {
+      f.state.wrongDisc = true;
+      await expect(run(reuse.jobId!)).rejects.toThrow("Reuse requires the exact active files");
+      expect(db.query("SELECT * FROM lifecycle_seed_files").all()).toEqual([]);
+      f.state.wrongDisc = false;
+    }
+    await run(reuse.jobId!);
+  }
+  const transfers = ["original", "remaster", ...mirrors];
+  expect(f.registrations).toEqual(transfers);
+  expect(f.published.size).toBe(2);
+  expect(db.query("SELECT transfer_id,file_id FROM lifecycle_seed_files ORDER BY transfer_id").values())
+    .toEqual(mirrors.map(name => [offer(name).transfer.id, f.disc("remaster").id]));
   for (const id of itemIds) {
-    expect(store.item(id)).toMatchObject({ claims: 2, active: "version:original", staged: version });
+    expect(db.query(`SELECT event,reference FROM lifecycle_events
+      WHERE item_id=? AND event IN ('activated','reused') ORDER BY sequence`).values(id))
+      .toEqual([["activated", original], ["activated", remaster], ...mirrors.map(name => ["reused", offer(name).transfer.id])]);
   }
 
-  store.begin({ id: "mirror", reason: "reuse", itemIds });
-  const mirror = transfer("mirror");
-  store.attach({ acquisitionId: "mirror", release: release("mirror"), transfer: mirror });
-  const remaster = disc("remaster").id;
-  expect(() => store.reuse("mirror", mirror.id, [remaster])).toThrow();
+  expect((await app.command("first", "withdraw", owner)).jobId).toBeNull();
+  expectTracks(1, remaster!);
+  const before = Date.now();
+  const retirement = await app.command("second", "withdraw", { requestId: second.requestId });
+  const retireId = retirement.jobId!;
+  const scheduled = app.operation(retireId).due_ms;
+  expect(scheduled).toBeGreaterThanOrEqual(before + 30 * day * 1000);
+  expect(scheduled).toBeLessThanOrEqual(Date.now() + 30 * day * 1000);
+  expectTracks(0, remaster!);
 
-  store.activate(version, itemIds);
-  expect(store.status("remaster")).toBe("finished");
-  expect(() => store.activate(version, itemIds)).toThrow();
-  expect(() => store.reuse("mirror", mirror.id, [disc("original").id])).toThrow();
-  expect(() => store.reuse("mirror", mirror.id, [remaster, remaster])).toThrow();
-  expect(store.status("mirror")).toBe("open");
-  store.reuse("mirror", mirror.id, [remaster]);
-  expect(store.status("mirror")).toBe("finished");
-  for (const id of itemIds) {
-    expect(store.item(id)).toMatchObject({ active: version, staged: null });
-    const events = store.history(id);
-    expect(events.filter(e => e.event === "activated").map(e => e.reference)).toEqual(["version:original", version]);
-    expect(events.filter(e => e.event === "reused").map(e => e.reference)).toEqual([mirror.id]);
+  // An early wake cannot bypass grace, and elapsed grace cannot waive the seed floor.
+  f.observations.length = 0;
+  await app.step(retireId);
+  expect(f.observations).toEqual([]);
+  expect(app.operation(retireId).status).toBe("waiting");
+  expect(f.removals).toEqual([]);
+  expireGrace(db, 2);
+  await app.step(retireId);
+  expect(app.operation(retireId).status).toBe("waiting");
+  expect(f.removals).toEqual([]);
+  expect(f.observations.sort()).toEqual([...transfers].sort());
+  f.state.seedSeconds = 30 * day;
+  await run(retireId);
+  expect(f.removals.sort()).toEqual(transfers.sort());
+  expect(f.records.size).toBe(0);
+  expectTracks(0, remaster!);
+  expect(db.query("SELECT id FROM lifecycle_files ORDER BY id").values()).toEqual([["disc:original"], ["disc:remaster"]]);
+  for (const name of ["original", "remaster"]) {
+    expect(readFileSync(f.disc(name).path)).toEqual(Buffer.alloc(4096, name));
   }
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+}, 15_000);
+
+test("only the last withdrawal cancels a staged upgrade and neither unpublishes the disc", async () => {
+  using f = fixture();
+  const { command, db, repo, run, expectTracks } = f.app;
+  const first = await command("first");
+  const second = await command("second");
+  await run(first.jobId!);
+  const upgrade = await command("first", "upgrade", { requestId: first.requestId });
+  f.state.missingEncore = true;
+  await expect(run(upgrade.jobId!)).rejects.toThrow("Publication not verified");
+  const [original, staged] = f.published.keys();
+
+  expect((await command("first", "withdraw", { requestId: first.requestId })).jobId).toBeNull();
+  expectTracks(1, original!, staged!);
+  const status = () => db.query("SELECT status FROM lifecycle_acquisitions WHERE reason='upgrade'").values();
+  expect(status()).toEqual([["open"]]);
+  expect((await command("second", "withdraw", { requestId: second.requestId })).jobId).toEqual(expect.any(Number));
+  expect(repo.getJobStatus(upgrade.jobId!)).toBe("cancelled");
+  expect(status()).toEqual([["cancelled"]]);
+  expectTracks(0, original!);
+  expect(f.removals).toEqual([]);
 });
 
-test("only the last listener withdrawing cancels open work and neither withdrawal unpublishes the disc", async () => {
-  using db = open();
-  const store = new LifecycleStore(db);
-  const first = { ...album, id: "first", userId: 1 };
-  store.request(first);
-  expect(() => store.request(first)).toThrow();
-  store.request({ ...album, id: "second", userId: 2, items: album.items.slice(1) });
-  await acquireAlbum(store, "original", "initial");
-  await expect(acquireAlbum(store, "pending", "upgrade", true)).rejects.toThrow("Interrupted after staging");
-  expect(() => store.withdraw("first", 2)).toThrow();
-  store.withdraw("first", 1);
-  expect(store.status("pending")).toBe("open");
-  expect(itemIds.map(id => store.item(id).claims)).toEqual([0, 1]);
-  expect(store.item(itemIds[1]!).staged).toBe("version:pending");
-  store.withdraw("second", 2);
-  expect(store.status("pending")).toBe("cancelled");
-  expect(() => store.activate("version:pending", itemIds)).toThrow();
-  for (const id of itemIds) expect(store.item(id)).toMatchObject({ claims: 0, active: "version:original", staged: null });
+test("a shared pack survives partial withdrawal and publishes only the remaining listener's track", async () => {
+  using f = fixture();
+  const { command, run, db, step } = f.app;
+  const first = await command("first");
+  await step(first.jobId!);
+  f.services.families[0]!.resolve = async () => ({ workId,items:[tracks[0]!] });
+  const second = await command("second");
+  expect(second.jobId).toBe(first.jobId);
+  await command("first","withdraw",{ requestId:first.requestId });
+  await run(first.jobId!);
+  expect(f.registrations).toEqual(["original"]);
+  expect([...f.published.values()][0]?.map(row => row.itemId)).toEqual([tracks[0]!.id]);
+  expect(db.query("SELECT item_id FROM lifecycle_publications").values()).toEqual([[tracks[0]!.id]]);
+  expect(db.query("SELECT item_id FROM lifecycle_version_files ORDER BY item_id").values()).toEqual(itemIds.map(id => [id]));
+  expect((await command("second")).jobId).toBeNull();
 });
 
-test("staging requires exact track coverage and rolls back conflicting evidence for a shared file", () => {
-  using db = open();
-  const store = new LifecycleStore(db);
-  store.request({ ...album, id: "first", userId: 1 });
-  const acquisitionId = "original";
-  store.begin({ id: acquisitionId, reason: "initial", itemIds });
-  const bound = transfer(acquisitionId);
-  store.attach({ acquisitionId, release: release(acquisitionId), transfer: bound });
-  const file = disc(acquisitionId);
-  const items = itemIds.map(itemId => ({ itemId, files: [file] }));
-  const stage = (coverage: typeof items) => store.stage({
-    acquisitionId, transferId: bound.id, versionId: "candidate", items: coverage,
-  });
-  const before = itemIds.map(id => store.history(id));
-  expect(() => stage(items.slice(0, 1))).toThrow();
-  expect(() => stage([items[0]!, items[0]!])).toThrow();
-  expect(() => stage([items[0]!, { ...items[1]!, files: [{ ...file, sizeBytes: 1 }] }])).toThrow();
-  expect(itemIds.map(id => store.history(id))).toEqual(before);
-  for (const id of itemIds) expect(store.item(id)).toMatchObject({ staged: null, active: null });
-  stage(items);
-  expect(() => stage(items)).toThrow();
-  for (const id of itemIds) expect(store.item(id)).toMatchObject({ staged: "candidate", active: null });
+test("demand returning during publication adds only the newly wanted track", async () => {
+  using f = fixture();
+  const { command,run } = f.app;
+  const first = await command("first");
+  const family = f.services.families[0]!;
+  const resolve = family.resolve;
+  family.resolve = async () => ({workId,items:[tracks[0]!]});
+  await command("second");
+  await command("first","withdraw",{requestId:first.requestId});
+  family.resolve = resolve;
+  const publish = f.services.publish;
+  const sent: string[][] = [];
+  f.services.publish = async (version,coverage) => {
+    sent.push(coverage.map(row => row.itemId));
+    await publish(version,coverage);
+    if (sent.length === 1) expect((await command("first")).jobId).toBe(first.jobId);
+  };
+  await expect(run(first.jobId!)).rejects.toThrow("coverage");
+  await f.restart().run(first.jobId!);
+  expect(sent).toEqual(tracks.map(track => [track.id]));
+  expect(f.registrations).toEqual(["original"]);
+});
+
+test("an interrupted batch retries only the item confirmed absent at the publisher", async () => {
+  using f = fixture();
+  const { jobId } = await f.app.command("first");
+  const publish = f.services.publish;
+  const submitted = f.services.submitted;
+  const calls: string[][] = [];
+  f.services.publish = async (version,coverage) => {
+    calls.push(coverage.map(row => row.itemId));
+    if (calls.length === 1) {
+      await publish(version,coverage.slice(0,1));
+      throw new Error("Interrupted batch");
+    }
+    await publish(version,coverage);
+  };
+  await expect(f.app.run(jobId!)).rejects.toThrow("Interrupted batch");
+  const app = f.restart();
+  f.services.submitted = async () => { throw new Error("Publisher unreachable"); };
+  await expect(app.run(jobId!)).rejects.toThrow("Publisher unreachable");
+  expect(calls).toEqual([itemIds]);
+  f.services.submitted = submitted;
+  await app.run(jobId!);
+  expect(calls).toEqual([itemIds,itemIds.slice(1)]);
+  app.expectTracks(1,[...f.published.keys()][0]!);
+});
+
+test("lost publish response and partial visibility reconcile across restart without republishing", async () => {
+  using f = fixture();
+  const { jobId } = await f.app.command("first");
+  const publish = f.services.publish;
+  let calls = 0;
+  f.services.publish = async (...args) => {
+    calls++;
+    await publish(...args);
+    throw new Error("Lost publish response");
+  };
+  await expect(f.app.run(jobId!)).rejects.toThrow("Lost publish response");
+  f.state.missingEncore = true;
+  const app = f.restart();
+  await expect(app.run(jobId!)).rejects.toThrow("Publication not verified");
+  f.state.missingEncore = false;
+  await app.run(jobId!);
+  expect(calls).toBe(1);
+  app.expectTracks(1,[...f.published.keys()][0]!);
+});
+
+test("a mismatched job link or checkpoint cannot register a different transfer", async () => {
+  using f = fixture();
+  const { db, command, run, operation } = f.app;
+  const { jobId } = await command("first");
+  const [attempt] = db.query("SELECT id FROM lifecycle_acquisitions").values()[0]!;
+  db.run("UPDATE jobs SET acquisition_id=NULL WHERE id=?",[jobId]);
+  await expect(run(jobId!)).rejects.toThrow("Mismatched job acquisition");
+  expect(f.observations).toEqual([]);
+  db.run("UPDATE jobs SET acquisition_id=? WHERE id=?",[attempt!,jobId]);
+  f.state.interrupt = true;
+  await expect(run(jobId!)).rejects.toThrow("Lost register response");
+  db.run("UPDATE operations SET state_json=? WHERE id=?",
+    [JSON.stringify({v:1,choice:offer("remaster")}),operation(jobId!).id]);
+  await expect(run(jobId!)).rejects.toThrow("Mismatched selection checkpoint");
+  expect(f.observations).toEqual(["original"]);
+  expect(f.registrations).toEqual(["original"]);
+});
+
+async function withdrawOriginal(f: ReturnType<typeof fixture>) {
+  f.state.seedSeconds = 30 * day;
+  const { requestId, jobId } = await f.app.command("first");
+  await f.app.run(jobId!);
+  const [original] = f.published.keys();
+  const retirement = await f.app.command("first", "withdraw", { requestId });
+  f.app.expectTracks(0, original!);
+  return { original: original!, retireId: retirement.jobId! };
+}
+
+test("retirement refuses a changed registration mode even with identical files", async () => {
+  using f = fixture();
+  const { retireId } = await withdrawOriginal(f);
+  expireGrace(f.app.db, 1);
+  const record = f.records.get(offer("original").transfer.id)!;
+  record.seedOnly = true;
+  await expect(f.app.run(retireId)).rejects.toThrow("Transfer mode changed");
+  expect(f.removals).toEqual([]);
+  record.seedOnly = false;
+  await f.app.run(retireId);
+  expect(f.removals).toEqual(["original"]);
+});
+
+test("lost removal response blocks demand until the same job reconciles the missing record after restart", async () => {
+  using f = fixture();
+  const { original, retireId } = await withdrawOriginal(f);
+  expireGrace(f.app.db, 1);
+  const runId = f.app.operation(retireId).id;
+  const remove = f.services.removeRecord;
+  f.services.removeRecord = async (transfer, operationId) => {
+    await remove(transfer, operationId);
+    throw new Error("Lost removal response");
+  };
+  await expect(f.app.run(retireId)).rejects.toThrow("Lost removal response");
+  expect(f.records.size).toBe(0);
+  expect(f.removals).toEqual(["original"]);
+
+  const app = f.restart();
+  expect(app.operation(retireId)).toMatchObject({ id: runId, failures: 1 });
+  const events = () => app.db.query(`SELECT item_id,event,reference ->> '$.transferId'
+    FROM lifecycle_events WHERE event IN ('retiring','retired') ORDER BY item_id,sequence`).values();
+  const transferId = offer("original").transfer.id;
+  expect(events()).toEqual(itemIds.map(id => [id, "retiring", transferId]));
+  expect((await app.rpc("second", "request", album)).error?.message).toContain("Item retirement in progress");
+  app.expectTracks(0, original);
+
+  f.observations.length = 0;
+  await app.run(retireId);
+  expect(f.observations).toEqual(["original"]);
+  expect(f.removals).toEqual(["original"]);
+  expect(events()).toEqual(itemIds.flatMap(id => [[id, "retiring", transferId], [id, "retired", transferId]]));
+  expect((await app.command("second")).jobId).toBeNull();
+  app.expectTracks(1, original);
+  expect(f.registrations).toEqual(["original"]);
+  expect(readFileSync(f.disc("original").path)).toEqual(Buffer.alloc(4096, "original"));
+});
+
+test("demand returning during grace prevents the queued retirement even after the old withdrawal expires", async () => {
+  using f = fixture();
+  const { original, retireId } = await withdrawOriginal(f);
+  expect((await f.app.command("first")).jobId).toBeNull();
+  expireGrace(f.app.db, 1);
+  await f.app.run(retireId);
+  f.app.expectTracks(1, original);
+  expect(f.removals).toEqual([]);
+  expect(f.records.has(offer("original").transfer.id)).toBe(true);
+  expect(f.app.db.query("SELECT * FROM lifecycle_events WHERE event IN ('retiring','retired')").all()).toEqual([]);
+});
+
+test("partial disc coverage is rejected before staging or publication and can be retried", async () => {
+  using f = fixture();
+  const family = f.services.families[0]!;
+  const complete = family.coverage;
+  family.coverage = (scope, files) => complete(scope, files).slice(0, 1);
+  const { jobId } = await f.app.command("first");
+  await expect(f.app.run(jobId!)).rejects.toThrow("Incomplete or ambiguous item coverage");
+  f.app.expectTracks(1, null);
+  expect(f.app.db.query("SELECT id FROM lifecycle_versions").all()).toEqual([]);
+  expect(f.app.db.query("SELECT id FROM lifecycle_files").all()).toEqual([]);
+  expect(f.published.size).toBe(0);
+
+  family.coverage = complete;
+  await f.app.run(jobId!);
+  expect(f.registrations).toEqual(["original"]);
+  expect(f.published.size).toBe(1);
+  const [original] = f.published.keys();
+  f.app.expectTracks(1, original!);
 });

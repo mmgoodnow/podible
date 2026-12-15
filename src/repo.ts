@@ -39,12 +39,14 @@ import { TvShadowRepo } from "./tv/shadow-repo";
 import { ActivityReads } from "./activity-reads";
 import { NotificationsRepo } from "./notifications/repo";
 import { JobStore } from "./db/job-store";
+import { ItemJobs } from "./db/lifecycle/item-jobs";
 import type { AppSettings, DownloadView, JobRow, JobStatus, JobType } from "./app-types";
 
 import { SettingsStore } from "./db/settings-store";
 export { PLEX_OWNER_DEVICE_STATE } from "./db/settings-store";
 
 export class BooksRepo extends JobStore {
+  get itemJobs() { return new ItemJobs(this.db,this,this.beforeWrite); }
   readonly identity: IdentityStore;
   readonly catalog: BookCatalog;
   readonly assets: BookAssets;

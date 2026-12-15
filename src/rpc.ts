@@ -6,6 +6,7 @@ import { defineRouter, executeMethod, flattenRouter, type RpcMethodDefinition } 
 import { importRouter } from "./rpc/import-router";
 import { issuesRouter } from "./rpc/issues-router";
 import { jobsRouter } from "./rpc/jobs-router";
+import { itemsRouter } from "./rpc/items-router";
 import { libraryRouter, releasesRouter } from "./rpc/library-router";
 import { openLibraryRouter } from "./rpc/openlibrary-router";
 import { settingsRouter } from "./rpc/settings-router";
@@ -78,6 +79,7 @@ const rootRouter = defineRouter({
   snatch: snatchRouter,
   downloads: downloadsRouter,
   jobs: jobsRouter,
+  items: itemsRouter,
   import: importRouter,
   agent: agentRouter,
   admin: adminRouter,

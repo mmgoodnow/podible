@@ -2,7 +2,7 @@ export function underPressure(available: number | null, reserve: number) {
   return available === null || !Number.isSafeInteger(available) || available < 0 ? null : available < reserve;
 }
 
-const requestGrace = 30 * 86_400_000;
+export const requestGrace = 30 * 86_400_000;
 
 export function pastRequestGrace(requests: readonly (string | null)[], now: number) {
   return requests.length > 0 && requests.every(request => {

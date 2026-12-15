@@ -12,7 +12,8 @@ import { jobOperationInput } from "../db/operation-jobs";
 import { createAdmission, resources } from "./operation-admission";
 import { runJobOperation, type JobClaim } from "./job-operation";
 import { mediaOperations } from "./media-adapters";
-import { handlers as workload } from "./dispatcher";
+import { processJob } from "./dispatcher";
+import { advanceItems } from "./item-operation";
 import { feedDecisions } from "./feed-matching";
 import { periodicPrefix } from "./periodic";
 import { z } from "zod";
@@ -43,6 +44,21 @@ type Options = {
   afterBatch?: Parameters<typeof mediaOperations>[1];
 };
 type Handler = (claim: JobClaim) => Promise<void>;
+
+export function machineHandlers(ctx: WorkerContext, options: Options = {}): Record<MachineJob, Handler> {
+  return {
+    item_lifecycle: claim => advanceItems(ctx,claim),
+    ...mediaOperations(ctx, options.afterBatch),
+    torrent_reuse_backfill: claim => advanceBackfill(ctx, claim, options.backfill),
+    torrent_reuse: claim => runJobOperation(ctx.repo, claim,
+      error => error instanceof ReuseStepFailure ? error.code : "seed-failed",
+      async (repo, job, active) => {
+        const result = await stepSeed({ ...ctx, repo, assertOperationActive: active }, job, claim.stage, claim.state_json);
+        return result === "done" ? { to: "done" } : result;
+      }),
+    chapter_analysis: claim => advanceChapters(ctx, claim, options.chapterDeps),
+  };
+}
 
 // Each call runs at most one lease; SQLite controls concurrency.
 export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
@@ -78,7 +94,7 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
       let delay = 0;
       const wait = new Error("Operation waiting");
       try {
-        await (options.processJob ?? workload[kind])({ ...ctx, repo, assertOperationActive: active, feedDecisions: decisions, syncReceipts,
+        await (options.processJob ?? processJob)({ ...ctx, repo, assertOperationActive: active, feedDecisions: decisions, syncReceipts,
           deferProvider(ms) {
             active();
             delay = Math.max(1000, Math.ceil(ms));
@@ -99,21 +115,11 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
       if (claim.kind !== kind || claim.stage !== jobPolicy[kind].stage || !activeLocks.has("*"))
         throw new Error("Maintenance requires exclusive admission");
       const maintenance = maintenanceReceipts(repo.operations, claim, active);
-      await (options.processJob ?? workload[kind])({ ...ctx, repo, activeLocks, maintenance, assertOperationActive: active }, job);
+      await (options.processJob ?? processJob)({ ...ctx, repo, activeLocks, maintenance, assertOperationActive: active }, job);
       return { to: "done" };
     });
   }
-  const machines: Record<MachineJob, Handler> = {
-    ...mediaOperations(ctx, options.afterBatch),
-    torrent_reuse_backfill: claim => advanceBackfill(ctx, claim, options.backfill),
-    torrent_reuse: claim => runJobOperation(ctx.repo, claim,
-      error => error instanceof ReuseStepFailure ? error.code : "seed-failed",
-      async (repo, job, active) => {
-        const result = await stepSeed({ ...ctx, repo, assertOperationActive: active }, job, claim.stage, claim.state_json);
-        return result === "done" ? { to: "done" } : result;
-      }),
-    chapter_analysis: claim => advanceChapters(ctx, claim, options.chapterDeps),
-  };
+  const machines = machineHandlers(ctx,options);
   const routes = new Map(JOB_TYPES.map(kind => [
     kind, isMachineJob(kind) && !options.processJob ? machines[kind] : jobPolicy[kind].mode === "maintenance" ? maintain(kind) : run(kind),
   ] as const));

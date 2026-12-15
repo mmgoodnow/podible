@@ -3,6 +3,7 @@ import { processChapterAnalysisJob } from "../library/chapter-analysis";
 import { processCoverGenerationJob } from "../library/cover-generation";
 import { processScreenIssueDiagnosisJob } from "../issues/diagnosis-job";
 import type { JobRow, JobType } from "../app-types";
+import type { MachineJob } from "../job-types";
 
 import type { WorkerContext } from "./context";
 import { processFullLibraryRefreshJob, processReconcileJob } from "./maintenance";
@@ -25,7 +26,9 @@ import { processTransferMetrics } from "../media/transfer-metrics-collect";
 export type JobProcessResult = "done";
 
 type Handler = (ctx: WorkerContext, job: JobRow) => Promise<JobProcessResult>;
-export const handlers: Record<JobType, Handler> = {
+// Durable machines need a claim. Do not require a second, lease-free
+// implementation merely to satisfy the one-step dispatcher.
+export const handlers: Record<Exclude<JobType,MachineJob>, Handler> & Partial<Record<MachineJob,Handler>> = {
   ...mediaJobs,
   screen_issue_diagnosis: processScreenIssueDiagnosisJob,
   torrent_metrics_collect: processTransferMetrics,
@@ -54,6 +57,7 @@ export const handlers: Record<JobType, Handler> = {
 };
 
 export async function processJob(ctx: WorkerContext, job: JobRow): Promise<JobProcessResult> {
-  if (!Object.hasOwn(handlers, job.type)) throw new Error(`Unsupported job type: ${job.type}`);
-  return handlers[job.type](ctx, job);
+  const handler = Object.hasOwn(handlers, job.type) && handlers[job.type];
+  if (!handler) throw new Error(`Unsupported job type: ${job.type}`);
+  return handler(ctx, job);
 }

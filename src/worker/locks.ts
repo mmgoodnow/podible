@@ -1,4 +1,5 @@
 import { jobPolicy } from "../job-types";
+import { itemCommand } from "../media/item-family";
 import { bookLockKey, reusePolicy, videoLockKey } from "../media/reuse-policy";
 import type { JobRow, MediaType } from "../app-types";
 import type { BooksRepo } from "../repo";
@@ -51,6 +52,10 @@ export function jobLockKeys(repo: BooksRepo, job: JobRow, stepName?: string): st
   if (resource === "stewardship" && stepName?.startsWith("optimistic-monitor:"))
     return ["optimistic-monitor"];
   if (resource === "metrics") return [metricsLane];
+  if (resource === "work") {
+    const parsed = itemCommand.safeParse(parseJson(job.payload_json));
+    return parsed.success ? ["work:" + parsed.data.workId] : [GLOBAL_LOCK_KEY];
+  }
   if (resource === "reuse") {
     const payload = parseJson<{ operationId?: string }>(job.payload_json);
     const scope = payload?.operationId ? repo.crossSeed.receipt(payload.operationId)?.command.scope : null;

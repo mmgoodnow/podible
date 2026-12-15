@@ -3,7 +3,8 @@ import { expect, test } from "bun:test";
 import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { handlers } from "../../src/worker/dispatcher";
-import { JOB_TYPES, jobPolicy } from "../../src/job-types";
+import { isMachineJob, JOB_TYPES, jobPolicy } from "../../src/job-types";
+import { machineHandlers } from "../../src/worker/operation-dispatcher";
 import { jobTypeSchema } from "../../src/rpc/schemas";
 import { jobsRouter } from "../../src/rpc/jobs-router";
 import { executeMethod } from "../../src/rpc/framework";
@@ -29,11 +30,16 @@ test("every execution job type is accepted and visible through the admin jobs AP
 });
 
 test("job definitions have handlers, real limits and unambiguous periodic keys", () => {
-  expect(Object.keys(handlers).sort()).toEqual([...JOB_TYPES].sort());
+  using db = new Database(":memory:");
+  runMigrations(db);
+  const repo = new BooksRepo(db);
+  const machines = machineHandlers({repo,getSettings:() => repo.ensureSettings()});
+  expect(Object.keys(machines).sort()).toEqual(JOB_TYPES.filter(isMachineJob).sort());
+  expect(Object.keys({...handlers,...machines}).sort()).toEqual([...JOB_TYPES].sort());
   const periodic = new Set<string>();
   for (const type of JOB_TYPES) {
-    expect(typeof handlers[type]).toBe("function");
     const policy = jobPolicy[type];
+    expect(typeof (isMachineJob(type) ? machines[type] : handlers[type])).toBe("function");
     expect(policy.stage).toMatch(/^[a-z-]+$/);
     if (policy.expireRoutineSuccess) {
       expect(policy.periodic?.length).toBeGreaterThan(0);

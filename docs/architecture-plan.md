@@ -26,7 +26,10 @@ for one layer, not for integration with the server.
 
 **Proved locally:** the [mixed catalog](../test/integration/lifecycle-versions.test.ts)
 reopens with 24 former write tables replaced by read-only views. Existing
-numeric IDs, job links, policy and decision data remain in catalog tables.
+numeric IDs, policy and decision data remain in catalog tables. On converted
+copies [job ownership](../src/db/lifecycle/job-links.ts) is an indexed foreign
+key from jobs to acquisitions. A book download and its import can share an
+attempt. The rehearsal rejects ambiguous links rather than guessing.
 The app writes each request lifetime once and attaches items separately.
 Worker fixtures exercise [ebook upgrades](../test/integration/book-quality.test.ts),
 [TV pack promotion and revocation](../test/integration/tv-acquisition.test.ts)
@@ -70,10 +73,32 @@ progress. I/O that ignores abort stays fenced until settlement instead of
 starting a second writer. The [metrics route](../test/integration/operation-metrics.test.ts)
 exposes this distinction without per-job labels.
 
-**Next merge gate:** drive a synthetic fourth family through the server and
-dispatcher, not a bespoke runner. Delete the temporary schema selector,
-legacy writers and projections before selecting the new schema as the only
-startup path. No dual writes or indefinite compatibility mode.
+**Fourth-family evidence (local only):** the [album acceptance suite](../test/integration/album-lifecycle.test.ts)
+uses authenticated JSON-RPC requests, [shared job admission](../src/db/lifecycle/item-jobs.ts),
+the normal operation dispatcher and a converted on-disk database. The only
+album code lives in the test. Catalog, indexer, torrent client and publisher
+are fixtures, not live services. A shared disc can upgrade, seed from two
+more registrations, survive a lost acknowledgement and retire client records
+without deleting files. [Retirement](../packages/lifecycle/retirement.ts)
+requires explicit provenance, no unresolved ownership and no conflicting
+demand. The worker rechecks file identity, mode, grace and actual seed time.
+
+Independent review reproduced partial withdrawal stranding a shared pack,
+repeat publication after a lost response, changed registration mode and
+an inconsistent job link. Regression tests now cover those cases, altered
+transfer checkpoints and a request returning during publication. Complete
+pack provenance stays intact; publication and activation require current
+demand. After an interrupted batch, reconcile each unconfirmed item with
+the publisher before retrying. Index visibility is not a submission receipt.
+Publishers must also be idempotent by version and item.
+
+**Next merge gate:** make the real family routes use this same engine, not
+a fourth parallel workflow. Move real catalog and release rules behind the
+typed family contract, replace family job, recovery and retirement decisions,
+and exercise all three through the same dispatcher. Convert remaining readers
+to explicit provenance and shared history. Delete the temporary schema
+selector, legacy writers and projections before selecting the new schema as
+the only startup path. No dual writes or indefinite compatibility mode.
 
 ### Migration and rollback
 
@@ -82,7 +107,7 @@ backup of the current application schema**, never a live WAL database. Budget
 space for two private copies plus SQLite working space. One checks complete
 inventory parity. The other compares the original rows against all 24
 read-only views. After reopening both copies, the rehearsal compares transfer
-and file identities, acquisition bindings, releases, version coverage, file
+and file identities, acquisition and job bindings, releases, version coverage, file
 sources and video publications in both directions. The raw inventory does
 not choose between book alternatives; application tests check those choices.
 This is a rehearsal, not an installation command.

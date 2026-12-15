@@ -6,15 +6,20 @@ type Outcome<T> = Promise<T | "retry" | "done">;
 export type Evidence<F extends (...args: never[]) => unknown> = Exclude<Awaited<ReturnType<F>>, string>;
 
 type Scope = {
-  items: readonly LibraryItemRef[];
+  items: readonly (LibraryItemRef | string)[];
   assertActive(): void;
 };
 
 type Import<S, I, V> = {
   inspect(source: S): Outcome<I>;
+} & ({
   claim(inspection: I): Outcome<V>;
   publish(version: V): Promise<"done">;
-};
+} | {
+  // The worker commits the staged version and moves to verification in one
+  // transaction. The verifier may run in another process after a restart.
+  stageForPublication(inspection: I): Promise<"done">;
+});
 
 type Transfer<D, S, I, V> = {
   download(attachment: D): Outcome<S>;
@@ -38,7 +43,7 @@ export type MediaAdapter<A, R, D, S, I, V> = Scope & {
 );
 
 function checkScope(scope: Scope) {
-  const keys = new Set(scope.items.map(itemKey));
+  const keys = new Set(scope.items.map(item => typeof item === "string" ? item : itemKey(item)));
   if (!keys.size || keys.size !== scope.items.length) throw new Error("Expected distinct acquisition items");
   scope.assertActive();
 }
@@ -51,6 +56,7 @@ export async function importVersion<S, I, V>(adapter: Scope & Import<S, I, V>, s
   if (evidence === "retry") return "retry";
   if (evidence === "done") return "done";
   adapter.assertActive();
+  if ("stageForPublication" in adapter) return adapter.stageForPublication(evidence);
   const version = await adapter.claim(evidence);
   if (version === "retry") return "retry";
   if (version === "done") return "done";

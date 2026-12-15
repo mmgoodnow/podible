@@ -161,10 +161,12 @@ export class LifecycleStore {
       const id = this.row("SELECT acquisition_id FROM lifecycle_versions WHERE id=?",versionId)?.acquisition_id;
       if (typeof id !== "string") throw new Error("Unknown acquisition version");
       const members = this.open(id);
-      equalCoverage(members,verifiedItems);
+      // A pack's file inventory stays intact even if only part is still
+      // requested. Never activate a member added back during verification.
+      const wanted = members.filter(item => this.wanted(item));
+      equalCoverage(wanted,verifiedItems);
       equalCoverage(members,this.ids("SELECT item_id AS id FROM lifecycle_publications WHERE version_id=? AND status='staged'",versionId));
-      for (const item of members) {
-        if (!this.wanted(item)) continue;
+      for (const item of wanted) {
         new VersionStore(this.db).publish(item,versionId);
         this.record([item],"activated",versionId,at);
       }
@@ -179,7 +181,8 @@ export class LifecycleStore {
         throw new Error("Not a reuse operation");
       const files = new Set<string>();
       for (const member of members) {
-        if (!this.wanted(member)) throw new Error("Reuse demand changed");
+        // open() requires live demand for the registration. A partial
+        // withdrawal does not change which files the torrent must contain.
         const current = this.ids(`SELECT f.file_id AS id FROM lifecycle_publications p
           JOIN lifecycle_version_files f USING(version_id,item_id) WHERE item_id=? AND status='active'`,member);
         if (!current.length) throw new Error("Missing active files");

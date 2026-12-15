@@ -1,4 +1,4 @@
-type Resource = "none" | "exclusive" | "stewardship" | "metrics" | "reuse" | "tv" | "movie" | "book" | "release" | "chapters";
+type Resource = "none" | "exclusive" | "stewardship" | "metrics" | "reuse" | "tv" | "movie" | "book" | "release" | "chapters" | "work";
 type Options = {
   resume?: readonly string[];
   exclusive?: boolean;
@@ -22,6 +22,8 @@ const video = { activity: "acquisition", completionEvents: true, refreshLibrary:
 // The dispatcher supplies exactly one handler for every key.
 // Declaration order is the worker's initial round-robin order.
 export const jobPolicy = {
+  item_lifecycle: job("machine", "discover", 4, "work",
+    { resume: ["register","observe","verify","retire"], refreshLibrary: true }),
   movie_acquire: job("machine", "acquire", 2, "movie", { ...video, resume: ["wait-provider", "observe-transfer"] }),
   tv_acquire: job("machine", "acquire", 2, "tv", { ...video,
     resume: ["wait-provider", "adding", "attached", "observe-transfer", "inspect"] }),

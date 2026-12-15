@@ -3,6 +3,48 @@ import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
 import type { CrossSeedRepo, OptimisticRegistration } from "./cross-seed-state";
 import { TorrentNotFoundError, type DownloadLocation, type TorrentClient, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
 import { withRegistrationLock } from "./torrent-use";
+import { seedObligation } from "@podible/engine/retirement";
+import type { FileRecord, ItemServices, Registration, Transfer } from "./item-family";
+
+export function ownedRegistration(registration: Registration, expected: Transfer, seedOnly: boolean) {
+  const actual = registration.transfer;
+  if (registration.owned !== true || actual.id !== expected.id || actual.clientId !== expected.clientId ||
+      actual.nativeId !== expected.nativeId) throw new Error("Unverified transfer ownership");
+  if (registration.seedOnly !== seedOnly) throw new Error("Transfer mode changed");
+  return registration;
+}
+
+export function sameFiles(files: FileRecord[], expected: FileRecord[]) {
+  const originals = new Map(expected.map(file => [file.id,file]));
+  return files.length > 0 && files.length === originals.size && new Set(files.map(f => f.id)).size === files.length &&
+    files.every(f => originals.get(f.id)?.path === f.path && originals.get(f.id)?.sizeBytes === f.sizeBytes);
+}
+
+/** Null is confirmed absence, not a transport failure. Only an earlier
+ * committed intent allows absence to stand in for an acknowledgement. */
+export function retireRegistration(client: Pick<ItemServices,"observe"|"removeRecord">, input: {
+  transfer: Transfer; operationId: string; pending: boolean; files(): FileRecord[]; seedOnly(): boolean;
+  assertActive(): void; claim(): boolean; finish(): void;
+}) {
+  const {transfer,operationId} = input;
+  return withRegistrationLock({clientId:transfer.clientId,infoHash:transfer.nativeId}, async () => {
+    input.assertActive();
+    const current = await client.observe(transfer);
+    input.assertActive();
+    if (!current) {
+      if (!input.pending) return false;
+    } else {
+      if (!ownedRegistration(current,transfer,input.seedOnly()).complete || !sameFiles(current.files,input.files()) ||
+          seedObligation(current.seedSeconds) !== "minimum-met" || !input.claim()) return false;
+      await client.removeRecord(transfer,operationId + ":" + transfer.id);
+      input.assertActive();
+      if (await client.observe(transfer)) return false;
+    }
+    input.assertActive();
+    input.finish();
+    return true;
+  });
+}
 
 type Binding = {
   ref: TorrentRef;
