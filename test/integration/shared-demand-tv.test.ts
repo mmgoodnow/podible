@@ -38,11 +38,12 @@ function setup(db: Database, root: string) {
     session: repo.identity.getSessionByTokenHash(token) };
   const fixture = fixtureTvCatalog();
   const { routes } = createTvRouter({ catalog: fixture.catalog });
-  const requestSeason = () => executeMethod(routes.request, ctx, { tmdbId: 70, seasonNumbers: [1] });
+  const requestSeason = (viewer = "viewer") => executeMethod(routes.request,
+    { ...ctx, session: repo.identity.getSessionByTokenHash(hashSessionToken(viewer)) }, { tmdbId: 70, seasonNumbers: [1] });
   const handler = createPodibleFetchHandler(repo, Date.now(), null);
-  async function rpc(method: "myRequest" | "withdraw", requestId: number) {
+  async function rpc(method: "myRequest" | "withdraw", requestId: number, viewer = "viewer") {
     const response = await handler(new Request("http://localhost/rpc", {
-      method: "POST", headers: { cookie: "podible_session=viewer", "Content-Type": "application/json" },
+      method: "POST", headers: { cookie: "podible_session=" + viewer, "Content-Type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: `tv.${method}`, params: { requestId } }),
     }));
     return response.json();
@@ -61,6 +62,26 @@ function setup(db: Database, root: string) {
   }
   return { repo, user, fixture, requestSeason, rpc, seasonIds, checkDemand };
 }
+
+test("a second viewer joins a TV job and sees progress but not private decisions", async () => {
+  using db = new Database(":memory:");
+  prepareConverted(db);
+  const { repo, requestSeason, rpc } = setup(db, "/fixture");
+  const other = repo.identity.upsertUser({ provider:"local",providerUserId:"other",username:"other",isAdmin:false });
+  repo.identity.createSession(other.id,hashSessionToken("other"),null,"browser");
+  const { request:first } = await requestSeason();
+  const original = repo.tv.acquisitions(first.targetId)[0]!;
+  repo.tv.decision(original.id,{ ...JSON.parse(original.decision_json!),private:"private-selection" });
+  const { request:second } = await requestSeason("other");
+  expect(second.requestId).not.toBe(first.requestId);
+  expect(second.acquisitions).toMatchObject([{id:original.id,jobId:original.job_id,status:"queued",decision:null}]);
+  await rpc("withdraw",first.requestId);
+  const detail = await rpc("myRequest",second.requestId,"other");
+  expect(detail).toMatchObject({ result:{ request:{ acquisitions:[{id:original.id,status:"queued",error:null}] } } });
+  expect(JSON.stringify(detail)).not.toContain("private-selection");
+  expect(repo.tv.requestCards(other.id)[0]?.latestJobId).toBe(original.job_id);
+  expect(repo.tv.acquisitions(first.targetId)).toHaveLength(1);
+});
 
 test.each(["fresh", "converted"])("TV request through publication and renewal shares one catalog with movie and book requests (%s)", async storage => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "shared-demand-tv-")));

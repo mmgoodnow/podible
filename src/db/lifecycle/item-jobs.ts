@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { requestGrace } from "@podible/engine/retention";
+import { allocateItems } from "@podible/engine/demand";
 import { LifecycleStore } from "@podible/lifecycle/store";
 import { RetirementStore } from "@podible/lifecycle/retirement";
 import type { JobStore } from "../job-store";
@@ -54,7 +55,7 @@ export class ItemJobs {
       SELECT a.id AS attempt,m.item_id AS item,a.reason,j.id AS jobId FROM lifecycle_acquisition_items m
       JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id AND a.status='open'
       JOIN jobs j ON j.acquisition_id=a.id AND j.type='item_lifecycle'
-      WHERE m.item_id IN (SELECT value FROM json_each(?)) ORDER BY j.id`).all(JSON.stringify(itemIds));
+      WHERE m.reserved=1 AND m.item_id IN (SELECT value FROM json_each(?)) ORDER BY j.id`).all(JSON.stringify(itemIds));
   }
 
   request(userId: number, family: string, work: Work) {
@@ -78,8 +79,8 @@ export class ItemJobs {
       }
       const missing = itemIds.filter(id => !this.store.item(id).active);
       const pending = this.open(missing).filter(row => row.reason !== "reuse");
-      const needed = missing.filter(id => !pending.some(row => row.item === id));
-      const jobId = needed.length ? this.enqueue(work.workId,"initial",needed) : pending[0]?.jobId ?? null;
+      const { needed, joined } = allocateItems(missing,pending.map(row => ({ job: row.jobId, items: [row.item] })));
+      const jobId = needed.length ? this.enqueue(work.workId,"initial",needed) : joined[0] ?? null;
       return { requestId,jobId };
     });
   }
@@ -90,8 +91,8 @@ export class ItemJobs {
       const open = this.open(itemIds);
       if (action !== "withdraw") {
         const pending = open.filter(row => row.reason === action);
-        const needed = itemIds.filter(id => !pending.some(row => row.item === id));
-        return { requestId,jobId: needed.length ? this.enqueue(workId,action,needed) : pending[0]!.jobId };
+        const { needed, joined } = allocateItems(itemIds,pending.map(row => ({ job: row.jobId, items: [row.item] })));
+        return { requestId,jobId: needed.length ? this.enqueue(workId,action,needed) : joined[0]! };
       }
       this.store.withdraw(requestId,userId);
       for (const { attempt,jobId } of open) if (this.store.status(attempt) === "cancelled")
@@ -140,7 +141,7 @@ export class ItemJobs {
     const items = this.db.query<{ id:string; workId:string; format:string; policyKey:string; reason:string },[string]>(`
       SELECT i.id,i.work_id AS workId,i.format,i.policy_key AS policyKey,a.reason
       FROM lifecycle_acquisition_items m JOIN lifecycle_items i ON i.id=m.item_id
-      JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id WHERE a.id=? AND a.status='open' ORDER BY i.id`).all(id);
+      JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id WHERE m.reserved=1 AND a.id=? AND a.status='open' ORDER BY i.id`).all(id);
     if (action === "retire" || !items.length || items.some(item => item.workId !== workId || item.reason !== action))
       throw new Error("Missing or mismatched acquisition coverage");
     const members = items.map(({ id,format,policyKey }) => {

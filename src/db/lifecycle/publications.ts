@@ -87,7 +87,8 @@ function publicationItems(db: Database, family: Family, target: number, version:
     WHERE version_id=? AND target_id=?`).all(version,target).map(row => row.item_id);
 }
 
-export function stagePublication(db: Database, family: Family, target: number, id: number, revision: number) {
+export function stagePublication(db: Database, family: Family, target: number, id: number, revision: number,
+  selected?: readonly string[]) {
   const at = new Date().toISOString();
   if (!usesLifecycle(db)) {
     db.run(`INSERT INTO ${family}_publications(target_id,version_id,expected_revision,created_at) VALUES(?,?,?,?)`,
@@ -98,7 +99,15 @@ export function stagePublication(db: Database, family: Family, target: number, i
   const version = family + ":" + id;
   const store = new VersionStore(db);
   if (family === "movie") coverMovie(db,version,scope);
-  store.begin(scope,revision,at,version,publicationItems(db,family,target,version));
+  store.begin(scope,revision,at,version,selected ?? publicationItems(db,family,target,version));
+}
+
+export function stagedEpisodes(db: Database, version: number) {
+  if (!usesLifecycle(db)) return null;
+  return db.query<{ episode: number }, [string]>(`
+    SELECT i.episode_id AS episode FROM lifecycle_publications p JOIN lifecycle_tv_items i USING(item_id)
+    WHERE p.version_id=? AND p.status='staged' ORDER BY i.episode_id`)
+    .all("tv:" + version).map(row => row.episode);
 }
 
 export function clearPublication(db: Database, family: Family, target: number, id: number) {

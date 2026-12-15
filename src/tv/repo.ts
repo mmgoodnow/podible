@@ -3,11 +3,11 @@ import { tvClaimColumns, wantedTvEpisodes } from "../media/tv-demand";
 import type { RequestClaim } from "@podible/engine/demand";
 import type { Database } from "bun:sqlite";
 import { requests } from "../db/lifecycle/demand";
-import { advanceTv, publicationScope, selectEpisode, stagePublication, clearPublication } from "../db/lifecycle/publications";
+import { advanceTv, publicationScope, selectEpisode, stagePublication, clearPublication, stagedEpisodes } from "../db/lifecycle/publications";
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { recordTvVersion } from "../db/lifecycle/video-versions";
 import { recordTvRejectionRelease, recordTvVersionReleases } from "../db/lifecycle/releases";
-import { finishVideoAttempt, recordVideoDecision, startVideoAttempt } from "../db/lifecycle/video-attempts";
+import { abandonedAttempts, finishVideoAttempt, latestTvJob, recordVideoDecision, startVideoAttempt, tvAttemptDemand } from "../db/lifecycle/video-attempts";
 import { bindTransfer } from "../db/lifecycle/bindings";
 import { refreshProofs } from "../db/lifecycle/file-proofs";
 import { versionDownloads } from "../db/lifecycle/origins";
@@ -46,6 +46,16 @@ function ids(values: number[]): number[] {
   return [...new Set(z.array(z.number().int().positive()).parse(values))].sort((a, b) => a - b);
 }
 type TvPublicationFile = Pick<TvContentFile, "id" | "sizeBytes" | "episodeIds">;
+
+function selectVersionFiles(version: TvVersion, episodeIds: number[]): TvVersion {
+  const wanted = new Set(episodeIds);
+  const files = version.files.filter(file => file.episodeIds.some(id => wanted.has(id)));
+  if (!files.length || episodeIds.some(id => !version.episodeIds.includes(id)))
+    throw new Error("Missing TV publication coverage");
+  if (files.some(file => file.episodeIds.some(id => !wanted.has(id))))
+    throw new Error("Cannot publish only part of a combined episode file");
+  return { ...version, files, episodeIds };
+}
 export function nativeTvRequestKey(tmdbId: number, seasonNumbers: number[], specialEpisodeKeys: string[] = []): string {
   const seasons = json([...seasonNumbers].sort((a, b) => a - b));
   // Keep the native-seasons prefix used to schedule metadata refresh for native requests.
@@ -572,7 +582,7 @@ export class TvRepo {
       SUM(CASE WHEN m.episode_id IS NOT NULL AND a.episode_id IS NULL
         AND COALESCE(unixepoch(json_extract(ep.metadata_json,'$.airDate')) > ?,1) THEN 1 ELSE 0 END) AS futureEpisodes,
       COALESCE(p.desired_presence='evicted',0) OR COUNT(m.episode_id)=0 AS evicted,
-      (SELECT job_id FROM tv_acquisitions WHERE request_id=r.id ORDER BY id DESC LIMIT 1) AS latestJobId,
+      ${latestTvJob(this.db)} AS latestJobId,
       json_group_array(DISTINCT n.season) AS seasons
       FROM tv_requests r JOIN tv_targets t ON t.id=r.target_id JOIN tv_entries e ON e.id=t.entry_id
       LEFT JOIN ${wantedTvEpisodes} m ON m.request_id=r.id
@@ -588,9 +598,10 @@ export class TvRepo {
     return Boolean(this.db.query("SELECT 1 FROM tv_requests WHERE user_id=? AND target_id=? AND withdrawn_at IS NULL").get(userId, targetId));
   }
 
-  withdrawRequest(id: number): void {
-    this.transaction(() => {
+  withdrawRequest(id: number) {
+    return this.transaction(() => {
       requests(this.db).withdraw("tv", id, new Date().toISOString());
+      return abandonedAttempts(this.db,"tv",id);
     });
   }
 
@@ -626,6 +637,27 @@ export class TvRepo {
     return this.db.query("SELECT * FROM tv_acquisitions WHERE target_id=? ORDER BY id DESC").all(targetId) as TvAcquisition[];
   }
 
+  sharesBatches() { return usesLifecycle(this.db); }
+
+  batchDemand(a: Pick<TvAcquisition,"id" | "reason" | "target_id">) {
+    // Season promotion requires a specific, still-authorized roster.
+    if (a.reason === "upgrade") return null;
+    return tvAttemptDemand(this.db,a.id,a.target_id);
+  }
+
+  reservation(a: TvAcquisition, requestId: number | null) {
+    if (a.finished_at) return null;
+    const job = a.job_id === null ? null : this.getJob(a.job_id);
+    if (job && job.status !== "queued" && job.status !== "running") return null;
+    const batch = this.batchDemand(a);
+    if (batch) {
+      const items = [...batch].filter(([,claims]) => requestId !== null && claims.includes(requestId)).map(([id]) => id);
+      return items.length ? { items } : null;
+    }
+    if (a.request_id !== requestId) return null;
+    return { items: a.decision_json ? decisionEpisodes(JSON.parse(a.decision_json)) : undefined };
+  }
+
   startAcquisition(targetId: number, reason: TvAcquisition["reason"], enqueue: (id: number) => number, requestId?: number, batchEpisodeIds?: number[]) {
     return this.transaction(() => {
       if (!this.target(targetId)) throw new Error("Unknown TV target");
@@ -639,13 +671,9 @@ export class TvRepo {
         const requested = new Set(requestId ? this.wantedEpisodeIds(requestId) : []);
         if (batchEpisodeIds.some(id => !requested.has(id))) throw new Error("Episode batch is outside this request");
       }
-      const existing = this.acquisitions(targetId).find((a) => {
-        if (a.request_id !== (requestId ?? null) || a.finished_at) return false;
-        const job = a.job_id === null ? null : this.getJob(a.job_id);
-        if (job && job.status !== "queued" && job.status !== "running") return false;
-        const scope = a.decision_json ? decisionEpisodes(JSON.parse(a.decision_json)) : undefined;
-        // Legacy/unscoped work owns the whole request; scoped work only reserves its episode batch.
-        return !batchEpisodeIds || !scope || scope.some(id => batchEpisodeIds!.includes(id));
+      const existing = this.acquisitions(targetId).find(a => {
+        const reserved = this.reservation(a,requestId ?? null);
+        return reserved && (!batchEpisodeIds || !reserved.items || reserved.items.some(id => batchEpisodeIds!.includes(id)));
       });
       if (existing) return { acquisition: existing, shared: true };
       const id = startVideoAttempt(this.db, { kind: "tv", targetId, reason, requestId },
@@ -691,6 +719,10 @@ export class TvRepo {
     return (this.db.query("SELECT id,acquisition_id FROM tv_versions WHERE target_id=? ORDER BY id DESC").all(targetId) as { id: number; acquisition_id: number }[])
       .map((row) => ({ version: this.version(row.id)!, acquisition: this.acquisition(row.acquisition_id)!,
         downloads: this.versionDownloads(row.id, row.acquisition_id) }));
+  }
+
+  attemptVersionId(acquisitionId: number) {
+    return this.db.query<{id:number},[number]>("SELECT id FROM tv_versions WHERE acquisition_id=?").get(acquisitionId)?.id;
   }
 
   recordVersion(acquisitionId: number, facts: unknown, rawFiles: TvContentFile[]): number {
@@ -756,17 +788,23 @@ export class TvRepo {
       title: string; year: number | null; tvdbId: number | null;
       staged: 0 | 1; selected: 0 | 1; season: number | null; episode: number | null;
     };
+    const staged = usesLifecycle(this.db)
+      ? `SELECT i.target_id, k.id AS version_id, i.episode_id FROM lifecycle_publications p
+         JOIN lifecycle_tv_items i USING(item_id) JOIN tv_version_keys k ON k.version_id=p.version_id
+         WHERE p.status='staged'`
+      : `SELECT p.target_id,p.version_id,m.episode_id FROM tv_publications p
+         JOIN tv_version_file_episodes m ON m.version_id=p.version_id`;
     // Find candidate files first, then read every episode in each file. Filtering
     // episode rows instead would hide partially selected multi-episode files.
     return this.db.query<Row, [number | null, number]>(`
-      WITH wanted_files AS (
+      WITH staged AS (${staged}), wanted_files AS (
         SELECT a.target_id,m.version_id,m.file_id
         FROM tv_active_episodes a
         JOIN tv_version_file_episodes m ON m.version_id=a.version_id AND m.episode_id=a.episode_id
         WHERE (?1 IS NULL OR a.target_id=?1)
         UNION
         SELECT p.target_id,vf.version_id,vf.file_id
-        FROM tv_publications p JOIN tv_version_files vf ON vf.version_id=p.version_id
+        FROM staged p JOIN tv_version_file_episodes vf ON vf.version_id=p.version_id AND vf.episode_id=p.episode_id
         WHERE ?2=1 AND (?1 IS NULL OR p.target_id=?1)
       )
       SELECT w.target_id AS targetId,w.version_id AS versionId,w.file_id AS fileId,
@@ -780,8 +818,8 @@ export class TvRepo {
       JOIN tv_version_files vf ON vf.version_id=w.version_id AND vf.file_id=w.file_id
       JOIN tv_entries e ON e.id=vf.entry_id
       JOIN managed_content_files f ON f.id=w.file_id
-      LEFT JOIN tv_publications p ON ?2=1 AND p.target_id=w.target_id AND p.version_id=w.version_id
       LEFT JOIN tv_version_file_episodes m ON m.version_id=w.version_id AND m.file_id=w.file_id
+      LEFT JOIN staged p ON ?2=1 AND p.target_id=w.target_id AND p.version_id=w.version_id AND p.episode_id=m.episode_id
       LEFT JOIN tv_active_episodes a ON a.target_id=w.target_id AND a.version_id=w.version_id AND a.episode_id=m.episode_id
       LEFT JOIN tv_episode_numbering n ON n.entry_id=vf.entry_id AND n.episode_id=m.episode_id AND n.scheme='tvdb:aired'
       ORDER BY w.target_id,w.version_id,vf.sequence,m.episode_id
@@ -804,10 +842,18 @@ export class TvRepo {
     return { target, version };
   }
 
-  stagePublication(targetId: number, versionId: number, expectedRevision?: number): void {
+  stagedVersion(versionId: number) {
+    const version = this.version(versionId);
+    if (!version) throw new Error("Missing TV publication version");
+    const episodes = stagedEpisodes(this.db,versionId);
+    return episodes ? selectVersionFiles(version,episodes) : version;
+  }
+
+  stagePublication(targetId: number, versionId: number, expectedRevision?: number, selected?: number[]): void {
     this.transaction(() => {
       assertVersionContentAvailable(this.db, "tv", versionId);
-      const { target } = this.ownedVersion(targetId, versionId);
+      const { target, version } = this.ownedVersion(targetId, versionId);
+      if (selected) selectVersionFiles(version,selected);
       const prior = this.publications().find((p) => p.target_id === targetId);
       if (prior) {
         if (prior.version_id !== versionId) throw new Error("Another TV publication is pending");
@@ -817,7 +863,7 @@ export class TvRepo {
       }
       const revision = expectedRevision ?? target.revision;
       if (target.revision !== revision) throw new Error("TV target changed during publication");
-      stagePublication(this.db, "tv", targetId, versionId, revision);
+      stagePublication(this.db, "tv", targetId, versionId, revision, selected?.map(id => `tv:${targetId}:${id}`));
     });
   }
 
@@ -906,10 +952,11 @@ export class TvRepo {
   promotePublication(targetId: number, versionId: number, expectedRevision: number, options?: { plexVerified: true; verifiedSeasonPack?: true }): void {
     this.transaction(() => {
       assertVersionContentAvailable(this.db, "tv", versionId);
-      const { target, version } = this.ownedVersion(targetId, versionId);
+      const { target } = this.ownedVersion(targetId, versionId);
       const publication = this.publications().find((p) => p.target_id === targetId);
       if (!publication || publication.version_id !== versionId || publication.expected_revision !== expectedRevision)
         throw new Error("TV publication is not staged at the expected revision");
+      const version = this.stagedVersion(versionId);
       const active = this.activeEpisodes(targetId);
       if (target.revision === expectedRevision + 1 && version.episodeIds.every((id) => active.some((a) => a.episode_id === id && a.version_id === versionId))) return;
       const next = new Map(active.map((ep) => [ep.episode_id, ep.version_id]));
@@ -938,9 +985,10 @@ export class TvRepo {
 
   clearPublication(targetId: number, versionId: number): void {
     this.transaction(() => {
-      const { target, version } = this.ownedVersion(targetId, versionId);
+      const { target } = this.ownedVersion(targetId, versionId);
       const publication = this.publications().find((p) => p.target_id === targetId);
       if (!publication) return;
+      const version = this.stagedVersion(versionId);
       const active = this.activeEpisodes(targetId);
       if (publication.version_id !== versionId || target.revision !== publication.expected_revision + 1 ||
         !version.episodeIds.every((id) => active.some((a) => a.episode_id === id && a.version_id === versionId)))

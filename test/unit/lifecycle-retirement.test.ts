@@ -162,7 +162,7 @@ for (const [reason,sql] of Object.entries({
   "partial mapping": "DELETE FROM lifecycle_file_sources WHERE item_id='b'",
   "missing pack file": "DELETE FROM lifecycle_version_files WHERE item_id='b'",
   "partial reuse": "DELETE FROM lifecycle_seed_files WHERE file_id='b'",
-  "unproven sibling of the source": "INSERT INTO lifecycle_items VALUES('c','work','unit','c'); INSERT INTO lifecycle_acquisition_items VALUES('attempt','c')",
+  "unproven sibling of the source": "INSERT INTO lifecycle_items VALUES('c','work','unit','c'); INSERT INTO lifecycle_acquisition_items VALUES('attempt','c',0)",
   "cancelled owner": "UPDATE lifecycle_acquisitions SET status='cancelled' WHERE id='attempt'",
   "unowned seed": "INSERT INTO lifecycle_seed_files VALUES('seed','a',NULL)",
   "foreign sibling": "INSERT INTO lifecycle_works VALUES('foreign','fixture'); UPDATE lifecycle_items SET work_id='foreign' WHERE id='b'",

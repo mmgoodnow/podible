@@ -70,7 +70,7 @@ test("offer, shared attempt and progress use one guarded transaction", () => {
   const row = releases.create({ ...offer, status: "imported" });
   expect(releases.byProviderGuid("fixture", "guid")).toEqual(row);
   expect(db.query("SELECT * FROM lifecycle_acquisition_items").get())
-    .toEqual({ acquisition_id: "book:" + row.id, item_id: "ebook:7" });
+    .toEqual({ acquisition_id: "book:" + row.id, item_id: "ebook:7", reserved: 1 });
   expect(db.query("SELECT * FROM lifecycle_acquisitions").get()).toMatchObject({
     id: "book:" + row.id, reason: "snatch", phase: "imported", status: "finished",
     created_at: row.snatched_at, updated_at: row.updated_at, finished_at: row.updated_at, error: null,

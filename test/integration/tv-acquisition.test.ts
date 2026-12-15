@@ -8,11 +8,13 @@ import bencode from "bencode";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
+import { LostLease } from "../../src/runtime/lease";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { acquireTv, tvAcquisitionBatch, queueTvAcquisition, queueTvSeasons } from "../../src/tv/acquisition";
+import { withdrawTvRequest } from "../../src/tv/service";
 import { PlexTvLibrary } from "../../src/tv/plex";
 import { tvRoots, tvViewEntries, type TvPublishedFile } from "../../src/tv/publication";
 import type { TvServices } from "../../src/tv/runtime";
@@ -313,6 +315,190 @@ type Runtime = Awaited<ReturnType<typeof testWorker>>;
 // Real filesystem publication and SQLite polling can slow down on shared runners.
 const publicationWaitMs = 25_000;
 const publicationTestTimeoutMs = 40_000;
+
+test("overlapping TV requests share only covered items; the last interested viewer cancels each batch", async () => {
+  const s = await setup(["tvdb:201", "tvdb:202"]);
+  try {
+    convertApplication(s.db);
+    const other = s.repo.identity.upsertUser({ provider:"local",providerUserId:"other",username:"other",isAdmin:false });
+    const [pack] = queueTvSeasons(s.repo,s.request.requestId);
+    const second = s.repo.tv.request(other.id,catalog(),defaultVideoQualityPolicy,["tvdb:202","tvdb:203"]);
+    const joined = queueTvSeasons(s.repo,second.requestId);
+    expect(joined.map(q => q.shared)).toEqual([true,false]);
+    expect(joined[0]!.acquisition.id).toBe(pack!.acquisition.id);
+    expect(JSON.parse(joined[1]!.acquisition.decision_json!).batchEpisodeIds).toEqual([second.episodeIds[1]!]);
+    expect(queueTvSeasons(s.repo,second.requestId).every(q => q.shared)).toBe(true);
+    s.reopen();
+    withdrawTvRequest(s.repo,s.request.requestId);
+    for (const { acquisition } of joined) expect(s.repo.getJobStatus(acquisition.job_id!)).toBe("queued");
+    expect(s.repo.tv.reservation(pack!.acquisition,second.requestId)?.items).toEqual([second.episodeIds[0]!]);
+    withdrawTvRequest(s.repo,second.requestId);
+    for (const { acquisition } of joined) expect(s.repo.getJobStatus(acquisition.job_id!)).toBe("cancelled");
+    expect(s.db.query("SELECT status FROM lifecycle_acquisitions").values()).toEqual([["cancelled"],["cancelled"]]);
+  } finally { await s.close(); }
+});
+
+test.each(["queued","verifying"])("shared TV batch publishes only wanted episodes after restart and withdrawal while %s", async phase => {
+  const s = await setup(["tvdb:201","tvdb:202"]);
+  try {
+    convertApplication(s.db);
+    const [pack] = queueTvSeasons(s.repo,s.request.requestId);
+    const other = s.repo.identity.upsertUser({ provider:"local",providerUserId:"other",username:"other",isAdmin:false });
+    const second = s.repo.tv.request(other.id,catalog(),defaultVideoQualityPolicy,["tvdb:202"]);
+    expect(queueTvSeasons(s.repo,second.requestId)).toMatchObject([{ shared:true,acquisition:{id:pack!.acquisition.id} }]);
+    if (phase === "queued") withdrawTvRequest(s.repo,s.request.requestId);
+    s.reopen();
+    s.fixture.addPack("shared",["tvdb:201","tvdb:202"]);
+    const checked: number[][] = [];
+    const verify = s.fixture.services.library.verify;
+    s.fixture.services.library.verify = async (entry, files) => {
+      checked.push(files.flatMap(file => file.episodes.map(ep => ep.id)).sort());
+      if (phase === "verifying" && checked.length === 1) withdrawTvRequest(s.repo,s.request.requestId);
+      return verify(entry,files);
+    };
+    const tick = operationDispatcher({ repo:s.repo,getSettings:s.context.getSettings,tvServices:s.fixture.services });
+    const job = pack!.acquisition.job_id!;
+    const deadline = Date.now()+10000;
+    while (Date.now()<deadline && s.repo.getJobStatus(job)==="queued") {
+      s.repo.operations.signalTransfers();
+      if (!await tick()) await Bun.sleep(5);
+    }
+    expect(s.repo.getJob(job)).toMatchObject({ status:"succeeded" });
+    expect(s.fixture.sourceAdds).toBe(1);
+    expect(s.repo.tv.activeEpisodes(second.targetId).map(row => row.episode_id)).toEqual(second.episodeIds);
+    expect(checked).toEqual(phase === "queued" ? [second.episodeIds] : [s.request.episodeIds,second.episodeIds]);
+    expect(tvViewEntries(s.repo.tv,s.roots)).toHaveLength(1);
+    if (phase === "verifying") {
+      const selected = s.repo.tv.activeEpisodes(second.targetId)[0]!;
+      expect(s.repo.tv.version(selected.version_id)?.files).toHaveLength(2);
+    }
+    expect(s.repo.tv.acquisitions(second.targetId)).toHaveLength(1);
+  } finally { await s.close(); }
+},publicationTestTimeoutMs);
+
+test("a late viewer does not join a narrowed search for other episodes", async () => {
+  const s = await setup(["tvdb:201","tvdb:202","tvdb:203"]);
+  try {
+    convertApplication(s.db);
+    const [pack] = queueTvSeasons(s.repo,s.request.requestId);
+    const other = s.repo.identity.upsertUser({ provider:"local",providerUserId:"other",username:"other",isAdmin:false });
+    s.repo.tv.request(other.id,catalog(),defaultVideoQualityPolicy,["tvdb:202","tvdb:203"]);
+    withdrawTvRequest(s.repo,s.request.requestId);
+    const search = s.fixture.services.search;
+    let joined: ReturnType<typeof queueTvSeasons> | undefined;
+    s.fixture.services.search = async (...args) => {
+      if (!joined) {
+        const third = s.repo.identity.upsertUser({ provider:"local",providerUserId:"third",username:"third",isAdmin:false });
+        const late = s.repo.tv.request(third.id,catalog(),defaultVideoQualityPolicy,["tvdb:201"]);
+        joined = queueTvSeasons(s.repo,late.requestId);
+      }
+      return search(...args);
+    };
+    await acquireTv(s.context,s.repo.getJob(pack!.acquisition.job_id!)!,s.fixture.services);
+    expect(joined).toMatchObject([{shared:false}]);
+    expect(s.repo.tv.acquisitions(s.request.targetId).filter(a => !a.finished_at)).toHaveLength(1);
+  } finally { await s.close(); }
+});
+
+test.each(["interrupted","combined"])("partial TV publication hands off uncovered episodes (%s)", async scenario => {
+  const keys = ["tvdb:201","tvdb:202","tvdb:203"];
+  const s = await setup(keys);
+  try {
+    convertApplication(s.db);
+    const [pack] = queueTvSeasons(s.repo,s.request.requestId);
+    const other = s.repo.identity.upsertUser({ provider:"local",providerUserId:"other",username:"other",isAdmin:false });
+    const second = s.repo.tv.request(other.id,catalog(),defaultVideoQualityPolicy,keys.slice(1));
+    const combined = scenario === "combined";
+    s.fixture.addPack("partial",combined ? [keys[0]!,keys[2]!] : keys.slice(0,2));
+    if (combined) {
+      const decider = s.fixture.services.decider;
+      s.fixture.services.decider = entry => {
+        const original = decider(entry);
+        return { ...original, async inspect(input) {
+          const plan = await original.inspect(input);
+          plan.files[0]!.episodeIds.push(second.episodeIds[0]!);
+          return plan;
+        } };
+      };
+    } else {
+      s.db.exec(`CREATE TRIGGER interrupt_finish BEFORE UPDATE OF status ON lifecycle_acquisitions
+        WHEN NEW.status='finished' BEGIN SELECT RAISE(ABORT,'interrupt finish'); END`);
+    }
+    let checks = 0;
+    s.fixture.services.library.verify = async () => {
+      if (++checks === 1) withdrawTvRequest(s.repo,s.request.requestId);
+      return true;
+    };
+    const job = pack!.acquisition.job_id!;
+    const drive = async () => {
+      const tick = operationDispatcher({repo:s.repo,getSettings:s.context.getSettings,tvServices:s.fixture.services});
+      const deadline = Date.now()+10000;
+      while (Date.now()<deadline && s.repo.getJobStatus(job)==="queued") {
+        s.repo.operations.signalTransfers();
+        if (!await tick()) await Bun.sleep(5);
+      }
+    };
+    if (!combined) {
+      await expect(drive()).rejects.toThrow("interrupt finish");
+      expect(s.repo.tv.activeEpisodes(second.targetId)).toHaveLength(1);
+      s.reopen();
+      s.db.exec("DROP TRIGGER interrupt_finish; UPDATE operations SET due_ms=0 WHERE kind='tv_acquire'");
+    }
+    await drive();
+    expect(s.repo.getJobStatus(job)).toBe("succeeded");
+    expect(checks).toBe(2);
+    expect(s.repo.tv.target(second.targetId)?.revision).toBe(1);
+    expect(s.repo.tv.activeEpisodes(second.targetId).map(row => row.episode_id)).toEqual([second.episodeIds[combined ? 1 : 0]!]);
+    const remaining = s.repo.tv.acquisitions(second.targetId).filter(a => !a.finished_at);
+    expect(remaining).toHaveLength(1);
+    expect(JSON.parse(remaining[0]!.decision_json!).batchEpisodeIds).toEqual([second.episodeIds[combined ? 0 : 1]!]);
+    if (combined) {
+      const job = s.repo.getJob(remaining[0]!.job_id!)!;
+      await acquireTv(s.context,job,s.fixture.services);
+      expect(s.repo.tv.acquisition(remaining[0]!.id)?.finished_at).toBeTruthy();
+      expect(s.repo.tv.activeEpisodes(second.targetId)).toHaveLength(1);
+      expect(s.repo.tv.acquisitions(second.targetId)).toHaveLength(2);
+    }
+    expect(s.fixture.sourceAdds).toBe(1);
+  } finally { await s.close(); }
+},publicationTestTimeoutMs);
+
+test("last withdrawal while verifying leaves durable view cleanup, not a published or deleted pack", async () => {
+  const s = await setup(["tvdb:201","tvdb:202"]);
+  try {
+    convertApplication(s.db);
+    const [pack] = queueTvSeasons(s.repo,s.request.requestId);
+    s.fixture.addPack("withdrawn",["tvdb:201","tvdb:202"]);
+    s.fixture.services.library.verify = async () => {
+      withdrawTvRequest(s.repo,s.request.requestId);
+      return true;
+    };
+    const dispatcher = () => operationDispatcher({repo:s.repo,getSettings:s.context.getSettings,tvServices:s.fixture.services});
+    const tick = dispatcher();
+    const job = pack!.acquisition.job_id!;
+    const deadline = Date.now()+10000;
+    const run = async () => {
+      while (Date.now()<deadline && s.repo.getJobStatus(job)==="queued") {
+        s.repo.operations.signalTransfers();
+        if (!await tick()) await Bun.sleep(5);
+      }
+    };
+    await expect(run()).rejects.toBeInstanceOf(LostLease);
+    expect(s.repo.getJobStatus(job)).toBe("cancelled");
+    expect(s.repo.tv.publications()).toHaveLength(1);
+    s.reopen();
+    const cleanup = s.db.query<{id:number},[]>("SELECT id FROM jobs WHERE type='tv_reconcile'").get()!;
+    const resume = dispatcher();
+    while (Date.now()<deadline && s.repo.getJobStatus(cleanup.id)==="queued") {
+      if (!await resume()) await Bun.sleep(5);
+    }
+    expect(s.repo.getJobStatus(cleanup.id)).toBe("succeeded");
+    expect(s.repo.tv.publications()).toEqual([]);
+    expect(tvViewEntries(s.repo.tv,s.roots)).toEqual([]);
+    expect(s.db.query("SELECT count(*) FROM lifecycle_version_files").values()).toEqual([[2]]);
+    expect(s.fixture.sourceAdds).toBe(1);
+  } finally { await s.close(); }
+},publicationTestTimeoutMs);
 
 test("resuming a waiting TV batch clears temporary pack status on publication", async () => {
   const s = await setup(["tvdb:201"]);

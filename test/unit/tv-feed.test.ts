@@ -3,6 +3,8 @@ import { enqueueReleaseMatches } from "../../src/media/enqueue-release-matches";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
+import { withdrawTvRequest } from "../../src/tv/service";
 import { BooksRepo } from "../../src/repo";
 import { ReleaseIndexerError, type ReleaseOffer } from "../../src/media/offers";
 import { refreshFeedOffer } from "../../src/media/feed-offers";
@@ -176,6 +178,22 @@ test("one compatible target unions separate active requests without losing per-r
   const evidence = f.acquisitions().map(a => JSON.parse(a.decision_json!).feedEvidence);
   expect(evidence.find(e => e.requestId === second.requestId).requestedEpisodeIds).toEqual(second.episodeIds);
   expect(f.receipts()).toHaveLength(2); // One receipt per release/target, not per user request.
+}));
+
+test("RSS allocates a shared episode once and keeps it for the remaining viewer", () => fixture(async f => {
+  convertApplication(f.db);
+  const second = f.repo.tv.request(f.users[1]!.id, f.input, f.settings.movies.qualityPolicy, ["tvdb:101"]);
+  await matchTvFeed(f.ctx,f.job(),f.matches);
+  expect(f.acquisitions()).toHaveLength(1);
+  const job = f.acquisitions()[0]!;
+  expect(f.decision().feedEvidence.requestedEpisodeIds).toEqual(second.episodeIds);
+  expect(f.receipts()).toHaveLength(2);
+  const other = job.request_id === second.requestId ? f.requested.requestId : second.requestId;
+  withdrawTvRequest(f.repo,job.request_id!);
+  expect(queueTvSeasons(f.repo,other)).toMatchObject([{shared:true,acquisition:{id:job.id}}]);
+  expect(f.repo.getJobStatus(job.job_id!)).toBe("queued");
+  withdrawTvRequest(f.repo,other);
+  expect(f.repo.getJobStatus(job.job_id!)).toBe("cancelled");
 }));
 
 test("published coverage, withdrawn requests, future/undated episodes never trigger feed acquisitions", () => fixture(async f => {

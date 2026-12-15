@@ -33,6 +33,27 @@ converted database. The album and mixed catalog tests exercise both paths.
 Pre-cutover installations still need the old writers until an authorized
 offline migration. An inventory copy is never an application installation.
 
+**Shared revision 7:** [attempt membership](../packages/lifecycle/attempts.ts)
+distinguishes reserved items from additional file evidence. Only a reservation
+can absorb a new request. Both still count for ownership checks. Offline
+conversion and the transactional upgrade from shared revisions 5 and 6
+use the saved TV batch, not the whole request or every file in a pack.
+The [worker tests](../test/integration/tv-acquisition.test.ts) exercise
+overlapping batches, restart and withdrawal during Plex verification: verify
+the remaining episodes again, keep all file evidence, and never split a
+combined file. Last withdrawal revokes the worker lease and queues view
+cleanup. [RSS](../test/unit/tv-feed.test.ts) and direct requests use the
+same item allocation rule as the album. Explicit promotion consent still
+belongs to the approving request. Book admission, historical unscoped jobs
+and the parallel family execution paths remain separate gates.
+
+Independent review found three failures reproduced in the local worker:
+late viewers joining a search that had dropped their episode, an interrupted
+finish rejecting its own promoted episode on restart, and an indivisible file
+blocking a separate episode. Reservations now narrow before discovery.
+Restart accepts only this attempt's own promoted coverage. Recovery publishes
+whole eligible files and hands off uncovered items to the remaining viewers.
+
 **Shared revision 6:** eviction is live intent, not a flag copied at import.
 The engine reads current retention decisions, including individual episode
 exclusions. [Season cleanup](../test/integration/tv-retention.test.ts)
@@ -138,7 +159,8 @@ Run `bun run rehearse:lifecycle /path/to/closed-backup.sqlite` on a **closed
 backup of the current application schema**, never a live WAL database. Budget
 space for two private copies plus SQLite working space. One checks complete
 inventory parity. The other compares the original rows against all 24
-read-only views. After reopening both copies, the rehearsal compares transfer
+read-only views. After reopening both copies, the rehearsal compares catalog
+identity, request membership, job reservations, additional file coverage, transfer
 and file identities, acquisition and job bindings, releases, suspended items,
 version coverage, contributing releases, file sources and video publications
 in both directions. The raw inventory does

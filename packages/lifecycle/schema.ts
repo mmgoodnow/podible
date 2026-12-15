@@ -56,6 +56,8 @@ function createDemand(db: Database) {
   `);
 }
 
+export const reservationColumn = "reserved INTEGER NOT NULL DEFAULT 1 CHECK(reserved IN (0,1))";
+
 export function installAttempts(db: Database) {
   db.exec(`
     CREATE TABLE lifecycle_acquisitions(
@@ -67,6 +69,7 @@ export function installAttempts(db: Database) {
     CREATE TABLE lifecycle_acquisition_items(
       acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions,
       item_id TEXT NOT NULL REFERENCES lifecycle_items,
+      ${reservationColumn},
       PRIMARY KEY(acquisition_id,item_id)
     ) STRICT;
     CREATE INDEX lifecycle_item_attempts ON lifecycle_acquisition_items(item_id);

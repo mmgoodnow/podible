@@ -5,6 +5,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { adoptContentFile } from "../../src/media/content-store";
 import { prepareVideoStorage } from "../../src/media/video-storage";
@@ -58,28 +59,44 @@ async function setup() {
 
 const verifiedLibrary = { scan: async () => {}, verify: async () => true };
 
-test("TV view enumeration uses one query and keeps staged files separate from recovery scope", async () => {
+test.each(["old","converted"])("TV view enumeration uses one data query and keeps staged files separate from recovery scope (%s)", async storage => {
   const s = await setup();
   try {
+    if (storage === "converted") convertApplication(s.db);
     const [one, two, three] = s.request.episodeIds;
     const old = await s.makeVersion([[one!, two!]]);
     await publishTvVersion({ repo: s.repo.tv, roots: s.roots, targetId: s.request.targetId, versionId: old, library: verifiedLibrary });
     const pending = await s.makeVersion([[three!]]);
     s.repo.tv.stagePublication(s.request.targetId, pending);
     const original = s.db.query.bind(s.db);
-    let queries = 0;
-    s.db.query = ((...args: Parameters<Database["query"]>) => { queries++; return original(...args); }) as Database["query"];
+    const queries: string[] = [];
+    s.db.query = ((...args: Parameters<Database["query"]>) => { queries.push(args[0]); return original(...args); }) as Database["query"];
     expect(tvViewEntries(s.repo.tv, s.roots).map(entry => entry.relativePath)).toEqual([
       `Anime Sequel (2019) {tvdb-307375}/Season 02/Anime Sequel - S02E01-E02 - t${s.request.targetId}v${old}.mkv`,
       `Anime Sequel (2019) {tvdb-307375}/Season 02/Anime Sequel - S02E03 - t${s.request.targetId}v${pending}.mkv`,
     ]);
-    expect(queries).toBe(1);
+    // A fixed installation check precedes enumeration, never one lookup per file.
+    expect(queries.filter(sql => !/FROM (sqlite_schema|lifecycle_installation)\b/.test(sql))).toHaveLength(1);
+    expect(queries.length).toBeLessThanOrEqual(3);
     expect(tvViewEntries(s.repo.tv, s.roots, { targetId: s.request.targetId, includeStaged: false })).toHaveLength(1);
     expect(tvViewEntries(s.repo.tv, s.roots, { targetId: s.request.targetId + 1, includeStaged: true })).toEqual([]);
 
     // Fail closed if an inconsistent selection ever leaves half of a combined file active.
-    s.db.query("DELETE FROM tv_active_episodes WHERE target_id=? AND episode_id=?").run(s.request.targetId, two!);
+    if (storage === "converted") s.db.run("DELETE FROM lifecycle_publications WHERE item_id=? AND status='active'",[`tv:${s.request.targetId}:${two}`]);
+    else s.db.query("DELETE FROM tv_active_episodes WHERE target_id=? AND episode_id=?").run(s.request.targetId, two!);
     expect(() => tvViewEntries(s.repo.tv, s.roots)).toThrow("Cannot partially replace a combined episode file");
+  } finally { await s.close(); }
+});
+
+test("withdrawal cannot turn a combined file into a single episode", async () => {
+  const s = await setup();
+  try {
+    convertApplication(s.db);
+    const [one,two] = s.request.episodeIds;
+    const version = await s.makeVersion([[one!,two!]]);
+    expect(() => s.repo.tv.stagePublication(s.request.targetId,version,undefined,[two!])).toThrow("combined episode");
+    expect(s.repo.tv.publications()).toEqual([]);
+    expect(tvViewEntries(s.repo.tv,s.roots)).toEqual([]);
   } finally { await s.close(); }
 });
 

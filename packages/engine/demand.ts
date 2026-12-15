@@ -29,6 +29,20 @@ export function requesterCount(claims: readonly Claim[]) {
   return new Set(claims.map(claim => claim.userId)).size;
 }
 
+/** Reserve each item once. A single request can join multiple in-flight
+ * batches, and still need a new batch for the uncovered remainder. */
+export function allocateItems<Id, Job>(ids: readonly Id[], reservations: Iterable<{
+  job: Job; items: readonly Id[];
+}>) {
+  const needed = new Set(ids);
+  const joined = new Set<Job>();
+  for (const { job, items } of reservations) {
+    for (const item of items) if (needed.delete(item)) joined.add(job);
+    if (!needed.size) break;
+  }
+  return { needed: [...needed], joined: [...joined] };
+}
+
 export type RequestLifetime = Readonly<{ createdAt: string; withdrawnAt: string | null }>;
 
 /** Only a new lifetime restarts retention grace. Replays preserve both timestamps. */

@@ -42,7 +42,7 @@ export class VersionStore {
     // A verified pack can contain more than the original search batch.
     // Record what the attempt supplied without inventing new demand.
     if (input.acquisitionId !== null)
-      new AttemptStore(this.db).cover(input.acquisitionId,input.items.map(item => item.itemId));
+      new AttemptStore(this.db).cover(input.acquisitionId,input.items.map(item => item.itemId),"evidence");
     this.db.run("INSERT INTO lifecycle_versions VALUES(?,?,?)",[input.id,input.acquisitionId,input.createdAt]);
     for (const { itemId, files } of input.items) {
       this.db.run("INSERT INTO lifecycle_version_items VALUES(?,?)",[input.id,itemId]);

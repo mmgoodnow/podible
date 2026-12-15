@@ -42,7 +42,7 @@ test("book attempts preserve distinct releases, format, and orphaned transfer hi
       { id: "book:3", status: "open", created_at: start, finished_at: null },
     ]);
   expect(db.query("SELECT * FROM lifecycle_acquisition_items ORDER BY acquisition_id").values())
-    .toEqual([["book:1","audio:7"],["book:2","ebook:7"],["book:3","audio:7"]]);
+    .toEqual([["book:1","audio:7",1],["book:2","ebook:7",1],["book:3","audio:7",1]]);
   expect(db.query("SELECT * FROM lifecycle_releases ORDER BY id").all()).toEqual([
     { id: "book:1", provider: "index", external_id: "guid" },
     { id: "book:2", provider: "index", external_id: "guid" },
@@ -114,7 +114,7 @@ test("TV imports only scoped episodes and proven files, not request-wide or sing
     VALUES('f',3,'seed','${end}'),('gone',3,'seed','${end}');
   `);
   expect(db.query("SELECT * FROM lifecycle_acquisition_items ORDER BY 1,2").values())
-    .toEqual([["tv:1","tv:4:1"],["tv:1","tv:4:2"],["tv:2","tv:4:3"]]);
+    .toEqual([["tv:1","tv:4:1",1],["tv:1","tv:4:2",1],["tv:2","tv:4:3",0]]);
   expect(db.query("SELECT provider FROM lifecycle_releases WHERE id='offer:key'").values()).toEqual([["index"]]);
   expect(db.query("SELECT * FROM lifecycle_transfer_files ORDER BY 1,2").values())
     .toEqual([["torrent:2","managed:f"],["torrent:3","managed:f"]]);

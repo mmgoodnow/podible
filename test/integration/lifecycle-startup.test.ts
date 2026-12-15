@@ -50,6 +50,7 @@ test("revision 5 upgrades atomically and stale eviction snapshots never override
   db.exec(`
     DROP INDEX lifecycle_movie_suspensions;
     DROP TABLE lifecycle_version_releases;
+    ALTER TABLE lifecycle_acquisition_items DROP COLUMN reserved;
     DROP VIEW lifecycle_suspensions;
     ALTER TABLE lifecycle_items ADD COLUMN evicted INTEGER NOT NULL DEFAULT 0 CHECK(evicted IN (0,1));
     UPDATE lifecycle_installation SET revision=5;
@@ -69,7 +70,7 @@ test("revision 5 upgrades atomically and stale eviction snapshots never override
   expect(store.item("first").evicted).toBe(false);
   expect(store.item("second").evicted).toBe(true);
   using worker = openDatabase(f.file);
-  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[6]]);
+  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[7]]);
   expect(worker.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 

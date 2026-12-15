@@ -19,7 +19,9 @@ function rehearseApplication(source: string, copy: string, inventory: string) {
       db.query("PRAGMA foreign_key_check").get()) throw new Error("Application rehearsal failed integrity checks");
   db.query("ATTACH DATABASE ? AS inventory").run(inventory);
   verifyConversion(db);
-  for (const table of ["jobs","lifecycle_transfers","lifecycle_acquisition_transfers","lifecycle_files","lifecycle_transfer_files",
+  for (const table of ["jobs","lifecycle_works","lifecycle_items","lifecycle_requests","lifecycle_request_items",
+    "lifecycle_acquisitions","lifecycle_acquisition_items",
+    "lifecycle_transfers","lifecycle_acquisition_transfers","lifecycle_files","lifecycle_transfer_files",
     "lifecycle_releases","lifecycle_acquisition_releases","lifecycle_versions","lifecycle_version_items",
     "lifecycle_version_files","lifecycle_file_sources","lifecycle_publications","lifecycle_version_transfers",
     "lifecycle_seed_files","lifecycle_origin_holds","lifecycle_version_releases","lifecycle_suspensions"]) {
@@ -45,7 +47,8 @@ function rehearseApplication(source: string, copy: string, inventory: string) {
     (SELECT count(*) FROM lifecycle_versions) AS versions,
     (SELECT count(*) FROM lifecycle_publications WHERE status='active') AS active,
     (SELECT count(*) FROM lifecycle_publications WHERE status='staged') AS staged,
-    (SELECT count(*) FROM lifecycle_acquisition_items) AS coverage`).get();
+    (SELECT count(*) FROM lifecycle_acquisition_items) AS coverage,
+    (SELECT count(*) FROM lifecycle_acquisition_items WHERE reserved=1) AS reservations`).get();
 }
 
 function stamp(path: string) {

@@ -39,7 +39,20 @@ export function importAttempts(db: Database): void {
 
   `);
   importEpisodeScope(db);
+  classifyReservations(db);
   importJobLinks(db);
+}
+
+// File coverage and rejected candidates are useful for provenance but never
+// authorize a job to reserve a second viewer's episodes.
+export function classifyReservations(db: Database) {
+  db.exec(`
+    UPDATE lifecycle_acquisition_items AS m SET reserved=EXISTS(
+      SELECT 1 FROM json_each(CASE WHEN json_valid(a.decision_json)
+        THEN a.decision_json ELSE '{}' END,'$.batchEpisodeIds') ep
+      WHERE ep.type='integer' AND m.item_id='tv:' || a.target_id || ':' || ep.value
+    ) FROM tv_acquisitions a WHERE m.acquisition_id='tv:' || a.id;
+  `);
 }
 
 export function importTransfers(db: Database): void {

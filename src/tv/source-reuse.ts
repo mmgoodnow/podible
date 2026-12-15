@@ -85,7 +85,9 @@ export async function reusableTvSources(repo: BooksRepo, targetId: number, acqui
   const useful: { source: TvSource; skipFileIndexes: number[] }[] = [];
   let consumed = 0;
   for (const { source, accounted } of sources.values()) {
-    const skipFileIndexes = [...accounted].filter(([, ids]) => !missingEpisodeIds.some((id) => ids.has(id))).map(([index]) => index);
+    // Never offer part of a known combined file as a standalone episode.
+    const skipFileIndexes = [...accounted].filter(([, ids]) => ![...ids].every(id => missingEpisodeIds.includes(id)))
+      .map(([index]) => index);
     if (source.manifest.files.every((file, index) => !playableVideoMember(file.path) || skipFileIndexes.includes(index))) consumed++;
     else useful.push({ source, skipFileIndexes });
   }

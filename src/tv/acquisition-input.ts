@@ -1,4 +1,5 @@
 import type { TvInspectionStore } from "./inspection";
+import { allocateItems } from "@podible/engine/demand";
 import { formatJobs } from "../media/formats";
 import { createHash, randomUUID } from "node:crypto";
 import type { JobRow } from "../app-types";
@@ -32,16 +33,16 @@ export function queueTvSeasons(repo: BooksRepo, requestId: number, reason: "init
   return repo.transaction(() => {
     const request = repo.tv.requestById(requestId);
     if (!request || request.withdrawn_at) throw new Error("Unknown active TV request");
-    let remaining = repo.tv.missingEpisodes(requestId).filter(ep => (!episodeIds || episodeIds.includes(ep.id)) && ep.airDate && Date.parse(ep.airDate) <= Date.now());
-    const queued: ReturnType<typeof queueTvAcquisition>[] = [];
+    const missing = repo.tv.missingEpisodes(requestId).filter(ep => (!episodeIds || episodeIds.includes(ep.id)) && ep.airDate && Date.parse(ep.airDate) <= Date.now());
+    const requested = missing.map(ep => ep.id);
+    const { joined, needed } = allocateItems(requested,repo.tv.acquisitions(request.target_id).flatMap(job => {
+      const reservation = repo.tv.reservation(job,requestId);
+      return reservation ? [{ job,items: reservation.items ?? requested }] : [];
+    }));
+    const queued: ReturnType<typeof queueTvAcquisition>[] = joined.map(acquisition => ({ acquisition, shared:true }));
+    const uncovered = new Set(needed);
+    let remaining = missing.filter(ep => uncovered.has(ep.id));
     const searchGroup = randomUUID();
-    for (const acquisition of repo.tv.acquisitions(request.target_id)) {
-      if (acquisition.request_id !== requestId || acquisition.finished_at || !acquisition.job_id ||
-        !["queued", "running"].includes(repo.getJob(acquisition.job_id)?.status ?? "")) continue;
-      const scope = acquisition.decision_json ? JSON.parse(acquisition.decision_json).batchEpisodeIds as number[] | undefined : undefined;
-      if (!scope || remaining.some(ep => scope.includes(ep.id))) queued.push({ acquisition, shared: true });
-      remaining = scope ? remaining.filter(ep => !scope.includes(ep.id)) : [];
-    }
     while (remaining.length) {
       const ids = tvAcquisitionBatch(remaining).map(ep => ep.id);
       const work=queueTvAcquisition(repo, requestId, reason, ids);
@@ -77,6 +78,27 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const target = repo.target(acquisition.target_id)!;
   const entry = repo.entry(target.entry_id)!;
   const requestId = acquisition.request_id;
+  const missing = () => {
+    const batch = repo.batchDemand(acquisition);
+    return repo.missingEpisodes(requestId).filter(ep => !batch || batch.get(ep.id)?.length);
+  };
+  // Keep the original acquisition identity stable across a restart. When
+  // splitting remaining work, each new batch needs a live requesting claim.
+  const recover = (ids: number[], stalled?: StalledPack[]) => {
+    const batch = repo.batchDemand(acquisition);
+    const groups = new Map<number,number[]>();
+    for (const id of ids) {
+      const owner = batch ? batch.get(id)?.[0] : requestId;
+      if (owner === undefined) continue;
+      const members = groups.get(owner) ?? [];
+      members.push(id);
+      groups.set(owner,members);
+    }
+    for (const [owner,members] of groups) {
+      if (stalled) queueTvPackFallback(ctx.repo,owner,members,stalled);
+      else queueTvSeasons(ctx.repo,owner,"recovery",members);
+    }
+  };
   const intake = tvIntakeSchema.parse(JSON.parse(acquisition.decision_json ?? "{}"));
   const promotion = intake.seasonPromotion === undefined ? null : tvSeasonPromotionSchema.parse(intake.seasonPromotion);
   if (promotion && (acquisition.reason !== "upgrade" || !intake.feedOffers?.length ||
@@ -116,9 +138,11 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
     // Promotion checks intent separately. Scope changes must not prevent view rollback on the original roots.
     if (promotion) return;
     if ((legacy ? configuration() : scope()) !== expected) throw new Error("TV configuration changed during acquisition");
-    if (repo.requestById(requestId)?.withdrawn_at !== null) throw new Error("TV request was withdrawn");
     const retention = ctx.repo.retention.get({ namespace: "tv-target", id: String(target.id) });
     if (retention?.desiredPresence === "evicted") throw new Error("TV target is intentionally evicted");
+    const batch = repo.batchDemand(acquisition);
+    if (batch ? ![...batch.values()].some(claims => claims.length) : repo.requestById(requestId)?.withdrawn_at !== null)
+      throw new Error("TV request was withdrawn");
   };
   const emit = (key: string, stage: Parameters<typeof repo.event>[3], message: string) => {
     active(); repo.event(target.id, acquisition.id, `tv-acquisition:${acquisition.id}:${key}`, stage, message);
@@ -164,8 +188,30 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   };
   active();
   const snapshot = await durableStep(ctx, "tv:target-snapshot", async () => {
-    const episodeIds = promotion?.episodeIds ?? tvAcquisitionBatch(repo.missingEpisodes(requestId)
-      .filter((episode) => (!resumed || resumed.episodeIds.includes(episode.id)) && (!intake.batchEpisodeIds || intake.batchEpisodeIds.includes(episode.id)) && episode.airDate && Date.parse(episode.airDate) <= Date.now())).map((episode) => episode.id);
+    // Already accepted transfers must retain their exact inspection scope.
+    // Filter demand at publication instead of changing registration evidence.
+    const episodeIds = promotion?.episodeIds ?? ctx.repo.transaction(() => {
+      active();
+      const candidates = resumed ? repo.missingEpisodes(requestId) : missing();
+      if (resumed) {
+        // Promotion can commit before the worker acknowledges the batch.
+        // Only this attempt's own selection can satisfy its saved snapshot.
+        const selected = repo.activeEpisodes(target.id);
+        const own = repo.attemptVersionId(acquisition.id);
+        if (own) for (const row of selected) {
+          if (row.version_id === own && resumed.episodeIds.includes(row.episode_id))
+            candidates.push(repo.episode(row.episode_id,entry.id)!);
+        }
+      }
+      const ids = tvAcquisitionBatch(candidates.filter(episode =>
+        (!resumed || resumed.episodeIds.includes(episode.id)) && (!intake.batchEpisodeIds || intake.batchEpisodeIds.includes(episode.id))
+        && episode.airDate && Date.parse(episode.airDate) <= Date.now())).map(episode => episode.id);
+      if (!resumed && ids.length && intake.batchEpisodeIds && ids.length < intake.batchEpisodeIds.length && repo.sharesBatches()) {
+        intake.batchEpisodeIds = ids;
+        repo.decision(acquisition.id,intake);
+      }
+      return ids;
+    });
     const reuse = promotion ? { sources: [], consumed: 0 } : await reusableTvSources(ctx.repo, target.id, acquisition.id, episodeIds);
     const retry = promotion ? [] : ctx.repo.contentLoss.retryDownloads({ namespace: "tv-target", id: String(target.id) });
     const rejected = repo.episodeRejections(target.id, episodeIds).filter(row => !retry.some(d => d.native_id === row.native_id));
@@ -182,7 +228,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const packProbes = intake.stalledPacks ? recoveryProbes(episodes) : [];
   const policy = videoQualityPolicySchema.parse(snapshot.policy);
   if (!episodes.length && !promotion) {
-    emit("waiting", "retained", repo.missingEpisodes(requestId).length ? "Waiting for requested episodes to air and arrive in indexer feeds" : "All requested episodes are already available");
+    emit("waiting", "retained", missing().length ? "Waiting for requested episodes to air and arrive in indexer feeds" : "All requested episodes are already available");
     repo.finishAcquisition(acquisition.id); return null;
   }
   await durableStep(ctx, "tv:storage", () => { active(); return prepareVideoStorage(ctx.repo, roots.contentRoot); });
@@ -208,7 +254,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
     promotion, settings, roots, expected, resumeInspection, pending, adding, resumed, active,
     emit, promotionAllowed, promotionScope, promotionSelection, stopPromotion, verifyRoster,
     sharedSearch, snapshot, episodes, packProbes, policy, excluded, retry, excludedHashes,
-    currentFailures, stalledPacks, reject,
+    currentFailures, stalledPacks, reject, missing, recover,
   };
 }
 

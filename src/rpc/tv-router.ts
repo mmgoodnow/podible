@@ -33,7 +33,9 @@ function requestView(ctx: RpcContext, requestId: number, userSafe = false, detai
   const requestedIds = new Set(repo.wantedEpisodeIds(requestId));
   const episodes = entry.episodes.filter(episode=>requestedIds.has(episode.id));
   const active = new Set(repo.activeEpisodes(target.id).map((episode) => episode.episode_id));
-  const acquisitions = repo.acquisitions(target.id).filter((acquisition) => !userSafe || acquisition.request_id === requestId);
+  const all = repo.acquisitions(target.id);
+  const own = all.filter(a => a.request_id === requestId || repo.reservation(a,requestId));
+  const acquisitions = userSafe ? own : all;
   const jobs = ctx.repo.getJobs(acquisitions.flatMap(a => a.job_id ? [a.job_id] : []));
   const jobStatuses = new Map([...jobs].map(([id, job]) => [id, job.status] as const));
   const acquisitionIds = new Set(acquisitions.map((a) => a.id));
@@ -42,7 +44,7 @@ function requestView(ctx: RpcContext, requestId: number, userSafe = false, detai
   return { requestId, targetId: target.id, entryId: entry.id,
     externalRequestId: userSafe ? null : repo.origins().find((origin) => origin.requestId === requestId)?.externalRequestId ?? null,
     entry, progress: tvRequestProgress({ episodes, available: active, events, jobStatuses,
-      acquisitions: acquisitions.filter(a => a.request_id === requestId),
+      acquisitions: own,
       readTransfers: detail ? ids => repo.requestDownloadObservations(ids) : undefined,
       readPublishingEpisodes: detail ? ids => repo.publishingEpisodeIds(ids) : undefined }),
     requestedEpisodes: episodes.length, availableEpisodes: episodes.filter((episode) => active.has(episode.id)).length,
@@ -55,7 +57,7 @@ function requestView(ctx: RpcContext, requestId: number, userSafe = false, detai
     acquisitions: acquisitions.map((acquisition) => {
       const job = acquisition.job_id ? jobs.get(acquisition.job_id) : null;
       return { id: acquisition.id, jobId: acquisition.job_id, status: job?.status ?? "unknown", reason: acquisition.reason,
-        error: job ? failureMessage(job) : null,
+        error: job && (!userSafe || acquisition.request_id === requestId) ? failureMessage(job) : null,
         decision: !userSafe && acquisition.decision_json ? JSON.parse(acquisition.decision_json) as unknown : null };
     }), events: events.filter((event) => !userSafe || (event.acquisitionId !== null && acquisitionIds.has(event.acquisitionId)))
       .map((event) => ({ stage: event.stage, message: userSafe ? `TV acquisition: ${event.stage}` : event.message, createdAt: event.createdAt })),

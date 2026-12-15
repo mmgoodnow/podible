@@ -12,7 +12,6 @@ import type { TorrentSnapshot } from "../media/torrent-client";
 import { readCanonicalDownload, sealCanonicalDownload } from "../media/canonical-download";
 
 import type { TvRun } from "./acquisition-input";
-import { queueTvPackFallback } from "./acquisition-input";
 
 export function splitMissingEpisodes(scoped: readonly number[], missing: ReadonlySet<number>) {
   const ids = scoped.filter(id => missing.has(id));
@@ -23,7 +22,7 @@ export function splitMissingEpisodes(scoped: readonly number[], missing: Readonl
 
 export function search(run: TvRun) {
   const {
-    ctx, services, acquisition, repo, target, entry, requestId, intake, promotion, settings,
+    ctx, services, acquisition, repo, target, entry, intake, promotion, settings,
     roots, active, emit, promotionScope, stopPromotion, sharedSearch, snapshot, episodes,
     packProbes, policy, excluded, retry, excludedHashes, currentFailures, stalledPacks,
   } = run;
@@ -34,12 +33,12 @@ export function search(run: TvRun) {
       const prior = repo.acquisition(acquisition.id);
       // The app transaction may have committed before the workflow saved its step.
       if (prior?.finished_at) return Boolean(JSON.parse(prior.decision_json ?? "{}").splitStalledPack);
-      const missing = new Set(repo.missingEpisodes(requestId).map(ep => ep.id));
+      const missing = new Set(run.missing().map(ep => ep.id));
       const groups = splitMissingEpisodes(episodes.map(ep => ep.id), missing);
       if (!groups.length) return false;
       repo.decision(acquisition.id, { ...intake, splitStalledPack: true });
       repo.finishAcquisition(acquisition.id);
-      for (const group of groups) queueTvPackFallback(ctx.repo, requestId, group, stalledPacks);
+      for (const group of groups) run.recover(group,stalledPacks);
       repo.event(target.id, acquisition.id, `tv-acquisition:${acquisition.id}:pack-fallback`, "replacing",
         "Pack downloads stalled; searching for the remaining episodes in smaller groups");
       return true;

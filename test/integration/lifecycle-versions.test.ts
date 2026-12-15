@@ -160,7 +160,7 @@ test("rehearsal reopens the migrated copy and leaves the source byte-for-byte in
     writeFileSync(source, bytes);
     expect(rehearseLifecycle(source)).toMatchObject({
       counts: { works: 3, files: 10, versions: 7 },
-      application: { requests: 1, attempts: 5, coverage: 6, files: 10, transfers: 1, bindings: 1, fileLinks: 3,
+      application: { requests: 1, attempts: 5, coverage: 6, reservations: 3, files: 10, transfers: 1, bindings: 1, fileLinks: 3,
         suspendedItems: 1, versionReleases: 1 },
     });
     expect(readFileSync(source).equals(bytes)).toBe(true);

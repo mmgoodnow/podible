@@ -4,7 +4,7 @@ import { publicationScope, selectMovie, stagePublication, clearPublication } fro
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { recordMovieVersion } from "../db/lifecycle/video-versions";
 import { refreshProofs } from "../db/lifecycle/file-proofs";
-import { finishVideoAttempt, recordVideoDecision, startVideoAttempt } from "../db/lifecycle/video-attempts";
+import { abandonedAttempts, finishVideoAttempt, recordVideoDecision, startVideoAttempt } from "../db/lifecycle/video-attempts";
 import { bindTransfer } from "../db/lifecycle/bindings";
 import type { ItemDemand, RequestClaim } from "@podible/engine/demand";
 import { releaseOfferSchema } from "../media/release-offer";
@@ -206,9 +206,10 @@ export class MovieRepo {
         .get(targetId) as { n: number }
     ).n;
   }
-  withdrawRequest(id: number): void {
-    this.transaction(() => {
+  withdrawRequest(id: number) {
+    return this.transaction(() => {
       requests(this.db).withdraw("movies", id, new Date().toISOString());
+      return abandonedAttempts(this.db,"movie",id);
     });
   }
   saveReleaseSearch(

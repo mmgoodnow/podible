@@ -5,6 +5,7 @@ import { InventoryStore } from "./inventory";
 import { VersionStore } from "./versions";
 import { ReleaseStore } from "./releases";
 export { ReleaseStore };
+export { attemptDemand } from "./attempts";
 export { DemandStore, AttemptStore, InventoryStore, VersionStore };
 
 type Request = {
@@ -79,30 +80,20 @@ export class LifecycleStore {
     this.transaction(at => {
       const ids = new DemandStore(this.db).withdraw(requestId,userId,at);
       if (!ids.length) throw new Error("No active request for this user");
-      for (const id of ids) {
-        if (this.item(id).claims) continue;
-        const attempts = this.ids(`SELECT a.id FROM lifecycle_acquisitions a JOIN lifecycle_acquisition_items ai
-          ON ai.acquisition_id=a.id WHERE ai.item_id=? AND a.status='open'`,id);
-        for (const attempt of attempts) {
-          const members = this.members(attempt);
-          if (members.some(member => this.wanted(member))) continue;
-          this.db.run(`DELETE FROM lifecycle_publications WHERE status='staged' AND version_id IN
-            (SELECT id FROM lifecycle_versions WHERE acquisition_id=?)`, [attempt]);
-          new AttemptStore(this.db).finish(attempt,at,"cancelled");
-        }
+      const attempts = new AttemptStore(this.db);
+      for (const attempt of attempts.abandonedBy(requestId)) {
+        this.db.run(`DELETE FROM lifecycle_publications WHERE status='staged' AND version_id IN
+          (SELECT id FROM lifecycle_versions WHERE acquisition_id=?)`, [attempt]);
+        attempts.finish(attempt,at,"cancelled");
       }
     });
   }
-  private wanted(id: string) {
-    const state = this.item(id);
-    return state.claims > 0 && !state.evicted;
-  }
   private members(id: string) {
-    return this.ids("SELECT item_id AS id FROM lifecycle_acquisition_items WHERE acquisition_id=?",id);
+    return this.ids("SELECT item_id AS id FROM lifecycle_acquisition_items WHERE reserved=1 AND acquisition_id=?",id);
   }
   private open(id: string, transferId?: string) {
     const members = this.members(id);
-    if (this.status(id) !== "open" || !members.some(member => this.wanted(member)))
+    if (this.status(id) !== "open" || !new AttemptStore(this.db).wanted(id).length)
       throw new Error("Acquisition is no longer active");
     if (transferId !== undefined && !this.row(`SELECT 1 FROM lifecycle_acquisition_transfers
       WHERE acquisition_id=? AND transfer_id=?`,id,transferId)) throw new Error("Unrelated transfer");
@@ -119,7 +110,7 @@ export class LifecycleStore {
           throw new Error("Acquisition conflicts with current demand or availability");
         if (input.reason !== "reuse" && this.row(`SELECT 1 FROM lifecycle_acquisition_items ai
           JOIN lifecycle_acquisitions a ON ai.acquisition_id=a.id
-          WHERE ai.item_id=? AND a.status='open' AND a.reason!='reuse'`,id))
+          WHERE ai.reserved=1 AND ai.item_id=? AND a.status='open' AND a.reason!='reuse'`,id))
           throw new Error("An acquisition already owns this item");
       }
       new AttemptStore(this.db).start({ ...input, createdAt: at });
@@ -163,7 +154,7 @@ export class LifecycleStore {
       const members = this.open(id);
       // A pack's file inventory stays intact even if only part is still
       // requested. Never activate a member added back during verification.
-      const wanted = members.filter(item => this.wanted(item));
+      const wanted = new AttemptStore(this.db).wanted(id);
       equalCoverage(wanted,verifiedItems);
       equalCoverage(members,this.ids("SELECT item_id AS id FROM lifecycle_publications WHERE version_id=? AND status='staged'",versionId));
       for (const item of wanted) {

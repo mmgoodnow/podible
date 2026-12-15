@@ -16,16 +16,25 @@ export function withdrawMediaRequest(repo: BooksRepo, kind: "movies" | "tv", req
     const request = media.requestById(requestId);
     if (!request) throw new Error(kind === "movies" ? "Unknown movie request" : "Unknown TV request");
     if (request.withdrawn_at !== null) return;
-    media.withdrawRequest(requestId);
+    const abandoned = media.withdrawRequest(requestId);
     const remaining = media.activeRequestCount(request.target_id);
     for (const acquisition of media.acquisitions(request.target_id)) {
       const scope = !("request_id" in acquisition) ? "shared"
         : acquisition.request_id === requestId ? "withdrawn-request" : "other-request";
-      if (acquisition.finished_at || !endsAcquisition(scope, remaining)) continue;
+      if (acquisition.finished_at) continue;
+      // Unscoped historical jobs and opt-in promotions are not shareable.
+      const cancel = abandoned && (scope === "shared" || repo.tv.batchDemand(acquisition))
+        ? abandoned(acquisition.id) : endsAcquisition(scope, remaining);
+      if (!cancel) continue;
       const job = acquisition.job_id === null ? null : repo.getJob(acquisition.job_id);
       if (job && (job.status === "queued" || job.status === "running"))
         repo.markJobCancelled(job.id, "Request withdrawn");
       media.finishAcquisition(acquisition.id, "cancelled");
+      if (kind === "tv") {
+        const pending = repo.tv.publications().find(row => row.target_id === request.target_id);
+        if (pending && repo.tv.version(pending.version_id)?.acquisitionId === acquisition.id)
+          repo.createJob({ type:"tv_reconcile", maxAttempts:2 });
+      }
     }
     const key = { namespace: kind === "movies" ? "movie-target" : "tv-target", id: String(request.target_id) };
     const intent = repo.retention.get(key);

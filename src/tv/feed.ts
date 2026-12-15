@@ -1,5 +1,5 @@
 import { admitItem } from "@podible/engine/rules";
-import type { RequestClaim } from "@podible/engine/demand";
+import { allocateItems, type RequestClaim } from "@podible/engine/demand";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
@@ -64,12 +64,16 @@ type Scope = TvFeedTarget & {
   requests: { requestId: number; episodeIds: number[]; promotion?: TvSeasonPromotion }[];
   revision: string;
 };
-function acquisitionBatches(target: Scope) {
+function acquisitionBatches(target: Scope, shared: boolean) {
+  const reserved: { job: number; items: number[] }[] = [];
   return target.requests.flatMap(request => {
-    const requested = new Set(request.episodeIds);
+    const { needed } = allocateItems(request.episodeIds,reserved);
+    const requested = new Set(needed);
     const selected = target.episodes.filter(ep => requested.has(ep.id));
     const episodes = request.promotion ? selected : tvAcquisitionBatch(selected);
-    return episodes.length ? [{ ...request, episodes, ids: episodes.map(ep => ep.id) }] : [];
+    const ids = episodes.map(ep => ep.id);
+    if (shared && ids.length && !request.promotion) reserved.push({ job: request.requestId, items: ids });
+    return episodes.length ? [{ ...request, episodes, ids }] : [];
   });
 }
 
@@ -196,16 +200,16 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
       const unseen = indexes.filter(i => !seen(i, current) &&
         eligibleFeedSeason(current.promotionSeasons, seasonHints[i] ?? null));
       if (!unseen.length) continue;
-      const batches = acquisitionBatches(current);
+      const batches = acquisitionBatches(current,ctx.repo.tv.sharesBatches());
       const active = ctx.repo.tv.acquisitions(targetId).filter(a => !a.finished_at);
       const statuses = ctx.repo.getJobStatuses(active.flatMap(a => a.job_id === null ? [] : [a.job_id]));
       const unfinished = active.some(a => {
         if (a.job_id !== null && !["queued", "running"].includes(statuses.get(a.job_id) ?? "")) return false;
         if (current.promotionSeasons) return true;
-        const batch = batches.find(batch => batch.requestId === a.request_id);
-        if (!batch) return false;
-        const reserved = a.decision_json ? JSON.parse(a.decision_json).batchEpisodeIds as number[] | undefined : undefined;
-        return !reserved || batch.ids.some(id => reserved.includes(id));
+        return batches.some(batch => {
+          const reserved = ctx.repo.tv.reservation(a,batch.requestId);
+          return reserved && (!reserved.items || batch.ids.some(id => reserved.items!.includes(id)));
+        });
       });
       if (unfinished) { busy.push(targetId); continue; }
       await durableStep(ctx, `tv-rss:dispatch:${releaseRevision}:${targetId}:${current.revision}`, () => ctx.repo.transaction(() => {

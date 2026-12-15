@@ -1,24 +1,29 @@
 import { publishWhenVerified } from "../worker/media-completion";
 import { recordPublicationLatency, recordViewLatency, savedCompletionTime } from "../media/acquisition-latency";
 import { durableStep } from "../worker/context";
-import { publishTvVersion, TvPromotionRejected, type TvPublicationGuard } from "./publication";
+import { publishTvVersion, TvDemandChanged, TvPromotionRejected, type TvPublicationGuard } from "./publication";
 import { dispatchVideoCopies } from "../media/reuse-dispatch";
 import { completeTvSource, tvSourceFiles, tvSourceSchema } from "./source-reuse";
 import type { TorrentRef } from "../media/torrent-client";
 import { eligibleTvSeasonVersion, type TvSeasonSelection } from "./season-promotion";
 
 import type { TvRun } from "./acquisition-input";
-import { queueTvSeasons, queueTvPackFallback } from "./acquisition-input";
 
 export function publication(run: TvRun) {
   const {
-    ctx, services, acquisition, repo, target, requestId, intake, promotion, settings, roots,
+    ctx, services, acquisition, repo, target, intake, promotion, settings, roots,
     resumed, active, emit, promotionScope, promotionSelection, stopPromotion, verifyRoster,
     snapshot,
   } = run;
   const publish = async (prefix: string, versionId: number, ref: TorrentRef) => {
     const completeAt = savedCompletionTime(repo.torrent(ref.clientId, ref.nativeId)?.observation_json);
-    const facts = repo.version(versionId)?.facts as { selectedOfferKey?: string; source?: { offerKey?: string } } | undefined;
+    const version = repo.version(versionId)!;
+    const facts = version.facts as { selectedOfferKey?: string; source?: { offerKey?: string } } | undefined;
+    const wanted = () => {
+      const batch = repo.batchDemand(acquisition);
+      if (!batch) return undefined;
+      return version.files.flatMap(file => file.episodeIds.every(id => batch.get(id)?.length) ? file.episodeIds : []);
+    };
     const selectedKey = facts?.selectedOfferKey ?? facts?.source?.offerKey;
     if (selectedKey && !promotion) await durableStep(ctx, `${prefix}:cross-seed-copies`, () => {
       active();
@@ -49,11 +54,17 @@ export function publication(run: TvRun) {
         return true;
       },
     } : undefined;
-    const publishAttempt = async (scan?: boolean, pendingIsExpected = false) => {
+    let skipped = false;
+    const publishAttempt = async (scan?: boolean, pendingIsExpected = false, retry = true): Promise<boolean> => {
       try {
         return await publishTvVersion({ repo, roots, library: services.library, targetId: target.id, versionId,
-          assertActive: active, scan, pendingIsExpected, onReconcile, guard });
+          assertActive: active, scan, pendingIsExpected, onReconcile, guard, wanted: promotion ? undefined : wanted });
       } catch (error) {
+        if (error instanceof TvDemandChanged) {
+          // Verification can race a withdrawal. Never promote a different set than Plex checked.
+          if (wanted()?.length === 0) { skipped = true; return true; }
+          if (retry) return publishAttempt(true,pendingIsExpected,false);
+        }
         if (!guard || !(error instanceof TvPromotionRejected)) throw error;
         stopPromotion(error.message);
         return true;
@@ -70,19 +81,15 @@ export function publication(run: TvRun) {
       },
     });
     if (promotion && repo.acquisition(acquisition.id)?.finished_at) return "done" as const;
-    recordPublicationLatency(ctx.repo, { media: "tv", acquisitionId: acquisition.id, queuedAt: acquisition.created_at,
+    if (!skipped) recordPublicationLatency(ctx.repo, { media: "tv", acquisitionId: acquisition.id, queuedAt: acquisition.created_at,
       completeAt, publishingEvent: `tv-acquisition:${acquisition.id}:${eventKey}:publishing`,
       publicationEvent: `tv-published:${target.id}:${versionId}` });
     await durableStep(ctx, "tv:finish", () => ctx.repo.transaction(() => {
       active(); repo.finishAcquisition(acquisition.id);
       if (promotion) return;
-      const remaining = repo.missingEpisodes(requestId).filter(episode =>
+      const remaining = run.missing().filter(episode =>
         (!intake.batchEpisodeIds || intake.batchEpisodeIds.includes(episode.id)) && episode.airDate && Date.parse(episode.airDate) <= Date.now());
-      if (remaining.length) {
-        const ids = remaining.map(ep => ep.id);
-        if (intake.stalledPacks) queueTvPackFallback(ctx.repo, requestId, ids, intake.stalledPacks);
-        else queueTvSeasons(ctx.repo, requestId, "recovery", ids);
-      }
+      if (remaining.length) run.recover(remaining.map(ep => ep.id),intake.stalledPacks);
     }));
     ctx.onAcquisitionChange?.();
     return "done" as const;
@@ -90,7 +97,8 @@ export function publication(run: TvRun) {
   async function resume(): Promise<"done" | undefined> {
     // Old running jobs have neither this flag nor new source facts: retain their exact receipt sequence.
     if (snapshot.sourceReuse) {
-      const recorded = repo.versionSources(target.id).find((row) => row.version.acquisitionId === acquisition.id)?.version;
+      const id = repo.attemptVersionId(acquisition.id);
+      const recorded = id ? repo.version(id) : null;
       const facts = recorded?.facts as { source?: unknown; attemptKey?: string } | undefined;
       if (recorded && facts?.attemptKey && /^tv:(?:attempt|reuse):\d+$/.test(facts.attemptKey) && tvSourceSchema.safeParse(facts.source).success) {
         const source = tvSourceSchema.parse(facts.source);
@@ -103,7 +111,7 @@ export function publication(run: TvRun) {
         return publish(facts.attemptKey, recorded.id, source.ref);
       }
       if (recorded) throw new Error("Cannot prove the recorded TV version's source attempt");
-    } else if (repo.versionSources(target.id).some((row) => row.version.acquisitionId === acquisition.id)) {
+    } else if (repo.attemptVersionId(acquisition.id)) {
       throw new Error("Cannot prove the recorded legacy TV version's source attempt");
     }
     if (promotion) {
