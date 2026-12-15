@@ -67,6 +67,20 @@ export function exactCoverage(expected: readonly string[], actual: readonly stri
     new Set(expected).size === expected.length && expected.every(id => ids.has(id));
 }
 
+// A lost projection is not a lost source. Only an explicit inventory of
+// missing, still-wanted work may authorize a replacement acquisition.
+export function publicationRepair(input: {
+  content: "present" | "missing" | "unknown" | "not-selected";
+  view: "present" | "missing" | "conflict" | "unknown" | "not-selected" | "unchecked";
+  missingDemand: boolean;
+}) {
+  const { content, view, missingDemand } = input;
+  if (content === "unknown" || view === "unknown" || view === "conflict") return "blocked";
+  if (content === "present" && (view === "missing" || view === "unchecked")) return "repair-view";
+  if (missingDemand) return "queue-acquisition";
+  return "none";
+}
+
 type Publisher<T> = {
   // An idempotent projection (for instance a directory of links) reconciles
   // all desired bindings. Independent writes need authoritative receipts.
@@ -103,6 +117,11 @@ function snapshot(bindings: readonly PublicationBinding[]) {
   return proof;
 }
 
+function matches(expected: ReadonlyMap<string,string>, bindings: readonly PublicationBinding[]) {
+  const current = snapshot(bindings);
+  return current.size === expected.size && bindings.every(({itemId,identity}) => expected.get(itemId) === identity);
+}
+
 // The returned action belongs in the same write transaction as activation
 // and, for dispatched work, acknowledgement of the operation.
 export async function prepareActivation<T>(input: Publication<T>): Promise<() => T> {
@@ -110,29 +129,28 @@ export async function prepareActivation<T>(input: Publication<T>): Promise<() =>
   const batch = input.batch && {...input.batch, scope:[...input.batch.scope]};
   const receipts = publisher?.receipts;
   assertActive?.();
+  const scope = new Set(receipts?.scope);
+  const submitted = async (source: NonNullable<typeof receipts>) => {
+    const ids = await source.submitted();
+    assertActive?.();
+    if (!Array.isArray(ids) || ids.some(id => !scope.has(id)) || new Set(ids).size !== ids.length)
+      throw new Error("Unexpected submitted item");
+    return new Set<string>(ids);
+  };
   // Retracting a staged item needs proof of scope and withdrawal, not a
   // healthy file. Never retract by path or outside this publisher's scope.
   let accepted = new Set<string>();
   if (receipts) {
-    const scope = new Set(receipts.scope);
     const wanted = new Set(receipts.wanted);
     if (!scope.size || scope.size !== receipts.scope.length || wanted.size !== receipts.wanted.length ||
         receipts.wanted.some(id => !id || !scope.has(id)) || receipts.scope.some(id => !id))
       throw new Error("Invalid publication scope");
-    const submitted = async () => {
-      const ids = await receipts.submitted();
-      if (!Array.isArray(ids) || ids.some(id => !scope.has(id)) || new Set(ids).size !== ids.length)
-        throw new Error("Unexpected submitted item");
-      return new Set<string>(ids);
-    };
-    accepted = await submitted();
-    assertActive?.();
+    accepted = await submitted(receipts);
     const obsolete = [...accepted].filter(id => !wanted.has(id));
     if (obsolete.length) {
       await receipts.retract(obsolete);
       assertActive?.();
-      accepted = await submitted();
-      assertActive?.();
+      accepted = await submitted(receipts);
       if ([...accepted].some(id => !wanted.has(id))) throw new Error("Retraction not verified");
     }
     if (!wanted.size) return () => {
@@ -148,8 +166,7 @@ export async function prepareActivation<T>(input: Publication<T>): Promise<() =>
   if (receipts && !exactCoverage(receipts.wanted,wanted)) throw new Error("Publication changed coverage");
   function unchanged() {
     assertActive?.();
-    const current = snapshot(input.bindings());
-    return current.size === expected.size && wanted.every(id => current.get(id) === expected.get(id));
+    return matches(expected, input.bindings());
   }
   const missing = wanted.filter(id => !accepted.has(id));
   if (publisher && missing.length) {
@@ -158,7 +175,11 @@ export async function prepareActivation<T>(input: Publication<T>): Promise<() =>
     if (!unchanged()) throw new Error("Publication changed during reconciliation");
   }
   const proof = await input.verify();
-  const verified = Array.isArray(proof) ? exactCoverage(wanted,proof) : !receipts && proof === true;
+  // A positive catalog read can outlive an accepted write. Require both
+  // proofs, in this order, before letting the operation commit.
+  const verified = Array.isArray(proof)
+    ? exactCoverage(wanted,proof) && (!receipts || exactCoverage(wanted,[...await submitted(receipts)]))
+    : !receipts && proof === true;
   return () => {
     if (!unchanged()) {
       if (input.changed) return input.changed();
@@ -177,4 +198,55 @@ export async function activateVerified<T>(input: Publication<T> & {
 }): Promise<T> {
   const commit = await prepareActivation(input);
   return input.transaction(commit);
+}
+
+type PublishedFile = { id: string | number; path: string; size: number };
+type SelectedMember = PublicationBinding & { files: readonly PublishedFile[] };
+
+// A file can serve several items. Pin its order in each item independently,
+// but check a shared file only once and reject conflicting descriptions.
+function selection(members: readonly SelectedMember[]) {
+  const files = new Map<PublishedFile["id"],PublishedFile>();
+  const bindings = members.map(({itemId,identity,files:parts}) => {
+    if (!identity || !parts.length) throw new Error("Missing selected publication files");
+    for (const file of parts) {
+      const prior = files.get(file.id);
+      if (prior && (prior.path !== file.path || prior.size !== file.size))
+        throw new Error("Conflicting selected publication files");
+      files.set(file.id,file);
+    }
+    return {itemId, identity:JSON.stringify([identity,parts])};
+  });
+  return { bindings, files:[...files.values()] };
+}
+
+// An operation may restart after committing but before updating the local
+// view. This path has no publisher, selection or acquisition capability.
+// Pin the selection across the physical check just as for a fresh activation.
+export async function recoverCommitted<T>(input: {
+  read(): readonly SelectedMember[];
+  assertActive(): void;
+  verify(files: readonly PublishedFile[]): Promise<boolean>;
+  transaction(commit: () => T): T;
+  acknowledge(): T;
+  reconcile(receipt: T): Promise<void>;
+  changed: string;
+  unavailable: string;
+}) {
+  input.assertActive();
+  const current = selection(input.read());
+  if (!current.bindings.length) return null;
+  const proof = snapshot(current.bindings);
+  const verified = await input.verify(current.files);
+  const action = publicationRepair({ content: verified ? "present" : "unknown", view: "unchecked", missingDemand: false });
+  if (action !== "repair-view") throw new Error(input.unavailable);
+  const receipt = input.transaction(() => {
+    input.assertActive();
+    if (!matches(proof, selection(input.read()).bindings)) throw new Error(input.changed);
+    return input.acknowledge();
+  });
+  input.assertActive();
+  await input.reconcile(receipt);
+  input.assertActive();
+  return current.files;
 }

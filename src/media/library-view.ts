@@ -26,6 +26,7 @@ const pendingSchema = manifestSchema.extend({
 type Adoption = z.infer<typeof adoptionSchema>;
 type FileIdentity = Pick<Adoption, "dev" | "ino" | "size">;
 export type LibraryViewEntry = { relativePath: string; contentPath: string };
+export type ManagedViewEntry = LibraryViewEntry & { sizeBytes: number };
 
 function identity(file: BigIntStats): FileIdentity {
   return {
@@ -163,7 +164,7 @@ export async function initializeManagedContent(root: string) {
 export async function reconcileLibraryView(input: {
   contentRoot: string;
   viewRoot: string;
-  entries: LibraryViewEntry[];
+  entries: ManagedViewEntry[];
   /** On a publication, recheck these unchanged links and all manifest changes.
    * Initial reconciliation, journal recovery and legacy adoption still audit everything. */
   recheckUnchangedPaths?: ReadonlySet<string>;
@@ -215,7 +216,7 @@ export async function reconcileLibraryView(input: {
   const desiredPaths = new Set<string>();
   const unchangedOutsidePublication = new Set<string>();
   const recheck = !pending && !input.adoptRegularFiles?.length ? input.recheckUnchangedPaths : undefined;
-  const checkEntries: LibraryViewEntry[] = [];
+  const checkEntries: ManagedViewEntry[] = [];
   for (const entry of input.entries) {
     contained(viewRoot, entry.relativePath);
     if (desiredPaths.has(entry.relativePath))
@@ -229,8 +230,13 @@ export async function reconcileLibraryView(input: {
       unchangedOutsidePublication.add(entry.relativePath);
     } else checkEntries.push(entry);
   }
+  const checked = new Map<string, FileIdentity>();
   for (const [relative, source] of await preflight(checkEntries, async entry => {
-    return [entry.relativePath, (await canonicalSource(entry.contentPath)).source] as const;
+    const current = await canonicalSource(entry.contentPath);
+    if (!Number.isSafeInteger(entry.sizeBytes) || entry.sizeBytes <= 0 || current.size !== String(entry.sizeBytes))
+      throw new Error("Publication source size differs from its recorded file");
+    checked.set(entry.relativePath, current);
+    return [entry.relativePath, current.source] as const;
   }, input.assertActive)) {
     files[relative] = source;
   }
@@ -395,6 +401,10 @@ export async function reconcileLibraryView(input: {
     );
     const parent = path.posix.dirname(relative);
     if (parent !== ".") await directory(viewRoot, parent, input.assertActive);
+    // Another link may have been repaired since preflight. Its source
+    // does not prove the next file is still the same one we inspected.
+    if (!matchesIdentity(await canonicalSource(target), checked.get(relative)!))
+      throw new Error("Publication source changed during reconciliation");
     input.assertActive?.();
     await fs.symlink(
       path.relative(path.dirname(destination), target),

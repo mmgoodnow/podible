@@ -5,6 +5,7 @@ import type { MovieAcquisition } from "../movies/repo";
 import { queueMovieAcquisition } from "../movies/service";
 import { tvRoots, tvViewEntries } from "../tv/publication";
 import { queueTvSeasons } from "../tv/acquisition";
+import { publicationRepair } from "@podible/engine/activation";
 import type { LibraryViewEntry } from "./library-view";
 import {
   observeRecoveryFile, observeRecoveryMount, observeRecoveryView, recoveryDigest, recoveryViewFence, repairRecoveryView,
@@ -227,18 +228,21 @@ export class RecoveryService {
       // Both domains share these acquisition fields; use only the bounded SQL snapshot.
       const acquisitions = database.acquisitions as MovieAcquisition[];
       const acquisitionIds = new Set(acquisitions.map((acquisition) => acquisition.id));
-      const ownedVersions = versionRows.filter((version) => movie ? acquisitionIds.has(Number(version.acquisition_id)) : version.target_id === id);
-      if (ownedVersions.length > 100) { block("inventory-limit", "Version history exceeds the bounded recovery budget."); throw new InspectionBlocked(); }
+      const scopedVersions = versionRows.filter(version => movie
+        ? acquisitionIds.has(Number(version.acquisition_id)) ||
+          (version.id === database.target?.active_version_id && version.movie_id === database.target?.movie_id)
+        : version.target_id === id);
       const jobs = acquisitions.map((acquisition) => ({ acquisition, job: acquisition.job_id ? this.repo.getJob(acquisition.job_id) : null }));
       resource.activeAcquisitions = jobs.filter(({ acquisition, job }) =>
         job ? ["queued", "running"].includes(job.status) : !acquisition.finished_at)
         .map(({ acquisition, job }) => ({ id: acquisition.id, jobId: acquisition.job_id, status: job?.status ?? "unknown" }));
       const publications = database.publications;
-      const versions = ownedVersions.map((row) => movie ? this.repo.movies.version(Number(row.id))! : this.repo.tv.version(Number(row.id))!);
+      const versions = scopedVersions.map((row) => movie ? this.repo.movies.version(Number(row.id))! : this.repo.tv.version(Number(row.id))!);
       const files = [...new Map(versions.flatMap((version) => version.files).map((file) => [file.id, file])).values()];
       filesToFence = files;
       if (files.length > RECOVERY_FILE_LIMIT) { block("inventory-limit", "Canonical file inventory exceeds the bounded recovery budget."); throw new InspectionBlocked(); }
       let selected = false;
+      let reusedMovie = false;
       let missingDemand = false;
       let requestScope: unknown = null;
       if (movie) {
@@ -246,8 +250,11 @@ export class RecoveryService {
         const metadata = this.repo.movies.movie(selectedTarget.movie_id)!;
         resource.title = metadata.title;
         selected = selectedTarget.active_version_id !== null;
-        if (selected && !ownedVersions.some((version) => version.id === selectedTarget.active_version_id))
-          throw new Error("Selected movie version is not owned by this target");
+        if (selected) {
+          const version = scopedVersions.find(row => row.id === selectedTarget.active_version_id);
+          if (!version || version.movie_id !== selectedTarget.movie_id) throw new Error("Invalid movie selection");
+          reusedMovie = !acquisitionIds.has(Number(version.acquisition_id));
+        }
         entries = movieViewEntries(scoped(this.repo.movies, { targets: () => [selectedTarget], publications: () => [] }), {
           contentRoot: mount.contentRoot, viewRoot: mount.viewRoot, serverViewRoot: settings?.movies.plexViewPath ?? "",
         });
@@ -259,7 +266,7 @@ export class RecoveryService {
         resource.title = entry.title;
         const active = this.repo.tv.activeEpisodes(id);
         selected = active.length > 0;
-        if (active.some((episode) => !ownedVersions.some((version) => version.id === episode.version_id)))
+        if (active.some((episode) => !scopedVersions.some((version) => version.id === episode.version_id)))
           throw new Error("Selected TV version is not owned by this target");
         entries = tvViewEntries(this.repo.tv, tvRoots(mount.root, settings?.tv.plexViewPath ?? ""), { targetId: id, includeStaged: false });
         requestScope = activeRequests.map((request) => ({ requestId: request.id,
@@ -281,7 +288,9 @@ export class RecoveryService {
         : selectedFiles.some(({ observation }) => observation.presence === "missing") ? "missing" : "present";
       const missingSelectedIds = selectedFiles.filter(item => item.observation.presence === "missing").map(item => item.file.id);
       if (missingSelectedIds.length) {
-        const conflict = this.repo.contentLoss.check(key, target.revision, missingSelectedIds);
+        const conflict = reusedMovie
+          ? "This target reuses another target's movie version; it cannot invalidate missing source files."
+          : this.repo.contentLoss.check(key, target.revision, missingSelectedIds);
         if (conflict) block("loss-invalidation-blocked", conflict);
         if (!movie) {
           const missing = new Set(missingSelectedIds);
@@ -298,7 +307,7 @@ export class RecoveryService {
       view = observeRecoveryView(mount, entries);
       resource.view = { state: view.state, files: view.files };
       dbEvidence = [settings, target, intent, requests, jobs.map(({ acquisition, job }) => [acquisition, job?.status ?? null]),
-        ownedVersions, versions, publications, requestScope];
+        scopedVersions, versions, publications, requestScope];
       expectedFence = [database, settings, intent, jobs.map(({ acquisition, job }) => [acquisition.id, job?.status ?? null]),
         mount.evidence, observations.map(({ observation }) => observation), viewFence];
       if (!settings) block("settings-unavailable", "Stored storage configuration is absent; recovery never creates defaults.");
@@ -313,8 +322,7 @@ export class RecoveryService {
         block("unsupported-repair", "Retained nonselected owned content survives. Safe republication/reselection requires domain verification; no replacement download was queued.");
       if (["conflict", "unknown"].includes(view.state)) block("view-unverified", "View ownership is unknown or a foreign/conflicting path exists; nothing is overwritten.");
       if (!resource.reasons.length) {
-        resource.action = missingSelectedIds.length && missingDemand ? "queue-acquisition"
-          : selected && view.state === "missing" ? "repair-view" : missingDemand ? "queue-acquisition" : "none";
+        resource.action = publicationRepair({ content: resource.canonical.state, view: view.state, missingDemand });
         if (resource.action !== "none" && (files.length > 20 || database.links.length > 20 || entries.length > 20 || acquisitions.length > 20 || versions.length > 20 ||
             JSON.stringify(database).length > 65536 || JSON.stringify(view.manifest).length > 65536)) {
           block("mutation-limit", "Recovery mutation exceeds its short-fence budget (20 files/versions/acquisitions, 64 KiB metadata). Preview remains read-only.");

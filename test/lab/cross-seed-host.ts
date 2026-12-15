@@ -79,7 +79,7 @@ try {
   repo.movies.selectVersion(request.targetId, version, repo.movies.target(request.targetId)!.revision);
   repo.movies.finishAcquisition(acquisition.id);
   const viewRoot = path.join(root, "views");
-  await reconcileLibraryView({ contentRoot: path.join(root, "objects"), viewRoot, entries: [{ relativePath: "Movie.mkv", contentPath: canonical }] });
+  await reconcileLibraryView({ contentRoot: path.join(root, "objects"), viewRoot, entries: [{ relativePath: "Movie.mkv", contentPath: canonical, sizeBytes: original.length }] });
   const oldLocation = { rootId: "movies", relativePath: "stalled" }, oldPath = path.join(root, "downloads/stalled/Original/old.mkv");
   await fs.mkdir(path.dirname(oldPath), { recursive: true });
   await fs.writeFile(oldPath, original.subarray(0, original.length - 16384));

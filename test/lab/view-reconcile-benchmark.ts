@@ -21,7 +21,7 @@ try {
     const section = String(Math.floor(i / 50));
     const contentPath = path.join(contentRoot, `fixture-${i}.mkv`);
     await Bun.write(contentPath, "synthetic");
-    entries.push({ relativePath: `Fixture ${section} {tvdb-${section}}/Season 01/Fixture - S01E${i}.mkv`, contentPath });
+    entries.push({ relativePath: `Fixture ${section} {tvdb-${section}}/Season 01/Fixture - S01E${i}.mkv`, contentPath, sizeBytes: "synthetic".length });
   }
   let checks = 0;
   const assertActive = () => {

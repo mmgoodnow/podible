@@ -8,11 +8,13 @@ import {
   initializeManagedContent,
   reconcileLibraryView,
   type LibraryViewEntry,
+  type ManagedViewEntry,
 } from "../media/library-view";
 
 type ViewFile = {
   id: number;
   path: string;
+  size: number;
   source_path?: string | null;
   identity_path?: string | null;
   start?: number;
@@ -261,9 +263,9 @@ function comparePath(a: LibraryViewEntry, b: LibraryViewEntry) {
 }
 
 /** No filesystem reads or repo writes; legacy paths are not presentation targets. */
-export function bookViewEntries(repo: BookStorageRepo, libraryRoot: string): LibraryViewEntry[] {
+export function bookViewEntries(repo: BookStorageRepo, libraryRoot: string): ManagedViewEntry[] {
   const contentRoot = bookContentRoot(libraryRoot);
-  const entries: LibraryViewEntry[] = [];
+  const entries: ManagedViewEntry[] = [];
   for (const book of repo.catalog.listAllBooks()) {
     const folder = bookViewDirectory(book);
     for (const asset of repo.assets.listAssetsByBook(book.id)) {
@@ -276,7 +278,8 @@ export function bookViewEntries(repo: BookStorageRepo, libraryRoot: string): Lib
         const stem = files.length > 1
           ? `${String(index + 1).padStart(Math.max(3, String(files.length).length), "0")} - ${segment(path.basename(original, path.extname(original)), "Part")}`
           : segment(book.title, `book-${book.id}`);
-        entries.push({ relativePath: `${folder}/${stem} [m${asset.manifestation_id ?? 0}-a${asset.id}]${safeExtension}`, contentPath: file.path });
+        entries.push({ relativePath: `${folder}/${stem} [m${asset.manifestation_id ?? 0}-a${asset.id}]${safeExtension}`,
+          contentPath: file.path, sizeBytes: file.size });
       }
     }
   }
@@ -312,16 +315,22 @@ function regularFilesToAdopt(repo: BookStorageRepo, libraryRoot: string): Librar
   return [...entries.values()].sort(comparePath);
 }
 
-export async function reconcileBookView(repo: BookStorageRepo, libraryRoot: string, assertActive: () => void = () => {}) {
+export async function reconcileBookView(repo: BookStorageRepo, libraryRoot: string, assertActive: () => void = () => {},
+  publication?: number) {
   assertActive();
   const contentRoot = await prepareBookStorage(libraryRoot);
   const viewRoot = path.dirname(path.dirname(contentRoot));
   return serialized(`view:${viewRoot}`, async () => {
     assertActive();
+    const entries = bookViewEntries(repo, viewRoot);
+    // As with video, inspect this publication and all changes. A retained
+    // volume outside this import is not evidence for or against this file.
+    const paths = publication === undefined ? undefined : new Set(repo.assets.getAssetFiles(publication).map(file => file.path));
     const input: Parameters<typeof reconcileLibraryView>[0] = {
       contentRoot,
       viewRoot,
-      entries: bookViewEntries(repo, viewRoot),
+      entries,
+      recheckUnchangedPaths: paths && new Set(entries.filter(entry => paths.has(entry.contentPath)).map(entry => entry.relativePath)),
       adoptRegularFiles: regularFilesToAdopt(repo, viewRoot),
       assertActive,
       onLinkApplied: assertActive,

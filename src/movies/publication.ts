@@ -7,7 +7,7 @@ import type { Movie } from "./types";
 import { publishToPlex, withPublicationLock, type PublicationRecovery } from "../media/publication";
 import {
   reconcileLibraryView,
-  type LibraryViewEntry,
+  type ManagedViewEntry,
 } from "../media/library-view";
 
 type MovieView = Pick<MovieRepo, "targets" | "publications" | "target" | "movie" | "version">;
@@ -49,7 +49,7 @@ function movieProjection(repo: MovieView, roots: MovieViewRoots, targetId: numbe
       throw new Error("Content file escapes root");
     return {
       relativePath: `${folder}/${title} - t${targetId}v${versionId}${index ? ` - pt${index + 1}` : ""}${extension}`,
-      contentPath,
+      contentPath, sizeBytes: file.sizeBytes,
     };
   });
   return { movie, entries, files };
@@ -59,7 +59,7 @@ function movieProjection(repo: MovieView, roots: MovieViewRoots, targetId: numbe
 export function movieViewEntries(
   repo: MovieView,
   roots: MovieViewRoots,
-): LibraryViewEntry[] {
+): ManagedViewEntry[] {
   const versions = new Map<string, { targetId: number; versionId: number }>();
   for (const target of repo.targets({ forPublication: true }))
     if (target.active_version_id)

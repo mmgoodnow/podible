@@ -25,7 +25,7 @@ No score substitutes for authorization or a successful restore.
 | Acceptance area | Weight | Estimate | What still needs to be true |
 |---|---:|---:|---|
 | One model | 20% | 75% | Fresh and converted databases have none of the 24 old relations. After a separately approved conversion, remove old writers, readers and layout switches from the application. |
-| One engine | 30% | 65% | Interrupted transfers, ordered group submission and publication waits are shared. Unify recovery after publication failures, withdrawal and retirement. Keep only format and service rules in the families. |
+| One engine | 30% | 65% | Interrupted transfers, ordered submission, publisher waits and recovery of committed files are shared. Unify the remaining job handoffs, withdrawal and retirement. Keep only format and service rules in the families. |
 | Ownership and safety | 15% | 80% | Require the same explicit file origins and holds everywhere, including repairs and reuse. An operation receipt must not substitute for ownership. |
 | Durable operations | 10% | 90% | Leases, waits, stalls and restart are shared. Prove the remaining publisher and cleanup effects end to end under interruption. |
 | Fourth family | 15% | 70% | The album uses the real RPC, dispatcher and verification gate. Eliminate the separate recovery and retirement paths before treating this as the recipe for a fourth family. |
@@ -40,7 +40,7 @@ replays the same situation across families. Delete the old decision paths.
 | Situation | What to consolidate | What should stay different |
 |---|---|---|
 | A choice needs multiple transfers | [Ordered submission and replacement ownership](../packages/engine/parts.ts) are shared. [Books](../src/worker/book-operation.ts) still use separate child jobs and a format-specific checkpoint while the [item worker](../src/worker/item-operation.ts) observes the whole group under one lease. A second family should not need a second handoff protocol. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
-| A staged version needs recovery | The [queue](../src/worker/publication-wait.ts) now owns waiting for a publisher. [Video](../src/worker/media-completion.ts) still repairs a committed view from the acquisition, [books](../src/worker/imports.ts) can resume from a separate import job, and [independent submissions](../src/worker/item-publication.ts) reconcile from their own job stage. The engine should choose between finishing the current attempt, repairing its output and scheduling missing work. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
+| A job restarts during publication | The [engine](../packages/engine/activation.ts) now verifies accepted writes and repairs committed output. Finding the right stage still depends on a book import key, a finished video acquisition or an item operation checkpoint. The durable publication should identify the responsible job and the outstanding work without parsing a family decision. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
 | The last requester leaves, or returns | [Video](../src/media/request-lifecycle.ts) cancels attempts and schedules reconciliation. [Item jobs](../src/db/lifecycle/item-jobs.ts) schedule retirement after grace only when there is no demand anywhere in the work. Decide once which jobs, transfers and publications are still wanted, including partially wanted packs. A withdrawal is not a deletion request. | A request can cover one format, a whole season or an exact performance. |
 | Cleanup is interrupted | Replace the independent [movie](../src/media/retention-execution.ts) and [TV](../src/media/tv-retention-execution.ts) staging and restore sequences and [item-only retirement loop](../src/worker/item-operation.ts). Separate removing a client registration from deleting files. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. |
 
@@ -1177,12 +1177,44 @@ test passed 16 consecutive runs without synthetic transfer wakes. Independent
 rechecks found no remaining failures in the reproduced cases. This is
 fixture evidence, not a rehearsal on a frozen deployment backup.
 
-**Next behavior gate:** After a failed publication, use one decision for
-finishing the pending attempt, repairing its output or requesting missing
-work. Prove that a crash after acceptance cannot duplicate submission,
-that an indexing delay is not treated as a missing file, and that a partial
-withdrawal cannot promote the unwanted part. Keep service-specific proofs
-outside that decision.
+### Recovery after a publisher accepts a write
+
+The publisher accepting files, an index showing them and Podible selecting
+a version are three distinct facts. [Activation](../packages/engine/activation.ts)
+checks authoritative receipts again after a positive index read. In the
+[album dispatcher](../test/integration/album-lifecycle.test.ts), withdrawing
+one receipt while the index still lists both tracks used to promote both.
+Now neither is promoted and restart submits only the missing track.
+
+After commit, books, movies and TV check the same ordered file membership
+across the physical read and the acknowledgement transaction. Recovery can
+repair the view, not select again. A [reused movie](../test/integration/movie-acquisition.test.ts)
+used to skip that repair because the original download belonged to another
+request. The current selection, not the original downloader, authorizes
+restoring a link. It does **not** authorize invalidating shared bytes.
+
+Independent review reproduced two more failures. [Manual recovery](../test/integration/recovery.test.ts)
+now includes only the explicitly selected same-movie version from another
+policy. [View reconciliation](../test/unit/library-view.test.ts) checks the
+recorded size of every source it will link and rechecks its identity before
+writing. It cannot silently relink a truncated neighbor. A normal import
+checks its own links and changes, not every untouched volume. An interrupted
+view journal still requires a full check.
+
+Remaining boundary: the worker still locates a completed reuse from the
+movie decision before validating today's selection. Separate job shapes
+must not be the long-term index of what needs repair. No installation or
+live database was used for this work.
+
+Local acceptance: 2,858 tests across 270 files, typecheck, web build,
+generated database types and runtime entrypoints passed. Eight interruption
+cases and seven previous-worker restores passed with isolated fixtures.
+Independent re-review found no additional blocker in the two repair fixes.
+
+**Next behavior gate:** Replay withdrawing one member, the last claimant,
+and a return during grace across the same reservation and publication
+states. Use one decision for what can stop, what must continue and when to
+schedule retirement. Do not turn a withdrawal into a file deletion.
 
 ### Migration and rollback
 

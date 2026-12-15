@@ -13,6 +13,8 @@ import {
   reconcileLibraryView,
 } from "../../src/media/library-view";
 
+const sizeBytes = "canonical bytes".length;
+
 type Fixture = {
   root: string;
   contentRoot: string;
@@ -40,7 +42,7 @@ async function fixture(run: (ctx: Fixture) => Promise<void>) {
         reconcileLibraryView({
           contentRoot,
           viewRoot,
-          entries: [{ relativePath: relative, contentPath: file }],
+          entries: [{ relativePath: relative, contentPath: file, sizeBytes }],
         }),
     });
   } finally {
@@ -52,7 +54,7 @@ async function legacyFile(ctx: Fixture, relative: string) {
   const destination = path.join(ctx.viewRoot, relative);
   await fs.mkdir(path.dirname(destination), { recursive: true });
   await fs.link(ctx.file, destination);
-  return { relativePath: relative, contentPath: ctx.file };
+  return { relativePath: relative, contentPath: ctx.file, sizeBytes };
 }
 
 function snapshot(root: string) {
@@ -96,7 +98,7 @@ test("view reconciliation resumes publication after a crash between link creatio
     await expect(
       reconcileLibraryView({
         ...ctx,
-        entries: [{ relativePath: "movie.mkv", contentPath: ctx.file }],
+        entries: [{ relativePath: "movie.mkv", contentPath: ctx.file, sizeBytes }],
         onLinkApplied: () => {
           throw new Error("crash");
         },
@@ -106,6 +108,30 @@ test("view reconciliation resumes publication after a crash between link creatio
     expect((await ctx.reconcile("renamed.mkv")).removed).toBe(1);
   }));
 
+test("repair never links a truncated neighbor, including after journal interruption", () =>
+  fixture(async ctx => {
+    const second = path.join(ctx.contentRoot, "other.mkv");
+    const entries = [
+      { relativePath:"first.mkv", contentPath:ctx.file, sizeBytes },
+      { relativePath:"second.mkv", contentPath:second, sizeBytes },
+    ];
+    await fs.writeFile(second,"canonical bytes");
+    await reconcileLibraryView({ ...ctx, entries });
+    const links = entries.map(row => path.join(ctx.viewRoot,row.relativePath));
+    for (const link of links) await fs.unlink(link);
+
+    const truncate = async () => fs.truncate(second,1);
+    await expect(reconcileLibraryView({ ...ctx, entries, onLinkApplied:truncate }))
+      .rejects.toThrow("Publication source changed");
+    await expect(fs.lstat(links[1]!)).rejects.toMatchObject({code:"ENOENT"});
+    await expect(reconcileLibraryView({ ...ctx, entries })).rejects.toThrow("Publication source size");
+    await expect(fs.lstat(links[1]!)).rejects.toMatchObject({code:"ENOENT"});
+
+    await fs.writeFile(second,"canonical bytes");
+    await reconcileLibraryView({ ...ctx, entries });
+    expect(await Promise.all(links.map(link => fs.realpath(link)))).toEqual([ctx.file,second]);
+  }));
+
 test("an unchanged view is verified without replacing its manifest or skipping interrupted work", () =>
   fixture(async ctx => {
     const relative = "Series/Season 01/episode.mkv";
@@ -113,7 +139,7 @@ test("an unchanged view is verified without replacing its manifest or skipping i
     const pending = path.join(ctx.viewRoot, ".podible-view-pending.json");
     await ctx.reconcile(relative);
     const marker = await fs.stat(manifest, { bigint: true });
-    const input = { ...ctx, entries: [{ relativePath: relative, contentPath: ctx.file }] };
+    const input = { ...ctx, entries: [{ relativePath: relative, contentPath: ctx.file, sizeBytes }] };
     expect(await reconcileLibraryView(input)).toEqual({ linked: 0, removed: 0, unchanged: 1 });
     expect((await fs.stat(manifest, { bigint: true })).ino).toBe(marker.ino);
 
@@ -130,8 +156,8 @@ test("an unchanged view is verified without replacing its manifest or skipping i
 
 test("publication checks changed links and its own unchanged links; recovery still checks the entire view", () =>
   fixture(async ctx => {
-    const retained = { relativePath: "Other/old.mkv", contentPath: ctx.file };
-    const episode = { relativePath: "Target/new.mkv", contentPath: ctx.file };
+    const retained = { relativePath: "Other/old.mkv", contentPath: ctx.file, sizeBytes };
+    const episode = { relativePath: "Target/new.mkv", contentPath: ctx.file, sizeBytes };
     const entries = [retained, episode];
     const scoped = { ...ctx, entries, recheckUnchangedPaths: new Set([episode.relativePath]) };
     const oldLink = path.join(ctx.viewRoot, retained.relativePath);
@@ -162,7 +188,7 @@ test("repeated interrupted layout changes retain ownership of every unfinished l
       await expect(
         reconcileLibraryView({
           ...ctx,
-          entries: [{ relativePath, contentPath: ctx.file }],
+          entries: [{ relativePath, contentPath: ctx.file, sizeBytes }],
           onLinkApplied: () => {
             throw new Error("crash");
           },
@@ -182,7 +208,7 @@ test("retirement rechecks ownership after other links were applied", () =>
     await expect(
       reconcileLibraryView({
         ...ctx,
-        entries: [{ relativePath: "new.mkv", contentPath: ctx.file }],
+        entries: [{ relativePath: "new.mkv", contentPath: ctx.file, sizeBytes }],
         onLinkApplied: async () => {
           await fs.unlink(path.join(ctx.viewRoot, "old.mkv"));
           await Bun.write(path.join(ctx.viewRoot, "old.mkv"), "manual file");
@@ -226,7 +252,7 @@ test("view rejects traversal, parent symlinks, source aliases and portable colli
     await expect(
       reconcileLibraryView({
         ...ctx,
-        entries: [{ relativePath: "alias.mkv", contentPath: sourceAlias }],
+        entries: [{ relativePath: "alias.mkv", contentPath: sourceAlias, sizeBytes }],
       }),
     ).rejects.toThrow("canonical");
     await expect(
@@ -234,7 +260,7 @@ test("view rejects traversal, parent symlinks, source aliases and portable colli
         ...ctx,
         entries: ["movie.mkv", "MOVIE.mkv"].map((relativePath) => ({
           relativePath,
-          contentPath: ctx.file,
+          contentPath: ctx.file, sizeBytes,
         })),
       }),
     ).rejects.toThrow("Duplicate");
@@ -249,7 +275,7 @@ test("view allows canonical content nested within its first reserved .podible co
     const input = {
       contentRoot,
       viewRoot: ctx.viewRoot,
-      entries: [{ relativePath: "Book/Book.epub", contentPath: file }],
+      entries: [{ relativePath: "Book/Book.epub", contentPath: file, sizeBytes }],
     };
     expect(await reconcileLibraryView(input)).toEqual({
       linked: 1,
@@ -266,7 +292,7 @@ test("view allows canonical content nested within its first reserved .podible co
       await expect(
         reconcileLibraryView({
           ...input,
-          entries: [{ relativePath, contentPath: file }],
+          entries: [{ relativePath, contentPath: file, sizeBytes }],
         }),
       ).rejects.toThrow("Unsafe");
       await expect(
@@ -335,8 +361,8 @@ test("adoption replaces only matching hardlinks and retires old names after publ
       await reconcileLibraryView({
         ...ctx,
         entries: [
-          { relativePath: "same.epub", contentPath: ctx.file },
-          { relativePath: "New Title/new.epub", contentPath: ctx.file },
+          { relativePath: "same.epub", contentPath: ctx.file, sizeBytes },
+          { relativePath: "New Title/new.epub", contentPath: ctx.file, sizeBytes },
         ],
         adoptRegularFiles,
         onLinkApplied: async () => {
@@ -386,11 +412,11 @@ test("adoption preflights every inode before any publication or parent creation"
         ...ctx,
         entries: [
           matching,
-          { relativePath: "New Title/new.epub", contentPath: ctx.file },
+          { relativePath: "New Title/new.epub", contentPath: ctx.file, sizeBytes },
         ],
         adoptRegularFiles: [
           matching,
-          { relativePath: "foreign.epub", contentPath: ctx.file },
+          { relativePath: "foreign.epub", contentPath: ctx.file, sizeBytes },
         ],
       }),
     ).rejects.toThrow("does not match canonical");
@@ -403,7 +429,7 @@ test("adoption cannot authorize a foreign symlink even when it targets canonical
     const file = path.join(ctx.viewRoot, "legacy.epub");
     await fs.symlink(ctx.file, file);
     const before = snapshot(ctx.root);
-    const legacy = { relativePath: "legacy.epub", contentPath: ctx.file };
+    const legacy = { relativePath: "legacy.epub", contentPath: ctx.file, sizeBytes };
     for (const entries of [[], [legacy]]) {
       await expect(
         reconcileLibraryView({
@@ -469,7 +495,7 @@ test("pending adoption recovers partial swaps with or without a repeated adoptio
       const entries = [
         adoptRegularFiles[0],
         adoptRegularFiles[1],
-        { relativePath: "Renamed/book.epub", contentPath: ctx.file },
+        { relativePath: "Renamed/book.epub", contentPath: ctx.file, sizeBytes },
       ];
       await expect(
         reconcileLibraryView({
@@ -507,7 +533,7 @@ test("a missing legacy adoption path is harmless on migration retry", () =>
     const legacy = await legacyFile(ctx, "old.epub");
     const input = {
       ...ctx,
-      entries: [{ relativePath: "new.epub", contentPath: ctx.file }],
+      entries: [{ relativePath: "new.epub", contentPath: ctx.file, sizeBytes }],
       adoptRegularFiles: [legacy],
     };
     await reconcileLibraryView(input);
@@ -529,7 +555,7 @@ test("adopted retirement rechecks identity after desired links were applied", ()
     await expect(
       reconcileLibraryView({
         ...ctx,
-        entries: [{ relativePath: "new.epub", contentPath: ctx.file }],
+        entries: [{ relativePath: "new.epub", contentPath: ctx.file, sizeBytes }],
         adoptRegularFiles: [legacy],
         onLinkApplied: async () => {
           await fs.unlink(old);
@@ -551,7 +577,7 @@ test("pending regular adoption alone never authorizes a symlink at the legacy pa
     await expect(
       reconcileLibraryView({
         ...ctx,
-        entries: [{ relativePath: "new.epub", contentPath: ctx.file }],
+        entries: [{ relativePath: "new.epub", contentPath: ctx.file, sizeBytes }],
         adoptRegularFiles: [legacy],
         onLinkApplied: () => {
           throw new Error("crash");
@@ -572,7 +598,7 @@ test("pending adoption rejects a changed canonical file or conflicting adoption"
     await expect(
       reconcileLibraryView({
         ...ctx,
-        entries: [{ relativePath: "new.epub", contentPath: ctx.file }],
+        entries: [{ relativePath: "new.epub", contentPath: ctx.file, sizeBytes }],
         adoptRegularFiles: [legacy],
         onLinkApplied: () => {
           throw new Error("crash");
@@ -603,8 +629,8 @@ test("execution fencing stops publication and legacy retirement after a partial 
     const legacy = await legacyFile(ctx, "old.epub");
     let active = true;
     const entries = [
-      { relativePath: "first.epub", contentPath: ctx.file },
-      { relativePath: "second.epub", contentPath: ctx.file },
+      { relativePath: "first.epub", contentPath: ctx.file, sizeBytes },
+      { relativePath: "second.epub", contentPath: ctx.file, sizeBytes },
     ];
     await expect(
       reconcileLibraryView({
@@ -638,8 +664,8 @@ test("execution fencing leaves no subsequent mutations at every write boundary a
     return {
       ...ctx,
       entries: [
-        { relativePath: "same.epub", contentPath: ctx.file },
-        { relativePath: "Nested/new.epub", contentPath: ctx.file },
+        { relativePath: "same.epub", contentPath: ctx.file, sizeBytes },
+        { relativePath: "Nested/new.epub", contentPath: ctx.file, sizeBytes },
       ],
       adoptRegularFiles: await Promise.all([
         legacyFile(ctx, "same.epub"),

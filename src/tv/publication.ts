@@ -5,7 +5,7 @@ import path from "node:path";
 import { measurePublicationPhase, measureView } from "../media/acquisition-latency";
 import { publishToPlex, withPublicationLock, type PublicationRecovery } from "../media/publication";
 import { effectPhase } from "../runtime/execution-effects";
-import { reconcileLibraryView, type LibraryViewEntry } from "../media/library-view";
+import { reconcileLibraryView, type LibraryViewEntry, type ManagedViewEntry } from "../media/library-view";
 import type { TvRepo } from "./repo";
 import type { TvEntry, TvEpisode, TvVersion } from "./types";
 
@@ -61,9 +61,9 @@ export function renderTvFileEntry(entry: Pick<TvEntry, "title" | "year" | "tvdbI
 }
 
 /** The provider's Plex projection is replaceable; it never establishes episode identity. */
-export function tvViewEntries(repo: TvView, roots: TvRoots, scope?: { targetId: number; includeStaged: boolean }): LibraryViewEntry[] {
+export function tvViewEntries(repo: TvView, roots: TvRoots, scope?: { targetId: number; includeStaged: boolean }): ManagedViewEntry[] {
   const rows = repo.publicationViewRows(scope?.targetId, scope?.includeStaged);
-  const entries: LibraryViewEntry[] = [];
+  const entries: ManagedViewEntry[] = [];
   for (let i = 0; i < rows.length;) {
     const first = rows[i]!;
     const coordinates: Array<{ season: number; episode: number }> = [];
@@ -76,7 +76,8 @@ export function tvViewEntries(repo: TvView, roots: TvRoots, scope?: { targetId: 
       coordinates.push({ season: row.season, episode: row.episode });
     } while (rows[i]?.versionId === first.versionId && rows[i]?.fileId === first.fileId);
     coordinates.sort((a, b) => a.season - b.season || a.episode - b.episode);
-    entries.push(renderTvFileEntry(first, roots, first.targetId, first.versionId, first.relativePath, coordinates));
+    entries.push({ ...renderTvFileEntry(first, roots, first.targetId, first.versionId, first.relativePath, coordinates),
+      sizeBytes: first.sizeBytes });
   }
   return entries;
 }

@@ -14,6 +14,7 @@ import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { acquireMovie } from "../../src/movies/acquisition";
 import { movieRoots, prepareMovie } from "../../src/movies/acquisition-input";
 import { movieViewEntries } from "../../src/movies/publication";
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { testWorker } from "../fixtures/native-worker";
 import { crossSeedOffer, queueSelectedCrossSeeds } from "../../src/media/cross-seed";
 import { rememberSelectedCopies, selectedCopies } from "../../src/media/selected-copies";
@@ -179,6 +180,62 @@ test.each(["lost lease", "finish failure"] as const)("movie promotion and acquis
     const committed = { selected: version, revision: revision + 1, finished: true, available: 1 };
     expect({ beforeRestart, afterRestart: publication(), effects: { ...s.fixture.stats, verifications } })
       .toEqual({ beforeRestart: committed, afterRestart: committed, effects });
+  } finally { await s.close(); }
+});
+
+test("lost acknowledgement of a reused movie repairs the missing target view without republishing", async () => {
+  const s = await setup();
+  try {
+    convertApplication(s.db);
+    const roots = movieRoots(s.root, s.repo.getSettings().movies.plexViewPath);
+    const offer = s.fixture.addOffer("original", 1280);
+    const original = s.enqueue();
+    const tick = operationDispatcher(s.context);
+    expect(await tick()).toBe(true);
+    expect(await tick()).toBe(true);
+    expect(s.repo.operations.signalTransfers("torrent:" + offer.infoHash)).toBe(1);
+    expect(await tick()).toBe(true);
+    expect(s.repo.getJobStatus(original.job_id!)).toBe("succeeded");
+    const version = s.repo.movies.importedVersion(original.id);
+    expect(version).not.toBeNull();
+    const [source] = movieViewEntries(s.repo.movies, roots);
+
+    const user = s.repo.identity.upsertUser({ provider: "local", providerUserId: "reuse", username: "reuse" });
+    const { targetId } = s.repo.movies.request(user.id, fixtureMovie, {
+      ...policy, minimumPreferenceGain: policy.minimumPreferenceGain + 1,
+    });
+    expect(targetId).not.toBe(s.request.targetId);
+    const reuse = queueMovieAcquisition(s.repo, targetId, "initial").acquisition;
+    const run = s.repo.getJobExecution(reuse.job_id!)!.run_id;
+    const publish = operationDispatcher({
+      ...s.context,
+      onPlexChange: () => () => { throw new LostLease("Lost reuse acknowledgement"); },
+    });
+    await expect(publish()).rejects.toThrow("Lost reuse acknowledgement");
+
+    using db = new Database(path.join(s.root, "app.sqlite"));
+    const repo = new BooksRepo(db);
+    expect(repo.operations.get(run)?.status).toBe("running");
+    expect(repo.movies.acquisition(reuse.id)?.finished_at).toBeTruthy();
+    expect(repo.movies.importedVersion(reuse.id)).toBeNull();
+    const selected = repo.movies.target(targetId)!;
+    expect(selected.active_version_id).toBe(version);
+    const reused = movieViewEntries(repo.movies, roots).find(entry => entry.relativePath !== source!.relativePath)!;
+    const link = path.join(roots.viewRoot, reused.relativePath);
+    expect(await fs.realpath(link)).toBe(source!.contentPath);
+    await fs.unlink(link);
+
+    const effects = { ...s.fixture.stats };
+    s.fixture.services.library.verify = async () => { throw new Error("Unexpected Plex verification"); };
+    s.fixture.services.client.ensureAdded = async () => { throw new Error("Unexpected torrent add"); };
+    db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run]);
+    const resume = operationDispatcher({ ...s.context, repo, getSettings: () => repo.getSettings() });
+    expect(await resume()).toBe(true);
+    expect(repo.getJobStatus(reuse.job_id!)).toBe("succeeded");
+    expect(s.fixture.stats).toEqual(effects);
+    expect(repo.movies.target(targetId)?.revision).toBe(selected.revision);
+    expect(repo.movies.events(targetId).filter(event => event.stage === "available")).toHaveLength(1);
+    expect(await fs.realpath(link)).toBe(source!.contentPath);
   } finally { await s.close(); }
 });
 

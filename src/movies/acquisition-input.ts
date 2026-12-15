@@ -54,9 +54,15 @@ export async function prepareMovie(
     throw new Error("Invalid movie acquisition identity");
   const settings = ctx.getSettings();
   if (acquisition.finished_at) {
-    if (target.active_version_id && repo.importedVersion(acquisition.id) === target.active_version_id) {
+    const versionId = repo.importedVersion(acquisition.id) ?? readMovieIntake(acquisition.decision_json)?.reusedVersionId;
+    if (versionId) {
       const roots = movieRoots(settings.movies.managedRoot, settings.movies.plexViewPath);
-      await recoverPublishedView(ctx, roots.contentRoot, active => reconcileMovieView(repo, roots, active));
+      await recoverPublishedView(ctx, {
+        versionId, contentRoot: roots.contentRoot,
+        selected: () => repo.target(target.id)?.active_version_id === versionId
+          ? [{ itemId:"movie:" + target.id, files:repo.version(versionId)?.files ?? [] }] : [],
+        reconcile: active => reconcileMovieView(repo, roots, active),
+      });
     }
     return null;
   }

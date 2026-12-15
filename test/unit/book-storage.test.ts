@@ -30,7 +30,8 @@ async function fixture() {
 
 type Book = ReturnType<BookStorageRepo["catalog"]["listAllBooks"]>[number];
 type Asset = ReturnType<BookStorageRepo["assets"]["listAssetsByBook"]>[number];
-type File = ReturnType<BookStorageRepo["assets"]["getAssetFiles"]>[number];
+type File = Omit<ReturnType<BookStorageRepo["assets"]["getAssetFiles"]>[number], "size"> & { size?:number };
+const sizeBytes = "immutable finalized book".length;
 
 function fakeRepo(files: File[], asset: Asset = { id: 7, manifestation_id: 3 }) {
   const books: Book[] = [{ id: 1, author: "Test Author", title: "Test Book" }];
@@ -40,7 +41,7 @@ function fakeRepo(files: File[], asset: Asset = { id: 7, manifestation_id: 3 }) 
     catalog: { listAllBooks: () => books },
     assets: {
       listAssetsByBook: (id) => assets.get(id) ?? [],
-      getAssetFiles: (id) => assetFiles.get(id) ?? [],
+      getAssetFiles: (id) => (assetFiles.get(id) ?? []).map(file => ({ size:sizeBytes, ...file })),
     },
   };
   return { repo, books, assets, assetFiles };
@@ -200,7 +201,7 @@ describe("book desired view", () => {
     const contentPath = path.join(bookContentRoot(libraryRoot), "files/canonical.epub");
     const { repo, books } = fakeRepo([{ id: 10, path: contentPath, source_path: "/downloads/release.epub" }]);
     expect(bookViewDirectory(books[0]!)).toBe("Test Author/Test Book");
-    expect(bookViewEntries(repo, libraryRoot)).toEqual([{ relativePath: "Test Author/Test Book/Test Book [m3-a7].epub", contentPath }]);
+    expect(bookViewEntries(repo, libraryRoot)).toEqual([{ relativePath: "Test Author/Test Book/Test Book [m3-a7].epub", contentPath, sizeBytes }]);
     books[0]!.title = "New Title";
     books[0]!.author = "New Author";
     expect(bookViewEntries(repo, libraryRoot)[0]!.relativePath).toBe("New Author/New Title/New Title [m3-a7].epub");
@@ -235,7 +236,7 @@ describe("book desired view", () => {
       { id: 5, path: `${contentRoot}/.podible-content.json` },
       { id: 6, path: `${contentRoot}/files/valid.pdf` },
     ]);
-    expect(bookViewEntries(repo, libraryRoot)).toEqual([{ relativePath: "Test Author/Test Book/006 - valid [m3-a7].pdf", contentPath: `${contentRoot}/files/valid.pdf` }]);
+    expect(bookViewEntries(repo, libraryRoot)).toEqual([{ relativePath: "Test Author/Test Book/006 - valid [m3-a7].pdf", contentPath: `${contentRoot}/files/valid.pdf`, sizeBytes }]);
   });
 
   test("portable name collisions, empty names, unsafe segments and long Unicode names remain safe", () => {
@@ -302,7 +303,7 @@ describe("book view reconciliation", () => {
     await fs.mkdir(path.dirname(oldRealPath), { recursive: true });
     await fs.writeFile(oldRealPath, "legacy finalized bytes");
     const canonical = await adoptBookContent(alias, oldRealPath, "file:1");
-    const { repo } = fakeRepo([{ id: 1, path: canonical, identity_path: identity }]);
+    const { repo } = fakeRepo([{ id: 1, path: canonical, identity_path: identity, size: "legacy finalized bytes".length }]);
     await reconcileBookView(repo, alias);
     expect(await exists(oldRealPath)).toBe(false);
     expect(await fs.readFile(canonical, "utf8")).toBe("legacy finalized bytes");

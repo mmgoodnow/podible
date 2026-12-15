@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { activateVerified, prepareActivation, reconcileBatch } from "@podible/engine/activation";
+import { activateVerified, prepareActivation, publicationRepair, reconcileBatch, recoverCommitted } from "@podible/engine/activation";
 import { publishToPlex } from "../../src/media/publication";
 import { bookFilesUnder, bookReferences, claimAssetFiles, claimManagedFile, managedFile, physicalFileProof } from "../../src/media/file-inventory";
 
@@ -55,6 +55,49 @@ test("an equal-sized replacement or symlink during review cannot inherit the ori
     expect(await proof()).toBeNull();
   } finally { await fs.rm(dir, { recursive: true }); }
 });
+
+test("repair needs surviving bytes and replacement needs independent evidence of missing demand", () => {
+  expect(publicationRepair({content:"unknown",view:"missing",missingDemand:true})).toBe("blocked");
+  expect(publicationRepair({content:"missing",view:"conflict",missingDemand:true})).toBe("blocked");
+  expect(publicationRepair({content:"missing",view:"missing",missingDemand:false})).toBe("none");
+  expect(publicationRepair({content:"missing",view:"missing",missingDemand:true})).toBe("queue-acquisition");
+  expect(publicationRepair({content:"present",view:"missing",missingDemand:true})).toBe("repair-view");
+  expect(publicationRepair({content:"present",view:"present",missingDemand:true})).toBe("queue-acquisition");
+  expect(publicationRepair({content:"present",view:"present",missingDemand:false})).toBe("none");
+});
+
+test.each(["intact","selection","path","conflict","absent","gone"])(
+  "committed recovery checks one physical file for both members: %s", async state => {
+    const file = { id:"shared", path:"first", size:10 };
+    const members = ["a","b"].map(itemId => ({ itemId,identity:"1",files:[{...file}] }));
+    if (state === "conflict") members[0]!.files[0]!.size++;
+    const effects:string[] = [];
+    const recover = recoverCommitted({
+      read:() => state === "gone" ? [] : members,
+      assertActive() {},
+      transaction:commit => commit(),
+      async verify(files) {
+        expect(files).toEqual([file]);
+        effects.push("verify");
+        if (state === "selection") members.pop();
+        if (state === "path") for (const member of members) member.files[0]!.path = "second";
+        return state !== "absent";
+      },
+      acknowledge() { effects.push("ack"); },
+      async reconcile() { effects.push("repair"); },
+      changed:"changed", unavailable:"unavailable",
+    });
+    if (state === "intact") {
+      expect(await recover).toEqual([file]);
+      expect(effects).toEqual(["verify","ack","repair"]);
+    } else if (state === "gone") {
+      expect(await recover).toBeNull();
+      expect(effects).toEqual([]);
+    } else {
+      await expect(recover).rejects.toThrow(state === "conflict" ? "Conflicting" : state === "absent" ? "unavailable" : "changed");
+      expect(effects).toEqual(state === "conflict" ? [] : ["verify"]);
+    }
+  });
 
 test("a deferred commit cannot select a replacement under the same item ID", async () => {
   let identity = "original";

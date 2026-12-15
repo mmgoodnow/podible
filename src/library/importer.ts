@@ -1,6 +1,6 @@
 import { supportsAudio, supportsEbook } from "@podible/books/files";
 import { fileClaims } from "@podible/engine/rules";
-import { activateVerified } from "@podible/engine/activation";
+import { activateVerified, recoverCommitted } from "@podible/engine/activation";
 import { physicalFileProof } from "../media/file-inventory";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
@@ -223,9 +223,9 @@ export async function importReleaseFromPath(
     if (current.status !== "imported") repo.bookReleases.setStatus(current.id, "imported");
     return scheduleBookCopies(repo, release);
   };
-  const afterCommit = async (dispatchId?: string) => {
+  const afterCommit = async (assetId: number, dispatchId?: string) => {
     try {
-      await reconcileBookView(repo, libraryRoot, assertActive);
+      await reconcileBookView(repo, libraryRoot, assertActive, assetId);
     } catch (error) {
       assertActive();
       if (!options.onViewFailure) throw error;
@@ -237,26 +237,23 @@ export async function importReleaseFromPath(
   const itemId = `${release.media_type}:${book.id}`;
   const existing = committed();
   if (existing) {
-    let files: ReturnType<BooksRepo["assets"]["getAssetFiles"]>;
-    const dispatchId = await activateVerified({
-      batch: { scope:[itemId] },
+    const files = await recoverCommitted({
       assertActive,
       transaction: commit => repo.transaction(commit),
-      bindings() {
+      read() {
         const asset = committed();
-        if (!asset || asset.id !== existing.id) throw new Error("Import changed during recovery");
-        const current = repo.assets.getAssetFiles(asset.id);
-        files ??= current;
-        return [{ itemId, identity: JSON.stringify([asset, current]) }];
+        if (!asset || asset.id !== existing.id) return [];
+        return [{ itemId, identity: JSON.stringify(asset), files: repo.assets.getAssetFiles(asset.id) }];
       },
-      verify: async () => files.reduce((sum, file) => sum + file.size, 0) === existing.total_size &&
+      verify: async files => files.reduce((sum, file) => sum + file.size, 0) === existing.total_size &&
         await physicalFileProof(files) !== null,
-      changed() { throw new Error("Import changed during recovery"); },
-      unverified() { throw new Error("Committed import files are unavailable"); },
-      promote: finish,
+      changed: "Import changed during recovery",
+      unavailable: "Committed import files are unavailable",
+      acknowledge: finish,
+      reconcile: dispatchId => afterCommit(existing.id, dispatchId),
     });
-    await afterCommit(dispatchId);
-    return { assetId: existing.id, linkedFiles: files!.map(file => file.path) };
+    if (!files) throw new Error("Import changed during recovery");
+    return { assetId: existing.id, linkedFiles: files.map(file => file.path) };
   }
   if (!basePath) throw new Error("Missing committed import");
 
@@ -363,7 +360,7 @@ export async function importReleaseFromPath(
     },
   });
 
-  await afterCommit(dispatchId);
+  await afterCommit(asset.id, dispatchId);
 
   return {
     assetId: asset.id,

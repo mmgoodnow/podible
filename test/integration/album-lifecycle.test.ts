@@ -1130,6 +1130,43 @@ test("demand returning during publication adds only the newly wanted track", asy
   expect(f.registrations).toEqual(["original"]);
 });
 
+test("a stale album index cannot promote a retracted track and retry submits only that track", async () => {
+  using f = fixture();
+  const job = (await f.app.command("first")).jobId!;
+  const { publish, verify, submitted, retract } = f.services;
+  const calls: string[][] = [];
+  f.services.publish = async (version, coverage) => {
+    calls.push(coverage.map(row => row.itemId));
+    await publish(version, coverage);
+  };
+  f.services.verify = async () => "pending" as const;
+  await f.app.step(job);
+  await f.app.step(job);
+  const [staged] = f.published.keys();
+  expect(f.app.operation(job)).toMatchObject({ stage: "verify-publication", status: "waiting" });
+  expect(await submitted(staged!, itemIds)).toEqual(itemIds);
+
+  const encore = tracks[1]!.id;
+  f.services.verify = async (version, coverage) => {
+    const indexed = await verify(version, coverage);
+    await retract(version, [encore]);
+    return indexed;
+  };
+  // A receipt change may park the operation or surface a retryable failure.
+  await f.app.step(job).catch(() => expect(f.app.repo.getJobStatus(job)).toBe("queued"));
+  expect(await submitted(staged!, itemIds)).toEqual([tracks[0]!.id]);
+  f.app.expectTracks(1, null, staged!);
+  expect(calls).toEqual([itemIds]);
+
+  f.services.verify = verify;
+  const app = f.restart();
+  await app.run(job);
+  expect(calls).toEqual([itemIds, [encore]]);
+  expect(await submitted(staged!, itemIds)).toEqual(itemIds);
+  app.expectTracks(1, staged!);
+  expect(f.registrations).toEqual(["original"]);
+});
+
 test("an interrupted batch retries only the item confirmed absent at the publisher", async () => {
   using f = fixture();
   const { jobId } = await f.app.command("first");

@@ -43,19 +43,27 @@ function queryRecoveryInventory(db: Database, input: RecoveryReadInput) {
     Number(target[movie ? "movie_id" : "entry_id"]))[0] ?? null : null;
   const attempts = videoHistory(db,prefix);
   const keys = videoVersionKeys(db,prefix), versionsByAttempt = versionHistory(reads.shared,prefix);
-  const scope = movie ? `JOIN ${attempts.keys} a ON a.id=h.acquisition_id WHERE a.target_id=?` : "WHERE v.target_id=?";
+  const historyLimit = input.fence ? 21 : 101, fileLimit = input.fence ? 21 : 501;
+  // A second policy can select an existing version. Include that exact
+  // selection in the fence, not the originating target's other history.
+  const movieVersionIds = `SELECT h.version_id FROM ${versionsByAttempt} h
+    JOIN ${attempts.keys} a ON a.id=h.acquisition_id WHERE a.target_id=?
+    UNION ALL SELECT id FROM ${keys} WHERE id=? AND movie_id=?
+    LIMIT ${historyLimit}`;
+  const scopeArgs = movie ? [id, target?.active_version_id == null ? null : Number(target.active_version_id),
+    target && Number(target.movie_id)] : [id];
+  const scope = movie ? `WHERE v.id IN (${movieVersionIds})` : "WHERE v.target_id=?";
   const members = membership[prefix];
   const memberScope = movie
-    ? `JOIN ${versionsByAttempt} h ON h.version_id=f.version_id ${scope}`
+    ? `WHERE f.version_id IN (${movieVersionIds})`
     : `JOIN ${keys} v ON v.id=f.version_id ${scope}`;
-  const historyLimit = input.fence ? 21 : 101, fileLimit = input.fence ? 21 : 501;
   // The recovery fence serializes these rows, including column order.
   const versions = all(`SELECT v.id,${movie ? "v.movie_id" : "v.entry_id,v.target_id"},h.acquisition_id,v.facts_json,h.created_at
-    FROM ${keys} v JOIN ${versionsByAttempt} h ON v.id=h.version_id ${scope} ORDER BY v.id LIMIT ${historyLimit}`, id);
+    FROM ${keys} v JOIN ${versionsByAttempt} h ON v.id=h.version_id ${scope} ORDER BY v.id LIMIT ${historyLimit}`, ...scopeArgs);
   const links = all(`SELECT DISTINCT f.version_id,f.file_id,f.sequence${movie ? '' : ',f.entry_id'}
-    FROM ${members} f ${memberScope} ORDER BY f.version_id,f.sequence LIMIT ${fileLimit}`, id);
+    FROM ${members} f ${memberScope} ORDER BY f.version_id,f.sequence LIMIT ${fileLimit}`, ...scopeArgs);
   const files = all(`SELECT DISTINCT f.file_id AS id,f.relative_path,f.size_bytes,f.probe_json,f.created_at
-    FROM ${membership.files(prefix)} f ${memberScope} ORDER BY f.file_id LIMIT ${fileLimit}`, id);
+    FROM ${membership.files(prefix)} f ${memberScope} ORDER BY f.file_id LIMIT ${fileLimit}`, ...scopeArgs);
   const history = requestReads(db);
   const requests = all(`SELECT * FROM ${history[prefix]} WHERE target_id=? ORDER BY id LIMIT 21`, id);
   const acquisitions = all(`SELECT * FROM ${attempts.attempts} WHERE target_id=? ORDER BY id DESC LIMIT ${historyLimit}`, id);

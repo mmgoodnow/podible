@@ -20,7 +20,7 @@ console.log(
     await reconcileLibraryView({
       contentRoot,
       viewRoot,
-      entries: [{ relativePath, contentPath }],
+      entries: [{ relativePath, contentPath, sizeBytes: Bun.file(contentPath).size }],
     }),
   ),
 );

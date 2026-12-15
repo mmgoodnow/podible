@@ -398,17 +398,86 @@ test("TV recovery cannot claim an episode publication outside its catalog versio
   expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
-test("loss shared by another selected target blocks single-target invalidation", async () => {
-  await using f = await fixture();
-  const version = await f.addVersion("movies"), key = f.keys[0]!;
-  const other = f.repo.movies.request(f.user.id, movie, { ...defaultVideoQualityPolicy, cut: "alternate" });
-  f.repo.movies.selectVersion(other.targetId, version.versionId, f.repo.movies.target(other.targetId)!.revision);
-  await fs.unlink(version.canonical);
-  expect(codes(f.preview(key))).toContain("loss-invalidation-blocked");
-  expect(f.service.recover(f.command(key, "queue-acquisition")).results[0]!.status).toBe("blocked");
-  expect(f.repo.movies.target(f.requestedMovie.targetId)!.active_version_id).toBe(version.versionId);
-  expect(f.db.query("SELECT * FROM media_content_losses").all()).toEqual([]);
-});
+for (const converted of [false, true]) {
+  test(`reused movie repair restores only the selecting target's link (converted=${converted})`, async () => {
+    await using f = await fixture();
+    const version = await f.addVersion("movies");
+    await f.addVersion("movies", false);
+    if (converted) convertApplication(f.db);
+    const other = f.repo.movies.request(f.user.id, movie, {
+      ...defaultVideoQualityPolicy, minimumPreferenceGain: defaultVideoQualityPolicy.minimumPreferenceGain + 1,
+    });
+    const key = { namespace: "movie-target", id: String(other.targetId) } as const;
+    expect(f.preview(key).canonical.files).toEqual([]);
+    f.repo.movies.selectVersion(other.targetId, version.versionId, f.repo.movies.target(other.targetId)!.revision);
+    const owner = f.repo.movies.target(f.requestedMovie.targetId);
+    const selected = f.repo.movies.target(other.targetId);
+    const roots = f.roots("movies");
+    await reconcileMovieView(f.repo.movies, roots);
+    const link = movieViewEntries(f.repo.movies, roots).map(entry => path.join(roots.viewRoot, entry.relativePath))
+      .find(file => file !== version.view)!;
+    await fs.unlink(version.view!);
+    await fs.unlink(link);
+    const before = f.db.query("SELECT total_changes() AS n").get();
+    const preview = f.preview(key);
+    expect(preview).toMatchObject({ action: "repair-view", canonical: { state: "present" }, view: { state: "missing" } });
+    expect(preview.canonical.files.map(file => file.id)).toEqual([version.file.id]);
+    expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
+    const command = f.command(key, "repair-view");
+    const result = f.service.recover(command);
+    expect(result.results[0]).toMatchObject({ status: "repaired", jobIds: [] });
+    expect(f.service.recover(command)).toEqual(result);
+    expect(await fs.realpath(link)).toBe(version.canonical);
+    await expect(fs.lstat(version.view!)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(f.preview(key).action).toBe("none");
+    expect(f.repo.movies.target(f.requestedMovie.targetId)).toEqual(owner);
+    expect(f.repo.movies.target(other.targetId)).toEqual(selected);
+    expect(f.repo.movies.acquisitions(other.targetId)).toEqual([]);
+  });
+
+  test(`loss shared by another selected target blocks single-target invalidation (converted=${converted})`, async () => {
+    await using f = await fixture();
+    const version = await f.addVersion("movies"), key = f.keys[0]!;
+    const replacement = await f.addVersion("movies", false);
+    if (converted) convertApplication(f.db);
+    const other = f.repo.movies.request(f.user.id, movie, { ...defaultVideoQualityPolicy, cut: "alternate" });
+    f.repo.movies.selectVersion(other.targetId, version.versionId, f.repo.movies.target(other.targetId)!.revision);
+    const reused = { namespace: "movie-target", id: String(other.targetId) } as const;
+    const stale = f.command(reused, "repair-view");
+    await fs.unlink(version.canonical);
+    expect(f.service.recover(stale).results[0]!.status).toBe("blocked");
+    for (const target of [key, reused]) {
+      expect(codes(f.preview(target))).toContain("loss-invalidation-blocked");
+      expect(f.service.recover(f.command(target, "queue-acquisition")).results[0]!.status).toBe("blocked");
+    }
+    const owner = f.repo.movies.target(f.requestedMovie.targetId)!;
+    expect(owner.active_version_id).toBe(version.versionId);
+    // Being the last selector does not transfer ownership of the lost bytes.
+    f.repo.movies.selectVersion(owner.id, replacement.versionId, owner.revision);
+    expect(f.preview(reused)).toMatchObject({ action: "blocked", canonical: { state: "missing" } });
+    for (const action of ["repair-view", "queue-acquisition"] as const)
+      expect(f.service.recover(f.command(reused, action)).results[0]!.status).toBe("blocked");
+    expect(f.repo.movies.target(other.targetId)!.active_version_id).toBe(version.versionId);
+    expect(f.repo.movies.target(owner.id)!.active_version_id).toBe(replacement.versionId);
+    expect(f.repo.listJobsByType("movie_acquire")).toHaveLength(0);
+    expect(f.db.query("SELECT * FROM media_content_losses").all()).toEqual([]);
+  });
+
+  test(`reused movie repair rejects a selection for a different movie (converted=${converted})`, async () => {
+    await using f = await fixture();
+    const version = await f.addVersion("movies");
+    const other = f.repo.movies.request(f.user.id, movie, { ...defaultVideoQualityPolicy, cut: "alternate" });
+    f.repo.movies.selectVersion(other.targetId, version.versionId, f.repo.movies.target(other.targetId)!.revision);
+    const different = f.repo.movies.request(f.user.id, { ...movie, tmdbId: 8 }, defaultVideoQualityPolicy);
+    if (converted) convertApplication(f.db);
+    const key = { namespace: "movie-target", id: String(other.targetId) } as const;
+    expect(f.preview(key).action).toBe("repair-view");
+    f.db.run(`UPDATE ${converted ? "movie_version_keys" : "movie_versions"} SET movie_id=? WHERE id=?`,
+      [f.repo.movies.target(different.targetId)!.movie_id, version.versionId]);
+    expect(codes(f.preview(key))).toContain("inventory-unverified");
+    expect(f.service.recover(f.command(key, "repair-view")).results[0]!.status).toBe("blocked");
+  });
+}
 
 test("revision fences reject changed policy, canonical bytes, withdrawal and intent without fallback", async () => {
   await using f = await fixture();

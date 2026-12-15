@@ -127,10 +127,20 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const settings = ctx.getSettings();
   const configuredRoots = () => tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath);
   if (acquisition.finished_at) {
-    const version = repo.attemptVersionId(acquisition.id);
-    if (version && repo.activeEpisodes(target.id).some(row => row.version_id === version)) {
+    const versionId = repo.attemptVersionId(acquisition.id);
+    if (versionId) {
       const roots = configuredRoots();
-      await recoverPublishedView(ctx, roots.contentRoot, active => reconcileTvView(repo, roots, active));
+      await recoverPublishedView(ctx, {
+        versionId, contentRoot: roots.contentRoot,
+        selected() {
+          const files = repo.version(versionId)?.files ?? [];
+          return repo.activeEpisodes(target.id).filter(row => row.version_id === versionId).map(row => ({
+            itemId: "tv:" + target.id + ":" + row.episode_id,
+            files: files.filter(file => file.episodeIds.includes(row.episode_id)),
+          }));
+        },
+        reconcile: active => reconcileTvView(repo, roots, active),
+      });
     }
     return null;
   }

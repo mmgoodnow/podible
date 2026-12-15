@@ -7,21 +7,52 @@ import { advanceDownloadProgress, downloadComplete, downloadDeadline, DOWNLOAD_S
 import { assertWorkerActive, durableStep, type WorkerContext } from "./context";
 import { assertVideoStorage } from "../media/video-storage";
 import { currentEffects, effectPhaseReceipt } from "../runtime/execution-effects";
-import { verificationCheck, verificationWindow } from "@podible/engine/activation";
+import { recoverCommitted, verificationCheck, verificationWindow } from "@podible/engine/activation";
+import { physicalFileProof } from "../media/file-inventory";
+import path from "node:path";
 import { z } from "zod";
 
 type SavedProgress = { progress: DownloadProgress; offline: boolean };
 
-// A committed publication no longer holds a reservation. On a lost
-// acknowledgement only reconcile today's links, never replay the old plan.
-export async function recoverPublishedView(ctx: WorkerContext, contentRoot: string,
-  reconcile: (active: () => void) => Promise<unknown>) {
+type SelectedFiles = {
+  itemId: string;
+  files: readonly { id: string; relativePath: string; sizeBytes: number }[];
+};
+
+// The attempt identifies what to look up, not what is still selected.
+// Multiple members of a pack may refer to the same physical file.
+export async function recoverPublishedView(ctx: WorkerContext, input: {
+  versionId: number;
+  contentRoot: string;
+  selected(): SelectedFiles[];
+  reconcile(active: () => void): Promise<unknown>;
+}) {
   const active = () => assertWorkerActive(ctx);
-  active();
-  await assertVideoStorage(ctx.repo,contentRoot);
-  active();
-  await reconcile(active);
-  active();
+  const {contentRoot,versionId} = input;
+  await recoverCommitted({
+    assertActive: active,
+    read() {
+      return input.selected().map(({itemId,files}) => ({
+        itemId, identity:String(versionId),
+        files:files.map(file => {
+          const source = path.resolve(contentRoot,file.relativePath);
+          if (!source.startsWith(path.resolve(contentRoot) + path.sep))
+            throw new Error("Publication file escaped its canonical root");
+          return { id:file.id, path:source, size:file.sizeBytes };
+        }),
+      }));
+    },
+    async verify(files) {
+      await assertVideoStorage(ctx.repo,contentRoot);
+      active();
+      return await physicalFileProof(files) !== null;
+    },
+    transaction: commit => ctx.repo.transaction(commit),
+    acknowledge() {},
+    async reconcile() { await input.reconcile(active); },
+    changed: "Selection changed during recovery",
+    unavailable: "Committed publication files are unavailable",
+  });
 }
 
 export type TransferWait = {
