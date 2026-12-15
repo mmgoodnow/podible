@@ -369,7 +369,7 @@ test("a trusted report invalidates a cached no-upgrade decision in a shared in-f
         checkpoints.set(name, structuredClone(result));
         if (name === "movie:attempt:0:select" && !interrupted) {
           interrupted = true;
-          expect((result as { offerKey: string | null }).offerKey).toBeNull();
+          expect(result).toMatchObject({offer:null});
           const report = s.report(old.source.id);
           expect(report.replacements[0]).toMatchObject({ acquisitionId: acquisition.id, shared: true });
           throw new Error("Process died after cached no-upgrade decision");

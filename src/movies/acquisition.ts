@@ -1,6 +1,5 @@
 import { restoreDownload } from "../worker/attach-download";
 import { capacityStop } from "../media/download-capacity";
-import { searchPositions } from "@podible/engine/choices";
 import { acquire, RejectedRelease, type Evidence, type Recovery } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import { durableStep, type WorkerContext } from "../worker/context";
@@ -75,8 +74,7 @@ export async function acquireMovie(
         }
       },
     },
-    // A fixed choice can reconcile an older pinned transfer, but has no backup slots.
-    attempts: run.manual.manualOffer ? [initial.adding?.attempt ?? initial.transfer?.attempt ?? 0] : searchPositions,
+    discovery:{pinned:initial.adding?.attempt ?? initial.transfer?.attempt,attempt:position => position},
     select, attach, resumePublication: resume, restore,
     async exhausted() {
       emit(

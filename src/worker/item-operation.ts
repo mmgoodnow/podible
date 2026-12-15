@@ -188,7 +188,10 @@ export const itemAcquisition: AcquisitionAdapter = {
     };
     await acquire({
       ...adapter,
-      attempts:plan.attempts.slice(plan.position),
+      discovery:{
+        first:plan.position, end:plan.attempts.length, attempt:position => plan.attempts[position]!,
+        pinned:claim.stage === "discover" ? undefined : plan.position,
+      },
       recovery: {
         transaction: decide => repo.transaction(decide),
         substitution:"allowed",

@@ -8,7 +8,7 @@ import { completeTvSource, tvSourceFiles } from "./source-reuse";
 
 import { prepareTv } from "./acquisition-input";
 import { publication } from "./acquisition-publication";
-import { search } from "./acquisition-search";
+import { search, type Attempt } from "./acquisition-search";
 import { transfer } from "./acquisition-transfer";
 import { importStages } from "./acquisition-import";
 
@@ -22,7 +22,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const { acquisition, repo, settings, resumeInspection, pending, adding, active, episodes, history } = run;
   const choices = search(run);
   const { publish, resume } = publication(run, choices.readRanking);
-  const { attempts, select, exhausted } = choices;
+  const { discovery, select, exhausted } = choices;
   const { layout, attach, download } = transfer(run, choices);
   const { inspect, claim, checkBinding } = importStages(run);
 
@@ -33,15 +33,9 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     claim, publish: (version: Awaited<ReturnType<typeof claim>>) =>
       publish(version.prefix, version.versionId, version.ref),
   };
-  function resumePlan(attempt: number) {
-    if (attempt === 3) {
-      // The final scoped search was appended only after the initial attempts failed.
-      attempts.splice(0, attempts.length, { source: null, skipFileIndexes: [], attempt, prefix: "tv:attempt:3" });
-    }
-    return attempts.find(p => p.prefix === `tv:attempt:${attempt}`);
-  }
-  type Saved = Recovery<typeof attempts[number],Parameters<typeof attach>[0],Parameters<typeof download>[0],Evidence<typeof download>>;
-  async function restore(): Promise<Saved | undefined> {
+  type Saved = Recovery<Attempt,Parameters<typeof attach>[0],Parameters<typeof download>[0],Evidence<typeof download>>;
+  async function restore(attempts: readonly Attempt[]): Promise<Saved | undefined> {
+    const resumePlan = (attempt:number) => attempts.find(p => !p.source && p.attempt === attempt);
     if (resumeInspection) {
       checkBinding(resumeInspection);
       const { source, attempt, prefix, skipFileIndexes, reusable } = resumeInspection;
@@ -80,7 +74,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
     const offer = { key: source.offerKey, title: source.title, provider: source.provider };
     return { stage:"observe",resumeAfter:plan,attachment:{kind:"new",plan,...attachment,offer,reason,metadata:source.manifest} };
   }
-  return acquire({ ...stages, attempts, select, attach, exhausted, resumePublication:resume, restore,
+  return acquire({ ...stages, discovery, select, attach, exhausted, resumePublication:resume, restore,
     recovery: {
       transaction: decide => ctx.repo.transaction(decide),
       substitution: "allowed",

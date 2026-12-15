@@ -1,10 +1,57 @@
-import type { RejectedRelease } from "./acquisition";
+import type { RejectedRelease, RejectionPolicy } from "./acquisition";
 
 export const searchPositions = [0,1,2] as const;
 
 export function remainingPositions(first:number) {
   if (!Number.isSafeInteger(first) || first < 0) throw new Error("Invalid search offset");
   return Math.max(0,searchPositions.length - first);
+}
+
+// Positions count whole releases, not the number of transfers in a release.
+// Reusing a local source doesn't spend a search position.
+export type Discovery<A> = {
+  first?: number;
+  end?: number;
+  retained?: readonly A[];
+  // An in-flight registration may outlive a change in search policy.
+  pinned?: number;
+  attempt(position:number): A;
+};
+
+export function searchWindow<A>(plan: Discovery<A>, substitution: RejectionPolicy["substitution"]) {
+  const {first = 0, end = searchPositions.length, pinned, retained = []} = plan;
+  const remaining = remainingPositions(first);
+  if (!Number.isSafeInteger(end) || end < 0 || (pinned !== undefined && (!Number.isSafeInteger(pinned) || pinned < 0)))
+    throw new Error("Invalid discovery window");
+  const count = Math.min(remaining, Math.max(0,end-first), substitution === "fixed" ? 1 : Infinity);
+  if (pinned !== undefined && (pinned < first || pinned >= first+count)) return [plan.attempt(pinned)];
+  const start = pinned ?? first;
+  const positions = Array.from({length:first+count-start},(_,offset) => plan.attempt(start+offset));
+  return pinned !== undefined || substitution === "fixed" ? positions : [...retained,...positions];
+}
+
+// A continuation can spend its remaining positions on one fresh ranking,
+// but only after the caller establishes rejection, not after an interruption.
+export function* reviewSequence<T>(input:{
+  first:number; saved:T|undefined; continuation:boolean; substitution:RejectionPolicy["substitution"];
+}) {
+  let position = input.first;
+  let ranking = input.saved;
+  while (remainingPositions(position)) {
+    const backup = ranking !== undefined && input.continuation;
+    let consumed = 0;
+    yield {
+      ranking, backup, position,
+      rejected(count:number) {
+        if (consumed || !Number.isSafeInteger(count) || count <= 0 || count > remainingPositions(position))
+          throw new Error("Invalid reviewed ranking length");
+        consumed = count;
+      },
+    };
+    if (!backup || !consumed || input.substitution === "fixed") return;
+    position += consumed;
+    ranking = undefined;
+  }
 }
 
 // An alternative is a whole way to fulfill the request, not another part
@@ -47,6 +94,22 @@ export async function discover<Batch extends { offers: readonly unknown[] }, Fai
 }
 
 export type Choice = { key: string; position: number; baseline: string; cursor: string; rankingId?: string };
+
+export type SearchInput<T> =
+  | {kind:"search"}
+  | {kind:"fixed"; offer:T}
+  | {kind:"feed"|"feed-only"; offers:readonly T[]};
+
+// A feed notification is not permission for an unrelated title search.
+// Only a failed download permits widening after all usable feed choices.
+export function searchSources<T extends {key:string}>(input: SearchInput<T>, history: CandidateHistory, eligible: (offer:T) => boolean) {
+  if (input.kind === "search") return [input];
+  if (input.kind === "fixed") return [{kind:input.kind,offers:[input.offer]}];
+  const offers = input.offers.filter(eligible);
+  const batch = {kind:input.kind,offers};
+  if (input.kind === "feed-only" || !input.offers.some(offer => history.downloadFailed(offer.key))) return [batch];
+  return [...(offers.length ? [batch] : []),{kind:"search" as const}];
+}
 
 // A fresh search can start partway through the attempt budget. Positions are
 // absolute across searches; each entry is a whole alternative, never a part.
@@ -103,7 +166,10 @@ export class CandidateHistory {
   // Derive recovery from the same committed evidence on first execution
   // and replay. The last checkpoint might name a different transfer.
   get capacityBlocked() { return this.entries.some(row => row.reason === "capacity"); }
-  get downloadFailed() { return this.entries.some(row => row.reason === "stalled" || row.reason === "invalid-files"); }
+  downloadFailed(key:string) {
+    const reason = this.keys.get(key)?.reason;
+    return reason === "stalled" || reason === "invalid-files";
+  }
 
   splitAfterStall<T>(scope: "fixed" | "splittable" | "already-split", items: readonly T[], missing: ReadonlySet<T>) {
     if (scope !== "splittable" || this.capacityBlocked) return;

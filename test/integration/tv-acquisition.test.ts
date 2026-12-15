@@ -5,6 +5,9 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
+import { z } from "zod";
+import { RejectedRelease } from "@podible/engine/acquisition";
+import { reviewedSelection } from "../../src/worker/video-selection";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
 import { runMigrations } from "../../src/db";
@@ -653,6 +656,103 @@ test("a TV defect during registration preserves the binding and selects another 
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(1);
   } finally { await s.close(); }
 });
+
+test.each(["miss","invalid","remaining"] as const)("a TV feed %s searches only to replace an unusable download", async scenario => {
+  const s = await setup(["tvdb:201"]);
+  try {
+    const {services} = s.fixture;
+    const first = s.fixture.addRelease("incoming",scenario === "miss" ? ["tvdb:202"] : ["tvdb:201"],{invalid:true});
+    const replacement = s.fixture.addRelease("alternate",["tvdb:201"]);
+    const a = s.enqueue();
+    s.repo.tv.decision(a.id,{feedOffers:scenario === "remaining" ? [first,replacement] : [first]});
+    const modes:string[] = [];
+    const decider = services.decider;
+    services.decider = (entry,mode) => {
+      const base = decider(entry,mode);
+      return {...base,select:input => {
+        modes.push(mode ?? "open");
+        return base.select(input);
+      }};
+    };
+    await acquireTv(s.context,s.repo.getJob(a.job_id!)!,services);
+    expect(s.fixture.stats.searches).toBe(scenario === "invalid" ? 1 : 0);
+    expect(s.fixture.stats.snatches).toBe(scenario === "miss" ? 0 : 2);
+    expect(modes).toEqual(scenario === "miss" ? ["feed-only"] : ["feed-only",scenario === "invalid" ? "open" : "feed-only"]);
+    expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(scenario === "miss" ? 0 : 1);
+  } finally { await s.close(); }
+},publicationTestTimeoutMs);
+
+test("old reviewed alternatives cannot widen a feed after an unsupported release", async () => {
+  const s = await setup(["tvdb:201"]);
+  try {
+    convertApplication(s.db);
+    const first = s.fixture.addRelease("incoming",["tvdb:201"]);
+    const outside = s.fixture.addRelease("outside",["tvdb:201"]);
+    const a = queueTvSeasons(s.repo,s.request.requestId)[0]!.acquisition;
+    const history = () => s.repo.candidateHistory(a.job_id!,"tv:"+a.id);
+    const choices = () => reviewedSelection(s.repo,history(),{media:"tv",targetId:s.request.targetId},a.id,
+      [first.key],z.object({reason:z.string()}));
+    const common = {ctx:s.context,active() {},record() {},prefix:"tv:attempt:0"};
+    const review = {reason:"Review"};
+    // Older feed reviews could research a backup outside their original batch.
+    await choices().choose({...common,position:0,input:{kind:"search"},
+      search:async () => ({offers:[first,outside],warnings:[]}),
+      review:async () => ({offer:first,review,alternatives:[{offer:outside,review}]}),
+    });
+    history().record(new RejectedRelease("unsupported",first.key,first.infoHash ?? undefined),"next");
+    s.reopen();
+    expect(history().find(first.key)?.reason).toBe("unsupported");
+    expect(history().downloadFailed(first.key)).toBe(false);
+    const choice = await choices().choose({...common,prefix:"tv:attempt:1",position:1,input:{kind:"feed",offers:[first]},
+      search:async () => { throw new Error("Unexpected title search"); },
+      review:async () => ({offer:null,review}),
+    });
+    expect(choice !== "retry" && !(choice instanceof RejectedRelease) && choice.offer === null).toBe(true);
+    expect(s.db.query("SELECT count(*) FROM lifecycle_events WHERE event='candidate-selected'").values()).toEqual([[1]]);
+  } finally { await s.close(); }
+});
+
+test("rejected local pack files cannot authorize a title search on a feed miss",async () => {
+  const s = await setup(["tvdb:201"]);
+  try {
+    const {services} = s.fixture;
+    s.fixture.addPack("retained",["tvdb:201","tvdb:203"]);
+    await acquireTv(s.context,s.repo.getJob(s.enqueue().job_id!)!,services);
+    extendRequest(s,["tvdb:201","tvdb:202"]);
+    const feed = s.fixture.addRelease("incoming",["tvdb:203"]);
+    const a = s.enqueue("recovery");
+    s.repo.tv.decision(a.id,{feedOffers:[feed]});
+    const searches = s.fixture.stats.searches;
+    const inspections = s.fixture.inspections.length;
+    await acquireTv(s.context,s.repo.getJob(a.job_id!)!,services);
+    expect(s.fixture.inspections.length).toBeGreaterThan(inspections);
+    expect(s.fixture.stats.searches).toBe(searches);
+    expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(1);
+  } finally { await s.close(); }
+},publicationTestTimeoutMs);
+
+test("a TV feed review chooses a listing but cannot change its download identity", async () => {
+  const s = await setup(["tvdb:201"]);
+  try {
+    const offer = s.fixture.addRelease("incoming",["tvdb:201"]);
+    const unrelated = s.fixture.addRelease("unrelated",["tvdb:202"]);
+    const a = s.enqueue();
+    s.repo.tv.decision(a.id,{feedOffers:[offer]});
+    const {services} = s.fixture;
+    const decider = services.decider;
+    services.decider = (...args) => ({...decider(...args),select:async () => ({
+      offer:{...unrelated,key:offer.key},reason:"Pick the feed entry",
+    })});
+    const fetch = services.fetchMetainfo;
+    services.fetchMetainfo = entry => {
+      expect(entry.infoHash === offer.infoHash && entry.url === offer.url).toBe(true);
+      return fetch(entry);
+    };
+    await acquireTv(s.context,s.repo.getJob(a.job_id!)!,services);
+    expect(s.fixture.stats.snatches).toBe(1);
+    expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(1);
+  } finally { await s.close(); }
+},publicationTestTimeoutMs);
 
 test("TV fetch resolves the current inbox URL even when it rotates after selection", async () => {
   const s = await setup(["tvdb:201"]);

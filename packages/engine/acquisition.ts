@@ -1,4 +1,5 @@
 import { itemKey, type LibraryItemRef } from "./item";
+import { searchWindow, type Discovery } from "./choices";
 
 // These are in-memory transitions, not new journal entries. An exception (including
 // a suspended workflow) must escape, never become a reason to try another release.
@@ -75,13 +76,11 @@ export type Recovery<A, R, D, S> = (
 ) & { resumeAfter: A | null };
 
 export type Alternatives<A> = {
-  insert(...attempts: A[]): void;
-  replace(...attempts: A[]): void;
+  insertRetained(...attempts: A[]): void;
 };
 
 export type MediaAdapter<A, R, D, S, I, V> = Scope & {
-  // Dynamic discovery must not run while reconciling an earlier selection.
-  attempts: readonly A[] | (() => Promise<readonly A[]>);
+  discovery: Discovery<A>;
   select(attempt: A, alternatives: Alternatives<A>): Selection<R | RejectedRelease>;
   exhausted(): Promise<"done">;
 } & (
@@ -89,7 +88,7 @@ export type MediaAdapter<A, R, D, S, I, V> = Scope & {
   { enqueueDownloads(release: R): Selection<"queued" | RejectedRelease> } |
   (Registration<R, D, S, I, V> & {
     resumePublication?(): Promise<"done" | undefined>;
-    restore?(): Promise<Recovery<A, R, D, S> | undefined>;
+    restore?(attempts: readonly A[]): Promise<Recovery<A, R, D, S> | undefined>;
   })
 );
 
@@ -139,15 +138,19 @@ export async function registerRelease<R, D, S, I, V>(adapter: Registration<R, D,
 
 export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S, I, V>): Promise<"done"> {
   checkScope(adapter);
+  if ("attach" in adapter && await adapter.resumePublication?.() === "done") return "done";
+  const substitution = adapter.recovery?.substitution ?? "allowed";
+  const attempts = searchWindow(adapter.discovery,substitution);
+  const pinned = adapter.discovery.pinned !== undefined;
   let start = 0;
   if ("attach" in adapter) {
-    if (await adapter.resumePublication?.() === "done") return "done";
-    const saved = await adapter.restore?.();
+    const saved = await adapter.restore?.(attempts);
+    if (pinned && (!saved || saved.resumeAfter == null || saved.resumeAfter !== attempts[0]))
+      throw new Error("Missing recovery for a pinned attempt");
     if (saved) {
       if (saved.resumeAfter !== null) {
-        if (typeof adapter.attempts === "function") throw new Error("Recovery requires a stable attempt list");
-        const index = adapter.attempts.indexOf(saved.resumeAfter);
-        if (index < 0 || adapter.attempts.lastIndexOf(saved.resumeAfter) !== index)
+        const index = attempts.indexOf(saved.resumeAfter);
+        if (index < 0 || attempts.lastIndexOf(saved.resumeAfter) !== index)
           throw new Error("Missing or ambiguous recovery attempt");
         start = index + 1;
       }
@@ -170,15 +173,14 @@ export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S
       adapter.assertActive();
       if (saved.resumeAfter === null) throw new Error("Retained acquisition requires another source");
     }
-  }
+  } else if (pinned) throw new Error("Cannot enqueue a pinned download without recovery");
   adapter.assertActive();
-  const attempts = typeof adapter.attempts === "function" ? await adapter.attempts() : adapter.attempts;
   const queue = attempts.slice(start);
   for (let position = 0; position < queue.length; position++) {
+    if (position && substitution === "fixed") break;
     adapter.assertActive();
     const release = await adapter.select(queue[position]!, {
-      insert: (...entries) => { queue.splice(position + 1, 0, ...entries); },
-      replace: (...entries) => { queue.splice(position + 1, queue.length, ...entries); },
+      insertRetained: (...entries) => { queue.splice(position + 1, 0, ...entries); },
     });
     if (release === "done") return "done";
     if (release === "retry") continue;

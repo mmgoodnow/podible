@@ -15,10 +15,28 @@ acquisition, transfer, ownership, publication, scheduling or retention tables,
 or new conditionals in their owners. A passing isolated album test is evidence
 for one layer, not for integration with the server.
 
+### Progress against acceptance (local, 2026-12-15)
+
+**About 65% overall.** These are weighted engineering estimates of how
+much of the design is in place, not test pass rates or a prediction of
+time remaining. The largest weight is for deleting duplicate decisions.
+No score substitutes for authorization or a successful restore.
+
+| Acceptance area | Weight | Estimate | What still needs to be true |
+|---|---:|---:|---|
+| One model | 20% | 75% | Fresh and converted databases have none of the 24 old relations. After a separately approved conversion, remove old writers, readers and layout switches from the application. |
+| One engine | 30% | 50% | A common loop is not enough. Move remaining handoffs, recovery, publication, withdrawal and retirement decisions out of family workers. Keep only format and service rules there. |
+| Ownership and safety | 15% | 80% | Require the same explicit file origins and holds everywhere, including repairs and reuse. An operation receipt must not substitute for ownership. |
+| Durable operations | 10% | 90% | Leases, waits, stalls and restart are shared. Prove the remaining publisher and cleanup effects end to end under interruption. |
+| Fourth family | 15% | 65% | The album runs through RPC and the dispatcher. Prove the existing families use the same implementation, especially verification and retirement, not just the same dispatcher. |
+| Migration and rollback | 10% | 40% | Synthetic previous-worker upgrades and restores pass. Rehearse on an isolated frozen deployment backup, reconcile exceptions, verify restore with the actual previous binary and obtain explicit approval before switching. |
+
+### Implementation evidence
+
 | Owner | What it owns | Current evidence / remaining gate |
 |---|---|---|
 | [Lifecycle storage](../packages/lifecycle/schema.ts) | Work, item, demand, release, attempt, transfer, file, version, publication and the links between them | Fresh and [converted application databases](../src/db/lifecycle/application.ts) use all nine shared records. Catalog keys preserve numeric IDs. None of the 24 old relations remain as tables or views on these installations. **Startup does not convert production.** |
-| Engine | Shared selection loop and lifecycle decisions. A request is not ownership, and an eviction is not a withdrawal. | All three families use the same [request](../packages/lifecycle/demand.ts) and [acquisition](../packages/lifecycle/attempts.ts) writers on converted databases. Selection, job sharing, cancellation policy and grace are not yet unified. |
+| Engine | Shared selection loop and lifecycle decisions. A request is not ownership, and an eviction is not a withdrawal. | All three families use the same [request](../packages/lifecycle/demand.ts) and [acquisition](../packages/lifecycle/attempts.ts) writers on converted databases. The engine bounds discovery and recovery. Family handoffs, cancellation policy and grace still need consolidation. |
 | [Operations](../packages/operations/store.ts) | Fair admission, leases, cancellation, progress, checkpoints, retry and recovery | Shared transitions run through the app's typed SQLite adapter. Cooperative inactivity abort keeps the lease until the handler settles. Stall count, current stalls and runnable queue age are exported. |
 | Transfer and storage | One registration per client identity, provenance, physical safety, publication and retirement | [Shared inventory](../packages/lifecycle/inventory.ts) records [version origins](../src/db/lifecycle/origins.ts) separately from seed obligations. The same seed records supply release-feed ordering and block unsafe retirement. Cross-seed jobs still have separate operation receipts; defective release handling still needs shared recovery. |
 | Discovery, policy and families | Catalog identity, release interpretation, coverage, quality, inspection and presentation | Adapters must expose typed capabilities. Derive routing from the static composition root. Keep provider clients independent of lifecycle decisions. |
@@ -909,9 +927,32 @@ or share it as a completed TV search. The movie outage fixture went from
 six selector calls to one; the TV dispatcher made a fresh search when it
 woke instead of reusing the cooldown for up to 30 minutes.
 
-The ranking record and search limit are shared, but the runners still
-differ: books can hand recovery to a new acquisition while video advances
-within its attempt. Move the remaining orchestration into the engine.
+The [engine](../packages/engine/acquisition.ts) builds the search window
+for all four adapters. It counts whole releases, not individual parts or
+reuse of a local pack. A fixed choice cannot advance on a skip. An in-flight
+registration has to resume at its exact saved position, even if that
+position is no longer available for a fresh search. A [book continuation](../test/integration/book-quality.test.ts)
+can spend only the remaining positions on a new ranking. Reusing the same
+index in that new ranking no longer rejects an unrelated edition.
+
+[Movie and TV selection](../src/worker/video-selection.ts) now share
+provider waits, saved approvals, feed scope and backup choices.
+[TV tests](../test/integration/tv-acquisition.test.ts) reproduced a new
+title search after a feed miss and after a failed download that still had
+another usable feed choice. Both now make zero title searches. A failed
+download with no usable feed choice makes one. A season promotion stays
+within the approved feed batch. A review can choose a listing, not rewrite
+its download identity.
+
+Independent review found two other ways to escape the feed. After reopening
+a converted database, an old ranking could promote an out-of-batch backup
+even though the first release was rejected before download. A rejected
+local pack could also count as a failed download. The search now checks
+saved choices against the same scope and requires a failed download from
+this feed before widening. Both cases failed locally before the fix.
+
+Books can still hand recovery to a new acquisition while video advances
+within its attempt. Move that remaining orchestration into the engine.
 The old layout has no shared decision history. Keep the explicit conversion
 gate until equivalent recovery is demonstrated for in-flight work.
 

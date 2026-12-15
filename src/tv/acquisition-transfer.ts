@@ -21,8 +21,7 @@ import { verifySeasonPackPrefill, retainsSeasonPackPrefill, planSeasonPackPrefil
 import { tvMetainfoBlockers } from "./metainfo";
 
 import type { TvRun } from "./acquisition-input";
-import type { search } from "./acquisition-search";
-type Attempt = ReturnType<typeof search>["attempts"][number];
+import type { Attempt, search } from "./acquisition-search";
 
 export function transfer(run: TvRun, packs: ReturnType<typeof search>) {
   const { coverPack, canWaitForPack, stallDeadlineMs } = packs;

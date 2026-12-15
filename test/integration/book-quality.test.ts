@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
-import { runMigrations } from "../../src/db";
+import { openDatabase, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
@@ -52,10 +52,19 @@ function model(replies: unknown[] | ((request: ModelRequest) => unknown)) {
   }) };
   return { provider, calls };
 }
-async function fixture(media: MediaType = "audio") {
+async function fixture(media: MediaType = "audio", fileBacked = false) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "book-quality-")));
-  const db = new Database(":memory:"); runMigrations(db);
-  const repo = new BooksRepo(db), settings = defaultSettings({ libraryRoot: root });
+  const file = path.join(root, "app.sqlite");
+  let db = new Database(fileBacked ? file : ":memory:");
+  runMigrations(db);
+  let repo = new BooksRepo(db);
+  const settings = defaultSettings({ libraryRoot: root });
+  function reopen() {
+    if (!fileBacked) throw new Error("Cannot reopen an in-memory fixture");
+    db.close();
+    db = openDatabase(file);
+    repo = new BooksRepo(db);
+  }
   settings.agents.apiKey = "fake";
   repo.ensureSettings(); repo.updateSettings(settings);
   const book = repo.catalog.createBook({ title: "A complete book", author: "Author" });
@@ -89,7 +98,8 @@ async function fixture(media: MediaType = "audio") {
     const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
     repo.releaseHealth.recordConfirmedNuke({ reportId: randomUUID(), sourceTorrentId: torrent.id, reason: "Bad part" }, admin.id);
   }
-  return { root, db, repo, settings, book, manifestation, add, stage, chosen, block, async close() { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
+  return { root, get db() { return db; }, get repo() { return repo; }, reopen, settings, book, manifestation, add, stage, chosen, block,
+    async close() { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 
 for (const storage of ["original", "converted"]) {
@@ -657,11 +667,42 @@ for (const outcome of ["blocked", "changed-location", "manual-hold", "listing-re
   });
 }
 
-for (const scenario of [null, 0, 1, "multipart","multipart-only","child-first","legacy-part","stalled","tampered","failed","exhausted","changed"] as const) test(`book discovery queues one complete edition at a time (interrupt: ${scenario})`, async () => {
+test("a stale explicit performance cannot start another search after an interrupted add", async () => {
+  const f = await fixture("audio", true);
+  const search = spyOn(service, "runSearchBatch");
+  try {
+    convertApplication(f.db);
+    const torrentBytes = bencode.encode({info:{name:"reading.m4b",length:100,"piece length":16384,pieces:Buffer.alloc(20)}});
+    const infoHash = inspectMetainfo(torrentBytes).infoHash;
+    const source = {provider:"Fixture",providerGuid:"reading",url:"https://fixture.invalid/reading",infoHash};
+    f.repo.registrationCache.put({...source,key:torrentCacheKeyFor(source),torrentBytes});
+    search.mockResolvedValue({results:[{...source,title:"A complete book Author English Unabridged M4B",
+      guid:"reading",mediaType:"audio",sizeBytes:100,seeders:5,leechers:0,raw:{}}],failures:[]});
+    const review = model([{primaryQuery:"A complete book Author",alternateQuery:null},
+      {selections:[{parts:[0],audioEdition:"narrated"}],confidence:1,reason:"Unabridged reading"}]);
+    const client = new MockBookTorrentClient(path.join(f.root,".podible","downloads"));
+    const resume = () => operationDispatcher({repo:new BooksRepo(f.db),getSettings:()=>f.settings,
+      modelProvider:review.provider,bookTorrentClient:client,onLog() {}})();
+    queueAudioEditionRequest(f.repo,f.book.id,"narrated");
+    client.beforeAdd = () => { throw new Error("Interrupted reading"); };
+    await expect(resume()).rejects.toThrow("Interrupted reading");
+    f.reopen();
+    f.db.run("UPDATE books SET author='Corrected author' WHERE id=?", [f.book.id]);
+    f.db.run("UPDATE operations SET due_ms=0 WHERE kind='acquire'");
+    client.beforeAdd = undefined;
+    expect(await resume()).toBe(true);
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(review.calls).toHaveLength(2);
+    expect(client.adds).toEqual([]);
+    expect(readAudioEditionStatus(f.repo,f.book.id,"narrated").status).toBe("no_match");
+  } finally { search.mockRestore(); await f.close(); }
+});
+
+for (const scenario of [null, 0, 1, "multipart","multipart-only","child-first","legacy-part","stalled","tampered","failed","exhausted","changed","blocked-backup"] as const) test(`book discovery queues one complete edition at a time (interrupt: ${scenario})`, async () => {
   const multipart = scenario === "multipart" || scenario === "multipart-only" || scenario === "child-first" || scenario === "legacy-part";
   const interrupt = multipart ? 1 : scenario === "tampered" ? 0 : typeof scenario === "number" ? scenario : null;
   const firstRejected = scenario === 1 || scenario === "failed";
-  const f = await fixture("ebook");
+  const f = await fixture("ebook", scenario === "exhausted" || scenario === "blocked-backup");
   try {
     const old = f.manifestation();
     await f.add(old.id,"application/epub+zip");
@@ -785,7 +826,7 @@ for (const scenario of [null, 0, 1, "multipart","multipart-only","child-first","
     expect(f.db.query(`SELECT item_id,reference ->> '$.reason' FROM lifecycle_events
       WHERE event='candidate-rejected' AND reference ->> '$.acquisitionId'=?`).values("discovery:"+job.id))
       .toEqual(firstRejected ? [["ebook:"+f.book.id,scenario === "failed" ? "blocked" : "not-improved"]] : []);
-    if (scenario === "stalled" || scenario === "exhausted" || scenario === "changed") {
+    if (scenario === "stalled" || scenario === "exhausted" || scenario === "changed" || scenario === "blocked-backup") {
       const resume = () => operationDispatcher({...ctx,repo:new BooksRepo(f.db),downloadNetworkAvailable:async () => true})();
       expect(await resume()).toBe(true);
       expect(await resume()).toBe(true);
@@ -800,19 +841,47 @@ for (const scenario of [null, 0, 1, "multipart","multipart-only","child-first","
         .toEqual([["next","stalled"],["selected",null]]);
       const search = spyOn(service,"runSearchBatch").mockResolvedValue({results:offers,failures:[]});
       try {
-        if (scenario === "changed") {
+        if (scenario === "blocked-backup") {
+          const backup = offers[1]!.infoHash;
+          client.failAddReplyOnce = true;
+          await expect(resume()).rejects.toThrow("Lost add acknowledgment");
+          expect(search).not.toHaveBeenCalled();
+          f.reopen();
+          const admin = f.repo.identity.upsertUser({provider:"local",providerUserId:"admin",username:"admin",isAdmin:true});
+          const torrent = new TorrentRecordsRepo(f.db).get(client.id,backup)!;
+          f.repo.releaseHealth.recordConfirmedNuke({reportId:randomUUID(),sourceTorrentId:torrent.id,reason:"Defective"},admin.id);
+          f.db.run("UPDATE operations SET due_ms=0 WHERE kind='acquire'");
+          search.mockResolvedValue({results:[offers[2]!],failures:[]});
+        } else if (scenario === "changed") {
           client.beforeAdd = () => { throw new Error("Interrupted backup"); };
           await expect(resume()).rejects.toThrow("Interrupted backup");
           client.beforeAdd = () => {};
           f.settings.agents.editionPreference = "Prefer the new edition";
           f.db.run("UPDATE operations SET due_ms=0 WHERE kind='acquire'");
           search.mockResolvedValue({results:[offers[2]!],failures:[]});
+        } else if (scenario === "exhausted") {
+          client.beforeAdd = () => { throw new Error("Interrupted last slot"); };
+          await expect(resume()).rejects.toThrow("Interrupted last slot");
+          expect(search).toHaveBeenCalledTimes(1);
+          f.reopen();
+          client.beforeAdd = () => {};
+          f.db.run("UPDATE operations SET due_ms=0 WHERE kind='acquire'");
         }
         expect(await resume()).toBe(true);
         expect(search).toHaveBeenCalledTimes(scenario === "stalled" ? 0 : 1);
       } finally { search.mockRestore(); }
       expect(f.repo.getJobStatus(recovery.id)).toBe("succeeded");
       expect(review.calls).toHaveLength(scenario === "stalled" ? 3 : 6);
+      if (scenario === "blocked-backup") {
+        // Both rankings start at local index zero, but only slot one was blocked.
+        expect(client.adds).toEqual(offers.map(offer => offer.infoHash));
+        expect(client.resumes).not.toContain(offers[1]!.infoHash);
+        expect(f.repo.bookReleases.byInfoHash(offers[1]!.infoHash)?.status).toBe("failed");
+        expect(f.db.query(`SELECT reference ->> '$.position' FROM lifecycle_events
+          WHERE event='candidate-selected' ORDER BY sequence`).values()).toEqual([[0],[1],[2]]);
+        expect(f.chosen()).toBe(old.id);
+        return;
+      }
       expect(client.adds).toEqual([offers[0]!.infoHash,offers[scenario === "stalled" ? 1 : 2]!.infoHash]);
       if (scenario === "exhausted") {
         // First transfer stalled, second edition failed comparison and the

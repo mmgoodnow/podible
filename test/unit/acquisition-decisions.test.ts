@@ -249,13 +249,14 @@ test("prior exclusions do not manufacture failures and only one independent spli
   const items = ["first","second"];
   const missing = new Set(items);
   expect(history.excludes("alias","abc")).toBe(true);
-  expect(history.downloadFailed).toBe(false);
+  expect(history.downloadFailed("prior")).toBe(false);
   expect(history.splitAfterStall("splittable",items,missing)).toBeUndefined();
   const stall = new RejectedRelease("stalled","current","DEF");
   history.record(stall,"next");
   history.record(stall,"next");
   expect(history.excludedTransfers).toEqual(["abc","def"]);
-  expect(history.downloadFailed).toBe(true);
+  expect(history.downloadFailed("current")).toBe(true);
+  expect(history.downloadFailed("prior")).toBe(false);
   for (const scope of ["fixed","already-split"] as const)
     expect(history.splitAfterStall(scope,items,missing)).toBeUndefined();
   expect(history.splitAfterStall("splittable",items,missing)).toEqual({

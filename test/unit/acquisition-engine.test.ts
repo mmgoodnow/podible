@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { discover } from "@podible/engine/choices";
+import { discover, reviewSequence } from "@podible/engine/choices";
 import { acquire, importVersion, receiveDownload, registerRelease, ReconciledBlock, RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
 import { acquisitionRoot, formatJobs, libraryFormats, managedRoots, type LibraryFormat } from "../../src/media/formats";
 import { isMediaJob } from "../../src/worker/media-adapters";
@@ -49,7 +49,7 @@ function example(media: LibraryFormat, events: string[]) {
   return {
     items: [{ media, id: 1 }], assertActive() {},
     recovery: { transaction, substitution: "allowed" as const, record() {} },
-    attempts: [1, 2, 3],
+    discovery:{attempt:(position:number) => position+1},
     async select(id: number) { events.push("select" + id); return { id }; },
     attach: phase("attach"),
     download: phase("download"),
@@ -100,20 +100,93 @@ for (const media of libraryFormats) {
   });
 }
 
-test("a newly available pack gets priority; scoped recovery replaces only future attempts", async () => {
+for (const stage of ["select","enqueue"] as const) test("a fixed choice cannot substitute after a "+stage+" skip",async () => {
+  const events:string[] = [];
+  const adapter = example("audio",events);
+  await acquire({
+    items:adapter.items,assertActive:adapter.assertActive,discovery:adapter.discovery,
+    recovery:{...adapter.recovery,substitution:"fixed"},
+    async select(id) {
+      events.push("select"+id);
+      return stage === "select" && id === 1 ? "retry" as const : {id};
+    },
+    async enqueueDownloads({id}) {
+      events.push("submit"+id);
+      return id === 1 ? "retry" as const : "queued" as const;
+    },
+    exhausted:adapter.exhausted,
+  });
+  expect(events).toEqual(stage === "select" ? ["select1","exhausted"] : ["select1","submit1","exhausted"]);
+});
+
+test("reviewed backups can hand off only the unspent budget, never repeat the search", () => {
+  const positions = (first:number, count:number, substitution:"fixed"|"allowed",continuation=true) => {
+    const batches:number[] = [];
+    for (const batch of reviewSequence({first,saved:"ranking",substitution,continuation})) {
+      batches.push(batch.position);
+      if (count) batch.rejected(count);
+    }
+    return batches;
+  };
+  expect(positions(1,1,"allowed")).toEqual([1,2]);
+  expect(positions(1,1,"fixed")).toEqual([1]);
+  expect(positions(1,0,"allowed")).toEqual([1]);
+  expect(positions(1,1,"allowed",false)).toEqual([1]);
+  expect(positions(1,2,"allowed")).toEqual([1]);
+  expect(positions(3,0,"allowed")).toEqual([]);
+  expect(() => positions(2,2,"allowed")).toThrow("ranking length");
+});
+
+test("an in-flight registration requires the exact saved choice before any effects",async () => {
+  const events:string[] = [];
+  const adapter = example("movie",events);
+  const discovery = {...adapter.discovery,pinned:1};
+  await expect(acquire({...adapter,discovery})).rejects.toThrow("Missing recovery");
+  for (const resumeAfter of [null,1,3]) {
+    await expect(acquire({...adapter,discovery,
+      async restore() { return {stage:"register",release:{id:2},resumeAfter}; },
+    })).rejects.toThrow("Missing recovery");
+  }
+  expect(events).toEqual([]);
+});
+
+test("a saved out-of-budget registration can settle, never grant an additional search",async () => {
+  const events:string[] = [];
+  const adapter = example("tv",events);
+  const discovery = {...adapter.discovery,pinned:3};
+  await expect(acquire({...adapter,discovery})).rejects.toThrow("Missing recovery");
+  expect(events).toEqual([]);
+  await acquire({...adapter,discovery,
+    async restore() { return {stage:"register",release:{id:4},resumeAfter:4}; },
+    async download(input) {
+      events.push("download"+input.id);
+      return new RejectedRelease("stalled","old");
+    },
+  });
+  expect(events).toEqual(["attach4","download4","exhausted"]);
+});
+
+test("the absolute budget excludes retained material and bounds the end of a reviewed batch",async () => {
+  const events:string[] = [];
+  await acquire({...example("audio",events),discovery:{retained:[-1],first:1,end:100,attempt:n => n},
+    async select(id:number) { events.push("check"+id); return "retry" as const; },
+  });
+  expect(events).toEqual(["check-1","check1","check2","exhausted"]);
+});
+
+test("a newly available pack gets priority without spending another search position", async () => {
   const events: string[] = [];
   const adapter = example("tv", events);
   await acquire({
     ...adapter,
     async select(id: number, next: Alternatives<number>) {
-      if (id === 1) next.insert(4, 5);
-      if (id === 5) next.replace(6);
+      if (id === 1) next.insertRetained(4, 5);
       events.push("check" + id);
       return "retry" as const;
     },
   });
-  expect(events).toEqual(["check1", "check4", "check5", "check6", "exhausted"]);
-  expect(adapter.attempts).toEqual([1, 2, 3]);
+  expect(events).toEqual(["check1", "check4", "check5", "check2", "check3", "exhausted"]);
+  expect(adapter.discovery.attempt(0)).toBe(1);
 });
 
 test("a lost request stops before claiming files, not a fallback to a different release", async () => {
@@ -140,7 +213,7 @@ test("restart checks publication before restoring a transfer or discovering alte
   const events: string[] = [];
   const adapter = {
     ...example("movie",events),
-    async attempts(): Promise<number[]> { throw new Error("rediscovered releases"); },
+    async select(): Promise<never> { throw new Error("rediscovered releases"); },
     async restore() { events.push("restore"); return {stage:"observe" as const,attachment:{id:1},resumeAfter:null}; },
   };
   await acquire({ ...adapter, async resumePublication() { events.push("resume"); return "done" as const; } });
@@ -179,6 +252,7 @@ test("a settled blocked registration follows policy before trying any later atte
       const adapter = example("tv", events);
       await acquire({
         ...adapter,
+        discovery:{...adapter.discovery,pinned:1},
         async restore() { return { stage: "register", release: { id: 2 }, resumeAfter: 2 }; },
         async attach(input) {
           return input.id === 2 ? new ReconciledBlock("offer", "hash", proof) : adapter.attach(input);
@@ -197,7 +271,7 @@ test("an ambiguous or missing cursor fails before effects and a retained source 
   const events: string[] = [];
   const adapter = example("tv",events);
   for (const attempts of [[1,3],[1,2,2]]) {
-    await expect(acquire({ ...adapter,attempts,async restore() {
+    await expect(acquire({ ...adapter,discovery:{end:attempts.length,attempt:i => attempts[i]!},async restore() {
       return {stage:"observe",attachment:{id:2},resumeAfter:2};
     } })).rejects.toThrow("ambiguous recovery attempt");
   }
@@ -220,10 +294,10 @@ test("publication failure propagates without selecting another release", async (
 
 test("independent book jobs resume without running earlier phases or exhausting a queued request", async () => {
   const events: string[] = [];
-  const { items, assertActive, attempts, select, exhausted, download, inspect, claim, publish } = example("audio", events);
+  const { items, assertActive, discovery, select, exhausted, download, inspect, claim, publish } = example("audio", events);
   const scope = { items, assertActive };
   await acquire({
-    ...scope, attempts, select, exhausted,
+    ...scope, discovery, select, exhausted,
     async enqueueDownloads({ id }) {
       if (id === 2) return "retry" as const;
       events.push("queue" + id);

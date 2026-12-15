@@ -1,12 +1,40 @@
-import { rankedChoices, searchPositions, type CandidateHistory } from "@podible/engine/choices";
+import { discover, rankedChoices, searchPositions, searchSources, type CandidateHistory, type SearchInput } from "@podible/engine/choices";
+import { RejectedRelease } from "@podible/engine/acquisition";
 import { z } from "zod";
-import { refreshFeedOffer } from "../media/feed-offers";
+import { refreshFeedOffer, refreshFeedOffers } from "../media/feed-offers";
 import { releaseOfferSchema, type ReleaseOffer } from "../media/release-offer";
+import type { ReleaseSearch } from "../media/offers";
+import { durableStep, type WorkerContext } from "./context";
+import { providerStep, waitForIndexers } from "./provider-step";
 import { readSelection, rememberSelectedCopies } from "../media/selected-copies";
 import type { BooksRepo } from "../repo";
 import { rankings, selectionCheckpoint } from "./selection";
 
 export type Alternative<T> = { offer:ReleaseOffer; review:T };
+
+type Picked<T> = {
+  offer:ReleaseOffer | null;
+  review:T;
+  matchingOffers?:ReleaseOffer[];
+  alternatives?:Alternative<T>[];
+  deferred?:ReleaseSearch["deferred"];
+};
+
+type Search<T> = {
+  ctx: WorkerContext;
+  prefix: string;
+  position: number;
+  input: SearchInput<ReleaseOffer>;
+  maximumBytes?: number | null;
+  active():void;
+  search(wave:number):Promise<ReleaseSearch>;
+  review(offers:ReleaseOffer[], options:{allowDecisions:boolean; limited:boolean; repair:number|null}):Promise<Picked<T>>;
+  record(result:Picked<T>,rankingId?:string):void;
+  starting?(source:SearchInput<ReleaseOffer>["kind"]):void;
+  waiting?(providers:string[],wave:number):void;
+  repair?():number|null;
+  deferCopies?(review:T,copies:ReleaseOffer[]):T;
+};
 
 export function reviewedSelection<T extends object>(repo: BooksRepo, history: CandidateHistory, scope: {
   media: "movie" | "tv"; targetId: number;
@@ -39,10 +67,7 @@ export function reviewedSelection<T extends object>(repo: BooksRepo, history: Ca
       return id;
     });
   }
-  return {
-    save,
-    readRanking,
-    restoreChoice(position: number, eligible: (offer:ReleaseOffer) => boolean) {
+  function restoreChoice(position: number, eligible: (offer:ReleaseOffer) => boolean) {
       let saved = checkpoint.restoreChoice(position,load);
       if (!saved && position > 0) {
         const previous = checkpoint.restoreChoice(position,load,true);
@@ -56,6 +81,94 @@ export function reviewedSelection<T extends object>(repo: BooksRepo, history: Ca
       if (!saved || saved === "skip") return saved;
       if (history.excludes(saved.offer.key, saved.offer.infoHash)) return "skip" as const;
       return { offer: refreshFeedOffer(repo, scope.media, saved.offer), review: saved.review };
-    },
-  };
+  }
+
+  async function choose(options:Search<T>) {
+    const {ctx,position,prefix,input,active} = options;
+    const withinLimit = (offer:ReleaseOffer) => (offer.sizeBytes ?? 0) <= (options.maximumBytes ?? Infinity);
+    const fixed = input.kind === "fixed";
+    const eligible = (offer:ReleaseOffer) => !history.excludes(offer.key,offer.infoHash) &&
+      !repo.releaseHealth.isOfferBlocked(offer) && (fixed || withinLimit(offer));
+    const sources = searchSources(input,history,eligible);
+    const inScope = (offer:ReleaseOffer) => input.kind === "search" ||
+      (input.kind === "fixed" ? input.offer.key === offer.key : input.offers.some(o => o.key === offer.key));
+    // Older rankings can include researched backups from outside the feed.
+    // A saved alternative must pass the same scope check as a fresh choice.
+    const saved = restoreChoice(position,offer => !fixed && input.kind !== "feed-only" && withinLimit(offer) &&
+      (inScope(offer) || sources[0]?.kind === "search"));
+    if (saved === "skip") return "retry" as const;
+    if (saved) {
+      if (!inScope(saved.offer) && !sources.some(source => source.kind === "search"))
+        return new RejectedRelease("coverage",saved.offer.key,saved.offer.infoHash ?? undefined);
+      if (repo.releaseHealth.isOfferBlocked(saved.offer))
+        return new RejectedRelease("blocked",saved.offer.key,saved.offer.infoHash ?? undefined);
+      if (!fixed && !withinLimit(saved.offer))
+        return new RejectedRelease("oversize",saved.offer.key,saved.offer.infoHash ?? undefined);
+      return {...saved,restored:true};
+    }
+    for (const [index,source] of sources.entries()) {
+      active();
+      options.starting?.(source.kind);
+      // Keep the first receipt stable. A recovery search in this same
+      // position must not replay the preceding feed miss.
+      const base = index ? prefix+":replacement" : prefix;
+      const phase = (wave:number) => wave ? base+":indexer-wave:"+wave : base;
+      const choice = await discover({
+        search: wave => providerStep<ReleaseSearch>(ctx,phase(wave)+":search",async () =>
+          source.kind === "search" ? options.search(wave) : {offers:source.offers,warnings:[]}),
+        async review(batch,wave) {
+          const offers = refreshFeedOffers(repo,scope.media,batch.offers).filter(eligible);
+          const repair = options.repair?.() ?? null;
+          const key = phase(wave)+":select"+(repair === null ? "" : ":nuke:"+repair);
+          const result = await durableStep(ctx,key,async () => {
+            active();
+            const picked = await options.review(offers,{
+              limited:source.kind !== "search",repair,
+              allowDecisions:position === 0 && !wave && input.kind === "search" && repair === null &&
+                offers.length === batch.offers.length && !batch.deferred?.length && !batch.warnings.length,
+            });
+            if (input.kind === "fixed" && picked.offer?.key !== input.offer.key)
+              throw new Error("The selected manual release did not pass semantic review");
+            // A review chooses a key. The provider owns the download identity.
+            const listing = (candidate:ReleaseOffer) => {
+              const known = offers.find(o => o.key === candidate.key);
+              if (known) return known;
+              if (source.kind === "search") return candidate;
+              throw new Error("Selection references an unknown release");
+            };
+            const {review} = picked;
+            const offer = picked.offer && listing(picked.offer);
+            if (offer && history.excludes(offer.key,offer.infoHash)) throw new Error("Selection repeated a retained failed release");
+            const copies = (picked.matchingOffers ?? []).map(listing).filter(eligible);
+            const alternatives = fixed || options.deferCopies ? [] :
+              (picked.alternatives ?? []).map(alt => ({...alt,offer:listing(alt.offer)})).filter(alt => eligible(alt.offer));
+            const selection = {offer,review,matchingOffers:copies,deferred:picked.deferred};
+            repo.transaction(() => {
+              active();
+              let id:string|undefined;
+              if (offer) {
+                id = options.deferCopies
+                  ? save(position,offer,options.deferCopies(review,copies),"defer")
+                  : save(position,offer,review,copies,alternatives);
+              }
+              options.record(selection,id);
+            });
+            return selection;
+          });
+          const invalidated = !result.offer && repair === null && options.repair?.() != null;
+          return {result,picked:!!result.offer,invalidated,deferred:result.deferred};
+        },
+        async wait(deferred,wave) {
+          active();
+          options.waiting?.(deferred.map(row => row.provider),wave);
+          await waitForIndexers(ctx,phase(wave)+":wait-indexers",deferred,wave);
+        },
+      });
+      if (choice.offer && repo.releaseHealth.isOfferBlocked(choice.offer))
+        return new RejectedRelease("blocked",choice.offer.key,choice.offer.infoHash ?? undefined);
+      if (choice.offer || index === sources.length-1) return {offer:choice.offer,review:choice.review,restored:false};
+    }
+    throw new Error("Missing search scope");
+  }
+  return {choose,readRanking};
 }

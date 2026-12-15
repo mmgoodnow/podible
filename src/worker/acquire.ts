@@ -4,7 +4,7 @@ import { acquire, RejectedRelease, type Evidence } from "@podible/engine/acquisi
 import type { BookProgress } from "./book-operation";
 import { fingerprint, selectionCheckpoint } from "./selection";
 import { rankingDigest, readBookChoices, saveBookRanking } from "./book-selection";
-import { rankedChoices, remainingPositions } from "@podible/engine/choices";
+import { rankedChoices, reviewSequence } from "@podible/engine/choices";
 import { bookRegistration, reconcileBookRegistration } from "./book-registration";
 import { recoveryKey } from "./book-recovery";
 import { bookDemand, requestedForJob } from "./book-demand";
@@ -163,16 +163,19 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
       const reconciled = progress?.read(media);
       if (reconciled && reconciled !== "queued") saved = reconciled;
       // Finish an already submitted edition under its original identity.
-      // Otherwise a changed catalog or preference needs a new review.
+      // A stale review can be replaced only for an unrestricted request.
       if (saved?.ranking && saved.ranking.rules !== rules && saved.handedOff === undefined &&
-          !saved.approved?.submitted?.length && !stopped && !saved.adding) saved = undefined;
+          !saved.approved?.submitted?.length && !stopped && !saved.adding) {
+        if (audioEdition) return result;
+        saved = undefined;
+      }
 
       const query = `${book.title} ${book.author}`.trim();
       const previousPlan = !saved && payload.remainingChoices && !audioEdition && !payload.feedCandidateIds
         ? readBookChoices(ctx.repo,payload.remainingChoices,rules) : undefined;
-      let first = saved?.ranking?.first ?? previousPlan?.first ?? 0;
+      const initialPosition = saved?.ranking?.first ?? previousPlan?.first ?? 0;
       const blocked = (candidate: TorznabResult) => ctx.repo.releaseHealth.isOfferBlocked(releaseOfferFromResult(candidate));
-      const select = async (results: TorznabResult[], completeFreshBatch = false) => {
+      const select = async (results: TorznabResult[], position: number, completeFreshBatch = false) => {
         results = wanted(media) ? results.filter(candidate => {
           const offer = releaseOfferFromResult(candidate);
           return !blocked(candidate) && !rejected.find(offer.key,offer.infoHash);
@@ -204,25 +207,22 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
         const selections = rankedChoices(decision.selections, ({parts}) => {
           const {key,hash} = editionIdentity(parts);
           return {key,transfer:hash?.toLowerCase()};
-        },first);
+        },position);
         return {...decision,selections};
       };
       const retained = previousPlan?.review;
       const previouslyRejected = payload.remainingChoices && rejectedBookOffer(payload,
         ctx.repo.bookReleases.forBook(book.id).filter(release =>
           release.media_type === media && release.status === "failed" && !retainedRegistration(release)));
-      // A failed transfer can supply one reviewed tail. After it runs out,
-      // search once without those rejections; never loop on a fresh ranking.
-      for (let ranking = saved ?? retained; ; ranking = undefined) {
-        if (!remainingPositions(first)) {
-          result.noResultReason = "No search attempts remaining";
-          return result;
-        }
-        const backup = !!ranking && (saved?.ranking?.backup ?? !!retained);
+      const substitution = audioEdition ? "fixed" : "allowed";
+      for (const batch of reviewSequence({
+        first: initialPosition, saved: saved ?? retained, continuation: !!(saved?.ranking?.backup ?? retained), substitution,
+      })) {
+        const { ranking, backup, position: first } = batch;
         const feedSelection = ranking?.partIds ? { partIds: ranking.partIds, decision: ranking.decision } : payload.feedCandidateIds
           ? await durableStep(ctx, `${media}:feed-selection`, async () => {
               const candidates = currentFeedCandidates(ctx, payload.feedCandidateIds!, media);
-              const decision = await select(candidates.map((candidate) => candidate.result));
+              const decision = await select(candidates.map((candidate) => candidate.result), first);
               const partIds = decision.selections.map((selection) => selection.parts.map((part) => {
                 const candidate = candidates.find((candidate) => candidate.result === part);
                 if (!candidate) throw new Error("Book selector returned a release outside its RSS evidence");
@@ -233,7 +233,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
           : null;
         const decision = ranking?.decision ?? feedSelection?.decision ?? await selectWithIndexerRecovery(
           ctx, { query, media, jobId: job.id, bookId: book.id },
-          (results, stepName, completeFreshBatch) => durableStep(ctx, stepName, () => select(results, completeFreshBatch)),
+          (results, stepName, completeFreshBatch) => durableStep(ctx, stepName, () => select(results, first, completeFreshBatch)),
         );
         if (!wanted(media)) return result;
         if (progress && (!ranking || !saved) && decision.selections.length) {
@@ -279,7 +279,8 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
                   currentFeedCandidates(ctx, [id], media)[0].result)
               : selection.parts;
             const {key,hash} = editionIdentity(parts);
-            if (stopped?.position === selectionIndex) return new RejectedRelease("blocked",key,stopped.infoHash);
+            // A fresh ranking reuses local indices, not the reconciled add.
+            if (ranking && stopped?.position === selectionIndex) return new RejectedRelease("blocked",key,stopped.infoHash);
             if (feedSelection && (parts.length !== selection.parts.length || parts.some((part, i) =>
               releaseOfferFromResult(part).key !== releaseOfferFromResult(selection.parts[i]!).key)))
               throw new Error("Book RSS candidate changed its immutable identity");
@@ -411,10 +412,13 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
           };
           await acquire({
             items: [{ media, id: book.id }], assertActive: ctx.assertOperationActive ?? (() => ctx.execution?.assertActive()),
-            attempts: decision.selections.map((_,index) => index).slice(plan?.approved?.position ?? 0),
+            discovery: {
+              first: first + (plan?.approved?.position ?? 0), end: first + decision.selections.length,
+              attempt: (position: number) => position - first,
+            },
             recovery: {
               transaction: decide => ctx.repo.transaction(decide),
-              substitution:audioEdition ? "fixed" : "allowed", record:(r,action) => rejected.record(r,action),
+              substitution, record:(r,action) => rejected.record(r,action),
             },
             select: selectGroup, enqueueDownloads, exhausted: async () => { exhausted = true; return "done" as const; },
           });
@@ -431,9 +435,10 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
           result.snatchError = `${media}: ${message}`;
           return result;
         }
-        if (!backup || !exhausted || !allowed()) return result;
-        first += decision.selections.length;
+        if (!exhausted || !allowed()) return result;
+        batch.rejected(decision.selections.length);
       }
+      return result;
     });
   // Do not release the operation lease on a sibling's provider error while
   // another format can still be committing its transfer.

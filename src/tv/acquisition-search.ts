@@ -1,19 +1,18 @@
-import { type Alternatives } from "@podible/engine/acquisition";
-import { discover, searchPositions } from "@podible/engine/choices";
+import { RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
+import type { Discovery } from "@podible/engine/choices";
 import { z } from "zod";
 import { assertDownloadObservation, DOWNLOAD_STALL_MS } from "../media/download-lifecycle";
 import { durableStep } from "../worker/context";
-import { providerStep, waitForIndexers } from "../worker/provider-step";
 import { reviewedSelection } from "../worker/video-selection";
 import { capacityStop } from "../media/download-capacity";
-import type { TvDecider } from "./agents";
 import { releaseOfferSchema, type ReleaseOffer } from "../media/release-offer";
 import { isExecutionInterruption } from "../runtime/execution-control";
-import { refreshFeedOffers } from "../media/feed-offers";
 import { completeTvSource, reusableTvSources, tvSourceSchema, type TvSource } from "./source-reuse";
 import { TorrentNotFoundError, type TorrentSnapshot } from "../media/torrent-client";
 
 import type { TvRun } from "./acquisition-input";
+
+export type Attempt = {source:TvSource | null; skipFileIndexes:number[]; attempt:number; prefix:string};
 
 export function search(run: TvRun) {
   const {
@@ -77,10 +76,14 @@ export function search(run: TvRun) {
   const canWaitForPack = (seen: TorrentSnapshot) =>
     !seen.complete && seen.state !== "seeding" && !seen.seedOnly && !seen.integrityError && seen.errorKind !== "storage";
   const stallDeadlineMs = services.timing?.stallMs ?? DOWNLOAD_STALL_MS;
-  const attempts = [
-    ...snapshot.reuseSources.map(({ source, skipFileIndexes }, attempt) => ({ source: source as TvSource | null, skipFileIndexes, attempt, prefix: `tv:reuse:${attempt}` })),
-    ...searchPositions.map((attempt: number) => ({ source: null as TvSource | null, skipFileIndexes: [] as number[], attempt, prefix: `tv:attempt:${attempt}` })),
-  ];
+  const discovery: Discovery<Attempt> = {
+    retained: snapshot.reuseSources.map(({source,skipFileIndexes},attempt) =>
+      ({source,skipFileIndexes,attempt,prefix:`tv:reuse:${attempt}`})),
+    attempt: attempt => ({source:null,skipFileIndexes:[],attempt,prefix:`tv:attempt:${attempt}`}),
+    end: packProbes.length || undefined,
+    pinned:run.resumeInspection?.reusable ? undefined :
+      run.resumeInspection?.attempt ?? run.adding?.attempt ?? run.pending?.attempt,
+  };
   const triedSources=new Set(snapshot.reuseSources.map(item=>`${item.source.ref.clientId}:${item.source.ref.nativeId}`));
   let reuseSequence=snapshot.reuseSources.length;
 
@@ -91,9 +94,7 @@ export function search(run: TvRun) {
     repo.finishAcquisition(acquisition.id); return "done" as const;
   };
 
-  type Attempt = (typeof attempts)[number];
-  async function reviewPromotion(offers: ReleaseOffer[]) {
-    const eligible = offers.filter(offer => (offer.sizeBytes ?? 0) <= (settings.tv.maximumReleaseBytes ?? Infinity));
+  async function reviewPromotion(eligible: ReleaseOffer[]) {
     const offer = eligible[0] ?? null;
     const pick = { offer, reason: "Checking season pack from the release inbox" };
     if (!offer || eligible.length < 2) return pick;
@@ -122,50 +123,35 @@ export function search(run: TvRun) {
       return { kind: "reuse" as const, plan, reusable };
     }
     const probe = packProbes[attempt];
-    if (packProbes.length && !probe) return exhausted();
-    const saved = choices.restoreChoice(attempt, offer => !promotion &&
-      (offer.sizeBytes === null || offer.sizeBytes <= (settings.tv.maximumReleaseBytes ?? Infinity)));
-    if (saved === "skip") return "retry" as const;
-    if (saved) return {kind:"new" as const,plan,offer:saved.offer,reason:saved.review.reason,restored:true};
     const searchEpisodes = probe ? [probe] : episodes;
-    emit(`${attempt}:searching`, "searching", `Searching releases for ${entry.title}`);
-    const selection = await discover({
-      search: wave => wave
-        ? providerStep(ctx, `${prefix}:search-wave:${wave-1}`, () => sharedSearch(`${attempt}:retry:${wave-1}`, attempt > 0, searchEpisodes))
-        : providerStep(ctx, `${prefix}:search`, () => promotion || (attempt === 0 && intake.feedOffers?.length)
-          ? Promise.resolve({ offers: refreshFeedOffers(ctx.repo, "tv", intake.feedOffers!), warnings: [] })
-          : sharedSearch(`${attempt}:initial`, attempt > 0, searchEpisodes)),
-      async review(search, wave) {
-        const selection = await durableStep(ctx, `${prefix}:select:${wave}`, async () => {
-          const offers = search.offers.filter(offer => !history.excludes(offer.key,offer.infoHash) && !ctx.repo.releaseHealth.isOfferBlocked(offer));
-          const result: Awaited<ReturnType<TvDecider["select"]>> = promotion
-            ? await reviewPromotion(offers)
-            : await services.decider(entry).select({ entry, episodes, policy, excludedOfferKeys: history.excludedOfferKeys,
-              excludedHashes: history.excludedTransfers,
-              maximumReleaseBytes: settings.tv.maximumReleaseBytes ?? undefined, offers,
-              allowDecisions: attempt === 0 && wave === 0 && !intake.feedOffers?.length && !search.deferred?.length && !search.warnings.length });
-          if (result.offer && history.excludes(result.offer.key,result.offer.infoHash)) throw new Error("TV selector repeated a retained failed release");
-          ctx.repo.transaction(() => {
-            active();
-            if (result.offer) {
-              const copies = (result.matchingOffers ?? []).filter(copy =>
-                !history.excludes(copy.key,copy.infoHash) && !ctx.repo.releaseHealth.isOfferBlocked(copy) &&
-                (copy.sizeBytes === null || copy.sizeBytes <= (settings.tv.maximumReleaseBytes ?? Infinity)));
-              if (promotion) {
-                // Keep matches private to the ranking until the whole pack is promoted.
-                intake.promotionRankingId = choices.save(attempt, result.offer,
-                  { reason: result.reason, matchingOffers: copies }, "defer");
-              } else choices.save(attempt, result.offer, { reason: result.reason }, copies, result.alternatives);
-            }
-            repo.decision(acquisition.id, { ...intake, selection: { title: result.offer?.title ?? null, provider: result.offer?.provider ?? null, reason: result.reason }, attempt });
-          });
-          return result;
+    const choice = await choices.choose({
+      ctx, prefix, position:attempt, active, maximumBytes:settings.tv.maximumReleaseBytes,
+      input:intake.feedOffers?.length ? {kind:promotion ? "feed-only" : "feed",offers:intake.feedOffers} : {kind:"search"},
+      starting:() => emit(`${attempt}:searching`, "searching", `Searching releases for ${entry.title}`),
+      search:wave => sharedSearch(wave ? `${attempt}:retry:${wave-1}` : `${attempt}:initial`, attempt > 0, searchEpisodes),
+      async review(offers,{allowDecisions,limited}) {
+        if (promotion) {
+          const result = await reviewPromotion(offers);
+          return {...result,review:{reason:result.reason}};
+        }
+        const result = await services.decider(entry,limited ? "feed-only" : undefined).select({
+          entry,episodes,policy,offers,allowDecisions,excludedOfferKeys:history.excludedOfferKeys,
+          excludedHashes:history.excludedTransfers,maximumReleaseBytes:settings.tv.maximumReleaseBytes ?? undefined,
         });
-        return {result:selection, picked:!!selection.offer, deferred:selection.deferred};
+        return {...result,review:{reason:result.reason}};
       },
-      wait: (deferred, wave) => waitForIndexers(ctx, `${prefix}:indexer-wait:${wave}`, deferred, wave),
+      // Keep cross-seed evidence private until the whole pack is promoted.
+      deferCopies:promotion ? (review,matchingOffers) => ({...review,matchingOffers}) : undefined,
+      record({offer,review},rankingId) {
+        if (promotion && rankingId) intake.promotionRankingId = rankingId;
+        repo.decision(acquisition.id,{...intake,selection:{
+          title:offer?.title ?? null,provider:offer?.provider ?? null,reason:review.reason,
+        },attempt});
+      },
     });
-    if (!selection.offer) {
+    if (choice === "retry" || choice instanceof RejectedRelease) return choice;
+    const {offer,review:selection} = choice;
+    if (!offer) {
       if (promotion) return stopPromotion("No complete non-regressing TV season pack found in this feed batch");
       const followSource = (source: TvSource, skipFileIndexes: number[] = []) => {
         triedSources.add(`${source.ref.clientId}:${source.ref.nativeId}`);
@@ -177,7 +163,7 @@ export function search(run: TvRun) {
       const available = retained.sources.filter(({source}) =>
         !triedSources.has(`${source.ref.clientId}:${source.ref.nativeId}`) && !history.excludes(source.offerKey,source.ref.nativeId));
       if (available.length) {
-        alternatives.insert(...available.map(item => followSource(item.source, item.skipFileIndexes)));
+        alternatives.insertRetained(...available.map(item => followSource(item.source, item.skipFileIndexes)));
         return "retry" as const;
       }
       const pack = await durableStep(ctx, `${prefix}:pack-candidate-v2`, async () => {
@@ -205,16 +191,15 @@ export function search(run: TvRun) {
         return { kind:"sibling" as const, plan, source, downloadId:id, evidence, jobs, reason:selection.reason };
       }
       // A scoped search can find results buried under a shared show-wide lookup.
-      if (attempt === 0 && (intake.searchGroup || intake.feedOffers?.length)) return "retry" as const;
+      if (attempt === 0 && intake.searchGroup && !intake.feedOffers?.length) return "retry" as const;
       if (attempt + 1 < packProbes.length) return "retry" as const;
       if (await splitStalledBatch()) return "done" as const;
       repo.decision(acquisition.id, { ...intake, selection: { title: null, reason: selection.reason },
         blockedCode: history.capacityBlocked ? "stopped" : "no-match" });
       emit("blocked", "blocked", history.capacityBlocked ? capacityStop : selection.reason); repo.finishAcquisition(acquisition.id); return "done" as const;
     }
-    const offer = selection.offer;
-    return { kind: "new" as const, plan, offer, reason: selection.reason };
+    return { kind:"new" as const,plan,offer,reason:selection.reason,restored:choice.restored };
   };
 
-  return { attempts, select, exhausted, coverPack, canWaitForPack, stallDeadlineMs, livePacks, readRanking: choices.readRanking };
+  return { discovery, select, exhausted, coverPack, canWaitForPack, stallDeadlineMs, livePacks, readRanking: choices.readRanking };
 }

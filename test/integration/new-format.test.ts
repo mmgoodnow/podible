@@ -144,7 +144,7 @@ test("a test-only format shares transfer wakeups, crash recovery and verified ac
       if (progress.resume) return finish(importVersion(stages, progress.resume));
       if (progress.attachment) return finish(receiveDownload(stages, progress.attachment));
       if (progress.adding) return finish(registerRelease(stages, progress.adding, "reconcile"));
-      return acquire({ ...stages, attempts: [1],
+      return acquire({ ...stages, discovery:{end:1,attempt: position => position+1},
         async select() {
           for (const item of tracks) expect(admitItem({ item, claims, evicted: false },
             { available: store.item(itemKey(item)).active !== null, allowReplacement: () => true })?.purpose).toBe(replacing ? "replacement" : "initial");

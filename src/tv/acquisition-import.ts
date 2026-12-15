@@ -111,7 +111,8 @@ export function importStages(run: TvRun) {
       const torrent = repo.torrent(ref.clientId, ref.nativeId);
       if (torrent && files.length && !incompleteProbe && !skipFileIndexes.length)
         repo.recordEpisodeRejection(acquisition.id, prefix, torrent.id, releaseEvidence.key, snapshot.episodeIds);
-      emit(`${prefix}:invalid`, "replacing", plan.reason); return new RejectedRelease("invalid-files", releaseEvidence.key, ref.nativeId);
+      emit(`${prefix}:invalid`, "replacing", plan.reason);
+      return new RejectedRelease(reusable ? "reuse" : "invalid-files", releaseEvidence.key, ref.nativeId);
     }
     return { source, sourceRoot, ref, prefix, files, eligible, plan, releaseEvidence, prepared, state };
   };
