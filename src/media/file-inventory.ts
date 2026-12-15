@@ -1,6 +1,7 @@
 import { libraryFormats } from "./formats";
 import { InventoryStore, retainedVersionFiles } from "@podible/lifecycle/store";
 import { usesLifecycle } from "../db/lifecycle/installation";
+import { attributedVideoVersions } from "../db/lifecycle/video-versions";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import type { Database } from "bun:sqlite";
@@ -147,8 +148,11 @@ function retainedFiles(db:Database, scope:InventoryScope) {
     ? "SELECT inventory_id,'book-file:' || id AS id FROM asset_file_keys"
     : `SELECT inventory_id,id FROM managed_content_file_keys k
       WHERE NOT EXISTS(SELECT 1 FROM media_content_losses l WHERE l.file_id=k.id)`;
+  const origin = media === "movie" || media === "tv"
+    ? `JOIN ${attributedVideoVersions(db,media)} h ON h.storage_id=f.version_id` : "";
   return {
     sql:`SELECT DISTINCT s.id,f.path AS relative_path,f.size_bytes FROM (${retainedVersionFiles}) f
+      ${origin}
       JOIN (${storage}) s ON s.inventory_id=f.id`,
     args:[JSON.stringify(items)],
   };

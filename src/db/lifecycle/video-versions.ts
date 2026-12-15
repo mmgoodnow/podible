@@ -1,6 +1,41 @@
 import { VersionStore } from "@podible/lifecycle/store";
 import type { Database } from "bun:sqlite";
 import type { TvContentFile, TvTarget } from "../../tv/types";
+import { usesLifecycle } from "./installation";
+
+type Video = "movie" | "tv";
+
+// Catalog facts do not require an acquisition, job or active publication.
+export function videoVersionKeys<K extends Video>(db: Database, kind: K) {
+  return usesLifecycle(db) ? `${kind}_version_keys` as const : `${kind}_versions` as const;
+}
+
+// Translate both ends of the lifecycle link through the existing catalog
+// keys. The numeric lookup is only an index hint in the reverse direction;
+// require an exact round trip so malformed IDs cannot alias a real one.
+export function videoVersionHistory(db: Database, kind: Video) {
+  return versionHistory(usesLifecycle(db), kind);
+}
+
+// Conversions read both layouts before marking the installation writable.
+export function versionHistory(shared: boolean, kind: Video) {
+  if (!shared) return `(SELECT id AS version_id,acquisition_id,created_at FROM ${kind}_versions)`;
+  return `(SELECT k.id AS version_id,a.id AS acquisition_id,v.created_at,v.id AS storage_id
+    FROM lifecycle_versions v JOIN ${kind}_version_keys k ON k.version_id=v.id
+    JOIN ${kind}_attempt_keys a ON v.acquisition_id='${kind}:' || a.id
+      AND a.id=CAST(substr(v.acquisition_id,${kind.length+2}) AS INTEGER)
+    WHERE v.acquisition_id GLOB '${kind}:*')`;
+}
+
+// Keep questionable history visible for repair. Only offer a version for
+// publication or reuse when its recording attempt agrees with the files.
+export function attributedVideoVersions(db: Database, kind: Video) {
+  if (!usesLifecycle(db)) return versionHistory(false,kind);
+  return `(SELECT h.* FROM ${versionHistory(true,kind)} h
+    WHERE NOT EXISTS (SELECT 1 FROM lifecycle_version_files f
+      LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
+      WHERE f.version_id=h.storage_id AND s.acquisition_id IS NOT ('${kind}:' || h.acquisition_id)))`;
+}
 
 /** After importVersions and before creating the publication views. */
 export function migrateVideoVersions(db: Database) {
@@ -35,12 +70,6 @@ export function migrateVideoVersions(db: Database) {
         WHERE name='new_${keys}' AND EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='${keys}');
       DROP TABLE ${keys};
       ALTER TABLE new_${keys} RENAME TO ${keys};
-      CREATE VIEW ${kind}_versions AS
-        SELECT k.id,${movie ? "k.movie_id" : "k.entry_id,k.target_id"},a.id AS acquisition_id,k.facts_json,v.created_at
-        FROM ${keys} k JOIN lifecycle_versions v ON v.id=k.version_id
-        -- Remove TEXT affinity to use the attempt key expression index.
-        JOIN ${kind}_attempt_keys a ON '${kind}:' || a.id=+v.acquisition_id
-        WHERE v.acquisition_id GLOB '${kind}:*';
     `);
   }
 }

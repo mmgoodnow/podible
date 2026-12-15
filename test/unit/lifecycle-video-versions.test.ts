@@ -4,6 +4,8 @@ import { VersionStore } from "@podible/lifecycle/store";
 import { recoverPublications } from "../../src/media/publication";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
+import { videoVersionHistory } from "../../src/db/lifecycle/video-versions";
+import { FileInventory } from "../../src/media/file-inventory";
 import { MovieRepo } from "../../src/movies/repo";
 import { TvRepo } from "../../src/tv/repo";
 import { previousPublications } from "../fixtures/previous-publications";
@@ -55,7 +57,7 @@ function setup(db: Database) {
   };
 }
 
-test("conversion preserves numeric references, shared movie files and overlapping TV coverage in read-only views", () => {
+test("conversion preserves references, shared movie files and overlapping TV coverage without version views", () => {
   using db = new Database(":memory:");
   const { movies, tv } = setup(db);
   const movie = movies.recordVersion(5, facts, [file("film")]);
@@ -71,14 +73,12 @@ test("conversion preserves numeric references, shared movie files and overlappin
     INSERT INTO movie_versions VALUES(80,2,6,'{}','then');
     DELETE FROM movie_versions WHERE id=80;
   `);
-  const views = ["movie_versions", "tv_versions"];
-  const snapshot = () => views.map(name => db.query(`SELECT * FROM ${name} ORDER BY 1,2,3`).all());
+  const snapshot = () => [movies.version(movie), tv.version(show)];
   const before = snapshot();
   convertApplication(db);
   expect(snapshot()).toEqual(before);
-  for (const name of ["movie_version_files","tv_version_files","tv_version_file_episodes"])
+  for (const name of ["movie_versions","tv_versions","movie_version_files","tv_version_files","tv_version_file_episodes"])
     expect(db.query("SELECT type FROM sqlite_schema WHERE name=?").get(name)).toBeNull();
-  for (const name of views) expect(() => db.exec("DELETE FROM " + name)).toThrow("view");
   expect(db.query(`SELECT DISTINCT "table" FROM pragma_foreign_key_list('receipts') ORDER BY 1`).values())
     .toEqual([["movie_version_keys"], ["tv_version_keys"]]);
   expect(db.query("SELECT item_id FROM lifecycle_version_files WHERE file_id='managed:film' ORDER BY 1").values())
@@ -91,6 +91,60 @@ test("conversion preserves numeric references, shared movie files and overlappin
     .toEqual([["movie:3"], ["tv:8:11"], ["tv:8:12"]]);
   expect(movies.recordVersion(6, facts, [file("upgrade")])).toBe(81);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
+test("recording evidence is required for publication and reuse, not ownership by the destination policy", () => {
+  using db = new Database(":memory:");
+  const { movies, tv } = setup(db);
+  const movie = movies.recordVersion(5,facts,[file("film")]);
+  const show = tv.recordVersion(5,facts,pack);
+  convertApplication(db);
+  movies.selectVersion(3,movie,0);
+  const inventory = new FileInventory(db);
+  const reusable = () => [
+    inventory.hasFiles({media:"movie",targetId:3}),
+    inventory.hasFiles({media:"tv",targetId:8}),
+  ];
+  expect(reusable()).toEqual([true,true]);
+  expect(movies.publishedVersionsForMovie(2)).toHaveLength(1);
+  for (const [movieSource,tvSource] of [[null,null],["tv:6","movie:6"],["movie:6","tv:6"]] as const) {
+    db.exec("SAVEPOINT damage");
+    db.run("UPDATE lifecycle_versions SET acquisition_id=? WHERE id=?",[movieSource,"movie:" + movie]);
+    db.run("UPDATE lifecycle_versions SET acquisition_id=? WHERE id=?",[tvSource,"tv:" + show]);
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(movies.version(movie)).toBeNull();
+    expect(tv.version(show)).toBeNull();
+    expect(movies.publishedVersionsForMovie(2)).toEqual([]);
+    expect(reusable()).toEqual([false,false]);
+    if (movieSource === "movie:6") {
+      expect(() => movies.recordVersion(6,facts,[file("film")])).toThrow("conflicting acquisition evidence");
+      expect(() => tv.recordVersion(6,facts,pack)).toThrow("conflicting acquisition evidence");
+    }
+    expect(() => movies.stagePublication(4,movie)).toThrow("Invalid movie publication identity");
+    expect(() => movies.selectVersion(4,movie,0)).toThrow("Version belongs to another movie");
+    expect(() => tv.stagePublication(8,show)).toThrow();
+    expect(movies.target(4)?.revision).toBe(0);
+    db.exec("ROLLBACK TO damage; RELEASE damage");
+  }
+  movies.selectVersion(4,movie,0);
+  expect(inventory.hasFiles({media:"movie",targetId:4})).toBe(true);
+});
+
+test("acquisition and policy lookups seek individual versions rather than scanning the family", () => {
+  using db = new Database(":memory:");
+  setup(db);
+  convertApplication(db);
+  for (const kind of ["movie","tv"] as const) {
+    const history = videoVersionHistory(db,kind);
+    for (const query of [
+      `SELECT version_id FROM ${history} WHERE acquisition_id=?`,
+      `SELECT h.version_id FROM ${history} h JOIN ${kind}_attempt_keys a ON a.id=h.acquisition_id
+        WHERE a.target_id=? ORDER BY h.version_id LIMIT 5001`,
+    ]) {
+      const plan = db.query<{detail:string},[number]>("EXPLAIN QUERY PLAN " + query).all(5);
+      expect(plan.map(row => row.detail).join("\n")).toContain("lifecycle_video_version_attempt (acquisition_id=?)");
+    }
+  }
 });
 
 test("revision 10 resumes two pending policies on the same version without crossing their fences", () => {
@@ -187,7 +241,8 @@ test("recording after conversion uses shared membership, sources and timestamps 
   expect(db.query("SELECT * FROM lifecycle_request_items").all()).toEqual([]);
   expect(db.query("SELECT * FROM lifecycle_publications").all()).toEqual([]);
   db.exec("UPDATE lifecycle_versions SET created_at='changed',acquisition_id='movie:6' WHERE acquisition_id='movie:5'");
-  expect(db.query("SELECT acquisition_id,created_at FROM movie_versions").values()).toEqual([[6, "changed"]]);
+  expect(db.query("SELECT acquisition_id,created_at FROM lifecycle_versions WHERE id=?").values("movie:" + movie))
+    .toEqual([["movie:6", "changed"]]);
   db.transaction(() => new VersionStore(db).remove("tv:" + show))();
   expect(tv.version(show)).toBeNull();
   expect(db.query("SELECT * FROM tv_version_keys").all()).toEqual([]);

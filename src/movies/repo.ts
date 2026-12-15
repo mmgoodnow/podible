@@ -1,11 +1,10 @@
 import { videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import { canInterruptDownload, canPauseWithdrawnVideo, videoTransfers, withdrawalCandidates } from "../db/lifecycle/transfer-links";
-import { dbSql, typedGet } from "../db/typed";
 import { requests } from "../db/lifecycle/demand";
 import { pendingPublications, publicationScope, selectMovie, stagePublication, clearPublication, publicationOwner, publicationRecovery, type PendingPublication } from "../db/lifecycle/publications";
 import { usesLifecycle } from "../db/lifecycle/installation";
-import { recordMovieVersion } from "../db/lifecycle/video-versions";
+import { attributedVideoVersions, recordMovieVersion, videoVersionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import { abandonedAttempts, finishVideoAttempt, openVideoJobs, recordVideoDecision, startVideoAttempt, videoAttempts } from "../db/lifecycle/video-attempts";
 import type { VideoAttempt } from "../media/video-attempt";
 import { allocateItems } from "@podible/engine/demand";
@@ -119,7 +118,8 @@ export class MovieRepo {
     return Boolean(this.db.query("SELECT 1 FROM movie_targets LIMIT 1").get());
   }
   publishedVersionsForMovie(movieId: number): { id: number; facts: VideoFacts }[] {
-    return (this.db.query(`SELECT v.id,v.facts_json FROM movie_versions v WHERE v.movie_id=?
+    return (this.db.query(`SELECT v.id,v.facts_json FROM ${videoVersionKeys(this.db,"movie")} v
+      JOIN ${attributedVideoVersions(this.db,"movie")} h ON h.version_id=v.id WHERE v.movie_id=?
       AND EXISTS(SELECT 1 FROM movie_targets t WHERE t.active_version_id=v.id)
       AND EXISTS(SELECT 1 FROM ${videoMembers(this.db,"movie")} f WHERE f.version_id=v.id)
       AND NOT EXISTS(SELECT 1 FROM ${videoMembers(this.db,"movie")} f JOIN media_content_losses l ON l.file_id=f.file_id WHERE f.version_id=v.id)
@@ -295,8 +295,9 @@ export class MovieRepo {
     return videoAttempts(this.db,"movie",{id})[0] ?? null;
   }
   importedVersion(acquisitionId: number) {
-    return typedGet(this.db, dbSql.selectFrom("movie_versions").select("id")
-      .where("acquisition_id", "=", acquisitionId))?.id ?? null;
+    return this.db.query<{ version_id: number }, [number]>(
+      `SELECT version_id FROM ${videoVersionHistory(this.db,"movie")} WHERE acquisition_id=?`,
+    ).get(acquisitionId)?.version_id ?? null;
   }
   acquisitions(targetId: number): MovieAcquisition[] {
     return videoAttempts(this.db,"movie",{targetId});
@@ -381,7 +382,8 @@ export class MovieRepo {
     }[];
   } | null {
     const row = this.db
-      .query("SELECT id,facts_json FROM movie_versions WHERE id=?")
+      .query(`SELECT v.id,v.facts_json FROM ${videoVersionKeys(this.db,"movie")} v
+        JOIN ${attributedVideoVersions(this.db,"movie")} h ON h.version_id=v.id WHERE v.id=?`)
       .get(id) as { id: number; facts_json: string } | null;
     if (!row) return null;
     return {
@@ -406,10 +408,8 @@ export class MovieRepo {
       const acquisition = this.acquisition(acquisitionId);
       const target = acquisition && this.target(acquisition.target_id);
       if (!target) throw new Error("Unknown acquisition");
-      const prior = this.db
-        .query("SELECT id FROM movie_versions WHERE acquisition_id=?")
-        .get(acquisitionId) as { id: number } | null;
-      if (prior) return verifyRecordedVersion(this.db,"movie",this.version(prior.id)!,facts,files);
+      const prior = this.importedVersion(acquisitionId);
+      if (prior !== null) return verifyRecordedVersion(this.db,"movie",this.version(prior),facts,files);
       const now = new Date().toISOString();
       if (usesLifecycle(this.db)) {
         for (const file of files) claimManagedFile(this.db, file, now);
@@ -431,6 +431,12 @@ export class MovieRepo {
       return version.id;
     });
   }
+  private versionMovieId(versionId: number) {
+    return this.db.query<{ movie_id: number }, [number]>(
+      `SELECT v.movie_id FROM ${videoVersionKeys(this.db,"movie")} v
+        JOIN ${attributedVideoVersions(this.db,"movie")} h ON h.version_id=v.id WHERE v.id=?`,
+    ).get(versionId)?.movie_id;
+  }
   selectVersion(
     targetId: number,
     versionId: number,
@@ -440,10 +446,7 @@ export class MovieRepo {
     this.transaction(() => {
       assertVersionContentAvailable(this.db, "movie", versionId);
       const target = this.target(targetId);
-      const version = this.db
-        .query("SELECT movie_id FROM movie_versions WHERE id=?")
-        .get(versionId) as { movie_id: number } | null;
-      if (!target || version?.movie_id !== target.movie_id)
+      if (!target || this.versionMovieId(versionId) !== target.movie_id)
         throw new Error("Version belongs to another movie");
       if (target.active_version_id === versionId) return;
       canReplaceConfirmedNuke(this.db, targetId, versionId);
@@ -479,10 +482,7 @@ export class MovieRepo {
       assertVersionContentAvailable(this.db, "movie", versionId);
       const target = this.target(targetId);
       const version = this.version(versionId);
-      const owner = this.db
-        .query("SELECT movie_id FROM movie_versions WHERE id=?")
-        .get(versionId) as { movie_id: number } | null;
-      if (!target || !version || owner?.movie_id !== target.movie_id)
+      if (!target || !version || this.versionMovieId(versionId) !== target.movie_id)
         throw new Error("Invalid movie publication identity");
       const policy = videoQualityPolicySchema.parse(
         JSON.parse(target.policy_json),

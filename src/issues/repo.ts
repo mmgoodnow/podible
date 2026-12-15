@@ -1,4 +1,5 @@
 import { videoMembers } from "../db/lifecycle/video-members";
+import { videoVersionKeys } from "../db/lifecycle/video-versions";
 import { requestReads } from "../db/lifecycle/request-reads";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import type { JobRow } from "../app-types";
@@ -128,7 +129,7 @@ export class ScreenIssuesRepo {
   private movie(userId: number, tmdbId: number) {
     return this.db.query<SubjectRow, [number, number]>(`SELECT m.id,json_extract(m.metadata_json,'$.title') AS title,
       EXISTS (SELECT 1 FROM movie_targets t WHERE t.movie_id=m.id AND (
-        EXISTS (SELECT 1 FROM movie_versions v WHERE v.id=t.active_version_id AND v.movie_id=m.id)
+        EXISTS (SELECT 1 FROM ${videoVersionKeys(this.db,"movie")} v WHERE v.id=t.active_version_id AND v.movie_id=m.id)
         OR EXISTS (SELECT 1 FROM ${requestReads(this.db).movie} r WHERE r.target_id=t.id AND r.user_id=? AND r.withdrawn_at IS NULL))) AS visible
       FROM movies m WHERE m.tmdb_id=?`).get(userId, tmdbId);
   }
@@ -144,7 +145,7 @@ export class ScreenIssuesRepo {
   // Read only the committed publication projection, never Plex, the filesystem, or the report text.
   private triage(userId: number, media: "movie" | "tv", titleId: number, episodeId: number | null): ScreenIssueFinding {
     const published = media === "movie"
-      ? this.db.query(`SELECT 1 FROM movie_targets t JOIN movie_versions v ON v.id=t.active_version_id AND v.movie_id=t.movie_id
+      ? this.db.query(`SELECT 1 FROM movie_targets t JOIN ${videoVersionKeys(this.db,"movie")} v ON v.id=t.active_version_id AND v.movie_id=t.movie_id
           WHERE t.movie_id=? LIMIT 1`).get(titleId)
       : this.db.query(`SELECT 1 FROM tv_active_episodes a WHERE a.entry_id=? AND (? IS NULL OR a.episode_id=?) LIMIT 1`)
           .get(titleId, episodeId, episodeId);
@@ -160,7 +161,7 @@ export class ScreenIssuesRepo {
           WHERE t.entry_id=? AND EXISTS (
             SELECT 1 FROM ${history.tv} r JOIN ${history.wanted} ep ON ep.request_id=r.id AND ep.entry_id=t.entry_id
             WHERE r.target_id=t.id AND r.user_id=? AND r.withdrawn_at IS NULL AND (? IS NULL OR ep.episode_id=?)
-              AND EXISTS (SELECT 1 FROM tv_versions v JOIN ${videoMembers(this.db,"tv")} f ON f.version_id=v.id
+              AND EXISTS (SELECT 1 FROM ${videoVersionKeys(this.db,"tv")} v JOIN ${videoMembers(this.db,"tv")} f ON f.version_id=v.id
                 WHERE v.target_id=t.id AND f.file_id=l.file_id AND f.episode_id=ep.episode_id))
           LIMIT 1`).get(titleId, userId, episodeId, episodeId);
     return lost ? "content-loss-recorded" : "no-publication-recorded";

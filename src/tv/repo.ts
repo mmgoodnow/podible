@@ -7,7 +7,7 @@ import type { Database } from "bun:sqlite";
 import { requests } from "../db/lifecycle/demand";
 import { pendingPublications, promoteEpisodes, publicationScope, stagePublication, clearPublication, stagedEpisodes, publicationOwner, publicationRecovery, type PendingPublication } from "../db/lifecycle/publications";
 import { usesLifecycle } from "../db/lifecycle/installation";
-import { recordTvVersion } from "../db/lifecycle/video-versions";
+import { attributedVideoVersions, recordTvVersion, videoVersionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import { recordTvRejectionRelease, recordTvVersionReleases } from "../db/lifecycle/releases";
 import { abandonedAttempts, finishVideoAttempt, latestTvJob, openVideoJobs, recordVideoDecision, startVideoAttempt, tvAttemptDemand, videoAttempts, videoHistory } from "../db/lifecycle/video-attempts";
 import { allocateItems } from "@podible/engine/demand";
@@ -270,9 +270,9 @@ export class TvRepo {
 
   publishingEpisodeIds(acquisitionIds: number[]) {
     return this.db.query<{ acquisitionId: number; episodeId: number }, [string]>(`
-      SELECT v.acquisition_id AS acquisitionId, f.episode_id AS episodeId
-      FROM json_each(?) ids JOIN tv_versions v ON v.acquisition_id=ids.value
-      JOIN ${videoMembers(this.db,"tv")} f ON f.version_id=v.id
+      SELECT h.acquisition_id AS acquisitionId, f.episode_id AS episodeId
+      FROM json_each(?) ids JOIN ${videoVersionHistory(this.db,"tv")} h ON h.acquisition_id=ids.value
+      JOIN ${videoMembers(this.db,"tv")} f ON f.version_id=h.version_id
     `).all(JSON.stringify(acquisitionIds));
   }
   entries(): TvEntry[] {
@@ -750,13 +750,20 @@ export class TvRepo {
   }
 
   version(id: number): TvVersion | null {
-    const row = this.db.query("SELECT * FROM tv_versions WHERE id=?").get(id) as {
+    return this.versionsBy("id", id)[0] ?? null;
+  }
+
+  private versionsBy(column: "id" | "target_id", value: number): TvVersion[] {
+    return this.db.query<{
       id: number; entry_id: number; target_id: number; acquisition_id: number; facts_json: string;
-    } | null;
-    if (!row) return null;
-    const files = videoFiles(this.db,"tv",id);
-    return { id, entryId: row.entry_id, targetId: row.target_id, acquisitionId: row.acquisition_id,
-      facts: JSON.parse(row.facts_json) as unknown, files, episodeIds: ids(files.flatMap((f) => f.episodeIds)) };
+    }, [number]>(`SELECT v.id,v.entry_id,v.target_id,h.acquisition_id,v.facts_json
+      FROM ${videoVersionKeys(this.db,"tv")} v
+      JOIN ${attributedVideoVersions(this.db,"tv")} h ON v.id=h.version_id
+      WHERE v.${column}=? ORDER BY v.id DESC`).all(value).map(row => {
+      const files = videoFiles(this.db,"tv",row.id);
+      return { id: row.id, entryId: row.entry_id, targetId: row.target_id, acquisitionId: row.acquisition_id,
+        facts: JSON.parse(row.facts_json) as unknown, files, episodeIds: ids(files.flatMap((f) => f.episodeIds)) };
+    });
   }
 
   versionDownloads(versionId: number, acquisitionId: number) {
@@ -764,13 +771,16 @@ export class TvRepo {
   }
 
   versionSources(targetId: number) {
-    return (this.db.query("SELECT id,acquisition_id FROM tv_versions WHERE target_id=? ORDER BY id DESC").all(targetId) as { id: number; acquisition_id: number }[])
-      .map((row) => ({ version: this.version(row.id)!, acquisition: this.acquisition(row.acquisition_id)!,
-        downloads: this.versionDownloads(row.id, row.acquisition_id) }));
+    return this.versionsBy("target_id", targetId).map(version => ({
+      version, acquisition: this.acquisition(version.acquisitionId)!,
+      downloads: this.versionDownloads(version.id, version.acquisitionId),
+    }));
   }
 
   attemptVersionId(acquisitionId: number) {
-    return this.db.query<{id:number},[number]>("SELECT id FROM tv_versions WHERE acquisition_id=?").get(acquisitionId)?.id;
+    return this.db.query<{ version_id: number }, [number]>(
+      `SELECT version_id FROM ${videoVersionHistory(this.db,"tv")} WHERE acquisition_id=?`,
+    ).get(acquisitionId)?.version_id;
   }
 
   recordVersion(acquisitionId: number, facts: unknown, rawFiles: TvContentFile[]): number {
@@ -782,8 +792,8 @@ export class TvRepo {
       const acquisition = this.acquisition(acquisitionId);
       const target = acquisition && this.target(acquisition.target_id);
       if (!target) throw new Error("Unknown TV acquisition");
-      const prior = this.db.query("SELECT id FROM tv_versions WHERE acquisition_id=?").get(acquisitionId) as { id: number } | null;
-      if (prior) return verifyRecordedVersion(this.db,"tv",this.version(prior.id)!,facts,files);
+      const prior = this.attemptVersionId(acquisitionId);
+      if (prior !== undefined) return verifyRecordedVersion(this.db,"tv",this.version(prior),facts,files);
       for (const file of files) {
         for (const ep of file.episodeIds)
           if (!this.episode(ep, target.entry_id)) throw new Error("Content episode belongs to another entry");
@@ -962,14 +972,17 @@ export class TvRepo {
     if (!singles.length) return;
     // Read exact source bindings for the bounded season cohort, not all snatches for each acquisition.
     const sourceJoin = usesLifecycle(this.db) ? `
-      JOIN lifecycle_version_transfers o ON o.version_id='tv:' || v.id AND o.acquisition_id='tv:' || v.acquisition_id
+      JOIN lifecycle_version_transfers o ON o.version_id='tv:' || v.id AND o.acquisition_id='tv:' || h.acquisition_id
       JOIN torrent_keys k ON k.transfer_id=o.transfer_id JOIN media_torrents t ON t.id=k.id` : `
-      JOIN ${videoTransfers(this.db,"tv")} d ON d.acquisition_id=v.acquisition_id
+      JOIN ${videoTransfers(this.db,"tv")} d ON d.acquisition_id=h.acquisition_id
       JOIN media_torrents t ON t.id=d.torrent_id
         AND t.client_id=CASE WHEN json_valid(v.facts_json) THEN json_extract(v.facts_json,'$.source.ref.clientId') END
         AND t.native_id=CASE WHEN json_valid(v.facts_json) THEN json_extract(v.facts_json,'$.source.ref.nativeId') END`;
     const bindings = this.db.query<TorrentRecord & { version_id: number; acquisition_id: number; facts_json: string }, [string]>(`
-      SELECT t.*,v.id AS version_id,v.acquisition_id,v.facts_json FROM tv_versions v ${sourceJoin}
+      SELECT t.*,v.id AS version_id,h.acquisition_id,v.facts_json
+      FROM ${videoVersionKeys(this.db,"tv")} v
+      JOIN ${videoVersionHistory(this.db,"tv")} h ON v.id=h.version_id
+      ${sourceJoin}
       WHERE v.id IN (SELECT value FROM json_each(?))
     `).all(json([version.id, ...singles.map(row => row.version_id)]));
     const byVersion = new Map(bindings.map(binding => [binding.version_id, binding]));

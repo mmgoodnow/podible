@@ -1,6 +1,7 @@
 import { requestReads } from "../db/lifecycle/request-reads";
 import { videoTransfers } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
+import { videoVersionHistory } from "../db/lifecycle/video-versions";
 import type { Database } from "bun:sqlite";
 import { pendingPublications, advanceTv, clearEpisodes, selectMovie } from "../db/lifecycle/publications";
 import { lostFileDownloads } from "../db/lifecycle/origins";
@@ -110,9 +111,10 @@ export class ContentLossRepo {
     if (sources) return sources;
     const movie = key.namespace === "movie-target", prefix = movie ? "movie" : "tv";
     return this.db.query(`SELECT DISTINCT t.offer_key,t.native_id FROM media_torrents t
-      JOIN ${videoTransfers(this.db,prefix)} d ON d.torrent_id=t.id JOIN ${prefix}_versions v ON v.acquisition_id=d.acquisition_id
-      JOIN ${prefix}_version_files f ON f.version_id=v.id JOIN media_content_losses l ON l.file_id=f.file_id
-      JOIN ${videoHistory(this.db,prefix).attempts} a ON a.id=v.acquisition_id WHERE a.target_id=? AND a.finished_at IS NOT NULL LIMIT 100`)
+      JOIN ${videoTransfers(this.db,prefix)} d ON d.torrent_id=t.id
+      JOIN ${videoVersionHistory(this.db,prefix)} h ON h.acquisition_id=d.acquisition_id
+      JOIN ${prefix}_version_files f ON f.version_id=h.version_id JOIN media_content_losses l ON l.file_id=f.file_id
+      JOIN ${videoHistory(this.db,prefix).attempts} a ON a.id=h.acquisition_id WHERE a.target_id=? AND a.finished_at IS NOT NULL LIMIT 100`)
       .all(Number(key.id)) as { offer_key: string; native_id: string }[];
   }
 }

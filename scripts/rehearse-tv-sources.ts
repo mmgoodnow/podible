@@ -1,5 +1,6 @@
 import { upgradeInstallation } from "../src/db/lifecycle/upgrade";
 import { videoHistory } from "../src/db/lifecycle/video-attempts";
+import { videoVersionHistory, videoVersionKeys } from "../src/db/lifecycle/video-versions";
 import { videoTransfers } from "../src/db/lifecycle/transfer-links";
 import { Database, constants } from "bun:sqlite";
 import { copyFileSync, existsSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
@@ -53,7 +54,8 @@ export function convertTvEvidence(path: string, execution: string) {
       runId: string; version: number | null }, []>(`
       SELECT a.job_id job,a.id acquisition,a.target_id target,j.execution_generation generation,e.run_id runId,v.id version
       FROM ${videoHistory(db,"tv").attempts} a LEFT JOIN jobs j ON j.id=a.job_id LEFT JOIN job_executions e ON e.job_id=j.id
-      LEFT JOIN tv_versions v ON v.acquisition_id=a.id
+      LEFT JOIN ${videoVersionHistory(db,"tv")} h ON h.acquisition_id=a.id
+      LEFT JOIN ${videoVersionKeys(db,"tv")} v ON v.id=h.version_id
       WHERE json_type(v.facts_json,'$.source') IS NOT 'object' AND (v.id IS NOT NULL OR
         EXISTS (SELECT 1 FROM ${videoTransfers(db,"tv")} d WHERE d.acquisition_id=a.id))`).all();
     db.transaction(() => {

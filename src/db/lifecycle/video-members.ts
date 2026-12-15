@@ -61,8 +61,9 @@ export function videoFiles(db: Database, kind: Kind, id: number) {
 
 // Compare the persisted JSON meaning, not object key order. Array order
 // (especially the sequence of parts) is significant.
-export function verifyRecordedVersion(db: Database, kind: Kind, prior: { id: number; facts: unknown; files: Content[] },
+export function verifyRecordedVersion(db: Database, kind: Kind, prior: { id: number; facts: unknown; files: Content[] } | null,
   facts: unknown, files: (Content & { episodeIds?: number[] })[]) {
+  if (!prior) throw new Error("Recorded version has missing or conflicting acquisition evidence");
   if (usesLifecycle(db)) assertVersionMembership(db,kind + ":" + prior.id);
   const stored = files.map(({id,relativePath,sizeBytes,probe,episodeIds}) =>
     ({id,relativePath,sizeBytes,probe,episodeIds}));

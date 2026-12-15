@@ -1,6 +1,7 @@
 import { requestReads } from "../db/lifecycle/request-reads";
 import { bookRegistrations, videoTransfers } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
+import { videoVersionHistory } from "../db/lifecycle/video-versions";
 import type { Database } from "bun:sqlite";
 import { pendingPublications, advanceTv, clearEpisodes, selectMovie } from "../db/lifecycle/publications";
 import { usesLifecycle } from "../db/lifecycle/installation";
@@ -120,7 +121,8 @@ export class TestRequests {
     // missing bindings if there is any evidence of an import or release.
     if (!rows.length && !done && (type === "book"
       ? exists(`SELECT 1 FROM releases WHERE book_id=? UNION ALL SELECT 1 FROM ${editionKeys(this.db)} WHERE book_id=?`, itemId, itemId)
-      : exists(`SELECT 1 FROM ${type}_versions v JOIN ${videoHistory(this.db,type).keys} a ON a.id=v.acquisition_id WHERE a.target_id=?`, itemId))) return null;
+      : exists(`SELECT 1 FROM ${videoVersionHistory(this.db,type)} h
+          JOIN ${videoHistory(this.db,type).keys} a ON a.id=h.acquisition_id WHERE a.target_id=?`, itemId))) return null;
     const parsed = z.array(registration).max(64).safeParse(rows);
     if (!parsed.success || (done && JSON.stringify(parsed.data) !== JSON.stringify(test.registrations))) return null;
     if (claim && !exclusiveRequestInventory(this.db,claim,parsed.data.map(row => "torrent:" + row.id))) return null;

@@ -76,6 +76,28 @@ the next scan sees the new files, not the current scan.
 This does not retire the operation receipts, legacy storage readers or
 family-specific publication orchestration.
 
+**Shared revision 21 (local):** Movie and TV no longer have version tables
+or views on fresh and converted installations. [Catalog keys](../src/db/lifecycle/video-versions.ts)
+store media facts; the version's acquisition and creation time come from
+the shared record. The offline conversion still compares both complete
+sets of old version rows before committing. The pre-cutover app continues
+to read its original tables; startup does not convert that installation.
+
+The [previous-worker rehearsal](../scripts/check-worker-upgrade.ts) stages
+one movie and a two-episode pack using revision 20. Both have numeric
+version ID 1. On a copy, revision 21 resolves both jobs, verifies the
+files and promotes both publications. A separately restored backup
+reopens under revision 20 with both publications still pending. SQLite
+integrity and foreign keys pass. No production database is involved.
+Independent review found that a movie without an attributable download
+could still be selected. [Regression tests](../test/unit/lifecycle-video-versions.test.ts)
+reject missing, foreign or conflicting recording evidence for both
+publication and reuse, without requiring the receiving policy to own the
+original download. They also check indexed lookups in both families.
+The [offline rehearsal](../scripts/rehearse-architecture.ts) checks the
+installation revision separately from the unchanged ownership records.
+File, target, release and transfer projections remain to be removed.
+
 **Shared revision 20 (local):** [Authorization](../packages/lifecycle/attempts.ts)
 belongs to an acquisition, not a job payload. A deliberate choice can join
 request-backed work without erasing either reason to finish. Unknown intent
@@ -524,7 +546,7 @@ and switch the presence read in one transaction. Unknown origin holds stay
 in place. This is not the offline migration for pre-cutover libraries.
 
 **Proved locally:** the [mixed catalog](../test/integration/lifecycle-versions.test.ts)
-reopens with nine former write tables replaced by read-only views and fifteen
+reopens with seven former write tables replaced by read-only views and seventeen
 removed without views. Existing
 numeric IDs, policy and decision data remain in catalog tables. On converted
 copies [job ownership](../src/db/lifecycle/job-links.ts) is an indexed foreign
@@ -761,7 +783,7 @@ Run `bun run rehearse:lifecycle /path/to/closed-backup.sqlite` on a **closed
 backup of the current application schema**, never a live WAL database. Budget
 space for two private copies plus SQLite working space. One checks complete
 inventory parity. The other compares all 24 original relations against
-nine read-only views and fifteen direct queries, plus a separate comparison
+seven read-only views and seventeen direct queries, plus a separate comparison
 of the original cross-seed file history with the shared seed records.
 After reopening both copies, the rehearsal compares catalog
 identity, request membership, job reservations, additional file coverage, transfer

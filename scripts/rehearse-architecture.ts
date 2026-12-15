@@ -5,6 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { runMigrations } from "../src/db";
+import { revision } from "../src/db/lifecycle/installation";
+import { upgradeInstallation } from "../src/db/lifecycle/upgrade";
+import { videoVersionKeys } from "../src/db/lifecycle/video-versions";
 import { counters } from "./architecture-window";
 import { jobJournalReader } from "./offline-journal";
 import { jobPolicy } from "../src/job-types";
@@ -22,15 +25,47 @@ function check(db: Database) {
 }
 
 const protectedTables = [
-  "app_state", "books", "chapter_analysis", "asset_files", "assets", "manifestations", "manifestation_transcripts", "releases",
-  "book_torrent_bindings", "media_torrents", "managed_content_files", "cross_seed_file_history",
-  "movie_acquisitions", "movie_version_files", "movie_targets", "movie_publications",
-  "tv_acquisitions", "tv_active_episodes", "tv_version_files", "tv_version_file_episodes", "tv_publications",
-  "movie_requests", "movie_acquisition_downloads", "movie_versions",
-  "tv_requests", "tv_request_episodes", "tv_acquisition_downloads", "tv_acquisition_pack_evidence",
-  "tv_targets", "tv_versions", "retention_resources", "retention_evictions", "tv_retention_evictions",
+  "app_state", "books", "chapter_analysis", "assets", "manifestation_transcripts",
+  "tv_acquisition_pack_evidence", "retention_resources", "retention_evictions", "tv_retention_evictions",
   "transfer_metric_records", "transfer_tracker_mappings", "jobs", "job_commands", "job_executions",
 ] as const;
+
+// Protect physical owners, not compatibility views. Include every lifecycle
+// edge, even when it has no corresponding catalog row.
+function ownershipTables(app: Database) {
+  return app.query<{ name: string }, []>(`
+    SELECT name FROM sqlite_schema WHERE type='table' AND name <> 'lifecycle_installation' AND (
+      name GLOB 'lifecycle_*' OR name GLOB '*_keys' OR name IN (
+        'asset_files','manifestations','releases','book_offers','book_torrent_bindings','book_torrent_owners',
+        'media_torrents','managed_content_files','cross_seed_file_history',
+        'movie_acquisitions','movie_version_files','movie_targets','movie_publications',
+        'tv_acquisitions','tv_active_episodes','tv_version_files','tv_version_file_episodes','tv_publications',
+        'movie_requests','movie_acquisition_downloads','tv_requests','tv_request_episodes',
+        'tv_acquisition_downloads','tv_targets'
+      )
+    ) ORDER BY name`).all().map(row => row.name);
+}
+
+// Only the view removal is known to preserve the physical inventory. Never
+// treat a partial shared installation as a pre-cutover database.
+function snapshotRevision(app: Database, schema: number, owners: string[]) {
+  if (!app.query("SELECT 1 FROM sqlite_schema WHERE name GLOB 'lifecycle_*' LIMIT 1").get() &&
+      !owners.some(name => name.endsWith("_version_keys"))) return null;
+  const required = ["lifecycle_requests", "lifecycle_acquisitions", "lifecycle_versions",
+    "book_request_keys", "movie_attempt_keys", "tv_attempt_keys", "movie_version_keys", "tv_version_keys"];
+  if (schema !== 74 || !required.every(name => owners.includes(name)) ||
+      !app.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_installation'").get())
+    throw new Error("Unsupported lifecycle snapshot");
+  const rows = app.query<{ revision: number }, []>("SELECT revision FROM lifecycle_installation LIMIT 2").all();
+  const value = rows[0]?.revision;
+  if (rows.length !== 1 || (value !== 20 && value !== revision))
+    throw new Error("Unsupported lifecycle snapshot");
+  const oldRelations = app.query<{ type: string }, []>(
+    "SELECT type FROM sqlite_schema WHERE name IN ('movie_versions','tv_versions')").all();
+  if (oldRelations.some(row => value !== 20 || row.type !== "view"))
+    throw new Error("Unsupported lifecycle snapshot");
+  return value;
+}
 
 function inventory(domain: string, execution: string) {
   using app = new Database(domain, { readonly: true });
@@ -44,34 +79,46 @@ function inventory(domain: string, execution: string) {
   // Digest rows in deterministic primary key order. Never emit private row contents.
   const digest = createHash("sha256");
   const counts: Record<string, number> = {};
-  const tables = [...protectedTables, ...(schema >= 70 ? ["operations"] : [])];
+  const owners = ownershipTables(app);
+  const lifecycle = snapshotRevision(app, schema, owners);
+  // Legacy version tables own the whole row. Shared snapshots already hash
+  // both catalog keys and lifecycle_versions, including unlinked records.
+  if (lifecycle === null) owners.push(videoVersionKeys(app,"movie"), videoVersionKeys(app,"tv"));
+  const tables = [...protectedTables, ...owners, ...(schema >= 70 ? ["operations"] : [])];
   for (const table of tables) {
+    const byRowid = table === "lifecycle_seed_files";
     const columns = app.query<{ name: string }, [string]>(
       "SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk").all(table);
-    if (!columns.length) throw new Error("Missing primary key in " + table);
-    const order = columns.map(({ name }) => '"' + name.replaceAll('"', '""') + '"').join(",");
+    if (!columns.length && !byRowid) throw new Error("Missing primary key in " + table);
+    const order = byRowid ? "rowid" : columns.map(({ name }) => '"' + name.replaceAll('"', '""') + '"').join(",");
     if (table !== "operations") digest.update(table);
     let n = 0;
     const fields = table === "operations" && schema === 70 ? "*, NULL AS state_json" : "*";
-    for (const row of app.query(`SELECT ${fields} FROM "${table}" ORDER BY ${order}`).iterate()) {
+    for (const row of app.query(`SELECT ${fields} FROM "${table.replaceAll('"', '""')}" ORDER BY ${order}`).iterate()) {
       digest.update(JSON.stringify(row) + "\n");
       n++;
     }
     if (table !== "operations" || n) counts[table] = n;
   }
 
-  // Compare the expected claims before upgrading with the actual rows afterward.
-  const claims = schema >= 73
-    ? `SELECT book_id,user_id,source,created_at,${schema >= 74 ? "withdrawn_at" : "NULL AS withdrawn_at"}
-       FROM book_requests ORDER BY book_id,user_id`
-    : `SELECT b.id AS book_id, u.id AS user_id,
-        CASE WHEN original.id IS NULL THEN 'adopted' ELSE 'direct' END AS source,b.added_at AS created_at,NULL AS withdrawn_at
-      FROM books b LEFT JOIN users original ON original.id=b.added_by_user_id JOIN users u ON u.id=COALESCE(original.id,
-        (SELECT MIN(id) FROM users WHERE is_admin=1 HAVING COUNT(*)=1)) ORDER BY b.id,u.id`;
-  counts.book_requests = 0;
-  for (const row of app.query(claims).iterate()) {
-    digest.update(JSON.stringify(row) + "\n");
-    counts.book_requests++;
+  if (lifecycle !== null) {
+    counts.movie_versions = counts.movie_version_keys;
+    counts.tv_versions = counts.tv_version_keys;
+    counts.book_requests = counts.book_request_keys;
+  } else {
+    // Compare the expected claims before upgrading with the actual rows afterward.
+    const claims = schema >= 73
+      ? `SELECT book_id,user_id,source,created_at,${schema >= 74 ? "withdrawn_at" : "NULL AS withdrawn_at"}
+         FROM book_requests ORDER BY book_id,user_id`
+      : `SELECT b.id AS book_id, u.id AS user_id,
+          CASE WHEN original.id IS NULL THEN 'adopted' ELSE 'direct' END AS source,b.added_at AS created_at,NULL AS withdrawn_at
+        FROM books b LEFT JOIN users original ON original.id=b.added_by_user_id JOIN users u ON u.id=COALESCE(original.id,
+          (SELECT MIN(id) FROM users WHERE is_admin=1 HAVING COUNT(*)=1)) ORDER BY b.id,u.id`;
+    counts.book_requests = 0;
+    for (const row of app.query(claims).iterate()) {
+      digest.update(JSON.stringify(row) + "\n");
+      counts.book_requests++;
+    }
   }
   counts.tv_episode_absences = 0;
   if (schema >= 73) for (const row of app.query("SELECT * FROM tv_episode_absences ORDER BY target_id,episode_id").iterate()) {
@@ -129,7 +176,7 @@ function inventory(domain: string, execution: string) {
   const published = app.query("SELECT media, count(*) AS n FROM acquisition_latency_receipts GROUP BY media ORDER BY media").all();
   const operations = schema >= 70 ? app.query("SELECT status, count(*) AS n FROM operations GROUP BY status ORDER BY status").all() : [];
   return {
-    schema, bytes: { domain: statSync(domain).size, execution: statSync(execution).size },
+    schema, lifecycle, bytes: { domain: statSync(domain).size, execution: statSync(execution).size },
     fingerprint: digest.digest("hex"),
     totals: { counts, statuses, executionStates, commands, operations, published, reuse, cost, latency },
   };
@@ -150,16 +197,22 @@ export function rehearse(domain: string, execution: string) {
     {
       using db = new Database(work.app);
       db.exec("PRAGMA foreign_keys=ON");
-      runMigrations(db);
-      runMigrations(db);
+      const migrate = before.lifecycle === null ? runMigrations : upgradeInstallation;
+      migrate(db);
+      migrate(db);
     }
     const after = inventory(work.app, work.journal);
+    if (after.lifecycle !== (before.lifecycle === null ? null : revision))
+      throw new Error("Unexpected lifecycle revision after migration");
     if (after.fingerprint !== before.fingerprint || JSON.stringify(after.totals) !== JSON.stringify(before.totals))
       throw new Error("Ownership or work changed during migration");
     const rollback = restore("rollback");
     const restored = inventory(rollback.app, rollback.journal);
     if (JSON.stringify(restored) !== JSON.stringify(before)) throw new Error("Restored state differs");
     return { from: before.schema, to: after.schema, restored: restored.schema,
+      ...(before.lifecycle === null ? {} : {
+        lifecycle: { from: before.lifecycle, to: after.lifecycle, restored: restored.lifecycle },
+      }),
       bytes: before.bytes, migratedBytes: after.bytes, ...before.totals };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
@@ -176,6 +229,7 @@ if (import.meta.main) {
     const safe = ["Expected a closed SQLite backup with no sidecars", "Database integrity check failed",
       "Job has no readable execution or pending enqueue", "Unmapped job type",
       "Mismatched execution identity", "Unlinked active execution",
+      "Unsupported lifecycle snapshot", "Unexpected lifecycle revision after migration",
       "Ownership or work changed during migration", "Restored state differs"];
     console.error(safe.includes(reason) ? reason : "Rehearsal blocked: check schema, execution links and snapshot integrity.");
     process.exitCode = 1;

@@ -1,6 +1,7 @@
 import { pendingPublications } from "../db/lifecycle/publications";
 import { bookRegistrations, videoTransfers } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
+import { videoVersionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import { bookFilesUnder } from "./file-inventory";
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { executionJoin, liveExecution } from "../db/execution-link";
@@ -109,23 +110,26 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
           JOIN jobs j USING(acquisition_id) ${executionJoin}
           WHERE x.transfer_id=? AND (${liveExecution(db)}) IS NOT 0 LIMIT 101`,"torrent:" + id);
       } else for (const media of ["movie", "tv"] as const) {
+        const versions = videoVersionKeys(db,media);
+        const links = videoVersionHistory(db,media);
         jobIds.push(...ids(`SELECT a.job_id FROM ${videoHistory(db,media).attempts} a JOIN ${videoTransfers(db,media)} d ON d.acquisition_id=a.id
           WHERE d.torrent_id=? ORDER BY a.id LIMIT 101`, id));
         activePublications += number(`SELECT COUNT(*) AS n FROM ${media}_publications p
-          JOIN ${media}_versions v ON v.id=p.version_id WHERE EXISTS (
+          JOIN ${links} h ON h.version_id=p.version_id WHERE EXISTS (
             SELECT 1 FROM ${media}_acquisitions a JOIN ${media}_acquisition_downloads d ON d.acquisition_id=a.id
-            WHERE d.torrent_id=? AND (a.target_id=p.target_id OR a.id=v.acquisition_id))`, id);
+            WHERE d.torrent_id=? AND (a.target_id=p.target_id OR a.id=h.acquisition_id))`, id);
         const displaced = binding.packHistory;
         const approved = JSON.stringify(displaced ? ["tv:" + displaced.candidateAcquisitionId] : withdrawal?.acquisitionIds ?? []);
         count += number(`SELECT COUNT(*) AS n FROM ${media}_acquisition_downloads WHERE torrent_id=?
           AND '${media}:' || acquisition_id NOT IN (SELECT value FROM json_each(?))`, id, approved);
         // Before conversion the only evidence of an unbound version is the import receipt.
-        count += number(`SELECT COUNT(*) AS n FROM ${media}_versions WHERE json_valid(facts_json)
-          AND json_extract(facts_json,'$.source.ref.clientId')=? AND json_extract(facts_json,'$.source.ref.nativeId')=?
-          AND (acquisition_id IS NULL OR '${media}:' || acquisition_id NOT IN (SELECT value FROM json_each(?))
-            OR (? IS NOT NULL AND id<>?))`, binding.clientId, binding.hash, approved,
+        count += number(`SELECT COUNT(*) AS n FROM ${versions} v LEFT JOIN ${links} h ON v.id=h.version_id
+          WHERE json_valid(v.facts_json)
+          AND json_extract(v.facts_json,'$.source.ref.clientId')=? AND json_extract(v.facts_json,'$.source.ref.nativeId')=?
+          AND (h.acquisition_id IS NULL OR '${media}:' || h.acquisition_id NOT IN (SELECT value FROM json_each(?))
+            OR (? IS NOT NULL AND v.id<>?))`, binding.clientId, binding.hash, approved,
           displaced?.candidateVersionId ?? null, displaced?.candidateVersionId ?? null);
-        if (number(`SELECT EXISTS(SELECT 1 FROM ${media}_versions WHERE NOT json_valid(facts_json)) AS n`))
+        if (number(`SELECT EXISTS(SELECT 1 FROM ${versions} WHERE NOT json_valid(facts_json)) AS n`))
           return { complete: false, count, jobIds: [], activePublications };
       }
     }

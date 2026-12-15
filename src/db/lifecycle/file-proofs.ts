@@ -2,18 +2,19 @@ import type { Database } from "bun:sqlite";
 import { usesLifecycle } from "./installation";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { importSeedFiles } from "./seed-files";
+import { versionHistory } from "./video-versions";
 
 // SQLite compares booleans and numeric strings equal to integer IDs.
 // Resolve the claimed identity *before* checking acquisition membership:
 // an unbound but known claim must still protect that client registration.
-function movieEvidence(where: string, importing: boolean) {
+function movieEvidence(importing: boolean) {
   return `evidence AS (
-    SELECT v.id,v.acquisition_id,p.value_json AS pin,
+    SELECT v.version_id AS id,v.acquisition_id,p.value_json AS pin,
       CASE WHEN json_valid(a.decision_json) THEN a.decision_json -> '$.publication' END AS receipt,
       a.decision_json IS NOT NULL AND NOT json_valid(a.decision_json) AS unreadable
-    FROM movie_versions v LEFT JOIN ${importing ? "movie_acquisitions" : "movie_attempt_keys"} a ON a.id=v.acquisition_id
-    LEFT JOIN app_state p ON p.key='release-health:movie-version-source:' || v.id
-    WHERE 1 ${where}
+    FROM ${versionHistory(!importing,"movie")} v
+    LEFT JOIN ${importing ? "movie_acquisitions" : "movie_attempt_keys"} a ON a.id=v.acquisition_id
+    LEFT JOIN app_state p ON p.key='release-health:movie-version-source:' || v.version_id
   ), claims AS (
     SELECT e.*,t.id AS torrent_id,t.client_id,t.native_id FROM evidence e
     LEFT JOIN media_torrents t ON t.id=CASE WHEN pin IS NOT NULL THEN
@@ -54,22 +55,23 @@ const tvIdentity = `json_type(v.facts_json,'$.source.ref.clientId')='text' AND v
         AND json_type(v.facts_json,'$.source.manifest')='object' AND json_type(v.facts_json,'$.source.location')='object'))`;
 
 // Historical import only. Never infer a source from the last transfer tried.
-function origins(family: "movie" | "tv" | "book", all = false) {
-  const where = all ? "" : " AND v.id=?1";
+function origins(family: "movie" | "tv" | "book", importing: boolean) {
   const insert = "INSERT INTO lifecycle_version_transfers(version_id,acquisition_id,transfer_id)";
   if (family === "book") return `${insert}
     SELECT DISTINCT s.version_id,s.acquisition_id,'torrent:' || b.torrent_id
     FROM manifestations v JOIN lifecycle_file_sources s ON s.version_id='book:' || v.id
     JOIN releases r ON 'book:' || r.id=+s.acquisition_id AND r.book_id=v.book_id AND r.media_type=v.kind
     JOIN book_torrent_bindings b ON b.release_id=r.id AND b.book_id=r.book_id
-    JOIN media_torrents t ON t.id=b.torrent_id AND t.native_id=lower(r.info_hash)
-    WHERE 1 ${where}`;
+    JOIN media_torrents t ON t.id=b.torrent_id AND t.native_id=lower(r.info_hash)`;
   if (family === "tv") return `${insert}
-    SELECT 'tv:' || v.id,'tv:' || v.acquisition_id,'torrent:' || t.id
-    FROM tv_versions v JOIN lifecycle_acquisition_transfers d ON d.acquisition_id='tv:' || v.acquisition_id
+    SELECT h.id,h.acquisition_id,'torrent:' || t.id
+    FROM ${importing ? "tv_versions" : "tv_version_keys"} v
+    JOIN lifecycle_versions h ON h.id='tv:' || v.id
+    JOIN lifecycle_acquisition_transfers d ON d.acquisition_id=h.acquisition_id
     JOIN media_torrents t ON t.id=substr(d.transfer_id,9) AND 'torrent:' || t.id=d.transfer_id
-    WHERE json_valid(v.facts_json) ${where} AND ${tvIdentity}`;
-  return `WITH ${movieEvidence(where,all)} ${insert}
+    WHERE json_valid(v.facts_json) AND h.acquisition_id GLOB 'tv:*'
+      ${importing ? "" : "AND v.id=?1"} AND ${tvIdentity}`;
+  return `WITH ${movieEvidence(importing)} ${insert}
     SELECT 'movie:' || v.id,'movie:' || v.acquisition_id,'torrent:' || v.torrent_id
     FROM claims v JOIN lifecycle_acquisition_transfers d
       ON d.acquisition_id='movie:' || v.acquisition_id AND d.transfer_id='torrent:' || v.torrent_id`;
@@ -77,13 +79,13 @@ function origins(family: "movie" | "tv" | "book", all = false) {
 
 // Unbound historical references must not disappear from the orphan audit.
 // Keep them apart from proved origins so they cannot authorize file reuse.
-function holds(family: "movie" | "tv", all = false) {
+function holds(family: "movie" | "tv") {
   const movie = family === "movie";
-  return `WITH ${movie ? movieEvidence(all ? "" : " AND v.id=?1",all) + "," : ""} refs AS (
+  return `WITH ${movie ? movieEvidence(true) + "," : ""} refs AS (
     SELECT '${family}:' || v.id AS version_id, json_valid(v.facts_json) AS valid,
       CASE WHEN json_valid(v.facts_json) THEN v.facts_json ->> '$.source.ref.clientId' END AS client,
       CASE WHEN json_valid(v.facts_json) THEN v.facts_json ->> '$.source.ref.nativeId' END AS native
-    FROM ${family}_versions v ${all ? "" : "WHERE v.id=?1"}
+    FROM ${family}_versions v
     ${movie ? "UNION SELECT 'movie:' || id,torrent_id IS NOT NULL,client_id,native_id FROM claims" : ""}
   )
   INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id)
@@ -121,7 +123,7 @@ function captureReleases(db: Database, version?: string, importing = false) {
 export function importTransferFiles(db: Database) {
   for (const family of ["book","movie","tv"] as const) db.exec(origins(family,true));
   captureReleases(db, undefined, true);
-  for (const family of ["movie","tv"] as const) db.exec(holds(family,true));
+  for (const family of ["movie","tv"] as const) db.exec(holds(family));
   importPendingSources(db,true);
   importSeedFiles(db);
 }
@@ -141,7 +143,7 @@ export function backfillFileProofs(db: Database) {
         AND v.facts_json ->> '$.source.ref.nativeId'=h.native_id
         AND v.facts_json ->> '$.source.offerKey'<>t.offer_key END`).all();
   for (const { id } of held) {
-    db.query(origins("tv")).run(id);
+    db.query(origins("tv",false)).run(id);
     captureReleases(db, "tv:" + id);
     db.run(`DELETE FROM lifecycle_origin_holds WHERE version_id=?1 AND EXISTS
       (SELECT 1 FROM lifecycle_version_releases WHERE version_id=?1)`,["tv:" + id]);
@@ -194,12 +196,13 @@ export function bindTvSource(db: Database, id: number, attempt: number, facts: s
 export function importPendingSources(db: Database, importing = false) {
   if (!db.inTransaction) throw new Error("Source conversion requires a transaction");
   if (!db.query("SELECT 1 FROM lifecycle_origin_holds WHERE client_id IS NOT NULL AND native_id IS NOT NULL").get()) return;
-  db.exec(`WITH ${movieEvidence("",importing)}, candidates AS (
+  db.exec(`WITH ${movieEvidence(importing)}, candidates AS (
     SELECT 'movie:' || c.id AS version_id,t.id,t.client_id,t.native_id,t.offer_key
     FROM claims c JOIN media_torrents t ON t.id=c.torrent_id
     UNION ALL
     SELECT 'tv:' || v.id,t.id,t.client_id,t.native_id,coalesce(v.facts_json ->> '$.source.offerKey',t.offer_key)
-    FROM tv_versions v JOIN lifecycle_origin_holds held ON held.version_id='tv:' || v.id
+    FROM ${importing ? "tv_versions" : "tv_version_keys"} v
+    JOIN lifecycle_origin_holds held ON held.version_id='tv:' || v.id
     JOIN media_torrents t ON t.client_id=held.client_id AND t.native_id=held.native_id
     WHERE CASE WHEN json_valid(v.facts_json) THEN ${tvIdentity} END
   )

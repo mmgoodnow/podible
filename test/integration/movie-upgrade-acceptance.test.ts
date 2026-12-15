@@ -6,6 +6,7 @@ import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { runMigrations, finalizeJobJournalMigration } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
+import { videoVersionKeys } from "../../src/db/lifecycle/video-versions";
 import {
   movieRequestViewSchema,
   type MovieRequestView,
@@ -223,8 +224,8 @@ async function setup(engine: Engine, plexAttempts = 3, initialize: typeof runMig
       return current.status === "succeeded" ? current : undefined;
     });
   };
-  const count = (table: "movie_versions" | "managed_content_files") =>
-    (db.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+  const count = (table: "versions" | "managed_content_files") =>
+    (db.query(`SELECT COUNT(*) AS n FROM ${table === "versions" ? videoVersionKeys(db,"movie") : table}`).get() as { n: number }).n;
   async function convertAndRestore() {
     if (worker) throw new Error("Stop the worker before restoring the backup");
     const backup = path.join(root, "before-conversion.sqlite");
@@ -302,7 +303,7 @@ for (const mode of modes) {
         const better = await s.version(request.targetId);
         expect(better.id).not.toBe(old.id);
         expect((await s.links()).map(link => link.canonical)).toEqual([better.file]);
-        expect(s.count("movie_versions")).toBe(2);
+        expect(s.count("versions")).toBe(2);
         if (converted) {
           expect(s.db.query("SELECT reason,status FROM lifecycle_acquisitions ORDER BY reason").values())
             .toEqual([["initial","finished"],["upgrade","finished"]]);

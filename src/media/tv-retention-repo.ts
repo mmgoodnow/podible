@@ -1,4 +1,5 @@
 import { videoMembers } from "../db/lifecycle/video-members";
+import { videoVersionKeys } from "../db/lifecycle/video-versions";
 import { retentionRelations, sharedVersionFiles } from "../db/retention-relations";
 import { assertRetentionIdle } from "@podible/engine/retention";
 import { managedFile, bookUsesPath } from "./file-inventory";
@@ -123,7 +124,8 @@ export class TvRetentionRepo {
       const object = managedFile(this.db, file.id);
       if (object?.relative_path !== file.relativePath || object.size_bytes !== file.sizeBytes ||
           this.db.query("SELECT 1 FROM media_content_losses WHERE file_id=?").get(file.id)) throw new Error("TV retained canonical identity changed or was lost");
-      if (this.db.query(`SELECT 1 FROM ${videoMembers(this.db,"tv")} f JOIN tv_versions v ON v.id=f.version_id WHERE f.file_id=? AND v.target_id<>? LIMIT 1`)
+      if (this.db.query(`SELECT 1 FROM ${videoMembers(this.db,"tv")} f JOIN ${videoVersionKeys(this.db,"tv")} v ON v.id=f.version_id
+          WHERE f.file_id=? AND v.target_id<>? LIMIT 1`)
         .get(file.id, plan.scope.targetId) || this.db.query(`SELECT 1 FROM ${videoMembers(this.db,"movie")} WHERE file_id=? LIMIT 1`).get(file.id))
         throw new Error("TV object is shared across targets/domains");
       const coverage = this.db.query(`SELECT DISTINCT episode_id FROM ${videoMembers(this.db,"tv")} WHERE file_id=? LIMIT 51`).all(file.id) as { episode_id: number }[];

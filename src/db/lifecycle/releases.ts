@@ -64,8 +64,9 @@ function refreshProvider(db: Database, id: string) {
       JOIN movie_attempt_keys m ON 'movie:' || m.id=+x.acquisition_id
     ), tv_facts(acquisition_id,body) AS (
       SELECT x.acquisition_id,v.facts_json FROM linked x
-      JOIN tv_attempt_keys t ON 'tv:' || t.id=+x.acquisition_id
-      JOIN tv_versions v ON v.acquisition_id=t.id
+      JOIN lifecycle_versions version ON version.acquisition_id=x.acquisition_id
+      JOIN tv_version_keys v ON v.version_id=version.id
+      WHERE version.acquisition_id GLOB 'tv:*'
     ), evidence AS (${movieEvidence} UNION ALL ${tvEvidence})
     UPDATE lifecycle_releases SET provider=(
       SELECT ${supportedProvider} FROM evidence WHERE 'offer:' || key=?1

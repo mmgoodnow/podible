@@ -101,7 +101,7 @@ const objectRowSchema = z.object({ id: z.string(), relative_path: z.string(), si
 type ObjectRow = z.infer<typeof objectRowSchema>;
 type Inventory = ReturnType<BooksRepo["retentionInventory"]>;
 const rows = (tables: Inventory["tables"], name: string) => tables.get(name)?.rows ?? [];
-const fingerprint = (snapshot: Inventory) => JSON.stringify([snapshot.claims, snapshot.associations, ...snapshot.tables]);
+const fingerprint = (snapshot: Inventory) => JSON.stringify([snapshot.claims, snapshot.ownedVersionIds, snapshot.associations, ...snapshot.tables]);
 
 function movieSettings(repo: BooksRepo) {
   // getSettings() creates a defaults row; audit reads must never initialize configuration.
@@ -199,7 +199,7 @@ export class RetentionService {
     let snapshot: Inventory | null = null;
     try { snapshot = inventory(); } catch { reasons.push("Database reference inventory is incomplete or exceeds the bounded read budget."); }
     const tables = snapshot?.tables;
-    const versionIds = new Set(tables ? rows(tables, "movie_versions").filter(v => v.owned === 1).map(v => v.id) : []);
+    const versionIds = new Set(snapshot?.ownedVersionIds);
     const ownsSelected = target.active_version_id === null || versionIds.has(target.active_version_id);
     if (target.active_version_id !== null) versionIds.add(target.active_version_id);
     const associations = snapshot?.associations ?? [];
@@ -261,8 +261,8 @@ export class RetentionService {
         for (const table of tables!.values()) {
           if (table.columns.includes("file_id") && table.rows.some((row) => row.file_id === file.id)) shared = true;
         }
-        if (rows(tables!, "movie_targets").some((row) => row.id !== targetId && versionIds.has(row.active_version_id))) shared = true;
-        if (rows(tables!, "movie_publications").some((row) => versionIds.has(row.version_id))) shared = true;
+        if (rows(tables!, "movie_targets").some((row) => row.id !== targetId && typeof row.active_version_id === "number" && versionIds.has(row.active_version_id))) shared = true;
+        if (rows(tables!, "movie_publications").some((row) => typeof row.version_id === "number" && versionIds.has(row.version_id))) shared = true;
         if (rows(tables!, "asset_files").some((row) => row.path === actual.canonicalPath || row.identity_path === actual.canonicalPath)) shared = true;
         detail.references = shared ? "shared" : views === null ? "unknown" : "verified-unshared";
         if (shared) {

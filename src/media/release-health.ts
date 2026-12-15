@@ -1,5 +1,6 @@
 import { videoTransfers } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
+import { videoVersionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import type { Database } from "bun:sqlite";
 import { versionDownloads } from "../db/lifecycle/origins";
 import { blockedFile, blockedOffer, evidenceSchema, sourceSchema, stateKey } from "../db/lifecycle/release-evidence";
@@ -65,9 +66,10 @@ export class ReleaseHealthRepo {
       return [source];
     }
     const rows = this.db.query(`SELECT DISTINCT t.id,t.client_id AS clientId,t.native_id AS nativeId,t.offer_key AS offerKey,
-      a.decision_json AS decisionJson FROM movie_versions v JOIN ${videoHistory(this.db,"movie").keys} a ON a.id=v.acquisition_id
+      a.decision_json AS decisionJson FROM ${videoVersionHistory(this.db,"movie")} h
+      JOIN ${videoHistory(this.db,"movie").keys} a ON a.id=h.acquisition_id
       JOIN ${videoTransfers(this.db,"movie")} d ON d.acquisition_id=a.id JOIN media_torrents t ON t.id=d.torrent_id
-      WHERE v.id=? ORDER BY t.id`).all(id.parse(versionId)) as (ReleaseHealthSource & { decisionJson: string | null })[];
+      WHERE h.version_id=? ORDER BY t.id`).all(id.parse(versionId)) as (ReleaseHealthSource & { decisionJson: string | null })[];
     const key = rows[0]?.decisionJson ? (JSON.parse(rows[0].decisionJson) as { selection?: { offerKey?: unknown } }).selection?.offerKey : null;
     const selected = typeof key === "string" ? rows.filter((row) => row.offerKey === key) : rows.length === 1 ? rows : [];
     return selected.map(({ decisionJson: _, ...source }) => source);
@@ -91,9 +93,9 @@ export class ReleaseHealthRepo {
       new InventoryStore(this.db).source(origin.version,origin.attempt,origin.transfer,release);
       return;
     }
-    const related = this.db.query(`SELECT 1 FROM movie_versions v
-      JOIN ${videoTransfers(this.db,"movie")} d ON d.acquisition_id=v.acquisition_id
-      WHERE v.id=? AND d.torrent_id=?`).get(id.parse(versionId), id.parse(sourceTorrentId));
+    const related = this.db.query(`SELECT 1 FROM ${videoVersionHistory(this.db,"movie")} h
+      JOIN ${videoTransfers(this.db,"movie")} d ON d.acquisition_id=h.acquisition_id
+      WHERE h.version_id=? AND d.torrent_id=?`).get(id.parse(versionId), id.parse(sourceTorrentId));
     const source = this.source(sourceTorrentId);
     if (!related || !source) throw new Error("Movie source does not belong to the version acquisition");
     const key = versionSourceKey(versionId);
@@ -109,8 +111,8 @@ export class ReleaseHealthRepo {
   }
 
   currentMovieNuke(targetId: number): { versionId: number; acquisitionId: number; evidence: ReleaseHealthEvidence } | null {
-    const target = this.db.query(`SELECT t.active_version_id,v.acquisition_id FROM movie_targets t
-      LEFT JOIN movie_versions v ON v.id=t.active_version_id WHERE t.id=?`).get(id.parse(targetId)) as {
+    const target = this.db.query(`SELECT t.active_version_id,h.acquisition_id FROM movie_targets t
+      LEFT JOIN ${videoVersionHistory(this.db,"movie")} h ON h.version_id=t.active_version_id WHERE t.id=?`).get(id.parse(targetId)) as {
       active_version_id: number | null; acquisition_id: number | null;
     } | null;
     if (!target?.active_version_id) return null;
@@ -141,7 +143,8 @@ export class ReleaseHealthRepo {
 
   private legacyTvVersionBlocked(versionId: number) {
     const version = this.db.query<{ acquisition_id: number; facts_json: string }, [number]>(
-      "SELECT acquisition_id,facts_json FROM tv_versions WHERE id=?").get(versionId)!;
+      `SELECT h.acquisition_id,v.facts_json FROM ${videoVersionKeys(this.db,"tv")} v
+       JOIN ${videoVersionHistory(this.db,"tv")} h ON v.id=h.version_id WHERE v.id=?`).get(versionId)!;
     const source = JSON.parse(version.facts_json)?.source;
     if (typeof source?.ref?.nativeId === "string" &&
         this.isOfferBlocked({ key: source.offerKey ?? "", infoHash: source.ref.nativeId })) return true;
@@ -160,16 +163,16 @@ export class ReleaseHealthRepo {
       this.isOfferBlocked({ key: source.offerKey, infoHash: source.nativeId }));
     // Ambiguous legacy lineage must not launder bytes from a known nuked attempt.
     return this.db.query<{ key: string; infoHash: string }, [number]>(`
-      SELECT t.offer_key AS key,t.native_id AS infoHash FROM movie_versions v
-      JOIN ${videoTransfers(this.db,"movie")} d ON d.acquisition_id=v.acquisition_id
-      JOIN media_torrents t ON t.id=d.torrent_id WHERE v.id=?`)
+      SELECT t.offer_key AS key,t.native_id AS infoHash FROM ${videoVersionHistory(this.db,"movie")} h
+      JOIN ${videoTransfers(this.db,"movie")} d ON d.acquisition_id=h.acquisition_id
+      JOIN media_torrents t ON t.id=d.torrent_id WHERE h.version_id=?`)
       .all(id.parse(versionId)).some(source => this.isOfferBlocked(source));
   }
 
   activeMovieTargets(torrentId: number): number[] {
     return (this.db.query(`SELECT DISTINCT target.id FROM movie_targets target
-      JOIN movie_versions v ON v.id=target.active_version_id JOIN ${videoHistory(this.db,"movie").keys} a ON a.id=v.acquisition_id
-      JOIN ${videoTransfers(this.db,"movie")} d ON d.acquisition_id=a.id WHERE d.torrent_id=? ORDER BY target.id`)
+      JOIN ${videoVersionHistory(this.db,"movie")} h ON h.version_id=target.active_version_id
+      JOIN ${videoTransfers(this.db,"movie")} d ON d.acquisition_id=h.acquisition_id WHERE d.torrent_id=? ORDER BY target.id`)
       .all(id.parse(torrentId)) as { id: number }[]).filter((target) =>
       this.currentMovieNuke(target.id)?.evidence.source.id === torrentId).map((target) => target.id);
   }
@@ -242,7 +245,8 @@ export function canReplaceConfirmedNuke(db: Database, targetId: number, versionI
   const current = health.currentMovieNuke(targetId);
   if (!current || current.versionId === versionId) return false;
   const target = db.query("SELECT policy_json FROM movie_targets WHERE id=?").get(targetId) as { policy_json: string };
-  const facts = (id: number) => videoFactsSchema.parse(JSON.parse((db.query("SELECT facts_json FROM movie_versions WHERE id=?").get(id) as { facts_json: string }).facts_json));
+  const query = db.query<{ facts_json: string }, [number]>(`SELECT facts_json FROM ${videoVersionKeys(db,"movie")} WHERE id=?`);
+  const facts = (id: number) => videoFactsSchema.parse(JSON.parse(query.get(id)!.facts_json));
   const assessment = assessConfirmedNukeReplacement(videoQualityPolicySchema.parse(JSON.parse(target.policy_json)), facts(current.versionId), facts(versionId));
   if (!assessment.allowed) throw new Error(assessment.reason);
   return true;

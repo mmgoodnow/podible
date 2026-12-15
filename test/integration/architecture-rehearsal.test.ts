@@ -3,9 +3,11 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
+import { finalizeJobJournalMigration, openDatabase, runMigrations } from "../../src/db";
+import { revision } from "../../src/db/lifecycle/installation";
 import { BooksRepo } from "../../src/repo";
 import { rehearse } from "../../scripts/rehearse-architecture";
+import { publishRailMovie, publishRailTv } from "../fixtures/home-rails-data";
 
 function snapshots() {
   const dir = mkdtempSync(join(tmpdir(), "rehearsal-test-"));
@@ -27,6 +29,83 @@ function snapshots() {
   app.exec("DELETE FROM job_commands WHERE job_id=2");
   return { domain, execution, [Symbol.dispose]() { rmSync(dir, { recursive: true, force: true }); } };
 }
+
+function sharedSnapshots(baseline: number) {
+  const dir = mkdtempSync(join(tmpdir(), "shared-rehearsal-"));
+  const domain = join(dir, "app.sqlite");
+  const execution = join(dir, "execution.sqlite");
+  using app = openDatabase(":memory:");
+  using journal = new Database(execution);
+  const repo = new BooksRepo(app);
+  repo.ensureSettings();
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "reader", isAdmin: true });
+  repo.catalog.createBook({ title: "Book", author: "Fixture", addedByUserId: user.id });
+  publishRailMovie(repo, app, user.id, 101, "Movie", "2026-01-01");
+  publishRailTv(repo, app, user.id, 700, "Show", "2026-01-01", "2025-01-01");
+  journal.exec("CREATE TABLE workflow_runs(id TEXT PRIMARY KEY, status TEXT, workflow TEXT, input TEXT)");
+  for (const job of app.query<{ id: number; type: string; run_id: string }, []>(
+    "SELECT j.id,j.type,e.run_id FROM jobs j JOIN job_executions e ON e.job_id=j.id").all()) {
+    journal.run("INSERT INTO workflow_runs VALUES (?,'completed',?,?)",
+      [job.run_id, "media-" + job.type + "-v1", JSON.stringify({ jobId: job.id })]);
+  }
+  // Revision 20 has the same physical owners. Do not supply compatibility views.
+  app.run("UPDATE lifecycle_installation SET revision=?", [baseline]);
+  app.query("VACUUM INTO ?").run(domain);
+  return { domain, execution, [Symbol.dispose]() { rmSync(dir, { recursive: true, force: true }); } };
+}
+
+test.each([20, revision])("shared rehearsal preserves ownership and restores revision %i", baseline => {
+  using f = sharedSnapshots(baseline);
+  const app = readFileSync(f.domain), journal = readFileSync(f.execution);
+  expect(rehearse(f.domain, f.execution)).toMatchObject({
+    from: 74, to: 74, restored: 74,
+    lifecycle: { from: baseline, to: revision, restored: baseline },
+    counts: { movie_versions: 1, tv_versions: 1, book_requests: 1 },
+    executionStates: { completed: 2 },
+  });
+  expect(readFileSync(f.domain).equals(app)).toBe(true);
+  expect(readFileSync(f.execution).equals(journal)).toBe(true);
+});
+
+test("shared rehearsal rejects changed facts or history even when counts match", () => {
+  using f = sharedSnapshots(20);
+  for (const change of [
+    "UPDATE movie_version_keys SET facts_json='{}'",
+    "UPDATE lifecycle_versions SET created_at='changed' WHERE id GLOB 'tv:*'",
+  ]) {
+    {
+      using db = new Database(f.domain);
+      db.exec(`DROP TRIGGER IF EXISTS corrupt;
+        CREATE TRIGGER corrupt AFTER UPDATE ON lifecycle_installation BEGIN ${change}; END`);
+    }
+    expect(() => rehearse(f.domain, f.execution)).toThrow("Ownership or work changed");
+  }
+});
+
+test("shared rehearsal rejects unsupported, ambiguous and missing installation markers", () => {
+  using f = sharedSnapshots(20);
+  for (const change of [
+    "UPDATE lifecycle_installation SET revision=19",
+    `UPDATE lifecycle_installation SET revision=${revision + 1}`,
+    "UPDATE lifecycle_installation SET revision=20; INSERT INTO lifecycle_installation VALUES(20)",
+    "DELETE FROM lifecycle_installation",
+    "DROP TABLE lifecycle_installation",
+  ]) {
+    { using db = new Database(f.domain); db.exec(change); }
+    expect(() => rehearse(f.domain, f.execution)).toThrow("Unsupported lifecycle snapshot");
+  }
+});
+
+test("a supported marker cannot certify incomplete shared storage", () => {
+  using f = sharedSnapshots(20);
+  { using db = new Database(f.domain); db.exec("DELETE FROM schema_migrations WHERE id=74"); }
+  expect(() => rehearse(f.domain, f.execution)).toThrow("Unsupported lifecycle snapshot");
+  {
+    using db = new Database(f.domain);
+    db.exec("INSERT INTO schema_migrations VALUES (74,'now'); ALTER TABLE movie_attempt_keys RENAME TO missing_keys");
+  }
+  expect(() => rehearse(f.domain, f.execution)).toThrow("Unsupported lifecycle snapshot");
+});
 
 test("offline rehearsal migrates a previous snapshot, preserves pending work and restores both originals", () => {
   using f = snapshots();

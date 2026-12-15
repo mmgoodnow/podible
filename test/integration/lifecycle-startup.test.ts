@@ -32,6 +32,7 @@ test("first boot and offline conversion install identical application objects an
   convertApplication(converted);
   using fresh = openDatabase(f.file);
   expect(usesLifecycle(fresh)).toBe(true);
+  expect(fresh.query("SELECT name FROM sqlite_schema WHERE name IN ('movie_versions','tv_versions')").all()).toEqual([]);
   expect(schema(fresh)).toEqual(schema(converted));
   const migrations = (db: Database) => db.query("SELECT id FROM schema_migrations ORDER BY id").values();
   expect(migrations(fresh)).toEqual(migrations(converted));
@@ -367,7 +368,7 @@ test("revision 5 upgrades atomically and stale eviction snapshots never override
   expect(store.item("first").evicted).toBe(false);
   expect(store.item("second").evicted).toBe(true);
   using worker = openDatabase(f.file);
-  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[20]]);
+  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[21]]);
   expect(worker.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 

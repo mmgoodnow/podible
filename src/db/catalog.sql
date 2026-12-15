@@ -786,13 +786,6 @@ CREATE VIEW movie_targets AS
       LEFT JOIN lifecycle_publications p ON p.item_id='movie:' || k.id AND p.status='active'
       LEFT JOIN movie_version_keys v ON v.version_id=p.version_id;
 
-CREATE VIEW movie_versions AS
-        SELECT k.id,k.movie_id,a.id AS acquisition_id,k.facts_json,v.created_at
-        FROM movie_version_keys k JOIN lifecycle_versions v ON v.id=k.version_id
-        -- Remove TEXT affinity to use the attempt key expression index.
-        JOIN movie_attempt_keys a ON 'movie:' || a.id=+v.acquisition_id
-        WHERE v.acquisition_id GLOB 'movie:*';
-
 CREATE VIEW releases AS
       SELECT o.id,o.book_id,r.provider,r.external_id AS provider_guid,o.title,o.media_type,o.info_hash,o.size_bytes,o.url,
         a.created_at AS snatched_at,a.phase AS status,a.error,a.updated_at
@@ -809,10 +802,3 @@ CREATE VIEW tv_active_episodes AS
 CREATE VIEW tv_targets AS
       SELECT k.id,k.entry_id,k.policy_key,k.policy_json,s.revision,k.created_at
       FROM tv_target_keys k JOIN lifecycle_publication_scopes s ON s.id=k.scope;
-
-CREATE VIEW tv_versions AS
-        SELECT k.id,k.entry_id,k.target_id,a.id AS acquisition_id,k.facts_json,v.created_at
-        FROM tv_version_keys k JOIN lifecycle_versions v ON v.id=k.version_id
-        -- Remove TEXT affinity to use the attempt key expression index.
-        JOIN tv_attempt_keys a ON 'tv:' || a.id=+v.acquisition_id
-        WHERE v.acquisition_id GLOB 'tv:*';

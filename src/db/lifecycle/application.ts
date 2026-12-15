@@ -3,7 +3,7 @@ import { rebuildInventory } from "@podible/lifecycle/schema";
 import { importCatalog } from "./catalog";
 import { importAttempts, importTransfers, importReleases } from "./acquisitions";
 import { importVersions } from "./versions";
-import { migrateVideoVersions } from "./video-versions";
+import { migrateVideoVersions, videoVersionHistory } from "./video-versions";
 import { videoMembers } from "./video-members";
 import { migrateBookVersions } from "./book-versions";
 import { preparePublications, projectPublications, pendingPublications } from "./publications";
@@ -93,6 +93,9 @@ export function convertApplication(db: Database) {
       ["tv_requests",history.tv], ["tv_request_episodes",history.episodes],
     ]);
     for (const kind of ["movie","tv"] as const) {
+      const catalog = kind === "movie" ? "k.movie_id" : "k.entry_id,k.target_id";
+      replacements.set(kind + "_versions", `(SELECT k.id,${catalog},h.acquisition_id,k.facts_json,h.created_at
+        FROM ${kind}_version_keys k JOIN ${videoVersionHistory(db,kind)} h ON h.version_id=k.id)`);
       replacements.set(kind + "_acquisitions", videoHistory(db,kind).attempts);
       replacements.set(kind + "_publications", pendingPublications(db,kind));
       replacements.set(kind + "_acquisition_downloads", `(SELECT acquisition_id,torrent_id FROM ${videoTransfers(db,kind)})`);

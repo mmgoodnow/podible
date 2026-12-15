@@ -2,6 +2,7 @@ import { $ } from "bun";
 import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { strict as assert } from "node:assert";
 import { openDatabase } from "../src/db";
+import { BooksRepo } from "../src/repo";
 import os from "node:os";
 import path from "node:path";
 
@@ -76,4 +77,74 @@ try {
   console.log("Revision 18 seed upgrade and previous-worker restore passed");
 } finally {
   await rm(prior,{recursive:true,force:true});
+}
+
+// Exercise the last worker with version views. Both families deliberately
+// have the same numeric IDs and a live publication at the upgrade boundary.
+const video = await mkdtemp(path.join(os.tmpdir(), "podible-versions-"));
+try {
+  const commit = "4647daf99baefb9a0bb267c5450d498977df5ae9";
+  await $`git archive ${commit} src packages test/fixtures package.json bun.lock tsconfig.json | tar -x -C ${video}`;
+  await $`bun install --frozen-lockfile --ignore-scripts`.cwd(video);
+  const backup = path.join(video,"original.sqlite");
+  const candidate = path.join(video,"candidate.sqlite");
+  const oldWorker = `
+    import { openDatabase } from "./src/db";
+    import { BooksRepo } from "./src/repo";
+    import { fixtureMovie, fixtureFacts } from "./test/fixtures/movie-services";
+    import { strict as assert } from "node:assert";
+    using db = openDatabase(process.env.FIXTURE);
+    const repo = new BooksRepo(db);
+    if (process.env.CREATE === "yes") {
+      repo.ensureSettings();
+      const user = repo.identity.upsertUser({ provider:"local",providerUserId:"fixture",username:"fixture",isAdmin:true });
+      const policy = repo.getSettings().movies.qualityPolicy;
+      const movie = repo.movies.request(user.id,fixtureMovie,policy);
+      const episodes = [1,2].map(n => ({ key:"tvdb:" + n,title:"Part " + n,airDate:"2020-01-01",runtimeMinutes:20,
+        numbering:[{scheme:"tvdb:aired",season:1,episode:n,absolute:n}] }));
+      const tv = repo.tv.request(user.id,{ key:"tvdb:42",tvdbId:42,tmdbId:null,title:"Fixture",year:2020,
+        aliases:[],anime:false,relations:[],episodes },policy,episodes.map(e => e.key));
+      const enqueue = type => acquisitionId => repo.createJob({ type,payload:{acquisitionId} }).id;
+      const film = repo.movies.startAcquisition(movie.targetId,"initial",enqueue("movie_acquire")).acquisition;
+      const pack = repo.tv.startAcquisition(tv.targetId,"initial",enqueue("tv_acquire"),tv.requestId).acquisition;
+      const file = id => ({id,relativePath:id+".mkv",sizeBytes:100,probe:{}});
+      repo.movies.stagePublication(movie.targetId,repo.movies.recordVersion(film.id,fixtureFacts(),[file("film")]),film.id);
+      repo.tv.stagePublication(tv.targetId,repo.tv.recordVersion(pack.id,{identityVerified:true},
+        [{ ...file("pack"),episodeIds:tv.episodeIds }]));
+    }
+    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[20]]);
+    for (const family of ["movie","tv"]) {
+      assert.deepEqual(db.query("SELECT id,acquisition_id FROM " + family + "_versions").values(),[[1,1]]);
+      const store = family === "movie" ? repo.movies : repo.tv;
+      assert.equal(store.publicationAcquisitionId(1),1);
+      assert.equal(repo.getJob(store.acquisition(1).job_id).type,family + "_acquire");
+    }
+    assert.deepEqual(db.query("PRAGMA foreign_key_check").all(),[]);
+    assert.deepEqual(db.query("PRAGMA integrity_check").values(),[["ok"]]);
+  `;
+  await $`CREATE=yes FIXTURE=${backup} bun -e ${oldWorker}`.cwd(video);
+  await copyFile(backup,candidate);
+  {
+    using db = openDatabase(candidate);
+    const repo = new BooksRepo(db);
+    assert.deepEqual(db.query("SELECT name FROM sqlite_schema WHERE name IN ('movie_versions','tv_versions')").all(),[]);
+    assert.equal(repo.movies.version(1)?.files[0]?.id,"film");
+    assert.deepEqual(repo.tv.version(1)?.files[0]?.episodeIds,[1,2]);
+    for (const [family,store] of [["movie",repo.movies],["tv",repo.tv]] as const) {
+      assert.equal(store.publicationAcquisitionId(1),1);
+      assert.equal(repo.getJob(store.acquisition(1)!.job_id!)?.type,family + "_acquire");
+    }
+    repo.movies.selectVersion(1,1,0);
+    repo.tv.promotePublication(1,1,0);
+    assert.equal(repo.movies.target(1)?.active_version_id,1);
+    assert.equal(repo.tv.activeEpisodes(1).length,2);
+    assert.deepEqual(db.query("PRAGMA foreign_key_check").all(),[]);
+    assert.deepEqual(db.query("PRAGMA integrity_check").values(),[["ok"]]);
+  }
+  const restored = path.join(video,"restored.sqlite");
+  await copyFile(backup,restored);
+  await $`CREATE=no FIXTURE=${restored} bun -e ${oldWorker}`.cwd(video);
+  console.log("Revision 20 staged publication upgrade and previous-worker restore passed");
+} finally {
+  await rm(video,{recursive:true,force:true});
 }

@@ -3,6 +3,7 @@ import { publishedBooks } from "./db/lifecycle/book-editions";
 import { videoTransfers } from "./db/lifecycle/transfer-links";
 import { requestReads } from "./db/lifecycle/request-reads";
 import { videoHistory } from "./db/lifecycle/video-attempts";
+import { videoVersionHistory } from "./db/lifecycle/video-versions";
 import type { MovieStage } from "./movies/types";
 import type { Database } from "bun:sqlite";
 
@@ -75,7 +76,7 @@ export class ActivityReads {
       a.id=latest.id AS latest,
       EXISTS(SELECT 1 FROM ${history.tv} live WHERE live.target_id=t.id AND live.withdrawn_at IS NULL) AS active_request,
       EXISTS(SELECT 1 FROM tv_active_episodes active WHERE active.entry_id=t.entry_id) AS available,
-      COALESCE(rr.desired_presence='evicted',0) AS evicted, v.acquisition_id AS publishing_acquisition,
+      COALESCE(rr.desired_presence='evicted',0) AS evicted, h.acquisition_id AS publishing_acquisition,
       (SELECT evt.stage FROM tv_events evt WHERE evt.target_id=t.id AND evt.acquisition_id=a.id ORDER BY evt.id DESC LIMIT 1) AS stage,
       (SELECT json_group_array(DISTINCT json_extract(ep.metadata_json,'$.airDate'))
         FROM ${history.tv} live JOIN ${history.wanted} re ON re.request_id=live.id JOIN tv_episodes ep ON ep.id=re.episode_id
@@ -89,7 +90,7 @@ export class ActivityReads {
       JOIN tv_entries e ON e.id=t.entry_id
       LEFT JOIN ${history.tv} r ON r.id=a.request_id AND r.target_id=t.id
       LEFT JOIN ${pendingPublications(this.db,"tv")} p ON p.target_id=t.id
-      LEFT JOIN tv_versions v ON v.id=p.version_id
+      LEFT JOIN ${videoVersionHistory(this.db,"tv")} h ON h.version_id=p.version_id
       LEFT JOIN retention_resources rr ON rr.namespace='tv-target' AND rr.resource_id=CAST(t.id AS TEXT)
       WHERE EXISTS (SELECT 1 FROM ${history.tv} WHERE target_id=t.id)
         AND (a.job_id IN (SELECT value FROM json_each(?))

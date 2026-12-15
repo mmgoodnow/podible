@@ -1,4 +1,5 @@
 import { videoMembers } from "./video-members";
+import { versionHistory } from "./video-versions";
 import type { Database } from "bun:sqlite";
 import { IncompletePublication, VersionStore } from "@podible/lifecycle/store";
 import { executionJoin, liveExecution } from "../execution-link";
@@ -21,9 +22,9 @@ function publisherExecution(db: Database, family: Family, owner: number, shared:
 function previousPublisher(db: Database, family: Family, target: number, version: number, converted: boolean) {
   const table = family + (converted ? "_attempt_keys" : "_acquisitions");
   const rows = db.query<{id:number},[number,number]>(`
-    SELECT a.id FROM ${table} a JOIN ${family}_versions v ON v.id=?1
+    SELECT a.id FROM ${table} a JOIN ${versionHistory(converted,family)} v ON v.version_id=?1
     WHERE a.target_id=?2 AND (a.id=v.acquisition_id OR
-      CASE WHEN json_valid(a.decision_json) THEN json_extract(a.decision_json,'$.reusedVersionId') END=v.id)`).all(version,target);
+      CASE WHEN json_valid(a.decision_json) THEN json_extract(a.decision_json,'$.reusedVersionId') END=v.version_id)`).all(version,target);
   if (rows.length < 2) return rows[0]?.id ?? null;
   // A cancelled reuse can be followed by another attempt at the very same
   // version. Don't prefer an attempt just because it has the largest ID.
@@ -236,9 +237,9 @@ export function stagePublication(db: Database, family: Family, target: number, i
   const version = family + ":" + id;
   const store = new VersionStore(db);
   if (family === "movie") coverMovie(db,version,scope);
-  const owner = publisherId ?? db.query<{id:number},[number,number]>(`
-    SELECT a.id FROM ${table} a JOIN ${family}_versions v ON v.acquisition_id=a.id
-    WHERE v.id=? AND a.target_id=?`).get(id,target)?.id;
+  const owner = publisherId ?? db.query<{id:number},[string,number]>(`
+    SELECT a.id FROM lifecycle_versions v JOIN ${table} a ON '${family}:' || a.id=+v.acquisition_id
+    WHERE v.id=? AND a.target_id=?`).get(version,target)?.id;
   store.begin(scope,revision,at,version,selected ?? publicationItems(db,family,target,version),
     owner === undefined ? null : family + ":" + owner);
 }

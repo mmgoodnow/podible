@@ -1,4 +1,5 @@
 import { videoMembers } from "../db/lifecycle/video-members";
+import { videoVersionKeys } from "../db/lifecycle/video-versions";
 import { retentionClaims } from "../db/lifecycle/retention-claims";
 import { latestRetentionRequest, requestReads } from "../db/lifecycle/request-reads";
 import { bookUsesPath } from "./file-inventory";
@@ -49,7 +50,7 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
     const coverage = all(`SELECT DISTINCT file_id,episode_id FROM ${videoMembers(db,"tv")}
       WHERE file_id IN (${fileMarks}) ORDER BY file_id,episode_id LIMIT 1001`, ...fileIds);
     const associations = all(`SELECT DISTINCT f.file_id,v.target_id FROM ${videoMembers(db,"tv")} f
-      JOIN tv_versions v ON v.id=f.version_id WHERE f.file_id IN (${fileMarks}) LIMIT 1001`, ...fileIds);
+      JOIN ${videoVersionKeys(db,"tv")} v ON v.id=f.version_id WHERE f.file_id IN (${fileMarks}) LIMIT 1001`, ...fileIds);
     const downloads = tvSeedBindings(db, fileIds);
     const hasLossTable = !!all("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_content_losses'").length;
     const losses = hasLossTable ? all(`SELECT file_id FROM media_content_losses WHERE file_id IN (${fileMarks}) LIMIT 21`, ...fileIds) : [];

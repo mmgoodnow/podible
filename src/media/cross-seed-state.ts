@@ -1,6 +1,7 @@
 import { videoMembers } from "../db/lifecycle/video-members";
 import { bookConsumers, videoTransfers, hasOtherOwner } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
+import { videoVersionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import { FileInventory, inventoryScopeSchema, isBookFormat } from "./file-inventory";
 import { formatJobs, managedRoots } from "./formats";
 import { createHash } from "node:crypto";
@@ -285,7 +286,7 @@ export class CrossSeedRepo {
       ), show_files AS MATERIALIZED (
         SELECT DISTINCT m.file_id,m.episode_id,f.relative_path
         FROM tv_targets target
-        JOIN tv_versions v ON v.target_id=target.id
+        JOIN ${videoVersionKeys(this.db,"tv")} v ON v.target_id=target.id
         JOIN ${videoMembers(this.db,"tv")} m ON m.version_id=v.id
         JOIN managed_content_files f ON f.id=m.file_id
         WHERE target.entry_id=$entryId
@@ -395,7 +396,8 @@ export class CrossSeedRepo {
     const query = this.db.query<{ job_id: number | null; source_json: string | null }, [number, number, number]>(`SELECT DISTINCT a.job_id,
       CASE WHEN json_type(v.facts_json,'$.source')='object' THEN json_extract(v.facts_json,'$.source') ELSE p.value_json END AS source_json
       FROM ${videoTransfers(this.db,"tv")} d JOIN ${videoHistory(this.db,"tv").attempts} a ON a.id=d.acquisition_id
-      LEFT JOIN tv_versions v ON v.acquisition_id=a.id
+      LEFT JOIN ${videoVersionHistory(this.db,"tv")} h ON h.acquisition_id=a.id
+      LEFT JOIN ${videoVersionKeys(this.db,"tv")} v ON v.id=h.version_id
       LEFT JOIN jobs j ON j.id=a.job_id
       LEFT JOIN app_state p ON p.key >= 'tv:download-proof:v1:'||j.id||':'||j.execution_generation||':'||d.torrent_id||':'
         AND p.key < 'tv:download-proof:v1:'||j.id||':'||j.execution_generation||':'||d.torrent_id||';'
