@@ -29,13 +29,13 @@ export function importSeedFiles(db: Database) {
   ), evidence(source_id,torrent_id,operation_id,seeded_at) AS (
     SELECT source_id,torrent_id,operation_id,seeded_at FROM cross_seed_file_history
     UNION ALL
-    SELECT DISTINCT member.value ->> '$.source.id',t.id,body ->> '$.operationId',NULL
-    FROM active JOIN media_torrents t ON t.id=body ->> '$.torrentId'
+    SELECT DISTINCT member.value ->> '$.source.id',body ->> '$.torrentId',body ->> '$.operationId',NULL
+    FROM active JOIN lifecycle_transfers t ON t.id='torrent:' || (body ->> '$.torrentId')
       AND t.client_id=body ->> '$.ref.clientId' AND t.native_id=body ->> '$.ref.nativeId'
     CROSS JOIN json_each(body,'$.plan.files') member
     WHERE member.type='object' AND member.value ->> '$.role'='content' AND json_type(member.value,'$.source.id')='text'
       AND NOT EXISTS (SELECT 1 FROM cross_seed_file_history h
-        WHERE h.source_id=member.value ->> '$.source.id' AND h.torrent_id=t.id)
+        WHERE h.source_id=member.value ->> '$.source.id' AND h.torrent_id=body ->> '$.torrentId')
   ), claims AS (
     SELECT *,CASE WHEN source_id GLOB 'book-file:*' THEN 'asset:' || substr(source_id,11)
       ELSE 'managed:' || source_id END AS inventory_id FROM evidence

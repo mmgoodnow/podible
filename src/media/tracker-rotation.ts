@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { torrentReads } from "../db/lifecycle/transfers";
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import path from "node:path";
@@ -88,7 +89,8 @@ export async function rotateTrackerAnnounces(input: {
     (!confirmed || confirmed.previous.includes(fingerprint));
 
   const rows = z.array(torrentSchema).parse((await rpc.call("torrent-get", { fields })).torrents);
-  const binding = db.query<TorrentRecord, [string, string]>("SELECT * FROM media_torrents WHERE client_id=? AND native_id=?");
+  const { records } = torrentReads(db);
+  const binding = db.query<TorrentRecord, [string, string]>(`SELECT * FROM ${records} WHERE client_id=? AND native_id=?`);
   function isOwned(row: z.infer<typeof torrentSchema>) {
     const hash = row.hashString;
     if (!/^[a-f0-9]{40}$/.test(hash)) return false;

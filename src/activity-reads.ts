@@ -2,9 +2,10 @@ import { pendingPublications } from "./db/lifecycle/publications";
 import { publicationSql } from "./db/lifecycle/publication-reads";
 import { bookOfferKeys } from "./db/lifecycle/book-attempts";
 import { publishedBooks } from "./db/lifecycle/book-editions";
-import { videoTransfers } from "./db/lifecycle/transfer-links";
+import { videoTransferSource } from "./db/lifecycle/transfer-links";
+import { torrentReads } from "./db/lifecycle/transfers";
 import { requestReads } from "./db/lifecycle/request-reads";
-import { videoHistory } from "./db/lifecycle/video-attempts";
+import { sharedVideoHistory, videoHistory } from "./db/lifecycle/video-attempts";
 import { versionHistory } from "./db/lifecycle/video-versions";
 import type { MovieStage } from "./movies/types";
 import type { Database } from "bun:sqlite";
@@ -104,10 +105,12 @@ export class ActivityReads {
 
   acquisitionTorrents(media: "movie" | "tv", jobIds: number[]) {
     if (!jobIds.length) return [];
+    const { shared, records } = torrentReads(this.db);
+    const attempts = shared ? sharedVideoHistory(media) : media + "_acquisitions";
     return this.db.query<{ id: number; client_id: string; native_id: string; location_json: string; job_id: number }, [string]>(
       `SELECT t.id,t.client_id,t.native_id,t.location_json,a.job_id
-      FROM ${videoHistory(this.db,media).attempts} a JOIN ${videoTransfers(this.db,media)} d ON d.acquisition_id=a.id
-      JOIN media_torrents t ON t.id=d.torrent_id
+      FROM ${attempts} a JOIN ${videoTransferSource(shared)(media)} d ON d.acquisition_id=a.id
+      JOIN ${records} t ON t.id=d.torrent_id
       WHERE a.job_id IN (SELECT value FROM json_each(?)) ORDER BY a.id,t.id DESC`).all(JSON.stringify(jobIds));
   }
 

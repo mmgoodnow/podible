@@ -8,6 +8,7 @@ import bencode from "bencode";
 import { createHash, randomUUID } from "node:crypto";
 import { runMigrations, finalizeJobJournalMigration } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
+import { torrentReads } from "../../src/db/lifecycle/transfers";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
@@ -423,6 +424,27 @@ for (const storage of ["original","converted"]) test(`cross-seed durable pipelin
   } finally { await f.cleanup(); }
 });
 
+test.each(["legacy", "converted"])("a missing transfer identity cannot authorize seed removal (%s)", async storage => {
+  const f = await fixture();
+  try {
+    if (storage === "converted") convertApplication(f.db);
+    const receipt = await execute(f);
+    const { operationId } = f.command;
+    const seed = f.repo.crossSeed.optimisticRegistration(operationId)!;
+    expect(f.repo.crossSeed.ownsOptimisticRegistration(operationId)).toBe(true);
+    f.repo.crossSeed.markIncompatible(seed.ref.nativeId, seed.planId, "mismatch", operationId);
+    f.db.exec("PRAGMA foreign_keys=OFF");
+    const deletion = storage === "converted"
+      ? f.db.run("DELETE FROM lifecycle_transfers WHERE id=?", ["torrent:" + seed.torrentId])
+      : f.db.run("DELETE FROM media_torrents WHERE id=?", [seed.torrentId]);
+    expect(deletion.changes).toBe(1);
+    expect(f.repo.crossSeed.hasRegistration(receipt)).toBe(false);
+    expect(f.repo.crossSeed.ownsOptimisticRegistration(operationId)).toBe(false);
+    expect(() => f.repo.crossSeed.completeOptimisticRemoval(operationId)).toThrow("registry changed");
+    expect(f.repo.crossSeed.registrationOwner(seed.ref)).toBe(operationId);
+  } finally { await f.cleanup(); }
+});
+
 test("a 400 GiB reusable source is admitted without reading its payload; extra downloads remain bounded", async () => {
   const f = await fixture(), size = 400 * 1024 ** 3, pieceLength = 16 * 1024 ** 2;
   const open = fs.open.bind(fs);
@@ -569,7 +591,7 @@ test("a lost add checkpoint reconciles the same owned record and never repeats p
     });
     expect(lost).toBe(true); expect(result.outcome?.kind).toBe("seeding");
     expect(f.counts()).toEqual({ adds: 2, resumes: 1, stops: 0 });
-    expect((f.db.query("SELECT COUNT(*) AS n FROM media_torrents").get() as { n: number }).n).toBe(1);
+    expect(f.db.query(`SELECT COUNT(*) FROM ${torrentReads(f.db).keys}`).values()).toEqual([[1]]);
     expect(f.repo.movies.target(f.command.scope.targetId)!.active_version_id).toBe(f.version);
     expect(await fs.readFile(f.canonical, "utf8")).toBe("abcdefgh");
   } finally { await f.cleanup(); }
@@ -931,7 +953,7 @@ test("an old operation receipt does not permanently own a registry identity afte
     await execute(f);
     const ref = { clientId: f.adapters.client!(f.command.scope).id, nativeId: f.metadata.infoHash };
     const retired = f.repo.reuseTorrent(ref)!;
-    f.db.query("DELETE FROM media_torrents WHERE id=?").run(retired.id);
+    f.db.query(`DELETE FROM ${torrentReads(f.db).keys} WHERE id=?`).run(retired.id);
     const operationId = randomUUID();
     f.repo.reserveReuseTorrent(ref, JSON.parse(retired.location_json), "fresh-retained-offer", f.command.scope, operationId);
     expect(f.repo.crossSeed.registrationOwner(ref)).toBe(operationId);

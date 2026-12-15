@@ -4,6 +4,7 @@ import bencode from "bencode";
 import { infoHashFromTorrentBytes, readTorrentAnnounces } from "../../src/media/torrent";
 import { rotateTrackerAnnounces } from "../../src/media/tracker-rotation";
 import { runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { getOrFetchCachedTorrentBytes } from "../../src/media/torrent-cache";
 
@@ -44,7 +45,7 @@ function fixture() {
   return { db, rows, hash, info, webseed, getCache, addCache };
 }
 
-test("rotation uses the latest provider torrent, updates tiers in place, and preserves raw info", async () => {
+test.each(["legacy", "shared"])("%s rotation uses the latest provider torrent, updates tiers in place, and preserves raw info", async layout => {
   const { db, rows, hash, info, webseed, getCache } = fixture();
   const writes: unknown[] = [];
   const run = (apply: boolean) => rotateTrackerAnnounces({
@@ -58,6 +59,7 @@ test("rotation uses the latest provider torrent, updates tiers in place, and pre
     } },
   });
   try {
+    if (layout === "shared") convertApplication(db);
     expect(await run(false)).toMatchObject({ donorFetchedAt: "2026-01-02", cached: 1, registered: 1, skippedRegistrations: 2 });
     expect(writes).toEqual([]);
     expect(readTorrentAnnounces(getCache().torrent_bytes).primary).toBe(old);
@@ -71,6 +73,25 @@ test("rotation uses the latest provider torrent, updates tiers in place, and pre
     expect(Buffer.from(bytes).includes(webseed)).toBe(true);
     expect(await run(true)).toMatchObject({ cached: 0, registered: 0 });
     expect(writes).toHaveLength(1);
+  } finally { db.close(); }
+});
+
+test("rotation aborts before writing if the shared identity disappears during verification", async () => {
+  const { db, rows, hash, getCache } = fixture();
+  try {
+    convertApplication(db);
+    db.exec("PRAGMA foreign_keys=OFF");
+    const calls: string[] = [];
+    await expect(rotateTrackerAnnounces({
+      db, clientId: "client", provider: "tracker", apply: true, roots: { tv: "/managed" },
+      rpc: { async call(method, args) {
+        calls.push(method);
+        if (args?.ids) db.query("DELETE FROM lifecycle_transfers WHERE native_id=?").run(hash);
+        return { torrents: rows.slice(0, 1) };
+      } },
+    })).rejects.toThrow("Registration changed");
+    expect(calls).toEqual(["torrent-get", "torrent-get"]);
+    expect(readTorrentAnnounces(getCache().torrent_bytes).primary).toBe(old);
   } finally { db.close(); }
 });
 

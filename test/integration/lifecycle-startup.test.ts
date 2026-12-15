@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { finalizeJobJournalMigration, openDatabase, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
-import { usesLifecycle } from "../../src/db/lifecycle/installation";
+import { revision, usesLifecycle } from "../../src/db/lifecycle/installation";
 import { BooksRepo } from "../../src/repo";
 import { triggerAutoAcquire } from "../../src/library/service";
 import { previousPublications } from "../fixtures/previous-publications";
@@ -32,7 +32,7 @@ test("first boot and offline conversion install identical application objects an
   convertApplication(converted);
   using fresh = openDatabase(f.file);
   expect(usesLifecycle(fresh)).toBe(true);
-  expect(fresh.query("SELECT name FROM sqlite_schema WHERE name IN ('movie_versions','tv_versions')").all()).toEqual([]);
+  expect(fresh.query("SELECT name FROM sqlite_schema WHERE name IN ('movie_versions','tv_versions','media_torrents')").all()).toEqual([]);
   expect(schema(fresh)).toEqual(schema(converted));
   const migrations = (db: Database) => db.query("SELECT id FROM schema_migrations ORDER BY id").values();
   expect(migrations(fresh)).toEqual(migrations(converted));
@@ -44,6 +44,27 @@ test("first boot and offline conversion install identical application objects an
   expect(() => fresh.run("UPDATE jobs SET acquisition_id='missing' WHERE id=?", [job.id])).toThrow(/FOREIGN KEY/);
   using worker = openDatabase(f.file);
   expect(new BooksRepo(worker).getJob(job.id)).toEqual(job);
+  expect(usesLifecycle(worker)).toBe(true);
+});
+
+test("revision 24 never discards a physical torrent table and rolls back interrupted view removal", () => {
+  using f = fixture();
+  using db = openDatabase(f.file);
+  db.exec(`CREATE TABLE media_torrents(id INTEGER);
+    INSERT INTO media_torrents VALUES(42);
+    UPDATE lifecycle_installation SET revision=24`);
+  expect(() => openDatabase(f.file)).toThrow(/media_torrents/);
+  expect(db.query("SELECT id FROM media_torrents").values()).toEqual([[42]]);
+  db.exec(`ALTER TABLE media_torrents RENAME TO preserved;
+    CREATE VIEW media_torrents AS SELECT id FROM preserved;
+    CREATE TRIGGER interrupt BEFORE UPDATE ON lifecycle_installation BEGIN SELECT RAISE(ABORT,'interrupted'); END`);
+  expect(() => openDatabase(f.file)).toThrow("interrupted");
+  expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[24]]);
+  expect(db.query("SELECT id FROM media_torrents").values()).toEqual([[42]]);
+  db.exec("DROP TRIGGER interrupt");
+  using worker = openDatabase(f.file);
+  expect(worker.query("SELECT id FROM preserved").values()).toEqual([[42]]);
+  expect(worker.query("SELECT name FROM sqlite_schema WHERE name='media_torrents'").all()).toEqual([]);
   expect(usesLifecycle(worker)).toBe(true);
 });
 
@@ -386,7 +407,7 @@ test("revision 5 upgrades atomically and stale eviction snapshots never override
   expect(store.item("first").evicted).toBe(false);
   expect(store.item("second").evicted).toBe(true);
   using worker = openDatabase(f.file);
-  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[24]]);
+  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
   expect(worker.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 

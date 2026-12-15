@@ -67,6 +67,7 @@ test("revision 17 upgrades pending claims atomically and retries without followi
   expect(db.query("PRAGMA table_info(lifecycle_origin_holds)").values()).toHaveLength(3);
   db.exec("DROP TRIGGER stop_upgrade");
   upgradeInstallation(db);
+  expect(db.query("SELECT 1 FROM sqlite_schema WHERE name='media_torrents'").get()).toBeNull();
   expect(db.query("SELECT expected_transfer,expected_release FROM lifecycle_origin_holds").values())
     .toEqual([["torrent:1","offer:key"]]);
   db.run("UPDATE movie_attempt_keys SET decision_json=NULL");

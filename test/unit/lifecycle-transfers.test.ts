@@ -5,7 +5,7 @@ import { rebuildInventory } from "@podible/lifecycle/schema";
 import { runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { importTransfers } from "../../src/db/lifecycle/acquisitions";
-import { migrateTransfers } from "../../src/db/lifecycle/transfers";
+import { migrateTransfers, torrentSql } from "../../src/db/lifecycle/transfers";
 import { crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import { BooksRepo } from "../../src/repo";
@@ -32,14 +32,14 @@ test("transfer migration retains metadata, indexes, numeric references and delet
     INSERT INTO media_torrents(id,client_id,native_id,location_json,offer_key) VALUES(99,'old','old','{}','old');
     DELETE FROM media_torrents WHERE id=99;`);
   const before = db.query("SELECT * FROM media_torrents").all();
-  const columns = () => db.query("SELECT name FROM pragma_table_info('media_torrents') ORDER BY cid").values();
-  const originalColumns = columns();
+  const originalColumns = db.query("SELECT * FROM media_torrents").columnNames;
   rebuildInventory(db, () => {
     importTransfers(db);
     migrateTransfers(db);
   });
-  expect(columns()).toEqual(originalColumns);
-  expect(db.query("SELECT * FROM media_torrents").all()).toEqual(before);
+  const migrated = db.query(`SELECT * FROM ${torrentSql(true).records}`);
+  expect(migrated.columnNames).toEqual(originalColumns);
+  expect(migrated.all()).toEqual(before);
   expect(db.query("SELECT client_id,native_id FROM lifecycle_transfers WHERE id=?").get("torrent:" + row.id))
     .toEqual({ client_id: ref.clientId, native_id: ref.nativeId });
   expect(db.query("SELECT name FROM pragma_table_info('torrent_keys') WHERE name IN ('client_id','native_id')").all()).toEqual([]);
@@ -50,9 +50,9 @@ test("transfer migration retains metadata, indexes, numeric references and delet
     expect(db.query(`SELECT "table","to" FROM pragma_foreign_key_list(?) WHERE "from"='torrent_id'`).get(name))
       .toEqual({ table: "torrent_keys", to: "id" });
   }
-  expect(() => db.exec("DELETE FROM media_torrents")).toThrow(/view/);
+  expect(db.query("SELECT type FROM sqlite_schema WHERE name='media_torrents'").all()).toEqual([]);
   expect(() => db.exec("DELETE FROM torrent_keys")).toThrow(/FOREIGN KEY/);
-  expect(db.query("SELECT * FROM media_torrents").all()).toEqual(before);
+  expect(migrated.all()).toEqual(before);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
@@ -65,6 +65,17 @@ test("conversion does not reuse deleted IDs even when no transfers remain", () =
   expect(records.reserve(ref, location, "new").id).toBeGreaterThan(deleted.id);
 });
 
+test("a new registration cannot claim an existing transfer without a local key", () => {
+  using db = fixture();
+  convertApplication(db);
+  db.run("INSERT INTO lifecycle_transfers(id,client_id,native_id) VALUES('torrent:1',?,?)", [ref.clientId,ref.nativeId]);
+  const records = new TorrentRecordsRepo(db);
+  expect(records.byId(1)).toBeNull();
+  expect(() => records.reserve(ref, location, "new")).toThrow("Transfer identity conflict");
+  expect(db.query("SELECT * FROM torrent_keys").all()).toEqual([]);
+  expect(db.query("SELECT id FROM lifecycle_transfers").values()).toEqual([["torrent:1"]]);
+});
+
 test("converted reservations register atomically and only update matching metadata", () => {
   using db = fixture();
   const records = new TorrentRecordsRepo(db);
@@ -72,6 +83,7 @@ test("converted reservations register atomically and only update matching metada
   const old = records.reserve(ref, location, "first");
   convertApplication(db);
   const retry = records.reserve(ref, location, "second", { ownership_tag: "Podible Movies" });
+  expect(records.byId(old.id)).toEqual(retry);
   expect(retry).toMatchObject({ id: old.id, offer_key: "first", ownership_tag: "Podible Movies" });
   expect(() => records.reserve(ref, location, "third", { ownership_tag: "other" })).toThrow("ownership");
   const other = { ...ref, clientId: "transmission:" + randomUUID() };

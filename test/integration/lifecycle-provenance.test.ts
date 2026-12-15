@@ -109,7 +109,7 @@ for (const storage of ["fresh", "converted", "convert after import"] as const) {
     const second = f.adopt(1, "second");
     if (storage === "convert after import") convertApplication(db);
     expect(second.torrentId).toBe(first.torrentId);
-    expect(db.query("SELECT offer_key FROM media_torrents").values()).toEqual([["first"]]);
+    expect(db.query("SELECT offer_key FROM torrent_keys").values()).toEqual([["first"]]);
     expect(db.query("SELECT * FROM lifecycle_origin_holds").all()).toEqual([]);
     expect(f.repo.tv.versionSources(f.targetId).map(row => row.downloads.map(d => d.offer_key)))
       .toEqual([["second"], ["first"]]);

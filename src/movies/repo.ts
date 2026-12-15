@@ -1,7 +1,8 @@
 import { assertPublicationLinks, checkSharedLinks, publicationReads } from "../db/lifecycle/publication-reads";
 import { videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
-import { canInterruptDownload, canPauseWithdrawnVideo, videoTransfers, withdrawalCandidates } from "../db/lifecycle/transfer-links";
+import { canInterruptDownload, canPauseWithdrawnVideo, videoTransferSource, withdrawalCandidates } from "../db/lifecycle/transfer-links";
+import { torrentReads } from "../db/lifecycle/transfers";
 import { requests } from "../db/lifecycle/demand";
 import { pendingPublications, publicationScope, selectMovie, stagePublication, clearPublication, publicationOwner, publicationRecovery, type PendingPublication } from "../db/lifecycle/publications";
 import { usesLifecycle } from "../db/lifecycle/installation";
@@ -276,9 +277,10 @@ export class MovieRepo {
     return withdrawalCandidates(this.db, "movie", client);
   }
   downloads(targetId: number, acquisitionId?: number) {
+    const { shared, records } = torrentReads(this.db);
     return this.db
       .query(
-        `SELECT t.* FROM media_torrents t JOIN ${videoTransfers(this.db,"movie")} d ON d.torrent_id=t.id
+        `SELECT t.* FROM ${records} t JOIN ${videoTransferSource(shared)("movie")} d ON d.torrent_id=t.id
       WHERE d.target_id=? ${acquisitionId === undefined ? "" : "AND d.acquisition_id=?"}
       ORDER BY d.acquisition_id DESC,t.id DESC`,
       )

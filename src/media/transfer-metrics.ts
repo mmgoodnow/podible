@@ -1,6 +1,7 @@
 import { publishedBooks } from "../db/lifecycle/book-editions";
 import { publicationReads } from "../db/lifecycle/publication-reads";
-import { bookRegistrations, videoTransferSource } from "../db/lifecycle/transfer-links";
+import { bookRegistrationSql, videoTransferSource } from "../db/lifecycle/transfer-links";
+import { torrentSql } from "../db/lifecycle/transfers";
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -58,11 +59,15 @@ export class TransferMetricsRepo {
     private jobState: (id: number) => { status: string } | null = () => null,
     private prowlarrUrl: () => string | null = () => null) {}
   inventory(after = 0, limit = 100): MetricInventory[] {
+    const { records, registrations } = this.sources;
     return this.db.query(`SELECT t.id,t.client_id,t.native_id,t.location_json,t.ownership_tag,t.root_path,t.root_token,t.offer_key,
-      b.book_id,b.release_ids FROM media_torrents t LEFT JOIN ${bookRegistrations(this.db)} b ON b.torrent_id=t.id
+      b.book_id,b.release_ids FROM ${records} t LEFT JOIN ${registrations} b ON b.torrent_id=t.id
       WHERE t.id>? AND ${liveTorrent} ORDER BY t.id LIMIT ?`).all(after, limit) as MetricInventory[];
   }
-  inventoryCount() { return (this.db.query(`SELECT COUNT(*) AS n FROM media_torrents t WHERE ${liveTorrent}`).get() as { n: number }).n; }
+  inventoryCount() {
+    const { records } = this.sources;
+    return this.db.query<{ n: number }, []>(`SELECT COUNT(*) AS n FROM ${records} t WHERE ${liveTorrent}`).get()!.n;
+  }
   record(id: number): MetricRecord | null {
     const row = this.db.query("SELECT snapshot_json FROM transfer_metric_records WHERE torrent_id=?").get(id) as { snapshot_json: string } | null;
     return row ? JSON.parse(row.snapshot_json) : null;
@@ -83,10 +88,11 @@ export class TransferMetricsRepo {
   }
   // A collector reuses this repo for its entire inventory page.
   private contentSources?: ReturnType<TransferMetricsRepo["catalogSources"]>;
+  private get sources() { return this.contentSources ??= this.catalogSources(); }
   private catalogSources() {
     const { shared, moviePolicies, tvPolicies } = publicationReads(this.db);
     const transfers = videoTransferSource(shared);
-    return { moviePolicies, tvPolicies, offers: shared ? "book_offers" : "releases",
+    return { ...torrentSql(shared), registrations: bookRegistrationSql(shared), moviePolicies, tvPolicies, offers: shared ? "book_offers" : "releases",
       refs: `SELECT target_id,'movie' FROM ${transfers("movie")} WHERE torrent_id=?1
         UNION SELECT target_id,'tv' FROM ${transfers("tv")} WHERE torrent_id=?1` };
   }
@@ -97,7 +103,7 @@ export class TransferMetricsRepo {
       const book = this.db.query("SELECT title FROM books WHERE id=?").get(targetId) as { title: string } | null;
       return book ? [{ media, targetId, title: book.title, href: `/book/${targetId}` }] : [];
     }
-    const { offers, moviePolicies, tvPolicies, refs } = this.contentSources ??= this.catalogSources();
+    const { offers, moviePolicies, tvPolicies, refs } = this.sources;
     if (!scope && row.book_id !== null) {
       return this.db.query<{ title:string; media:"audio"|"ebook"; targetId:number }, [string|null, number]>(
         `SELECT DISTINCT b.title,r.media_type AS media,b.id AS targetId FROM books b JOIN ${offers} r ON r.book_id=b.id
@@ -223,9 +229,10 @@ export class TransferMetricsRepo {
     const { hours } = transferMetricsStatusParamsSchema.parse(input);
     const saved = this.db.query("SELECT value_json FROM app_state WHERE key='transfer-metrics:collection'").get() as { value_json: string } | null;
     const collection = saved ? JSON.parse(saved.value_json) as { at: string; since: string; unavailableReason: string | null } : null;
+    const { records, registrations } = this.sources;
     const all = (this.db.query(`SELECT r.snapshot_json,t.id AS live_id,r.binding_digest,t.client_id,t.native_id,t.location_json,t.ownership_tag,
-      t.root_path,t.root_token,t.offer_key,b.book_id,b.release_ids FROM transfer_metric_records r LEFT JOIN media_torrents t ON t.id=r.torrent_id AND ${liveTorrent}
-      LEFT JOIN ${bookRegistrations(this.db)} b ON b.torrent_id=t.id`).all() as (MetricInventory & { snapshot_json: string; live_id: number | null; binding_digest: string })[]);
+      t.root_path,t.root_token,t.offer_key,b.book_id,b.release_ids FROM transfer_metric_records r LEFT JOIN ${records} t ON t.id=r.torrent_id AND ${liveTorrent}
+      LEFT JOIN ${registrations} b ON b.torrent_id=t.id`).all() as (MetricInventory & { snapshot_json: string; live_id: number | null; binding_digest: string })[]);
     const current = all.filter(row => row.live_id !== null).map(row => ({ record: JSON.parse(row.snapshot_json) as MetricRecord,
       matches: row.binding_digest === metricDigest({ id: row.live_id, client_id: row.client_id, native_id: row.native_id,
         location_json: row.location_json, ownership_tag: row.ownership_tag, root_path: row.root_path, root_token: row.root_token,

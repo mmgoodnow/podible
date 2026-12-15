@@ -35,12 +35,12 @@ export function fileDefectCandidates(db: Database, fileId: string) {
 export function versionDownloads(db: Database, versionId: string) {
   if (!usesLifecycle(db)) return null;
   return db.query<TorrentRecord,[string]>(`
-    SELECT DISTINCT t.id,t.client_id,t.native_id,t.location_json,substr(r.release_id,length('offer:')+1) AS offer_key,
-      t.observation_json,t.backend,t.root_path,t.root_token,t.ownership_tag,t.stewardship_binding_json
+    SELECT DISTINCT k.id,t.client_id,t.native_id,k.location_json,substr(r.release_id,length('offer:')+1) AS offer_key,
+      k.observation_json,k.backend,k.root_path,k.root_token,k.ownership_tag,k.stewardship_binding_json
     FROM lifecycle_version_transfers o
     ${versionOffer}
     JOIN torrent_keys k ON k.transfer_id=o.transfer_id
-    JOIN media_torrents t ON t.id=k.id
+    JOIN lifecycle_transfers t ON t.id=o.transfer_id
     WHERE o.version_id=? AND NOT EXISTS (
       SELECT 1 FROM lifecycle_origin_holds h WHERE h.version_id=o.version_id
     ) AND EXISTS (
@@ -50,7 +50,7 @@ export function versionDownloads(db: Database, versionId: string) {
       LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
       LEFT JOIN lifecycle_version_transfers x ON x.version_id=s.version_id AND x.acquisition_id=s.acquisition_id
       WHERE i.version_id=o.version_id AND x.transfer_id IS NULL
-    ) ORDER BY t.id`).all(versionId);
+    ) ORDER BY k.id`).all(versionId);
 }
 
 export function lostFileDownloads(db: Database, namespace: "movie-target" | "tv-target", targetId: number) {
@@ -63,7 +63,7 @@ export function lostFileDownloads(db: Database, namespace: "movie-target" | "tv-
     JOIN lifecycle_acquisitions a ON a.id=s.acquisition_id AND a.status='finished'
     JOIN lifecycle_version_transfers o ON o.version_id=s.version_id AND o.acquisition_id=s.acquisition_id
     ${versionOffer}
-    JOIN torrent_keys k ON k.transfer_id=o.transfer_id JOIN media_torrents t ON t.id=k.id
+    JOIN lifecycle_transfers t ON t.id=o.transfer_id
     WHERE l.namespace=? AND l.target_id=?
       AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds h WHERE h.version_id=s.version_id)
     ORDER BY offer_key,t.native_id LIMIT 100`).all(namespace,targetId);
@@ -76,15 +76,16 @@ type Binding = Pick<TorrentRecord,"id"|"client_id"|"native_id"|"location_json"> 
 export function fileOrigins(db: Database, fileIds: string[], itemId?: string) {
   if (!usesLifecycle(db)) return null;
   const rows = db.query<(TorrentRecord & { file_id: string }) | { id: null },[string,string|null]>(`
-    SELECT DISTINCT t.*,ids.value AS file_id FROM json_each(?) ids
+    SELECT DISTINCT k.id,t.client_id,t.native_id,k.location_json,k.offer_key,k.observation_json,
+      k.backend,k.root_path,k.root_token,k.ownership_tag,k.stewardship_binding_json,ids.value AS file_id
+    FROM json_each(?) ids
     LEFT JOIN lifecycle_version_files f ON f.file_id='managed:' || ids.value
       AND (?2 IS NULL OR f.item_id=?2)
     LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
     LEFT JOIN lifecycle_version_transfers o ON o.version_id=s.version_id AND o.acquisition_id=s.acquisition_id
       AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds h WHERE h.version_id=f.version_id)
-    LEFT JOIN torrent_keys k ON k.transfer_id=o.transfer_id
-    LEFT JOIN media_torrents t ON t.id=k.id
-    ORDER BY t.id,ids.value LIMIT 401`).all(JSON.stringify(fileIds),itemId ?? null);
+    LEFT JOIN (torrent_keys k JOIN lifecycle_transfers t ON t.id=k.transfer_id) ON k.transfer_id=o.transfer_id
+    ORDER BY k.id,ids.value LIMIT 401`).all(JSON.stringify(fileIds),itemId ?? null);
   const known: (TorrentRecord & { file_id: string })[] = [];
   for (const row of rows) {
     if (row.id === null) return [];

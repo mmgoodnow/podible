@@ -768,8 +768,3 @@ BEGIN SELECT RAISE(ABORT, 'TV shadow evidence is immutable'); END;
 CREATE VIEW lifecycle_seed_consumers AS
     SELECT DISTINCT k.id AS file_id, x.transfer_id
     FROM managed_content_file_keys k JOIN lifecycle_seed_files x ON x.file_id=k.inventory_id;
-
-CREATE VIEW media_torrents AS
-      SELECT k.id,t.client_id,t.native_id,k.location_json,k.offer_key,k.observation_json,
-        k.backend,k.root_path,k.root_token,k.ownership_tag,k.stewardship_binding_json
-      FROM torrent_keys k JOIN lifecycle_transfers t ON t.id=k.transfer_id;

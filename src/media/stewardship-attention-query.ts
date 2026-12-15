@@ -1,4 +1,5 @@
-import { bookRegistrations, screenRegistrations } from "../db/lifecycle/transfer-links";
+import { bookRegistrationSql } from "../db/lifecycle/transfer-links";
+import { torrentReads } from "../db/lifecycle/transfers";
 import type { Database } from "bun:sqlite";
 import { stewardshipIndexPrefix } from "./stewardship-binding";
 import type { StewardshipInventoryPage, StewardshipInventoryInput } from "./stewardship-inventory";
@@ -12,9 +13,22 @@ const rootId = `json_extract(${location},'$.rootId')`, relative = `json_extract(
 // attention projection on the same inventory, without inventing a binding.
 const generation = "[0-9a-f]".repeat(64) + "-" + "[0-9a-f-]".repeat(36);
 export const bookContext = "CASE WHEN json_array_length(b.release_ids)>1 THEN b.release_ids ELSE b.release_ids ->> '$[0]' END";
-export const bookInventory = (db: Database) => `media_torrents t LEFT JOIN ${bookRegistrations(db)} b ON b.torrent_id=t.id
-  WHERE b.torrent_id IS NOT NULL OR (${rootId}='books' AND t.ownership_tag='Podible Books'
-    AND ${relative} GLOB 'reuse/.podible-reuse-${generation}/data')`;
+export function stewardshipSources(db: Database) {
+  const { shared, records } = torrentReads(db);
+  const registrations = bookRegistrationSql(shared);
+  // Include even attempts without a surviving catalog key.
+  const screenRegistration = shared
+    ? `EXISTS(SELECT 1 FROM lifecycle_acquisition_transfers x WHERE x.transfer_id='torrent:' || t.id
+        AND (x.acquisition_id GLOB 'movie:*' OR x.acquisition_id GLOB 'tv:*'))`
+    : `t.id IN (SELECT torrent_id FROM movie_acquisition_downloads UNION SELECT torrent_id FROM tv_acquisition_downloads)`;
+  return {
+    books: `${records} t LEFT JOIN ${registrations} b ON b.torrent_id=t.id
+      WHERE b.torrent_id IS NOT NULL OR (${rootId}='books' AND t.ownership_tag='Podible Books'
+        AND ${relative} GLOB 'reuse/.podible-reuse-${generation}/data')`,
+    screen: `${records} t WHERE NOT EXISTS(SELECT 1 FROM ${registrations} b WHERE b.torrent_id=t.id)
+      AND (${rootId} IN ('movies','tv') OR ${screenRegistration})`,
+  };
+}
 const privateHash = `t.client_id=$client AND length(t.native_id)=40 AND t.native_id NOT GLOB '*[^0-9a-f]*'`;
 const uuid = `(length(t.root_token)=36 AND t.root_token GLOB '????????-????-????-????-????????????'
   AND length(replace(t.root_token,'-',''))=32
@@ -24,8 +38,7 @@ const uuid = `(length(t.root_token)=36 AND t.root_token GLOB '????????-????-????
 
 /** No JS binding walk or per-row state queries: native COUNT/filter precedes bounded row materialization. */
 export function readStewardshipAttention(db: Database, input: StewardshipInventoryInput, scope: StewardshipAttentionScope): StewardshipInventoryPage {
-  const screenDomain = `(${rootId} IN ('movies','tv') OR t.id IN
-    (${screenRegistrations(db)}))`;
+  const { books, screen } = stewardshipSources(db);
   const sql = `WITH candidates AS (
     SELECT 'books' AS source,0 AS sort,t.id,t.native_id AS hash,${json("t.stewardship_binding_json")} AS binding_json,
       (${privateHash} AND $libraryRoot IS NOT NULL AND ${rootId}='books' AND
@@ -36,7 +49,7 @@ export function readStewardshipAttention(db: Database, input: StewardshipInvento
       '${stewardshipIndexPrefix}books:'||t.client_id||':'||t.native_id AS index_key,
       json_object('info_hash',t.native_id,'book_id',b.book_id,'release_context',${bookContext},'backend',t.backend,'client_id',t.client_id,'reuse',b.torrent_id IS NULL,
         'root_path',t.root_path,'root_token',t.root_token,'root_id',${rootId},'relative_path',${relative}) AS row_json
-    FROM ${bookInventory(db)}
+    FROM ${books}
     UNION ALL
     SELECT 'screen',1,t.id,t.native_id,${json("t.stewardship_binding_json")},
       (${privateHash} AND ${rootId} IN ('movies','tv') AND json_type(${location},'$.relativePath')='text'
@@ -49,7 +62,7 @@ export function readStewardshipAttention(db: Database, input: StewardshipInvento
       json_array('screen',t.client_id,t.native_id,t.id,t.location_json,CASE ${rootId} WHEN 'movies' THEN $movieRoot ELSE $tvRoot END),
       '${stewardshipIndexPrefix}screen:'||t.client_id||':'||t.native_id,
       json_object('id',t.id,'client_id',t.client_id,'native_id',t.native_id,'location_json',t.location_json,'offer_key',t.offer_key)
-    FROM media_torrents t WHERE NOT EXISTS(SELECT 1 FROM ${bookRegistrations(db)} b WHERE b.torrent_id=t.id) AND ${screenDomain}
+    FROM ${screen}
   ), joined AS (
     SELECT c.*,${json("idx.value_json")} AS index_json,${json("obs.value_json")} AS history_json
     FROM candidates c LEFT JOIN app_state idx ON idx.key=c.index_key

@@ -79,7 +79,7 @@ export class SettingsStore {
           OR EXISTS(SELECT 1 FROM ${policies.moviePolicies})
           OR EXISTS(SELECT 1 FROM ${policies.tvPolicies})
           OR EXISTS(SELECT 1 FROM ${policies.shared ? "lifecycle_files" : "managed_content_files"})
-          OR EXISTS(SELECT 1 FROM media_torrents) AS present
+          OR EXISTS(SELECT 1 FROM ${policies.shared ? "lifecycle_transfers" : "media_torrents"}) AS present
     `).get();
     return history?.present === 1;
   }

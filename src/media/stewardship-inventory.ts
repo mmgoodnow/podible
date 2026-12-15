@@ -1,7 +1,6 @@
-import { bookRegistrations, screenRegistrations } from "../db/lifecycle/transfer-links";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
-import { bookInventory, bookContext, readStewardshipAttention } from "./stewardship-attention-query";
+import { stewardshipSources, bookContext, readStewardshipAttention } from "./stewardship-attention-query";
 import type { StewardshipStatus } from "./torrent-stewardship-types";
 import { tvPackRetirementNominationPrefix as nominationPrefix } from "../tv/pack-retirement-nominations";
 
@@ -14,8 +13,6 @@ export type StewardshipInventoryPage = { rows: { source: "books" | "screen"; row
 
 /** A single bounded raw page across domain adapters, not a second torrent ownership store. */
 export function readStewardshipInventory(db: Database, input: StewardshipInventoryInput): StewardshipInventoryPage {
-  const screenDomain = `(CASE WHEN json_valid(t.location_json) THEN json_extract(t.location_json,'$.rootId') END IN ('movies','tv')
-      OR t.id IN (${screenRegistrations(db)}))`;
   const parsed = schema.parse(input), { source, offset, limit } = parsed;
   if (parsed.packRetirementAtOrAfter !== undefined) {
     const keys = db.query<{ key: string }, [string, string, string, number]>(`SELECT key FROM app_state
@@ -24,23 +21,23 @@ export function readStewardshipInventory(db: Database, input: StewardshipInvento
     return { rows: [], total: keys.length, packNominationKeys: keys };
   }
   if (parsed.attention) return readStewardshipAttention(db, parsed, parsed.attention);
-  const screenWhere = `NOT EXISTS(SELECT 1 FROM ${bookRegistrations(db)} book WHERE book.torrent_id=t.id) AND ${screenDomain}`;
-  const counts = db.query(`SELECT (SELECT COUNT(*) FROM ${bookInventory(db)}) AS books,
-    (SELECT COUNT(*) FROM media_torrents t WHERE ${screenWhere}) AS screen`).get() as { books: number; screen: number };
+  const sources = stewardshipSources(db);
+  const counts = db.query(`SELECT (SELECT COUNT(*) FROM ${sources.books}) AS books,
+    (SELECT COUNT(*) FROM ${sources.screen}) AS screen`).get() as { books: number; screen: number };
   const rows: StewardshipInventoryPage["rows"] = [];
   const bookLimit = source !== "screen" && offset < counts.books ? Math.min(limit, counts.books - offset) : 0;
   if (bookLimit) {
     const bookSelect = `SELECT t.native_id AS info_hash,b.book_id,${bookContext} AS release_context,t.backend,t.client_id,t.root_path,t.root_token,b.torrent_id IS NULL AS reuse,
       CASE WHEN json_valid(t.location_json) THEN json_extract(t.location_json,'$.rootId') END AS root_id,
       CASE WHEN json_valid(t.location_json) THEN json_extract(t.location_json,'$.relativePath') END AS relative_path,b.created_at
-      FROM ${bookInventory(db)} ORDER BY t.native_id,t.client_id`;
+      FROM ${sources.books} ORDER BY t.native_id,t.client_id`;
     const books = db.query(`${bookSelect} LIMIT ? OFFSET ?`).all(bookLimit, offset) as Record<string, unknown>[];
     rows.push(...books.map(row => ({ source: "books" as const, row })));
   }
   const screenLimit = source === "books" ? 0 : limit - rows.length;
   if (screenLimit) {
     const screenOffset = source === "screen" ? offset : Math.max(0, offset - counts.books);
-    const screen = db.query(`SELECT t.* FROM media_torrents t WHERE ${screenWhere} ORDER BY t.id LIMIT ? OFFSET ?`).all(screenLimit, screenOffset) as Record<string, unknown>[];
+    const screen = db.query(`SELECT t.* FROM ${sources.screen} ORDER BY t.id LIMIT ? OFFSET ?`).all(screenLimit, screenOffset) as Record<string, unknown>[];
     rows.push(...screen.map(row => ({ source: "screen" as const, row })));
   }
   return { rows, total: source === "books" ? counts.books : source === "screen" ? counts.screen : counts.books + counts.screen };

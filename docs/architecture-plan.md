@@ -17,7 +17,7 @@ for one layer, not for integration with the server.
 
 | Owner | What it owns | Current evidence / remaining gate |
 |---|---|---|
-| [Lifecycle storage](../packages/lifecycle/schema.ts) | Work, item, demand, release, attempt, transfer, file, version, publication and the links between them | Fresh and [converted application databases](../src/db/lifecycle/application.ts) use all nine shared records. Family keys and read-only projections still support old readers. **Startup does not convert production.** |
+| [Lifecycle storage](../packages/lifecycle/schema.ts) | Work, item, demand, release, attempt, transfer, file, version, publication and the links between them | Fresh and [converted application databases](../src/db/lifecycle/application.ts) use all nine shared records. Catalog keys preserve numeric IDs. None of the 24 old relations remain as tables or views on these installations. **Startup does not convert production.** |
 | Engine | Shared selection loop and lifecycle decisions. A request is not ownership, and an eviction is not a withdrawal. | All three families use the same [request](../packages/lifecycle/demand.ts) and [acquisition](../packages/lifecycle/attempts.ts) writers on converted databases. Selection, job sharing, cancellation policy and grace are not yet unified. |
 | [Operations](../packages/operations/store.ts) | Fair admission, leases, cancellation, progress, checkpoints, retry and recovery | Shared transitions run through the app's typed SQLite adapter. Cooperative inactivity abort keeps the lease until the handler settles. Stall count, current stalls and runnable queue age are exported. |
 | Transfer and storage | One registration per client identity, provenance, physical safety, publication and retirement | [Shared inventory](../packages/lifecycle/inventory.ts) records [version origins](../src/db/lifecycle/origins.ts) separately from seed obligations. The same seed records supply release-feed ordering and block unsafe retirement. Cross-seed jobs still have separate operation receipts; defective release handling still needs shared recovery. |
@@ -76,6 +76,32 @@ the next scan sees the new files, not the current scan.
 This does not retire the operation receipts, legacy storage readers or
 family-specific publication orchestration.
 
+**Shared revision 25 (local):** A torrent's client and native ID belong to
+the transfer. Its local path, ownership tag and last observation belong to
+the [registration](../src/db/lifecycle/transfers.ts). The old
+`media_torrents` view is gone. [Reservations](../test/unit/lifecycle-transfers.test.ts)
+cannot adopt a transfer with a missing local key even if its ID is next in
+line. [Startup](../test/integration/lifecycle-startup.test.ts) rolls back
+an interrupted view removal and refuses to drop a physical table.
+
+The [previous-worker rehearsal](../scripts/check-worker-upgrade.ts) passed
+on isolated fixtures for revision 18 (seed history) and 20 through 24
+(mixed libraries). The new worker read the original movie transfer and
+promoted both pending publications on the upgraded copy. The corresponding
+previous worker read the restored pre-upgrade state, including the transfer.
+
+Independent review caught two regressions. [Test cleanup](../test/integration/test-requests.test.ts)
+now looks up only the item's registrations by index and stops even if
+just one of them is missing. [Transfer metrics](../test/integration/transfer-metrics.test.ts)
+count only registrations the collector can actually observe. An external
+transfer no longer makes all the seed totals look stale.
+
+The offline conversion requires an explicit comparison for every old
+relation, checks row counts and differences in both directions, and rejects
+leftover relations. This removes the last compatibility view on shared
+installations, **not** the pre-cutover database paths. Those still need
+an authorized offline migration before their writers can be deleted.
+
 **Shared revision 24 (local):** The old movie and TV policy and active
 episode views are gone. A policy is a catalog fact, not a second copy of
 what is available. [Availability](../src/db/lifecycle/publication-reads.ts)
@@ -105,10 +131,6 @@ check the actual symlink and the unfinished eviction, not just the error.
 The [query plan test](../test/unit/lifecycle-video-versions.test.ts) checks
 that both single-show lookups seek by entry and then by policy.
 
-Of the 24 former relations, only `media_torrents` remains as a compatibility
-view. Pre-cutover installations still have their original physical tables
-and writers. Removing those writers requires a separate migration gate.
-
 **Shared revision 23 (local):** Shared databases no longer expose
 `managed_content_files` or `releases`. Paths and sizes come from inventory;
 book offers identify a release, and the acquisition records its outcome.
@@ -129,8 +151,8 @@ migration](../test/unit/book-torrent-migration.test.ts) requires the original
 release link, including immediately before stopping the source and when
 committing the new binding.
 
-Four projections still remain: movie and TV targets, active episodes and
-media torrents. No production conversion has been run as part of this step.
+This step left four projections, removed in revisions 24 and 25.
+No production conversion was run as part of this step.
 
 **Shared revision 22 (local):** Book file paths and byte counts come from
 the same inventory as video. The book catalog keeps part order, timing and
@@ -629,8 +651,7 @@ and switch the presence read in one transaction. Unknown origin holds stay
 in place. This is not the offline migration for pre-cutover libraries.
 
 **Proved locally:** the [mixed catalog](../test/integration/lifecycle-versions.test.ts)
-reopens with one former write table replaced by a read-only view and 23
-removed without views. Existing
+reopens without any of the 24 former relations. Existing
 numeric IDs, policy and decision data remain in catalog tables. On converted
 copies [job ownership](../src/db/lifecycle/job-links.ts) is an indexed foreign
 key from jobs to acquisitions. A book download and its import can share an
@@ -866,7 +887,7 @@ Run `bun run rehearse:lifecycle /path/to/closed-backup.sqlite` on a **closed
 backup of the current application schema**, never a live WAL database. Budget
 space for two private copies plus SQLite working space. One checks complete
 inventory parity. The other compares all 24 original relations against
-one read-only view and 23 direct queries, plus a separate comparison
+direct queries, plus a separate comparison
 of the original cross-seed file history with the shared seed records.
 After reopening both copies, the rehearsal compares catalog
 identity, request membership, job reservations, additional file coverage, transfer

@@ -1,6 +1,7 @@
 import { assertPublicationLinks, checkSharedLinks, publicationReads, publicationSql } from "../db/lifecycle/publication-reads";
 import { videoFileMembers, videoMembership, videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
-import { canInterruptDownload, canPauseWithdrawnVideo, videoTransfers, withdrawalCandidates } from "../db/lifecycle/transfer-links";
+import { canInterruptDownload, canPauseWithdrawnVideo, videoTransferSource, withdrawalCandidates } from "../db/lifecycle/transfer-links";
+import { torrentReads } from "../db/lifecycle/transfers";
 import { claimManagedFile } from "../media/file-inventory";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import type { RequestClaim } from "@podible/engine/demand";
@@ -8,9 +9,9 @@ import type { Database } from "bun:sqlite";
 import { requests } from "../db/lifecycle/demand";
 import { pendingPublications, promoteEpisodes, publicationScope, stagePublication, clearPublication, stagedEpisodes, publicationOwner, publicationRecovery, type PendingPublication } from "../db/lifecycle/publications";
 import { usesLifecycle } from "../db/lifecycle/installation";
-import { attributedVideoVersions, recordTvVersion, videoVersionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
+import { attributedVideoVersions, recordTvVersion, versionHistory, videoVersionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import { recordTvRejectionRelease, recordTvVersionReleases } from "../db/lifecycle/releases";
-import { abandonedAttempts, finishVideoAttempt, latestTvJob, openVideoJobs, recordVideoDecision, startVideoAttempt, tvAttemptDemand, videoAttempts, videoHistory } from "../db/lifecycle/video-attempts";
+import { abandonedAttempts, finishVideoAttempt, latestTvJob, openVideoJobs, recordVideoDecision, sharedVideoHistory, startVideoAttempt, tvAttemptDemand, videoAttempts, videoHistory } from "../db/lifecycle/video-attempts";
 import { allocateItems } from "@podible/engine/demand";
 import { bindTransfer } from "../db/lifecycle/bindings";
 import { bindTvSource } from "../db/lifecycle/file-proofs";
@@ -379,12 +380,14 @@ export class TvRepo {
   }
 
   downloads(targetId: number) {
-    return this.db.query(`SELECT t.* FROM media_torrents t JOIN ${videoTransfers(this.db,"tv")} d ON d.torrent_id=t.id
+    const { shared, records } = torrentReads(this.db);
+    return this.db.query(`SELECT t.* FROM ${records} t JOIN ${videoTransferSource(shared)("tv")} d ON d.torrent_id=t.id
       WHERE d.target_id=? ORDER BY d.acquisition_id DESC,t.id DESC`).all(targetId) as TorrentRecord[];
   }
 
   acquisitionDownloads(acquisitionId: number) {
-    return this.db.query(`SELECT t.* FROM media_torrents t JOIN ${videoTransfers(this.db,"tv")} d ON d.torrent_id=t.id
+    const { shared, records } = torrentReads(this.db);
+    return this.db.query(`SELECT t.* FROM ${records} t JOIN ${videoTransferSource(shared)("tv")} d ON d.torrent_id=t.id
       WHERE d.acquisition_id=? ORDER BY t.id`).all(acquisitionId) as TorrentRecord[];
   }
 
@@ -393,12 +396,13 @@ export class TvRepo {
   }
 
   downloadBindings(acquisitionIds: number[]) {
+    const { shared, records } = torrentReads(this.db);
     return this.db.query<{ acquisitionId: number; torrentId: number; observation: string | null;
       client_id: string; native_id: string; location_json: string }, [string]>(`
       SELECT d.acquisition_id AS acquisitionId,t.id AS torrentId,t.observation_json AS observation,
         t.client_id,t.native_id,t.location_json
-      FROM json_each(?) ids JOIN ${videoTransfers(this.db,"tv")} d ON d.acquisition_id=ids.value
-      JOIN media_torrents t ON t.id=d.torrent_id
+      FROM json_each(?) ids JOIN ${videoTransferSource(shared)("tv")} d ON d.acquisition_id=ids.value
+      JOIN ${records} t ON t.id=d.torrent_id
       WHERE t.ownership_tag='Podible TV'
       AND NOT EXISTS (SELECT 1 FROM tv_acquisition_rejections r
         WHERE r.acquisition_id=d.acquisition_id AND r.torrent_id=t.id)
@@ -422,11 +426,12 @@ export class TvRepo {
   }
 
   siblingPackEvidence(targetId: number, acquisitionId: number) {
+    const { shared, keys } = torrentReads(this.db);
     return this.db.query<{ torrent_id: number; source_json: string; job_ids_json: string }, [number, number]>(`
       SELECT e.torrent_id,e.source_json,json_group_array(DISTINCT a.job_id) AS job_ids_json
-      FROM ${videoHistory(this.db,"tv").attempts} a JOIN ${videoTransfers(this.db,"tv")} d ON d.acquisition_id=a.id
+      FROM ${shared ? sharedVideoHistory("tv") : "tv_acquisitions"} a JOIN ${videoTransferSource(shared)("tv")} d ON d.acquisition_id=a.id
       JOIN tv_acquisition_pack_evidence e ON e.torrent_id=d.torrent_id
-      JOIN media_torrents t ON t.id=d.torrent_id AND t.ownership_tag='Podible TV'
+      JOIN ${keys} t ON t.id=d.torrent_id AND t.ownership_tag='Podible TV'
       WHERE a.target_id=? AND a.id<>? AND a.finished_at IS NULL AND a.job_id IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM job_commands c JOIN jobs j ON j.id=c.job_id AND j.execution_generation=c.generation
           WHERE c.job_id=a.job_id AND c.kind='cancel')
@@ -444,9 +449,11 @@ export class TvRepo {
 
   episodeRejections(targetId: number, episodeIds: number[]) {
     if (!episodeIds.length) return [];
+    const shared = usesLifecycle(this.db);
+    const identity = shared ? "lifecycle_transfers t ON t.id='torrent:' || r.torrent_id" : "media_torrents t ON t.id=r.torrent_id";
     return this.db.query<{ offer_key: string; native_id: string }, [number, string]>(`SELECT DISTINCT r.offer_key,t.native_id
-      FROM ${videoHistory(this.db,"tv").keys} a JOIN tv_acquisition_rejections r ON r.acquisition_id=a.id
-      JOIN media_torrents t ON t.id=r.torrent_id WHERE a.target_id=?
+      FROM ${shared ? "tv_attempt_keys" : "tv_acquisitions"} a JOIN tv_acquisition_rejections r ON r.acquisition_id=a.id
+      JOIN ${identity} WHERE a.target_id=?
       AND NOT EXISTS (SELECT 1 FROM json_each(?) wanted
         WHERE wanted.value NOT IN (SELECT value FROM json_each(r.episode_ids_json)))`).all(targetId, json(episodeIds));
   }
@@ -980,17 +987,18 @@ export class TvRepo {
     });
     if (!singles.length) return;
     // Read exact source bindings for the bounded season cohort, not all snatches for each acquisition.
-    const sourceJoin = usesLifecycle(this.db) ? `
+    const { shared, records } = torrentReads(this.db);
+    const sourceJoin = shared ? `
       JOIN lifecycle_version_transfers o ON o.version_id='tv:' || v.id AND o.acquisition_id='tv:' || h.acquisition_id
-      JOIN torrent_keys k ON k.transfer_id=o.transfer_id JOIN media_torrents t ON t.id=k.id` : `
-      JOIN ${videoTransfers(this.db,"tv")} d ON d.acquisition_id=h.acquisition_id
-      JOIN media_torrents t ON t.id=d.torrent_id
+      JOIN torrent_keys k ON k.transfer_id=o.transfer_id JOIN ${records} t ON t.id=k.id` : `
+      JOIN tv_acquisition_downloads d ON d.acquisition_id=h.acquisition_id
+      JOIN ${records} t ON t.id=d.torrent_id
         AND t.client_id=CASE WHEN json_valid(v.facts_json) THEN json_extract(v.facts_json,'$.source.ref.clientId') END
         AND t.native_id=CASE WHEN json_valid(v.facts_json) THEN json_extract(v.facts_json,'$.source.ref.nativeId') END`;
     const bindings = this.db.query<TorrentRecord & { version_id: number; acquisition_id: number; facts_json: string }, [string]>(`
       SELECT t.*,v.id AS version_id,h.acquisition_id,v.facts_json
-      FROM ${videoVersionKeys(this.db,"tv")} v
-      JOIN ${videoVersionHistory(this.db,"tv")} h ON v.id=h.version_id
+      FROM ${shared ? "tv_version_keys" : "tv_versions"} v
+      JOIN ${versionHistory(shared,"tv")} h ON v.id=h.version_id
       ${sourceJoin}
       WHERE v.id IN (SELECT value FROM json_each(?))
     `).all(json([version.id, ...singles.map(row => row.version_id)]));

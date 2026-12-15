@@ -1,5 +1,6 @@
 import { requestReads } from "../db/lifecycle/request-reads";
-import { bookRegistrations, videoTransfers, videoTransferSource } from "../db/lifecycle/transfer-links";
+import { bookRegistrationSql, videoTransfers, videoTransferSource } from "../db/lifecycle/transfer-links";
+import { torrentReads } from "../db/lifecycle/transfers";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { versionHistory } from "../db/lifecycle/video-versions";
 import type { Database } from "bun:sqlite";
@@ -42,7 +43,7 @@ export class TestRequests {
   mark(type: Kind, itemId: number, requestId: number, userId: number) {
     if (!this.db.inTransaction || !this.db.query("SELECT 1 FROM users WHERE id=? AND is_admin=1").get(userId))
       throw new Error("Test requests require an administrator and atomic creation");
-    const { n } = this.db.query("SELECT coalesce(max(id),0) n FROM media_torrents").get() as { n: number };
+    const { n } = this.db.query(`SELECT coalesce(max(id),0) n FROM ${torrentReads(this.db).keys}`).get() as { n: number };
     this.save({ kind: type, itemId, requestId, userId, afterTorrent: n, createdAt: new Date().toISOString(),
       phase: "testing", registrations: [] });
   }
@@ -99,8 +100,8 @@ export class TestRequests {
     const { shared } = reads;
     const claim = shared && !(done && type === "book") ? this.claim(test) : null;
     if (shared && !(done && type === "book") && !claim) return null;
-    const exists = (sql: string, ...args: number[]) => !!this.db.query(sql).get(...args);
-    const books = bookRegistrations(this.db);
+    const exists = (sql: string, ...args: (number | string)[]) => !!this.db.query(sql).get(...args);
+    const books = bookRegistrationSql(shared);
     const transfers = videoTransferSource(shared);
     const source = type === "book" ? books : transfers(type);
     if (type === "book") {
@@ -124,8 +125,18 @@ export class TestRequests {
       if (done && exists(type === "movie" ? `SELECT 1 FROM ${reads.movies} WHERE id=? AND active_version_id IS NOT NULL`
         : `SELECT 1 FROM ${reads.episodes} WHERE target_id=?`, itemId)) return null;
     }
-    const select = `SELECT torrent_id FROM ${source} WHERE ${type === "book" ? "book_id" : "target_id"}=?`;
-    const rows = this.db.query(`SELECT id,client_id clientId,native_id hash FROM media_torrents WHERE id IN (${select}) ORDER BY id LIMIT 65`).all(itemId);
+    // Preserve unmapped edges as nulls so validation rejects even a partially missing inventory.
+    const owner = type === "book" ? "book_id" : "target_id";
+    const links = type === "book"
+      ? "book_torrent_owners d LEFT JOIN torrent_keys k ON k.id=d.torrent_id"
+      : `${type}_attempt_keys d JOIN lifecycle_acquisition_transfers x ON x.acquisition_id='${type}:' || d.id
+          LEFT JOIN torrent_keys k ON k.transfer_id=x.transfer_id`;
+    const inventory = shared
+      ? `SELECT DISTINCT k.id,t.client_id clientId,t.native_id hash FROM ${links}
+          LEFT JOIN lifecycle_transfers t ON t.id=k.transfer_id`
+      : `SELECT DISTINCT t.id,t.client_id clientId,t.native_id hash FROM ${source} d
+          LEFT JOIN media_torrents t ON t.id=d.torrent_id`;
+    const rows = this.db.query(`${inventory} WHERE d.${owner}=? ORDER BY 1 LIMIT 65`).all(itemId);
     const offers = bookOfferKeys(this.db);
     // No result is also a test outcome. Never infer "nothing downloaded" from
     // missing bindings if there is any evidence of an import or release.
@@ -142,7 +153,7 @@ export class TestRequests {
         if (!history || !retainedHistory(this.db, "torrent:" + row.id, history)) return null;
       }
       if (row.id <= test.afterTorrent || exists(`SELECT 1 FROM ${books} WHERE torrent_id=? AND book_id<>?`, row.id, type === "book" ? itemId : -1)
-        || exists(`SELECT 1 FROM ${offers} WHERE info_hash=(SELECT native_id FROM media_torrents WHERE id=?) AND book_id<>?`, row.id, type === "book" ? itemId : -1)) return null;
+        || exists(`SELECT 1 FROM ${offers} WHERE info_hash=? AND book_id<>?`, row.hash, type === "book" ? itemId : -1)) return null;
       for (const format of ["movie", "tv"] as const) {
         if (exists(`SELECT 1 FROM ${transfers(format)} d
           WHERE d.torrent_id=? AND d.target_id<>?`, row.id, format === type ? itemId : -1)) return null;

@@ -33,7 +33,6 @@ import type { Generated, GeneratedAlways } from "kysely";
 
 const views = new Set([
   "lifecycle_demands", "lifecycle_seed_consumers", "lifecycle_suspensions", "lifecycle_transfer_files",
-  "media_torrents",
 ]);
 const identities = new Set([
   "asset_file_keys.inventory_id", "managed_content_file_keys.inventory_id", "manifestation_keys.version_id",

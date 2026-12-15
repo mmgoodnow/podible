@@ -1,6 +1,8 @@
-import { videoTransfers } from "../db/lifecycle/transfer-links";
+import { videoTransferSource } from "../db/lifecycle/transfer-links";
+import { torrentReads } from "../db/lifecycle/transfers";
+import { TorrentRecordsRepo, type TorrentRecord } from "./torrent-records";
 import { publicationReads } from "../db/lifecycle/publication-reads";
-import { versionHistory, videoVersionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
+import { versionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import type { Database } from "bun:sqlite";
 import { versionDownloads } from "../db/lifecycle/origins";
 import { blockedFile, blockedOffer, evidenceSchema, sourceSchema, stateKey } from "../db/lifecycle/release-evidence";
@@ -28,13 +30,17 @@ export type ReleaseNukeReceipt = {
 const reportKey = (reportId: string) => `release-health:report:${z.string().uuid().parse(reportId)}`;
 const versionSourceKey = (versionId: number) => `release-health:movie-version-source:${id.parse(versionId)}`;
 
+function releaseSource(row: TorrentRecord): ReleaseHealthSource {
+  return { id: row.id, clientId: row.client_id, nativeId: row.native_id, offerKey: row.offer_key };
+}
+
 /** Explicit trusted release defects, not inferred tracker registration/availability. */
 export class ReleaseHealthRepo {
   constructor(private db: Database, private beforeWrite: () => void = () => {}) {}
 
   source(torrentId: number): ReleaseHealthSource | null {
-    return this.db.query(`SELECT id,client_id AS clientId,native_id AS nativeId,offer_key AS offerKey
-      FROM media_torrents WHERE id=?`).get(id.parse(torrentId)) as ReleaseHealthSource | null;
+    const row = new TorrentRecordsRepo(this.db).byId(id.parse(torrentId));
+    return row && releaseSource(row);
   }
 
   evidence(torrentId: number): ReleaseHealthEvidence | null {
@@ -55,9 +61,7 @@ export class ReleaseHealthRepo {
   /** Selection evidence narrows a multi-attempt acquisition to its actual imported release. */
   versionSources(versionId: number): ReleaseHealthSource[] {
     const origins = versionDownloads(this.db, "movie:" + id.parse(versionId));
-    if (origins) return origins.map(row => ({
-      id: row.id, clientId: row.client_id, nativeId: row.native_id, offerKey: row.offer_key,
-    }));
+    if (origins) return origins.map(releaseSource);
     return this.legacyMovieSources(versionId);
   }
 
@@ -65,8 +69,8 @@ export class ReleaseHealthRepo {
     const pin = this.db.query("SELECT value_json FROM app_state WHERE key=?").get(versionSourceKey(versionId)) as { value_json: string } | null;
     if (pin) {
       const source = sourceSchema.parse(JSON.parse(pin.value_json));
-      const current = this.source(source.id);
-      if (current && JSON.stringify(current) !== JSON.stringify(source)) throw new Error("Pinned movie source identity changed");
+      const current = this.db.query<TorrentRecord,[number]>("SELECT * FROM media_torrents WHERE id=?").get(source.id);
+      if (current && JSON.stringify(releaseSource(current)) !== JSON.stringify(source)) throw new Error("Pinned movie source identity changed");
       return [source];
     }
     const rows = this.db.query(`SELECT DISTINCT t.id,t.client_id AS clientId,t.native_id AS nativeId,t.offer_key AS offerKey,
@@ -97,9 +101,9 @@ export class ReleaseHealthRepo {
       new InventoryStore(this.db).source(origin.version,origin.attempt,origin.transfer,release);
       return;
     }
-    const related = this.db.query(`SELECT 1 FROM ${videoVersionHistory(this.db,"movie")} h
-      JOIN ${videoTransfers(this.db,"movie")} d ON d.acquisition_id=h.acquisition_id
-      WHERE h.version_id=? AND d.torrent_id=?`).get(id.parse(versionId), id.parse(sourceTorrentId));
+    const related = this.db.query(`SELECT 1 FROM movie_versions h
+      JOIN movie_acquisition_downloads d ON d.acquisition_id=h.acquisition_id
+      WHERE h.id=? AND d.torrent_id=?`).get(id.parse(versionId), id.parse(sourceTorrentId));
     const source = this.source(sourceTorrentId);
     if (!related || !source) throw new Error("Movie source does not belong to the version acquisition");
     const key = versionSourceKey(versionId);
@@ -148,8 +152,7 @@ export class ReleaseHealthRepo {
 
   private legacyTvVersionBlocked(versionId: number) {
     const version = this.db.query<{ acquisition_id: number; facts_json: string }, [number]>(
-      `SELECT h.acquisition_id,v.facts_json FROM ${videoVersionKeys(this.db,"tv")} v
-       JOIN ${videoVersionHistory(this.db,"tv")} h ON v.id=h.version_id WHERE v.id=?`).get(versionId)!;
+      "SELECT acquisition_id,facts_json FROM tv_versions WHERE id=?").get(versionId)!;
     const source = JSON.parse(version.facts_json)?.source;
     if (typeof source?.ref?.nativeId === "string" &&
         this.isOfferBlocked({ key: source.offerKey ?? "", infoHash: source.ref.nativeId })) return true;
@@ -167,10 +170,11 @@ export class ReleaseHealthRepo {
     if (sources.length) return sources.some(source => this.evidence(source.id) ||
       this.isOfferBlocked({ key: source.offerKey, infoHash: source.nativeId }));
     // Ambiguous legacy lineage must not launder bytes from a known nuked attempt.
+    const { shared, records } = torrentReads(this.db);
     return this.db.query<{ key: string; infoHash: string }, [number]>(`
-      SELECT t.offer_key AS key,t.native_id AS infoHash FROM ${videoVersionHistory(this.db,"movie")} h
-      JOIN ${videoTransfers(this.db,"movie")} d ON d.acquisition_id=h.acquisition_id
-      JOIN media_torrents t ON t.id=d.torrent_id WHERE h.version_id=?`)
+      SELECT t.offer_key AS key,t.native_id AS infoHash FROM ${versionHistory(shared,"movie")} h
+      JOIN ${videoTransferSource(shared)("movie")} d ON d.acquisition_id=h.acquisition_id
+      JOIN ${records} t ON t.id=d.torrent_id WHERE h.version_id=?`)
       .all(id.parse(versionId)).some(source => this.isOfferBlocked(source));
   }
 

@@ -3,6 +3,7 @@ import { consumerManifest, transferClaims } from "@podible/lifecycle/store";
 import type { TorrentRecord } from "../../media/torrent-records-schema";
 import { requestReads } from "./request-reads";
 import { usesLifecycle } from "./installation";
+import { torrentSql } from "./transfers";
 
 type Video = "movie" | "tv";
 
@@ -20,8 +21,8 @@ export function bookConsumers(db: Database) {
 
 // Collectors must count one registration even when it supplies several items.
 // Stable ordering makes a consumer change invalidate the saved observation.
-export function bookRegistrations(db: Database) {
-  if (!usesLifecycle(db)) return `(SELECT torrent_id,book_id,created_at,1 AS consumers_complete,
+export function bookRegistrationSql(shared: boolean) {
+  if (!shared) return `(SELECT torrent_id,book_id,created_at,1 AS consumers_complete,
     CASE WHEN release_id IS NULL THEN '[]' ELSE json_array(release_id) END AS release_ids
     FROM book_torrent_bindings)`;
   // An unrecognized acquisition cannot be treated as an orphan. Require
@@ -77,8 +78,11 @@ export function canInterruptDownload(db: Database, kind: Video, torrent: number,
 }
 
 export function withdrawalCandidates(db: Database, kind: Video, client: string) {
-  return db.query<TorrentRecord,[string]>(`SELECT * FROM media_torrents WHERE client_id=? AND id IN (
-    SELECT d.torrent_id FROM ${videoTransfers(db,kind)} d JOIN ${requestReads(db)[kind]} r ON r.target_id=d.target_id
+  const requests = requestReads(db);
+  const { records } = torrentSql(requests.shared);
+  const downloads = videoTransferSource(requests.shared)(kind);
+  return db.query<TorrentRecord,[string]>(`SELECT * FROM ${records} WHERE client_id=? AND id IN (
+    SELECT d.torrent_id FROM ${downloads} d JOIN ${requests[kind]} r ON r.target_id=d.target_id
     WHERE r.withdrawn_at IS NOT NULL) ORDER BY id`).all(client);
 }
 

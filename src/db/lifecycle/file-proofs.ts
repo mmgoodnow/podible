@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { usesLifecycle } from "./installation";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { importSeedFiles } from "./seed-files";
+import { torrentSql } from "./transfers";
 import { versionHistory } from "./video-versions";
 
 // SQLite compares booleans and numeric strings equal to integer IDs.
@@ -16,8 +17,8 @@ function movieEvidence(importing: boolean) {
     LEFT JOIN ${importing ? "movie_acquisitions" : "movie_attempt_keys"} a ON a.id=v.acquisition_id
     LEFT JOIN app_state p ON p.key='release-health:movie-version-source:' || v.version_id
   ), claims AS (
-    SELECT e.*,t.id AS torrent_id,t.client_id,t.native_id FROM evidence e
-    LEFT JOIN media_torrents t ON t.id=CASE WHEN pin IS NOT NULL THEN
+    SELECT e.*,t.id AS torrent_id,t.client_id,t.native_id,t.offer_key FROM evidence e
+    LEFT JOIN ${torrentSql(!importing).records} t ON t.id=CASE WHEN pin IS NOT NULL THEN
       CASE WHEN json_valid(pin) THEN pin ->> '$.id' END ELSE receipt ->> '$.downloadId' END
     AND t.id BETWEEN 1 AND 9007199254740991
     AND CASE WHEN pin IS NOT NULL THEN CASE WHEN json_valid(pin) THEN
@@ -62,13 +63,13 @@ function origins(family: "movie" | "tv" | "book", importing: boolean) {
     FROM manifestations v JOIN lifecycle_file_sources s ON s.version_id='book:' || v.id
     JOIN releases r ON 'book:' || r.id=+s.acquisition_id AND r.book_id=v.book_id AND r.media_type=v.kind
     JOIN book_torrent_bindings b ON b.release_id=r.id AND b.book_id=r.book_id
-    JOIN media_torrents t ON t.id=b.torrent_id AND t.native_id=lower(r.info_hash)`;
+    JOIN lifecycle_transfers t ON t.id='torrent:' || b.torrent_id AND t.native_id=lower(r.info_hash)`;
   if (family === "tv") return `${insert}
-    SELECT h.id,h.acquisition_id,'torrent:' || t.id
+    SELECT h.id,h.acquisition_id,d.transfer_id
     FROM ${importing ? "tv_versions" : "tv_version_keys"} v
     JOIN lifecycle_versions h ON h.id='tv:' || v.id
     JOIN lifecycle_acquisition_transfers d ON d.acquisition_id=h.acquisition_id
-    JOIN media_torrents t ON t.id=substr(d.transfer_id,9) AND 'torrent:' || t.id=d.transfer_id
+    JOIN ${torrentSql(!importing).records} t ON t.id=substr(d.transfer_id,9) AND 'torrent:' || t.id=d.transfer_id
     WHERE json_valid(v.facts_json) AND h.acquisition_id GLOB 'tv:*'
       ${importing ? "" : "AND v.id=?1"} AND ${tvIdentity}`;
   return `WITH ${movieEvidence(importing)} ${insert}
@@ -103,7 +104,7 @@ function captureReleases(db: Database, version?: string, importing = false) {
   // The offline importer runs before numeric catalog IDs have indexed
   // lifecycle keys. Build those joins once, not per file or registration.
   const keys = importing ? `WITH
-    torrent_keys AS MATERIALIZED (SELECT 'torrent:' || id AS transfer_id,offer_key FROM media_torrents),
+    torrent_keys AS MATERIALIZED (SELECT 'torrent:' || id AS transfer_id,offer_key FROM ${torrentSql(false).keys}),
     tv_version_keys AS MATERIALIZED (SELECT 'tv:' || id AS version_id,facts_json FROM tv_versions)` : "";
   db.run(`
     ${keys}
@@ -136,12 +137,13 @@ export function backfillFileProofs(db: Database) {
   // clear unknown holds or replace an existing source during the upgrade.
   const held = db.query<{ id: number }, []>(`
     SELECT v.id FROM lifecycle_origin_holds h JOIN tv_version_keys v USING(version_id)
-    JOIN media_torrents t ON t.client_id=h.client_id AND t.native_id=h.native_id
+    JOIN lifecycle_transfers t ON t.client_id=h.client_id AND t.native_id=h.native_id
+    JOIN torrent_keys k ON k.transfer_id=t.id
     WHERE NOT EXISTS (SELECT 1 FROM lifecycle_version_transfers o WHERE o.version_id=h.version_id)
       AND CASE WHEN json_valid(v.facts_json) THEN
         v.facts_json ->> '$.source.ref.clientId'=h.client_id
         AND v.facts_json ->> '$.source.ref.nativeId'=h.native_id
-        AND v.facts_json ->> '$.source.offerKey'<>t.offer_key END`).all();
+        AND v.facts_json ->> '$.source.offerKey'<>k.offer_key END`).all();
   for (const { id } of held) {
     db.query(origins("tv",false)).run(id);
     captureReleases(db, "tv:" + id);
@@ -181,7 +183,7 @@ export function bindTvSource(db: Database, id: number, attempt: number, facts: s
       'torrent:' || t.id AS transfer,'offer:' || coalesce(v.facts_json ->> '$.source.offerKey',t.offer_key) AS release,
       EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers d
         WHERE d.acquisition_id=?2 AND d.transfer_id='torrent:' || t.id) AS bound
-    FROM v LEFT JOIN media_torrents t ON ${tvIdentity}`).get(facts,acquisition)!;
+    FROM v LEFT JOIN ${torrentSql(true).records} t ON ${tvIdentity}`).get(facts,acquisition)!;
   if (row.client===null && row.native===null) return;
   if (row.bound && row.transfer && row.release) {
     inventory.source(version,acquisition,row.transfer,row.release);
@@ -197,13 +199,13 @@ export function importPendingSources(db: Database, importing = false) {
   if (!db.inTransaction) throw new Error("Source conversion requires a transaction");
   if (!db.query("SELECT 1 FROM lifecycle_origin_holds WHERE client_id IS NOT NULL AND native_id IS NOT NULL").get()) return;
   db.exec(`WITH ${movieEvidence(importing)}, candidates AS (
-    SELECT 'movie:' || c.id AS version_id,t.id,t.client_id,t.native_id,t.offer_key
-    FROM claims c JOIN media_torrents t ON t.id=c.torrent_id
+    SELECT 'movie:' || c.id AS version_id,c.torrent_id AS id,c.client_id,c.native_id,c.offer_key
+    FROM claims c WHERE c.torrent_id IS NOT NULL
     UNION ALL
     SELECT 'tv:' || v.id,t.id,t.client_id,t.native_id,coalesce(v.facts_json ->> '$.source.offerKey',t.offer_key)
     FROM ${importing ? "tv_versions" : "tv_version_keys"} v
     JOIN lifecycle_origin_holds held ON held.version_id='tv:' || v.id
-    JOIN media_torrents t ON t.client_id=held.client_id AND t.native_id=held.native_id
+    JOIN ${torrentSql(!importing).records} t ON t.client_id=held.client_id AND t.native_id=held.native_id
     WHERE CASE WHEN json_valid(v.facts_json) THEN ${tvIdentity} END
   )
   UPDATE lifecycle_origin_holds AS h SET expected_transfer='torrent:' || c.id,expected_release='offer:' || c.offer_key

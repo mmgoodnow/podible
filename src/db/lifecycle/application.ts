@@ -9,7 +9,7 @@ import { migrateBookVersions } from "./book-versions";
 import { preparePublications, pendingPublications } from "./publications";
 import { publicationReads } from "./publication-reads";
 import { migrateFiles } from "./files";
-import { migrateTransfers } from "./transfers";
+import { migrateTransfers, torrentSql } from "./transfers";
 import { importTransferFiles } from "./file-proofs";
 import { migrateBindings } from "./bindings";
 import { bookReleaseRows, migrateBookAttempts } from "./book-attempts";
@@ -88,6 +88,7 @@ export function convertApplication(db: Database) {
     const offers = dbSql.selectFrom(bookReleaseRows(db)).selectAll().compile();
     if (offers.parameters.length) throw new Error("Conversion requires a complete book release inventory");
     const replacements = new Map<string,string>([
+      ["media_torrents", torrentSql(true).records],
       ["movie_targets",selections.movies], ["tv_targets",selections.tv], ["tv_active_episodes",selections.episodes],
       ["releases",`(${offers.sql})`],
       ["managed_content_files",`(SELECT k.id,f.path AS relative_path,f.size_bytes,k.probe_json,k.created_at
@@ -112,8 +113,12 @@ export function convertApplication(db: Database) {
     }
     for (const [name, columns] of Object.entries(relations)) {
       const old = "original_" + name;
-      const current = replacements.get(name) ?? name;
-      if (db.query(`SELECT ${columns} FROM ${current} EXCEPT SELECT * FROM ${old} LIMIT 1`).get() ||
+      const current = replacements.get(name);
+      if (!current) throw new Error(`Missing lifecycle comparison for ${name}`);
+      if (db.query("SELECT 1 FROM sqlite_schema WHERE name=?").get(name))
+        throw new Error(`Obsolete lifecycle relation still installed: ${name}`);
+      if (db.query(`SELECT 1 WHERE (SELECT count(*) FROM ${current})<>(SELECT count(*) FROM ${old})`).get() ||
+          db.query(`SELECT ${columns} FROM ${current} EXCEPT SELECT * FROM ${old} LIMIT 1`).get() ||
           db.query(`SELECT * FROM ${old} EXCEPT SELECT ${columns} FROM ${current} LIMIT 1`).get())
         throw new Error("Lifecycle conversion mismatch: " + name);
       db.exec(`DROP TABLE temp.${old}`);

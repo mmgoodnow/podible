@@ -5,6 +5,7 @@ import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { collectTransferMetrics } from "../../src/media/transfer-metrics-collect";
 import { crossSeedCommandSchema, crossSeedStateKey } from "../../src/media/cross-seed-state";
@@ -66,10 +67,16 @@ test("an unregistered format or mismatched storage root cannot acquire a reuse r
   } finally { await f.close(); }
 });
 
-test("collector persists all registered movie/book reuse telemetry, sanitizes trackers, and attributes multi-tracker traffic once", async () => {
+test.each(["legacy", "shared"])("%s collector persists all registered movie/book reuse telemetry, sanitizes trackers, and attributes multi-tracker traffic once", async layout => {
   const f = await fixture();
   try {
+    if (layout === "shared") {
+      convertApplication(f.db);
+      // An external transfer has no local registration for the collector to sample.
+      f.db.run("INSERT INTO lifecycle_transfers(id,client_id,native_id) VALUES('external','other','external')");
+    }
     const first = await f.add(1), second = await f.add(2, ["tracker.example", "other.example"], true), book = await f.add(3, ["book.example"], true, true);
+    expect(f.repo.transferMetrics.inventoryCount()).toBe(3);
     expect(f.repo.transferMetrics.status().summary).toBeNull();
     await collectTransferMetrics(f.repo, f.adapters);
     const status = f.repo.transferMetrics.status({}, f.now());

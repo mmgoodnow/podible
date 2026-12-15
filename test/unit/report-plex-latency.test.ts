@@ -54,7 +54,8 @@ test.each(["legacy","revision 8","current"])("the read-only Plex timing report r
           CREATE TABLE lifecycle_acquisitions(id TEXT, reason, created_at, finished_at);
           CREATE TABLE lifecycle_acquisition_transfers(acquisition_id TEXT, transfer_id TEXT);
           CREATE TABLE jobs(id, acquisition_id TEXT);
-          CREATE TABLE torrent_keys AS SELECT id,'torrent:'||id AS transfer_id FROM media_torrents;
+          CREATE TABLE torrent_keys AS SELECT id,'torrent:'||id AS transfer_id,observation_json FROM media_torrents;
+          DROP TABLE media_torrents;
           CREATE TABLE lifecycle_version_transfers(version_id,acquisition_id,transfer_id);
           CREATE TABLE lifecycle_origin_holds(version_id);
           DROP TABLE app_state;

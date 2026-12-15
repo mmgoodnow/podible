@@ -1,8 +1,18 @@
 import type { Database } from "bun:sqlite";
 import { usesLifecycle } from "./installation";
 
-export function torrentMetadataTable(db: Database) {
-  return usesLifecycle(db) ? "torrent_keys" : "media_torrents";
+export function torrentSql(shared: boolean) {
+  return {
+    shared,
+    keys: shared ? "torrent_keys" : "media_torrents",
+    records: shared ? `(SELECT k.id,t.client_id,t.native_id,k.location_json,k.offer_key,k.observation_json,
+      k.backend,k.root_path,k.root_token,k.ownership_tag,k.stewardship_binding_json
+      FROM torrent_keys k JOIN lifecycle_transfers t ON t.id=k.transfer_id)` : "media_torrents",
+  };
+}
+
+export function torrentReads(db: Database) {
+  return torrentSql(usesLifecycle(db));
 }
 
 /** Inside the offline conversion, after importing transfer identities. */
@@ -32,10 +42,6 @@ export function migrateTransfers(db: Database) {
       WHERE name='new_torrent_keys' AND EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='torrent_keys');
     DROP TABLE torrent_keys;
     ALTER TABLE new_torrent_keys RENAME TO torrent_keys;
-    CREATE VIEW media_torrents AS
-      SELECT k.id,t.client_id,t.native_id,k.location_json,k.offer_key,k.observation_json,
-        k.backend,k.root_path,k.root_token,k.ownership_tag,k.stewardship_binding_json
-      FROM torrent_keys k JOIN lifecycle_transfers t ON t.id=k.transfer_id;
     CREATE TRIGGER delete_torrent_transfer AFTER DELETE ON torrent_keys BEGIN
       DELETE FROM lifecycle_transfers WHERE id=OLD.transfer_id;
     END;

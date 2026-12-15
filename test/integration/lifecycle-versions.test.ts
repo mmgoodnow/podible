@@ -105,8 +105,7 @@ test("mixed catalog reopens with only one writable request and attempt history",
       ('book_requests','movie_requests','tv_requests','tv_request_episodes','movie_publications','tv_publications',
        'manifestations','book_torrent_bindings','asset_files','managed_content_files','releases')`).all()).toEqual([]);
     expect(db.query(`SELECT name FROM sqlite_schema WHERE name IN
-      ('movie_targets','tv_targets','tv_active_episodes')`).all()).toEqual([]);
-    expect(() => db.exec("DELETE FROM media_torrents")).toThrow(/view/);
+      ('movie_targets','tv_targets','tv_active_episodes','media_torrents')`).all()).toEqual([]);
     const store = new LifecycleStore(db);
     expect(() => repo.movies.selectVersion(4,2,1)).toThrow("changed during publication");
     expect(() => repo.tv.promotePublication(4,2,1)).toThrow("expected revision");

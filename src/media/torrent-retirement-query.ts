@@ -1,5 +1,6 @@
 import { publicationReads } from "../db/lifecycle/publication-reads";
-import { bookRegistrations } from "../db/lifecycle/transfer-links";
+import { bookRegistrationSql } from "../db/lifecycle/transfer-links";
+import { torrentSql } from "../db/lifecycle/transfers";
 import { bookFilesUnder } from "./file-inventory";
 import { executionJoin, liveExecution } from "../db/execution-link";
 import { retainedHistory, type WithdrawalHistory } from "@podible/lifecycle/retirement";
@@ -24,8 +25,7 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
       return { complete:false, count, jobIds, activePublications };
     if (withdrawal && (!withdrawal.withdrawn || binding.packHistory || binding.media === "books"))
       return { complete:false, count, jobIds, activePublications };
-    const records = converted ? `(SELECT k.id,k.location_json,t.client_id,t.native_id
-      FROM torrent_keys k JOIN lifecycle_transfers t ON k.transfer_id=t.id)` : "media_torrents";
+    const { records } = torrentSql(converted);
     const offers = converted ? "book_offers" : "releases";
     if (converted && get(`
       SELECT 1 FROM lifecycle_origin_holds
@@ -37,7 +37,7 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
       return { complete: false, count, jobIds, activePublications };
     count += bookFilesUnder(db, binding.directory);
     if (binding.media === "books") {
-      const row = get(`SELECT b.book_id,json_array_length(b.release_ids) AS consumers FROM ${bookRegistrations(db)} b
+      const row = get(`SELECT b.book_id,json_array_length(b.release_ids) AS consumers FROM ${bookRegistrationSql(converted)} b
         JOIN ${records} t ON t.id=b.torrent_id WHERE b.consumers_complete AND t.client_id=? AND t.native_id=?`, binding.clientId, binding.hash);
       if (!row) return { complete: false, count, jobIds, activePublications };
       count += number("SELECT EXISTS(SELECT 1 FROM books WHERE id=?) AS n", Number(row.book_id));
@@ -71,7 +71,7 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
             UNION ALL SELECT 1 FROM movie_version_files WHERE file_id IN (SELECT file_id FROM tv_version_files WHERE version_id=?1)
             UNION ALL SELECT 1 FROM media_content_losses WHERE file_id IN (SELECT file_id FROM tv_version_files WHERE version_id IN (?1,?2))
             LIMIT 1`,candidateVersionId,packVersionId);
-        const conflict = fileConflict || get(`SELECT 1 FROM ${bookRegistrations(db)} WHERE torrent_id=?
+        const conflict = fileConflict || get(`SELECT 1 FROM ${bookRegistrationSql(converted)} WHERE torrent_id=?
           UNION ALL SELECT 1 FROM ${offers} WHERE info_hash=?
           UNION ALL SELECT 1 FROM ${records} t JOIN ${records} owned ON owned.id=?
             WHERE t.id<>owned.id AND CASE WHEN json_valid(t.location_json) THEN

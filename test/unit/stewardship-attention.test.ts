@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { TorrentStewardship, stewardshipBinding, stewardshipBindingPage } from "../../src/media/torrent-stewardship";
 import { stewardshipHealth, type StewardshipObservation } from "../../src/media/torrent-stewardship-types";
@@ -29,13 +30,14 @@ function fixture() {
   return { db, repo, service, book };
 }
 
-test("SQL attention pagination reaches a problem beyond 25/50 healthy bindings and counts all scoped healthy rows", () => {
+test.each(["legacy", "shared"])("%s SQL attention pagination reaches a problem beyond 25/50 healthy bindings and counts all scoped healthy rows", layout => {
   const f = fixture();
   try {
     for (let n = 1; n <= 51; n++) f.book(n);
     f.book(52, { state: "paused-incomplete" });
     f.db.query("INSERT INTO media_torrents(client_id,native_id,location_json,offer_key) VALUES(?,?,?,'fixture')")
       .run(clientId, "a".repeat(40), JSON.stringify({ rootId: "tv", relativePath: "unknown" }));
+    if (layout === "shared") convertApplication(f.db);
     const legacy = f.db.query("SELECT key,value_json FROM app_state WHERE key LIKE 'torrent-stewardship:v1:observation:%' ORDER BY key").all();
     expect(backfillStewardshipStatusIndex(f.db)).toEqual({ scannedCount: 53, indexedCount: 52 });
     expect(f.db.query("SELECT key,value_json FROM app_state WHERE key LIKE 'torrent-stewardship:v1:observation:%' ORDER BY key").all()).toEqual(legacy);

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { hasTorrentStewardshipBindings, TorrentStewardship, type StewardshipConnection } from "../../src/media/torrent-stewardship";
 import { MINIMUM_SEED_SECONDS, STEWARDSHIP_INTERVAL_MS } from "../../src/media/torrent-stewardship-types";
@@ -79,9 +80,10 @@ test("status is bounded and read-only: never queries the daemon, initializes set
   } finally { await s.close(); }
 });
 
-test("collection rotates bounded books/movie/TV batches and persists safe actual seed observations across repository recreation", async () => {
+test.each(["legacy", "shared"])("%s collection rotates bounded books/movie/TV batches and persists safe actual seed observations across repository recreation", async layout => {
   const s = await setup();
   try {
+    if (layout === "shared") convertApplication(s.db);
     expect(await s.collect()).toMatchObject({ source: "books", observedCount: 1 });
     expect(await s.collect()).toMatchObject({ source: "screen", observedCount: 2 });
     expect(s.calls.map((call) => call.ids)).toEqual([[hashes.books], [hashes.movies, hashes.tv]]);

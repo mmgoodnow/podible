@@ -52,6 +52,7 @@ function snapshotRevision(app: Database, schema: number, owners: string[]) {
   if (!app.query("SELECT 1 FROM sqlite_schema WHERE name GLOB 'lifecycle_*' LIMIT 1").get() &&
       !owners.some(name => name.endsWith("_version_keys"))) return null;
   const required = ["lifecycle_requests", "lifecycle_acquisitions", "lifecycle_versions",
+    "torrent_keys", "lifecycle_transfers",
     "book_request_keys", "movie_attempt_keys", "tv_attempt_keys", "movie_version_keys", "tv_version_keys",
     "movie_target_keys", "tv_target_keys", "lifecycle_tv_items", "lifecycle_publications", "lifecycle_publication_scopes"];
   if (schema !== 74 || !required.every(name => owners.includes(name)) ||
@@ -59,9 +60,10 @@ function snapshotRevision(app: Database, schema: number, owners: string[]) {
     throw new Error("Unsupported lifecycle snapshot");
   const rows = app.query<{ revision: number }, []>("SELECT revision FROM lifecycle_installation LIMIT 2").all();
   const value = rows[0]?.revision;
-  if (rows.length !== 1 || value === undefined || ![20,21,22,23,revision].includes(value))
+  if (rows.length !== 1 || value === undefined || ![20,21,22,23,24,revision].includes(value))
     throw new Error("Unsupported lifecycle snapshot");
   const lastView: Record<string, number> = { movie_versions: 20, tv_versions: 20, asset_files: 21,
+    media_torrents: 24,
     managed_content_files: 22, releases: 22, movie_targets: 23, tv_targets: 23, tv_active_episodes: 23 };
   const oldRelations = app.query<{ name: string; type: string }, [string]>(
     "SELECT name,type FROM sqlite_schema WHERE name IN (SELECT value FROM json_each(?))").all(JSON.stringify(Object.keys(lastView)));
