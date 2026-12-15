@@ -1,4 +1,4 @@
-import { retentionRelations } from "../db/retention-relations";
+import { retentionRelations, sharedVersionFiles } from "../db/retention-relations";
 import { managedFile, bookUsesPath } from "./file-inventory";
 import type { Database } from "bun:sqlite";
 import { advanceTv, deselectEpisode, selectEpisode } from "../db/lifecycle/publications";
@@ -109,6 +109,8 @@ export class TvRetentionRepo {
       throw new Error("TV retention configuration changed");
     const root = JSON.parse(settings.value_json).tv?.managedRoot;
     const ids = plan.files.map((file) => file.id), placeholders = ids.map(() => "?").join(",");
+    if (sharedVersionFiles(this.db, ids, { tv: plan.scope.targetId, episodes: plan.episodes.map(e => e.id) }).length)
+      throw new Error("TV object is shared outside the eviction set");
     const currentBindings = tvSeedBindings(this.db, ids);
     const expectedBindings = plan.downloads.flatMap((download) => download.fileIds.map((fileId) => ({ id: download.id,
       client_id: download.clientId, native_id: download.nativeId, location_json: download.locationJson, file_id: fileId })))

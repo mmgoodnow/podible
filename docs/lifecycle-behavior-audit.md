@@ -12,6 +12,13 @@ An old test of a job count is not evidence that the user needs that many jobs.
 | No completion events, 90 seconds left, 5 second poll setting | Ebook checked every second, audiobook every two, video every five | [Use remaining bytes and speed](../src/worker/media-completion.ts) for all: two seconds. Event-driven waits are unaffected. |
 | Download finished | Books scheduled a separate import, video continued | [Checkpoint inspection](../src/worker/downloads.ts) and continue. If the worker dies, resume without another transfer. Keep the requested edition and part order. |
 | A confirmed bad release | Individual handlers chose whether to search again | [One replacement rule](../packages/engine/acquisition.ts). A fixed selection cannot silently become a different release. A storage outage is not a rejection. |
+| Same file and torrent, second consumer | Movie and TV retention could miss versions outside their catalog views | [Check every version membership](../src/db/retention-relations.ts) before proposing removal and again before executing it. |
+
+On isolated converted databases, a [synthetic published version](../test/fixtures/shared-version.ts)
+used a movie or episode file and its exact transfer. Both previews still
+allowed eviction. Adding the consumer after queuing also passed both final
+checks. All four cases now block eviction. This does not establish whether
+such a file exists on a live installation.
 
 ## Open differences
 
@@ -20,7 +27,6 @@ each with the same inputs across consumers before marking it fixed.
 
 | Situation | Difference to eliminate | Product rule to test |
 | --- | --- | --- |
-| Shared physical file | [Retention](../src/db/retention-relations.ts) relies on family projections | Any additional version or seed must block deletion, even for an unknown family. Recheck at execution. |
 | Seed retirement | [Transfer controls](../src/media/transfer-controls.ts) and [torrent retirement](../src/media/torrent-retirement.ts) require different evidence | Verify identity, ownership, actual seeding time and tracker state before removal. |
 | Last request withdrawn | [Books](../src/library/book-catalog.ts) can retain a library claim, [movies](../src/movies/maintenance.ts) reconcile incomplete transfers differently, [item operations](../src/worker/item-operation.ts) can lose an in-flight publication | Retaining a copy does not itself authorize new downloads. Reconcile issued effects. Never pause a shared transfer. |
 | Confirmed defect | [Release health](../src/media/release-health.ts) follows movie provenance more completely than other files | Block known defective sources for acquisition and reuse, without granting permission to replace an explicit selection. |

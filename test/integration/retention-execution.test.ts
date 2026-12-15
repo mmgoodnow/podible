@@ -7,6 +7,7 @@ import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
+import { publishSharedVersion } from "../fixtures/shared-version";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import { refreshProofs } from "../../src/db/lifecycle/file-proofs";
 import { BooksRepo } from "../../src/repo";
@@ -115,6 +116,21 @@ async function fixture(native = false) {
     async [Symbol.asyncDispose]() { db.close(); await fs.rm(root, { recursive: true, force: true }); },
   };
 }
+
+for (const late of [false, true]) test(`movie cleanup protects an unprojected version (late=${late})`, async () => {
+  await using f = await fixture();
+  const movie = await f.add(1);
+  convertApplication(f.db);
+  expect((await previewRetention(f.repo, f.adapters)).candidates[0]?.eligible).toBe(true);
+  const queued = late && await queueMovieEviction(f.repo, {
+    targetId: movie.requested.targetId, expectedRevision: 1, reason: "Shared file test",
+  }, f.adapters);
+  publishSharedVersion(f.db, movie.fileId);
+  expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  if (queued) expect(() => f.repo.retention.assertEviction(queued.evictionId)).toThrow(/shared/);
+  else expect((await previewRetention(f.repo, f.adapters)).candidates[0]?.eligible).toBe(false);
+  expect((await fs.stat(movie.canonical)).size).toBe(5000);
+});
 
 test("converted retention protects a movie used by an additional seed", async () => {
   await using f = await fixture();

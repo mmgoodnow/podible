@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { retentionRelations } from "./retention-relations";
+import { retentionRelations, sharedVersionFiles } from "./retention-relations";
 import { videoHistory } from "./lifecycle/video-attempts";
 import { pendingPublications } from "./lifecycle/publications";
 
@@ -55,6 +55,9 @@ export function retentionInventory(db: Database, targetId: number, root: string,
       tables.set(name, { columns, rows });
     }
     if (required.some(name => !tables.has(name))) throw new Error("Retention inventory is incomplete");
+    const files = tables.get("managed_content_files")!.rows.map(row => String(row.id));
+    const shared = sharedVersionFiles(db, files, { movie: targetId });
+    if (shared.length) tables.set("lifecycle_version_files", { columns: ["file_id"], rows: shared });
     return tables;
   })();
 }

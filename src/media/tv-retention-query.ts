@@ -2,7 +2,7 @@ import { pendingPublications } from "../db/lifecycle/publications";
 import { requestReads } from "../db/lifecycle/request-reads";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { bookUsesPath } from "./file-inventory";
-import { retentionRelations } from "../db/retention-relations";
+import { retentionRelations, sharedVersionFiles } from "../db/retention-relations";
 import { tvSeedBindings } from "../db/lifecycle/origins";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import path from "node:path";
@@ -57,6 +57,7 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
     const hasLossTable = !!all("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_content_losses'").length;
     const losses = hasLossTable ? all(`SELECT file_id FROM media_content_losses WHERE file_id IN (${fileMarks}) LIMIT 21`, ...fileIds) : [];
     const shared = new Set(associations.filter((row) => row.target_id !== scope.targetId).map((row) => String(row.file_id)));
+    for (const row of sharedVersionFiles(db, fileIds, { tv: scope.targetId, episodes: ids })) shared.add(row.file_id);
     let referencesKnown = true;
     for (const { name } of retentionRelations(db)) {
       const quoted = `"${String(name).replace(/"/g, '""')}"`;

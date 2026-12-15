@@ -1,6 +1,6 @@
 import { requestReads } from "../db/lifecycle/request-reads";
 import { videoHistory } from "../db/lifecycle/video-attempts";
-import { retentionRelations } from "../db/retention-relations";
+import { retentionRelations, sharedVersionFiles } from "../db/retention-relations";
 import { managedFile, bookUsesPath } from "./file-inventory";
 import type { Database } from "bun:sqlite";
 import { pendingPublications, selectMovie } from "../db/lifecycle/publications";
@@ -293,6 +293,8 @@ export class RetentionRepo implements TransactionalRepository {
     const retired = new Set(this.retiredFileIds(plan.targetId));
     const actual = [...new Set(references.map((row) => row.file_id))].filter((id) => !retired.has(id) || plan.files.some((file) => file.id === id)).sort(), expected = plan.files.map((file) => file.id).sort();
     if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error("Movie file inventory changed");
+    if (sharedVersionFiles(this.db, expected, { movie: plan.targetId }).length)
+      throw new Error("Movie object is shared outside the eviction set");
     const settings = parseSettings((this.db.query("SELECT value_json FROM settings WHERE id=1").get() as { value_json: string }).value_json);
     const tables = retentionRelations(this.db);
     const fileTables = tables.filter(({ name }) => name !== "movie_version_files" && /^[a-z_]+$/.test(name) &&

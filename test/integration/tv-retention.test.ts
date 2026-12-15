@@ -8,6 +8,7 @@ import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
+import { publishSharedVersion } from "../fixtures/shared-version";
 import { BooksRepo } from "../../src/repo";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { prepareVideoStorage } from "../../src/media/video-storage";
@@ -136,6 +137,18 @@ test("whole-season audit uses exact global episode history and real independent 
   expect(result.seeding.state).toBe("verified-independent-seed-store"); expect(result.seeding.obligations[0]!.verifiedSecondsSeeded).toBe(0);
   expect(result.planReclaimableBytes).toBeGreaterThan(0); expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(changes);
   expect(JSON.stringify(result)).not.toContain("private-plex-token"); expect(f.rpcCalls.every((method) => method === "torrent-get")).toBe(true);
+});
+
+for (const late of [false, true]) test(`TV cleanup protects an unprojected version (late=${late})`, async () => {
+  await using f = await fixture();
+  convertApplication(f.db);
+  expect((await f.service().audit(f.scope)).eligible).toBe(true);
+  const queued = late && await f.queue();
+  publishSharedVersion(f.db, f.files[0]!.id);
+  expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  if (queued) expect(() => f.repo.tvRetention.assert(queued.evictionId!)).toThrow(/shared/);
+  else expect((await f.service().audit(f.scope)).eligible).toBe(false);
+  for (const file of f.files) expect(await fs.readFile(file.canonical)).toEqual(file.bytes);
 });
 
 test("a change to the retention reserve invalidates a queued TV eviction plan", async () => {
