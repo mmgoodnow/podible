@@ -17,7 +17,7 @@ for one layer, not for integration with the server.
 
 | Owner | What it owns | Current evidence / remaining gate |
 |---|---|---|
-| [Lifecycle storage](../packages/lifecycle/schema.ts) | Work, item, demand, release, attempt, transfer, file, version, publication and the links between them | [Converted application databases](../src/db/lifecycle/application.ts) use shared requests, attempts, transfer identities, file paths and sizes. The [full inventory conversion](../src/db/lifecycle/convert.ts) is still a separate rehearsal. **Startup does not convert production.** |
+| [Lifecycle storage](../packages/lifecycle/schema.ts) | Work, item, demand, release, attempt, transfer, file, version, publication and the links between them | [Converted application databases](../src/db/lifecycle/application.ts) now use all nine shared records. Family keys and read-only projections still support old readers. **Startup does not convert production.** |
 | Engine | Shared selection loop and lifecycle decisions. A request is not ownership, and an eviction is not a withdrawal. | All three families use the same [request](../packages/lifecycle/demand.ts) and [acquisition](../packages/lifecycle/attempts.ts) writers on converted databases. Selection, job sharing, cancellation policy and grace are not yet unified. |
 | [Operations](../packages/operations/admission.ts) | Fair admission, leases, cancellation, progress, checkpoints, retry and recovery | The actual worker uses fair admission. Still move job-independent lease/transition code here, bound stalled effects without ever overlapping live writers, and expose stall and queue age. |
 | Transfer and storage | One registration per client identity, provenance, physical safety, publication and retirement | [Shared inventory](../packages/lifecycle/inventory.ts) owns registration, attachment and file claims. [Source evidence](../src/db/lifecycle/file-proofs.ts) still depends on family receipts. Replace those joins with explicit version provenance. Route defective releases through the same recovery path. |
@@ -25,13 +25,25 @@ for one layer, not for integration with the server.
 | Server and clients | Compose dependencies, authenticate, expose commands and read models | Consume the same decision history for activity, operator diagnostics and metrics. No family fallback for an unknown key. |
 
 **Proved locally:** the [mixed catalog](../test/integration/lifecycle-versions.test.ts)
-reopens with thirteen former write tables replaced by read-only views. Existing
+reopens with 24 former write tables replaced by read-only views. Existing
 numeric IDs, job links, policy and decision data remain in catalog tables.
 The app writes each request lifetime once and attaches items separately.
 Worker fixtures exercise [ebook upgrades](../test/integration/book-quality.test.ts),
 [TV pack promotion and revocation](../test/integration/tv-acquisition.test.ts)
 and [movie upgrades interrupted before and after conversion](../test/integration/movie-upgrade-acceptance.test.ts).
-These exercise shared acquisition and inventory records, **not** shared publication storage.
+The [mixed request test](../test/integration/shared-demand-tv.test.ts) uses the
+dispatcher for movie and TV downloads alongside a directly imported ebook.
+It joins demand to publication, file source and release for all three and
+removes the book without retiring either video.
+
+[Version storage](../packages/lifecycle/versions.ts) owns coverage, ordered files,
+file sources, staged and active selections, and revision checks. A pack has
+one revision fence but can publish several items. Selecting the same movie
+under another policy shares files, not the active selection. Books still
+choose among editions using the library's format-specific selectors.
+The restart test rejects stale promotions and checks that retrying a promotion
+before acknowledgment advances the revision only once. Converted worker
+tests also cover partial pack loss, eviction rollback and returning demand.
 
 An attempt can try several transfers. Only a matching source or reuse receipt
 links files to a transfer. A link alone does not prove an independent seed
@@ -39,11 +51,10 @@ copy or permit deletion. [Cross-seed tests](../test/integration/cross-seed.test.
 cover both registration and rejection. Extra seeds block removal of their
 source, while deleting a book preserves its orphaned torrent ownership record.
 
-**Next merge gate:** replace release, version and publication writes
-in the application, including the revision checks that protect active versions.
-Exercise request through promotion on one mixed database and restart between
-stage and activation. Prove eviction, repair and retirement use the same
-ownership records. Run a synthetic fourth family through the server and
+**Next merge gate:** remove family receipt reconstruction from ongoing
+transfer ownership decisions. Prove retirement uses the same explicit source
+links as repair and eviction, including additional seeds and partial packs.
+Run a synthetic fourth family through the server and
 dispatcher, not a bespoke runner. Delete the temporary schema selector,
 legacy writers and projections before selecting the new schema as the only
 startup path. No dual writes or indefinite compatibility mode.
@@ -53,9 +64,11 @@ startup path. No dual writes or indefinite compatibility mode.
 Run `bun run rehearse:lifecycle /path/to/closed-backup.sqlite` on a **closed
 backup of the current application schema**, never a live WAL database. Budget
 space for two private copies plus SQLite working space. One checks complete
-inventory parity. The other compares the original rows against all thirteen
+inventory parity. The other compares the original rows against all 24
 read-only views. After reopening both copies, the rehearsal compares transfer
-and file identities, acquisition bindings and file links in both directions.
+and file identities, acquisition bindings, releases, version coverage, file
+sources and video publications in both directions. The raw inventory does
+not choose between book alternatives; application tests check those choices.
 This is a rehearsal, not an installation command.
 Both destinations are discarded. A failed conversion rolls
 back the schema and rows together; a valid conversion must reopen, pass SQLite

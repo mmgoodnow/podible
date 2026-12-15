@@ -3,6 +3,10 @@ import { tvClaimColumns, wantedTvEpisodes } from "../media/tv-demand";
 import type { RequestClaim } from "@podible/engine/demand";
 import type { Database } from "bun:sqlite";
 import { requests } from "../db/lifecycle/demand";
+import { advanceTv, publicationScope, selectEpisode, stagePublication, clearPublication } from "../db/lifecycle/publications";
+import { usesLifecycle } from "../db/lifecycle/installation";
+import { recordTvVersion } from "../db/lifecycle/video-versions";
+import { recordTvRejectionRelease, recordTvVersionReleases } from "../db/lifecycle/releases";
 import { finishVideoAttempt, recordVideoDecision, startVideoAttempt } from "../db/lifecycle/video-attempts";
 import { bindTransfer } from "../db/lifecycle/bindings";
 import { refreshProofs } from "../db/lifecycle/file-proofs";
@@ -395,10 +399,12 @@ export class TvRepo {
   }
 
   recordEpisodeRejection(acquisitionId: number, attemptKey: string, torrentId: number, offerKey: string, episodeIds: number[]): void {
-    this.beforeWrite();
-    this.db.query(`INSERT OR IGNORE INTO tv_acquisition_rejections
-      (acquisition_id,attempt_key,torrent_id,offer_key,episode_ids_json) VALUES(?,?,?,?,?)`)
-      .run(acquisitionId, attemptKey, torrentId, offerKey, json(episodeIds));
+    this.transaction(() => {
+      const inserted = this.db.query(`INSERT OR IGNORE INTO tv_acquisition_rejections
+        (acquisition_id,attempt_key,torrent_id,offer_key,episode_ids_json) VALUES(?,?,?,?,?)`)
+        .run(acquisitionId, attemptKey, torrentId, offerKey, json(episodeIds));
+      if (inserted.changes) recordTvRejectionRelease(this.db, acquisitionId, offerKey);
+    });
   }
 
   episodeRejections(targetId: number, episodeIds: number[]) {
@@ -479,9 +485,7 @@ export class TvRepo {
         return { requestId: request.id, targetId: target.id, entryId, episodeIds: this.requestedEpisodeIds(request.id) };
       }
       const now = new Date().toISOString();
-      const target = this.db.query(`INSERT INTO tv_targets(entry_id,policy_key,policy_json,created_at) VALUES(?,?,?,?)
-        ON CONFLICT(entry_id,policy_key) DO UPDATE SET policy_key=excluded.policy_key RETURNING *`)
-        .get(entryId, createHash("sha256").update(policyJson).digest("hex"), policyJson, now) as TvTarget;
+      const target = publicationScope(this.db, "tv", entryId, createHash("sha256").update(policyJson).digest("hex"), policyJson, now);
       const requestKey = origin ? json(["seerr", origin.instance, origin.externalRequestId]) : nativeRequestKey ?? "direct";
       const requestId = demand.request({ family: "tv", userId, scopeId: target.id, requestKey,
         source: origin ? "seerr" : "direct", episodeIds: selected, at: now });
@@ -713,6 +717,13 @@ export class TvRepo {
           throw new Error("Content file already has different episode coverage");
       }
       const now = new Date().toISOString();
+      if (usesLifecycle(this.db)) {
+        for (const file of files) claimManagedFile(this.db, file, now, json);
+        const id = recordTvVersion(this.db, target, acquisitionId, json(facts), now, files);
+        recordTvVersionReleases(this.db, acquisitionId, json(facts));
+        refreshProofs(this.db, { tvVersionId: id });
+        return id;
+      }
       const row = this.db.query("INSERT INTO tv_versions(entry_id,target_id,acquisition_id,facts_json,created_at) VALUES(?,?,?,?,?) RETURNING id")
         .get(target.entry_id, target.id, acquisitionId, json(facts), now) as { id: number };
       for (const [sequence, file] of files.entries()) {
@@ -802,8 +813,7 @@ export class TvRepo {
       }
       const revision = expectedRevision ?? target.revision;
       if (target.revision !== revision) throw new Error("TV target changed during publication");
-      this.db.query("INSERT INTO tv_publications(target_id,version_id,expected_revision,created_at) VALUES(?,?,?,?)")
-        .run(targetId, versionId, revision, new Date().toISOString());
+      stagePublication(this.db, "tv", targetId, versionId, revision);
     });
   }
 
@@ -906,11 +916,10 @@ export class TvRepo {
             throw new Error("TV promotion would partially invalidate an active multi-episode file");
         }
       }
-      const changed = this.db.query("UPDATE tv_targets SET revision=revision+1 WHERE id=? AND revision=?").run(targetId, expectedRevision);
+      const changed = advanceTv(this.db, targetId, expectedRevision);
       if (changed.changes !== 1) throw new Error("TV target changed during publication");
       for (const ep of version.episodeIds)
-        this.db.query(`INSERT INTO tv_active_episodes(target_id,entry_id,episode_id,version_id) VALUES(?,?,?,?)
-          ON CONFLICT(target_id,episode_id) DO UPDATE SET version_id=excluded.version_id`).run(targetId, target.entry_id, ep, versionId);
+        selectEpisode(this.db, targetId, target.entry_id, ep, versionId);
       if (options?.plexVerified) {
         const previouslyActive = new Set(active.map(ep => ep.episode_id));
         new NotificationsRepo(this.db, this.beforeWrite).tvPublished(targetId, expectedRevision + 1,
@@ -929,7 +938,7 @@ export class TvRepo {
       if (publication.version_id !== versionId || target.revision !== publication.expected_revision + 1 ||
         !version.episodeIds.every((id) => active.some((a) => a.episode_id === id && a.version_id === versionId)))
         throw new Error("Cannot retire an unpromoted TV publication");
-      this.db.query("DELETE FROM tv_publications WHERE target_id=? AND version_id=?").run(targetId, versionId);
+      clearPublication(this.db, "tv", targetId, versionId);
     });
   }
 
@@ -938,7 +947,7 @@ export class TvRepo {
       this.ownedVersion(targetId, versionId);
       if (this.activeEpisodes(targetId).some((a) => a.version_id === versionId))
         throw new Error("Cannot abort an active TV version");
-      this.db.query("DELETE FROM tv_publications WHERE target_id=? AND version_id=?").run(targetId, versionId);
+      clearPublication(this.db, "tv", targetId, versionId);
     });
   }
 

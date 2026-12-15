@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { InventoryStore } from "@podible/lifecycle/store";
+import { bindRelease } from "./releases";
 import { usesLifecycle } from "./installation";
 import { refreshProofs } from "./file-proofs";
 
@@ -78,4 +79,5 @@ export function bindTransfer(db: Database, family: "movie" | "tv" | "book", atte
   // Recovery can bind a previously imported version after its files exist.
   if (new InventoryStore(db).attach(acquisition,transfer,new Date().toISOString()))
     refreshProofs(db, { torrentId: torrent });
+  bindRelease(db, family, attempt, torrent);
 }

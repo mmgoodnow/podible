@@ -101,9 +101,31 @@ test("mixed catalog reopens with only one writable request and attempt history",
     expect(db.query("SELECT count(*) FROM lifecycle_acquisitions").values()).toEqual([[5]]);
     for (const name of ["book_requests","movie_requests","tv_requests","tv_request_episodes",
       "releases","movie_acquisitions","tv_acquisitions","media_torrents","managed_content_files",
-      "asset_files","book_torrent_bindings","movie_acquisition_downloads","tv_acquisition_downloads"]) {
+      "asset_files","book_torrent_bindings","movie_acquisition_downloads","tv_acquisition_downloads",
+      "manifestations","movie_targets","movie_versions","movie_version_files","movie_publications",
+      "tv_targets","tv_versions","tv_version_files","tv_version_file_episodes","tv_publications","tv_active_episodes"]) {
       expect(() => db.exec("DELETE FROM " + name)).toThrow(/view/);
     }
+    const store = new LifecycleStore(db);
+    expect(() => repo.movies.selectVersion(4,2,1)).toThrow("changed during publication");
+    expect(() => repo.tv.promotePublication(4,2,1)).toThrow("expected revision");
+    expect(store.item("movie:4")).toMatchObject({ active: "movie:1", staged: "movie:2" });
+    expect(store.item("tv:4:10")).toMatchObject({ active: "tv:1", staged: "tv:2" });
+    repo.movies.selectVersion(4,2,0);
+    repo.tv.promotePublication(4,2,0);
+    // Crash after selecting but before acknowledging. Repeating the selection
+    // must not change revisions or touch a second policy on the same movie.
+    repo.movies.selectVersion(4,2,0);
+    repo.tv.promotePublication(4,2,0);
+    repo.movies.clearPublication(4,2);
+    repo.tv.clearPublication(4,2);
+    expect(db.query("SELECT * FROM lifecycle_publication_intents").all()).toEqual([]);
+    expect(repo.movies.target(4)?.revision).toBe(1);
+    expect(repo.tv.target(4)?.revision).toBe(1);
+    expect(store.item("movie:4")).toMatchObject({ active: "movie:2", staged: null });
+    expect(store.item("movie:5")).toMatchObject({ active: "movie:1", staged: null });
+    for (const episode of [10,11])
+      expect(store.item("tv:4:" + episode)).toMatchObject({ active: "tv:2", staged: null });
     repo.tv.finishAcquisition(8);
     expect(db.query("SELECT status FROM lifecycle_acquisitions WHERE id='tv:8'").values()).toEqual([["finished"]]);
     expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);

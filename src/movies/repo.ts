@@ -1,5 +1,9 @@
 import { dbSql, typedGet } from "../db/typed";
 import { requests } from "../db/lifecycle/demand";
+import { publicationScope, selectMovie, stagePublication, clearPublication } from "../db/lifecycle/publications";
+import { usesLifecycle } from "../db/lifecycle/installation";
+import { recordMovieVersion } from "../db/lifecycle/video-versions";
+import { refreshProofs } from "../db/lifecycle/file-proofs";
 import { finishVideoAttempt, recordVideoDecision, startVideoAttempt } from "../db/lifecycle/video-attempts";
 import { bindTransfer } from "../db/lifecycle/bindings";
 import type { ItemDemand, RequestClaim } from "@podible/engine/demand";
@@ -132,17 +136,7 @@ export class MovieRepo {
     const key = createHash("sha256").update(policyJson).digest("hex");
     return this.transaction(() => {
       const stored = this.upsertMovie(movie);
-      const target = this.db
-        .query(
-          `INSERT INTO movie_targets(movie_id,policy_key,policy_json,created_at) VALUES(?,?,?,?)
-        ON CONFLICT(movie_id,policy_key) DO UPDATE SET policy_key=excluded.policy_key RETURNING *`,
-        )
-        .get(
-          stored.id,
-          key,
-          policyJson,
-          new Date().toISOString(),
-        ) as MovieTarget;
+      const target = publicationScope(this.db, "movie", stored.id, key, policyJson, new Date().toISOString());
       const requestId = requests(this.db).request({ family: "movies", userId,
         scopeId: target.id, source: "direct", at: new Date().toISOString() });
       keepRequestedItem(this.db, "movie", target.id);
@@ -306,11 +300,7 @@ export class MovieRepo {
     this.transaction(() => {
       if (this.target(targetId)?.active_version_id === versionId)
         throw new Error("Cannot abort an active version");
-      this.db
-        .query(
-          "DELETE FROM movie_publications WHERE target_id=? AND version_id=?",
-        )
-        .run(targetId, versionId);
+      clearPublication(this.db, "movie", targetId, versionId);
     });
   }
   acquisition(id: number): MovieAcquisition | null {
@@ -454,6 +444,12 @@ export class MovieRepo {
         .get(acquisitionId) as { id: number } | null;
       if (prior) return prior.id;
       const now = new Date().toISOString();
+      if (usesLifecycle(this.db)) {
+        for (const file of files) claimManagedFile(this.db, file, now);
+        const id = recordMovieVersion(this.db, target, acquisitionId, JSON.stringify(facts), now, files);
+        refreshProofs(this.db, { movieVersionId: id });
+        return id;
+      }
       const version = this.db
         .query(
           "INSERT INTO movie_versions(movie_id,acquisition_id,facts_json,created_at) VALUES(?,?,?,?) RETURNING id",
@@ -486,11 +482,7 @@ export class MovieRepo {
         throw new Error("Version belongs to another movie");
       if (target.active_version_id === versionId) return;
       canReplaceConfirmedNuke(this.db, targetId, versionId);
-      const changed = this.db
-        .query(
-          "UPDATE movie_targets SET active_version_id=?,revision=revision+1 WHERE id=? AND revision=?",
-        )
-        .run(versionId, targetId, expectedRevision);
+      const changed = selectMovie(this.db, targetId, versionId, expectedRevision);
       if (changed.changes !== 1)
         throw new Error("Movie target changed during publication");
       if (options?.plexVerified && target.active_version_id === null)
@@ -540,20 +532,14 @@ export class MovieRepo {
       if (prior && prior.version_id !== versionId)
         throw new Error("Another publication is pending");
       if (!prior)
-        this.db
-          .query("INSERT INTO movie_publications VALUES(?,?,?,?)")
-          .run(targetId, versionId, target.revision, new Date().toISOString());
+        stagePublication(this.db, "movie", targetId, versionId, target.revision);
     });
   }
   clearPublication(targetId: number, versionId: number): void {
     this.transaction(() => {
       if (this.target(targetId)?.active_version_id !== versionId)
         throw new Error("Cannot retire an unpromoted publication");
-      this.db
-        .query(
-          "DELETE FROM movie_publications WHERE target_id=? AND version_id=?",
-        )
-        .run(targetId, versionId);
+      clearPublication(this.db, "movie", targetId, versionId);
     });
   }
 }

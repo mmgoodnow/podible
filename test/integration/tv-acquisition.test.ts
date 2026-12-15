@@ -1238,10 +1238,11 @@ test("large-series execution is bounded by season without truncating durable req
   } finally { await s.close(); }
 }, 20_000);
 
-test("canonical loss invalidates only its exact TV file coverage and reimports a retained pack without replacing surviving episodes", async () => {
+test.each(["original","converted"])("canonical loss invalidates only its exact TV file coverage and reimports a retained pack without replacing surviving episodes (%s)", async storage => {
   const entry = seasonCatalog(3), s = await setup(entry.episodes.map(ep => ep.key), entry);
   let runtime: Runtime | undefined;
   try {
+    if (storage === "converted") convertApplication(s.db);
     const key = { namespace: "tv-target" as const, id: String(s.request.targetId) };
     s.repo.retention.request(key, { expectedRevision: 0, reason: "Explicit recovery test demand" });
     s.fixture.addPack("loss-season", entry.episodes.map(ep => ep.key));
@@ -1267,6 +1268,11 @@ test("canonical loss invalidates only its exact TV file coverage and reimports a
     expect(s.fixture.stats.searches).toBe(1);
     await assertOwnedViews(s);
     expect(() => s.repo.tv.stagePublication(s.request.targetId, version.id)).toThrow("confirmed missing");
+    if (storage === "converted") {
+      expect(s.db.query(`SELECT count(*),count(DISTINCT version_id) FROM lifecycle_publications
+        WHERE status='active' AND item_id GLOB 'tv:*'`).values()).toEqual([[3,2]]);
+      expect(s.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    }
   } finally { await runtime?.stop(); await s.close(); }
 });
 

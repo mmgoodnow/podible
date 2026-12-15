@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { importTransferFiles } from "./file-proofs";
+import { movieEvidence, supportedProvider, tvEvidence } from "./releases";
 
 export function importAttempts(db: Database): void {
   const archived = db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='terminal_history'").get();
@@ -90,39 +91,32 @@ function importEpisodeScope(db: Database) {
   `);
 }
 
-function importReleases(db: Database) {
+export function importReleases(db: Database) {
   // Offer keys are media-independent, not tracker GUIDs. Keep offers without
   // acquisitions (e.g. reuse), but never turn an unselected feed list into links.
   const evidence = `
-    WITH offers(acquisition_id,key,provider) AS (
+    WITH movie_decisions(acquisition_id,body) AS (
+      SELECT 'movie:' || id,decision_json FROM movie_acquisitions
+    ), tv_facts(acquisition_id,body) AS (
+      SELECT 'tv:' || acquisition_id,facts_json FROM tv_versions
+    ), offers(acquisition_id,key,provider) AS (
       SELECT a.acquisition_id,t.offer_key,NULL
       FROM media_torrents t LEFT JOIN lifecycle_acquisition_transfers a ON a.transfer_id='torrent:' || t.id
       UNION ALL
       SELECT 'tv:' || acquisition_id,offer_key,NULL FROM tv_acquisition_rejections
       UNION ALL
-      SELECT 'tv:' || acquisition_id,facts_json ->> '$.source.offerKey',facts_json ->> '$.source.provider'
-      FROM tv_versions WHERE json_valid(facts_json)
+      ${tvEvidence}
       UNION ALL
-      SELECT 'tv:' || acquisition_id,facts_json ->> '$.selectedOfferKey',facts_json ->> '$.provider'
-      FROM tv_versions WHERE json_valid(facts_json)
-      UNION ALL
-      SELECT 'movie:' || id,decision_json ->> '$.selection.offerKey',
-        CASE WHEN decision_json ->> '$.manualOffer.key'=decision_json ->> '$.selection.offerKey'
-          THEN decision_json ->> '$.manualOffer.provider' END
-      FROM movie_acquisitions WHERE json_valid(decision_json)
-      UNION ALL
-      SELECT 'movie:' || id,decision_json ->> '$.publication.offerKey',NULL
-      FROM movie_acquisitions WHERE json_valid(decision_json)
+      ${movieEvidence}
     ), known AS (
-      SELECT acquisition_id,key,CASE WHEN typeof(provider)='text' THEN nullif(provider,'') END AS provider
-      FROM offers WHERE typeof(key)='text' AND key<>''
+      SELECT acquisition_id,key,provider FROM offers WHERE typeof(key)='text' AND key<>''
     )`;
   db.exec(`
     ${evidence}
     INSERT INTO lifecycle_releases(id,provider,external_id)
     SELECT 'book:' || id,provider,provider_guid FROM releases
     UNION ALL
-    SELECT 'offer:' || key,CASE WHEN count(DISTINCT provider)=1 THEN min(provider) ELSE 'unknown' END,NULL
+    SELECT 'offer:' || key,${supportedProvider},NULL
     FROM known GROUP BY key;
 
     ${evidence}

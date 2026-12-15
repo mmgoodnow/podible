@@ -70,6 +70,7 @@ export function rebuildInventory(db: Database, convert: () => void) {
       createDemand(db);
       installAttempts(db);
       installInventory(db);
+      installVersions(db);
       convert();
       if (db.query("PRAGMA foreign_key_check").get()) throw new Error("Lifecycle conversion broke a reference");
     }).immediate();
@@ -106,12 +107,16 @@ export function installLifecycle(db: Database) {
   installDemand(db);
   installAttempts(db);
   installInventory(db);
+  installVersions(db);
+}
+
+function installVersions(db: Database) {
   db.exec(`
     CREATE TABLE lifecycle_releases(
       id TEXT PRIMARY KEY, provider TEXT NOT NULL, external_id TEXT
     ) STRICT;
     CREATE TABLE lifecycle_acquisition_releases(
-      acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions,
+      acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions ON DELETE CASCADE,
       release_id TEXT NOT NULL REFERENCES lifecycle_releases,
       PRIMARY KEY(acquisition_id,release_id)
     ) STRICT;
@@ -120,29 +125,37 @@ export function installLifecycle(db: Database) {
       id TEXT PRIMARY KEY, acquisition_id TEXT REFERENCES lifecycle_acquisitions, created_at TEXT NOT NULL
     ) STRICT;
     CREATE TABLE lifecycle_version_items(
-      version_id TEXT NOT NULL REFERENCES lifecycle_versions,
+      version_id TEXT NOT NULL REFERENCES lifecycle_versions ON DELETE CASCADE,
       item_id TEXT NOT NULL REFERENCES lifecycle_items,
       PRIMARY KEY(version_id,item_id)
     ) STRICT;
     CREATE INDEX lifecycle_item_versions ON lifecycle_version_items(item_id);
     CREATE TABLE lifecycle_version_files(
       version_id TEXT NOT NULL, item_id TEXT NOT NULL,
-      file_id TEXT NOT NULL REFERENCES lifecycle_files, sequence INTEGER NOT NULL,
+      file_id TEXT NOT NULL REFERENCES lifecycle_files ON DELETE CASCADE, sequence INTEGER NOT NULL,
       PRIMARY KEY(version_id,item_id,file_id),
-      FOREIGN KEY(version_id,item_id) REFERENCES lifecycle_version_items
+      FOREIGN KEY(version_id,item_id) REFERENCES lifecycle_version_items ON DELETE CASCADE
     ) STRICT;
     CREATE INDEX lifecycle_file_versions ON lifecycle_version_files(file_id);
     CREATE TABLE lifecycle_file_sources(
       version_id TEXT NOT NULL, item_id TEXT NOT NULL, file_id TEXT NOT NULL,
       acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions,
       PRIMARY KEY(version_id,item_id,file_id),
-      FOREIGN KEY(version_id,item_id,file_id) REFERENCES lifecycle_version_files
+      FOREIGN KEY(version_id,item_id,file_id) REFERENCES lifecycle_version_files ON DELETE CASCADE
     ) STRICT;
     CREATE TABLE lifecycle_publications(
       item_id TEXT NOT NULL, version_id TEXT NOT NULL,
       status TEXT NOT NULL CHECK(status IN ('active','staged')),
       PRIMARY KEY(item_id,status),
-      FOREIGN KEY(version_id,item_id) REFERENCES lifecycle_version_items
+      FOREIGN KEY(version_id,item_id) REFERENCES lifecycle_version_items ON DELETE CASCADE
+    ) STRICT;
+    CREATE INDEX lifecycle_version_publications ON lifecycle_publications(version_id,status);
+    CREATE TABLE lifecycle_publication_scopes(
+      id TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0 CHECK(revision>=0)
+    ) STRICT;
+    CREATE TABLE lifecycle_publication_intents(
+      scope TEXT PRIMARY KEY REFERENCES lifecycle_publication_scopes,
+      expected_revision INTEGER NOT NULL CHECK(expected_revision>=0), created_at TEXT NOT NULL
     ) STRICT;
   `);
 }

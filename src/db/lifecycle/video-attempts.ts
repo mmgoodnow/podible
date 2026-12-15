@@ -1,4 +1,5 @@
 import { AttemptStore } from "@podible/lifecycle/store";
+import { recordDecisionReleases } from "./releases";
 import { usesLifecycle } from "./installation";
 import { refreshProofs } from "./file-proofs";
 import type { Database } from "bun:sqlite";
@@ -48,7 +49,8 @@ export function recordVideoDecision(db: Database, kind: Video, id: number, decis
   const row = typedGet(db, sql.updateTable(table).set({ decision_json: decisionJson })
     .where("id", "=", id).returning("target_id"));
   if (kind === "movie") {
-    if (store) {
+    if (store && row) {
+      recordDecisionReleases(db, kind, id, decisionJson);
       const version = db.query<{ id: number }, [number]>(
         "SELECT id FROM movie_versions WHERE acquisition_id=?").get(id);
       if (version) refreshProofs(db, { movieVersionId: version.id });

@@ -36,9 +36,9 @@ test("conversion preserves file metadata, references and read-only projections o
   expect(db.query("SELECT * FROM managed_content_files").get()).toEqual(managed);
   expect(() => db.exec("UPDATE asset_files SET path='wrong'")).toThrow();
   expect(() => db.exec("DELETE FROM managed_content_files")).toThrow();
-  for (const table of ["movie_version_files", "tv_version_files", "media_content_losses"]) {
+  for (const [table, parent] of [["lifecycle_version_files","lifecycle_files"], ["media_content_losses","managed_content_file_keys"]]) {
     expect(db.query(`SELECT "table" FROM pragma_foreign_key_list(?) WHERE "from"='file_id'`).values(table))
-      .toEqual([["managed_content_file_keys"]]);
+      .toEqual([[parent]]);
   }
   expect(() => db.exec("DELETE FROM managed_content_file_keys")).toThrow();
   db.exec("UPDATE lifecycle_files SET path='changed',size_bytes=15");

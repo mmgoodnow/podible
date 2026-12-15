@@ -5,6 +5,6 @@ import type { Database } from "bun:sqlite";
 export function usesLifecycle(db: Database) {
   if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_requests'").get()) return false;
   const version = db.query<{ revision: number }, []>("SELECT revision FROM lifecycle_installation").get();
-  if (version?.revision !== 2) throw new Error("Unsupported lifecycle installation");
+  if (version?.revision !== 3) throw new Error("Unsupported lifecycle installation");
   return true;
 }

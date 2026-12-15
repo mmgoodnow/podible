@@ -201,8 +201,9 @@ test("pressure leaves test requests to their seed-time retirement policy", async
   expect(f.repo.retention.get(movie.key)?.desiredPresence).toBe("present");
 });
 
-test("eviction intent, selection retirement and outbox roll back together on enqueue failure", async () => {
+test.each(["original","converted"])("eviction intent, selection retirement and outbox roll back together on enqueue failure (%s)", async storage => {
   await using f = await fixture(); const movie = await f.add(1);
+  if (storage === "converted") convertApplication(f.db);
   const runtime = await testWorker(f.context, { processJob: async () => "done" });
   await runtime.stop();
   f.db.exec("CREATE TRIGGER reject_retention_job BEFORE INSERT ON job_executions BEGIN SELECT RAISE(ABORT,'fixture outbox unavailable'); END");
@@ -316,8 +317,9 @@ test.each(["staging-created", "staging-initialized", "view-retired", "file-stage
   } finally { await runtime.stop(); }
 }, 20_000);
 
-test.each(["file-staged", "file-unlinked"])("new demand at %s restores proven bytes or preserves honest missing recovery", async (checkpoint) => {
+for (const storage of ["original","converted"]) test.each(["file-staged", "file-unlinked"])(`new demand at %s restores proven bytes or preserves honest missing recovery (${storage})`, async (checkpoint) => {
   await using f = await fixture(); const movie = await f.add(1);
+  if (storage === "converted") convertApplication(f.db);
   const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Demand race" }, f.adapters);
   f.adapters.afterCheckpoint = async (name) => {
     if (name === checkpoint) f.repo.movies.request(f.user.id, movie.movie, defaultVideoQualityPolicy);

@@ -23,7 +23,7 @@ test("converted releases project shared progress and preserve the offer key", ()
   convertApplication(db);
   expect(releases.get(first.id)).toEqual(failed);
   expect(db.query("SELECT * FROM book_offers").get()).toEqual({
-    id: first.id, book_id: 7, provider: "fixture", provider_guid: "guid", title: "Atlas",
+    id: first.id, book_id: 7, title: "Atlas",
     media_type: "ebook", info_hash: offer.infoHash.toLowerCase(), size_bytes: null, url: "fixture",
   });
   expect(db.query(`SELECT "table" FROM pragma_foreign_key_list('assets') WHERE "from"='source_release_id'`).get())

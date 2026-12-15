@@ -2,7 +2,10 @@ import type { Database } from "bun:sqlite";
 import { DemandStore } from "./demand";
 import { AttemptStore } from "./attempts";
 import { InventoryStore } from "./inventory";
-export { DemandStore, AttemptStore, InventoryStore };
+import { VersionStore } from "./versions";
+import { ReleaseStore } from "./releases";
+export { ReleaseStore };
+export { DemandStore, AttemptStore, InventoryStore, VersionStore };
 
 type Request = {
   id: string; userId: number; workId: string; family: string;
@@ -125,13 +128,11 @@ export class LifecycleStore {
   attach({ acquisitionId, release, transfer }: Attachment) {
     this.transaction(at => {
       this.open(acquisitionId);
-      this.db.run("INSERT INTO lifecycle_releases VALUES(?,?,?) ON CONFLICT(id) DO NOTHING",
-        [release.id,release.provider,release.externalId]);
-      if (!this.row("SELECT 1 FROM lifecycle_releases WHERE id=? AND provider=? AND external_id=?",
-        release.id,release.provider,release.externalId)) throw new Error("Release identity conflict");
+      const releases = new ReleaseStore(this.db);
+      releases.register(release);
       const inventory = new InventoryStore(this.db);
       inventory.register(transfer);
-      this.db.run("INSERT INTO lifecycle_acquisition_releases VALUES(?,?) ON CONFLICT DO NOTHING",[acquisitionId,release.id]);
+      releases.attach(acquisitionId,release.id);
       inventory.attach(acquisitionId,transfer.id,at);
     });
   }
@@ -141,19 +142,17 @@ export class LifecycleStore {
       if (this.row("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND reason='reuse'",acquisitionId))
         throw new Error("Reuse cannot publish");
       equalCoverage(members,items.map(item => item.itemId));
-      this.db.run("INSERT INTO lifecycle_versions VALUES(?,?,?)",[versionId,acquisitionId,at]);
       const inventory = new InventoryStore(this.db);
-      for (const { itemId, files } of items) {
-        if (!files.length) throw new Error("Missing item files");
-        this.db.run("INSERT INTO lifecycle_version_items VALUES(?,?)",[versionId,itemId]);
-        for (const [sequence,file] of files.entries()) {
+      const versions = new VersionStore(this.db);
+      for (const { files } of items) {
+        for (const file of files) {
           inventory.claim(file);
           this.db.run("INSERT INTO lifecycle_transfer_files VALUES(?,?) ON CONFLICT DO NOTHING",[transferId,file.id]);
-          this.db.run("INSERT INTO lifecycle_version_files VALUES(?,?,?,?)",[versionId,itemId,file.id,sequence]);
-          this.db.run("INSERT INTO lifecycle_file_sources VALUES(?,?,?,?)",[versionId,itemId,file.id,acquisitionId]);
         }
-        this.db.run("INSERT INTO lifecycle_publications VALUES(?,?,'staged')",[itemId,versionId]);
       }
+      versions.record({ id: versionId, acquisitionId, createdAt: at, items: items.map(({ itemId, files }) =>
+        ({ itemId, files: files.map(({ id }, sequence) => ({ id, sequence })) })) });
+      for (const item of members) versions.stage(item,versionId);
       this.record(members,"staged",versionId,at);
     });
   }
@@ -166,8 +165,7 @@ export class LifecycleStore {
       equalCoverage(members,this.ids("SELECT item_id AS id FROM lifecycle_publications WHERE version_id=? AND status='staged'",versionId));
       for (const item of members) {
         if (!this.wanted(item)) continue;
-        this.db.run(`INSERT INTO lifecycle_publications VALUES(?,?,'active')
-          ON CONFLICT(item_id,status) DO UPDATE SET version_id=excluded.version_id`,[item,versionId]);
+        new VersionStore(this.db).publish(item,versionId);
         this.record([item],"activated",versionId,at);
       }
       this.db.run("DELETE FROM lifecycle_publications WHERE version_id=? AND status='staged'",[versionId]);

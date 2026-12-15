@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { advanceTv, clearEpisodes, selectMovie } from "../db/lifecycle/publications";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
 import type { RecoveryKey } from "./recovery-types";
@@ -65,13 +66,11 @@ export class ContentLossRepo {
       for (const fileId of fileIds) this.db.query(`INSERT INTO media_content_losses(file_id,namespace,target_id,operation_id,observed_at)
         VALUES(?,?,?,?,?) ON CONFLICT(file_id) DO NOTHING`).run(fileId, key.namespace, id, operationId, now);
       if (key.namespace === "movie-target") {
-        this.db.query("UPDATE movie_targets SET active_version_id=NULL,revision=revision+1 WHERE id=? AND revision=?").run(id, expectedRevision);
+        selectMovie(this.db, id, null, expectedRevision);
       } else {
         // One lost multi-episode file invalidates its entire coverage, never a guessed subset.
-        for (const fileId of fileIds) this.db.query(`DELETE FROM tv_active_episodes WHERE target_id=? AND EXISTS(
-          SELECT 1 FROM tv_version_file_episodes f WHERE f.file_id=? AND f.version_id=tv_active_episodes.version_id
-            AND f.episode_id=tv_active_episodes.episode_id)`).run(id, fileId);
-        this.db.query("UPDATE tv_targets SET revision=revision+1 WHERE id=? AND revision=?").run(id, expectedRevision);
+        for (const fileId of fileIds) clearEpisodes(this.db, id, fileId);
+        advanceTv(this.db, id, expectedRevision);
       }
       const retention = new RetentionRepo(this.db, this.beforeWrite), intent = retention.get(key)!;
       const remaining = key.namespace === "tv-target" && this.db.query("SELECT 1 FROM tv_active_episodes WHERE target_id=? LIMIT 1").get(id);

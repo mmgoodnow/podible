@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { advanceTv, clearEpisodes, selectMovie } from "../db/lifecycle/publications";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import type { RetirementBinding } from "./torrent-retirement-types";
@@ -102,10 +103,14 @@ export class TestRequests {
         const intent = repo.retention.get(resource);
         if (intent?.desiredPresence !== "present") throw new Error("Test demand changed");
         repo.retention.evict(resource, { expectedRevision: intent.revision, reason: "Test request completed its seed minimum" });
-        if (type === "movie") repo.movies.withdrawRequest(requestId);
-        else repo.tv.withdrawRequest(requestId);
-        if (type === "tv") this.db.query("DELETE FROM tv_active_episodes WHERE target_id=?").run(itemId);
-        this.db.query(`UPDATE ${type}_targets SET ${type === "movie" ? "active_version_id=NULL," : ""}revision=revision+1 WHERE id=?`).run(itemId);
+        if (type === "movie") {
+          repo.movies.withdrawRequest(requestId);
+          selectMovie(this.db, itemId, null, repo.movies.target(itemId)!.revision);
+        } else {
+          repo.tv.withdrawRequest(requestId);
+          clearEpisodes(this.db, itemId);
+          advanceTv(this.db, itemId, repo.tv.target(itemId)!.revision);
+        }
         repo.createJob({ type: type === "movie" ? "movie_reconcile" : "tv_reconcile", payload: {} });
       }
       this.save({ ...test, phase: "withdrawn", registrations });

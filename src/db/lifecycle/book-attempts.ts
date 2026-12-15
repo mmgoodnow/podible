@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { AttemptStore } from "@podible/lifecycle/store";
+import { AttemptStore, ReleaseStore } from "@podible/lifecycle/store";
 import { usesLifecycle } from "./installation";
 import type { ReleaseStatus } from "../../app-types";
 import type { DB } from "../schema";
@@ -8,33 +8,53 @@ import { dbSql, typedGet } from "../typed";
 /** Called inside the offline conversion, after attempts and their items exist. */
 export function migrateBookAttempts(db: Database) {
   if (!db.inTransaction) throw new Error("Book attempt migration requires a transaction");
+  if (db.query(`SELECT 1 FROM releases o WHERE NOT EXISTS (
+    SELECT 1 FROM lifecycle_acquisition_releases x JOIN lifecycle_releases r ON r.id=x.release_id
+    WHERE x.acquisition_id='book:' || o.id AND x.release_id=x.acquisition_id
+      AND r.provider=o.provider AND r.external_id IS o.provider_guid
+  ) LIMIT 1`).get()) throw new Error("Book release identity mismatch");
   // Rename in place so jobs, assets and torrent bindings keep referencing the numeric key.
   db.exec(`
     DROP INDEX IF EXISTS idx_releases_book_status;
+    DROP INDEX IF EXISTS idx_releases_provider_guid;
+    DROP INDEX IF EXISTS ux_releases_provider_guid;
     ALTER TABLE releases RENAME TO book_offers;
+    ALTER TABLE book_offers DROP COLUMN provider;
+    ALTER TABLE book_offers DROP COLUMN provider_guid;
     ALTER TABLE book_offers DROP COLUMN snatched_at;
     ALTER TABLE book_offers DROP COLUMN status;
     ALTER TABLE book_offers DROP COLUMN error;
     ALTER TABLE book_offers DROP COLUMN updated_at;
+    -- A provider may reuse a GUID for a corrected release (migration 44).
+    CREATE INDEX idx_releases_provider_guid ON lifecycle_releases(provider,external_id);
+    CREATE UNIQUE INDEX book_release_owner ON lifecycle_acquisition_releases(release_id)
+      WHERE release_id GLOB 'book:*';
     CREATE VIEW releases AS
-      SELECT o.id,o.book_id,o.provider,o.provider_guid,o.title,o.media_type,o.info_hash,o.size_bytes,o.url,
+      SELECT o.id,o.book_id,r.provider,r.external_id AS provider_guid,o.title,o.media_type,o.info_hash,o.size_bytes,o.url,
         a.created_at AS snatched_at,a.phase AS status,a.error,a.updated_at
-      FROM book_offers o JOIN lifecycle_acquisitions a ON a.id='book:' || o.id;
+      FROM book_offers o JOIN lifecycle_acquisitions a ON a.id='book:' || o.id
+      JOIN lifecycle_acquisition_releases x ON x.acquisition_id=a.id
+      -- Match the affinity of book_offer_by_attempt for provider/GUID lookups.
+      JOIN lifecycle_releases r ON r.id=x.release_id AND +r.id='book:' || o.id;
   `);
 }
 
 type BookOffer = Omit<DB["releases"], "snatched_at" | "status" | "error" | "updated_at">;
-const sql = dbSql.withTables<{ book_offers: BookOffer }>();
+const sql = dbSql.withTables<{ book_offers: Omit<BookOffer, "provider" | "provider_guid"> }>();
 
 class BookAttempts {
   private readonly store: AttemptStore;
   constructor(private readonly db: Database) { this.store = new AttemptStore(db); }
 
-  create(offer: Omit<BookOffer, "id">, phase: ReleaseStatus, createdAt: string, reason = "snatch") {
+  create({ provider, provider_guid, ...offer }: Omit<BookOffer, "id">, phase: ReleaseStatus, createdAt: string, reason = "snatch") {
     const row = typedGet(this.db, sql.insertInto("book_offers").values(offer).returning("id"));
     if (!row) throw new Error("Failed to record book offer");
-    this.store.start({ id: "book:" + row.id, reason, createdAt,
+    const id = "book:" + row.id;
+    this.store.start({ id, reason, createdAt,
       itemIds: [offer.media_type + ":" + offer.book_id] });
+    const releases = new ReleaseStore(this.db);
+    releases.register({ id, provider, externalId: provider_guid });
+    releases.attach(id, id);
     this.progress(row.id, phase, null, createdAt);
     return row.id;
   }

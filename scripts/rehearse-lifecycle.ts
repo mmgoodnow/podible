@@ -18,9 +18,16 @@ function rehearseApplication(source: string, copy: string, inventory: string) {
   if (!usesLifecycle(db) || db.query("PRAGMA quick_check").values()[0]?.[0] !== "ok" ||
       db.query("PRAGMA foreign_key_check").get()) throw new Error("Application rehearsal failed integrity checks");
   db.query("ATTACH DATABASE ? AS inventory").run(inventory);
-  for (const table of ["lifecycle_transfers","lifecycle_acquisition_transfers","lifecycle_files","lifecycle_transfer_files"]) {
-    if (db.query(`SELECT * FROM main.${table} EXCEPT SELECT * FROM inventory.${table} LIMIT 1`).get() ||
-        db.query(`SELECT * FROM inventory.${table} EXCEPT SELECT * FROM main.${table} LIMIT 1`).get())
+  verifyConversion(db);
+  for (const table of ["lifecycle_transfers","lifecycle_acquisition_transfers","lifecycle_files","lifecycle_transfer_files",
+    "lifecycle_releases","lifecycle_acquisition_releases","lifecycle_versions","lifecycle_version_items",
+    "lifecycle_version_files","lifecycle_file_sources","lifecycle_publications"]) {
+    // Only the application selects among competing book editions. The raw
+    // inventory deliberately leaves that decision to the library selector.
+    const where = table === "lifecycle_publications" ? " WHERE version_id NOT GLOB 'book:*'" : "";
+    const rows = (schema: string) => `SELECT * FROM ${schema}.${table}${where}`;
+    if (db.query(`${rows("main")} EXCEPT ${rows("inventory")} LIMIT 1`).get() ||
+        db.query(`${rows("inventory")} EXCEPT ${rows("main")} LIMIT 1`).get())
       throw new Error("Application inventory mismatch: " + table);
   }
   return db.query(`SELECT
@@ -30,6 +37,10 @@ function rehearseApplication(source: string, copy: string, inventory: string) {
     (SELECT count(*) FROM lifecycle_acquisition_transfers) AS bindings,
     (SELECT count(*) FROM lifecycle_files) AS files,
     (SELECT count(*) FROM lifecycle_transfer_files) AS fileLinks,
+    (SELECT count(*) FROM lifecycle_releases) AS releases,
+    (SELECT count(*) FROM lifecycle_versions) AS versions,
+    (SELECT count(*) FROM lifecycle_publications WHERE status='active') AS active,
+    (SELECT count(*) FROM lifecycle_publications WHERE status='staged') AS staged,
     (SELECT count(*) FROM lifecycle_acquisition_items) AS coverage`).get();
 }
 

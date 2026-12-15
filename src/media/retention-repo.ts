@@ -1,6 +1,7 @@
 import { retentionRelations } from "../db/retention-relations";
 import { managedFile, bookUsesPath } from "./file-inventory";
 import type { Database } from "bun:sqlite";
+import { selectMovie } from "../db/lifecycle/publications";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { parseSettings } from "../settings";
@@ -189,7 +190,7 @@ export class RetentionRepo implements TransactionalRepository {
         throw new Error("Movie selection changed before eviction");
       const intent = this.evict(key, { expectedRevision: plan.expectedRevision, reason: plan.reason });
       if (intent.revision !== plan.intentRevision || plan.targetRevision !== target.revision + 1) throw new Error("Invalid eviction revision fence");
-      this.db.query("UPDATE movie_targets SET active_version_id=NULL,revision=revision+1 WHERE id=? AND revision=?").run(plan.targetId, plan.expectedTargetRevision);
+      selectMovie(this.db, plan.targetId, null, plan.expectedTargetRevision);
       const jobId = enqueue(plan.id);
       if (!Number.isSafeInteger(jobId) || jobId < 1) throw new Error("Invalid eviction job identity");
       this.db.query(`INSERT INTO retention_evictions(id,namespace,resource_id,plan_json,job_id,created_at)
@@ -256,8 +257,7 @@ export class RetentionRepo implements TransactionalRepository {
       let selectionRestored = false;
       if (available && target.active_version_id === null && target.revision === plan.targetRevision &&
           !this.db.query("SELECT 1 FROM movie_publications WHERE target_id=? LIMIT 1").get(plan.targetId)) {
-        this.db.query("UPDATE movie_targets SET active_version_id=?,revision=revision+1 WHERE id=? AND revision=?")
-          .run(plan.activeVersionId, plan.targetId, plan.targetRevision);
+        selectMovie(this.db, plan.targetId, plan.activeVersionId, plan.targetRevision);
         selectionRestored = true;
       }
       if (selectionRestored || target.active_version_id === plan.activeVersionId ||

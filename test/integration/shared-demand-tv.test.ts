@@ -8,6 +8,7 @@ import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { createPodibleFetchHandler } from "../../src/http";
 import { BooksRepo } from "../../src/repo";
+import { movieRequestViewSchema } from "../../src/movies/contracts";
 import { executeMethod } from "../../src/rpc/framework";
 import { createTvRouter } from "../../src/rpc/tv-router";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -58,11 +59,11 @@ function setup(db: Database, root: string) {
   return { repo, user, fixture, requestSeason, rpc, seasonIds, checkDemand };
 }
 
-test("TV RPC uses shared episode demand through dispatcher publication, withdrawal and renewal", async () => {
+test("TV request through publication and renewal shares one catalog with movie and book requests", async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "shared-demand-tv-")));
   const db = new Database(path.join(root, "app.sqlite"));
   try {
-    const { repo, requestSeason, rpc, seasonIds, checkDemand } = setup(db, root);
+    const { repo, user, requestSeason, rpc, seasonIds, checkDemand } = setup(db, root);
     const { request } = await requestSeason();
     const { requestId, targetId, entryId } = request;
     expect(request).toMatchObject({ requestedEpisodes: 3, futureEpisodes: 2, withdrawn: false });
@@ -105,6 +106,48 @@ test("TV RPC uses shared episode demand through dispatcher publication, withdraw
       .toEqual([["finished", "initial", `tv:${targetId}:${ids[0]}`]]);
     expect(repo.tv.activeEpisodes(targetId).map(ep => ep.episode_id)).toEqual([ids[0]!]);
     expect(await rpc("myRequest", requestId)).toMatchObject({ result: { request: { availableEpisodes: 1 } } });
+
+    // Exercise colliding numeric keys in one worker database. A catalog-only
+    // import also has a real request and source, but needs no new transfer.
+    const book = repo.catalog.createBook({ title: "Atlas", author: "A. Writer" });
+    repo.catalog.recordRequest(book.id, user.id);
+    const release = repo.bookReleases.create({ bookId: book.id, provider: "fixture", title: "Atlas",
+      mediaType: "ebook", infoHash: "a".repeat(40), url: "fixture", status: "imported" });
+    const edition = repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });
+    repo.assets.addAsset({ bookId: book.id, manifestationId: edition.id, sourceReleaseId: release.id,
+      kind: "single", mime: "application/epub+zip", totalSize: 10,
+      files: [{ path: "atlas.epub", size: 10, start: 0, end: 10, durationMs: 0 }] });
+
+    const movie = createFixtureMovieServices(root);
+    movie.addOffer("film", 1280);
+    const settings = repo.getSettings();
+    settings.movies.managedRoot = root;
+    settings.movies.plexViewPath = "/server/movies";
+    repo.updateSettings(settings);
+    const handler = createPodibleFetchHandler(repo, Date.now(), null, { movieServices: movie.services });
+    const response = await handler(new Request("http://localhost/rpc", {
+      method: "POST", headers: { cookie: "podible_session=viewer", "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "movies.request", params: { tmdbId: fixtureMovie.tmdbId } }),
+    }));
+    const body = await response.json() as { result: { request: unknown } };
+    const film = movieRequestViewSchema.parse(body.result.request);
+    const dispatch = operationDispatcher({ repo, getSettings: () => repo.getSettings(), movieServices: movie.services });
+    const until = Date.now() + 5000;
+    while (Date.now() < until && repo.getJobStatus(film.job!.id) === "queued") {
+      repo.operations.signalTransfers();
+      if (!await dispatch()) await Bun.sleep(5);
+    }
+    expect(repo.getJobStatus(film.job!.id)).toBe("succeeded");
+    const available = () => db.query(`SELECT DISTINCT p.item_id FROM lifecycle_publications p
+      JOIN lifecycle_demands d USING(item_id)
+      JOIN lifecycle_file_sources f USING(item_id,version_id)
+      JOIN lifecycle_acquisition_releases r USING(acquisition_id)
+      WHERE d.withdrawn_at IS NULL AND p.status='active' ORDER BY p.item_id`).values();
+    const video = [[`movie:${film.targetId}`],[`tv:${targetId}:${ids[0]}`]];
+    expect(available()).toEqual([[`ebook:${book.id}`], ...video]);
+    expect(repo.catalog.deleteBook(book.id)).toBe(true);
+    expect(available()).toEqual(video);
+    expect(db.query("SELECT count(*) FROM lifecycle_versions").values()).toEqual([[2]]);
 
     expect(await rpc("withdraw", requestId)).toMatchObject({ result: { request: { withdrawn: true } } });
     checkDemand(requestId, targetId, ids, "direct");

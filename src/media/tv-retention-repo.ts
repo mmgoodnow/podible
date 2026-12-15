@@ -1,6 +1,7 @@
 import { retentionRelations } from "../db/retention-relations";
 import { managedFile, bookUsesPath } from "./file-inventory";
 import type { Database } from "bun:sqlite";
+import { advanceTv, deselectEpisode, selectEpisode } from "../db/lifecycle/publications";
 import type { JobRow } from "../app-types";
 import { createHash } from "node:crypto";
 import { parseSettings } from "../settings";
@@ -152,10 +153,10 @@ export class TvRetentionRepo {
       new RetentionRepo(this.db, this.beforeWrite).evict(tvEvictionKey(plan),
         { expectedRevision: plan.expectedIntentRevision, reason: plan.reason });
       for (const { episodeId, versionId } of plan.selected) {
-        if (this.db.query("DELETE FROM tv_active_episodes WHERE target_id=? AND episode_id=? AND version_id=?")
-          .run(plan.scope.targetId, episodeId, versionId).changes !== 1) throw new Error("TV season selection changed");
+        if (deselectEpisode(this.db, plan.scope.targetId, episodeId, versionId).changes !== 1)
+          throw new Error("TV season selection changed");
       }
-      this.db.query("UPDATE tv_targets SET revision=revision+1 WHERE id=? AND revision=?").run(plan.scope.targetId, plan.expectedTargetRevision);
+      advanceTv(this.db, plan.scope.targetId, plan.expectedTargetRevision);
       const jobId = enqueue(plan.id);
       this.db.query("INSERT INTO tv_retention_evictions(id,target_id,command_hash,plan_json,job_id,created_at) VALUES(?,?,?,?,?,?)")
         .run(plan.id, plan.scope.targetId, plan.commandHash, JSON.stringify(plan), jobId, plan.createdAt);
@@ -228,9 +229,9 @@ export class TvRetentionRepo {
             .all(selected.versionId, selected.episodeId) as { file_id: string }[];
           return files.length > 0 && files.length <= 20 && files.every((file) => presentFileIds.includes(file.file_id));
         });
-        for (const selected of restorable) this.db.query("INSERT INTO tv_active_episodes(target_id,entry_id,episode_id,version_id) VALUES(?,?,?,?)")
-          .run(plan.scope.targetId, target.entry_id, selected.episodeId, selected.versionId);
-        if (restorable.length) this.db.query("UPDATE tv_targets SET revision=revision+1 WHERE id=? AND revision=?").run(plan.scope.targetId, plan.retiredRevision);
+        for (const selected of restorable)
+          selectEpisode(this.db, plan.scope.targetId, target.entry_id, selected.episodeId, selected.versionId, true);
+        if (restorable.length) advanceTv(this.db, plan.scope.targetId, plan.retiredRevision);
         restoredEpisodeIds.push(...restorable.map((episode) => episode.episodeId));
       }
       this.db.query("UPDATE tv_retention_evictions SET finished_at=?,result_json=? WHERE id=? AND finished_at IS NULL")

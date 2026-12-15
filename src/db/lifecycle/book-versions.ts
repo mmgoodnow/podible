@@ -1,0 +1,97 @@
+import { VersionStore } from "@podible/lifecycle/store";
+import type { Database } from "bun:sqlite";
+import type { Insertable } from "kysely";
+import type { AssetRow, ManifestationRow } from "../../app-types";
+import { selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset } from "../../library/asset-selection";
+import type { DB } from "../schema";
+import { dbSql, typedGet } from "../typed";
+
+type Facts = Omit<DB["manifestations"], "created_at">;
+type Item = Pick<ManifestationRow, "book_id" | "kind">;
+const sql = dbSql.withTables<{ manifestation_keys: Facts }>();
+const itemId = (item: Item) => item.kind + ":" + item.book_id;
+
+/** After importVersions, before the application installation marker exists. */
+export function migrateBookVersions(db: Database) {
+  if (!db.inTransaction) throw new Error("Book version migration requires a transaction");
+  // Older databases appended selection_note and language during upgrades.
+  const columns = db.query<{ name: string }, []>("PRAGMA table_info(manifestations)").all()
+    .map(({ name }) => name === "created_at" ? "v.created_at" : `k."${name.replaceAll('"', '""')}"`).join(",");
+  // Preserve numeric keys, their AUTOINCREMENT high water mark and incoming FKs.
+  // The key is allocated before its version, in the same transaction.
+  db.exec(`
+    ALTER TABLE manifestations RENAME TO manifestation_keys;
+    ALTER TABLE manifestation_keys DROP COLUMN created_at;
+    ALTER TABLE manifestation_keys ADD COLUMN version_id TEXT AS ('book:' || id)
+      REFERENCES lifecycle_versions(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED;
+    CREATE UNIQUE INDEX manifestation_version ON manifestation_keys(version_id);
+    CREATE VIEW manifestations AS
+      SELECT ${columns} FROM manifestation_keys k JOIN lifecycle_versions v ON v.id=k.version_id;
+  `);
+  const versions = new BookVersions(db);
+  for (const item of db.query<Item, []>("SELECT DISTINCT book_id,kind FROM manifestation_keys").all())
+    versions.publish(item);
+}
+
+export class BookVersions {
+  private readonly store: VersionStore;
+
+  constructor(private readonly db: Database) {
+    if (!db.inTransaction) throw new Error("Book version changes require a transaction");
+    this.store = new VersionStore(db);
+  }
+
+  create(facts: Insertable<Facts> & Item, createdAt: string) {
+    const row = typedGet(this.db, sql.insertInto("manifestation_keys").values(facts).returning("id"));
+    if (!row) throw new Error("Manifestation insert returned no row");
+    this.store.record({ id: "book:" + row.id, acquisitionId: null, createdAt,
+      items: [{ itemId: itemId(facts), files: [] }] });
+    return row.id;
+  }
+
+  requireSource(item: Item, releaseId: number) {
+    if (!this.db.query("SELECT 1 FROM lifecycle_acquisition_items WHERE acquisition_id=? AND item_id=?")
+      .get("book:" + releaseId, itemId(item))) throw new Error("Asset release does not match book or format");
+  }
+
+  refresh(edition: ManifestationRow) {
+    // Match importVersions: a version has one source only if every container
+    // shares it. Individual file sources survive mixed and manual imports.
+    const rows = this.db.query<{ id: string | null; sourceId: string | null }, [number]>(`
+      SELECT f.inventory_id AS id, 'book:' || a.source_release_id AS sourceId
+      FROM assets a LEFT JOIN asset_file_keys f ON f.asset_id=a.id
+      WHERE a.manifestation_id=? ORDER BY a.sequence_in_manifestation,a.id,f.start,f.id
+    `).all(edition.id);
+    const first = rows[0]?.sourceId ?? null;
+    const acquisitionId = rows.every(row => row.sourceId === first) ? first : null;
+    const files = [];
+    for (const { id, sourceId } of rows) {
+      if (id !== null) files.push({ id, sequence: files.length, sourceId });
+    }
+    this.store.replaceFiles("book:" + edition.id, itemId(edition), files, acquisitionId);
+    this.publish(edition);
+  }
+
+  remove(edition: ManifestationRow) {
+    this.store.remove("book:" + edition.id);
+    this.publish(edition);
+  }
+
+  publish(item: Item) {
+    const editions = this.db.query<ManifestationRow, [number, string]>(`
+      SELECT m.* FROM manifestations m WHERE m.book_id=? AND m.kind=?
+        AND EXISTS (SELECT 1 FROM lifecycle_version_files f WHERE f.version_id='book:' || m.id)
+    `).all(item.book_id, item.kind);
+    const assets = this.db.query<AssetRow, [number, number]>(`
+      SELECT *, ? AS manifestation_preferred_score FROM assets WHERE manifestation_id=?
+      ORDER BY sequence_in_manifestation,id
+    `);
+    const candidates = editions.map(manifestation => ({
+      manifestation, containers: assets.all(manifestation.preferred_score, manifestation.id),
+    }));
+    const winner = item.kind === "audio"
+      ? selectPreferredAudioManifestation(candidates)?.manifestation.id
+      : selectPreferredDownloadableEbookAsset(candidates.flatMap(entry => entry.containers))?.manifestation_id;
+    this.store.publish(itemId(item), winner == null ? null : "book:" + winner);
+  }
+}

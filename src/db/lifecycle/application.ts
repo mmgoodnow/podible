@@ -1,8 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { rebuildInventory } from "@podible/lifecycle/schema";
 import { importCatalog } from "./catalog";
-import { importAttempts, importTransfers } from "./acquisitions";
-import { importFiles } from "./versions";
+import { importAttempts, importTransfers, importReleases } from "./acquisitions";
+import { importVersions } from "./versions";
+import { migrateVideoVersions } from "./video-versions";
+import { migrateBookVersions } from "./book-versions";
+import { preparePublications, projectPublications } from "./publications";
 import { migrateFiles } from "./files";
 import { migrateTransfers } from "./transfers";
 import { importTransferFiles } from "./file-proofs";
@@ -59,6 +62,9 @@ export function convertApplication(db: Database) {
       movie_acquisitions: "*", tv_acquisitions: "*",
       media_torrents: "*", movie_acquisition_downloads: "*", tv_acquisition_downloads: "*",
       book_torrent_bindings: "*", managed_content_files: "*",
+      manifestations: "*", movie_targets: "*", movie_versions: "*", movie_version_files: "*",
+      movie_publications: "*", tv_targets: "*", tv_versions: "*", tv_version_files: "*", tv_version_file_episodes: "*",
+      tv_active_episodes: "*", tv_publications: "*",
       asset_files: "id,asset_id,path,source_path,size,start,end,duration_ms,title,updated_at,identity_path",
     };
     for (const [name, columns] of Object.entries(relations))
@@ -66,7 +72,8 @@ export function convertApplication(db: Database) {
     importCatalog(db);
     importAttempts(db);
     importTransfers(db);
-    importFiles(db);
+    importReleases(db);
+    importVersions(db);
     importTransferFiles(db);
     db.exec("CREATE UNIQUE INDEX lifecycle_managed_path ON lifecycle_files(path) WHERE id LIKE 'managed:%'");
     migrateTransfers(db);
@@ -88,6 +95,10 @@ export function convertApplication(db: Database) {
           FROM ${kind}_attempt_keys k JOIN lifecycle_acquisitions a ON a.id='${kind}:' || k.id;
       `);
     }
+    migrateBookVersions(db);
+    preparePublications(db);
+    migrateVideoVersions(db);
+    projectPublications(db);
     migrateBindings(db);
     for (const [name, columns] of Object.entries(relations)) {
       const old = "original_" + name;
@@ -96,6 +107,6 @@ export function convertApplication(db: Database) {
         throw new Error("Lifecycle conversion mismatch: " + name);
       db.exec(`DROP TABLE temp.${old}`);
     }
-    db.exec("CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL) STRICT; INSERT INTO lifecycle_installation VALUES(2)");
+    db.exec("CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL) STRICT; INSERT INTO lifecycle_installation VALUES(3)");
   });
 }

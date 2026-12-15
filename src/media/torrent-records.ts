@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { torrentMetadataTable } from "../db/lifecycle/transfers";
+import { reserveRelease } from "../db/lifecycle/releases";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "./torrent-client";
 import { assertTorrentUseWritable } from "./torrent-use";
 import { assertTorrentRecordAgreement, torrentLocation, type TorrentOwnership, type TorrentRecord } from "./torrent-records-schema";
@@ -32,6 +33,7 @@ export class TorrentRecordsRepo {
       }
       const metadata = [JSON.stringify(canonical), offerKey, expected.backend, expected.root_path, expected.root_token, expected.ownership_tag] as const;
       if (table === "torrent_keys") {
+        reserveRelease(this.db, offerKey);
         const key = this.db.query(`INSERT INTO torrent_keys(location_json,offer_key,backend,root_path,root_token,ownership_tag)
           VALUES(?,?,?,?,?,?) RETURNING transfer_id`).get(...metadata) as { transfer_id: string };
         new InventoryStore(this.db).register({ id: key.transfer_id, clientId: ref.clientId, nativeId: ref.nativeId });

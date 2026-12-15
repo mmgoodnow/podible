@@ -69,11 +69,14 @@ test("video refresh replaces a receipt with a pin, preserving shared TV and reus
     INSERT INTO movie_version_files(version_id,file_id,sequence) VALUES(5,'shared',0),(5,'movie',1);
     INSERT INTO tv_entries(id,catalog_key,metadata_json,updated_at) VALUES(1,'show','{}','now');
     INSERT INTO tv_targets(id,entry_id,policy_key,policy_json,created_at) VALUES(1,1,'p','{}','now');
+    INSERT INTO tv_episodes(id,episode_key,metadata_json,updated_at) VALUES(10,'a','{}','now');
+    INSERT INTO tv_entry_episodes(entry_id,episode_id) VALUES(1,10);
     INSERT INTO tv_acquisitions(id,target_id,reason,created_at) VALUES(6,1,'initial','now');
     INSERT INTO tv_acquisition_downloads(acquisition_id,torrent_id) VALUES(6,1);
     INSERT INTO tv_versions(id,entry_id,target_id,acquisition_id,facts_json,created_at)
     VALUES(7,1,1,6,'{"source":{"ref":{"clientId":"a","nativeId":"aa"}}}','now');
     INSERT INTO tv_version_files(version_id,entry_id,file_id,sequence) VALUES(7,1,'shared',0);
+    INSERT INTO tv_version_file_episodes(version_id,file_id,entry_id,episode_id) VALUES(7,'shared',1,10);
     INSERT INTO cross_seed_file_history(source_id,torrent_id,operation_id,seeded_at)
     VALUES('shared',3,'seed','now'),('movie',1,'seed','now');
   `);
@@ -95,7 +98,7 @@ test("video refresh replaces a receipt with a pin, preserving shared TV and reus
     refreshProofs(db, { movieVersionId: 5 });
     expect(links(db)).toEqual([tv,reuse]);
 
-    db.exec("UPDATE tv_versions SET facts_json='{}' WHERE id=7");
+    db.exec("UPDATE tv_version_keys SET facts_json='{}' WHERE id=7");
     refreshProofs(db, { tvVersionId: 7 });
     expect(links(db)).toEqual([reuse]);
     db.exec("DELETE FROM cross_seed_file_history WHERE torrent_id=3");
