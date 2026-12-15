@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { acceptCandidate, admitItem, candidateRejection, fileClaims, resolveReleaseIndexes } from "@podible/engine/rules";
 import { bookDemand } from "../../src/worker/book-demand";
 import { rankedGroups } from "@podible/engine/choices";
-import { observeParts, recoveryReservation, resumeParts, submitParts, type RecoveryOwner } from "@podible/engine/parts";
+import { assignPart, observeParts, recoveryReservation, resumeParts, submitParts, type RecoveryOwner } from "@podible/engine/parts";
 
 test.each(["inline","delegate"] as const)("a %s group cannot resume a gap or substitute another transfer", role => {
   const inline = role === "inline";
@@ -43,9 +43,63 @@ test("an interrupted choice must settle the pinned part before submitting more",
     submit:async (part:string) => { submitted.push(part); return "rejected"; },
     rejected:(result:string) => result === "rejected",
   };
-  await expect(submitParts(group)).resolves.toEqual(["rejected"]);
+  const dispatch = await submitParts(group);
+  expect(dispatch.results).toEqual(["rejected"]);
+  expect(dispatch.assertAssigned).toThrow("Cannot acknowledge a rejected choice");
   await expect(submitParts({...group,start:3})).rejects.toThrow("Invalid registration position");
   expect(submitted).toEqual(["uncertain"]);
+});
+
+test.each(["inline","delegate"] as const)("%s assignment only advances one slot of the same choice", role => {
+  const inline = role === "inline";
+  const empty = {owner:1,slots:["a","b"].map(offer => ({offer,writer:null,role:null,release:null,transfer:null}))};
+  const first = {writer:inline ? 1 : 2,offer:"a",release:"a",transfer:"first"};
+  const last = {writer:inline ? 1 : 3,offer:"b",release:"b",transfer:"second"};
+  expect(assignPart(empty,1,last)).toBeUndefined();
+  const start = assignPart(empty,0,first)!;
+  expect(start).toMatchObject({role,action:"assign"});
+  expect(assignPart(start.choice,0,first)?.action).toBe("keep");
+  expect(assignPart(start.choice,0,{...first,transfer:"other"})).toBeUndefined();
+  expect(assignPart(start.choice,1,{...last,writer:inline ? 2 : 1})).toBeUndefined();
+  expect(assignPart(start.choice,1,{...last,transfer:first.transfer})).toBeUndefined();
+  expect(assignPart(start.choice,1,last)?.action).toBe("assign");
+  if (!inline) {
+    expect(assignPart(start.choice,1,{...last,writer:first.writer})).toBeUndefined();
+    expect(assignPart(start.choice,0,{...first,writer:4})?.action).toBe("replace");
+  }
+});
+
+test.each(["inline","delegate"] as const)("%s dispatch cannot acknowledge a replaced prefix", async role => {
+  const inline = role === "inline";
+  const slots = ["a","b"].map((offer,i) => ({
+    writer:inline ? 1 : i+2,offer,release:offer,transfer:"transfer:"+offer,role,
+  }));
+  const read = () => ({owner:1,slots:slots.map(slot => ({...slot}))});
+  const receipt = {...slots[1]!};
+  await expect(submitParts({
+    parts:["a","b"],start:1,reservation:{role,read,receipt:() => receipt},
+    async submit() {
+      // Another internally consistent reservation is not this writer's prefix.
+      slots[0]!.transfer = "transfer:other";
+      return true;
+    },
+    rejected:() => false,
+  })).rejects.toThrow("Ordered choice changed");
+});
+
+test.each(["missing","wrong writer","wrong release","wrong transfer"])("a delegated dispatch stops at a %s acknowledgement", async failure => {
+  const first = {writer:2,offer:"a",release:"A",transfer:"first",role:"delegate" as const};
+  const slots = ["a","b"].map(offer => ({offer,writer:null,role:null,release:null,transfer:null}));
+  let sent = 0;
+  const read = () => ({owner:1,slots:sent && failure !== "missing" ? [first,slots[1]!] : slots});
+  const receipt = () => ({writer:failure === "wrong writer" ? 3 : 2,release:failure === "wrong release" ? "B" : "A",
+    transfer:failure === "wrong transfer" ? "other" : "first"});
+  await expect(submitParts({
+    parts:["a","b"],reservation:{role:"delegate",read,receipt},
+    async submit() { sent++; return true; },
+    rejected:() => false,
+  })).rejects.toThrow("Ordered choice changed");
+  expect(sent).toBe(1);
 });
 
 test("a changed subscription uses the entire second snapshot, never just its completed part", async () => {

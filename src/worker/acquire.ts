@@ -11,7 +11,7 @@ import { bookDemand, requestedForJob } from "./book-demand";
 import { acceptCandidate } from "@podible/engine/rules";
 import { rejectedBookOffer, selectSearchCandidates } from "../library/agents";
 import { retainedRegistration } from "../library/book-releases";
-import { rejectedSnatch, runSnatchGroup } from "../library/service";
+import { dispatchSnatchGroup, rejectedSnatch } from "../library/service";
 import { currentBookQualityBaseline, bookAutomaticUpgradeAllowed, pendingBookReview, finalizeBookUpgrade, validateBookRepair } from "../library/quality-state";
 import { bookPartWriters } from "../library/book-parts";
 import { assessBookUpgrade } from "../library/quality-agent";
@@ -418,7 +418,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
           const attach = async (release: Evidence<typeof selectGroup>) => {
             if (!allowed()) return "done" as const;
             const { selectionIndex, selection, parts, bookUpgrade } = release;
-            const group = await runSnatchGroup(
+            const {group,assertAssigned} = await dispatchSnatchGroup(
               ctx.repo,
               settings,
               {
@@ -476,7 +476,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
               const {key,hash} = editionIdentity(parts);
               return new RejectedRelease(failed.conflict ? "coverage" : "blocked",key,hash ?? (parts.length === 1 ? failed.release.info_hash : undefined));
             }
-            return group;
+            return {assertAssigned};
           };
           await acquire({
             items: [{ media, id: book.id }], assertActive: ctx.assertOperationActive ?? (() => ctx.execution?.assertActive()),
@@ -501,8 +501,11 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
               record: (r,action) => rejected.record(r,action),
             },
             select: selectGroup, attach,
-            handoff() {
-              progress?.save(media,"queued");
+            handoff({assertAssigned}) {
+              ctx.repo.transaction(() => {
+                assertAssigned();
+                progress?.save(media,"queued");
+              });
               result.snatchSucceeded = true;
             },
             exhausted: async () => { exhausted = true; return "done" as const; },

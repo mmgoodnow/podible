@@ -734,6 +734,22 @@ test("a writer replaced during observation cannot authorize the next multipart a
   expect(f.published.size).toBe(0);
 });
 
+test("a lost multipart writer cannot use a missing sibling to start a replacement", async () => {
+  using f = fixture();
+  const { job } = await startMultipart(f, "waiting");
+  const app = f.restart();
+  const observe = f.services.observeGroup;
+  f.services.observeGroup = async transfers => {
+    expect(app.db.run("UPDATE lifecycle_choice_parts SET role='replaced' WHERE position=0").changes).toBe(1);
+    expect(f.records.delete("transfer:part-2")).toBe(true);
+    return observe(transfers);
+  };
+  await expect(app.step(job)).rejects.toThrow("Mismatched selection checkpoint");
+  expect(f.registrations).toEqual(parts);
+  expect(app.db.query("SELECT 1 FROM lifecycle_events WHERE event='candidate-rejected'").all()).toEqual([]);
+  app.expectTracks(1,null);
+});
+
 test("a changed writer slot stops multipart recovery before another client call", async () => {
   using f = fixture();
   const { job } = await startMultipart(f, "lost");

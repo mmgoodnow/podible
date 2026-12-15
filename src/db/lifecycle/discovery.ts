@@ -1,5 +1,6 @@
 import { AttemptStore } from "@podible/lifecycle/store";
 import { reservationAction } from "@podible/engine/demand";
+import { ownsPart } from "@podible/engine/parts";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { bookFormats, bookJobs, type BookFormat } from "../../media/formats";
@@ -179,8 +180,9 @@ export function bookChoice(db:Database, choices:AcquisitionParts|null, job:Choic
   const intent = bookTransferIntent.parse(JSON.parse(job.payload_json ?? "{}"));
   const group = choices.delegated(job.id) ?? (intent.manifestationId ? choices.get("book:"+intent.manifestationId) : null);
   if (!group) return null;
-  const slot = group.slots[intent.sequenceInManifestation ?? -1];
-  if (!slot || slot.role !== "delegate" || slot.writer !== job.id || slot.release !== "book:"+job.release_id ||
+  const position = intent.sequenceInManifestation ?? -1;
+  const slot = group.slots[position];
+  if (!slot || !ownsPart(group,"delegate",position,{writer:job.id,release:"book:"+job.release_id}) ||
       group.version !== "book:"+intent.manifestationId || !intent.infoHash ||
       !db.query(`SELECT 1 FROM book_offers b JOIN lifecycle_transfers t ON t.native_id=b.info_hash
         JOIN manifestation_keys m ON m.book_id=b.book_id AND m.kind=b.media_type

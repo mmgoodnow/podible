@@ -22,7 +22,7 @@ import { verificationStage } from "../media/publication-cursor";
 // The engine must reconcile the pinned call, even when a different part
 // disqualified the group. The decision belongs to the failing member.
 class BlockedRegistration extends ReconciledRejection {
-  constructor(pinned: Selection, proof: "bound" | "absent", readonly failed: RejectedRelease) {
+  constructor(pinned: Selection, proof: "bound" | "absent", readonly failed: RejectedRelease, readonly through:number) {
     super("blocked",pinned.release.id,pinned.transfer.nativeId,proof);
   }
 }
@@ -142,9 +142,12 @@ export const itemAcquisition: AcquisitionAdapter = {
         const start = choice === chosen && claim.stage === "register" ? plan.part ?? 0 : 0;
         const key = plan.position === 0 ? acquisitionId : acquisitionId + ":" + plan.position;
         const ordered = plan.ordered;
-        const results = await submitParts({
+        const {results,assertAssigned} = await submitParts({
           parts, start,
-          reservation: ordered && {role:"inline",read:() => repo.acquisitionParts!.get(ordered.id)},
+          reservation: ordered && {
+            role:"inline",read:() => repo.acquisitionParts!.get(ordered.id),
+            receipt:part => ({writer:ordered.writer,release:part.release.id,transfer:part.transfer.id}),
+          },
           before(_part,index) {
             if (index === start) return; // Already pinned by select or the interrupted call.
             repo.transaction(() => {
@@ -164,19 +167,21 @@ export const itemAcquisition: AcquisitionAdapter = {
               assertCurrent();
               if (prior) ownedRegistration(prior,part.transfer,seedOnly);
               const failure = blocked(choice);
-              if (failure) return new BlockedRegistration(parts[start]!,prior || index > start ? "bound" : "absent",failure);
+              if (failure) return new BlockedRegistration(parts[start]!,prior || index > start ? "bound" : "absent",failure,index);
               if (!prior) {
                 const effect = index ? key + ":part:" + index : key;
                 await services.register(part,seedOnly
                   ? {key:effect,mode:"seed-only",files} : {key:effect,mode:"download"});
-                assertCurrent();
               }
               return null;
             });
           },
           rejected: result => result !== null,
         });
-        return results.at(-1) ?? choice;
+        const rejection = results.at(-1);
+        if (rejection) return rejection;
+        assertAssigned();
+        return choice;
       },
       async download(choice: ReleaseChoice) {
         const parts = choiceParts(choice);
@@ -284,6 +289,10 @@ export const itemAcquisition: AcquisitionAdapter = {
           const member = parts[part];
           if (!member || failed.hash !== undefined && failed.hash !== member.transfer.nativeId)
             throw new Error("Mismatched candidate rejection");
+          // An interrupted add only owns a prefix. After registration the
+          // whole group must still belong to us, even to reject one member.
+          if (plan.ordered) jobs.assertPartPrefix(acquisitionId,parts,
+            rejection instanceof BlockedRegistration ? rejection.through : parts.length - 1,plan.ordered);
           const choiceId = orderedChoice(job.id,plan.position).id;
           plan.position++;
           plan.ordered = undefined;

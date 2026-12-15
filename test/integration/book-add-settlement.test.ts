@@ -20,7 +20,8 @@ import { MockBookTorrentClient } from "../mocks/book-torrents";
 test.each(["present", "absent", "disappears"])(
   "book child rejects after the parent observes an interrupted sibling add: %s", interruptedAdd);
 test.each(["withdrawal with another writer", "approved part disappears", "prefix replaced during inspection", "retryable first writer",
-  "first output committed before acknowledgement failure"])(
+  "first output committed before acknowledgement failure", "prefix replaced during final handoff",
+  "prefix replaced before acknowledgement","sibling replaced during recovery"])(
   "book registration handoff: %s", interruptedAdd);
 
 async function interruptedAdd(outcome: string) {
@@ -69,11 +70,12 @@ async function interruptedAdd(outcome: string) {
       }) };
       const client = new MockBookTorrentClient(join(root, ".podible", "downloads"), "transmission:" + randomUUID());
       const run = (job: number) => repo.getJobExecution(job)!.run_id;
+      let onLog = (_message:string) => {};
       async function turn(kind: "acquire" | "download", job: number) {
         const claim = repo.operations.claim(kind, { id: run(job), concurrency: 2, leaseMs: 30_000 });
         expect(claim).not.toBeNull();
         await machineHandlers({ repo, getSettings: () => settings, modelProvider, bookTorrentClient: client,
-          downloadNetworkAvailable: async () => true, onLog() {} })[kind](claim!);
+          downloadNetworkAvailable: async () => true, onLog })[kind](claim!);
       }
       const first = offers[0]!.infoHash, second = offers[1]!.infoHash, backup = offers[3]!.infoHash;
       const users = () => repo.registrations.state({ clientId: client.id, infoHash: second }).users;
@@ -118,6 +120,33 @@ async function interruptedAdd(outcome: string) {
       async function retryParent() {
         db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run(parent)]);
         await turn("acquire", parent);
+      }
+      if (outcome === "prefix replaced during final handoff" || outcome === "prefix replaced before acknowledgement") {
+        if (outcome === "prefix replaced before acknowledgement") {
+          onLog = message => {
+            if (message.includes(" part=2 manifestation=")) {
+              expect(db.run("UPDATE lifecycle_choice_parts SET role='replaced' WHERE position=0").changes).toBe(1);
+              onLog = () => {};
+            }
+          };
+        } else db.exec(`CREATE TEMP TRIGGER lose_first_writer AFTER UPDATE OF writer_job_id ON lifecycle_choice_parts
+          WHEN new.position=2 BEGIN
+            UPDATE lifecycle_choice_parts SET role='replaced' WHERE choice_id=new.choice_id AND position=0;
+          END`);
+        await expect(retryParent()).rejects.toThrow("Ordered choice changed");
+        expect(repo.getJobStatus(parent)).toBe("queued");
+        expect(client.adds).toEqual([first,second,offers[2]!.infoHash]);
+        expect(repo.listJobsByType("download")).toHaveLength(3);
+        reopen();
+        // Once ownership is restored the worker can acknowledge the same
+        // three writers without another search or client submission.
+        expect(db.run("UPDATE lifecycle_choice_parts SET role='delegate' WHERE role='replaced'").changes).toBe(1);
+        await retryParent();
+        expect(repo.getJobStatus(parent)).toBe("succeeded");
+        expect(submissions).toEqual([first,second,offers[2]!.infoHash]);
+        expect(repo.listJobsByType("download")).toHaveLength(3);
+        expect(search).toHaveBeenCalledTimes(1);
+        return;
       }
       if (outcome === "approved part disappears" || outcome === "prefix replaced during inspection") {
         observation.mockImplementationOnce(async (...args) => {
@@ -197,6 +226,11 @@ async function interruptedAdd(outcome: string) {
         expect(search).toHaveBeenCalledTimes(1);
         return;
       }
+      const stale = outcome === "sibling replaced during recovery";
+      if (stale) {
+        await retryParent();
+        expect(repo.getJobStatus(parent)).toBe("succeeded");
+      }
       await turn("download", child.id);
       await turn("download", child.id);
       const { snapshot } = client.records.get(first)!;
@@ -204,6 +238,17 @@ async function interruptedAdd(outcome: string) {
       expect(repo.operations.signalTransfers("torrent:" + first)).toBe(1);
       if (outcome === "absent") client.records.delete(second);
       const inspect = client.inspect.bind(client);
+      if (stale) {
+        client.inspect = async ref => {
+          expect(db.run("UPDATE lifecycle_choice_parts SET role='replaced' WHERE position=1").changes).toBe(1);
+          return inspect(ref);
+        };
+        const error = await turn("download",child.id).catch((cause:unknown) => cause);
+        expect(repo.listJobsByType("acquire").map(job => job.id)).toEqual([parent]);
+        expect(error).toBeInstanceOf(Error);
+        expect(repo.bookReleases.byInfoHash(first)?.status).not.toBe("failed");
+        return;
+      }
       const observations: boolean[] = [];
       client.inspect = async ref => {
         if (ref.nativeId === second) {

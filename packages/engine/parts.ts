@@ -26,22 +26,29 @@ export async function submitParts<P, R>(group: {
   parts: readonly P[];
   start?: number;
   before?(part: P, index: number): void;
-  reservation?: RegistrationReader;
+  reservation?: RegistrationReader & {
+    receipt(part:P, result:NoInfer<R>, index:number): PartReceipt;
+  };
   submit(part: P, index: number, assertCurrent:()=>void): Promise<R>;
   rejected(result: R): boolean;
-}): Promise<R[]> {
+}): Promise<{results:R[]; assertAssigned():void}> {
   const {parts, start = 0} = group;
   if (!Number.isSafeInteger(start) || start < 0 || start >= parts.length)
     throw new Error("Invalid registration position");
   const results: R[] = [];
+  let assertAssigned = () => {};
   for (let i = start; i < parts.length; i++) {
     group.before?.(parts[i]!,i);
-    const guard = group.reservation ? registrationGuard(group.reservation,parts.length,i) : () => {};
-    const result = await group.submit(parts[i]!,i,guard);
+    const part = parts[i]!;
+    const guard = group.reservation && registrationGuard(group.reservation,parts.length,i);
+    const result = await group.submit(part,i,guard?.assertCurrent ?? (() => {}));
     results.push(result);
-    if (group.rejected(result)) break;
+    if (group.rejected(result))
+      return {results,assertAssigned() { throw new Error("Cannot acknowledge a rejected choice"); }};
+    if (guard && group.reservation) assertAssigned = guard.confirm(group.reservation.receipt(part,result,i));
   }
-  return results;
+  // Check once more under the transaction releasing the coordinator.
+  return {results,assertAssigned};
 }
 
 // Move the subscription to the first incomplete member, then take another
@@ -81,6 +88,7 @@ export async function observeParts<P, R extends {complete:boolean}>(group: {
 export type PartOutput = {
   writer:number|null; release:string; transfer?:string; files:readonly string[];
 };
+type PartReceipt = {writer:number|null;release:string;transfer:string};
 type Reservation = {
   owner:number|null;
   version?:string|null;
@@ -105,11 +113,33 @@ function assignedParts(choice:Reservation, role:"inline"|"delegate") {
     }
     if (index !== transfers.size || !slot.writer || !slot.release || !slot.transfer ||
         transfers.has(slot.transfer) || (role === "delegate" && writers.has(slot.writer)) ||
-        !ownsPart(choice,role,index,{writer:slot.writer,release:slot.release,transfer:slot.transfer})) return;
+        !matchesPart(choice,role,index,{writer:slot.writer,release:slot.release,transfer:slot.transfer})) return;
     writers.add(slot.writer);
     transfers.add(slot.transfer);
   }
   return transfers.size;
+}
+
+// Plan exactly one writer assignment. This also describes the only change
+// a caller may accept across dispatch. Replacing a child additionally
+// requires proof in the transaction that its previous lease was cancelled.
+export function assignPart(choice:Reservation, position:number,
+  binding:{writer:number;offer:string;release:string;transfer:string}) {
+  const prior = choice.slots[position];
+  const role = binding.writer === choice.owner ? "inline" : "delegate";
+  if (!prior || prior.offer !== binding.offer || !binding.writer || !binding.release || !binding.transfer) return;
+  const count = assignedParts(choice,role);
+  if (count === undefined || position > count) return;
+  if (prior.role !== null) {
+    if (prior.release !== binding.release || prior.transfer !== binding.transfer) return;
+    if (prior.writer === binding.writer) return {role,action:"keep",choice} as const;
+    if (role !== "delegate") return;
+  }
+  const slots = choice.slots.slice();
+  slots[position] = {...binding,role};
+  const next = {...choice,slots};
+  if (assignedParts(next,role) === undefined) return;
+  return {role,action:prior.role === null ? "assign" : "replace",choice:next} as const;
 }
 
 // Waiting for a lock, metadata or a client response can let another writer
@@ -119,19 +149,37 @@ function registrationGuard({read,role}: RegistrationReader, size:number, index:n
   const assigned = expected && assignedParts(expected,role);
   if (!expected || expected.slots.length !== size || assigned == null ||
       (role === "inline" ? assigned !== index + 1 : assigned < index)) throw new Error("Ordered choice changed");
-  return () => {
-    const current = read();
-    if (!current || current.owner !== expected.owner || current.version !== expected.version || current.slots.length !== size ||
+  const verify = (current:Reservation|null, plan:Reservation) => {
+    if (!current || current.owner !== plan.owner || current.version !== plan.version || current.slots.length !== size ||
         current.slots.some(({offer,writer,release,transfer,role},i) => {
-          const prior = expected.slots[i]!;
+          const prior = plan.slots[i]!;
           return prior.offer !== offer || prior.writer !== writer || prior.release !== release ||
             prior.transfer !== transfer || prior.role !== role;
         })) throw new Error("Ordered choice changed");
   };
+  return {
+    assertCurrent: () => verify(read(),expected),
+    confirm(receipt:PartReceipt) {
+      // Only this part can gain a writer. A join with no new job must
+      // still be backed by the exact producer we saw before dispatch.
+      const current = read();
+      const prior = expected.slots[index]!;
+      const writer = receipt.writer ?? prior.writer;
+      const plan = writer && assignPart(expected,index,{...receipt,writer,offer:prior.offer});
+      if (!plan || plan.role !== role) throw new Error("Ordered choice changed");
+      verify(current,plan.choice);
+      return () => verify(read(),plan.choice);
+    },
+  };
 }
 
-export function ownsPart(choice:Reservation, role:"inline"|"delegate", position:number,
-  part:{writer:number|null; release:string; offer?:string; transfer?:string}) {
+type PartIdentity = {writer:number|null;release:string;offer?:string;transfer?:string};
+
+export function ownsPart(choice:Reservation, role:"inline"|"delegate", position:number, part:PartIdentity) {
+  return assignedParts(choice,role) !== undefined && matchesPart(choice,role,position,part);
+}
+
+function matchesPart(choice:Reservation, role:"inline"|"delegate", position:number, part:PartIdentity) {
   const slot = choice.slots[position];
   return !!slot && slot.role === role && !!slot.transfer && part.writer !== null && slot.writer === part.writer &&
     slot.release === part.release && (part.offer === undefined || slot.offer === part.offer) &&
@@ -163,7 +211,7 @@ export function resumeParts(choice:Reservation, evidence:readonly PartEvidence[]
     if (offer !== slot.offer || !!source !== (index < assigned)) return;
     if (!source) continue;
     const {writer,release,transfer} = source;
-    if (!ownsPart(choice,role,index,{writer:writer.id,offer,release,transfer}) || resumeAction(writer) === "unavailable") return;
+    if (!matchesPart(choice,role,index,{writer:writer.id,offer,release,transfer}) || resumeAction(writer) === "unavailable") return;
     writers.push(writer);
   }
   return {writers,assigned};
@@ -177,7 +225,7 @@ export function completeParts(choice:Reservation, role:"inline"|"delegate", outp
   const expected = new Map<string,Reservation["slots"][number]>();
   for (const [i,output] of outputs.entries()) {
     const slot = choice.slots[i]!;
-    if (!output.files.length || !ownsPart(choice,role,i,output)) return false;
+    if (!output.files.length || !matchesPart(choice,role,i,output)) return false;
     for (const file of output.files) {
       if (expected.has(file)) return false;
       expected.set(file,slot);

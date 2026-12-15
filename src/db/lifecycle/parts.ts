@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { completeParts, resumeParts, type PartOutput } from "@podible/engine/parts";
+import { assignPart, completeParts, resumeParts, type PartOutput } from "@podible/engine/parts";
 import { cancelledExecution, executionJoin } from "../execution-link";
 
 // Planned slots are reservations, not proof that files exist. The latter
@@ -86,30 +86,34 @@ export class AcquisitionParts {
     return completeParts(choice,role,outputs,origins) ? choice : null;
   }
 
+  // Resolve independently of the slot being checked. An already imported
+  // release may have a producer but no longer have a running job.
+  delegatedReceipt(writer:number|null, release:string, nativeId?:string) {
+    const rows = this.db.query<{transfer:string;nativeId:string},[string,number|null]>(`SELECT t.id AS transfer,t.native_id AS nativeId
+      FROM lifecycle_acquisition_releases r JOIN lifecycle_acquisition_transfers a USING(acquisition_id)
+      JOIN lifecycle_transfers t ON t.id=a.transfer_id
+      WHERE r.release_id=?1 AND (?2 IS NULL OR EXISTS (
+        SELECT 1 FROM jobs j WHERE j.id=?2 AND j.acquisition_id=r.acquisition_id)) LIMIT 2`).all(release,writer);
+    if (rows.length !== 1 || (nativeId !== undefined && rows[0]!.nativeId !== nativeId))
+      throw new Error("Expected one transfer for a delegated part");
+    return {writer,release,transfer:rows[0]!.transfer};
+  }
+
   delegate(input:Omit<Binding,"transfer">) {
-    const rows = this.db.query<{transfer:string},[number]>(`SELECT t.transfer_id AS transfer
-      FROM lifecycle_acquisition_transfers t JOIN jobs j USING(acquisition_id) WHERE j.id=?`).all(input.writer);
-    if (rows.length !== 1) throw new Error("Expected one transfer for a delegated part");
-    this.bind({...input,transfer:rows[0]!.transfer});
+    const {transfer} = this.delegatedReceipt(input.writer,input.release);
+    this.bind({...input,transfer});
   }
 
   bind({id,position,offer,writer,release,transfer}: Binding) {
     this.writing();
-    const group = this.get(id), slot = group?.slots[position];
-    // Delegation can skip an already imported release. Leave its slot
-    // unowned: an import into another version does not fill this one.
-    if (!group || !slot || slot.offer !== offer || slot.role === "replaced" ||
-        (writer === group.owner && group.slots.slice(0,position).some(s => s.writer === null)))
-      throw new Error("Mismatched ordered choice slot");
-    if (slot.writer !== null) {
-      if (slot.release !== release || slot.transfer !== transfer) throw new Error("Ordered choice identity changed");
-      if (slot.writer === writer) return;
-      if (slot.role !== "delegate") throw new Error("Ordered choice already has a writer");
-    }
-    const role = writer === group.owner ? "inline" : "delegate";
+    const group = this.get(id);
+    const plan = group && assignPart(group,position,{writer,release,offer,transfer});
+    if (!plan) throw new Error("Mismatched ordered choice slot");
+    if (plan.action === "keep") return;
+    const {role} = plan;
     if (role === "delegate") {
-      if (group.slots.some(s => s.writer === writer)) throw new Error("Duplicate delegated writer");
       const previous = this.delegateFor(release);
+      if (plan.action === "replace" && !previous) throw new Error("Missing previous writer");
       if (previous) {
         if (!this.db.run(`UPDATE lifecycle_choice_parts SET role='replaced'
           WHERE release_id=? AND transfer_id=? AND role='delegate' AND EXISTS (

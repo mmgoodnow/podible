@@ -649,6 +649,17 @@ export async function runSnatchGroup(
   request: SnatchGroupRequest,
   runtime: SnatchRuntimeOptions = {}
 ): Promise<SnatchGroupResult> {
+  const {group,assertAssigned} = await dispatchSnatchGroup(repo,settings,request,runtime);
+  if (!group.results.some(rejectedSnatch)) assertAssigned();
+  return group;
+}
+
+export async function dispatchSnatchGroup(
+  repo: BooksRepo,
+  settings: AppSettings,
+  request: SnatchGroupRequest,
+  runtime: SnatchRuntimeOptions
+) {
   if (request.parts.length === 0) {
     throw new Error("At least one release is required");
   }
@@ -709,7 +720,7 @@ export async function runSnatchGroup(
       ? await runtime.execution.run(`${prefix}:manifestation`, createManifestation)
       : createManifestation()
     : null;
-  let results: SnatchResult[];
+  let dispatch: {results:SnatchResult[]; assertAssigned():void};
   if (runtime.bookRepair && manifestationId !== null) {
     const repair = runtime.bookRepair, candidateId = manifestationId;
     const stage = () => stageBookRepair(repo, { bookId: request.bookId, media: request.mediaType,
@@ -727,10 +738,13 @@ export async function runSnatchGroup(
   try {
     const choices = repo.acquisitionParts;
     const choiceId = request.parts.length > 1 ? "book:"+manifestationId : undefined;
-    results = await submitParts({
+    dispatch = await submitParts({
       parts: request.parts,
       before: () => runtime.assertWanted?.(),
-      reservation: choices && choiceId ? {role:"delegate", read:() => choices.get(choiceId)} : undefined,
+      reservation: choices && choiceId ? {
+        role:"delegate", read:() => choices.get(choiceId),
+        receipt:(_part,result) => choices.delegatedReceipt(result.jobId,"book:"+result.release.id,result.release.info_hash),
+      } : undefined,
       rejected: rejectedSnatch,
       submit(part, index, assertCurrent) {
         const snatch = () => runSnatch(
@@ -763,7 +777,7 @@ export async function runSnatchGroup(
       repo.assets.pruneEmptyManifestationIfUnreferenced(id) ? null : id
     );
   }
-  return { manifestationId, results };
+  return {group:{manifestationId,results:dispatch.results},assertAssigned:dispatch.assertAssigned};
 }
 
 // An incomplete handoff cannot fulfill a request by itself. Leave the

@@ -25,7 +25,7 @@ No score substitutes for authorization or a successful restore.
 | Acceptance area | Weight | Estimate | What still needs to be true |
 |---|---:|---:|---|
 | One model | 20% | 75% | Fresh and converted databases have none of the 24 old relations. After a separately approved conversion, remove old writers, readers and layout switches from the application. |
-| One engine | 30% | 65% | Ordered submission and resumption, lost add replies, publisher waits, recovery of committed files, withdrawal commands and removal transitions share behavior. Unify remaining child dispatch and retirement inventories. Keep only format and service rules in the families. |
+| One engine | 30% | 65% | Assignment, submission, resumption, lost add replies, publisher waits, recovery of committed files, withdrawal commands and removal transitions share behavior. Converge worker scheduling and retirement inventories. Keep only format and service rules in the families. |
 | Ownership and safety | 15% | 80% | Require the same explicit file origins and holds everywhere, including repairs and reuse. An operation receipt must not substitute for ownership. |
 | Durable operations | 10% | 90% | Leases, waits, stalls and restart are shared. Prove the remaining publisher and cleanup effects end to end under interruption. |
 | Fourth family | 15% | 70% | The album uses the real RPC, dispatcher and verification gate. Eliminate the separate recovery and retirement paths before treating this as the recipe for a fourth family. |
@@ -39,7 +39,7 @@ replays the same situation across families. Delete the old decision paths.
 
 | Situation | What to consolidate | What should stay different |
 |---|---|---|
-| A choice needs multiple transfers | [Ordered submission, resumption and readiness](../packages/engine/parts.ts), [part ownership](../src/db/lifecycle/parts.ts), [settling lost replies](../src/worker/settle-add.ts) and [whether to try another choice](../packages/engine/acquisition.ts) are shared. [Books](../src/worker/book-operation.ts) still dispatch child jobs, while the [item worker](../src/worker/item-operation.ts) observes the group under one lease. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
+| A choice needs multiple transfers | [Assignment and acknowledgement](../packages/engine/parts.ts), [part ownership](../src/db/lifecycle/parts.ts), [settling lost replies](../src/worker/settle-add.ts) and [whether to try another choice](../packages/engine/acquisition.ts) are shared. [Books](../src/worker/book-operation.ts) still create one job per part, while the [item worker](../src/worker/item-operation.ts) observes the group under one lease. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
 | A job restarts during publication | The [engine](../packages/engine/activation.ts) verifies accepted writes and repairs committed output. Shared installations use an [explicit producer](../src/db/lifecycle/book-outputs.ts) for imported book assets. Finding the right stage still differs for books, finished video acquisitions and item checkpoints. The durable publication should identify the responsible job and outstanding work without parsing a family decision. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
 | The last requester leaves, or returns | [The engine](../packages/engine/demand.ts) plans stops, observer wakes, publisher recovery and review. [One transaction](../src/db/lifecycle/withdrawal.ts) applies the commands. Replace the distinction between delegated and inline observation when the worker paths converge. Reconcile views promptly; evaluate retirement only after grace. | A request can cover one format, a whole season or an exact performance. Withdrawal does not authorize file deletion. |
 | Cleanup is interrupted | [Movies and TV share file removal and restoration](../packages/engine/eviction.ts). [Registration retirement](../packages/engine/retirement.ts) orders pending work, gates removal and confirms absence. [One journal](../packages/lifecycle/registration.ts) validates the claim, receipt and transition. The two adapters still discover candidates separately. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. Removing a torrent registration is not deleting files. |
@@ -1496,7 +1496,31 @@ generated database types, runtime entrypoints, eight interruption cases
 and eight isolated previous-worker restores. Independent review remains
 pending; no production database or client was used.
 
-**Next behavior gate:** Eliminate the separate child dispatch policy.
+**Dispatch and acknowledgement (local):** [One assignment rule](../packages/engine/parts.ts)
+now governs both saving an assignment and accepting a successful handoff.
+Only the current position may change. A replacement must keep the original
+release and transfer, and the database must prove cancellation of the old
+writer. The coordinator checks the actual assigned workers before releasing
+its reservation, in the same transaction as its checkpoint. A partial
+group remains valid while later parts are still being registered.
+
+The [book worker](../test/integration/book-add-settlement.test.ts) used to
+report success when the first writer changed during the final handoff or
+just before acknowledgement. Both cases now stop, and after restoring the
+binding a restart finishes without a new search, job or client add.
+A stalled book part also used to queue a new search after losing a sibling.
+The [album worker](../test/integration/album-lifecycle.test.ts) registered a
+replacement when a writer was replaced during a check for a missing part.
+Both now require current group ownership to authorize recovery.
+Local acceptance: 3,074 tests across 279 files, typecheck, web build,
+generated database types, runtime entrypoints, eight interruption cases
+and eight isolated previous-worker restores passed. Independent review
+is pending. No production data or services were used.
+
+**Next behavior gate:** Assigning workers is shared; scheduling them is
+not. Remove the book-specific choice to spawn one observer per part.
+Preserve the ability to finish already leased jobs and independently
+committed imports without launching a second observer.
 Converge the candidate inventories without losing existing claims. Remove fallbacks
 for unmapped historical imports only after proving ownership.
 
