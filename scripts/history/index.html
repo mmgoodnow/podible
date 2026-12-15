@@ -23,6 +23,12 @@ b { color:#18383b }
 nav { gap:2px; padding:3px; background:#edf1ef; border-radius:9px }
 button { font:600 12px system-ui; color:#576565; padding:6px 10px; background:none; border:0; border-radius:6px; cursor:pointer }
 button[aria-pressed=true] { background:#204b4a; color:white }
+.releases { display:flex; flex-wrap:wrap; align-items:center; gap:6px 12px; color:#586368; font-size:12px }
+.releases label { display:flex; gap:6px; align-items:center; color:#68469b; font-weight:650; cursor:pointer }
+#releases { margin:0; accent-color:#68469b }
+.release { position:absolute; transform:translateX(-50%); color:#68469b; text-decoration:none; font:600 12px/16px system-ui; white-space:nowrap; text-align:center }
+.release small { display:block; font:11px/14px system-ui }
+.release:hover,.release:focus { text-decoration:underline }
 .key { gap:6px 14px; font-size:12px; color:#475b61 }
 .key span::before { content:""; display:inline-block; width:10px; height:10px; background:var(--ink); margin-right:6px; border-radius:2px }
 .plot { position:relative; margin:12px 0; touch-action:pan-y; cursor:crosshair }
@@ -65,6 +71,10 @@ footer { text-align:center }
       </nav>
     </div>
     <p id="age"></p>
+    <div class="releases">
+      <label><input type="checkbox" id="releases" checked> GPT releases</label>
+      <span id="release-note"></span>
+    </div>
     <div class="plot" id="growth" tabindex="0" aria-label="Text lines by month of last edit. Use arrow keys to explore."></div>
     <div id="months" class="key"></div>
     <hr>
