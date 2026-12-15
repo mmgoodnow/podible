@@ -1,4 +1,5 @@
 import { BookVersions } from "../db/lifecycle/book-versions";
+import { bookPublicationGuard } from "../db/lifecycle/book-editions";
 import type { Database } from "bun:sqlite";
 import type { Selectable } from "kysely";
 import { z } from "zod";
@@ -89,12 +90,15 @@ export class BookReleases {
     return writeBookRelease(this.db, this.guard, attempts => {
       const phase = state.parse(status);
       const now = nowIso();
+      const previous = this.requireRelease(releaseId);
+      const publication = (previous.status === "failed") !== (phase === "failed")
+        ? bookPublicationGuard(this.db, previous.book_id, previous.media_type) : null;
       if (attempts) {
-        const previous = this.requireRelease(releaseId);
         attempts.progress(id(releaseId), phase, error ?? null, now);
-        if ((previous.status === "failed") !== (phase === "failed")) {
+        if (publication) {
           new BookVersions(this.db).sourceChanged({ book_id: previous.book_id, kind: previous.media_type },
             releaseId, phase === "failed");
+          publication.verify();
         }
         return this.requireRelease(releaseId);
       }
@@ -102,6 +106,7 @@ export class BookReleases {
         .set({ status: phase, error: error ?? null, updated_at: now })
         .where("id", "=", id(releaseId)).returningAll());
       if (!row) throw new Error("Unknown book release");
+      publication?.verify();
       return release(row);
     });
   }

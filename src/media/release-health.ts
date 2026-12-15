@@ -1,8 +1,9 @@
 import { videoTransfers } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import type { Database } from "bun:sqlite";
+import { versionDownloads } from "../db/lifecycle/origins";
+import { blockedFile, blockedOffer, evidenceSchema, sourceSchema, stateKey } from "../db/lifecycle/release-evidence";
 import { refreshProofs } from "../db/lifecycle/file-proofs";
-import { fileDefectCandidates, versionDownloads } from "../db/lifecycle/origins";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
@@ -12,15 +13,6 @@ import { evaluateVideoQuality, videoFactsSchema, videoQualityPolicySchema,
   type VideoFacts, type VideoQualityPolicy } from "@podible/video/quality";
 
 const id = z.number().int().positive().safe();
-const sourceSchema = z.object({ id, clientId: z.string().min(1), nativeId: z.string().min(1), offerKey: z.string() }).strict();
-const reportSchema = z.object({
-  reportId: z.string().uuid(), reportedByUserId: id, reason: z.string().trim().min(1).max(2000),
-  reportedAt: z.string().datetime(),
-}).strict();
-const evidenceSchema = z.object({
-  version: z.literal(1), status: z.literal("confirmed-nuked"), source: sourceSchema,
-  reports: z.array(reportSchema).min(1),
-}).strict();
 export const confirmedReleaseNukeSchema = z.object({
   reportId: z.string().uuid(), sourceTorrentId: id, reason: z.string().trim().min(1).max(2000),
 }).strict();
@@ -31,8 +23,6 @@ export type ReleaseNukeReceipt = {
   commandHash: string; evidence: ReleaseHealthEvidence;
   replacements: Array<{ targetId: number; acquisitionId: number; jobId: number; shared: boolean }>;
 };
-const PREFIX = "release-health:torrent:";
-const stateKey = (torrentId: number) => PREFIX + id.parse(torrentId);
 const reportKey = (reportId: string) => `release-health:report:${z.string().uuid().parse(reportId)}`;
 const versionSourceKey = (versionId: number) => `release-health:movie-version-source:${id.parse(versionId)}`;
 
@@ -57,11 +47,7 @@ export class ReleaseHealthRepo {
   }
 
   isOfferBlocked(offer: Pick<ReleaseOffer, "key" | "infoHash">): boolean {
-    const hash = offer.infoHash?.toLowerCase() ?? "";
-    const rows = this.db.query(`SELECT value_json FROM app_state WHERE key>=? AND key<? AND
-      (nullif(json_extract(value_json,'$.source.offerKey'),'')=? OR (?<>'' AND lower(json_extract(value_json,'$.source.nativeId'))=?))`)
-      .all(PREFIX, PREFIX + "~", offer.key, hash, hash) as { value_json: string }[];
-    return rows.some((row) => evidenceSchema.parse(JSON.parse(row.value_json)).status === "confirmed-nuked");
+    return blockedOffer(this.db,offer);
   }
 
   /** Selection evidence narrows a multi-attempt acquisition to its actual imported release. */
@@ -131,18 +117,9 @@ export class ReleaseHealthRepo {
       const source = this.source(Number(sourceTorrentId));
       if (!source || this.isOfferBlocked({ key: source.offerKey, infoHash: source.nativeId })) return true;
     }
-    if (!this.db.query("SELECT 1 FROM app_state WHERE key>=? AND key<? LIMIT 1").get(PREFIX, PREFIX + "~")) return false;
-    const asset = fileId.startsWith("book-file:") ? fileId.slice("book-file:".length) : null;
-    if (asset !== null) {
-      // Historical book imports can have a release hash but no managed registration.
-      const release = this.db.query<{ info_hash: string }, [string]>(`SELECT r.info_hash FROM asset_files f
-        JOIN assets a ON a.id=f.asset_id JOIN releases r ON r.id=a.source_release_id WHERE f.id=?`).get(asset);
-      if (release && this.isOfferBlocked({ key: "", infoHash: release.info_hash })) return true;
-    }
-    const candidates = fileDefectCandidates(this.db, asset === null ? "managed:" + fileId : "asset:" + asset);
-    if (candidates) return candidates.some(row => this.isOfferBlocked(row) ||
-      !!row.heldHash && this.isOfferBlocked({ key: "", infoHash: row.heldHash }));
-    if (asset !== null) return false;
+    const key = fileId.startsWith("book-file:") ? "asset:" + fileId.slice("book-file:".length) : "managed:" + fileId;
+    const blocked = blockedFile(this.db,key);
+    if (blocked !== null) return blocked;
     const episodes = this.db.query<{ id: number }, [string]>("SELECT version_id AS id FROM tv_version_files WHERE file_id=?").all(fileId);
     if (episodes.some(row => this.legacyTvVersionBlocked(row.id))) return true;
     const versions = this.db.query("SELECT version_id FROM movie_version_files WHERE file_id=?").all(fileId) as { version_id: number }[];

@@ -75,12 +75,8 @@ class BookAttempts {
 }
 
 export function writeBookRelease<T>(db: Database, guard: () => void, write: (attempts: BookAttempts | null) => T): T {
-  if (!usesLifecycle(db)) {
-    guard();
-    return write(null);
-  }
   return db.transaction(() => {
     guard();
-    return write(new BookAttempts(db));
+    return write(usesLifecycle(db) ? new BookAttempts(db) : null);
   }).immediate();
 }

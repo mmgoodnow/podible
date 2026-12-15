@@ -83,12 +83,12 @@ export class BookVersions {
     }
     this.store.replaceFiles("book:" + edition.id, itemId(edition), files, acquisitionId);
     refreshProofs(this.db, { bookVersionId: edition.id });
-    this.publish(edition);
+    if (edition.preferred_score >= 0) this.publish(edition);
   }
 
   remove(edition: ManifestationRow) {
     this.store.remove("book:" + edition.id);
-    this.publish(edition);
+    if (edition.preferred_score >= 0) this.publish(edition);
   }
 
   sourceChanged(item: Item, releaseId: number, failed: boolean) {

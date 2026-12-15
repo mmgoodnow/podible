@@ -321,6 +321,14 @@ binding rollback, changed directory, TV restart with a newly blocked source,
 and multi-episode feed titles across a batch boundary. The item worker also
 rechecks eligibility at registration, reuse, staging and publication.
 
+Book publication checks [the same evidence](../src/db/lifecycle/release-evidence.ts)
+inside the transaction that changes the selected edition, including indirect
+changes through fallback or retry. All parts of a newly selected edition
+must qualify. A bad part does not disqualify an unrelated file for seeding.
+[Regression tests](../test/integration/book-quality.test.ts) cover both
+database layouts, including multipart repairs, requested performances,
+manual additions and a report arriving during upgrade review.
+
 **Next merge gate:** make the real family routes use this same engine, not
 a fourth parallel workflow. Move real catalog and release rules behind the
 typed family contract, replace family job, recovery and retirement decisions,

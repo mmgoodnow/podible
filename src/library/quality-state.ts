@@ -10,7 +10,7 @@ import type { ModelProvider } from "@openai/agents-core";
 import { assessBookQuality, bookQualityAssessmentSchema, type BookQualityAssessment } from "./quality";
 import { assessBookUpgrade } from "./quality-agent";
 
-type BookQualityStore = Pick<BooksRepo, "getJob" | "bookReleases" | "transaction" | "getJsonState" | "setJsonState"> & { assets: Pick<BooksRepo["assets"], "getManifestation" | "setManifestationPreference" | "listAssetsByManifestation" | "getAssetFiles" | "listManifestationsByBook" | "editions"> } & { catalog: Pick<BooksRepo["catalog"], "getBookRow"> };
+type BookQualityStore = Pick<BooksRepo, "getJob" | "bookReleases" | "transaction" | "getJsonState" | "setJsonState"> & { assets: Pick<BooksRepo["assets"], "getManifestation" | "setManifestationPreference" | "listAssetsByManifestation" | "getAssetFiles" | "listManifestationsByBook" | "editions" | "isManifestationBlocked"> } & { catalog: Pick<BooksRepo["catalog"], "getBookRow"> };
 
 export const bookManualSelectionKey = (bookId: number, media: MediaType) => `book-quality-manual:${bookId}:${media}`;
 export const bookUpgradeKey = (id: number) => `book-quality-upgrade:${id}`;
@@ -155,6 +155,7 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
   if (!baseline || baseline.fingerprint !== intent.baseline.fingerprint ||
     !bookAutomaticUpgradeAllowed(repo, intent.bookId, intent.media)) return retain("Existing or manual selection changed");
   if (!orderedParts(assets, intent)) return retain("Incomplete or changed ordered parts");
+  if (repo.assets.isManifestationBlocked(candidate.id)) return retain("Book contains a confirmed defective release");
   const physicalProof = () => physicalFileProof(assets.flatMap(asset => asset.files));
   const proof = await physicalProof();
   if (proof === null) return retain("Imported file identity or size is not verified");
@@ -175,8 +176,10 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
       assertActive();
       const latest = currentBookQualityBaseline(repo, intent.bookId, intent.media);
       const staged = repo.assets.getManifestation(candidate.id);
+      if (repo.assets.isManifestationBlocked(candidate.id)) return retain("Book contains a confirmed defective release", assessment);
       if (!latest || latest.fingerprint !== intent.baseline.fingerprint || !staged ||
-        fingerprint(repo, staged) !== candidateFingerprint || !bookAutomaticUpgradeAllowed(repo, intent.bookId, intent.media))
+        fingerprint(repo, staged) !== candidateFingerprint || !orderedParts(assetsFor(repo, staged), intent) ||
+        !bookAutomaticUpgradeAllowed(repo, intent.bookId, intent.media))
         return retain("Selection changed while reviewing imported upgrade", assessment);
       const score = Math.max(0, ...repo.assets.listManifestationsByBook(intent.bookId).filter(row => row.kind === intent.media).map(row => row.preferred_score)) + 1;
       repo.assets.setManifestationPreference(candidate.id, score);
@@ -195,8 +198,8 @@ async function finalizeBookRepair(repo: BookQualityStore, intent: z.infer<typeof
   const assets = assetsFor(repo, candidate);
   if (assets.length < intent.parts) return "waiting";
   const original = fingerprint(repo, candidate);
-  const retain = () => {
-    repo.setJsonState(bookRepairKey(intent.candidateId), { ...intent, status: "retained", reason: "Files, ordered parts or manual choice changed" });
+  const retain = (reason = "Files, ordered parts or manual choice changed") => {
+    repo.setJsonState(bookRepairKey(intent.candidateId), { ...intent, status: "retained", reason });
     return "retained";
   };
   return activateVerified({
@@ -206,6 +209,7 @@ async function finalizeBookRepair(repo: BookQualityStore, intent: z.infer<typeof
     promote: () => repo.transaction(() => {
       assertActive();
       const staged = repo.assets.getManifestation(candidate.id);
+      if (repo.assets.isManifestationBlocked(candidate.id)) return retain("Book contains a confirmed defective release");
       if (!staged || fingerprint(repo, staged) !== original || !orderedParts(assetsFor(repo, staged), intent) ||
         intent.manualStamp !== JSON.stringify(repo.getJsonState(bookManualSelectionKey(intent.bookId, intent.media)))) return retain();
       const score = Math.max(0, ...repo.assets.listManifestationsByBook(intent.bookId).filter(row => row.kind === intent.media).map(row => row.preferred_score)) + 1;

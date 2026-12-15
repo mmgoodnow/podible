@@ -3,6 +3,29 @@ import type { AssetRow, ManifestationRow } from "../../app-types";
 import { selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset,
   type ManifestationWithContainers } from "../../library/asset-selection";
 import { usesLifecycle } from "./installation";
+import { blockedFile } from "./release-evidence";
+
+export function isBookEditionBlocked(db: Database, manifestationId: number) {
+  const files = db.query<{ id: number }, [number]>(`
+    SELECT f.id FROM assets a JOIN asset_files f ON f.asset_id=a.id WHERE a.manifestation_id=?`);
+  return files.all(manifestationId).some(file => blockedFile(db,"asset:" + file.id));
+}
+
+// Legacy writes elect implicitly, converted writes persist the winner. Check changes
+// inside the writing transaction without revoking an already published edition.
+export function bookPublicationGuard(db: Database, bookId: number, kind: ManifestationRow["kind"]) {
+  if (!db.inTransaction) throw new Error("Book publication requires a transaction");
+  const current = () => readBookEditions(db, bookId)[kind]?.manifestation.id;
+  const previous = current();
+  return {
+    previous,
+    verify() {
+      const next = current();
+      if (next !== undefined && next !== previous && isBookEditionBlocked(db, next))
+        throw new Error("Book contains a confirmed defective release");
+    },
+  };
+}
 
 export function editionKeys(db: Database) {
   return usesLifecycle(db) ? "manifestation_keys" : "manifestations";

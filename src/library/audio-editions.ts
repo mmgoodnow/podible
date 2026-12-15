@@ -121,6 +121,7 @@ export function finalizeAudioEdition(repo: BooksRepo, jobId: number, manifestati
         !asset.mime.startsWith("audio/") || files.length === 0 || files.some((file) => file.size <= 0 || file.duration_ms <= 0);
     })) throw new Error("Requested audiobook does not contain playable audio for all ordered parts");
     if (assets.some((asset) => repo.bookReleases.get(asset.source_release_id!)?.status !== "imported")) return;
+    if (repo.assets.isManifestationBlocked(manifestationId)) return;
     const incumbent = repo.assets.editions(request.bookId).audio;
     repo.assets.setManifestationPreference(manifestationId, incumbent ? -1 : 0);
     candidate.ready = true;

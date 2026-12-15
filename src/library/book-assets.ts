@@ -1,11 +1,12 @@
 import { assertPositiveInt } from "../db/positive-id";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { BookVersions, editionRows } from "../db/lifecycle/book-versions";
-import { editionKeys, readBookEditions } from "../db/lifecycle/book-editions";
+import { bookPublicationGuard, editionKeys, isBookEditionBlocked, readBookEditions } from "../db/lifecycle/book-editions";
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { dbSql, typedGet, typedAll } from "../db/typed";
 import { z } from "zod";
 import { claimAssetFiles, type AssetFileClaim } from "../media/file-inventory";
+import { blockedFile } from "../db/lifecycle/release-evidence";
 import { Database } from "bun:sqlite";
 import { nowIso } from "../db";
 import { immediateTransaction } from "../db-transaction";
@@ -57,14 +58,14 @@ export class BookAssets {
     private readonly hasActiveWork: (id: number) => boolean) {}
 
   private writeManifestation<T>(write: (versions: BookVersions | null) => T): T {
-    if (usesLifecycle(this.db)) {
-      return this.db.transaction(() => {
-        this.beforeWrite();
-        return write(new BookVersions(this.db));
-      }).immediate();
-    }
-    this.beforeWrite();
-    return write(null);
+    return this.db.transaction(() => {
+      this.beforeWrite();
+      return write(usesLifecycle(this.db) ? new BookVersions(this.db) : null);
+    }).immediate();
+  }
+
+  isManifestationBlocked(manifestationId: number) {
+    return isBookEditionBlocked(this.db, manifestationId);
   }
 
   addAsset(input: AddAssetInput): AssetRow {
@@ -100,6 +101,8 @@ export class BookAssets {
       const versions = usesLifecycle(this.db) ? new BookVersions(this.db) : null;
       if (input.sourceReleaseId != null) versions?.requireSource(manifestation, input.sourceReleaseId);
       const sequence = input.sequenceInManifestation ?? 0;
+      const publication = manifestation.preferred_score >= 0
+        ? bookPublicationGuard(this.db, input.bookId, manifestation.kind) : null;
 
       const row = typedGet(this.db, dbSql.insertInto("assets").values({
         book_id: input.bookId, kind: input.kind, mime: input.mime, total_size: input.totalSize, duration_ms: input.durationMs ?? null,
@@ -116,6 +119,12 @@ export class BookAssets {
         .run(now, input.durationMs ?? null, input.bookId);
 
       this.recomputeManifestationAggregates(manifestation, versions);
+      // Ordinary imports publish on file claim, before any quality finalizer runs.
+      if (publication) {
+        if (this.getAssetFiles(asset.id).some(file => blockedFile(this.db,"asset:" + file.id)))
+          throw new Error("Book contains a confirmed defective release");
+        publication.verify();
+      }
 
       return asset;
     })();
@@ -156,10 +165,14 @@ export class BookAssets {
       if (!Number.isSafeInteger(score)) throw new Error("Invalid manifestation preference");
       const manifestation = this.getManifestation(manifestationId);
       if (!manifestation) throw new Error("Manifestation not found");
+      if (score > manifestation.preferred_score && this.isManifestationBlocked(manifestationId))
+        throw new Error("Book contains a confirmed defective release");
+      const publication = bookPublicationGuard(this.db, manifestation.book_id, manifestation.kind);
       const table = versions ? "manifestation_keys" : "manifestations";
       this.db.query(`UPDATE ${table} SET preferred_score = ?, updated_at = ? WHERE id = ?`)
         .run(score, nowIso(), manifestationId);
-      versions?.publish(manifestation);
+      if (score >= 0 || publication.previous === manifestationId) versions?.publish(manifestation);
+      publication.verify();
     });
   }
 
@@ -256,10 +269,13 @@ export class BookAssets {
     return this.db.transaction(() => {
       const asset = this.getAsset(assetId);
       if (!asset) return false;
+      const edition = asset.manifestation_id && this.getManifestation(asset.manifestation_id);
+      const publication = edition && bookPublicationGuard(this.db, edition.book_id, edition.kind);
       const result = this.db.query("DELETE FROM assets WHERE id = ?").run(assetId);
       if (asset.manifestation_id !== null) {
         this.pruneEmptyManifestationIfUnreferenced(asset.manifestation_id);
       }
+      if (publication) publication.verify();
       return Number(result.changes) > 0;
     })();
   }

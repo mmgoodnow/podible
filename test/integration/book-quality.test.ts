@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { Usage, type ModelProvider, type ModelRequest } from "@openai/agents-core";
 import { promises as fs } from "node:fs";
 import { writeFileSync, renameSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
@@ -13,7 +14,10 @@ import { defaultSettings } from "../../src/settings";
 import { adoptBookContent } from "../../src/library/book-storage";
 import { assessBookQuality, type BookQualityAssessment } from "../../src/library/quality";
 import { assessBookUpgrade } from "../../src/library/quality-agent";
-import { currentBookQualityBaseline, stageBookUpgrade, finalizeBookUpgrade, bookManualSelectionKey, bookUpgradeKey } from "../../src/library/quality-state";
+import { currentBookQualityBaseline, stageBookUpgrade, stageBookRepair, finalizeBookUpgrade, bookManualSelectionKey, bookUpgradeKey } from "../../src/library/quality-state";
+import { finalizeAudioEdition, PENDING_AUDIO_EDITION_SCORE, queueAudioEditionRequest, readAudioEditionStatus,
+  recordAudioEditionPart, stageAudioEdition } from "../../src/library/audio-editions";
+import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import { selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset } from "../../src/library/asset-selection";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
@@ -72,7 +76,144 @@ async function fixture(media: MediaType = "audio") {
   }
   function chosen() { return media === "ebook" ? selectPreferredDownloadableEbookAsset(repo.assets.listAssetsByBook(book.id))?.manifestation_id :
     selectPreferredAudioManifestation(repo.assets.listManifestationsByBook(book.id).map(manifestation => ({ manifestation, containers: repo.assets.listAssetsByManifestation(manifestation.id) })))?.manifestation.id; }
-  return { root, db, repo, settings, book, manifestation, add, stage, chosen, async close() { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
+  function block(releaseId: number) {
+    const nativeId = repo.bookReleases.get(releaseId)!.info_hash;
+    // No book binding: legacy imports can have just the hash for this contribution.
+    const torrent = new TorrentRecordsRepo(db).reserve({ clientId: "fixture", nativeId },
+      { rootId: "books", relativePath: nativeId }, "");
+    const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
+    repo.releaseHealth.recordConfirmedNuke({ reportId: randomUUID(), sourceTorrentId: torrent.id, reason: "Bad part" }, admin.id);
+  }
+  return { root, db, repo, settings, book, manifestation, add, stage, chosen, block, async close() { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
+}
+
+for (const storage of ["original", "converted"]) {
+  test(`a manual part cannot promote an earlier defective contribution (${storage})`, async () => {
+    const f = await fixture();
+    try {
+      const { repo, book } = f;
+      const old = f.manifestation();
+      await f.add(old.id, "audio/mp4");
+      const alternate = f.manifestation();
+      const first = await f.add(alternate.id, "audio/mpeg");
+      if (storage === "converted") convertApplication(f.db);
+      f.block(first.source_release_id!);
+      expect(() => repo.assets.addAsset({ bookId: book.id, manifestationId: alternate.id, sequenceInManifestation: 1,
+        kind: "single", mime: "audio/mpeg", totalSize: 10, durationMs: 1000,
+        files: [{ path: "manual.mp3", size: 10, start: 0, end: 9, durationMs: 1000 }] })).toThrow("confirmed defective");
+      expect(repo.assets.listAssetsByManifestation(alternate.id)).toHaveLength(1);
+      expect(repo.assets.editions(book.id).audio?.manifestation.id).toBe(old.id);
+    } finally { await f.close(); }
+  });
+
+  test(`defective stored contributions cannot return through retry or fallback (${storage})`, async () => {
+    const f = await fixture();
+    try {
+      const { repo, book } = f;
+      const old = f.manifestation();
+      await f.add(old.id, "audio/mp4");
+      const alternate = f.manifestation();
+      const first = await f.add(alternate.id, "audio/mpeg");
+      if (storage === "converted") convertApplication(f.db);
+      f.block(first.source_release_id!);
+      const current = () => repo.assets.editions(book.id).audio?.manifestation.id;
+      expect(() => repo.assets.setManifestationPreference(alternate.id, 2)).toThrow("confirmed defective");
+      expect(() => repo.assets.setManifestationPreference(old.id, -1)).toThrow("confirmed defective");
+      expect(current()).toBe(old.id);
+      repo.bookReleases.setStatus(first.source_release_id!, "failed");
+      repo.assets.setManifestationPreference(old.id, -1);
+      expect(current()).toBeUndefined();
+      expect(() => repo.bookReleases.setStatus(first.source_release_id!, "imported")).toThrow("confirmed defective");
+      expect(repo.bookReleases.get(first.source_release_id!)?.status).toBe("failed");
+      expect(current()).toBeUndefined();
+    } finally { await f.close(); }
+  });
+
+  test(`defective legacy path import cannot publish or replace the selected ebook (${storage})`, async () => {
+    const f = await fixture("ebook");
+    try {
+      const { repo, book, settings } = f;
+      const old = f.manifestation();
+      await f.add(old.id, "application/pdf");
+      if (storage === "converted") convertApplication(f.db);
+      const source = path.join(f.root, "bad.pdf");
+      await fs.writeFile(source, "%PDF-1.4\nBad replacement");
+      const release = repo.bookReleases.create({ bookId: book.id, mediaType: "ebook", title: "Bad replacement",
+        provider: "fixture", url: "fixture", infoHash: "b".repeat(40), status: "downloaded" });
+      const job = repo.createJob({ type: "import", bookId: book.id, releaseId: release.id,
+        payload: { basePath: source, selectedPaths: [source] } });
+      f.block(release.id);
+      await expect(processImportJob({ repo, getSettings: () => settings, onLog() {} }, job)).rejects.toThrow("confirmed defective");
+      expect(repo.assets.findAssetByImportKey(`import:${job.id}`)).toBeNull();
+      expect(repo.bookReleases.get(release.id)?.status).toBe("downloaded");
+      expect(repo.assets.editions(book.id).ebook?.manifestation.id).toBe(old.id);
+    } finally { await f.close(); }
+  });
+
+  test(`defective earlier part reported during review prevents upgrade (${storage})`, async () => {
+    const f = await fixture();
+    try {
+      const old = f.manifestation();
+      await f.add(old.id, "audio/mpeg");
+      if (storage === "converted") convertApplication(f.db);
+      const candidate = await f.stage(2);
+      const first = await f.add(candidate.id, "audio/mp4");
+      await f.add(candidate.id, "audio/mp4", 1);
+      const review = model(() => { f.block(first.source_release_id!); return good; });
+      expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("retained");
+      expect(review.calls).toHaveLength(1);
+      expect(f.repo.getJsonState(bookUpgradeKey(candidate.id))).toMatchObject({ status: "retained" });
+      expect(f.repo.assets.editions(f.book.id).audio?.manifestation.id).toBe(old.id);
+      expect(f.repo.assets.getManifestation(candidate.id)?.preferred_score).toBe(-1);
+    } finally { await f.close(); }
+  });
+
+  test(`defective multipart repair leaves the explicit selection intact (${storage})`, async () => {
+    const f = await fixture();
+    try {
+      const { repo, book } = f;
+      const old = f.manifestation(), original = await f.add(old.id, "audio/mpeg");
+      if (storage === "converted") {
+        await f.add(f.manifestation().id, "audio/mp4");
+        convertApplication(f.db);
+        f.db.run("UPDATE lifecycle_publications SET version_id=? WHERE item_id=?", ["book:" + old.id, "audio:" + book.id]);
+      }
+      const key = bookManualSelectionKey(book.id, "audio"), choice = { selectedAt: "manual" };
+      repo.setJsonState(key, choice);
+      const report = repo.createJob({ type: "import", bookId: book.id, releaseId: original.source_release_id,
+        payload: { userReportedIssue: true } });
+      const candidate = f.manifestation();
+      stageBookRepair(repo, { bookId: book.id, media: "audio", candidateId: candidate.id, parts: 2, reviewJobId: report.id });
+      const first = await f.add(candidate.id, "audio/mp4");
+      f.block(first.source_release_id!);
+      await f.add(candidate.id, "audio/mp4", 1);
+      expect(await finalizeBookUpgrade(repo, f.settings, candidate.id)).toBe("retained");
+      expect(repo.assets.editions(book.id).audio?.manifestation.id).toBe(old.id);
+      expect(repo.getJsonState<typeof choice>(key)).toEqual(choice);
+    } finally { await f.close(); }
+  });
+
+  test(`defective requested audio stays pending instead of becoming a ready alternate (${storage})`, async () => {
+    const f = await fixture();
+    try {
+      const { repo, book } = f;
+      const old = f.manifestation();
+      await f.add(old.id, "audio/mpeg");
+      if (storage === "converted") convertApplication(f.db);
+      const jobId = queueAudioEditionRequest(repo, book.id, "dramatized").jobId!;
+      const candidate = repo.assets.addManifestation({ bookId: book.id, kind: "audio", preferredScore: PENDING_AUDIO_EDITION_SCORE });
+      stageAudioEdition(repo, jobId, candidate.id, 2);
+      for (const index of [0, 1]) {
+        const asset = await f.add(candidate.id, "audio/mp4", index);
+        recordAudioEditionPart(repo, jobId, candidate.id, index, { releaseId: asset.source_release_id!, downloadJobId: jobId });
+        if (!index) f.block(asset.source_release_id!);
+      }
+      finalizeAudioEdition(repo, jobId, candidate.id);
+      expect(readAudioEditionStatus(repo, book.id, "dramatized").status).not.toBe("ready");
+      expect(repo.assets.getManifestation(candidate.id)?.preferred_score).toBe(PENDING_AUDIO_EDITION_SCORE);
+      expect(repo.assets.editions(book.id).audio?.manifestation.id).toBe(old.id);
+    } finally { await f.close(); }
+  });
 }
 
 test("book upgrades require every semantic requirement; format preference cannot override uncertainty or equal quality", () => {
