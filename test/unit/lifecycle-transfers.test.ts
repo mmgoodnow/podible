@@ -110,7 +110,7 @@ test("optimistic history refreshes proofs and removal respects acquisitions and 
   expect(links()).toEqual([]);
   db.exec("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at) VALUES('attempt','test','open','now')");
   db.query("INSERT INTO lifecycle_acquisition_transfers VALUES('attempt',?)").run(transferId);
-  db.query("INSERT INTO lifecycle_transfer_files VALUES(?,'managed:source')").run(transferId);
+  db.query("INSERT INTO lifecycle_seed_files VALUES(?,'managed:source',NULL)").run(transferId);
   expect(() => repo.crossSeed.completeOptimisticRemoval(operationId)).toThrow(/FOREIGN KEY/);
   expect(repo.crossSeed.registrationOwner(ref)).toBe(operationId);
   expect(repo.reuseTorrent(ref)?.id).toBe(torrentId);

@@ -54,7 +54,9 @@ async function fixture(options: { native?: boolean; identicalMembers?: boolean; 
     await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, bytes); await fs.copyFile(canonical, seed);
     files.push({ id, relativePath, sizeBytes: bytes.length, probe: {}, episodeIds: [episodeId], canonical, seed, name, bytes });
   }
-  const versionId = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, files.map(({ id, relativePath, sizeBytes, probe, episodeIds }) => ({ id, relativePath, sizeBytes, probe, episodeIds })));
+  const versionId = repo.tv.recordVersion(acquisition.id, { identityVerified: true,
+    source: { ref: { clientId, nativeId: torrentHash }, offerKey: "verified-season-pack" } },
+    files.map(({ id, relativePath, sizeBytes, probe, episodeIds }) => ({ id, relativePath, sizeBytes, probe, episodeIds })));
   repo.tv.stagePublication(request.targetId, versionId, 0); repo.tv.promotePublication(request.targetId, versionId, 0); repo.tv.clearPublication(request.targetId, versionId);
   repo.tv.finishAcquisition(acquisition.id);
   repo.tv.bindDownload(acquisition.id, { clientId, nativeId: torrentHash }, { rootId: "tv", relativePath: "season-pack" }, "verified-season-pack");

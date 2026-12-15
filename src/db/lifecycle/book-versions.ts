@@ -5,6 +5,7 @@ import type { AssetRow, ManifestationRow } from "../../app-types";
 import { selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset } from "../../library/asset-selection";
 import type { DB } from "../schema";
 import { dbSql, typedGet } from "../typed";
+import { refreshProofs } from "./file-proofs";
 
 type Facts = Omit<DB["manifestations"], "created_at">;
 type Item = Pick<ManifestationRow, "book_id" | "kind">;
@@ -69,6 +70,7 @@ export class BookVersions {
       if (id !== null) files.push({ id, sequence: files.length, sourceId });
     }
     this.store.replaceFiles("book:" + edition.id, itemId(edition), files, acquisitionId);
+    refreshProofs(this.db, { bookVersionId: edition.id });
     this.publish(edition);
   }
 

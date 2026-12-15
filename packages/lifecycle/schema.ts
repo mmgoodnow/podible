@@ -94,12 +94,17 @@ function installInventory(db: Database) {
     CREATE TABLE lifecycle_files(
       id TEXT PRIMARY KEY, path TEXT NOT NULL, size_bytes INTEGER NOT NULL CHECK(size_bytes>=0)
     ) STRICT;
-    CREATE TABLE lifecycle_transfer_files(
+    CREATE TABLE lifecycle_seed_files(
       transfer_id TEXT NOT NULL REFERENCES lifecycle_transfers ON DELETE CASCADE,
       file_id TEXT NOT NULL REFERENCES lifecycle_files ON DELETE CASCADE,
-      PRIMARY KEY(transfer_id,file_id)
+      -- Only imported registrations lack a lifecycle acquisition.
+      acquisition_id TEXT,
+      FOREIGN KEY(acquisition_id,transfer_id) REFERENCES lifecycle_acquisition_transfers,
+      UNIQUE(transfer_id,file_id,acquisition_id)
     ) STRICT;
-    CREATE INDEX lifecycle_file_transfers ON lifecycle_transfer_files(file_id);
+    CREATE UNIQUE INDEX lifecycle_imported_seeds ON lifecycle_seed_files(transfer_id,file_id)
+      WHERE acquisition_id IS NULL;
+    CREATE INDEX lifecycle_seed_consumers_by_file ON lifecycle_seed_files(file_id);
   `);
 }
 
@@ -143,6 +148,29 @@ function installVersions(db: Database) {
       PRIMARY KEY(version_id,item_id,file_id),
       FOREIGN KEY(version_id,item_id,file_id) REFERENCES lifecycle_version_files ON DELETE CASCADE
     ) STRICT;
+    CREATE INDEX lifecycle_version_sources ON lifecycle_file_sources(version_id,acquisition_id,file_id);
+    CREATE INDEX lifecycle_source_versions ON lifecycle_file_sources(acquisition_id,version_id);
+    -- An acquisition may try several transfers. Only the exact one that
+    -- supplied this version's files is an origin. A mixed edition can
+    -- have several contributing acquisitions.
+    CREATE TABLE lifecycle_version_transfers(
+      version_id TEXT NOT NULL REFERENCES lifecycle_versions ON DELETE CASCADE,
+      acquisition_id TEXT NOT NULL, transfer_id TEXT NOT NULL,
+      PRIMARY KEY(version_id,acquisition_id),
+      FOREIGN KEY(acquisition_id,transfer_id) REFERENCES lifecycle_acquisition_transfers
+    ) STRICT;
+    CREATE INDEX lifecycle_transfer_versions ON lifecycle_version_transfers(transfer_id,acquisition_id);
+    -- Contradictory or incomplete historical evidence blocks retirement but
+    -- cannot establish ownership. NULL identity means the scope is unknown.
+    CREATE TABLE lifecycle_origin_holds(
+      version_id TEXT PRIMARY KEY REFERENCES lifecycle_versions ON DELETE CASCADE,
+      client_id TEXT, native_id TEXT
+    ) STRICT;
+    CREATE INDEX lifecycle_held_transfers ON lifecycle_origin_holds(client_id,native_id);
+    CREATE VIEW lifecycle_transfer_files AS
+      SELECT t.transfer_id,s.file_id FROM lifecycle_version_transfers t
+      JOIN lifecycle_file_sources s USING(version_id,acquisition_id)
+      UNION SELECT transfer_id,file_id FROM lifecycle_seed_files;
     CREATE TABLE lifecycle_publications(
       item_id TEXT NOT NULL, version_id TEXT NOT NULL,
       status TEXT NOT NULL CHECK(status IN ('active','staged')),

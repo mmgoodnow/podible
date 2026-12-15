@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { advanceTv, clearEpisodes, selectMovie } from "../db/lifecycle/publications";
+import { lostFileDownloads } from "../db/lifecycle/origins";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
 import type { RecoveryKey } from "./recovery-types";
@@ -86,6 +87,9 @@ export class ContentLossRepo {
   }
 
   retryDownloads(key: RecoveryKey): { offer_key: string; native_id: string }[] {
+    if (key.namespace !== "movie-target" && key.namespace !== "tv-target") return [];
+    const sources = lostFileDownloads(this.db,key.namespace,Number(key.id));
+    if (sources) return sources;
     const movie = key.namespace === "movie-target", prefix = movie ? "movie" : "tv";
     return this.db.query(`SELECT DISTINCT t.offer_key,t.native_id FROM media_torrents t
       JOIN ${prefix}_acquisition_downloads d ON d.torrent_id=t.id JOIN ${prefix}_versions v ON v.acquisition_id=d.acquisition_id

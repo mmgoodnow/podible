@@ -23,6 +23,18 @@ export class InventoryStore {
     return true;
   }
 
+  source(version: string, acquisition: string, transfer: string) {
+    if (!this.db.query("SELECT 1 FROM lifecycle_file_sources WHERE version_id=? AND acquisition_id=?")
+      .get(version,acquisition)) throw new Error("No files from the specified acquisition");
+    this.db.run(`INSERT INTO lifecycle_version_transfers VALUES(?,?,?)
+      ON CONFLICT(version_id,acquisition_id) DO UPDATE SET transfer_id=excluded.transfer_id`,
+      [version,acquisition,transfer]);
+  }
+
+  seed(acquisition: string, transfer: string, file: string) {
+    this.db.run("INSERT INTO lifecycle_seed_files VALUES(?,?,?) ON CONFLICT DO NOTHING",[transfer,file,acquisition]);
+  }
+
   claim({ id, path, sizeBytes }: { id: string; path: string; sizeBytes: number }) {
     this.db.run("INSERT INTO lifecycle_files VALUES(?,?,?) ON CONFLICT(id) DO NOTHING", [id,path,sizeBytes]);
     if (!this.db.query("SELECT 1 FROM lifecycle_files WHERE id=? AND path=? AND size_bytes=?")

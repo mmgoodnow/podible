@@ -42,21 +42,8 @@ export function migrateBindings(db: Database) {
   // bytes. Any other registration may rely on the library file itself.
   db.exec(`
     CREATE VIEW lifecycle_seed_consumers AS
-    SELECT k.id AS file_id, x.transfer_id
-    FROM managed_content_file_keys k
-    JOIN lifecycle_transfer_files x ON x.file_id=k.inventory_id
-    WHERE NOT EXISTS (
-      SELECT 1 FROM movie_version_files f JOIN movie_versions v ON v.id=f.version_id
-      JOIN lifecycle_acquisition_transfers d ON d.acquisition_id='movie:' || v.acquisition_id
-      WHERE f.file_id=k.id AND d.transfer_id=x.transfer_id
-      UNION ALL
-      SELECT 1 FROM tv_version_files f JOIN tv_versions v ON v.id=f.version_id
-      JOIN lifecycle_acquisition_transfers d ON d.acquisition_id='tv:' || v.acquisition_id
-      WHERE f.file_id=k.id AND d.transfer_id=x.transfer_id
-    ) OR EXISTS (
-      SELECT 1 FROM cross_seed_file_history h
-      WHERE h.source_id=k.id AND 'torrent:' || h.torrent_id=x.transfer_id
-    );
+    SELECT DISTINCT k.id AS file_id, x.transfer_id
+    FROM managed_content_file_keys k JOIN lifecycle_seed_files x ON x.file_id=k.inventory_id;
   `);
 }
 
@@ -78,6 +65,6 @@ export function bindTransfer(db: Database, family: "movie" | "tv" | "book", atte
   const acquisition = family + ":" + attempt, transfer = "torrent:" + torrent;
   // Recovery can bind a previously imported version after its files exist.
   if (new InventoryStore(db).attach(acquisition,transfer,new Date().toISOString()))
-    refreshProofs(db, { torrentId: torrent });
+    refreshProofs(db, { family, attempt });
   bindRelease(db, family, attempt, torrent);
 }

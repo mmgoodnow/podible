@@ -1,5 +1,6 @@
 import { bookUsesPath } from "./file-inventory";
 import { retentionRelations } from "../db/retention-relations";
+import { tvSeedBindings } from "../db/lifecycle/origins";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -48,9 +49,7 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
     const acquisitions = all(`SELECT a.id,a.job_id,a.finished_at FROM tv_acquisitions a JOIN tv_targets t ON t.id=a.target_id
       WHERE t.entry_id=? ORDER BY a.id LIMIT 101`, entryId);
     const publications = all("SELECT p.target_id FROM tv_publications p JOIN tv_targets t ON t.id=p.target_id WHERE t.entry_id=? LIMIT 101", entryId);
-    const downloads = all(`SELECT DISTINCT t.*,f.file_id FROM media_torrents t
-      JOIN tv_acquisition_downloads d ON d.torrent_id=t.id JOIN tv_versions v ON v.acquisition_id=d.acquisition_id
-      JOIN tv_version_files f ON f.version_id=v.id WHERE f.file_id IN (${fileMarks}) ORDER BY t.id,f.file_id LIMIT 401`, ...fileIds);
+    const downloads = tvSeedBindings(db, fileIds);
     const hasLossTable = !!all("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_content_losses'").length;
     const losses = hasLossTable ? all(`SELECT file_id FROM media_content_losses WHERE file_id IN (${fileMarks}) LIMIT 21`, ...fileIds) : [];
     const shared = new Set(associations.filter((row) => row.target_id !== scope.targetId).map((row) => String(row.file_id)));

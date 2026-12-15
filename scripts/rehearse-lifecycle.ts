@@ -21,7 +21,8 @@ function rehearseApplication(source: string, copy: string, inventory: string) {
   verifyConversion(db);
   for (const table of ["lifecycle_transfers","lifecycle_acquisition_transfers","lifecycle_files","lifecycle_transfer_files",
     "lifecycle_releases","lifecycle_acquisition_releases","lifecycle_versions","lifecycle_version_items",
-    "lifecycle_version_files","lifecycle_file_sources","lifecycle_publications"]) {
+    "lifecycle_version_files","lifecycle_file_sources","lifecycle_publications","lifecycle_version_transfers",
+    "lifecycle_seed_files","lifecycle_origin_holds"]) {
     // Only the application selects among competing book editions. The raw
     // inventory deliberately leaves that decision to the library selector.
     const where = table === "lifecycle_publications" ? " WHERE version_id NOT GLOB 'book:*'" : "";
@@ -37,6 +38,7 @@ function rehearseApplication(source: string, copy: string, inventory: string) {
     (SELECT count(*) FROM lifecycle_acquisition_transfers) AS bindings,
     (SELECT count(*) FROM lifecycle_files) AS files,
     (SELECT count(*) FROM lifecycle_transfer_files) AS fileLinks,
+    (SELECT count(*) FROM lifecycle_origin_holds) AS unresolvedSources,
     (SELECT count(*) FROM lifecycle_releases) AS releases,
     (SELECT count(*) FROM lifecycle_versions) AS versions,
     (SELECT count(*) FROM lifecycle_publications WHERE status='active') AS active,

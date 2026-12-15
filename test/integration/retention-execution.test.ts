@@ -99,7 +99,8 @@ async function fixture(native = false) {
       await fs.copyFile(file.canonical, path.join(seedRoot, name));
       seedFiles.push({ name, length: 5000, bytesCompleted: 5000 });
     }
-    repo.movies.bindDownload(acquisition.id, { clientId, nativeId: hash }, { rootId: "movies", relativePath: hash }, `offer-${number}`);
+    const downloadId = repo.movies.bindDownload(acquisition.id, { clientId, nativeId: hash }, { rootId: "movies", relativePath: hash }, `offer-${number}`);
+    repo.releaseHealth.bindMovieVersionSource(versionId, downloadId);
     torrents.set(hash, { hashString: hash, downloadDir: seedRoot, labels: ["Podible Movies"], files: seedFiles,
       leftUntilDone: 0, secondsSeeding: 0, error: 0, status: 6 });
     watches.set(number, { state: "watched", coverage: "global-all-users", playCount,

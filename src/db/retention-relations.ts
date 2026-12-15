@@ -17,7 +17,7 @@ export function retentionRelations(db: Database) {
     if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='view' AND name=?").get(name))
       throw new Error("Retention projection is missing: " + name);
   }
-  const internal = new Set(["lifecycle_acquisitions", "lifecycle_transfer_files", "lifecycle_version_files", "lifecycle_file_sources"]);
+  const internal = new Set(["lifecycle_acquisitions", "lifecycle_seed_files", "lifecycle_version_files", "lifecycle_file_sources"]);
   return names.filter(({ name }) => !internal.has(name))
     .concat(projections.map(name => ({ name })));
 }

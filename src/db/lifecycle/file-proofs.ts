@@ -1,114 +1,132 @@
 import type { Database } from "bun:sqlite";
 import { usesLifecycle } from "./installation";
 
-type Scope = { movieVersionId: number } | { tvVersionId: number } | { assetId: number } | { torrentId: number };
+type Version = { movieVersionId: number } | { tvVersionId: number } | { bookVersionId: number };
+type Scope = Version | { family: "movie" | "tv" | "book"; attempt: number } | { torrentId: number };
 
-type Selection = "all" | "asset" | "movie" | "tv" | "torrent";
-
-function affectedFiles(kind: "movie" | "tv") {
-  return `SELECT file_id FROM ${kind}_version_files WHERE version_id=?1`;
+// SQLite compares booleans and numeric strings equal to integer IDs.
+// Resolve the claimed identity *before* checking acquisition membership:
+// an unbound but known claim must still protect that client registration.
+function movieEvidence(where: string) {
+  return `evidence AS (
+    SELECT v.id,v.acquisition_id,p.value_json AS pin,
+      CASE WHEN json_valid(a.decision_json) THEN a.decision_json -> '$.publication' END AS receipt,
+      a.decision_json IS NOT NULL AND NOT json_valid(a.decision_json) AS unreadable
+    FROM movie_versions v LEFT JOIN movie_acquisitions a ON a.id=v.acquisition_id
+    LEFT JOIN app_state p ON p.key='release-health:movie-version-source:' || v.id
+    WHERE 1 ${where}
+  ), claims AS (
+    SELECT e.*,t.id AS torrent_id,t.client_id,t.native_id FROM evidence e
+    LEFT JOIN media_torrents t ON t.id=CASE WHEN pin IS NOT NULL THEN
+      CASE WHEN json_valid(pin) THEN pin ->> '$.id' END ELSE receipt ->> '$.downloadId' END
+    AND t.id BETWEEN 1 AND 9007199254740991
+    AND CASE WHEN pin IS NOT NULL THEN CASE WHEN json_valid(pin) THEN
+      json_type(pin,'$.id')='integer' AND (SELECT count(*) FROM json_each(pin))=4
+      AND json_type(pin,'$.clientId')='text' AND pin ->> '$.clientId'=t.client_id AND t.client_id<>''
+      AND json_type(pin,'$.nativeId')='text' AND pin ->> '$.nativeId'=t.native_id AND t.native_id<>''
+      AND json_type(pin,'$.offerKey')='text' AND pin ->> '$.offerKey'=t.offer_key END
+    ELSE json_type(receipt,'$.downloadId')='integer'
+      AND json_type(receipt,'$.versionId')='integer' AND receipt ->> '$.versionId'=e.id
+      AND json_type(receipt,'$.acquisitionId')='integer' AND receipt ->> '$.acquisitionId'=e.acquisition_id
+      AND (json_type(receipt,'$.offerKey') IS NULL OR
+        (json_type(receipt,'$.offerKey')='text' AND receipt ->> '$.offerKey'=t.offer_key))
+    END WHERE pin IS NOT NULL OR receipt IS NOT NULL OR unreadable
+  )`;
 }
 
-// Attempts include abandoned and shared downloads. Only an exact source
-// binding, a publication receipt, or recorded reuse proves file membership.
-function insertProofs(scope: Selection) {
-  const torrent = scope === "torrent";
-  const video = scope === "movie" || scope === "tv";
-  const asset = scope === "asset" ? "AND f.asset_id=?1" : "";
-
-  // The suffix enables a primary-key lookup; only the exact source ID is proof.
-  const bookProofs = `
-    SELECT 'torrent:' || b.torrent_id,'asset:' || f.id
-    FROM book_torrent_bindings b JOIN releases r ON r.id=b.release_id AND r.book_id=b.book_id
+// Interpret each family's import evidence at the write boundary. Never infer
+// a source from the only (or most recent) transfer tried during acquisition.
+function origins(family: "movie" | "tv" | "book", all = false) {
+  const where = all ? "" : " AND v.id=?1";
+  const insert = "INSERT INTO lifecycle_version_transfers(version_id,acquisition_id,transfer_id)";
+  if (family === "book") return `${insert}
+    SELECT DISTINCT s.version_id,s.acquisition_id,'torrent:' || b.torrent_id
+    FROM manifestations v JOIN lifecycle_file_sources s ON s.version_id='book:' || v.id
+    JOIN releases r ON 'book:' || r.id=+s.acquisition_id AND r.book_id=v.book_id AND r.media_type=v.kind
+    JOIN book_torrent_bindings b ON b.release_id=r.id AND b.book_id=r.book_id
     JOIN media_torrents t ON t.id=b.torrent_id AND t.native_id=lower(r.info_hash)
-    JOIN assets a ON a.source_release_id=r.id AND a.book_id=r.book_id
-    JOIN asset_files f ON f.asset_id=a.id
-      ${torrent ? "AND b.torrent_id=?1" : asset}
-    UNION
+    WHERE 1 ${where}`;
+  if (family === "tv") return `${insert}
+    SELECT 'tv:' || v.id,'tv:' || v.acquisition_id,'torrent:' || t.id
+    FROM tv_versions v JOIN tv_acquisition_downloads d ON d.acquisition_id=v.acquisition_id
+    JOIN media_torrents t ON t.id=d.torrent_id
+    WHERE json_valid(v.facts_json) ${where}
+      AND json_type(v.facts_json,'$.source.ref.clientId')='text' AND v.facts_json ->> '$.source.ref.clientId'=t.client_id
+      AND json_type(v.facts_json,'$.source.ref.nativeId')='text' AND v.facts_json ->> '$.source.ref.nativeId'=t.native_id
+      AND coalesce(v.facts_json ->> '$.source.offerKey',t.offer_key)=t.offer_key
+      AND coalesce(v.facts_json ->> '$.source.manifest.infoHash',t.native_id)=t.native_id`;
+  return `WITH ${movieEvidence(where)} ${insert}
+    SELECT 'movie:' || v.id,'movie:' || v.acquisition_id,'torrent:' || v.torrent_id
+    FROM claims v JOIN movie_acquisition_downloads d USING(acquisition_id,torrent_id)`;
+}
+
+// Unbound historical references must not disappear from the orphan audit.
+// Keep them apart from proved origins so they cannot authorize file reuse.
+function holds(family: "movie" | "tv", all = false) {
+  const movie = family === "movie";
+  return `WITH ${movie ? movieEvidence(all ? "" : " AND v.id=?1") + "," : ""} refs AS (
+    SELECT '${family}:' || v.id AS version_id, json_valid(v.facts_json) AS valid,
+      CASE WHEN json_valid(v.facts_json) THEN v.facts_json ->> '$.source.ref.clientId' END AS client,
+      CASE WHEN json_valid(v.facts_json) THEN v.facts_json ->> '$.source.ref.nativeId' END AS native
+    FROM ${family}_versions v ${all ? "" : "WHERE v.id=?1"}
+    ${movie ? "UNION SELECT 'movie:' || id,torrent_id IS NOT NULL,client_id,native_id FROM claims" : ""}
+  )
+  INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id)
+    SELECT version_id,CASE WHEN valid THEN client END,CASE WHEN valid THEN native END FROM refs r WHERE NOT valid OR
+      ((client IS NOT NULL OR native IS NOT NULL) AND NOT EXISTS (
+        SELECT 1 FROM lifecycle_version_transfers o JOIN lifecycle_transfers t ON t.id=o.transfer_id
+        WHERE o.version_id=r.version_id AND t.client_id=r.client AND t.native_id=r.native))
+    ON CONFLICT(version_id) DO UPDATE SET client_id=NULL,native_id=NULL`;
+}
+
+function seeds(all = false) {
+  const where = all ? "" : " WHERE h.torrent_id=?1";
+  return `INSERT INTO lifecycle_seed_files(transfer_id,file_id)
     SELECT 'torrent:' || t.id,'asset:' || f.id FROM cross_seed_file_history h
     JOIN media_torrents t ON t.id=h.torrent_id
     JOIN asset_files f ON 'book-file:' || f.id=h.source_id
-      AND f.id=substr(h.source_id,length('book-file:')+1)
-      ${torrent ? "AND h.torrent_id=?1" : asset}`;
-
-  function downloadScope(kind: "movie" | "tv") {
-    if (!torrent) return video ? "AND f.file_id IN affected" : "";
-    // Constrain both keys of the download view. Unary + removes column affinity
-    // so SQLite can look up the prefixed attempt ID via its expression index.
-    return `AND d.torrent_id=?1 AND d.acquisition_id IN (
-      SELECT a.id FROM lifecycle_acquisition_transfers x
-      JOIN ${kind}_acquisitions a ON '${kind}:' || a.id=+x.acquisition_id
-      WHERE x.transfer_id='torrent:' || ?1
-    )`;
-  }
-  const videoProofs = `
-    SELECT 'torrent:' || t.id,'managed:' || f.file_id
-    FROM movie_acquisition_downloads d
-    JOIN movies v ON v.acquisition_id=d.acquisition_id
-    JOIN movie_version_files f ON f.version_id=v.id
-    JOIN media_torrents t ON t.id=d.torrent_id ${downloadScope("movie")}
-    WHERE CASE WHEN v.pin IS NOT NULL THEN
-      CASE WHEN json_valid(v.pin) THEN v.pin ->> '$.id'=t.id AND v.pin ->> '$.clientId'=t.client_id
-        AND v.pin ->> '$.nativeId'=t.native_id AND v.pin ->> '$.offerKey'=t.offer_key END
-    ELSE v.receipt ->> '$.versionId'=v.id AND v.receipt ->> '$.acquisitionId'=v.acquisition_id
-      AND v.receipt ->> '$.downloadId'=t.id END
-    UNION
-    SELECT 'torrent:' || t.id,'managed:' || f.file_id
-    FROM tv_acquisition_downloads d
-    JOIN tv_versions v ON v.acquisition_id=d.acquisition_id
-    JOIN tv_version_files f ON f.version_id=v.id
-    JOIN media_torrents t ON t.id=d.torrent_id ${downloadScope("tv")}
-    WHERE json_valid(v.facts_json) AND v.facts_json ->> '$.source.ref.clientId'=t.client_id
-      AND v.facts_json ->> '$.source.ref.nativeId'=t.native_id
-      AND coalesce(v.facts_json ->> '$.source.offerKey',t.offer_key)=t.offer_key
-      AND coalesce(v.facts_json ->> '$.source.manifest.infoHash',t.native_id)=t.native_id
+      AND f.id=substr(h.source_id,length('book-file:')+1) ${where}
     UNION
     SELECT 'torrent:' || t.id,'managed:' || f.id FROM cross_seed_file_history h
-    JOIN media_torrents t ON t.id=h.torrent_id JOIN managed_content_files f ON f.id=h.source_id
-      ${torrent ? "AND h.torrent_id=?1" : video ? "AND h.source_id IN affected" : ""}`;
-
-  return `
-    WITH movies AS (
-      SELECT v.id,v.acquisition_id,p.value_json AS pin,
-        CASE WHEN json_valid(a.decision_json) THEN a.decision_json -> '$.publication' END AS receipt
-      FROM movie_versions v JOIN movie_acquisitions a ON a.id=v.acquisition_id
-      LEFT JOIN app_state p ON p.key='release-health:movie-version-source:' || v.id
-    )
-    ${video ? `, affected AS (${affectedFiles(scope)})` : ""}
-    INSERT INTO lifecycle_transfer_files(transfer_id,file_id)
-    ${video ? videoProofs : scope === "asset" ? bookProofs : bookProofs + " UNION " + videoProofs}`;
+    JOIN media_torrents t ON t.id=h.torrent_id JOIN managed_content_files f ON f.id=h.source_id ${where}`;
 }
 
-export function importTransferFiles(db: Database): void {
-  // Runtime refreshes also traverse these relations in reverse primary-key order.
-  db.exec(`
-    CREATE INDEX IF NOT EXISTS movie_files_by_file ON movie_version_files(file_id,version_id);
-    CREATE INDEX IF NOT EXISTS tv_files_by_file ON tv_version_files(file_id,version_id);
-    CREATE INDEX IF NOT EXISTS cross_seed_files_by_torrent ON cross_seed_file_history(torrent_id,source_id);
-    ${insertProofs("all")};
-  `);
+export function importTransferFiles(db: Database) {
+  db.exec("CREATE INDEX IF NOT EXISTS cross_seed_files_by_torrent ON cross_seed_file_history(torrent_id,source_id)");
+  for (const family of ["book","movie","tv"] as const) db.exec(origins(family,true));
+  for (const family of ["movie","tv"] as const) db.exec(holds(family,true));
+  db.exec(seeds(true));
 }
 
-// Re-prove the entire affected file or transfer, including evidence from
-// other versions, other families and cross-seeds, in the writer's transaction.
 export function refreshProofs(db: Database, scope: Scope): void {
   if (!usesLifecycle(db)) return;
   if (!db.inTransaction) throw new Error("Refreshing file proofs requires a transaction");
-
   if ("torrentId" in scope) {
-    db.query("DELETE FROM lifecycle_transfer_files WHERE transfer_id='torrent:' || ?").run(scope.torrentId);
-    db.query(insertProofs("torrent")).run(scope.torrentId);
-  } else if ("assetId" in scope) {
-    db.query(`DELETE FROM lifecycle_transfer_files WHERE file_id IN (
-      SELECT 'asset:' || id FROM asset_files WHERE asset_id=?
-    )`).run(scope.assetId);
-    db.query(insertProofs("asset")).run(scope.assetId);
-  } else {
-    const kind = "movieVersionId" in scope ? "movie" : "tv";
-    const id = "movieVersionId" in scope ? scope.movieVersionId : scope.tvVersionId;
-    db.query(`DELETE FROM lifecycle_transfer_files WHERE file_id IN (
-      SELECT 'managed:' || file_id FROM (${affectedFiles(kind)})
-    )`).run(id);
-    db.query(insertProofs(kind)).run(id);
+    // An optimistic seed may disappear while the same registration remains
+    // an exact source. Neither role can erase or manufacture the other.
+    db.run("DELETE FROM lifecycle_seed_files WHERE transfer_id=? AND acquisition_id IS NULL",["torrent:" + scope.torrentId]);
+    db.query(seeds()).run(scope.torrentId);
+    return;
+  }
+  if ("attempt" in scope) {
+    // Recovery can bind an import after its version has already been saved.
+    // Limit revalidation to that attempt, not all versions sharing its files.
+    const table = scope.family === "book" ? "manifestation_keys" : scope.family + "_version_keys";
+    const versions = db.query<{ id: number }, [string]>(`SELECT DISTINCT k.id FROM lifecycle_file_sources s
+      JOIN ${table} k ON k.version_id=s.version_id WHERE s.acquisition_id=?`).all(scope.family + ":" + scope.attempt);
+    for (const version of versions) recordSource(db,scope.family,version.id);
+    return;
+  }
+  const [family,id] = "movieVersionId" in scope ? ["movie",scope.movieVersionId] as const
+    : "tvVersionId" in scope ? ["tv",scope.tvVersionId] as const : ["book",scope.bookVersionId] as const;
+  recordSource(db,family,id);
+}
+
+function recordSource(db: Database, family: "book" | "tv" | "movie", id: number) {
+  db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?",[family + ":" + id]);
+  db.query(origins(family)).run(id);
+  if (family !== "book") {
+    db.run("DELETE FROM lifecycle_origin_holds WHERE version_id=?",[family + ":" + id]);
+    db.query(holds(family)).run(id);
   }
 }

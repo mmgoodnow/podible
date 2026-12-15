@@ -10,6 +10,7 @@ import { recordTvRejectionRelease, recordTvVersionReleases } from "../db/lifecyc
 import { finishVideoAttempt, recordVideoDecision, startVideoAttempt } from "../db/lifecycle/video-attempts";
 import { bindTransfer } from "../db/lifecycle/bindings";
 import { refreshProofs } from "../db/lifecycle/file-proofs";
+import { versionDownloads } from "../db/lifecycle/origins";
 import { decisionEpisodes } from "./decision";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 import { createHash } from "node:crypto";
@@ -682,11 +683,14 @@ export class TvRepo {
       facts: JSON.parse(row.facts_json) as unknown, files, episodeIds: ids(files.flatMap((f) => f.episodeIds)) };
   }
 
+  versionDownloads(versionId: number, acquisitionId: number) {
+    return versionDownloads(this.db, "tv:" + versionId) ?? this.acquisitionDownloads(acquisitionId);
+  }
+
   versionSources(targetId: number) {
     return (this.db.query("SELECT id,acquisition_id FROM tv_versions WHERE target_id=? ORDER BY id DESC").all(targetId) as { id: number; acquisition_id: number }[])
       .map((row) => ({ version: this.version(row.id)!, acquisition: this.acquisition(row.acquisition_id)!,
-        downloads: this.db.query(`SELECT t.* FROM media_torrents t JOIN tv_acquisition_downloads d ON d.torrent_id=t.id
-          WHERE d.acquisition_id=? ORDER BY t.id`).all(row.acquisition_id) as ReturnType<TvRepo["downloads"]> }));
+        downloads: this.versionDownloads(row.id, row.acquisition_id) }));
   }
 
   recordVersion(acquisitionId: number, facts: unknown, rawFiles: TvContentFile[]): number {
@@ -861,12 +865,15 @@ export class TvRepo {
     });
     if (!singles.length) return;
     // Read exact source bindings for the bounded season cohort, not all snatches for each acquisition.
-    const bindings = this.db.query<TorrentRecord & { version_id: number; acquisition_id: number; facts_json: string }, [string]>(`
-      SELECT t.*,v.id AS version_id,v.acquisition_id,v.facts_json FROM tv_versions v
+    const sourceJoin = usesLifecycle(this.db) ? `
+      JOIN lifecycle_version_transfers o ON o.version_id='tv:' || v.id AND o.acquisition_id='tv:' || v.acquisition_id
+      JOIN torrent_keys k ON k.transfer_id=o.transfer_id JOIN media_torrents t ON t.id=k.id` : `
       JOIN tv_acquisition_downloads d ON d.acquisition_id=v.acquisition_id
       JOIN media_torrents t ON t.id=d.torrent_id
         AND t.client_id=CASE WHEN json_valid(v.facts_json) THEN json_extract(v.facts_json,'$.source.ref.clientId') END
-        AND t.native_id=CASE WHEN json_valid(v.facts_json) THEN json_extract(v.facts_json,'$.source.ref.nativeId') END
+        AND t.native_id=CASE WHEN json_valid(v.facts_json) THEN json_extract(v.facts_json,'$.source.ref.nativeId') END`;
+    const bindings = this.db.query<TorrentRecord & { version_id: number; acquisition_id: number; facts_json: string }, [string]>(`
+      SELECT t.*,v.id AS version_id,v.acquisition_id,v.facts_json FROM tv_versions v ${sourceJoin}
       WHERE v.id IN (SELECT value FROM json_each(?))
     `).all(json([version.id, ...singles.map(row => row.version_id)]));
     const byVersion = new Map(bindings.map(binding => [binding.version_id, binding]));

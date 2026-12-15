@@ -2,6 +2,7 @@ import { retentionRelations } from "../db/retention-relations";
 import { managedFile, bookUsesPath } from "./file-inventory";
 import type { Database } from "bun:sqlite";
 import { advanceTv, deselectEpisode, selectEpisode } from "../db/lifecycle/publications";
+import { tvSeedBindings } from "../db/lifecycle/origins";
 import type { JobRow } from "../app-types";
 import { createHash } from "node:crypto";
 import { parseSettings } from "../settings";
@@ -108,10 +109,7 @@ export class TvRetentionRepo {
       throw new Error("TV retention configuration changed");
     const root = JSON.parse(settings.value_json).tv?.managedRoot;
     const ids = plan.files.map((file) => file.id), placeholders = ids.map(() => "?").join(",");
-    const currentBindings = this.db.query(`SELECT DISTINCT t.id,t.client_id,t.native_id,t.location_json,f.file_id
-      FROM media_torrents t JOIN tv_acquisition_downloads d ON d.torrent_id=t.id JOIN tv_versions v ON v.acquisition_id=d.acquisition_id
-      JOIN tv_version_files f ON f.version_id=v.id WHERE f.file_id IN (${placeholders}) ORDER BY t.id,f.file_id LIMIT 401`).all(...ids) as
-      { id: number; client_id: string; native_id: string; location_json: string; file_id: string }[];
+    const currentBindings = tvSeedBindings(this.db, ids);
     const expectedBindings = plan.downloads.flatMap((download) => download.fileIds.map((fileId) => ({ id: download.id,
       client_id: download.clientId, native_id: download.nativeId, location_json: download.locationJson, file_id: fileId })))
       .sort((a, b) => a.id - b.id || a.file_id.localeCompare(b.file_id));

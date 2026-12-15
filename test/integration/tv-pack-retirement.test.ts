@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
 import { runMigrations } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { prepareCanonicalDownload, sealCanonicalDownload } from "../../src/media/canonical-download";
 import { adoptContentFile } from "../../src/media/content-store";
@@ -24,10 +25,11 @@ import { processJob } from "../../src/worker/dispatcher";
 import { testWorker } from "../fixtures/native-worker";
 import type { WorkerContext } from "../../src/worker/context";
 
-async function fixture() {
+async function fixture(converted = false) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-pack-retirement-")));
   const dbPath = path.join(root, "domain.sqlite"), db = new Database(dbPath);
   runMigrations(db);
+  if (converted) convertApplication(db);
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
   settings.tv.managedRoot = root; settings.tv.plexViewPath = "/plex/tv";
@@ -139,8 +141,8 @@ async function fixture() {
     close: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 
-test("at 30 actual seed days, retire only the exact displaced daemon record and retain files, selected views and history", async () => {
-  const s = await fixture();
+test.each(["original","converted"])("at 30 actual seed days, retire only the exact displaced daemon record and retain files, selected views and history (%s)", async storage => {
+  const s = await fixture(storage === "converted");
   try {
     const bindings = s.repo.tv.downloads(s.targetId), selected = s.repo.tv.activeEpisodes(s.targetId);
     expect(await s.execute()).toMatchObject({ status: "retired", intent: { recordOnly: true, filesDeleted: false } });
@@ -149,6 +151,25 @@ test("at 30 actual seed days, retire only the exact displaced daemon record and 
     expect(s.repo.tv.downloads(s.targetId)).toEqual(bindings);
     expect(s.repo.tv.activeEpisodes(s.targetId)).toEqual(selected);
     expect(() => assertTorrentDatabaseWritable(s.db, { clientId: s.old[0]!.ref.clientId, infoHash: s.old[0]!.ref.nativeId })).toThrow("retiring or retired");
+    await s.unchanged();
+  } finally { await s.close(); }
+});
+
+test.each(["unknown source","partial source","cross-seeded file","stale claim","seed time"])("converted retirement blocks %s despite matching old receipts", async fault => {
+  const s = await fixture(true);
+  try {
+    const displaced = s.old[0]!;
+    const version = "tv:" + displaced.versionId;
+    if (fault === "unknown source") s.db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?",[version]);
+    if (fault === "partial source") expect(s.db.run("DELETE FROM lifecycle_file_sources WHERE version_id=? AND file_id=?",
+      ["tv:" + s.pack.versionId,"managed:" + s.pack.files[0]!.id]).changes).toBeGreaterThan(0);
+    if (fault === "cross-seeded file") s.db.run("INSERT INTO lifecycle_seed_files VALUES(?,?,NULL)",
+      ["torrent:" + s.pack.torrentId,"managed:" + displaced.files[0]!.id]);
+    if (fault === "stale claim") s.db.run("INSERT INTO lifecycle_origin_holds VALUES(?,?,?)",
+      ["tv:" + s.pack.versionId,displaced.ref.clientId,displaced.ref.nativeId]);
+    if (fault === "seed time") displaced.record.secondsSeeding--;
+    expect(await s.execute()).toMatchObject({ status: "blocked" });
+    expect(s.removes).toEqual([]);
     await s.unchanged();
   } finally { await s.close(); }
 });

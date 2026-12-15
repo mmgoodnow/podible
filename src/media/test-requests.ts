@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { advanceTv, clearEpisodes, selectMovie } from "../db/lifecycle/publications";
+import { usesLifecycle } from "../db/lifecycle/installation";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import type { RetirementBinding } from "./torrent-retirement-types";
@@ -122,6 +123,15 @@ export class TestRequests {
     if (test?.phase !== "withdrawn" || !this.inventory(test)?.some(r => r.clientId === binding.clientId && r.hash === binding.hash))
       throw new Error("No matching withdrawn test request");
     if (type === "book") return 0;
+    if (usesLifecycle(this.db)) {
+      return this.db.query<{ n: number }, [string,string,number]>(`
+        SELECT count(DISTINCT x.acquisition_id) + count(o.version_id) AS n FROM lifecycle_transfers t
+        JOIN lifecycle_acquisition_transfers x ON x.transfer_id=t.id
+        JOIN ${type}_attempt_keys a ON '${type}:' || a.id=+x.acquisition_id
+        LEFT JOIN lifecycle_version_transfers o ON o.acquisition_id=x.acquisition_id AND o.transfer_id=x.transfer_id
+        WHERE t.client_id=? AND t.native_id=? AND a.target_id=?
+      `).get(binding.clientId,binding.hash,itemId)!.n;
+    }
     const row = this.db.query(`SELECT
       (SELECT count(*) FROM ${type}_acquisition_downloads d JOIN media_torrents t ON t.id=d.torrent_id
         JOIN ${type}_acquisitions a ON a.id=d.acquisition_id WHERE a.target_id=? AND t.client_id=? AND t.native_id=?)

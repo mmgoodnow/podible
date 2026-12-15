@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { refreshProofs } from "../db/lifecycle/file-proofs";
+import { versionDownloads } from "../db/lifecycle/origins";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
@@ -63,6 +64,10 @@ export class ReleaseHealthRepo {
 
   /** Selection evidence narrows a multi-attempt acquisition to its actual imported release. */
   versionSources(versionId: number): ReleaseHealthSource[] {
+    const origins = versionDownloads(this.db, "movie:" + id.parse(versionId));
+    if (origins) return origins.map(row => ({
+      id: row.id, clientId: row.client_id, nativeId: row.native_id, offerKey: row.offer_key,
+    }));
     const pin = this.db.query("SELECT value_json FROM app_state WHERE key=?").get(versionSourceKey(versionId)) as { value_json: string } | null;
     if (pin) {
       const source = sourceSchema.parse(JSON.parse(pin.value_json));

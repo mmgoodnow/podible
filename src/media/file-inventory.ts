@@ -1,6 +1,5 @@
 import { libraryFormats } from "./formats";
 import { InventoryStore } from "@podible/lifecycle/store";
-import { refreshProofs } from "../db/lifecycle/file-proofs";
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -37,7 +36,6 @@ export function claimAssetFiles(db: Database, assetId: number, files: AssetFileC
         file.start, file.end, file.durationMs, file.title ?? null, now);
       inventory.claim({ id: "asset:" + lastInsertRowid, path: file.path, sizeBytes: file.size });
     }
-    refreshProofs(db, { assetId });
     return;
   }
   const insertFile = db.query(

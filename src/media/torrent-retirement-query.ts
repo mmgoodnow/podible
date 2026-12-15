@@ -1,4 +1,5 @@
 import { bookFilesUnder } from "./file-inventory";
+import { usesLifecycle } from "../db/lifecycle/installation";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import type { RetirementBinding } from "./torrent-retirement-types";
 
@@ -12,8 +13,20 @@ export function readConsumerCount(db: Database, binding: RetirementBinding): Tor
   const number = (sql: string, ...params: SQLQueryBindings[]) => Number(get(sql, ...params)?.n ?? 0);
   try {
     let count = 0, jobIds: number[] = [], activePublications = 0;
+    const converted = usesLifecycle(db);
+    if (converted && get(`
+      SELECT 1 FROM lifecycle_origin_holds
+        WHERE client_id IS NULL OR native_id IS NULL OR (client_id=? AND native_id=?)
+      UNION ALL
+      SELECT 1 FROM lifecycle_transfers t JOIN lifecycle_seed_files s ON s.transfer_id=t.id
+        WHERE t.client_id=? AND t.native_id=?
+      LIMIT 1`, binding.clientId,binding.hash,binding.clientId,binding.hash))
+      return { complete: false, count, jobIds, activePublications };
     count += bookFilesUnder(db, binding.directory);
     if (binding.media === "books") {
+      if (converted && get(`SELECT 1 FROM lifecycle_transfers t JOIN lifecycle_acquisition_transfers a
+        ON a.transfer_id=t.id WHERE t.client_id=? AND t.native_id=? AND a.acquisition_id NOT GLOB 'book:*' LIMIT 1`,
+        binding.clientId,binding.hash)) return { complete: false, count, jobIds, activePublications };
       const common = !!get("SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name='book_torrent_bindings'");
       const row = get(common ? `SELECT b.book_id,b.release_id FROM book_torrent_bindings b
         JOIN media_torrents t ON t.id=b.torrent_id WHERE t.client_id=? AND t.native_id=?`
@@ -32,6 +45,9 @@ export function readConsumerCount(db: Database, binding: RetirementBinding): Tor
       const id = Number(row.id);
       if (binding.packHistory) {
         const { candidateVersionId, packVersionId } = binding.packHistory;
+        if (converted && get(`SELECT 1 FROM lifecycle_version_files f
+          JOIN lifecycle_seed_files x ON x.file_id=f.file_id WHERE f.version_id=? LIMIT 1`, "tv:" + candidateVersionId))
+          return { complete: false, count, jobIds, activePublications };
         const relative = JSON.parse(String(row.location_json)).relativePath;
         const conflict = get(`SELECT 1 FROM book_torrent_bindings WHERE torrent_id=?
           UNION ALL SELECT 1 FROM releases WHERE info_hash=?
@@ -53,14 +69,19 @@ export function readConsumerCount(db: Database, binding: RetirementBinding): Tor
           LIMIT 1`, id, binding.hash, candidateVersionId, candidateVersionId, candidateVersionId, candidateVersionId, packVersionId, id, relative, relative, relative);
         if (conflict) return { complete: false, count, jobIds, activePublications };
       }
+      if (converted) {
+        count += number("SELECT count(*) AS n FROM lifecycle_acquisition_transfers WHERE transfer_id=?", "torrent:" + id);
+        count += number("SELECT count(*) AS n FROM lifecycle_version_transfers WHERE transfer_id=?", "torrent:" + id);
+      }
       for (const media of ["movie", "tv"] as const) {
-        count += number(`SELECT COUNT(*) AS n FROM ${media}_acquisition_downloads WHERE torrent_id=?`, id);
         activePublications += number(`SELECT COUNT(*) AS n FROM ${media}_publications p WHERE EXISTS (
           SELECT 1 FROM ${media}_acquisitions a JOIN ${media}_acquisition_downloads d ON d.acquisition_id=a.id
           WHERE d.torrent_id=? AND a.target_id=p.target_id)`, id);
         jobIds.push(...ids(`SELECT a.job_id FROM ${media}_acquisitions a JOIN ${media}_acquisition_downloads d ON d.acquisition_id=a.id
           WHERE d.torrent_id=? ORDER BY a.id LIMIT 101`, id));
-        // Retain explicit version provenance even if its download link was independently lost.
+        if (converted) continue;
+        count += number(`SELECT COUNT(*) AS n FROM ${media}_acquisition_downloads WHERE torrent_id=?`, id);
+        // Before conversion the only evidence of an unbound version is the import receipt.
         count += number(`SELECT COUNT(*) AS n FROM ${media}_versions WHERE json_valid(facts_json)
           AND json_extract(facts_json,'$.source.ref.clientId')=? AND json_extract(facts_json,'$.source.ref.nativeId')=?`, binding.clientId, binding.hash);
         if (number(`SELECT EXISTS(SELECT 1 FROM ${media}_versions WHERE NOT json_valid(facts_json)) AS n`))

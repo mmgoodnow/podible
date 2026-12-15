@@ -1,5 +1,4 @@
 import type { Database } from "bun:sqlite";
-import { importTransferFiles } from "./file-proofs";
 import { movieEvidence, supportedProvider, tvEvidence } from "./releases";
 
 export function importAttempts(db: Database): void {
@@ -39,14 +38,6 @@ export function importAttempts(db: Database): void {
 
   `);
   importEpisodeScope(db);
-}
-
-// The caller defers foreign keys until importVersions has installed the files.
-export function importAcquisitions(db: Database): void {
-  importAttempts(db);
-  importTransfers(db);
-  importReleases(db);
-  importTransferFiles(db);
 }
 
 export function importTransfers(db: Database): void {

@@ -1,7 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { installLifecycle } from "@podible/lifecycle/schema";
 import { importCatalog } from "./catalog";
-import { importAcquisitions } from "./acquisitions";
+import { importAttempts, importTransfers, importReleases } from "./acquisitions";
+import { importTransferFiles } from "./file-proofs";
 import { importVersions } from "./versions";
 
 const parity = {
@@ -52,8 +53,11 @@ export function convertLifecycle(db: Database) {
     db.exec("PRAGMA defer_foreign_keys=ON");
     installLifecycle(db);
     importCatalog(db);
-    importAcquisitions(db);
+    importAttempts(db);
+    importTransfers(db);
+    importReleases(db);
     importVersions(db);
+    importTransferFiles(db);
     return verifyConversion(db);
   }).immediate();
 }

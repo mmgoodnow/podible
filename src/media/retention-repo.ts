@@ -2,6 +2,7 @@ import { retentionRelations } from "../db/retention-relations";
 import { managedFile, bookUsesPath } from "./file-inventory";
 import type { Database } from "bun:sqlite";
 import { selectMovie } from "../db/lifecycle/publications";
+import { fileOrigins } from "../db/lifecycle/origins";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { parseSettings } from "../settings";
@@ -166,7 +167,7 @@ export class RetentionRepo implements TransactionalRepository {
   }
 
   seedDownloads(targetId: number, fileIds: string[]) {
-    const downloads = fileIds.flatMap((fileId) => this.db.query(`SELECT DISTINCT t.* FROM media_torrents t
+    const downloads = fileOrigins(this.db,fileIds,"movie:" + targetId) ?? fileIds.flatMap((fileId) => this.db.query(`SELECT DISTINCT t.* FROM media_torrents t
       JOIN movie_acquisition_downloads d ON d.torrent_id=t.id JOIN movie_acquisitions a ON a.id=d.acquisition_id
       JOIN movie_versions v ON v.acquisition_id=a.id JOIN movie_version_files f ON f.version_id=v.id
       WHERE a.target_id=? AND f.file_id=?`).all(targetId, fileId) as {

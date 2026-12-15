@@ -147,12 +147,12 @@ export class LifecycleStore {
       for (const { files } of items) {
         for (const file of files) {
           inventory.claim(file);
-          this.db.run("INSERT INTO lifecycle_transfer_files VALUES(?,?) ON CONFLICT DO NOTHING",[transferId,file.id]);
         }
       }
       versions.record({ id: versionId, acquisitionId, createdAt: at, items: items.map(({ itemId, files }) =>
         ({ itemId, files: files.map(({ id }, sequence) => ({ id, sequence })) })) });
       for (const item of members) versions.stage(item,versionId);
+      inventory.source(versionId,acquisitionId,transferId);
       this.record(members,"staged",versionId,at);
     });
   }
@@ -186,7 +186,8 @@ export class LifecycleStore {
         for (const file of current) files.add(file);
       }
       equalCoverage([...files],fileIds);
-      for (const file of files) this.db.run("INSERT INTO lifecycle_transfer_files VALUES(?,?) ON CONFLICT DO NOTHING",[transferId,file]);
+      const inventory = new InventoryStore(this.db);
+      for (const file of files) inventory.seed(acquisitionId,transferId,file);
       new AttemptStore(this.db).finish(acquisitionId,at);
       this.record(members,"reused",transferId,at);
     });

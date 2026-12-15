@@ -58,6 +58,7 @@ export function inspectTvPackRetirement(repo: BooksRepo, locator: PackRetirement
     if (!version || version.targetId !== targetId || version.entryId !== entry!.id || acquisition?.target_id !== targetId ||
         !acquisition.finished_at || !row || !current || current.media !== "tv" ||
         !tv.downloadBindings([acquisition.id]).some(item => item.torrentId === proof.torrentId) ||
+        !tv.versionDownloads(version.id, acquisition.id).some(item => item.id === proof.torrentId) ||
         !same(tvPackRetirementSource(version, row), proof) ||
         repo.crossSeed.registrationOwner({ clientId: proof.clientId, nativeId: proof.infoHash }))
       throw new Error("Exact finished TV acquisition source is no longer owned");
