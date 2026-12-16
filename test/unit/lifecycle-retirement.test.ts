@@ -46,6 +46,20 @@ test("mode requires unambiguous file evidence, not attachment alone", () => {
   expect(() => store.seedOnly("alternative")).toThrow("Ambiguous registration mode");
 });
 
+test.each(["source","seed"])("a pending origin naming the %s protects both sides of a shared file", id => {
+  using db = fixture(true);
+  const store = new RetirementStore(db);
+  expect(store.candidates(workId)).toHaveLength(2);
+  db.run("INSERT INTO lifecycle_versions(id,created_at) VALUES('pending','now')");
+  db.run("INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES('pending','client',?)",
+    [registration(id).nativeId]);
+  expect(store.candidates(workId)).toEqual([]);
+  for (const key of ["source","seed"]) expect(store.claim(workId,key,"op","1",authorize)).toBe(false);
+  assertNoRetirement(db,["a","b"]);
+  db.run("DELETE FROM lifecycle_origin_holds WHERE version_id='pending'");
+  expect(store.candidates(workId)).toHaveLength(2);
+});
+
 test("claim is exclusive, survives restart and retires the registration without changing files or selections", () => {
   using db = fixture();
   const store = new RetirementStore(db);

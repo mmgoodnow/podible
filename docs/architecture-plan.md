@@ -25,7 +25,7 @@ No score substitutes for authorization or a successful restore.
 | Acceptance area | Weight | Estimate | What still needs to be true |
 |---|---:|---:|---|
 | One model | 20% | 75% | Fresh and converted databases have none of the 24 old relations. After a separately approved conversion, remove old writers, readers and layout switches from the application. |
-| One engine | 30% | 65% | Assignment, submission, resumption, lost add replies, publisher waits, recovery of committed files, withdrawal commands and removal transitions share behavior. Converge worker scheduling and retirement inventories. Keep only format and service rules in the families. |
+| One engine | 30% | 65% | Assignment, group reads, submission, resumption, lost add replies, publisher waits, recovery of committed files, withdrawal commands and retirement inventory share behavior. Converge publication recovery and worker scheduling. Keep only format and service rules in the families. |
 | Ownership and safety | 15% | 80% | Require the same explicit file origins and holds everywhere, including repairs and reuse. An operation receipt must not substitute for ownership. |
 | Durable operations | 10% | 90% | Leases, waits, stalls and restart are shared. Prove the remaining publisher and cleanup effects end to end under interruption. |
 | Fourth family | 15% | 70% | The album uses the real RPC, dispatcher and verification gate. Eliminate the separate recovery and retirement paths before treating this as the recipe for a fourth family. |
@@ -42,14 +42,14 @@ replays the same situation across families. Delete the old decision paths.
 | A choice needs multiple transfers | [Assignment and snapshot validation](../packages/engine/parts.ts), [part ownership](../src/db/lifecycle/parts.ts), [settling lost replies](../src/worker/settle-add.ts) and [whether to try another choice](../packages/engine/acquisition.ts) are shared. A [group read](../src/worker/transfer-group.ts) can now advance independent book importers. Their producer IDs and checkpoints are still separate, unlike the inline item worker. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
 | A job restarts during publication | The [engine](../packages/engine/activation.ts) verifies accepted writes and repairs committed output. Shared installations use an [explicit producer](../src/db/lifecycle/book-outputs.ts) for imported book assets. Finding the right stage still differs for books, finished video acquisitions and item checkpoints. The durable publication should identify the responsible job and outstanding work without parsing a family decision. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
 | The last requester leaves, or returns | [The engine](../packages/engine/demand.ts) plans stops, observer wakes, publisher recovery and review. [One transaction](../src/db/lifecycle/withdrawal.ts) applies the commands. Replace the distinction between delegated and inline observation when the worker paths converge. Reconcile views promptly; evaluate retirement only after grace. | A request can cover one format, a whole season or an exact performance. Withdrawal does not authorize file deletion. |
-| Cleanup is interrupted | [Movies and TV share file removal and restoration](../packages/engine/eviction.ts). [Registration retirement](../packages/engine/retirement.ts) orders pending work, gates removal and confirms absence. [One journal](../packages/lifecycle/registration.ts) validates the claim, receipt and transition. The two adapters still discover candidates separately. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. Removing a torrent registration is not deleting files. |
+| Cleanup is interrupted | [Movies and TV share file removal and restoration](../packages/engine/eviction.ts). [One inventory](../packages/lifecycle/retirement.ts) checks nominations from the catalog and the item worker. [Registration retirement](../packages/engine/retirement.ts) orders pending work, gates removal and confirms absence. [One journal](../packages/lifecycle/registration.ts) validates the claim, receipt and transition. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. Removing a torrent registration is not deleting files. |
 
 ### Implementation evidence
 
 | Owner | What it owns | Current evidence / remaining gate |
 |---|---|---|
 | [Lifecycle storage](../packages/lifecycle/schema.ts) | Work, item, demand, release, attempt, transfer, file, version, publication and the links between them | Fresh and [converted application databases](../src/db/lifecycle/application.ts) use all nine shared records. Catalog keys preserve numeric IDs. None of the 24 old relations remain as tables or views on these installations. **Startup does not convert production.** |
-| Engine | Shared selection loop and lifecycle decisions. A request is not ownership, and an eviction is not a withdrawal. | All three families use the same [request](../packages/lifecycle/demand.ts) and [acquisition](../packages/lifecycle/attempts.ts) writers on converted databases. The engine bounds discovery and recovery. Withdrawal acts on the actual reservation, not a count of requests for the work. Cleanup inventories still have separate owners. |
+| Engine | Shared selection loop and lifecycle decisions. A request is not ownership, and an eviction is not a withdrawal. | All three families use the same [request](../packages/lifecycle/demand.ts) and [acquisition](../packages/lifecycle/attempts.ts) writers on converted databases. The engine bounds discovery and recovery. Withdrawal acts on the actual reservation, not a count of requests for the work. The maintenance sweep and item commands still nominate work separately. |
 | [Operations](../packages/operations/store.ts) | Fair admission, leases, cancellation, progress, checkpoints, retry and recovery | Shared transitions run through the app's typed SQLite adapter. Cooperative inactivity abort keeps the lease until the handler settles. Stall count, current stalls and runnable queue age are exported. |
 | Transfer and storage | One registration per client identity, provenance, physical safety, publication and retirement | [Shared inventory](../packages/lifecycle/inventory.ts) records [version origins](../src/db/lifecycle/origins.ts) separately from seed obligations. The same seed records supply release-feed ordering and block unsafe retirement. Cross-seed jobs still have separate operation receipts; defective release handling still needs shared recovery. |
 | Discovery, policy and families | Catalog identity, release interpretation, coverage, quality, inspection and presentation | Adapters must expose typed capabilities. Derive routing from the static composition root. Keep provider clients independent of lifecycle decisions. |
@@ -1533,11 +1533,41 @@ is ready. Clients without group reads keep individual observation.
 Local acceptance: 3,082 tests across 280 files, typecheck, web build,
 generated database types, runtime entrypoints, eight interruption cases
 and eight isolated previous-worker restores passed. Independent review
-and production verification remain open.
+then reproduced one moved torrent exhausting a healthy writer's attempts.
+After a failed group read the retry checks only its own torrent. After
+restart the healthy writer can import, the moved writer stays blocked,
+and the incomplete edition cannot publish.
 
-**Next behavior gate:**
-Converge the candidate inventories without losing existing claims. Remove fallbacks
-for unmapped historical imports only after proving ownership.
+**Retirement inventory (local):** An item, a catalog page or an old
+acquisition can nominate a registration. On shared databases the
+[inventory](../packages/lifecycle/retirement.ts) checks the exact identity,
+consumer membership, origins, seeds and unresolved holds. A hold on one
+side of a shared file used to leave the other side eligible. Both now
+wait. The [maintenance preview](../test/unit/torrent-retirement.test.ts)
+used to propose a pending or completed removal again if a secondary lookup
+was missing. It now reads the same journal as the dispatcher. The old
+lookup still protects existing maintenance claims.
+
+Eligibility is not recovery. After a lost reply, a hold must prevent a
+second send, not obscure the mode of the registration or prevent the
+original worker confirming absence. The [album restart tests](../test/integration/album-lifecycle.test.ts)
+cover both outcomes. These changes do not authorize new kinds of cleanup.
+
+Independent review found two restart gaps when a secondary lookup was
+lost. While removal is pending, only the original claim can restore the
+lookup at settlement. Conflicting entries still block settlement. After
+settlement, [test request cleanup](../test/integration/test-request-retirement.test.ts)
+uses the same client and hash as preview. It finishes on the first pass
+without another client read or command. Independent rechecks confirmed
+all three fixes. Local acceptance: 3,090 tests across 280 files,
+typechecking, web build, database types, runtime entrypoints, eight
+interruption tests and eight isolated previous-worker restores passed.
+No production client or data was used.
+
+**Next behavior gate:** Prove single-part publishing jobs as well as
+multipart writers, including interrupted imports and explicit audiobook
+choices. Remove fallbacks for unmapped historical imports only after
+proving ownership. Keep the migration and production gates below separate.
 
 ### Migration and rollback
 

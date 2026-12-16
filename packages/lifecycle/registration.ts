@@ -43,6 +43,7 @@ export type IntentContract<T extends Intent> = {
   schema: z.ZodType<T>;
   operation: z.ZodType<string>;
   revisions(value: T): Revisions;
+  binding?(value:T):string;
 };
 
 function assertClaim(value: Intent, claim: Claim | null, expected: Revisions) {
@@ -71,6 +72,7 @@ export function indexRegistrationClaims(db: Database) {
 export const journalDigest = (value: unknown) => new Bun.CryptoHasher("sha256").update(JSON.stringify(value)).digest("hex");
 const key = (ref: RegistrationRef) => "torrent-retirement:admission:v1:" + journalDigest([ref.clientId,ref.infoHash]);
 const intentKey = (id: string) => "torrent-retirement:intent:v1:" + owner.parse(id);
+const bindingKey = (binding:string) => "torrent-retirement:binding:v1:" + digest.parse(binding);
 
 // A producer can be in flight before there is a transfer row. The durable
 // identity is always the client plus native ID, never a catalog or job key.
@@ -108,6 +110,10 @@ export class RegistrationJournal {
     });
   }
 
+  bindingOperation(binding:string) {
+    return this.read(bindingKey(binding),owner.nullable());
+  }
+
   // Both creation and transition run under the same admission claim.
   // A terminal write must precede releasing it in the caller's transaction.
   saveIntent<T extends Intent>(contract: IntentContract<T>, value: T, prior: T | null) {
@@ -116,6 +122,18 @@ export class RegistrationJournal {
     if (journalDigest(saved) !== journalDigest(prior) || !removalTransition(saved?.phase ?? null,next.phase))
       throw new Error("Retirement intent changed");
     assertClaim(next,this.state(next).claim,contract.revisions(next));
+    if (contract.binding) {
+      const binding = contract.binding(next);
+      const indexed = this.bindingOperation(binding);
+      // A lost secondary index cannot authorize another dispatch. It also
+      // cannot prevent closing a verified claim after confirmed absence.
+      if ((saved && contract.binding(saved) !== binding) ||
+          (indexed !== null && indexed !== saved?.operationId) ||
+          (saved && indexed === null && !terminal(next)))
+        throw new Error("Retirement intent changed");
+      if (next.phase === "aborted" || indexed === null)
+        this.write(bindingKey(binding),next.phase === "aborted" ? null : next.operationId);
+    }
     this.write(intentKey(next.operationId),next);
     return next;
   }
@@ -125,6 +143,16 @@ export class RegistrationJournal {
     if (state?.claim && (state.retired || state.users.length || state.claim.generation!==state.generation))
       throw new Error("Inconsistent registration claim");
     return state ?? {useRevision:0,generation:0,retired:false,users:[],claim:null};
+  }
+
+  // Discovery never authorizes removal. A pending dispatch must be
+  // reconciled by its original owner, even if a catalog index was lost.
+  review(ref: RegistrationRef) {
+    const state = this.state(ref);
+    if (state.retired) return {status:"retired"} as const;
+    if (state.claim) return {status:"pending"} as const;
+    if (state.users.length) return {status:"busy"} as const;
+    return {status:"idle",revision:state.useRevision} as const;
   }
 
   pending() {

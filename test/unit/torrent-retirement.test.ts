@@ -92,6 +92,61 @@ test.each(["bindingDigest","configurationDigest","consumerRevision"])(
     } finally { await s.close(); }
   });
 
+test.each(["pending","retired"] as const)("the shared %s record excludes a duplicate candidate without the binding index", async status => {
+  const s = await retirementFixture({converted:true});
+  try {
+    if (status === "pending") s.loseAck();
+    const operationId = randomUUID();
+    expect((await s.service.execute(s.ctx,s.job,{...s.locator,operationId})).status).toBe(status);
+    expect(s.db.run("DELETE FROM app_state WHERE key GLOB 'torrent-retirement:binding:v1:*'").changes).toBe(1);
+    using reopened = new Database(s.db.filename);
+    const repo = new BooksRepo(reopened);
+    const service = new TorrentRetirement(repo,s.adapters);
+    expect(service.preview().items[0]).toMatchObject({eligible:false,disposition:status === "pending" ? "pending" : "complete"});
+    expect(service.pending().map(p => p.operationId)).toEqual(status === "pending" ? [operationId] : []);
+    expect(await service.execute({...s.ctx,repo},s.job,{...s.locator,operationId})).toMatchObject({status:"retired"});
+    expect(service.pending()).toEqual([]);
+    expect(service.preview().items[0]).toMatchObject({eligible:false,disposition:"complete"});
+    expect(repo.registrations.review(s.ref).status).toBe("retired");
+    if (status === "pending") expect(repo.registrations.bindingOperation(s.binding.key)).toBe(operationId);
+    expect(s.removeCount()).toBe(1);
+  } finally { await s.close(); }
+});
+
+test("an absent record cannot overwrite another binding's retirement owner", async () => {
+  const s = await retirementFixture({converted:true});
+  try {
+    const operationId = randomUUID(), other = randomUUID();
+    s.loseAck();
+    expect((await s.service.execute(s.ctx,s.job,{...s.locator,operationId})).status).toBe("pending");
+    const key = "torrent-retirement:binding:v1:" + s.binding.key;
+    s.repo.setJsonState(key,other);
+    await expect(s.service.execute(s.ctx,s.job,{...s.locator,operationId})).rejects.toThrow("Retirement intent changed");
+    expect(s.repo.getJsonState<string>(key)).toBe(other);
+    expect(s.service.pending().map(p => p.operationId)).toEqual([operationId]);
+    expect(s.removeCount()).toBe(1);
+  } finally { await s.close(); }
+});
+
+test("a contradictory pending source vetoes a maintenance nomination, including inside dispatch", async () => {
+  const s = await retirementFixture({converted:true});
+  try {
+    expect(s.service.preview().items[0]?.eligible).toBe(true);
+    s.setReadHook(() => {
+      s.setReadHook(undefined);
+      s.db.run("INSERT INTO lifecycle_versions(id,created_at) VALUES('unverified','now')");
+      expect(s.db.run(`INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id,expected_transfer)
+        SELECT 'unverified',client_id,'other',id FROM lifecycle_transfers WHERE client_id=? AND native_id=?`,
+        [s.ref.clientId,s.ref.infoHash]).changes).toBe(1);
+    });
+    await expect(s.service.execute(s.ctx,s.job,{...s.locator,operationId:randomUUID()}))
+      .rejects.toThrow("consumer inventory is incomplete");
+    expect(s.service.pending()).toEqual([]);
+    expect(s.service.preview().items[0]?.eligible).toBe(false);
+    expect(s.removeCount()).toBe(0);
+  } finally { await s.close(); }
+});
+
 test("a transfer consumer with no matching catalog key prevents retirement and reassignment", async () => {
   const s = await retirementFixture();
   try {

@@ -17,11 +17,11 @@ import {
   type PackRetirementLocator, type RetirementBinding, type RetirementConsumerSnapshot, type RetirementIntent, type TorrentRetirementFence,
 } from "./torrent-retirement-types";
 
-const activeKey = (key: string) => "torrent-retirement:binding:v1:" + key;
 const maintenanceContract = {
   schema:retirementIntentSchema,
   operation:retirementIntentSchema.shape.operationId,
   revisions:(value:RetirementIntent) => value,
+  binding:(value:RetirementIntent) => value.bindingKey,
 };
 export type TorrentRetirementAdapters = { fence?: TorrentRetirementFence; daemon?: RetirementDaemon | null;
   now?: () => number; readIdentityDigest?: () => string;
@@ -57,10 +57,6 @@ export class TorrentRetirement {
     return permitsRemoval(daemonRemovalProof(binding,snapshot,(this.adapters.now ?? Date.now)()),null,
       floor,"minimum");
   }
-  retired(key: string) {
-    const id = this.repo.getJsonState<string>(activeKey(key));
-    return !!id && this.intent(id)?.phase === "retired";
-  }
   intent(operationId: string) {
     return this.repo.registrations.intent(operationId,maintenanceContract);
   }
@@ -85,11 +81,16 @@ export class TorrentRetirement {
           try { consumer = consumerSchema.parse(fence.inspect(binding)); consumersClear(consumer, binding); }
           catch { blockers.push("Complete zero-domain-binding/consumer/acquisition/publication proof is unavailable."); }
         }
-        const active = this.repo.getJsonState<string>(activeKey(binding.key));
-        if (active) blockers.push("A retirement intent or retired binding tombstone already exists.");
-        const intent = active ? this.intent(active) : null;
+        const review = this.repo.registrations.review({clientId:binding.clientId,infoHash:binding.hash});
+        const active = this.repo.registrations.bindingOperation(binding.key);
+        if (active || review.status === "pending" || review.status === "retired")
+          blockers.push("A retirement intent or retired binding tombstone already exists.");
+        if (review.status === "busy") blockers.push("An operation is using this registration.");
         const eligible = blockers.length === 0;
-        const disposition = eligible ? "candidate" : intent?.phase === "retired" ? "complete" : intent && intent.phase !== "aborted" ? "pending"
+        const disposition = eligible ? "candidate"
+          : review.status === "retired" ? "complete"
+          : review.status === "pending" ? "pending"
+          : active ? "unknown"
           : consumer?.completeInventory && (consumer.domainBindings > 0 || consumer.activeConsumers > 0 || consumer.activeAcquisitions > 0 || consumer.activePublications > 0) ? "protected" : "unknown";
         const explanation = disposition === "candidate" ? "Saved evidence qualifies this unused record for fresh background verification; removal has not been confirmed."
           : disposition === "protected" ? "Existing library references or active work protect this record."
@@ -123,7 +124,7 @@ export class TorrentRetirement {
     const binding = findBinding(this.repo, input);
     if (!binding || (intent && (intent.bindingKey !== binding.key || intent.bindingDigest !== binding.bindingDigest)))
       return { status: "blocked", intent: intent ? view(intent) : null, blockers: ["binding-or-configuration-changed"] };
-    if (!intent && packNomination && this.repo.getJsonState(activeKey(binding.key)))
+    if (!intent && packNomination && this.repo.registrations.bindingOperation(binding.key))
       return { status: "blocked", intent: null, blockers: ["existing-retirement-intent"] };
     let daemon: RetirementDaemon;
     if (this.adapters.daemon === null) return { status: "blocked", intent: intent ? view(intent) : null, blockers: ["private-daemon-unavailable"] };
@@ -143,15 +144,12 @@ export class TorrentRetirement {
     const transition = (value: RetirementIntent, phase: RetirementIntent["phase"], reason: string,
       reconciliationOnly = false, removalProof = value.removalProof) => this.repo.transaction(() => {
       if (reconciliationOnly) active(); else assertIntent(value);
-      if (this.repo.getJsonState(activeKey(binding.key)) !== value.operationId)
-        throw new Error("Retirement intent changed");
       return this.repo.registrations.saveIntent(maintenanceContract,
         { ...value, phase, removalProof, updatedAt: new Date(now()).toISOString(), reason },value);
     });
     const finish = (value: RetirementIntent, phase: "retired" | "aborted", reason: string) => this.repo.transaction(() => {
       const next = transition(value, phase, reason, !!packNomination || !!testItem);
       fence.finish(binding, next.operationId, { id: next.fenceId, generation: next.fenceGeneration }, phase === "retired" ? "retired" : "aborted-before-dispatch");
-      if (phase === "aborted") this.repo.setJsonState(activeKey(binding.key), null);
       return next;
     });
     if (intent?.phase === "planned" && originCancelled(intent)) {
@@ -237,7 +235,7 @@ export class TorrentRetirement {
     if (!intent) {
       intent = this.repo.transaction(() => {
         active(); const current = findBinding(this.repo, input);
-        if (!current || current.bindingDigest !== binding.bindingDigest || this.repo.getJsonState(activeKey(binding.key)))
+        if (!current || current.bindingDigest !== binding.bindingDigest || this.repo.registrations.bindingOperation(binding.key))
           throw new Error("Binding changed or retirement already claimed");
         const fresh = inspectConsumers();
         if (retirementDigest(fresh) !== retirementDigest(consumer)) throw new Error("Consumer proof changed before retirement claim");
@@ -255,7 +253,6 @@ export class TorrentRetirement {
             : packProof ? "Exact single episode displaced by a verified selected season pack; files must not be deleted."
             : "Durable orphan-only record retirement intent; files must not be deleted." });
         this.repo.registrations.saveIntent(maintenanceContract,value,null);
-        this.repo.setJsonState(activeKey(binding.key), value.operationId);
         return value;
       });
       await this.adapters.afterCheckpoint?.("intent-committed");

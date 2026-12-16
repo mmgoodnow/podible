@@ -37,6 +37,35 @@ export function assertNoRetirement(db: Database, itemIds: readonly string[]): vo
     throw new Error("Item retirement in progress");
 }
 
+// A catalog page, a work or a prior attempt nominates IDs. None of them
+// establishes registration ownership. A conflicting hold protects both
+// the recorded client identity and the transfer the importer expected.
+const knownRegistration = `t.client_id<>'' AND t.native_id<>''
+  AND t.consumer_manifest=${consumerManifest}
+  AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds h
+    WHERE h.client_id IS NULL OR h.native_id IS NULL OR h.expected_transfer=t.id
+      OR (h.client_id=t.client_id AND h.native_id=t.native_id))`;
+const inventory = `registrations AS (
+  SELECT t.id,t.client_id AS clientId,t.native_id AS nativeId,
+    (SELECT count(*) FROM lifecycle_acquisition_transfers a WHERE a.transfer_id=t.id) AS attempts,
+    (SELECT count(*) FROM lifecycle_version_transfers v WHERE v.transfer_id=t.id) AS origins,
+    EXISTS(SELECT 1 FROM lifecycle_seed_files s WHERE s.transfer_id=t.id) AS seeded,
+    (${knownRegistration}) AS proven
+  FROM nominated n JOIN lifecycle_transfers t ON t.id=n.id
+), candidates AS (
+  SELECT id,clientId,nativeId,attempts,origins,seeded FROM registrations WHERE proven
+)`;
+type Candidate = Registration & { attempts:number; origins:number; seeded:number };
+const oneRegistration = `WITH nominated(id) AS (SELECT ?1), ${inventory}`;
+
+// Maintenance can nominate an orphan or a particular historical download.
+// Neither exception grants permission to release a seed registration.
+export function maintenanceCandidate(db: Database, ref: RegistrationRef) {
+  return db.query<Candidate,[string,string]>(`
+    WITH nominated AS (SELECT id FROM lifecycle_transfers WHERE client_id=? AND native_id=?), ${inventory}
+    SELECT * FROM candidates WHERE NOT seeded`).get(ref.clientId,ref.infoHash);
+}
+
 // Attachment is not ownership. Prove each attempted item from that exact
 // registration, then expand to consumers of its files (including other
 // policies and seed registrations). Never filter away a foreign sibling.
@@ -61,8 +90,8 @@ const consumers = `sources AS (
     SELECT b.id,i.item_id FROM bindings b JOIN lifecycle_acquisition_items i USING(acquisition_id)
     UNION SELECT v.id,i.item_id FROM versions v JOIN lifecycle_version_items i USING(version_id)
   ), incomplete AS (
-    SELECT b.id FROM bindings b JOIN lifecycle_transfers t ON t.id=b.transfer_id
-      WHERE t.consumer_manifest IS NOT ${consumerManifest}
+    SELECT b.id FROM bindings b WHERE NOT EXISTS (
+      SELECT 1 FROM lifecycle_transfers t WHERE t.id=b.transfer_id AND ${knownRegistration})
     UNION ALL
     SELECT b.id FROM bindings b JOIN lifecycle_acquisitions a ON a.id=b.acquisition_id
       WHERE a.reservation_manifest IS NOT ${reservationManifest}
@@ -113,11 +142,7 @@ export function retainedHistory(db: Database, transfer: string, history: History
   const version = displaced ? history.versionId : null;
   const request = displaced ? null : history.requestId;
   return db.query<{attempts: string; versions: string},[string,string,string|null,string|null,number]>(`
-    WITH candidates AS (
-      SELECT id FROM lifecycle_transfers t WHERE t.id=?1 AND NOT EXISTS (
-        SELECT 1 FROM lifecycle_origin_holds h WHERE h.client_id IS NULL OR h.native_id IS NULL
-          OR (h.client_id=t.client_id AND h.native_id=t.native_id))
-    ), ${consumers}, approved AS (SELECT value FROM json_each(?2)),
+    ${oneRegistration}, ${consumers}, approved AS (SELECT value FROM json_each(?2)),
     conflicts AS (
       SELECT 1 FROM incomplete
       UNION ALL
@@ -143,22 +168,19 @@ export function retainedHistory(db: Database, transfer: string, history: History
     )
     SELECT (SELECT json_group_array(acquisition_id ORDER BY acquisition_id) FROM bindings) attempts,
       (SELECT json_group_array(version_id ORDER BY version_id) FROM versions) versions
-    FROM candidates WHERE NOT EXISTS (SELECT 1 FROM conflicts)
+    FROM candidates WHERE NOT seeded AND NOT EXISTS (SELECT 1 FROM conflicts)
       AND NOT EXISTS (SELECT 1 FROM approved WHERE value NOT IN (SELECT acquisition_id FROM bindings))
       AND (?3 IS NULL OR EXISTS (SELECT 1 FROM versions WHERE version_id=?3))`)
     .get(transfer,JSON.stringify(attempts),version,request,Number(displaced || history.withdrawn));
 }
 
 const eligible = `
-  WITH candidates AS (
-    SELECT DISTINCT t.id, t.client_id AS clientId, t.native_id AS nativeId
+  WITH nominated AS (
+    SELECT DISTINCT a.transfer_id AS id
     FROM lifecycle_items i JOIN lifecycle_acquisition_items ai ON ai.item_id=i.id
     JOIN lifecycle_acquisition_transfers a USING(acquisition_id)
-    JOIN lifecycle_transfers t ON t.id=a.transfer_id
-    WHERE i.work_id=?1 AND (?2 IS NULL OR t.id=?2) AND t.client_id<>'' AND t.native_id<>''
-      AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds h
-        WHERE h.client_id IS NULL OR h.native_id IS NULL OR (h.client_id=t.client_id AND h.native_id=t.native_id))
-  ), ${consumers}, contributions AS (
+    WHERE i.work_id=?1 AND (?2 IS NULL OR a.transfer_id=?2)
+  ), ${inventory}, ${consumers}, contributions AS (
     SELECT v.id,p.* FROM versions v JOIN (${versionContributions}) p ON p.versionId=v.version_id
   ), grouped AS (
     SELECT DISTINCT versionId FROM contributions WHERE isPart
@@ -207,8 +229,8 @@ const eligible = `
       OR EXISTS (SELECT 1 FROM lifecycle_acquisition_items ai JOIN lifecycle_acquisitions a ON a.id=ai.acquisition_id
         WHERE ai.item_id=i.id AND a.status='open')
   )
-  SELECT c.*,m.item_id FROM candidates c JOIN members m USING(id)
-  WHERE c.id NOT IN (SELECT id FROM blocked) ORDER BY c.id,m.item_id`;
+  SELECT c.id,c.clientId,c.nativeId,m.item_id FROM candidates c JOIN members m USING(id)
+  WHERE (c.origins>0)<>c.seeded AND c.id NOT IN (SELECT id FROM blocked) ORDER BY c.id,m.item_id`;
 
 /** Retire the client registration only. Preserve files, publications and
  * provenance even after the caller has verified external removal. */
@@ -233,7 +255,7 @@ export class RetirementStore {
     // completes it. Only confirmed retirement is a terminal exclusion.
     return [...registrations.values()].flatMap(({ transfer,items }) => {
       const due = registrationGraceEnd(items.map(id => histories.get(id)!));
-      return due === null || journal.state(reference(transfer)).retired ? [] : [{transfer,due}];
+      return due === null || journal.review(reference(transfer)).status==="retired" ? [] : [{transfer,due}];
     });
   }
 
@@ -242,17 +264,16 @@ export class RetirementStore {
   }
 
   busy(row: Registration) {
-    const state = new RegistrationJournal(this.db).state(reference(row));
-    return !!state.claim || !!state.users.length;
+    return new RegistrationJournal(this.db).review(reference(row)).status !== "idle";
   }
 
-  // A live client mode is not evidence of which operation created the record.
+  // A hold can block a retry without changing how the original registration
+  // was created. Only claim() may authorize a send, using current candidates.
   seedOnly(transferId: string): boolean {
-    const row = this.db.query<{ origin: number; seed: number },[string]>(`
-      SELECT EXISTS(SELECT 1 FROM lifecycle_version_transfers WHERE transfer_id=?1) origin,
-        EXISTS(SELECT 1 FROM lifecycle_seed_files WHERE transfer_id=?1) seed`).get(transferId);
-    if (!row || row.origin === row.seed) throw new Error("Ambiguous registration mode");
-    return Boolean(row.seed);
+    const row = this.db.query<{seeded:number},[string]>(`
+      ${oneRegistration} SELECT seeded FROM registrations WHERE (origins>0)<>seeded`).get(transferId);
+    if (!row) throw new Error("Ambiguous registration mode");
+    return Boolean(row.seeded);
   }
 
   // Lost removal acknowledgements must be reconciled even if the original

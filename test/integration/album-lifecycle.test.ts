@@ -1682,6 +1682,12 @@ test.each(["fresh","converted"] as const)("removal retry pins the instance, trac
     expect(f.removals).toEqual([]);
     expect((await app.rpc("second","request",album)).error?.message).toContain("Item retirement in progress");
   };
+  // A hold pauses retry without expiring the claim or consuming retries.
+  const {clientId,nativeId} = record.transfer;
+  app.db.run("INSERT INTO lifecycle_versions(id,created_at) VALUES('unresolved','now')");
+  app.db.run("INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES('unresolved',?,?)",[clientId,nativeId]);
+  await held();
+  app.db.run("DELETE FROM lifecycle_origin_holds WHERE version_id='unresolved'");
   // Same content, mode and files are not proof of the same registration.
   record.registrationDigest = "c".repeat(64);
   await held();
@@ -1740,6 +1746,10 @@ test("lost removal response blocks demand until the same job reconciles the miss
   expect((await app.rpc("second", "request", album)).error?.message).toContain("Item retirement in progress");
   app.expectTracks(0, original);
 
+  // A new hold blocks a fresh send, not reconciliation of confirmed absence.
+  const {clientId,nativeId} = offer("original").transfer;
+  app.db.run("INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES(?,?,?)",
+    [original,clientId,nativeId]);
   f.observations.length = 0;
   await app.run(retireId);
   expect(f.observations).toEqual(["original"]);

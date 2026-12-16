@@ -3,8 +3,7 @@ import { bookRegistrationSql } from "../db/lifecycle/transfer-links";
 import { torrentSql } from "../db/lifecycle/transfers";
 import { bookFilesUnder } from "./file-inventory";
 import { executionJoin, liveExecution } from "../db/execution-link";
-import { retainedHistory, type WithdrawalHistory } from "@podible/lifecycle/retirement";
-import { provenConsumers } from "@podible/lifecycle/store";
+import { maintenanceCandidate, retainedHistory, type WithdrawalHistory } from "@podible/lifecycle/retirement";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import type { RetirementBinding } from "./torrent-retirement-types";
 
@@ -21,20 +20,13 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
     let count = 0, jobIds: number[] = [], activePublications = 0;
     let history: TorrentRetirementConsumers["history"];
     const { shared: converted, episodes } = publicationReads(db);
-    if (converted && !provenConsumers(db,binding.clientId,binding.hash))
+    const candidate = converted && maintenanceCandidate(db,{clientId:binding.clientId,infoHash:binding.hash});
+    if (converted && !candidate)
       return { complete:false, count, jobIds, activePublications };
     if (withdrawal && (!withdrawal.withdrawn || binding.packHistory || binding.media === "books"))
       return { complete:false, count, jobIds, activePublications };
     const { records } = torrentSql(converted);
     const offers = converted ? "book_offers" : "releases";
-    if (converted && get(`
-      SELECT 1 FROM lifecycle_origin_holds
-        WHERE client_id IS NULL OR native_id IS NULL OR (client_id=? AND native_id=?)
-      UNION ALL
-      SELECT 1 FROM lifecycle_transfers t JOIN lifecycle_seed_files s ON s.transfer_id=t.id
-        WHERE t.client_id=? AND t.native_id=?
-      LIMIT 1`, binding.clientId,binding.hash,binding.clientId,binding.hash))
-      return { complete: false, count, jobIds, activePublications };
     count += bookFilesUnder(db, binding.directory);
     if (binding.media === "books") {
       const row = get(`SELECT b.book_id,json_array_length(b.release_ids) AS consumers FROM ${bookRegistrationSql(converted)} b
@@ -53,8 +45,8 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
       const id = Number(row.id);
       if (binding.packHistory) {
         const { candidateVersionId, candidateAcquisitionId, packVersionId } = binding.packHistory;
-        if (converted) {
-          history = retainedHistory(db,"torrent:" + id,{
+        if (candidate) {
+          history = retainedHistory(db,candidate.id,{
             acquisitionId:"tv:" + candidateAcquisitionId, versionId:"tv:" + candidateVersionId,
           }) ?? undefined;
           if (!history) return { complete:false, count, jobIds, activePublications };
@@ -82,15 +74,12 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
           LIMIT 1`, id, binding.hash, id, relative, relative, relative);
         if (conflict) return { complete: false, count, jobIds, activePublications };
       }
-      if (converted) {
+      if (candidate) {
         if (withdrawal) {
-          history = retainedHistory(db,"torrent:" + id,withdrawal) ?? undefined;
+          history = retainedHistory(db,candidate.id,withdrawal) ?? undefined;
           if (!history) return { complete:false, count, jobIds, activePublications };
         }
-        if (!history) {
-          count += number("SELECT count(*) AS n FROM lifecycle_acquisition_transfers WHERE transfer_id=?", "torrent:" + id);
-          count += number("SELECT count(*) AS n FROM lifecycle_version_transfers WHERE transfer_id=?", "torrent:" + id);
-        }
+        if (!history) count += candidate.attempts + candidate.origins;
         // A second policy may stage the same version, even when the original
         // acquisition was never bound to that policy's catalog key.
         activePublications = number(`WITH bindings AS (
@@ -102,10 +91,10 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
           OR p.version_id IN (SELECT version_id FROM lifecycle_version_files JOIN lifecycle_transfer_files USING(file_id)
             WHERE transfer_id=?1)
           OR p.scope IN (SELECT 'movie:' || target_id FROM movie_attempt_keys WHERE 'movie:' || id IN bindings
-            UNION SELECT 'tv:' || target_id FROM tv_attempt_keys WHERE 'tv:' || id IN bindings)`, "torrent:" + id);
+            UNION SELECT 'tv:' || target_id FROM tv_attempt_keys WHERE 'tv:' || id IN bindings)`, candidate.id);
         jobIds = ids(`SELECT j.id AS job_id FROM lifecycle_acquisition_transfers x
           JOIN jobs j USING(acquisition_id) ${executionJoin}
-          WHERE x.transfer_id=? AND (${liveExecution(db)}) IS NOT 0 LIMIT 101`,"torrent:" + id);
+          WHERE x.transfer_id=? AND (${liveExecution(db)}) IS NOT 0 LIMIT 101`,candidate.id);
       } else for (const media of ["movie", "tv"] as const) {
         const versions = media + "_versions";
         jobIds.push(...ids(`SELECT a.job_id FROM ${media}_acquisitions a JOIN ${media}_acquisition_downloads d ON d.acquisition_id=a.id

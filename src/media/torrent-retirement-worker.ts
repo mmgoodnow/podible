@@ -108,7 +108,9 @@ export async function retireTestRequest(ctx: WorkerContext, job: JobRow, test: T
     const binding = findBinding(repo, locator);
     if (!binding || clientId !== daemon.clientId || binding.media !== ({ book: "books", movie: "movies", tv: "tv" })[test.kind]) return;
     if (test.phase === "withdrawn") {
-      if (service.retired(binding.key)) continue;
+      const registration = repo.registrations.review(locator);
+      if (registration.status === "retired") continue;
+      if (registration.status !== "idle") return;
       review ??= registrationReview(repo,await beginRetirementPass([]));
       const operationId = ctx.maintenance ? ctx.maintenance.reserve("test:" + binding.key, 2) : randomUUID();
       if (operationId) await review(locator, () => service.execute(ctx, job, { ...locator, operationId, testItem }));

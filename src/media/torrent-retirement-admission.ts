@@ -18,8 +18,8 @@ export function assertTorrentBindingWritable(repo: AdmissionRepo, ref: TorrentRe
   repo.registrations.assertWritable(refSchema.parse(ref),token);
 }
 export function idleTorrentUseRevision(repo: AdmissionRepo, ref: TorrentRecordRef): number | null {
-  const current = repo.registrations.state(refSchema.parse(ref));
-  return current.claim || current.retired || current.users.length ? null : current.useRevision;
+  const review = repo.registrations.review(refSchema.parse(ref));
+  return review.status === "idle" ? review.revision : null;
 }
 export function assertTorrentDatabaseWritable(db: Database, ref: TorrentRecordRef): void {
   new RegistrationJournal(db).assertWritable(refSchema.parse(ref));

@@ -1,5 +1,7 @@
 import { setJob, seedJob } from "../fixtures/jobs";
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { BooksRepo } from "../../src/repo";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { MINIMUM_SEED_SECONDS as minimum } from "../../src/media/torrent-stewardship-types";
@@ -58,6 +60,31 @@ test.each([false,true])("test book waits for actual seeding and reconciles a los
     expect(f.repo.testRequests.pending()).toEqual([]);
     expect(f.removeCount()).toBe(1);
     expect(await fs.readFile(f.retainedFile, "utf8")).toBe("seed data must survive");
+  } finally { await f.close(); }
+});
+
+test("withdrawn requests finish after restart without a secondary index for the settled removal", async () => {
+  const f = await retirementFixture({ testBook: true, converted: true });
+  try {
+    const now = Date.now() + 50 * 86400_000;
+    f.setNow(now);
+    f.record()!.error = 0;
+    Object.assign((f.record()!.trackerStats as object[])[0]!, {
+      lastAnnounceTime: Math.floor(now / 1000), lastAnnounceSucceeded: true, lastAnnounceResult: "Success",
+    });
+    const batch = { source: "books" as const, offset: 0 };
+    await processTorrentRetirements(f.ctx, f.job, batch, f.adapters);
+    await processTorrentRetirements(f.ctx, f.job, batch, f.adapters);
+    expect(f.repo.testRequests.pending()[0]?.phase).toBe("withdrawn");
+    expect(f.repo.registrations.review(f.ref).status).toBe("retired");
+    expect(f.db.run("DELETE FROM app_state WHERE key GLOB 'torrent-retirement:binding:v1:*'").changes).toBe(1);
+    using db = new Database(f.db.filename);
+    const repo = new BooksRepo(db);
+    const reads = f.readCount();
+    await processTorrentRetirements({ ...f.ctx, repo }, f.job, batch, f.adapters);
+    expect(repo.testRequests.pending()).toEqual([]);
+    expect(f.readCount()).toBe(reads);
+    expect(f.removeCount()).toBe(1);
   } finally { await f.close(); }
 });
 
