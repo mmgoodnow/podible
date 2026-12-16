@@ -86,7 +86,7 @@ test.each(["audio","repair"] as const)("an upgrade cannot turn a %s assignment i
       const repo = new BooksRepo(db);
       for (const child of [true,false]) jobs.push(stage(repo,root,kind,child,1).writers[0]!);
       legacyWriterCommands(db);
-      db.exec("DROP TABLE lifecycle_writer_destinations; UPDATE lifecycle_installation SET revision=31");
+      db.exec("DROP TABLE lifecycle_source_pairs; DROP TABLE lifecycle_writer_destinations; UPDATE lifecycle_installation SET revision=31");
       db.run("UPDATE jobs SET payload_json=json_object('infoHash',payload_json ->> '$.infoHash') WHERE id=?",[jobs[0]!.id]);
       db.run("UPDATE jobs SET payload_json=json_remove(payload_json,'$.audioEditionRequestId','$.repairReviewJobId') WHERE id=?",[jobs[1]!.id]);
     }
@@ -117,7 +117,7 @@ test.each(["restart", "revision 31"])("one-part directed imports keep their exac
       }
       if (mode === "revision 31") {
         legacyWriterCommands(db);
-        db.exec("DROP TABLE lifecycle_writer_destinations; UPDATE lifecycle_installation SET revision=31");
+        db.exec("DROP TABLE lifecycle_source_pairs; DROP TABLE lifecycle_writer_destinations; UPDATE lifecycle_installation SET revision=31");
       }
       const loseAssignment = mode === "restart" ? "DELETE FROM lifecycle_writer_destinations WHERE job_id=?"
         : "UPDATE jobs SET payload_json=json_remove(payload_json,'$.repairReviewJobId','$.audioEditionRequestId') WHERE id=?";
@@ -182,7 +182,7 @@ test("directed writers failed before or after output can retry after shared upgr
       db.exec("DELETE FROM operations WHERE id IN (SELECT run_id FROM terminal_history)");
       legacyWriterCommands(db);
       db.transaction(() => importParts(db))();
-      db.exec("DROP TABLE lifecycle_writer_destinations; UPDATE lifecycle_installation SET revision=31");
+      db.exec("DROP TABLE lifecycle_source_pairs; DROP TABLE lifecycle_writer_destinations; UPDATE lifecycle_installation SET revision=31");
     }
     using reopened = openDatabase(file);
     const repo = new BooksRepo(reopened);

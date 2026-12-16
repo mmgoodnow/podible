@@ -27,7 +27,7 @@ instead of shipping the historical installer. Use the pinned old image with the 
 for rollback rehearsal, not the new binary on unconverted storage.
 
 **Compatibility floor:** Cyprus is the only deployment. Support fresh installs,
-revisions 31 (the cutover build), 32 and 33, not intermediate development
+revisions 31 (the cutover build), 32, 33 and 34, not intermediate development
 schemas. Never rebuild lost writer grants or multipart choices on restart.
 The [local rehearsal](../scripts/check-worker-upgrade.ts) uses `2dd217dc`
 to create a mixed library. It compares the prior rows after upgrade, exercises
@@ -200,6 +200,30 @@ scratch database. Its upgraded copy retained the deadline, attachment,
 offline state and byte count and accepted a wake; the old build reopened
 and woke the untouched original. No live database was used.
 
+### Exact release and transfer links (revision 34, local evidence)
+
+Two valid transfers and two valid releases do not authorize four combinations.
+The engine records the actual pairs in `lifecycle_source_pairs` when attaching
+sources. Selection, book writers, version provenance and reuse check those
+links instead of combining independent lists or replaying event history.
+Review caught a gap for book writers without an edition: losing the link
+could turn a torrent-backed import into a local import. All four revision
+fixtures reproduced this. Enqueue and execution now distinguish no transfer
+from a transfer with missing proof.
+
+The isolated revision 31 mixed-library upgrade and previous-worker restore
+passed. A separate local two-track database made with `ae77b85a` (33) kept
+both real pairs on upgrade, rejected both crossed pairs and passed SQLite
+integrity and foreign-key checks. The old build reopened the untouched
+original. This does not verify the running Cyprus revision or unify the
+separate inline and delegated workers.
+
+**Deletion gate:** once Cyprus is confirmed on 34, require 34 for existing
+installs. Remove the old writer grant importer, observation checkpoint
+conversion and source backfill from the application. Use the pinned image
+for earlier backups; do not keep a permanent upgrade ladder. Retain current
+schema checks and regression tests for missing or crossed sources.
+
 ### Code size checkpoint
 
 Count committed code, not additions, with `cloc --git --quiet --by-file --json --skip-uniqueness --include-ext=ts,tsx,sql,css,swift REV`
@@ -249,6 +273,9 @@ handoff; they are not another supported upgrade path. New databases create
 the current tables directly. Only [post-cutover revisions](../src/db/lifecycle/upgrade.ts)
 can upgrade in place. Do not drop the lower revisions on CD success alone:
 confirm the actual Cyprus revision at the next authorized production check.
+
+Revision 34 adds 44 net backend code lines (67,863), including the one-time
+source backfill. Removing that code is not a substitute for merging workers.
 
 Moving implementations into a
 package is not a reduction. For consolidation, compare the combined old

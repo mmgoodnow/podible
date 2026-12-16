@@ -233,6 +233,17 @@ export const publicationBatches = `
     ) STRICT;
     CREATE INDEX lifecycle_staged_scope ON lifecycle_publications(scope) WHERE scope IS NOT NULL;`;
 
+// Independent memberships do not say which release was registered on
+// which transfer. A shared registration can serve several distinct offers.
+export const sourcePairSchema = `
+  CREATE TABLE lifecycle_source_pairs(
+    acquisition_id TEXT NOT NULL, transfer_id TEXT NOT NULL, release_id TEXT NOT NULL,
+    PRIMARY KEY(acquisition_id,transfer_id,release_id),
+    FOREIGN KEY(acquisition_id,transfer_id) REFERENCES lifecycle_acquisition_transfers ON DELETE CASCADE,
+    FOREIGN KEY(acquisition_id,release_id) REFERENCES lifecycle_acquisition_releases ON DELETE CASCADE
+  ) STRICT;
+  CREATE INDEX lifecycle_pairs_by_release ON lifecycle_source_pairs(release_id,acquisition_id);`;
+
 function installVersions(db: Database) {
   db.exec(`
     CREATE TABLE lifecycle_releases(
@@ -302,6 +313,7 @@ function installVersions(db: Database) {
     ) STRICT;
     ${publicationBatches}
   `);
+  db.exec(sourcePairSchema);
   installVersionReleases(db);
   installTransferFiles(db);
   installParts(db);

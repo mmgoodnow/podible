@@ -171,6 +171,20 @@ test.each(["hash", "offer", "location", "original offer", "original location"])(
   expect(db.query("SELECT version_id FROM lifecycle_origin_holds").values()).toEqual([["tv:" + second.versionId]]);
 });
 
+test("an adopted TV alias needs its own pair after upgrade even if the original offer remains", () => {
+  using db = openDatabase(":memory:");
+  const f = pack(db);
+  const first = f.adopt(0,"first");
+  const second = f.adopt(1,"second");
+  db.exec("DROP TABLE lifecycle_source_pairs; UPDATE lifecycle_installation SET revision=33");
+  initializeApplication(db);
+  expect(f.repo.tv.versionDownloads(second.versionId)).toMatchObject([{offer_key:"second"}]);
+  expect(db.run("DELETE FROM lifecycle_source_pairs WHERE release_id='offer:second'").changes).toBe(1);
+  initializeApplication(db);
+  expect(f.repo.tv.versionDownloads(second.versionId)).toEqual([]);
+  expect(f.repo.tv.versionDownloads(first.versionId)).toMatchObject([{offer_key:"first"}]);
+});
+
 test("startup never infers a lost source from held TV aliases or rewrites independent seed consumers", () => {
   using db = openDatabase(":memory:");
   const f = pack(db);

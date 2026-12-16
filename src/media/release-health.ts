@@ -93,7 +93,9 @@ export class ReleaseHealthRepo {
     if (!origin) throw new Error("Movie source does not belong to the version acquisition");
     this.beforeWrite();
     const release = importedOffer === undefined ? origin.release : "offer:" + importedOffer;
-    new InventoryStore(this.db).source(origin.version,origin.attempt,origin.transfer,release);
+    const inventory = new InventoryStore(this.db);
+    if (release !== origin.release) inventory.pair(origin.attempt,origin.transfer,release);
+    inventory.source(origin.version,origin.attempt,origin.transfer,release);
   }
 
   currentMovieNuke(targetId: number): { versionId: number; acquisitionId: number; evidence: ReleaseHealthEvidence } | null {

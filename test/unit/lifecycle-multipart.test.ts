@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { AttemptStore, VersionStore } from "@podible/lifecycle/store";
-import { openDatabase } from "../../src/db";
+import { initializeApplication, openDatabase } from "../../src/db";
 import type { ItemServices, Selection } from "../../src/media/item-family";
 import { linkJob } from "../../src/db/lifecycle/job-links";
 import { BooksRepo } from "../../src/repo";
@@ -60,6 +60,32 @@ function linkPublisher(repo:BooksRepo, db:Database) {
   });
 }
 
+test("a checkpoint cannot combine an attached release with another transfer from the same search", () => {
+  using db = fixture();
+  const jobs = new BooksRepo(db).itemJobs;
+  const crossed = {...parts[0]!, transfer:parts[1]!.transfer};
+  expect(() => jobs.assertSelection(acquisitionId,crossed)).toThrow("Mismatched selection checkpoint");
+  expect(() => jobs.assertPartPrefix(acquisitionId,[crossed],0)).toThrow("Mismatched selection checkpoint");
+});
+
+test("revision 33 imports only witnessed pairs and never grants ownership again on restart", () => {
+  using db = fixture();
+  const jobs = new BooksRepo(db).itemJobs;
+  db.exec("DROP TABLE lifecycle_source_pairs; UPDATE lifecycle_installation SET revision=33");
+  const first = parts[0]!;
+  const witness = JSON.stringify([acquisitionId,first.transfer.id,first.release.id]);
+  db.run("INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES('track','source-pair',?,'then')",[witness]);
+  initializeApplication(db);
+  jobs.assertSelection(acquisitionId,first);
+  expect(() => jobs.assertSelection(acquisitionId,parts[1]!)).toThrow("Mismatched selection checkpoint");
+  expect(db.query("SELECT transfer_id,release_id FROM lifecycle_source_pairs").values())
+    .toEqual([[first.transfer.id,first.release.id]]);
+  db.exec("DELETE FROM lifecycle_source_pairs");
+  initializeApplication(db);
+  expect(() => jobs.assertSelection(acquisitionId,first)).toThrow("Mismatched selection checkpoint");
+  expect(jobs.store.history("track").filter(event => event.event === "source-pair")).toHaveLength(1);
+});
+
 test("pending registration authenticates exactly the attached prefix without another decision", () => {
   using db = fixture(0);
   const jobs = new BooksRepo(db).itemJobs;
@@ -86,7 +112,7 @@ test.each([0,1])("an attached alternative cannot donate its release to part %i",
   expect(() => store.stage({...stage,releaseId:crossed[0]!.releaseId,sources:crossed})).toThrow("Unrelated staged source");
   expect(store.item("track").staged).toBeNull();
   expect(store.lastDecision(acquisitionId)).toBeUndefined();
-  expect(store.history("track").filter(event => event.event === "source-pair")).toHaveLength(3);
+  expect(db.query("SELECT count(*) FROM lifecycle_source_pairs").values()).toEqual([[3]]);
   stageChoice(db);
 });
 
@@ -111,7 +137,7 @@ test("staging requires a complete disjoint file partition and rolls back all con
 test("singleton checkpoints keep the original source object and seal", () => {
   using db = fixture(0);
   const repo = new BooksRepo(db);
-  db.run("DELETE FROM lifecycle_events WHERE event='source-pair'");
+  expect(db.query("SELECT 1 FROM lifecycle_events WHERE event='source-pair'").get()).toBeNull();
   repo.itemJobs.store.stage({...stage,sources:undefined});
   expect(() => snapshot(repo)).toThrow("Publication changed");
   linkPublisher(repo,db);
@@ -125,8 +151,8 @@ test("lost pairing evidence after staging blocks multipart recovery and activati
   const repo = new BooksRepo(db);
   stageChoice(db);
   const {seal} = snapshot(repo);
-  expect(db.run("DELETE FROM lifecycle_events WHERE event='source-pair' AND reference=?",
-    [JSON.stringify([acquisitionId,"transfer:a","release:a"])]).changes).toBe(1);
+  expect(db.run("DELETE FROM lifecycle_source_pairs WHERE acquisition_id=? AND transfer_id='transfer:a'",
+    [acquisitionId]).changes).toBe(1);
   await expect(resume(repo,seal,{async submitted() { return ["track"]; }})).rejects.toThrow("Unrelated staged source");
   expect(() => repo.itemJobs.store.activate(versionId,["track"])).toThrow("Unrelated staged source");
 });
@@ -227,7 +253,7 @@ test.each([
   "UPDATE lifecycle_choice_parts SET release_id='release:z' WHERE position=1",
   "UPDATE lifecycle_choice_parts SET writer_job_id=NULL WHERE position=1",
   "UPDATE jobs SET acquisition_id=NULL WHERE id=1",
-  "DELETE FROM lifecycle_events WHERE event='source-pair' AND reference ->> '$[1]'='transfer:a'",
+  "DELETE FROM lifecycle_source_pairs WHERE transfer_id='transfer:a' AND release_id='release:a' AND acquisition_id IN (SELECT acquisition_id FROM jobs)",
 ])("an incomplete selection cannot grant reuse or retirement: %s", sql => {
   using db = fixture();
   const jobs = new BooksRepo(db).itemJobs;

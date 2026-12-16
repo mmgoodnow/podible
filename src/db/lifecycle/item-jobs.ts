@@ -170,8 +170,8 @@ export class ItemJobs {
       UNION ALL SELECT 1 FROM lifecycle_acquisition_releases WHERE acquisition_id=?1 AND release_id<>?3
       LIMIT 1`).get(id,transfer.id,release.id)) throw new Error("Ambiguous legacy selection");
     if (!this.db.query(`
-      SELECT 1 FROM lifecycle_acquisition_transfers t JOIN lifecycle_transfers client ON client.id=t.transfer_id
-      JOIN lifecycle_acquisition_releases r USING(acquisition_id) JOIN lifecycle_releases offer ON offer.id=r.release_id
+      SELECT 1 FROM lifecycle_source_pairs t JOIN lifecycle_transfers client ON client.id=t.transfer_id
+      JOIN lifecycle_releases offer ON offer.id=t.release_id
       WHERE t.acquisition_id=? AND client.id=? AND client.client_id=? AND client.native_id=?
         AND offer.id=? AND offer.provider=? AND offer.external_id=?`)
       .get(id,transfer.id,transfer.clientId,transfer.nativeId,release.id,release.provider,release.externalId))

@@ -46,6 +46,7 @@ export function bindRelease(db: Database, family: "movie" | "tv" | "book", attem
     WHERE x.acquisition_id=? AND t.id=?`).get(acquisition, torrentId);
   if (!row) throw new Error("Missing release transfer binding");
   attachOffer(store, acquisition, row.offer_key);
+  return family === "book" ? acquisition : row.offer_key ? "offer:" + row.offer_key : null;
 }
 
 export function recordTvRejectionRelease(db: Database, acquisitionId: number, offerKey: string) {

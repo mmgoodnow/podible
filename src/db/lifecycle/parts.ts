@@ -128,8 +128,7 @@ export class AcquisitionParts {
   // release may have a producer but no longer have a running job.
   delegatedReceipt(writer:number|null, release:string, nativeId?:string) {
     const rows = this.db.query<{transfer:string;nativeId:string},[string,number|null]>(`SELECT t.id AS transfer,t.native_id AS nativeId
-      FROM lifecycle_acquisition_releases r JOIN lifecycle_acquisition_transfers a USING(acquisition_id)
-      JOIN lifecycle_transfers t ON t.id=a.transfer_id
+      FROM lifecycle_source_pairs r JOIN lifecycle_transfers t ON t.id=r.transfer_id
       WHERE r.release_id=?1 AND (?2 IS NULL OR EXISTS (
         SELECT 1 FROM jobs j WHERE j.id=?2 AND j.acquisition_id=r.acquisition_id)) LIMIT 2`).all(release,writer);
     if (rows.length !== 1 || (nativeId !== undefined && rows[0]!.nativeId !== nativeId))
@@ -162,9 +161,8 @@ export class AcquisitionParts {
     }
     if (!this.db.run(`UPDATE lifecycle_choice_parts SET writer_job_id=?1,release_id=?2,transfer_id=?3,role=?6
       WHERE choice_id=?4 AND position=?5 AND EXISTS (
-        SELECT 1 FROM jobs j JOIN lifecycle_acquisition_releases r USING(acquisition_id)
-        JOIN lifecycle_acquisition_transfers t USING(acquisition_id)
-        WHERE j.id=?1 AND r.release_id=?2 AND t.transfer_id=?3)`,[writer,release,transfer,id,position,role]).changes)
+        SELECT 1 FROM jobs j JOIN lifecycle_source_pairs s USING(acquisition_id)
+        WHERE j.id=?1 AND s.release_id=?2 AND s.transfer_id=?3)`,[writer,release,transfer,id,position,role]).changes)
       throw new Error("Unbound ordered choice writer");
   }
 

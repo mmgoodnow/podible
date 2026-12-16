@@ -327,6 +327,12 @@ export interface DB {
     "pending_file": string | null;
   };
 
+  "lifecycle_source_pairs": {
+    "acquisition_id": string;
+    "transfer_id": string;
+    "release_id": string;
+  };
+
   "lifecycle_transfers": {
     "id": string;
     "client_id": string;

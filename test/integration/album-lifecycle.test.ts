@@ -845,9 +845,8 @@ test.each(["origin", "attachment", "pair", "writer", "selection"])("multipart al
     ? `UPDATE lifecycle_choice_parts SET writer_job_id=NULL WHERE position=1
        AND choice_id IN (SELECT id FROM lifecycle_choices WHERE version_id=?)`
     : missing === "pair"
-    ? `DELETE FROM lifecycle_events WHERE sequence=(SELECT e.sequence FROM lifecycle_events e
-       JOIN lifecycle_versions v ON v.id=? AND v.acquisition_id=e.reference ->> '$[0]'
-       WHERE e.event='source-pair' AND e.reference ->> '$[1]'='transfer:part-2' LIMIT 1)`
+    ? `DELETE FROM lifecycle_source_pairs WHERE transfer_id='transfer:part-2'
+       AND acquisition_id=(SELECT acquisition_id FROM lifecycle_versions WHERE id=?)`
     : `DELETE FROM lifecycle_acquisition_transfers WHERE transfer_id='transfer:part-2'
        AND acquisition_id=(SELECT acquisition_id FROM lifecycle_versions WHERE id=?)`;
   expect(app.db.query(sql).run(version!).changes).toBe(1);

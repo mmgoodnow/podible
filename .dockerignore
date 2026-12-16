@@ -11,3 +11,4 @@ books
 web/dist
 .playwright-cli
 test
+scripts/check-worker-upgrade.ts

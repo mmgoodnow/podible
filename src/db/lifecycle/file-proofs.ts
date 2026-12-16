@@ -57,6 +57,7 @@ export function bindTvSource(db: Database, id: number, attempt: number, facts: s
     FROM v LEFT JOIN ${torrentSql().records} t ON ${tvIdentity}`).get(facts,acquisition)!;
   if (row.client===null && row.native===null) return;
   if (row.bound && row.transfer && row.release) {
+    inventory.pair(acquisition,row.transfer,row.release);
     inventory.source(version,acquisition,row.transfer,row.release);
     return;
   }

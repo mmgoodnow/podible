@@ -6,24 +6,15 @@ import { assertVersionMembership, fileManifest } from "./versions";
 export const consumerManifest = `(SELECT json_group_array(x.acquisition_id ORDER BY x.acquisition_id)
   FROM lifecycle_acquisition_transfers x WHERE x.transfer_id=t.id)`;
 
-export const sourcePairs = `
-  SELECT t.acquisition_id,t.transfer_id,r.release_id FROM lifecycle_acquisition_transfers t
-  JOIN lifecycle_acquisition_releases r USING(acquisition_id)
-  WHERE NOT EXISTS (
-    SELECT 1 FROM lifecycle_acquisition_items m WHERE m.acquisition_id=t.acquisition_id AND m.reserved=1
-      AND NOT EXISTS (SELECT 1 FROM lifecycle_events e WHERE e.item_id=m.item_id AND e.event='source-pair'
-        AND e.reference=json_array(t.acquisition_id,t.transfer_id,r.release_id))
-  )`;
-
 // A slot is authorized by the writer's acquisition, not merely by the
 // existence of a job. Unassigned slots are valid only during registration.
 export const choiceSlots = `
   SELECT p.choice_id,p.position,p.offer,p.writer_job_id AS writer,p.release_id AS release,
     p.transfer_id AS transfer,p.role,j.acquisition_id,
-    (p.release_id IS NULL OR (r.release_id IS NOT NULL AND t.transfer_id IS NOT NULL)) AS valid
+    (p.release_id IS NULL OR x.release_id IS NOT NULL) AS valid
   FROM lifecycle_choice_parts p LEFT JOIN jobs j ON j.id=p.writer_job_id
-  LEFT JOIN lifecycle_acquisition_releases r ON r.acquisition_id=j.acquisition_id AND r.release_id=p.release_id
-  LEFT JOIN lifecycle_acquisition_transfers t ON t.acquisition_id=j.acquisition_id AND t.transfer_id=p.transfer_id`;
+  LEFT JOIN lifecycle_source_pairs x ON x.acquisition_id=j.acquisition_id
+    AND x.release_id=p.release_id AND x.transfer_id=p.transfer_id`;
 
 // One writer reserves the union. Each additional contributor reserves
 // exactly the items served by its own files, not the entire edition.
@@ -53,8 +44,6 @@ const completeChoice = `
           AND p.acquisition_id=v.acquisition_id
           AND (p.position=0)=(o.acquisition_id=v.acquisition_id)
           AND EXISTS (SELECT 1 FROM reserved WHERE version_id=v.id AND acquisition_id=o.acquisition_id)
-          AND EXISTS (SELECT 1 FROM paired
-            WHERE acquisition_id=v.acquisition_id AND transfer_id=p.transfer AND release_id=p.release)
         WHEN 'delegate' THEN p.writer IS NOT c.owner_job_id AND p.acquisition_id=o.acquisition_id
           AND EXISTS (SELECT 1 FROM lifecycle_writer_destinations d WHERE d.job_id=p.writer
             AND d.version_id=v.id AND d.position=p.position
@@ -65,7 +54,7 @@ const completeChoice = `
 // Prove the whole version before narrowing to a file or a contributor.
 // Local imports without a transfer can never authorize torrent operations.
 export const versionsWithOrigins = `
-  WITH paired AS NOT MATERIALIZED (${sourcePairs}), reserved AS NOT MATERIALIZED (${reservedOrigins})
+  WITH reserved AS NOT MATERIALIZED (${reservedOrigins})
   SELECT v.id AS version_id,v.acquisition_id,c.id AS choice_id FROM lifecycle_versions v
   LEFT JOIN lifecycle_choices c ON c.version_id=v.id
   WHERE v.file_manifest=${fileManifest}
@@ -84,7 +73,8 @@ export const versionsWithOrigins = `
       SELECT 1 FROM lifecycle_version_transfers o
       LEFT JOIN lifecycle_version_releases r USING(version_id,acquisition_id)
       LEFT JOIN lifecycle_transfers t ON t.id=o.transfer_id
-      WHERE o.version_id=v.id AND (r.release_id IS NULL OR t.consumer_manifest IS NOT ${consumerManifest}
+      LEFT JOIN lifecycle_source_pairs pair USING(acquisition_id,transfer_id,release_id)
+      WHERE o.version_id=v.id AND (pair.release_id IS NULL OR t.consumer_manifest IS NOT ${consumerManifest}
         OR NOT EXISTS (SELECT 1 FROM lifecycle_file_sources s
           WHERE s.version_id=o.version_id AND s.acquisition_id=o.acquisition_id))
     )`;
@@ -145,6 +135,16 @@ export class InventoryStore {
     return true;
   }
 
+  pair(acquisition:string, transfer:string, release:string) {
+    this.db.run("INSERT INTO lifecycle_source_pairs VALUES(?,?,?) ON CONFLICT DO NOTHING",
+      [acquisition,transfer,release]);
+  }
+
+  requirePair(acquisition:string, transfer:string, release:string) {
+    if (!this.db.query("SELECT 1 FROM lifecycle_source_pairs WHERE acquisition_id=? AND transfer_id=? AND release_id=?")
+      .get(acquisition,transfer,release)) throw new Error("Unrelated staged source");
+  }
+
   detach(acquisitionId:string) {
     const affected = this.db.query<{id:string;intact:number|null},[string]>(`
       SELECT t.id,t.consumer_manifest=${consumerManifest} AS intact
@@ -176,9 +176,12 @@ export class InventoryStore {
     if (prior) {
       if (prior.transfer_id!==transfer || prior.release_id!==release)
         throw new Error("Version already has another pinned source");
+      this.requirePair(acquisition,transfer,release);
       return;
     }
     this.db.transaction(() => {
+      if (held) this.pair(acquisition,transfer,release);
+      this.requirePair(acquisition,transfer,release);
       this.db.run("INSERT INTO lifecycle_version_transfers VALUES(?,?,?)",[version,acquisition,transfer]);
       this.db.run("INSERT INTO lifecycle_version_releases VALUES(?,?,?)",[version,acquisition,release]);
       if (held) this.db.run("DELETE FROM lifecycle_origin_holds WHERE version_id=?",[version]);

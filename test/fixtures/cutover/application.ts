@@ -18,6 +18,7 @@ import { torrentSql } from "../../../src/db/lifecycle/transfers";
 import { bookReleaseRows } from "../../../src/db/lifecycle/book-attempts";
 import { dbSql } from "../../../src/db/typed";
 import { markInstalled } from "../../../src/db/lifecycle/installation";
+import { importSourcePairs } from "../../../src/db/lifecycle/upgrade";
 import { importDestinations } from "../../../src/db/lifecycle/writer-destinations";
 import { videoHistory } from "../../../src/db/lifecycle/video-attempts";
 import { bookEdges, sharedVideoTransfers } from "../../../src/db/lifecycle/transfer-links";
@@ -105,6 +106,7 @@ export function convertApplication(db: Database) {
     migrateVideoVersions(db);
     migrateBindings(db);
     markInstalled(db);
+    importSourcePairs(db);
     importBookOutputs(db);
     importParts(db);
     importRecovery(db);

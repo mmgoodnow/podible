@@ -390,7 +390,7 @@ describe("snatch transport", () => {
 
   function upgradeMultipart(f: Awaited<ReturnType<typeof fixture>>) {
     legacyWriterCommands(f.db);
-    f.db.exec(`DROP TABLE lifecycle_writer_destinations;
+    f.db.exec(`DROP TABLE lifecycle_source_pairs; DROP TABLE lifecycle_writer_destinations;
       UPDATE lifecycle_installation SET revision=31`);
     initializeApplication(f.db);
   }
@@ -710,13 +710,40 @@ describe("snatch transport", () => {
     } finally { await f.close(); }
   });
 
+  for (const prior of [31,32,33,null]) test(`book writers cannot lose their source and become standalone imports (${prior ?? "current"})`, async () => {
+    const f = await fixture();
+    try {
+      const {db,repo} = f;
+      const {release,jobId} = await f.snatch();
+      const report = (releaseId:number) => repo.createJob({type:"import",bookId:f.book.id,releaseId,payload:{userReportedIssue:true}});
+      const writers = [repo.getJob(jobId!)!,report(release.id)];
+      const parts = repo.acquisitionParts!;
+      for (const job of writers) expect(parts.requireDestination(job).infoHash).toBe(release.info_hash);
+      if (prior != null) {
+        if (prior === 31) db.exec("DROP TABLE lifecycle_writer_destinations");
+        db.exec("DROP TABLE lifecycle_source_pairs; DELETE FROM book_torrent_owners");
+        db.run("UPDATE lifecycle_installation SET revision=?",[prior]);
+        upgradeInstallation(db);
+      } else {
+        db.run("DELETE FROM lifecycle_source_pairs WHERE acquisition_id=?",["book:"+release.id]);
+      }
+      for (const job of writers) expect(()=>parts.requireDestination(job)).toThrow("writer destination");
+      expect(()=>report(release.id)).toThrow("writer destination");
+      const local = repo.bookReleases.create({
+        bookId:f.book.id,provider:"fixture",providerGuid:"local",title:"Red Rising",mediaType:"audio",
+        infoHash:infoHashFromTorrentBytes(makeTorrentBytes("local")),sizeBytes:100,url:"https://fixture.invalid/local",status:"imported",
+      });
+      expect(parts.requireDestination(report(local.id)).userReportedIssue).toBe(true);
+    } finally { await f.close(); }
+  });
+
   test("shared installation upgrade keeps a queued registration and rolls back atomically", async () => {
     const f = await fixture();
     try {
       const {db,repo} = f;
       const {release,jobId} = await f.snatch();
       const before = repo.bookTorrents.get(release.info_hash);
-      db.exec(`DROP TABLE lifecycle_writer_destinations;
+      db.exec(`DROP TABLE lifecycle_source_pairs; DROP TABLE lifecycle_writer_destinations;
         UPDATE lifecycle_installation SET revision=31;
         CREATE TRIGGER interrupt BEFORE UPDATE ON lifecycle_installation BEGIN SELECT RAISE(ABORT,'interrupted upgrade'); END;`);
       expect(()=>upgradeInstallation(db)).toThrow("interrupted upgrade");

@@ -191,10 +191,9 @@ function canYieldFormat(db:Database, store:AttemptStore, choices:AcquisitionPart
   const writer = db.query<ChoiceJob & {hash:string},[number,string,number|null,string]>(`
     SELECT j.id,j.type,j.book_id,j.release_id,j.payload_json,b.info_hash AS hash
     FROM jobs j JOIN book_offers b ON b.id=j.release_id AND b.book_id=j.book_id
-    JOIN lifecycle_acquisition_releases r ON r.acquisition_id=j.acquisition_id AND r.release_id='book:'||b.id
-    JOIN lifecycle_acquisition_transfers x ON x.acquisition_id=j.acquisition_id
+    JOIN lifecycle_source_pairs x ON x.acquisition_id=j.acquisition_id AND x.release_id='book:'||b.id
     JOIN lifecycle_transfers t ON t.id=x.transfer_id AND t.native_id=b.info_hash
-    WHERE j.id=? AND j.acquisition_id=? AND j.acquisition_id=r.release_id AND j.book_id=? AND b.media_type=?`)
+    WHERE j.id=? AND j.acquisition_id=? AND j.acquisition_id=x.release_id AND j.book_id=? AND b.media_type=?`)
     .get(row.jobId,row.attempt,parent.book_id,format);
   if (!writer || choices.requireDestination(writer).infoHash !== writer.hash ||
       store.authority(row.attempt) === "unknown") return false;

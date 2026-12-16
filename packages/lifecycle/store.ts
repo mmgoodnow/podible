@@ -3,7 +3,7 @@ import { z } from "zod";
 import { reservationAction } from "@podible/engine/demand";
 import { DemandStore } from "./demand";
 import { AttemptStore } from "./attempts";
-import { InventoryStore, reservedOrigins, sourcePairs, versionsWithOrigins } from "./inventory";
+import { InventoryStore, reservedOrigins, versionsWithOrigins } from "./inventory";
 import { VersionStore } from "./versions";
 import { ReleaseStore } from "./releases";
 export { ReleaseStore };
@@ -31,8 +31,6 @@ type Stage = {
   items: readonly { itemId: string; files: readonly { id: string; path: string; sizeBytes: number }[] }[];
 };
 
-const sourcePair = (parent:string, transferId:string, releaseId:string) =>
-  JSON.stringify([parent,transferId,releaseId]);
 const sourceFiles = z.array(z.string()).min(1);
 
 function equalCoverage(expected: readonly string[], actual: readonly string[]) {
@@ -148,32 +146,8 @@ export class LifecycleStore {
       inventory.register(transfer);
       releases.attach(acquisitionId,release.id);
       inventory.attach(acquisitionId,transfer.id,at);
-      // The independent membership links cannot distinguish (A,B) from
-      // (A,C). Record the actual pairing without advancing the choice cursor.
-      this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
-        SELECT m.item_id,'source-pair',?2,?3 FROM lifecycle_acquisition_items m
-        WHERE m.acquisition_id=?1 AND m.reserved=1 AND NOT EXISTS (
-          SELECT 1 FROM lifecycle_events e WHERE e.item_id=m.item_id AND e.event='source-pair' AND e.reference=?2
-        )`,[acquisitionId,sourcePair(acquisitionId,transfer.id,release.id),at]);
+      inventory.pair(acquisitionId,transfer.id,release.id);
     });
-  }
-
-  private assertSourcePair(parent:string, transferId:string, releaseId:string, singleton:boolean) {
-    if (this.row(`SELECT 1 FROM (${sourcePairs}) WHERE acquisition_id=? AND transfer_id=? AND release_id=?`,
-      parent,transferId,releaseId)) return;
-    // In-flight singleton jobs may predate pairing evidence. Require the
-    // recorded selection, or the sole possible pair for a legacy job.
-    if (singleton && !this.row(`SELECT 1 FROM lifecycle_acquisition_items m JOIN lifecycle_events e USING(item_id)
-      WHERE m.acquisition_id=?1 AND e.event='source-pair' AND e.reference ->> '$[0]'=?1`,parent)) {
-      const choice = this.lastDecision(parent);
-      if (choice?.event === "candidate-selected") {
-        const ref = JSON.parse(choice.reference);
-        if (ref.releaseId === releaseId && ref.transferId === transferId) return;
-      } else if (!choice && !this.row(`SELECT 1 FROM lifecycle_acquisition_transfers WHERE acquisition_id=?1 AND transfer_id<>?2
-        UNION ALL SELECT 1 FROM lifecycle_acquisition_releases WHERE acquisition_id=?1 AND release_id<>?3`,
-        parent,transferId,releaseId)) return;
-    }
-    throw new Error("Unrelated staged source");
   }
 
   decision(acquisitionId: string, choice: {
@@ -219,7 +193,7 @@ export class LifecycleStore {
       // Order belongs to the selection. Contributor IDs are opaque.
       const contributors = parts.map((_,i) => i ? crypto.randomUUID() : acquisitionId);
       for (const [index,part] of parts.entries()) {
-        this.assertSourcePair(acquisitionId,part.transferId,part.releaseId,parts.length === 1);
+        inventory.requirePair(acquisitionId,part.transferId,part.releaseId);
         const id = contributors[index]!;
         for (const file of part.fileIds) owners.set(file,id);
         if (!index) continue;
@@ -227,6 +201,7 @@ export class LifecycleStore {
         attempts.start({id,reason:"item-part",createdAt:at,itemIds});
         releases.attach(id,part.releaseId);
         inventory.attach(id,part.transferId,at);
+        inventory.pair(id,part.transferId,part.releaseId);
         attempts.finish(id,at);
       }
       for (const { files } of items) for (const file of files) inventory.claim(file);
@@ -258,7 +233,6 @@ export class LifecycleStore {
       )
       GROUP BY o.acquisition_id ORDER BY p.position`).all(version,parent);
     if (!rows.length) throw new Error("Unrelated staged source");
-    if (rows.length===1) this.assertSourcePair(parent,rows[0]!.transferId,rows[0]!.key,true);
     return rows.map(({files,...source}) => ({source,fileIds:sourceFiles.parse(JSON.parse(files))}));
   }
 

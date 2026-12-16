@@ -18,6 +18,13 @@ export function splitDestination(payload:unknown) {
   return {grant,options};
 }
 
+// Start from membership, not the proof: a missing proof must not make
+// a transfer-backed job look like an independent local import.
+const writerSource = `LEFT JOIN lifecycle_acquisition_transfers x ON x.acquisition_id=j.acquisition_id
+  LEFT JOIN lifecycle_source_pairs p ON p.acquisition_id=x.acquisition_id
+    AND p.transfer_id=x.transfer_id AND p.release_id=j.acquisition_id
+  LEFT JOIN lifecycle_transfers t ON t.id=p.transfer_id AND t.native_id=lower(b.info_hash)`;
+
 export function assignDestination(db:Database, writer:number, input:Destination) {
   if (!db.inTransaction) throw new Error("Writer destination requires a transaction");
   const {manifestationId:edition, sequenceInManifestation:index, audioEditionRequestId:specific,
@@ -32,9 +39,9 @@ export function assignDestination(db:Database, writer:number, input:Destination)
     JOIN book_offers b ON b.id=j.release_id AND b.book_id=j.book_id
     JOIN lifecycle_acquisition_items i ON i.acquisition_id=j.acquisition_id AND i.item_id=b.media_type||':'||b.book_id
     LEFT JOIN manifestation_keys m ON m.id=?2 AND m.book_id=b.book_id AND m.kind=b.media_type
-    LEFT JOIN lifecycle_acquisition_transfers x ON x.acquisition_id=j.acquisition_id
-    LEFT JOIN lifecycle_transfers t ON t.id=x.transfer_id AND t.native_id=b.info_hash
+    ${writerSource}
     WHERE j.id=?1 AND j.type IN ('download','import') AND j.acquisition_id='book:'||b.id
+      AND x.transfer_id IS t.id
       AND (?4<>'report' OR j.type='import')
       AND (?2 IS NULL OR (m.id IS NOT NULL AND b.info_hash=?6 AND t.id IS NOT NULL
         AND EXISTS (SELECT 1 FROM lifecycle_version_items v WHERE v.version_id=m.version_id AND v.item_id=i.item_id)))
@@ -121,10 +128,10 @@ export function writerDestination(db:Database, job:Writer) {
     JOIN book_offers b ON b.id=j.release_id AND b.book_id=j.book_id AND 'book:'||b.id=d.acquisition_id
     JOIN lifecycle_acquisition_items i ON i.acquisition_id=d.acquisition_id AND i.item_id=b.media_type||':'||b.book_id
     LEFT JOIN manifestation_keys m ON m.version_id=d.version_id AND m.book_id=b.book_id AND m.kind=b.media_type
-    WHERE j.id=? AND j.type=? AND j.book_id=? AND j.release_id=? AND (d.version_id IS NULL OR (
-      m.id IS NOT NULL AND EXISTS (SELECT 1 FROM lifecycle_version_items v WHERE v.version_id=m.version_id AND v.item_id=i.item_id)
-      AND EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers x JOIN lifecycle_transfers t ON t.id=x.transfer_id
-        WHERE x.acquisition_id=d.acquisition_id AND x.transfer_id=d.transfer_id AND t.native_id=b.info_hash)
+    ${writerSource}
+    WHERE j.id=? AND j.type=? AND j.book_id=? AND j.release_id=?
+      AND x.transfer_id IS t.id AND d.transfer_id IS t.id AND (d.version_id IS NULL OR (
+      t.id IS NOT NULL AND m.id IS NOT NULL AND EXISTS (SELECT 1 FROM lifecycle_version_items v WHERE v.version_id=m.version_id AND v.item_id=i.item_id)
     ))`).get(job.id,job.type,job.book_id,job.release_id);
   if (!row) return null;
   const grant = {

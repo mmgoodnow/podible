@@ -23,8 +23,9 @@ export function bookRegistrationSql() {
       SELECT 1 FROM lifecycle_acquisition_transfers a
       JOIN lifecycle_transfers t ON t.id=a.transfer_id
       WHERE a.transfer_id='torrent:' || b.torrent_id AND NOT EXISTS (
-        SELECT 1 FROM book_offers o WHERE o.book_id=b.book_id AND o.info_hash=t.native_id
-          AND 'book:' || o.id=a.acquisition_id
+        SELECT 1 FROM book_offers o JOIN lifecycle_source_pairs p ON p.release_id='book:' || o.id
+        WHERE o.book_id=b.book_id AND o.info_hash=t.native_id AND p.release_id=a.acquisition_id
+          AND p.acquisition_id=a.acquisition_id AND p.transfer_id=a.transfer_id
       )
     ) AS consumers_complete, (SELECT json_group_array(o.id ORDER BY o.id)
     FROM lifecycle_acquisition_transfers x JOIN book_offers o ON 'book:' || o.id=x.acquisition_id

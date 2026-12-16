@@ -103,7 +103,7 @@ async function checkMixedLibrary() {
   {
     using original = new Database(backup,{readonly:true});
     using db = openDatabase(candidate);
-    // The only new data are writer grants. Every previously stored row,
+    // Only writer grants and source pairs are new. Every previously stored row,
     // including commands, ownership and publication history, must survive.
     for (const [table] of original.query<[string],[]>(`SELECT name FROM sqlite_schema WHERE type='table'
         AND name NOT GLOB 'sqlite_*' AND name<>'lifecycle_installation'`).values()) {
@@ -111,7 +111,10 @@ async function checkMixedLibrary() {
       const rows = (source:Database) => source.query(sql).values().map(row => JSON.stringify(row)).sort();
       assert.deepEqual(rows(db),rows(original),table);
     }
-    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[33]]);
+    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[34]]);
+    assert.deepEqual(db.query(`SELECT p.acquisition_id,p.release_id,t.client_id,t.native_id
+      FROM lifecycle_source_pairs p JOIN lifecycle_transfers t ON t.id=p.transfer_id ORDER BY p.acquisition_id`).values(),
+      [["book:2","book:2","fixture-books","e".repeat(40)],["movie:1","offer:fixture:film","fixture","a".repeat(40)]]);
     const repo = new BooksRepo(db);
     assert.deepEqual(repo.activityReads.decisionCounts(Date.now()),[]);
     assert.equal(repo.activityReads.decisions([repo.movies.acquisition(1)!.job_id!]).size,0);

@@ -71,7 +71,7 @@ test.each([5, 20, 30, revision + 1])("rejects revision %i before changing journa
   expect(original.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[value]]);
 });
 
-test.each(["operation_cutover","lifecycle_choice_parts","lifecycle_writer_destinations"])("restart never reconstructs a lost %s from commands", table => {
+test.each(["operation_cutover","lifecycle_choice_parts","lifecycle_writer_destinations","lifecycle_source_pairs"])("restart never reconstructs a lost %s from commands", table => {
   using f = fixture();
   {
     using db = openDatabase(f.file);
