@@ -5,11 +5,9 @@ import { acquisitionRoot } from "../media/formats";
 import type { observeRetentionDisk } from "../media/retention-filesystem";
 import { ReuseStepFailure } from "../media/reuse-failure";
 import { maintenanceReceipts } from "./maintenance-operation";
-import { jobLockKeys } from "./locks";
 import { JOB_TYPES, isMachineJob, jobPolicy, type JobName, type MachineJob } from "../job-types";
 import type { WorkerContext } from "./context";
-import { jobOperationInput } from "../db/operation-jobs";
-import { createAdmission, resources } from "./operation-admission";
+import { createAdmission } from "./operation-admission";
 import { runJobOperation, type JobClaim } from "./job-operation";
 import { mediaOperations } from "./media-adapters";
 import { processJob } from "./dispatcher";
@@ -109,7 +107,7 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
   }
   function maintain(kind: JobName): Handler {
     return claim => runJobOperation(ctx.repo, claim, kind + "-failed", async (repo, job, active) => {
-      const activeLocks = new Set(jobLockKeys(repo, job));
+      const activeLocks = new Set(locks);
       if (claim.kind !== kind || claim.stage !== jobPolicy[kind].stage || !activeLocks.has("*"))
         throw new Error("Maintenance requires exclusive admission");
       const maintenance = maintenanceReceipts(repo.operations, claim, active);
@@ -125,13 +123,8 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
     if (ctx.shouldStop?.()) return false;
     const admitted = nextJob();
     if (!admitted) return false;
-    const { kind, claim } = admitted;
+    const { kind, claim, jobId, release } = admitted;
     const handle: Handler = routes.get(kind)!;
-    const { jobId } = jobOperationInput.parse(JSON.parse(claim.input_json));
-    const keys = resources(ctx.repo, ctx.repo.getJob(jobId)!);
-    // Even a cancelled lease cannot release local resources until its I/O exits.
-    keys.push("job:" + jobId);
-    for (const key of keys) locks.add(key);
     try {
       if (jobPolicy[kind].periodic && !claim.failures && !claim.state_json && !ctx.repo.jobExecutionGeneration(jobId)) {
         const job = ctx.repo.getJob(jobId)!;
@@ -162,7 +155,7 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
       // A model response is billable even if the job loses its lease mid-call.
       await withAgentUsageAccounting(ctx.repo, () => handle({ ...claim, stallMs: options.stallMs, preflight }));
     } finally {
-      for (const key of keys) locks.delete(key);
+      release();
       ctx.onAcquisitionChange?.();
     }
     return true;

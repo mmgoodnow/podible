@@ -11,10 +11,15 @@ type Options = {
   attempts?: number;
 };
 
+// One foreground budget, including delegated download and import writers.
+// Waiting operations release their slot; background reuse has its own limit.
+const writers = { pool: "writers", concurrency: 4 };
+
 function job<M extends "handler" | "machine" | "maintenance">(
-  mode: M, stage: string, concurrency: number, resource: Resource, options: Options = {},
+  mode: M, stage: string, budget: number | typeof writers, resource: Resource, options: Options = {},
 ) {
-  return { mode, stage, concurrency, resource, ...options, attempts: options.attempts ?? 5 };
+  const capacity = typeof budget === "number" ? { pool: null, concurrency: budget } : budget;
+  return { mode, stage, ...capacity, resource, ...options, attempts: options.attempts ?? 5 };
 }
 
 const video = { activity: "acquisition", completionEvents: true, refreshLibrary: true } as const;
@@ -23,14 +28,14 @@ const video = { activity: "acquisition", completionEvents: true, refreshLibrary:
 // The dispatcher supplies exactly one handler for every key.
 // Declaration order is the worker's initial round-robin order.
 export const jobPolicy = {
-  item_lifecycle: job("machine", "discover", 4, "work",
+  item_lifecycle: job("machine", "discover", writers, "work",
     { registration:{stage:"register"}, resume: ["observe","observe-transfer","verify","verify-publication","retire"], completionEvents:true, refreshLibrary: true }),
-  movie_acquire: job("machine", "acquire", 2, "movie", { ...video, registration:"decision", resume: ["wait-provider", "observe-transfer", "verify-publication"] }),
-  tv_acquire: job("machine", "acquire", 2, "tv", { ...video, registration:{stage:"adding"},
+  movie_acquire: job("machine", "acquire", writers, "movie", { ...video, registration:"decision", resume: ["wait-provider", "observe-transfer", "verify-publication"] }),
+  tv_acquire: job("machine", "acquire", writers, "tv", { ...video, registration:{stage:"adding"},
     resume: ["wait-provider", "attached", "observe-transfer", "inspect", "verify-publication"] }),
-  acquire: job("machine", "select", 1, "book", { registration:"parts", resume: ["wait-provider"], activity: "acquisition" }),
-  download: job("machine", "download", 16, "release", { resume: ["observe-transfer", "inspect"], activity: "download", completionEvents: true, refreshLibrary: true }),
-  import: job("handler", "import", 2, "release", { activity: "acquisition" }),
+  acquire: job("machine", "select", writers, "book", { registration:"parts", resume: ["wait-provider"], activity: "acquisition" }),
+  download: job("machine", "download", writers, "release", { resume: ["observe-transfer", "inspect"], activity: "download", completionEvents: true, refreshLibrary: true }),
+  import: job("handler", "import", writers, "release", { activity: "acquisition" }),
   torrent_reuse_backfill: job("machine", "inventory", 1, "none", { resume: ["providers"] }),
   torrent_reuse: job("machine", "plan", 2, "reuse", { resume: ["cooldown", "register", "observe-seed"], refreshLibrary: true }),
   chapter_analysis: job("machine", "identify", 2, "chapters", { resume: ["transcribe", "curate"] }),

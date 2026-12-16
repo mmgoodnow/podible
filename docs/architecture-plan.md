@@ -84,7 +84,25 @@ Only pre-existing v1 waits can lack the fingerprint.
   same inventory gate and still needs exact publisher receipts. Withdrawal
   can retract obsolete submissions without granting permission to promote.
   Books verify local files at import and recover committed outputs; the
-  separate writer scheduling and publication cleanup paths remain open.
+  separate producer checkpoints and publication cleanup paths remain open.
+
+### Worker capacity (local verification)
+
+The [operations package](../packages/operations/admission.ts) gives foreground
+acquisition, download and import jobs one four-slot budget within the eight
+worker slots. Previously books could start one search, movies and TV two
+each, and a new family had its own quota. Per-item locks still apply. A
+waiting transfer releases its slot. Reuse has a separate background limit.
+
+- [Two SQLite connections](../test/integration/movie-maintenance.test.ts)
+  admitted one movie, series, book and synthetic album together. Another
+  movie waited until the album parked. A second writer for the original
+  movie still had to wait for that movie.
+- [Dispatcher tests](../test/unit/operation-dispatcher.test.ts) admitted
+  four independent books, not two: local handlers and their live leases
+  count only once. After cancellation, a replacement dispatcher sharing
+  the worker's lock set still waits for the old I/O to settle. A separate
+  process sees live leases only, not cancelled I/O. Keep one daemon.
 
 ### Progress against acceptance (post-handoff estimate, 2026-12-15)
 
@@ -96,7 +114,7 @@ No score substitutes for authorization or a successful restore.
 | Acceptance area | Weight | Estimate | What still needs to be true |
 |---|---:|---:|---|
 | One model | 20% | 95% | Fresh and converted databases have none of the 24 old relations. Single-schema CD passed. Keep conversion code out of ordinary reads and writes and verify the running revision at the next authorized production check. |
-| One engine | 30% | 65% | Assignment, group reads, submission, resumption, lost add replies, publisher waits, recovery of committed files, withdrawal commands and retirement inventory share behavior. Converge publication recovery and worker scheduling. Keep only format and service rules in the families. |
+| One engine | 30% | 65% | Assignment, capacity, group reads, submission, resumption, lost add replies, publisher waits, recovery of committed files, withdrawal commands and retirement inventory share behavior. Converge delegated and inline producers, publication recovery and cleanup. Keep only format and service rules in the families. |
 | Ownership and safety | 15% | 80% | Require the same explicit file origins and holds everywhere, including repairs and reuse. An operation receipt must not substitute for ownership. |
 | Durable operations | 10% | 90% | Leases, waits, stalls and restart are shared. Prove the remaining publisher and cleanup effects end to end under interruption. |
 | Fourth family | 15% | 70% | The album uses the real RPC, dispatcher and verification gate. Eliminate the separate recovery and retirement paths before treating this as the recipe for a fourth family. |

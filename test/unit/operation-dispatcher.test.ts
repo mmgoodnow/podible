@@ -56,6 +56,61 @@ test.each(["foreign", "owner", "command", "orphan", "generation", "input", "exte
     expect(repo.operations.get(id)?.status).toBe("ready");
   });
 
+test("a cancelled handler still occupies its slot until I/O settles, even after dispatcher replacement", async () => {
+  using db = new Database(":memory:");
+  const { repo, ctx } = setup(db);
+  const worker = { ...ctx, activeLocks: new Set<string>() };
+  const first = repo.createJob({ type: "tv_sync" });
+  const next = repo.createJob({ type: "tv_sync" });
+  const io = Promise.withResolvers<void>();
+  const started: number[] = [];
+  const dispatcher = () => operationDispatcher(worker, { async processJob(_, job) {
+    started.push(job.id);
+    if (job.id === first.id) await io.promise;
+    return "done";
+  } });
+  const running = dispatcher()();
+  const tick = dispatcher();
+  try {
+    repo.markJobCancelled(first.id);
+    expect(await tick()).toBe(false);
+    repo.createJob({ type: "metadata_hydration" });
+    expect(await tick()).toBe(true);
+    expect(started).not.toContain(next.id);
+  } finally {
+    io.resolve();
+    await expect(running).rejects.toThrow("lease");
+  }
+  expect(await tick()).toBe(true);
+  expect(started.at(-1)).toBe(next.id);
+  expect(worker.activeLocks.size).toBe(0);
+});
+
+test("independent books can use all four writer slots without double-counting their leases", async () => {
+  using db = new Database(":memory:");
+  const { repo, ctx } = setup(db);
+  const jobs = Array.from({ length: 5 }, (_, i) => {
+    const book = repo.catalog.createBook({ title: "Book " + i, author: "Test" });
+    return repo.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id } });
+  });
+  const io = Promise.withResolvers<void>();
+  const tick = operationDispatcher(ctx, { async processJob() {
+    await io.promise;
+    return "done";
+  } });
+  const runs = jobs.map(() => tick());
+  try {
+    const statuses = jobs.map(job => repo.getJobStatus(job.id));
+    expect(statuses.filter(s => s === "running")).toHaveLength(4);
+    expect(statuses.filter(s => s === "queued")).toHaveLength(1);
+  } finally {
+    io.resolve();
+    await Promise.all(runs);
+  }
+  expect(await tick()).toBe(true);
+  expect(jobs.every(job => repo.getJobStatus(job.id) === "succeeded")).toBe(true);
+});
+
 test("maintenance waits for jobs without named resources too", () => {
   using db = new Database(":memory:");
   const { repo } = setup(db);

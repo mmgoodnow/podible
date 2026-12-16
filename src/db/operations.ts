@@ -1,4 +1,5 @@
 import { live, Operations, type OperationPolicy, type OperationRows } from "@podible/operations/store";
+import type { Attempt, Reservation } from "@podible/operations/admission";
 import { isJobStage, JOB_TYPES, jobPolicy } from "../job-types";
 import { sql } from "kysely";
 import { LostLease } from "../runtime/lease";
@@ -97,22 +98,26 @@ export class OperationStore extends Operations {
   /** Admission and lease acquisition share the writer transaction. Read only
    * live links, not historical jobs or the external execution journal. */
   claimJob(kind: string, options: { leaseMs: number; concurrency: number },
-    admission: (busy: number[]) => (jobId: number) => boolean) {
+    admission: (busy: number[]) => ((jobId: number) => Attempt<Reservation>) | null) {
     return immediateTransaction(this.db, this.guard, () => {
       const now = this.clock();
       const linked = dbSql.selectFrom("operations as o")
         .innerJoin("job_executions as e", "o.id", "e.run_id")
         .select(["o.id", "e.job_id", "o.kind", "e.owner_token"]);
       const busy = typedAll(this.db, linked.where("o.status", "=", "running").where("o.due_ms", ">", now));
-      if (busy.filter(row => row.kind === kind).length >= options.concurrency) return null;
       const canClaim = admission(busy.map(row => row.job_id));
+      if (!canClaim) return null;
       const due = linked.where("o.kind", "=", kind).where("o.status", "in", live)
         .where("o.due_ms", "<=", now).orderBy("o.due_ms").orderBy("o.id").limit(64);
       for (let offset = 0; ; offset += 64) {
         const batch = typedAll(this.db, due.offset(offset));
         for (const row of batch) {
-          if (row.owner_token === null && canClaim(row.job_id))
-            return this.claim(kind, { ...options, id: row.id });
+          if (row.owner_token !== null) continue;
+          const reservation = canClaim(row.job_id);
+          if (!reservation) continue;
+          if (reservation === "drain") return reservation;
+          const claim = this.claim(kind, { ...options, id: row.id });
+          return claim && { claim, reservation };
         }
         if (batch.length < 64) return null;
       }

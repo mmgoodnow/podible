@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { initializeApplication, openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
+import { fixtureTvEntry } from "../fixtures/tv-catalog";
 import {
   queueMovieAcquisition,
   movieRequestView,
@@ -413,7 +414,7 @@ test("an aborted movie search holds its lane until the provider actually exits",
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 
-test("two SQLite workers admit independent movies but serialize the same item and respect the policy limit", async () => {
+test("two SQLite workers serialize the same item and share writer slots across all families", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "movie-admission-"));
   try {
     const file = path.join(root, "app.sqlite");
@@ -435,7 +436,22 @@ test("two SQLite workers admit independent movies but serialize the same item an
     // An independently queued job references the same acquisition.
     const conflict = b.createJob({ type: kind, payload: { acquisitionId: first.id } });
     expect(claimJob(b, kind)).toBeNull();
+    const book = a.catalog.createBook({ title: "Book", author: "Author" });
+    a.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id } });
+    const tv = a.tv.requestSeasons(user.id, fixtureTvEntry(), settings.movies.qualityPolicy, [1]);
+    a.tv.startAcquisition(tv.targetId, "initial", acquisitionId => a.createJob({
+      type: "tv_acquire", payload: { acquisitionId },
+    }).id, tv.requestId, tv.episodeIds);
+    b.createJob({ type: "item_lifecycle", payload: {
+      v: 1, id: crypto.randomUUID(), workId: "album:1", action: "upgrade",
+    } });
+    expect(claimJob(a, "acquire")).not.toBeNull();
+    expect(claimJob(b, "tv_acquire")).not.toBeNull();
+    const album = claimJob(a, "item_lifecycle")!;
+    expect(album).not.toBeNull();
     const other = request(102);
+    expect(claimJob(b, kind)).toBeNull();
+    a.operations.advance(album, () => ({ to: "waiting", stage: "discover", deadline: Date.now() + 60_000 }));
     expect(claimJob(b, kind)?.id).toBe(id(other.job_id!));
     request(103);
     expect(claimJob(a, kind)).toBeNull();

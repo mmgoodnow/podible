@@ -1,65 +1,54 @@
-import { FairAdmission, type Attempt } from "@podible/operations/admission";
-import { metricsId, type Claim } from "../db/operations";
-import { JOB_TYPES, jobPolicy, isOperationJob, type JobName } from "../job-types";
+import { FairAdmission, Reservations } from "@podible/operations/admission";
+import { metricsId } from "../db/operations";
+import { JOB_TYPES, jobPolicy, type JobName } from "../job-types";
 import type { BooksRepo } from "../repo";
-import { jobAdmissionBlocked, jobLockKeys, lockSetsConflict } from "./locks";
+import { jobResources } from "./locks";
 
 // The dispatcher and the independent observation timer share a worker's
-// lock set. A pending turn isn't a lock and must not impersonate ownership.
-const schedulers = new WeakMap<Set<string>, FairAdmission<JobName>>();
+// lock set. Rotation is dispatcher-local; actual I/O survives a handoff.
+const workers = new WeakMap<Set<string>, { slots: Reservations; scheduler: FairAdmission<JobName> }>();
 export function exclusivePending(locks: Set<string>) {
-  return schedulers.get(locks)?.draining ?? false;
+  return workers.get(locks)?.scheduler.draining ?? false;
 }
 
 export function createAdmission(repo: BooksRepo, locks: Set<string>, leaseMs?: number) {
-  // Rotation is dispatcher-local, even when a replacement worker inherits
-  // the same lock set. The metrics timer only observes the current drain.
+  const slots = workers.get(locks)?.slots ?? new Reservations(locks);
   const scheduler = new FairAdmission(JOB_TYPES);
-  schedulers.set(locks, scheduler);
+  workers.set(locks, { slots, scheduler });
   return () => {
     if (locks.has("*")) return null;
     const due = repo.operations.dueJobs();
-    return scheduler.next(kind => due.has(kind) ? attemptJob(repo, kind, locks, leaseMs) : null);
+    const next = scheduler.next(kind => due.has(kind) ? attemptJob(repo, kind, slots, leaseMs) : null);
+    if (!next) return null;
+    const { claim, reservation } = next.claim;
+    return { kind: next.kind, claim, jobId: reservation.id, release: slots.hold(reservation) };
   };
 }
 
-export function resources(repo: BooksRepo, job: NonNullable<ReturnType<BooksRepo["getJob"]>>) {
-  if (!isOperationJob(job.type)) throw new Error("Unconverted operation job");
-  return jobPolicy[job.type].exclusive ? ["*"] : jobLockKeys(repo, job);
-}
-
 export function claimJob(repo: BooksRepo, kind: JobName, leaseMs?: number, local = new Set<string>()) {
-  const result = attemptJob(repo, kind, local, leaseMs);
-  return result === "drain" ? null : result;
+  const result = attemptJob(repo, kind, workers.get(local)?.slots ?? new Reservations(local), leaseMs);
+  return result && result !== "drain" ? result.claim : null;
 }
 
-function attemptJob(repo: BooksRepo, kind: JobName, local: Set<string>, leaseMs = 90_000): Attempt<Claim> {
-  const concurrency = jobPolicy[kind].concurrency;
-  let drain = false;
-  const claim = repo.operations.claimJob(kind, { concurrency, leaseMs }, busy => {
-    const locks = new Set(local);
-    for (const id of busy) {
+function attemptJob(repo: BooksRepo, kind: JobName, slots: Reservations, leaseMs = 90_000) {
+  const { pool, concurrency } = jobPolicy[kind];
+  return repo.operations.claimJob(kind, { concurrency, leaseMs }, busy => {
+    const admit = slots.window(pool ?? kind, concurrency, busy, id => {
       const job = repo.getJob(id);
       if (!job) throw new Error("Missing running operation job");
-      for (const key of resources(repo, job)) locks.add(key);
-    }
+      const { keys } = jobResources(repo, job);
+      return { id, pool: jobPolicy[job.type].pool ?? job.type, keys };
+    }, () => {
+      const metrics = repo.operations.get(metricsId);
+      return metrics?.status === "running" && metrics.due_ms > Date.now();
+    });
+    if (!admit) return null;
     return id => {
-      // Don't skip ahead within a mixed-resource queue either.
-      if (drain || locks.has("*")) return false;
       const job = repo.getJob(id);
-      if (local.has("job:" + id) || !job || job.type !== kind) return false;
-      const keys = resources(repo, job);
-      if (!keys.length && jobPolicy[kind].resource !== "none") return false;
-      if (jobAdmissionBlocked(repo, job)) return false;
-      if (keys.includes("*")) {
-        // Busy includes unkeyed jobs, but not independent observations.
-        const metrics = repo.operations.get(metricsId);
-        drain = busy.length > 0 || lockSetsConflict(locks, keys) ||
-          (metrics?.status === "running" && metrics.due_ms > Date.now());
-        return !drain;
-      }
-      return !lockSetsConflict(locks, keys);
+      if (!job || job.type !== kind) return null;
+      const { keys, blocked } = jobResources(repo, job);
+      if ((!keys.length && jobPolicy[kind].resource !== "none") || blocked?.()) return null;
+      return admit(id, keys);
     };
   });
-  return drain ? "drain" : claim;
 }
