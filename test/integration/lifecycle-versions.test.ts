@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { LifecycleStore } from "@podible/lifecycle/store";
 import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertLifecycle as convert } from "../../src/db/lifecycle/convert";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
@@ -16,7 +16,7 @@ const now = "2026-12-14T00:00:00.000Z";
 function fixture() {
   const db = new Database(":memory:");
   db.exec("PRAGMA foreign_keys=ON");
-  runMigrations(db);
+  installPreCutoverSchema(db);
   finalizeJobJournalMigration(db);
   db.exec(`
     INSERT INTO books(id,title,author,added_at,updated_at) VALUES (1,'Story','Author','${now}','${now}');

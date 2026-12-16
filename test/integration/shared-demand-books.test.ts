@@ -4,7 +4,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { finalizeJobJournalMigration, initializeApplication } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { runSnatch } from "../../src/library/service";
 import { inspectMetainfo } from "../../src/media/metainfo";
@@ -17,7 +17,7 @@ import { bookTorrentMetainfo, FakeBookTorrentClient } from "../mocks/book-torren
 
 function migrate(db: Database) {
   db.exec("PRAGMA foreign_keys = ON");
-  runMigrations(db);
+  installPreCutoverSchema(db);
   finalizeJobJournalMigration(db);
 }
 

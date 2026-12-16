@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { generateDatabaseTypes, renderDatabaseTypes, updateDatabaseTypes } from "../../scripts/generate-db-types";
 
@@ -15,7 +15,7 @@ describe("migration-owned DB types", () => {
     expect(generateDatabaseTypes()).toBe(generated);
     expect(readFileSync(new URL("../../src/db/schema.ts", import.meta.url), "utf8")).toBe(generated);
     using db = new Database(":memory:");
-    runMigrations(db);
+    installPreCutoverSchema(db);
     expect((db.query("SELECT name FROM pragma_table_info('jobs')").all() as { name: string }[]).map((c) => c.name))
       .toContain("status");
     finalizeJobJournalMigration(db);

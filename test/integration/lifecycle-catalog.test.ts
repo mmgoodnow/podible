@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { installLifecycle } from "@podible/lifecycle/schema";
 import { finalizeJobJournalMigration } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { exportSuspensions, importCatalog } from "../../src/db/lifecycle/catalog";
 
 const added = "2026-01-01T00:00:00.000Z";
@@ -12,7 +12,7 @@ let db: Database;
 
 beforeEach(() => {
   db = new Database(":memory:");
-  runMigrations(db);
+  installPreCutoverSchema(db);
   finalizeJobJournalMigration(db);
   db.exec("PRAGMA foreign_keys=ON");
   installLifecycle(db);

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { createPodibleFetchHandler } from "../../src/http";
 import type { Coverage, ItemServices, Registration, Selection } from "../../src/media/item-family";
@@ -177,7 +177,7 @@ function fixture(storage: "fresh" | "converted" = "converted") {
   const clients = albumClients(root);
   if (storage === "converted") {
     using legacy = new Database(path);
-    runMigrations(legacy);
+    installPreCutoverSchema(legacy);
     finalizeJobJournalMigration(legacy);
     convertApplication(legacy);
   }

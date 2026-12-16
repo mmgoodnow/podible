@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { finalizeJobJournalMigration, initializeApplication } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { BookReleases } from "../../src/library/book-releases";
 import { BooksRepo } from "../../src/repo";
@@ -11,7 +11,7 @@ const offer = { bookId: 7, provider: "fixture", providerGuid: "guid", title: "At
 
 function historicalRelease(db: Database, status: "snatched" | "failed") {
   db.exec("PRAGMA foreign_keys=ON");
-  runMigrations(db);
+  installPreCutoverSchema(db);
   finalizeJobJournalMigration(db);
   db.exec("INSERT INTO books(id,title,author,added_at,updated_at) VALUES(7,'Atlas','Author','then','then')");
   db.run(`INSERT INTO releases(id,book_id,provider,provider_guid,title,media_type,info_hash,url,snatched_at,status,error,updated_at)

@@ -22,8 +22,8 @@ conversion on startup. Removing the old runtime paths does not depend on
 worker consolidation. Do not maintain dual writes. Keep the old image and
 offline converter available for the rollback window. The new application
 refuses databases without an installation marker before switching journal
-mode. Only offline tools and historical test fixtures import the old schema
-migrations. Use the pinned old image with the original closed database
+mode. Tests use an [empty schema 74 fixture](../test/fixtures/pre-cutover.sql)
+instead of shipping the historical installer. Use the pinned old image with the original closed database
 for rollback rehearsal, not the new binary on unconverted storage.
 
 **Compatibility floor:** Cyprus is the only deployment. Support fresh installs,
@@ -174,9 +174,14 @@ It is not a count of code reachable from the running server.
 The backend grew from 59,792 on Dec 13 (23e6f3b7) to 65,057 on Dec 14
 (51849756) and 71,996 at cutover (2dd217dc). The single-schema change
 (45587fc9) removed 791 net backend code lines in that commit alone.
-Including subsequent work, the net reduction since cutover is 523 lines,
-90 from the reuse cleanup relative to cc83a322 (71,563). That did not
-offset earlier growth in shared code. Moving implementations into a
+After the table above, shared feed dispatch reduced the backend to 71,343
+(`2571d50a`). Removing startup upgrades for development builds reduced
+it to 71,059 (`de7525c2`). Removing the old installer and obsolete schema
+definitions brought it to **69,342**, down 2,654 from cutover but still
+11,733 above Dec 1. These counts exclude the test-only schema 74 snapshot.
+The migration deletions do not count as unifying worker behavior.
+
+Moving implementations into a
 package is not a reduction. For consolidation, compare the combined old
 and new paths and identify what was deleted. Account separately for newly
 implemented safety checks. Do not cut restore tools or tests to hit a size goal.

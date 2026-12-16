@@ -1,7 +1,6 @@
 import { finalizeJobJournalMigration, initializeApplication } from "../src/db";
 import { convertApplication } from "../src/db/lifecycle/application";
 import { bindTvSource } from "../src/db/lifecycle/file-proofs";
-import { runMigrations } from "../src/db/offline-migrations";
 import { sharedVideoHistory } from "../src/db/lifecycle/video-attempts";
 import { versionHistory } from "../src/db/lifecycle/video-versions";
 import { sharedVideoTransfers } from "../src/db/lifecycle/transfer-links";
@@ -47,7 +46,8 @@ export function convertTvEvidence(path: string, execution: string) {
       if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tv_acquisitions'").get() ||
           db.query("SELECT 1 FROM sqlite_schema WHERE name GLOB 'lifecycle_*'").get())
         throw new Error("Unsupported lifecycle snapshot");
-      runMigrations(db);
+      if (db.query<{id:number},[]>("SELECT max(id) AS id FROM schema_migrations").get()?.id !== 74)
+        throw new Error("Expected the pre-cutover schema (74)");
       finalizeJobJournalMigration(db);
       convertApplication(db);
     }

@@ -2,13 +2,6 @@ import type { Database } from "bun:sqlite";
 import { requests } from "../db/lifecycle/demand";
 import { immediateTransaction } from "../db-transaction";
 import type { SeerrRequest } from "./seerr";
-export const MOVIE_SEERR_SCHEMA_SQL = `
-CREATE TABLE movie_request_feeds(instance TEXT PRIMARY KEY, baseline_id INTEGER NOT NULL, cursor TEXT NOT NULL, created_at TEXT NOT NULL);
-CREATE TABLE movie_request_origins(
-  instance TEXT NOT NULL REFERENCES movie_request_feeds(instance), external_request_id INTEGER NOT NULL,
-  request_id INTEGER NOT NULL REFERENCES movie_requests(id), source_json TEXT NOT NULL, created_at TEXT NOT NULL,
-  PRIMARY KEY(instance,external_request_id)
-);`;
 export class MovieSeerrRepo {
   constructor(
     private db: Database,

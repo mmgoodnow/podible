@@ -4,7 +4,7 @@ import { AttemptStore } from "@podible/lifecycle/store";
 import { recover, RejectedRelease } from "@podible/engine/acquisition";
 import { hashSessionToken } from "../../src/auth";
 import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { createPodibleFetchHandler } from "../../src/http";
 import { BooksRepo } from "../../src/repo";
@@ -22,7 +22,7 @@ function reservePack(repo: BooksRepo) {
 test.each(["fresh","converted"] as const)("Activity, diagnostics and metrics count pack decisions, not episodes (%s)", async layout => {
   using db = layout === "fresh" ? openDatabase(":memory:") : new Database(":memory:");
   if (layout === "converted") {
-    runMigrations(db);
+    installPreCutoverSchema(db);
     finalizeJobJournalMigration(db);
     convertApplication(db);
   }

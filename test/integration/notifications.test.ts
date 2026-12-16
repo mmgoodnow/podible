@@ -5,9 +5,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
-import { finalizeJobJournalMigration, initializeApplication, openDatabase } from "../../src/db";
-import { convertApplication } from "../../src/db/lifecycle/application";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { openDatabase } from "../../src/db";
 import { selectMovie } from "../../src/db/lifecycle/publications";
 import { createPodibleFetchHandler } from "../../src/http";
 import { initializeManagedContent } from "../../src/media/library-view";
@@ -319,31 +317,4 @@ test("a TV publication batches notice and watch statements across recipients and
     repo.transaction(() => repo.notifications.tvPublished(request.targetId, revision, request.episodeIds));
     expect(pendingDeliveries(f.db)).toEqual([]);
   } finally { await f.close(); }
-});
-
-test("migration drops only inbox history and removes the inbox footer from queued mail", () => {
-  using db = new Database(":memory:");
-  runMigrations(db);
-  db.run("DELETE FROM schema_migrations WHERE id=66");
-  const insert = db.query("INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,'fixture')");
-  const seed = (key: string, value: unknown) => insert.run(key, JSON.stringify(value));
-  const pending = "notifications:delivery:v1:pending:email";
-  const watch = "notifications:watch:v1:movie:406:1";
-  const done = "notifications:delivery:v1:done:email";
-  const inbox = "notifications:inbox:v1:1:retired";
-  const message = { title: "Available in Plex", message: "Ready in Plex." };
-  const delivery = { channel: "email", attempts: 1, message, binding: "unchanged" };
-  seed(pending, { ...delivery, message: { ...message, message: message.message + "\n\nOpen Podible to view your notification." } });
-  seed(watch, { userId: 1 });
-  seed(done, { state: "accepted" });
-  seed(inbox, { readAt: "old" });
-  runMigrations(db);
-  finalizeJobJournalMigration(db);
-  convertApplication(db);
-  initializeApplication(db);
-  const repo = new BooksRepo(db);
-  expect(repo.getJsonState(inbox)).toBeNull();
-  expect(repo.getJsonState<{ userId: number }>(watch)).toEqual({ userId: 1 });
-  expect(repo.getJsonState<{ state: string }>(done)).toEqual({ state: "accepted" });
-  expect(repo.getJsonState<typeof delivery>(pending)).toEqual(delivery);
 });

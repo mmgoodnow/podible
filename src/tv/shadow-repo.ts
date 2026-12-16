@@ -4,13 +4,6 @@ import type { JobRow } from "../app-types";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 import { tvShadowInputSchema, tvShadowResultSchema, type TvShadowInput, type TvShadowResult, type TvShadowCase } from "./shadow-types";
 
-export const TV_SHADOW_SCHEMA_SQL = `CREATE TABLE tv_shadow_cases (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  input_hash TEXT NOT NULL UNIQUE, input_json TEXT NOT NULL,
-  job_id INTEGER REFERENCES jobs(id), result_json TEXT, created_at TEXT NOT NULL
-);
-CREATE TRIGGER tv_shadow_input_immutable BEFORE UPDATE OF input_hash,input_json,created_at ON tv_shadow_cases
-BEGIN SELECT RAISE(ABORT, 'TV shadow evidence is immutable'); END;`;
 type Row = { id: number; input_json: string; job_id: number | null; result_json: string | null; created_at: string };
 
 function canonical(value: unknown): string {

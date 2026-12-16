@@ -16,18 +16,6 @@ import { tvRetentionPlanSchema, tvSeasonKey, type TvRetentionPlan, type TvRetent
 export const tvEvictionKey = (plan: TvRetentionPlan) => plan.seasonOnly ? tvSeasonKey(plan.scope)
   : { namespace: "tv-target", id: String(plan.scope.targetId) };
 
-export const TV_RETENTION_SCHEMA_SQL = `
-CREATE TABLE tv_retention_evictions (
-  id TEXT PRIMARY KEY NOT NULL,
-  target_id INTEGER NOT NULL REFERENCES tv_targets(id),
-  command_hash TEXT NOT NULL,
-  plan_json TEXT NOT NULL,
-  job_id INTEGER NOT NULL UNIQUE REFERENCES jobs(id),
-  created_at TEXT NOT NULL,
-  finished_at TEXT,
-  result_json TEXT
-);`;
-
 export class TvRetentionRepo {
   constructor(private readonly db: Database, private readonly beforeWrite: () => void) {}
 

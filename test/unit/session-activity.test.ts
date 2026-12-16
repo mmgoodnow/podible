@@ -6,7 +6,6 @@ import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { initializeApplication } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
 import { BooksRepo } from "../../src/repo";
 import { createRequestContextMiddleware, requireAuthenticatedRequest, type HttpEnv } from "../../src/http/middleware";
 
@@ -26,26 +25,6 @@ function fixture(db = new Database(":memory:")) {
     [Symbol.dispose]: () => db.close(),
   };
 }
-
-test("retiring device pairing clears viewer credentials without signing out browsers or other apps", () => {
-  using f = fixture();
-  const { db, repo, session } = f;
-  db.exec("PRAGMA foreign_keys = ON");
-  // Recreate the old tables with the original migrations before simulating the upgrade.
-  db.exec("DELETE FROM schema_migrations WHERE id IN (64, 65, 67)");
-  runMigrations(db);
-  const tv = repo.identity.createSession(session.user_id, hashSessionToken("paired"), null, "app");
-  const reader = repo.identity.createSession(session.user_id, hashSessionToken("reader"), null, "app");
-  db.query("INSERT INTO session_plex_access VALUES (?, 'machine', 'viewer')").run(tv.id);
-  db.exec("INSERT INTO device_login_grants(id,verifier_hash,confirmation_code,expires_at) VALUES ('pending','hash','','2099')");
-  db.query("INSERT INTO device_login_plex_access VALUES ('pending', ?, 'machine', 'staged')").run(session.id);
-  db.exec("DELETE FROM schema_migrations WHERE id = 69");
-  runMigrations(db);
-  runMigrations(db);
-  expect(db.query("SELECT id FROM sessions ORDER BY id").all()).toEqual([{ id: session.id }, { id: reader.id }]);
-  expect(db.query("SELECT name FROM sqlite_schema WHERE name LIKE 'device_login_%' OR name='session_plex_access'").all()).toEqual([]);
-  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-});
 
 test("a page's authenticated image/API burst updates activity at most once per minute", async () => {
   using f = fixture();

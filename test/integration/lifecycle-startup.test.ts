@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { revision } from "../../src/db/lifecycle/installation";
 import { BooksRepo } from "../../src/repo";
@@ -28,7 +28,7 @@ function schema(db: Database) {
 test("first boot and offline conversion install identical application objects and job constraints", () => {
   using f = fixture();
   using converted = new Database(":memory:");
-  runMigrations(converted);
+  installPreCutoverSchema(converted);
   finalizeJobJournalMigration(converted);
   convertApplication(converted);
   using fresh = openDatabase(f.file);
@@ -257,7 +257,7 @@ test("startup refuses a pre-cutover database without changing even its journal m
   using f = fixture();
   {
     using source = new Database(f.file);
-    runMigrations(source);
+    installPreCutoverSchema(source);
     source.run("INSERT INTO app_state VALUES ('sentinel','untouched','test')");
     source.exec("PRAGMA journal_mode=DELETE");
   }

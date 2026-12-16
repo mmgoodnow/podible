@@ -101,7 +101,7 @@ no-op expectation; it is not evidence that production deletion was exercised.
 
 ### Intent, Effects, and Recovery
 
-Schema 50 installs `RETENTION_EXECUTION_SCHEMA_SQL` from `retention-execution-schema.ts`.
+The [catalog schema](../src/db/catalog.sql) installs the retention execution table.
 `retention_evictions` records an immutable resource/file plan, job linkage, creation time, and
 eventual domain outcome. It does not duplicate Reflow status, attempts, leases, or retry fields.
 The existing `BooksRepo.retention` uses the same application connection as requests and outbox.
@@ -166,9 +166,8 @@ this verification.
 
 ## Integration Contract
 
-- Schema export: `RETENTION_SCHEMA_SQL` from `src/media/retention-schema.ts` creates
-  `retention_resources` and `retention_events`. The parent registers a migration, then generates
-  the shared DB types. This track does not edit the generated schema.
+- Schema: the [lifecycle schema](../packages/lifecycle/schema.ts) owns
+  `retention_resources`; the [catalog](../src/db/catalog.sql) owns `retention_events`.
 - Repository: `new RetentionRepo(db, beforeWrite)` from `src/media/retention-repo.ts` uses the
   **same caller-owned `bun:sqlite` connection** and its nested transaction/savepoint semantics.
   It implements the exported structural `TransactionalRepository` interface, `transaction<T>(fn: () => T): T`.

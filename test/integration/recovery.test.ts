@@ -1,4 +1,4 @@
-import { setJob, seedJob } from "../fixtures/jobs";
+import { seedJob } from "../fixtures/jobs";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { finalizeJobJournalMigration, initializeApplication, openDatabase } from "../../src/db";
 import { stagePublication } from "../../src/db/lifecycle/publications";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { VersionStore } from "@podible/lifecycle/store";
 import { RecoveryService } from "../../src/media/recovery";
@@ -101,7 +101,7 @@ const codes = (resource: { reasons: { code: string }[] }) => resource.reasons.ma
 
 test("recovery pages and migration coverage preserve selected movie and TV identities across conversion", () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  installPreCutoverSchema(db);
   finalizeJobJournalMigration(db);
   db.exec(`
     INSERT INTO managed_content_files(id,relative_path,size_bytes,probe_json,created_at) VALUES

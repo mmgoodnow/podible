@@ -1,13 +1,13 @@
 import { Database } from "bun:sqlite";
 import { finalizeJobJournalMigration, initializeApplication } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { installPreCutoverSchema } from "./pre-cutover";
 
 // Only SQL fixtures and the offline converter can use this database until startup.
 export function offlineDatabase(file = ":memory:") {
   const db = new Database(file);
   db.exec("PRAGMA foreign_keys=ON");
-  runMigrations(db);
+  installPreCutoverSchema(db);
   finalizeJobJournalMigration(db);
   db.exec("CREATE TABLE operation_cutover(version INTEGER PRIMARY KEY) STRICT; INSERT INTO operation_cutover VALUES(1)");
   return db;

@@ -11,7 +11,7 @@ import { reviewedSelection } from "../../src/worker/video-selection";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
 import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { LostLease } from "../../src/runtime/lease";
 import { BooksRepo } from "../../src/repo";
@@ -297,7 +297,7 @@ function fixtureServices(root: string) {
 function overlappingJobs(file: string) {
   using db = new Database(file);
   db.exec("PRAGMA foreign_keys=ON");
-  runMigrations(db);
+  installPreCutoverSchema(db);
   finalizeJobJournalMigration(db);
   db.exec("CREATE TABLE operation_cutover(version INTEGER PRIMARY KEY) STRICT; INSERT INTO operation_cutover VALUES(1)");
   const now = new Date().toISOString(), entry = catalog();

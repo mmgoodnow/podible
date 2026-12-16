@@ -11,15 +11,6 @@ import type { JobRow } from "../app-types";
 import type { RecoveryKey } from "./recovery-types";
 import { RetentionRepo } from "./retention-repo";
 
-export const CONTENT_LOSS_SCHEMA_SQL = `
-CREATE TABLE media_content_losses (
-  file_id TEXT PRIMARY KEY NOT NULL REFERENCES managed_content_files(id),
-  namespace TEXT NOT NULL CHECK(namespace IN ('movie-target','tv-target')),
-  target_id INTEGER NOT NULL,
-  operation_id TEXT NOT NULL,
-  observed_at TEXT NOT NULL
-);`;
-
 /** Filesystem absence is established by RecoveryService; this repository fences domain selection/demand. */
 export class ContentLossRepo {
   constructor(private db: Database, private beforeWrite: () => void,

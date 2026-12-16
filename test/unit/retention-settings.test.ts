@@ -1,8 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { finalizeJobJournalMigration, initializeApplication } from "../../src/db";
-import { convertApplication } from "../../src/db/lifecycle/application";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { appSettingsSchema } from "../../src/rpc/schemas";
 import { defaultSettings, parseSettings } from "../../src/settings";
@@ -28,22 +26,6 @@ test("legacy configuration gains conservative retention defaults without a write
   expect(repo.readSettings()?.agents.apiKey).toBe("fixture-secret");
   expect(db.query("SELECT value_json FROM settings WHERE id=1").get()).toEqual({ value_json: raw });
   expect(db.query("SELECT total_changes() AS n").get()).toEqual(before);
-});
-
-test("upgrading settings removes old target IDs without changing the reserve or other settings", () => {
-  using db = new Database(":memory:");
-  runMigrations(db);
-  db.query("DELETE FROM schema_migrations WHERE id=63").run();
-  const settings = defaultSettings({ agents: { apiKey: "fixture-secret" }, retention: { minimumFreeBytes: 100 * 1024 ** 3 } });
-  const legacy = { ...settings, retention: { ...settings.retention, protectedMovieTargetIds: [1, 7], protectedTvTargetIds: [3] } };
-  db.query("INSERT INTO settings(id,value_json) VALUES(1,?)").run(JSON.stringify(legacy));
-  runMigrations(db);
-  finalizeJobJournalMigration(db);
-  convertApplication(db);
-  initializeApplication(db);
-  const row = db.query<{ value_json: string }, []>("SELECT value_json FROM settings WHERE id=1").get()!;
-  expect(JSON.parse(row.value_json)).toEqual(settings);
-  expect(new BooksRepo(db).readSettings()).toEqual(settings);
 });
 
 test("retention settings round trip through typed RPC and persistence; unsafe overrides are rejected", () => {

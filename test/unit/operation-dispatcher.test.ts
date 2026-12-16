@@ -6,7 +6,7 @@ import { scheduleBookCopies } from "../../src/media/reuse-dispatch";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication, finalizeJobJournalMigration } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { BooksRepo } from "../../src/repo";
 import { machineHandlers, operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
@@ -25,7 +25,7 @@ function setup(db: Database) {
 
 test("a fresh database always uses SQLite operations; pre-handoff work is never adopted silently", () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  installPreCutoverSchema(db);
   db.exec("INSERT INTO jobs(type,status,created_at,updated_at) VALUES ('metadata_hydration','queued','now','now')");
   expect(() => new BooksRepo(db)).toThrow("Unconverted");
   expect(db.query("SELECT status FROM jobs").get()).toEqual({status:"queued"});

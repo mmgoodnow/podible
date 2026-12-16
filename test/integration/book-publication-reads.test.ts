@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { finalizeJobJournalMigration, initializeApplication, openDatabase } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { chapterInputs, queueChapterAnalysisForBook, queueChapterAnalysisForManifestation } from "../../src/library/chapter-analysis";
 import { preferredAudioManifestationsForBooks } from "../../src/library/media";
@@ -62,7 +62,7 @@ test("all default readers follow a saved publication, not the highest score or a
 test("conversion and playback reject missing parts, unsupported ebooks and damaged version links", async () => {
   using db = new Database(":memory:");
   db.exec("PRAGMA foreign_keys=ON");
-  runMigrations(db);
+  installPreCutoverSchema(db);
   finalizeJobJournalMigration(db);
   const bookId = 1, selected = 1, partial = 2;
   db.exec(`

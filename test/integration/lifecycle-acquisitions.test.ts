@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { finalizeJobJournalMigration } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertLifecycle } from "../../src/db/lifecycle/convert";
 
 const start = "2026-01-01T00:00:00.000Z";
@@ -10,7 +10,7 @@ const end = "2026-01-02T00:00:00.000Z";
 function convert(fixture: string) {
   const db = new Database(":memory:");
   db.exec("PRAGMA foreign_keys=ON");
-  runMigrations(db);
+  installPreCutoverSchema(db);
   finalizeJobJournalMigration(db);
   db.exec(fixture);
   convertLifecycle(db);

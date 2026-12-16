@@ -1,10 +1,8 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { createHash } from "node:crypto";
 import { finalizeJobJournalMigration, initializeApplication } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
-import { defaultSettings } from "../../src/settings";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { BooksRepo } from "../../src/repo";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
@@ -12,8 +10,6 @@ import { indexerFailure } from "../../src/media/indexer-errors";
 import type { IndexerMedia } from "../../src/media/indexer-gateway";
 import { indexerFeedsRouter } from "../../src/rpc/indexer-feeds-router";
 import { audioReleases, makeReleaseFeedFixture, seedReceipt, stamp } from "../fixtures/release-feed";
-import { fixtureMovie } from "../fixtures/movie-services";
-import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { crossSeedStateKey } from "../../src/media/cross-seed-state";
 
 test("RSS controls and coverage are admin-only and never expose feed credentials or payloads", async () => {
@@ -171,7 +167,7 @@ test("release feed reads are admin-only and expose only safe display fields and 
 
 function offlineDatabase(db: Database) {
   db.exec("PRAGMA foreign_keys=ON");
-  runMigrations(db);
+  installPreCutoverSchema(db);
   finalizeJobJournalMigration(db);
 }
 
@@ -295,82 +291,4 @@ test("release feed keysets seek across providers by inbox ID without duplicating
     expect(filtered.nextCursor).toBeNull();
     expect(inbox.releaseFeedPage({ media, limit: 1, cursor: id })).toEqual({ items: [], nextCursor: null });
   }
-});
-
-test("release history migration recovers only bound older picks and cross-seeds with saved file IDs", () => {
-  using db = new Database(":memory:");
-  const { releases, receipt, state } = historicalFeed(db);
-  const first = releases[0]!;
-  const operation = receipt(first, 51);
-  state("cross-seed:optimistic:" + operation, {
-    torrentId: 51, plan: { files: [{ role: "content", source: { id: "known-file" } }, { role: "sidecar", source: { id: "sidecar" } }] },
-  });
-  db.run("INSERT INTO movies(id,tmdb_id,metadata_json,updated_at) VALUES(1,?,?,?)",
-    [fixtureMovie.tmdbId, JSON.stringify(fixtureMovie), stamp]);
-  db.run("INSERT INTO movie_targets(id,movie_id,policy_key,policy_json,created_at) VALUES(1,1,'fixture',?,?)",
-    [JSON.stringify(defaultSettings().movies.qualityPolicy), stamp]);
-  db.run("INSERT INTO movie_acquisitions(id,target_id,reason,created_at,finished_at) VALUES(1,1,'upgrade',?,?)", [stamp, stamp]);
-  db.run("INSERT INTO indexer_feeds(id,provider,media_type,updated_at) VALUES('movie','Fixture','movie',?)", [stamp]);
-  const results = ["Bound movie", "Unbound movie"].map(title => ({
-    title, provider: "Fixture", mediaType: "movie" as const, url: "https://fixture.invalid/torrent", guid: title,
-    seeders: null, leechers: null, sizeBytes: null, infoHash: null, raw: {},
-  }));
-  const [bound, unbound] = results.map(result => {
-    const inboxId = Number(db.run(`INSERT INTO release_inbox(feed_id,release_key,content_key,payload_json,first_seen_at)
-      VALUES('movie',?,?,?,?)`, [result.guid, result.guid, JSON.stringify(result), stamp]).lastInsertRowid);
-    const selected = { ...releaseOfferFromResult(result), inboxId };
-    state("release-selection:movie:1:" + createHash("sha256").update(selected.key).digest("hex"), { selected, copies: [] });
-    return selected;
-  });
-  db.run(`INSERT INTO media_torrents(id,client_id,native_id,location_json,offer_key) VALUES(1,'fixture',?,?,?)`,
-    ["aa".repeat(20), JSON.stringify({ rootId: "movies", relativePath: "fixture" }), bound!.key]);
-  db.exec("INSERT INTO movie_acquisition_downloads(acquisition_id,torrent_id) VALUES(1,1)");
-
-  db.exec(`DROP TABLE release_feed_picks; DROP TABLE cross_seed_file_history;
-    DROP INDEX release_feed_seed_operations; DROP INDEX release_feed_picked_seeds;
-    DELETE FROM schema_migrations WHERE id=68;`);
-  runMigrations(db);
-  expect(db.query("SELECT source_id FROM cross_seed_file_history").values()).toEqual([["known-file"]]);
-  const repo = convertedRepo(db);
-  const page = repo.releaseInbox.releaseFeedPage({ pickedOnly: true, limit: 20 });
-  expect(page.items.map(item => item.id)).toEqual([bound!.inboxId, first]);
-  expect(repo.releaseInbox.releaseFeedPage({ limit: 20 }).items.find(item => item.id === unbound!.inboxId)?.actions).toEqual([]);
-  expect(page.items[0]?.actions[0]).toMatchObject({ purpose: "upgrade", status: "picked", href: `/movies/${fixtureMovie.tmdbId}` });
-  expect(page.items[1]?.actions[0]).toMatchObject({ status: "cross-seeded", seedOrdinal: { min: 1, max: 1 } });
-  expect(db.query<{ source_key: string; transfer_id: string | null }, []>(
-    "SELECT source_key,transfer_id FROM lifecycle_seed_files"
-  ).all()).toEqual([{ source_key: "known-file", transfer_id: null }]);
-  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-});
-
-test("migration removes the periodic movie search setting without changing customized policy", () => {
-  using db = new Database(":memory:");
-  offlineDatabase(db);
-  const s = defaultSettings();
-  const legacy = {
-    ...s,
-    movies: {
-      ...s.movies,
-      searchIntervalHours: 24,
-      qualityPolicy: { ...s.movies.qualityPolicy, cut: "director" },
-    },
-  };
-  db.query("INSERT INTO settings(id,value_json) VALUES(1,?)").run(
-    JSON.stringify(legacy),
-  );
-  // Rebuild the inbox, including the later additions to indexer_feeds.
-  db.exec("DELETE FROM schema_migrations WHERE id IN (42,49,54)");
-  for (const table of [
-    "release_considerations",
-    "release_inbox",
-    "indexer_feeds",
-  ])
-    db.exec("DROP TABLE " + table);
-  runMigrations(db);
-  expect(db.query<{ interval_type: string | null }, []>(
-    "SELECT json_type(value_json,'$.movies.searchIntervalHours') AS interval_type FROM settings"
-  ).all()).toEqual([{ interval_type: null }]);
-  const repo = convertedRepo(db);
-  expect(repo.getSettings().movies.qualityPolicy.cut).toBe("director");
-  expect(repo.getSettings().movies).not.toHaveProperty("searchIntervalHours");
 });

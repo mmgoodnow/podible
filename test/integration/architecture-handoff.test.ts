@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { finalizeJobJournalMigration, initializeApplication, openDatabase } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { BooksRepo } from "../../src/repo";
 import { advanceBackfill } from "../../src/worker/backfill-operation";
 import { IndexerError, indexerFailure } from "../../src/media/indexer-errors";
@@ -22,7 +22,7 @@ function fixture() {
   const domain = join(root, "app.sqlite"), journal = join(root, "history.sqlite");
   using db = new Database(domain);
   using history = new Database(journal);
-  runMigrations(db);
+  installPreCutoverSchema(db);
   finalizeJobJournalMigration(db);
   const requestId = crypto.randomUUID();
   db.run("INSERT INTO jobs(id,type,payload_json,created_at) VALUES(1,'torrent_reuse_backfill',?,'now')", [JSON.stringify({ requestId })]);

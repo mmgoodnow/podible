@@ -9,12 +9,6 @@ import {
   type ShadowResult,
 } from "./shadow-types";
 
-export const MOVIE_SHADOW_SCHEMA_SQL = `CREATE TABLE movie_shadow_cases (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  input_hash TEXT NOT NULL UNIQUE, input_json TEXT NOT NULL,
-  job_id INTEGER REFERENCES jobs(id), result_json TEXT, review_json TEXT,
-  created_at TEXT NOT NULL
-);`;
 type Row = {
   id: number;
   input_json: string;

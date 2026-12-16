@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { measureWindow } from "../../scripts/architecture-window";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { finalizeJobJournalMigration } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 
@@ -19,7 +19,7 @@ function pair() {
   const a = join(root, "first"), b = join(root, "last");
   for (const path of [a, b]) {
     using db = new Database(path);
-    runMigrations(db);
+    installPreCutoverSchema(db);
     finalizeJobJournalMigration(db);
     state(db, "job-journal-namespace", "fixture-private");
     state(db, "agent-usage:v1", { "private": { calls: path === a ? 6 : 9, usd: path === a ? 1 : 1.25, missing: 1, unpriced: 0 } });

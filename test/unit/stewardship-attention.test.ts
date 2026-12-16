@@ -1,15 +1,11 @@
 import { expect, spyOn, test } from "bun:test";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
-import { Database } from "bun:sqlite";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
-import { defaultSettings } from "../../src/settings";
-import { finalizeJobJournalMigration, initializeApplication, openDatabase } from "../../src/db";
+import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { TorrentStewardship, stewardshipBinding, stewardshipBindingPage } from "../../src/media/torrent-stewardship";
 import { stewardshipHealth, type StewardshipObservation } from "../../src/media/torrent-stewardship-types";
 import { backfillStewardshipStatusIndex } from "../../src/media/stewardship-status-index";
-import { stewardshipBindingFromSettings, stewardshipIndexKey } from "../../src/media/stewardship-binding";
+import { stewardshipIndexKey } from "../../src/media/stewardship-binding";
 
 const clientId = "transmission:11111111-1111-4111-8111-111111111111", token = "11111111-1111-4111-8111-111111111111";
 const now = Date.parse("2026-11-04T12:00:00.123Z");
@@ -156,42 +152,4 @@ test("malformed UUID groups are excluded before pagination just as they are by t
     expect(status.summary).toEqual({ scope: "current-private-bindings", total: 0, healthy: 0, attention: 0, excluded: 1 });
     expect(status.nextOffset).toBeNull();
   } finally { f.db.close(); }
-});
-
-test("migration 55 backfills observations without altering history or repeating writes", () => {
-  using db = new Database(":memory:");
-  db.exec("PRAGMA foreign_keys=ON");
-  runMigrations(db);
-  db.exec("DELETE FROM schema_migrations WHERE id=55; ALTER TABLE media_torrents DROP COLUMN stewardship_binding_json");
-  const settings = defaultSettings({ libraryRoot: "/fixture/books" });
-  db.run("INSERT INTO settings(id,value_json) VALUES(1,?)", [JSON.stringify(settings)]);
-  for (const id of [1, 2]) {
-    const hash = id.toString(16).padStart(40, "0");
-    const row = { client_id: clientId, info_hash: hash, book_id: id, release_id: null, backend: "transmission",
-      root_path: "/fixture/books/.podible/downloads", root_token: token, root_id: "books", relative_path: hash };
-    const binding = stewardshipBindingFromSettings(settings, "books", row, clientId)!;
-    const latest = sample(binding.bindingDigest, id === 1 ? {} : { trackerState: "confirmed-error" });
-    db.run(`INSERT INTO media_torrents(id,client_id,native_id,location_json,offer_key,backend,root_path,root_token,ownership_tag)
-      VALUES(?,?,?,?,'','transmission',?,?,'Podible Books')`,
-      [id,clientId,hash,JSON.stringify({ rootId: "books", relativePath: hash }),row.root_path,token]);
-    db.run("INSERT INTO book_torrent_bindings(torrent_id,book_id,created_at) VALUES(?,?,'old')", [id,id]);
-    db.run("INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,'old')",
-      ["torrent-stewardship:v1:observation:" + binding.key, JSON.stringify({ latest, history: [latest] })]);
-  }
-  const history = () => db.query("SELECT * FROM app_state WHERE key LIKE 'torrent-stewardship:v1:observation:%' ORDER BY key").all();
-  const before = history();
-  runMigrations(db);
-  expect(db.query("SELECT id FROM schema_migrations WHERE id=55").get()).toEqual({ id: 55 });
-  const changes = db.query("SELECT total_changes() AS n").get();
-  runMigrations(db);
-  expect(db.query("SELECT total_changes() AS n").get()).toEqual(changes);
-  finalizeJobJournalMigration(db);
-  convertApplication(db);
-  initializeApplication(db);
-  expect(history()).toEqual(before);
-  const service = new TorrentStewardship(new BooksRepo(db), { now: () => now,
-    connection: { clientId, async get() { throw new Error("Unexpected daemon read"); } } });
-  const status = service.status({ view: "attention" });
-  expect(status.summary).toMatchObject({ total: 2, healthy: 1, attention: 1 });
-  expect(status.items[0]!.observation?.trackerState).toBe("confirmed-error");
 });
