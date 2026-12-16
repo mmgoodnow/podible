@@ -31,6 +31,9 @@ export function groupObservation(repo:Store, claim:Claim, input:{
   read(refs:readonly TorrentRef[]):Promise<readonly (TorrentSnapshot|null)[]>;
   assertCurrent():void;
 }) {
+  // A failed batch identifies no culprit. Retry the writer alone, so a
+  // moved or unowned sibling cannot exhaust another writer's attempts.
+  if (claim.failures) return;
   const ops = repo.operations;
   const subscription = (m:Member) => transferSubscription(input.name,m.ref,m.location);
   if (claim.stage === transferStage && savedSubscription(subscription(input.owner),claim.state_json)?.needsOwner) return;

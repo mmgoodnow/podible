@@ -69,6 +69,9 @@ function fixture() {
       Object.assign(record.snapshot,{state:"seeding",complete:true,bytesDone:bytes.length});
     },
     signal(i:number) {return repo.operations.signalTransfers("torrent:"+hashes[i]);},
+    expireBackoff(i:number) {
+      expect(db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='ready' AND failures>0",[op(i).id]).changes).toBe(1);
+    },
     withdraw() {return repo.catalog.withdrawRequest(book.id,reader.id);},
     [Symbol.dispose]() {db.close();rmSync(root,{recursive:true,force:true});},
   };
@@ -186,4 +189,30 @@ test("a misdirected last member rejects the whole response before any inspection
   f.reopen();
   for (const i of [1,2]) expect(f.op(i)).toMatchObject({stage:"observe-transfer",status:"waiting",failures:0});
   expect(f.repo.bookReleases.byInfoHash(f.hashes[1]!)?.status).toBe("downloading");
+});
+
+test("a moved sibling cannot exhaust a completed writer's retry budget across restart", async () => {
+  using f = fixture();
+  await f.start();
+  await f.tick();
+  f.complete(0);
+  const moved = f.client.records.get(f.hashes[2]!)!.snapshot;
+  moved.location = {...moved.location,relativePath:"moved"};
+  expect(f.signal(0)).toBe(1);
+  await expect(f.tick()).rejects.toThrow("Transfer group changed identity or layout");
+  expect(f.op(0)).toMatchObject({status:"ready",failures:1});
+  f.reopen();
+  f.expireBackoff(0);
+  await f.tick();
+  expect(f.job(0).status).toBe("succeeded");
+  expect(f.client.batches).toHaveLength(2);
+  expect(f.repo.assets.findAssetByProducer(f.job(0).id)).not.toBeNull();
+  expect(f.repo.assets.editions(f.book.id).ebook).toBeNull();
+  expect(f.signal(2)).toBe(1);
+  await expect(f.tick()).rejects.toThrow("Transfer group changed identity or layout");
+  f.reopen();
+  f.expireBackoff(2);
+  await expect(f.tick()).rejects.toThrow("Book torrent identity or location changed");
+  expect(f.repo.assets.findAssetByProducer(f.job(2).id)).toBeNull();
+  expect(f.client.adds).toEqual(f.hashes);
 });
