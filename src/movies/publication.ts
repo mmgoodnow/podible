@@ -7,7 +7,7 @@ import type { Movie } from "./types";
 import { publishToPlex, withPublicationLock, type PublicationRecovery } from "../media/publication";
 import {
   reconcileLibraryView,
-  type ManagedViewEntry,
+  type PublishedViewEntry,
 } from "../media/library-view";
 
 type MovieView = Pick<MovieRepo, "targets" | "publications" | "target" | "movie" | "version">;
@@ -59,7 +59,7 @@ export function movieProjection(repo: MovieView, roots: MovieViewRoots, targetId
 export function movieViewEntries(
   repo: MovieView,
   roots: MovieViewRoots,
-): ManagedViewEntry[] {
+): PublishedViewEntry[] {
   const versions = new Map<string, { targetId: number; versionId: number }>();
   for (const target of repo.targets({ forPublication: true }))
     if (target.active_version_id)
@@ -73,7 +73,8 @@ export function movieViewEntries(
       versionId: publication.version_id,
     });
   return [...versions.values()].flatMap(({ targetId, versionId }) =>
-    movieProjection(repo, roots, targetId, versionId).entries);
+    movieProjection(repo, roots, targetId, versionId).entries.map(entry =>
+      ({...entry,versionId,itemIds:["movie:" + targetId]})));
 }
 
 export async function reconcileMovieView(

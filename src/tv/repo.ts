@@ -1,4 +1,4 @@
-import { assertPublicationLinks, checkSharedLinks, publicationReads, publicationSql } from "../db/lifecycle/publication-reads";
+import { assertPublicationLinks, checkSharedLinks, publicationReads, publicationSql, publishedItems } from "../db/lifecycle/publication-reads";
 import { videoFileMembers, videoMembership, videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
 import { canInterruptDownload, canPauseWithdrawnVideo, videoTransferSource, withdrawalCandidates } from "../db/lifecycle/transfer-links";
 import { torrentReads } from "../db/lifecycle/transfers";
@@ -796,6 +796,9 @@ export class TvRepo {
       `SELECT version_id FROM ${videoVersionHistory(this.db,"tv")} WHERE acquisition_id=?`,
     ).get(acquisitionId)?.version_id;
   }
+  publishedItems(attempt: TvAcquisition) {
+    return publishedItems(this.db,"tv",attempt);
+  }
 
   recordVersion(acquisitionId: number, facts: unknown, rawFiles: TvContentFile[]): number {
     z.object({ identityVerified: z.literal(true) }).parse(facts);
@@ -850,7 +853,7 @@ export class TvRepo {
 
   publicationViewRows(targetId?: number, includeStaged = true) {
     type Row = {
-      targetId: number; versionId: number; fileId: string; relativePath: string; sizeBytes: number;
+      targetId: number; versionId: number; episodeId: number; fileId: string; relativePath: string; sizeBytes: number;
       title: string; year: number | null; tvdbId: number | null;
       staged: 0 | 1; selected: 0 | 1; season: number | null; episode: number | null;
     };
@@ -876,7 +879,7 @@ export class TvRepo {
         FROM staged p JOIN ${members.tv} vf ON vf.version_id=p.version_id AND vf.episode_id=p.episode_id
         WHERE ?2=1 AND (?1 IS NULL OR p.target_id=?1)
       )
-      SELECT w.target_id AS targetId,w.version_id AS versionId,w.file_id AS fileId,
+      SELECT w.target_id AS targetId,w.version_id AS versionId,w.file_id AS fileId,vf.episode_id AS episodeId,
         vf.relative_path AS relativePath, vf.size_bytes AS sizeBytes,
         json_extract(e.metadata_json,'$.title') AS title,
         json_extract(e.metadata_json,'$.year') AS year,

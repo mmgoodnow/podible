@@ -9,34 +9,37 @@ import { assertVideoStorage } from "../media/video-storage";
 import { currentEffects, effectPhaseReceipt } from "../runtime/execution-effects";
 import { recoverCommitted, verificationCheck, verificationWindow } from "@podible/engine/activation";
 import { physicalFileProof } from "../media/file-inventory";
+import { withPublicationLock } from "../media/publication";
+import { reconcileLibraryView, type PublishedViewEntry } from "../media/library-view";
 import path from "node:path";
 import { z } from "zod";
 
 type SavedProgress = { progress: DownloadProgress; offline: boolean };
 
-type SelectedFiles = {
-  itemId: string;
-  files: readonly { id: string; relativePath: string; sizeBytes: number }[];
-};
-
 // The attempt identifies what to look up, not what is still selected.
 // Multiple members of a pack may refer to the same physical file.
-export async function recoverPublishedView(ctx: WorkerContext, input: {
-  versionId: number;
-  contentRoot: string;
-  selected(): SelectedFiles[];
-  reconcile(active: () => void): Promise<unknown>;
+export async function recoverPublishedView<Roots extends {contentRoot:string;viewRoot:string}>(ctx: WorkerContext, input: {
+  roots(): Roots;
+  selected(): readonly { itemId:string; versionId:number; episodeId:number|null }[];
+  files(id:number): readonly { id:string; relativePath:string; sizeBytes:number; episodeIds?:readonly number[] }[];
+  view(roots: Roots): PublishedViewEntry[];
 }) {
   const active = () => assertWorkerActive(ctx);
-  const {contentRoot,versionId} = input;
-  await recoverCommitted({
+  active();
+  if (!input.selected().length) return;
+  const roots = input.roots();
+  const contentRoot = path.resolve(roots.contentRoot);
+  await withPublicationLock(roots.viewRoot, () => recoverCommitted({
     assertActive: active,
     read() {
-      return input.selected().map(({itemId,files}) => ({
+      const items = input.selected();
+      if (!items.length) return [];
+      const files = input.files(items[0]!.versionId);
+      return items.map(({itemId,versionId,episodeId}) => ({
         itemId, identity:String(versionId),
-        files:files.map(file => {
+        files:files.filter(file => episodeId === null || file.episodeIds?.includes(episodeId)).map(file => {
           const source = path.resolve(contentRoot,file.relativePath);
-          if (!source.startsWith(path.resolve(contentRoot) + path.sep))
+          if (!source.startsWith(contentRoot + path.sep))
             throw new Error("Publication file escaped its canonical root");
           return { id:file.id, path:source, size:file.sizeBytes };
         }),
@@ -48,11 +51,18 @@ export async function recoverPublishedView(ctx: WorkerContext, input: {
       return await physicalFileProof(files) !== null;
     },
     transaction: commit => ctx.repo.transaction(commit),
-    acknowledge() {},
-    async reconcile() { await input.reconcile(active); },
+    acknowledge: () => new Map(input.selected().map(item => [item.itemId,item.versionId])),
+    async reconcile(selected) {
+      // Cleanup needs the complete manifest, but an unchanged link for a
+      // different policy is not ours to repair just because it shares bytes.
+      const entries = input.view(roots);
+      const paths = entries.filter(entry => entry.itemIds.every(id => selected.get(id) === entry.versionId))
+        .map(entry => entry.relativePath);
+      await reconcileLibraryView({...roots,entries,recheckUnchangedPaths:new Set(paths),assertActive:active});
+    },
     changed: "Selection changed during recovery",
     unavailable: "Committed publication files are unavailable",
-  });
+  }));
 }
 
 export type TransferWait = {

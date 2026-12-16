@@ -294,6 +294,7 @@ export interface DB {
     "version_id": string;
     "status": string;
     "scope": string | null;
+    "publisher_id": string | null;
   };
 
   "lifecycle_releases": {

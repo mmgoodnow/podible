@@ -273,6 +273,22 @@ test("recording after conversion uses shared membership, sources and timestamps 
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
+test("reselecting one episode without a publisher does not give its original pack permission to repair it", () => {
+  using db = new Database(":memory:");
+  const { tv } = setup(db);
+  convertApplication(db);
+  const id = tv.recordVersion(5,facts,pack);
+  const attempt = tv.acquisition(5)!;
+  tv.stagePublication(8,id);
+  expect(tv.publishedItems(attempt)).toEqual([]);
+  tv.promotePublication(8,id,0);
+  expect(tv.publishedItems(attempt).map(item => item.episodeId)).toEqual([11,12]);
+  db.transaction(() => new VersionStore(db).publish("tv:8:12","tv:" + id))();
+  expect(tv.activeEpisodes(8)).toHaveLength(2);
+  expect(tv.publishedItems(attempt)).toEqual([{itemId:"tv:8:11",episodeId:11,versionId:id}]);
+  expect(tv.publishedItems(tv.acquisition(6)!)).toEqual([]);
+});
+
 test("a second policy sharing an episode does not change the recording policy's pack", () => {
   using db = new Database(":memory:");
   const { tv } = setup(db);

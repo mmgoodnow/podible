@@ -27,6 +27,7 @@ type Adoption = z.infer<typeof adoptionSchema>;
 type FileIdentity = Pick<Adoption, "dev" | "ino" | "size">;
 export type LibraryViewEntry = { relativePath: string; contentPath: string };
 export type ManagedViewEntry = LibraryViewEntry & { sizeBytes: number };
+export type PublishedViewEntry = ManagedViewEntry & { versionId: number; itemIds: string[] };
 
 function identity(file: BigIntStats): FileIdentity {
   return {

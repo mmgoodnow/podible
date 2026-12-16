@@ -25,6 +25,39 @@ export function publicationReads(db: Database) {
   return publicationSql(usesLifecycle(db));
 }
 
+type PublishedItem = { itemId:string; versionId:number; episodeId:number|null };
+
+// Only historical writers lack an explicit link to the active selection.
+// Do not reuse this inference on a shared library after the upgrade.
+export function oldPublisherEvidence(family: "movie" | "tv") {
+  return family === "tv" ? "a.id=v.acquisition_id" : `(a.id=v.acquisition_id OR
+    CASE WHEN json_valid(a.decision_json) THEN
+      json_type(a.decision_json,'$.reusedVersionId')='integer'
+      AND json_extract(a.decision_json,'$.reusedVersionId')=v.version_id
+      AND NOT EXISTS (SELECT 1 FROM json_each(a.decision_json)
+        WHERE key IN ('adding','transfer','publication','manualOffer','feedOffers'))
+    END)`;
+}
+
+export function publishedItems(db: Database, family: "movie" | "tv", attempt: {id:number; target_id:number}) {
+  const {shared,movies,episodes} = publicationReads(db);
+  assertPublicationLinks(db,family,attempt.target_id);
+  const selected = family === "movie"
+    ? `SELECT 'movie:' || id AS item_id, active_version_id AS version_id, NULL AS episode_id FROM ${movies} WHERE id=?1`
+    : `SELECT 'tv:' || target_id || ':' || episode_id AS item_id, version_id, episode_id FROM ${episodes} WHERE target_id=?1`;
+  const ownership = shared
+    ? `JOIN lifecycle_publications p ON p.item_id=s.item_id AND p.status='active'
+        AND p.version_id='${family}:' || s.version_id AND p.publisher_id='${family}:' || a.id`
+    : `JOIN (SELECT id AS version_id,acquisition_id FROM ${family}_versions) v
+        ON v.version_id=s.version_id AND ${oldPublisherEvidence(family)}`;
+  const rows = db.query<PublishedItem,[number,number]>(`
+    SELECT s.item_id AS itemId,s.version_id AS versionId,s.episode_id AS episodeId
+    FROM (${selected}) s JOIN ${family}_${shared ? "attempt_keys" : "acquisitions"} a ON a.id=?2 AND a.target_id=?1
+    ${ownership} ORDER BY s.episode_id`).all(attempt.target_id,attempt.id);
+  if (rows.some(row => row.versionId !== rows[0]!.versionId)) throw new Error("Ambiguous publication version");
+  return rows;
+}
+
 // A missing catalog link can hide an active version from presentation. Never
 // use its apparent absence as permission to retire, replace or repair it.
 export function assertPublicationLinks(db: Database, family: "movie" | "tv", targetId: number) {

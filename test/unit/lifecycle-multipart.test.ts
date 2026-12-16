@@ -208,6 +208,8 @@ test("restart verifies ordered files against both pinned origins without resubmi
   });
   commit();
   expect(jobs.store.item("track").active).toBe(versionId);
+  expect(reopened.query("SELECT publisher_id FROM lifecycle_publications WHERE item_id='track'").values())
+    .toEqual([[acquisitionId]]);
   expect(jobs.retirement.candidates("album")).toEqual([]);
   jobs.store.withdraw("request",1);
   expect(jobs.retirement.candidates("album").map(row => row.id)).toEqual(["transfer:a","transfer:z"]);

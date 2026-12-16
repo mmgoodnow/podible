@@ -5,6 +5,7 @@ import type { Database } from "bun:sqlite";
 export function previousPublications(db: Database) {
   db.exec(`
     DROP INDEX lifecycle_staged_scope;
+    ALTER TABLE lifecycle_publications DROP COLUMN publisher_id;
     ALTER TABLE lifecycle_publications DROP COLUMN scope;
     ALTER TABLE lifecycle_publication_intents DROP COLUMN publisher_id;
     ALTER TABLE lifecycle_publication_intents DROP COLUMN version_id;

@@ -291,7 +291,7 @@ export class LifecycleStore {
       const wanted = new AttemptStore(this.db).wanted(id);
       equalCoverage(wanted,verifiedItems);
       this.versionSources(versionId,id);
-      new VersionStore(this.db).promote(versionId,members,wanted);
+      new VersionStore(this.db).promote(versionId,members,wanted,{publisher:id});
       this.record(wanted,"activated",versionId,at);
       new AttemptStore(this.db).finish(id,at);
     });

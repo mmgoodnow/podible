@@ -2539,6 +2539,8 @@ test("ordinary TV partial-pack settlement survives lease loss after Plex publica
     expect(s.repo.operations.get(run)?.status).toBe("running");
     const version = s.repo.tv.attemptVersionId(initial.id)!;
     const active = episodeIds.slice(0, 2).map(episode_id => ({episode_id, version_id:version}));
+    expect(s.repo.tv.publishedItems(initial).map(row => row.episodeId)).toEqual(episodeIds.slice(0,2));
+    s.db.run("UPDATE tv_attempt_keys SET decision_json=? WHERE id=?", [JSON.stringify({seasonPromotion:"invalid"}),initial.id]);
     const settled = () => {
       expect(s.repo.tv.activeEpisodes(targetId)).toEqual(active);
       expect(s.repo.tv.target(targetId)!.revision).toBe(revision + 1);

@@ -8,7 +8,7 @@ import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage"
 import { assessVideoUpgrade, evaluateVideoQuality, videoQualityPolicySchema } from "@podible/video/quality";
 import type { MovieServices } from "./operations";
 import { assessConfirmedNukeReplacement } from "../media/release-health";
-import { reconcileMovieView } from "./publication";
+import { movieViewEntries } from "./publication";
 import { pendingProjection, recoverPublishedView } from "../worker/media-completion";
 
 export function movieRoots(root: string, serverViewRoot: string) {
@@ -50,23 +50,17 @@ export async function prepareMovie(
   if (!acquisition || !target || !movie || acquisition.job_id !== job.id)
     throw new Error("Invalid movie acquisition identity");
   const settings = ctx.getSettings();
+  const configuredRoots = () => movieRoots(settings.movies.managedRoot, settings.movies.plexViewPath);
   if (acquisition.finished_at) {
-    const versionId = repo.importedVersion(acquisition.id) ?? readMovieIntake(acquisition.decision_json)?.reusedVersionId;
-    if (versionId) {
-      const roots = movieRoots(settings.movies.managedRoot, settings.movies.plexViewPath);
-      await recoverPublishedView(ctx, {
-        versionId, contentRoot: roots.contentRoot,
-        selected: () => repo.target(target.id)?.active_version_id === versionId
-          ? [{ itemId:"movie:" + target.id, files:repo.version(versionId)?.files ?? [] }] : [],
-        reconcile: active => reconcileMovieView(repo, roots, active),
-      });
-    }
+    await recoverPublishedView(ctx, {
+      roots: configuredRoots,
+      selected: () => repo.publishedItems(acquisition),
+      files: id => repo.version(id)?.files ?? [],
+      view: roots => movieViewEntries(repo, roots),
+    });
     return null;
   }
-  const roots = movieRoots(
-    settings.movies.managedRoot,
-    settings.movies.plexViewPath,
-  );
+  const roots = configuredRoots();
   const configuration = await durableStep(ctx, "movie:configuration", () =>
     movieConfigurationIdentity(ctx,services),
   );

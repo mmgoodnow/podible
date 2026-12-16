@@ -7,7 +7,7 @@ import type { BooksRepo } from "../repo";
 import { durableStep, type WorkerContext } from "../worker/context";
 import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage";
 import { videoQualityPolicySchema } from "@podible/video/quality";
-import { reconcileTvView, tvRoots } from "./publication";
+import { tvRoots, tvViewEntries } from "./publication";
 import { pendingProjection, recoverPublishedView } from "../worker/media-completion";
 import { type TvServices } from "./runtime";
 import type { TvEpisode } from "./types";
@@ -93,6 +93,17 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const acquisition = ctx.repo.tv.acquisition(acquisitionId);
   if (!acquisition?.request_id || acquisition.job_id !== job.id) throw new Error("Unknown TV acquisition execution");
   const repo = ctx.repo.tv;
+  const settings = ctx.getSettings();
+  const configuredRoots = () => tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath);
+  if (acquisition.finished_at) {
+    await recoverPublishedView(ctx, {
+      roots: configuredRoots,
+      selected: () => repo.publishedItems(acquisition),
+      files: id => repo.version(id)?.files ?? [],
+      view: roots => tvViewEntries(repo, roots),
+    });
+    return null;
+  }
   const target = repo.target(acquisition.target_id)!;
   const entry = repo.entry(target.entry_id)!;
   const requestId = acquisition.request_id;
@@ -126,26 +137,6 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
       intake.feedOffers.some(offer => !offer.inboxId || tvSeasonPackHint(offer.title) !== promotion.season) ||
       JSON.stringify(intake.batchEpisodeIds) !== JSON.stringify(promotion.episodeIds)))
     throw new Error("Invalid feed season promotion intent");
-  const settings = ctx.getSettings();
-  const configuredRoots = () => tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath);
-  if (acquisition.finished_at) {
-    const versionId = repo.attemptVersionId(acquisition.id);
-    if (versionId) {
-      const roots = configuredRoots();
-      await recoverPublishedView(ctx, {
-        versionId, contentRoot: roots.contentRoot,
-        selected() {
-          const files = repo.version(versionId)?.files ?? [];
-          return repo.activeEpisodes(target.id).filter(row => row.version_id === versionId).map(row => ({
-            itemId: "tv:" + target.id + ":" + row.episode_id,
-            files: files.filter(file => file.episodeIds.includes(row.episode_id)),
-          }));
-        },
-        reconcile: active => reconcileTvView(repo, roots, active),
-      });
-    }
-    return null;
-  }
   const roots = promotion ? await durableStep(ctx, "tv:promotion-roots", configuredRoots) : configuredRoots();
   const { configuration, scope } = registrationIdentity(ctx,services,requestId,target,promotion,!!inspections);
 

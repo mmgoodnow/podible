@@ -12,7 +12,7 @@ import { upgradeSeedFiles } from "./seed-files";
 import { installCatalogSuspensions } from "./catalog";
 import { backfillFileProofs, importPendingSources } from "./file-proofs";
 import { revision, usesLifecycle } from "./installation";
-import { bindPublishers, upgradeBatches } from "./publications";
+import { bindActivePublishers, bindPublishers, upgradeBatches } from "./publications";
 import { hidePendingEditions, invalidActiveEditions } from "./book-editions";
 import { BookVersions } from "./book-versions";
 import { installHandoffs } from "./job-links";
@@ -37,6 +37,9 @@ export function upgradeInstallation(db: Database) {
         ALTER TABLE lifecycle_acquisitions ADD COLUMN ${coverageColumn}`);
     if (!db.query("SELECT 1 FROM pragma_table_info('lifecycle_transfers') WHERE name='consumer_manifest'").get())
       db.exec("ALTER TABLE lifecycle_transfers ADD COLUMN consumer_manifest TEXT");
+    if (row.revision < 11) upgradeBatches(db);
+    if (!db.query("SELECT 1 FROM pragma_table_info('lifecycle_publications') WHERE name='publisher_id'").get())
+      db.exec(`ALTER TABLE lifecycle_publications ADD COLUMN ${publisherColumn}`);
     if (row.revision < 13) upgradeToThirteen(db, row.revision);
     if (needsAuthority) importAuthority(db,"shared");
     upgradeSeedFiles(db);
@@ -70,6 +73,7 @@ export function upgradeInstallation(db: Database) {
     }
     if (row.revision < 28) hidePendingEditions(db);
     if (row.revision < 29) stagePendingSingles(db);
+    if (row.revision < 30) bindActivePublishers(db);
     db.run("UPDATE lifecycle_installation SET revision=? WHERE revision=?",[revision,row.revision]);
     if (!usesLifecycle(db)) throw new Error("Incomplete lifecycle installation");
   }).immediate();
@@ -122,7 +126,6 @@ function upgradeToThirteen(db: Database, previous: number) {
     DROP VIEW IF EXISTS tv_requests;
     DROP VIEW IF EXISTS movie_requests;
     DROP VIEW IF EXISTS book_requests;`);
-  if (previous < 11) upgradeBatches(db);
   db.exec("DROP VIEW IF EXISTS manifestations");
   // Never re-elect a deliberately unpublished item or override a valid choice.
   const books = new BookVersions(db);

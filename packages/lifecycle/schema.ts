@@ -282,6 +282,7 @@ function installVersions(db: Database) {
       item_id TEXT NOT NULL, version_id TEXT NOT NULL,
       status TEXT NOT NULL CHECK(status IN ('active','staged')),
       ${publicationScopeColumn},
+      ${publisherColumn},
       PRIMARY KEY(item_id,status),
       FOREIGN KEY(version_id,item_id) REFERENCES lifecycle_version_items ON DELETE CASCADE
     ) STRICT;

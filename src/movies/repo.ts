@@ -1,4 +1,4 @@
-import { assertPublicationLinks, checkSharedLinks, publicationReads } from "../db/lifecycle/publication-reads";
+import { assertPublicationLinks, checkSharedLinks, publicationReads, publishedItems } from "../db/lifecycle/publication-reads";
 import { videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import { canInterruptDownload, canPauseWithdrawnVideo, videoTransferSource, withdrawalCandidates } from "../db/lifecycle/transfer-links";
@@ -477,6 +477,9 @@ export class MovieRepo {
   }
   publicationAcquisitionId(targetId: number) {
     return publicationOwner(this.db,"movie",targetId);
+  }
+  publishedItems(attempt: MovieAcquisition) {
+    return publishedItems(this.db,"movie",attempt);
   }
   publicationRecovery(row: PendingPublication) {
     return publicationRecovery(this.db,"movie",row);

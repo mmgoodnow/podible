@@ -5,7 +5,7 @@ import path from "node:path";
 import { measurePublicationPhase, measureView } from "../media/acquisition-latency";
 import { publishToPlex, withPublicationLock, type PublicationRecovery } from "../media/publication";
 import { effectPhase } from "../runtime/execution-effects";
-import { reconcileLibraryView, type LibraryViewEntry, type ManagedViewEntry } from "../media/library-view";
+import { reconcileLibraryView, type LibraryViewEntry, type PublishedViewEntry } from "../media/library-view";
 import type { TvRepo } from "./repo";
 import type { TvEntry, TvEpisode, TvVersion } from "./types";
 
@@ -61,11 +61,12 @@ export function renderTvFileEntry(entry: Pick<TvEntry, "title" | "year" | "tvdbI
 }
 
 /** The provider's Plex projection is replaceable; it never establishes episode identity. */
-export function tvViewEntries(repo: TvView, roots: TvRoots, scope?: { targetId: number; includeStaged: boolean }): ManagedViewEntry[] {
+export function tvViewEntries(repo: TvView, roots: TvRoots, scope?: { targetId: number; includeStaged: boolean }): PublishedViewEntry[] {
   const rows = repo.publicationViewRows(scope?.targetId, scope?.includeStaged);
-  const entries: ManagedViewEntry[] = [];
+  const entries: PublishedViewEntry[] = [];
   for (let i = 0; i < rows.length;) {
     const first = rows[i]!;
+    const itemIds: string[] = [];
     const coordinates: Array<{ season: number; episode: number }> = [];
     do {
       const row = rows[i++]!;
@@ -74,10 +75,11 @@ export function tvViewEntries(repo: TvView, roots: TvRoots, scope?: { targetId: 
       if (row.season === null || row.episode === null)
         throw new Error("A verified TVDB aired mapping is required for this Plex view");
       coordinates.push({ season: row.season, episode: row.episode });
+      itemIds.push("tv:" + row.targetId + ":" + row.episodeId);
     } while (rows[i]?.versionId === first.versionId && rows[i]?.fileId === first.fileId);
     coordinates.sort((a, b) => a.season - b.season || a.episode - b.episode);
     entries.push({ ...renderTvFileEntry(first, roots, first.targetId, first.versionId, first.relativePath, coordinates),
-      sizeBytes: first.sizeBytes });
+      sizeBytes: first.sizeBytes, versionId:first.versionId, itemIds });
   }
   return entries;
 }

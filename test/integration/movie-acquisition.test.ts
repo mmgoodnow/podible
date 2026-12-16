@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { openDatabase, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
+import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { BooksRepo } from "../../src/repo";
 import { LostLease } from "../../src/runtime/lease";
@@ -284,10 +285,11 @@ for (const store of ["converted", "fresh"] as const) {
     });
 }
 
-test("lost acknowledgement of a reused movie repairs the missing target view without republishing", async () => {
+for (const migration of ["shared","convert during restart"] as const)
+test(`lost acknowledgement of a reused movie repairs the missing target view without republishing (${migration})`, async () => {
   const s = await setup();
   try {
-    convertApplication(s.db);
+    if (migration === "shared") convertApplication(s.db);
     const roots = movieRoots(s.root, s.repo.getSettings().movies.plexViewPath);
     const offer = s.fixture.addOffer("original", 1280);
     const original = s.enqueue();
@@ -315,16 +317,24 @@ test("lost acknowledgement of a reused movie repairs the missing target view wit
     await expect(publish()).rejects.toThrow("Lost reuse acknowledgement");
 
     using db = new Database(path.join(s.root, "app.sqlite"));
+    if (migration !== "shared") convertApplication(db);
     const repo = new BooksRepo(db);
     expect(repo.operations.get(run)?.status).toBe("running");
     expect(repo.movies.acquisition(reuse.id)?.finished_at).toBeTruthy();
     expect(repo.movies.importedVersion(reuse.id)).toBeNull();
     const selected = repo.movies.target(targetId)!;
     expect(selected.active_version_id).toBe(version);
+    expect(repo.movies.publishedItems(original).map(row => row.itemId))
+      .toEqual(migration === "shared" ? ["movie:" + s.request.targetId] : []);
+    expect(repo.movies.publishedItems(reuse)).toEqual([{itemId:"movie:" + targetId,versionId:version!,episodeId:null}]);
+    expect(repo.movies.publishedItems({...original,target_id:targetId})).toEqual([]);
+    db.run("UPDATE movie_attempt_keys SET decision_json='{}' WHERE id=?", [reuse.id]);
     const reused = movieViewEntries(repo.movies, roots).find(entry => entry.relativePath !== source!.relativePath)!;
     const link = path.join(roots.viewRoot, reused.relativePath);
     expect(await fs.realpath(link)).toBe(source!.contentPath);
     await fs.unlink(link);
+    const otherLink = path.join(roots.viewRoot,source!.relativePath);
+    await fs.unlink(otherLink);
 
     const effects = { ...s.fixture.stats };
     s.fixture.services.library.verify = async () => { throw new Error("Unexpected Plex verification"); };
@@ -337,13 +347,36 @@ test("lost acknowledgement of a reused movie repairs the missing target view wit
     expect(repo.movies.target(targetId)?.revision).toBe(selected.revision);
     expect(repo.movies.events(targetId).filter(event => event.stage === "available")).toHaveLength(1);
     expect(await fs.realpath(link)).toBe(source!.contentPath);
+    await expect(fs.lstat(otherLink)).rejects.toMatchObject({code:"ENOENT"});
   } finally { await s.close(); }
 });
 
-test("movie upgrade retry retires the old Plex link after post-selection cleanup fails", async () => {
+test("a malformed reuse decision cannot claim an existing manual selection during conversion", async () => {
   const s = await setup();
   try {
+    s.fixture.addOffer("original",1280);
+    const original = s.enqueue();
+    await acquireMovie(s.context,s.repo.getJob(original.job_id!)!,s.fixture.services);
+    const version = s.repo.movies.importedVersion(original.id)!;
+    expect(version).toBe(1);
+    const {targetId} = s.repo.movies.request(s.user.id,fixtureMovie,{
+      ...policy, minimumPreferenceGain:policy.minimumPreferenceGain + 1,
+    });
+    const other = queueMovieAcquisition(s.repo,targetId,"initial").acquisition;
+    s.repo.movies.selectVersion(targetId,version,0);
+    s.repo.movies.decision(other.id,{reusedVersionId:true});
+    s.repo.movies.finishAcquisition(other.id);
     convertApplication(s.db);
+    expect(s.repo.movies.target(targetId)?.active_version_id).toBe(version);
+    expect(s.repo.movies.publishedItems(other)).toEqual([]);
+  } finally { await s.close(); }
+});
+
+for (const migration of ["shared","upgrade after failure","convert after failure"] as const)
+test(`movie upgrade retry retires the old Plex link after post-selection cleanup fails (${migration})`, async () => {
+  const s = await setup();
+  try {
+    if (migration !== "convert after failure") convertApplication(s.db);
     const { targetId } = s.request;
     const roots = movieRoots(s.root, s.repo.getSettings().movies.plexViewPath);
     const tick = operationDispatcher(s.context);
@@ -360,7 +393,7 @@ test("movie upgrade retry retires the old Plex link after post-selection cleanup
     const oldLink = path.join(roots.viewRoot, movieViewEntries(s.repo.movies, roots)[0]!.relativePath);
     const savedLink = path.join(s.root, "saved-link");
     s.fixture.addOffer("upgrade", 1920);
-    const upgrade = s.enqueue("upgrade", 2);
+    const upgrade = s.enqueue("upgrade", migration === "shared" ? 2 : 1);
     const { library } = s.fixture.services;
     const verify = library.verify;
     library.verify = async (...args) => {
@@ -378,7 +411,17 @@ test("movie upgrade retry retires the old Plex link after post-selection cleanup
     library.verify = verify;
 
     using db = new Database(path.join(s.root, "app.sqlite"));
+    if (migration === "convert after failure") convertApplication(db);
+    if (migration === "upgrade after failure") {
+      db.exec("ALTER TABLE lifecycle_publications DROP COLUMN publisher_id; UPDATE lifecycle_installation SET revision=29");
+      upgradeInstallation(db);
+    }
     const repo = new BooksRepo(db);
+    if (migration !== "shared") {
+      expect(repo.getJobStatus(upgrade.job_id!)).toBe("failed");
+      repo.retryJob(upgrade.job_id!);
+    }
+    expect(repo.movies.publishedItems(upgrade).map(row => row.itemId)).toEqual(["movie:" + targetId]);
     const run = repo.getJobExecution(upgrade.job_id!)!.run_id;
     db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run]);
     const resume = operationDispatcher({ ...s.context, repo, getSettings: () => repo.getSettings() });

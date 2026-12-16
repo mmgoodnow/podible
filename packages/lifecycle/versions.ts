@@ -88,15 +88,15 @@ export class VersionStore {
   }
 
   private batch(scope: string, version: string) {
-    const intent = this.db.query<{ version_id:string; expected_revision:number; item_count:number },[string]>(
-      "SELECT version_id,expected_revision,item_count FROM lifecycle_publication_intents WHERE scope=?").get(scope);
+    const intent = this.db.query<{ version_id:string; expected_revision:number; item_count:number; publisher_id:string|null },[string]>(
+      "SELECT version_id,expected_revision,item_count,publisher_id FROM lifecycle_publication_intents WHERE scope=?").get(scope);
     if (!intent) return null;
     if (intent.version_id !== version) throw new Error("Another publication is pending");
     const rows = this.db.query<{ item_id:string; version_id:string },[string]>(
       "SELECT item_id,version_id FROM lifecycle_publications WHERE scope=?").all(scope);
     if (rows.length !== intent.item_count || rows.some(row => row.version_id !== version))
       throw new IncompletePublication(scope);
-    return { revision:intent.expected_revision, items:rows.map(row => row.item_id) };
+    return { revision:intent.expected_revision, items:rows.map(row => row.item_id), publisher:intent.publisher_id };
   }
 
   recovery(scope: string, version: string) {
@@ -120,7 +120,8 @@ export class VersionStore {
   // Verification can cover a subset of a pack after withdrawal. The staged
   // inventory itself must still match what was inspected before the wait.
   promote(version: string, members: readonly string[], verified: readonly string[],
-    fence?: { scope:string; revision:number }) {
+    publication: { scope:string; revision:number } | { publisher:string }) {
+    const fence = "scope" in publication ? publication : undefined;
     const batch = fence && this.batch(fence.scope,version);
     if (fence && batch?.revision !== fence.revision) throw new Error("Scope changed during publication");
     const staged = batch?.items ?? this.db.query<{item_id:string},[string]>(
@@ -132,7 +133,9 @@ export class VersionStore {
       throw new Error("Incomplete or ambiguous item coverage");
     assertVersionMembership(this.db,version);
     if (fence && !this.advance(fence.scope,fence.revision).changes) throw new Error("Scope changed during publication");
-    for (const item of verified) this.publishItem(item,version);
+    // The attempt selecting a reused version need not have supplied its files.
+    const publisher = "publisher" in publication ? publication.publisher : batch!.publisher;
+    for (const item of verified) this.publishItem(item,version,publisher);
     if (!fence) this.db.run("DELETE FROM lifecycle_publications WHERE version_id=? AND status='staged' AND scope IS NULL",[version]);
   }
 
@@ -200,7 +203,7 @@ export class VersionStore {
 
   private stageItem(item: string, version: string, scope: string | null) {
     this.requireFiles(item,version);
-    this.db.run("INSERT INTO lifecycle_publications VALUES(?,?,'staged',?)",[item,version,scope]);
+    this.db.run("INSERT INTO lifecycle_publications(item_id,version_id,status,scope) VALUES(?,?,'staged',?)",[item,version,scope]);
   }
 
   publish(item: string, version: string | null) {
@@ -209,13 +212,14 @@ export class VersionStore {
       return;
     }
     assertVersionMembership(this.db,version);
-    this.publishItem(item,version);
+    this.publishItem(item,version,null);
   }
 
-  private publishItem(item: string, version: string) {
+  private publishItem(item: string, version: string, publisher: string | null) {
     this.requireFiles(item,version);
-    this.db.run(`INSERT INTO lifecycle_publications(item_id,version_id,status) VALUES(?,?,'active')
-      ON CONFLICT(item_id,status) DO UPDATE SET version_id=excluded.version_id`,[item,version]);
+    this.db.run(`INSERT INTO lifecycle_publications(item_id,version_id,status,publisher_id) VALUES(?,?,'active',?)
+      ON CONFLICT(item_id,status) DO UPDATE SET version_id=excluded.version_id,publisher_id=excluded.publisher_id`,
+      [item,version,publisher]);
   }
 
   remove(version: string) {

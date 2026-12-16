@@ -94,7 +94,7 @@ try {
 
 // Last workers with version, file, release, publication or transfer views. All three
 // families deliberately share numeric IDs at the upgrade boundary.
-async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28, commit: string) {
+async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29, commit: string) {
   await using scratch = await mkdtempDisposable(path.join(os.tmpdir(), "podible-versions-"));
   const video = scratch.path;
   await $`git archive ${commit} src packages test/fixtures package.json bun.lock tsconfig.json | tar -x -C ${video}`;
@@ -149,6 +149,14 @@ async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27
         [{ ...file("pack"),episodeIds:tv.episodeIds }]));
       repo.movies.bindDownload(film.id,{clientId:"fixture",nativeId:"a".repeat(40)},
         {rootId:"movies",relativePath:"a".repeat(40)},"fixture:film");
+      if (${baseline} === 29) {
+        repo.movies.selectVersion(1,1,0);
+        repo.tv.promotePublication(1,1,0);
+        for (const store of [repo.movies,repo.tv]) {
+          store.clearPublication(1,1);
+          store.finishAcquisition(1);
+        }
+      }
     }
     assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[${baseline}]]);
     const file = repo.assets.getAssetFiles(1)[0];
@@ -168,7 +176,7 @@ async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27
       if (${baseline} < 27)
         assert.deepEqual(db.query("SELECT 1 FROM sqlite_schema WHERE name='book_import_outputs'").all(),[]);
       else if (${baseline} === 27) assert.equal(repo.assets.getManifestation(2).preferred_score,-1);
-      else {
+      else if (${baseline} === 28) {
         assert.equal(repo.assets.getManifestation(2).preferred_score,0);
         assert.equal(repo.getJsonState("book-quality-upgrade:2"),null);
         assert.equal(repo.listReleaseDownloadJobs(2)[0].status,"queued");
@@ -179,13 +187,19 @@ async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27
       assert.deepEqual(db.query("SELECT revision FROM tv_targets").values(),[[0]]);
       assert.deepEqual(db.query("SELECT * FROM tv_active_episodes").values(),[]);
     }
-    assert.equal(repo.movies.target(1).revision,0);
-    assert.equal(repo.tv.target(1).revision,0);
+    const promoted = ${baseline} === 29;
+    assert.equal(repo.movies.target(1).revision,Number(promoted));
+    assert.equal(repo.tv.target(1).revision,Number(promoted));
+    if (promoted) {
+      assert.equal(repo.movies.target(1).active_version_id,1);
+      assert.equal(repo.tv.activeEpisodes(1).length,2);
+      assert.deepEqual(db.query("SELECT 1 FROM pragma_table_info('lifecycle_publications') WHERE name='publisher_id'").all(),[]);
+    }
     assert.equal(repo.bookReleases.get(1).status,"imported");
     for (const family of ["movie","tv"]) {
       if (${baseline} === 20) assert.deepEqual(db.query("SELECT id,acquisition_id FROM " + family + "_versions").values(),[[1,1]]);
       const store = family === "movie" ? repo.movies : repo.tv;
-      assert.equal(store.publicationAcquisitionId(1),1);
+      assert.equal(store.publicationAcquisitionId(1),promoted ? undefined : 1);
       assert.equal(repo.getJob(store.acquisition(1).job_id).type,family + "_acquire");
     }
     assert.deepEqual(db.query("PRAGMA foreign_key_check").all(),[]);
@@ -204,7 +218,7 @@ async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27
       [["fixture","a".repeat(40),"fixture:film"]]);
     assert.equal(repo.bookReleases.get(1)?.status,"imported");
     assert.equal(repo.assets.producerForAsset(1),null);
-    if (baseline >= 27) {
+    if (baseline === 27 || baseline === 28) {
       assert.equal(repo.assets.getManifestation(2)?.preferred_score,-2);
       assert.equal(repo.assets.editions(1).audio?.manifestation.id,1);
     }
@@ -221,11 +235,15 @@ async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27
     assert.equal(repo.movies.version(1)?.files[0]?.id,"film");
     assert.deepEqual(repo.tv.version(1)?.files[0]?.episodeIds,[1,2]);
     for (const [family,store] of [["movie",repo.movies],["tv",repo.tv]] as const) {
-      assert.equal(store.publicationAcquisitionId(1),1);
+      assert.equal(store.publicationAcquisitionId(1),baseline === 29 ? undefined : 1);
       assert.equal(repo.getJob(store.acquisition(1)!.job_id!)?.type,family + "_acquire");
     }
-    repo.movies.selectVersion(1,1,0);
-    repo.tv.promotePublication(1,1,0);
+    if (baseline < 29) {
+      repo.movies.selectVersion(1,1,0);
+      repo.tv.promotePublication(1,1,0);
+    }
+    assert.deepEqual(repo.movies.publishedItems(repo.movies.acquisition(1)!).map(m => m.itemId),["movie:1"]);
+    assert.deepEqual(repo.tv.publishedItems(repo.tv.acquisition(1)!).map(m => m.itemId),["tv:1:1","tv:1:2"]);
     assert.equal(repo.movies.target(1)?.active_version_id,1);
     assert.equal(repo.movies.target(1)?.revision,1);
     assert.equal(repo.tv.target(1)?.revision,1);
@@ -248,3 +266,4 @@ await checkMixedLibrary(25,"0070ead4e581cceaeab2e21e96021cfbdd92c2e0");
 await checkMixedLibrary(26,"45301b1d03bd40ececdb7ab43e191e0861c6e317");
 await checkMixedLibrary(27,"39951811dd8974067ab2af1eb01d2e85a36efc31");
 await checkMixedLibrary(28,"42160bb51c4c75c5d97c2b7e6b35366613ecdbbb");
+await checkMixedLibrary(29,"26179d8b96a44b738f3c25af506e918e0f692ed9");
