@@ -7,7 +7,7 @@ import path from "node:path";
 import { createTRPCClient, httpBatchLink, httpLink } from "@trpc/client";
 import { AcquisitionEvents, acquisitionEventsPath } from "../../src/runtime/acquisition-events";
 import { hashSessionToken } from "../../src/auth";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { createSpaRoutes } from "../../src/http/spa-routes";
 import { BooksRepo } from "../../src/repo";
@@ -16,7 +16,7 @@ import { authRouter } from "../../src/rpc/auth-router";
 
 test("typed mutation clients handle TLS proxy origins and decode cross-origin rejections", async () => {
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   repo.ensureSettings();
   const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "proxy-admin", username: "admin", isAdmin: true });
@@ -65,7 +65,7 @@ test("typed mutation clients handle TLS proxy origins and decode cross-origin re
 
 test("typed API shares JSON-RPC results, validates inputs and preserves session auth", async () => {
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   repo.ensureSettings();
   const user = repo.identity.upsertUser({
@@ -238,7 +238,7 @@ test("the tRPC acquisition stream requires a session and only sends invalidation
   const events = new AcquisitionEvents();
   const abort = new AbortController();
   try {
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     repo.ensureSettings();
     const user = repo.identity.upsertUser({ provider: "local", providerUserId: "sse-reader", username: "reader", isAdmin: false });

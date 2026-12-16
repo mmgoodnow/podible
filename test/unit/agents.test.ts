@@ -5,7 +5,7 @@ import type { Model, ModelProvider, ModelRequest, ModelResponse } from "@openai/
 import { Usage } from "@openai/agents-core";
 
 import { selectManualImportPaths, selectSearchCandidates } from "../../src/library/agents";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings, parseSettings } from "../../src/settings";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
@@ -302,7 +302,7 @@ describe("agent decisions", () => {
 
   test("search agent inspect tool can inspect torrent file list before selecting", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
 
     const torrentUrl = "https://example.com/twilight-saga.torrent";
@@ -397,7 +397,7 @@ describe("agent decisions", () => {
 
   test("book inspection failures never send credential-bearing errors to the model", async () => {
     using db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const url = "https://indexer.invalid/download?apikey=fixture-book-secret";
     const originalFetch = globalThis.fetch;
@@ -428,7 +428,7 @@ describe("agent decisions", () => {
   test("forced/configured search agents inspect all oppositely tagged candidates even when fallback selects nothing", async () => {
     for (const media of ["audio", "ebook"] as const) {
       const db = new Database(":memory:");
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       const wrongTag = media === "audio" ? "EPUB" : "MP3";
       const correctFile = media === "audio" ? "Foundation.m4b" : "Foundation.epub";
@@ -519,7 +519,7 @@ describe("agent decisions", () => {
 
   test("failed GUID and URL may identify new content, but unknown and explicitly failed hashes stay excluded", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const book = repo.catalog.createBook({ title: "Foundation", author: "Isaac Asimov" });
     const url = "https://example.invalid/mutable.torrent";

@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { recoverMissingTorrentSource } from "../../src/media/recovery-source";
@@ -11,7 +11,7 @@ import { createFixtureMovieServices } from "../fixtures/movie-services";
 
 test("source recovery rejects symlink/wrong-size ambiguity and waits past stale completion before accepting a recheck", async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "recovery-source-")));
-  const db = new Database(":memory:"); runMigrations(db);
+  const db = new Database(":memory:"); initializeApplication(db);
   const repo = new BooksRepo(db), fixture = createFixtureMovieServices(root);
   const offer = fixture.addOffer("known", 1280), metainfo = await fixture.services.fetchMetainfo(offer);
   const metadata = inspectMetainfo(metainfo), sourceRoot = path.join(root, "downloads", "recovery");

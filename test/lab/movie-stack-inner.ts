@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { startFixturePeer } from "./fixture-peer";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { createPodibleFetchHandler } from "../../src/http";
 import { testWorker } from "../fixtures/native-worker";
@@ -173,7 +173,7 @@ const sectionId = String(
   sections.find((entry: any) => entry.title === `Podible POC ${runId}`).key,
 );
 const db = new Database(`${root}/app.sqlite`);
-runMigrations(db);
+initializeApplication(db);
 const repo = new BooksRepo(db);
 const settings = repo.ensureSettings();
 settings.movies = {

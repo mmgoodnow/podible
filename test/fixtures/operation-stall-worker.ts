@@ -1,13 +1,13 @@
 import { Database } from "bun:sqlite";
 import { parentPort } from "node:worker_threads";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { currentEffects, effectPhase } from "../../src/runtime/execution-effects";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
 
 const port = parentPort!;
 using db = new Database(":memory:");
-runMigrations(db);
+initializeApplication(db);
 const repo = new BooksRepo(db);
 repo.ensureSettings();
 repo.createJob({ type: "metadata_hydration", payload: { secret: "private-payload" } });

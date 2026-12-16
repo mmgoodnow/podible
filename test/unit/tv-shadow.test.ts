@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { BooksRepo } from "../../src/repo";
 import { observedFiles } from "../../src/media/observed-files";
 import { evaluateTvShadow, projectTvShadowObservation, queueTvShadowCase, syncTvShadow, type TVShadowServices } from "../../src/tv/shadow";

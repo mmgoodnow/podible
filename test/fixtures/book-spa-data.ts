@@ -4,13 +4,13 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 
 export async function createBookSpaData() {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-book-spa-"));
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
   settings.libraryRoot = root;

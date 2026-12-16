@@ -102,7 +102,7 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
       if (changeMember) {
         const member = Array.from(new Bun.Glob("downloads/**/E1.mkv").scanSync({ cwd: root, onlyFiles: false }));
         expect(member).toHaveLength(1);
-        if (changeMember === "owner") db.exec("UPDATE media_torrents SET ownership_tag='other'");
+        if (changeMember === "owner") db.exec("UPDATE torrent_keys SET ownership_tag='other'");
         else await utimes(path.join(root, member[0]!), 1, 1);
         await execute("resume");
         expect(repo.getJobStatus(jobId)).toBe("failed");

@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import {
   evaluateMovieShadow,
@@ -23,7 +23,7 @@ test("shadow observes independently, deduplicates immutable inputs, and never mo
     await fs.mkdtemp(path.join(os.tmpdir(), "shadow-")),
   );
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
   settings.movies.shadow = {
@@ -123,7 +123,7 @@ test("shadow observes independently, deduplicates immutable inputs, and never mo
 
 test("Radarr base-path redirects fail explicitly without forwarding credentials", async () => {
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const settings = new BooksRepo(db).ensureSettings();
   settings.movies.shadow.radarrUrl = "http://radarr:7878";
   settings.movies.shadow.radarrApiKey = "private";
@@ -149,7 +149,7 @@ test("Radarr base-path redirects fail explicitly without forwarding credentials"
 test("shadow jobs execute through SQLite without native movie requests; RPC is admin-only", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "shadow-execution-"));
   const db = new Database(path.join(root, "app.sqlite"));
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
   settings.movies.shadow.enabled = true;
@@ -220,7 +220,7 @@ test("shadow jobs execute through SQLite without native movie requests; RPC is a
 
 test("Radarr observer is GET-only, covers blocked imports/history, and discards credential-bearing data", async () => {
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const settings = new BooksRepo(db).ensureSettings();
   settings.movies.shadow.radarrUrl = "http://radarr:7878";
   settings.movies.shadow.radarrApiKey = "private-key";

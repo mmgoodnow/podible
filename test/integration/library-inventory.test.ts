@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { BooksRepo } from "../../src/repo";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { libraryInventorySchema, readLibraryInventory } from "../../src/media/library-inventory";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
@@ -15,7 +15,7 @@ import { hashSessionToken } from "../../src/auth";
 
 async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "library-inventory-")));
-  const db = new Database(":memory:"); runMigrations(db);
+  const db = new Database(":memory:"); initializeApplication(db);
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.libraryRoot = path.join(root, "books");
   settings.movies.managedRoot = path.join(root, "movies"); settings.tv.managedRoot = path.join(root, "tv");

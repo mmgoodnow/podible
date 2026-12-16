@@ -4,7 +4,7 @@ import path from "node:path";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { hashSessionToken } from "../../src/auth";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { CURRENT_OPENLIBRARY_METADATA_VERSION } from "../../src/library/hydration";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
@@ -13,7 +13,7 @@ test("server starts durable media execution, serves its published asset, and dra
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-server-execution-"));
   const db = new Database(path.join(root, "podible.sqlite"));
   db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   repo.updateSettings(defaultSettings({ libraryRoot: path.join(root, "library") }));
   const book = repo.catalog.createBook({ title: "Acceptance PDF", author: "Fixture" });

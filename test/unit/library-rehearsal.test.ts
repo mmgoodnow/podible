@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { link, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { advanceRehearsal, prepareRehearsal, rehearsalStatus } from "../../src/media/library-rehearsal";
 
@@ -13,7 +13,7 @@ async function fixture(mode: "radarr" | "sonarr" = "radarr", amount = 1) {
   await mkdir(title,{recursive:true});
   await mkdir(destination);
   const db = new Database(path.join(root,"app.sqlite"));
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db), settings = repo.getSettings();
   settings.storageRoot = destination;
   settings.movies.shadow.radarrUrl = "https://migration.invalid/radarr";

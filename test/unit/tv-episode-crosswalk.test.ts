@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { Usage, type ModelProvider, type ModelRequest } from "@openai/agents-core";
 import { BooksRepo } from "../../src/repo";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { mapRequestedEpisodes, validateEpisodeMappingDecisions, type EpisodeMappingResearch } from "../../src/tv/episode-crosswalk";
 import { createEpisodeMappingResearch } from "../../src/tv/episode-mapping-agent";
 import { defaultSettings } from "../../src/settings";
@@ -38,7 +38,7 @@ test("many-to-many season membership maps actual episode identities and persists
   expect(result.entry.episodes[2]!.numbering).toMatchObject([
     { scheme: "tvdb:aired", season: 1950, episode: 1 }, { scheme: "tmdb:aired", season: 1, episode: 3 },
   ]);
-  const db = new Database(":memory:"); runMigrations(db);
+  const db = new Database(":memory:"); initializeApplication(db);
   const repo = new BooksRepo(db);
   try {
     const saved = repo.tv.upsertEntry(result.entry);

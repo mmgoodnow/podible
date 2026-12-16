@@ -5,7 +5,7 @@ import os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import bencode from "bencode";
 import { Database } from "bun:sqlite";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { prepareTransmission } from "../../src/media/managed-transmission";
 import { TransmissionAdapter, TransmissionRpc } from "../../src/media/transmission-client";
@@ -55,7 +55,7 @@ async function docker(...args: string[]) {
   if (await child.exited) throw new Error(`Local daemon lab failed: ${errors}`);
   return text.trim();
 }
-const db = new Database(path.join(base, "app.sqlite")); runMigrations(db);
+const db = new Database(path.join(base, "app.sqlite")); initializeApplication(db);
 const repo = new BooksRepo(db), settings = repo.ensureSettings();
 settings.movies.managedRoot = root; repo.updateSettings(settings);
 let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;

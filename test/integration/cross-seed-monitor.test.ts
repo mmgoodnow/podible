@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { crossSeedCommandSchema, crossSeedCommandHash, crossSeedRegistrationKey, crossSeedStateKey } from "../../src/media/cross-seed-state";

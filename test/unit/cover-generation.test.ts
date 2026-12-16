@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import {
   buildGeneratedCoverPrompt,
   createAiBadgePam,
@@ -16,7 +16,7 @@ import { BooksRepo } from "../../src/repo";
 
 function setupRepo(): { db: Database; repo: BooksRepo } {
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   return { db, repo };
 }

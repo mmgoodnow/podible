@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { scanLibraryRoot } from "../../src/library/scanner";
 import type { WorkerContext } from "../../src/worker/context";
@@ -11,7 +11,7 @@ import type { WorkerContext } from "../../src/worker/context";
 async function fixture(run: (repo: BooksRepo, root: string, db: Database) => Promise<void>) {
   const root = await mkdtemp(path.join(os.tmpdir(), "scanner-durable-"));
   const db = new Database(path.join(root, "library.sqlite"));
-  runMigrations(db);
+  initializeApplication(db);
   const fetch = globalThis.fetch;
   // No metadata or cover requests leave this test process.
   globalThis.fetch = (async () => new Response(JSON.stringify({

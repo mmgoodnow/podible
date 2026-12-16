@@ -1,7 +1,8 @@
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { finalizeJobJournalMigration, openDatabase, runMigrations } from "../../src/db";
+import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { backfillFileProofs } from "../../src/db/lifecycle/file-proofs";
 import { crossSeedCommandHash, crossSeedCommandSchema } from "../../src/media/cross-seed-state";

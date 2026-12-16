@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
+import { finalizeJobJournalMigration } from "../../src/db";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { convertLifecycle } from "../../src/db/lifecycle/convert";
 
 const start = "2026-01-01T00:00:00.000Z";

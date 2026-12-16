@@ -3,14 +3,14 @@ import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { testWorker } from "../fixtures/native-worker";
 import { queuePeriodicJob } from "../../src/worker/periodic";
 
 async function fixture() {
   const root = await mkdtemp(path.join(os.tmpdir(), "periodic-work-"));
-  const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
+  const db = new Database(path.join(root, "app.sqlite")); initializeApplication(db);
   const repo = new BooksRepo(db); repo.ensureSettings();
   return { root, db, repo, ctx: { repo, getSettings: () => repo.getSettings(), onLog() {} } };
 }

@@ -1,13 +1,13 @@
 import { copyId } from "../../src/media/reuse-command";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { runWorker } from "../../src/worker";
 
 test("pending copy checks run even when job admission is unavailable", async () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
   const kind = "dispatch-selected-copies";

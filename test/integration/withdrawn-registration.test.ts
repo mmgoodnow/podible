@@ -1,9 +1,9 @@
-import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { openDatabase, runMigrations } from "../../src/db";
+import { openDatabase } from "../../src/db";
+import { application } from "../fixtures/application";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
 import { TorrentNotFoundError, type DownloadLocation, type TorrentClient } from "../../src/media/torrent-client";
@@ -31,8 +31,7 @@ function enqueue(repo: BooksRepo, media: Media) {
 }
 
 test("an archived failure has no writer and cannot prevent withdrawal", () => {
-  using db = new Database(":memory:");
-  runMigrations(db);
+  using db = openDatabase(":memory:");
   db.exec(`CREATE TABLE terminal_history(job_id INTEGER PRIMARY KEY,run_id TEXT,generation INTEGER,
     type TEXT,status TEXT,updated_at TEXT,error TEXT,attempt_count INTEGER,failure_json TEXT)`);
   const repo = new BooksRepo(db);
@@ -49,13 +48,9 @@ test("an archived failure has no writer and cannot prevent withdrawal", () => {
   expect(repo.getJobStatus(id)).toBe("failed");
 });
 
-async function exercise(root: string, media: Media, storage: "shared" | "legacy", scenario: Scenario) {
+async function exercise(root: string, media: Media, storage: "fresh" | "converted", scenario: Scenario) {
   const file = path.join(root, "app.sqlite");
-  if (storage === "legacy") {
-    using legacy = new Database(file);
-    runMigrations(legacy);
-  }
-  let db = openDatabase(file);
+  let db = application(file,storage);
   try {
     let repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
@@ -128,8 +123,7 @@ async function exercise(root: string, media: Media, storage: "shared" | "legacy"
       expect(repo.getJobExecution(jobId)?.run_id).toBe(runId);
       expect(repo[media].requestById(requestId)?.withdrawn_at).toEqual(expect.any(String));
       expect(repo[media].acquisition(acquisition.id)?.finished_at).toEqual(expect.any(String));
-      if (storage === "shared")
-        expect(db.query("SELECT status FROM lifecycle_acquisitions").values()).toEqual([["cancelled"]]);
+      expect(db.query("SELECT status FROM lifecycle_acquisitions").values()).toEqual([["cancelled"]]);
       expect(tokens()).toEqual([token]);
       expect(repo[media].torrent(clientId, infoHash)).toBeNull();
       expect(linked()).toEqual([]);
@@ -186,7 +180,7 @@ async function exercise(root: string, media: Media, storage: "shared" | "legacy"
 }
 
 for (const media of ["movies", "tv"] as const) {
-  for (const storage of ["shared", "legacy"] as const) {
+  for (const storage of ["fresh", "converted"] as const) {
     test.each([...scenarios])(`${media} withdrawal settles the original add after restart: %s (${storage})`, async scenario => {
       const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "withdrawn-registration-")));
       try {

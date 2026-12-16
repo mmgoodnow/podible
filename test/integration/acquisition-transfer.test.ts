@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hashSessionToken } from "../../src/auth";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { queueMovieAcquisition } from "../../src/movies/service";
@@ -16,7 +16,7 @@ import { fixtureMovie } from "../fixtures/movie-services";
 
 test("movie transfer samples stay scoped to an owned active download, dedupe subscribers, and stop on revocation", async () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db), root = await realpath(await mkdtemp(join(tmpdir(), "podible-transfer-")));
   const abort = new AbortController();
   try {

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { releaseOfferFromResult } from "../../src/media/offers";
 import { refreshFeedOffer } from "../../src/media/feed-offers";
@@ -36,7 +36,7 @@ test("changed torrent contents under the same GUID receive distinct acquisition 
 });
 test("inbox replay refreshes an expiring URL without fanout and queued acquisition resolves the latest payload", () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const now = new Date().toISOString();
   repo.releaseInbox.ensureFeed("fixture", "Fixture", "movie", now);

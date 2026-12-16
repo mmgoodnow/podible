@@ -20,7 +20,11 @@ for one layer, not for integration with the server.
 Cyprus switched to revision 31 on CD build `2dd217dc`. No automatic
 conversion on startup. The old runtime paths are now removable independently
 of worker consolidation. Do not maintain dual writes. Keep the old image and
-offline converter available for the rollback window.
+offline converter available for the rollback window. The new application
+refuses databases without an installation marker before switching journal
+mode. Only offline tools and historical test fixtures import the old schema
+migrations. Use the pinned old image with the original closed database
+for rollback rehearsal, not the new binary on unconverted storage.
 
 - Restored a closed backup using the previous `0876077b` image twice in
   isolation. Compared book selections, users, sessions and operation states

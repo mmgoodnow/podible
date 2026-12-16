@@ -3,13 +3,13 @@ import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { buildLibraryPlayback } from "../../src/rpc/shared";
 
 function setupRepo(): { db: Database; repo: BooksRepo } {
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   return { db, repo };
 }
@@ -203,7 +203,11 @@ describe("books repo", () => {
   test("explicit retry records one command without replacing domain input or inventing lifecycle state", () => {
     const { db, repo } = setupRepo();
 
-    const job = repo.createJob({ type: "download", status: "queued", payload: { infoHash: "abc123" } });
+    const book = repo.catalog.createBook({title:"Retry",author:"Fixture"});
+    const infoHash = "a".repeat(40);
+    const release = repo.bookReleases.create({bookId:book.id,mediaType:"audio",title:"Retry",provider:"mock",
+      infoHash,url:"https://example.invalid/retry",status:"downloading"});
+    const job = repo.createJob({type:"download",bookId:book.id,releaseId:release.id,authorization:"independent",payload:{infoHash}});
     setJob(repo, job.id, {
         status: "failed" as const, error: "temporary socket error", attempt_count: 1,
         next_run_at: null, updated_at: job.updated_at,
@@ -212,7 +216,7 @@ describe("books repo", () => {
     const rescheduled = repo.retryJob(job.id);
     expect(rescheduled.status).toBe("queued");
     expect(rescheduled.error).toBeNull();
-    expect(JSON.parse(rescheduled.payload_json ?? "{}").infoHash).toBe("abc123");
+    expect(JSON.parse(rescheduled.payload_json ?? "{}").infoHash).toBe(infoHash);
     repo.retryJob(job.id);
     expect(repo.pendingJobs()).toMatchObject([{ id: job.id }]);
     expect(repo.pendingJobs()).toHaveLength(1);
@@ -547,11 +551,13 @@ describe("books repo", () => {
       sequenceInManifestation: 0,
       files: [{ path: "/tmp/pending-part.mp3", size: 1000, start: 0, end: 999, durationMs: 30 * 60_000 }]
     });
+    repo.bookTorrents.reserve({infoHash:release.info_hash,bookId:book.id,clientId:"fixture",rootPath:"/tmp",rootToken:crypto.randomUUID()});
+    repo.bookTorrents.attach(release.info_hash,release.id);
     repo.createJob({
       type: "import",
       bookId: book.id,
       releaseId: release.id,
-      payload: { manifestationId: manifestation.id, sequenceInManifestation: 0 }
+      payload: { infoHash:release.info_hash, manifestationId: manifestation.id, sequenceInManifestation: 0 }
     });
 
     expect(repo.assets.deleteAsset(asset.id)).toBe(true);

@@ -9,10 +9,11 @@ import bencode from "bencode";
 import type { Model, ModelProvider, ModelRequest, ModelResponse } from "@openai/agents-core";
 import { Usage } from "@openai/agents-core";
 
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
+import { ensureBookTorrentAdded } from "../../src/media/book-torrents";
 import { runWorker } from "../../src/worker";
 import { downloadPollDecision } from "../../src/media/download-lifecycle";
 import { processAcquireJob } from "../../src/worker/acquire";
@@ -81,7 +82,7 @@ describe("worker acquire auto-acquire retries", () => {
     });
 
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     repo.updateSettings(
       defaultSettings({
@@ -160,7 +161,7 @@ describe("worker acquire auto-acquire retries", () => {
     });
 
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     repo.updateSettings(
       defaultSettings({
@@ -243,7 +244,7 @@ describe("worker acquire auto-acquire retries", () => {
     });
 
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     repo.updateSettings(
       defaultSettings({
@@ -311,8 +312,8 @@ describe("worker acquire auto-acquire retries", () => {
       ]);
       const downloadPayloads = repo
         .listJobsByType("download")
-        .map((job) => JSON.parse(job.payload_json ?? "{}"))
-        .sort((a, b) => a.sequenceInManifestation - b.sequenceInManifestation);
+        .map((job) => repo.acquisitionParts!.requireDestination(job))
+        .sort((a, b) => a.sequenceInManifestation! - b.sequenceInManifestation!);
       expect(downloadPayloads).toMatchObject([
         { manifestationId: manifestations[0]?.id, sequenceInManifestation: 0, preferAgentImport: true },
         { manifestationId: manifestations[0]?.id, sequenceInManifestation: 1, preferAgentImport: true }
@@ -330,39 +331,19 @@ describe("worker acquire auto-acquire retries", () => {
 describe("worker import recovery", () => {
   test("download completion preserves manifestation attachment metadata for import", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
 
-    const infoHash = infoHashFromTorrentBytes(makeTorrentBytes("red-rising-manifestation"));
+    const metainfo = makeTorrentBytes("part-2.m4b");
+    const infoHash = infoHashFromTorrentBytes(metainfo);
     const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "podible-part-")));
-    const part = path.join(root, "part-2.m4b");
-    await writeFile(part, "audio fixture");
-    const rtorrent = startMockRtorrent({
-      preloaded: [infoHash],
-      byHash: {
-        [infoHash]: {
-          name: "Red Rising GraphicAudio Part 2",
-          basePath: part,
-          sizeBytes: 1234,
-          completeAfterPolls: 1
-        }
-      }
-    });
-
-    repo.updateSettings(
-      defaultSettings({
-        auth: { mode: "plex" },
-        rtorrent: {
-          transport: "http-xmlrpc",
-          url: rtorrent.url,
-          username: "",
-          password: ""
-        }
-      })
-    );
-
-    repo.updateSettings({ ...repo.getSettings(), libraryRoot: path.join(root, "library") });
+    const client = new MockBookTorrentClient(path.join(root,".podible","downloads"));
+    repo.updateSettings(defaultSettings({libraryRoot:root}));
     const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
+    await ensureBookTorrentAdded(repo,repo.getSettings(),book.id,metainfo,{bookTorrentClient:client});
+    const record = client.records.get(infoHash)!;
+    await writeFile(record.files[0]!.path,Buffer.alloc(10));
+    Object.assign(record.snapshot,{state:"seeding",complete:true,bytesDone:10});
     const manifestation = repo.assets.addManifestation({
       bookId: book.id,
       kind: "audio",
@@ -378,6 +359,7 @@ describe("worker import recovery", () => {
       url: "https://example.com/red-rising-part-2.torrent",
       status: "downloading"
     });
+    repo.bookTorrents.attach(infoHash,release.id);
     const downloadJob = repo.createJob({
       type: "download",
       bookId: book.id,
@@ -394,6 +376,7 @@ describe("worker import recovery", () => {
       const result = await processDownloadJob(
         {
           repo,
+          bookTorrentClient: client,
           getSettings: () => repo.getSettings(),
           onLog: () => {}
         },
@@ -406,7 +389,6 @@ describe("worker import recovery", () => {
         manifestation_id: manifestation.id, sequence_in_manifestation: 1, source_release_id: release.id,
       });
     } finally {
-      rtorrent.stop();
       db.close();
       await rm(root, { recursive: true, force: true });
     }
@@ -414,7 +396,7 @@ describe("worker import recovery", () => {
 
   test("skips wrong-file agent reimport when only one importable file exists", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
 
     const root = await mkdtemp(path.join(os.tmpdir(), "books-wrong-file-single-importable-"));
@@ -497,7 +479,7 @@ describe("worker import recovery", () => {
 
   test("queues forced agent acquire when deterministic import cannot map files", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
 
     const root = await mkdtemp(path.join(os.tmpdir(), "books-import-recovery-"));
@@ -639,7 +621,7 @@ describe("worker import recovery", () => {
 describe("worker stalled torrent recovery", () => {
   test("queues forced agent reacquire when rTorrent has stalled past the shared deadline", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const infoHash = infoHashFromTorrentBytes(makeTorrentBytes("stalled-download"));
     const rtorrentUrl = "http://rtorrent.mock/RPC2";
@@ -762,7 +744,7 @@ describe("worker stalled torrent recovery", () => {
 
   test("after the stall window a tracker warning still allows recovery instead of notifying", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const infoHash = infoHashFromTorrentBytes(makeTorrentBytes("manual-attention"));
     const rtorrentUrl = "http://rtorrent.mock/RPC2";
@@ -866,7 +848,7 @@ describe("worker stalled torrent recovery", () => {
 
   test("notifies when an auto-reacquire job exhausts its retries", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const pushoverBodies: string[] = [];
 

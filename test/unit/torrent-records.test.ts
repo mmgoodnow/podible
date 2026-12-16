@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { runMigrations } from "../../src/db";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { BooksRepo } from "../../src/repo";
 import { BOOK_TORRENTS_SCHEMA_SQL } from "../../src/media/book-torrents-schema";
 import type { BookTorrentBinding } from "../../src/media/book-torrents";

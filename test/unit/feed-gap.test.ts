@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { feedIdentity, feedReleaseKey } from "../../src/media/release-inbox";
 import { IndexerError, indexerFailure } from "../../src/media/indexer-errors";
@@ -15,7 +15,7 @@ function result(key: string): SearchResult<"movie"> {
     guid: key, infoHash: null, seeders: null, leechers: null, raw: {} };
 }
 function setup() {
-  const db = new Database(":memory:"); runMigrations(db); const repo = new BooksRepo(db); repo.ensureSettings();
+  const db = new Database(":memory:"); initializeApplication(db); const repo = new BooksRepo(db); repo.ensureSettings();
   const id = feedIdentity(source, "movie"), before = "2026-11-01T00:00:00.000Z";
   repo.releaseInbox.ensureFeed(id, source.name, "movie", before);
   repo.releaseInbox.succeed(id, feedReleaseKey(result("old")), null, before);

@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, lstatSync, mkdtempSync, rmSync, statSync } fr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { runMigrations } from "../src/db";
+import { runMigrations } from "../src/db/offline-migrations";
 import { revision } from "../src/db/lifecycle/installation";
 import { upgradeInstallation } from "../src/db/lifecycle/upgrade";
 import { videoVersionKeys } from "../src/db/lifecycle/video-versions";

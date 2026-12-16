@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -11,7 +11,7 @@ import { notifyJobFailure } from "../../src/worker/failure";
 
 test("job handoffs and manifestations have stable retry identities", () => {
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const book = repo.catalog.createBook({ title: "Acceptance", author: "Test" });
   const makeJob = () => repo.createJob({ type: "import", bookId: book.id, idempotencyKey: "download:1:import" });
@@ -24,7 +24,7 @@ test("job handoffs and manifestations have stable retry identities", () => {
 
 test("superseded execution cannot publish or complete after cancellation", () => {
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const book = repo.catalog.createBook({ title: "Acceptance", author: "Test" });
   const job = repo.createJob({ type: "acquire", bookId: book.id });
@@ -48,7 +48,7 @@ test("superseded execution cannot publish or complete after cancellation", () =>
 test("durable import respects the filesystem-refresh lane", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-execution-lane-"));
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   repo.updateSettings(defaultSettings({ libraryRoot: path.join(root, "library") }));
   const book = repo.catalog.createBook({ title: "Lane fixture", author: "Test" });
@@ -86,7 +86,7 @@ test("durable import respects the filesystem-refresh lane", async () => {
 
 test("failure notifications cannot mutate authoritative execution status or attempts", async () => {
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const job = repo.createJob({ type: "metadata_hydration", payload: {}, maxAttempts: 1 });
   const ctx = { repo, getSettings: () => defaultSettings(), onLog: () => {} };

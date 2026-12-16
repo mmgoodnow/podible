@@ -7,7 +7,7 @@ import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import JSZip from "jszip";
 
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { BooksRepo } from "../../src/repo";
 import { hashSessionToken } from "../../src/auth";
@@ -166,7 +166,7 @@ describe("books e2e", () => {
     });
 
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     repo.updateSettings(
       defaultSettings({

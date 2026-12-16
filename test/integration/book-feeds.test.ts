@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
+import { initializeApplication, finalizeJobJournalMigration } from "../../src/db";
 import type { MediaType } from "../../src/app-types";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
@@ -61,7 +61,7 @@ function release(
 }
 function setup(native = false) {
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   if (native) finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db);
   repo.ensureSettings();
@@ -778,7 +778,7 @@ test("later RSS parts reuse earlier incomplete candidates and preserve agent par
     const downloads = f.repo
       .listJobsByType("download")
       .reverse()
-      .map((job) => JSON.parse(job.payload_json!));
+      .map((job) => f.repo.acquisitionParts!.requireDestination(job));
     expect(downloads.map((payload) => payload.manifestationId)).toEqual([
       manifestations[0].id,
       manifestations[0].id,
@@ -951,10 +951,13 @@ test("multipart RSS replay completes remaining parts after its first part has al
       "Second-part transport interrupted",
     );
     const firstDownload = f.repo.listJobsByType("download")[0];
-    const firstPayload = JSON.parse(firstDownload.payload_json!);
+    const firstPayload = f.repo.acquisitionParts!.requireDestination(firstDownload);
+    if (firstPayload.manifestationId == null) throw new Error("Expected a multipart selection");
+    const edition = firstPayload.manifestationId;
     const finishPart = async (job: typeof firstDownload) => {
-      const {manifestationId, sequenceInManifestation} = JSON.parse(job.payload_json!);
-      expect(manifestationId).toBe(firstPayload.manifestationId);
+      const {manifestationId, sequenceInManifestation} = f.repo.acquisitionParts!.requireDestination(job);
+      if (manifestationId == null || sequenceInManifestation == null) throw new Error("Expected an assigned part");
+      expect(manifestationId).toBe(edition);
       const file = path.join(root, `part-${sequenceInManifestation}.m4b`);
       await fs.writeFile(file, Buffer.alloc(100));
       f.repo.assets.addAsset({
@@ -977,7 +980,7 @@ test("multipart RSS replay completes remaining parts after its first part has al
     expect(downloads).toHaveLength(2);
     expect(
       downloads.map(
-        (job) => JSON.parse(job.payload_json!).sequenceInManifestation,
+        (job) => f.repo.acquisitionParts!.requireDestination(job).sequenceInManifestation,
       ),
     ).toEqual([0, 1]);
     expect(await finishPart(downloads[1]!)).toBe("active");

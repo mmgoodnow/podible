@@ -5,7 +5,7 @@ import path from "node:path";
 import os from "node:os";
 import bencode from "bencode";
 import { createHash, randomUUID } from "node:crypto";
-import { runMigrations } from "../../src/db";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { stewardshipBindingPage, TorrentStewardship, verifyStewardshipDirectory } from "../../src/media/torrent-stewardship";

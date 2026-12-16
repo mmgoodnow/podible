@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { runMigrations } from "../../src/db";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { TvRepo } from "../../src/tv/repo";
 import { tvCatalogEntrySchema, type TvCatalogEntry, type TvContentFile } from "../../src/tv/types";
 import type { TorrentSnapshot } from "../../src/media/torrent-client";

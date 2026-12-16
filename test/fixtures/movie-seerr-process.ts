@@ -1,6 +1,6 @@
 import { appendFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { testWorker } from "./native-worker";
 import { createFixtureMovieServices } from "./movie-services";
@@ -8,7 +8,7 @@ import { createFixtureSeerrSource, seerrRequest } from "./seerr";
 
 const [root, stopAt = ""] = process.argv.slice(2);
 const db = new Database(`${root}/app.sqlite`);
-runMigrations(db);
+initializeApplication(db);
 db.exec("CREATE TABLE IF NOT EXISTS fixture_seerr_calls (kind TEXT)");
 const repo = new BooksRepo(db);
 const fixture = createFixtureMovieServices(root);

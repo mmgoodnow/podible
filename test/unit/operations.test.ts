@@ -8,7 +8,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { LostLease } from "../../src/runtime/lease";
 import { OperationStore, type Claim } from "../../src/db/operations";
 
@@ -69,7 +69,7 @@ function fixture() {
   const root = mkdtempSync(join(tmpdir(), "operation-"));
   const file = join(root, "app.sqlite");
   const db = new Database(file);
-  runMigrations(db);
+  initializeApplication(db);
   db.exec("CREATE TABLE effects (id TEXT PRIMARY KEY)");
   const second = new Database(file);
   let now = 100;

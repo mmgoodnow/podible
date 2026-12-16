@@ -6,7 +6,7 @@ import { RejectedRelease } from "@podible/engine/acquisition";
 import { Database } from "bun:sqlite";
 import { Usage, type ModelProvider, type ModelRequest } from "@openai/agents-core";
 import { agentUsagePrometheus, withAgentUsageAccounting } from "../../src/agent-usage";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { selectManualImportPaths, selectSearchCandidates } from "../../src/library/agents";
 import type { DecisionsTransport } from "../../src/media/decisions";
 import { createMovieDecider } from "../../src/movies/agents";
@@ -89,7 +89,7 @@ const noMetainfo = async () => { throw new Error("Unexpected torrent inspection"
 
 test("all six acquisition questions accept a screened local candidate without running Responses", async () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db), book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
   const mock = decisions();
   const audioOffer = { ...offer, title: "Dune Frank Herbert Audiobook M4B", mediaType: "audio" as const, guid: "private-evidence", leechers: 0, raw: {} };
@@ -120,7 +120,7 @@ test("all six acquisition questions accept a screened local candidate without ru
 
 test("abstention escalates to real local tool execution in each new review path", async () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const mock = decisions(["abstain", "abstain", "abstain", "abstain", "abstain"]);
   const book = { id: 4, title: "Dune", author: "Frank Herbert" };
@@ -204,7 +204,7 @@ test("the bounded video cohort accepts twelve screened choices, but not thirteen
 
 test.each([true,false])("a reviewed managed book import cannot fall through to deterministic publish or replay an unowned path (instructions: %s)", async instructions => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db), book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
   const release = repo.bookReleases.create({ bookId: book.id, provider: "fixture", title: "Dune Frank Herbert EPUB", mediaType: "ebook",
     url: offer.url, infoHash: "a".repeat(40) });

@@ -5,7 +5,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { ensureBookTorrentAdded } from "../../src/media/book-torrents";
 import { createOrphanRetirementFence } from "../../src/media/torrent-retirement-admission";
@@ -14,7 +14,7 @@ import { MockBookTorrentClient } from "../mocks/book-torrents";
 
 async function producerFixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "torrent-use-")));
-  const db = new Database(":memory:"); runMigrations(db);
+  const db = new Database(":memory:"); initializeApplication(db);
   const repo = new BooksRepo(db), settings = repo.ensureSettings(); settings.libraryRoot = root; repo.updateSettings(settings);
   const book = repo.catalog.createBook({ title: "Admission", author: "Fixture" });
   const client = new MockBookTorrentClient(path.join(root, ".podible", "downloads"), "transmission:11111111-1111-4111-8111-111111111111");

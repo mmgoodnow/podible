@@ -4,7 +4,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
@@ -15,7 +15,7 @@ import { fixtureTvEntry } from "./tv-catalog";
 
 const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "recovery-spa-")));
 const db = new Database(":memory:");
-runMigrations(db);
+initializeApplication(db);
 const repo = new BooksRepo(db);
 const settings = repo.ensureSettings();
 settings.movies.managedRoot = path.join(root, "movies");

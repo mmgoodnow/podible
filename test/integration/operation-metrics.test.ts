@@ -3,13 +3,13 @@ import { expect, test } from "bun:test";
 import { Worker } from "node:worker_threads";
 import { once } from "node:events";
 import { hashSessionToken } from "../../src/auth";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { BooksRepo } from "../../src/repo";
 
 test("oldest queue age starts at eligibility, including due waits and expired leases", () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const now = Date.now();
   const age = () => repo.operations.queueAgeSeconds(now);
@@ -38,7 +38,7 @@ test("oldest queue age starts at eligibility, including due waits and expired le
 
 test("authenticated metrics see background stalls through late settlement without identity labels", async () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   repo.ensureSettings();
   const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "test", username: "Admin", isAdmin: true });

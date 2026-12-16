@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { RecoveryService } from "../../src/media/recovery";
 import { queueMovieAcquisition, movieRequestView } from "../../src/movies/service";
@@ -13,7 +13,7 @@ import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-serv
 
 for (const loseSeed of [false, true]) test(`SQLite restores a lost selected movie at equal quality; seed loss=${loseSeed}`, async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "missing-movie-")));
-  const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
+  const db = new Database(path.join(root, "app.sqlite")); initializeApplication(db);
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.movies.managedRoot = root; settings.movies.plexViewPath = "/fixture/movies";
   repo.updateSettings(settings);

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { indexerFailure } from "../../src/media/indexer-errors";
 import type { SearchResult } from "../../src/media/indexer-gateway";
 import { feedIdentity, feedReleaseKey } from "../../src/media/release-inbox";
@@ -32,7 +32,7 @@ const release: SearchResult<"movie"> = {
 
 function setup() {
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   return { db, repo: new BooksRepo(db) };
 }
 

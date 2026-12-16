@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { processCoverGenerationJob } from "../../src/library/cover-generation";
 import { BooksRepo } from "../../src/repo";
 import { testWorker } from "../fixtures/native-worker";
@@ -12,7 +12,7 @@ test("SQLite cover retry after reopening reuses the paid image artifact", async 
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-cover-sqlite-"));
   const databasePath = path.join(root, "books.sqlite");
   let db = new Database(databasePath);
-  runMigrations(db);
+  initializeApplication(db);
   let repo = new BooksRepo(db);
   repo.updateSettings({ ...repo.getSettings(), libraryRoot: path.join(root, "library") });
   const book = repo.catalog.createBook({ title: "Cover recovery", author: "Fixture" });

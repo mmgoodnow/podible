@@ -6,7 +6,7 @@ import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import JSZip from "jszip";
 
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import {
   buildChunkPlan,
   extractGlossaryTerms,
@@ -93,7 +93,7 @@ async function createMinimalEpub(filePath: string): Promise<void> {
 
 function setupRepo(): { db: Database; repo: BooksRepo } {
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   return { db, repo: new BooksRepo(db) };
 }
 

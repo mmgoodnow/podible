@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { metricsWork } from "../../src/db/operation-jobs";
 import { metricsId } from "../../src/db/operations";
 import { BooksRepo } from "../../src/repo";
@@ -9,7 +9,7 @@ import { claimJob } from "../../src/worker/operation-admission";
 
 test("only an expired disposable observation stops blocking handoff and exclusive admission", () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const ops = repo.operations;
   ops.enqueue(metricsId, metricsWork.kind, "observe", { v: 1 });

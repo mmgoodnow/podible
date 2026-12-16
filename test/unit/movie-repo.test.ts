@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { runMigrations, finalizeJobJournalMigration } from "../../src/db";
+import { finalizeJobJournalMigration } from "../../src/db";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { BooksRepo } from "../../src/repo";
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
 import { queueMovieAcquisition } from "../../src/movies/service";

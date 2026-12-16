@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { handlers } from "../../src/worker/dispatcher";
 import { isMachineJob, JOB_TYPES, jobPolicy } from "../../src/job-types";
@@ -11,7 +11,7 @@ import { executeMethod } from "../../src/rpc/framework";
 
 test("every execution job type is accepted and visible through the admin jobs API", async () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "job-types", username: "admin", isAdmin: true });
   const session = repo.identity.createSession(admin.id, "job-types-session");
@@ -31,7 +31,7 @@ test("every execution job type is accepted and visible through the admin jobs AP
 
 test("job definitions have handlers, real limits and unambiguous periodic keys", () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const machines = machineHandlers({repo,getSettings:() => repo.ensureSettings()});
   expect(Object.keys(machines).sort()).toEqual(JOB_TYPES.filter(isMachineJob).sort());

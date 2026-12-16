@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import path from "node:path";
-import { runMigrations, finalizeJobJournalMigration } from "../../../src/db";
+import { initializeApplication, finalizeJobJournalMigration } from "../../../src/db";
 import { BooksRepo } from "../../../src/repo";
 import { defaultSettings } from "../../../src/settings";
 import { lab, parts, initParts } from "./lab";
@@ -16,7 +16,7 @@ if (process.env.CONFIG_DIR !== root || process.env.TMPDIR !== root)
 const run = lab(root, fault);
 const db = new Database(path.join(root, "app.sqlite"));
 db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000");
-runMigrations(db);
+initializeApplication(db);
 if (engine === "sqlite") finalizeJobJournalMigration(db);
 const repo = new BooksRepo(db);
 const services = packServices(run);

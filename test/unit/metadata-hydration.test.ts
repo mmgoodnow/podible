@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { CURRENT_OPENLIBRARY_METADATA_VERSION, openLibraryMetadataStatus } from "../../src/library/hydration";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
@@ -14,7 +14,7 @@ describe("Open Library metadata hydration", () => {
 
   beforeEach(() => {
     db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     repo = new BooksRepo(db);
     originalFetch = globalThis.fetch;
   });

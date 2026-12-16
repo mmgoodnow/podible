@@ -3,14 +3,14 @@ import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { testWorker } from "../fixtures/native-worker";
 
 test("SQLite metadata failures preserve independent book progress and replay completed fetches", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-metadata-execution-"));
   const db = new Database(path.join(root, "books.sqlite"));
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const missing = repo.catalog.createBook({ title: "Missing", author: "Author" });
   const secondMissing = repo.catalog.createBook({ title: "Missing Two", author: "Author" });

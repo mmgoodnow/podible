@@ -6,7 +6,8 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ReleaseStore } from "@podible/lifecycle/store";
-import { openDatabase, runMigrations } from "../../src/db";
+import { openDatabase } from "../../src/db";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { BooksRepo } from "../../src/repo";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import {

@@ -2,7 +2,7 @@ import { setJob, seedJob } from "../fixtures/jobs";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
@@ -11,7 +11,7 @@ import { fixtureTvEntry } from "../fixtures/tv-catalog";
 
 test("shared local catalog is user-safe, published-only, bounded and independent of providers", async () => {
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   const owner = repo.identity.upsertUser({ provider: "local", providerUserId: "catalog-owner", username: "Private owner", isAdmin: false });
   const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "catalog-reader", username: "Reader", isAdmin: false });

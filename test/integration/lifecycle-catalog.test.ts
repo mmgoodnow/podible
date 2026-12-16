@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { installLifecycle } from "@podible/lifecycle/schema";
-import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
+import { finalizeJobJournalMigration } from "../../src/db";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { exportSuspensions, importCatalog } from "../../src/db/lifecycle/catalog";
 
 const added = "2026-01-01T00:00:00.000Z";

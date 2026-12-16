@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { agentUsagePrometheus, withAgentUsageAccounting } from "../../src/agent-usage";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { factsFromVideoProbe } from "@podible/video/probe";
 import { defaultVideoQualityPolicy, evaluateVideoQuality } from "@podible/video/quality";
 import { BooksRepo } from "../../src/repo";
@@ -69,7 +69,7 @@ const fixtures = [
 
 async function replay(fixture: Fixture, format: "compact" | "objects", apiKey: string) {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const verifier = createTvDecider(defaultSettings({ agents: { apiKey } }), undefined, undefined, undefined, undefined, format);
   const start = performance.now();

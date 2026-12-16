@@ -1,13 +1,13 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { beginDownloadAdd, withTorrentRegistration, withTorrentUse } from "../../src/media/torrent-use";
 import { withExecutionEffects } from "../../src/runtime/execution-effects";
 
 function fixture() {
-  const db = new Database(":memory:"); runMigrations(db);
+  const db = new Database(":memory:"); initializeApplication(db);
   const repo = new BooksRepo(db), ref = { clientId: `transmission:${randomUUID()}`, infoHash: "a".repeat(40) };
   const scope = { jobId: 1, runId: randomUUID(), stepName: "add", signal: new AbortController().signal };
   const users = () => (JSON.parse((db.query("SELECT value_json FROM app_state WHERE key LIKE 'torrent-retirement:admission:%'").get() as { value_json: string }).value_json) as { users: unknown[] }).users;

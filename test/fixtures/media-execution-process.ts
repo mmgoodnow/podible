@@ -1,5 +1,5 @@
 import { appendFileSync, existsSync, promises as fs } from "node:fs";
-import { Database } from "bun:sqlite";
+import { openDatabase } from "../../src/db";
 import { Usage, type ModelProvider } from "@openai/agents-core";
 import { BooksRepo } from "../../src/repo";
 import type { SyncTransactionCallback } from "../../src/db-transaction";
@@ -8,8 +8,8 @@ import { connectBookTorrentFixture } from "../mocks/book-torrent";
 
 const [root, boundary = ""] = process.argv.slice(2);
 if (!root) throw new Error("Missing fixture root");
-const db = new Database(`${root}/domain.sqlite`);
-db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000");
+const db = openDatabase(`${root}/domain.sqlite`);
+db.exec("PRAGMA busy_timeout=5000");
 const repo = new BooksRepo(db);
 async function checkpoint(name: string) {
   appendFileSync(`${root}/events`, `${name}\n`);

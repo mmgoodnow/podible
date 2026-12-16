@@ -1,9 +1,8 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { openDatabase, runMigrations } from "../../src/db";
+import { application } from "../fixtures/application";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
@@ -32,9 +31,9 @@ scenarios.push(
   { boundary: "before-snatch", mode: "cancel-retry" },
   { boundary: "asset-publication", mode: "cancel-retry" }
 );
-for (const { boundary, mode, shared } of scenarios.flatMap(scenario =>
-  [false,true].map(shared => ({...scenario,shared})))) {
-  test(`real media pipeline survives ${mode} at ${boundary} (${shared ? "shared" : "legacy"})`, async () => {
+for (const { boundary, mode, layout } of scenarios.flatMap(scenario =>
+  (["fresh","converted"] as const).map(layout => ({...scenario,layout})))) {
+  test(`real media pipeline survives ${mode} at ${boundary} (${layout})`, async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "podible-media-crash-"));
     const a = bookTorrentMetainfo("part-a.mp3"),
       b = bookTorrentMetainfo("part-b.mp3");
@@ -51,9 +50,8 @@ for (const { boundary, mode, shared } of scenarios.flatMap(scenario =>
     const torrentServer = startBookTorrentFixture(bookTorrentClient);
     await writeFile(`${root}/book-torrent-url`, torrentServer.url);
     const file = path.join(root,"domain.sqlite");
-    const db = shared ? openDatabase(file) : new Database(file);
-    db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000");
-    if (!shared) runMigrations(db);
+    const db = application(file,layout);
+    db.exec("PRAGMA busy_timeout=5000");
     const repo = new BooksRepo(db);
     repo.updateSettings(
       defaultSettings({
@@ -146,11 +144,9 @@ for (const { boundary, mode, shared } of scenarios.flatMap(scenario =>
       expect(repo.listJobsByType("download")).toHaveLength(2);
       expect(repo.listJobsByType("import")).toHaveLength(0);
       expect(repo.listRecentJobs(100).every((job) => job.status === "succeeded")).toBe(true);
-      if (shared) {
-        expect(repo.bookReservations(book.id,["audio"])).toEqual([]);
-        expect(db.query("SELECT id FROM lifecycle_acquisitions WHERE status='open'").all()).toEqual([]);
-        expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-      }
+      expect(repo.bookReservations(book.id,["audio"])).toEqual([]);
+      expect(db.query("SELECT id FROM lifecycle_acquisitions WHERE status='open'").all()).toEqual([]);
+      expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
       const events = (await readFile(`${root}/events`, "utf8")).split("\n");
       expect(events.filter((event) => event === "audio:selection")).toHaveLength(researchCount);
     } finally {

@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
+import { initializeApplication, finalizeJobJournalMigration } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { testWorker } from "../fixtures/native-worker";
@@ -26,7 +26,7 @@ function torrent(name: string) {
 async function fixture(native = false) {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-indexer-execution-"));
   const db = new Database(path.join(root, "books.sqlite"));
-  runMigrations(db);
+  initializeApplication(db);
   if (native) finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db);
   const logs: string[] = [];

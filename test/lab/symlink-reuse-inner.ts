@@ -6,7 +6,7 @@ import { constants } from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import bencode from "bencode";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { prepareTransmission, managedTransmission, managedBookTransmission } from "../../src/media/managed-transmission";
@@ -21,7 +21,7 @@ import { inspectMetainfo } from "../../src/media/metainfo";
 
 assert.equal(process.platform, "linux", "Run inside the isolated Linux lab with /tmp on tmpfs");
 const base = await fs.mkdtemp("/tmp/podible-symlink-reuse-"), root = path.join(base, "media"), engine = path.join(base, "engine");
-const db = new Database(path.join(base, "app.sqlite")); runMigrations(db);
+const db = new Database(path.join(base, "app.sqlite")); initializeApplication(db);
 const repo = new BooksRepo(db), settings = repo.ensureSettings();
 const bookMedia = process.argv.includes("--audio") ? "audio" : process.argv.includes("--ebook") ? "ebook" : null;
 settings.movies.managedRoot = root; settings.libraryRoot = root; repo.updateSettings(settings);

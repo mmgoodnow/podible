@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { processChapterAnalysisJob, loadStoredManifestationTranscriptPayload } from "../../src/library/chapter-analysis";
 import { chapterArtifactStep } from "../../src/library/chapter-execution";
 import type { ChapterCurationContext } from "../../src/library/chapter-curation-tools";
@@ -39,7 +39,7 @@ async function fixture() {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-chapter-durable-"));
   const dbPath = path.join(root, "library.sqlite");
   const db = new Database(dbPath);
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const book = repo.catalog.createBook({ title: "Durable Chapters", author: "Test" });
   const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });

@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { Usage, type ModelProvider, type ModelResponse } from "@openai/agents-core";
 import { agentUsagePrometheus, withAgentUsageAccounting } from "../../src/agent-usage";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { selectSearchCandidates } from "../../src/library/agents";
 import { decideBookRelease } from "../../src/media/decisions";
 import type { TorznabResult } from "../../src/library/torznab";
@@ -171,7 +171,7 @@ const settings = defaultSettings({ agents: { ...defaultSettings().agents, apiKey
 const singletonAnswer = { ...answer, confidence: 0.98, probabilities: [{ value: "c1", probability: 0.98 }, { value: "abstain", probability: 0.02 }] };
 
 function searchFixture(db: Database) {
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
   const input = { query: "Dune Frank Herbert", media: "ebook" as const, book, results: [offer] };

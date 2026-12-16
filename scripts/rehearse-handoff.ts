@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { copyTerminalHistory, verifyTerminalHistory } from "./terminal-history";
-import { runMigrations } from "../src/db";
+import { runMigrations } from "../src/db/offline-migrations";
 import { OperationStore, type Claim } from "../src/db/operations";
 import { jobOperationInput, operationId, operationJobs } from "../src/db/operation-jobs";
 import { jobPolicy } from "../src/job-types";

@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import {
   currentEffects, effectCheckpoint, effectPhase, executionDiagnostics, StepDeadlineError,
@@ -11,7 +11,7 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
 
 function setup(db: Database) {
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   repo.ensureSettings();
   return { repo, getSettings: () => repo.getSettings(), activeLocks: new Set<string>() };

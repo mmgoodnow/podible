@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { BooksRepo } from "../../src/repo";
 import { testWorker } from "../fixtures/native-worker";
@@ -12,7 +12,7 @@ import { testWorker } from "../fixtures/native-worker";
 test("job RPC reads operation failures and cancellation without a reconciliation pump", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-job-api-authority-"));
   const db = new Database(path.join(root, "books.sqlite"));
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "authority-admin", username: "admin", displayName: "Admin", isAdmin: true });
   const token = "journal-authority-test";

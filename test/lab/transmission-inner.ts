@@ -3,7 +3,7 @@ import path from "node:path";
 import bencode from "bencode";
 import { createHash } from "node:crypto";
 import { Database } from "bun:sqlite";
-import { runMigrations } from "../../src/db";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { BooksRepo } from "../../src/repo";
 import { runSnatch } from "../../src/library/service";
 import { bookDownloadClient } from "../../src/media/book-torrents";

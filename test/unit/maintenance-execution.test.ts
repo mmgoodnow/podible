@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { processCoverGenerationJob } from "../../src/library/cover-generation";
 import { BooksRepo } from "../../src/repo";
 import type { WorkerContext } from "../../src/worker/context";
@@ -34,7 +34,7 @@ function journalContext(repo: BooksRepo, results: Map<string, unknown>, failAfte
 test("cover resumes from generated artifact without another paid request", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "podible-cover-execution-"));
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   repo.updateSettings({ ...repo.getSettings(), libraryRoot: root });
   const book = repo.catalog.createBook({ title: "Book", author: "Author" });
@@ -61,7 +61,7 @@ test("cover resumes from generated artifact without another paid request", async
 test("cover publication preserves a user-selected cover and fences cancelled execution", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "podible-cover-fence-"));
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   repo.updateSettings({ ...repo.getSettings(), libraryRoot: root });
   const book = repo.catalog.createBook({ title: "Book", author: "Author" });
@@ -92,7 +92,7 @@ test("cover publication preserves a user-selected cover and fences cancelled exe
 
 test("metadata resumes a saved fetch without refetching after interruption", async () => {
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const book = repo.catalog.createBook({ title: "Book", author: "Author" });
   repo.catalog.updateBookMetadata(book.id, { identifiers: { openlibrary: "/works/OL123W" } });
@@ -122,7 +122,7 @@ test("metadata resumes a saved fetch without refetching after interruption", asy
 
 test("reconciliation retry after a lost checkpoint does not duplicate its import handoff", async () => {
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const book = repo.catalog.createBook({ title: "Book", author: "Author" });
   const release = repo.bookReleases.create({
@@ -153,7 +153,7 @@ test("reconciliation retry after a lost checkpoint does not duplicate its import
 
 test("one missing metadata result does not prevent later books from hydrating", async () => {
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const missing = repo.catalog.createBook({ title: "Missing", author: "Author" });
   const found = repo.catalog.createBook({ title: "Found", author: "Author" });

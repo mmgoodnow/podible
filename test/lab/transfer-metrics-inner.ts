@@ -4,7 +4,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { Database } from "bun:sqlite";
 import bencode from "bencode";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { managedTransmission, managedTvTransmission, managedBookTransmission, prepareTransmission } from "../../src/media/managed-transmission";
 import { TransmissionRpc } from "../../src/media/transmission-client";
@@ -34,7 +34,7 @@ function metainfo(name: string, byte: number) {
   torrents.set(`/torrents/${name}`, data); return data;
 }
 let daemon: ReturnType<typeof Bun.spawn> | undefined;
-const db = new Database(":memory:"); runMigrations(db); const repo = new BooksRepo(db);
+const db = new Database(":memory:"); initializeApplication(db); const repo = new BooksRepo(db);
 const settings = repo.ensureSettings(); settings.libraryRoot = path.join(root, "books");
 settings.movies.managedRoot = path.join(root, "movies"); settings.tv.managedRoot = path.join(root, "tv");
 await fs.mkdir(settings.libraryRoot); repo.updateSettings(settings);

@@ -6,7 +6,7 @@ import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import JSZip from "jszip";
 
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { scanLibraryRoot } from "../../src/library/scanner";
 
@@ -79,7 +79,7 @@ describe("library scanner metadata hydration", () => {
     }) as unknown as typeof fetch;
 
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
 
     try {
@@ -136,7 +136,7 @@ describe("library scanner metadata hydration", () => {
     }) as unknown as typeof fetch;
 
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
 
     try {
@@ -182,7 +182,7 @@ describe("library scanner metadata hydration", () => {
     }) as unknown as typeof fetch;
 
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
 
     try {

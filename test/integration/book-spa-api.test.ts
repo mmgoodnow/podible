@@ -174,7 +174,7 @@ test("typed book RPC creates ordered manual editions through the private client 
         book_id: data.book.id, releaseIds: [entry.release.id], client_id: bookTorrentClient.id,
       });
       expect(entry.jobId).not.toBeNull();
-      expect(JSON.parse(data.repo.getJob(entry.jobId!)!.payload_json!)).toMatchObject({
+      expect(data.repo.acquisitionParts!.requireDestination(data.repo.getJob(entry.jobId!)!)).toMatchObject({
         manifestationId: result.manifestationId, sequenceInManifestation: index,
       });
     }

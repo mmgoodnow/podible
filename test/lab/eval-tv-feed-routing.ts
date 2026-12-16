@@ -2,7 +2,7 @@ import { eligibleFeedSeason, tvSeasonPackHint } from "@podible/tv/episodes";
 import { Database } from "bun:sqlite";
 import { agentUsagePrometheus, estimateAgentUsageUsd, withAgentUsageAccounting } from "../../src/agent-usage";
 import { TEXT_AGENT_MODEL } from "../../src/ai-models";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { identityByItem, matchUnidentified, feedEvidence } from "../../src/media/feed-identity";
@@ -68,7 +68,7 @@ export async function replayPair(fixture: PairedTvCase, mode: PairMode,
 
 async function replay(fixture: TvFeedCase | PairedTvCase, policy: TvFeedRoutingPolicy, apiKey: string, pair?: PairMode) {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const gateScores: { choice: string; confidence: number | null; probability: number | null }[] = [];
   const transport = async (url: string, init: RequestInit) => {

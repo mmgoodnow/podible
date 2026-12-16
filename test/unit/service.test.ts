@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 
-import { openDatabase, runMigrations } from "../../src/db";
+import { openDatabase } from "../../src/db";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { installHandoffs } from "../../src/db/lifecycle/job-links";
 import { legacyWriterCommands } from "../fixtures/jobs";

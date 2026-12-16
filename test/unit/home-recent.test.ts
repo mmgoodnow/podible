@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { readHomeRecent } from "../../src/media/home-recent";
 import { publishRailMovie, publishRailTv } from "../fixtures/home-rails-data";
@@ -8,7 +8,7 @@ import { fixtureMovie } from "../fixtures/movie-services";
 import { fixtureTvEntry } from "../fixtures/tv-catalog";
 
 test("recent rails use real publication dates, bounded SQL and no private pending data or writes", () => {
-  using db = new Database(":memory:"); runMigrations(db);
+  using db = new Database(":memory:"); initializeApplication(db);
   const repo = new BooksRepo(db); repo.ensureSettings();
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "rails", username: "Reader", isAdmin: false });
   const newest = publishRailMovie(repo, db, user.id, 400, "Newly published", "2026-11-02T00:00:00Z");
@@ -30,8 +30,8 @@ test("recent rails use real publication dates, bounded SQL and no private pendin
   const result = readHomeRecent(db, { now: "2026-11-04T00:00:00Z", limit: 1 });
   const sql = queries.mock.calls.map(([statement]) => statement);
   queries.mockRestore();
-  expect(sql.filter(statement => !statement.includes("FROM sqlite_schema"))).toHaveLength(4);
-  expect(sql).toHaveLength(5); // One installation check for both catalogs.
+  expect(sql.filter(statement => !/FROM (sqlite_schema|lifecycle_installation)/.test(statement))).toHaveLength(4);
+  expect(sql).toHaveLength(6); // One marker and revision check for both catalogs.
   expect(result.movies.map(m => m.title)).toEqual(["Newly published"]);
   expect(result.movies[0]!.publishedAt).toBe("2026-11-02T00:00:00Z");
   expect(result.movies[0]!.posterUrl).toBeNull();
@@ -44,7 +44,7 @@ test("recent rails use real publication dates, bounded SQL and no private pendin
 });
 
 test("aired rail requires recent real dates and exact healthy selected episode coverage", () => {
-  using db = new Database(":memory:"); runMigrations(db); const repo = new BooksRepo(db); repo.ensureSettings();
+  using db = new Database(":memory:"); initializeApplication(db); const repo = new BooksRepo(db); repo.ensureSettings();
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "tv-rails", username: "Reader", isAdmin: false });
   const selected = publishRailTv(repo, db, user.id, 800, "Recent selected episode", "2026-10-30T00:00:00Z", "2026-11-01");
   publishRailTv(repo, db, user.id, 801, "Future", "2026-10-30T00:00:00Z", "2099-01-01");
@@ -60,7 +60,7 @@ test("aired rail requires recent real dates and exact healthy selected episode c
 });
 
 test("upcoming rail shows only the viewer's dated, unfulfilled requests in the next two weeks", () => {
-  using db = new Database(":memory:"); runMigrations(db);
+  using db = new Database(":memory:"); initializeApplication(db);
   const repo = new BooksRepo(db); repo.ensureSettings();
   const viewer = repo.identity.upsertUser({ provider: "local", providerUserId: "viewer", username: "Viewer", isAdmin: false });
   const other = repo.identity.upsertUser({ provider: "local", providerUserId: "other", username: "Other", isAdmin: false });

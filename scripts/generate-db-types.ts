@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { readFileSync, writeFileSync } from "node:fs";
-import { finalizeJobJournalMigration, openDatabase, runMigrations } from "../src/db";
+import { finalizeJobJournalMigration, openDatabase } from "../src/db";
+import { runMigrations } from "../src/db/offline-migrations";
 
 interface Table {
   name: string;

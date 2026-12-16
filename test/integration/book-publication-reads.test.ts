@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { finalizeJobJournalMigration, openDatabase, runMigrations } from "../../src/db";
+import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
 import { chapterInputs, queueChapterAnalysisForBook, queueChapterAnalysisForManifestation } from "../../src/library/chapter-analysis";

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright";
 import { hashSessionToken } from "../../src/auth";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { initializeManagedContent } from "../../src/media/library-view";
 import { publishMovieVersion } from "../../src/movies/publication";
@@ -18,7 +18,7 @@ const db = new Database(":memory:"), events = new AcquisitionEvents();
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
 let server: ReturnType<typeof Bun.serve> | undefined;
 try {
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   for (const name of ["requester", "watcher"]) {
     const user = repo.identity.upsertUser({ provider: "local", providerUserId: name, username: name, isAdmin: false });

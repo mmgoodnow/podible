@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
@@ -15,7 +15,7 @@ import { backfillStewardshipStatusIndex } from "../../src/media/stewardship-stat
 
 if (!process.env.CONFIG_DIR) throw new Error("Fixture needs an isolated CONFIG_DIR");
 const root = await fs.realpath(process.env.CONFIG_DIR), identity = prepareTransmission(path.join(root, "transmission"));
-const clientId = `transmission:${identity.id}`, db = new Database(":memory:"); runMigrations(db);
+const clientId = `transmission:${identity.id}`, db = new Database(":memory:"); initializeApplication(db);
 const repo = new BooksRepo(db);
 const settings = repo.ensureSettings(); settings.libraryRoot = path.join(root, "library");
 settings.movies.managedRoot = path.join(root, "movies"); settings.tv.managedRoot = path.join(root, "tv"); repo.updateSettings(settings);

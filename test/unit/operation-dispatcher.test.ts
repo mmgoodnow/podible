@@ -5,7 +5,8 @@ import { agentUsagePrometheus, recordAgentUsage } from "../../src/agent-usage";
 import { scheduleBookCopies } from "../../src/media/reuse-dispatch";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
+import { initializeApplication, finalizeJobJournalMigration } from "../../src/db";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { BooksRepo } from "../../src/repo";
 import { machineHandlers, operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
@@ -14,7 +15,7 @@ import { startOperationWorker } from "../../src/worker/operations";
 import { metricsId } from "../../src/db/operations";
 
 function setup(db: Database) {
-  runMigrations(db);
+  initializeApplication(db);
   finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db);
   repo.ensureSettings();

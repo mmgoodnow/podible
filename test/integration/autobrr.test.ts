@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { fetchAutobrrTorrentBytes } from "../../src/media/metainfo-client";
 import { parseAutobrrRelease, readAutobrrConfig, reconcileAutobrrWebhook, refreshAutobrrDownloadOrigins } from "../../src/media/autobrr";
@@ -63,7 +63,7 @@ test("autobrr registration uses the global notification API and is idempotent ac
 
 test("release webhook authenticates, deduplicates deliveries and schedules both matchers without moving RSS", async () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const now = new Date().toISOString();
   repo.releaseInbox.ensureFeed("rss-id", "Fixture Indexer", "tv", now);
@@ -96,7 +96,7 @@ test("release webhook authenticates, deduplicates deliveries and schedules both 
 
 test("a Prowlarr canary does not authorize direct IRC downloads from the same indexer", async () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const canaryConfig = readAutobrrConfig({ ...env, AUTOBRR_DOWNLOAD_ORIGINS: "http://prowlarr.invalid:9696" })!;
   const directConfig = readAutobrrConfig({
@@ -132,7 +132,7 @@ test("a Prowlarr canary does not authorize direct IRC downloads from the same in
 
 test("real webhook ingress accepts FileList's authenticated Prowlarr origin only for that provider", async () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const settings = readAutobrrConfig({ ...env, AUTOBRR_DOWNLOAD_ORIGINS: "http://prowlarr.invalid:9696" })!;
   const fetchHandler = createPodibleFetchHandler(repo, Date.now(), null, { autobrr: settings });

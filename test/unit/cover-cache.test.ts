@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
 import { hashSessionToken } from "../../src/auth";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { createCoverRoutes } from "../../src/http/asset-routes";
 import { createRequestContextMiddleware, type HttpEnv } from "../../src/http/middleware";
 import { BooksRepo } from "../../src/repo";
@@ -15,7 +15,7 @@ const version = "2026-01-01T00:00:00.000Z";
 async function fixture() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "podible-cover-cache-"));
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "covers", username: "covers", isAdmin: false });
   repo.identity.createSession(user.id, hashSessionToken("cover-cache-session"), null, "browser");

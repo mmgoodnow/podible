@@ -1,11 +1,11 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
+import { initializeApplication, finalizeJobJournalMigration } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import type { JobType } from "../../src/app-types";
 
 function fixture(db: Database) {
-  runMigrations(db);
+  initializeApplication(db);
   finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db);
   function schedule(key: string, type: JobType = "tv_sync", payload?: object, status = "done") {

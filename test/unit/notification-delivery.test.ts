@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, mock, test } from "bun:test";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { deliverNextNotification } from "../../src/notifications/delivery";
 import { smtpTransport, type SendSmtp } from "../../src/notifications/smtp";
 import { BooksRepo } from "../../src/repo";
@@ -8,7 +8,7 @@ import { defaultSettings, parseSettings } from "../../src/settings";
 
 function fixture() {
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "reader" });
   const outbox = repo.notifications.delivery;

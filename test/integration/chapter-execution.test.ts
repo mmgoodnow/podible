@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { openDatabase, runMigrations } from "../../src/db";
+import { initializeApplication, openDatabase } from "../../src/db";
 import { loadStoredManifestationTranscriptPayload, queueChapterAnalysisForManifestation } from "../../src/library/chapter-analysis";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
@@ -65,7 +65,7 @@ test("SQLite resumes parallel chapter chunks across file-backed runtime restart"
   const domainPath = path.join(root, "books.sqlite");
 
   let db = new Database(domainPath);
-  runMigrations(db);
+  initializeApplication(db);
   let repo = new BooksRepo(db);
   const book = repo.catalog.createBook({ title: "Chapter execution integration", author: "Fixture" });
   const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });

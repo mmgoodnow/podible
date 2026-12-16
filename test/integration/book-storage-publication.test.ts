@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { reconcileBookStorage } from "../../src/library/book-publication";
 import { bookViewEntries } from "../../src/library/book-storage";
@@ -14,7 +14,7 @@ test("legacy books become rebuildable views without changing IDs, bytes, or paid
   const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "book-publication-"));
   const root = await fs.realpath(temporary);
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   try {
     const library = path.join(root, "library");

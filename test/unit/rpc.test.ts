@@ -9,7 +9,7 @@ import { Database } from "bun:sqlite";
 import bencode from "bencode";
 import JSZip from "jszip";
 
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { hashSessionToken } from "../../src/auth";
 import { CHAPTER_ANALYSIS_ALGORITHM_VERSION } from "../../src/library/chapter-analysis";
 import { handleRpcMethod, handleRpcRequest } from "../../src/rpc";
@@ -104,7 +104,7 @@ async function createMinimalEpub(filePath: string): Promise<void> {
 describe("json-rpc handler", () => {
   test("dispatches representative methods", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     repo.ensureSettings();
 
@@ -181,7 +181,7 @@ describe("json-rpc handler", () => {
 
   test("jobs.list serializes internal metadata hydration jobs", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const job = repo.createJob({ type: "metadata_hydration" });
 
@@ -198,7 +198,7 @@ describe("json-rpc handler", () => {
 
   test("library.inProgress returns LibraryBook-shaped rows and filters terminal books", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     repo.ensureSettings();
 
@@ -347,7 +347,7 @@ describe("json-rpc handler", () => {
 
   test("library.inProgress includes error books when active recovery jobs exist", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     repo.ensureSettings();
 
@@ -418,7 +418,7 @@ describe("json-rpc handler", () => {
 
   test("admin.wipeDatabase is unavailable to every role and preserves database state and files", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const baselineSettings = repo.ensureSettings();
     repo.updateSettings({
@@ -540,7 +540,7 @@ describe("json-rpc handler", () => {
 
   test("jobs.retry records a retry consumed by Reflow and rejects non-retryable jobs", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     repo.ensureSettings();
 
@@ -592,7 +592,7 @@ describe("json-rpc handler", () => {
 
   test("help lists rpc methods with readOnly flags", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     repo.ensureSettings();
 
@@ -617,7 +617,7 @@ describe("json-rpc handler", () => {
     const originalFetch = globalThis.fetch;
     try {
       const db = new Database(":memory:");
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
 
       const root = await mkdtemp(path.join(os.tmpdir(), "books-report-issue-"));
@@ -754,7 +754,7 @@ describe("json-rpc handler", () => {
     const originalFetch = globalThis.fetch;
     try {
       const db = new Database(":memory:");
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       repo.updateSettings(
         defaultSettings({
@@ -857,7 +857,7 @@ describe("json-rpc handler", () => {
 
   test("library.reportImportIssue scopes reports to a manifestation when provided", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     repo.updateSettings(defaultSettings({ auth: { mode: "plex" } }));
 
@@ -925,7 +925,7 @@ describe("json-rpc handler", () => {
 
   test("library.requestTranscription targets the requested audio manifestation", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     repo.updateSettings(
       defaultSettings({
@@ -1003,7 +1003,7 @@ describe("json-rpc handler", () => {
   test("library.requestTranscription force queues even when transcript status is current", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "podible-force-transcription-"));
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     try {
       repo.updateSettings(
@@ -1099,7 +1099,7 @@ describe("json-rpc handler", () => {
 
   test("returns parse error for malformed json", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
 
     const result = await callRpc(repo, "{");
@@ -1109,7 +1109,7 @@ describe("json-rpc handler", () => {
 
   test("rejects batch requests", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
 
     const result = await callRpc(repo, [
@@ -1126,7 +1126,7 @@ describe("json-rpc handler", () => {
 
   test("returns method not found", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
 
     const result = await callRpc(repo, {
@@ -1141,7 +1141,7 @@ describe("json-rpc handler", () => {
 
   test("returns invalid params", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
 
     const result = await callRpc(repo, {
@@ -1156,7 +1156,7 @@ describe("json-rpc handler", () => {
 
   test("requires valid params for library.acquire", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
 
     const missingBook = await callRpc(repo, {
@@ -1188,7 +1188,7 @@ describe("json-rpc handler", () => {
       torrents: {},
     });
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     repo.updateSettings(
       defaultSettings({
@@ -1238,7 +1238,7 @@ describe("json-rpc handler", () => {
       torrents: { "dune-audio": torrentBytes },
     });
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     repo.updateSettings(
       defaultSettings({
@@ -1289,7 +1289,7 @@ describe("json-rpc handler", () => {
     expect(manifestation?.kind).toBe("audio");
     expect(manifestation?.selection_note).toContain("Manual selection from library release search");
     const downloadJob = repo.getJob(created.result.results[0].jobId);
-    const payload = JSON.parse(downloadJob?.payload_json ?? "{}");
+    const payload = repo.acquisitionParts!.requireDestination(downloadJob!);
     expect(payload.manifestationId).toBe(created.result.manifestationId);
     expect(payload.sequenceInManifestation).toBe(0);
 
@@ -1300,7 +1300,7 @@ describe("json-rpc handler", () => {
 
   test("requires openLibraryKey for library.create", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
 
     const result = await callRpc(repo, {
@@ -1315,7 +1315,7 @@ describe("json-rpc handler", () => {
 
   test("maps domain errors to -32000", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
 
     const result = await callRpc(repo, {
@@ -1367,7 +1367,7 @@ describe("json-rpc handler", () => {
 
     try {
       const db = new Database(":memory:");
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       const second = repo.catalog.createBook({ title: "Harry Potter and the Chamber of Secrets", author: "J. K. Rowling" });
       const first = repo.catalog.createBook({ title: "Harry Potter and the Philosopher's Stone", author: "J. K. Rowling" });
@@ -1439,7 +1439,7 @@ describe("json-rpc handler", () => {
 
     try {
       const db = new Database(":memory:");
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       const wool = repo.catalog.createBook({ title: "Wool", author: "Hugh Howey" });
       repo.catalog.updateBookMetadata(wool.id, {
@@ -1497,7 +1497,7 @@ describe("json-rpc handler", () => {
 
     try {
       const db = new Database(":memory:");
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       const book = repo.catalog.createBook({ title: "Harry Potter and the Philosopher's Stone", author: "J. K. Rowling" });
       repo.catalog.updateBookMetadata(book.id, { identifiers: { openlibrary: "/works/OL82563W" } });
@@ -1524,7 +1524,7 @@ describe("json-rpc handler", () => {
 
   test("only administrators can delete a shared book; withdrawal affects the caller only", async () => {
     using db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const caller = createRpcSession(repo, "user");
     const other = createRpcSession(repo, "admin");
@@ -1540,7 +1540,7 @@ describe("json-rpc handler", () => {
 
   test("library.delete removes library records and durably queues view cleanup without unlinking stored files", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
 
     const root = await mkdtemp(path.join(os.tmpdir(), "books-delete-"));
@@ -1641,7 +1641,7 @@ describe("json-rpc handler", () => {
 
     try {
       const db = new Database(":memory:");
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       repo.updateSettings(
         defaultSettings({
@@ -1724,7 +1724,7 @@ describe("json-rpc handler", () => {
 
     try {
       const db = new Database(":memory:");
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       repo.updateSettings(
         defaultSettings({
@@ -1812,7 +1812,7 @@ describe("json-rpc handler", () => {
 
   test("import.manual queues folder repair without rejecting a committed import", async () => {
     using db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const root = await mkdtemp(path.join(os.tmpdir(), "books-manual-repair-"));
     try {
@@ -1840,7 +1840,7 @@ describe("json-rpc handler", () => {
 
   test("import.manual creates a release and imports local file", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
 
     const root = await mkdtemp(path.join(os.tmpdir(), "books-manual-import-"));
@@ -1885,7 +1885,7 @@ describe("json-rpc handler", () => {
 
   test("agent.search.plan returns deterministic planning payload", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     repo.updateSettings(
       defaultSettings({
@@ -1913,7 +1913,7 @@ describe("json-rpc handler", () => {
 
   test("import.inspect lists files and import.manual supports selectedPaths", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
 
     const root = await mkdtemp(path.join(os.tmpdir(), "books-manual-select-"));
@@ -1975,7 +1975,7 @@ describe("json-rpc handler", () => {
 
   test("agent.import.plan returns deterministic selected paths", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
 
     const root = await mkdtemp(path.join(os.tmpdir(), "books-agent-import-plan-"));
@@ -2004,7 +2004,7 @@ describe("json-rpc handler", () => {
   test("derives storage paths from one root and rejects relocation of an existing library", async () => {
     const db = new Database(":memory:");
     try {
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       const request = new Request("http://localhost/rpc/settings/update");
       const ctx = makeRpcContext(repo, request);
@@ -2029,7 +2029,7 @@ describe("json-rpc handler", () => {
 
   test("blocks write methods in read-only rpc dispatch", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     repo.ensureSettings();
     const request = new Request("http://localhost/rpc/settings/update");
@@ -2042,7 +2042,7 @@ describe("json-rpc handler", () => {
 
   test("enforces public, user, and admin rpc auth levels", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     repo.ensureSettings();
 
@@ -2070,7 +2070,7 @@ describe("json-rpc handler", () => {
 
   test("auth.beginAppLogin validates redirect URIs and auth.exchange returns an app session", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     repo.updateSettings(

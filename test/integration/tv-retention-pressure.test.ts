@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { TvRetentionService } from "../../src/media/tv-retention";
@@ -21,7 +21,7 @@ function runTvRetentionPressure(ctx: WorkerContext, job: Parameters<typeof runRe
 
 async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-pressure-")));
-  const db = new Database(":memory:"); runMigrations(db);
+  const db = new Database(":memory:"); initializeApplication(db);
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.tv.managedRoot = root; settings.tv.plexViewPath = "/fixture/tv"; settings.tv.plexSectionId = "3";
   repo.updateSettings(settings); await prepareVideoStorage(repo, path.join(root, "objects"));

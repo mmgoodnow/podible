@@ -2,7 +2,6 @@ import { MINIMUM_SEED_SECONDS, seedObligation, unusedRegistration } from "@podib
 import { dispatchCopies } from "../../src/media/selected-copies";
 import { itemKey } from "@podible/engine/item";
 import { LifecycleStore } from "@podible/lifecycle/store";
-import { installLifecycle } from "@podible/lifecycle/schema";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -14,7 +13,7 @@ import { activateVerified } from "@podible/engine/activation";
 import { admitItem, fileClaims } from "@podible/engine/rules";
 import { requesterCount, type Claim } from "@podible/engine/demand";
 import { relievePressure, type PressureSource } from "@podible/engine/retention";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { initializeJobs } from "../../src/db/job-store";
 import { OperationStore, type IndependentWork } from "../../src/db/operations";
 import { libraryFormats } from "../../src/media/formats";
@@ -160,9 +159,7 @@ test("a test-only format shares transfer wakeups, crash recovery and verified ac
   try {
     {
       using db = new Database(file);
-      runMigrations(db);
-      db.exec("PRAGMA foreign_keys=ON");
-      installLifecycle(db);
+      initializeApplication(db);
       const store = lifecycle(db);
       store.request({ ...request, id: "first", userId: 8 });
       store.begin({ id: "original", reason: "initial", itemIds });

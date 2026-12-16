@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { LifecycleStore } from "@podible/lifecycle/store";
-import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
+import { finalizeJobJournalMigration } from "../../src/db";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { convertLifecycle as convert } from "../../src/db/lifecycle/convert";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";

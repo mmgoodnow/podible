@@ -14,7 +14,7 @@ import type { PlexJwk } from "../../src/app-types";
 
 const isolatedDataDir = await mkdtemp(path.join(os.tmpdir(), "podible-http-test-data-"));
 
-const { runMigrations } = await import("../../src/db");
+const { initializeApplication } = await import("../../src/db");
 const { createPodibleFetchHandler } = await import("../../src/http");
 const { BooksRepo } = await import("../../src/repo");
 const { renewPlexOwnerToken } = await import("../../src/plex-owner");
@@ -86,7 +86,7 @@ afterAll(async () => {
 describe("podible http", () => {
   test("manual snatch RPC injects the private book client and preserves hash idempotency", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const torrent = bookTorrentMetainfo("Piranesi.mp3");
     const hash = infoHashFromTorrentBytes(torrent);
@@ -129,7 +129,7 @@ describe("podible http", () => {
 
   test("redirects protected legacy admin pages to the SPA and removes curation and database routes", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     repo.updateSettings({
@@ -202,7 +202,7 @@ describe("podible http", () => {
 
   test("serves ebook downloads with unicode filenames", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     repo.ensureSettings();
     const book = repo.catalog.createBook({ title: "Carl's Doomsday Scenario", author: "Matt Dinniman" });
@@ -262,7 +262,7 @@ describe("podible http", () => {
 
     try {
       const db = new Database(":memory:");
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       const settings = repo.ensureSettings();
       repo.updateSettings({
@@ -356,7 +356,7 @@ describe("podible http", () => {
 
   test("exposes library editions, release history, transcripts and downloads over RPC", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     repo.updateSettings({
@@ -492,7 +492,7 @@ describe("podible http", () => {
 
   test("filters library.list by title or author and returns no unrelated books", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     repo.updateSettings({
@@ -521,7 +521,7 @@ describe("podible http", () => {
 
   test("requires authentication and queues targeted audio acquisition over RPC", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     repo.updateSettings({
@@ -555,7 +555,7 @@ describe("podible http", () => {
 
   test("exposes book activity job state over authenticated RPC and keeps refresh admin-only", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     repo.updateSettings({
@@ -685,7 +685,7 @@ describe("podible http", () => {
 
   test("queues a refresh job from admin ops", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     repo.updateSettings({
@@ -712,7 +712,7 @@ describe("podible http", () => {
 
   test("redirects logged-out protected admin and activity requests to login", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     repo.updateSettings({
@@ -776,7 +776,7 @@ describe("podible http", () => {
 
     try {
       const db = new Database(":memory:");
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       const settings = repo.ensureSettings();
       repo.updateSettings({
@@ -821,7 +821,7 @@ describe("podible http", () => {
 
   test("supports browser-session access and logout", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     repo.updateSettings({
@@ -910,7 +910,7 @@ describe("podible http", () => {
 
   test("supports app login flow for Kindling-style bearer auth", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     repo.updateSettings({
@@ -987,7 +987,7 @@ describe("podible http", () => {
 
   test("auth SPA shells expose no secrets and invalid or expired attempts redirect without granting sessions or codes", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     settings.auth.plex.ownerToken = "owner-token-must-stay-server-side";
@@ -1076,7 +1076,7 @@ describe("podible http", () => {
 
     try {
       const db = new Database(":memory:");
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       const settings = repo.ensureSettings();
       repo.updateSettings({
@@ -1193,7 +1193,7 @@ describe("podible http", () => {
 
     try {
       const db = new Database(":memory:");
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       const settings = repo.ensureSettings();
       repo.updateSettings({
@@ -1255,7 +1255,7 @@ describe("podible http", () => {
 
     try {
       const db = new Database(":memory:");
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       const settings = repo.ensureSettings();
       repo.updateSettings({
@@ -1386,7 +1386,7 @@ describe("podible http", () => {
 
     try {
       const db = new Database(":memory:");
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       const settings = repo.ensureSettings();
       repo.updateSettings({
@@ -1461,7 +1461,7 @@ describe("podible http", () => {
 
     try {
       const db = new Database(":memory:");
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       const settings = repo.ensureSettings();
       repo.updateSettings({
@@ -1557,7 +1557,7 @@ describe("podible http", () => {
 
     try {
       const db = new Database(":memory:");
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       const settings = repo.ensureSettings();
       repo.updateSettings({
@@ -1631,7 +1631,7 @@ describe("podible http", () => {
 
   test("allows library RPC but denies admin pages and admin RPC to non-admin browser sessions", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     repo.updateSettings({
@@ -1689,7 +1689,7 @@ describe("podible http", () => {
     globalThis.fetch = (async (_input: unknown) => new Response("Internal Server Error", { status: 500 })) as typeof fetch;
     const db = new Database(":memory:");
     try {
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       repo.ensureSettings();
       const handler = createPodibleFetchHandler(repo, Date.now());
@@ -1716,7 +1716,7 @@ describe("podible http", () => {
     }) as typeof fetch;
     const db = new Database(":memory:");
     try {
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       repo.ensureSettings();
       const handler = createPodibleFetchHandler(repo, Date.now());
@@ -1765,7 +1765,7 @@ describe("podible http", () => {
 
     try {
       const db = new Database(":memory:");
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       const settings = repo.ensureSettings();
       repo.updateSettings({
@@ -1835,7 +1835,7 @@ describe("podible http", () => {
 
     try {
       const db = new Database(":memory:");
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       const settings = repo.ensureSettings();
       repo.updateSettings({
@@ -1901,7 +1901,7 @@ describe("podible http", () => {
 
     try {
       const db = new Database(":memory:");
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       const settings = repo.ensureSettings();
       repo.updateSettings({
@@ -1922,7 +1922,7 @@ describe("podible http", () => {
 
       expect(first.result.book.id).toBe(second.result.book.id);
       expect(repo.catalog.listAllBooks().map((book: any) => book.title)).toEqual(["Tough Guy"]);
-      expect(repo.listJobsByType("acquire").filter((job) => job.book_id === first.result.book.id).length).toBe(2);
+      expect(repo.listJobsByType("acquire").filter((job) => job.book_id === first.result.book.id)).toHaveLength(1);
 
       db.close();
     } finally {
@@ -1932,7 +1932,7 @@ describe("podible http", () => {
 
   test("supports read-only GET rpc bridge and blocks mutating methods", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     repo.updateSettings({
@@ -2014,7 +2014,7 @@ describe("podible http", () => {
 
     try {
       const db = new Database(":memory:");
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       const settings = repo.ensureSettings();
       const libraryRoot = path.join(isolatedDataDir, "library-rehydrate");
@@ -2126,7 +2126,7 @@ describe("podible http", () => {
 
     try {
       const db = new Database(":memory:");
-      runMigrations(db);
+      initializeApplication(db);
       const repo = new BooksRepo(db);
       const settings = repo.ensureSettings();
       const libraryRoot = path.join(isolatedDataDir, "library-cover-rpc");
@@ -2176,7 +2176,7 @@ describe("podible http", () => {
 
   test("supports rpc library.acquire for existing books", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     repo.updateSettings({
@@ -2204,7 +2204,7 @@ describe("podible http", () => {
 
   test("serves stored transcript json for manifestations", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     repo.updateSettings({
@@ -2279,7 +2279,7 @@ describe("podible http", () => {
 
   test("exposes opaque playback urls over rpc and serves manifestation transcripts", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     repo.updateSettings({
@@ -2380,7 +2380,7 @@ describe("podible http", () => {
 
   test("serves transcript json without app-level brotli recompression", async () => {
     const db = new Database(":memory:");
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     repo.updateSettings({

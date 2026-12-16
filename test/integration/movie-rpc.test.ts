@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { createPodibleFetchHandler } from "../../src/http";
 import { hashSessionToken } from "../../src/auth";
@@ -18,7 +18,7 @@ test("user-safe movie RPC shares acquisition, protects opaque offers and reports
     await fs.mkdtemp(path.join(os.tmpdir(), "movie-rpc-")),
   );
   const db = new Database(path.join(root, "app.sqlite"));
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
   settings.movies = {

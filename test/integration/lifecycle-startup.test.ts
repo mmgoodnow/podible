@@ -3,7 +3,8 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { finalizeJobJournalMigration, openDatabase, runMigrations } from "../../src/db";
+import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { revision, usesLifecycle } from "../../src/db/lifecycle/installation";
 import { BooksRepo } from "../../src/repo";
@@ -483,15 +484,18 @@ test("revision 5 upgrades atomically and stale eviction snapshots never override
   expect(worker.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
-test("an existing pre-cutover database is never converted, even with no library entries", () => {
+test("startup refuses a pre-cutover database without changing even its journal mode", () => {
   using f = fixture();
   {
     using source = new Database(f.file);
     runMigrations(source);
     new BooksRepo(source);
     source.run("INSERT INTO app_state VALUES ('sentinel','untouched','test')");
+    source.exec("PRAGMA journal_mode=DELETE");
   }
-  using reopened = openDatabase(f.file);
+  expect(() => openDatabase(f.file)).toThrow("offline lifecycle converter");
+  using reopened = new Database(f.file,{readonly:true});
+  expect(reopened.query("PRAGMA journal_mode").values()).toEqual([["delete"]]);
   expect(usesLifecycle(reopened)).toBe(false);
   expect(reopened.query("SELECT type FROM sqlite_schema WHERE name='movie_requests'").values()).toEqual([["table"]]);
   expect(reopened.query("SELECT * FROM app_state").values()).toContainEqual(["sentinel","untouched","test"]);

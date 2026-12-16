@@ -1,7 +1,7 @@
 import { setJob, seedJob } from "./jobs";
 import { Database } from "bun:sqlite";
 import { buildSessionCookie, createSessionToken, hashSessionToken } from "../../src/auth";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { createPodibleFetchHandler } from "../../src/http";
 import { AcquisitionEvents, acquisitionEventsPath, acquisitionTransferPath } from "../../src/runtime/acquisition-events";
@@ -31,7 +31,7 @@ const root = await fs.realpath(
   await fs.mkdtemp(path.join(os.tmpdir(), "movie-spa-")),
 );
 const db = new Database(process.env.OPS_SCALE_FIXTURE ? path.join(root, "podible.sqlite") : ":memory:");
-runMigrations(db);
+initializeApplication(db);
 const repo = new BooksRepo(db);
 repo.ensureSettings();
 const settings = repo.getSettings();

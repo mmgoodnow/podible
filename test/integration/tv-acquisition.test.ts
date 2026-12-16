@@ -10,7 +10,7 @@ import { RejectedRelease } from "@podible/engine/acquisition";
 import { reviewedSelection } from "../../src/worker/video-selection";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
-import { runMigrations } from "../../src/db";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { LostLease } from "../../src/runtime/lease";
 import { BooksRepo } from "../../src/repo";

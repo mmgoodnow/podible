@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { OperationStore } from "../../src/db/operations";
 import { LostLease } from "../../src/runtime/lease";
 
@@ -17,7 +17,7 @@ function withDatabase(run: (path: string) => void) {
     {
       using db = new Database(path);
       db.exec("PRAGMA journal_mode=WAL");
-      runMigrations(db);
+      initializeApplication(db);
       db.exec("CREATE TABLE effects (id TEXT PRIMARY KEY)");
       new OperationStore(db, () => {}, () => 100).enqueue("one", "fixture", "start", {});
     }
@@ -76,7 +76,7 @@ test.each(["during", "after"])("process killed %s advance: domain effects and le
 
 test("expiry, failed retry and cancellation fence old owners without losing the latest checkpoint", () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   let now = 100;
   const ops = new OperationStore(db, () => {}, () => now);
   ops.enqueue("one", "fixture", "start", {});
@@ -105,7 +105,7 @@ test("expiry, failed retry and cancellation fence old owners without losing the 
 
 test("a nested cancellation invalidates the final lease fence and rolls back the whole advance", () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const ops = new OperationStore(db, () => {}, () => 100);
   ops.enqueue("one", "fixture", "start", {});
   const claim = ops.claim("fixture", limits)!;

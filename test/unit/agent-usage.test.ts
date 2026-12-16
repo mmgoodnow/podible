@@ -2,13 +2,13 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { Usage, type ModelRequest, type ModelResponse } from "@openai/agents-core";
 import { agentUsagePrometheus, estimateAgentUsageUsd, meterAgentProvider, meterWhisperTranscription, recordAgentUsage, withAgentUsageAccounting } from "../../src/agent-usage";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { decideFeedRoutes } from "../../src/media/decisions";
 import { defaultSettings } from "../../src/settings";
 
 test("current TV routing default stays separate from persisted historical Decisions outcomes", () => {
-  using db = new Database(":memory:"); runMigrations(db);
+  using db = new Database(":memory:"); initializeApplication(db);
   const repo = new BooksRepo(db);
   const historical = { tv_feed: { accepted: 36, escalated: 537, low_no_match_confidence: 392 } };
   repo.setJsonState("acquisition-decisions:v1", historical);
@@ -26,7 +26,7 @@ test("current TV routing default stays separate from persisted historical Decisi
 });
 
 test("records feed escalation causes rather than just the fallback count", async () => {
-  using db = new Database(":memory:"); runMigrations(db);
+  using db = new Database(":memory:"); initializeApplication(db);
   const repo = new BooksRepo(db);
   const settings = defaultSettings({ agents: { apiKey: "fixture" } });
   const answer = (i: number, choice: string, confidence: number) => ({ name: `release_${i}`, type: "choice", choice, confidence });
@@ -75,7 +75,7 @@ test("prices Responses and Decisions separately without double-counting cached t
 });
 
 test("prices Whisper by reported processed audio duration and tracks unknown costs separately", async () => {
-  using db = new Database(":memory:"); runMigrations(db);
+  using db = new Database(":memory:"); initializeApplication(db);
   const repo = new BooksRepo(db);
   const label = '{workflow="transcription",api="audio-transcriptions",model="whisper-1"}';
   expect(agentUsagePrometheus(repo)).toContain(`podible_agent_transcribed_audio_seconds_total${label} 0\n`);
@@ -99,7 +99,7 @@ test("prices Whisper by reported processed audio duration and tracks unknown cos
 });
 
 test("persists each observed model turn, keeps failures separate, and exports no response data", async () => {
-  using db = new Database(":memory:"); runMigrations(db);
+  using db = new Database(":memory:"); initializeApplication(db);
   const repo = new BooksRepo(db);
   const label = '{workflow="book-selection",api="responses",model="gpt-6-luna"}';
   expect(agentUsagePrometheus(repo)).toContain(`podible_agent_model_calls_total${label} 0\n`);

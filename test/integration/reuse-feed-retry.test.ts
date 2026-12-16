@@ -9,7 +9,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { discoverCrossSeeds } from "../../src/media/cross-seed-feed";
 import { matchBookFeed } from "../../src/worker/book-feeds";
@@ -21,7 +21,7 @@ const unavailable = () => new APIError(503, { message: "SECRET_PROVIDER_BODY" },
 
 async function fixture(beforeMatch: () => void = () => {}, media: "movie" | "tv" | "ebook" = "ebook") {
   const root = await mkdtemp(path.join(os.tmpdir(), "reuse-feed-retry-"));
-  const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
+  const db = new Database(path.join(root, "app.sqlite")); initializeApplication(db);
   const repo = new BooksRepo(db); repo.ensureSettings();
   const book = repo.catalog.createBook({ title: "Retained work", author: "Fixture Author" });
   const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });

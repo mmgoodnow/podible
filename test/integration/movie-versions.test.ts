@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { executeMethod } from "../../src/rpc/framework";
 import { moviesRouter } from "../../src/rpc/movies-router";
@@ -17,7 +17,7 @@ import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-serv
 test("independent 1080p and 4K movie targets publish together; compatible requests reuse canonical bytes without snatching", async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "movie-versions-")));
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db), settings = repo.getSettings();
   settings.movies.managedRoot = root;
   settings.movies.plexViewPath = "/data/view";

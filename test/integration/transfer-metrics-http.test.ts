@@ -4,7 +4,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
@@ -12,7 +12,7 @@ import { transferMetricsPrometheus } from "../../src/media/transfer-metrics-prom
 import { transferMetricsStatusSchema } from "../../src/media/transfer-metrics-types";
 
 test("metrics use admin authentication, expose no tracker editor, and reads have no daemon side effects", async () => {
-  const db = new Database(":memory:"); runMigrations(db); const repo = new BooksRepo(db); repo.ensureSettings();
+  const db = new Database(":memory:"); initializeApplication(db); const repo = new BooksRepo(db); repo.ensureSettings();
   try {
     const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "metrics-admin", username: "Administrator", isAdmin: true });
     const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "metrics-reader", username: "Reader", isAdmin: false });
@@ -77,7 +77,7 @@ test("scrape token grants only metrics access and can be rotated without restart
   const digestPath = join(dir, "metrics-token.sha256");
   const db = new Database(":memory:");
   try {
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     repo.ensureSettings();
     const fetch = createPodibleFetchHandler(repo, Date.now(), null, { metricsTokenDigestPath: digestPath });
@@ -103,7 +103,7 @@ test("scrape token grants only metrics access and can be rotated without restart
 test("scrapes use one saved transfer sample and distinguish stale gauges from observed counters", () => {
   const db = new Database(":memory:");
   try {
-    runMigrations(db);
+    initializeApplication(db);
     const repo = new BooksRepo(db);
     repo.ensureSettings();
     const now = Date.parse("2026-11-08T10:00:00Z");

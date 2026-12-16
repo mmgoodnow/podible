@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { runMigrations } from "../../src/db";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { defaultSettings } from "../../src/settings";
 import { planLibraryMigration, previewLibraryMigration, readMigrationCoverage } from "../../src/media/library-migration";
 

@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 
 test("cancellation fences chapter and transcript writes even when the store was obtained before cancellation", () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const book = repo.catalog.createBook({ title: "Fixture", author: "Example" });
   const edition = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });

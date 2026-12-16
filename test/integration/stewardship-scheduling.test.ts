@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { runWorker } from "../../src/worker";
 import { processJob } from "../../src/worker/dispatcher";
@@ -12,7 +12,7 @@ import { testWorker } from "../fixtures/native-worker";
 test("normal scheduler dispatches one durable observation per slot, including after restart", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "stewardship-scheduler-"));
   const db = new Database(path.join(root, "domain.sqlite"));
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   repo.ensureSettings();
   const book = repo.catalog.createBook({ title: "Owned library", author: "Fixture" });

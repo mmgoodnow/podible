@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { acquisitionLatencyPrometheus, measurePublicationPhase, publicationPhasePrometheus,
   recordPublicationLatency, recordPublicationPhase, recordViewLatency, savedCompletionTime } from "../../src/media/acquisition-latency";
@@ -18,7 +18,7 @@ test("publication diagnostics time failed calls without swallowing the error", a
 
 test("publication latency is persisted once and reused torrents do not count as new downloads", () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const readyAt = "2026-11-10T03:02:00.000Z";
   // The workflow reads its existing durable available event when replaying.

@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { syncSeerrRequests } from "../../src/movies/dual-write";
 import { seerrInstance } from "../../src/media/seerr";
@@ -21,7 +21,7 @@ async function setup() {
   );
   const db = new Database(path.join(root, "app.sqlite"));
   db.exec("PRAGMA busy_timeout=5000");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
   settings.movies.seerr = {
@@ -71,12 +71,12 @@ test("Seerr activation never backfills history; later approvals of new pending r
   try {
     await s.sync();
     expect(s.repo.movieSeerr.feed(s.instance)?.baselineId).toBe(100);
-    expect(s.count("movie_requests")).toBe(0);
+    expect(s.count("movie_request_keys")).toBe(0);
     s.feed.records.set(101, seerrRequest(101, 1));
     s.feed.records.set(102, seerrRequest(102, 3));
     s.feed.records.set(103, seerrRequest(103, 2, { type: "tv" }));
     await s.sync();
-    expect(s.count("movie_requests")).toBe(0);
+    expect(s.count("movie_request_keys")).toBe(0);
     s.feed.records.set(
       100,
       seerrRequest(100, 2, { updatedAt: "2026-11-02T15:00:00.000Z" }),
@@ -90,8 +90,8 @@ test("Seerr activation never backfills history; later approvals of new pending r
     expect(s.repo.movieSeerr.list().map((r) => r.externalRequestId)).toEqual([
       101,
     ]);
-    expect(s.count("movie_requests")).toBe(1);
-    expect(s.count("movie_acquisitions")).toBe(1);
+    expect(s.count("movie_request_keys")).toBe(1);
+    expect(s.count("movie_attempt_keys")).toBe(1);
     expect(s.repo.listJobsByType("movie_acquire")).toHaveLength(1);
     expect(s.feed.calls.movies).toHaveLength(1);
     const user = s.repo.identity.listUsers()[0]!;
@@ -126,7 +126,7 @@ test("explicit backfill is bounded, validates all IDs, and preserves existing Pl
     await expect(s.sync({ backfillRequestIds: [98, 99] })).rejects.toThrow(
       "not an approved movie",
     );
-    expect(s.count("movie_requests")).toBe(0);
+    expect(s.count("movie_request_keys")).toBe(0);
     await expect(
       s.sync({ backfillRequestIds: [1, 2, 3, 4, 5, 6] }),
     ).rejects.toThrow();
@@ -134,8 +134,8 @@ test("explicit backfill is bounded, validates all IDs, and preserves existing Pl
     await s.sync({ backfillRequestIds: [98, 98, 100] });
     await s.sync({ backfillRequestIds: [98, 100] });
     expect(s.count("movie_request_origins")).toBe(2);
-    expect(s.count("movie_requests")).toBe(2);
-    expect(s.count("movie_acquisitions")).toBe(1);
+    expect(s.count("movie_request_keys")).toBe(2);
+    expect(s.count("movie_attempt_keys")).toBe(1);
     const origin = s.repo.movieSeerr.origin(s.instance, 98)!;
     expect(s.repo.movies.requestById(origin.requestId)?.user_id).toBe(owner.id);
     expect(s.repo.identity.getUserById(owner.id)?.is_admin).toBe(1);
@@ -174,7 +174,7 @@ test("4K Seerr intent creates a 2160-only target without dropping explicit cut/l
       audioLanguages: ["es"],
       allowHdr: false,
     });
-    expect(s.count("movie_targets")).toBe(2);
+    expect(s.count("movie_target_keys")).toBe(2);
     expect(s.count("movie_request_origins")).toBe(2);
   } finally {
     await s.close();
@@ -193,9 +193,9 @@ test("failed job creation rolls back principal, origin, native request, acquisit
     for (const table of [
       "users",
       "movie_request_origins",
-      "movie_requests",
-      "movie_targets",
-      "movie_acquisitions",
+      "movie_request_keys",
+      "movie_target_keys",
+      "movie_attempt_keys",
     ])
       expect(s.count(table)).toBe(0);
     expect(s.repo.movieSeerr.feed(s.instance)?.cursor).toBe(
@@ -204,7 +204,7 @@ test("failed job creation rolls back principal, origin, native request, acquisit
     s.db.exec("DROP TRIGGER fail_movie_job");
     await s.sync();
     expect(s.count("movie_request_origins")).toBe(1);
-    expect(s.count("movie_acquisitions")).toBe(1);
+    expect(s.count("movie_attempt_keys")).toBe(1);
     expect(s.db.query("PRAGMA foreign_key_check").all()).toHaveLength(0);
   } finally {
     await s.close();
@@ -221,12 +221,12 @@ test("crash after atomic fanout but before cursor advancement retries without du
     );
     await expect(s.sync()).rejects.toThrow("crash after fanout");
     expect(s.count("movie_request_origins")).toBe(1);
-    expect(s.count("movie_acquisitions")).toBe(1);
+    expect(s.count("movie_attempt_keys")).toBe(1);
     s.db.exec("DROP TRIGGER fail_cursor");
     await s.sync();
     expect(s.count("movie_request_origins")).toBe(1);
-    expect(s.count("movie_requests")).toBe(1);
-    expect(s.count("movie_acquisitions")).toBe(1);
+    expect(s.count("movie_request_keys")).toBe(1);
+    expect(s.count("movie_attempt_keys")).toBe(1);
     expect(s.feed.calls.movies).toHaveLength(1);
     expect(s.db.query("PRAGMA foreign_key_check").all()).toHaveLength(0);
   } finally {
@@ -323,7 +323,7 @@ test("SQLite Seerr fanout independently downloads, verifies and publishes with n
     expect(s.fixture.stats.removals).toBe(0);
     expect(s.repo.movies.events(target.id).at(-1)?.stage).toBe("available");
     expect(s.count("books")).toBe(0);
-    expect(s.count("releases")).toBe(0);
+    expect(s.count("book_offers")).toBe(0);
     expect(s.count("sessions")).toBe(0);
     const acquisition = s.repo.movies.acquisitions(target.id)[0]!;
     expect(s.repo.getJobStatus(acquisition.job_id!)).toBe("succeeded");
@@ -467,8 +467,8 @@ for (const checkpoint of ["seerr:metadata:101", "seerr:import:101"]) {
       expect(s.repo.getJob(job.id)?.status).toBe("succeeded");
       expect(s.repo.getJobExecution(job.id)?.run_id).toBe(runId);
       expect(s.count("movie_request_origins")).toBe(1);
-      expect(s.count("movie_requests")).toBe(1);
-      expect(s.count("movie_acquisitions")).toBe(1);
+      expect(s.count("movie_request_keys")).toBe(1);
+      expect(s.count("movie_attempt_keys")).toBe(1);
       expect(
         s.repo.movies.downloads(s.repo.movies.targets()[0]!.id),
       ).toHaveLength(1);

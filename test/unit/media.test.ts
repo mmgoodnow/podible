@@ -7,7 +7,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import JSZip from "jszip";
 
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import {
   applyTranscriptLabels,
   buildManifestationChapters,
@@ -24,7 +24,7 @@ import type { AssetRow, ManifestationRow } from "../../src/app-types";
 
 function setupRepo(): { db: Database; repo: BooksRepo } {
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   return { db, repo: new BooksRepo(db) };
 }
 

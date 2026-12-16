@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { discoverCrossSeeds } from "../../src/media/cross-seed-feed";
 import { enqueueReleaseMatches } from "../../src/media/enqueue-release-matches";
@@ -13,7 +13,7 @@ import type { WorkerContext } from "../../src/worker/context";
 import { AUTOBRR_ID_PREFIX } from "../../src/media/autobrr";
 
 function fixture() {
-  const db = new Database(":memory:"); runMigrations(db);
+  const db = new Database(":memory:"); initializeApplication(db);
   const repo = new BooksRepo(db); repo.ensureSettings();
   const book = repo.catalog.createBook({ title: "A retained book", author: "Synthetic Author" });
   for (const media of ["audio", "ebook"] as const) {

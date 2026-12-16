@@ -4,7 +4,7 @@ import { registerRelease, type RejectedRelease } from "@podible/engine/acquisiti
 import { lstat, mkdir, mkdtemp, realpath, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { captureReuseFile, captureReuseRoot } from "../../src/media/reuse-layout";
 import { registerLibraryDownload, registerTransfer } from "../../src/media/transfer-manager";
@@ -20,7 +20,7 @@ import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-serv
 async function fixture() {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "transfer-manager-")));
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   repo.ensureSettings();
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "1", username: "fixture", isAdmin: true });

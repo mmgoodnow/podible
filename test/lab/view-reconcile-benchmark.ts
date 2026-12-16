@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { initializeManagedContent, reconcileLibraryView } from "../../src/media/library-view";
 import { BooksRepo } from "../../src/repo";
 
@@ -11,7 +11,7 @@ if (!Number.isSafeInteger(count) || count < 1 || count > 5000) throw new Error("
 const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "podible-view-timing-")));
 using db = new Database(":memory:");
 try {
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   repo.ensureSettings();
   const contentRoot = path.join(root, "objects"), viewRoot = path.join(root, "views", "plex", "tv");

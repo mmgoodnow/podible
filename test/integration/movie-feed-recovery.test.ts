@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import {
   queueMovieAcquisition,
@@ -21,7 +21,7 @@ test("an actual failed RSS download can trigger bounded recovery search, never a
     await fs.mkdtemp(path.join(os.tmpdir(), "rss-recovery-")),
   );
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db),
     settings = repo.ensureSettings();
   Object.assign(settings.movies, {

@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
 import bencode from "bencode";
 import { Database } from "bun:sqlite";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { metainfoTrackerHosts } from "../../src/media/tracker-identity";
 
@@ -15,7 +15,7 @@ test("automatic tracker identity reads announces, strips credentials and ignores
 });
 
 test("metainfo cache learns tracker names automatically and conflicting evidence stays unknown", () => {
-  const db = new Database(":memory:"); runMigrations(db); const repo = new BooksRepo(db);
+  const db = new Database(":memory:"); initializeApplication(db); const repo = new BooksRepo(db);
   try {
     const bytes = bencode.encode({ announce: "https://a.example/PRIVATE" });
     repo.registrationCache.put({ key: "test", provider: "Friendly tracker", url: "https://indexer.example/private", torrentBytes: bytes });
@@ -33,7 +33,7 @@ test("metainfo cache learns tracker names automatically and conflicting evidence
 });
 
 test("multi-tracker metainfo cannot name independent announces after its supplying indexer", () => {
-  const db = new Database(":memory:"); runMigrations(db); const repo = new BooksRepo(db);
+  const db = new Database(":memory:"); initializeApplication(db); const repo = new BooksRepo(db);
   try {
     repo.transferMetrics.learnMetainfo(bencode.encode({ announce: "https://a.example/SECRET", "announce-list": [["https://b.example/PRIVATE"]] }), "Alpha");
     expect(repo.transferMetrics.mappings()).toEqual([
@@ -44,7 +44,7 @@ test("multi-tracker metainfo cannot name independent announces after its supplyi
 });
 
 test("cached private metainfo assigns the source name to all announce aliases without exposing credentials", () => {
-  const db = new Database(":memory:"); runMigrations(db); const repo = new BooksRepo(db);
+  const db = new Database(":memory:"); initializeApplication(db); const repo = new BooksRepo(db);
   try {
     const bytes = bencode.encode({ announce: "https://reactor.filelist.io/private-secret/announce",
       "announce-list": [["https://reactor.filelist.io/private-secret/announce"], ["https://reactor.thefl.org/other-secret/announce"]],
@@ -61,7 +61,7 @@ test("cached private metainfo assigns the source name to all announce aliases wi
 });
 
 test("cache replay repairs a legacy conflict and distinguishes a rename from independent sources", () => {
-  const db = new Database(":memory:"); runMigrations(db); const repo = new BooksRepo(db);
+  const db = new Database(":memory:"); initializeApplication(db); const repo = new BooksRepo(db);
   try {
     repo.updateSettings({ ...repo.getSettings(), prowlarr: { url: "https://indexer.example/base/", apiKey: "" } });
     const bytes = bencode.encode({ announce: "https://a.example/SECRET", info: { private: 1 } });

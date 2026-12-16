@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { processAcquireJob } from "../../src/worker/acquire";
 import { processReconcileJob, processFullLibraryRefreshJob } from "../../src/worker/maintenance";
@@ -25,7 +25,7 @@ const handlers: Array<[JobType, (ctx: WorkerContext, job: JobRow) => Promise<"do
 test.each(handlers)("%s handler leaves completion to the execution engine", async (type, handler) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-handler-ownership-"));
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   repo.updateSettings({ ...repo.getSettings(), libraryRoot: root });
   const job = repo.createJob({ type });

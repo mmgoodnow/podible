@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { acquireMovie } from "../../src/movies/acquisition";

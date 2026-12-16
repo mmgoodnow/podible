@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { LostLease } from "../../src/runtime/lease";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { IndexerError, indexerFailure } from "../../src/media/indexer-errors";
 import { feedIdentity } from "../../src/media/release-inbox";
 import { BooksRepo } from "../../src/repo";
@@ -13,7 +13,7 @@ const emptyPage = { results: [], count: 0, total: 0, offset: 0 };
 
 function setup() {
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   repo.ensureSettings();
   const ctx: WorkerContext = {

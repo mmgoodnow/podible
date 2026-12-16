@@ -5,7 +5,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { openDatabase, runMigrations } from "../../src/db";
+import { openDatabase } from "../../src/db";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { processImportJob } from "../../src/worker/imports";
 import { processReconcileJob } from "../../src/worker/maintenance";
 import { defaultSettings } from "../../src/settings";

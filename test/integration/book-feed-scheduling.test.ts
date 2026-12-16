@@ -3,14 +3,14 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { runWorker } from "../../src/worker";
 
 test("a book-only installation schedules shared RSS once, without per-book search jobs", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "book-feed-schedule-"));
   const db = new Database(path.join(root, "domain.sqlite"));
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
   settings.torznab = [

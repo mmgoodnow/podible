@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { renderToStaticMarkup } from "react-dom/server";
 import { randomUUID } from "node:crypto";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { TransferMetricsRepo } from "../../src/media/transfer-metrics";
 import type { TransferMetricsStatus } from "../../src/media/transfer-metrics-types";
@@ -11,7 +11,7 @@ import { transferMetricsPrometheus } from "../../src/media/transfer-metrics-prom
 import { CrossSeedMetrics } from "../../web/src/transfer-metrics";
 
 function fixture() {
-  const db = new Database(":memory:"); runMigrations(db);
+  const db = new Database(":memory:"); initializeApplication(db);
   const repo = new BooksRepo(db), jobs = new Map<number, { status: string }>();
   const metrics = new TransferMetricsRepo(db, () => {}, id => jobs.get(id) ?? null);
   let nextJob = 1;

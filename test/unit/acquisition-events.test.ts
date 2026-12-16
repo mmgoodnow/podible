@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { runMigrations } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
 import { AcquisitionEvents } from "../../src/runtime/acquisition-events";
@@ -77,7 +77,7 @@ test("native publications share one stream; reconnect wakes all but a timeline u
   });
   const closed = Promise.withResolvers<void>();
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
   settings.movies.plexUrl = "http://plex";
