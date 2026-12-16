@@ -15,6 +15,59 @@ acquisition, transfer, ownership, publication, scheduling or retention tables,
 or new conditionals in their owners. A passing isolated album test is evidence
 for one layer, not for integration with the server.
 
+### Attack plan (2026-12-16, local main)
+
+**The remaining problem is who directs the work.** Shared storage and
+the acquisition loop are real. But an adapter can still run an entire
+workflow. Adding a family means deciding how to put those pieces together
+again. This order supersedes earlier next steps and percentage estimates.
+
+```text
+Today: request -> dispatcher -> shared lease and waits
+                                  | movie     -> assemble stages -> acquire
+                                  | TV        -> assemble stages -> acquire
+                                  | book      -> acquire -> separate download/import jobs
+                                  | item      -> assemble stages -> acquire (album test)
+
+Goal:  request -> dispatcher -> one persisted acquisition -> verified versions
+                                    |          |
+                              family rules   client, storage and publisher I/O
+```
+
+Evidence: [five handler entries](../src/worker/media-adapters.ts) share
+[a claim wrapper](../src/worker/acquisition-operation.ts), but its run
+callback can return the next transition. [Movies](../src/movies/acquisition.ts),
+[TV](../src/tv/acquisition.ts), [books](../src/worker/acquire.ts) and
+[items](../src/worker/item-operation.ts) each configure
+[acquire](../packages/engine/acquisition.ts). [Book downloads](../src/worker/downloads.ts)
+can resume separately. The [album test](../test/integration/album-lifecycle.test.ts)
+injects the item registry and services into the actual server and dispatcher.
+It proves the extension works, not that normal requests use that implementation.
+
+**Boundary:** job types identify existing work, not different algorithms.
+The worker loads the persisted choice, covered items, transfer parts and
+publication evidence under the claim. The engine picks the next action,
+records intent before writes and reconciles uncertain results on restart.
+Families interpret offers, coverage, preferences and file contents. Providers
+perform effects and report evidence. Neither schedules the next step.
+Keep the existing engine; don't promote the item worker to a parallel platform.
+
+| Order | Change and deletion | Evidence required to move on |
+|---|---|---|
+| 1. Movie + album | Put normal movie requests and the synthetic family through one stage builder and restart path. Remove their independent orchestration for initial acquisition and upgrade. Keep existing request and job IDs. | Through the server and dispatcher, interrupt registration and publication separately. Both resume without a second write; failed verification leaves the old version active. The test adds a family and fake external services, not a workflow. |
+| 2. Packs + multipart | Move TV and books onto that path. One acquisition owns many items and many transfers. Preserve existing producer IDs as evidence, not independent control loops. Delete delegated vs inline progression and family acquisition runners. | One pack covers several episodes; several parts form one edition. Restart with one part missing, withdraw one requester, then finish. No duplicate add, incomplete publication, stopped shared pack or substitution of an explicit performance. |
+| 3. Reuse + repair | Use the same choice, inventory and registration history for reuse and replacement. Delete independent receipt-based recovery decisions. Keep seed-only registration incapable of downloading repair bytes. | Lose a client reply, report a defect during registration, restart. Account for the actual client registration even if commit was refused. No second add or silent orphan. |
+| 4. Withdrawal through retirement | Remove the item worker's private retirement sequence and parallel cleanup decisions. Drive grace, eviction, restoration and seed review from shared demand and ownership. | Run the same interrupted cleanup scenarios across all four families. Returning demand, unknown ownership, shared files and unmet seed time must each prevent unsafe removal. |
+| 5. Enforce and release | Restrict workflow entry points and writes to their owners. Remove remaining bypasses. Check activity, diagnostics and metrics against the same decisions. | Mixed workloads on fresh and converted copies; unknown family rejected before effects; lease stalls bounded; full acceptance, independent review of demonstrated risks, parity and previous-image restore. |
+
+**How to pick the next change:** start at the first unmet row. Follow one
+real request across a restart and identify the production code that will
+disappear. A helper extraction, test count or file move is not a milestone.
+Report which paths converged, what was deleted, what was exercised and
+what still diverges. Interrupt for reproducible safety failures, not
+speculative review suggestions. No new general migration framework for one
+installation. The revision 35 release gate below is separate from local work.
+
 ### Production handoff (2026-12-15 Pacific)
 
 Cyprus switched to revision 31 on CD build `2dd217dc`. No automatic
