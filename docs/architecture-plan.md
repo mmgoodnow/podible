@@ -15,7 +15,34 @@ acquisition, transfer, ownership, publication, scheduling or retention tables,
 or new conditionals in their owners. A passing isolated album test is evidence
 for one layer, not for integration with the server.
 
-### Progress against acceptance (local, 2026-12-15)
+### Production handoff (2026-12-15 Pacific)
+
+Cyprus switched to revision 31 on CD build `2dd217dc`. No automatic
+conversion on startup. The old runtime paths are now removable independently
+of worker consolidation. Do not maintain dual writes. Keep the old image and
+offline converter available for the rollback window.
+
+- Restored a closed backup using the previous `0876077b` image twice in
+  isolation. Compared book selections, users, sessions and operation states
+  with a separately converted copy. Tested the staging command in `e187308b`.
+- After the supervisor confirmed a clean drain, staged the final database
+  separately. Compared all 24 old relations and seed history, verified
+  access and job parity, and reopened the result. The operator wrapper
+  missed a SQLite import for the final journal check; completed that check
+  separately before switching. Retained the closed original and atomically
+  replaced the database. Rechecked revision, foreign keys, no work in flight
+  and counts before resuming: 9,960 operations, 20 users, 61 sessions,
+  1,959 active publications, 374 versions, 2,609 files, 479 transfers and
+  663 seed history records. No unresolved origin holds.
+- After resume: HTTP 200, one server and one daemon, no old relations,
+  69 book selections readable and 2,463 distinct active files present at
+  their expected sizes (not a playback test). Fresh telemetry for 478
+  registrations; one unchanged unknown observation. The 116 transfers
+  without file links already existed in rehearsal: 107 on finished attempts
+  and nine unattached. They do not authorize deletion. No automatic cleanup
+  or restore of the old database after effects resume.
+
+### Progress against acceptance (pre-handoff estimate, 2026-12-15)
 
 **About 70% overall.** These are weighted engineering estimates of how
 much of the design is in place, not test pass rates or a prediction of
@@ -61,8 +88,8 @@ write transaction, only when the schema is empty. They do not build and
 discard family tables. [Structural parity](../test/integration/lifecycle-startup.test.ts)
 checks every table, view, trigger and explicit index against a separately
 converted database. The album and mixed catalog tests exercise both paths.
-Pre-cutover installations still need the old writers until an authorized
-offline migration. An inventory copy is never an application installation.
+Cyprus no longer needs the old writers. An inventory copy is never an
+application installation.
 
 **Release choices:** [Activity and operator diagnostics](../src/rpc/admin-web-router.ts)
 show up to eight recent choices per job. A stopped transfer with no replacement
