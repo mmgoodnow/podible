@@ -1,3 +1,4 @@
+import { upgradeInstallation } from "../../scripts/prepare-multipart";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -89,6 +90,7 @@ test.each(["audio","repair"] as const)("an upgrade cannot turn a %s assignment i
       db.exec("DROP TABLE lifecycle_source_pairs; DROP TABLE lifecycle_writer_destinations; UPDATE lifecycle_installation SET revision=31");
       db.run("UPDATE jobs SET payload_json=json_object('infoHash',payload_json ->> '$.infoHash') WHERE id=?",[jobs[0]!.id]);
       db.run("UPDATE jobs SET payload_json=json_remove(payload_json,'$.audioEditionRequestId','$.repairReviewJobId') WHERE id=?",[jobs[1]!.id]);
+      upgradeInstallation(db);
     }
     using db = openDatabase(file);
     const repo = new BooksRepo(db);
@@ -122,6 +124,7 @@ test.each(["restart", "revision 31"])("one-part directed imports keep their exac
       const loseAssignment = mode === "restart" ? "DELETE FROM lifecycle_writer_destinations WHERE job_id=?"
         : "UPDATE jobs SET payload_json=json_remove(payload_json,'$.repairReviewJobId','$.audioEditionRequestId') WHERE id=?";
       for (const group of invalid) expect(db.run(loseAssignment,[group.writers[0]!.id]).changes).toBe(1);
+      if (mode === "revision 31") upgradeInstallation(db);
     }
     using db = openDatabase(file);
     const repo = new BooksRepo(db);
@@ -183,6 +186,7 @@ test("directed writers failed before or after output can retry after shared upgr
       legacyWriterCommands(db);
       db.transaction(() => importParts(db))();
       db.exec("DROP TABLE lifecycle_source_pairs; DROP TABLE lifecycle_writer_destinations; UPDATE lifecycle_installation SET revision=31");
+      upgradeInstallation(db);
     }
     using reopened = openDatabase(file);
     const repo = new BooksRepo(reopened);

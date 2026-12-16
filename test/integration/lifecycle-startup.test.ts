@@ -58,7 +58,7 @@ test("first boot and offline conversion install identical application objects an
   expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
 });
 
-test.each([5, 20, 30, revision + 1])("rejects revision %i before changing journal mode", value => {
+test.each([5, 20, 30, 31, 32, 33, 34, revision + 1])("rejects revision %i before changing journal mode", value => {
   using f = fixture();
   {
     using db = openDatabase(f.file);
@@ -69,6 +69,13 @@ test.each([5, 20, 30, revision + 1])("rejects revision %i before changing journa
   using original = new Database(f.file, { readonly:true });
   expect(original.query("PRAGMA journal_mode").values()).toEqual([["delete"]]);
   expect(original.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[value]]);
+});
+
+test.each(["lifecycle_file_sources","lifecycle_version_transfers","lifecycle_version_releases"])("the revision marker cannot conceal a missing part column on %s", table => {
+  using f = fixture();
+  using db = openDatabase(f.file);
+  db.exec(`ALTER TABLE ${table} RENAME COLUMN part TO lost_part`);
+  expect(()=>initializeApplication(db)).toThrow("Incomplete lifecycle installation");
 });
 
 test.each(["operation_cutover","lifecycle_choice_parts","lifecycle_writer_destinations","lifecycle_source_pairs"])("restart never reconstructs a lost %s from commands", table => {

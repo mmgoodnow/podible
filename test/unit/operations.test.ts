@@ -9,6 +9,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initializeApplication } from "../../src/db";
+import { upgradeInstallation } from "../../scripts/prepare-multipart";
 import { LostLease } from "../../src/runtime/lease";
 import { OperationStore, type Claim } from "../../src/db/operations";
 
@@ -94,10 +95,11 @@ test.each([31,32])("revision %i keeps the clock and attachment while upgrading a
   f.db.run("UPDATE lifecycle_installation SET revision=?",[prior]);
   const before = f.a.get("one")!;
   f.db.exec("CREATE TEMP TRIGGER interrupt BEFORE UPDATE ON lifecycle_installation BEGIN SELECT raise(ABORT,'interrupt'); END");
-  expect(() => initializeApplication(f.db)).toThrow("interrupt");
+  expect(() => initializeApplication(f.db)).toThrow("Prepare a copy");
+  expect(() => upgradeInstallation(f.db)).toThrow("interrupt");
   expect(f.b.get("one")).toEqual(before);
   f.db.exec("DROP TRIGGER interrupt");
-  initializeApplication(f.db);
+  upgradeInstallation(f.db);
   const current = f.a.get("one")!;
   expect(current).toEqual({...before,state_json:expect.any(String)});
   expect(JSON.parse(current.state_json!)).toMatchObject({v:2,needsOwner:true,members:[{saved}]});

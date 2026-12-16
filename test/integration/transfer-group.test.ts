@@ -1,3 +1,4 @@
+import { upgradeInstallation } from "../../scripts/prepare-multipart";
 import {expect,test} from "bun:test";
 import bencode from "bencode";
 import {mkdtempSync,realpathSync,rmSync,writeFileSync} from "node:fs";
@@ -172,6 +173,7 @@ test.each(["lost","redirect","hash only","intact"])("upgrading a pending downloa
   if (scenario === "redirect") f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.manifestationId',?) WHERE id=?",[other.id,id]);
   if (scenario === "hash only") f.db.run("UPDATE jobs SET payload_json=json_object('infoHash',?) WHERE id=?",[f.hashes[0]!,id]);
   if (scenario === "intact") f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.preferAgentImport',json('true')) WHERE id=?",[id]);
+  upgradeInstallation(f.db);
   f.reopen();
   if (scenario === "intact") {
     f.db.run("UPDATE jobs SET payload_json=NULL WHERE id=?",[id]);

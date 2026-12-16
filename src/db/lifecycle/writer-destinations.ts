@@ -1,7 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { bookTransferIntent } from "../../media/book-search";
-import { PENDING_EDITION_SCORE } from "../../library/asset-selection";
 
 const placement = bookTransferIntent.pick({manifestationId:true,sequenceInManifestation:true,
   audioEditionRequestId:true,repairReviewJobId:true});
@@ -50,73 +49,6 @@ export function assignDestination(db:Database, writer:number, input:Destination)
     [writer,edition ?? null,index ?? null,purpose,request ?? null,input.infoHash ?? null,
       Number(!!(input.preferAgentFirst || input.preferAgentImport))]);
   return result.changes === 1;
-}
-
-const standalone = z.union([z.object({basePath:z.string().min(1)}),
-  z.object({selectedPaths:z.array(z.string().min(1)).nonempty()})]);
-
-// Old commands don't distinguish a lost placement from "choose a new
-// edition". Require independent evidence before carrying either right over.
-function previousAssignments(db:Database) {
-  const occupied = db.query(`SELECT 1 FROM lifecycle_choice_parts WHERE writer_job_id=?1
-    UNION ALL SELECT 1 FROM lifecycle_job_handoffs WHERE job_id=?1
-    UNION ALL SELECT 1 FROM lifecycle_acquisition_transfers WHERE acquisition_id='book:'||?2`);
-  const slot = db.query(`SELECT 1 FROM manifestation_keys m JOIN lifecycle_versions v ON v.id=m.version_id
-    JOIN jobs j ON j.id=?1
-    LEFT JOIN lifecycle_choices c ON c.version_id=v.id
-    LEFT JOIN lifecycle_choice_parts p ON p.choice_id=c.id AND p.position=?3
-    WHERE m.id=?2 AND (c.id IS NULL OR (p.writer_job_id=j.id AND p.release_id=j.acquisition_id
-      AND EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers x
-        WHERE x.acquisition_id=j.acquisition_id AND x.transfer_id=p.transfer_id)))
-    AND NOT EXISTS (SELECT 1 FROM lifecycle_choice_parts other WHERE other.writer_job_id=j.id
-      AND (other.choice_id IS NOT c.id OR other.position<>?3))
-    AND (c.id IS NOT NULL OR v.coordinator_id IS NULL OR EXISTS (
-      SELECT 1 FROM lifecycle_job_handoffs h JOIN jobs parent ON parent.id=h.previous_job_id
-      WHERE h.job_id=j.id AND parent.acquisition_id=v.coordinator_id))
-    AND ((m.preferred_score=?4 AND NOT EXISTS (SELECT 1 FROM lifecycle_publications WHERE version_id=v.id)
-      AND NOT EXISTS (SELECT 1 FROM assets WHERE manifestation_id=m.id AND sequence_in_manifestation=?3))
-      OR EXISTS (SELECT 1 FROM book_import_outputs o JOIN assets a ON a.id=o.asset_id
-        WHERE o.job_id=j.id AND a.manifestation_id=m.id AND a.sequence_in_manifestation=?3
-          AND a.source_release_id=j.release_id))`);
-  const claims = db.query<{key:string;value_json:string},[number]>(`SELECT key,value_json FROM app_state
-    WHERE key IN ('book-quality-upgrade:'||?1,'book-quality-repair:'||?1)
-      OR (key GLOB 'book-audio-edition-request:*' AND CASE WHEN json_valid(value_json)
-        THEN value_json ->> '$.candidate.id'=?1 END)`);
-  return (job:Writer, input:Destination, raw:unknown) => {
-    const {manifestationId:id,sequenceInManifestation:index,audioEditionRequestId:audio,repairReviewJobId:repair} = input;
-    if (!id) return job.type==="import" && (input.userReportedIssue ||
-      (standalone.safeParse(raw).success && !occupied.get(job.id,job.release_id)));
-    if (index == null || !slot.get(job.id,id,index,PENDING_EDITION_SCORE)) return false;
-    const evidence = claims.all(id);
-    if (!evidence.length) return !audio && !repair && !!db.query(
-      "SELECT 1 FROM lifecycle_choice_parts WHERE writer_job_id=?").get(job.id);
-    if (evidence.length !== 1) return false;
-    const {key,value_json} = evidence[0]!;
-    let state;
-    try { state = JSON.parse(value_json); } catch { return false; }
-    if (state?.bookId !== job.book_id) return false;
-    if (audio) {
-      const part = state.candidate?.parts?.[index];
-      return key==="book-audio-edition-request:"+audio && index<state.candidate.count &&
-        part?.releaseId===job.release_id && (part.importJobId ?? part.downloadJobId)===job.id;
-    }
-    return key===(repair ? "book-quality-repair:" : "book-quality-upgrade:")+id &&
-      state.candidateId===id && state.reviewJobId===repair && index<state.parts;
-  };
-}
-
-// Read legacy instructions once, never on a subsequent startup. An
-// unverifiable instruction must not become permission to allocate a version.
-export function importDestinations(db:Database) {
-  const proven = previousAssignments(db);
-  const rows = db.query<Writer,[]>(`SELECT id,type,book_id,release_id,payload_json FROM jobs
-    WHERE type IN ('download','import') AND release_id IS NOT NULL`);
-  for (const job of rows.iterate()) {
-    let raw:unknown;
-    try { raw = JSON.parse(job.payload_json ?? "{}"); } catch { continue; }
-    const input = command.safeParse(raw);
-    if (input.success && proven(job,input.data,raw)) assignDestination(db,job.id,input.data);
-  }
 }
 
 type RecordRow = {purpose:string; edition:number|null; position:number|null; request:number|null; hash:string; review_first:number};

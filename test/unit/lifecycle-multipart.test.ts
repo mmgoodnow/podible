@@ -1,3 +1,4 @@
+import { upgradeInstallation } from "../../scripts/prepare-multipart";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { AttemptStore, VersionStore, fileManifest } from "@podible/lifecycle/store";
@@ -75,6 +76,7 @@ test("revision 33 imports only witnessed pairs and never grants ownership again 
   const first = parts[0]!;
   const witness = JSON.stringify([acquisitionId,first.transfer.id,first.release.id]);
   db.run("INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES('track','source-pair',?,'then')",[witness]);
+  upgradeInstallation(db);
   initializeApplication(db);
   jobs.assertSelection(acquisitionId,first);
   expect(() => jobs.assertSelection(acquisitionId,parts[1]!)).toThrow("Mismatched selection checkpoint");

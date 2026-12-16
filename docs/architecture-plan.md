@@ -51,8 +51,11 @@ Local evidence: the actual 34 build (`3c88b816`) staged two parts; the copy
 resumed, activated, reused all three files and nominated both transfers
 after withdrawal. The prior build reopened the original. The real dispatcher
 album test checks one acquisition, two correct file bindings, restart after
-a lost add reply and seed-gated removal. No live rehearsal or switch.
-The [local rehearsal](../scripts/check-worker-upgrade.ts) uses `2dd217dc`
+a lost add reply and seed-gated removal. Independent in-memory review
+confirmed misindexed files or a lost second part blocked both nomination
+and retirement authorization for both transfers. No live rehearsal or switch.
+The [local rehearsal](../scripts/check-worker-upgrade.ts) now repeats the
+34 multipart scenario and uses `2dd217dc`
 to create a mixed library. It compares the prior rows after upgrade, exercises
 a queued book writer and reopens a separate restore with that same build.
 It also tests four interruptions with the previous dual worker. This replaces
@@ -249,11 +252,11 @@ assignments even with an internally consistent manifest. The version-wide
 check now blocks publication, reuse and retirement before filtering by item.
 Revision 35 supersedes the separate contributor writes for new inline jobs.
 
-**Deletion gate:** once Cyprus is confirmed on 34, require 34 for existing
-installs. Remove the old writer grant importer, observation checkpoint
-conversion and source backfill from the application. Use the pinned image
-for earlier backups; do not keep a permanent upgrade ladder. Retain current
-schema checks and regression tests for missing or crossed sources.
+**Superseded by 35:** the writer grant importer, checkpoint conversion and
+source backfill now run only in the [offline tool](../scripts/prepare-multipart.ts),
+not in the shipped service. Startup rejects 31 through 34 before changing
+journal mode. The architecture check forbids ALTER and DROP TABLE throughout
+the runtime database modules. Retain the old image with its matching backup.
 
 ### Code size checkpoint
 
@@ -301,12 +304,12 @@ since Dec 1, -4,177 from cutover) and 79,815 test lines. That last step
 is a net reduction of 69 lines across both, not 595. The
 [fixtures](../test/fixtures/cutover/application.ts) exercise the original
 handoff; they are not another supported upgrade path. New databases create
-the current tables directly. Only [post-cutover revisions](../src/db/lifecycle/upgrade.ts)
-can upgrade in place. Do not drop the lower revisions on CD success alone:
-confirm the actual Cyprus revision at the next authorized production check.
+the current tables directly. The in-place upgrade path ended with revision 34.
 
 Revision 34 adds 44 net backend code lines (67,863), including the one-time
-source backfill. Removing that code is not a substitute for merging workers.
+source backfill. Revision 35 leaves 67,723 backend code lines. Most of
+the decrease is moving conversion logic outside the image, not deletion or
+worker consolidation.
 
 Moving implementations into a
 package is not a reduction. For consolidation, compare the combined old

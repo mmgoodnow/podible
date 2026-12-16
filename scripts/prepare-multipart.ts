@@ -1,9 +1,171 @@
 import { Database } from "bun:sqlite";
 import { copyFileSync, constants, existsSync, linkSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { installTransferFiles, installVersionOrigins } from "@podible/lifecycle/schema";
-import { installedRevision } from "../src/db/lifecycle/upgrade";
+import { z } from "zod";
+import { destinationSchema, sourcePairSchema, installTransferFiles, installVersionOrigins } from "@podible/lifecycle/schema";
+import { revision, requireCurrentInstallation } from "../src/db/lifecycle/installation";
+import { PENDING_EDITION_SCORE } from "../src/library/asset-selection";
+import { assignDestination, splitDestination, type writerDestination } from "../src/db/lifecycle/writer-destinations";
 import { initializeApplication } from "../src/db";
+
+type Writer = Parameters<typeof writerDestination>[1];
+type Destination = Parameters<typeof assignDestination>[2];
+
+const standalone = z.union([z.object({basePath:z.string().min(1)}),
+  z.object({selectedPaths:z.array(z.string().min(1)).nonempty()})]);
+
+// Old commands don't distinguish a lost placement from "choose a new
+// edition". Require independent evidence before carrying either right over.
+function previousAssignments(db:Database) {
+  const occupied = db.query(`SELECT 1 FROM lifecycle_choice_parts WHERE writer_job_id=?1
+    UNION ALL SELECT 1 FROM lifecycle_job_handoffs WHERE job_id=?1
+    UNION ALL SELECT 1 FROM lifecycle_acquisition_transfers WHERE acquisition_id='book:'||?2`);
+  const slot = db.query(`SELECT 1 FROM manifestation_keys m JOIN lifecycle_versions v ON v.id=m.version_id
+    JOIN jobs j ON j.id=?1
+    LEFT JOIN lifecycle_choices c ON c.version_id=v.id
+    LEFT JOIN lifecycle_choice_parts p ON p.choice_id=c.id AND p.position=?3
+    WHERE m.id=?2 AND (c.id IS NULL OR (p.writer_job_id=j.id AND p.release_id=j.acquisition_id
+      AND EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers x
+        WHERE x.acquisition_id=j.acquisition_id AND x.transfer_id=p.transfer_id)))
+    AND NOT EXISTS (SELECT 1 FROM lifecycle_choice_parts other WHERE other.writer_job_id=j.id
+      AND (other.choice_id IS NOT c.id OR other.position<>?3))
+    AND (c.id IS NOT NULL OR v.coordinator_id IS NULL OR EXISTS (
+      SELECT 1 FROM lifecycle_job_handoffs h JOIN jobs parent ON parent.id=h.previous_job_id
+      WHERE h.job_id=j.id AND parent.acquisition_id=v.coordinator_id))
+    AND ((m.preferred_score=?4 AND NOT EXISTS (SELECT 1 FROM lifecycle_publications WHERE version_id=v.id)
+      AND NOT EXISTS (SELECT 1 FROM assets WHERE manifestation_id=m.id AND sequence_in_manifestation=?3))
+      OR EXISTS (SELECT 1 FROM book_import_outputs o JOIN assets a ON a.id=o.asset_id
+        WHERE o.job_id=j.id AND a.manifestation_id=m.id AND a.sequence_in_manifestation=?3
+          AND a.source_release_id=j.release_id))`);
+  const claims = db.query<{key:string;value_json:string},[number]>(`SELECT key,value_json FROM app_state
+    WHERE key IN ('book-quality-upgrade:'||?1,'book-quality-repair:'||?1)
+      OR (key GLOB 'book-audio-edition-request:*' AND CASE WHEN json_valid(value_json)
+        THEN value_json ->> '$.candidate.id'=?1 END)`);
+  return (job:Writer, input:Destination, raw:unknown) => {
+    const {manifestationId:id,sequenceInManifestation:index,audioEditionRequestId:audio,repairReviewJobId:repair} = input;
+    if (!id) return job.type==="import" && (input.userReportedIssue ||
+      (standalone.safeParse(raw).success && !occupied.get(job.id,job.release_id)));
+    if (index == null || !slot.get(job.id,id,index,PENDING_EDITION_SCORE)) return false;
+    const evidence = claims.all(id);
+    if (!evidence.length) return !audio && !repair && !!db.query(
+      "SELECT 1 FROM lifecycle_choice_parts WHERE writer_job_id=?").get(job.id);
+    if (evidence.length !== 1) return false;
+    const {key,value_json} = evidence[0]!;
+    let state;
+    try { state = JSON.parse(value_json); } catch { return false; }
+    if (state?.bookId !== job.book_id) return false;
+    if (audio) {
+      const part = state.candidate?.parts?.[index];
+      return key==="book-audio-edition-request:"+audio && index<state.candidate.count &&
+        part?.releaseId===job.release_id && (part.importJobId ?? part.downloadJobId)===job.id;
+    }
+    return key===(repair ? "book-quality-repair:" : "book-quality-upgrade:")+id &&
+      state.candidateId===id && state.reviewJobId===repair && index<state.parts;
+  };
+}
+
+// Read legacy instructions once, never on a subsequent startup. An
+// unverifiable instruction must not become permission to allocate a version.
+export function importDestinations(db:Database) {
+  const proven = previousAssignments(db);
+  const rows = db.query<Writer,[]>(`SELECT id,type,book_id,release_id,payload_json FROM jobs
+    WHERE type IN ('download','import') AND release_id IS NOT NULL`);
+  for (const job of rows.iterate()) {
+    let raw:unknown;
+    try { raw = JSON.parse(job.payload_json ?? "{}"); } catch { continue; }
+    let input;
+    try { input = splitDestination(raw).grant; } catch { continue; }
+    if (proven(job,input,raw)) assignDestination(db,job.id,input);
+  }
+}
+
+const cutoverRevision = 31;
+function installedRevision(db: Database) {
+  const rows = db.query<{ revision: number }, []>("SELECT revision FROM lifecycle_installation LIMIT 2").all();
+  const value = rows[0]?.revision;
+  if (rows.length !== 1 || (value !== cutoverRevision && value !== 32 && value !== 33 && value !== 34 && value !== revision))
+    throw new Error("Unsupported lifecycle installation");
+  const required = ["operation_cutover","lifecycle_requests","lifecycle_job_handoffs","book_import_outputs",
+    "lifecycle_choices","lifecycle_choice_parts","lifecycle_choice_recovery"];
+  const tables = new Set(db.query<{name:string},[]>("SELECT name FROM sqlite_schema WHERE type='table'").all().map(row => row.name));
+  if (!required.every(name => tables.has(name)) || tables.has("lifecycle_writer_destinations") !== (value !== cutoverRevision)
+      || tables.has("lifecycle_source_pairs") !== (value >= 34))
+    throw new Error("Incomplete lifecycle installation");
+  return value;
+}
+
+// Only import exact associations: a registration's original offer, the
+// book it was bound to, or a pinned version (including proven offer aliases).
+// A list of releases and a list of transfers are not a matching.
+export function importSourcePairs(db:Database) {
+  if (!db.inTransaction) throw new Error("Source import requires a transaction");
+  db.exec(`INSERT INTO lifecycle_source_pairs
+    SELECT x.acquisition_id,x.transfer_id,r.release_id
+    FROM lifecycle_acquisition_transfers x
+    JOIN torrent_keys k USING(transfer_id)
+    JOIN lifecycle_acquisition_releases r ON r.acquisition_id=x.acquisition_id
+      AND r.release_id='offer:'||k.offer_key
+    WHERE k.offer_key<>'' AND (x.acquisition_id GLOB 'movie:*' OR x.acquisition_id GLOB 'tv:*')
+    UNION
+    SELECT x.acquisition_id,x.transfer_id,x.acquisition_id
+    FROM book_offers b JOIN lifecycle_acquisition_transfers x ON x.acquisition_id='book:'||b.id
+    JOIN lifecycle_acquisition_releases r ON r.acquisition_id=x.acquisition_id AND r.release_id=x.acquisition_id
+    JOIN lifecycle_transfers t ON t.id=x.transfer_id AND t.native_id=lower(b.info_hash)
+    JOIN torrent_keys k USING(transfer_id)
+    JOIN book_torrent_owners h ON h.torrent_id=k.id AND h.book_id=b.book_id
+    UNION
+    SELECT o.acquisition_id,o.transfer_id,r.release_id
+    FROM lifecycle_version_transfers o JOIN lifecycle_version_releases r USING(version_id,acquisition_id,part)
+    JOIN lifecycle_acquisitions a ON a.id=o.acquisition_id
+    WHERE o.acquisition_id GLOB 'movie:*' OR o.acquisition_id GLOB 'tv:*' OR a.reason='item-part';
+
+    -- The item worker formerly recorded a pair once per reserved item.
+    -- Require every witness; a partial history cannot grant new ownership.
+    WITH witnesses AS MATERIALIZED (
+      SELECT item_id,reference,reference ->> '$[0]' AS acquisition_id,
+        reference ->> '$[1]' AS transfer_id,reference ->> '$[2]' AS release_id
+      FROM lifecycle_events WHERE event='source-pair' AND json_valid(reference)
+    )
+    INSERT INTO lifecycle_source_pairs
+    SELECT DISTINCT w.acquisition_id,w.transfer_id,w.release_id FROM witnesses w
+    JOIN lifecycle_acquisition_transfers USING(acquisition_id,transfer_id)
+    JOIN lifecycle_acquisition_releases USING(acquisition_id,release_id)
+    JOIN lifecycle_acquisition_items m USING(acquisition_id,item_id)
+    WHERE m.reserved=1 AND w.reference=json_array(w.acquisition_id,w.transfer_id,w.release_id)
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_items i
+        WHERE i.acquisition_id=w.acquisition_id AND i.reserved=1 AND NOT EXISTS (
+          SELECT 1 FROM witnesses e WHERE e.item_id=i.item_id AND e.reference=w.reference))
+    ON CONFLICT DO NOTHING;`);
+}
+
+export function upgradeInstallation(db: Database) {
+  db.transaction(() => {
+    const prior = installedRevision(db);
+    if (prior === revision) throw new Error("Already prepared");
+    widenOrigins(db);
+    if (prior < 34) {
+      db.exec(sourcePairSchema);
+      importSourcePairs(db);
+    }
+    if (prior === cutoverRevision) {
+      db.exec(destinationSchema);
+      importDestinations(db);
+    }
+    // A located transfer used to be a top-level subscription. Preserve
+    // its clock, attachment and wake sequence, including manual retries.
+    if (prior < 33) db.exec(`UPDATE operations SET state_json=json_set(
+      json_remove(state_json,'$.source','$.client','$.root','$.path','$.saved'),
+      '$.v',2,'$.members',json_array(json_patch(
+        json_object('source',state_json ->> '$.source','nativeId',substr(state_json ->> '$.source',9),
+          'clientId',state_json ->> '$.client','location',json_object(
+            'rootId',state_json ->> '$.root','relativePath',state_json ->> '$.path')),
+        json_object('saved',state_json -> '$.saved'))))
+      WHERE stage='observe-transfer' AND state_json ->> '$.v'=1
+        AND state_json ->> '$.source' GLOB 'torrent:?*' AND json_type(state_json,'$.members') IS NULL`);
+    db.run("UPDATE lifecycle_installation SET revision=? WHERE revision=?", [revision, prior]);
+    requireCurrentInstallation(db);
+  }).immediate();
+}
 
 // SQLite cannot widen a primary key in place. Keep both sets in the same
 // transaction until the old rows and every relationship are accounted for.
@@ -53,8 +215,7 @@ export function prepareMultipart(source:string, destination:string) {
     {
       using db = new Database(path,{readwrite:true});
       db.exec("PRAGMA foreign_keys=ON");
-      if (installedRevision(db,"offline-copy")>=35) throw new Error("Already prepared");
-      db.transaction(()=>widenOrigins(db)).immediate();
+      upgradeInstallation(db);
       initializeApplication(db);
       if (db.query("PRAGMA integrity_check").values().flat().join()!=="ok" ||
           db.query("PRAGMA foreign_key_check").get()) throw new Error("Invalid staged database");

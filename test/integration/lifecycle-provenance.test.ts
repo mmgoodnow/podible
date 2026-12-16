@@ -1,3 +1,4 @@
+import { upgradeInstallation } from "../../scripts/prepare-multipart";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
@@ -177,6 +178,7 @@ test("an adopted TV alias needs its own pair after upgrade even if the original 
   const first = f.adopt(0,"first");
   const second = f.adopt(1,"second");
   db.exec("DROP TABLE lifecycle_source_pairs; UPDATE lifecycle_installation SET revision=33");
+  upgradeInstallation(db);
   initializeApplication(db);
   expect(f.repo.tv.versionDownloads(second.versionId)).toMatchObject([{offer_key:"second"}]);
   expect(db.run("DELETE FROM lifecycle_source_pairs WHERE release_id='offer:second'").changes).toBe(1);

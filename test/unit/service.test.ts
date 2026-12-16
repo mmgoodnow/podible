@@ -8,7 +8,7 @@ import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { initializeApplication, openDatabase } from "../../src/db";
 import { importParts } from "../fixtures/cutover/import-parts";
 import { legacyWriterCommands } from "../fixtures/jobs";
-import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
+import { upgradeInstallation } from "../../scripts/prepare-multipart";
 import { bookDownloadClient } from "../../src/media/book-torrents";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -392,6 +392,7 @@ describe("snatch transport", () => {
     legacyWriterCommands(f.db);
     f.db.exec(`DROP TABLE lifecycle_source_pairs; DROP TABLE lifecycle_writer_destinations;
       UPDATE lifecycle_installation SET revision=31`);
+    upgradeInstallation(f.db);
     initializeApplication(f.db);
   }
 

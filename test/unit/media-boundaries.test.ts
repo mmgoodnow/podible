@@ -17,7 +17,7 @@ test("installers build the current tables without a historical conversion", asyn
     for await (const file of new Bun.Glob("**/*.{ts,sql}").scan(root)) {
       const source = await Bun.file(path.join(root, file)).text();
       expect(source, file).not.toMatch(/\bDROP\s+TABLE\b/i);
-      if (file !== "lifecycle/upgrade.ts") expect(source, file).not.toMatch(/\bALTER\s+TABLE\b/i);
+      expect(source, file).not.toMatch(/\bALTER\s+TABLE\b/i);
       expect(source, file).not.toContain("fixtures/cutover");
     }
   }
@@ -26,9 +26,9 @@ test("installers build the current tables without a historical conversion", asyn
 test("only startup and upgrades can probe the lifecycle installation", async () => {
   const probes = [];
   for await (const file of new Bun.Glob("**/*.ts").scan(src)) {
-    if (["db.ts", "db/schema.ts", "db/lifecycle/installation.ts", "db/lifecycle/upgrade.ts"].includes(file)) continue;
+    if (["db.ts", "db/schema.ts", "db/lifecycle/installation.ts"].includes(file)) continue;
     const source = await Bun.file(path.join(src, file)).text();
-    if (/\b(?:usesLifecycle|preCutoverSql|lifecycle_installation)\b/.test(source)) probes.push(file);
+    if (/\b(?:requireCurrentInstallation|preCutoverSql|lifecycle_installation)\b/.test(source)) probes.push(file);
   }
   expect(probes).toEqual([]);
 });
