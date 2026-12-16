@@ -15,6 +15,7 @@ import type { AcquisitionAdapter } from "./acquisition-operation";
 import { bookDownloadAction, DownloadNotWanted, initialDownloadProgress, processDownloadJob } from "./downloads";
 import { bookTransfer, bookGroupReader, type BookTorrentBinding } from "../media/book-torrents";
 import { groupObservation } from "./transfer-group";
+import { inspectionProgress } from "./transfer-wait";
 import { bookFormats } from "../media/formats";
 import { pendingBookRegistration } from "./book-registration";
 
@@ -177,7 +178,7 @@ function identityOf(release:ReleaseRow, row:BookTorrentBinding|null) {
 }
 
 function inspectionReceipt(release:ReleaseRow, binding:z.infer<typeof inspectionBinding>) {
-  return {v:2,release:release.id,hash:release.info_hash,binding};
+  return {v:2 as const,release:release.id,hash:release.info_hash,binding};
 }
 
 function observeEdition({ctx,job,claim,active}:Parameters<AcquisitionAdapter["run"]>[0], release:ReleaseRow) {
@@ -229,21 +230,19 @@ export const bookDownload: AcquisitionAdapter = {
     if (!release) throw new Error("Missing book transfer");
     const receipt = { release: release.id, hash: release.info_hash };
     const committed = () => repo.assets.findAssetByProducer(job.id);
-    const inspecting = claim.stage === "inspect";
+    const identity = { release: z.literal(receipt.release), hash: z.literal(receipt.hash) };
+    const progress = inspectionProgress(repo.operations,claim,z.discriminatedUnion("v", [
+      z.strictObject({ v: z.literal(1), ...identity }),
+      z.strictObject({ v: z.literal(2), ...identity, binding: inspectionBinding }),
+    ]));
+    const inspecting = !!progress.resume;
     const assertBinding = (expected: z.infer<typeof inspectionBinding>) => {
       if (!isDeepStrictEqual(expected, identityOf(release,repo.bookTorrents.get(receipt.hash))))
         throw new Error("Book inspection binding changed");
     };
     // A committed import is acknowledged from its owned files, not the downloader.
-    if (inspecting) {
-      const identity = { release: z.literal(receipt.release), hash: z.literal(receipt.hash) };
-      const saved = z.discriminatedUnion("v", [
-        z.strictObject({ v: z.literal(1), ...identity }),
-        z.strictObject({ v: z.literal(2), ...identity, binding: inspectionBinding }),
-      ]).parse(JSON.parse(claim.state_json ?? "null"));
-      // Old receipts did not say whether this was a managed or legacy transfer.
-      if (saved.v === 2 && !committed()) assertBinding(saved.binding);
-    }
+    // Old receipts did not say whether this was a managed or legacy transfer.
+    if (progress.resume?.v === 2 && !committed()) assertBinding(progress.resume.binding);
     const action = () => bookDownloadAction(repo,job,release);
     try {
       let cancelled = false;
@@ -253,7 +252,7 @@ export const bookDownload: AcquisitionAdapter = {
         inspect(observed) {
           const binding = identityOf(release,observed);
           assertBinding(binding);
-          repo.operations.checkpoint(claim, inspectionReceipt(release,binding), "inspect");
+          progress.save(inspectionReceipt(release,binding));
         },
         cancelled() { cancelled = true; },
       });

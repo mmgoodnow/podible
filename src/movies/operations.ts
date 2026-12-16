@@ -34,11 +34,7 @@ export interface MovieDecider {
     files: MovieFileCandidate[];
     selection: MovieSelection;
     allowDecisions?: boolean;
-  }): Promise<{
-    fileIndex: number | null;
-    facts: Pick<VideoFacts, "identityVerified" | "source" | "cut" | "proper">;
-    reason: string;
-  }>;
+  }): Promise<NonNullable<import("./acquisition-state").MovieInspection["plan"]>>;
 }
 /** Integration seams are server-only; never populated from RPC input. */
 export type MovieServices = {

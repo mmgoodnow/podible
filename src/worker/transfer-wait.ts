@@ -58,6 +58,29 @@ export type AcquisitionWaits = {
   waitForSignal(delay: number): never;
 };
 
+export type InspectionProgress<I> = {
+  resume?: I;
+  save(value: I): void;
+  clear(nextStage: string): void;
+};
+
+export function inspectionProgress<I>(ops: OperationStore, claim: Claim, schema: z.ZodType<I>): InspectionProgress<I> {
+  let inspecting = claim.stage === "inspect";
+  let resume = inspecting ? schema.parse(JSON.parse(claim.state_json ?? "null")) : undefined;
+  return {
+    get resume() { return resume; },
+    save(value) {
+      ops.checkpoint(claim, z.json().parse(schema.parse(value)), "inspect");
+      inspecting = true;
+    },
+    clear(nextStage) {
+      if (inspecting) ops.checkpoint(claim, null, nextStage);
+      inspecting = false;
+      resume = undefined;
+    },
+  };
+}
+
 // The adapter owns the evidence; the worker owns where to persist it and
 // how to carry the exact attachment through a sleeping transfer.
 export function acquisitionProgress<R, A, I>(ops: OperationStore, claim: Claim, waits: AcquisitionWaits,
@@ -69,7 +92,7 @@ export function acquisitionProgress<R, A, I>(ops: OperationStore, claim: Claim, 
   return {
     adding: claim.stage === "adding" ? schemas.registration.parse(saved) : undefined,
     get attachment() { return attachment; },
-    resume: claim.stage === "inspect" ? schemas.inspection.parse(saved) : undefined,
+    ...inspectionProgress(ops, claim, schemas.inspection),
     beforeAdd(value: R) {
       ops.checkpoint(claim, z.json().parse(schemas.registration.parse(value)), "adding");
     },
@@ -84,9 +107,6 @@ export function acquisitionProgress<R, A, I>(ops: OperationStore, claim: Claim, 
       const receipt = z.json().parse(attachment);
       ops.checkpoint(claim, receipt, "attached");
       waits.carry(receipt);
-    },
-    save(value: I) {
-      ops.checkpoint(claim, z.json().parse(schemas.inspection.parse(value)), "inspect");
     },
   };
 }

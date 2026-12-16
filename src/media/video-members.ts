@@ -1,8 +1,11 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { z } from "zod";
 import { readCanonicalDownload, resolveDownloadMembers } from "./canonical-download";
 
-type FileIdentity = { mtimeMs: number; ctimeMs: number; device: number; inode: number };
+const count = z.number().int().nonnegative().safe();
+export const videoFileIdentity = z.object({ mtimeMs: z.number(), ctimeMs: z.number(), device: count, inode: count });
+type FileIdentity = z.infer<typeof videoFileIdentity>;
 
 export class ChangedVideoSource extends Error {}
 

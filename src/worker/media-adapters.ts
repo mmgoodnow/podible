@@ -10,13 +10,13 @@ import { matchMovieFeed } from "../movies/feed";
 import { matchBookFeed } from "./book-feeds";
 import { acquireTv } from "../tv/acquisition";
 import { matchTvFeed } from "../tv/feed";
-import { addIntent } from "../movies/acquisition-state";
+import { addIntent, movieInspection } from "../movies/acquisition-state";
 import { movieConfigurationIdentity } from "../movies/acquisition-input";
 import { inspectionSchema, tvAttachment, tvRegistration, type TvInspectionStore } from "../tv/inspection";
 import { configuredTvServices } from "../tv/runtime";
 import { assertTvRegistration } from "../tv/acquisition-input";
 import { withdrawnRegistration } from "./settle-add";
-import { acquisitionProgress } from "./transfer-wait";
+import { acquisitionProgress, inspectionProgress } from "./transfer-wait";
 import { advanceAcquisition, type AcquisitionAdapter } from "./acquisition-operation";
 import { bookAcquisition, bookDownload } from "./book-operation";
 import { itemAcquisition } from "./item-operation";
@@ -60,8 +60,10 @@ const movie: AcquisitionAdapter = {
       },
     });
   },
-  run({ctx,job}, {transferWait,publicationWait,deferProvider}) {
-    return mediaJobs[formatJobs.movie.acquire]({...ctx,transferWait,publicationWait,deferProvider},job);
+  run({ctx,job,claim}, {transferWait,publicationWait,deferProvider}) {
+    return acquireMovie({...ctx,transferWait,publicationWait,deferProvider},job,
+      ctx.movieServices ?? configuredMovieServices(ctx.getSettings(),ctx.modelProvider,ctx.repo),
+      inspectionProgress(ctx.repo.operations,claim,movieInspection));
   },
 };
 

@@ -1,25 +1,25 @@
 import { publicationIntent, readMovieIntake } from "./acquisition-state";
 import { fileClaims, acceptCandidate } from "@podible/engine/rules";
-import path from "node:path";
+import { fingerprint } from "../media/ranking";
+import type { InspectionProgress } from "../worker/transfer-wait";
+import type { MovieInspection } from "./acquisition-state";
+import { adoptVideoMembers, probeVideoMembers } from "../worker/video-import";
 import { RejectedRelease, type Evidence } from "@podible/engine/acquisition";
-import { randomUUID } from "node:crypto";
 import { durableStep } from "../worker/context";
-import { assertVideoStorage } from "../media/video-storage";
-import { adoptContentFile } from "../media/content-store";
 import { evaluateVideoQuality } from "@podible/video/quality";
 import { factsFromVideoProbe } from "@podible/video/probe";
-import type { MovieFileCandidate } from "./operations";
 import { inspectVideoMembers } from "../media/video-members";
 import { playableVideoMember } from "@podible/video/containers";
 
 import type { MovieRun } from "./acquisition-input";
 import type { transfer } from "./acquisition-transfer";
 
-export function importStages(run: MovieRun) {
+export function importStages(run: MovieRun, inspections?: InspectionProgress<MovieInspection>) {
   const {
     ctx, job, services, repo, acquisition, target, movie, settings, roots, configuration,
     active, manual, policy, current, replacingNukedCurrent, improvesOrRepairs, emit,
   } = run;
+  const binding = () => readMovieIntake(repo.acquisition(acquisition.id)!.decision_json)?.transfer ?? null;
   const inspect = async (source: Evidence<ReturnType<typeof transfer>["download"]>) => {
     const { attempt, prefix, ref, sourceRoot, metadata, offer, selection } = source;
     emit(
@@ -27,29 +27,22 @@ export function importStages(run: MovieRun) {
       "verifying",
       "Probing completed media and checking the selected movie",
     );
-    const files = await durableStep(ctx, `${prefix}:probe`, async () => {
-      const clientFiles = await services.client.files(ref);
-      await inspectVideoMembers({ managedRoot: settings.movies.managedRoot, sourceRoot,
-        files: clientFiles, manifest: metadata.files });
-      const result: MovieFileCandidate[] = [];
-      for (const file of clientFiles) {
-        const expected = metadata.files[file.index]!;
-        if (!playableVideoMember(path.extname(file.path))) continue;
-        active();
-        try {
-          result.push({
-            index: file.index,
-            name: expected.path,
-            sizeBytes: expected.size,
-            probe: await services.probe(file.path),
-          });
-        } catch {
-          /* A bad sample must not prevent inspecting the main movie. */
-        }
-      }
-      return result;
+    const receipt = binding();
+    if (!receipt || receipt.downloadId !== source.control.downloadId || receipt.metadata.infoHash !== ref.nativeId)
+      throw new Error("Movie inspection binding changed");
+    const prior = inspections?.resume;
+    if (prior && prior.binding !== fingerprint(receipt)) throw new Error("Movie inspection binding changed");
+    const members = await services.client.files(ref);
+    if (prior && prior.identities.length !== metadata.files.length) throw new Error("Movie inspection inventory changed");
+    const identities = await inspectVideoMembers({ managedRoot: settings.movies.managedRoot, sourceRoot,
+      files: members, manifest: metadata.files.map((file,i) => ({...file,identity:prior?.identities[i]})) });
+    const state: MovieInspection = prior ?? { v:1, binding:fingerprint(receipt), identities, probes:{} };
+    const { files } = await probeVideoMembers({
+      ctx, prefix, active, manifest: metadata.files, files: members,
+      probe: file => services.probe(file), probes: state.probes,
+      async checkpoint() { inspections?.save(state); },
     });
-    const inspected = await durableStep(ctx, `${prefix}:inspect`, async () => {
+    const inspected = state.plan ?? await durableStep(ctx, `${prefix}:inspect`, async () => {
       const result = await services.decider.inspect({
         movie,
         policy,
@@ -60,12 +53,11 @@ export function importStages(run: MovieRun) {
           metadata.files.filter(file => playableVideoMember(file.path)).length === 1,
       });
       active();
-      repo.decision(acquisition.id, {
-        ...manual,
-        selection,
-        transfer: readMovieIntake(repo.acquisition(acquisition.id)!.decision_json)?.transfer,
-        importDecision: result,
-        attempt,
+      ctx.repo.transaction(() => {
+        if (fingerprint(binding()) !== state.binding) throw new Error("Movie inspection binding changed");
+        repo.decision(acquisition.id, { ...manual, selection, transfer:receipt, importDecision:result, attempt });
+        state.plan = result;
+        inspections?.save(state);
       });
       return result;
     });
@@ -93,37 +85,29 @@ export function importStages(run: MovieRun) {
       );
       return new RejectedRelease(assessed.eligibility === "eligible" ? "not-improved" : "invalid-files", offer.key, ref.nativeId);
     }
-    return { prefix, attempt, ref, sourceRoot, chosen, facts, offer, downloadId: source.control.downloadId };
+    return { prefix, attempt, ref, sourceRoot, chosen, facts, offer, receipt, state };
   };
 
   const claim = async (inspection: Evidence<typeof inspect>) => {
-    const { prefix, attempt, ref, sourceRoot, chosen, facts, offer, downloadId } = inspection;
-    const fileIdentity = await durableStep(ctx, `${prefix}:file-identity`, () => {
-      const receipt = readMovieIntake(repo.acquisition(acquisition.id)!.decision_json)?.transfer;
-      return receipt?.downloadId === downloadId ? receipt.fileId : randomUUID();
-    });
-    const content = await durableStep(ctx, `${prefix}:adopt`, async () => {
+    const { prefix, attempt, ref, sourceRoot, chosen, facts, offer, receipt, state } = inspection;
+    const {downloadId, fileId, metadata} = receipt;
+    const validate = () => {
       active();
-      await assertVideoStorage(ctx.repo, roots.contentRoot);
-      const file = (await services.client.files(ref)).find(
-        (entry) => entry.index === chosen.index,
-      );
-      if (!file) throw new Error("Selected client file disappeared");
-      return adoptContentFile({
-        contentRoot: roots.contentRoot,
-        sourceRoot,
-        sourcePath: file.path,
-        fileId: fileIdentity,
-        expectedSize: chosen.sizeBytes,
-        assertActive: active,
-      });
+      if (fingerprint(binding()) !== state.binding) throw new Error("Movie inspection binding changed");
+      ctx.repo.releaseHealth.assertEligible(offer.key, ref.nativeId);
+    };
+    validate();
+    const [content] = await adoptVideoMembers({
+      ctx, prefix, active, sourceRoot, contentRoot: roots.contentRoot, managedRoot: settings.movies.managedRoot,
+      manifest: metadata.files.map((file,i) => ({...file,identity:state.identities[i]})),
+      read: () => services.client.files(ref), selected: [chosen], fileIds: { [chosen.index]: fileId },
     });
+    if (!content) throw new Error("Missing movie content");
     const versionId = await durableStep(ctx, `${prefix}:version`, () => {
       active();
       return ctx.repo.transaction(() => {
-        const versionId = repo.recordVersion(acquisition.id, facts, [
-          { ...content, probe: chosen.probe },
-        ]);
+        validate();
+        const versionId = repo.recordVersion(acquisition.id, facts, [content]);
         if (!repo.version(versionId)?.files.some((file) => file.id === content.id))
           throw new Error("Movie version belongs to another import attempt; source identity was not changed");
         const publication = publicationIntent.parse({ v: 1, jobId: job.id, acquisitionId: acquisition.id,
@@ -131,6 +115,7 @@ export function importStages(run: MovieRun) {
         const decision = repo.acquisition(acquisition.id)!.decision_json;
         repo.decision(acquisition.id, { ...JSON.parse(decision ?? "{}"), transfer: undefined, publication });
         ctx.repo.releaseHealth.bindMovieVersionSource(versionId, downloadId, offer.key);
+        inspections?.clear("acquire");
         return versionId;
       });
     });

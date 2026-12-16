@@ -30,7 +30,7 @@ const video = { activity: "acquisition", completionEvents: true, refreshLibrary:
 export const jobPolicy = {
   item_lifecycle: job("machine", "discover", writers, "work",
     { registration:{stage:"register"}, resume: ["observe","observe-transfer","verify","verify-publication","retire"], completionEvents:true, refreshLibrary: true }),
-  movie_acquire: job("machine", "acquire", writers, "movie", { ...video, registration:"decision", resume: ["wait-provider", "observe-transfer", "verify-publication"] }),
+  movie_acquire: job("machine", "acquire", writers, "movie", { ...video, registration:"decision", resume: ["wait-provider", "observe-transfer", "inspect", "verify-publication"] }),
   tv_acquire: job("machine", "acquire", writers, "tv", { ...video, registration:{stage:"adding"},
     resume: ["wait-provider", "attached", "observe-transfer", "inspect", "verify-publication"] }),
   acquire: job("machine", "select", writers, "book", { registration:"parts", resume: ["wait-provider"], activity: "acquisition" }),

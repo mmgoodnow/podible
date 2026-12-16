@@ -312,6 +312,80 @@ test.each(["lost acknowledgement", "changed cache", "resume", "withdrawn", "chan
   },
 );
 
+test.each(["resume", "replace", "replace during review", "change transfer"])(
+  "movie inspection belongs to the verified files through adoption: %s", async scenario => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "movie-inspection-")));
+    try {
+      const filename = path.join(root, "app.sqlite");
+      const fixture = createFixtureMovieServices(root);
+      const { services, stats } = fixture;
+      const offer = fixture.addOffer("original", 1920);
+      const files = services.client.files;
+      const review = services.decider.inspect;
+      let reviews = 0;
+      const replace = async () => {
+        const file = (await files([...fixture.downloads.values()][0]!.ref))[0]!;
+        const original = await fs.realpath(file.path);
+        await fs.writeFile(original + ".replacement", Buffer.alloc((await fs.stat(original)).size));
+        await fs.rename(original + ".replacement", original);
+      };
+      services.decider.inspect = async input => {
+        reviews++;
+        const result = await review(input);
+        if (scenario === "replace during review") await replace();
+        else services.client.files = async () => { throw new Error("Interrupted before adoption"); };
+        return result;
+      };
+      const dispatch = (repo: BooksRepo) => operationDispatcher({ repo, getSettings: () => repo.getSettings(), movieServices: services });
+      let targetId: number, jobId: number;
+      {
+        using db = openDatabase(filename);
+        const repo = new BooksRepo(db), settings = repo.ensureSettings();
+        settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view" };
+        repo.updateSettings(settings);
+        const user = repo.identity.upsertUser({ provider: "local", providerUserId: "inspection", username: "test" });
+        targetId = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy).targetId;
+        const attempt = queueMovieAcquisition(repo, targetId, "initial").acquisition;
+        jobId = attempt.job_id!;
+        const tick = dispatch(repo);
+        expect(await tick()).toBe(true);
+        expect(await tick()).toBe(true);
+        expect(repo.operations.signalTransfers("torrent:" + offer.infoHash)).toBe(1);
+        if (scenario === "replace during review") {
+          await expect(tick()).rejects.toThrow("video source file changed");
+          expect(repo.movies.target(targetId)!.active_version_id).toBeNull();
+          expect(stats.scans).toBe(0);
+          return;
+        }
+        await expect(tick()).rejects.toThrow("Interrupted before adoption");
+        expect(repo.operations.get(repo.getJobExecution(jobId)!.run_id)?.stage).toBe("inspect");
+        if (scenario === "change transfer") {
+          const decision = JSON.parse(repo.movies.acquisition(attempt.id)!.decision_json!);
+          decision.transfer.fileId = crypto.randomUUID();
+          repo.movies.decision(attempt.id,decision);
+        }
+      }
+      if (scenario === "replace") await replace();
+      services.client.files = files;
+      services.client.inspect = async () => { throw new Error("Repeated transfer observation"); };
+      using db = openDatabase(filename);
+      const repo = new BooksRepo(db);
+      db.run("UPDATE operations SET due_ms=0 WHERE id=?", [repo.getJobExecution(jobId)!.run_id]);
+      const tick = dispatch(repo);
+      if (scenario === "resume") {
+        expect(await tick()).toBe(true);
+        expect(repo.movies.target(targetId)!.active_version_id).not.toBeNull();
+      } else {
+        await expect(tick()).rejects.toThrow(scenario === "replace" ? "video source file changed" : "inspection binding changed");
+        expect(repo.movies.target(targetId)!.active_version_id).toBeNull();
+        expect(stats.scans).toBe(0);
+      }
+      expect(stats).toMatchObject({searches:1,snatches:1,probes:1});
+      expect(reviews).toBe(1);
+    } finally { await fs.rm(root, { recursive: true, force: true }); }
+  },
+);
+
 for (const lostOrigin of [false,true]) test(lostOrigin
   ? "movie restart cannot reconstruct a missing source from a publication receipt"
   : "a fresh worker resumes an imported movie from SQLite alone, without searching or probing again", async () => {
