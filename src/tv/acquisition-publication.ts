@@ -1,4 +1,4 @@
-import { publishWhenVerified } from "../worker/media-completion";
+import { publishWhenVerified, videoPublicationInventory } from "../worker/media-completion";
 import { reconcileBatch, type PublicationBatch } from "@podible/engine/activation";
 import { recordPublicationLatency, recordViewLatency, savedCompletionTime } from "../media/acquisition-latency";
 import { durableStep } from "../worker/context";
@@ -30,6 +30,9 @@ export function publication(run: TvRun, readRanking: ReturnType<typeof search>["
     const key = (id: number) => `tv:${target.id}:${id}`;
     const members = new Map((intake.batchEpisodeIds ?? repo.requestedEpisodeIds(run.requestId)).map(id => [key(id),id]));
     const batch: PublicationBatch = {
+      inventory: await videoPublicationInventory(ctx,repo,roots.contentRoot,versionId,{
+        ref, offerKey:tvSourceSchema.parse(facts?.source).offerKey,
+      }),
       scope: [...members.keys()],
       finish() { active(); repo.finishAcquisition(acquisition.id); },
       partial: promotion ? undefined : {
@@ -111,6 +114,7 @@ export function publication(run: TvRun, readRanking: ReturnType<typeof search>["
       }
     };
     await publishWhenVerified(ctx, {
+      inventory: batch.inventory,
       identity: { acquisitionId: acquisition.id, versionId, configuration: run.destination, items: run.snapshot.episodeIds,
         ...(promotion && { promotion:run.expected }) },
       section: settings.tv.plexSectionId, timing: services.timing, assertActive: active,
@@ -137,14 +141,16 @@ export function publication(run: TvRun, readRanking: ReturnType<typeof search>["
     if (recorded && facts?.attemptKey && /^tv:(?:attempt|reuse):\d+$/.test(facts.attemptKey) && tvSourceSchema.safeParse(facts.source).success) {
       const source = tvSourceSchema.parse(facts.source);
       active();
-      if (!promotion) {
+      // Old waits without a file seal still need the original transfer proof.
+      // Season promotions always validate the entire pack in their guard.
+      if (!promotion && !ctx.publicationWait?.sealed) {
         if (!completeTvSource(source, await services.client.inspect(source.ref))) throw new Error("Recorded TV source is no longer complete and owned");
         await tvSourceFiles(source, services.client, settings.tv.managedRoot);
       }
       await durableStep(ctx, `${facts.attemptKey}:version`, () => recorded.id);
       return {prefix:facts.attemptKey, versionId:recorded.id, ref:source.ref};
     }
-    throw new Error("Cannot prove the recorded TV version's source attempt");
+    throw new Error("Cannot prove the recorded TV publication source");
   }
   return { publish, stagedVersion };
 }

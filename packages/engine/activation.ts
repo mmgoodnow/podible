@@ -23,6 +23,9 @@ export function verificationCheck(window: VerificationWindow, now: number) {
 // splittable batches may reserve a successor for still-unfulfilled members.
 export type PublicationBatch = {
   scope: readonly string[];
+  // The complete input stays fixed across waits even when demand narrows
+  // the set of items that should actually be submitted.
+  inventory?: { seal: string; read(): string; confirmFiles?(): Promise<void> };
   finish?(): undefined;
   partial?: {
     // Late reservations may need work but cannot inherit an earlier proof.
@@ -31,6 +34,11 @@ export type PublicationBatch = {
     enqueue(items: string[]): undefined;
   };
 };
+
+function assertPublicationInventory(inventory: NonNullable<PublicationBatch["inventory"]>) {
+  if (!inventory.seal || inventory.read() !== inventory.seal)
+    throw new Error("Publication changed since staging");
+}
 
 function assertScope(batch: PublicationBatch, projected: readonly string[]) {
   const scope = new Set(batch.scope);
@@ -57,6 +65,7 @@ export function reconcileBatch(batch: PublicationBatch, result:
   { selected: readonly string[] } | { withdrawn: true }) {
   const verified = "selected" in result ? result.selected : [];
   if ("selected" in result && !verified.length) throw new Error("Missing selected publication");
+  if ("selected" in result && batch.inventory) assertPublicationInventory(batch.inventory);
   assertScope(batch, verified);
   settle(batch, verified);
 }
@@ -165,14 +174,18 @@ async function prepare<T>(input: Publication<T>, initial?: readonly PublicationB
     };
   }
 
-  const expected = snapshot(initial ?? input.bindings());
+  const bindings = () => {
+    if (batch?.inventory) assertPublicationInventory(batch.inventory);
+    return input.bindings();
+  };
+  const expected = snapshot(initial ?? bindings());
   const wanted = [...expected.keys()];
   if (!wanted.length) throw new Error("Empty publication");
   if (batch) assertScope(batch, wanted);
   if (receipts && !exactCoverage(receipts.wanted,wanted)) throw new Error("Publication changed coverage");
   function unchanged() {
     assertActive?.();
-    return matches(expected, input.bindings());
+    return matches(expected, bindings());
   }
   const missing = wanted.filter(id => !accepted.has(id));
   if (publisher && missing.length) {
@@ -186,6 +199,10 @@ async function prepare<T>(input: Publication<T>, initial?: readonly PublicationB
   const verified = Array.isArray(proof)
     ? exactCoverage(wanted,proof) && (!receipts || exactCoverage(wanted,[...await submitted(receipts)]))
     : !receipts && proof === true;
+  if (verified && batch?.inventory?.confirmFiles) {
+    assertActive?.();
+    await batch.inventory.confirmFiles();
+  }
   return () => {
     if (!unchanged()) {
       if (input.changed) return input.changed();

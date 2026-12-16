@@ -59,6 +59,7 @@ export async function reconcilePublication(repo: BooksRepo, writer:number, comma
   const compared = receipt.baseline ?? incumbents(scope);
   const wanted = new Set(scope.items.filter(item => item.wanted).map(item => item.id));
   let projection: ReturnType<typeof publicationSnapshot>;
+  let binding: string;
   const eligible = () => {
     for (const {source} of projection.sources) repo.releaseHealth.assertEligible(source.key,source.infoHash);
   };
@@ -72,22 +73,27 @@ export async function reconcilePublication(repo: BooksRepo, writer:number, comma
     return current.items.some(item => item.wanted !== wanted.has(item.id));
   };
   const commit = await prepareActivation({
-    batch:{ scope:[...wanted] },
+    batch:{
+      scope:[...wanted],
+      inventory:{
+        // A pre-seal receipt can authorize withdrawal cleanup, never promotion.
+        seal: "seal" in receipt ? receipt.seal : "",
+        read() {
+          const staged = publicationSnapshot(repo,writer,command.id,versionId,items);
+          wait.assertSeal(staged.seal);
+          const coverage = staged.coverage.filter(row => wanted.has(row.itemId));
+          projection ??= {...staged,coverage:freezeCoverage(coverage)};
+          // Older seals cover only file origins. Pin the full choice during verification.
+          binding = staged.seal;
+          return receipt.v === 3 ? staged.prior : staged.seal;
+        },
+      },
+    },
     assertActive() {
       if (demandChanged()) throw new Error("Publication demand changed coverage");
     },
     bindings() {
-      // Legacy receipts identify the version, not the order accepted before
-      // a repair. They can still authorize withdrawal cleanup, never promotion.
-      if (receipt.v !== 3 && receipt.v !== 4) throw new Error("Publication changed: missing staging seal");
-      const staged = publicationSnapshot(repo,writer,command.id,versionId,items);
-      // Older seals cover only file origins. They still need a full choice,
-      // and the in-memory binding pins its identity across verification.
-      if ((receipt.v === 3 ? staged.prior : staged.seal) !== receipt.seal)
-        throw new Error("Publication changed since staging");
-      const coverage = staged.coverage.filter(row => wanted.has(row.itemId));
-      projection ??= {...staged,coverage:freezeCoverage(coverage)};
-      return coverage.map(row => ({itemId:row.itemId,identity:staged.seal}));
+      return projection.coverage.map(row => ({itemId:row.itemId,identity:binding}));
     },
     eligible,
     publisher:{
@@ -109,7 +115,7 @@ export async function reconcilePublication(repo: BooksRepo, writer:number, comma
     async verify() {
       // On resume the publisher may already have every binding, skipping submit.
       eligible();
-      const check = wait.begin("publication:" + versionId, receipt);
+      const check = wait.begin("publication:" + versionId, receipt, projection.seal);
       const proof = await services.verify(versionId,projection.coverage);
       if (demandChanged()) throw new Error("Publication demand changed coverage");
       if (proof === "pending") return check.pending("Publication not verified");

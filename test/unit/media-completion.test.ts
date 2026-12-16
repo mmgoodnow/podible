@@ -3,6 +3,28 @@ import type { TorrentSnapshot } from "../../src/media/torrent-client";
 import { publishWhenVerified, waitForTorrentCompletion } from "../../src/worker/media-completion";
 import type { WorkerContext } from "../../src/worker/context";
 import { downloadNetworkProbe } from "../../src/worker/download-network";
+import { publicationWait } from "../../src/worker/publication-wait";
+import { publicationCursor, verificationStage } from "../../src/media/publication-cursor";
+import type { Claim } from "../../src/db/operations";
+
+test("an unsealed wait upgrades once without renewing its deadline or losing the inventory on retry", () => {
+  const identity = { version: "import" };
+  const window = { interval:100, deadline:Date.now()+1000, scanAt:0 };
+  const seal = "a".repeat(64);
+  let state: unknown = { v:1, source:"library", identity, window };
+  const resume = () => publicationWait({
+    checkpoint(_,value) { state = value; }, wake:() => true,
+  }, {stage:verificationStage,state_json:JSON.stringify(state)} as Claim, () => { throw new Error("unexpected wait"); });
+  const old = resume();
+  expect(old.sealed).toBe(false);
+  old.begin("library",identity,seal);
+  expect(state).toMatchObject({v:2,seal,window:{deadline:window.deadline}});
+  const sealed = resume();
+  expect(sealed.sealed).toBe(true);
+  expect(() => sealed.begin("library",identity,"b".repeat(64))).toThrow("Publication changed since staging");
+  expect(state).toMatchObject({seal});
+  expect(publicationCursor.safeParse({v:2,source:"library",identity,window}).success).toBe(false);
+});
 
 const base: TorrentSnapshot = {
   ref: { clientId: "fixture", nativeId: "b".repeat(40) }, location: { rootId: "books", relativePath: "fixture" },

@@ -251,6 +251,25 @@ test("an old selection must prove its members; withdrawing a projection may leav
   expect(writes).toEqual(["finish","b"]);
 });
 
+for (const phase of ["submit","verify","commit"] as const) test("unchanged paths cannot hide changed source at " + phase, async () => {
+  let source = "original";
+  const actions: string[] = [];
+  const publish = () => activateVerified({
+    batch:{ scope:["item"], inventory:{seal:"original", read:() => source} },
+    bindings:() => [{itemId:"item",identity:"same-path"}],
+    publisher: { async submit() { actions.push("submit"); if (phase === "submit") source = "other"; } },
+    async verify() { actions.push("verify"); if (phase === "verify") source = "other"; return true; },
+    transaction(commit) { if (phase === "commit") source = "other"; return commit(); },
+    promote() { actions.push("promote"); },
+    unverified() {},
+  });
+  await expect(publish()).rejects.toThrow("Publication changed since staging");
+  expect(actions).toEqual(phase === "submit" ? ["submit"] : ["submit","verify"]);
+  actions.length = 0;
+  await expect(publish()).rejects.toThrow("Publication changed since staging");
+  expect(actions).toEqual([]);
+});
+
 test("losing ownership while verifying prevents selection", async () => {
   let active = true, promoted = false;
   await expect(activateVerified({

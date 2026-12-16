@@ -7,7 +7,8 @@ import { advanceDownloadProgress, downloadComplete, downloadDeadline, DOWNLOAD_S
 import { assertWorkerActive, durableStep, type WorkerContext } from "./context";
 import { assertVideoStorage } from "../media/video-storage";
 import { currentEffects, effectPhaseReceipt } from "../runtime/execution-effects";
-import { recoverCommitted, verificationCheck, verificationWindow } from "@podible/engine/activation";
+import { recoverCommitted, verificationCheck, verificationWindow, type PublicationBatch } from "@podible/engine/activation";
+import { fingerprint } from "../media/ranking";
 import { physicalFileProof } from "../media/file-inventory";
 import { withPublicationLock } from "../media/publication";
 import { reconcileLibraryView, type PublishedViewEntry } from "../media/library-view";
@@ -15,6 +16,12 @@ import path from "node:path";
 import { z } from "zod";
 
 type SavedProgress = { progress: DownloadProgress; offline: boolean };
+
+function physicalMember(root: string, file: {id:string;relativePath:string;sizeBytes:number}) {
+  const source = path.resolve(root,file.relativePath);
+  if (!source.startsWith(root + path.sep)) throw new Error("Publication file escaped its canonical root");
+  return {id:file.id,path:source,size:file.sizeBytes};
+}
 
 // The attempt identifies what to look up, not what is still selected.
 // Multiple members of a pack may refer to the same physical file.
@@ -37,12 +44,8 @@ export async function recoverPublishedView<Roots extends {contentRoot:string;vie
       const files = input.files(items[0]!.versionId);
       return items.map(({itemId,versionId,episodeId}) => ({
         itemId, identity:String(versionId),
-        files:files.filter(file => episodeId === null || file.episodeIds?.includes(episodeId)).map(file => {
-          const source = path.resolve(contentRoot,file.relativePath);
-          if (!source.startsWith(contentRoot + path.sep))
-            throw new Error("Publication file escaped its canonical root");
-          return { id:file.id, path:source, size:file.sizeBytes };
-        }),
+        files:files.filter(file => episodeId === null || file.episodeIds?.includes(episodeId))
+          .map(file => physicalMember(contentRoot,file)),
       }));
     },
     async verify(files) {
@@ -173,8 +176,42 @@ export function pendingProjection(ctx: Pick<WorkerContext, "publicationWait">) {
   return projection.optional().parse(ctx.publicationWait?.pending);
 }
 
+// Snapshot the imported version, not the mutable selection or daemon
+// telemetry. A second policy may publish the same movie without changing it.
+export async function videoPublicationInventory(ctx: Pick<WorkerContext,"publicationWait">,
+  repo: WorkerContext["repo"]["movies" | "tv"], contentRoot: string, versionId: number,
+  expected?: { ref: TorrentRef; offerKey: string; downloadId?: number }) {
+  const snapshot = () => {
+    const version = repo.version(versionId);
+    if (!version?.files.length) throw new Error("Missing publication files");
+    const sources = repo.versionDownloads(versionId);
+    const [origin] = sources;
+    if (expected && (!origin || sources.length !== 1 || origin.client_id !== expected.ref.clientId ||
+        origin.native_id !== expected.ref.nativeId || origin.offer_key !== expected.offerKey ||
+        (expected.downloadId !== undefined && origin.id !== expected.downloadId)))
+      throw new Error("Missing or conflicting publication source");
+    return [version, sources.map(row => [row.id,row.client_id,row.native_id,row.offer_key,row.location_json])] as const;
+  };
+  const initial = snapshot();
+  const root = path.resolve(contentRoot);
+  const files = initial[0].files.map(file => physicalMember(root,file));
+  const proof = await physicalFileProof(files);
+  if (!proof) throw new Error("Publication content no longer matches its recorded files");
+  const seal = fingerprint([initial,proof]);
+  ctx.publicationWait?.assertSeal(seal);
+  const read = () => fingerprint([snapshot(),proof]);
+  if (read() !== seal) throw new Error("Publication changed while checking staged files");
+  return {
+    seal, read,
+    async confirmFiles() {
+      if (await physicalFileProof(files) !== proof) throw new Error("Publication files changed during verification");
+    },
+  };
+}
+
 export async function publishWhenVerified(ctx: Pick<WorkerContext, "onPlexChange" | "publicationWait" | "connectPublisher">, input: {
   identity?: z.infer<typeof projection>;
+  inventory?: PublicationBatch["inventory"];
   section: string; timing?: { plexAttempts?: number; plexRetryMs?: number };
   attempt(scan: boolean, pendingIsExpected: boolean): Promise<boolean>;
   assertActive(): void;
@@ -188,7 +225,8 @@ export async function publishWhenVerified(ctx: Pick<WorkerContext, "onPlexChange
     signal?.throwIfAborted();
     // Subscribe before checking. A notification only invalidates the last
     // observation; neither it nor a successful scan proves the exact path.
-    const durable = ctx.publicationWait?.begin("plex:" + input.section, projection.parse(input.identity), window);
+    if (ctx.publicationWait && !input.inventory) throw new Error("Missing publication inventory");
+    const durable = ctx.publicationWait?.begin("plex:" + input.section, projection.parse(input.identity), input.inventory!.seal, window);
     const check = durable ?? verificationCheck(window, Date.now());
     ctx.connectPublisher?.();
     const wake = Promise.withResolvers<void>();

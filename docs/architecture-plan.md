@@ -46,7 +46,7 @@ for rollback rehearsal, not the new binary on unconverted storage.
   and nine unattached. They do not authorize deletion. No automatic cleanup
   or restore of the old database after effects resume.
 
-### Application cleanup after handoff (local verification)
+### Application cleanup after handoff
 
 - The running application has one schema. Removed pre-conversion reads,
   writes, layout branches and the alternate generated database type.
@@ -58,6 +58,33 @@ for rollback rehearsal, not the new binary on unconverted storage.
   now checks the same [denial evidence](../src/db/lifecycle/origins.ts)
   as file reuse. A hold cannot authorize replacement or retirement.
   [Regression](../test/integration/release-health.test.ts) failed before the fix.
+- Build `45587fc9` passed [CD](https://github.com/mmgoodnow/podible/actions/runs/49707091630),
+  including the real Transmission lab, browser suites and Watchtower trigger.
+  This is not an independent read of the running container.
+
+### Restarting a publication (local verification)
+
+The [activation engine](../packages/engine/activation.ts) checks the input
+inventory separately from the subset still wanted. A changed file or source
+blocks promotion even if the publisher acknowledges the same paths. The
+[waiting operation](../src/worker/publication-wait.ts) keeps the fingerprint
+through wake, failure and manual retry. A retry renews time, not evidence.
+Only pre-existing v1 waits can lack the fingerprint.
+
+- [Movie restart](../test/integration/movie-maintenance.test.ts) cannot recreate
+  a missing source from instructions. A replacement file at the same path
+  and size also fails. The file check uses filesystem metadata, not a read
+  of the media payload.
+- [TV restart](../test/integration/tv-acquisition.test.ts) can finish a normal
+  sealed publication with Transmission offline. Changing the adopted path
+  blocks promotion. Both cases make zero transfer reads after restart. Old
+  unsealed attempts still check their source; a season upgrade additionally
+  proves the complete pack and roster before replacing episodes.
+- [Album verification](../test/integration/album-lifecycle.test.ts) uses the
+  same inventory gate and still needs exact publisher receipts. Withdrawal
+  can retract obsolete submissions without granting permission to promote.
+  Books verify local files at import and recover committed outputs; the
+  separate writer scheduling and publication cleanup paths remain open.
 
 ### Progress against acceptance (post-handoff estimate, 2026-12-15)
 
@@ -68,7 +95,7 @@ No score substitutes for authorization or a successful restore.
 
 | Acceptance area | Weight | Estimate | What still needs to be true |
 |---|---:|---:|---|
-| One model | 20% | 95% | Fresh and converted databases have none of the 24 old relations. Verify the single-schema build through CD and keep conversion code out of ordinary reads and writes. |
+| One model | 20% | 95% | Fresh and converted databases have none of the 24 old relations. Single-schema CD passed. Keep conversion code out of ordinary reads and writes and verify the running revision at the next authorized production check. |
 | One engine | 30% | 65% | Assignment, group reads, submission, resumption, lost add replies, publisher waits, recovery of committed files, withdrawal commands and retirement inventory share behavior. Converge publication recovery and worker scheduling. Keep only format and service rules in the families. |
 | Ownership and safety | 15% | 80% | Require the same explicit file origins and holds everywhere, including repairs and reuse. An operation receipt must not substitute for ownership. |
 | Durable operations | 10% | 90% | Leases, waits, stalls and restart are shared. Prove the remaining publisher and cleanup effects end to end under interruption. |

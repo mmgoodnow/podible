@@ -311,7 +311,9 @@ test.each(["lost acknowledgement", "changed cache", "resume", "withdrawn", "chan
   },
 );
 
-test("a fresh worker resumes an imported movie from SQLite alone, without searching or probing again", async () => {
+for (const lostOrigin of [false,true]) test(lostOrigin
+  ? "movie restart cannot reconstruct a missing source from a publication receipt"
+  : "a fresh worker resumes an imported movie from SQLite alone, without searching or probing again", async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "movie-resume-")));
   const filename = path.join(root, "app.sqlite");
   const fixture = createFixtureMovieServices(root);
@@ -346,6 +348,15 @@ test("a fresh worker resumes an imported movie from SQLite alone, without search
     await expect(run(repo, jobId)).rejects.toThrow("saved import");
     repo.updateSettings(settings);
     const version = repo.movies.importedVersion(acquisitionId)!;
+    if (lostOrigin) {
+      const storageId = "movie:" + version;
+      expect(db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?", [storageId]).changes).toBe(1);
+      await expect(run(repo, jobId)).rejects.toThrow("publication source");
+      expect(repo.releaseHealth.versionSources(version)).toEqual([]);
+      expect(repo.movies.target(targetId)!.active_version_id).toBeNull();
+      expect(fixture.stats).toMatchObject({ searches: before.searches, snatches: before.snatches, probes: before.probes });
+      return;
+    }
     const file = path.join(root, "objects", repo.movies.version(version)!.files[0]!.relativePath);
     await fs.rename(file, file + ".missing");
     await expect(run(repo, jobId)).rejects.toThrow();
@@ -684,6 +695,16 @@ test("a Plex wait frees the movie slot and only the matching section resumes ver
     expect(repo.operations.get(second.id)).toEqual(second.waiting);
     expect(repo.movies.target(second.targetId)?.active_version_id).toBeNull();
     expect(fixture.stats).toMatchObject({ searches: 2, snatches: 2, probes: 2, scans: 2 });
+    settings.movies.plexSectionId = "8";
+    repo.updateSettings(settings);
+    const file = repo.movies.version(second.version!)!.files[0]!;
+    const canonical = path.join(root,"objects",file.relativePath);
+    await fs.rename(canonical,canonical + ".old");
+    await fs.writeFile(canonical,Buffer.alloc(file.sizeBytes));
+    expect(repo.operations.signalPublications("plex:8")).toBe(1);
+    await expect(tick()).rejects.toThrow("Publication changed since staging");
+    expect(repo.movies.target(second.targetId)?.active_version_id).toBeNull();
+    expect(checks).toHaveLength(3);
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 
@@ -711,7 +732,8 @@ test("explicit movie retry renews the Plex verification budget after errors past
     expect(await tick()).toBe(true);
     const pending = repo.operations.get(id)!;
     expect(pending).toMatchObject({ stage: "verify-publication", status: "waiting", lease: null });
-    const { identity, window } = JSON.parse(pending.state_json!);
+    const { identity, window, seal } = JSON.parse(pending.state_json!);
+    expect(seal).toMatch(/^[a-f0-9]{64}$/);
     const versionId = repo.movies.importedVersion(acquisition.id);
     expect(versionId).not.toBeNull();
     expect(identity).toMatchObject({ acquisitionId: acquisition.id, versionId, items: [targetId] });
@@ -735,11 +757,11 @@ test("explicit movie retry renews the Plex verification budget after errors past
     const scans = fixture.stats.scans;
     library.verify = verify;
     expect(repo.retryJob(jobId).status).toBe("queued");
-    expect(JSON.parse(repo.operations.get(id)!.state_json!).identity).toEqual(identity);
+    expect(JSON.parse(repo.operations.get(id)!.state_json!)).toMatchObject({v:2,identity,seal,window:null});
     expect(await tick()).toBe(true);
     const retried = repo.operations.get(id)!;
     expect(retried).toMatchObject({ stage: "verify-publication", status: "waiting", lease: null });
-    expect(JSON.parse(retried.state_json!).identity).toEqual(identity);
+    expect(JSON.parse(retried.state_json!)).toMatchObject({v:2,identity,seal});
     expect(retried.due_ms).toBeGreaterThan(Date.now());
     expect(fixture.stats.scans).toBe(scans + 1);
     expect(repo.movies.publicationAcquisitionId(targetId)).toBe(acquisition.id);

@@ -4,6 +4,7 @@ import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import { canInterruptDownload, canPauseWithdrawnVideo, sharedVideoTransfers, withdrawalCandidates } from "../db/lifecycle/transfer-links";
 import { torrentSql } from "../db/lifecycle/transfers";
 import { requests } from "../db/lifecycle/demand";
+import { versionDownloads } from "../db/lifecycle/origins";
 import { pendingPublications, publicationScope, selectMovie, stagePublication, clearPublication, publicationOwner, publicationRecovery, type PendingPublication } from "../db/lifecycle/publications";
 import { attributedVideoVersions, recordMovieVersion, versionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import { allocateVideo, finishVideoAttempt, openVideoJobs, recordVideoDecision, startVideoAttempt, videoAttempts, type ResumeVideo } from "../db/lifecycle/video-attempts";
@@ -456,6 +457,10 @@ export class MovieRepo {
       expected_revision: number;
     }[];
   }
+  versionDownloads(versionId: number) {
+    return versionDownloads(this.db, "movie:" + versionId);
+  }
+
   publicationAcquisitionId(targetId: number) {
     return publicationOwner(this.db,"movie",targetId);
   }

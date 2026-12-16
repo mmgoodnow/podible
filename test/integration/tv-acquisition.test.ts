@@ -2491,8 +2491,8 @@ test.each(["replaced-copies", "missing-receipt"])("recorded publication requires
     s.repo.retryJob(initial.job_id!);
     runtime = await testWorker(s.context);
     await runtime.reconcile();
-    await until(runtime, () => s.repo.getJob(initial.job_id!)?.status === "failed", () => "waiting for legacy digest rejection");
-    expect(s.repo.getJob(initial.job_id!)?.error).toBe("tv-acquisition-failed");
+    await until(runtime, () => s.repo.getJob(initial.job_id!)?.status === "failed", () => "waiting for publication evidence rejection");
+    expect(s.repo.getJob(initial.job_id!)?.error).toBe("publication-failed");
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual([]);
     expect(s.repo.tv.publications()).toEqual([staged]);
     expect({ probes: s.fixture.stats.probes, inspections: s.fixture.inspections.length, adds: s.fixture.sourceAdds }).toEqual(counters);
@@ -3160,7 +3160,9 @@ for (const blocked of [false,true]) test("SQLite restart replays a checkpointed 
   } finally { await runtime?.stop(); await s.close(); }
 }, 15_000);
 
-test("SQLite retry rechecks caught-up Plex using the same staged TV version without another source add", async () => {
+for (const moved of [false,true]) test(moved
+  ? "SQLite retry cannot substitute a new file path for a staged TV version"
+  : "SQLite retry rechecks caught-up Plex using the same staged TV version without another source add", async () => {
   const s = await setup(["tvdb:201"]);
   let runtime: Runtime | undefined;
   try {
@@ -3186,10 +3188,31 @@ test("SQLite retry rechecks caught-up Plex using the same staged TV version with
     const scansBeforeRetry = s.fixture.stats.scans;
     await runtime.stop(); runtime = undefined;
     s.reopen();
+    // The download client can be down while Plex catches up. A sealed
+    // publication checks the adopted files, not the original pack.
+    let transferReads = 0;
+    const offline = async () => { transferReads++; throw new Error("Transfer client offline"); };
+    s.fixture.services.client.inspect = offline;
+    s.fixture.services.client.files = offline;
+    if (moved) {
+      const file = s.repo.tv.version(staged.version_id)!.files[0]!;
+      const other = "substitute-" + path.basename(file.relativePath);
+      await fs.link(path.join(s.roots.contentRoot, file.relativePath), path.join(s.roots.contentRoot, other));
+      expect(s.db.run("UPDATE lifecycle_files SET path=? WHERE id=?", [other, "managed:" + file.id]).changes).toBe(1);
+    }
     s.fixture.setPlexVerified(true);
     s.repo.retryJob(jobId);
     runtime = await testWorker(s.context, { signalTransfers: false });
     await runtime.reconcile();
+    if (moved) {
+      await until(runtime, () => ["failed","succeeded"].includes(s.repo.getJob(jobId)!.status), () => "retry pending");
+      expect(s.repo.getJob(jobId)!.status).toBe("failed");
+      expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual([]);
+      expect(reads).toBe(2);
+      expect(transferReads).toBe(0);
+      expect(s.fixture.sourceAdds).toBe(1);
+      return;
+    }
     await until(runtime, () => {
       const current = s.repo.getJob(jobId);
       if (current?.status === "failed")
@@ -3197,6 +3220,7 @@ test("SQLite retry rechecks caught-up Plex using the same staged TV version with
       return current?.status === "succeeded";
     }, () => JSON.stringify(s.repo.getJob(jobId)));
     expect(s.fixture.stats.scans).toBeGreaterThan(scansBeforeRetry);
+    expect(transferReads).toBe(0);
     expect(reads).toBe(3);
     expect(s.repo.getJobExecution(jobId)!.run_id).toBe(runId);
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual([{ episode_id: s.request.episodeIds[0]!, version_id: staged.version_id }]);
