@@ -73,7 +73,8 @@ async function fixture(media: MediaType = "audio", fileBacked = false) {
   const book = repo.catalog.createBook({ title: "A complete book", author: "Author" });
   let n = 0;
   const manifestation = () => repo.assets.addManifestation({ bookId: book.id, kind: media, label: "English original edition", language: "en" });
-  async function add(id: number, mime: string, sequence = 0, planned = false, infoHash?: string) {
+  async function add(id: number, mime: string, sequence = 0,
+    planned: boolean | { repairReviewJobId?: number } = false, infoHash?: string) {
     const ext = mime === "audio/mp4" ? ".m4b" : mime === "audio/mpeg" ? ".mp3" : mime === "application/pdf" ? ".pdf" : ".epub";
     const source = path.join(root, `source-${++n}${ext}`);
     await fs.writeFile(source, "%PDF-1.4\nVerified fixture bytes.");
@@ -84,12 +85,13 @@ async function fixture(media: MediaType = "audio", fileBacked = false) {
     const choices = repo.acquisitionParts;
     const producerJobId = planned && choices ? repo.transaction(() => {
       const version = "book:" + id, offers = ["part-1","part-2"];
-      if (!sequence) choices.start({id:version,version,owner:null,offers});
+      if (planned === true && !sequence) choices.start({id:version,version,owner:null,offers});
       repo.bookTorrents.reserve({infoHash:release.info_hash,bookId:book.id,clientId:"fixture",rootPath:root,rootToken:randomUUID()});
       repo.bookTorrents.attach(release.info_hash,release.id);
       const job = repo.createJob({type:"download",releaseId:release.id,bookId:book.id,
-        payload:{infoHash:release.info_hash,manifestationId:id,sequenceInManifestation:sequence}});
-      choices.delegate({id:version,position:sequence,writer:job.id,offer:offers[sequence]!,release:"book:"+release.id});
+        payload:{infoHash:release.info_hash,manifestationId:id,sequenceInManifestation:sequence,
+          ...(planned !== true && planned)}});
+      if (planned === true) choices.delegate({id:version,position:sequence,writer:job.id,offer:offers[sequence]!,release:"book:"+release.id});
       return job.id;
     }) : undefined;
     return repo.assets.addAsset({ bookId: book.id, manifestationId: id, sequenceInManifestation: sequence, kind: "single", mime, producerJobId,
@@ -246,21 +248,21 @@ for (const storage of ["original", "converted"]) {
   });
 }
 
-test.each(["conversion","revision 26"])("unfinished alternate is hidden during %s but complete alternates remain playable",async mode => {
+test.each(["conversion","revision 26","revision 27"])("unfinished alternate is hidden during %s but complete alternates remain playable",async mode => {
   const f = await fixture("audio",true);
   try {
-    if (mode === "revision 26") convertApplication(f.db);
+    if (mode !== "conversion") convertApplication(f.db);
     const current = f.manifestation();
     await f.add(current.id,"audio/mpeg");
     const alternate = f.manifestation();
     f.repo.assets.setManifestationPreference(alternate.id,-1);
     await f.add(alternate.id,"audio/mpeg");
-    const candidate = await f.stage(2);
+    const candidate = await f.stage(mode === "revision 27" ? 1 : 2);
     await f.add(candidate.id,"audio/mp4");
     f.repo.assets.setManifestationPreference(candidate.id,-1);
     expect(f.repo.assets.getManifestationWithContainers(candidate.id)).not.toBeNull();
     if (mode === "conversion") convertApplication(f.db);
-    else f.db.exec("UPDATE lifecycle_installation SET revision=26");
+    else f.db.run("UPDATE lifecycle_installation SET revision=?", [mode === "revision 27" ? 27 : 26]);
     f.reopen();
     expect(f.repo.assets.getManifestationWithContainers(candidate.id)).toBeNull();
     expect(f.repo.assets.listAssetsByManifestation(candidate.id)).toHaveLength(1);
@@ -293,6 +295,39 @@ test.each(["choice","producer","origin","crossed files","changed during review"]
       expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("retained");
       expect(review.calls).toHaveLength(fault === "changed during review" ? 1 : 0);
       expect(f.repo.assets.editions(f.book.id).audio?.manifestation.id).toBe(old.id);
+    } finally { await f.close(); }
+  });
+
+test.each(["valid","producer","destination","origin","file","hold","during review","empty client","different client"])(
+  "one-part publication checks the actual output again after restart: %s", async fault => {
+    const f = await fixture("audio", true);
+    try {
+      const old = f.manifestation();
+      await f.add(old.id, "audio/mpeg");
+      convertApplication(f.db);
+      const candidate = await f.stage();
+      const asset = await f.add(candidate.id,"audio/mp4",0,{});
+      expect(f.repo.assets.getManifestationWithContainers(candidate.id)).toBeNull();
+      const version = "book:"+candidate.id;
+      const writer = f.repo.assets.producerForAsset(asset.id)!;
+      const loseProducer = () => expect(f.db.run("DELETE FROM book_import_outputs WHERE asset_id=?",[asset.id]).changes).toBe(1);
+      if (fault === "producer") loseProducer();
+      if (fault === "destination") expect(f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.manifestationId',?) WHERE id=?",
+        [old.id,writer]).changes).toBe(1);
+      if (fault === "origin") expect(f.db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?",[version]).changes).toBe(1);
+      if (fault === "file") expect(f.db.run("DELETE FROM lifecycle_file_sources WHERE version_id=?",[version]).changes).toBe(1);
+      if (fault === "hold") expect(f.db.run("INSERT INTO lifecycle_origin_holds(version_id) VALUES(?)",[version]).changes).toBe(1);
+      f.reopen();
+      const review = model(() => {
+        if (fault === "during review") loseProducer();
+        if (fault.endsWith("client")) expect(f.db.run("UPDATE lifecycle_transfers SET client_id=?",
+          [fault === "empty client" ? "" : "another client"]).changes).toBe(1);
+        return good;
+      });
+      expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe(fault === "valid" ? "active" : "retained");
+      expect(review.calls).toHaveLength(fault === "valid" || fault === "during review" || fault.endsWith("client") ? 1 : 0);
+      expect(f.chosen()).toBe(fault === "valid" ? candidate.id : old.id);
+      expect(!!f.repo.assets.getManifestationWithContainers(candidate.id)).toBe(fault === "valid");
     } finally { await f.close(); }
   });
 
@@ -383,7 +418,7 @@ test("relocation during the first physical proof cannot activate an unverified b
     convertApplication(f.db);
     const old = f.manifestation(); await f.add(old.id, "audio/mpeg");
     const candidate = await f.stage();
-    const asset = await f.add(candidate.id, "audio/mp4");
+    const asset = await f.add(candidate.id, "audio/mp4", 0, {});
     const file = f.repo.assets.getAssetFiles(asset.id)[0]!;
     const pending = finalizeBookUpgrade(f.repo, f.settings, candidate.id, model([good]).provider);
     // Leave the verified bytes intact; only the database binding changes.
@@ -402,7 +437,7 @@ test.each([
   try {
     convertApplication(f.db);
     const old = f.manifestation(); await f.add(old.id, "audio/mpeg");
-    const candidate = await f.stage(); await f.add(candidate.id, "audio/mp4");
+    const candidate = await f.stage(); await f.add(candidate.id, "audio/mp4", 0, {});
     const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     const slow = model(async () => {
       entered.resolve();
@@ -425,6 +460,94 @@ test.each([
   } finally { await f.close(); }
 });
 
+test.each(["managed","historical","old report","lost registration","moved client","revoked",
+  "missing pin","old managed","old observed","old moved","old unproven"])(
+  "a wrong-file report can publish another file from the same release after restart: %s", async mode => {
+  const f = await fixture("ebook", true);
+  try {
+    const historical = mode === "historical" || mode === "old report";
+    if (!historical) convertApplication(f.db);
+    const {repo,book} = f;
+    const old = f.manifestation();
+    const original = await f.add(old.id,"application/pdf",0,{});
+    if (historical) convertApplication(f.db);
+    const job = repo.createJob({type:"import",bookId:book.id,releaseId:original.source_release_id,
+      payload:{userReportedIssue:true}});
+    const candidate = repo.assets.ensureManifestation("book-repair:"+job.id, {
+      bookId:book.id,kind:"ebook",preferredScore:PENDING_EDITION_SCORE,
+    });
+    stageBookRepair(repo,{bookId:book.id,media:"ebook",candidateId:candidate.id,parts:1,reviewJobId:job.id});
+    const key = "book-quality-repair:" + candidate.id;
+    expect(repo.getJsonState(key)).toMatchObject({reported:{
+      releaseId:original.source_release_id,clientId:historical ? null : "fixture",
+    }});
+    const source = path.join(f.root,"correct.pdf");
+    await fs.writeFile(source,"%PDF-1.4 Correct edition");
+    const file = await adoptBookContent(f.root,source);
+    const size = (await fs.stat(file)).size;
+    repo.assets.addAsset({bookId:book.id,manifestationId:candidate.id,sequenceInManifestation:0,
+      producerJobId:job.id,sourceReleaseId:original.source_release_id,kind:"single",mime:"application/pdf",totalSize:size,
+      files:[{path:file,sourcePath:source,size,start:0,end:size-1,durationMs:0}]});
+    if (mode.startsWith("old ") || mode === "missing pin") {
+      expect(f.db.run("UPDATE app_state SET value_json=json_remove(value_json,'$.reported') WHERE key=?",[key]).changes).toBe(1);
+      if (mode === "old managed" || mode === "old moved" || mode === "old observed") {
+        const hash = repo.bookReleases.get(job.release_id!)!.info_hash;
+        const binding = repo.bookTorrents.get(hash)!;
+        if (mode === "old observed") {
+          expect(f.db.run("UPDATE torrent_keys SET observation_json=?",[
+            JSON.stringify({ref:{nativeId:hash,clientId:binding.client_id}})]).changes).toBe(1);
+        } else repo.setJsonState("canonical-book-download:"+binding.client_id+":"+hash,{rootToken:binding.root_token});
+      }
+      if (mode !== "missing pin") {
+        f.db.run("UPDATE manifestation_keys SET preferred_score=-1 WHERE id=?",[candidate.id]);
+        f.db.run("UPDATE lifecycle_installation SET revision=27");
+      }
+    }
+    if (mode === "moved client" || mode === "old moved" || mode === "missing pin")
+      expect(f.db.run("UPDATE lifecycle_transfers SET client_id='different'").changes).toBe(1);
+    f.reopen();
+    expect(f.repo.assets.getManifestationWithContainers(candidate.id)).toBeNull();
+    if (mode === "lost registration")
+      expect(f.db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?",["book:"+candidate.id]).changes).toBe(1);
+    const finish = finalizeBookUpgrade(f.repo,f.settings,candidate.id);
+    const valid = historical || mode === "managed" || mode === "old managed" || mode === "old observed";
+    if (mode === "revoked") {
+      expect(f.db.run("UPDATE jobs SET payload_json='{}' WHERE id=?",[job.id]).changes).toBe(1);
+      await expect(finish).rejects.toThrow("Invalid explicit book repair provenance");
+    } else expect(await finish).toBe(valid ? "active" : "retained");
+    expect(f.chosen()).toBe(valid ? candidate.id : old.id);
+    expect(f.repo.assets.listAssetsByManifestation(old.id)).toHaveLength(1);
+    if (historical) expect(f.db.query("SELECT 1 FROM lifecycle_transfers").get()).toBeNull();
+  } finally { await f.close(); }
+});
+
+test("a local report cannot switch to a newly attached client during file selection", async () => {
+  const f = await fixture("ebook", true);
+  let source:ReturnType<typeof spyOn>|undefined;
+  try {
+    const old = f.manifestation(), asset = await f.add(old.id,"application/pdf");
+    convertApplication(f.db);
+    const repo = f.repo, bookId = f.book.id;
+    const release = repo.bookReleases.get(asset.source_release_id!)!;
+    const job = repo.createJob({type:"import",bookId,releaseId:release.id,payload:{userReportedIssue:true}});
+    const dir = path.join(f.root,"report");
+    await fs.mkdir(dir);
+    for (const name of ["first","second"]) await fs.writeFile(path.join(dir,name+".pdf"),"PDF "+name);
+    source = spyOn(RtorrentClient.prototype,"getImportSource").mockResolvedValue({basePath:dir,selectedPaths:[]});
+    const review = model(() => {
+      repo.bookTorrents.reserve({infoHash:release.info_hash,bookId,clientId:"fixture",rootPath:f.root,rootToken:randomUUID()});
+      repo.bookTorrents.attach(release.info_hash,release.id);
+      return {selectedIndices:[0],confidence:1,reason:"Alternate file"};
+    });
+    await expect(processImportJob({repo,getSettings:()=>f.settings,modelProvider:review.provider,onLog(){}},job))
+      .rejects.toThrow("Repair source changed during inspection");
+    f.reopen();
+    expect(f.chosen()).toBe(old.id);
+    expect(f.repo.assets.findAssetByProducer(job.id)).toBeNull();
+    expect(f.repo.assets.listManifestationsByBook(bookId)).toHaveLength(1);
+  } finally { source?.mockRestore(); await f.close(); }
+});
+
 test("overlapping book repairs commit the verified preference only once", async () => {
   const f = await fixture("audio", true);
   try {
@@ -435,7 +558,7 @@ test("overlapping book repairs commit the verified preference only once", async 
       payload: { userReportedIssue: true } });
     const candidate = f.manifestation();
     stageBookRepair(repo, { bookId: book.id, media: "audio", candidateId: candidate.id, parts: 1, reviewJobId: report.id });
-    await f.add(candidate.id, "audio/mp4");
+    await f.add(candidate.id, "audio/mp4", 0, { repairReviewJobId: report.id });
     const finalize = () => finalizeBookUpgrade(repo, f.settings, candidate.id);
     expect(await Promise.all([finalize(), finalize()])).toEqual(["active", "active"]);
     f.reopen();

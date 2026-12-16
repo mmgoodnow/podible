@@ -71,9 +71,7 @@ async function resumeBookReview(ctx: WorkerContext, bookId: number, media: Media
       if (!parts.writers.every(writer => writer.status === "succeeded" && repo.requiresRequest(writer))) continue;
     } else if (!assets.every((asset,index) => {
       if (!asset.source_release_id || asset.sequence_in_manifestation !== index) return false;
-      const producer = repo.assets.producerForAsset(asset.id);
-      const owner = repo.acquisitionParts ? producer && repo.getJob(producer) :
-        repo.listReleaseDownloadJobs(asset.source_release_id)[0];
+      const owner = repo.listReleaseDownloadJobs(asset.source_release_id)[0];
       if (!owner || owner.type !== "download" || owner.status !== "succeeded" ||
           owner.book_id !== bookId || !repo.requiresRequest(owner) ||
           repo.assets.findAssetByProducer(owner.id)?.id !== asset.id) return false;

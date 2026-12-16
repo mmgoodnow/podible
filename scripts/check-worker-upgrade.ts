@@ -94,7 +94,7 @@ try {
 
 // Last workers with version, file, release, publication or transfer views. All three
 // families deliberately share numeric IDs at the upgrade boundary.
-async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25 | 26, commit: string) {
+async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27, commit: string) {
   await using scratch = await mkdtempDisposable(path.join(os.tmpdir(), "podible-versions-"));
   const video = scratch.path;
   await $`git archive ${commit} src packages test/fixtures package.json bun.lock tsconfig.json | tar -x -C ${video}`;
@@ -118,6 +118,12 @@ async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25 | 26, com
       repo.assets.addAsset({bookId:book.id,manifestationId:edition.id,kind:"single",mime:"audio/mpeg",
         sourceReleaseId:release.id,totalSize:12,files:[{path:"original.mp3",size:12,start:0,end:11,durationMs:42}]});
       repo.assets.relocateAssetFile(1,"original.mp3","book.mp3");
+      if (${baseline} === 27) {
+        const {stageBookRepair} = await import("./src/library/quality-state");
+        const report = repo.createJob({type:"import",bookId:book.id,releaseId:release.id,payload:{userReportedIssue:true}});
+        const candidate = repo.assets.addManifestation({bookId:book.id,kind:"audio",preferredScore:-1});
+        stageBookRepair(repo,{bookId:book.id,media:"audio",candidateId:candidate.id,parts:1,reviewJobId:report.id});
+      }
       const policy = repo.getSettings().movies.qualityPolicy;
       const movie = repo.movies.request(user.id,fixtureMovie,policy);
       const episodes = [1,2].map(n => ({ key:"tvdb:" + n,title:"Part " + n,airDate:"2020-01-01",runtimeMinutes:20,
@@ -149,7 +155,9 @@ async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25 | 26, com
         [["fixture","a".repeat(40),"fixture:film"]]);
       if (${baseline} === 25)
         assert.deepEqual(db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_job_handoffs'").all(),[]);
-      assert.deepEqual(db.query("SELECT 1 FROM sqlite_schema WHERE name='book_import_outputs'").all(),[]);
+      if (${baseline} < 27)
+        assert.deepEqual(db.query("SELECT 1 FROM sqlite_schema WHERE name='book_import_outputs'").all(),[]);
+      else assert.equal(repo.assets.getManifestation(2).preferred_score,-1);
     }
     if (${baseline} <= 23) {
       assert.deepEqual(db.query("SELECT active_version_id,revision FROM movie_targets").values(),[[null,0]]);
@@ -181,6 +189,10 @@ async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25 | 26, com
       [["fixture","a".repeat(40),"fixture:film"]]);
     assert.equal(repo.bookReleases.get(1)?.status,"imported");
     assert.equal(repo.assets.producerForAsset(1),null);
+    if (baseline === 27) {
+      assert.equal(repo.assets.getManifestation(2)?.preferred_score,-2);
+      assert.equal(repo.assets.editions(1).audio?.manifestation.id,1);
+    }
     const file = repo.assets.getAssetFiles(1)[0]!;
     assert.deepEqual([file.path,file.identity_path,file.size],["book.mp3","original.mp3",12]);
     repo.assets.relocateAssetFile(file.id,"book.mp3","new.mp3");
@@ -213,3 +225,4 @@ await checkMixedLibrary(23,"f01f7f3b7c94a9a52cbb9beffa5b14a005952f53");
 await checkMixedLibrary(24,"8b83534d9c59deecb5982a3bf0f96d12b73d4e23");
 await checkMixedLibrary(25,"0070ead4e581cceaeab2e21e96021cfbdd92c2e0");
 await checkMixedLibrary(26,"45301b1d03bd40ececdb7ab43e191e0861c6e317");
+await checkMixedLibrary(27,"39951811dd8974067ab2af1eb01d2e85a36efc31");

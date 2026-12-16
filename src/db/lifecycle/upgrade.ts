@@ -66,8 +66,8 @@ export function upgradeInstallation(db: Database) {
     if (row.revision < 27) {
       installHandoffs(db,true);
       importInlineChoices(db);
-      hidePendingEditions(db);
     }
+    if (row.revision < 28) hidePendingEditions(db);
     db.run("UPDATE lifecycle_installation SET revision=? WHERE revision=?",[revision,row.revision]);
     if (!usesLifecycle(db)) throw new Error("Incomplete lifecycle installation");
   }).immediate();

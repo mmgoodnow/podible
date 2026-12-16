@@ -14,7 +14,7 @@ import { PENDING_EDITION_SCORE } from "../../src/library/asset-selection";
 import { finalizeBookUpgrade, stageBookRepair } from "../../src/library/quality-state";
 import { adoptBookContent } from "../../src/library/book-storage";
 
-function stage(repo: BooksRepo, root: string, kind: "audio" | "repair", child = false) {
+function stage(repo: BooksRepo, root: string, kind: "audio" | "repair", child = false, count = 2) {
   const bookId = repo.catalog.createBook({ title: "Two volumes " + kind + randomUUID(), author: "Fixture" }).id;
   const media = kind === "audio" ? "audio" : "ebook";
   const candidateId = repo.assets.addManifestation({ bookId, kind: media,
@@ -25,9 +25,9 @@ function stage(repo: BooksRepo, root: string, kind: "audio" | "repair", child = 
   });
   const request = kind === "audio" ? queueAudioEditionRequest(repo, bookId, "narrated").jobId!
     : repo.createJob({ type: "import", bookId, releaseId: release(0).id, payload: { userReportedIssue: true } }).id;
-  if (kind === "audio") stageAudioEdition(repo, request, candidateId, 2);
-  else stageBookRepair(repo, { bookId, media, candidateId, parts: 2, reviewJobId: request });
-  const writers = [0, 1].map(position => {
+  if (kind === "audio") stageAudioEdition(repo, request, candidateId, count);
+  else stageBookRepair(repo, { bookId, media, candidateId, parts: count, reviewJobId: request });
+  const writers = Array.from({length:count}, (_, position) => {
     const { id: releaseId, info_hash: infoHash } = release(position + 1);
     repo.bookTorrents.reserve({ infoHash, bookId, clientId: "transmission:" + randomUUID(), rootPath: root, rootToken: randomUUID() });
     repo.bookTorrents.attach(infoHash, releaseId);
@@ -35,7 +35,7 @@ function stage(repo: BooksRepo, root: string, kind: "audio" | "repair", child = 
       ...(kind === "audio" ? { audioEditionRequestId: request } : { repairReviewJobId: request }) };
     const job = repo.createJob({ type: "download", bookId, releaseId, authorization: "independent", payload });
     if (kind === "audio") recordAudioEditionPart(repo, request, candidateId, position, { releaseId, downloadJobId: job.id });
-    if (!child || position !== 1) return job;
+    if (!child || position !== count - 1) return job;
     const claim = repo.operations.claim("download", { id: repo.getJobExecution(job.id)!.run_id, concurrency: 1, leaseMs: 30_000 })!;
     const key = `download:${job.id}:import`;
     repo.operations.advance(claim, () => {
@@ -75,6 +75,50 @@ async function publish(repo: BooksRepo, root: string, group: ReturnType<typeof s
     expect(readAudioEditionStatus(repo, bookId, "narrated").status).toBe("ready");
   } else expect(await finalizeBookUpgrade(repo, defaultSettings({ libraryRoot: root }), candidateId)).toBe("active");
 }
+
+test.each(["fresh","conversion"])("one-part directed imports keep their exact writer across restart (%s)", async storage => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "directed-single-")));
+  const file = join(root, "app.sqlite");
+  try {
+    const groups:ReturnType<typeof stage>[] = [];
+    const invalid:ReturnType<typeof stage>[] = [];
+    {
+      using db = storage === "fresh" ? openDatabase(file) : new Database(file);
+      if (storage === "conversion") {
+        db.exec("PRAGMA foreign_keys=ON");
+        runMigrations(db);
+        finalizeJobJournalMigration(db);
+      }
+      const repo = new BooksRepo(db);
+      for (const kind of ["audio","repair"] as const) {
+        for (const child of [false,true]) {
+          const group = stage(repo,root,kind,child,1);
+          await produce(repo,root,group,0);
+          groups.push(group);
+        }
+        const wrong = stage(repo,root,kind,false,1);
+        await produce(repo,root,wrong,0);
+        expect(db.run(`UPDATE jobs SET payload_json=json_remove(payload_json,'$.repairReviewJobId','$.audioEditionRequestId')
+          WHERE id=?`,[wrong.writers[0]!.id]).changes).toBe(1);
+        invalid.push(wrong);
+      }
+      if (storage === "conversion") convertApplication(db);
+    }
+    using db = openDatabase(file);
+    const repo = new BooksRepo(db);
+    for (const group of groups) {
+      await publish(repo,root,group);
+      expect(repo.assets.listAssetsByManifestation(group.candidateId)).toHaveLength(1);
+    }
+    for (const group of invalid) {
+      if (group.media === "audio") {
+        await expect(finalizeAudioEdition(repo,group.request,group.candidateId)).rejects.toThrow("ordered parts");
+        expect(readAudioEditionStatus(repo,group.bookId,"narrated").status).not.toBe("ready");
+      } else expect(await finalizeBookUpgrade(repo,defaultSettings({libraryRoot:root}),group.candidateId)).toBe("retained");
+    }
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  } finally { rmSync(root,{recursive:true,force:true}); }
+});
 
 for (const storage of ["conversion", "shared upgrade"]) {
   test(`directed writers failed before or after output can retry after ${storage}`, async () => {

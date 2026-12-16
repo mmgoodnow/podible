@@ -7,6 +7,7 @@ import { bookJobs } from "../media/formats";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { finalizeBookUpgrade, stageBookRepair } from "../library/quality-state";
 import { audioEditionPart, finalizeAudioEdition } from "../library/audio-editions";
+import { PENDING_EDITION_SCORE } from "../library/asset-selection";
 import type { JobRow, ReleaseRow } from "../app-types";
 import { assertWorkerActive, durableStep, workerLog, type WorkerContext } from "./context";
 
@@ -67,6 +68,8 @@ async function inspectBookSource(ctx: WorkerContext, job: JobRow, payload: Impor
   const client = bookDownloadClient(ctx.repo, settings, ctx.bookTorrentClient, release.id);
   const importSource = await durableStep(ctx, "import:source", async () => {
     const managed = ctx.repo.bookTorrents.get(release.info_hash);
+    const inspected = payload.userReportedIssue
+      ? {releaseId:release.id,nativeId:release.info_hash,clientId:managed?.client_id ?? null} : undefined;
     const source =
       !managed &&
       (payload.basePath || (Array.isArray(payload.selectedPaths) && payload.selectedPaths.length > 0))
@@ -76,7 +79,7 @@ async function inspectBookSource(ctx: WorkerContext, job: JobRow, payload: Impor
           }
         : await client.getImportSource(release.info_hash, () => assertWorkerActive(ctx));
     if (!source.basePath) throw new Error("Import source is not ready");
-    return { ...source, freshDecisionReview: Boolean(managed && payload.preferAgentFirst && !payload.userReportedIssue &&
+    return { ...source, inspected, freshDecisionReview: Boolean(managed && payload.preferAgentFirst && !payload.userReportedIssue &&
       payload.audioEditionRequestId === undefined && payload.repairReviewJobId === undefined && !ctx.modelProvider && settings.agents.apiKey.trim()) };
   });
   const basePath = importSource.basePath;
@@ -147,15 +150,16 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
         agentDecisionError = decision.error;
 
         if (decision.selectedPaths.length > 0) {
-          const repaired = await durableStep(ctx, "import:review:manifestation", () => {
+          const repaired = await durableStep(ctx, "import:review:manifestation", () => ctx.repo.transaction(() => {
+            if (!importSource.inspected) throw new Error("Missing repair source identity");
             const candidate = ctx.repo.assets.ensureManifestation(`book-repair:${job.id}`, {
-              bookId: release.book_id, kind: release.media_type, preferredScore: -1,
+              bookId: release.book_id, kind: release.media_type, preferredScore: PENDING_EDITION_SCORE,
               selectionNote: importNote("wrong_file_review", decision),
             });
             stageBookRepair(ctx.repo, { bookId: release.book_id, media: release.media_type,
-              candidateId: candidate.id, parts: 1, reviewJobId: job.id });
+              candidateId: candidate.id, parts: 1, reviewJobId: job.id }, importSource.inspected);
             return candidate.id;
-          });
+          }));
           await publish("import:review:publish", decision.selectedPaths, importNote("wrong_file_review", decision), { repairId: repaired });
           workerLog(
             ctx,

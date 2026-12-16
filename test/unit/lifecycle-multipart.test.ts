@@ -53,6 +53,13 @@ function fixture(through = 1) {
   return db;
 }
 
+function linkPublisher(repo:BooksRepo, db:Database) {
+  repo.transaction(() => {
+    expect(repo.createJob({type:"item_lifecycle",payload:command}).id).toBe(writer);
+    linkJob(db,writer,acquisitionId);
+  });
+}
+
 test("pending registration authenticates exactly the attached prefix without another decision", () => {
   using db = fixture(0);
   const jobs = new BooksRepo(db).itemJobs;
@@ -106,8 +113,11 @@ test("singleton checkpoints keep the original source object and seal", () => {
   const repo = new BooksRepo(db);
   db.run("DELETE FROM lifecycle_events WHERE event='source-pair'");
   repo.itemJobs.store.stage({...stage,sources:undefined});
+  expect(() => snapshot(repo)).toThrow("Publication changed");
+  linkPublisher(repo,db);
   const source = {key:"release:z",infoHash:"z",transferId:"transfer:z",clientId:"test"};
   expect(snapshot(repo).seal).toBe(fingerprint([versionId,source,items]));
+  expect(() => publicationSnapshot(repo,writer+1,acquisitionId,versionId,["track"])).toThrow("Publication changed");
 });
 
 test("lost pairing evidence after staging blocks multipart recovery and activation", async () => {
@@ -157,6 +167,7 @@ test.each(["publish", "verify"])("in-place file mutation during %s cannot change
 test("an unsealed v2 receipt cannot reuse a submission after a same-version reorder, but withdrawal can clean up", async () => {
   using db = fixture(0);
   const repo = new BooksRepo(db);
+  linkPublisher(repo,db);
   repo.itemJobs.store.stage({...stage,sources:undefined});
   const published = snapshot(repo).coverage;
   const reordered = [...published[0]!.files].reverse().map(({id},sequence) => ({id,sequence}));

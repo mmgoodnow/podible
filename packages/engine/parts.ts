@@ -90,7 +90,7 @@ export async function observeParts<P, R extends {complete:boolean}>(group: {
 }
 
 export type PartOutput = {
-  writer:number|null; release:string; transfer?:string; files:readonly string[];
+  writer:number; release:string; transfer?:string; nativeId:string; files:readonly string[];
 };
 type PartReceipt = {writer:number|null;release:string;transfer:string};
 type Reservation = {
@@ -101,7 +101,7 @@ type Reservation = {
     role:"inline"|"delegate"|"replaced"|null;
   }[];
 };
-type Origin = {file:string; release:string|null; transfer:string|null};
+type Origin = {file:string; release:string|null; transfer:string|null; nativeId:string|null; clientId:string|null};
 type RegistrationReader = {role:"inline"|"delegate"; read():Reservation|null};
 
 // Assigned parts form a contiguous prefix. A gap isn't permission to fill
@@ -221,25 +221,34 @@ export function resumeParts(choice:Reservation, evidence:readonly PartEvidence[]
   return {writers,assigned};
 }
 
-// The reservation says who should supply each part. The output says who
-// actually did, and the file inventory must independently agree with both.
-export function completeParts(choice:Reservation, role:"inline"|"delegate", outputs:readonly PartOutput[],
+// A single output is assigned by the job's acquisition. Multiple writers
+// also need the original order. Both must agree with the inventory.
+export function completeParts(choice:Reservation | PartReceipt, role:"inline"|"delegate", outputs:readonly PartOutput[],
   origins:readonly Origin[]) {
-  if (outputs.length < 2 || choice.slots.length !== outputs.length || assignedParts(choice,role) !== outputs.length) return false;
-  const expected = new Map<string,Reservation["slots"][number]>();
+  if ("slots" in choice) {
+    if (outputs.length < 2 || choice.slots.length !== outputs.length || assignedParts(choice,role) !== outputs.length) return false;
+    if (!outputs.every((output,i) => matchesPart(choice,role,i,output))) return false;
+  } else {
+    const output = outputs[0];
+    if (!choice.writer || !choice.release || !choice.transfer || outputs.length !== 1 ||
+        output?.writer !== choice.writer || output.release !== choice.release ||
+        (output.transfer !== undefined && output.transfer !== choice.transfer)) return false;
+  }
+  const expected = new Map<string,{release:string;transfer:string|null;nativeId:string}>();
   for (const [i,output] of outputs.entries()) {
-    const slot = choice.slots[i]!;
-    if (!output.files.length || !matchesPart(choice,role,i,output)) return false;
+    const slot = "slots" in choice ? choice.slots[i]! : choice;
+    if (!output.nativeId || !output.files.length) return false;
     for (const file of output.files) {
       if (expected.has(file)) return false;
-      expected.set(file,slot);
+      expected.set(file,{release:output.release,transfer:slot.transfer,nativeId:output.nativeId});
     }
   }
   // Several items can reference the same file, but only one part supplied it.
   const seen = new Set<string>();
-  for (const {file,release,transfer} of origins) {
+  for (const {file,release,transfer,nativeId,clientId} of origins) {
     const slot = expected.get(file);
-    if (!slot || slot.release !== release || slot.transfer !== transfer) return false;
+    if (!clientId?.trim() || !slot || slot.release !== release || slot.transfer !== transfer ||
+        slot.nativeId !== nativeId) return false;
     seen.add(file);
   }
   return seen.size === expected.size;

@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { assignPart, completeParts, resumeParts, type PartOutput } from "@podible/engine/parts";
+import { fileManifest } from "@podible/lifecycle/store";
 import { cancelledExecution, executionJoin } from "../execution-link";
 
 // Planned slots are reservations, not proof that files exist. The latter
@@ -69,21 +70,65 @@ export class AcquisitionParts {
     return {id,owner:choice.owner,version:choice.version,slots};
   }
 
+  private singleWriter(version:string, writer:number) {
+    if (!writer) return null;
+    // Only the version's own acquisition can supply a lone output. Never
+    // treat a surviving member of an ordered choice as a singleton.
+    // An inline writer can have discarded an earlier multipart offer.
+    return this.db.query<{id:string; writer:number; release:string; transfer:string},[string,number]>(`
+      SELECT v.id,j.id AS writer,r.release_id AS release,x.transfer_id AS transfer
+      FROM lifecycle_versions v JOIN jobs j USING(acquisition_id)
+      JOIN lifecycle_version_releases r ON r.version_id=v.id AND r.acquisition_id=j.acquisition_id
+      JOIN lifecycle_version_transfers x ON x.version_id=v.id AND x.acquisition_id=j.acquisition_id
+      WHERE v.id=?1 AND j.id=?2
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_choice_parts WHERE writer_job_id=j.id AND role<>'inline')
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE version_id=v.id OR id=v.id)
+    `).get(version,writer);
+  }
+
+  // A local re-import grants no registration rights. Prove the job, the
+  // release and the entire file set. Even one managed edge rules it out.
+  localOutput(version:string, output:PartOutput) {
+    if (!output.files.length || !output.nativeId || new Set(output.files).size !== output.files.length) return null;
+    const files = this.db.query<{file:string},[string,number,string,string]>(`
+      SELECT s.file_id AS file FROM lifecycle_versions v
+      JOIN jobs j USING(acquisition_id)
+      JOIN lifecycle_acquisition_releases r USING(acquisition_id)
+      JOIN lifecycle_file_sources s ON s.version_id=v.id AND s.acquisition_id=v.acquisition_id
+      WHERE v.id=?1 AND j.id=?2 AND r.release_id=?3 AND v.file_manifest=${fileManifest}
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds WHERE version_id=v.id)
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE version_id=v.id OR id=v.id)
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_choice_parts WHERE writer_job_id=j.id)
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers WHERE acquisition_id=j.acquisition_id)
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_version_transfers WHERE version_id=v.id)
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_transfers WHERE native_id=?4)
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_version_files f LEFT JOIN lifecycle_file_sources x USING(version_id,item_id,file_id)
+          WHERE f.version_id=v.id AND x.acquisition_id IS NOT v.acquisition_id)
+      ORDER BY s.file_id`).all(version,output.writer,output.release,output.nativeId);
+    const expected = new Set(output.files);
+    if (files.length !== expected.size || !files.every(row => expected.delete(row.file))) return null;
+    return {id:version,local:output};
+  }
+
   proof(version:string, role:"inline"|"delegate", outputs:readonly PartOutput[]) {
-    const row = this.db.query<{id:string},[string,number]>(`
-      SELECT id FROM lifecycle_choices c WHERE version_id=?1 AND parts=?2
+    const row = this.db.query<{choiceId:string|null},[string,number]>(`
+      SELECT c.id AS choiceId FROM lifecycle_versions v LEFT JOIN lifecycle_choices c ON c.version_id=v.id
+      WHERE v.id=?1 AND v.file_manifest=${fileManifest} AND (?2=1 OR c.parts=?2)
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds WHERE version_id=?1)
         AND (SELECT count(*) FROM lifecycle_version_transfers WHERE version_id=?1)=?2
         AND (SELECT count(*) FROM lifecycle_version_releases WHERE version_id=?1)=?2`).get(version,outputs.length);
-    const choice = row && this.get(row.id);
-    if (!choice || choice.version !== version) return null;
-    const origins = this.db.query<{file:string;release:string|null;transfer:string|null},[string]>(`
-      SELECT f.file_id AS file,r.release_id AS release,t.transfer_id AS transfer
+    if (!row) return null;
+    const choice = row.choiceId === null ? this.singleWriter(version,outputs[0]!.writer) : this.get(row.choiceId);
+    if (!choice || ("version" in choice && choice.version !== version)) return null;
+    const origins = this.db.query<{file:string;release:string|null;transfer:string|null;nativeId:string|null;clientId:string|null},[string]>(`
+      SELECT f.file_id AS file,r.release_id AS release,t.transfer_id AS transfer,d.native_id AS nativeId,d.client_id AS clientId
       FROM lifecycle_version_files f
       LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
       LEFT JOIN lifecycle_version_transfers t USING(version_id,acquisition_id)
+      LEFT JOIN lifecycle_transfers d ON d.id=t.transfer_id
       LEFT JOIN lifecycle_version_releases r USING(version_id,acquisition_id)
-      WHERE f.version_id=?`).all(version);
-    return completeParts(choice,role,outputs,origins) ? choice : null;
+      WHERE f.version_id=? ORDER BY f.item_id,f.sequence,f.file_id`).all(version);
+    return completeParts(choice,role,outputs,origins) ? {...choice,origins} : null;
   }
 
   // Resolve independently of the slot being checked. An already imported

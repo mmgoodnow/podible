@@ -687,8 +687,8 @@ export async function dispatchSnatchGroup(
       editionNote: request.manifestation.editionNote,
       selectionNote: request.manifestation.selectionNote ?? null,
       language,
-      preferredScore: runtime.audioEditionRequestId !== undefined || request.parts.length > 1 ? PENDING_EDITION_SCORE :
-        runtime.bookUpgrade || runtime.bookRepair ? -1 : 0
+      preferredScore: runtime.audioEditionRequestId !== undefined || request.parts.length > 1 ||
+        runtime.bookUpgrade || runtime.bookRepair ? PENDING_EDITION_SCORE : 0
     };
     if (returning) {
       runtime.assertWanted?.();

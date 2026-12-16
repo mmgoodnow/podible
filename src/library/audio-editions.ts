@@ -115,7 +115,8 @@ export async function finalizeAudioEdition(repo: BooksRepo, jobId: number, manif
         repo.assets.isManifestationBlocked(manifestationId)) return;
     const assets = repo.assets.listAssetsByManifestation(manifestationId);
     if (assets.length < candidate.count) return;
-    const parts = bookPartWriters(repo, {bookId:request.bookId, candidateId:manifestationId, parts:candidate.count}, assets);
+    const parts = bookPartWriters(repo, {bookId:request.bookId, candidateId:manifestationId, parts:candidate.count,
+      audioEditionRequestId:jobId}, assets);
     const files = assets.map(asset => repo.assets.getAssetFiles(asset.id));
     if (parts.kind === "mismatch" || assets.length !== candidate.count || assets.some((asset, index) => {
       const expected = candidate.parts[index];

@@ -13,7 +13,12 @@ import { assessBookUpgrade } from "./quality-agent";
 import { bookPartWriters } from "./book-parts";
 import { PENDING_EDITION_SCORE } from "./asset-selection";
 
-type BookQualityStore = Pick<BooksRepo, "getJob" | "acquisitionParts" | "bookReleases" | "transaction" | "getJsonState" | "setJsonState"> & { assets: Pick<BooksRepo["assets"], "getManifestation" | "setManifestationPreference" | "listAssetsByManifestation" | "producerForAsset" | "getAssetFiles" | "listManifestationsByBook" | "editions" | "isManifestationBlocked"> } & { catalog: Pick<BooksRepo["catalog"], "getBookRow"> };
+type BookQualityStore = Pick<BooksRepo, "getJob" | "acquisitionParts" | "bookReleases" | "transaction" | "getJsonState" | "setJsonState"> & {
+  assets: Pick<BooksRepo["assets"], "getManifestation" | "setManifestationPreference" | "listAssetsByManifestation" |
+    "producerForAsset" | "getAssetFiles" | "listManifestationsByBook" | "editions" | "isManifestationBlocked">;
+  catalog: Pick<BooksRepo["catalog"], "getBookRow">;
+  bookTorrents: Pick<BooksRepo["bookTorrents"],"get">;
+};
 
 export const bookManualSelectionKey = (bookId: number, media: MediaType) => `book-quality-manual:${bookId}:${media}`;
 export const bookUpgradeKey = (id: number) => `book-quality-upgrade:${id}`;
@@ -22,6 +27,7 @@ const repairSchema = z.object({
   bookId: z.number().int().positive(), media: z.enum(["audio", "ebook"]),
   candidateId: z.number().int().positive(), parts: z.number().int().positive(),
   reviewJobId: z.number().int().positive(), manualStamp: z.string(),
+  reported: z.object({releaseId:z.number().int().positive(),nativeId:z.string().min(1),clientId:z.string().min(1).nullable()}).optional(),
   status: z.enum(["staged", "active", "retained"]), reason: z.string().nullable(),
 });
 
@@ -36,23 +42,31 @@ export function validateBookRepair(repo: BookQualityStore, bookId: number, media
   return release;
 }
 
+function reportedSource(repo: BookQualityStore, release: ReturnType<typeof validateBookRepair>) {
+  return {releaseId:release.id,nativeId:release.info_hash,clientId:repo.bookTorrents.get(release.info_hash)?.client_id ?? null};
+}
+
 export function stageBookRepair(repo: BookQualityStore, input: {
   bookId: number; media: MediaType; candidateId: number; parts: number; reviewJobId: number;
-}) {
+}, inspected?:ReturnType<typeof reportedSource>) {
   repo.transaction(() => {
-    validateBookRepair(repo, input.bookId, input.media, input.reviewJobId);
+    const report = validateBookRepair(repo, input.bookId, input.media, input.reviewJobId);
+    const reported = reportedSource(repo, report);
+    if (inspected && !isDeepStrictEqual(inspected,reported)) throw new Error("Repair source changed during inspection");
     const key = bookRepairKey(input.candidateId), existing = repo.getJsonState(key);
     if (existing) {
       const prior = repairSchema.parse(existing);
       if (prior.bookId !== input.bookId || prior.media !== input.media || prior.parts !== input.parts ||
-        prior.reviewJobId !== input.reviewJobId) throw new Error("Book repair intent changed");
+        prior.reviewJobId !== input.reviewJobId || (inspected && !isDeepStrictEqual(prior.reported,inspected)))
+        throw new Error("Book repair intent changed");
       return;
     }
     const candidate = repo.assets.getManifestation(input.candidateId);
     if (!candidate || candidate.book_id !== input.bookId || candidate.kind !== input.media)
       throw new Error("Book repair candidate changed identity");
-    repo.assets.setManifestationPreference(candidate.id, input.parts > 1 ? PENDING_EDITION_SCORE : -1);
+    repo.assets.setManifestationPreference(candidate.id, PENDING_EDITION_SCORE);
     repo.setJsonState(key, repairSchema.parse({ ...input, status: "staged", reason: null,
+      reported,
       manualStamp: JSON.stringify(repo.getJsonState(bookManualSelectionKey(input.bookId, input.media))) }));
   });
 }
@@ -145,8 +159,8 @@ export function stageBookUpgrade(repo: BookQualityStore, input: {
       baseline?.fingerprint !== input.baseline?.fingerprint)) || !candidate || candidate.book_id !== input.bookId ||
       candidate.kind !== input.media || candidate.id === baseline?.id || (input.preflight && !assessBookQuality(input.preflight).upgrade))
       throw new Error("Book upgrade baseline, manual choice or compatibility changed");
-    const pendingScore = input.parts > 1 ? PENDING_EDITION_SCORE : -1;
-    if (candidate.preferred_score !== pendingScore) repo.assets.setManifestationPreference(candidate.id, pendingScore);
+    if (candidate.preferred_score !== PENDING_EDITION_SCORE)
+      repo.assets.setManifestationPreference(candidate.id, PENDING_EDITION_SCORE);
     repo.setJsonState(bookUpgradeKey(candidate.id), intentSchema.parse({ ...input, version: 1,
       status: "staged", reason: null, assessment: null }));
   });
@@ -171,7 +185,6 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
   const repairing = "reviewJobId" in intent;
   const initial = !repairing && intent.baseline === null;
   const { bookId, media, candidateId } = intent;
-  if (repairing) validateBookRepair(repo, bookId, media, intent.reviewJobId);
   const candidate = repo.assets.getManifestation(manifestationId);
   if (candidateId !== manifestationId || !candidate || candidate.book_id !== bookId || candidate.kind !== media)
     throw new Error(repairing ? "Book repair candidate changed identity" : "Book upgrade candidate changed identity");
@@ -222,6 +235,7 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
     assertActive,
     transaction: commit => repo.transaction(commit),
     bindings() {
+      const report = repairing ? validateBookRepair(repo, bookId, media, intent.reviewJobId) : null;
       const row = repo.assets.getManifestation(candidateId);
       if (!row || row.book_id !== bookId || row.kind !== media) return [];
       const assets = assetsFor(repo, row);
@@ -231,7 +245,7 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
       // The proof and review use the very same rows as the first binding.
       evidence ??= { assets, facts, ordered };
       return [{ itemId: media + ":" + bookId, identity: JSON.stringify([
-        fingerprint(row, assets, facts), ordered, parts.kind === "mapped" ? parts.choice : parts.kind,
+        fingerprint(row, assets, facts), report?.id, report?.info_hash, ordered, parts.kind === "mapped" ? parts.choice : parts.kind,
         assets.map(a => [a.id, a.sequence_in_manifestation, a.source_release_id]),
       ]) }];
     },

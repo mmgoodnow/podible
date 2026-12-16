@@ -1,16 +1,36 @@
 import type { AssetRow, JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
+import { bookTransferIntent } from "../media/book-search";
 
 type Reader = Pick<BooksRepo,"acquisitionParts"|"getJob"> & {
   assets:Pick<BooksRepo["assets"],"getAssetFiles"|"producerForAsset">;
+  bookReleases:Pick<BooksRepo["bookReleases"],"get">;
 };
+
+type Publication = {
+  candidateId:number; bookId:number; parts:number; reviewJobId?:number; audioEditionRequestId?:number;
+  reported?:{releaseId:number; nativeId:string; clientId:string|null};
+};
+
+function assigned(writer:JobRow, intent:Publication, index:number, hash:string) {
+  // When an operator reports the wrong file, the reporting job can import
+  // another file from that same release. It has no new download payload.
+  if (writer.id === intent.reviewJobId) return writer.type === "import" && intent.parts === 1 &&
+    intent.reported?.releaseId === writer.release_id && intent.reported.nativeId === hash;
+  let raw:unknown;
+  try { raw = JSON.parse(writer.payload_json ?? "{}"); } catch { return false; }
+  const part = bookTransferIntent.safeParse(raw).data;
+  return part && part.infoHash === hash && part.manifestationId === intent.candidateId &&
+    part.sequenceInManifestation === index && part.audioEditionRequestId === intent.audioEditionRequestId &&
+    part.repairReviewJobId === intent.reviewJobId;
+}
 
 // The output, not the latest download of the same release, identifies
 // the writer. Only pre-conversion storage lacks ordered reservations.
-export function bookPartWriters(repo:Reader, intent:{candidateId:number;bookId:number;parts:number},
+export function bookPartWriters(repo:Reader, intent:Publication,
   assets:readonly AssetRow[]) {
   const choices = repo.acquisitionParts;
-  if (!choices || intent.parts === 1) return {kind:"unmapped"} as const;
+  if (!choices) return {kind:"unmapped"} as const;
   const mismatch = {kind:"mismatch"} as const;
   if (intent.parts !== assets.length) return mismatch;
   const version = "book:" + intent.candidateId;
@@ -21,13 +41,18 @@ export function bookPartWriters(repo:Reader, intent:{candidateId:number;bookId:n
         asset.sequence_in_manifestation !== index || !asset.source_release_id) return mismatch;
     const producer = repo.assets.producerForAsset(asset.id);
     const writer = producer && repo.getJob(producer);
+    const release = repo.bookReleases.get(asset.source_release_id);
     if (!writer || (writer.type !== "download" && writer.type !== "import") || writer.book_id !== intent.bookId ||
-        writer.release_id !== asset.source_release_id) return mismatch;
+        writer.release_id !== asset.source_release_id || !release || !assigned(writer,intent,index,release.info_hash)) return mismatch;
     writers.push(writer);
-    outputs.push({writer:writer.id,release:"book:"+asset.source_release_id,
+    outputs.push({writer:writer.id,release:"book:"+asset.source_release_id,nativeId:release.info_hash,
       files:repo.assets.getAssetFiles(asset.id).map(file => "asset:"+file.id)});
   }
-  const choice = choices.proof(version,"delegate",outputs);
-  if (choice?.id !== version) return mismatch;
+  // A report may select another file from a historical, unmanaged release.
+  // It must be the reporting job itself, never its replacement download.
+  const report = writers[0]?.id === intent.reviewJobId ? intent.reported : undefined;
+  const choice = report?.clientId === null ? choices.localOutput(version,outputs[0]!) : choices.proof(version,"delegate",outputs);
+  if (choice?.id !== version || (report && "origins" in choice &&
+      choice.origins.some(origin => origin.clientId !== report.clientId))) return mismatch;
   return {kind:"mapped",writers,choice} as const;
 }
