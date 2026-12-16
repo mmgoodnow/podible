@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { AttemptStore, VersionStore } from "@podible/lifecycle/store";
+import { AttemptStore, VersionStore, fileManifest } from "@podible/lifecycle/store";
 import { initializeApplication, openDatabase } from "../../src/db";
 import type { ItemServices, Selection } from "../../src/media/item-family";
 import { linkJob } from "../../src/db/lifecycle/job-links";
@@ -26,7 +26,7 @@ const stage = {acquisitionId,versionId,items,transferId:"transfer:z",releaseId:"
 const writer = 1;
 const snapshot = (repo:BooksRepo) => publicationSnapshot(repo,writer,acquisitionId,versionId,["track"]);
 
-function stageChoice(db:Database) {
+function stageChoice(db:Database, coverage = items) {
   const repo = new BooksRepo(db);
   repo.transaction(() => {
     const job = repo.createJob({type:"item_lifecycle",payload:command});
@@ -38,17 +38,17 @@ function stageChoice(db:Database) {
     parts.forEach(({release,transfer},position) => choice.bind({
       id,writer,position,offer:release.id,release:release.id,transfer:transfer.id,
     }));
-    repo.itemJobs.store.stage(stage);
+    repo.itemJobs.store.stage({...stage,items:coverage});
     choice.linkVersion(id,writer,versionId);
   });
 }
 
-function fixture(through = 1) {
+function fixture(through = 1, tracks = ["track"]) {
   const db = openDatabase(":memory:");
   const store = new BooksRepo(db).itemJobs.store;
   store.request({id:"request",userId:1,workId:"album",family:"album",
-    items:[{id:"track",format:"audio",policyKey:"standard"}]});
-  store.begin({id:acquisitionId,reason:"initial",itemIds:["track"]});
+    items:tracks.map(id => ({id,format:"audio",policyKey:"standard"}))});
+  store.begin({id:acquisitionId,reason:"initial",itemIds:tracks});
   for (const part of parts.slice(0,through+1)) store.attach({acquisitionId,...part});
   return db;
 }
@@ -323,6 +323,24 @@ test("an attached alternative is not an origin and cannot supply an extra unboun
   db.run("INSERT INTO lifecycle_version_transfers VALUES(?,'extra','other')",[versionId]);
   db.run("INSERT INTO lifecycle_version_releases VALUES(?,'extra','other')",[versionId]);
   expect(() => snapshot(repo)).toThrow("staged source");
+});
+
+test("two tracks can share a file but cannot name different sources for it", () => {
+  const tracks = ["track","other"];
+  using db = fixture(1,tracks);
+  const store = new BooksRepo(db).itemJobs.store;
+  stageChoice(db,[...items,{itemId:"other",files:[file("a"),file("z1")]}]);
+  store.activate(versionId,tracks);
+  expect(store.reuseFiles(tracks).get("other")).toHaveLength(2);
+  // Even a consistent manifest cannot resolve conflicting source assignments.
+  db.run(`UPDATE lifecycle_file_sources SET acquisition_id=(
+    SELECT acquisition_id FROM lifecycle_file_sources WHERE item_id='other' AND file_id='a'
+  ) WHERE item_id='other' AND file_id='z1'`);
+  db.run(`UPDATE lifecycle_versions AS v SET file_manifest=${fileManifest}`);
+  expect(()=>store.reuseFiles(tracks)).toThrow("Missing active files or origins");
+  expect(()=>store.versionSources(versionId,acquisitionId)).toThrow("Unrelated staged source");
+  store.withdraw("request",1);
+  expect(new BooksRepo(db).itemJobs.retirement.candidates("album")).toEqual([]);
 });
 
 test("a truncated file list cannot inherit an intact seal from surviving parts", () => {

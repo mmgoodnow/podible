@@ -1,19 +1,16 @@
 import type { Database } from "bun:sqlite";
-import { versionsWithOrigins } from "@podible/lifecycle/store";
+import { provenOrigins } from "@podible/lifecycle/store";
 import type { TorrentRecord } from "../../media/torrent-records-schema";
 
 // Only read through a proved origin. The registration's original offer is
 // not necessarily the one that supplied this version.
 export const videoOrigins = `(
-  SELECT o.version_id,o.acquisition_id,k.id,t.client_id,t.native_id,k.location_json,
-    substr(r.release_id,length('offer:')+1) AS offer_key,k.observation_json,
+  SELECT o.version_id,o.acquisition_id,k.id,o.client_id,o.native_id,k.location_json,
+    substr(o.release_id,length('offer:')+1) AS offer_key,k.observation_json,
     k.backend,k.root_path,k.root_token,k.ownership_tag,k.stewardship_binding_json
-  FROM lifecycle_version_transfers o
-  JOIN (${versionsWithOrigins}) proof ON proof.version_id=o.version_id
-  JOIN lifecycle_version_releases r ON r.version_id=o.version_id AND r.acquisition_id=o.acquisition_id
+  FROM (${provenOrigins}) o
   JOIN torrent_keys k ON k.transfer_id=o.transfer_id
-  JOIN lifecycle_transfers t ON t.id=o.transfer_id
-  WHERE r.release_id GLOB 'offer:?*'
+  WHERE o.release_id GLOB 'offer:?*'
 )`;
 
 export const originColumns = `o.id,o.client_id,o.native_id,o.location_json,o.offer_key,o.observation_json,

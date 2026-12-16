@@ -218,6 +218,14 @@ integrity and foreign-key checks. The old build reopened the untouched
 original. This does not verify the running Cyprus revision or unify the
 separate inline and delegated workers.
 
+Book output checks, item publication and video repair now read the same
+verified contributions from [inventory](../packages/lifecycle/inventory.ts).
+Two tracks may share a file, but not assign it to different parts of the
+same version. A two-track regression reproduced reuse accepting conflicting
+assignments even with an internally consistent manifest. The version-wide
+check now blocks publication, reuse and retirement before filtering by item.
+The separate contributor acquisitions used in multipart staging still exist.
+
 **Deletion gate:** once Cyprus is confirmed on 34, require 34 for existing
 installs. Remove the old writer grant importer, observation checkpoint
 conversion and source backfill from the application. Use the pinned image

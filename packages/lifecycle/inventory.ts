@@ -62,6 +62,11 @@ export const versionsWithOrigins = `
     AND (SELECT count(*) FROM lifecycle_version_transfers WHERE version_id=v.id)=coalesce(c.parts,1)
     AND (SELECT count(*) FROM lifecycle_version_releases WHERE version_id=v.id)=coalesce(c.parts,1)
     AND (c.id IS NULL OR (${completeChoice}))
+    -- Multiple items may share bytes, but a version assigns each file to one part.
+    AND NOT EXISTS (
+      SELECT 1 FROM lifecycle_file_sources s WHERE s.version_id=v.id
+      GROUP BY s.file_id HAVING min(s.acquisition_id)<>max(s.acquisition_id)
+    )
     AND NOT EXISTS (
       SELECT 1 FROM lifecycle_version_items i
       LEFT JOIN lifecycle_version_files f USING(version_id,item_id)
@@ -78,6 +83,16 @@ export const versionsWithOrigins = `
         OR NOT EXISTS (SELECT 1 FROM lifecycle_file_sources s
           WHERE s.version_id=o.version_id AND s.acquisition_id=o.acquisition_id))
     )`;
+
+// Positive evidence only. Readers must prove the version before filtering
+// down to a contributor, transfer or file. Cleanup still needs raw claims.
+export const provenOrigins = `
+  SELECT v.version_id,v.acquisition_id AS version_acquisition_id,v.choice_id,o.acquisition_id,
+    o.transfer_id,r.release_id,t.native_id,t.client_id
+  FROM (${versionsWithOrigins}) v
+  JOIN lifecycle_version_transfers o USING(version_id)
+  JOIN lifecycle_version_releases r ON r.version_id=o.version_id AND r.acquisition_id=o.acquisition_id
+  JOIN lifecycle_transfers t ON t.id=o.transfer_id`;
 
 // A claimed source is not proof, but it prevents a damaged publication
 // from being offered as a local import or a never-published download.

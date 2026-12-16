@@ -3,11 +3,11 @@ import { z } from "zod";
 import { reservationAction } from "@podible/engine/demand";
 import { DemandStore } from "./demand";
 import { AttemptStore } from "./attempts";
-import { InventoryStore, reservedOrigins, versionsWithOrigins } from "./inventory";
+import { InventoryStore, provenOrigins, reservedOrigins, versionsWithOrigins } from "./inventory";
 import { VersionStore } from "./versions";
 import { ReleaseStore } from "./releases";
 export { ReleaseStore };
-export { choiceSlots, consumerManifest, provenConsumers, unprovenSources, versionsWithOrigins } from "./inventory";
+export { choiceSlots, consumerManifest, provenConsumers, provenOrigins, unprovenSources, versionsWithOrigins } from "./inventory";
 export { attemptDemand, transferClaims, reservationManifest, type Authority } from "./attempts";
 export { IncompletePublication } from "./versions";
 export { DemandStore, AttemptStore, InventoryStore, VersionStore };
@@ -219,16 +219,13 @@ export class LifecycleStore {
   versionSources(version: string, parent: string) {
     type Origin = { key:string; infoHash:string; transferId:string; clientId:string };
     const rows = this.db.query<Origin & { files:string },[string,string]>(`
-      SELECT r.release_id AS key,t.native_id AS infoHash,t.id AS transferId,t.client_id AS clientId,
+      SELECT o.release_id AS key,o.native_id AS infoHash,o.transfer_id AS transferId,o.client_id AS clientId,
         json_group_array(DISTINCT s.file_id ORDER BY s.file_id) AS files
-      FROM (${versionsWithOrigins}) v
-      JOIN lifecycle_version_transfers o ON o.version_id=v.version_id
-      JOIN lifecycle_version_releases r ON r.version_id=v.version_id AND r.acquisition_id=o.acquisition_id
-      JOIN lifecycle_file_sources s ON s.version_id=v.version_id AND s.acquisition_id=o.acquisition_id
-      JOIN lifecycle_transfers t ON t.id=o.transfer_id
-      LEFT JOIN lifecycle_choice_parts p ON p.choice_id=v.choice_id AND p.transfer_id=t.id
-      WHERE v.version_id=?1 AND v.acquisition_id=?2 AND (
-        p.role='inline' OR (v.choice_id IS NULL AND o.acquisition_id=?2 AND EXISTS (
+      FROM (${provenOrigins}) o
+      JOIN lifecycle_file_sources s USING(version_id,acquisition_id)
+      LEFT JOIN lifecycle_choice_parts p ON p.choice_id=o.choice_id AND p.transfer_id=o.transfer_id
+      WHERE o.version_id=?1 AND o.version_acquisition_id=?2 AND (
+        p.role='inline' OR (o.choice_id IS NULL AND o.acquisition_id=?2 AND EXISTS (
           SELECT 1 FROM (${reservedOrigins}) WHERE version_id=?1 AND acquisition_id=?2))
       )
       GROUP BY o.acquisition_id ORDER BY p.position`).all(version,parent);

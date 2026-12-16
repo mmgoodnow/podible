@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { assignPart, completeParts, resumeParts, type PartOutput } from "@podible/engine/parts";
-import { choiceSlots, fileManifest, versionsWithOrigins } from "@podible/lifecycle/store";
+import { choiceSlots, fileManifest, provenOrigins } from "@podible/lifecycle/store";
 import { cancelledExecution, executionJoin } from "../execution-link";
 import { writerDestination, requireDestination } from "./writer-destinations";
 
@@ -65,20 +65,19 @@ export class AcquisitionParts {
     return {id,owner:choice.owner,version:choice.version,slots};
   }
 
-  private singleWriter(version:string, writer:number) {
+  private singleWriter(version:string, writer:number, origin:{release:string;transfer:string}) {
     if (!writer) return null;
     // Only the version's own acquisition can supply a lone output. Never
     // treat a surviving member of an ordered choice as a singleton.
     // An inline writer can have discarded an earlier multipart offer.
-    return this.db.query<{id:string; writer:number; release:string; transfer:string},[string,number]>(`
-      SELECT v.id,j.id AS writer,r.release_id AS release,x.transfer_id AS transfer
+    const authorized = this.db.query(`
+      SELECT 1
       FROM lifecycle_versions v JOIN jobs j USING(acquisition_id)
-      JOIN lifecycle_version_releases r ON r.version_id=v.id AND r.acquisition_id=j.acquisition_id
-      JOIN lifecycle_version_transfers x ON x.version_id=v.id AND x.acquisition_id=j.acquisition_id
       WHERE v.id=?1 AND j.id=?2
         AND NOT EXISTS (SELECT 1 FROM lifecycle_choice_parts WHERE writer_job_id=j.id AND role<>'inline')
         AND NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE version_id=v.id OR id=v.id)
     `).get(version,writer);
+    return authorized ? {id:version,writer,release:origin.release,transfer:origin.transfer} : null;
   }
 
   // A local re-import grants no registration rights. Prove the job, the
@@ -107,20 +106,18 @@ export class AcquisitionParts {
 
   proof(version:string, role:"inline"|"delegate", outputs:readonly PartOutput[]) {
     if (!outputs.length) return null;
-    const row = this.db.query<{choiceId:string|null},[string]>(`
-      SELECT choice_id AS choiceId FROM (${versionsWithOrigins}) WHERE version_id=?
-    `).get(version);
+    const rows = this.db.query<{choiceId:string|null;file:string;release:string;transfer:string;nativeId:string;clientId:string},[string]>(`
+      SELECT o.choice_id AS choiceId,f.file_id AS file,o.release_id AS release,o.transfer_id AS transfer,
+        o.native_id AS nativeId,o.client_id AS clientId
+      FROM (${provenOrigins}) o JOIN lifecycle_file_sources s USING(version_id,acquisition_id)
+      JOIN lifecycle_version_files f USING(version_id,item_id,file_id)
+      WHERE o.version_id=? AND (o.choice_id IS NOT NULL OR o.acquisition_id=o.version_acquisition_id)
+      ORDER BY f.item_id,f.sequence,f.file_id`).all(version);
+    const row = rows[0];
     if (!row) return null;
-    const choice = row.choiceId === null ? this.singleWriter(version,outputs[0]!.writer) : this.get(row.choiceId);
+    const choice = row.choiceId === null ? this.singleWriter(version,outputs[0]!.writer,row) : this.get(row.choiceId);
     if (!choice || ("version" in choice && choice.version !== version)) return null;
-    const origins = this.db.query<{file:string;release:string|null;transfer:string|null;nativeId:string|null;clientId:string|null},[string]>(`
-      SELECT f.file_id AS file,r.release_id AS release,t.transfer_id AS transfer,d.native_id AS nativeId,d.client_id AS clientId
-      FROM lifecycle_version_files f
-      LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
-      LEFT JOIN lifecycle_version_transfers t USING(version_id,acquisition_id)
-      LEFT JOIN lifecycle_transfers d ON d.id=t.transfer_id
-      LEFT JOIN lifecycle_version_releases r USING(version_id,acquisition_id)
-      WHERE f.version_id=? ORDER BY f.item_id,f.sequence,f.file_id`).all(version);
+    const origins = rows.map(({choiceId,...origin}) => origin);
     return completeParts(choice,role,outputs,origins) ? {...choice,origins} : null;
   }
 
