@@ -1711,11 +1711,35 @@ version coverage, contributing releases, file sources, video publications,
 publication scopes and pending batches
 in both directions. The raw inventory does
 not choose between book alternatives; application tests check those choices.
-This is a rehearsal, not an installation command.
-Both destinations are discarded. A failed conversion rolls
+The default rehearsal discards both copies. A failed conversion rolls
 back the schema and rows together; a valid conversion must reopen, pass SQLite
 integrity and foreign key checks, and match source counts. The source must be
 unchanged. [Mixed catalog and rollback tests](../test/integration/lifecycle-versions.test.ts).
+
+**Separate database handoff:** This does not require merging the remaining
+worker paths. Use the exact CD build, not a development checkout. After
+rehearsing on a backup and testing the restore with the previous worker:
+
+1. Confirm the supervisor is open and `drainBlocker` is clear. Request
+   `bun scripts/drain-worker.ts begin` inside the running container and
+   require `status` to return `closed`. Transmission stays up. Do not
+   bypass an unconfirmed drain or copy a live SQLite file.
+2. Keep the closed original for rollback. Take a fresh self-contained backup
+   and run `bun run rehearse:lifecycle --stage BACKUP NEW_DIRECTORY` in
+   isolation. The output is a private `podible.sqlite`, not an installation.
+   Staging compares users, sessions, settings, operations, job links and
+   book selections as well as the inventory. It rejects running leases,
+   missing acquisition membership and unresolved file origins.
+3. Reconcile differences from rehearsal, including any newly finished
+   work. Reopen the candidate with the intended binary without starting
+   application workers. Check the worker is still closed and no SQLite
+   sidecars are present. Preserve the original and atomically replace
+   the database on the same filesystem. Verify the installed copy before
+   `bun scripts/drain-worker.ts resume`. Check readiness, fresh transfer
+   observations and the single active scheduler.
+4. On failure before resume, retain the failed candidate separately,
+   restore the original if it was replaced, and verify it before resume.
+   Never roll the database back blindly once a worker has resumed.
 
 The [cross-build check](../scripts/check-worker-upgrade.ts) kills a local
 movie upgrade after client acceptance or during Plex verification. It tests

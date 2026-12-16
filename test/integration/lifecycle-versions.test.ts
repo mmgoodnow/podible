@@ -5,7 +5,7 @@ import { finalizeJobJournalMigration, runMigrations } from "../../src/db";
 import { convertLifecycle as convert } from "../../src/db/lifecycle/convert";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
-import { rehearseLifecycle } from "../../scripts/rehearse-lifecycle";
+import { rehearseLifecycle, stageLifecycle } from "../../scripts/rehearse-lifecycle";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -163,6 +163,14 @@ test("rehearsal reopens the migrated copy and leaves the source byte-for-byte in
       application: { requests: 1, attempts: 5, coverage: 6, reservations: 3, files: 10, transfers: 1, bindings: 1, fileLinks: 3,
         suspendedItems: 1, versionReleases: 1 },
     });
+    expect(readFileSync(source).equals(bytes)).toBe(true);
+    const output = join(directory,"candidate");
+    expect(stageLifecycle(source,output)).toMatchObject({counts:{files:10,versions:7}});
+    expect(() => stageLifecycle(source,output)).toThrow();
+    using candidate = new Database(join(output,"podible.sqlite"),{readwrite:true});
+    expect(candidate.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
+    expect(candidate.query("SELECT 1 FROM sqlite_schema WHERE name='movie_targets'").get()).toBeNull();
+    expect(new BooksRepo(candidate).assets.editions(1).audio?.manifestation.id).toBe(1);
     expect(readFileSync(source).equals(bytes)).toBe(true);
     writeFileSync(source + "-wal", "");
     expect(() => rehearseLifecycle(source)).toThrow("closed");
