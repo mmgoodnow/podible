@@ -10,7 +10,7 @@ import { stewardshipBindingPage, TorrentStewardship, verifyStewardshipDirectory 
 import { adoptBookContent, bookContentRoot } from "../../src/library/book-storage";
 import { prepareCanonicalDownload, sealCanonicalDownload, finalizeCanonicalDownloadFile } from "../../src/media/canonical-download";
 import { crossSeedCommandSchema } from "../../src/media/cross-seed-state";
-import { assertCrossSeedDemand, crossSeedOffer, crossSeedPlan, processCrossSeed, queueCrossSeed, queueSelectedCrossSeeds } from "../../src/media/cross-seed";
+import { assertCrossSeedDemand, crossSeedOffer, crossSeedPlan, queueCrossSeed, queueSelectedCrossSeeds } from "../../src/media/cross-seed";
 import { rememberSelectedCopies, selectedCopyOffer } from "../../src/media/selected-copies";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { materializeReuseLayout } from "../../src/media/reuse-layout";
@@ -108,9 +108,7 @@ for (const media of ["audio", "ebook"] as const) test(`${media} reuses owned har
     expect(locks).toContain(`book:${f.book.id}:media:${media}`);
     expect(lockSetsConflict(new Set(locks), [`book:${f.book.id}:media:${media}`])).toBe(true);
     expect(lockSetsConflict(new Set(locks), [`book:${f.book.id}:media:${media === "audio" ? "ebook" : "audio"}`])).toBe(false);
-    const runtime = await testWorker(f.ctx, {
-       processJob: (ctx, job) => processCrossSeed(ctx, job),
-    });
+    const runtime = await testWorker(f.ctx);
     try {
       await runtime.reconcile();
       const end = Date.now() + 5000;
@@ -166,9 +164,7 @@ for (const media of ["audio", "ebook"] as const) test(`${media} initial canonica
     f.db.run("UPDATE asset_file_keys SET source_path=? WHERE id=?", [view, assetFile.id]);
     expect((await crossSeedPlan(f.repo, f.settings, f.command, f.metainfo)).sources.map(source => source.path)).toEqual([canonical]);
     const receipt = queueCrossSeed(f.repo, f.command);
-    const runtime = await testWorker(f.ctx, {
-       processJob: (ctx, job) => processCrossSeed(ctx, job),
-    });
+    const runtime = await testWorker(f.ctx);
     try {
       await runtime.reconcile();
       const deadline = Date.now() + 5000;

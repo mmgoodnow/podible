@@ -14,7 +14,7 @@ import { adoptBookContent, reconcileBookView } from "../../src/library/book-stor
 import type { CrossSeedScope } from "../../src/media/cross-seed-state";
 import { TransmissionRpc } from "../../src/media/transmission-client";
 import { rememberSelectedCopies } from "../../src/media/selected-copies";
-import { queueSelectedCrossSeeds, processCrossSeed } from "../../src/media/cross-seed";
+import { queueSelectedCrossSeeds } from "../../src/media/cross-seed";
 import { testWorker } from "../fixtures/native-worker";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 import { inspectMetainfo } from "../../src/media/metainfo";
@@ -98,9 +98,7 @@ try {
   const context = { repo, getSettings: () => repo.getSettings(), crossSeedAdapters: {
     client: () => client, fetchMetainfo: async () => bytes, pollMs: 100, maxPolls: 500,
   } };
-  runtime = await testWorker(context, {
-    processJob: (ctx, job) => job.type === "torrent_reuse" ? processCrossSeed(ctx, job) : Promise.resolve("done" as const),
-  });
+  runtime = await testWorker(context);
   await runtime.reconcile();
   await until(async () => ["succeeded", "failed"].includes(repo.getJob(receipt!.jobId)?.status ?? ""), "Reuse did not finish");
   assert.equal(repo.getJob(receipt!.jobId)?.error, null);

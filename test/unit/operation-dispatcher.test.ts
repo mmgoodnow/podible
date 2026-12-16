@@ -138,7 +138,9 @@ test.each(["tv_reconcile", "full_library_refresh", "torrent_stewardship_collect"
     } });
     const running = tick();
     // A missing reuse receipt is also an exclusive fallback, not a static job flag.
-    const exclusive = repo.createJob({ type });
+    const exclusive = repo.createJob(type === "torrent_reuse"
+      ? { type, payload: { operationId: crypto.randomUUID() }, maxAttempts: 1 }
+      : { type });
     try {
       for (let i = 0; i < 5; i++) {
         repo.createJob({ type: "metadata_hydration" });
@@ -156,10 +158,18 @@ test.each(["tv_reconcile", "full_library_refresh", "torrent_stewardship_collect"
     const stop = startOperationWorker(worker, () => {});
     await stop();
     expect(repo.operations.get(metricsId)).toBeNull();
+    if (type === "torrent_reuse") {
+      // The seed machine must take its turn, then fail closed on the absent receipt.
+      await expect(tick()).rejects.toThrow("Unknown reuse execution");
+      expect(repo.getJobStatus(exclusive.id)).toBe("failed");
+      expect(started).toEqual([first.id]);
+    } else {
+      expect(await tick()).toBe(true);
+      expect(started).toEqual([first.id, exclusive.id]);
+    }
+    const before = started.length;
     expect(await tick()).toBe(true);
-    expect(started).toEqual([first.id, exclusive.id]);
-    expect(await tick()).toBe(true);
-    expect(started).toHaveLength(3);
+    expect(started).toHaveLength(before + 1);
   });
 
 test("a cancelled exclusive turn releases the queue without waiting for unrelated work", async () => {

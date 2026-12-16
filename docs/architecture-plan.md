@@ -114,6 +114,24 @@ transfer poll, probe or review. File listings and physical identities are
 still checked. Replacing the file during review or restart, or changing the
 transfer receipt, prevents publication. Books still select files separately.
 
+### Cross-seeding and backfill (local verification)
+
+The dispatcher, integration tests and Transmission lab now enter the same
+[seed operation](../src/media/cross-seed.ts) and
+[backfill operation](../src/worker/backfill-operation.ts). Removed the
+replay drivers and their sleeps. A new seed and a restarted seed both
+verify the saved layout before starting; neither recreates it to verify it.
+
+- [Seed interruption](../test/integration/cross-seed.test.ts): abort the
+  registration write after reserving the torrent. Retry verifies the existing
+  reservation; one add and one resume, not a second add.
+- [Backfill interruption](../test/integration/cross-seed-backfill.test.ts):
+  abort the next-round checkpoint after recording progress. One provider
+  search, one child job, one count. A failed provider can be retried without
+  expanding the original inventory.
+- This retires two alternate execution paths, not all replay helpers.
+  Feed matching, acquisition and import still have separate paths to reconcile.
+
 ### Code size checkpoint
 
 Count committed code, not additions, with `cloc --git --quiet --by-file --json --skip-uniqueness --include-ext=ts,tsx,sql,css,swift REV`
@@ -121,19 +139,23 @@ Count committed code, not additions, with `cloc --git --quiet --by-file --json -
 packages/, including SQL, generated declarations and offline migrations.
 It is not a count of code reachable from the running server.
 
-| Code lines | Dec 1 (83b6bde0) | Dec 15 (ac6268dd) | Change |
+| Code lines | Dec 1 (83b6bde0) | Dec 15 (reuse cleanup) | Change |
 |---|---:|---:|---:|
 | src/db/, src/db.ts and src/repo.ts | 3,835 | 8,486 | +4,651 |
 | packages/ | 0 | 3,817 | +3,817 |
-| src/media/ | 15,617 | 18,179 | +2,562 |
-| src/worker/ | 2,538 | 4,749 | +2,211 |
-| src/library/, src/movies/ and src/tv/ | 24,626 | 25,127 | +501 |
+| src/media/ | 15,617 | 18,094 | +2,477 |
+| src/worker/ | 2,538 | 4,885 | +2,347 |
+| src/library/, src/movies/ and src/tv/ | 24,626 | 25,052 | +426 |
 | Remaining src/ | 10,993 | 11,139 | +146 |
-| **Backend** | **57,609** | **71,497** | **+13,888** |
-| test/ (separate) | 59,164 | 79,380 | +20,216 |
+| **Backend** | **57,609** | **71,473** | **+13,864** |
+| test/ (separate) | 59,164 | 79,445 | +20,281 |
 
-The single-schema change (45587fc9) removed 791 net backend code lines.
-That did not offset growth in shared code. Moving implementations into a
+The backend grew from 59,792 on Dec 13 (23e6f3b7) to 65,057 on Dec 14
+(51849756) and 71,996 at cutover (2dd217dc). The single-schema change
+(45587fc9) removed 791 net backend code lines in that commit alone.
+Including subsequent work, the net reduction since cutover is 523 lines,
+90 from the reuse cleanup relative to cc83a322 (71,563). That did not
+offset earlier growth in shared code. Moving implementations into a
 package is not a reduction. For consolidation, compare the combined old
 and new paths and identify what was deleted. Account separately for newly
 implemented safety checks. Do not cut restore tools or tests to hit a size goal.

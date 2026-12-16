@@ -7,7 +7,6 @@ import { isBookCrossSeedScope, type CrossSeedScope } from "./cross-seed-state";
 import { formatJobs, managedRoots } from "./formats";
 import { captureReuseFile, captureReuseRoot } from "./reuse-layout";
 import type { ReuseRootSnapshot, ReuseSourceFile } from "./reuse-plan";
-import { reuseDigest } from "./reuse-plan";
 import { effectCheckpoint } from "../runtime/execution-effects";
 
 const count = z.number().nonnegative().safe();
@@ -29,7 +28,6 @@ export async function completedCanonicalReuseSources(input: {
     crossSeed: Pick<BooksRepo["crossSeed"], "sourceDownloadPages" | "sourceProofs">;
     releaseHealth: Pick<BooksRepo["releaseHealth"], "isOfferBlocked" | "isContentFileBlocked">;
   }; scope: CrossSeedScope; root: ReuseRootSnapshot; downloadRoot: string; sizes: number[];
-  run?: <T>(name: string, work: () => Promise<T>) => Promise<T>;
 }): Promise<ReuseSourceFile[]> {
   const { repo, scope, root, downloadRoot } = input;
   const records = repo.crossSeed.sourceDownloadPages(scope);
@@ -52,9 +50,9 @@ export async function completedCanonicalReuseSources(input: {
       snapshot.complete !== true || !["seeding", "inactive"].includes(snapshot.state) || snapshot.message !== null ||
       snapshot.bytesDone !== snapshot.sizeBytes) continue;
     if (repo.releaseHealth.isOfferBlocked({ key: record.offer_key, infoHash: record.native_id })) continue;
-    const collect = async (): Promise<ReuseSourceFile[]> => { try {
+    try {
       const plan = await readCanonicalDownload(root.path, sourceRoot);
-      if (!plan?.ready || !plan.sealed) return []; // Do not promote legacy regular layouts.
+      if (!plan?.ready || !plan.sealed) continue; // Do not promote legacy regular layouts.
       if (plan.clientId !== record.client_id || plan.infoHash !== record.native_id ||
         plan.files.reduce((sum, file) => sum + file.size, 0) !== snapshot.sizeBytes)
         throw new Error("Reuse canonical source differs from its completed registration");
@@ -119,14 +117,10 @@ export async function completedCanonicalReuseSources(input: {
       }
       if (members.length && JSON.stringify(await readCanonicalDownload(root.path, sourceRoot)) !== JSON.stringify(plan))
         throw new Error("Reuse canonical source reservation changed during inspection");
-      return members;
+      for (const member of members) sources.set(member.id, member);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      return [];
-    } };
-    const key = reuseDigest([root, record.id, record.client_id, record.native_id, location, record.root_token, snapshot.sizeBytes]);
-    const members = await (input.run ? input.run(`reuse:inventory:torrent:${key}`, collect) : collect());
-    for (const member of members) sources.set(member.id, member);
+    }
   }
   return [...sources.values()];
 }

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { claimJob } from "../../src/worker/operation-admission";
 import { advanceBackfill } from "../../src/worker/backfill-operation";
 import { key, verifyWaitingBackfill } from "../../src/media/backfill-progress";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -10,7 +11,7 @@ import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import type { WorkerContext } from "../../src/worker/context";
 import { testWorker } from "../fixtures/native-worker";
-import { startCrossSeedBackfill, processCrossSeedBackfill, crossSeedBackfillStatus, latestCrossSeedBackfill, cancelCrossSeedBackfill,
+import { startCrossSeedBackfill, crossSeedBackfillStatus, latestCrossSeedBackfill, cancelCrossSeedBackfill,
   type CrossSeedBackfillAdapters } from "../../src/media/cross-seed-backfill";
 import type { IndexerGateway, IndexerMedia, SearchResult } from "../../src/media/indexer-gateway";
 import { IndexerError, indexerFailure, type IndexerFailure } from "../../src/media/indexer-errors";
@@ -65,17 +66,17 @@ async function fixture() {
     bookFeedMatcher: async ({ targets, releases }) => targets.map(target => ({ bookId: target.bookId, media: target.media, releaseIndexes: releases.map((_, i) => i), reason: "Same work" })),
     movieFeedMatcher: async ({ targets, offers }) => targets.map(target => ({ targetId: target.targetId, releaseIndexes: offers.map((_, i) => i), reason: "Same work" })),
     tvFeedMatcher: async ({ targets, offers }) => targets.map(target => ({ targetId: target.targetId, releaseIndexes: offers.map((_, i) => i), reason: "Same work" })) };
-  const checkpoints = new Map<string, unknown>();
-  let lostRecord = false, injectLostRecord = false;
-  ctx.execution = { key: randomUUID(), assertActive() {},
-    async run(name, handler) {
-      if (checkpoints.has(name)) return structuredClone(checkpoints.get(name)) as Awaited<ReturnType<typeof handler>>;
-      const value = await handler();
-      if (injectLostRecord && !lostRecord && name.startsWith("backfill:search:") && name.endsWith(":record")) { lostRecord = true; throw new Error("Lost progress checkpoint"); }
-      checkpoints.set(name, structuredClone(value)); return value;
-    }, async sleep() { throw new Error("Fixture suspended"); } };
-  const run = (requestId: string, adapters: CrossSeedBackfillAdapters) => processCrossSeedBackfill(ctx, repo.getJob(startCrossSeedBackfill(repo, { requestId }).jobId)!, adapters);
-  return { root, db, repo, user, ctx, book, movie, tv, run, loseRecord() { injectLostRecord = true; },
+  async function run(requestId: string, adapters: CrossSeedBackfillAdapters) {
+    const { jobId } = startCrossSeedBackfill(repo, { requestId });
+    for (;;) {
+      const claim = claimJob(repo, "torrent_reuse_backfill")!;
+      await advanceBackfill(ctx, claim, adapters);
+      const op = repo.operations.get(claim.id)!;
+      expect(op.lease).toBeNull();
+      if (op.status !== "ready") return repo.getJobStatus(jobId);
+    }
+  }
+  return { root, db, repo, user, ctx, book, movie, tv, run,
     async close() { db.close(); await rm(root, { recursive: true, force: true }); } };
 }
 
@@ -263,7 +264,7 @@ test("retained pages survive holes and cursor state stays unchanged; missing sou
     f.repo.releaseInbox.succeed(feed.id, "unchanged-head", null, now);
     f.db.query("DELETE FROM release_inbox WHERE id=?").run(ids[5]!);
     const before = f.repo.releaseInbox.feed(feed.id), id = randomUUID();
-    await expect(f.run(id, { sources: async () => [], gateway: gateway(async () => { throw new Error("No source may be searched"); }) })).rejects.toThrow("provider errors");
+    await expect(f.run(id, { sources: async () => [], gateway: gateway(async () => { throw new Error("No source may be searched"); }) })).resolves.toBe("failed");
     const status = crossSeedBackfillStatus(f.repo, { requestId: id });
     expect(status).toMatchObject({ total: 1, scanned: 1, queued: 30, errors: 1 });
     expect(status.targets[0]!.providers[0]).toMatchObject({ status: "error", provider: "No configured audio indexers" });
@@ -274,9 +275,14 @@ test("retained pages survive holes and cursor state stays unchanged; missing sou
 test("lost app progress checkpoint does not double-count or queue duplicate children", async () => {
   const f = await fixture();
   try {
-    f.book("audio"); f.loseRecord(); const id = randomUUID(); let calls = 0;
+    f.book("audio"); const id = randomUUID(); let calls = 0;
     const adapters = { sources: async () => [source], gateway: gateway(async () => { calls++; return { results: [result("audio")], failures: [] }; }) };
+    f.db.exec(`CREATE TEMP TRIGGER lose_checkpoint BEFORE UPDATE ON operations
+      WHEN NEW.stage = 'providers' AND json_extract(NEW.state_json, '$.round') = 2
+      BEGIN SELECT RAISE(ABORT, 'Lost progress checkpoint'); END`);
     await expect(f.run(id, adapters)).rejects.toThrow("Lost progress checkpoint");
+    f.db.exec("DROP TRIGGER lose_checkpoint");
+    f.db.run("UPDATE operations SET due_ms=0 WHERE kind='torrent_reuse_backfill' AND status='ready'");
     await f.run(id, adapters);
     expect(crossSeedBackfillStatus(f.repo, { requestId: id })).toMatchObject({ total: 1, scanned: 1, queued: 1, skipped: 0, errors: 0 });
     expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(1); expect(calls).toBe(1);
@@ -291,18 +297,11 @@ test("discovery outage in one format never blocks retained routing or healthy-fo
       const feed = f.repo.releaseInbox.ensureFeed(`retained-${media}`, source.name, media, now);
       f.repo.releaseInbox.ingest(feed.id, [result(media, `retained-${media}`)], now);
     }
-    const original = f.ctx.execution!.run;
-    let insideHandler = false;
-    f.ctx.execution!.run = (name, handler) => original(name, async () => {
-      insideHandler = true; try { return await handler(); } finally { insideHandler = false; }
-    });
-    f.ctx.execution!.sleep = async () => { expect(insideHandler).toBe(false); throw new Error("Fixture suspended"); };
     const searched: string[] = [], id = randomUUID();
-    await expect(f.run(id, { sources: async media => {
+    await f.run(id, { sources: async media => {
       if (media === "audio") throw new IndexerError(indexerFailure("Audio discovery", 429, Date.now() + 60_000));
       return [source];
-    }, gateway: gateway(async (_, _query, media) => { searched.push(media); return { results: [result(media, "new-ebook")], failures: [] }; }) }))
-      .rejects.toThrow("Fixture suspended");
+    }, gateway: gateway(async (_, _query, media) => { searched.push(media); return { results: [result(media, "new-ebook")], failures: [] }; }) });
     const status = crossSeedBackfillStatus(f.repo, { requestId: id });
     expect(status).toMatchObject({ status: "waiting", total: 2, scanned: 1, queued: 3, errors: 0 });
     expect(status.targets.every(target => target.retainedDone)).toBe(true);
@@ -325,7 +324,7 @@ test("start coalesces active clicks and scoped cancellation survives reload", as
   } finally { await f.close(); }
 });
 
-test("cancel/retry keeps the original scope snapshot and refreshes failed searches in the new generation", async () => {
+test("retry keeps the original scope snapshot and refreshes failed searches in the next provider round", async () => {
   const f = await fixture();
   try {
     const original = f.book("audio"), id = randomUUID(); let fixed = false, calls = 0;
@@ -333,10 +332,13 @@ test("cancel/retry keeps the original scope snapshot and refreshes failed search
       calls++;
       return fixed ? { results: [result("audio")], failures: [] } : { results: [], failures: [indexerFailure(source.name, 401, null)] };
     }) };
-    await expect(f.run(id, adapters)).rejects.toThrow("provider errors");
+    await expect(f.run(id, adapters)).resolves.toBe("failed");
     f.book("audio", "Added after snapshot");
-    const request = cancelCrossSeedBackfill(f.repo, id); f.repo.retryJob(request.jobId); fixed = true;
-    expect(f.repo.jobExecutionGeneration(request.jobId)).toBe(1);
+    const { jobId } = crossSeedBackfillStatus(f.repo, { requestId: id });
+    const runId = f.repo.getJobExecution(jobId)!.run_id;
+    f.repo.retryJob(jobId); fixed = true;
+    expect(f.repo.getJobExecution(jobId)!.run_id).toBe(runId);
+    expect(JSON.parse(f.repo.operations.get(runId)!.state_json!)).toMatchObject({ round: 2 });
     await f.run(id, adapters);
     const status = crossSeedBackfillStatus(f.repo, { requestId: id });
     expect(status).toMatchObject({ total: 1, scanned: 1, queued: 1, errors: 0, status: "completed" });
@@ -380,7 +382,7 @@ test("SQLite restart preserves provider cooldown progress, isolates failures and
       brokenCalls++;
       return fixed ? { results: [], failures: [] } : { results: [], failures: [indexerFailure(broken.name, 401, null)] };
     }) };
-    const start = () => testWorker({ ...f.ctx, execution: undefined }, { backfill: adapters });
+    const start = () => testWorker(f.ctx, { backfill: adapters });
     const until = async (check: () => boolean | Promise<boolean>) => {
       const deadline = Date.now() + 8000;
       while (!await check()) {
@@ -419,7 +421,7 @@ test.each(["success", "cancel", "cooldown", "lost lease"])("native provider hand
     f.book("audio"); f.book("ebook");
     const requestId = randomUUID(), sources = async () => [source];
     const { jobId } = startCrossSeedBackfill(f.repo, { requestId });
-    const tick = operationDispatcher({ ...f.ctx, execution: undefined }, { backfill: {
+    const tick = operationDispatcher(f.ctx, { backfill: {
       sources, gateway: gateway(async (_, query, media) =>
         media === "audio" ? { results: [], failures: [indexerFailure("offline",429,Date.now()-1)] }
           : { results: [result(media)], failures: [] }) } });

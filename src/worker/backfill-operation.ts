@@ -23,7 +23,7 @@ export async function advanceBackfill(ctx: Context, claim: Claim, adapters: Cros
       return current;
     };
     const state = summary();
-    const scoped = { ...ctx, execution: undefined, repo };
+    const scoped = { ...ctx, repo };
     if (claim.stage === "inventory") {
       await prepareBackfill(scoped, requestId, active);
       return { to: "ready", stage: "providers", state: { v: 1, round: 1 } };

@@ -7,6 +7,8 @@ import bencode from "bencode";
 import { createHash, randomUUID } from "node:crypto";
 import { openDatabase } from "../../src/db";
 import { InventoryStore } from "@podible/lifecycle/store";
+import { claimJob } from "../../src/worker/operation-admission";
+import { runJobOperation } from "../../src/worker/job-operation";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
@@ -15,7 +17,7 @@ import { createFixtureMovieServices, fixtureMovie, fixtureFacts } from "../fixtu
 import { testWorker } from "../fixtures/native-worker";
 import { crossSeedCommandSchema, crossSeedCommandHash } from "../../src/media/cross-seed-state";
 import { crossSeedStateKey } from "../../src/media/cross-seed-state";
-import { queueCrossSeed, processCrossSeed, crossSeedPlan, crossSeedOffer, queueSelectedCrossSeeds, reuseCandidate, type CrossSeedAdapters } from "../../src/media/cross-seed";
+import { queueCrossSeed, crossSeedPlan, crossSeedOffer, queueSelectedCrossSeeds, reuseCandidate, type CrossSeedAdapters } from "../../src/media/cross-seed";
 import { indexerTrafficPrometheus } from "../../src/media/indexer-traffic";
 import { rememberSelectedCopies, selectedCopyOffer } from "../../src/media/selected-copies";
 import { discoverCrossSeeds } from "../../src/media/cross-seed-feed";
@@ -80,11 +82,9 @@ async function fixture(original = "abcdefgh", desired = "abcdefgh", sidecar = ""
     counts: () => ({ adds, resumes, stops }), cleanup: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 
-async function execute(f: Awaited<ReturnType<typeof fixture>>, receipt = queueCrossSeed(f.repo, f.command), wrap?: (ctx: WorkerContext) => WorkerContext, allowFailure = false) {
+async function execute(f: Awaited<ReturnType<typeof fixture>>, receipt = queueCrossSeed(f.repo, f.command), allowFailure = false) {
   if (allowFailure) f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(receipt.jobId);
-  const runtime = await testWorker(f.ctx, {
-
-    processJob: wrap && ((ctx, job) => job.type === "torrent_reuse" ? processCrossSeed(wrap(ctx), job) : Promise.resolve("done" as const)) });
+  const runtime = await testWorker(f.ctx);
   try {
     await runtime.reconcile();
     const end = Date.now() + 10_000;
@@ -236,7 +236,7 @@ test.each([false, true])("a proxy 429 parks reuse before one new attempt; recove
       if (calls.length === 1 || (!recovered && calls.length === 2)) throw new MetainfoHttpError(429, 150);
       return f.metainfo;
     };
-    const result = await execute(f, undefined, undefined, !recovered);
+    const result = await execute(f, undefined, !recovered);
     expect(calls).toHaveLength(2);
     expect(urls).toEqual(["https://fixture.invalid/metainfo", rotated]);
     expect(calls[1]! - calls[0]!).toBeGreaterThanOrEqual(140);
@@ -258,15 +258,13 @@ test("optimistic seed-only symlinks avoid CoW and recover a lost layout checkpoi
     let cows = 0, links = 0, crashed = false;
     f.adapters.materialize = async input => {
       if (input.capabilities.cow === "clone-force") { cows++; return { status: "unsupported", reason: "Fixture filesystem has no CoW" }; }
-      links++; return materializeReuseLayout(input);
+      links++;
+      const staged = await materializeReuseLayout(input);
+      if (!crashed && staged.status === "ready") { crashed = true; throw new Error("Lost layout checkpoint"); }
+      return staged;
     };
-    const result = await execute(f, undefined, ctx => ({ ...ctx, execution: { ...ctx.execution!,
-      run: (name, handler) => ctx.execution!.run(name, async () => {
-        const value = await handler();
-        if (name === "reuse:optimistic:layout" && !crashed) { crashed = true; throw new Error("Lost layout checkpoint"); }
-        return value;
-      }),
-    } }));
+    const result = await execute(f);
+    expect(crashed).toBe(true);
     expect(result.outcome?.kind).toBe("seeding");
     expect(result.outcome?.downloadedBytes).toBe(0);
     const [pick] = f.repo.releaseInbox.releaseFeedPage({ pickedOnly: true, limit: 20 }).items;
@@ -302,7 +300,7 @@ test("lost seed-only flags after resume still quiesce the exact owned symlink to
     };
     client.quiesce = async ref => { stopped.push(ref); await quiesce(ref); };
     const receipt = queueCrossSeed(f.repo, f.command);
-    await execute(f, receipt, undefined, true);
+    await execute(f, receipt, true);
     const ref = { clientId: client.id, nativeId: f.metadata.infoHash };
     expect(lostFlags).toBe(true);
     expect(f.repo.getJob(receipt.jobId)).toMatchObject({ status: "failed", error: "seed-failed" });
@@ -476,12 +474,10 @@ test("retrying a size-rejected historical command preserves identity and refetch
     const oldHash = createHash("sha256").update(JSON.stringify(legacy)).digest("hex");
     expect(crossSeedCommandHash(f.command)).toBe(oldHash);
     let fetches = 0;
-    f.adapters.fetchMetainfo = async () => { fetches++; return f.metainfo; };
     const receipt = queueCrossSeed(f.repo, f.command);
-    await execute(f, receipt, ctx => ({ ...ctx, execution: { ...ctx.execution!,
-      run: (name, handler) => ctx.execution!.run(name, name === "reuse:plan"
-        ? () => { throw new Error("Reuse candidate exceeds policy bounds"); } : handler),
-    } }), true);
+    f.adapters.fetchMetainfo = async () => { fetches++; throw new Error("Reuse candidate exceeds policy bounds"); };
+    await execute(f, receipt, true);
+    f.adapters.fetchMetainfo = async () => { fetches++; return f.metainfo; };
     expect(f.repo.getJob(receipt.jobId)?.status).toBe("failed");
     const runId = f.repo.getJobExecution(receipt.jobId)!.run_id;
     f.repo.retryJob(receipt.jobId);
@@ -566,19 +562,21 @@ test("same-length tail mismatch removes only its incompatible registration when 
 });
 
 test("a lost add checkpoint reconciles the same owned record and never repeats publication", async () => {
-  const f = await fixture(); let lost = false;
+  const f = await fixture();
   try {
-    const result = await execute(f, queueCrossSeed(f.repo, f.command), ctx => {
-      const execution = ctx.execution!;
-      return { ...ctx, execution: { ...execution, run: <T>(name: string, action: () => T | Promise<T>): Promise<T> =>
-        execution.run(name, async () => {
-          const value = await action();
-          if (name === "reuse:optimistic:add" && !lost) { lost = true; throw new Error("lost add checkpoint"); }
-          return value;
-        }) } };
-    });
-    expect(lost).toBe(true); expect(result.outcome?.kind).toBe("seeding");
-    expect(f.counts()).toEqual({ adds: 2, resumes: 1, stops: 0 });
+    const receipt = queueCrossSeed(f.repo, f.command);
+    f.db.exec(`CREATE TEMP TRIGGER lose_registration BEFORE INSERT ON app_state
+      WHEN NEW.key LIKE 'cross-seed:optimistic:%'
+      BEGIN SELECT RAISE(ABORT, 'lost add checkpoint'); END`);
+    await execute(f, receipt, true);
+    expect(f.repo.getJobStatus(receipt.jobId)).toBe("failed");
+    expect(f.counts().adds).toBe(1);
+    expect(f.repo.crossSeed.optimisticRegistration(f.command.operationId)).toBeNull();
+    f.db.exec("DROP TRIGGER lose_registration");
+    f.repo.retryJob(receipt.jobId);
+    const result = await execute(f, receipt);
+    expect(result.outcome?.kind).toBe("seeding");
+    expect(f.counts()).toEqual({ adds: 1, resumes: 1, stops: 0 });
     expect(f.db.query(`SELECT COUNT(*) FROM torrent_keys`).values()).toEqual([[1]]);
     expect(f.repo.movies.target(f.command.scope.targetId)!.active_version_id).toBe(f.version);
     expect(await fs.readFile(f.canonical, "utf8")).toBe("abcdefgh");
@@ -686,42 +684,37 @@ test("TV publication advances selection while same-target reuse proofs remain se
       mediaType: "tv", guid: "tv-concurrent-copy" }], new Date().toISOString());
     const command = crossSeedCommandSchema.parse({ ...f.command, operationId: randomUUID(), scope: { media: "tv", targetId: request.targetId }, releaseId });
     const first = queueCrossSeed(f.repo, command);
-    const entered = new Set<number>();
     let firstHeld = false;
-    runtime = await testWorker(f.ctx, {
-      processJob: async (ctx, job) => {
-        if (job.type === "torrent_reuse") return processCrossSeed({ ...ctx, execution: { ...ctx.execution!,
-          run: (name, action) => ctx.execution!.run(name, async () => {
-            entered.add(job.id);
-            if (job.id === first.jobId && name === "reuse:optimistic:layout") { firstHeld = true; await hold; }
-            return action();
-          }) } }, job);
-        if (job.type === "tv_acquire") {
-          await ctx.execution!.run("publish-selected", () => publishTvVersion({ repo: ctx.repo.tv,
-            roots: tvRoots(f.root, "/server/tv"), targetId: request.targetId, versionId: nextVersion,
-            assertActive: () => ctx.execution!.assertActive(),
-            library: { scan: async () => {}, verify: async (_entry, files) => files.length === 1 &&
-              files[0]!.episodes[0]!.refs.some(ref => ref.provider === "tvdb" && ref.id === "70101") } }));
-        }
-        return "done";
-      }
-    });
+    f.adapters.materialize = async input => {
+      if (!firstHeld) { firstHeld = true; await hold; }
+      return materializeReuseLayout(input);
+    };
+    runtime = await testWorker(f.ctx);
     const until = async (check: () => boolean) => {
       const end = Date.now() + 4000;
       while (!check()) { if (Date.now() > end) throw new Error("Concurrent TV publication timed out"); await Bun.sleep(10); }
     };
     await runtime.reconcile(); await until(() => firstHeld);
     const second = queueCrossSeed(f.repo, { ...command, operationId: randomUUID() });
-    const publication = f.repo.tv.startAcquisition(request.targetId, "recovery", id =>
-      f.repo.createJob({ type: "tv_acquire", payload: { acquisitionId: id } }).id, request.requestId).acquisition;
     const id = randomUUID(), relativePath = `files/${id.slice(0, 2)}/${id}.mkv`, replacement = "replacement episode";
     await fs.mkdir(path.dirname(path.join(f.root, "objects", relativePath)), { recursive: true });
     await fs.writeFile(path.join(f.root, "objects", relativePath), replacement, { mode: 0o444 });
+    const publication = f.repo.tv.startAcquisition(request.targetId, "recovery", id =>
+      f.repo.createJob({ type: "tv_acquire", payload: { acquisitionId: id } }).id, request.requestId).acquisition;
     const nextVersion = f.repo.tv.recordVersion(publication.id, { identityVerified: true }, [{ id, relativePath,
       sizeBytes: replacement.length, probe: {}, episodeIds: request.episodeIds }]);
+    const claim = claimJob(f.repo, "tv_acquire")!;
+    await runJobOperation(f.repo, claim, "publish-failed", async (repo, job, assertActive) => {
+      expect(job.id).toBe(publication.job_id!);
+      await publishTvVersion({ repo: repo.tv, assertActive,
+        roots: tvRoots(f.root, "/server/tv"), targetId: request.targetId, versionId: nextVersion,
+        library: { scan: async () => {}, verify: async (_entry, files) => files.length === 1 &&
+          files[0]!.episodes[0]!.refs.some(ref => ref.provider === "tvdb" && ref.id === "70101") } });
+      return { to: "done" };
+    });
     await runtime.reconcile();
-    await until(() => f.repo.getJobStatus(publication.job_id!) === "succeeded");
-    expect(entered.has(second.jobId)).toBe(false);
+    expect(f.repo.getJobStatus(publication.job_id!)).toBe("succeeded");
+    expect(f.repo.getJobStatus(second.jobId)).toBe("queued");
     expect(f.repo.tv.activeEpisodes(request.targetId)).toEqual([{ episode_id: request.episodeIds[0]!, version_id: nextVersion }]);
     const [entry] = tvViewEntries(f.repo.tv, tvRoots(f.root, "/server/tv"));
     expect(await fs.realpath(path.join(tvRoots(f.root, "/server/tv").viewRoot, entry!.relativePath))).toBe(path.join(f.root, "objects", relativePath));
@@ -765,21 +758,14 @@ test("parallel targets with the same torrent hash cannot overwrite the winning a
       await addGate;
       return ensureAdded(input);
     };
-    const staged = new Set<number>();
-    runtime = await testWorker(f.ctx, {
-
-      processJob: (ctx, job) => job.type !== "torrent_reuse" ? Promise.resolve("done" as const) : processCrossSeed({ ...ctx,
-        execution: { ...ctx.execution!, run: (name, handler) => ctx.execution!.run(name, async () => {
-          const result = await handler(); if (name === "reuse:optimistic:layout") staged.add(job.id); return result;
-        }) },
-      }, job),
-    });
+    runtime = await testWorker(f.ctx);
     await runtime.reconcile();
     const until = async (check: () => boolean) => {
       const deadline = Date.now() + 8000;
       while (!check()) { if (Date.now() > deadline) throw new Error("Parallel reuse acceptance timed out"); await Bun.sleep(10); }
     };
-    await until(() => staged.size === 2 && calls === 1);
+    await until(() => calls === 1 && [first, second].every(({ jobId }) =>
+      f.repo.operations.get(f.repo.getJobExecution(jobId)!.run_id)?.stage === "register"));
     const initialIntent = structuredClone(winningLocation);
     releaseAdd();
     await until(() => [first, second].every(receipt => f.repo.getJobStatus(receipt.jobId) === "succeeded"));
@@ -912,7 +898,7 @@ test("retry after cleanup resumes the live record instead of trusting a cached s
       return inspect(ref);
     };
     const receipt = queueCrossSeed(f.repo, f.command);
-    await execute(f, receipt, undefined, true);
+    await execute(f, receipt, true);
     expect(f.repo.getJob(receipt.jobId)?.status).toBe("failed");
     expect(f.repo.crossSeed.receipt(f.command.operationId)?.outcome).toBeUndefined();
     expect((await inspect({ clientId: client.id, nativeId: f.metadata.infoHash })).state).toBe("inactive");

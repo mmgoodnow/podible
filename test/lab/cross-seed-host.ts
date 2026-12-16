@@ -12,7 +12,7 @@ import { TransmissionAdapter, TransmissionRpc } from "../../src/media/transmissi
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { testWorker } from "../fixtures/native-worker";
-import { processCrossSeed, queueCrossSeed, queueSelectedCrossSeeds } from "../../src/media/cross-seed";
+import { queueCrossSeed, queueSelectedCrossSeeds } from "../../src/media/cross-seed";
 import { rememberSelectedCopies } from "../../src/media/selected-copies";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 import { reconcileLibraryView } from "../../src/media/library-view";
@@ -105,8 +105,7 @@ try {
   })();
   const command = receipt.command;
   const ctx = { repo, getSettings: () => repo.getSettings(), crossSeedAdapters: { client: () => client, fetchMetainfo: async () => candidate, pollMs: 100, maxPolls: 1200 } };
-  runtime = await testWorker(ctx, {
-    processJob: (context, job) => job.type === "torrent_reuse" ? processCrossSeed(context, job) : Promise.resolve("done" as const) });
+  runtime = await testWorker(ctx);
   await runtime.reconcile();
   const deadline = Date.now() + 180_000;
   while (!["succeeded", "failed"].includes(repo.getJob(receipt.jobId)?.status ?? "")) {

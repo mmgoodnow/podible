@@ -1,9 +1,7 @@
 import { createHash } from "node:crypto";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { z } from "zod";
-import type { JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
-import { durableStep, type WorkerContext } from "../worker/context";
 import { matchRetainedItem, type ReuseMatching } from "./reuse-matching";
 import { canReuse } from "./reuse-policy";
 import { indexerSources } from "./indexer-discovery";
@@ -112,90 +110,57 @@ function updateTarget(repo: BooksRepo, id: string, index: number, change: (targe
   });
 }
 
-type BackfillContext = ReuseMatching & Pick<WorkerContext, "execution">;
-
-async function route(ctx: BackfillContext, id: string, target: Target, entries: { id: number; result: SearchResult<IndexerMedia> }[],
+async function route(ctx: ReuseMatching, id: string, target: Target, entries: { id: number; result: SearchResult<IndexerMedia> }[],
   step: string, origin: "backfill-history" | "backfill-search") {
   const receiptKey = `${key(id)}:batch:${createHash("sha256").update(step).digest("hex")}`;
-  if (!ctx.execution) {
-    const saved = ctx.repo.getJsonState<{ queued: number; skipped: number }>(receiptKey);
-    if (saved) return saved;
-  }
-  const indexes = await durableStep(ctx, step + ":match", () => canReuse(ctx.repo, target.scope) ? matchRetainedItem(ctx, target.scope, entries) : []);
-  return durableStep(ctx, step + ":queue", () => ctx.repo.transaction(() => {
-    ctx.execution?.assertActive();
+  const saved = ctx.repo.getJsonState<{ queued: number; skipped: number }>(receiptKey);
+  if (saved) return saved;
+  const indexes = canReuse(ctx.repo, target.scope) ? await matchRetainedItem(ctx, target.scope, entries) : [];
+  return ctx.repo.transaction(() => {
     const previous = ctx.repo.getJsonState<{ queued: number; skipped: number }>(receiptKey);
     if (previous) return previous;
     const admitted = queueMatchedReuse(ctx.repo, target.scope, indexes.map(index =>
       ({ releaseId: entries[index]!.id, origin, backfillId: id })));
     const queued = admitted.filter(row => row.queued).length, skipped = entries.length - queued;
     const result = { queued, skipped }; ctx.repo.setJsonState(receiptKey, result); return result;
-  }));
+  });
 }
 
-/** Explicit one-off library search. Provider cooldown sleeps are outside durable handlers. */
-export async function processCrossSeedBackfill(ctx: BackfillContext, job: JobRow, adapters: CrossSeedBackfillAdapters = {}): Promise<"done"> {
-  if (!ctx.execution) throw new Error("Cross-seed backfill requires durable execution");
-  const { requestId: id } = z.object({ requestId: z.string().uuid() }).strict().parse(JSON.parse(job.payload_json ?? "{}"));
-  const state = backfillSummarySchema.parse(ctx.repo.getJsonState(key(id)));
-  if (state.jobId !== job.id) throw new Error("Backfill execution does not own its intent");
-  const generation = ctx.repo.jobExecutionGeneration(job.id);
-  const active = () => ctx.execution!.assertActive();
-  const inventory = await prepareBackfill(ctx, id, active);
-  for (let round = 0; ; round++) {
-    const waits = await providerRound(ctx, state, inventory, generation, round, active, adapters);
-    let fresh = false;
-    const summary = await durableStep(ctx, `backfill:round:${round}:finish`, () => {
-      fresh = true; active(); const current = backfillSummarySchema.parse(ctx.repo.getJsonState(key(id)));
-      current.status = waits.length ? "waiting" : current.errors ? "failed" : "completed";
-      current.updatedAt = new Date().toISOString(); ctx.repo.setJsonState(key(id), current); return current;
-    });
-    if (summary.status === "completed") return "done";
-    if (!waits.length && fresh) throw new Error(`Cross-seed backfill has ${summary.errors} provider errors; retry after fixing indexer configuration`);
-    if (waits.length) await ctx.execution.sleep(`backfill:wait:${round}`, Math.max(1, Math.min(...waits) - Date.now()));
-  }
-}
-
-export async function prepareBackfill(ctx: BackfillContext, id: string, active: () => void) {
-  const inventory = await durableStep(ctx, "backfill:snapshot", () => ctx.repo.transaction(() => {
+export async function prepareBackfill(ctx: ReuseMatching, id: string, active: () => void) {
+  const inventory = ctx.repo.transaction(() => {
     active();
     const prior = ctx.repo.getJsonState<Snapshot>(`${key(id)}:snapshot`);
-    if (prior) return inventorySchema.parse(prior);
-    const captured = snapshot(ctx.repo); ctx.repo.setJsonState(`${key(id)}:snapshot`, captured); return captured;
-  }));
-  await durableStep(ctx, "backfill:initialize", () => ctx.repo.transaction(() => {
-    active(); const current = backfillSummarySchema.parse(ctx.repo.getJsonState(key(id)));
+    const inventory = prior ? inventorySchema.parse(prior) : snapshot(ctx.repo);
+    const current = backfillSummarySchema.parse(ctx.repo.getJsonState(key(id)));
     current.status = "running"; current.total = inventory.targets.length;
     ctx.repo.setJsonState(`${key(id)}:snapshot`, inventory);
     for (const [index, target] of inventory.targets.entries()) if (!ctx.repo.getJsonState(targetKey(id, index)))
       ctx.repo.setJsonState(targetKey(id, index), { scope: target.scope, title: target.title, retainedDone: false, retainedQueued: 0, retainedSkipped: 0,
         providers: [{ key: `discovery:${target.scope.media}`, provider: "Indexer discovery", status: "pending", queued: 0, skipped: 0, error: null, retryAt: null }] });
     ctx.repo.setJsonState(key(id), current);
-  }));
+    return inventory;
+  });
   // Retained routing never waits on discovery or a provider outage in another format.
   for (const [index, target] of inventory.targets.entries()) {
-      active();
-      const retainedDone = await durableStep(ctx, `backfill:target:${index}:retained-progress`, () =>
-        targetSchema.parse(ctx.repo.getJsonState(targetKey(id, index))).retainedDone);
-      if (!retainedDone) {
-        let queued = 0, skipped = 0, afterId = 0;
-        for (;;) {
-          const entries = ctx.repo.releaseInbox.retainedPage(target.scope.media, afterId, inventory.throughId, 25);
-          if (!entries.length) break;
-          afterId = entries[entries.length - 1]!.id;
-          const result = await route(ctx, id, target, entries, `backfill:retained:${index}:${afterId}`, "backfill-history");
-          queued += result.queued; skipped += result.skipped;
-        }
-        await durableStep(ctx, `backfill:target:${index}:retained-complete`, () => {
-          active(); updateTarget(ctx.repo, id, index, progress => { progress.retainedDone = true; progress.retainedQueued = queued; progress.retainedSkipped = skipped; });
-        });
-      }
+    active();
+    if (targetSchema.parse(ctx.repo.getJsonState(targetKey(id, index))).retainedDone) continue;
+    let queued = 0, skipped = 0, afterId = 0;
+    for (;;) {
+      const entries = ctx.repo.releaseInbox.retainedPage(target.scope.media, afterId, inventory.throughId, 25);
+      if (!entries.length) break;
+      afterId = entries[entries.length - 1]!.id;
+      const result = await route(ctx, id, target, entries, `backfill:retained:${index}:${afterId}`, "backfill-history");
+      queued += result.queued; skipped += result.skipped;
+    }
+    active();
+    updateTarget(ctx.repo, id, index, progress => {
+      progress.retainedDone = true; progress.retainedQueued = queued; progress.retainedSkipped = skipped;
+    });
   }
-  return inventory;
 }
 
 /** One provider pass. Never repeat inventory or retained matching after handoff. */
-export async function providerRound(ctx: BackfillContext, state: Summary, inventory: Snapshot,
+export async function providerRound(ctx: ReuseMatching, state: Summary, inventory: Snapshot,
   generation: number | null, round: number, active: () => void, adapters: CrossSeedBackfillAdapters, now = Date.now) {
   const id = state.requestId;
   const sourceList = adapters.sources ?? ((media: IndexerMedia) => indexerSources(ctx.getSettings(), media, "search"));
@@ -205,7 +170,7 @@ export async function providerRound(ctx: BackfillContext, state: Summary, invent
   for (const media of [...new Set(inventory.targets.map(target => target.scope.media))]) {
     const step = `backfill:sources:${media}:g${generation}:${round}`, cacheKey = `${key(id)}:sources:${media}`;
     type Discovery = { generation: number | null; round: number; sources: Provider[]; failure: import("./indexer-errors").IndexerFailure | null };
-    const discovered = await durableStep(ctx, step, async (): Promise<Discovery> => {
+    async function discover(): Promise<Discovery> {
       active(); const cached = ctx.repo.getJsonState<Discovery>(cacheKey);
       if (cached && (!cached.failure && cached.sources.length || cached.failure?.retryAt !== null && cached.failure?.retryAt !== undefined && cached.failure.retryAt > now() ||
         cached.failure?.retryAt === null && cached.generation === generation && cached.round >= round)) return cached;
@@ -218,80 +183,78 @@ export async function providerRound(ctx: BackfillContext, state: Summary, invent
         result = { generation, round, sources: [], failure: error instanceof IndexerError ? error.failure : indexerFailure("Indexer discovery", null, now() + 60_000) };
       }
       active(); ctx.repo.setJsonState(cacheKey, result); return result;
-    });
+    }
+    const discovered = await discover();
     if (!discovered.failure) providers[media] = discovered.sources;
     else if (discovered.failure.retryAt !== null) waits.push(discovered.failure.retryAt);
-    await durableStep(ctx, step + ":record", () => {
-      active();
-      for (const [index, target] of inventory.targets.entries()) if (target.scope.media === media) updateTarget(ctx.repo, id, index, progress => {
-        if (discovered.failure) progress.providers = [{ key: `discovery:${media}`, provider: discovered.failure.provider,
-          status: discovered.failure.retryAt === null ? "error" : "waiting", queued: 0, skipped: 0,
-          error: discovered.failure.message, retryAt: discovered.failure.retryAt }];
-        else if (progress.providers.every(provider => provider.key.startsWith("discovery:")))
-          progress.providers = discovered.sources.map(provider => ({ ...provider, status: "pending", queued: 0, skipped: 0, error: null, retryAt: null }));
-      }, step + ":record");
-    });
+    active();
+    for (const [index, target] of inventory.targets.entries()) if (target.scope.media === media) updateTarget(ctx.repo, id, index, progress => {
+      if (discovered.failure) progress.providers = [{ key: `discovery:${media}`, provider: discovered.failure.provider,
+        status: discovered.failure.retryAt === null ? "error" : "waiting", queued: 0, skipped: 0,
+        error: discovered.failure.message, retryAt: discovered.failure.retryAt }];
+      else if (progress.providers.every(provider => provider.key.startsWith("discovery:")))
+        progress.providers = discovered.sources.map(provider => ({ ...provider, status: "pending", queued: 0, skipped: 0, error: null, retryAt: null }));
+    }, step + ":record");
   }
   for (const [index, target] of inventory.targets.entries()) for (const provider of providers[target.scope.media] ?? []) {
-      const step = `backfill:search:${index}:${provider.key}:g${generation}:${round}`;
-      const progress = await durableStep(ctx, step + ":progress", () => targetSchema.parse(ctx.repo.getJsonState(targetKey(id, index))).providers.find(p => p.key === provider.key)!);
-      if (progress.status === "completed") continue;
-      if (!ctx.execution && progress.status === "waiting" && progress.retryAt !== null && progress.retryAt > now()) {
-        waits.push(progress.retryAt);
-        continue;
-      }
-      const attempt = await durableStep(ctx, step, async () => {
-        active();
-        const { media, targetId } = target.scope;
-        const movieTarget = media === "movie" ? ctx.repo.movies.target(targetId) : null;
-        const movie = movieTarget ? ctx.repo.movies.movie(movieTarget.movie_id) : null;
-        const tvTarget = media === "tv" ? ctx.repo.tv.target(targetId) : null;
-        const entry = tvTarget ? ctx.repo.tv.entry(tvTarget.entry_id) : null;
-        const book = media === "audio" || media === "ebook" ? ctx.repo.catalog.getBookRow(targetId) : null;
-        const owned = new Set(entry ? ctx.repo.tv.activeEpisodes(targetId).map(ep => ep.episode_id) : []);
-        const tv = entry ? tvSearchEvidence(entry, entry.episodes.filter(ep => owned.has(ep.id))) : null;
-        const evidence = movie ? movieQueryEvidence(movie) : tv?.evidence ??
-          { media, query: target.query, title: target.title, author: book?.author };
-        const options = movie ? { ids: movieSearchIds(movie) } : tv?.options;
-        const cacheKey = `${key(id)}:search:${createHash("sha256").update(JSON.stringify([evidence, options, provider.key])).digest("hex")}`;
-        type Cached = { generation: number | null; round: number; entries: ReturnType<BooksRepo["releaseInbox"]["retainSearchResults"]>; failure: import("./indexer-errors").IndexerFailure | null };
-        const cached = ctx.repo.getJsonState<Cached>(cacheKey);
-        if (cached && (!cached.failure || cached.failure.retryAt !== null && cached.failure.retryAt > now() || cached.failure.retryAt === null && cached.generation === generation && cached.round >= round))
-          return cached;
-        const remember = (entries: Cached["entries"], failure: Cached["failure"]) => {
-          active(); const result = { generation, round, entries, failure }; ctx.repo.setJsonState(cacheKey, result); return result;
-        };
-        let batch: Awaited<ReturnType<IndexerGateway["search"]>>;
-        try {
-          const source = (await sourceList(target.scope.media)).find(source => feedIdentity(source, target.scope.media) === provider.key);
-          if (!source) return remember([], indexerFailure(provider.provider, 400, null));
-          active();
-          const plan = await planIndexerQuery(ctx.getSettings(), evidence, ctx.modelProvider);
-          active();
-          batch = await gateway.search([source], plan.primaryQuery, media, { limit: state.limitPerProvider,
-            ...options, alternateQuery: plan.alternateQuery,
-            onRequest: mode => recordIndexerTraffic(ctx.repo, "reuse", mode === "id" ? "search_id" : "search_text") });
-        } catch (error) { if (isExecutionInterruption(error)) throw error; return remember([], error instanceof IndexerError ? error.failure : indexerFailure(provider.provider, null, now() + 60_000)); }
-        active();
-        return ctx.repo.transaction(() => {
-          ctx.repo.releaseInbox.ensureFeed(provider.key, provider.provider, target.scope.media, new Date().toISOString());
-          return remember(ctx.repo.releaseInbox.retainSearchResults(provider.key, batch.results.slice(0, state.limitPerProvider), new Date().toISOString()), batch.failures[0] ?? null);
-        });
-      });
-      let queued = 0, skipped = 0;
-      for (let offset = 0; offset < attempt.entries.length; offset += 25) {
-        const result = await route(ctx, id, target, attempt.entries.slice(offset, offset + 25), step + ":batch:" + offset, "backfill-search");
-        queued += result.queued; skipped += result.skipped;
-      }
-      await durableStep(ctx, step + ":record", () => {
-        active(); updateTarget(ctx.repo, id, index, target => {
-          const current = target.providers.find(p => p.key === provider.key)!;
-          current.queued += queued; current.skipped += skipped;
-          current.status = attempt.failure ? attempt.failure.retryAt === null ? "error" : "waiting" : "completed";
-          current.error = attempt.failure?.message ?? null; current.retryAt = attempt.failure?.retryAt ?? null;
-        }, step + ":record");
-      });
-      if (attempt.failure?.retryAt !== null && attempt.failure?.retryAt !== undefined) waits.push(attempt.failure.retryAt);
+    const step = `backfill:search:${index}:${provider.key}:g${generation}:${round}`;
+    const progress = targetSchema.parse(ctx.repo.getJsonState(targetKey(id, index))).providers.find(p => p.key === provider.key)!;
+    if (progress.status === "completed") continue;
+    if (progress.status === "waiting" && progress.retryAt !== null && progress.retryAt > now()) {
+      waits.push(progress.retryAt);
+      continue;
     }
+    async function search() {
+      active();
+      const { media, targetId } = target.scope;
+      const movieTarget = media === "movie" ? ctx.repo.movies.target(targetId) : null;
+      const movie = movieTarget ? ctx.repo.movies.movie(movieTarget.movie_id) : null;
+      const tvTarget = media === "tv" ? ctx.repo.tv.target(targetId) : null;
+      const entry = tvTarget ? ctx.repo.tv.entry(tvTarget.entry_id) : null;
+      const book = media === "audio" || media === "ebook" ? ctx.repo.catalog.getBookRow(targetId) : null;
+      const owned = new Set(entry ? ctx.repo.tv.activeEpisodes(targetId).map(ep => ep.episode_id) : []);
+      const tv = entry ? tvSearchEvidence(entry, entry.episodes.filter(ep => owned.has(ep.id))) : null;
+      const evidence = movie ? movieQueryEvidence(movie) : tv?.evidence ??
+        { media, query: target.query, title: target.title, author: book?.author };
+      const options = movie ? { ids: movieSearchIds(movie) } : tv?.options;
+      const cacheKey = `${key(id)}:search:${createHash("sha256").update(JSON.stringify([evidence, options, provider.key])).digest("hex")}`;
+      type Cached = { generation: number | null; round: number; entries: ReturnType<BooksRepo["releaseInbox"]["retainSearchResults"]>; failure: import("./indexer-errors").IndexerFailure | null };
+      const cached = ctx.repo.getJsonState<Cached>(cacheKey);
+      if (cached && (!cached.failure || cached.failure.retryAt !== null && cached.failure.retryAt > now() || cached.failure.retryAt === null && cached.generation === generation && cached.round >= round))
+        return cached;
+      const remember = (entries: Cached["entries"], failure: Cached["failure"]) => {
+        active(); const result = { generation, round, entries, failure }; ctx.repo.setJsonState(cacheKey, result); return result;
+      };
+      let batch: Awaited<ReturnType<IndexerGateway["search"]>>;
+      try {
+        const source = (await sourceList(target.scope.media)).find(source => feedIdentity(source, target.scope.media) === provider.key);
+        if (!source) return remember([], indexerFailure(provider.provider, 400, null));
+        active();
+        const plan = await planIndexerQuery(ctx.getSettings(), evidence, ctx.modelProvider);
+        active();
+        batch = await gateway.search([source], plan.primaryQuery, media, { limit: state.limitPerProvider,
+          ...options, alternateQuery: plan.alternateQuery,
+          onRequest: mode => recordIndexerTraffic(ctx.repo, "reuse", mode === "id" ? "search_id" : "search_text") });
+      } catch (error) { if (isExecutionInterruption(error)) throw error; return remember([], error instanceof IndexerError ? error.failure : indexerFailure(provider.provider, null, now() + 60_000)); }
+      active();
+      return ctx.repo.transaction(() => {
+        ctx.repo.releaseInbox.ensureFeed(provider.key, provider.provider, target.scope.media, new Date().toISOString());
+        return remember(ctx.repo.releaseInbox.retainSearchResults(provider.key, batch.results.slice(0, state.limitPerProvider), new Date().toISOString()), batch.failures[0] ?? null);
+      });
+    }
+    const attempt = await search();
+    let queued = 0, skipped = 0;
+    for (let offset = 0; offset < attempt.entries.length; offset += 25) {
+      const result = await route(ctx, id, target, attempt.entries.slice(offset, offset + 25), step + ":batch:" + offset, "backfill-search");
+      queued += result.queued; skipped += result.skipped;
+    }
+    active(); updateTarget(ctx.repo, id, index, target => {
+      const current = target.providers.find(p => p.key === provider.key)!;
+      current.queued += queued; current.skipped += skipped;
+      current.status = attempt.failure ? attempt.failure.retryAt === null ? "error" : "waiting" : "completed";
+      current.error = attempt.failure?.message ?? null; current.retryAt = attempt.failure?.retryAt ?? null;
+    }, step + ":record");
+    if (attempt.failure?.retryAt !== null && attempt.failure?.retryAt !== undefined) waits.push(attempt.failure.retryAt);
+  }
   return waits;
 }
