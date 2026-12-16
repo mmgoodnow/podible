@@ -27,7 +27,7 @@ test("engine decisions do not import format workflows or application storage", a
     "transfer-controls", "transfer-manager", "file-inventory", "publication"];
   for (const file of [
     ...units.map(unit => "media/" + unit + ".ts"),
-    ...["acquisition", "parts", "choices", "item", "activation", "rules", "retention", "retirement", "eviction"].map(unit => "../packages/engine/" + unit + ".ts"),
+    ...["acquisition", "parts", "choices", "item", "feed", "activation", "rules", "retention", "retirement", "eviction"].map(unit => "../packages/engine/" + unit + ".ts"),
   ]) {
     const source = await Bun.file(path.join(src, file)).text();
     const dependencies = [...source.matchAll(/(?:from\s+|import\s*\(\s*|import\s+)["']([^"']+)["']/g)]
@@ -56,6 +56,19 @@ test("only inventory writes claims, the release store saves book releases and pu
   for (const file of ["library/importer.ts", "library/quality-state.ts", "media/publication.ts"])
     expect(await Bun.file(path.join(src, file)).text()).toMatch(/\bactivateVerified(?:<boolean>)?\(/);
   expect(await Bun.file(path.join(src, "worker/item-publication.ts")).text()).toContain("prepareActivation(");
+});
+
+test("only the shared feed dispatcher commits acquisition receipts", async () => {
+  const callers = [], writers = [];
+  for await (const file of new Bun.Glob("**/*.ts").scan(src)) {
+    const source = await Bun.file(path.join(src, file)).text();
+    if (/\breleaseInbox\.consider\s*\(/.test(source)) callers.push(file);
+    if ([...source.matchAll(insert)].some(match => match[1] === "release_considerations")) writers.push(file);
+  }
+  expect(callers).toEqual(["worker/feed-matching.ts"]);
+  expect(writers).toEqual(["media/release-inbox.ts"]);
+  for (const file of ["movies/feed.ts", "tv/feed.ts", "worker/book-feeds.ts"])
+    expect(await Bun.file(path.join(src, file)).text()).toContain("return matchFeedItems");
 });
 
 test("media workflows share the attempt loop and screen registration checkpoints", async () => {

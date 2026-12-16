@@ -274,6 +274,21 @@ test("book RSS without a quality reviewer only dispatches missing media and pres
   }
 });
 
+test("a matcher cannot change the catalog scope that validates its answer", async () => {
+  const f = setup();
+  try {
+    f.book();
+    const job = f.job(f.ingest([release("mutated")]));
+    f.ctx.bookFeedMatcher = async ({ targets }) => {
+      const item = targets[0]!;
+      item.bookId += 100;
+      return [{ bookId: item.bookId, media: item.media, releaseIndexes: [0], reason: "Wrong work" }];
+    };
+    await expect(matchBookFeed(f.ctx, job)).rejects.toThrow("unknown scope");
+    expect(f.repo.listJobsByType("acquire")).toHaveLength(0);
+  } finally { f.db.close(); }
+});
+
 test("dispatch and consideration receipts roll back together, and lost checkpoints cannot replay after state/preferences change", async () => {
   const f = setup();
   try {

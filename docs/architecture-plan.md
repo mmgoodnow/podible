@@ -132,6 +132,17 @@ verify the saved layout before starting; neither recreates it to verify it.
 - This retires two alternate execution paths, not all replay helpers.
   Feed matching, acquisition and import still have separate paths to reconcile.
 
+### Feed dispatch (local verification)
+
+Books, movies and TV now give [one engine](../packages/engine/feed.ts)
+their release coverage and enqueue actions. The engine drops handled
+offers before checking overlap, waits only for busy work and commits all
+batches with their receipts per scope. Rematching changing episode coverage
+stays outside SQLite writes. [Movie redelivery](../test/integration/indexer-feeds.test.ts)
+no longer waits for its own acquisition. Matcher inputs are isolated from
+the authoritative rows. The change removes 130 net backend code lines.
+Feed dispatch does not yet unify the acquisition jobs it starts.
+
 ### Code size checkpoint
 
 Count committed code, not additions, with `cloc --git --quiet --by-file --json --skip-uniqueness --include-ext=ts,tsx,sql,css,swift REV`

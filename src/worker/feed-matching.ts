@@ -3,9 +3,11 @@ import { z } from "zod";
 import { itemKey } from "@podible/engine/item";
 import { APIConnectionError, APIError, APIUserAbortError } from "openai";
 import { isExecutionInterruption } from "../runtime/execution-control";
-import { durableStep, type WorkerContext } from "./context";
+import { dispatchFeed, type FeedPlan } from "@podible/engine/feed";
+import type { JobRow } from "../app-types";
+import { assertWorkerActive, durableStep, type WorkerContext } from "./context";
 import {
-  feedEvidence, identityByItem, validateMatches,
+  feedBatch, feedEvidence, identityByItem, validateMatches,
   type FeedEntry, type FeedMatch, type IdentityAdapter,
 } from "../media/feed-identity";
 
@@ -77,11 +79,26 @@ export async function rememberFeedMatch<T, M extends FeedMatch>(
   return result;
 }
 
-/** Legacy jobs have a separately enqueued reuse sibling and must replay their original steps. */
-export async function matchFeedItems<T, M extends FeedMatch>(
-  ctx: Pick<WorkerContext, "execution" | "deferProvider" | "feedDecisions"> & { repo: Pick<WorkerContext["repo"], "createJob"> },
+export function readFeed(ctx: WorkerContext, job: JobRow, formats: readonly string[], label: string) {
+  const { releaseIds, shareIdentity } = feedBatch.parse(JSON.parse(job.payload_json ?? "{}"));
+  const entries = ctx.repo.releaseInbox.entries(releaseIds);
+  const wanted = new Set(releaseIds);
+  if (entries.length !== wanted.size || entries.some(e => !wanted.has(e.id))) throw new Error("RSS inbox entries are missing");
+  if (entries.some(e => !formats.includes(e.result.mediaType))) throw new Error(`Not a ${label} feed batch`);
+  if (shareIdentity && entries.some(e => e.result.mediaType !== entries[0]!.result.mediaType))
+    throw new Error("Mixed feed identity batch");
+  return { entries, shareIdentity, jobId: job.id };
+}
+
+export async function matchFeedItems<T, M extends FeedMatch, S extends { revision: string }>(
+  ctx: WorkerContext,
   input: {
     jobId: number;
+    prefix: string;
+    kind: (item: T) => string;
+    current(item: T): S | null | undefined;
+    refresh?(item: T, current: S): Promise<M[] | undefined>;
+    plan(current: S, indexes: number[], reasons: string[]): FeedPlan;
     shareIdentity?: 1;
     step: string;
     entries: FeedEntry[];
@@ -96,15 +113,16 @@ export async function matchFeedItems<T, M extends FeedMatch>(
   for (let start = 0; start < items.length; start += 100) {
     const batch = items.slice(start, start + 100);
     const name = input.step + start;
+    // The matcher must never be able to rewrite the evidence validating its answer.
+    const match = () => input.match(structuredClone(batch));
     const result = await rememberFeedMatch(ctx.feedDecisions, name, entries, batch, input.adapter, () =>
-      shareIdentity ? matchWithRetry(ctx, name, () => input.match(batch))
-        : durableStep(ctx, name, () => input.match(batch)));
+      shareIdentity ? matchWithRetry(ctx, name, match) : durableStep(ctx, name, match));
     matches.push(...result);
   }
   if (evidence) {
     // Persist the independent consumer before waiting on busy acquisition items.
     await durableStep(ctx, "identity:reuse", () => {
-      ctx.execution?.assertActive();
+      assertWorkerActive(ctx);
       const byTarget = identityByItem(input.adapter, items, entries, matches);
       ctx.repo.createJob({
         type: "torrent_reuse_feed",
@@ -114,5 +132,23 @@ export async function matchFeedItems<T, M extends FeedMatch>(
       });
     });
   }
-  return matches;
+  assertWorkerActive(ctx);
+  const { releaseInbox } = ctx.repo, { reference } = input.adapter;
+  return dispatchFeed<T, S, M>({
+    items, matches, reference, current: input.current, refresh: input.refresh, plan: input.plan,
+    transaction: commit => ctx.repo.transaction(() => { assertWorkerActive(ctx); return commit(); }),
+    considered(item, revision, index) {
+      const release = entries[index]!.id, kind = input.kind(item), { id } = reference(item);
+      return !!(releaseInbox.considered(release, kind, id, revision) ||
+        releaseInbox.consideredForDispatch(release, kind, id, input.jobId));
+    },
+    record(item, revision, index, job, note) {
+      releaseInbox.consider(entries[index]!.id, input.kind(item), reference(item).id, revision, job, note, input.jobId);
+    },
+    async wait(wave) {
+      ctx.deferProvider?.(60_000);
+      if (!ctx.execution) throw new Error("Waiting for an active acquisition requires durable execution");
+      await ctx.execution.sleep(input.prefix + ":wait-for-targets:" + wave, 60_000);
+    },
+  });
 }

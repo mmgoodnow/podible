@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { itemKey, type LibraryItemRef } from "@podible/engine/item";
+import type { FeedMatch } from "@podible/engine/feed";
+export type { FeedMatch };
 
 const id = z.number().int().positive();
 export const feedBatch = z.object({
@@ -30,7 +32,6 @@ export function feedEvidence(entries: FeedEntry[]) {
     [id, result.mediaType, result.title, result.provider, result.raw.attr])]);
 }
 
-export type FeedMatch = { releaseIndexes: number[]; reason: string };
 export type IdentityAdapter<T, M extends FeedMatch> = {
   reference: (item: T | M) => LibraryItemRef;
   fields: (item: T) => unknown;

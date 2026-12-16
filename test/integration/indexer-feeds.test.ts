@@ -913,33 +913,16 @@ test("a lost dispatch checkpoint replay after successful promotion uses the sour
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const runtime = await s.start({
-      processJob: (ctx, job) => {
-        if (job.type !== "movie_feed_match") return processJob(ctx, job);
-        const execution = ctx.execution!;
-        return processJob(
-          {
-            ...ctx,
-            execution: {
-              ...execution,
-              run: <T>(
-                name: string,
-                action: () => T | Promise<T>,
-              ): Promise<T> =>
-                execution.run(name, async () => {
-                  const value = await action();
-                  if (name.startsWith("rss:dispatch:") && !interrupted) {
-                    // Commit the real domain transaction, but never checkpoint its result.
-                    interrupted = true;
-                    await gate;
-                    throw new Error("lost dispatch checkpoint after commit");
-                  }
-                  return value;
-                }),
-            },
-          },
-          job,
-        );
+    await s.start({
+      async processJob(ctx, job) {
+        const result = await processJob(ctx, job);
+        if (job.type === "movie_feed_match" && !interrupted) {
+          // The acquisition and its receipts committed, but the parent lease never acknowledged them.
+          interrupted = true;
+          await gate;
+          throw new Error("lost dispatch checkpoint after commit");
+        }
+        return result;
       },
     });
     await s.done(initial.job_id!);
@@ -1078,6 +1061,24 @@ test("RSS routes an upgrade through SQLite without searches, keeps old content u
     await s.close();
   }
 }, 15_000);
+
+test("redelivery of a handled release does not wait for its own movie acquisition", async () => {
+  const s = await setup();
+  try {
+    const request = s.request();
+    s.setRows([fromOffer(s.fixture.addOffer("redelivery", 1280))]);
+    await syncIndexerFeeds(s.context);
+    const [job] = s.repo.listJobsByType("movie_feed_match");
+    await processJob(s.context, job!);
+    expect(s.repo.movies.currentAcquisition(request.targetId)).toBeTruthy();
+    const retry = { ...s.context, deferProvider(): never { throw new Error("Already handled release parked again"); } };
+    await processJob(retry, job!);
+    const later = s.repo.createJob({ type: "movie_feed_match", payload: JSON.parse(job!.payload_json!) });
+    await processJob(retry, later);
+    expect(s.repo.movies.acquisitions(request.targetId)).toHaveLength(1);
+    expect(s.count("release_considerations")).toBe(1);
+  } finally { await s.close(); }
+});
 
 test("a busy acquisition durably waits, then consumes its retained RSS candidate instead of losing it", async () => {
   const s = await setup();

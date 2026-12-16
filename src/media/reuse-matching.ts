@@ -19,8 +19,8 @@ function identify<T, M extends FeedMatch>(ctx: ReuseMatching, entries: Entry[], 
   adapter: IdentityAdapter<T, M>, receipt: IdentityReceipt | undefined, match: (pending: T[], subset: Entry[]) => Promise<M[]>) {
   return matchUnidentified(items, adapter, receipt, entries, pending =>
     rememberFeedMatch(ctx.feedDecisions, "reuse:v1", entries, pending, adapter, () => ctx.recentWorkMatches
-      ? ctx.recentWorkMatches.identify(pending, entries, adapter, subset => match(pending, subset))
-      : match(pending, entries)));
+      ? ctx.recentWorkMatches.identify(pending, entries, adapter, subset => match(structuredClone(pending), structuredClone(subset)))
+      : match(structuredClone(pending), structuredClone(entries))));
 }
 
 export function matchRetainedBooks(ctx: ReuseMatching, media: MediaType, targets: BookFeedTarget[],

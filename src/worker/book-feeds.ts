@@ -1,7 +1,6 @@
 import { bookFormats, bookJobs } from "../media/formats";
 import { createHash } from "node:crypto";
-import { feedBatch } from "../media/feed-identity";
-import { matchFeedItems } from "./feed-matching";
+import { matchFeedItems, readFeed } from "./feed-matching";
 import type { JobRow, MediaType } from "../app-types";
 import type { BooksRepo } from "../repo";
 import {
@@ -11,7 +10,7 @@ import {
   type BookFeedTarget,
 } from "../library/feed-matcher";
 import type { TorznabResult } from "../library/torznab";
-import { assertWorkerActive, durableStep, type WorkerContext } from "./context";
+import { durableStep, type WorkerContext } from "./context";
 import { bookDemand } from "./book-demand";
 import { retainedRegistration } from "../library/book-releases";
 
@@ -64,30 +63,14 @@ export function bookFeedRevision(
     .digest("hex");
 }
 
-function activeAcquisition(
-  ctx: WorkerContext,
-  bookId: number,
-  media: MediaType,
-): boolean {
-  return ctx.repo.bookReservations(bookId,[media]).length > 0;
-}
-
 /** Match shared inbox evidence, then atomically dispatch missing-media acquisition and its receipts. */
 export async function matchBookFeed(
   ctx: BookFeedContext,
   job: JobRow,
 ): Promise<"done"> {
-  const { releaseIds, shareIdentity } = feedBatch.parse(
-    JSON.parse(job.payload_json ?? "{}"),
-  );
-  const entries = ctx.repo.releaseInbox.entries(releaseIds);
-  if (entries.length !== new Set(releaseIds).size)
-    throw new Error("Book RSS inbox entries are missing");
-  if (entries.some(({ result }) => result.mediaType !== "audio" && result.mediaType !== "ebook"))
-    throw new Error("Not a book feed batch");
-  const releases = entries.map((entry) => entry.result as TorznabResult);
+  const feed = readFeed(ctx, job, bookFormats, "book");
+  const releases = feed.entries.map((entry) => entry.result as TorznabResult);
   const media = new Set(releases.map((release) => release.mediaType));
-  if (shareIdentity && media.size !== 1) throw new Error("Mixed book identity batch");
   const targets = await durableStep(ctx, "book-rss:targets", () =>
     ctx.repo.catalog.listAllBooks().flatMap((book) =>
       [...media].flatMap((kind): BookFeedTarget[] =>
@@ -105,133 +88,42 @@ export async function matchBookFeed(
       ),
     ),
   );
-  const matches = await matchFeedItems(ctx, {
-    jobId: job.id, shareIdentity, step: "book-rss:match:", entries, items: targets, adapter: bookIdentity,
+  const kind = (item: BookFeedTarget) => "book:" + item.media;
+  return matchFeedItems(ctx, {
+    ...feed, prefix: "book-rss", step: "book-rss:match:", items: targets, adapter: bookIdentity, kind,
     match: batch => (ctx.bookFeedMatcher ?? createBookFeedMatcher(ctx.getSettings(), ctx.modelProvider))({
-      targets: batch, releases,
+      targets: batch, releases: structuredClone(releases),
     }),
-  });
-  const key = (bookId: number, kind: MediaType) => bookId + ":" + kind;
-  let pending = [
-    ...new Map(
-      matches.map((match) => [key(match.bookId, match.media), match]),
-    ).values(),
-  ];
-  for (let wave = 0; pending.length; wave++) {
-    const busy: typeof pending = [];
-    for (const target of pending) {
-      assertWorkerActive(ctx);
+    current(target) {
       const revision = bookFeedRevision(ctx, target.bookId, target.media);
-      if (revision === null) continue;
-      const matching = matches.filter(
-        (match) =>
-          match.bookId === target.bookId && match.media === target.media,
-      );
-      const kind = "book:" + target.media;
-      const considered = (index: number) =>
-        ctx.repo.releaseInbox.considered(
-          entries[index].id,
-          kind,
-          target.bookId,
-          revision,
-        ) ||
-        ctx.repo.releaseInbox.consideredForDispatch(
-          entries[index].id,
-          kind,
-          target.bookId,
-          job.id,
-        );
-      const unseen = [
-        ...new Set(matching.flatMap((match) => match.releaseIndexes)),
-      ].filter((index) => !considered(index));
-      if (!unseen.length) continue;
-      if (activeAcquisition(ctx, target.bookId, target.media)) {
-        busy.push(target);
-        continue;
-      }
-      await durableStep(
-        ctx,
-        "book-rss:dispatch:" + key(target.bookId, target.media),
-        () =>
-          ctx.repo.transaction(() => {
-            assertWorkerActive(ctx);
-            if (bookFeedRevision(ctx, target.bookId, target.media) !== revision)
-              throw new Error(
-                "Book state or edition preferences changed while dispatching RSS candidates",
-              );
-            const current = unseen.filter((index) => !considered(index));
-            if (!current.length) return;
-            if (activeAcquisition(ctx, target.bookId, target.media))
-              throw new Error(
-                "Book acquisition became active before RSS dispatch",
-              );
-            const note = matching
-              .map((match) => match.reason)
-              .join("\n")
-              .slice(0, 4000);
-            // A prior no-selection may only mean the other parts were not in that
-            // poll yet. Keep its matched evidence available when a new part arrives.
-            const poolIds = [
-              ...new Set([
-                ...current.map((index) => entries[index].id),
-                ...ctx.repo.releaseInbox
-                  .consideredEntries(kind, target.bookId)
-                  .map((entry) => entry.id),
-              ]),
-            ].slice(0, 1000);
-            const rejected = ctx.repo
-              .bookReleases.forBook(target.bookId)
-              .filter(
-                (release) =>
-                  release.media_type === target.media &&
-                  release.status === "failed" && !retainedRegistration(release),
-              );
-            const acquire = ctx.repo.createJob({
-              type: bookJobs.acquire,
-              bookId: target.bookId,
-              payload: {
-                bookId: target.bookId,
-                media: [target.media],
-                feedCandidateIds: poolIds,
-                feedRoutingNote: note,
-                considerUpgrade: (target.media === "audio"
-                  ? ctx.repo.catalog.getBook(target.bookId)?.audioStatus : ctx.repo.catalog.getBook(target.bookId)?.ebookStatus) === "imported",
-                forceAgent: true,
-                rejectedUrls: rejected.map((release) => release.url),
-                rejectedGuids: rejected.flatMap((release) =>
-                  release.provider_guid ? [release.provider_guid] : [],
-                ),
-                rejectedInfoHashes: rejected.map(
-                  (release) => release.info_hash,
-                ),
-              },
-              idempotencyKey:
-                "rss-book-acquire:" +
-                job.id +
-                ":" +
-                key(target.bookId, target.media),
-            });
-            for (const index of current)
-              ctx.repo.releaseInbox.consider(
-                entries[index].id,
-                kind,
-                target.bookId,
-                revision,
-                acquire.id,
-                note,
-                job.id,
-              );
-          }),
-      );
-    }
-    if (!busy.length) break;
-    ctx.deferProvider?.(60_000);
-    if (!ctx.execution)
-      throw new Error(
-        "Waiting for an active book acquisition requires durable execution",
-      );
-    await ctx.execution.sleep("book-rss:wait-for-targets:" + wave, 60_000);
-    pending = busy;
-  }
-  return "done";
+      return revision === null ? null : { target, revision };
+    },
+    plan({ target }, indexes, reasons) {
+      const { bookId, media } = target;
+      return { batches: [{
+        indexes, busy: ctx.repo.bookReservations(bookId, [media]).length > 0,
+        enqueue() {
+          // A prior poll may have seen only some parts of this edition.
+          const pool = new Set(indexes.map(index => feed.entries[index]!.id));
+          for (const entry of ctx.repo.releaseInbox.consideredEntries(kind(target), bookId)) pool.add(entry.id);
+          const rejected = ctx.repo.bookReleases.forBook(bookId).filter(release =>
+            release.media_type === media && release.status === "failed" && !retainedRegistration(release));
+          const book = ctx.repo.catalog.getBook(bookId)!;
+          return ctx.repo.createJob({
+            type: bookJobs.acquire, bookId,
+            payload: {
+              bookId, media: [media], feedCandidateIds: [...pool].slice(0, 1000),
+              feedRoutingNote: reasons.join("\n").slice(0, 4000),
+              considerUpgrade: (media === "audio" ? book.audioStatus : book.ebookStatus) === "imported",
+              forceAgent: true,
+              rejectedUrls: rejected.map(release => release.url),
+              rejectedGuids: rejected.flatMap(release => release.provider_guid ? [release.provider_guid] : []),
+              rejectedInfoHashes: rejected.map(release => release.info_hash),
+            },
+            idempotencyKey: `rss-book-acquire:${job.id}:${bookId}:${media}`,
+          }).id;
+        },
+      }] };
+    },
+  });
 }

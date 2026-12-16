@@ -12,8 +12,7 @@ import { eligibleFeedSeason, episodeBatches, plausibleEpisodes, tvSeasonPackHint
 import type { TvEntry, TvEpisode } from "./types";
 import type { TvFeedInventory } from "./repo";
 import { createTvFeedMatcher, seriesIdentity } from "./feed-agent";
-import { feedBatch } from "../media/feed-identity";
-import { matchFeedItems } from "../worker/feed-matching";
+import { matchFeedItems, readFeed } from "../worker/feed-matching";
 import { captureTvSeasonScope, type TvSeasonPromotion } from "./season-promotion";
 import { tvSeasonPackPromotionTargets } from "./season-promotion-pilot";
 
@@ -127,11 +126,8 @@ function validateMatches(raw: unknown, targets: TvFeedTarget[], releaseCount: nu
 
 /** Shared feed intake only. No per-title search, quality decision, or publication occurs here. */
 export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatcher?: TvFeedMatcher): Promise<"done"> {
-  const { releaseIds, shareIdentity } = feedBatch.parse(JSON.parse(job.payload_json ?? "{}"));
-  const entries = ctx.repo.releaseInbox.entries(releaseIds);
-  const wanted = new Set(releaseIds);
-  if (entries.length !== wanted.size || entries.some(e => !wanted.has(e.id))) throw new Error("TV RSS inbox entries are missing");
-  if (entries.some(e => e.result.mediaType !== "tv")) throw new Error("Not a TV feed batch");
+  const feed = readFeed(ctx, job, ["tv"], "TV");
+  const { entries, shareIdentity } = feed;
   const offers = entries.map(e => ({ ...releaseOfferFromResult(e.result), inboxId: e.id }));
   const seasonHints = offers.map(offer => tvSeasonPackHint(offer.title));
   const packSeasons = [...new Set(seasonHints.filter(season => season !== null))].sort((a, b) => a - b);
@@ -154,111 +150,64 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
   const allowedAtMatch = candidateTargets.some(target => target.promotionSeasons) ?
     tvSeasonPackPromotionTargets(ctx.repo) : new Set<number>();
   const targets = candidateTargets.filter(target => !target.promotionSeasons || allowedAtMatch.has(target.targetId));
-  if (!targets.length && !shareIdentity) return "done";
   const matcher = injectedMatcher ?? ctx.tvFeedMatcher ?? createTvFeedMatcher(ctx.getSettings(), ctx.modelProvider);
-  const runMatcher = async (batch: Scope[], name: string) => {
-    const matches = await durableStep(ctx, name, () => matcher({
-      targets: structuredClone(batch.map(({ targetId, entry, episodes, promotionSeasons }) =>
-        ({ targetId, entry, episodes, ...(promotionSeasons ? { promotionSeasons } : {}) }))),
-      offers: structuredClone(projectedOffers),
-    }));
-    assertWorkerActive(ctx);
-    return validateMatches(matches, batch, entries.length);
-  };
-  // Complete and validate all semantic calls before dispatching anything; provider failure is not no-match.
-  const matches: TvFeedMatch[] = [];
-  if (shareIdentity) {
-    const joint = injectedMatcher ?? ctx.tvFeedMatcher ?? createTvFeedMatcher(ctx.getSettings(), ctx.modelProvider, "joint");
-    const routes = await matchFeedItems(ctx, {
-      jobId: job.id, shareIdentity, step: `tv-rss:joint:${releaseRevision}:`, entries, items: targets,
-      adapter: seriesIdentity,
-      match: async batch => {
-        const rows = await joint({
-          targets: structuredClone(batch.map(({ targetId, entry, episodes, promotionSeasons }) =>
-            ({ targetId, entry, episodes, ...(promotionSeasons ? { promotionSeasons } : {}) }))),
-          offers: structuredClone(projectedOffers),
-        });
-        return z.array(matchesSchema.element.extend({ reuseOnly: z.boolean().optional() })).max(1000).parse(rows);
-      },
-    });
-    matches.push(...routes.filter(row => !row.reuseOnly));
-  } else {
-    for (let start = 0; start < targets.length; start += 100)
-      matches.push(...await runMatcher(targets.slice(start, start + 100), `tv-rss:match:${releaseRevision}:${start}`));
-  }
-  let pending = targets.map(t => t.targetId);
-  for (let wave = 0; pending.length; wave++) {
-    const busy: number[] = [];
-    for (const targetId of pending) {
+  const joint = shareIdentity && (injectedMatcher ?? ctx.tvFeedMatcher ?? createTvFeedMatcher(ctx.getSettings(), ctx.modelProvider, "joint"));
+  const projection = (batch: Scope[]) => ({
+    targets: batch.map(({ targetId, entry, episodes, promotionSeasons }) =>
+      ({ targetId, entry, episodes, ...(promotionSeasons ? { promotionSeasons } : {}) })),
+    offers: structuredClone(projectedOffers),
+  });
+  return matchFeedItems<Scope, TvFeedMatch, Scope>(ctx, {
+    ...feed, prefix: "tv-rss", kind: () => "tv", items: targets, adapter: seriesIdentity,
+    step: `tv-rss:${joint ? "joint" : "match"}:${releaseRevision}:`,
+    match: async batch => joint
+      ? z.array(matchesSchema.element.extend({ reuseOnly: z.boolean().optional() })).max(1000).parse(await joint(projection(batch)))
+      : validateMatches(await matcher(projection(batch)), batch, entries.length),
+    current: item => currentScope(item.targetId),
+    async refresh(original, current) {
+      if (current.revision === original.revision) return;
+      const name = `tv-rss:rematch:${releaseRevision}:${current.targetId}:${current.revision}`;
+      const rows = await durableStep(ctx, name, () => matcher(projection([structuredClone(current)])));
       assertWorkerActive(ctx);
-      const current = currentScope(targetId);
-      if (!current) continue;
-      const original = targets.find(t => t.targetId === targetId)!;
-      const matching = current.revision === original.revision
-        ? matches.filter(m => m.targetId === targetId)
-        : await runMatcher([current], `tv-rss:rematch:${releaseRevision}:${targetId}:${current.revision}`);
-      const indexes = [...new Set(matching.flatMap(m => m.releaseIndexes))];
-      const unseen = indexes.filter(i => !seen(i, current) &&
-        eligibleFeedSeason(current.promotionSeasons, seasonHints[i] ?? null));
-      if (!unseen.length) continue;
-      const routes = unseen.map(index => ({ index, members:plausibleEpisodes(offers[index]!.title,current.episodes) }));
-      const batches = acquisitionBatches(current).map(batch => ({
-        ...batch, indexes:routes.filter(({index,members}) => batch.promotion
+      return validateMatches(rows, [current], entries.length);
+    },
+    plan(current, indexes, reasons) {
+      const { targetId } = current;
+      const routes = indexes.filter(i => eligibleFeedSeason(current.promotionSeasons, seasonHints[i] ?? null))
+        .map(index => ({ index, members: plausibleEpisodes(offers[index]!.title, current.episodes) }));
+      const batches = acquisitionBatches(current).flatMap(batch => {
+        const matching = routes.filter(({ index, members }) => batch.promotion
           ? seasonHints[index] === batch.promotion.season
-          : !members || batch.ids.some(id => members.has(id))).map(route => route.index),
-      })).filter(batch => batch.indexes.length);
-      // The receipt covers the whole revision. Don't consume it if any
-      // covered episode needs to wait for an earlier search to settle.
-      const unfinished = current.promotionSeasons
-        ? ctx.repo.tv.openJobs(targetId).some(row => row.active)
-        : batches.some(batch => ctx.repo.tv.allocate(targetId,batch.requestId,batch.ids).joined.length);
-      if (unfinished) { busy.push(targetId); continue; }
-      await durableStep(ctx, `tv-rss:dispatch:${releaseRevision}:${targetId}:${current.revision}`, () => ctx.repo.transaction(() => {
-        assertWorkerActive(ctx);
-        const latest = currentScope(targetId);
-        if (!latest) return;
-        if (latest.revision !== current.revision) throw new Error("TV target changed while dispatching RSS candidates");
-        if (latest.promotionSeasons && ctx.repo.tv.openJobs(targetId).some(row => row.active))
-          throw new Error("TV acquisition became active before season pack dispatch");
-        const stillUnseen = unseen.filter(i => !seen(i, latest));
-        if (!stillUnseen.length) return;
-        const reasons = matching.map(m => m.reason);
-        const queuedJobs: number[] = [];
-        const jobsByOffer = new Map<number, number>();
-        for (const batch of batches) {
-          if (ctx.repo.tv.allocate(targetId,batch.requestId,batch.ids).joined.length)
-            throw new Error("TV acquisition became active before RSS dispatch");
-          const matchingOffers = batch.indexes.filter(index => stillUnseen.includes(index));
-          if (!matchingOffers.length) continue;
-          const feedOffers = refreshFeedOffers(ctx.repo, "tv", matchingOffers.map(i => offers[i]!));
-          const sources = matchingOffers.map(i => ({ inboxId: entries[i]!.id, feedId: entries[i]!.feed_id,
-            releaseKey: entries[i]!.release_key, contentKey: entries[i]!.content_key, firstSeenAt: entries[i]!.first_seen_at }));
-          const queued = queueTvAcquisition(ctx.repo, batch.requestId, batch.promotion ? "upgrade" : "recovery", batch.ids);
-          if (queued.shared || queued.acquisition.job_id === null) throw new Error("TV acquisition became active before RSS dispatch");
-          const savedDecision = ctx.repo.tv.acquisition(queued.acquisition.id)!.decision_json;
-          ctx.repo.tv.decision(queued.acquisition.id, { ...(savedDecision ? JSON.parse(savedDecision) : {}), feedOffers,
-            ...(batch.promotion ? { seasonPromotion: batch.promotion } : {}), feedEvidence: {
-            source: "release-inbox", sourceJobId: job.id, targetId, targetRevision: latest.revision,
-            entryKey: latest.entry.key, requestId: batch.requestId, requestedEpisodeIds: batch.ids,
-            episodes: batch.episodes.map(ep =>
-              ({ id: ep.id, key: ep.key, numbering: ep.numbering })), releases: sources, reasons,
-          } });
-          queuedJobs.push(queued.acquisition.job_id);
-          for (const index of matchingOffers) if (!jobsByOffer.has(index)) jobsByOffer.set(index, queued.acquisition.job_id);
-          // The target revision is shared across seasons. Admit at most one promotion at a time.
-          if (batch.promotion) break;
-        }
-        const note = JSON.stringify({ entryKey: latest.entry.key, requestIds: latest.requests.map(r => r.requestId),
-          acquisitionJobIds: queuedJobs, reasons }).slice(0, 4000);
-        for (const [index, jobId] of jobsByOffer)
-          ctx.repo.releaseInbox.consider(entries[index]!.id, "tv", targetId, latest.revision, jobId, note, job.id);
-      }));
-    }
-    if (!busy.length) break;
-    ctx.deferProvider?.(60_000);
-    if (!ctx.execution) throw new Error("Waiting for an active TV acquisition requires durable execution");
-    await ctx.execution.sleep(`tv-rss:wait-for-targets:${releaseRevision}:${wave}`, 60_000);
-    pending = busy;
-  }
-  return "done";
+          : !members || batch.ids.some(id => members.has(id))).map(route => route.index);
+        if (!matching.length) return [];
+        return [{
+          indexes: matching,
+          busy: !!(batch.promotion && ctx.repo.tv.openJobs(targetId).some(row => row.active)) ||
+            ctx.repo.tv.allocate(targetId, batch.requestId, batch.ids).joined.length > 0,
+          enqueue() {
+            const feedOffers = refreshFeedOffers(ctx.repo, "tv", matching.map(i => offers[i]!));
+            const sources = matching.map(i => ({ inboxId: entries[i]!.id, feedId: entries[i]!.feed_id,
+              releaseKey: entries[i]!.release_key, contentKey: entries[i]!.content_key, firstSeenAt: entries[i]!.first_seen_at }));
+            const queued = queueTvAcquisition(ctx.repo, batch.requestId, batch.promotion ? "upgrade" : "recovery", batch.ids);
+            if (queued.shared || queued.acquisition.job_id === null) throw new Error("TV acquisition became active before RSS dispatch");
+            const saved = ctx.repo.tv.acquisition(queued.acquisition.id)!.decision_json;
+            ctx.repo.tv.decision(queued.acquisition.id, { ...(saved ? JSON.parse(saved) : {}), feedOffers,
+              ...(batch.promotion ? { seasonPromotion: batch.promotion } : {}), feedEvidence: {
+                source: "release-inbox", sourceJobId: job.id, targetId, targetRevision: current.revision,
+                entryKey: current.entry.key, requestId: batch.requestId, requestedEpisodeIds: batch.ids,
+                episodes: batch.episodes.map(ep => ({ id: ep.id, key: ep.key, numbering: ep.numbering })),
+                releases: sources, reasons,
+              } });
+            return queued.acquisition.job_id;
+          },
+        }];
+      });
+      return {
+        // All seasons share one revision. Only one promotion can replace it.
+        batches: current.promotionSeasons ? batches.slice(0, 1) : batches,
+        note: acquisitionJobIds => JSON.stringify({ entryKey: current.entry.key,
+          requestIds: current.requests.map(r => r.requestId), acquisitionJobIds, reasons }),
+      };
+    },
+  });
 }
