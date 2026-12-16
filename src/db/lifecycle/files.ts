@@ -1,10 +1,9 @@
 import type { Database } from "bun:sqlite";
-import { usesLifecycle } from "./installation";
 
 // Deletion must consider current, original and seed paths. Never let a
 // broken inventory link turn a file in use into an apparently free path.
 export function bookPathClaims(db: Database) {
-  if (!usesLifecycle(db)) return "asset_files";
+
   if (db.query(`
     SELECT 1 FROM asset_file_keys k LEFT JOIN lifecycle_files f ON f.id=k.inventory_id WHERE f.id IS NULL
     UNION ALL

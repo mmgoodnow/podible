@@ -4,7 +4,6 @@ import { AttemptStore } from "@podible/lifecycle/store";
 import { decisionEvents, decisionOwner } from "@podible/lifecycle/schema";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
-import { usesLifecycle } from "./installation";
 import { decisionOutcome, decisionSummary, historyLimit, type DecisionSummary, type DecisionCount } from "../../media/decision-summary";
 
 // One write fans out to all reserved items. All copies carry the same
@@ -60,7 +59,6 @@ evidence AS ${scope === "jobs" ? "MATERIALIZED" : ""} (
 // Cancelled transfers are absent from the live queue. Use their explicit
 // decision owner, not the latest job to touch a particular item.
 export function recentStopIds(db: Database, now: number) {
-  if (!usesLifecycle(db)) return [];
   return db.query<{id:number},[string,string]>(`
     SELECT j.id FROM lifecycle_events e CROSS JOIN jobs j
     WHERE ${decisionEvents} AND e.occurred_at>? AND e.occurred_at<=?
@@ -72,7 +70,7 @@ export function recentStopIds(db: Database, now: number) {
 
 export function jobDecisions(db: Database, ids: number[]) {
   const result = new Map<number,DecisionSummary[]>();
-  if (!ids.length || !usesLifecycle(db)) return result;
+  if (!ids.length) return result;
   const rows = db.query<{jobId:number;at:string;items:number;outcome:unknown;reason:unknown},[string]>(`
     ${decisions("jobs")}, recent AS (
       SELECT *,row_number() OVER (PARTITION BY jobId ORDER BY seq DESC) AS position FROM decisions
@@ -88,8 +86,7 @@ export function jobDecisions(db: Database, ids: number[]) {
   return result;
 }
 
-export function decisionCounts(db: Database, now: number): DecisionCount[] | null {
-  if (!usesLifecycle(db)) return null;
+export function decisionCounts(db: Database, now: number): DecisionCount[] {
   const rows = db.query<{outcome:unknown;reason:unknown;count:number},[string,string]>(`
     ${decisions("day")}
     SELECT outcome,reason,count(*) AS count FROM decisions GROUP BY outcome,reason`)
@@ -116,7 +113,6 @@ const selected = z.object({
 });
 
 export function candidateHistory(db: Database, beforeWrite: () => void, jobId: number, id: string, item?: string) {
-  if (!usesLifecycle(db)) return new CandidateHistory([]);
   const attempts = new AttemptStore(db);
   const check = () => {
     if (!db.query("SELECT 1 FROM jobs WHERE id=? AND acquisition_id=?").get(jobId,id))

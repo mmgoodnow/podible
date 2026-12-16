@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import bencode from "bencode";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -7,7 +7,6 @@ import os from "node:os";
 import path from "node:path";
 import { ReleaseStore } from "@podible/lifecycle/store";
 import { openDatabase } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
 import { BooksRepo } from "../../src/repo";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import {
@@ -21,7 +20,7 @@ import { MockBookTorrentClient } from "../mocks/book-torrents";
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
 
-async function fixture(multi = false, shared = false) {
+async function fixture(multi = false) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "book-migration-")));
   const library = path.join(root, "library");
   const sourceRoot = path.join(root, "rtorrent");
@@ -43,9 +42,7 @@ async function fixture(multi = false, shared = false) {
     await fs.mkdir(path.dirname(files[i]!), { recursive: true });
     await fs.writeFile(files[i]!, contents[i]!);
   }
-  const db = shared ? openDatabase(":memory:") : new Database(":memory:");
-  db.exec("PRAGMA foreign_keys = ON");
-  if (!shared) runMigrations(db);
+  const db = openDatabase(":memory:");
   const repo = new BooksRepo(db);
   const book = repo.catalog.createBook({ title: "Book", author: "Author" });
   const release = repo.bookReleases.create({
@@ -225,9 +222,9 @@ test("LL-tagged completed failed DB releases qualify; unrelated tags and nonterm
   expect((await other.run())[0]?.reason).toBe("release-status-excluded");
 });
 
-test.each([false, true])("migration and health count each offer once and use its own cache identity (shared: %s)", async shared => {
-  const f = await fixture(false, shared);
-  if (shared) f.db.transaction(() => {
+test("migration and health count each offer once and use its own cache identity", async () => {
+  const f = await fixture();
+  f.db.transaction(() => {
     const releases = new ReleaseStore(f.db);
     releases.register({ id: "extra", provider: "fixture", externalId: "other" });
     releases.attach("book:" + f.release.id, "extra");
@@ -246,7 +243,7 @@ function detachBookRelease(db: Database, id: number) {
 }
 
 test("a detached book offer is invisible to discovery and cache even with another release attached", async () => {
-  const f = await fixture(false, true);
+  const f = await fixture();
   const { repository } = f.deps;
   const release = repository.releases()[0]!;
   expect(repository.cachedMetainfo(release)).toHaveLength(1);
@@ -264,7 +261,7 @@ test("a detached book offer is invisible to discovery and cache even with anothe
 });
 
 test("losing the canonical release while saving stop intent leaves the source running", async () => {
-  const f = await fixture(false, true);
+  const f = await fixture();
   const { journal } = f.deps;
   const save = journal.save;
   journal.save = async () => {
@@ -279,7 +276,7 @@ test("losing the canonical release while saving stop intent leaves the source ru
 });
 
 test("losing the canonical release at cutover rejects the binding and keeps the target paused", async () => {
-  const f = await fixture(false, true);
+  const f = await fixture();
   const { repository } = f.deps;
   const commit = repository.commit;
   repository.commit = (...args) => {
@@ -433,13 +430,18 @@ test("binding and matching source_path updates are atomic; canonical paths, iden
   const assetId = Number(f.db.query(`INSERT INTO assets
     (book_id, kind, mime, total_size, duration_ms, source_release_id, created_at, updated_at)
     VALUES (?, 'single', 'audio/mpeg', ?, 1000, ?, 'old', 'old')`).run(f.book.id, f.metadata.size, f.release.id).lastInsertRowid);
-  f.db.query(`INSERT INTO asset_files
-    (asset_id, path, source_path, identity_path, size, start, end, duration_ms, updated_at)
-    VALUES (?, '/canonical/content.mp3', ?, '/original/paid-cache-identity.mp3', ?, 0, ?, 1000, 'old')`)
-    .run(assetId, f.files[0]!, f.metadata.size, f.metadata.size);
-  const before = f.db.query("SELECT * FROM asset_files WHERE asset_id = ?").get(assetId) as Record<string, unknown>;
+  f.db.transaction(() => {
+    const file = f.db.query(`INSERT INTO asset_file_keys
+      (asset_id, source_path, identity_path, start, end, duration_ms, updated_at)
+      VALUES (?, ?, '/original/paid-cache-identity.mp3', 0, ?, 1000, 'old') RETURNING inventory_id`)
+      .get(assetId, f.files[0]!, f.metadata.size) as { inventory_id: string };
+    f.db.run("INSERT INTO lifecycle_files(id,path,size_bytes) VALUES(?,'/canonical/content.mp3',?)", [file.inventory_id, f.metadata.size]);
+  })();
+  const readFile = () => f.db.query(`SELECT k.*, f.path, f.size_bytes FROM asset_file_keys k
+    JOIN lifecycle_files f ON f.id=k.inventory_id WHERE k.asset_id=?`).get(assetId) as Record<string, unknown>;
+  const before = readFile();
   expect((await f.run())[0]?.phase).toBe("complete");
-  const after = f.db.query("SELECT * FROM asset_files WHERE asset_id = ?").get(assetId) as Record<string, unknown>;
+  const after = readFile();
   const binding = f.repo.bookTorrents.get(f.metadata.infoHash)!;
   expect(after).toEqual({ ...before, source_path: path.join(binding.root_path, binding.relative_path, f.metadata.files[0]!.path) });
   expect(f.db.query("SELECT updated_at FROM assets WHERE id = ?").get(assetId)).toEqual({ updated_at: "old" });

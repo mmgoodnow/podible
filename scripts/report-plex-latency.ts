@@ -1,6 +1,6 @@
 import { snapshotVideo } from "./snapshot-video";
 import { torrentSql } from "../src/db/lifecycle/transfers";
-import { versionHistory, videoVersionKeys } from "../src/db/lifecycle/video-versions";
+import { versionHistory } from "../src/db/lifecycle/video-versions";
 import { Database, constants } from "bun:sqlite";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -77,7 +77,7 @@ function readTimeline(job: number, complete: number, ready: number) {
 
 const report = db.transaction(() => (["movie", "tv"] as const).map(media => {
   const { attempts, transfers, shared } = snapshotVideo(db,media);
-  const torrents = torrentSql(shared).keys;
+  const torrents = shared ? torrentSql().keys : "media_torrents";
   // Immutable snapshots may predate the writable installation revision.
   const { keys, source } = shared ? {
     keys: `${media}_version_keys`,
@@ -86,7 +86,7 @@ const report = db.transaction(() => (["movie", "tv"] as const).map(media => {
         AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds hold WHERE hold.version_id=origin.version_id)
       JOIN ${torrents} t ON t.transfer_id=origin.transfer_id`,
   } : {
-    keys: videoVersionKeys(db,media),
+    keys: `${media}_versions`,
     source: media === "movie" ? `JOIN app_state pin ON pin.key='release-health:movie-version-source:'||v.id
       JOIN ${torrents} t ON t.id=json_extract(pin.value_json,'$.id')`
       : `JOIN ${torrents} t ON t.client_id=json_extract(v.facts_json,'$.source.ref.clientId')
@@ -103,7 +103,7 @@ const report = db.transaction(() => (["movie", "tv"] as const).map(media => {
        WHERE published.target_id=a.target_id AND published.acquisition_id=a.id
          AND published.stage='publishing' AND published.id<ready.id ${matchAttempt}) AS publishingAt,
       t.observation_json AS observation
-    FROM ${attempts} a JOIN ${versionHistory(shared,media)} h ON h.acquisition_id=a.id
+    FROM ${attempts} a JOIN ${shared ? versionHistory(media) : `(SELECT id AS version_id,acquisition_id,created_at FROM ${media}_versions)`} h ON h.acquisition_id=a.id
     JOIN ${keys} v ON v.id=h.version_id
     JOIN acquisition_latency_receipts r ON r.media=?1 AND r.acquisition_id=a.id
     JOIN ${media}_events ready ON ready.event_key=?2||a.target_id||':'||v.id AND ready.stage='available'

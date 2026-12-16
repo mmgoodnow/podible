@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { finalizeJobJournalMigration } from "../../src/db";
+import { finalizeJobJournalMigration, initializeApplication } from "../../src/db";
 import { runMigrations } from "../../src/db/offline-migrations";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { runSnatch } from "../../src/library/service";
@@ -22,8 +22,7 @@ function migrate(db: Database) {
 }
 
 function fixture(db: Database) {
-  migrate(db);
-  convertApplication(db);
+  initializeApplication(db);
   expect(db.query("SELECT type FROM sqlite_schema WHERE name='book_requests'").get()).toBeNull();
   const repo = new BooksRepo(db);
   const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "reader" });
@@ -33,32 +32,29 @@ function fixture(db: Database) {
 test("last withdrawal stops discovery without losing the book, even across offline conversion", () => {
   using db = new Database(":memory:");
   migrate(db);
-  const repo = new BooksRepo(db);
-  const reader = repo.identity.upsertUser({ provider:"local", providerUserId:"reader", username:"reader" });
-  const { id } = repo.catalog.createBook({ title:"Atlas", author:"A", addedByUserId:reader.id });
-  const check = (current: BooksRepo) => {
-    const book = current.catalog.getBook(id)!;
-    expect(book.title).toBe("Atlas");
-    expect(current.catalog.claims(book)).toEqual([]);
-    for (const media of ["ebook","audio"] as const) expect(bookDemand(current, book, media, true)).toBeFalsy();
-    expect(current.catalog.withdrawRequest(id, reader.id)).toBe(false);
-  };
-  const [original] = repo.catalog.claims(repo.catalog.getBook(id)!);
-  expect(repo.catalog.withdrawRequest(id, reader.id)).toBe(true);
-  check(repo);
-  repo.catalog.recordRequest(id, reader.id);
-  if (original?.source !== "direct") throw new Error("Expected original direct request");
-  expect(repo.catalog.claims(repo.catalog.getBook(id)!)).toMatchObject([{ requestId:original.requestId, userId:reader.id }]);
-  expect(repo.catalog.withdrawRequest(id, reader.id)).toBe(true);
-  const timestamp = db.query("SELECT withdrawn_at FROM book_requests").get();
+  db.exec(`
+    INSERT INTO users(id,provider,provider_user_id,username,created_at,updated_at)
+      VALUES(1,'local','reader','reader','then','then');
+    INSERT INTO books(id,title,author,added_by_user_id,added_at,updated_at) VALUES(7,'Atlas','A',1,'then','then');
+    INSERT INTO book_requests(id,book_id,user_id,source,created_at,withdrawn_at) VALUES(42,7,1,'direct','then','later');
+  `);
   convertApplication(db);
-  const converted = new BooksRepo(db);
-  check(converted);
-  expect(db.query("SELECT withdrawn_at FROM lifecycle_requests WHERE source='direct'").get()).toEqual(timestamp);
-  converted.catalog.recordRequest(id,reader.id);
-  expectDemand(db,id,reader.id);
-  expect(converted.catalog.withdrawRequest(id,reader.id)).toBe(true);
-  check(converted);
+  initializeApplication(db);
+  const repo = new BooksRepo(db);
+  const check = () => {
+    const book = repo.catalog.getBook(7)!;
+    expect(book.title).toBe("Atlas");
+    expect(repo.catalog.claims(book)).toEqual([]);
+    for (const media of ["ebook","audio"] as const) expect(bookDemand(repo, book, media, true)).toBeFalsy();
+    expect(repo.catalog.withdrawRequest(7, 1)).toBe(false);
+  };
+  check();
+  expect(db.query("SELECT withdrawn_at FROM lifecycle_requests WHERE source='direct'").values()).toEqual([["later"]]);
+  repo.catalog.recordRequest(7, 1);
+  expect(repo.catalog.claims(repo.catalog.getBook(7)!)).toMatchObject([{ requestId:42, userId:1, source:"direct" }]);
+  expectDemand(db,7,1);
+  expect(repo.catalog.withdrawRequest(7,1)).toBe(true);
+  check();
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
@@ -98,6 +94,7 @@ test("a direct request takes over a migrated adopted claim without replacing its
     INSERT INTO book_requests(id,book_id,user_id,source,created_at) VALUES(42,7,1,'adopted','${added}');
   `);
   convertApplication(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const book = repo.catalog.getBook(7)!;
   expect(repo.catalog.claims(book)).toEqual([{ requestId: 42, source: "adopted", userId: 1, createdAt: added }]);

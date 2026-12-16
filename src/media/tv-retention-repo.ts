@@ -1,5 +1,5 @@
 import { videoMembership } from "../db/lifecycle/video-members";
-import { assertPublicationLinks, publicationReads, publicationSql } from "../db/lifecycle/publication-reads";
+import { assertPublicationLinks, publicationSql } from "../db/lifecycle/publication-reads";
 import { assertRetentionMembership, retentionFiles, retentionRelations, sharedVersionFiles } from "../db/retention-relations";
 import { assertRetentionIdle } from "@podible/engine/retention";
 import { bookReferences } from "./file-inventory";
@@ -39,14 +39,14 @@ export class TvRetentionRepo {
   }
   pressureCandidates(afterTargetId: number, afterSeason: number) {
     const rows = this.db.query(`SELECT DISTINCT a.target_id AS targetId,n.season AS seasonNumber
-      FROM ${publicationReads(this.db).episodes} a JOIN tv_episode_numbering n
+      FROM ${publicationSql().episodes} a JOIN tv_episode_numbering n
         ON n.entry_id=a.entry_id AND n.episode_id=a.episode_id AND n.scheme='tvdb:aired'
       WHERE (a.target_id,n.season)>(?,?) AND n.season IS NOT NULL
       ORDER BY a.target_id,n.season LIMIT 4`).all(afterTargetId, afterSeason) as { targetId: number; seasonNumber: number }[];
     return { scopes: rows.slice(0, 3).map(row => ({ ...row, scheme: "tvdb:aired" })), hasMore: rows.length > 3 };
   }
   selected(targetId: number, episodes: TvRetentionPlan["episodes"]) {
-    return this.db.query(`SELECT episode_id AS episodeId,version_id AS versionId FROM ${publicationReads(this.db).episodes} WHERE target_id=?
+    return this.db.query(`SELECT episode_id AS episodeId,version_id AS versionId FROM ${publicationSql().episodes} WHERE target_id=?
       AND episode_id IN (SELECT value FROM json_each(?)) ORDER BY episode_id LIMIT 51`)
       .all(targetId, JSON.stringify(episodes.map(e => e.id))) as TvRetentionPlan["selected"];
   }
@@ -100,7 +100,7 @@ export class TvRetentionRepo {
     if (retired ? selected.length > 0 : JSON.stringify(selected) !== JSON.stringify(plan.selected)) throw new Error("TV season selection changed");
     // The active selection is gone by the time the worker deletes files.
     const members = videoMembership(this.db);
-    if (retired) assertRetentionMembership(this.db,"tv",[...new Set(plan.selected.map(row => row.versionId))], members.shared);
+    if (retired) assertRetentionMembership(this.db,"tv",[...new Set(plan.selected.map(row => row.versionId))]);
     assertRetentionIdle(inventory.claims);
     const settings = this.db.query("SELECT value_json FROM settings WHERE id=1").get() as { value_json: string } | null;
     // The same parsed settings projection is hashed by the service; raw JSON order is not configuration identity.
@@ -110,21 +110,21 @@ export class TvRetentionRepo {
       throw new Error("TV retention configuration changed");
     const root = configuration.tv.managedRoot;
     const ids = plan.files.map((file) => file.id), placeholders = ids.map(() => "?").join(",");
-    if (sharedVersionFiles(this.db, members.shared, ids, { tv: plan.scope.targetId, episodes: plan.episodes.map(e => e.id) }).length)
+    if (sharedVersionFiles(this.db, ids, { tv: plan.scope.targetId, episodes: plan.episodes.map(e => e.id) }).length)
       throw new Error("TV object is shared outside the eviction set");
     const currentBindings = tvSeedBindings(this.db, ids);
     const expectedBindings = plan.downloads.flatMap((download) => download.fileIds.map((fileId) => ({ id: download.id,
       client_id: download.clientId, native_id: download.nativeId, location_json: download.locationJson, file_id: fileId })))
       .sort((a, b) => a.id - b.id || a.file_id.localeCompare(b.file_id));
     if (JSON.stringify(currentBindings) !== JSON.stringify(expectedBindings)) throw new Error("TV seed bindings changed");
-    for (const { name, quoted } of retentionRelations(this.db, members.shared)) {
+    for (const { name, quoted } of retentionRelations(this.db)) {
       if (["tv_version_files", "tv_version_file_episodes", "media_content_losses", "movie_version_files"].includes(name)) continue;
       if (this.db.query(`SELECT 1 FROM ${quoted} WHERE file_id IN (${placeholders}) LIMIT 1`).get(...ids))
         throw new Error("TV object has another domain reference");
     }
     const files = this.db.query<{ relative_path: string; size_bytes: number }, [string]>(
-      `SELECT relative_path,size_bytes FROM ${retentionFiles(members.shared)} WHERE id=?`);
-    const versions = members.shared ? "tv_version_keys" : "tv_versions";
+      `SELECT relative_path,size_bytes FROM ${retentionFiles()} WHERE id=?`);
+    const versions = "tv_version_keys";
     for (const file of plan.files) {
       const object = files.get(file.id);
       if (object?.relative_path !== file.relativePath || object.size_bytes !== file.sizeBytes ||
@@ -225,7 +225,7 @@ export class TvRetentionRepo {
       }
       const members = videoMembership(this.db);
       assertPublicationLinks(this.db, "tv", plan.scope.targetId);
-      const target = this.db.query(`SELECT entry_id,revision FROM ${publicationSql(members.shared).tv} WHERE id=?`).get(plan.scope.targetId) as { entry_id: number; revision: number } | null;
+      const target = this.db.query(`SELECT entry_id,revision FROM ${publicationSql().tv} WHERE id=?`).get(plan.scope.targetId) as { entry_id: number; revision: number } | null;
       if (!target) throw new Error("Unknown TV target");
       const restoredEpisodeIds: number[] = [];
       if (target.revision === plan.retiredRevision && !this.selected(plan.scope.targetId, plan.episodes).length) {

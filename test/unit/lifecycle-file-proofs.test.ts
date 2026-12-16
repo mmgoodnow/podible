@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { LifecycleStore, InventoryStore } from "@podible/lifecycle/store";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
@@ -7,25 +7,20 @@ import { ContentLossRepo } from "../../src/media/content-loss";
 import { ReleaseHealthRepo } from "../../src/media/release-health";
 import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
 import { readConsumerCount } from "../../src/media/torrent-retirement-query";
-import { finalizeJobJournalMigration } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { convertAndStart, offlineDatabase } from "../fixtures/offline-lifecycle";
 import { bindTransfer } from "../../src/db/lifecycle/bindings";
 import { BookVersions } from "../../src/db/lifecycle/book-versions";
 import { fileOrigins, versionDownloads } from "../../src/db/lifecycle/origins";
 import { BookAssets } from "../../src/library/book-assets";
 
 function converted(fixture: string) {
-  const db = new Database(":memory:");
-  db.exec("PRAGMA foreign_keys=ON");
-  runMigrations(db);
-  finalizeJobJournalMigration(db);
+  const db = offlineDatabase();
   db.exec(`
     INSERT INTO media_torrents(id,client_id,native_id,location_json,offer_key)
     VALUES(1,'a','aa','{}','key'),(2,'b','bb','{}','other'),(3,'c','cc','{}','reuse');
     ${fixture}
   `);
-  convertApplication(db);
+  convertAndStart(db);
   return db;
 }
 

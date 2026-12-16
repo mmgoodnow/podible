@@ -3,13 +3,13 @@ import { rebuildInventory } from "@podible/lifecycle/schema";
 import { importCatalog } from "./catalog";
 import { importAttempts, importTransfers, importReleases } from "./acquisitions";
 import { importVersions } from "./versions";
-import { migrateVideoVersions, videoVersionHistory } from "./video-versions";
+import { migrateVideoVersions, versionHistory } from "./video-versions";
 import { videoMembers } from "./video-members";
 import { migrateBookVersions } from "./book-versions";
 import { hidePendingEditions } from "./book-editions";
 import { stagePendingSingles } from "./import-parts";
 import { bindActivePublishers, preparePublications, pendingPublications } from "./publications";
-import { publicationReads } from "./publication-reads";
+import { publicationSql } from "./publication-reads";
 import { migrateFiles } from "./files";
 import { migrateTransfers, torrentSql } from "./transfers";
 import { importTransferFiles } from "./file-proofs";
@@ -20,7 +20,7 @@ import { migrateVideoAttemptKeys } from "./job-links";
 import { markInstalled } from "./installation";
 import { installDestinations } from "./writer-destinations";
 import { videoHistory } from "./video-attempts";
-import { bookEdges, videoTransfers } from "./transfer-links";
+import { bookEdges, sharedVideoTransfers } from "./transfer-links";
 import { requestReads } from "./request-reads";
 
 // Numeric IDs referenced by Seerr, jobs and clients stay in the catalog.
@@ -86,12 +86,12 @@ export function convertApplication(db: Database) {
     migrateVideoVersions(db);
     migrateBindings(db);
     markInstalled(db);
-    const history = requestReads(db);
-    const selections = publicationReads(db);
+    const history = requestReads;
+    const selections = publicationSql();
     const offers = dbSql.selectFrom(bookReleaseRows(db)).selectAll().compile();
     if (offers.parameters.length) throw new Error("Conversion requires a complete book release inventory");
     const replacements = new Map<string,string>([
-      ["media_torrents", torrentSql(true).records],
+      ["media_torrents", torrentSql().records],
       ["movie_targets",selections.movies], ["tv_targets",selections.tv], ["tv_active_episodes",selections.episodes],
       ["releases",`(${offers.sql})`],
       ["managed_content_files",`(SELECT k.id,f.path AS relative_path,f.size_bytes,k.probe_json,k.created_at
@@ -109,10 +109,10 @@ export function convertApplication(db: Database) {
     for (const kind of ["movie","tv"] as const) {
       const catalog = kind === "movie" ? "k.movie_id" : "k.entry_id,k.target_id";
       replacements.set(kind + "_versions", `(SELECT k.id,${catalog},h.acquisition_id,k.facts_json,h.created_at
-        FROM ${kind}_version_keys k JOIN ${videoVersionHistory(db,kind)} h ON h.version_id=k.id)`);
+        FROM ${kind}_version_keys k JOIN ${versionHistory(kind)} h ON h.version_id=k.id)`);
       replacements.set(kind + "_acquisitions", videoHistory(db,kind).attempts);
       replacements.set(kind + "_publications", pendingPublications(db,kind));
-      replacements.set(kind + "_acquisition_downloads", `(SELECT acquisition_id,torrent_id FROM ${videoTransfers(db,kind)})`);
+      replacements.set(kind + "_acquisition_downloads", `(SELECT acquisition_id,torrent_id FROM ${sharedVideoTransfers(kind)})`);
     }
     for (const [name, columns] of Object.entries(relations)) {
       const old = "original_" + name;

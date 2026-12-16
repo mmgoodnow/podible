@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { finalizeJobJournalMigration } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
 import { queueMovieAcquisition } from "../../src/movies/service";
@@ -19,8 +18,7 @@ const movie = {
 };
 function setup() {
   const db = new Database(":memory:");
-  runMigrations(db);
-  finalizeJobJournalMigration(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
 
   const users = [1, 2].map((n) =>
@@ -55,10 +53,11 @@ test("movie requests share compatible targets, retain user ownership and enqueue
     ).toThrow("failed enqueue");
     expect(repo.movies.acquisitions(first.targetId)).toHaveLength(0);
     let calls = 0;
-    const enqueue = () => {
+    const enqueue = (acquisitionId: number) => {
       calls++;
       return repo.createJob({
-        type: "reconcile",
+        type: "movie_acquire",
+        payload: { acquisitionId },
         idempotencyKey: "movie-fixture",
       }).id;
     };
@@ -80,7 +79,7 @@ test("last withdrawal closes unfinished work atomically; renewal starts a new gr
     const { requestId, targetId } = request();
     const withdraw = () => withdrawMediaRequest(repo, "movies", requestId);
     const old = "2020-01-01T00:00:00.000Z";
-    db.query("UPDATE movie_requests SET created_at=?").run(old);
+    db.query("UPDATE lifecycle_requests SET created_at=? WHERE id=?").run(old, "movie:" + requestId);
     db.query("UPDATE retention_events SET created_at=?").run(old);
     request();
     expect(repo.retention.lastRequestAt(targetId)).toBe(old);
@@ -115,7 +114,7 @@ test("movie writes respect execution fencing, version identity and publication r
     const a = repo.movies.startAcquisition(
       target.targetId,
       "initial",
-      () => repo.createJob({ type: "reconcile" }).id,
+      acquisitionId => repo.createJob({ type: "movie_acquire", payload: { acquisitionId } }).id,
     ).acquisition;
     const facts = {
       identityVerified: true,

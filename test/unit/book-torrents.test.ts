@@ -1,15 +1,15 @@
 import { expect, spyOn, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import bencode from "bencode";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { finalizeJobJournalMigration } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { runSnatch } from "../../src/library/service";
+import { queueAudioEditionRequest, recordAudioEditionPart, stageAudioEdition } from "../../src/library/audio-editions";
+import { PENDING_EDITION_SCORE } from "../../src/library/asset-selection";
+import { setJob } from "../fixtures/jobs";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { randomUUID } from "node:crypto";
 import { defaultSettings } from "../../src/settings";
@@ -45,14 +45,11 @@ const metainfo = (name = "book.mp3") =>
     },
   });
 
-async function fixture(native = false) {
+async function fixture() {
   const root = await fs.realpath(
     await fs.mkdtemp(path.join(os.tmpdir(), "book-transport-")),
   );
-  const db = new Database(":memory:");
-  db.exec("PRAGMA foreign_keys = ON");
-  runMigrations(db);
-  if (native) finalizeJobJournalMigration(db);
+  const db = openDatabase(":memory:");
   const repo = new BooksRepo(db);
   const book = repo.catalog.createBook({ title: "A book", author: "An author" });
   const settings = defaultSettings({ libraryRoot: root });
@@ -118,18 +115,29 @@ test("a confirmed book defect blocks advertised and derived aliases, resume and 
 });
 
 test.each(["complete", "ordinary stall", "explicit stall", "manual stall"])("application-owned book transfer: %s", async scenario => {
-  const f = await fixture(true);
+  const f = await fixture();
   try {
     const { release, record } = await f.attach();
     if (scenario === "manual stall") {
       const { bookManualSelectionKey } = await import("../../src/library/quality-state");
       f.repo.setJsonState(bookManualSelectionKey(f.book.id, release.media_type), { releaseTitle: release.title });
     }
+    let edition: { audioEditionRequestId: number; manifestationId: number; sequenceInManifestation: number; infoHash: string } | undefined;
+    if (scenario === "explicit stall") {
+      const request = queueAudioEditionRequest(f.repo, f.book.id, "narrated").jobId!;
+      const candidate = f.repo.assets.addManifestation({ bookId: f.book.id, kind: "audio", preferredScore: PENDING_EDITION_SCORE });
+      stageAudioEdition(f.repo, request, candidate.id, 1);
+      edition = { audioEditionRequestId: request, manifestationId: candidate.id, sequenceInManifestation: 0, infoHash: release.info_hash };
+    }
     const job = f.repo.createJob({ type: "download", releaseId: release.id, bookId: f.book.id,
       payload: scenario === "complete" ? {} : {
         telemetry: { stagnantSince: new Date(Date.now() - 11 * 60_000).toISOString() },
-        ...(scenario === "explicit stall" ? { audioEditionRequestId: 42 } : {}),
+        ...edition,
       } });
+    if (edition) {
+      recordAudioEditionPart(f.repo, edition.audioEditionRequestId, edition.manifestationId, 0, { releaseId: release.id, downloadJobId: job.id });
+      setJob(f.repo, edition.audioEditionRequestId, { status: "succeeded" });
+    }
     const ctx = { getSettings: () => f.settings, bookTorrentClient: f.client, onLog() {},
       downloadNetworkAvailable: async () => true };
     const step = () => operationDispatcher({ ...ctx, repo: new BooksRepo(f.db) })();
@@ -137,7 +145,8 @@ test.each(["complete", "ordinary stall", "explicit stall", "manual stall"])("app
     expect(await step()).toBe(true);
     if (scenario !== "complete") {
       expect(f.repo.getJobStatus(job.id)).toBe("cancelled");
-      expect(f.repo.listJobsByType("acquire")).toHaveLength(scenario === "ordinary stall" ? 1 : 0);
+      const replacements = f.repo.listJobsByType("acquire").filter(j => j.id !== edition?.audioEditionRequestId);
+      expect(replacements).toHaveLength(scenario === "ordinary stall" ? 1 : 0);
       expect(f.client.controls).toHaveLength(0);
       if (scenario === "ordinary stall") {
         const first = f.repo.listJobsByType("acquire")[0]!;
@@ -166,7 +175,7 @@ test.each(["complete", "ordinary stall", "explicit stall", "manual stall"])("app
 
 test.each(["removed", "client", "root token", "root path", "unchanged", "legacy receipt"])(
   "book inspection replay checks the original download binding: %s", async change => {
-    const f = await fixture(true);
+    const f = await fixture();
     const legacy = spyOn(RtorrentClient.prototype, "getImportSource").mockRejectedValue(new Error("Unexpected legacy lookup"));
     try {
       const { release, record } = await f.attach();
@@ -191,10 +200,10 @@ test.each(["removed", "client", "root token", "root path", "unchanged", "legacy 
         expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
         return;
       }
-      if (change === "removed") f.db.exec("DELETE FROM book_torrent_bindings");
-      if (change === "client") f.db.exec("UPDATE media_torrents SET client_id='transmission:replacement'");
-      if (change === "root token") f.db.run("UPDATE media_torrents SET root_token=?", [randomUUID()]);
-      if (change === "root path") f.db.exec("UPDATE media_torrents SET root_path=root_path || '/other'");
+      if (change === "removed") f.db.exec("DELETE FROM book_torrent_owners");
+      if (change === "client") f.db.exec("UPDATE lifecycle_transfers SET client_id='transmission:replacement'");
+      if (change === "root token") f.db.run("UPDATE torrent_keys SET root_token=?", [randomUUID()]);
+      if (change === "root path") f.db.exec("UPDATE torrent_keys SET root_path=root_path || '/other'");
       const inspect = spyOn(f.client, "inspect");
       await expect(step()).rejects.toThrow("Book inspection binding changed");
       expect(inspect).not.toHaveBeenCalled();
@@ -206,7 +215,7 @@ test.each(["removed", "client", "root token", "root path", "unchanged", "legacy 
   });
 
 test("interrupted completion resumes the same verified import without polling the client again", async () => {
-  const f = await fixture(true);
+  const f = await fixture();
   try {
     const { release, record } = await f.attach();
     f.repo.createJob({ type: "download", releaseId: release.id, bookId: f.book.id, payload: {} });
@@ -222,7 +231,7 @@ test("interrupted completion resumes the same verified import without polling th
     expect(f.repo.bookReleases.get(release.id)?.status).toBe("imported");
     const asset = f.repo.assets.listAssetsByBook(release.book_id)[0]!;
     inspect.mockClear();
-    f.db.exec("DELETE FROM book_torrent_bindings");
+    f.db.exec("DELETE FROM book_torrent_owners");
     f.client.records.clear();
     f.db.exec("DROP TRIGGER interrupt");
     f.db.exec("UPDATE operations SET due_ms=0 WHERE kind='download'");
@@ -411,9 +420,8 @@ test("unsafe metainfo and symlinked roots are rejected before an external add", 
 });
 
 for (const lost of [false,true]) test("reassignment requires proven detachment (lost link: "+lost+")", async () => {
-  const f = await fixture(true);
+  const f = await fixture();
   try {
-    convertApplication(f.db);
     const {binding} = await f.attach();
     if (lost) expect(f.db.run("DELETE FROM lifecycle_acquisition_transfers").changes).toBe(1);
     f.repo.catalog.deleteBook(f.book.id);
@@ -780,11 +788,10 @@ test("book recovery rechecks client state rather than trusting a saved stall", a
   } finally { await f.close(); }
 });
 
-for (const demand of ["library", "withdrawn", "shared", "renewed", "legacy-withdrawn"] as const)
+for (const demand of ["library", "withdrawn", "shared", "renewed"] as const)
 test(`stalled private downloads only replace a wanted item and never stop or delete the original: ${demand}`, async () => {
-  const f = await fixture(true);
+  const f = await fixture();
   try {
-    if (demand !== "legacy-withdrawn") convertApplication(f.db);
     const { release, record } = await f.attach();
     const job = f.repo.createJob({
       type: "download",
@@ -815,7 +822,7 @@ test(`stalled private downloads only replace a wanted item and never stop or del
       f.repo.getJobStatus(job.id) === "cancelled",
     ).toBe(true);
     const jobs = f.repo.listJobsByType("acquire");
-    expect(jobs).toHaveLength(demand.endsWith("withdrawn") ? 0 : 1);
+    expect(jobs).toHaveLength(demand === "withdrawn" ? 0 : 1);
     if (jobs.length) expect(JSON.parse(jobs[0]!.payload_json!).rejectedInfoHashes).toEqual([release.info_hash]);
     expect(f.client.controls).toHaveLength(0);
     expect(record.snapshot.state).toBe("downloading");

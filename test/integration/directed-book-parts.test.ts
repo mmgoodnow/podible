@@ -1,12 +1,9 @@
-import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { openDatabase } from "../../src/db";
 import { legacyWriterCommands } from "../fixtures/jobs";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
@@ -98,19 +95,14 @@ test.each(["audio","repair"] as const)("an upgrade cannot turn a %s assignment i
   } finally { rmSync(root,{recursive:true,force:true}); }
 });
 
-test.each(["fresh","conversion"])("one-part directed imports keep their exact writer across restart (%s)", async storage => {
+test.each(["restart", "revision 31"])("one-part directed imports keep their exact writer across %s", async mode => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "directed-single-")));
   const file = join(root, "app.sqlite");
   try {
     const groups:ReturnType<typeof stage>[] = [];
     const invalid:ReturnType<typeof stage>[] = [];
     {
-      using db = storage === "fresh" ? openDatabase(file) : new Database(file);
-      if (storage === "conversion") {
-        db.exec("PRAGMA foreign_keys=ON");
-        runMigrations(db);
-        finalizeJobJournalMigration(db);
-      }
+      using db = openDatabase(file);
       const repo = new BooksRepo(db);
       for (const kind of ["audio","repair"] as const) {
         for (const child of [false,true]) {
@@ -120,12 +112,15 @@ test.each(["fresh","conversion"])("one-part directed imports keep their exact wr
         }
         const wrong = stage(repo,root,kind,false,1);
         await produce(repo,root,wrong,0);
-        const loseAssignment = storage === "fresh" ? "DELETE FROM lifecycle_writer_destinations WHERE job_id=?"
-          : "UPDATE jobs SET payload_json=json_remove(payload_json,'$.repairReviewJobId','$.audioEditionRequestId') WHERE id=?";
-        expect(db.run(loseAssignment,[wrong.writers[0]!.id]).changes).toBe(1);
         invalid.push(wrong);
       }
-      if (storage === "conversion") convertApplication(db);
+      if (mode === "revision 31") {
+        legacyWriterCommands(db);
+        db.exec("DROP TABLE lifecycle_writer_destinations; UPDATE lifecycle_installation SET revision=31");
+      }
+      const loseAssignment = mode === "restart" ? "DELETE FROM lifecycle_writer_destinations WHERE job_id=?"
+        : "UPDATE jobs SET payload_json=json_remove(payload_json,'$.repairReviewJobId','$.audioEditionRequestId') WHERE id=?";
+      for (const group of invalid) expect(db.run(loseAssignment,[group.writers[0]!.id]).changes).toBe(1);
     }
     using db = openDatabase(file);
     const repo = new BooksRepo(db);
@@ -143,130 +138,114 @@ test.each(["fresh","conversion"])("one-part directed imports keep their exact wr
   } finally { rmSync(root,{recursive:true,force:true}); }
 });
 
-for (const storage of ["conversion", "shared upgrade"]) {
-  test(`directed writers failed before or after output can retry after ${storage}`, async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "directed-retry-")));
-    const file = join(root, "app.sqlite");
-    const groups: ReturnType<typeof stage>[] = [];
-    const cancelled: ReturnType<typeof stage>[] = [];
-    try {
-      {
-        using db = new Database(file);
-        db.exec("PRAGMA foreign_keys=ON");
-        runMigrations(db);
-        finalizeJobJournalMigration(db);
-        if (storage === "shared upgrade") convertApplication(db);
-        const repo = new BooksRepo(db);
-        const archived: number[] = [];
-        const claim = (job: ReturnType<typeof stage>["writers"][number]) => repo.operations.claim(job.type, {
-          id: repo.getJobExecution(job.id)!.run_id, concurrency: 1, leaseMs: 30_000,
-        })!;
-        for (const child of [false,true]) {
-          for (const archive of [false,true]) {
-            for (const committed of [false,true]) {
-              const group = stage(repo, root, archive ? "repair" : "audio", child);
-              const [a,b] = group.writers;
-              await produce(repo, root, group, 0);
-              repo.operations.advance(claim(a!), () => ({ to: "done" }));
-              if (committed) await produce(repo, root, group, 1);
-              repo.operations.advance(claim(b!), () => ({ to: "retry", reason: "interrupted", at: Date.now(), limit: 1 }));
-              if (archive) archived.push(group.bookId);
-              groups.push(group);
-            }
+test("directed writers failed before or after output can retry after shared upgrade", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "directed-retry-")));
+  const file = join(root, "app.sqlite");
+  const groups: ReturnType<typeof stage>[] = [];
+  const cancelled: ReturnType<typeof stage>[] = [];
+  try {
+    {
+      using db = openDatabase(file);
+      const repo = new BooksRepo(db);
+      const archived: number[] = [];
+      const claim = (job: ReturnType<typeof stage>["writers"][number]) => repo.operations.claim(job.type, {
+        id: repo.getJobExecution(job.id)!.run_id, concurrency: 1, leaseMs: 30_000,
+      })!;
+      for (const child of [false,true]) {
+        for (const archive of [false,true]) {
+          for (const committed of [false,true]) {
+            const group = stage(repo, root, archive ? "repair" : "audio", child);
+            const [a,b] = group.writers;
+            await produce(repo, root, group, 0);
+            repo.operations.advance(claim(a!), () => ({ to: "done" }));
+            if (committed) await produce(repo, root, group, 1);
+            repo.operations.advance(claim(b!), () => ({ to: "retry", reason: "interrupted", at: Date.now(), limit: 1 }));
+            if (archive) archived.push(group.bookId);
+            groups.push(group);
           }
-          // Even an exact output cannot turn cancellation into a failed writer.
-          const stopped = stage(repo, root, "audio", child);
-          await produce(repo, root, stopped, 1);
-          repo.markJobCancelled(stopped.writers[1]!.id);
-          if (child) archived.push(stopped.bookId);
-          cancelled.push(stopped);
         }
-        db.run(`CREATE TABLE terminal_history AS
-          SELECT j.id AS job_id,e.run_id,j.execution_generation AS generation,j.type,
-            CASE o.status WHEN 'done' THEN 'succeeded' ELSE o.status END AS status,
-            j.created_at AS updated_at,NULL AS error,1 AS attempt_count,NULL AS failure_json
-          FROM jobs j JOIN job_executions e ON e.job_id=j.id JOIN operations o ON o.id=e.run_id
-          WHERE j.book_id IN (SELECT value FROM json_each(?)) AND o.status IN ('done','failed','cancelled')`,
-          [JSON.stringify(archived)]);
-        db.exec("DELETE FROM operations WHERE id IN (SELECT run_id FROM terminal_history)");
-        if (storage === "conversion") convertApplication(db);
-        else {
-          legacyWriterCommands(db);
-          db.exec("DROP TABLE lifecycle_writer_destinations; UPDATE lifecycle_installation SET revision=26");
-        }
+        // Even an exact output cannot turn cancellation into a failed writer.
+        const stopped = stage(repo, root, "audio", child);
+        await produce(repo, root, stopped, 1);
+        repo.markJobCancelled(stopped.writers[1]!.id);
+        if (child) archived.push(stopped.bookId);
+        cancelled.push(stopped);
       }
-      using reopened = openDatabase(file);
-      const repo = new BooksRepo(reopened);
-      for (const group of groups) {
-        const [a,b] = group.writers;
-        expect(repo.getJobStatus(a!.id)).toBe("succeeded");
-        expect(repo.getJobStatus(b!.id)).toBe("failed");
-        expect(repo.retryJob(b!.id).status).toBe("queued");
-        expect(repo.acquisitionParts!.get("book:"+group.candidateId)?.slots.map(slot => slot.writer))
-          .toEqual([a!.id,b!.id]);
-        await publish(repo, root, group);
-        expect(repo.assets.listAssetsByManifestation(group.candidateId)).toHaveLength(2);
-      }
-      for (const group of cancelled) expect(repo.acquisitionParts!.get("book:"+group.candidateId)).toBeNull();
-    } finally { rmSync(root, { recursive: true, force: true }); }
-  });
+      db.run(`CREATE TABLE terminal_history AS
+        SELECT j.id AS job_id,e.run_id,j.execution_generation AS generation,j.type,
+          CASE o.status WHEN 'done' THEN 'succeeded' ELSE o.status END AS status,
+          j.created_at AS updated_at,NULL AS error,1 AS attempt_count,NULL AS failure_json
+        FROM jobs j JOIN job_executions e ON e.job_id=j.id JOIN operations o ON o.id=e.run_id
+        WHERE j.book_id IN (SELECT value FROM json_each(?)) AND o.status IN ('done','failed','cancelled')`,
+        [JSON.stringify(archived)]);
+      db.exec("DELETE FROM operations WHERE id IN (SELECT run_id FROM terminal_history)");
+      legacyWriterCommands(db);
+      db.exec("DROP TABLE lifecycle_writer_destinations; UPDATE lifecycle_installation SET revision=26");
+    }
+    using reopened = openDatabase(file);
+    const repo = new BooksRepo(reopened);
+    for (const group of groups) {
+      const [a,b] = group.writers;
+      expect(repo.getJobStatus(a!.id)).toBe("succeeded");
+      expect(repo.getJobStatus(b!.id)).toBe("failed");
+      expect(repo.retryJob(b!.id).status).toBe("queued");
+      expect(repo.acquisitionParts!.get("book:"+group.candidateId)?.slots.map(slot => slot.writer))
+        .toEqual([a!.id,b!.id]);
+      await publish(repo, root, group);
+      expect(repo.assets.listAssetsByManifestation(group.candidateId)).toHaveLength(2);
+    }
+    for (const group of cancelled) expect(repo.acquisitionParts!.get("book:"+group.candidateId)).toBeNull();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
 
-  test(`pre-slot explicit audio and repair writers survive ${storage} exactly once`, async () => {
-    const rank = "b".repeat(64);
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "directed-parts-")));
-    const file = join(root, "app.sqlite");
-    try {
-      const { groups, invalid, pending } = await (async () => {
-        using db = new Database(file);
-        db.exec("PRAGMA foreign_keys=ON");
-        runMigrations(db);
-        finalizeJobJournalMigration(db);
-        if (storage === "shared upgrade") convertApplication(db);
-        const repo = new BooksRepo(db);
-        const partial = stage(repo, root, "audio", true);
-        const child = partial.writers[1]!;
-        const claim = repo.operations.claim("import", { id: repo.getJobExecution(child.id)!.run_id, concurrency: 1, leaseMs: 30_000 })!;
-        await produce(repo, root, partial, 1);
-        repo.operations.advance(claim, () => ({ to: "done" }));
-        const groups = [stage(repo, root, "audio"), stage(repo, root, "repair"), partial, stage(repo, root, "repair", true)];
-        const audio = stage(repo, root, "audio", true);
-        const repair = stage(repo, root, "repair");
-        const moved = stage(repo, root, "repair", true);
-        const unbound = stage(repo, root, "audio", true);
-        const stripped = stage(repo, root, "repair");
-        const pending = stage(repo, root, "audio");
-        if (storage === "shared upgrade") {
-          legacyWriterCommands(db);
-          db.exec("DROP TABLE lifecycle_writer_destinations");
-        }
-        repo.setJsonState("acquisition:ranking:" + rank, { acquisitionId: "discovery:" + pending.request });
-        db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.remainingChoices',?) WHERE type='download' AND book_id=?",
-          [rank, pending.bookId]);
-        db.run(`UPDATE app_state SET value_json=json_set(value_json, '$.candidate.parts."1".importJobId', ?)
-          WHERE key=?`, [audio.writers[0]!.id, "book-audio-edition-request:" + audio.request]);
-        db.run("UPDATE jobs SET payload_json='{}' WHERE id=?", [repair.request]);
-        db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.sequenceInManifestation',0) WHERE id=?", [moved.writers[1]!.id]);
-        db.run("UPDATE jobs SET dedupe_key=NULL WHERE id=?", [unbound.writers[1]!.id]);
-        db.run("UPDATE jobs SET payload_json=json_remove(payload_json,'$.repairReviewJobId') WHERE book_id=?", [stripped.bookId]);
-        if (storage === "conversion") convertApplication(db);
-        else db.exec("UPDATE lifecycle_installation SET revision=26");
-        return { groups, invalid:[audio,repair,moved,unbound,stripped], pending };
-      })();
-      {
-        using db = openDatabase(file);
-        const repo = new BooksRepo(db);
-        for (const group of groups) {
-          const choice = repo.acquisitionParts!.get("book:" + group.candidateId);
-          expect(choice?.slots.map(slot => slot.writer)).toEqual(group.writers.map(job => job.id));
-          await publish(repo, root, group);
-        }
-        for (const group of invalid) expect(repo.acquisitionParts!.get("book:" + group.candidateId)).toBeNull();
-        expect(repo.recoveries.forPart("book:" + pending.candidateId, rank)?.ranking).toBe(rank);
-        expect(db.run("DELETE FROM lifecycle_choices WHERE id=?", ["book:" + pending.candidateId]).changes).toBe(1);
-        expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+test("pre-slot explicit audio and repair writers survive shared upgrade exactly once", async () => {
+  const rank = "b".repeat(64);
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "directed-parts-")));
+  const file = join(root, "app.sqlite");
+  try {
+    const { groups, invalid, pending } = await (async () => {
+      using db = openDatabase(file);
+      const repo = new BooksRepo(db);
+      const partial = stage(repo, root, "audio", true);
+      const child = partial.writers[1]!;
+      const claim = repo.operations.claim("import", { id: repo.getJobExecution(child.id)!.run_id, concurrency: 1, leaseMs: 30_000 })!;
+      await produce(repo, root, partial, 1);
+      repo.operations.advance(claim, () => ({ to: "done" }));
+      const groups = [stage(repo, root, "audio"), stage(repo, root, "repair"), partial, stage(repo, root, "repair", true)];
+      const audio = stage(repo, root, "audio", true);
+      const repair = stage(repo, root, "repair");
+      const moved = stage(repo, root, "repair", true);
+      const unbound = stage(repo, root, "audio", true);
+      const stripped = stage(repo, root, "repair");
+      const pending = stage(repo, root, "audio");
+      repo.setJsonState("acquisition:ranking:" + rank, { acquisitionId: "discovery:" + pending.request });
+      legacyWriterCommands(db);
+      db.exec("DROP TABLE lifecycle_writer_destinations");
+      db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.remainingChoices',?) WHERE type='download' AND book_id=?",
+        [rank, pending.bookId]);
+      db.run(`UPDATE app_state SET value_json=json_set(value_json, '$.candidate.parts."1".importJobId', ?)
+        WHERE key=?`, [audio.writers[0]!.id, "book-audio-edition-request:" + audio.request]);
+      db.run("UPDATE jobs SET payload_json='{}' WHERE id=?", [repair.request]);
+      db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.sequenceInManifestation',0) WHERE id=?", [moved.writers[1]!.id]);
+      db.run("UPDATE jobs SET dedupe_key=NULL WHERE id=?", [unbound.writers[1]!.id]);
+      db.run("UPDATE jobs SET payload_json=json_remove(payload_json,'$.repairReviewJobId') WHERE book_id=?", [stripped.bookId]);
+      db.exec("UPDATE lifecycle_installation SET revision=26");
+      return { groups, invalid:[audio,repair,moved,unbound,stripped], pending };
+    })();
+    {
+      using db = openDatabase(file);
+      const repo = new BooksRepo(db);
+      for (const group of groups) {
+        const choice = repo.acquisitionParts!.get("book:" + group.candidateId);
+        expect(choice?.slots.map(slot => slot.writer)).toEqual(group.writers.map(job => job.id));
+        await publish(repo, root, group);
       }
-      using reopened = openDatabase(file);
-      expect(new BooksRepo(reopened).acquisitionParts!.get("book:" + pending.candidateId)).toBeNull();
-    } finally { rmSync(root, { recursive: true, force: true }); }
-  });
-}
+      for (const group of invalid) expect(repo.acquisitionParts!.get("book:" + group.candidateId)).toBeNull();
+      expect(repo.recoveries.forPart("book:" + pending.candidateId, rank)?.ranking).toBe(rank);
+      expect(db.run("DELETE FROM lifecycle_choices WHERE id=?", ["book:" + pending.candidateId]).changes).toBe(1);
+      expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    }
+    using reopened = openDatabase(file);
+    expect(new BooksRepo(reopened).acquisitionParts!.get("book:" + pending.candidateId)).toBeNull();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

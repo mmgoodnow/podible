@@ -1,13 +1,10 @@
 import type { Database } from "bun:sqlite";
-import { usesLifecycle } from "./installation";
 
 // Catalog searches only need policies. Only readers of the actual selection
 // need to join publication state and its concurrency fence.
-export function publicationSql(shared: boolean) {
-  if (!shared) return { shared, moviePolicies: "movie_targets", tvPolicies: "tv_targets",
-    movies: "movie_targets", tv: "tv_targets", episodes: "tv_active_episodes" };
+export function publicationSql() {
   return {
-    shared, moviePolicies: "movie_target_keys", tvPolicies: "tv_target_keys",
+    moviePolicies: "movie_target_keys", tvPolicies: "tv_target_keys",
     movies: `(SELECT k.id,k.movie_id,k.policy_key,k.policy_json,v.id AS active_version_id,s.revision,k.created_at
       FROM movie_target_keys k JOIN lifecycle_publication_scopes s ON s.id=k.scope
       LEFT JOIN lifecycle_publications p ON p.item_id=k.scope AND p.status='active'
@@ -19,10 +16,6 @@ export function publicationSql(shared: boolean) {
       JOIN tv_version_keys v ON v.version_id=p.version_id AND v.target_id=i.target_id AND v.entry_id=i.entry_id
       WHERE i.item_id='tv:' || i.target_id || ':' || i.episode_id)`,
   };
-}
-
-export function publicationReads(db: Database) {
-  return publicationSql(usesLifecycle(db));
 }
 
 type PublishedItem = { itemId:string; versionId:number; episodeId:number|null };
@@ -40,19 +33,16 @@ export function oldPublisherEvidence(family: "movie" | "tv") {
 }
 
 export function publishedItems(db: Database, family: "movie" | "tv", attempt: {id:number; target_id:number}) {
-  const {shared,movies,episodes} = publicationReads(db);
+  const {movies,episodes} = publicationSql();
   assertPublicationLinks(db,family,attempt.target_id);
   const selected = family === "movie"
     ? `SELECT 'movie:' || id AS item_id, active_version_id AS version_id, NULL AS episode_id FROM ${movies} WHERE id=?1`
     : `SELECT 'tv:' || target_id || ':' || episode_id AS item_id, version_id, episode_id FROM ${episodes} WHERE target_id=?1`;
-  const ownership = shared
-    ? `JOIN lifecycle_publications p ON p.item_id=s.item_id AND p.status='active'
-        AND p.version_id='${family}:' || s.version_id AND p.publisher_id='${family}:' || a.id`
-    : `JOIN (SELECT id AS version_id,acquisition_id FROM ${family}_versions) v
-        ON v.version_id=s.version_id AND ${oldPublisherEvidence(family)}`;
+  const ownership = `JOIN lifecycle_publications p ON p.item_id=s.item_id AND p.status='active'
+        AND p.version_id='${family}:' || s.version_id AND p.publisher_id='${family}:' || a.id`;
   const rows = db.query<PublishedItem,[number,number]>(`
     SELECT s.item_id AS itemId,s.version_id AS versionId,s.episode_id AS episodeId
-    FROM (${selected}) s JOIN ${family}_${shared ? "attempt_keys" : "acquisitions"} a ON a.id=?2 AND a.target_id=?1
+    FROM (${selected}) s JOIN ${family}_attempt_keys a ON a.id=?2 AND a.target_id=?1
     ${ownership} ORDER BY s.episode_id`).all(attempt.target_id,attempt.id);
   if (rows.some(row => row.versionId !== rows[0]!.versionId)) throw new Error("Ambiguous publication version");
   return rows;
@@ -61,7 +51,7 @@ export function publishedItems(db: Database, family: "movie" | "tv", attempt: {i
 // A missing catalog link can hide an active version from presentation. Never
 // use its apparent absence as permission to retire, replace or repair it.
 export function assertPublicationLinks(db: Database, family: "movie" | "tv", targetId: number) {
-  if (usesLifecycle(db)) checkSharedLinks(db,family,targetId);
+  checkSharedLinks(db,family,targetId);
 }
 
 // Walk the stored publications, never the subset that joined successfully.

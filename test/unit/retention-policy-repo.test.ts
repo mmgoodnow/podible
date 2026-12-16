@@ -1,11 +1,10 @@
 import { expect, test } from "bun:test";
 import { seedJob } from "../fixtures/jobs";
-import { Database } from "bun:sqlite";
+import { openDatabase } from "../../src/db";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db/offline-migrations";
 import { BooksRepo } from "../../src/repo";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { prepareVideoStorage } from "../../src/media/video-storage";
@@ -13,8 +12,7 @@ import { retentionEvictionPlanSchema } from "../../src/media/retention-policy-ty
 
 async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "retention-fence-")));
-  const filename = path.join(root, "app.sqlite"), db = new Database(filename);
-  db.exec("PRAGMA journal_mode=WAL"); runMigrations(db);
+  const filename = path.join(root, "app.sqlite"), db = openDatabase(filename);
   const repo = new BooksRepo(db), settings = repo.getSettings();
   settings.movies.managedRoot = root; settings.movies.plexViewPath = "/fixture/movies"; repo.updateSettings(settings);
   const contentRoot = path.join(root, "objects"); await prepareVideoStorage(repo, contentRoot);
@@ -31,7 +29,7 @@ async function fixture() {
   const versionId = repo.movies.recordVersion(acquisition.id, facts, [{ id: fileId, relativePath, sizeBytes: 5000, probe: {} }]);
   repo.movies.selectVersion(request.targetId, versionId, 0); repo.movies.finishAcquisition(acquisition.id);
   const old = new Date(Date.now() - 90 * 86_400_000).toISOString();
-  db.query("UPDATE movie_requests SET created_at=?").run(old); db.query("UPDATE retention_events SET created_at=?").run(old);
+  db.query("UPDATE lifecycle_requests SET created_at=?").run(old); db.query("UPDATE retention_events SET created_at=?").run(old);
   const stat = await fs.stat(canonical, { bigint: true });
   const plan = retentionEvictionPlanSchema.parse({ id: randomUUID(), targetId: request.targetId, mode: "operator", reason: "Fixture eviction",
     expectedRevision: 1, expectedTargetRevision: 1, activeVersionId: versionId, intentRevision: 2, targetRevision: 2,
@@ -46,15 +44,15 @@ async function fixture() {
 }
 
 test("immediate eviction fence excludes another SQLite writer through the short synchronous effect", async () => {
-  await using f = await fixture(); const other = new Database(f.filename);
+  await using f = await fixture(); const other = openDatabase(f.filename);
   other.exec("PRAGMA busy_timeout=0");
   try {
     const result = f.repo.retention.withEvictionFence(f.eviction.id, () => {
-      expect(() => other.query("UPDATE movie_requests SET created_at=created_at WHERE target_id=?").run(f.request.targetId)).toThrow(/locked|busy/i);
+      expect(() => other.query("UPDATE lifecycle_requests SET created_at=created_at WHERE id='movie:' || ?").run(f.request.requestId)).toThrow(/locked|busy/i);
       return 42;
     });
     expect(result).toBe(42);
-    expect(() => other.query("UPDATE movie_requests SET created_at=created_at WHERE target_id=?").run(f.request.targetId)).not.toThrow();
+    expect(() => other.query("UPDATE lifecycle_requests SET created_at=created_at WHERE id='movie:' || ?").run(f.request.requestId)).not.toThrow();
   } finally { other.close(); }
 });
 
@@ -102,19 +100,25 @@ test("supersession cannot bless absent identities outside the immutable plan", a
   expect(f.repo.retention.eviction(f.eviction.id)!.finishedAt).toBeNull();
 });
 
-test("seed bindings are scoped to exact removal-file acquisitions, retaining all affected sibling bindings", async () => {
+test("seed bindings include every removal-file origin but not other downloads attempted for the same version", async () => {
   await using f = await fixture();
   const first = f.repo.movies.acquisitions(f.request.targetId)[0]!;
-  f.repo.movies.bindDownload(first.id, { clientId: "fixture-client", nativeId: "a".repeat(40) }, { rootId: "movies", relativePath: "old-seed" }, "old-release");
+  const original = f.repo.movies.bindDownload(first.id, { clientId: "fixture-client", nativeId: "a".repeat(40) }, { rootId: "movies", relativePath: "old-seed" }, "old-release");
+  f.repo.releaseHealth.bindMovieVersionSource(f.versionId, original);
   f.repo.movies.request(f.user.id, f.movie, defaultVideoQualityPolicy);
   const next = f.repo.movies.startAcquisition(f.request.targetId, "recovery", () => f.repo.createJob({ type: "metadata_hydration" }).id).acquisition;
   const id = randomUUID();
-  f.repo.movies.recordVersion(next.id, f.facts, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 5000, probe: {} }]);
+  const version = f.repo.movies.recordVersion(next.id, f.facts, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 5000, probe: {} }]);
   f.repo.movies.finishAcquisition(next.id);
-  for (const hash of ["b", "c"]) f.repo.movies.bindDownload(next.id, { clientId: "fixture-client", nativeId: hash.repeat(40) },
+  const bind = (hash: string) => f.repo.movies.bindDownload(next.id, { clientId: "fixture-client", nativeId: hash.repeat(40) },
     { rootId: "movies", relativePath: `new-seed-${hash}` }, `new-release-${hash}`);
-  expect(f.repo.retention.seedDownloads(f.request.targetId, [id]).map((row) => row.native_id).sort()).toEqual(["b".repeat(40), "c".repeat(40)]);
-  expect(f.repo.retention.seedDownloads(f.request.targetId, [id, id])).toHaveLength(2);
+  bind("b");
+  const source = bind("c");
+  expect(f.repo.retention.seedDownloads(f.request.targetId, [id])).toEqual([]);
+  f.repo.releaseHealth.bindMovieVersionSource(version, source);
+  const origins = (ids: string[]) => f.repo.retention.seedDownloads(f.request.targetId, ids).map(row => row.native_id).sort();
+  expect(origins([id, id])).toEqual(["c".repeat(40)]);
+  expect(origins([f.fileId, id])).toEqual(["a".repeat(40), "c".repeat(40)]);
   expect(f.repo.retention.seedDownloads(999, [id])).toEqual([]);
   expect(f.repo.retention.seedDownloads(f.request.targetId, [f.fileId]).map((row) => row.native_id)).toEqual(["a".repeat(40)]);
 });

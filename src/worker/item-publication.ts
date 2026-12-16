@@ -36,7 +36,7 @@ export function publicationSnapshot(repo:BooksRepo, writer:number, acquisition:s
   const coverage = jobs.versionFiles(version,items);
   if (coverage.some(row => !row.files.length)) throw new Error("Incomplete staged publication");
   const prior = fingerprint([version,sources.length === 1 ? source : sources,coverage]);
-  const choice = repo.acquisitionParts!.proof(version,"inline",sources.map(({source,fileIds}) => ({
+  const choice = repo.acquisitionParts.proof(version,"inline",sources.map(({source,fileIds}) => ({
     writer, release:source.key, transfer:source.transferId, nativeId:source.infoHash, files:fileIds,
   })));
   if (!choice) throw new Error("Publication changed: incomplete ordered choice");

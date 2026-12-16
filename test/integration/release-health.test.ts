@@ -1,11 +1,9 @@
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { openDatabase } from "../../src/db";
 import type { JobRow } from "../../src/app-types";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
@@ -20,8 +18,7 @@ import { createFixtureMovieServices, fixtureMovie, fixtureFacts } from "../fixtu
 
 async function setup(policy: VideoQualityPolicy = defaultVideoQualityPolicy) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), "release-health-")));
-  const db = new Database(path.join(root, "app.sqlite"));
-  runMigrations(db);
+  const db = openDatabase(path.join(root, "app.sqlite"));
   const repo = new BooksRepo(db);
   const settings = defaultSettings();
   Object.assign(settings.movies, { managedRoot: root, plexViewPath: "/data/views/plex/movies" });
@@ -282,10 +279,9 @@ test("a candidate reported nuked during Plex verification is fenced at final pro
   } finally { await s.close(); }
 });
 
-test.each([false,true])("a nuke after promotion queues a follow-up instead of attaching repair to the finishing job (converted=%s)", async converted => {
+test("a nuke after promotion queues a follow-up instead of attaching repair to the finishing job", async () => {
   const s = await setup();
   try {
-    if (converted) convertApplication(s.db);
     const old = await s.initial();
     s.fixture.addOffer("replacement", 1920);
     const firstReport = s.report(old.source.id);
@@ -432,7 +428,7 @@ test("unregistered tracker telemetry is not a confirmed nuke or an equal-tier pu
   const s = await setup();
   try {
     const old = await s.initial();
-    s.db.query("UPDATE media_torrents SET observation_json=? WHERE id=?")
+    s.db.query("UPDATE torrent_keys SET observation_json=? WHERE id=?")
       .run(JSON.stringify({ state: "seeding", message: "Unregistered torrent" }), old.source.id);
     expect(s.repo.releaseHealth.currentMovieNuke(s.request.targetId)).toBeNull();
     expect(s.repo.releaseHealth.isOfferBlocked(old.offer)).toBe(false);
@@ -461,10 +457,9 @@ test("reporting a failed earlier attempt does not misidentify the successfully i
   } finally { await s.close(); }
 });
 
-test("a confirmed hash on another client blocks converted movie bytes without granting replacement", async () => {
+test("a confirmed hash on another client blocks movie bytes without granting replacement", async () => {
   const s = await setup();
   try {
-    convertApplication(s.db);
     const old = await s.initial();
     const file = s.repo.movies.version(old.versionId)!.files[0]!;
     const alias = s.repo.bookTorrents.reserve({ bookId: s.repo.catalog.createBook({ title: "Other", author: "Fixture" }).id,
@@ -492,15 +487,34 @@ test("version source is pinned independently of mutable acquisition decisions", 
   } finally { await s.close(); }
 });
 
-test("ambiguous legacy lineage cannot reuse possibly nuked bytes or grant an equal-tier exception", async () => {
+test("a held source outside the acquisition can block publication but cannot authorize replacement", async () => {
+  const s = await setup();
+  try {
+    const old = await s.initial();
+    const version = "movie:" + old.versionId;
+    const held = s.repo.bookTorrents.reserve({ bookId: s.repo.catalog.createBook({ title: "Other", author: "Fixture" }).id,
+      clientId: "other-client", infoHash: "f".repeat(40), rootPath: s.root, rootToken: randomUUID() });
+    const source = s.repo.reuseTorrent({ clientId: held.client_id, nativeId: held.info_hash })!;
+    s.db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?", [version]);
+    s.db.run("INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES(?,?,?)",
+      [version, held.client_id, held.info_hash]);
+    expect(s.repo.releaseHealth.isMovieVersionBlocked(old.versionId)).toBe(false);
+    expect(s.report(source.id).replacements).toEqual([]);
+    expect(s.repo.releaseHealth.versionSources(old.versionId)).toEqual([]);
+    expect(s.repo.releaseHealth.isContentFileBlocked(s.repo.movies.version(old.versionId)!.files[0].id)).toBe(true);
+    expect(() => canReplaceConfirmedNuke(s.db, s.request.targetId, old.versionId)).toThrow("nuked release");
+  } finally { await s.close(); }
+});
+
+test("ambiguous movie lineage cannot reuse possibly nuked bytes or grant an equal-tier exception", async () => {
   const s = await setup();
   try {
     s.fixture.addOffer("stalled-before-original", 1920, true);
     const old = await s.initial(1280);
-    const acquisition = s.repo.movies.acquisitions(s.request.targetId)[0];
     const failed = s.repo.movies.downloads(s.request.targetId).find((entry) => entry.offer_key === "stalled-before-original")!;
-    s.db.query("DELETE FROM app_state WHERE key=?").run(`release-health:movie-version-source:${old.versionId}`);
-    s.repo.movies.decision(acquisition.id, {});
+    // The acquisition tried both downloads but has no proved origin for this version.
+    expect(s.db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?", ["movie:" + old.versionId]).changes).toBe(1);
+    expect(s.repo.releaseHealth.versionSources(old.versionId)).toEqual([]);
     expect(s.report(failed.id).replacements).toEqual([]);
     expect(s.repo.releaseHealth.currentMovieNuke(s.request.targetId)).toBeNull();
     expect(s.repo.releaseHealth.isContentFileBlocked(s.repo.movies.version(old.versionId)!.files[0].id)).toBe(true);

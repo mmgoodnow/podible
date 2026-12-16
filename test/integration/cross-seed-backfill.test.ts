@@ -6,7 +6,7 @@ import path from "node:path";
 import { advanceBackfill } from "../../src/worker/backfill-operation";
 import { key, verifyWaitingBackfill } from "../../src/media/backfill-progress";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
+import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import type { WorkerContext } from "../../src/worker/context";
 import { testWorker } from "../fixtures/native-worker";
@@ -32,9 +32,8 @@ function result(media: IndexerMedia, guid = "candidate"): SearchResult<IndexerMe
 function gateway(handler: (sources: { name: string }[], query: string, media: IndexerMedia, limit: number) => Promise<{ results: SearchResult<IndexerMedia>[]; failures: IndexerFailure[] }>): Pick<IndexerGateway, "search"> {
   return { search: ((sources, query, media, options) => handler(sources, query, media, options?.limit ?? 0)) as IndexerGateway["search"] };
 }
-async function fixture(native = false) {
+async function fixture() {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-backfill-")), db = openDatabase(path.join(root, "app.sqlite"));
-  if (native) finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db); repo.ensureSettings();
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
   const book = (media: "audio" | "ebook", title = "Retained work") => {
@@ -415,7 +414,7 @@ test("SQLite restart preserves provider cooldown progress, isolates failures and
 }, 15_000);
 
 test.each(["success", "cancel", "cooldown", "lost lease"])("native provider handoff: %s", async scenario => {
-  const f = await fixture(true);
+  const f = await fixture();
   try {
     f.book("audio"); f.book("ebook");
     const requestId = randomUUID(), sources = async () => [source];

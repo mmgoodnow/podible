@@ -30,8 +30,7 @@ test("recent rails use real publication dates, bounded SQL and no private pendin
   const result = readHomeRecent(db, { now: "2026-11-04T00:00:00Z", limit: 1 });
   const sql = queries.mock.calls.map(([statement]) => statement);
   queries.mockRestore();
-  expect(sql.filter(statement => !/FROM (sqlite_schema|lifecycle_installation)/.test(statement))).toHaveLength(4);
-  expect(sql).toHaveLength(6); // One marker and revision check for both catalogs.
+  expect(sql).toHaveLength(4); // No installation probes on the read path.
   expect(result.movies.map(m => m.title)).toEqual(["Newly published"]);
   expect(result.movies[0]!.publishedAt).toBe("2026-11-02T00:00:00Z");
   expect(result.movies[0]!.posterUrl).toBeNull();

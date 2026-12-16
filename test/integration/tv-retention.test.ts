@@ -1,15 +1,12 @@
 import { setJob, seedJob } from "../fixtures/jobs";
 import { AttemptStore } from "@podible/lifecycle/store";
-import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { finalizeJobJournalMigration } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { openDatabase } from "../../src/db";
 import { publishSharedVersion, requestSharedItem } from "../fixtures/shared-version";
 import { BooksRepo } from "../../src/repo";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
@@ -35,38 +32,40 @@ const catalog = { key: "tvdb:700", tvdbId: 700, tmdbId: 1700, title: "Whole Seas
 const jobWaitMs = 20_000;
 const integrationTimeoutMs = jobWaitMs + 10_000;
 
-async function fixture(options: { native?: boolean; identicalMembers?: boolean; multi?: boolean } = {}) {
+async function fixture(options: { identicalMembers?: boolean; multi?: boolean; crossSeasonFile?: boolean } = {}) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-retention-")));
-  const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
-  if (options.native) finalizeJobJournalMigration(db);
+  const db = openDatabase(path.join(root, "app.sqlite"));
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.tv.managedRoot = path.join(root, "tv"); settings.tv.plexViewPath = "/server/tv"; settings.tv.plexSectionId = "3";
   settings.movies.plexUrl = "http://plex.fixture.invalid"; settings.movies.plexToken = "private-plex-token"; repo.updateSettings(settings);
   const roots = tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath); await prepareVideoStorage(repo, roots.contentRoot);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "tv-retention", username: "admin", isAdmin: true });
-  const request = repo.tv.request(user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.slice(0, options.multi ? 4 : 3).map((episode) => episode.key));
+  const request = repo.tv.request(user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.slice(0, options.multi || options.crossSeasonFile ? 4 : 3).map((episode) => episode.key));
   const key = { namespace: "tv-target", id: String(request.targetId) };
   repo.retention.request(key, { expectedRevision: 0, reason: "Explicit complete season request" });
-  const acquisition = repo.tv.startAcquisition(request.targetId, "initial", () => seedJob(repo, { type: "metadata_hydration", ...(options.native ? {} : {status: "succeeded" as const}) }).id, request.requestId).acquisition;
+  const acquisition = repo.tv.startAcquisition(request.targetId, "initial", () => seedJob(repo, { type: "metadata_hydration", status: "succeeded" }).id, request.requestId).acquisition;
   const seedDir = path.join(settings.tv.managedRoot, "downloads", "season-pack"); await fs.mkdir(seedDir, { recursive: true });
   const files: { id: string; relativePath: string; sizeBytes: number; probe: Record<string, unknown>; episodeIds: number[];
     canonical: string; seed: string; name: string; bytes: Buffer<ArrayBuffer> }[] = [];
-  for (const [index, episodeId] of request.episodeIds.entries()) {
+  const coverage = request.episodeIds.map(id => [id]);
+  if (options.crossSeasonFile) coverage[2]!.push(...coverage.pop()!);
+  for (const [index, episodeIds] of coverage.entries()) {
     const id = randomUUID(), relativePath = `files/${id.slice(0, 2)}/${id}.mkv`, canonical = path.join(roots.contentRoot, relativePath);
     const bytes = Buffer.alloc(8192, options.identicalMembers ? 65 : index + 65), name = `member-${index + 1}.mkv`, seed = path.join(seedDir, name);
     await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, bytes); await fs.copyFile(canonical, seed);
-    files.push({ id, relativePath, sizeBytes: bytes.length, probe: {}, episodeIds: [episodeId], canonical, seed, name, bytes });
+    files.push({ id, relativePath, sizeBytes: bytes.length, probe: {}, episodeIds, canonical, seed, name, bytes });
   }
+  repo.tv.bindDownload(acquisition.id, { clientId, nativeId: torrentHash }, { rootId: "tv", relativePath: "season-pack" }, "verified-season-pack");
   const versionId = repo.tv.recordVersion(acquisition.id, { identityVerified: true,
     source: { ref: { clientId, nativeId: torrentHash }, offerKey: "verified-season-pack" } },
     files.map(({ id, relativePath, sizeBytes, probe, episodeIds }) => ({ id, relativePath, sizeBytes, probe, episodeIds })));
   repo.tv.stagePublication(request.targetId, versionId, 0); repo.tv.promotePublication(request.targetId, versionId, 0); repo.tv.clearPublication(request.targetId, versionId);
   repo.tv.finishAcquisition(acquisition.id);
-  repo.tv.bindDownload(acquisition.id, { clientId, nativeId: torrentHash }, { rootId: "tv", relativePath: "season-pack" }, "verified-season-pack");
-  await reconcileTvView(repo.tv, roots);
-  const views = tvViewEntries(repo.tv, roots).map((entry) => path.join(roots.viewRoot, entry.relativePath));
+  // Plex cannot render a combined file across seasons. Audit the selected file directly.
+  if (!options.crossSeasonFile) await reconcileTvView(repo.tv, roots);
+  const views = options.crossSeasonFile ? [] : tvViewEntries(repo.tv, roots).map((entry) => path.join(roots.viewRoot, entry.relativePath));
   const old = new Date(Date.now() - 90 * 86_400_000).toISOString();
-  db.query("UPDATE tv_requests SET created_at=?").run(old); db.query("UPDATE retention_events SET created_at=?").run(old);
+  db.query("UPDATE lifecycle_requests SET created_at=?").run(old); db.query("UPDATE retention_events SET created_at=?").run(old);
   const scope = { targetId: request.targetId, scheme: "tvdb:aired", seasonNumber: 1 };
   const requests: string[] = [], rpcCalls: string[] = [], logs: string[] = [];
   const playback: { active: boolean; unwatched: Set<string>; wrongIds: boolean } = { active: false, unwatched: new Set(), wrongIds: false };
@@ -141,9 +140,8 @@ test("whole-season audit uses exact global episode history and real independent 
   expect(JSON.stringify(result)).not.toContain("private-plex-token"); expect(f.rpcCalls.every((method) => method === "torrent-get")).toBe(true);
 });
 
-for (const converted of [false, true]) test(`TV cleanup ignores completed history but guards a returning job (converted=${converted})`, async () => {
+test("TV cleanup ignores completed history but guards a returning job", async () => {
   await using f = await fixture();
-  if (converted) convertApplication(f.db);
   const jobId = f.db.transaction(() => {
     let last = 0;
     for (let i = 0; i < 105; i++) {
@@ -161,7 +159,6 @@ for (const converted of [false, true]) test(`TV cleanup ignores completed histor
 
 test("TV pressure and eviction work without compatibility views and reject an unmapped active episode", async () => {
   await using f = await fixture();
-  convertApplication(f.db);
   expect(f.db.query(`SELECT name FROM sqlite_schema
     WHERE name IN ('movie_targets','tv_targets','tv_active_episodes')`).all()).toEqual([]);
   expect(f.repo.tvRetention.pressureCandidates(0, 0).scopes).toEqual([f.scope]);
@@ -178,16 +175,14 @@ test("TV pressure and eviction work without compatibility views and reject an un
 
 test("TV cleanup rechecks file membership after queuing", async () => {
   await using f = await fixture();
-  convertApplication(f.db);
   const queued = await f.queue();
   f.repo.tvRetention.assert(queued.evictionId!);
   f.db.run("UPDATE lifecycle_versions SET file_manifest=NULL WHERE id='tv:1'");
   expect(() => f.repo.tvRetention.assert(queued.evictionId!)).toThrow(/membership is incomplete/);
 });
 
-test("converted season retention blocks incomplete file storage without inspecting another season's paths", async () => {
+test("season retention blocks incomplete file storage without inspecting another season's paths", async () => {
   await using f = await fixture({ multi: true });
-  convertApplication(f.db);
   const audit = () => f.service().audit(f.scope);
   f.db.run("UPDATE lifecycle_files SET path='outside-season' WHERE id=?", ["managed:" + f.files[3]!.id]);
   const before = await audit();
@@ -202,7 +197,6 @@ test("converted season retention blocks incomplete file storage without inspecti
 
 test("fresh shared demand reverses a queued season cleanup", async () => {
   await using f = await fixture();
-  convertApplication(f.db);
   const queued = await f.queue();
   requestSharedItem(f.db, `tv:${f.scope.targetId}:${f.request.episodeIds[0]}`);
   await f.start();
@@ -216,8 +210,7 @@ for (const added of [1, 2]) test(`extending an old Seerr request for season ${ad
   const request = { userId: f.user.id, entry: catalog, policy: defaultVideoQualityPolicy,
     origin: { instance: "fixture", externalRequestId: 7, source: {} } };
   const old = f.repo.tv.requestApproved({ ...request, episodeKeys: [added === 1 ? "tvdb:7004" : "tvdb:7001"] });
-  f.db.run("UPDATE tv_requests SET created_at='2020-01-01' WHERE id=?", [old.requestId]);
-  convertApplication(f.db);
+  f.db.run("UPDATE lifecycle_requests SET created_at='2020-01-01' WHERE id='tv:' || ?", [old.requestId]);
   expect((await f.service().audit(f.scope)).eligible).toBe(true);
   f.repo.tv.requestApproved({ ...request, episodeKeys: ["tvdb:7004","tvdb:7001"] });
   const seasonOne = await f.service().audit(f.scope);
@@ -228,7 +221,6 @@ for (const added of [1, 2]) test(`extending an old Seerr request for season ${ad
 
 test("TV cleanup protects the view while a library rebuild is queued", async () => {
   await using f = await fixture();
-  convertApplication(f.db);
   const queued = await f.queue();
   const rebuild = f.repo.createJob({ type: "tv_reconcile" });
   expect(() => f.repo.tvRetention.assert(queued.evictionId!)).toThrow(/library/);
@@ -236,9 +228,8 @@ test("TV cleanup protects the view while a library rebuild is queued", async () 
   f.repo.tvRetention.assert(queued.evictionId!);
 });
 
-for (const converted of [false,true]) test(`TV cleanup distinguishes terminal failure from a real retry (converted=${converted})`, async () => {
+test("TV cleanup distinguishes terminal failure from a real retry", async () => {
   await using f = await fixture();
-  if (converted) convertApplication(f.db);
   const { acquisition } = f.repo.tv.startAcquisition(f.scope.targetId, "recovery", () =>
     seedJob(f.repo, { type: "metadata_hydration", status: "failed" }).id, f.request.requestId);
   expect(acquisition.finished_at).toBeNull();
@@ -249,7 +240,6 @@ for (const converted of [false,true]) test(`TV cleanup distinguishes terminal fa
 
 test("TV cleanup ignores evidence-only membership until reserved", async () => {
   await using f = await fixture();
-  convertApplication(f.db);
   const attempts = new AttemptStore(f.db);
   const item = `tv:${f.scope.targetId}:${f.request.episodeIds[0]}`;
   attempts.start({ id: "independent", reason: "repair", createdAt: new Date().toISOString(), itemIds: [] });
@@ -261,7 +251,6 @@ test("TV cleanup ignores evidence-only membership until reserved", async () => {
 
 test("TV cleanup protects a shared item without an attempt key", async () => {
   await using f = await fixture();
-  convertApplication(f.db);
   const queued = await f.queue();
   new AttemptStore(f.db).start({ id: "independent", reason: "repair", createdAt: new Date().toISOString(),
     itemIds: [`tv:${f.scope.targetId}:${f.request.episodeIds[0]}`] });
@@ -270,7 +259,6 @@ test("TV cleanup protects a shared item without an attempt key", async () => {
 
 for (const late of [false, true]) test(`TV cleanup protects an unprojected version (late=${late})`, async () => {
   await using f = await fixture();
-  convertApplication(f.db);
   expect((await f.service().audit(f.scope)).eligible).toBe(true);
   const queued = late && await f.queue();
   publishSharedVersion(f.db, f.files[0]!.id);
@@ -290,18 +278,15 @@ test("a change to the retention reserve invalidates a queued TV eviction plan", 
   for (const file of f.files) expect(await fs.readFile(file.canonical)).toEqual(file.bytes);
 });
 
-for (const storage of ["original","converted"]) test(`season cleanup preserves another season in the same request, version and seed store (${storage})`, async () => {
-  await using f = await fixture({ native: true, multi: true });
-  if (storage === "converted") convertApplication(f.db);
+test("season cleanup preserves another season in the same request, version and seed store", async () => {
+  await using f = await fixture({ multi: true });
   const { repo, request, scope } = f;
   const check = (absent: boolean) => {
-    if (storage === "original") return;
     const store = repo.itemJobs.store;
     for (const [n, episode] of request.episodeIds.entries())
       expect(store.item(`tv:${scope.targetId}:${episode}`)).toMatchObject({ claims: 1, evicted: absent && n < 3 });
   };
   check(false);
-  for (const job of repo.listJobsByType("metadata_hydration")) repo.markJobCancelled(job.id);
   const survivor = f.files[3]!;
   const link = tvViewEntries(repo.tv, f.roots).find(entry => entry.contentPath === survivor.canonical)!;
   expect(repo.tvRetention.pressureCandidates(0, 0).scopes.map(row => row.seasonNumber)).toEqual([1, 2]);
@@ -335,7 +320,7 @@ for (const storage of ["original","converted"]) test(`season cleanup preserves a
 
 for (const mode of ["watched-subset", "wrong-episode-ids", "playback", "bad-seed-label", "wrong-seed-hash", "incomplete-seed", "corrupt-seed", "hash-budget", "loss", "missing-mount", "partial-request", "cross-season-file"] as const) {
   test(`whole-season removal blocks ${mode} without changing requests, selection or bytes`, async () => {
-    await using f = await fixture();
+    await using f = await fixture({ crossSeasonFile: mode === "cross-season-file" });
     if (mode === "watched-subset") f.playback.unwatched.add("103");
     if (mode === "wrong-episode-ids") f.playback.wrongIds = true;
     if (mode === "playback") f.playback.active = true;
@@ -347,12 +332,8 @@ for (const mode of ["watched-subset", "wrong-episode-ids", "playback", "bad-seed
     if (mode === "loss") f.db.query("INSERT INTO media_content_losses(file_id,namespace,target_id,operation_id,observed_at) VALUES(?,'tv-target',?,?,?)")
       .run(f.files[0]!.id, f.scope.targetId, randomUUID(), new Date().toISOString());
     if (mode === "missing-mount") await fs.unlink(path.join(f.roots.contentRoot, ".podible-content.json"));
-    if (mode === "partial-request") f.db.query("DELETE FROM tv_request_episodes WHERE request_id=? AND episode_id=?").run(f.request.requestId, f.request.episodeIds[2]!);
-    if (mode === "cross-season-file") {
-      const extra = f.repo.tv.request(f.user.id, catalog, defaultVideoQualityPolicy, [catalog.episodes[3]!.key]);
-      f.db.query(`INSERT INTO tv_version_file_episodes(version_id,file_id,entry_id,episode_id)
-        SELECT version_id,file_id,entry_id,? FROM tv_version_file_episodes WHERE file_id=?`).run(extra.episodeIds.at(-1)!, f.files[0]!.id);
-    }
+    if (mode === "partial-request") f.db.run("DELETE FROM lifecycle_request_items WHERE id=? AND item_id=?",
+      ["tv:" + f.request.requestId, `tv:${f.scope.targetId}:${f.request.episodeIds[2]}`]);
     const selected = f.repo.tv.activeEpisodes(f.scope.targetId), before = f.repo.retention.get(f.key), result = await f.service().audit(f.scope);
     expect(result.eligible).toBe(false);
     const evicted = await f.service().evict({ ...f.scope, operationId: randomUUID(), expectedRevision: result.revision, reason: "Must be blocked" });
@@ -360,6 +341,7 @@ for (const mode of ["watched-subset", "wrong-episode-ids", "playback", "bad-seed
     expect(f.repo.listJobsByType("tv_retention_cleanup")).toHaveLength(0);
     for (const file of f.files) expect(await fs.readFile(file.canonical)).toEqual(file.bytes);
     if (mode === "watched-subset") expect(codes(result)).toContain("whole-season-watch-unverified");
+    if (mode === "partial-request") expect(codes(result)).toContain("partial-or-absent-season-demand");
     if (mode === "loss") expect(codes(result)).toContain("content-loss");
     if (mode === "cross-season-file") expect(codes(result)).toContain("cross-season-file");
   });
@@ -423,9 +405,8 @@ test("identical-sized identical-byte pack members still persist only one exact s
   expect(bytes).toBe(f.files.reduce((sum, file) => sum + file.sizeBytes, 0) * 4);
 }, integrationTimeoutMs);
 
-for (const storage of ["original","converted"]) test(`SQLite removes the complete single-season target while retaining requests, seed bytes and registrations (${storage})`, async () => {
+test("SQLite removes the complete single-season target while retaining requests, seed bytes and registrations", async () => {
   await using f = await fixture();
-  if (storage === "converted") convertApplication(f.db);
   await f.start();
   const queued = await f.queue(); expect(queued.status).toBe("queued");
   await f.wait(queued.jobId!, "succeeded");
@@ -473,9 +454,8 @@ for (const checkpoint of ["file-staged", "file-unlinked"] as const) {
 }
 
 test("TV restoration repairs only the superseded season, not an unverified episode in another season", async () => {
-  await using f = await fixture({ native: true, multi: true });
+  await using f = await fixture({ multi: true });
   const { repo, roots, scope } = f;
-  for (const job of repo.listJobsByType("metadata_hydration")) repo.markJobCancelled(job.id);
   const views = tvViewEntries(repo.tv, roots);
   const other = f.files[3]!;
   const link = views.find(entry => entry.contentPath === other.canonical)!;
@@ -505,8 +485,7 @@ test("TV restoration repairs only the superseded season, not an unverified episo
 
 test.each(["settings drift", "retry with replaced bytes", "retry with intact bytes"])(
   "TV restoration after returning demand: %s", async scenario => {
-    await using f = await fixture({ native: true });
-    for (const job of f.repo.listJobsByType("metadata_hydration")) f.repo.markJobCancelled(job.id);
+    await using f = await fixture();
     const views = tvViewEntries(f.repo.tv, f.roots);
     const queued = await f.queue();
     const jobId = queued.jobId!;
@@ -570,8 +549,7 @@ test.each(["settings drift", "retry with replaced bytes", "retry with intact byt
 
 test.each(["staged file", "owner marker", "lease"])(
   "superseded TV eviction preserves staging when the %s changes at file-restored-linked", async race => {
-    await using f = await fixture({ native: true });
-    for (const job of f.repo.listJobsByType("metadata_hydration")) f.repo.markJobCancelled(job.id);
+    await using f = await fixture();
     const queued = await f.queue();
     const jobId = queued.jobId!;
     f.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [jobId]);
@@ -624,7 +602,7 @@ test("withdrawing one of two claims restores the other viewer's season without r
   await using f = await fixture();
   const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: "second", username: "second", isAdmin: false });
   const other = f.repo.tv.request(user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.slice(0, 3).map(ep => ep.key));
-  f.db.query("UPDATE tv_requests SET created_at=? WHERE id=?").run(f.repo.tv.requestById(f.request.requestId)!.created_at, other.requestId);
+  f.db.query("UPDATE lifecycle_requests SET created_at=? WHERE id='tv:' || ?").run(f.repo.tv.requestById(f.request.requestId)!.created_at, other.requestId);
   const queued = await f.queue();
   withdrawTvRequest(f.repo, f.request.requestId);
   await f.start();
@@ -690,9 +668,8 @@ test("TV retention router is administrator-only, strict and bounded; preview met
 
 for (const checkpoint of ["file-staged", "file-unlinked"]) {
   test(`application season cleanup resumes after ${checkpoint} without touching seed copies`, async () => {
-    await using f = await fixture({ native: true });
+    await using f = await fixture();
     const files = f.files;
-    for (const job of f.repo.listJobsByType("metadata_hydration")) f.repo.markJobCancelled(job.id);
     const queued = await f.queue();
     const id = queued.jobId!;
     f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(id);

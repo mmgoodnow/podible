@@ -6,6 +6,44 @@ import { convertLifecycle, verifyConversion } from "../src/db/lifecycle/convert"
 import { convertApplication } from "../src/db/lifecycle/application";
 import { usesLifecycle } from "../src/db/lifecycle/installation";
 import { readBookEditions } from "../src/db/lifecycle/book-editions";
+import type { AssetRow, ManifestationRow } from "../src/app-types";
+import { PENDING_EDITION_SCORE, selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset } from "../src/library/asset-selection";
+
+// Freeze the old eligibility query here. Rehearsal must compare what the old
+// library actually served, not run the new publication reader on both sides.
+function previousSelections(db: Database) {
+  const options = db.query<ManifestationRow,[number]>(`SELECT m.* FROM manifestations m
+    WHERE m.preferred_score<>${PENDING_EDITION_SCORE}
+    AND EXISTS (SELECT 1 FROM assets a JOIN asset_files f ON f.asset_id=a.id
+      WHERE a.manifestation_id=m.id AND a.book_id=m.book_id
+        AND (m.kind='audio' OR a.mime IN ('application/epub+zip','application/pdf')))
+    AND NOT EXISTS (SELECT 1 FROM assets a JOIN asset_files f ON f.asset_id=a.id
+      JOIN releases r ON r.id=a.source_release_id
+      WHERE a.manifestation_id=m.id AND r.status='failed')
+    AND NOT EXISTS (SELECT 1 FROM assets part WHERE part.manifestation_id=m.id AND NOT EXISTS (
+      SELECT 1 FROM assets a JOIN asset_files f ON f.asset_id=a.id
+      WHERE a.manifestation_id=m.id AND a.book_id=m.book_id
+        AND a.sequence_in_manifestation=part.sequence_in_manifestation))
+    AND NOT EXISTS (SELECT 1 FROM assets part WHERE part.manifestation_id=m.id
+      GROUP BY part.manifestation_id
+      HAVING MAX(part.sequence_in_manifestation)-MIN(part.sequence_in_manifestation)+1
+        <> COUNT(DISTINCT part.sequence_in_manifestation))
+    AND NOT EXISTS (SELECT 1 FROM assets a JOIN asset_files f ON f.asset_id=a.id
+      WHERE a.manifestation_id=m.id
+      GROUP BY a.id HAVING
+        (a.kind='multi' AND SUM(f.size)<>a.total_size))
+    AND m.book_id=? ORDER BY m.preferred_score DESC,m.created_at DESC,m.id DESC`);
+  const files = db.query<AssetRow,[number,number]>(`SELECT a.*,m.preferred_score AS manifestation_preferred_score
+    FROM assets a JOIN manifestations m ON m.id=a.manifestation_id
+    WHERE a.book_id=? AND m.id=? AND EXISTS (SELECT 1 FROM asset_files f WHERE f.asset_id=a.id)
+    ORDER BY a.sequence_in_manifestation,a.id`);
+  return db.query<{id:number},[]>("SELECT id FROM books ORDER BY id").all().map(({id}) => {
+    const choices = options.all(id).map(manifestation => ({ manifestation, containers: files.all(id,manifestation.id) }));
+    const audio = selectPreferredAudioManifestation(choices);
+    const ebook = selectPreferredDownloadableEbookAsset(choices.filter(c => c.manifestation.kind==="ebook").flatMap(c => c.containers));
+    return [id,audio?.manifestation.id,ebook?.manifestation_id];
+  });
+}
 
 function selections(db: Database) {
   return db.query<{id:number},[]>("SELECT id FROM books ORDER BY id").all().map(({id}) => {
@@ -21,7 +59,7 @@ function rehearseApplication(source: string, copy: string, inventory: string) {
   {
     using db = new Database(copy, { readwrite: true });
     db.exec("PRAGMA journal_mode=DELETE");
-    const before = selections(db);
+    const before = previousSelections(db);
     convertApplication(db);
     if (JSON.stringify(before) !== JSON.stringify(selections(db)))
       throw new Error("Book selection changed during conversion");

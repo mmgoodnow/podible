@@ -149,7 +149,7 @@ export class RetentionRepo implements TransactionalRepository {
 
   lastRequestAt(targetId: number): string | null {
     const row = this.db.query(`SELECT MAX(created_at) AS requested FROM (
-      SELECT created_at FROM ${requestReads(this.db).movie} WHERE target_id=?
+      SELECT created_at FROM ${requestReads.movie} WHERE target_id=?
       UNION ALL SELECT created_at FROM retention_events WHERE namespace='movie-target' AND resource_id=? AND action='requested'
     )`).get(targetId, String(targetId)) as { requested: string | null };
     return latestRetentionRequest(this.db, row.requested, { movie: targetId });
@@ -175,13 +175,7 @@ export class RetentionRepo implements TransactionalRepository {
   }
 
   seedDownloads(targetId: number, fileIds: string[]) {
-    const downloads = fileOrigins(this.db,fileIds,"movie:" + targetId) ?? this.db.query(`SELECT DISTINCT t.* FROM media_torrents t
-      JOIN movie_acquisition_downloads d ON d.torrent_id=t.id JOIN movie_acquisitions a ON a.id=d.acquisition_id
-      JOIN movie_versions h ON h.acquisition_id=a.id
-      JOIN movie_version_files f ON f.version_id=h.id
-      WHERE a.target_id=? AND f.file_id IN (SELECT value FROM json_each(?))`).all(targetId, JSON.stringify(fileIds)) as {
-        id: number; client_id: string; native_id: string; location_json: string; offer_key: string; observation_json: string | null;
-      }[];
+    const downloads = fileOrigins(this.db,fileIds,"movie:" + targetId);
     return [...new Map(downloads.map((download) => [download.id, download])).values()];
   }
 
@@ -195,7 +189,7 @@ export class RetentionRepo implements TransactionalRepository {
       if (!resource || resource.revision !== plan.expectedRevision) throw new Error("Retention intent changed before eviction");
       this.guardSettings(plan);
       const members = videoMembership(this.db);
-      const target = retentionMovieTarget(this.db, members.shared, plan.targetId);
+      const target = retentionMovieTarget(this.db, plan.targetId);
       if (target.revision !== plan.expectedTargetRevision || target.active_version_id !== plan.activeVersionId)
         throw new Error("Movie selection changed before eviction");
       this.guardMovieReferences(plan, members);
@@ -216,7 +210,7 @@ export class RetentionRepo implements TransactionalRepository {
       if (!eviction || eviction.finishedAt) throw new Error("Unknown or completed eviction intent");
       const plan = eviction.plan, resource = this.get({ namespace: "movie-target", id: String(plan.targetId) });
       const members = videoMembership(this.db);
-      const target = retentionMovieTarget(this.db, members.shared, plan.targetId);
+      const target = retentionMovieTarget(this.db, plan.targetId);
       if (resource?.desiredPresence !== "evicted" || resource.revision !== plan.intentRevision ||
           target.active_version_id !== null || target.revision !== plan.targetRevision) throw new Error("Eviction superseded by newer demand or selection");
       this.guardSettings(plan);
@@ -263,7 +257,7 @@ export class RetentionRepo implements TransactionalRepository {
       if (all.length !== plan.files.length || new Set(all).size !== all.length || plan.files.some((file) => !all.includes(file.id)))
         throw new Error("Supersession evidence must partition the exact planned object identities");
       const members = videoMembership(this.db);
-      const target = retentionMovieTarget(this.db, members.shared, plan.targetId);
+      const target = retentionMovieTarget(this.db, plan.targetId);
       const required = (this.db.query(`SELECT DISTINCT file_id FROM ${members.movie} WHERE version_id=?`).all(plan.activeVersionId) as { file_id: string }[]).map((row) => row.file_id);
       const available = required.length > 0 && required.every((fileId) => evidence.verifiedPresentObjectIds.includes(fileId));
       let selectionRestored = false;
@@ -294,9 +288,9 @@ export class RetentionRepo implements TransactionalRepository {
     if (!pastRequestGrace([this.lastRequestAt(plan.targetId)], Math.min(Date.now(), Date.parse(plan.createdAt))))
       throw new Error("Fresh or unknown movie demand protects this resource");
     assertRetentionIdle(retentionClaims(this.db, { movie: plan.targetId }));
-    const ownedVersionIds = movieVersionsForTarget(this.db, members.shared, plan.targetId);
+    const ownedVersionIds = movieVersionsForTarget(this.db, plan.targetId);
     if (!ownedVersionIds.includes(plan.activeVersionId)) throw new Error("Movie version ownership changed");
-    if (moviePublicationConflict(this.db, members.shared, plan.targetId, ownedVersionIds))
+    if (moviePublicationConflict(this.db, plan.targetId, ownedVersionIds))
       throw new Error("Movie version remains selected outside the eviction set");
     const references = this.db.query<{file_id:string},[string]>(`SELECT DISTINCT file_id
       FROM ${members.movie} WHERE version_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(ownedVersionIds));
@@ -304,12 +298,12 @@ export class RetentionRepo implements TransactionalRepository {
     const actual = references.map(row => row.file_id).filter(id => !retired.has(id) || plan.files.some(file => file.id === id)).sort();
     const expected = plan.files.map(file => file.id).sort();
     if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error("Movie file inventory changed");
-    if (sharedVersionFiles(this.db, members.shared, expected, { movie: plan.targetId, ownedVersionIds }).length)
+    if (sharedVersionFiles(this.db, expected, { movie: plan.targetId, ownedVersionIds }).length)
       throw new Error("Movie object is shared outside the eviction set");
     const settings = parseSettings((this.db.query("SELECT value_json FROM settings WHERE id=1").get() as { value_json: string }).value_json);
     const files = this.db.query<{ relative_path: string; size_bytes: number }, [string]>(
-      `SELECT relative_path,size_bytes FROM ${retentionFiles(members.shared)} WHERE id=?`);
-    for (const { name, quoted } of retentionRelations(this.db, members.shared)) {
+      `SELECT relative_path,size_bytes FROM ${retentionFiles()} WHERE id=?`);
+    for (const { name, quoted } of retentionRelations(this.db)) {
       if (name === "movie_version_files") continue;
       if (this.db.query(`SELECT 1 FROM ${quoted} WHERE file_id IN (SELECT value FROM json_each(?)) LIMIT 1`).get(JSON.stringify(expected)))
         throw new Error("Movie object is referenced by another media domain");

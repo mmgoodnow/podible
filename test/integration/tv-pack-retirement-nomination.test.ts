@@ -1,10 +1,9 @@
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { adoptContentFile } from "../../src/media/content-store";
 import { reuseDigest } from "../../src/media/reuse-plan";
@@ -30,8 +29,7 @@ type SourceFault = "legacy" | "unbound" | "wrong-location" | "extra-member" | "w
 async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-pack-nomination-")));
   const dbPath = path.join(root, "app.sqlite");
-  const db = new Database(dbPath);
-  runMigrations(db);
+  const db = openDatabase(dbPath);
   const repo = new BooksRepo(db);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "tv-pack-nomination", username: "viewer", isAdmin: false });
   const request = repo.tv.request(user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.map(ep => ep.key));
@@ -116,7 +114,8 @@ test("verified pack records exact pre-promotion provenance, survives post-commit
     const key = tvPackRetirementNominationKey(s.targetId, pack.versionId);
     const state = () => s.db.query("SELECT * FROM app_state WHERE key=?").get(key);
     const originalReceipt = state();
-    const reopened = new Database(s.dbPath, { readonly: true });
+    const reopened = openDatabase(s.dbPath);
+    reopened.exec("PRAGMA query_only=ON");
     try { expect(new BooksRepo(reopened).tv.packRetirementNomination(s.targetId, pack.versionId)).toEqual(expected); }
     finally { reopened.close(); }
     await expect(s.publish(pack.versionId, { guard: { ...guard, verifyRoster: async () => { throw new Error("unexpected replay verify"); } } })).resolves.toBe(true);
@@ -157,8 +156,8 @@ test("invalid legacy source receipts and bindings do not block playback promotio
   const s = await fixture();
   try {
     const old = await s.previous();
-    s.db.query("UPDATE media_torrents SET location_json=? WHERE id=?").run("{invalid", old[0]!.torrentId);
-    s.db.query("UPDATE tv_versions SET facts_json=json_set(facts_json,'$.source.manifest.files',NULL) WHERE id=?").run(old[1]!.versionId);
+    s.db.query("UPDATE torrent_keys SET location_json=? WHERE id=?").run("{invalid", old[0]!.torrentId);
+    s.db.query("UPDATE tv_version_keys SET facts_json=json_set(facts_json,'$.source.manifest.files',NULL) WHERE id=?").run(old[1]!.versionId);
     const pack = await s.makeVersion(s.episodeIds.slice(0, 3).map(id => [id]), { pack: true });
     await expect(s.publish(pack.versionId, { guard: s.guard() })).resolves.toBe(true);
     expect(s.read(pack.versionId)?.superseded.map(source => source.versionId)).toEqual([old[2]!.versionId]);

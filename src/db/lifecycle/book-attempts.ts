@@ -1,10 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { AttemptStore, ReleaseStore } from "@podible/lifecycle/store";
-import { usesLifecycle } from "./installation";
 import type { ReleaseStatus } from "../../app-types";
 import type { DB } from "../schema";
 import { sql, type Selectable } from "kysely";
-import { dbSql, preCutoverSql, typedGet } from "../typed";
+import { dbSql, typedGet } from "../typed";
 
 // A wrong-file review continues the job that published the reported assets,
 // never whichever job most recently touched the release.
@@ -51,12 +50,7 @@ export function migrateBookAttempts(db: Database) {
 
 type BookOffer = Selectable<DB["book_offers"]> & { provider: string; provider_guid: string | null };
 
-export function bookOfferKeys(db: Database) {
-  return usesLifecycle(db) ? "book_offers" : "releases";
-}
-
 export function bookReleaseRows(db: Database) {
-  if (!usesLifecycle(db)) return preCutoverSql(db).selectFrom("releases").selectAll().as("r");
   return dbSql.selectFrom("book_offers as o")
     .innerJoin("lifecycle_acquisitions as a", join => join.on("a.id", "=", sql<string>`'book:' || o.id`))
     .innerJoin("lifecycle_acquisition_releases as x", "x.acquisition_id", "a.id")
@@ -70,7 +64,6 @@ export function bookReleaseRows(db: Database) {
 // Retry reopens the attempt, but the failed source must stay hidden until
 // its files have passed verification and publication commits.
 export function importReopened(db: Database, releaseId: number, jobId: number) {
-  if (!usesLifecycle(db)) return true; // Legacy jobs have only the execution fence.
   return !!db.query(`SELECT 1 FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
     WHERE j.id=? AND j.type IN ('download','import') AND j.release_id=? AND a.id='book:' || j.release_id
       AND a.status='open' AND a.phase='failed'`).get(jobId, releaseId);
@@ -98,9 +91,9 @@ class BookAttempts {
   }
 }
 
-export function writeBookRelease<T>(db: Database, guard: () => void, write: (attempts: BookAttempts | null) => T): T {
+export function writeBookRelease<T>(db: Database, guard: () => void, write: (attempts: BookAttempts) => T): T {
   return db.transaction(() => {
     guard();
-    return write(usesLifecycle(db) ? new BookAttempts(db) : null);
+    return write(new BookAttempts(db));
   }).immediate();
 }

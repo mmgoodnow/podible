@@ -279,7 +279,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
 
 export async function processImportJob(ctx: WorkerContext, job: JobRow): Promise<"done"> {
   const payload:ImportJobPayload = {
-    ...JSON.parse(job.payload_json ?? "{}"), ...ctx.repo.acquisitionParts?.requireDestination(job),
+    ...JSON.parse(job.payload_json ?? "{}"), ...ctx.repo.acquisitionParts.requireDestination(job),
   };
   if (!job.release_id) {
     throw new Error("Import job missing release_id");

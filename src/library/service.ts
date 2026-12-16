@@ -1,5 +1,5 @@
 import { bookFormats, bookJobs } from "../media/formats";
-import { bookTransferIntent, directedSearch, type AutoAcquireOptions } from "../media/book-search";
+import { directedSearch, type AutoAcquireOptions } from "../media/book-search";
 import { planAdmission, type Writer } from "@podible/engine/demand";
 import { ownsPart, resumeParts, submitParts, type PartEvidence } from "@podible/engine/parts";
 import { BooksRepo } from "../repo";
@@ -182,7 +182,7 @@ function holdsPart(repo: BooksRepo, release: ReleaseRow, writer: JobRow) {
   if (writer.release_id !== release.id || writer.book_id !== release.book_id) return false;
   if (writer.status === "queued" || writer.status === "running") return true;
   if (writer.status !== "failed" || release.status === "failed") return false;
-  return !!repo.bookReservations(release.book_id,[release.media_type])?.some(row => row.job === writer.id);
+  return repo.bookReservations(release.book_id,[release.media_type]).some(row => row.job === writer.id);
 }
 
 // The asset commits before the worker acknowledges the job. Check the
@@ -453,7 +453,7 @@ export async function runSnatch(
   // supplying this position, including when it finished before we resumed.
   const join = (existing:ReleaseRow): SnatchResult => {
     checkEditionReplay(existing);
-    if (runtime.choiceId && repo.acquisitionParts) {
+    if (runtime.choiceId) {
       const choice = repo.acquisitionParts.get(runtime.choiceId);
       const id = choice?.slots[partIndex]?.writer;
       const writer = id && repo.getJob(id);
@@ -507,7 +507,6 @@ export async function runSnatch(
     if (initialParts && partIndex === 0) stageBookUpgrade(repo, {
       bookId: request.bookId, media: request.mediaType, candidateId: manifestationId,
       parts: initialParts, baseline: null, preflight: null, manual: runtime.automatic ? undefined : true,
-      selection: initialParts > 1 && !repo.acquisitionParts ? orderedSelection(runtime) : undefined,
     });
 
     const reason = runtime.bookRepair ? "recovery" : runtime.bookUpgrade ? "upgrade" : "initial";
@@ -544,11 +543,11 @@ export async function runSnatch(
         audioEditionRequestId: runtime.audioEditionRequestId,
       }
     });
-    if (runtime.choiceId) repo.acquisitionParts?.delegate({
+    if (runtime.choiceId) repo.acquisitionParts.delegate({
       id:runtime.choiceId,position:partIndex,offer:offer.key,writer:job.id,release:"book:"+release.id,
     });
     if (partIndex === 0 && registration?.previousJobId && !runtime.returningPart)
-      repo.acquisitionParts?.pinCoordinator("book:" + manifestationId,registration.previousJobId,job.id);
+      repo.acquisitionParts.pinCoordinator("book:" + manifestationId,registration.previousJobId,job.id);
     if (runtime.audioEditionRequestId !== undefined)
       recordAudioEditionPart(repo, runtime.audioEditionRequestId, manifestationId, sequenceInManifestation,
         { releaseId: release.id, downloadJobId: job.id });
@@ -584,10 +583,9 @@ function returningEdition(repo: BooksRepo, request: SnatchGroupRequest, runtime:
   const { bookId, mediaType, parts } = request;
   const choices = repo.acquisitionParts;
   const current = orderedSelection(runtime);
-  const choice = current && choices?.match(mediaType+":"+bookId,current.offers);
-  if (choices && !choice) return;
+  const choice = current && choices.match(mediaType+":"+bookId,current.offers);
+  if (!choice) return;
   const releases = repo.bookReleases.forBook(bookId).filter(row => row.media_type === mediaType);
-  if (!choices && !releases.some(row => row.status === "imported")) return;
   const matched: (ReleaseRow | { id: undefined; info_hash: string })[] = [];
   const imports = new Set<number>();
   const evidence: PartEvidence[] = [];
@@ -599,10 +597,10 @@ function returningEdition(repo: BooksRepo, request: SnatchGroupRequest, runtime:
       row.provider === part.provider && (part.providerGuid ? row.provider_guid === part.providerGuid : row.url === part.url));
     if (candidates.length > 1) return;
     const release = candidates[0];
-    const writer = choice?.slots[index]?.writer;
-    const job = choice ? (writer ? repo.getJob(writer) : null) : release && repo.listReleaseDownloadJobs(release.id)[0];
-    if (choice && (writer ? !job || !release || job.release_id !== release.id :
-        release && repo.listReleaseDownloadJobs(release.id).length)) return;
+    const writer = choice.slots[index]?.writer;
+    const job = writer ? repo.getJob(writer) : null;
+    if (writer ? !job || !release || job.release_id !== release.id :
+        release && repo.listReleaseDownloadJobs(release.id).length) return;
     if (!release || !job) {
       // A withdrawal can settle an add without ever handing it to a child.
       // Only the original ordered selection can prove an unqueued suffix.
@@ -612,38 +610,24 @@ function returningEdition(repo: BooksRepo, request: SnatchGroupRequest, runtime:
       continue;
     }
     if (job.book_id !== bookId || repo.jobAuthority(job) !== "request") return;
-    if (choice) {
-      if (repo.bookChoice(job)?.id !== choice.id) return;
-      id = Number(choice.version!.slice("book:".length));
-    } else {
-      const saved = bookTransferIntent.parse(JSON.parse(job.payload_json ?? "{}"));
-      if (!saved.manifestationId || saved.sequenceInManifestation !== index || saved.infoHash !== release.info_hash ||
-          saved.audioEditionRequestId !== undefined || saved.repairReviewJobId !== undefined || (id && id !== saved.manifestationId)) return;
-      id = saved.manifestationId;
-    }
+    if (repo.bookChoice(job)?.id !== choice.id) return;
+    id = Number(choice.version!.slice("book:".length));
     const owner = bookPartWriter(repo,release,job,id,index);
     if (owner.assetId !== undefined) imports.add(owner.assetId);
     evidence.push({offer,source:{writer:owner,release:"book:"+release.id}});
     matched.push(release);
   }
-  if (!id || (!imports.size && !choice) || imports.size === parts.length) return;
+  if (!id || imports.size === parts.length) return;
   const edition = repo.assets.getManifestation(id);
   const intent = pendingBookReview(repo,bookId,mediaType,id);
   if (edition?.book_id !== bookId || edition.kind !== mediaType || edition.preferred_score !== PENDING_EDITION_SCORE ||
       !intent || intent.baseline !== null || intent.parts !== parts.length) return;
   if (intent.selection && (!current || intent.selection.offers.some((key,i) => key !== current.offers[i]))) return;
-  const owner = choice?.owner ?? intent.selection?.jobId;
+  const owner = choice.owner;
   const parent = owner && repo.getJob(owner);
   const releasedOwner = parent && parent.type === bookJobs.acquire && parent.book_id === bookId &&
     parent.status === "cancelled" ? parent.id : null;
-  if (choice) {
-    if (!resumeParts(choice,evidence,{releasedOwner})) return;
-  } else {
-    // Pre-conversion jobs only have a positional receipt, not a reservation.
-    const gap = evidence.findIndex(part => !part.source);
-    if (evidence.some(part => part.source?.writer.state === "archived") ||
-        (gap >= 0 && (!releasedOwner || evidence.slice(gap).some(part => part.source)))) return;
-  }
+  if (!resumeParts(choice,evidence,{releasedOwner})) return;
   if (repo.assets.listAssetsByManifestation(id).some(asset => !imports.has(asset.id))) return;
   if (!bookAutomaticUpgradeAllowed(repo, bookId, mediaType) || repo.assets.editions(bookId)[mediaType] ||
       repo.assets.isManifestationBlocked(id)) throw new Error("Returning book edition is no longer eligible");
@@ -737,13 +721,13 @@ export async function dispatchSnatchGroup(
       : repo.assets.addManifestation(input).id);
     if (runtime.audioEditionRequestId !== undefined) stageAudioEdition(repo, runtime.audioEditionRequestId, id, request.parts.length);
     const choices = repo.acquisitionParts;
-    if (!returning && request.parts.length > 1) choices?.start({
+    if (!returning && request.parts.length > 1) choices.start({
       id:"book:"+id,version:"book:"+id,owner:runtime.registration?.previousJobId ?? null,
       offers:request.parts.map((part,index) => snatchOffer({...part,bookId:request.bookId,mediaType:request.mediaType},
         runtime.selectedCopiesByPart?.[index]?.selected).key),
     });
     const registration = runtime.registration;
-    if (choices && request.parts.length > 1 && registration?.previousJobId && registration.remainingChoices)
+    if (request.parts.length > 1 && registration?.previousJobId && registration.remainingChoices)
       repo.recoveries.coordinate("book:"+id,registration.previousJobId,registration.remainingChoices);
     return id;
   });
@@ -774,7 +758,7 @@ export async function dispatchSnatchGroup(
     dispatch = await submitParts({
       parts: request.parts,
       before: () => runtime.assertWanted?.(),
-      reservation: choices && choiceId ? {
+      reservation: choiceId ? {
         role:"delegate", read:() => choices.get(choiceId),
         receipt:(_part,result) => choices.delegatedReceipt(result.jobId,"book:"+result.release.id,result.release.info_hash),
       } : undefined,
@@ -853,7 +837,7 @@ export function triggerAutoAcquire(
 ): number {
   return repo.transaction(() => {
     const requested = media.length ? media : bookFormats;
-    const pending = directedSearch(options) ? [] : (repo.bookWriters(bookId,requested) ?? []).filter(row => !row.specific);
+    const pending = directedSearch(options) ? [] : repo.bookWriters(bookId,requested).filter(row => !row.specific);
     const byId = new Map(pending.map(row => [row.job,row.writer]));
     const groups = new Map<number,Writer[]>();
     const { needed,joined,actions } = planAdmission(requested,pending.map(({job,items,writer}) => {

@@ -69,39 +69,7 @@ function activeAcquisition(
   bookId: number,
   media: MediaType,
 ): boolean {
-  const reserved = ctx.repo.bookReservations(bookId,[media]);
-  if (reserved) return reserved.length > 0;
-  const active = (job: JobRow) =>
-    job.status === "queued" || job.status === "running";
-  if (
-    ctx.repo.listJobsByType("acquire").some((job) => {
-      if (!active(job)) return false;
-      const payload = JSON.parse(job.payload_json ?? "{}");
-      return (
-        (job.book_id ?? payload.bookId) === bookId &&
-        (!Array.isArray(payload.media) ||
-          payload.media.length === 0 ||
-          payload.media.includes(media))
-      );
-    })
-  )
-    return true;
-  const releases = new Set(
-    ctx.repo
-      .bookReleases.forBook(bookId)
-      .filter((release) => release.media_type === media)
-      .map((release) => release.id),
-  );
-  return ["download", "import"].some((type) =>
-    ctx.repo
-      .listJobsByType(type as "download" | "import")
-      .some(
-        (job) =>
-          active(job) &&
-          job.release_id !== null &&
-          releases.has(job.release_id),
-      ),
-  );
+  return ctx.repo.bookReservations(bookId,[media]).length > 0;
 }
 
 /** Match shared inbox evidence, then atomically dispatch missing-media acquisition and its receipts. */

@@ -1,6 +1,6 @@
-import { videoTransferSource } from "../db/lifecycle/transfer-links";
+import { sharedVideoTransfers } from "../db/lifecycle/transfer-links";
 import { torrentSql } from "../db/lifecycle/transfers";
-import { publicationReads } from "../db/lifecycle/publication-reads";
+import { publicationSql } from "../db/lifecycle/publication-reads";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 
@@ -23,9 +23,9 @@ export function readStewardshipTitles(db: Database, input: StewardshipTitleInput
     for (const row of rows) addBook(row.id,row.title);
   }
   if (screen.length) {
-    const { shared, moviePolicies, tvPolicies, episodes } = publicationReads(db);
-    const transfers = videoTransferSource(shared);
-    const { keys } = torrentSql(shared);
+    const { moviePolicies, tvPolicies, episodes } = publicationSql();
+    const transfers = sharedVideoTransfers;
+    const { keys } = torrentSql();
     const slots = screen.map(() => "?").join(",");
     const rows = db.query(`WITH candidates AS (
       SELECT DISTINCT d.torrent_id AS id,'movies' AS media,t.id AS target_id,m.tmdb_id AS tmdb_id,NULL AS entry_id,

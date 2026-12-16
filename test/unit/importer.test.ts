@@ -1,12 +1,10 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import JSZip from "jszip";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 import { openDatabase } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
 import { processImportJob } from "../../src/worker/imports";
 import { processReconcileJob } from "../../src/worker/maintenance";
 import { defaultSettings } from "../../src/settings";
@@ -32,18 +30,16 @@ function tempDir(prefix: string): string {
   return dir;
 }
 
-function setupRepo(): { db: Database; repo: BooksRepo } {
-  const db = new Database(":memory:");
-  runMigrations(db);
+function setupRepo() {
+  const db = openDatabase(":memory:");
   return { db, repo: new BooksRepo(db) };
 }
 
 describe("importer file selection", () => {
-  function fixture(mediaType: "audio" | "ebook", shared = true) {
+  function fixture(mediaType: "audio" | "ebook") {
     const source = tempDir("books-selection-");
     const library = tempDir("books-library-");
-    const db = shared ? openDatabase(":memory:") : new Database(":memory:");
-    if (!shared) runMigrations(db);
+    const db = openDatabase(":memory:");
     const repo = new BooksRepo(db);
     const { id: bookId } = repo.catalog.createBook({ title: "Test", author: "Author" });
     const release = repo.bookReleases.create({ bookId, provider: "fixture", title: "Test", mediaType,
@@ -53,8 +49,8 @@ describe("importer file selection", () => {
     return { source, library, repo, release, run, [Symbol.dispose]() { duration.mockRestore(); db.close(); } };
   }
 
-  test.each([true, false])("explicit M4B parts retain selection order and exact coverage (shared=%s)", async shared => {
-    using f = fixture("audio", shared);
+  test("explicit M4B parts retain selection order and exact coverage", async () => {
+    using f = fixture("audio");
     const first = path.join(f.source, "z.m4b");
     const second = path.join(f.source, "a.m4b");
     writeFileSync(first, "one");
@@ -129,31 +125,28 @@ describe("importer file selection", () => {
   });
 });
 
-for (const shared of [true, false]) test(`import status and file ownership commit together and replay without source (shared=${shared})`, async () => {
+test("import status and file ownership commit together and replay without source", async () => {
   const root = tempDir("podible-book-commit-");
   const file = path.join(root, "library.sqlite");
   const source = path.join(root, "fixture.pdf");
   writeFileSync(source, "%PDF-1.4\nfixture");
   const settings = defaultSettings({ libraryRoot: path.join(root, "library") });
-  const open = () => shared ? openDatabase(file) : new Database(file);
   const context = (repo: BooksRepo) => ({ repo, getSettings: () => settings, onLog() {} });
-  const db = open();
-  if (!shared) runMigrations(db);
+  const db = openDatabase(file);
   const repo = new BooksRepo(db);
   const { id: bookId } = repo.catalog.createBook({ title: "Test", author: "Author" });
   const release = repo.bookReleases.create({ bookId, provider: "fixture", title: "Test PDF",
     mediaType: "ebook", infoHash: "a".repeat(40), url: "https://example.test", status: "downloaded" });
   const job = repo.createJob({ type: "import", bookId, releaseId: release.id,
     payload: { basePath: source, selectedPaths: [source] } });
-  const [table, column] = shared ? ["lifecycle_acquisitions", "phase"] : ["releases", "status"];
-  db.exec(`CREATE TEMP TRIGGER stop_import BEFORE UPDATE OF ${column} ON ${table}
-    WHEN NEW.${column}='imported' BEGIN SELECT RAISE(ABORT,'completion blocked'); END;`);
+  db.exec(`CREATE TEMP TRIGGER stop_import BEFORE UPDATE OF phase ON lifecycle_acquisitions
+    WHEN NEW.phase='imported' BEGIN SELECT RAISE(ABORT,'completion blocked'); END;`);
   await expect(processImportJob(context(repo), job)).rejects.toThrow("completion blocked");
   expect(repo.assets.listAssetsByBook(bookId)).toHaveLength(0);
   expect(repo.assets.listManifestationsByBook(bookId)).toHaveLength(0);
   expect(repo.bookReleases.get(release.id)?.status).toBe("downloaded");
   expect(repo.listJobsByType("acquire")).toHaveLength(0);
-  if (shared) expect(db.query("SELECT * FROM lifecycle_publications").all()).toEqual([]);
+  expect(db.query("SELECT * FROM lifecycle_publications").all()).toEqual([]);
   db.exec("DROP TRIGGER stop_import");
   const run = repo.getJobExecution(job.id)!.run_id;
   const claim = repo.operations.claim("import", { id: run, concurrency: 1, leaseMs: 10000 })!;
@@ -180,7 +173,7 @@ for (const shared of [true, false]) test(`import status and file ownership commi
   expect(repo.assets.editions(bookId).ebookAsset?.id).toBe(asset.id);
   db.close();
   await unlink(source);
-  using restarted = open();
+  using restarted = openDatabase(file);
   const resumed = new BooksRepo(restarted);
   await processImportJob(context(resumed), resumed.getJob(job.id)!);
   const replay = importReleaseFromPath(resumed, release, null, settings.libraryRoot, { importKey: `import:${job.id}` });

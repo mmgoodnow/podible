@@ -24,9 +24,6 @@ test.each(["fresh","converted"] as const)("Activity, diagnostics and metrics cou
   if (layout === "converted") {
     runMigrations(db);
     finalizeJobJournalMigration(db);
-    const legacy = new BooksRepo(db).activityReads;
-    expect(legacy.decisionCounts(Date.now())).toBeNull();
-    expect(legacy.decisions([1]).size).toBe(0);
     convertApplication(db);
   }
   const repo = new BooksRepo(db);

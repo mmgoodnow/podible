@@ -1,6 +1,5 @@
 import { libraryFormats } from "./formats";
 import { InventoryStore, retainedVersionFiles } from "@podible/lifecycle/store";
-import { usesLifecycle } from "../db/lifecycle/installation";
 import { bookPathClaims } from "../db/lifecycle/files";
 import { attributedVideoVersions } from "../db/lifecycle/video-versions";
 import { createHash } from "node:crypto";
@@ -30,41 +29,20 @@ export type AssetFileClaim = {
 // The enclosing asset/version transaction owns both claims and their mappings.
 export function claimAssetFiles(db: Database, assetId: number, files: AssetFileClaim[], now: string) {
   if (!db.inTransaction) throw new Error("File claims require a transaction");
-  if (usesLifecycle(db)) {
-    const inventory = new InventoryStore(db);
-    const insert = db.query(`INSERT INTO asset_file_keys
-      (asset_id,source_path,identity_path,start,end,duration_ms,title,updated_at) VALUES(?,?,?,?,?,?,?,?)`);
-    for (const file of files) {
-      const { lastInsertRowid } = insert.run(assetId, file.sourcePath ?? null, file.identityPath ?? null,
-        file.start, file.end, file.durationMs, file.title ?? null, now);
-      inventory.claim({ id: "asset:" + lastInsertRowid, path: file.path, sizeBytes: file.size });
-    }
-    return;
-  }
-  const insertFile = db.query(
-    `INSERT INTO asset_files (asset_id, path, source_path, identity_path, size, start, end, duration_ms, title, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  );
+  const inventory = new InventoryStore(db);
+  const insert = db.query(`INSERT INTO asset_file_keys
+    (asset_id,source_path,identity_path,start,end,duration_ms,title,updated_at) VALUES(?,?,?,?,?,?,?,?)`);
   for (const file of files) {
-    insertFile.run(
-      assetId,
-      file.path,
-      file.sourcePath ?? null,
-      file.identityPath ?? null,
-      file.size,
-      file.start,
-      file.end,
-      file.durationMs,
-      file.title ?? null,
-      now
-    );
+    const { lastInsertRowid } = insert.run(assetId, file.sourcePath ?? null, file.identityPath ?? null,
+      file.start, file.end, file.durationMs, file.title ?? null, now);
+    inventory.claim({ id: "asset:" + lastInsertRowid, path: file.path, sizeBytes: file.size });
   }
 }
 
 export function claimManagedFile(db: Database, file: { id: string; relativePath: string; sizeBytes: number; probe: unknown },
   now: string, allowIdentical?: (value: unknown) => string) {
   if (!db.inTransaction) throw new Error("File claims require a transaction");
-  const converted = usesLifecycle(db);
+
   const encode = allowIdentical ?? JSON.stringify;
   if (allowIdentical) {
     const stored = managedFile(db, file.id);
@@ -75,21 +53,14 @@ export function claimManagedFile(db: Database, file: { id: string; relativePath:
       return;
     }
   }
-  if (converted) {
-    db.query("INSERT INTO managed_content_file_keys(id,probe_json,created_at) VALUES(?,?,?)")
-      .run(file.id, encode(file.probe), now);
-    new InventoryStore(db).claim({ id: "managed:" + file.id, path: file.relativePath, sizeBytes: file.sizeBytes });
-    return;
-  }
-  db.query("INSERT INTO managed_content_files(id,relative_path,size_bytes,probe_json,created_at) VALUES(?,?,?,?,?)")
-    .run(file.id, file.relativePath, file.sizeBytes, encode(file.probe), now);
+  db.query("INSERT INTO managed_content_file_keys(id,probe_json,created_at) VALUES(?,?,?)")
+    .run(file.id, encode(file.probe), now);
+  new InventoryStore(db).claim({ id: "managed:" + file.id, path: file.relativePath, sizeBytes: file.sizeBytes });
 }
 
 export function managedFile(db: Database, id: string) {
-  const sql = usesLifecycle(db)
-    ? `SELECT f.path AS relative_path,f.size_bytes,k.probe_json FROM managed_content_file_keys k
-        JOIN lifecycle_files f ON f.id=k.inventory_id WHERE k.id=?`
-    : "SELECT relative_path,size_bytes,probe_json FROM managed_content_files WHERE id=?";
+  const sql = `SELECT f.path AS relative_path,f.size_bytes,k.probe_json FROM managed_content_file_keys k
+        JOIN lifecycle_files f ON f.id=k.inventory_id WHERE k.id=?`;
   return db.query<{relative_path:string;size_bytes:number;probe_json:string},[string]>(sql).get(id);
 }
 
@@ -145,22 +116,7 @@ type Entry = { id:string; relative_path:string; size_bytes:number };
 // grant file membership by association with an acquisition or a book.
 function retainedFiles(db:Database, scope:InventoryScope) {
   const {media,targetId} = inventoryScopeSchema.parse(scope);
-  if (!usesLifecycle(db)) {
-    // Pre-cutover databases have no shared version membership yet.
-    return isBookFormat(media) ? {
-      sql:`SELECT 'book-file:' || f.id AS id,f.path AS relative_path,f.size AS size_bytes
-        FROM asset_files f JOIN assets a ON a.id=f.asset_id
-        JOIN manifestations m ON m.id=a.manifestation_id AND m.book_id=a.book_id
-        WHERE a.book_id=?1 AND m.kind=?2`,
-      args:[targetId,media],
-    } : {
-      sql:`SELECT DISTINCT f.id,f.relative_path,f.size_bytes FROM managed_content_files f
-        JOIN ${media}_version_files vf ON vf.file_id=f.id JOIN ${media}_versions v ON v.id=vf.version_id
-        JOIN ${media}_acquisitions a ON a.id=v.acquisition_id
-        WHERE a.target_id=?1 AND NOT EXISTS(SELECT 1 FROM media_content_losses l WHERE l.file_id=f.id)`,
-      args:[targetId],
-    };
-  }
+
   const items = media === "tv"
     ? db.query<{item_id:string},[number]>("SELECT item_id FROM lifecycle_tv_items WHERE target_id=?").all(targetId).map(row => row.item_id)
     : [media+":"+targetId];

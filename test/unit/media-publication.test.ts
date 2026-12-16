@@ -1,4 +1,5 @@
 import { test, expect, spyOn } from "bun:test";
+import { openDatabase } from "../../src/db";
 import { Database } from "bun:sqlite";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -8,10 +9,10 @@ import { publishToPlex } from "../../src/media/publication";
 import { bookFilesUnder, bookReferences, claimAssetFiles, claimManagedFile, managedFile, physicalFileProof } from "../../src/media/file-inventory";
 
 test("file mappings and claims commit or roll back as one change", () => {
-  const db = new Database(":memory:");
+  const db = openDatabase(":memory:");
   try {
-    db.exec(`CREATE TABLE managed_content_files(id TEXT PRIMARY KEY,relative_path TEXT,size_bytes INTEGER,probe_json TEXT,created_at TEXT);
-      CREATE TABLE asset_files(asset_id INTEGER,path TEXT,source_path TEXT,identity_path TEXT,size INTEGER,start INTEGER,end INTEGER,duration_ms INTEGER,title TEXT,updated_at TEXT)`);
+    db.exec(`INSERT INTO books(title,author,added_at,updated_at) VALUES('Book','Author','now','now');
+      INSERT INTO assets(book_id,kind,mime,total_size,created_at,updated_at) VALUES(1,'single','audio/mp4',2,'now','now')`);
     const file = { id: "one", relativePath: "one.mkv", sizeBytes: 1, probe: { width: 720 } };
     const book = { path: "/books/1", sourcePath: "/seed/1", identityPath: "/old/1", size: 2, start: 0, end: 2, durationMs: 0 };
     expect(() => claimManagedFile(db, file, "now")).toThrow("transaction");

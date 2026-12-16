@@ -66,14 +66,14 @@ type Scope = TvFeedTarget & {
   requests: { requestId: number; episodeIds: number[]; promotion?: TvSeasonPromotion }[];
   revision: string;
 };
-function acquisitionBatches(target: Scope, shared: boolean) {
+function acquisitionBatches(target: Scope) {
   const reserved: { job: number; items: number[] }[] = [];
   return target.requests.flatMap(request => {
     const { needed } = allocateItems(request.episodeIds,reserved);
     const requested = new Set(needed);
     const selected = target.episodes.filter(ep => requested.has(ep.id));
     if (!selected.length) return [];
-    if (shared && !request.promotion) reserved.push({ job: request.requestId, items: needed });
+    if (!request.promotion) reserved.push({ job: request.requestId, items: needed });
     return (request.promotion ? [selected] : episodeBatches(selected)).map(episodes =>
       ({ ...request, episodes, ids:episodes.map(ep => ep.id) }));
   });
@@ -202,7 +202,7 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
         eligibleFeedSeason(current.promotionSeasons, seasonHints[i] ?? null));
       if (!unseen.length) continue;
       const routes = unseen.map(index => ({ index, members:plausibleEpisodes(offers[index]!.title,current.episodes) }));
-      const batches = acquisitionBatches(current,ctx.repo.tv.sharesBatches()).map(batch => ({
+      const batches = acquisitionBatches(current).map(batch => ({
         ...batch, indexes:routes.filter(({index,members}) => batch.promotion
           ? seasonHints[index] === batch.promotion.season
           : !members || batch.ids.some(id => members.has(id))).map(route => route.index),

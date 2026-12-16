@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
+import { finalizeJobJournalMigration, initializeApplication, openDatabase } from "../../src/db";
 import { runMigrations } from "../../src/db/offline-migrations";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
@@ -72,15 +72,13 @@ test("revision 11 upgrades only broken active editions and rolls back on publica
   db.run("DELETE FROM lifecycle_publications WHERE item_id=?", ["audio:" + other.bookId]);
   db.run("DELETE FROM lifecycle_version_files WHERE version_id=?", ["book:" + broken]);
   db.exec(`UPDATE lifecycle_installation SET revision=11;
-    CREATE VIEW manifestations AS SELECT * FROM manifestation_keys;
     CREATE TEMP TRIGGER stop_upgrade BEFORE INSERT ON lifecycle_publications
       BEGIN SELECT RAISE(ABORT,'cannot publish'); END;`);
   expect(() => upgradeInstallation(db)).toThrow("cannot publish");
   expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[11]]);
-  expect(db.query("SELECT count(*) FROM manifestations").values()).toEqual([[4]]);
+  expect(db.query("SELECT count(*) FROM manifestation_keys").values()).toEqual([[4]]);
   db.exec("DROP TRIGGER stop_upgrade");
   upgradeInstallation(db);
-  expect(db.query("SELECT name FROM sqlite_schema WHERE name='manifestations'").all()).toEqual([]);
   expect(playback().audio?.manifestationId).toBe(fallback);
   expect(playback().ebook?.assetId).toBe(epub);
   expect(other.playback().audio).toBeNull();
@@ -90,18 +88,30 @@ test("revision 11 upgrades only broken active editions and rolls back on publica
 
 test("conversion and playback reject missing parts, unsupported ebooks and damaged version links", async () => {
   using db = new Database(":memory:");
+  db.exec("PRAGMA foreign_keys=ON");
   runMigrations(db);
   finalizeJobJournalMigration(db);
-  const { repo, bookId, edition, add, playback } = fixture(db);
-  const selected = edition(0), partial = edition(10), empty = edition(20);
-  const gap = edition(30);
-  add(gap, 0);
-  add(gap, 2);
-  add(selected);
-  add(partial);
-  for (const asset of [add(partial, 1), add(empty)]) db.run("DELETE FROM asset_files WHERE asset_id=?", [asset]);
-  add(edition(0, "ebook"), 0, "application/octet-stream");
+  const bookId = 1, selected = 1, partial = 2;
+  db.exec(`
+    INSERT INTO books(id,title,author,added_at,updated_at) VALUES(1,'Atlas','Author','then','then');
+    INSERT INTO manifestations(id,book_id,kind,total_size,preferred_score,created_at,updated_at) VALUES
+      (1,1,'audio',10,0,'then','then'), (2,1,'audio',20,10,'then','then'),
+      (3,1,'audio',10,20,'then','then'), (4,1,'audio',20,30,'then','then'),
+      (5,1,'ebook',10,0,'then','then');
+    WITH parts(id,edition,position) AS (VALUES
+      (1,1,0), (2,2,0), (3,2,1), (4,3,0), (5,4,0), (6,4,2), (7,5,0)
+    )
+    INSERT INTO assets(id,book_id,kind,mime,total_size,duration_ms,manifestation_id,sequence_in_manifestation,created_at,updated_at)
+      SELECT id,1,'single',CASE WHEN edition=5 THEN 'application/octet-stream' ELSE 'audio/mpeg' END,
+        10,50,edition,position,'then','then' FROM parts;
+    -- The second part of edition 2 and all of edition 3 lack files. Edition 4 skips a position.
+    INSERT INTO asset_files(asset_id,path,size,start,end,duration_ms,updated_at)
+      SELECT id,'part-' || id,10,0,9,50,'then' FROM assets WHERE id NOT IN (3,4);
+  `);
   convertApplication(db);
+  initializeApplication(db);
+  const repo = new BooksRepo(db);
+  const playback = () => buildLibraryPlayback(repo, new Request("https://example.test"), bookId);
   expect(playback().audio?.manifestationId).toBe(selected);
   expect(playback().audioOptions.map(a => a.manifestationId)).toEqual([selected]);
   expect(playback().ebook).toBeNull();
@@ -111,7 +121,9 @@ test("conversion and playback reject missing parts, unsupported ebooks and damag
   expect(playback().audio).toBeNull();
   expect(playback().audioOptions.map(a => a.manifestationId)).toEqual([selected]);
   expect(await queueChapterAnalysisForBook(repo, bookId)).toBeNull();
-  add(partial, 1);
+  repo.assets.addAsset({ bookId, manifestationId: partial, sequenceInManifestation: 1, kind: "single",
+    mime: "audio/mpeg", totalSize: 10, durationMs: 50,
+    files: [{ path: "restored", start: 0, end: 9, size: 10, durationMs: 50 }] });
   expect(playback().audio?.manifestationId).toBe(partial);
   expect(playback().audio).toMatchObject({ durationMs: 100, sizeBytes: 20 });
   expect(currentBookQualityBaseline(repo, bookId, "audio")?.facts).toMatchObject({

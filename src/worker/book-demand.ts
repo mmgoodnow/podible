@@ -4,10 +4,7 @@ import type { BooksRepo } from "../repo";
 import type { MediaType, LibraryBook } from "../app-types";
 
 export function requestedForJob(repo: BooksRepo, jobId: number, bookId: number, media: MediaType) {
-  const wanted = repo.reservationWanted(jobId, media + ":" + bookId);
-  if (wanted !== null) return wanted;
-  const book = repo.catalog.getBookRow(bookId);
-  return !!book && repo.catalog.claims({ id:book.id, addedAt:book.added_at }).length > 0;
+  return repo.reservationWanted(jobId, media + ":" + bookId);
 }
 
 export function bookDemand(repo: Pick<BooksRepo, "getJsonState"> & { catalog: Pick<BooksRepo["catalog"], "claims"> },

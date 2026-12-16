@@ -1,23 +1,24 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { finalizeJobJournalMigration } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { createHash } from "node:crypto";
+import { finalizeJobJournalMigration, initializeApplication } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
+import { defaultSettings } from "../../src/settings";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { BooksRepo } from "../../src/repo";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
 import { indexerFailure } from "../../src/media/indexer-errors";
 import type { IndexerMedia } from "../../src/media/indexer-gateway";
 import { indexerFeedsRouter } from "../../src/rpc/indexer-feeds-router";
-import { makeReleaseFeedFixture } from "../fixtures/release-feed";
+import { audioReleases, makeReleaseFeedFixture, seedReceipt, stamp } from "../fixtures/release-feed";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
-import { rememberSelectedCopies } from "../../src/media/selected-copies";
 import { crossSeedStateKey } from "../../src/media/cross-seed-state";
 
 test("RSS controls and coverage are admin-only and never expose feed credentials or payloads", async () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
   settings.prowlarr = {
@@ -91,7 +92,7 @@ test("RSS controls and coverage are admin-only and never expose feed credentials
 
 test("release feed reads are admin-only and expose only safe display fields and linked titles", async () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const handler = createPodibleFetchHandler(repo, Date.now());
   for (const name of ["admin", "reader"]) {
@@ -168,14 +169,71 @@ test("release feed reads are admin-only and expose only safe display fields and 
   ]) expect((await trpc("admin", input)).status).toBe(400);
 });
 
+function offlineDatabase(db: Database) {
+  db.exec("PRAGMA foreign_keys=ON");
+  runMigrations(db);
+  finalizeJobJournalMigration(db);
+}
+
+function convertedRepo(db: Database) {
+  convertApplication(db);
+  initializeApplication(db);
+  return new BooksRepo(db);
+}
+
+function historicalFeed(db: Database) {
+  offlineDatabase(db);
+  const book = 1;
+  db.run("INSERT INTO books(id,title,author,added_at,updated_at) VALUES(1,'Picked Fixture Book','Fixture Author',?,?)", [stamp, stamp]);
+  db.run("INSERT INTO indexer_feeds(id,provider,media_type,updated_at) VALUES('audio','Fixture Indexer','audio',?)", [stamp]);
+  const insert = db.query<{ id: number }, [string, string, string, string, string]>(`INSERT INTO release_inbox(feed_id,release_key,content_key,payload_json,first_seen_at)
+    VALUES(?,?,?,?,?) RETURNING id`);
+  const releases = audioReleases.map(row => insert.get("audio", row.guid, row.guid, JSON.stringify(row), stamp)!.id);
+  function state(key: string, value: unknown) {
+    db.run("INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)", [key, JSON.stringify(value), stamp]);
+  }
+  function receipt(releaseId: number, torrentId?: number) {
+    const entry = seedReceipt(book, releaseId);
+    const outcome = torrentId === undefined ? undefined : { kind: "seeding", at: stamp, torrentId, reason: "Fixture seed" };
+    state(crossSeedStateKey(entry.command.operationId), { ...entry, outcome });
+    return entry.command.operationId;
+  }
+  return { book, releases, receipt, state };
+}
+
+test("live feed counts registered seeds and rejects another operation's registration", () => {
+  using db = new Database(":memory:");
+  initializeApplication(db);
+  const repo = new BooksRepo(db);
+  const feed = makeReleaseFeedFixture(repo);
+  const first = feed.recordSeed(feed.first, ["fixture-file"], stamp);
+  feed.recordSeed(feed.second, ["fixture-file", "fixture-file"], stamp);
+  const pending = feed.recordSeed(feed.pending, []);
+  const seeded = repo.crossSeed.receipt(first.command.operationId)!;
+  expect(repo.crossSeed.hasRegistration(seeded)).toBe(true);
+  expect(() => repo.crossSeed.recordOutcome(pending, seeded.outcome!, ["fixture-file"])).toThrow("Seed registration");
+  expect(repo.crossSeed.receipt(pending.command.operationId)?.outcome).toBeUndefined();
+  expect(db.query("SELECT count(*) FROM lifecycle_seed_files WHERE transfer_id IS NOT NULL").values()).toEqual([[2]]);
+  const page = repo.releaseInbox.releaseFeedPage({ pickedOnly: true, limit: 10 });
+  expect(page.items.map(item => [item.id, item.actions[0]?.seedOrdinal])).toEqual([
+    [feed.picked, null], [feed.second, { min: 2, max: 2 }], [feed.first, { min: 1, max: 1 }],
+  ]);
+});
+
 test("picked-only feed seeks past skips, links the titles and counts completed cross-seeds per file", () => {
   using db = new Database(":memory:");
-  runMigrations(db);
-  const repo = new BooksRepo(db);
-  const { first, second, pending, picked, ignored, recordSeed, book } = makeReleaseFeedFixture(repo);
-  recordSeed(first, 31, ["file-one"], "2026-11-14T20:01:00.000Z");
-  recordSeed(second, 32, ["file-one", "file-two", "file-two"], "2026-11-14T20:01:00.000Z");
-  recordSeed(pending, 33, []);
+  const { book, releases, receipt } = historicalFeed(db);
+  const [first, , , second, pending, picked, ignored] = releases;
+  db.run("INSERT INTO release_feed_picks VALUES(?, 'audio', ?, 'initial')", [picked!, book]);
+  function seed(release: number, torrent: number, files: string[]) {
+    const operation = receipt(release, torrent);
+    for (const file of files) db.run("INSERT INTO cross_seed_file_history VALUES(?,?,?,?)",
+      [file, torrent, operation, stamp]);
+  }
+  seed(first!, 31, ["file-one"]);
+  seed(second!, 32, ["file-one", "file-two"]);
+  receipt(pending!);
+  const repo = convertedRepo(db);
   const rows = repo.releaseInbox.releaseFeedPage({ pickedOnly: true, limit: 2 });
   expect(rows.items.map(item => item.id)).toEqual([picked, second]);
   expect(rows.items[0]!.actions).toEqual([{ href: `/book/${book}`, purpose: "initial", seedOrdinal: null,
@@ -185,8 +243,6 @@ test("picked-only feed seeks past skips, links the titles and counts completed c
   const older = repo.releaseInbox.releaseFeedPage({ media: "audio", pickedOnly: true, cursor: rows.nextCursor!, limit: 2 });
   expect(older.items.map(item => [item.id, item.actions[0]?.seedOrdinal])).toEqual([[first, { min: 1, max: 1 }]]);
   expect(older.nextCursor).toBeNull();
-  finalizeJobJournalMigration(db);
-  convertApplication(db);
   expect(db.query("SELECT count(*) FROM lifecycle_seed_files WHERE transfer_id IS NULL").values()).toEqual([[3]]);
   expect(db.query("SELECT * FROM lifecycle_transfer_files").all()).toEqual([]);
   expect(repo.releaseInbox.releaseFeedPage({ pickedOnly: true, limit: 2 })).toEqual(rows);
@@ -197,7 +253,7 @@ test("picked-only feed seeks past skips, links the titles and counts completed c
 
 test("release feed keysets seek across providers by inbox ID without duplicating concurrent arrivals", () => {
   using db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const inbox = repo.releaseInbox;
   const now = "2026-11-14T20:00:00.000Z";
@@ -243,47 +299,54 @@ test("release feed keysets seek across providers by inbox ID without duplicating
 
 test("release history migration recovers only bound older picks and cross-seeds with saved file IDs", () => {
   using db = new Database(":memory:");
-  runMigrations(db);
-  const repo = new BooksRepo(db);
-  const now = "2026-11-14T20:00:00.000Z";
-  const { first, recordSeed } = makeReleaseFeedFixture(repo);
-  const receipt = recordSeed(first, 51, []);
-  repo.setJsonState(crossSeedStateKey(receipt.command.operationId), { ...receipt, outcome: { kind: "seeding", at: now, torrentId: 51 } });
-  repo.setJsonState(`cross-seed:optimistic:${receipt.command.operationId}`, {
+  const { releases, receipt, state } = historicalFeed(db);
+  const first = releases[0]!;
+  const operation = receipt(first, 51);
+  state("cross-seed:optimistic:" + operation, {
     torrentId: 51, plan: { files: [{ role: "content", source: { id: "known-file" } }, { role: "sidecar", source: { id: "sidecar" } }] },
   });
-  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "release-feed", username: "release-feed", isAdmin: true });
-  const settings = repo.getSettings();
-  const target = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy).targetId;
-  const acquired = repo.movies.startAcquisition(target, "upgrade", (id) =>
-    repo.createJob({ type: "movie_acquire", payload: { acquisitionId: id } }).id).acquisition;
+  db.run("INSERT INTO movies(id,tmdb_id,metadata_json,updated_at) VALUES(1,?,?,?)",
+    [fixtureMovie.tmdbId, JSON.stringify(fixtureMovie), stamp]);
+  db.run("INSERT INTO movie_targets(id,movie_id,policy_key,policy_json,created_at) VALUES(1,1,'fixture',?,?)",
+    [JSON.stringify(defaultSettings().movies.qualityPolicy), stamp]);
+  db.run("INSERT INTO movie_acquisitions(id,target_id,reason,created_at,finished_at) VALUES(1,1,'upgrade',?,?)", [stamp, stamp]);
+  db.run("INSERT INTO indexer_feeds(id,provider,media_type,updated_at) VALUES('movie','Fixture','movie',?)", [stamp]);
   const results = ["Bound movie", "Unbound movie"].map(title => ({
     title, provider: "Fixture", mediaType: "movie" as const, url: "https://fixture.invalid/torrent", guid: title,
     seeders: null, leechers: null, sizeBytes: null, infoHash: null, raw: {},
   }));
-  repo.releaseInbox.ensureFeed("movie-fixture", "Fixture", "movie", now);
-  const [bound, unbound] = repo.releaseInbox.ingest("movie-fixture", results, now);
-  const [offer, other] = results.map((result, i) => ({ ...releaseOfferFromResult(result), inboxId: i ? unbound : bound }));
-  for (const candidate of [offer!, other!]) rememberSelectedCopies(repo, { media: "movie", targetId: target }, acquired.id, candidate);
-  repo.movies.bindDownload(acquired.id, { clientId: "fixture", nativeId: "aa".repeat(20) },
-    { rootId: "movies", relativePath: "fixture" }, offer!.key);
+  const [bound, unbound] = results.map(result => {
+    const inboxId = Number(db.run(`INSERT INTO release_inbox(feed_id,release_key,content_key,payload_json,first_seen_at)
+      VALUES('movie',?,?,?,?)`, [result.guid, result.guid, JSON.stringify(result), stamp]).lastInsertRowid);
+    const selected = { ...releaseOfferFromResult(result), inboxId };
+    state("release-selection:movie:1:" + createHash("sha256").update(selected.key).digest("hex"), { selected, copies: [] });
+    return selected;
+  });
+  db.run(`INSERT INTO media_torrents(id,client_id,native_id,location_json,offer_key) VALUES(1,'fixture',?,?,?)`,
+    ["aa".repeat(20), JSON.stringify({ rootId: "movies", relativePath: "fixture" }), bound!.key]);
+  db.exec("INSERT INTO movie_acquisition_downloads(acquisition_id,torrent_id) VALUES(1,1)");
 
   db.exec(`DROP TABLE release_feed_picks; DROP TABLE cross_seed_file_history;
     DROP INDEX release_feed_seed_operations; DROP INDEX release_feed_picked_seeds;
     DELETE FROM schema_migrations WHERE id=68;`);
   runMigrations(db);
+  expect(db.query("SELECT source_id FROM cross_seed_file_history").values()).toEqual([["known-file"]]);
+  const repo = convertedRepo(db);
   const page = repo.releaseInbox.releaseFeedPage({ pickedOnly: true, limit: 20 });
-  expect(page.items.map(item => item.id)).toEqual([bound, first]);
+  expect(page.items.map(item => item.id)).toEqual([bound!.inboxId, first]);
+  expect(repo.releaseInbox.releaseFeedPage({ limit: 20 }).items.find(item => item.id === unbound!.inboxId)?.actions).toEqual([]);
   expect(page.items[0]?.actions[0]).toMatchObject({ purpose: "upgrade", status: "picked", href: `/movies/${fixtureMovie.tmdbId}` });
   expect(page.items[1]?.actions[0]).toMatchObject({ status: "cross-seeded", seedOrdinal: { min: 1, max: 1 } });
-  expect(db.query("SELECT source_id FROM cross_seed_file_history").all()).toEqual([{ source_id: "known-file" }]);
+  expect(db.query<{ source_key: string; transfer_id: string | null }, []>(
+    "SELECT source_key,transfer_id FROM lifecycle_seed_files"
+  ).all()).toEqual([{ source_key: "known-file", transfer_id: null }]);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
 test("migration removes the periodic movie search setting without changing customized policy", () => {
   using db = new Database(":memory:");
-  runMigrations(db);
-  const repo = new BooksRepo(db),
-    s = repo.ensureSettings();
+  offlineDatabase(db);
+  const s = defaultSettings();
   const legacy = {
     ...s,
     movies: {
@@ -292,11 +355,11 @@ test("migration removes the periodic movie search setting without changing custo
       qualityPolicy: { ...s.movies.qualityPolicy, cut: "director" },
     },
   };
-  db.query("UPDATE settings SET value_json=? WHERE id=1").run(
+  db.query("INSERT INTO settings(id,value_json) VALUES(1,?)").run(
     JSON.stringify(legacy),
   );
-  db.query("DELETE FROM schema_migrations WHERE id=42").run();
-  // Rehearse the setting migration separately because the new inventory tables already exist.
+  // Rebuild the inbox, including the later additions to indexer_feeds.
+  db.exec("DELETE FROM schema_migrations WHERE id IN (42,49,54)");
   for (const table of [
     "release_considerations",
     "release_inbox",
@@ -304,6 +367,10 @@ test("migration removes the periodic movie search setting without changing custo
   ])
     db.exec("DROP TABLE " + table);
   runMigrations(db);
+  expect(db.query<{ interval_type: string | null }, []>(
+    "SELECT json_type(value_json,'$.movies.searchIntervalHours') AS interval_type FROM settings"
+  ).all()).toEqual([{ interval_type: null }]);
+  const repo = convertedRepo(db);
   expect(repo.getSettings().movies.qualityPolicy.cut).toBe("director");
   expect(repo.getSettings().movies).not.toHaveProperty("searchIntervalHours");
 });

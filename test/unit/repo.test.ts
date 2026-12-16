@@ -397,6 +397,7 @@ describe("books repo", () => {
 
     const deleted = repo.catalog.deleteBook(book1.id);
     expect(deleted).toBe(true);
+    expect(repo.catalog.getBookDeleteArtifacts(book2.id).coverPath).toBe("/tmp/cover-shared.jpg");
     expect(repo.catalog.getBook(book1.id)).toBeNull();
     expect(repo.bookReleases.get(release.id)).toBeNull();
     expect(repo.getJob(linkedJob.id)).toBeNull();

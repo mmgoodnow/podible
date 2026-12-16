@@ -1,7 +1,6 @@
-import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { TorrentStewardship, stewardshipBinding, stewardshipBindingPage } from "../../src/media/torrent-stewardship";
 import { readStewardshipTitles, type StewardshipTitleInput } from "../../src/media/stewardship-titles";
@@ -11,7 +10,7 @@ import { fixtureTvEntry } from "../fixtures/tv-catalog";
 
 const clientId = "transmission:11111111-1111-4111-8111-111111111111";
 function fixture() {
-  const db = new Database(":memory:"); runMigrations(db); const repo = new BooksRepo(db), settings = repo.ensureSettings();
+  const db = openDatabase(":memory:"); const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.libraryRoot = "/fixture/books"; settings.movies.managedRoot = "/fixture/movies"; settings.tv.managedRoot = "/fixture/tv"; repo.updateSettings(settings);
   const calls: StewardshipTitleInput[] = [];
   Object.assign(repo, { readStewardshipTitles(input: StewardshipTitleInput) { calls.push(input); return readStewardshipTitles(db, input); },
@@ -25,8 +24,9 @@ test("combined raw pagination crosses producers once without duplicate or skippe
   try {
     for (let n = 1; n <= 27; n++) f.repo.bookTorrents.reserve({ infoHash: n.toString(16).padStart(40, "0"), bookId: book.id,
       clientId, rootPath: "/fixture/books/.podible/downloads", rootToken: "11111111-1111-4111-8111-111111111111" });
-    for (let n = 100; n < 131; n++) f.db.query("INSERT INTO media_torrents(client_id,native_id,location_json,offer_key) VALUES(?,?,?,?)")
-      .run(clientId, n.toString(16).padStart(40, "0"), JSON.stringify({ rootId: "movies", relativePath: String(n) }), "fixture");
+    const records = new TorrentRecordsRepo(f.db);
+    for (let n = 100; n < 131; n++) records.reserve({ clientId, nativeId: n.toString(16).padStart(40, "0") },
+      { rootId: "movies", relativePath: String(n) }, "fixture");
     const before = f.db.query("SELECT total_changes() AS n").get();
     const pages = [0, 25, 50].map(offset => f.service.status({ source: "all", offset, limit: 25 }));
     expect(pages.map(page => [page.scannedCount, page.nextOffset, page.sourceRows])).toEqual([[25, 25, 58], [25, 50, 58], [8, null, 58]]);
@@ -36,8 +36,8 @@ test("combined raw pagination crosses producers once without duplicate or skippe
     expect(keys).toEqual([...stewardshipBindingPage(f.repo, "books", 0, 50, clientId).bindings,
       ...stewardshipBindingPage(f.repo, "screen", 0, 50, clientId).bindings].map(binding => binding.key));
     expect(pages[0]!.items.every(item => item.label === "Actual book title")).toBe(true);
-    const legacy = stewardshipBinding(f.repo, "books", { ...f.repo.bookTorrents.get("1".padStart(40, "0"))! }, clientId)!;
-    expect(stewardshipBindingPage(f.repo, "books", 0, 1, clientId).bindings[0]!.bindingDigest).toBe(legacy.bindingDigest);
+    const direct = stewardshipBinding(f.repo, "books", { ...f.repo.bookTorrents.get("1".padStart(40, "0"))! }, clientId)!;
+    expect(stewardshipBindingPage(f.repo, "books", 0, 1, clientId).bindings[0]!.bindingDigest).toBe(direct.bindingDigest);
     expect(f.calls[0]!.books).toEqual([book.id]);
     expect(f.calls.every(input => input.books.length + input.screen.length <= 50)).toBe(true);
     expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
@@ -45,10 +45,9 @@ test("combined raw pagination crosses producers once without duplicate or skippe
   } finally { f.db.close(); }
 });
 
-test.each(["legacy","converted"])("%s title projection uses one bounded catalog read after layout checks", layout => {
+test("title projection uses one bounded catalog read", () => {
   const f = fixture();
   try {
-    if (layout === "converted") convertApplication(f.db);
     const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: "titles", username: "Reader", isAdmin: true });
     const book = f.repo.catalog.createBook({ title: "A named book", author: "Author" });
     const movie = f.repo.movies.request(user.id, { ...fixtureMovie, title: "A named movie" }, f.settings.movies.qualityPolicy);
@@ -60,7 +59,7 @@ test.each(["legacy","converted"])("%s title projection uses one bounded catalog 
     const queries = spyOn(f.db, "query");
     try {
       const rows = readStewardshipTitles(f.db, { books: [book.id, book.id], screen: [movieTorrent, tvTorrent] });
-      expect(queries).toHaveBeenCalledTimes(layout === "converted" ? 3 : 2);
+      expect(queries).toHaveBeenCalledTimes(1);
       expect(queries.mock.calls.filter(([sql]) => sql.includes("FROM books"))).toHaveLength(1);
       expect(rows.map(row => row.titles[0]!.title)).toEqual(["A named book", "A named movie", "A named series"]);
       expect(rows[0]!.titles[0]!.href).toBe(`/book/${book.id}`);
@@ -71,7 +70,7 @@ test.each(["legacy","converted"])("%s title projection uses one bounded catalog 
   } finally { f.db.close(); }
 });
 
-test("conversion preserves observation identity; adding a consumer invalidates it without duplicating the torrent", () => {
+test("adding a consumer invalidates observation identity without duplicating the torrent", () => {
   const {db,repo,settings} = fixture();
   try {
     const book = repo.catalog.createBook({title:"Bundle",author:"Writer"});
@@ -94,8 +93,6 @@ test("conversion preserves observation identity; adding a consumer invalidates i
     };
     attach("audio");
     const before = snapshot();
-    convertApplication(db);
-    expect(snapshot()).toEqual(before);
     attach("ebook");
     const after = snapshot();
     expect(after.key).toEqual(before.key);

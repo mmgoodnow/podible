@@ -1,11 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import { openDatabase } from "../../src/db";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { prepareVideoStorage } from "../../src/media/video-storage";
@@ -25,10 +23,9 @@ const movie = { tmdbId: 42, title: "Owned Movie", originalTitle: "Owned Movie", 
 const facts = { identityVerified: true, cut: "theatrical", source: "web" as const, width: 1920,
   height: 1080, videoCodec: "h264", dynamicRange: "sdr" as const, audioLanguages: ["en"], proper: false };
 
-async function fixture({ untracked = false }: { untracked?: boolean } = {}) {
+async function fixture({ untracked = false, multipart = false }: { untracked?: boolean; multipart?: boolean } = {}) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "retention-service-")));
-  const db = new Database(":memory:");
-  runMigrations(db);
+  const db = openDatabase(":memory:");
   const repo = new BooksRepo(db);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "retention", username: "retention", isAdmin: true });
   const settings = repo.getSettings();
@@ -42,7 +39,6 @@ async function fixture({ untracked = false }: { untracked?: boolean } = {}) {
   await prepareVideoStorage(repo, contentRoot);
   const requested = repo.movies.request(user.id, movie, defaultVideoQualityPolicy);
   if (untracked) {
-    // Simulate pre-retention data only in legacy fixtures, never in application behavior.
     db.query("DELETE FROM retention_events WHERE namespace='movie-target' AND resource_id=?").run(String(requested.targetId));
     db.query("DELETE FROM retention_resources WHERE namespace='movie-target' AND resource_id=?").run(String(requested.targetId));
   }
@@ -52,7 +48,14 @@ async function fixture({ untracked = false }: { untracked?: boolean } = {}) {
   const objectPath = path.join(contentRoot, relativePath);
   await fs.mkdir(path.dirname(objectPath), { recursive: true });
   await fs.writeFile(objectPath, Buffer.alloc(8192, 65));
-  const versionId = repo.movies.recordVersion(acquisition.id, facts, [{ id: fileId, relativePath, sizeBytes: 8192, probe: {} }]);
+  const files = [{ id: fileId, relativePath, sizeBytes: 8192, probe: {} }];
+  if (multipart) {
+    const id = randomUUID(), relativePath = `files/${id.slice(0, 2)}/${id}.mkv`;
+    await fs.mkdir(path.dirname(path.join(contentRoot, relativePath)), { recursive: true });
+    await fs.writeFile(path.join(contentRoot, relativePath), Buffer.alloc(8192, 66));
+    files.push({ id, relativePath, sizeBytes: 8192, probe: {} });
+  }
+  const versionId = repo.movies.recordVersion(acquisition.id, facts, files);
   repo.movies.selectVersion(requested.targetId, versionId, 0);
   repo.movies.finishAcquisition(acquisition.id);
   db.query("UPDATE operations SET status='done' WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run(acquisition.job_id);
@@ -69,7 +72,8 @@ async function bindSeed(f: Fixture, input: { createFile?: boolean; seconds?: num
   const seedDirectory = path.join(f.settings.movies.managedRoot, "downloads", hash);
   await fs.mkdir(seedDirectory, { recursive: true });
   if (input.createFile !== false) await fs.copyFile(f.objectPath, path.join(seedDirectory, "movie.mkv"));
-  f.repo.movies.bindDownload(f.acquisition.id, { clientId: input.client ?? clientId, nativeId: hash }, { rootId: "movies", relativePath: hash }, "owned-offer");
+  const downloadId = f.repo.movies.bindDownload(f.acquisition.id, { clientId: input.client ?? clientId, nativeId: hash }, { rootId: "movies", relativePath: hash }, "owned-offer");
+  f.repo.releaseHealth.bindMovieVersionSource(f.versionId, downloadId);
   const calls: string[] = [];
   f.adapters.transmission = { clientId, rpc: { async call(method, args) {
     calls.push(method);
@@ -172,7 +176,7 @@ describe("retention service owned presence and intent", () => {
     await fs.rmdir(path.dirname(f.objectPath));
     await fs.symlink(outside, path.dirname(f.objectPath));
     expect((await f.service().audit(f.key)).files[0]).toMatchObject({ presence: "unknown", ownership: "unknown" });
-    f.db.query("UPDATE managed_content_files SET relative_path=? WHERE id=?").run("../outside/foreign.mkv", f.fileId);
+    f.db.query("UPDATE lifecycle_files SET path=? WHERE id=?").run("../outside/foreign.mkv", "managed:" + f.fileId);
     const escaped = await f.service().audit(f.key);
     expect(escaped.files[0]!.reasons.join(" ")).toContain("no filesystem lookup was attempted");
     expect(escaped.observation.presence).toBe("unknown");
@@ -222,28 +226,25 @@ describe("retention service owned presence and intent", () => {
 });
 
 describe("retention service conservative storage evidence", () => {
-  test.each(["path", "identity_path", "source_path"])("book %s protects a movie before and after cutover", async (column) => {
+  test.each(["path", "identity_path", "source_path"])("book %s protects a movie", async (column) => {
     await using f = await fixture();
     f.db.exec(`
       INSERT INTO books(id,title,author,added_at,updated_at) VALUES(1,'Book','Writer','now','now');
-      INSERT INTO manifestations(id,book_id,kind,total_size,created_at,updated_at) VALUES(1,1,'audio',8192,'now','now');
-      INSERT INTO assets(id,book_id,kind,mime,total_size,manifestation_id,created_at,updated_at)
-        VALUES(1,1,'single','audio/mpeg',8192,1,'now','now');
-      INSERT INTO asset_files(id,asset_id,path,size,start,end,duration_ms,updated_at)
-        VALUES(1,1,'/books/1.mp3',8192,0,8191,100,'now');
+      INSERT INTO assets(id,book_id,kind,mime,total_size,created_at,updated_at)
+        VALUES(1,1,'single','audio/mpeg',8192,'now','now');
+      INSERT INTO lifecycle_files(id,path,size_bytes) VALUES('asset:1','/books/1.mp3',8192);
+      INSERT INTO asset_file_keys(id,asset_id,start,end,duration_ms,updated_at) VALUES(1,1,0,8191,100,'now');
     `);
-    f.db.query(`UPDATE asset_files SET ${column}=? WHERE id=1`).run(f.objectPath);
-    for (const converted of [false, true]) {
-      if (converted) convertApplication(f.db);
-      const result = await f.service().audit(f.key, { wholeResource: true });
-      expect(result.files[0]).toMatchObject({ references: "shared", verifiedReclaimableBytes: null });
-      expect(blockerCodes(result)).toContain("shared-references");
-    }
+    if (column === "path") f.db.run("UPDATE lifecycle_files SET path=? WHERE id='asset:1'", [f.objectPath]);
+    else f.db.run(`UPDATE asset_file_keys SET ${column}=? WHERE id=1`, [f.objectPath]);
+    expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    const result = await f.service().audit(f.key, { wholeResource: true });
+    expect(result.files[0]).toMatchObject({ references: "shared", verifiedReclaimableBytes: null });
+    expect(blockerCodes(result)).toContain("shared-references");
   });
 
   test.each(["file", "key"])("a missing shared book %s invalidates unshared evidence without the legacy view", async (missing) => {
     await using f = await fixture();
-    convertApplication(f.db);
     expect((await f.service().audit(f.key)).files[0]!.references).toBe("verified-unshared");
     if (missing === "file") {
       f.db.exec(`PRAGMA foreign_keys=OFF;
@@ -281,7 +282,7 @@ describe("retention service conservative storage evidence", () => {
     const second = f.repo.movies.request(f.user.id, movie, { ...defaultVideoQualityPolicy, cut: "extended" });
     f.repo.movies.selectVersion(second.targetId, f.versionId, 0);
     expect((await f.service().audit(f.key)).files[0]).toMatchObject({ references: "shared", verifiedReclaimableBytes: null });
-    f.db.query("UPDATE movie_targets SET active_version_id=NULL WHERE id=?").run(second.targetId);
+    f.db.query("DELETE FROM lifecycle_publications WHERE item_id=? AND status='active'").run("movie:" + second.targetId);
     await reconcileMovieView(f.repo.movies, { contentRoot: f.contentRoot,
       viewRoot: path.join(f.settings.movies.managedRoot, "views", "plex", "movies"), serverViewRoot: "/server/movies" });
     const result = await f.service().audit(f.key);
@@ -368,14 +369,8 @@ describe("retention service conservative storage evidence", () => {
   });
 
   test("surviving-copy proof must cover every canonical object, not just one matching member", async () => {
-    await using f = await fixture();
+    await using f = await fixture({ multipart: true });
     await bindSeed(f);
-    const id = randomUUID(), relative = `files/${id.slice(0, 2)}/${id}.mkv`;
-    await fs.mkdir(path.dirname(path.join(f.contentRoot, relative)), { recursive: true });
-    await fs.writeFile(path.join(f.contentRoot, relative), Buffer.alloc(8192, 66));
-    f.db.query("INSERT INTO managed_content_files(id,relative_path,size_bytes,probe_json,created_at) VALUES(?,?,8192,'{}',?)")
-      .run(id, relative, new Date().toISOString());
-    f.db.query("INSERT INTO movie_version_files(version_id,file_id,sequence) VALUES(?,?,1)").run(f.versionId, id);
     const result = await f.service().audit(f.key);
     expect(result.files).toHaveLength(2);
     expect(result.seeding.state).toBe("last-copy-or-unknown");

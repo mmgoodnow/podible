@@ -6,7 +6,7 @@ import { z } from "zod";
 import type { MediaType, ReleaseRow, ReleaseStatus } from "../app-types";
 import { nowIso } from "../db";
 import { bookReleaseRows, importReopened, writeBookRelease } from "../db/lifecycle/book-attempts";
-import { dbSql, preCutoverSql, typedAll, typedGet } from "../db/typed";
+import { dbSql, typedAll, typedGet } from "../db/typed";
 
 type CreateReleaseInput = {
   reason?: "initial" | "upgrade" | "recovery";
@@ -56,12 +56,7 @@ export class BookReleases {
         size_bytes: input.sizeBytes ?? null, url: input.url,
       };
       const status = state.parse(input.status ?? "snatched");
-      if (attempts) return this.requireRelease(attempts.create(offer, status, now, input.reason));
-      const row = typedGet(this.db, preCutoverSql(this.db).insertInto("releases").values({
-        ...offer, snatched_at: now, status, updated_at: now,
-      }).returningAll());
-      if (!row) throw new Error("Failed to record book release");
-      return release(row);
+      return this.requireRelease(attempts.create(offer, status, now, input.reason));
     });
   }
 
@@ -109,21 +104,13 @@ export class BookReleases {
       const previous = this.requireRelease(releaseId);
       const publication = (previous.status === "failed") !== (phase === "failed")
         ? bookPublicationGuard(this.db, previous.book_id, previous.media_type) : null;
-      if (attempts) {
-        attempts.progress(id(releaseId), phase, error ?? null, now);
-        if (publication) {
-          new BookVersions(this.db).sourceChanged({ book_id: previous.book_id, kind: previous.media_type },
-            releaseId, phase === "failed");
-          publication.verify();
-        }
-        return this.requireRelease(releaseId);
+      attempts.progress(id(releaseId), phase, error ?? null, now);
+      if (publication) {
+        new BookVersions(this.db).sourceChanged({ book_id: previous.book_id, kind: previous.media_type },
+          releaseId, phase === "failed");
+        publication.verify();
       }
-      const row = typedGet(this.db, preCutoverSql(this.db).updateTable("releases")
-        .set({ status: phase, error: error ?? null, updated_at: now })
-        .where("id", "=", id(releaseId)).returningAll());
-      if (!row) throw new Error("Unknown book release");
-      publication?.verify();
-      return release(row);
+      return this.requireRelease(releaseId);
     });
   }
 

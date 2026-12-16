@@ -7,7 +7,6 @@ import { z } from "zod";
 import { runMigrations } from "../src/db/offline-migrations";
 import { revision } from "../src/db/lifecycle/installation";
 import { upgradeInstallation } from "../src/db/lifecycle/upgrade";
-import { videoVersionKeys } from "../src/db/lifecycle/video-versions";
 import { counters } from "./architecture-window";
 import { jobJournalReader } from "./offline-journal";
 import { jobPolicy } from "../src/job-types";
@@ -88,7 +87,7 @@ function inventory(domain: string, execution: string) {
   const lifecycle = snapshotRevision(app, schema, owners);
   // Legacy version tables own the whole row. Shared snapshots already hash
   // both catalog keys and lifecycle_versions, including unlinked records.
-  if (lifecycle === null) owners.push(videoVersionKeys(app,"movie"), videoVersionKeys(app,"tv"));
+  if (lifecycle === null) owners.push("movie_versions", "tv_versions");
   const tables = [...protectedTables, ...owners, ...(schema >= 70 ? ["operations"] : [])];
   for (const table of tables) {
     const byRowid = table === "lifecycle_seed_files";

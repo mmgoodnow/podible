@@ -2,9 +2,7 @@ import { discoverCrossSeeds } from "../../src/media/cross-seed-feed";
 import { enqueueReleaseMatches } from "../../src/media/enqueue-release-matches";
 import { expect, test } from "bun:test";
 import { plausibleEpisodes } from "@podible/tv/episodes";
-import { Database } from "bun:sqlite";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { openDatabase } from "../../src/db";
 import { withdrawTvRequest } from "../../src/tv/service";
 import { BooksRepo } from "../../src/repo";
 import { ReleaseIndexerError, type ReleaseOffer } from "../../src/media/offers";
@@ -35,9 +33,7 @@ function release(id: string, mediaType: IndexerMedia = "tv"): SearchResult<Index
     ] } };
 }
 function setup() {
-  const db = new Database(":memory:");
-  runMigrations(db);
-  db.exec("PRAGMA foreign_keys=ON");
+  const db = openDatabase(":memory:");
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
   const users = ["first", "second"].map(username => repo.identity.upsertUser({ provider: "local",
@@ -182,7 +178,6 @@ test("one compatible target unions separate active requests without losing per-r
 }));
 
 test("RSS allocates a shared episode once and keeps it for the remaining viewer", () => fixture(async f => {
-  convertApplication(f.db);
   const second = f.repo.tv.request(f.users[1]!.id, f.input, f.settings.movies.qualityPolicy, ["tvdb:101"]);
   await matchTvFeed(f.ctx,f.job(),f.matches);
   expect(f.acquisitions()).toHaveLength(1);
@@ -198,7 +193,6 @@ test("RSS allocates a shared episode once and keeps it for the remaining viewer"
 }));
 
 test("a partial overlap defers a whole RSS receipt until both episodes can be considered", () => fixture(async f => {
-  convertApplication(f.db);
   const both = f.repo.tv.request(f.users[1]!.id,f.input,f.settings.movies.qualityPolicy,["tvdb:101","tvdb:102"]);
   const first = queueTvAcquisition(f.repo,f.requested.requestId,"initial",[both.episodeIds[0]!]).acquisition;
   const run = execution(f,() => {
@@ -228,9 +222,8 @@ test("published coverage, withdrawn requests, future/undated episodes never trig
   expect(calls).toBe(0);
 }));
 
-test.each(["legacy","shared"])("default-off season pack hint adds no SQL round trips or catalog hydration for a ready target (%s)", storage => fixture(async f => {
+test("default-off season pack hint adds no SQL round trips or catalog hydration for a ready target", () => fixture(async f => {
   publish(f, f.requested.episodeIds);
-  if (storage === "shared") convertApplication(f.db);
   const ordinary = f.job();
   const hinted = f.job(f.ingest({ ...release("hinted"), title: "Native release alias S02 WEB" }));
   const query = f.db.query.bind(f.db);
@@ -322,7 +315,7 @@ test("source-job receipts survive revision changes and prevent replay into a lat
   const job = f.job();
   await matchTvFeed(f.ctx, job, f.matches);
   f.repo.tv.finishAcquisition(f.acquisitions()[0]!.id);
-  f.db.query("UPDATE tv_targets SET revision=revision+1 WHERE id=?").run(f.requested.targetId);
+  f.db.query("UPDATE lifecycle_publication_scopes SET revision=revision+1 WHERE id='tv:' || ?").run(f.requested.targetId);
   await matchTvFeed(f.ctx, job, f.matches);
   expect(f.acquisitions()).toHaveLength(1);
   await matchTvFeed(f.ctx, f.job(), f.matches);
@@ -409,7 +402,7 @@ test("a TV title may narrow routing on any explicit numbering, not prove episode
     expect(plausibleEpisodes(name,episodes)).toBeNull();
 });
 
-for (const layout of ["legacy","shared"]) test(`feed dispatch reaches later seasons and batches before consuming receipts (${layout})`, () => fixture(async f => {
+test("feed dispatch reaches later seasons and batches before consuming receipts", () => fixture(async f => {
   f.repo.tv.withdrawRequest(f.requested.requestId);
   const entry = catalog("tvdb:900", 900);
   entry.tvdbId = 900;
@@ -417,7 +410,6 @@ for (const layout of ["legacy","shared"]) test(`feed dispatch reaches later seas
   entry.episodes = Array.from({length:66}, (_,i) => ({...template,key:`tvdb:${901+i}`,
     numbering:[{...template.numbering[0]!, season:i<65 ? 1 : 2, episode:i<65 ? i+1 : 1}]}));
   const request = f.repo.tv.request(f.users[0]!.id,entry,f.settings.movies.qualityPolicy,entry.episodes.map(e => e.key));
-  if (layout === "shared") convertApplication(f.db);
   const inbox = f.ingest(release("S02E01"),release("S01E65"),release("S01"),release("unknown"));
   const job = f.job(inbox);
   await matchTvFeed(f.ctx,job,f.matches);

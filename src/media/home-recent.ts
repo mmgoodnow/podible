@@ -32,7 +32,7 @@ export function readHomeRecent(db: Database, input: HomeRecentInput = {}): z.inf
     WHERE julianday(a.created_at)<=julianday(?) GROUP BY b.id
     ORDER BY julianday(publishedAt) DESC,b.id DESC LIMIT ?`).all(now, limit);
   const members = videoMembership(db);
-  const publication = publicationSql(members.shared);
+  const publication = publicationSql();
   const movies = db.query(`SELECT m.tmdb_id AS tmdbId,json_extract(m.metadata_json,'$.title') AS title,
       json_extract(m.metadata_json,'$.year') AS year,json_extract(m.metadata_json,'$.posterUrl') AS posterUrl,
       MIN(e.created_at) AS publishedAt
@@ -64,7 +64,7 @@ export function readHomeRecent(db: Database, input: HomeRecentInput = {}): z.inf
       AND julianday(json_extract(ep.metadata_json,'$.airDate')) BETWEEN julianday(date(?,'-30 days')) AND julianday(date(?))
     ORDER BY airDate DESC,entryId,episodeId LIMIT ?`).all(now, now, limit);
   if (input.userId === undefined) return homeRecentSchema.parse({ books, movies, tv, episodes, upcoming: [] });
-  const history = requestReads(db);
+  const history = requestReads;
   const upcoming = db.query(`WITH upcoming AS (
     SELECT DISTINCT 'tv' AS kind,e.id AS entryId,ep.id AS episodeId,NULL AS tmdbId,
       json_extract(e.metadata_json,'$.title') AS title,json_extract(ep.metadata_json,'$.title') AS episodeTitle,

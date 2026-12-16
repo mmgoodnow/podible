@@ -1,5 +1,5 @@
 import { bookRegistrationSql } from "../db/lifecycle/transfer-links";
-import { torrentReads } from "../db/lifecycle/transfers";
+import { torrentSql } from "../db/lifecycle/transfers";
 import type { Database } from "bun:sqlite";
 import { stewardshipIndexPrefix } from "./stewardship-binding";
 import type { StewardshipInventoryPage, StewardshipInventoryInput } from "./stewardship-inventory";
@@ -14,13 +14,11 @@ const rootId = `json_extract(${location},'$.rootId')`, relative = `json_extract(
 const generation = "[0-9a-f]".repeat(64) + "-" + "[0-9a-f-]".repeat(36);
 export const bookContext = "CASE WHEN json_array_length(b.release_ids)>1 THEN b.release_ids ELSE b.release_ids ->> '$[0]' END";
 export function stewardshipSources(db: Database) {
-  const { shared, records } = torrentReads(db);
-  const registrations = bookRegistrationSql(shared);
+  const { records } = torrentSql();
+  const registrations = bookRegistrationSql();
   // Include even attempts without a surviving catalog key.
-  const screenRegistration = shared
-    ? `EXISTS(SELECT 1 FROM lifecycle_acquisition_transfers x WHERE x.transfer_id='torrent:' || t.id
-        AND (x.acquisition_id GLOB 'movie:*' OR x.acquisition_id GLOB 'tv:*'))`
-    : `t.id IN (SELECT torrent_id FROM movie_acquisition_downloads UNION SELECT torrent_id FROM tv_acquisition_downloads)`;
+  const screenRegistration = `EXISTS(SELECT 1 FROM lifecycle_acquisition_transfers x WHERE x.transfer_id='torrent:' || t.id
+        AND (x.acquisition_id GLOB 'movie:*' OR x.acquisition_id GLOB 'tv:*'))`;
   return {
     books: `${records} t LEFT JOIN ${registrations} b ON b.torrent_id=t.id
       WHERE b.torrent_id IS NOT NULL OR (${rootId}='books' AND t.ownership_tag='Podible Books'

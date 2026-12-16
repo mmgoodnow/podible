@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { initializeApplication } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { BooksRepo } from "../../src/repo";
 
@@ -13,7 +13,7 @@ await mkdir(movie,{recursive:true});
 await mkdir(managed);
 await writeFile(path.join(movie,"film.mkv"),"movie bytes");
 const db = new Database(":memory:");
-runMigrations(db);
+initializeApplication(db);
 const repo = new BooksRepo(db), settings = repo.getSettings();
 settings.storageRoot = managed;
 settings.movies.shadow.radarrUrl = "https://arr.fixture.invalid/radarr";

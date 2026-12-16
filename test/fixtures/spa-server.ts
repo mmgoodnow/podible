@@ -120,15 +120,15 @@ if (process.env.ADMIN_FIXTURE) {
   repo.releaseInbox.consider(inboxTv!, "tv", 1, "fixture", failed.id, "Test consideration");
   repo.releaseInbox.ingest("admin-fixture-feed", fixtureReleases, new Date().toISOString());
   const feed = makeReleaseFeedFixture(repo);
-  feed.recordSeed(feed.first, 51, ["fixture-file"], "2026-11-14T20:01:00.000Z");
-  feed.recordSeed(feed.second, 52, ["fixture-file"], "2026-11-14T20:02:00.000Z");
-  const reuse = feed.recordSeed(feed.pending, 53, []);
+  feed.recordSeed(feed.first, ["fixture-file"], "2026-11-14T20:01:00.000Z");
+  feed.recordSeed(feed.second, ["fixture-file"], "2026-11-14T20:02:00.000Z");
+  const reuse = feed.recordSeed(feed.pending, []);
   repo.crossSeed.recordOutcome(reuse, { kind: "skipped", reason: "Fixture reuse skipped", at: new Date().toISOString() }, []);
   const upgrade = seedJob(repo, { type: "acquire", bookId: feed.book, status: "succeeded", payload: { considerUpgrade: true } });
   repo.releaseInbox.consider(feed.pending, "book:audio", feed.book, "feed-labels", upgrade.id, "Fixture upgrade candidate");
   repo.releaseInbox.ensureFeed("admin-fixture-gap", "History provider", "movie", new Date().toISOString());
   repo.releaseInbox.succeed("admin-fixture-gap", "fixture-head", "Earlier history could not be verified", new Date().toISOString());
-  seedTransferMetricsFixture(repo, activeBook.id);
+  seedTransferMetricsFixture(repo, feed.book);
   settings.movies.seerr.url = "http://seerr:5055"; repo.updateSettings(settings);
   repo.setJsonState(tvSeerrMappingKey(seerrInstance(settings.movies.seerr.url)), [{ requestId: 734,
     title: "Tom and Jerry", tmdbId: 340782, tvdbId: 72860, approvedSeasons: [1, 2, 3], catalogSeasons: [0, 1940, 1950, 1960],

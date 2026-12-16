@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { revision } from "../src/db/lifecycle/installation";
-import { sharedVideoHistory, videoHistory } from "../src/db/lifecycle/video-attempts";
-import { sharedVideoTransfers, videoTransfers } from "../src/db/lifecycle/transfer-links";
+import { sharedVideoHistory } from "../src/db/lifecycle/video-attempts";
+import { sharedVideoTransfers } from "../src/db/lifecycle/transfer-links";
 
 // Reports must not run startup migrations on immutable backups.
 export function snapshotVideo(db: Database, media: "movie" | "tv") {
@@ -13,5 +13,7 @@ export function snapshotVideo(db: Database, media: "movie" | "tv") {
       return { attempts: sharedVideoHistory(media), transfers: sharedVideoTransfers(media), shared: true };
     throw new Error("Unsupported lifecycle snapshot");
   }
-  return { attempts: videoHistory(db,media).attempts, transfers: videoTransfers(db,media), shared: false };
+  if (db.query("SELECT 1 FROM sqlite_schema WHERE name GLOB 'lifecycle_*' LIMIT 1").get())
+    throw new Error("Unsupported lifecycle snapshot");
+  return { attempts: media + "_acquisitions", transfers: media + "_acquisition_downloads", shared: false };
 }

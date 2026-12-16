@@ -1,12 +1,10 @@
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { initTRPC } from "@trpc/server";
-import { finalizeJobJournalMigration } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
@@ -29,7 +27,7 @@ import { reuseDigest } from "../../src/media/reuse-plan";
 async function setup() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "native-tv-"));
   const file = path.join(root, "app.sqlite");
-  const db = new Database(file); runMigrations(db); finalizeJobJournalMigration(db); db.exec("PRAGMA foreign_keys=ON");
+  const db = openDatabase(file);
   const repo = new BooksRepo(db); repo.ensureSettings();
   for (const username of ["one", "two", "admin"]) {
     const user = repo.identity.upsertUser({ provider: "local", providerUserId: username, username, isAdmin: username === "admin" });
@@ -58,7 +56,7 @@ test("USER TV catalog/request methods authenticate before provider access and le
       expect(s.router.routes[method].auth).toBe("user");
     }
     expect(s.fixture.calls).toEqual({ search: 0, details: 0, resolve: 0 });
-    expect(s.count("tv_requests")).toBe(0);
+    expect(s.count("lifecycle_requests")).toBe(0);
     for (const method of ["status", "list", "get", "sync", "backfill", "retry"] as const) {
       expect(tvRouter.routes[method].auth).toBe("admin");
       await expect(s.call(method, {}, "one")).rejects.toMatchObject({ code: -32003 });
@@ -78,10 +76,10 @@ test("own-request progress groups exact season coverage, omits private evidence,
     expect(requested.progress.seasons.map((season: any) => season.seasonNumber)).toEqual([1,2]);
     expect(requested.progress.seasons[0]).toMatchObject({ total: 3, available: 0, future: 2, stage: "queued" });
     expect(requested.progress.activeBatches).toBe(2);
-    const count = s.count("tv_acquisitions");
+    const count = s.count("lifecycle_acquisitions");
     await expect(s.call("retryMyRequest", { requestId: requested.requestId }, "two")).rejects.toMatchObject({ code: -32003 });
     await s.call("retryMyRequest", { requestId: requested.requestId });
-    expect(s.count("tv_acquisitions")).toBe(count);
+    expect(s.count("lifecycle_acquisitions")).toBe(count);
     await s.call("withdraw", { requestId: requested.requestId });
     await expect(s.call("retryMyRequest", { requestId: requested.requestId })).rejects.toThrow("withdrawn");
     expect(JSON.stringify(requested.progress)).not.toContain("decision_json");
@@ -238,9 +236,9 @@ test("one show exposes exact Plex coverage and safe cross-seeds, not another vie
     expect((await details()).seasons.filter((season: any) => season.number > 0)).toEqual([
       { number: 1, available: 1, requested: false }, { number: 2, available: 1, requested: false },
     ]);
-    const before = s.count("tv_requests");
+    const before = s.count("lifecycle_requests");
     await expect(s.call("request", { tmdbId: 70, seasonNumbers: [2] }, "two")).rejects.toThrow("already in Plex");
-    expect(s.count("tv_requests")).toBe(before);
+    expect(s.count("lifecycle_requests")).toBe(before);
 
     const { infoHash } = seedTvCrossSeed(s.repo, request.targetId, "Fixture S02", files.map(f => f.id));
     const managed = await fs.realpath(s.root);
@@ -266,7 +264,8 @@ test("one show exposes exact Plex coverage and safe cross-seeds, not another vie
     }));
     seedTvCrossSeed(s.repo, request.targetId, "Legacy Fixture S02", [], generation + "/data");
     const removed = seedTvCrossSeed(s.repo, request.targetId, "Removed Fixture S02", [files[0]!.id]);
-    s.db.query("DELETE FROM media_torrents WHERE id=?").run(removed.torrentId);
+    s.db.run("DELETE FROM lifecycle_seed_files WHERE transfer_id=?", ["torrent:" + removed.torrentId]);
+    s.db.query("DELETE FROM torrent_keys WHERE id=?").run(removed.torrentId);
     expect((await show()).crossSeeds.find(seed => seed.title === "Legacy Fixture S02")?.episodeIds).toEqual([]);
     const [candidate, ...rest] = s.repo.crossSeed.tvLayoutCoverageCandidates("", 10);
     expect(rest).toEqual([]);
@@ -310,7 +309,7 @@ test("regular episodes require season selection and unsupported mappings roll ba
       const entry = s.fixture.entry(); mutate(entry); s.fixture.setEntry(entry);
       await expect(s.call("request", { tmdbId: 70, seasonNumbers: [1] })).rejects.toMatchObject({ code: -32602 });
     }
-    for (const table of ["tv_entries", "tv_requests", "tv_request_episodes", "tv_targets", "tv_acquisitions", "retention_resources"])
+    for (const table of ["tv_entries", "lifecycle_requests", "lifecycle_request_items", "tv_target_keys", "lifecycle_acquisitions", "retention_resources"])
       expect(s.count(table)).toBe(0);
     expect(s.outbox()).toEqual([]);
   } finally { await s.close(); }
@@ -328,7 +327,7 @@ test("native requests select all known season episodes including future/undated,
     expect(second.request.requestId).toBe(request.requestId);
     expect(request.seasonNumbers).toEqual([1]); expect(request.requestedEpisodes).toBe(3); expect(request.futureEpisodes).toBe(2);
     expect(s.repo.tv.requestedEpisodes(request.requestId).map((ep) => ep.key)).toEqual(["tvdb:7001", "tvdb:7002", "tvdb:7003"]);
-    expect(s.count("tv_requests")).toBe(1); expect(s.count("tv_acquisitions")).toBe(1); expect(s.outbox()).toHaveLength(1);
+    expect(s.count("lifecycle_requests")).toBe(1); expect(s.count("lifecycle_acquisitions")).toBe(1); expect(s.outbox()).toHaveLength(1);
     expect(s.repo.tv.origins()).toEqual([]);
     expect(s.repo.retention.get({ namespace: "tv-target", id: String(request.targetId) })?.desiredPresence).toBe("present");
     const other = await s.call("request", { tmdbId: 70, seasonNumbers: [2] }) as any;
@@ -362,7 +361,7 @@ test("special selection verifies provider identity and queues only selected aire
     for (const specialEpisodeKeys of [["tvdb:7001"], ["tvdb:7012"], ["tvdb:99999"], ["s00e01"],
       ["tvdb:9007199254740992"], ["tvdb:7000", "tvdb:7000"]])
       await expect(s.call("request", { tmdbId: 70, seasonNumbers: [1], specialEpisodeKeys })).rejects.toMatchObject({ code: -32602 });
-    expect(s.count("tv_requests")).toBe(0); expect(s.outbox()).toEqual([]);
+    expect(s.count("lifecycle_requests")).toBe(0); expect(s.outbox()).toEqual([]);
     const selection = { tmdbId: 70, seasonNumbers: [2], specialEpisodeKeys: ["tvdb:7000", "tvdb:7011"] };
     const [first, second] = await Promise.all([s.call("request", selection),
       s.call("request", { ...selection, specialEpisodeKeys: [...selection.specialEpisodeKeys].reverse() })]) as any[];
@@ -377,7 +376,7 @@ test("special selection verifies provider identity and queues only selected aire
     for (const user of ["one", "two"]) {
       await expect(s.call("request", { tmdbId: 70, specialEpisodeKeys: ["tvdb:7010", "tvdb:7000"] }, user)).rejects.toThrow("already requested");
     }
-    expect(s.count("tv_requests")).toBe(1); expect(s.outbox()).toHaveLength(1);
+    expect(s.count("lifecycle_requests")).toBe(1); expect(s.outbox()).toHaveLength(1);
     const version = s.repo.tv.recordVersion(batches[0]!.id, { identityVerified: true }, [{
       id: randomUUID(), relativePath: "files/special.mkv", sizeBytes: 5, probe: {}, episodeIds: [members[0]!.id],
     }]);
@@ -429,7 +428,7 @@ test("native outbox failure atomically rolls back catalog identity, requests, re
       WHEN (SELECT type FROM jobs WHERE id=NEW.job_id)='tv_acquire'
       BEGIN SELECT RAISE(ABORT,'injected native TV outbox failure'); END`);
     await expect(s.call("request", { tmdbId: 70, seasonNumbers: [1] })).rejects.toThrow("outbox failure");
-    for (const table of ["tv_entries", "tv_episodes", "tv_entry_episodes", "tv_requests", "tv_request_episodes", "tv_targets", "tv_acquisitions", "retention_resources", "jobs", "job_executions"])
+    for (const table of ["tv_entries", "tv_episodes", "tv_entry_episodes", "lifecycle_requests", "lifecycle_request_items", "tv_target_keys", "lifecycle_acquisitions", "retention_resources", "jobs", "job_executions"])
       expect(s.count(table)).toBe(0);
     s.db.exec("DROP TRIGGER fail_native_tv_outbox");
     await s.call("request", { tmdbId: 70, seasonNumbers: [1] });
@@ -461,7 +460,7 @@ test("own request RPC hides other users' scope and diagnostics; withdrawal prese
     expect((await rpc("withdraw", { requestId: second.requestId })).error.code).toBe(-32003);
     expect((await rpc("withdraw", { requestId: second.requestId }, "admin")).error.code).toBe(-32003);
     expect((await rpc("myRequest", { requestId: 99999 })).error.code).toBe(-32003);
-    s.db.query("UPDATE tv_requests SET created_at='2020-01-01T00:00:00.000Z' WHERE id=?").run(first.requestId);
+    s.db.query("UPDATE lifecycle_requests SET created_at='2020-01-01T00:00:00.000Z' WHERE id='tv:' || ?").run(first.requestId);
     expect((await rpc("withdraw", { requestId: first.requestId })).result.request.withdrawn).toBe(true);
     expect(s.repo.getJobStatus(first.acquisitions[0].jobId) === "cancelled").toBe(true);
     expect(s.db.query("SELECT * FROM job_executions JOIN operations ON operations.id=run_id WHERE status='cancelled' AND job_id=?").all(first.acquisitions[0].jobId)).toHaveLength(1);
@@ -490,7 +489,7 @@ test("native future-only season intent survives reopening, metadata expansion, a
       numbering: [{ scheme: "tvdb:aired", season: 2, episode: 2, absolute: null, source: "verified-catalog" }] });
     entry.episodes[4]!.airDate = "2020-01-01";
     s.fixture.setEntry(entry);
-    const reopenedDb = new Database(s.file), reopened = new BooksRepo(reopenedDb);
+    const reopenedDb = openDatabase(s.file), reopened = new BooksRepo(reopenedDb);
     try {
       expect(nativeTvRequestScope(reopened.tv.requestById(first.requestId)!)).toEqual({ tmdbId: 70, seasonNumbers: [2] });
       expect(await refreshNativeTvRequests(reopened, s.fixture.catalog)).toEqual({ refreshed: 1, errors: [] });
@@ -562,7 +561,7 @@ test("unconfigured and temporarily unavailable catalogs are not disguised as suc
     expect(await executeMethod(router.routes.search, s.ctx(), { query: "show" })).toMatchObject({ configured: true, unavailableReason: "TMDB unavailable; retry later", results: [] });
     expect(await executeMethod(router.routes.details, s.ctx(), { tmdbId: 70 })).toMatchObject({ configured: true, unavailableReason: "TMDB unavailable; retry later", series: null });
     await expect(executeMethod(router.routes.request, s.ctx(), { tmdbId: 70, seasonNumbers: [1] })).rejects.toBeInstanceOf(RpcError);
-    expect(s.count("tv_requests")).toBe(0);
+    expect(s.count("lifecycle_requests")).toBe(0);
   } finally { await s.close(); }
 });
 

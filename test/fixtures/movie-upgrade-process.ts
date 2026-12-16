@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { openDatabase } from "../../src/db";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -7,6 +7,7 @@ import { BooksRepo } from "../../src/repo";
 import { createFixtureMovieServices, fixtureFacts } from "./movie-services";
 
 export const upgradeServerViewRoot = "/fixture-plex/movies";
+
 export type UpgradeControl = {
   offers: string[];
   plexVerified: boolean;
@@ -29,11 +30,7 @@ export function checkpointFile(root: string, name: string) {
 }
 
 async function main(root: string) {
-  const db = new Database(path.join(root, "app.sqlite"));
-  db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000");
-  // The parent owns the exact before/after schema for the crash boundary.
-  // Never initialize or migrate it from the process being killed.
-  db.exec("PRAGMA foreign_keys=ON");
+  const db = openDatabase(path.join(root, "app.sqlite"));
   const repo = new BooksRepo(db);
   const fixture = createFixtureMovieServices(root);
   const offers = [

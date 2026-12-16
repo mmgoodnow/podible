@@ -1,8 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { DemandStore, InventoryStore } from "@podible/lifecycle/store";
 import { removeBookReleases } from "./releases";
-import { LegacyRequests } from "./legacy-requests";
-import { usesLifecycle } from "./installation";
 import { requestReads } from "./request-reads";
 
 type Family = "books" | "movies" | "tv";
@@ -98,7 +96,7 @@ class CatalogDemand {
 
   ensureBook(bookId: number) {
     const row = this.db.query<{ added_at: string },[number]>("SELECT added_at FROM books WHERE id=?").get(bookId);
-    if (!row || this.db.query(`SELECT 1 FROM ${requestReads(this.db).book} WHERE book_id=?`).get(bookId)) return;
+    if (!row || this.db.query(`SELECT 1 FROM ${requestReads.book} WHERE book_id=?`).get(bookId)) return;
     this.store.request({ family:"books", userId:null, source:"library", id:"library:" + bookId,
       ...this.scope("books",bookId) },row.added_at,"renew");
   }
@@ -129,5 +127,5 @@ class CatalogDemand {
 
 export function requests(db: Database) {
   if (!db.inTransaction) throw new Error("Request changes require a transaction");
-  return usesLifecycle(db) ? new CatalogDemand(db) : new LegacyRequests(db);
+  return new CatalogDemand(db);
 }

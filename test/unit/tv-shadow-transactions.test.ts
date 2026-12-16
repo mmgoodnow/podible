@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { openDatabase } from "../../src/db";
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -8,9 +8,9 @@ import type { SyncTransactionCallback } from "../../src/db-transaction";
 
 test("TV shadow reserves the WAL writer before execution-guard reads can establish a stale snapshot", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "tv-shadow-wal-"));
-  const filename = path.join(root, "app.sqlite"), db = new Database(filename);
-  db.exec("PRAGMA journal_mode=WAL; CREATE TABLE evidence(id INTEGER PRIMARY KEY)");
-  const writer = new Database(filename);
+  const filename = path.join(root, "app.sqlite"), db = openDatabase(filename);
+  db.exec("CREATE TABLE evidence(id INTEGER PRIMARY KEY)");
+  const writer = openDatabase(filename);
   writer.exec("PRAGMA busy_timeout=1");
   let competingCode: string | undefined, guards = 0;
   const repo = new TvShadowRepo(db, () => {
@@ -30,7 +30,7 @@ test("TV shadow reserves the WAL writer before execution-guard reads can establi
 });
 
 test("TV shadow transactions reject thenables and retain nested rollback and guard fences", () => {
-  const db = new Database(":memory:");
+  const db = openDatabase(":memory:");
   db.exec("CREATE TABLE evidence(id INTEGER PRIMARY KEY)");
   let stale = false;
   const repo = new TvShadowRepo(db, () => { if (stale) throw new Error("stale execution"); }, () => null);

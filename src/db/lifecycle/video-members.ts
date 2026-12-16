@@ -1,37 +1,27 @@
 import type { Database } from "bun:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { assertVersionMembership } from "@podible/lifecycle/store";
-import { usesLifecycle } from "./installation";
 
 type Kind = "movie" | "tv";
 
 // One row per item using a file. Keep the catalog IDs at this boundary;
 // the engine owns membership and order, including multi-item files.
 export function videoMembership(db: Database) {
-  const shared = usesLifecycle(db);
-  return { shared, movie: memberSql(shared,"movie"), tv: memberSql(shared,"tv"),
-    files: (kind: Kind) => memberSql(shared,kind,true) };
+  return { movie: memberSql("movie"), tv: memberSql("tv"),
+    files: (kind: Kind) => memberSql(kind,true) };
 }
 
 export function videoMembers(db: Database, kind: Kind) {
-  return memberSql(usesLifecycle(db),kind);
+  return memberSql(kind);
 }
 
 // Only callers inspecting content need physical fields. Keep missing
 // catalog or inventory data out of ownership decisions, not out of history.
 export function videoFileMembers(db: Database, kind: Kind) {
-  return memberSql(usesLifecycle(db),kind,true);
+  return memberSql(kind,true);
 }
 
-function memberSql(shared: boolean, kind: Kind, content = false) {
-  if (!shared) {
-    const members = kind === "movie"
-      ? "(SELECT version_id,file_id,sequence,NULL AS episode_id FROM movie_version_files)"
-      : `(SELECT f.version_id,f.entry_id,f.file_id,f.sequence,e.episode_id
-          FROM tv_version_files f LEFT JOIN tv_version_file_episodes e USING(version_id,file_id,entry_id))`;
-    return content ? `(SELECT m.*,f.relative_path,f.size_bytes,f.probe_json,f.created_at
-      FROM ${members} m JOIN managed_content_files f ON f.id=m.file_id)` : members;
-  }
+function memberSql(kind: Kind, content = false) {
   const tv = kind === "tv";
   return `(SELECT k.id AS version_id,m.id AS file_id,f.sequence,
       ${tv ? "k.entry_id,i.episode_id" : "NULL AS episode_id"}
@@ -75,7 +65,7 @@ export function videoFiles(db: Database, kind: Kind, id: number) {
 export function verifyRecordedVersion(db: Database, kind: Kind, prior: { id: number; facts: unknown; files: Content[] } | null,
   facts: unknown, files: (Content & { episodeIds?: number[] })[]) {
   if (!prior) throw new Error("Recorded version has missing or conflicting acquisition evidence");
-  if (usesLifecycle(db)) assertVersionMembership(db,kind + ":" + prior.id);
+  assertVersionMembership(db,kind + ":" + prior.id);
   const stored = files.map(({id,relativePath,sizeBytes,probe,episodeIds}) =>
     ({id,relativePath,sizeBytes,probe,episodeIds}));
   if (!isDeepStrictEqual([prior.facts,prior.files],JSON.parse(JSON.stringify([facts,stored]))))

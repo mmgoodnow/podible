@@ -1,5 +1,4 @@
 import type { Database } from "bun:sqlite";
-import { usesLifecycle } from "./installation";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { importSeedFiles } from "./seed-files";
 import { torrentSql } from "./transfers";
@@ -13,12 +12,12 @@ function movieEvidence(importing: boolean) {
     SELECT v.version_id AS id,v.acquisition_id,p.value_json AS pin,
       CASE WHEN json_valid(a.decision_json) THEN a.decision_json -> '$.publication' END AS receipt,
       a.decision_json IS NOT NULL AND NOT json_valid(a.decision_json) AS unreadable
-    FROM ${versionHistory(!importing,"movie")} v
+    FROM ${importing ? "(SELECT id AS version_id,acquisition_id,created_at FROM movie_versions)" : versionHistory("movie")} v
     LEFT JOIN ${importing ? "movie_acquisitions" : "movie_attempt_keys"} a ON a.id=v.acquisition_id
     LEFT JOIN app_state p ON p.key='release-health:movie-version-source:' || v.version_id
   ), claims AS (
     SELECT e.*,t.id AS torrent_id,t.client_id,t.native_id,t.offer_key FROM evidence e
-    LEFT JOIN ${torrentSql(!importing).records} t ON t.id=CASE WHEN pin IS NOT NULL THEN
+    LEFT JOIN ${importing ? "media_torrents" : torrentSql().records} t ON t.id=CASE WHEN pin IS NOT NULL THEN
       CASE WHEN json_valid(pin) THEN pin ->> '$.id' END ELSE receipt ->> '$.downloadId' END
     AND t.id BETWEEN 1 AND 9007199254740991
     AND CASE WHEN pin IS NOT NULL THEN CASE WHEN json_valid(pin) THEN
@@ -69,7 +68,7 @@ function origins(family: "movie" | "tv" | "book", importing: boolean) {
     FROM ${importing ? "tv_versions" : "tv_version_keys"} v
     JOIN lifecycle_versions h ON h.id='tv:' || v.id
     JOIN lifecycle_acquisition_transfers d ON d.acquisition_id=h.acquisition_id
-    JOIN ${torrentSql(!importing).records} t ON t.id=substr(d.transfer_id,9) AND 'torrent:' || t.id=d.transfer_id
+    JOIN ${importing ? "media_torrents" : torrentSql().records} t ON t.id=substr(d.transfer_id,9) AND 'torrent:' || t.id=d.transfer_id
     WHERE json_valid(v.facts_json) AND h.acquisition_id GLOB 'tv:*'
       ${importing ? "" : "AND v.id=?1"} AND ${tvIdentity}`;
   return `WITH ${movieEvidence(importing)} ${insert}
@@ -104,7 +103,7 @@ function captureReleases(db: Database, version?: string, importing = false) {
   // The offline importer runs before numeric catalog IDs have indexed
   // lifecycle keys. Build those joins once, not per file or registration.
   const keys = importing ? `WITH
-    torrent_keys AS MATERIALIZED (SELECT 'torrent:' || id AS transfer_id,offer_key FROM ${torrentSql(false).keys}),
+    torrent_keys AS MATERIALIZED (SELECT 'torrent:' || id AS transfer_id,offer_key FROM media_torrents),
     tv_version_keys AS MATERIALIZED (SELECT 'tv:' || id AS version_id,facts_json FROM tv_versions)` : "";
   db.run(`
     ${keys}
@@ -183,7 +182,7 @@ export function bindTvSource(db: Database, id: number, attempt: number, facts: s
       'torrent:' || t.id AS transfer,'offer:' || coalesce(v.facts_json ->> '$.source.offerKey',t.offer_key) AS release,
       EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers d
         WHERE d.acquisition_id=?2 AND d.transfer_id='torrent:' || t.id) AS bound
-    FROM v LEFT JOIN ${torrentSql(true).records} t ON ${tvIdentity}`).get(facts,acquisition)!;
+    FROM v LEFT JOIN ${torrentSql().records} t ON ${tvIdentity}`).get(facts,acquisition)!;
   if (row.client===null && row.native===null) return;
   if (row.bound && row.transfer && row.release) {
     inventory.source(version,acquisition,row.transfer,row.release);
@@ -205,7 +204,7 @@ export function importPendingSources(db: Database, importing = false) {
     SELECT 'tv:' || v.id,t.id,t.client_id,t.native_id,coalesce(v.facts_json ->> '$.source.offerKey',t.offer_key)
     FROM ${importing ? "tv_versions" : "tv_version_keys"} v
     JOIN lifecycle_origin_holds held ON held.version_id='tv:' || v.id
-    JOIN ${torrentSql(!importing).records} t ON t.client_id=held.client_id AND t.native_id=held.native_id
+    JOIN ${importing ? "media_torrents" : torrentSql().records} t ON t.client_id=held.client_id AND t.native_id=held.native_id
     WHERE CASE WHEN json_valid(v.facts_json) THEN ${tvIdentity} END
   )
   UPDATE lifecycle_origin_holds AS h SET expected_transfer='torrent:' || c.id,expected_release='offer:' || c.offer_key

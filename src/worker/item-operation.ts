@@ -145,7 +145,7 @@ export const itemAcquisition: AcquisitionAdapter = {
         const {results,assertAssigned} = await submitParts({
           parts, start,
           reservation: ordered && {
-            role:"inline",read:() => repo.acquisitionParts!.get(ordered.id),
+            role:"inline",read:() => repo.acquisitionParts.get(ordered.id),
             receipt:part => ({writer:ordered.writer,release:part.release.id,transfer:part.transfer.id}),
           },
           before(_part,index) {
@@ -253,7 +253,7 @@ export const itemAcquisition: AcquisitionAdapter = {
           for (const {release,transfer} of parts)
             repo.releaseHealth.assertEligible(release.id,transfer.nativeId);
           store.stage({acquisitionId,versionId,...evidence});
-          if (plan.ordered) repo.acquisitionParts!.linkVersion(plan.ordered.id,job.id,versionId);
+          if (plan.ordered) repo.acquisitionParts.linkVersion(plan.ordered.id,job.id,versionId);
           const {seal} = publicationSnapshot(repo,job.id,acquisitionId,versionId,items);
           return {to:"ready",stage:"verify",state:{v:4,versionId,baseline:plan.baseline,seal}};
         };

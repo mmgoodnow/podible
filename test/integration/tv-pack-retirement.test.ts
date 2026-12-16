@@ -1,12 +1,10 @@
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { prepareCanonicalDownload, sealCanonicalDownload } from "../../src/media/canonical-download";
 import { adoptContentFile } from "../../src/media/content-store";
@@ -27,11 +25,9 @@ import { publishSharedVersion } from "../fixtures/shared-version";
 import { setJob } from "../fixtures/jobs";
 import type { WorkerContext } from "../../src/worker/context";
 
-async function fixture(converted = false) {
+async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-pack-retirement-")));
-  const dbPath = path.join(root, "domain.sqlite"), db = new Database(dbPath);
-  runMigrations(db);
-  if (converted) convertApplication(db);
+  const dbPath = path.join(root, "domain.sqlite"), db = openDatabase(dbPath);
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
   settings.tv.managedRoot = root; settings.tv.plexViewPath = "/plex/tv";
@@ -143,8 +139,8 @@ async function fixture(converted = false) {
     close: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 
-test.each(["original","converted"])("at 30 actual seed days, retire only the exact displaced daemon record and retain files, selected views and history (%s)", async storage => {
-  const s = await fixture(storage === "converted");
+test("at 30 actual seed days, retire only the exact displaced daemon record and retain files, selected views and history", async () => {
+  const s = await fixture();
   try {
     const bindings = s.repo.tv.downloads(s.targetId), selected = s.repo.tv.activeEpisodes(s.targetId);
     expect(await s.execute()).toMatchObject({ status: "retired", intent: { recordOnly: true, filesDeleted: false } });
@@ -158,7 +154,7 @@ test.each(["original","converted"])("at 30 actual seed days, retire only the exa
 });
 
 test("a live writer after a long job history blocks pack retirement only until it finishes", async () => {
-  const s = await fixture(true);
+  const s = await fixture();
   try {
     const writer = s.repo.transaction(() => {
       const jobs = Array.from({length:105},() => {
@@ -177,8 +173,8 @@ test("a live writer after a long job history blocks pack retirement only until i
   } finally { await s.close(); }
 });
 
-test.each(["unknown source","partial source","cross-seeded file","shared file","stale claim","seed time","tracker timeout","missing trackers"])("converted retirement blocks %s despite matching old receipts", async fault => {
-  const s = await fixture(true);
+test.each(["unknown source","partial source","cross-seeded file","shared file","stale claim","seed time","tracker timeout","missing trackers"])("shared retirement blocks %s despite matching old receipts", async fault => {
+  const s = await fixture();
   try {
     const displaced = s.old[0]!;
     const version = "tv:" + displaced.versionId;
@@ -214,14 +210,15 @@ test.each(["underage", "seed unknown", "candidate membership", "pack partial", "
     if (fault === "candidate membership") one.record.files[0]!.name = "not-the-recorded-episode.mkv";
     if (fault === "pack partial") s.pack.record.haveValid--;
     if (fault === "Plex missing") s.plex(false);
-    if (fault === "selection changed") s.db.query("UPDATE tv_active_episodes SET version_id=? WHERE episode_id=?").run(one.versionId, s.episodeIds[0]!);
+    if (fault === "selection changed") s.db.query("UPDATE lifecycle_publications SET version_id=? WHERE item_id=? AND status='active'")
+      .run("tv:" + one.versionId, `tv:${s.targetId}:${s.episodeIds[0]}`);
     if (fault === "source relinked") {
       const link = path.join(one.record.downloadDir, one.record.files[0]!.name);
       await fs.unlink(link); await fs.symlink(path.join(s.roots.contentRoot, s.pack.files[0]!.relativePath), link);
     }
     if (fault === "admission occupied") admitTorrentUse(s.repo, { clientId: one.ref.clientId, infoHash: one.ref.nativeId }, randomUUID());
     if (fault === "other acquisition") s.repo.tv.bindDownload(s.pack.acquisitionId, one.ref, one.location, one.offerKey);
-    if (fault === "album asset") s.db.query("INSERT INTO book_torrent_bindings(torrent_id,book_id,created_at) VALUES(?,?,?)")
+    if (fault === "album asset") s.db.query("INSERT INTO book_torrent_owners(torrent_id,book_id,created_at) VALUES(?,?,?)")
       .run(one.torrentId, 123, new Date().toISOString());
     if (fault === "pending publication") s.repo.tv.stagePublication(s.targetId, one.versionId);
     if (fault === "pack writer") s.pack.record.fileStats[0]!.wanted = true;
@@ -256,7 +253,7 @@ test.each([true, false])("lost acknowledgement across process and daemon restart
     expect(await s.execute({}, input)).toMatchObject({ status: "pending", intent: { phase: "uncertain" } });
     expect(() => assertTorrentDatabaseWritable(s.db, ref)).toThrow();
     s.restart(); s.plex(false); // Absence reconciliation must not depend on the now-unavailable pack proof.
-    const db = new Database(s.dbPath), repo = new BooksRepo(db);
+    const db = openDatabase(s.dbPath), repo = new BooksRepo(db);
     try {
       const service = new TorrentRetirement(repo, s.adapters);
       if (effect) expect(await service.execute(s.context(repo), s.job, input)).toMatchObject({ status: "retired" });

@@ -12,6 +12,16 @@ test("application code cannot read replay tables", async () => {
   expect(readers).toEqual([]);
 });
 
+test("only startup and upgrades can probe the lifecycle installation", async () => {
+  const probes = [];
+  for await (const file of new Bun.Glob("**/*.ts").scan(src)) {
+    if (["db.ts", "db/schema.ts", "db/lifecycle/installation.ts", "db/lifecycle/upgrade.ts"].includes(file)) continue;
+    const source = await Bun.file(path.join(src, file)).text();
+    if (/\b(?:usesLifecycle|preCutoverSql|lifecycle_installation)\b/.test(source)) probes.push(file);
+  }
+  expect(probes).toEqual([]);
+});
+
 test("engine decisions do not import format workflows or application storage", async () => {
   const units = ["formats", "feed-identity", "download-lifecycle",
     "transfer-controls", "transfer-manager", "file-inventory", "publication"];
@@ -28,19 +38,19 @@ test("engine decisions do not import format workflows or application storage", a
 });
 
 const insert = /(?:\b(?:insert(?:\s+or\s+\w+)?|replace)\s+into\s+|\.(?:insertInto|replaceInto)\s*\(\s*)["'`\[]?(\w+)/gi;
-const releaseUpdate = /(?:\bupdate(?:\s+or\s+\w+)?\s+|\.updateTable\s*\(\s*)["'`\[]?releases\b/i;
+const releaseUpdate = /(?:\bupdate(?:\s+or\s+\w+)?\s+|\.updateTable\s*\(\s*)["'`\[]?(?:book_offers|releases)\b/i;
 
 test("only inventory writes claims, the release store saves book releases and publication adapters promote", async () => {
   const claims: string[] = [], releases: string[] = [], promotions: string[] = [];
   for await (const file of new Bun.Glob("**/*.ts").scan(src)) {
     const source = await Bun.file(path.join(src, file)).text();
     const tables = new Set(Array.from(source.matchAll(insert), match => match[1]!.toLowerCase()));
-    if (tables.has("asset_files") || tables.has("managed_content_files")) claims.push(file);
-    if (tables.has("releases") || releaseUpdate.test(source)) releases.push(file);
+    if (tables.has("asset_file_keys") || tables.has("managed_content_file_keys") || tables.has("asset_files") || tables.has("managed_content_files")) claims.push(file);
+    if (tables.has("book_offers") || tables.has("releases") || releaseUpdate.test(source)) releases.push(file);
     if (/\.(?:stagePublication|selectVersion|promotePublication)\s*\(/.test(source)) promotions.push(file);
   }
   expect(claims).toEqual(["media/file-inventory.ts"]);
-  expect(releases).toEqual(["library/book-releases.ts"]);
+  expect(releases).toEqual(["db/lifecycle/book-attempts.ts"]);
   expect(promotions.sort()).toEqual(["movies/publication.ts", "tv/publication.ts"]);
   for (const file of promotions) expect(await Bun.file(path.join(src, file)).text()).toContain("publishToPlex(");
   for (const file of ["library/importer.ts", "library/quality-state.ts", "media/publication.ts"])

@@ -7,7 +7,6 @@ import { pathToFileURL } from "node:url";
 import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
 import { runMigrations } from "../../src/db/offline-migrations";
 import { convertApplication } from "../../src/db/lifecycle/application";
-import { preCutoverSql } from "../../src/db/typed";
 import { generateDatabaseTypes, renderDatabaseTypes, updateDatabaseTypes } from "../../scripts/generate-db-types";
 
 describe("migration-owned DB types", () => {
@@ -20,13 +19,11 @@ describe("migration-owned DB types", () => {
     expect((db.query("SELECT name FROM pragma_table_info('jobs')").all() as { name: string }[]).map((c) => c.name))
       .toContain("status");
     finalizeJobJournalMigration(db);
-    expect(preCutoverSql(db)).toBeDefined();
     convertApplication(db);
-    expect(() => preCutoverSql(db)).toThrow("Legacy SQL is unavailable");
     using fresh = openDatabase(":memory:");
     const current = renderDatabaseTypes(fresh);
     expect(renderDatabaseTypes(db)).toBe(current);
-    expect(generated.startsWith(current)).toBe(true);
+    expect(generated).toBe(current);
     expect(db.query("SELECT id FROM schema_migrations WHERE id = 34").get()).toEqual({ id: 34 });
     const tables = db.query<{ name: string }, []>(
       "SELECT name FROM sqlite_schema WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_' ORDER BY name"

@@ -1,8 +1,6 @@
-import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import type { Database } from "bun:sqlite";
+import { openDatabase } from "../../src/db";
 import { reviewProducer } from "../../src/db/lifecycle/book-attempts";
 import { installBookOutputs } from "../../src/db/lifecycle/book-outputs";
 import { BooksRepo } from "../../src/repo";
@@ -25,50 +23,38 @@ function fixture(db: Database) {
   return {repo,job,release,input};
 }
 
-for (const legacy of [true,false]) {
-  test(`book outputs: exact historic producers on ${legacy ? "conversion" : "shared upgrade"}`, () => {
-    using db = legacy ? new Database(":memory:") : openDatabase(":memory:");
-    if (legacy) {
-      db.exec("PRAGMA foreign_keys=ON");
-      runMigrations(db);
-      finalizeJobJournalMigration(db);
-    } else db.exec("DROP TABLE book_import_outputs");
-    const {repo,job,release,input} = fixture(db);
-    const parent = job("download"), child = job("import"), direct = job("download");
-    const newer = job("download"), other = job("import",release("b"));
-    const add = (path:string, importKey?:string) => repo.assets.addAsset({...input(path),importKey}).id;
-    const first = add("child","import:"+child), second = add("direct","import:"+direct);
-    const unknown = [add("manual"),add("missing","import:9999"),add("wrong","import:"+other),
-      add("noncanonical","import:0"+newer)];
-    if (legacy) {
-      expect(repo.assets.findAssetByProducer(child)?.id).toBe(first);
-      expect(repo.assets.producerForAsset(first)).toBeNull();
-      convertApplication(db);
-    } else {
-      expect(() => db.transaction(() => {
-        installBookOutputs(db);
-        throw new Error("interrupted upgrade");
-      })()).toThrow("interrupted upgrade");
-      expect(db.query("SELECT 1 FROM sqlite_schema WHERE name='book_import_outputs'").get()).toBeNull();
-      installBookOutputs(db);
-    }
-    // Removing the old keys cannot erase a claim, nor can adding one create it.
-    db.run("UPDATE assets SET import_key=NULL");
-    db.run("UPDATE assets SET import_key=? WHERE id=?",["import:"+parent,unknown[0]!]);
+test("book outputs: exact historic producers on shared upgrade", () => {
+  using db = openDatabase(":memory:");
+  const {repo,job,release,input} = fixture(db);
+  const parent = job("download"), child = job("import"), direct = job("download");
+  const newer = job("download"), other = job("import",release("b"));
+  const add = (path:string, importKey?:string) => repo.assets.addAsset({...input(path),importKey}).id;
+  const first = add("child","import:"+child), second = add("direct","import:"+direct);
+  const unknown = [add("manual"),add("missing","import:9999"),add("wrong","import:"+other),
+    add("noncanonical","import:0"+newer)];
+  db.exec("DROP TABLE book_import_outputs");
+  expect(() => db.transaction(() => {
     installBookOutputs(db);
-    expect(db.query("SELECT job_id,asset_id FROM book_import_outputs ORDER BY job_id").values())
-      .toEqual([[child,first],[direct,second]]);
-    for (const [producer,asset] of [[child,first],[direct,second]] as const) {
-      expect(repo.assets.findAssetByProducer(producer)?.id).toBe(asset);
-      expect(repo.assets.producerForAsset(asset)).toBe(producer);
-      expect(reviewProducer(db,job("import"),[asset])).toBe(producer);
-    }
-    expect(reviewProducer(db,job("import"),[first,second])).toBeUndefined();
-    for (const id of unknown) expect(repo.assets.producerForAsset(id)).toBeNull();
-    for (const id of [parent,newer,other]) expect(repo.assets.findAssetByProducer(id)).toBeNull();
-    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-  });
-}
+    throw new Error("interrupted upgrade");
+  })()).toThrow("interrupted upgrade");
+  expect(db.query("SELECT 1 FROM sqlite_schema WHERE name='book_import_outputs'").get()).toBeNull();
+  installBookOutputs(db);
+  // Removing the old keys cannot erase a claim, nor can adding one create it.
+  db.run("UPDATE assets SET import_key=NULL");
+  db.run("UPDATE assets SET import_key=? WHERE id=?",["import:"+parent,unknown[0]!]);
+  installBookOutputs(db);
+  expect(db.query("SELECT job_id,asset_id FROM book_import_outputs ORDER BY job_id").values())
+    .toEqual([[child,first],[direct,second]]);
+  for (const [producer,asset] of [[child,first],[direct,second]] as const) {
+    expect(repo.assets.findAssetByProducer(producer)?.id).toBe(asset);
+    expect(repo.assets.producerForAsset(asset)).toBe(producer);
+    expect(reviewProducer(db,job("import"),[asset])).toBe(producer);
+  }
+  expect(reviewProducer(db,job("import"),[first,second])).toBeUndefined();
+  for (const id of unknown) expect(repo.assets.producerForAsset(id)).toBeNull();
+  for (const id of [parent,newer,other]) expect(repo.assets.findAssetByProducer(id)).toBeNull();
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
 
 for (const type of ["import","download"] as const) {
   test(`book outputs: ${type} commits once with its asset and files`, () => {

@@ -1,10 +1,9 @@
 import { test, expect } from "bun:test";
-import { Database } from "bun:sqlite";
 import bencode from "bencode";
 import { infoHashFromTorrentBytes, readTorrentAnnounces } from "../../src/media/torrent";
 import { rotateTrackerAnnounces } from "../../src/media/tracker-rotation";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { getOrFetchCachedTorrentBytes } from "../../src/media/torrent-cache";
 
@@ -16,8 +15,7 @@ const foreign = "https://old.invalid/another-account/announce";
 const newTiers = [[primary, alternate], [extra]];
 const newList = `${primary}\n${alternate}\n\n${extra}`;
 function fixture() {
-  const db = new Database(":memory:");
-  runMigrations(db);
+  const db = openDatabase(":memory:");
   const info = Buffer.from("d4:name7:old.mkv6:lengthi42ee");
   const webseed = "https://webseed.invalid/file";
   const previous = Buffer.concat([Buffer.from("d8:announce"), bencode.encode(old),
@@ -35,17 +33,18 @@ function fixture() {
     { id: 2, hashString: "b".repeat(40), downloadDir: "/managed/other", labels: [], trackerList: old },
     { id: 3, hashString: "c".repeat(40), downloadDir: "/managed/mixed", labels: ["Podible TV"], trackerList: `${old}\n\n${foreign}` },
   ];
-  const bind = db.query(`INSERT INTO media_torrents (client_id,native_id,location_json,offer_key,backend,ownership_tag)
-    VALUES('client',?,?,'','transmission','Podible TV')`);
-  bind.run(hash, '{"rootId":"tv","relativePath":"slot"}');
-  bind.run(rows[2]!.hashString, '{"rootId":"tv","relativePath":"mixed"}');
+  const records = new TorrentRecordsRepo(db);
+  const bind = (nativeId: string, relativePath: string) => records.reserve({ clientId: "client", nativeId },
+    { rootId: "tv", relativePath }, "", { backend: "transmission", ownership_tag: "Podible TV" });
+  bind(hash, "slot");
+  bind(rows[2]!.hashString, "mixed");
   const getCache = () => db.query<{ torrent_bytes: Uint8Array; updated_at: string }, []>(
     "SELECT torrent_bytes,updated_at FROM torrent_cache WHERE key='old'",
   ).get()!;
   return { db, rows, hash, info, webseed, getCache, addCache };
 }
 
-test.each(["legacy", "shared"])("%s rotation uses the latest provider torrent, updates tiers in place, and preserves raw info", async layout => {
+test("rotation uses the latest provider torrent, updates tiers in place, and preserves raw info", async () => {
   const { db, rows, hash, info, webseed, getCache } = fixture();
   const writes: unknown[] = [];
   const run = (apply: boolean) => rotateTrackerAnnounces({
@@ -59,7 +58,6 @@ test.each(["legacy", "shared"])("%s rotation uses the latest provider torrent, u
     } },
   });
   try {
-    if (layout === "shared") convertApplication(db);
     expect(await run(false)).toMatchObject({ donorFetchedAt: "2026-01-02", cached: 1, registered: 1, skippedRegistrations: 2 });
     expect(writes).toEqual([]);
     expect(readTorrentAnnounces(getCache().torrent_bytes).primary).toBe(old);
@@ -79,7 +77,6 @@ test.each(["legacy", "shared"])("%s rotation uses the latest provider torrent, u
 test("rotation aborts before writing if the shared identity disappears during verification", async () => {
   const { db, rows, hash, getCache } = fixture();
   try {
-    convertApplication(db);
     db.exec("PRAGMA foreign_keys=OFF");
     const calls: string[] = [];
     await expect(rotateTrackerAnnounces({
@@ -120,8 +117,7 @@ test("refuses a donor shared by another provider before issuing any RPC", async 
 });
 
 test("real fetches trigger durable reconciliation only after independent confirmation", async () => {
-  using db = new Database(":memory:");
-  runMigrations(db);
+  using db = openDatabase(":memory:");
   const provider = "automatic";
   const info = (name: string) => ({ name, length: 1, "piece length": 16384, pieces: Buffer.alloc(20) });
   const oldBytes = bencode.encode({ announce: old, info: info("first") });
@@ -142,8 +138,8 @@ test("real fetches trigger durable reconciliation only after independent confirm
   const state = () => new BooksRepo(db).trackerAnnounces;
   expect(state().pendingProvider()).toBe(provider);
   expect(state().currentMetainfo(provider, oldBytes)).toEqual(oldBytes);
-  db.query(`INSERT INTO media_torrents(client_id,native_id,location_json,offer_key,backend,ownership_tag)
-    VALUES('client',?,'{"rootId":"tv","relativePath":"slot"}','','transmission','Podible TV')`).run(hash);
+  new TorrentRecordsRepo(db).reserve({ clientId: "client", nativeId: hash },
+    { rootId: "tv", relativePath: "slot" }, "", { backend: "transmission", ownership_tag: "Podible TV" });
   const row = { id: 1, hashString: hash, downloadDir: "/managed/slot", labels: ["Podible TV"], trackerList: old };
   let unavailable = true;
   const reconcile = () => state().reconcile(provider, {

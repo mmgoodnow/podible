@@ -1,12 +1,10 @@
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
-import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { BooksRepo } from "../../src/repo";
 import { movieRequestViewSchema } from "../../src/movies/contracts";
@@ -15,13 +13,6 @@ import { createTvRouter } from "../../src/rpc/tv-router";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { fixtureTvCatalog } from "../fixtures/tv-catalog";
-
-function prepareConverted(db: Database) {
-  runMigrations(db);
-  finalizeJobJournalMigration(db);
-  db.exec("PRAGMA foreign_keys=ON");
-  convertApplication(db);
-}
 
 function setup(db: Database, root: string) {
   expect(db.query("SELECT name,type FROM sqlite_schema WHERE name IN ('tv_requests','tv_request_episodes') ORDER BY name").all())
@@ -65,8 +56,7 @@ function setup(db: Database, root: string) {
 }
 
 test("a second viewer joins a TV job and sees progress but not private decisions", async () => {
-  using db = new Database(":memory:");
-  prepareConverted(db);
+  using db = openDatabase(":memory:");
   const { repo, requestSeason, rpc } = setup(db, "/fixture");
   const other = repo.identity.upsertUser({ provider:"local",providerUserId:"other",username:"other",isAdmin:false });
   repo.identity.createSession(other.id,hashSessionToken("other"),null,"browser");
@@ -84,14 +74,10 @@ test("a second viewer joins a TV job and sees progress but not private decisions
   expect(repo.tv.acquisitions(first.targetId)).toHaveLength(1);
 });
 
-test.each(["fresh", "converted"])("TV request through publication and renewal shares one catalog with movie and book requests (%s)", async storage => {
+test("TV request through publication and renewal shares one catalog with movie and book requests", async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "shared-demand-tv-")));
   try {
     const file = path.join(root, "app.sqlite");
-    if (storage === "converted") {
-      using legacy = new Database(file);
-      prepareConverted(legacy);
-    }
     using db = openDatabase(file);
     const { repo, user, requestSeason, rpc, seasonIds, checkDemand } = setup(db, root);
     const { request } = await requestSeason();
@@ -191,9 +177,8 @@ test.each(["fresh", "converted"])("TV request through publication and renewal sh
 }, 15000);
 
 test("Seerr extends the original TV demand without renewing a withdrawn request", async () => {
-  const db = new Database(":memory:");
+  const db = openDatabase(":memory:");
   try {
-    prepareConverted(db);
     const { repo, user, fixture, rpc, seasonIds, checkDemand } = setup(db, "");
     const entry = fixture.entry();
     const approve = (key: string) => repo.tv.requestApproved({

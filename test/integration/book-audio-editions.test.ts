@@ -1,14 +1,11 @@
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { Usage, type ModelProvider, type ModelRequest } from "@openai/agents-core";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
-import { runMigrations } from "../../src/db/offline-migrations";
 import { PENDING_EDITION_SCORE } from "../../src/library/asset-selection";
 import type { AudioEdition } from "../../src/library/audio-editions";
-import { convertApplication } from "../../src/db/lifecycle/application";
 import { streamAudioManifestation } from "../../src/library/media";
 import { bookManualSelectionKey } from "../../src/library/quality-state";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
@@ -16,6 +13,7 @@ import { DOWNLOAD_STALL_MS } from "../../src/media/download-lifecycle";
 import { crossSeedOffer } from "../../src/media/cross-seed";
 import { bookSelectionKey } from "../../src/media/reuse-dispatch";
 import { readSelection } from "../../src/media/selected-copies";
+import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { appRouter } from "../../src/trpc";
 import { testWorker } from "../fixtures/native-worker";
@@ -36,15 +34,13 @@ function matching(prompt: string, edition: AudioEdition, titles: string[], copie
     confidence: 0.99, reason: "Fixture performance evidence" };
 }
 
-async function fixture(reply: (prompt: string) => unknown, options: { stalled?: string; badImport?: string; copies?: string[]; converted?: boolean } = {}) {
+async function fixture(reply: (prompt: string) => unknown, options: { stalled?: string; badImport?: string; copies?: string[] } = {}) {
   const audio = Bun.spawnSync(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=220:duration=0.3",
     "-c:a", "libmp3lame", "-f", "mp3", "pipe:1"]);
   if (audio.exitCode !== 0) throw new Error(`Fixture audio encoding failed: ${audio.stderr}`);
   const audioBytes = audio.stdout;
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "book-audio-editions-")));
-  const db = new Database(path.join(root, "domain.sqlite"));
-  runMigrations(db);
-  if (options.converted) convertApplication(db);
+  const db = openDatabase(path.join(root, "domain.sqlite"));
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
   settings.libraryRoot = path.join(root, "library");
@@ -116,9 +112,9 @@ async function fixture(reply: (prompt: string) => unknown, options: { stalled?: 
     async close() { await runtime.stop(); torznab.stop(); db.close(); await rm(root, { recursive: true, force: true }); } };
 }
 
-test.each([false,true])("reader requests both performances, publishes ordered parts, and preserves the current audiobook and manual hold (converted: %s)", async converted => {
+test("reader requests both performances, publishes ordered parts, and preserves the current audiobook and manual hold", async () => {
   const f = await fixture((prompt) => prompt.includes("**narrated**")
-    ? matching(prompt, "narrated", [releases[2]!.title]) : matching(prompt, "dramatized", releases.slice(0, 2).map((r) => r.title)), {converted});
+    ? matching(prompt, "narrated", [releases[2]!.title]) : matching(prompt, "dramatized", releases.slice(0, 2).map((r) => r.title)));
   try {
     const narrated = await f.queue("narrated");
     await f.until(() => f.repo.getJobStatus(narrated.jobId!) === "succeeded");
@@ -127,7 +123,7 @@ test.each([false,true])("reader requests both performances, publishes ordered pa
     const current = (await f.playback()).audio!;
     expect(current.label).toBe("Narrated audiobook");
     const selected = () => f.db.query("SELECT version_id,publisher_id FROM lifecycle_publications WHERE status='active'").values();
-    if (converted) expect(selected()).toEqual([["book:"+current.manifestationId,"discovery:"+narrated.jobId]]);
+    expect(selected()).toEqual([["book:"+current.manifestationId,"discovery:"+narrated.jobId]]);
     f.repo.assets.setManifestationPreference(current.manifestationId, 7);
     expect(f.repo.assets.pruneEmptyManifestationIfUnreferenced(current.manifestationId)).toBe(false);
     const hold = bookManualSelectionKey(f.book.id, "audio");
@@ -164,7 +160,7 @@ test.each([false,true])("reader requests both performances, publishes ordered pa
     expect((await range.arrayBuffer()).byteLength).toBe(32);
     expect(await f.queue("dramatized")).toMatchObject({ status: "ready", manifestationId: staged.id, jobId: drama.jobId });
     expect(f.torrentClient.adds).toHaveLength(3);
-    if (converted) expect(selected()).toEqual([["book:"+current.manifestationId,"discovery:"+narrated.jobId]]);
+    expect(selected()).toEqual([["book:"+current.manifestationId,"discovery:"+narrated.jobId]]);
     expect(f.prompts).toHaveLength(2);
     expect(f.prompts[0]).not.toContain("GraphicAudio Part");
     expect(f.prompts.join("\n")).not.toContain("global preference must not appear");
@@ -174,8 +170,8 @@ test.each([false,true])("reader requests both performances, publishes ordered pa
   } finally { await f.close(); }
 }, 15_000);
 
-test.each(["intact","missing"])("converted requested audio verifies the first file when the second arrives (%s)", async state => {
-  const f = await fixture(prompt => matching(prompt, "dramatized", releases.slice(0, 2).map(r => r.title)), {converted:true});
+test.each(["intact","missing"])("requested audio verifies the first file when the second arrives (%s)", async state => {
+  const f = await fixture(prompt => matching(prompt, "dramatized", releases.slice(0, 2).map(r => r.title)));
   try {
     const request = await f.queue("dramatized");
     await f.until(() => f.repo.getJobStatus(request.jobId!) === "succeeded");

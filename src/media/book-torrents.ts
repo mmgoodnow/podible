@@ -6,7 +6,6 @@ import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { bookRegistrationSql, canPauseWithdrawnBook } from "../db/lifecycle/transfer-links";
 import { torrentSql } from "../db/lifecycle/transfers";
-import { usesLifecycle } from "../db/lifecycle/installation";
 import { dbSql, typedGet } from "../db/typed";
 import { bookReleaseRows } from "../db/lifecycle/book-attempts";
 import { initializeManagedContent } from "./library-view";
@@ -48,10 +47,10 @@ export type BookTorrentBinding = {
 };
 
 const releaseIds = z.array(z.number().int().positive().safe());
-const bindingSelect = (shared: boolean) => `SELECT t.native_id AS info_hash,b.book_id,b.release_ids,b.consumers_complete,
+const bindingSelect = () => `SELECT t.native_id AS info_hash,b.book_id,b.release_ids,b.consumers_complete,
   t.backend,t.client_id,t.root_path,t.root_token,json_extract(t.location_json,'$.rootId') AS root_id,
   json_extract(t.location_json,'$.relativePath') AS relative_path,b.created_at
-  FROM ${bookRegistrationSql(shared)} b JOIN ${torrentSql(shared).records} t ON t.id=b.torrent_id`;
+  FROM ${bookRegistrationSql()} b JOIN ${torrentSql().records} t ON t.id=b.torrent_id`;
 
 /** Durable ownership, not execution state. Tombstones survive deletion of a book/release. */
 export class BookTorrentsRepo {
@@ -66,7 +65,7 @@ export class BookTorrentsRepo {
 
   private binding(infoHash: string, purpose: "read" | "pause"): BookTorrentBinding | null {
     const rows = this.db.query<Omit<BookTorrentBinding, "releaseIds"> & {release_ids: string; consumers_complete: number}, [string]>(
-      `${bindingSelect(usesLifecycle(this.db))} WHERE t.native_id=? LIMIT 2`).all(infoHash.toLowerCase());
+      `${bindingSelect()} WHERE t.native_id=? LIMIT 2`).all(infoHash.toLowerCase());
     if (rows.length > 1) throw new Error("Book torrent hash has ambiguous client bindings");
     const row = rows[0];
     if (!row) return null;
@@ -124,7 +123,6 @@ export class BookTorrentsRepo {
     return row ? JSON.parse(row.value_json).rootToken === binding.root_token : false;
   }
 
-  canShare() { return usesLifecycle(this.db); }
 
   async pauseWithdrawn(hash: string, releaseId: number, client: TorrentClient | undefined, assertActive: () => void) {
     const binding = this.binding(hash,"pause");
@@ -166,8 +164,7 @@ export class BookTorrentsRepo {
       release.info_hash.toLowerCase() !== binding.info_hash
     )
       throw new Error("Release does not match its book torrent intent");
-    if (binding.releaseIds.length && !binding.releaseIds.includes(releaseId) && !usesLifecycle(this.db))
-      throw new Error("Book torrent is already attached to another release");
+
     const torrent = new TorrentRecordsRepo(this.db).get(binding.client_id, binding.info_hash);
     if (!torrent) throw new Error("Missing book transfer");
     bindTransfer(this.db, "book", releaseId, torrent.id);
@@ -181,7 +178,7 @@ export class BookTorrentsRepo {
     return this.db.transaction(() => {
       this.beforeWrite();
       const binding = this.get(expected.info_hash);
-      const shared = usesLifecycle(this.db);
+
       if (binding) assertTorrentUseWritable(this.db, { clientId: binding.client_id, infoHash: binding.info_hash });
       if (
         !binding ||
@@ -190,7 +187,7 @@ export class BookTorrentsRepo {
         binding.root_token !== expected.root_token ||
         binding.book_id !== expected.book_id ||
         binding.releaseIds.length !== 0 ||
-        (shared && !provenConsumers(this.db,binding.client_id,binding.info_hash))
+        (!provenConsumers(this.db,binding.client_id,binding.info_hash))
       )
         throw new Error(
           "Orphan book torrent ownership changed during reclamation",
@@ -213,7 +210,7 @@ export class BookTorrentsRepo {
       )
         throw new Error("Cannot reclaim a torrent for a missing book");
       this.db.query(`UPDATE ${bookOwners(this.db)} SET book_id=? WHERE torrent_id=(
-        SELECT id FROM ${torrentSql(shared).records} WHERE client_id=? AND native_id=?)`)
+        SELECT id FROM ${torrentSql().records} WHERE client_id=? AND native_id=?)`)
         .run(bookId, binding.client_id, binding.info_hash);
       return this.get(binding.info_hash)!;
     }).immediate();
@@ -527,7 +524,7 @@ export async function registerBookDownload<T>(
     const siblings = media ? repo.bookReleases.forHash(metadata.infoHash) : [];
     if (siblings.some(row => row.book_id !== bookId)) throw new Error("Book torrent belongs to another book");
     if (siblings.some(row => row.media_type !== media)) {
-      if (!repo.bookTorrents.canShare() || !isBookBundle(metadata.files.map(file => path.extname(file.path).toLowerCase())))
+      if (!isBookBundle(metadata.files.map(file => path.extname(file.path).toLowerCase())))
         throw new Error("Infohash belongs to another book format");
       if (siblings.length !== binding.releaseIds.length || siblings.some(row => !binding.releaseIds.includes(row.id)))
         throw new Error("Cannot share a book transfer without an exact binding");

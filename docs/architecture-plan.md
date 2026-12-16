@@ -18,8 +18,8 @@ for one layer, not for integration with the server.
 ### Production handoff (2026-12-15 Pacific)
 
 Cyprus switched to revision 31 on CD build `2dd217dc`. No automatic
-conversion on startup. The old runtime paths are now removable independently
-of worker consolidation. Do not maintain dual writes. Keep the old image and
+conversion on startup. Removing the old runtime paths does not depend on
+worker consolidation. Do not maintain dual writes. Keep the old image and
 offline converter available for the rollback window. The new application
 refuses databases without an installation marker before switching journal
 mode. Only offline tools and historical test fixtures import the old schema
@@ -46,21 +46,34 @@ for rollback rehearsal, not the new binary on unconverted storage.
   and nine unattached. They do not authorize deletion. No automatic cleanup
   or restore of the old database after effects resume.
 
-### Progress against acceptance (pre-handoff estimate, 2026-12-15)
+### Application cleanup after handoff (local verification)
 
-**About 70% overall.** These are weighted engineering estimates of how
+- The running application has one schema. Removed pre-conversion reads,
+  writes, layout branches and the alternate generated database type.
+  [Boundary tests](../test/unit/media-boundaries.test.ts) guard against
+  bringing those branches back. Offline conversion, comparison and
+  restore still need to understand the original database.
+- Independent review reproduced a held movie source that blocked file
+  reuse but not republication. The [publication gate](../src/media/release-health.ts)
+  now checks the same [denial evidence](../src/db/lifecycle/origins.ts)
+  as file reuse. A hold cannot authorize replacement or retirement.
+  [Regression](../test/integration/release-health.test.ts) failed before the fix.
+
+### Progress against acceptance (post-handoff estimate, 2026-12-15)
+
+**About 80% overall.** These are weighted engineering estimates of how
 much of the design is in place, not test pass rates or a prediction of
 time remaining. The largest weight is for deleting duplicate decisions.
 No score substitutes for authorization or a successful restore.
 
 | Acceptance area | Weight | Estimate | What still needs to be true |
 |---|---:|---:|---|
-| One model | 20% | 75% | Fresh and converted databases have none of the 24 old relations. After a separately approved conversion, remove old writers, readers and layout switches from the application. |
+| One model | 20% | 95% | Fresh and converted databases have none of the 24 old relations. Verify the single-schema build through CD and keep conversion code out of ordinary reads and writes. |
 | One engine | 30% | 65% | Assignment, group reads, submission, resumption, lost add replies, publisher waits, recovery of committed files, withdrawal commands and retirement inventory share behavior. Converge publication recovery and worker scheduling. Keep only format and service rules in the families. |
 | Ownership and safety | 15% | 80% | Require the same explicit file origins and holds everywhere, including repairs and reuse. An operation receipt must not substitute for ownership. |
 | Durable operations | 10% | 90% | Leases, waits, stalls and restart are shared. Prove the remaining publisher and cleanup effects end to end under interruption. |
 | Fourth family | 15% | 70% | The album uses the real RPC, dispatcher and verification gate. Eliminate the separate recovery and retirement paths before treating this as the recipe for a fourth family. |
-| Migration and rollback | 10% | 40% | Synthetic previous-worker upgrades and restores pass. Rehearse on an isolated frozen deployment backup, reconcile exceptions, verify restore with the actual previous binary and obtain explicit approval before switching. |
+| Migration and rollback | 10% | 95% | Cyprus was converted after two isolated restores with the previous image. Preserve the closed original and monitor the new build. A rollback after new writes requires reconciliation, not an automatic restore. |
 
 ### Which decisions still have multiple owners?
 

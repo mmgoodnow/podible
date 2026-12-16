@@ -1,10 +1,8 @@
 import { Database } from "bun:sqlite";
-import { readFileSync } from "node:fs";
+import { initializeApplication, openDatabase } from "../../src/db";
 import { expect, test } from "bun:test";
 import { assertNoRetirement, importItemRetirements, RetirementStore } from "@podible/lifecycle/retirement";
-import { installLifecycle } from "@podible/lifecycle/schema";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
-import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
 import { AttemptStore, DemandStore, LifecycleStore, VersionStore } from "@podible/lifecycle/store";
 
 const workId = "work";
@@ -17,9 +15,7 @@ const attachment = (acquisitionId: string, id: string) => ({
 });
 
 function fixture(reuse = false) {
-  const db = new Database(":memory:");
-  db.exec("PRAGMA foreign_keys=ON");
-  installLifecycle(db);
+  const db = openDatabase(":memory:");
   const store = new LifecycleStore(db,() => "2000-01-01T00:00:00.000Z");
   store.request(request);
   const itemIds = ["a","b"];
@@ -117,20 +113,14 @@ test.each(["missing","different"])("cannot repeat a removal with %s evidence for
   assertNoRetirement(db,["a","b"]);
 });
 
-function installApplication(db: Database, revision: number) {
-  db.exec(readFileSync(new URL("../../src/db/catalog.sql",import.meta.url),"utf8"));
-  db.exec("CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL)");
-  db.run("INSERT INTO lifecycle_installation VALUES(?)",[revision]);
-}
-
 test("revision 15 recovery keeps pending and retired registrations distinct and resumes the recorded proof", () => {
   using db = fixture(true);
   historicalClaim(db);
   historicalClaim(db,"seed",true);
-  installApplication(db,15);
-  upgradeInstallation(db);
+  db.exec("UPDATE lifecycle_installation SET revision=15");
+  initializeApplication(db);
   using reopened = Database.deserialize(db.serialize());
-  upgradeInstallation(reopened);
+  initializeApplication(reopened);
   const store = new RetirementStore(reopened);
   expect(store.pending(workId,"op")).toEqual([registration("source")]);
   expect(store.candidates(workId)).toEqual([registration("source")]);
@@ -147,7 +137,7 @@ test("revision 16 drops only projections and never reimports an in-flight retire
   using db = fixture();
   const store = new RetirementStore(db);
   expect(store.claim(workId,"source","op","1",authorize)).toBe(true);
-  installApplication(db,16);
+  db.exec("UPDATE lifecycle_installation SET revision=16");
   db.exec(`
     CREATE VIEW movie_version_files AS SELECT * FROM lifecycle_version_files;
     CREATE VIEW tv_version_files AS SELECT * FROM lifecycle_version_files;
@@ -157,11 +147,11 @@ test("revision 16 drops only projections and never reimports an in-flight retire
   const views = () => db.query("SELECT name FROM sqlite_schema WHERE type='view' AND name GLOB '*_version_file*'").all();
   const claims = () => db.query("SELECT * FROM app_state ORDER BY key").all();
   const before = claims();
-  expect(() => upgradeInstallation(db)).toThrow("interrupt");
+  expect(() => initializeApplication(db)).toThrow("interrupt");
   expect(views()).toHaveLength(3);
   expect(claims()).toEqual(before);
   db.exec("DROP TRIGGER stop_upgrade");
-  upgradeInstallation(db);
+  initializeApplication(db);
   expect(views()).toEqual([]);
   expect(claims()).toEqual(before);
   expect(store.pending(workId,"op")).toEqual([registration("source")]);
@@ -175,9 +165,9 @@ test("upgrade rolls back if the old worker and a producer both claim the same re
   using db = fixture();
   historicalClaim(db);
   const ref = {clientId:"client",infoHash:"native:source"};
-  installApplication(db,15);
   db.transaction(() => new RegistrationJournal(db).admit(ref,crypto.randomUUID()))();
-  expect(() => upgradeInstallation(db)).toThrow("in use");
+  db.exec("UPDATE lifecycle_installation SET revision=15");
+  expect(() => initializeApplication(db)).toThrow("in use");
   expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[15]]);
   expect(new RegistrationJournal(db).state(ref).users).toHaveLength(1);
 });

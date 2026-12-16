@@ -1,24 +1,17 @@
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { finalizeJobJournalMigration } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import type { ReleaseRow } from "../../src/app-types";
+import { convertAndStart, offlineDatabase } from "../fixtures/offline-lifecycle";
 import { bindTransfer } from "../../src/db/lifecycle/bindings";
 import { requests } from "../../src/db/lifecycle/demand";
 import { recordVideoDecision } from "../../src/db/lifecycle/video-attempts";
-import {
-  bindRelease, recordDecisionReleases, recordTvRejectionRelease, recordTvVersionReleases,
-  removeBookReleases, reserveRelease,
-} from "../../src/db/lifecycle/releases";
+import { reserveRelease } from "../../src/db/lifecycle/releases";
 import { BookReleases } from "../../src/library/book-releases";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import { TvRepo } from "../../src/tv/repo";
 
 function setup() {
-  const db = new Database(":memory:");
-  db.exec("PRAGMA foreign_keys=ON");
-  runMigrations(db);
-  finalizeJobJournalMigration(db);
+  const db = offlineDatabase();
   db.exec(`
     INSERT INTO books(id,title,author,added_at,updated_at) VALUES(7,'Book','Writer','now','now');
     INSERT INTO media_torrents(id,client_id,native_id,location_json,offer_key)
@@ -50,11 +43,13 @@ const book = { bookId: 7, provider: "index", providerGuid: "guid", title: "Title
 
 test("book provider and mutable GUID live only on the shared release, not the bound offer", () => {
   using db = setup();
-  const repo = new BookReleases(db, () => {});
-  const first = repo.create(book);
+  db.run(`INSERT INTO releases(id,book_id,provider,provider_guid,title,media_type,info_hash,url,snatched_at,status,updated_at)
+    VALUES(1,7,'index','guid','Title','audio',?,'url','then','snatched','then')`, [book.infoHash]);
   db.exec("INSERT INTO book_torrent_bindings(torrent_id,book_id,release_id,created_at) VALUES(1,7,1,'now')");
-  convertApplication(db);
-  expect(repo.get(first.id)).toEqual(first);
+  const first = db.query<ReleaseRow, []>("SELECT * FROM releases WHERE id=1").get()!;
+  convertAndStart(db);
+  const repo = new BookReleases(db, () => {});
+  expect(repo.get(1)).toEqual(first);
   expect(db.query("SELECT name FROM pragma_table_info('book_offers') WHERE name LIKE 'provider%'").all()).toEqual([]);
   const second = repo.create({ ...book, infoHash: "b".repeat(40) });
   expect(repo.byProviderGuid("index", "guid")).toEqual(second);
@@ -69,15 +64,9 @@ test("book provider and mutable GUID live only on the shared release, not the bo
   expect(snapshot(db)).toEqual({ releases: [["offer:shared","unknown",null]], links: [] });
 });
 
-test("legacy helpers are inert and release writes roll back with their owning transaction", () => {
+test("release writes roll back with their owning transaction", () => {
   using db = setup();
-  reserveRelease(db, "unused");
-  bindRelease(db, "movie", 4, 1);
-  recordDecisionReleases(db, "movie", 4, "{}");
-  recordTvRejectionRelease(db, 6, "unused");
-  recordTvVersionReleases(db, 6, "{}");
-  removeBookReleases(db, 7);
-  convertApplication(db);
+  convertAndStart(db);
   expect(() => reserveRelease(db, "unused")).toThrow("transaction");
   const before = snapshot(db);
   expect(() => db.transaction(() => {
@@ -92,7 +81,7 @@ test("legacy helpers are inert and release writes roll back with their owning tr
 
 test("replayed reservations and bindings preserve a matching manual provider", () => {
   using db = setup();
-  convertApplication(db);
+  convertAndStart(db);
   db.transaction(() => {
     recordVideoDecision(db, "movie", 4, JSON.stringify({
       manualOffer: { key: "shared", provider: "index" }, selection: { offerKey: "shared" },
@@ -104,23 +93,26 @@ test("replayed reservations and bindings preserve a matching manual provider", (
   expect(snapshot(db)).toEqual({ releases: [["offer:shared","index",null]], links: [["movie:4","offer:shared"]] });
 });
 
+const decision = JSON.stringify({ manualOffer: { key: "shared", provider: "one" },
+  selection: { offerKey: "shared" }, publication: { offerKey: "published" }, feedOffers: [{ key: "unused" }] });
+const facts = { identityVerified: true, source: { offerKey: "shared", provider: "two" },
+  selectedOfferKey: "selected", provider: "index" };
+
 function writeVideo(db: Database) {
-  const tv = new TvRepo(db, () => {}, () => null);
+  const tv = new TvRepo(db, () => {});
   const torrents = new TorrentRecordsRepo(db);
   const ref = { clientId: "client", nativeId: "reserved" };
   const location = { rootId: "tv", relativePath: "path" };
   torrents.reserve(ref, location, "reuse");
   torrents.reserve(ref, location, "not-persisted");
-  const decision = JSON.stringify({ manualOffer: { key: "shared", provider: "one" },
-    selection: { offerKey: "shared" }, publication: { offerKey: "published" }, feedOffers: [{ key: "unused" }] });
+
   db.transaction(() => {
     for (const id of [1,2]) bindTransfer(db, "movie", 4, id);
     recordVideoDecision(db, "movie", 4, decision);
   })();
   tv.recordEpisodeRejection(6, "attempt", 1, "rejected", [1]);
   tv.recordEpisodeRejection(6, "attempt", 1, "not-persisted", [1]);
-  tv.recordVersion(6, { identityVerified: true, source: { offerKey: "shared", provider: "two" },
-    selectedOfferKey: "selected", provider: "index" },
+  tv.recordVersion(6, facts,
     [{ id: "f", relativePath: "path", sizeBytes: 10, episodeIds: [1], probe: {} }]);
   db.transaction(() => recordVideoDecision(db, "movie", 4, decision))();
 }
@@ -128,9 +120,17 @@ function writeVideo(db: Database) {
 test("video releases match migration for reservations, bindings, decisions, TV rejections and facts", () => {
   using imported = setup();
   using live = setup();
-  writeVideo(imported);
-  convertApplication(imported);
-  convertApplication(live);
+  imported.exec(`INSERT INTO media_torrents(client_id,native_id,location_json,offer_key)
+      VALUES('client','reserved','{"rootId":"tv","relativePath":"path"}','reuse');
+    INSERT INTO movie_acquisition_downloads VALUES(4,1),(4,2);
+    UPDATE movie_acquisitions SET decision_json='${decision}' WHERE id=4;
+    INSERT INTO tv_acquisition_rejections VALUES(6,'attempt',1,'rejected','[1]');
+    INSERT INTO managed_content_files VALUES('f','path',10,'{}','then');
+    INSERT INTO tv_versions VALUES(1,1,1,6,'${JSON.stringify(facts)}','then');
+    INSERT INTO tv_version_files VALUES(1,1,'f',0);
+    INSERT INTO tv_version_file_episodes VALUES(1,'f',1,1)`);
+  convertAndStart(imported);
+  convertAndStart(live);
   writeVideo(live);
   expect(snapshot(live)).toEqual(snapshot(imported));
   expect(snapshot(live).releases).toEqual([["offer:published","unknown",null],["offer:rejected","unknown",null],

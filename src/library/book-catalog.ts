@@ -1,14 +1,12 @@
 import { assertPositiveInt } from "../db/positive-id";
 import { requests } from "../db/lifecycle/demand";
 import { bookTransferObservers, bookWithdrawalOwners } from "../db/lifecycle/discovery";
-import { usesLifecycle } from "../db/lifecycle/installation";
 import type { JobStore } from "../db/job-store";
 import { keepRequestedItem } from "../media/test-requests";
-import { editionKeys } from "../db/lifecycle/book-editions";
 import { bookPathClaims } from "../db/lifecycle/files";
 import { bookClaims, requestReads } from "../db/lifecycle/request-reads";
 import { immediateTransaction } from "../db-transaction";
-import type { Claim, RequestClaim } from "@podible/engine/demand";
+import type { Claim } from "@podible/engine/demand";
 import { dbSql, typedGet, typedAll, typedRun } from "../db/typed";
 import { sql } from "kysely";
 import { z } from "zod";
@@ -118,7 +116,6 @@ export class BookCatalog {
     private readonly identity: Pick<IdentityStore, "getUserById">,
     private readonly activeWork: (bookId: number) => boolean,
     private readonly retireJobs: (bookId: number) => void,
-    private readonly wakeTransfers: (hash: string) => void,
     private readonly jobs: Pick<JobStore,"withdrawWork" | "resumeWriters">) {}
 
   createReleaseSearch(input: CreateReleaseSearchInput): ReleaseSearchRow {
@@ -157,9 +154,7 @@ export class BookCatalog {
     immediateTransaction(this.db, this.beforeWrite, () => {
       keepRequestedItem(this.db, "book", bookId);
       this.writeRequest(bookId, userId, now);
-      if (usesLifecycle(this.db))
-        this.jobs.resumeWriters(bookTransferObservers(this.db,bookId).map(id => ({id,action:"wake"})));
-      else this.wakeLegacyTransfers(bookId);
+      this.jobs.resumeWriters(bookTransferObservers(this.db,bookId).map(id => ({id,action:"wake"})));
     });
   }
 
@@ -167,23 +162,15 @@ export class BookCatalog {
     requests(this.db).request({ family: "books", scopeId: bookId, userId, source: "direct", at: now });
   }
 
-  private wakeLegacyTransfers(bookId: number) {
-    const transfers = this.bookReleases.forBook(bookId)
-      .filter(row => row.status === "snatched" || row.status === "downloading")
-      .map(row => row.info_hash);
-    for (const hash of new Set(transfers)) this.wakeTransfers(hash);
-  }
-
   withdrawRequest(bookId: number, userId: number) {
     return immediateTransaction(this.db, this.beforeWrite, () => {
       const shared = requests(this.db);
       const request = this.db.query<{id:number},[number,number]>(
-        `SELECT id FROM ${requestReads(this.db).book} WHERE book_id=? AND user_id=?`).get(bookId,userId);
+        `SELECT id FROM ${requestReads.book} WHERE book_id=? AND user_id=?`).get(bookId,userId);
       if (!request) return false;
       const plan = shared.withdraw("books", request.id, nowIso());
       if (!plan) return false;
-      if (plan === true) this.wakeLegacyTransfers(bookId);
-      else this.jobs.withdrawWork(plan,{
+      this.jobs.withdrawWork(plan,{
         ownership: { cooperative: attempt => bookWithdrawalOwners(this.db,bookId,attempt) },
       });
       return true;
@@ -193,12 +180,7 @@ export class BookCatalog {
   // Adding a work currently asks for both formats. A library import may have
   // no known requester; never interpret that as permission to drop the work.
   claims(book: Pick<LibraryBook, "id" | "addedAt">): Claim[] {
-    const current = bookClaims(this.db,book.id);
-    if (current) return current;
-    const requests = this.db.query<RequestClaim, [number]>(`SELECT id AS requestId,user_id AS userId,created_at AS createdAt,source
-      FROM book_requests WHERE book_id=? AND withdrawn_at IS NULL ORDER BY id`).all(book.id);
-    if (requests.length || this.db.query("SELECT 1 FROM book_requests WHERE book_id=?").get(book.id)) return requests;
-    return [{ source: "library", userId: null, createdAt: book.addedAt }];
+    return bookClaims(this.db,book.id);
   }
 
   findBookByTitleAuthor(title: string, author: string): BookRow | null {
@@ -369,7 +351,7 @@ export class BookCatalog {
       .query(
         `SELECT DISTINCT mt.transcript_path AS path
          FROM manifestation_transcripts mt
-         INNER JOIN ${editionKeys(this.db)} m ON m.id = mt.manifestation_id
+         INNER JOIN manifestation_keys m ON m.id = mt.manifestation_id
          WHERE m.book_id = ?
            AND mt.transcript_path IS NOT NULL
            AND mt.transcript_path <> ''`
@@ -382,9 +364,7 @@ export class BookCatalog {
       const shared = this.db
         .query("SELECT id FROM books WHERE id <> ? AND cover_path = ? LIMIT 1")
         .get(bookId, book.cover_path) as { id: number } | null;
-      if (!shared) {
-        coverPath = book.cover_path;
-      }
+      if (!shared) coverPath = book.cover_path;
     }
 
     return {

@@ -13,7 +13,6 @@ import { ChoiceRecovery } from "./lifecycle/recovery";
 import { bookReleaseRows, reviewProducer } from "./lifecycle/book-attempts";
 import { assertDiscovery, bookChoice, bookWriters, linkDiscovery, retryReservation } from "./lifecycle/discovery";
 import { bookJobs, type BookFormat } from "../media/formats";
-import { usesLifecycle } from "./lifecycle/installation";
 import { candidateHistory } from "./lifecycle/decisions";
 import type { RejectionReason } from "@podible/engine/acquisition";
 import { OperationStore } from "./operations";
@@ -56,11 +55,11 @@ export function initializeJobs(db: Database, extra?: Parameters<typeof operation
 
 export class JobStore {
   get acquisitionParts() {
-    return usesLifecycle(this.db) ? new AcquisitionParts(this.db,this.beforeWrite) : null;
+    return new AcquisitionParts(this.db,this.beforeWrite);
   }
 
   get recoveries() {
-    return new ChoiceRecovery(this.db,this.beforeWrite,usesLifecycle(this.db));
+    return new ChoiceRecovery(this.db,this.beforeWrite);
   }
 
   constructor(protected readonly db: Database, protected readonly beforeWrite: () => void,
@@ -75,13 +74,11 @@ export class JobStore {
   }
 
   linkContinuation(previous: number, next: number) {
-    if (!usesLifecycle(this.db)) return;
     this.beforeWrite();
     handoff(this.db,previous,next);
   }
 
   recordTransferRejection(job: JobRow, itemId: string, reason: RejectionReason, action: "next"|"stop") {
-    if (!usesLifecycle(this.db)) return;
     if (!this.db.inTransaction || !job.release_id)
       throw new Error("Transfer rejection requires a bound job transaction");
     this.beforeWrite();
@@ -166,10 +163,8 @@ export class JobStore {
       const now = nowIso();
       if (input.authorization && (input.type !== "download" || !input.releaseId))
         throw new Error("Download authorization requires a release");
-      const destination = input.releaseId && (input.type === bookJobs.download || input.type === bookJobs.import) &&
-        usesLifecycle(this.db) ? splitDestination(input.payload) : null;
-      const payload = input.authorization === "request" && !usesLifecycle(this.db)
-        ? Object.assign({},input.payload,{requiresDemand:true}) : destination?.options ?? input.payload;
+      const destination = input.releaseId && (input.type === bookJobs.download || input.type === bookJobs.import) ? splitDestination(input.payload) : null;
+      const payload = destination?.options ?? input.payload;
       if (input.status && input.status !== "queued")
         throw new Error("New jobs must be enqueued, not assigned an execution status");
       const row = (this.db
@@ -192,7 +187,7 @@ export class JobStore {
         row.release_id !== (input.releaseId ?? null)
       )
         throw new Error("Job identity reused for another operation");
-      if (input.releaseId != null && usesLifecycle(this.db)) {
+      if (input.releaseId != null) {
         const id = "book:" + input.releaseId;
         linkJob(this.db,row.id,id);
         if (input.authorization) new AttemptStore(this.db).authorize(id,input.authorization);
@@ -200,10 +195,10 @@ export class JobStore {
       if (!this.getJobExecution(row.id)) {
         if (destination && !assignDestination(this.db,row.id,destination.grant))
           throw new Error("Cannot assign writer destination");
-        if (row.type === bookJobs.acquire && row.book_id !== null && row.release_id === null && usesLifecycle(this.db))
+        if (row.type === bookJobs.acquire && row.book_id !== null && row.release_id === null)
           linkDiscovery(this.db,{...row,book_id:row.book_id});
         if (input.previousJobId !== undefined) this.linkContinuation(input.previousJobId,row.id);
-        if (input.reviewAssetIds?.length && usesLifecycle(this.db)) {
+        if (input.reviewAssetIds?.length) {
           const producer = reviewProducer(this.db,row.id,input.reviewAssetIds);
           if (producer) this.linkContinuation(producer,row.id);
         }
@@ -214,14 +209,14 @@ export class JobStore {
   }
 
   bookWriters(bookId: number, formats: readonly BookFormat[]) {
-    return bookWriters(this.db,bookId,formats)?.map(({writer,...row}) => {
+    return bookWriters(this.db,bookId,formats).map(({writer,...row}) => {
       if (!writer) throw new Error("Download may already exist. Retry job " + row.job + " before searching again.");
       return {...row,writer};
-    }) ?? null;
+    });
   }
 
   bookReservations(bookId: number, formats: readonly BookFormat[]) {
-    return bookWriters(this.db,bookId,formats)?.map(({job,items,specific}) => ({job,items,specific})) ?? null;
+    return bookWriters(this.db,bookId,formats).map(({job,items,specific}) => ({job,items,specific}));
   }
 
   bookChoice(job:JobRow) {
@@ -229,17 +224,16 @@ export class JobStore {
   }
 
   protected hasEditionWork(id:number) {
-    if (usesLifecycle(this.db) && this.jobRows(
+    if (this.jobRows(
       "JOIN lifecycle_writer_destinations d ON d.job_id=j.id WHERE d.version_id=?",["book:"+id]
     ).some(job => job.status === "queued" || job.status === "running" || job.status === "failed")) return true;
-    const other = usesLifecycle(this.db) ? "j.type NOT IN ('download','import') AND " : "";
+    const other = "j.type NOT IN ('download','import') AND ";
     return this.jobRows("WHERE " + other + "json_valid(j.payload_json) AND CAST(json_extract(j.payload_json, '$.manifestationId') AS INTEGER) = ?",[id])
       .some(job => job.status === "queued" || job.status === "running");
   }
 
   // Query live item membership, never the requester who happened to queue the job.
   reservationWanted(jobId: number, item: string) {
-    if (!usesLifecycle(this.db)) return null;
     const attempt = this.db.query<{ id: string }, [number]>(`
       SELECT a.id FROM lifecycle_acquisitions a JOIN jobs j ON j.acquisition_id=a.id
       WHERE j.id=? AND a.status='open'`).get(jobId);
@@ -335,32 +329,23 @@ export class JobStore {
     return row.id;
   }
   jobAuthority(job:JobRow) {
-    if (!usesLifecycle(this.db)) return null;
     return new AttemptStore(this.db).authority(this.boundAcquisition(job));
   }
   downloadAction(job:JobRow) {
-    if (!usesLifecycle(this.db)) return null;
     return reservationAction(new AttemptStore(this.db).reservation(this.boundAcquisition(job)));
   }
   requiresRequest(job:JobRow) {
     const authority = this.jobAuthority(job);
-    if (authority !== null) return authority !== "independent" && authority !== "both";
-    return JSON.parse(job.payload_json ?? "{}").requiresDemand === true;
+    return authority !== "independent" && authority !== "both";
   }
   // A direct choice joining a background download grants independent
   // permission to finish. Never revoke it when an automatic search joins.
   authorizeDownload(jobId: number, releaseId: number) {
     this.transaction(() => {
-      if (usesLifecycle(this.db)) {
-        const job = this.getJob(jobId);
-        if (!job || job.type !== "download" || job.release_id !== releaseId || !this.jobAuthority(job))
-          throw new Error("Invalid download authorization");
-        new AttemptStore(this.db).authorize("book:"+releaseId,"independent");
-        return;
-      }
-      this.db.run(`UPDATE jobs SET payload_json=json_remove(payload_json,'$.requiresDemand')
-        WHERE id=? AND release_id=? AND type='download' AND payload_json ->> '$.requiresDemand'=1`,
-        [jobId,releaseId]);
+      const job = this.getJob(jobId);
+      if (!job || job.type !== "download" || job.release_id !== releaseId || !this.jobAuthority(job))
+        throw new Error("Invalid download authorization");
+      new AttemptStore(this.db).authorize("book:"+releaseId,"independent");
     });
   }
   latestJobByType(type: JobType): JobRow | null {

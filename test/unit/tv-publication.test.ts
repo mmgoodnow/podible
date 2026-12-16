@@ -1,13 +1,11 @@
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { initializeApplication, openDatabase } from "../../src/db";
 import { previousPublications } from "../fixtures/previous-publications";
-import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
 import { BooksRepo } from "../../src/repo";
 import { adoptContentFile } from "../../src/media/content-store";
 import { prepareVideoStorage } from "../../src/media/video-storage";
@@ -31,8 +29,7 @@ const catalog: TvCatalogEntry = {
 
 async function setup() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-publication-")));
-  const db = new Database(path.join(root, "app.sqlite"));
-  runMigrations(db);
+  const db = openDatabase(path.join(root, "app.sqlite"));
   const repo = new BooksRepo(db);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "tv-publication", username: "viewer", isAdmin: false });
   const request = repo.tv.request(user.id, catalog, defaultVideoQualityPolicy, catalog.episodes.map((ep) => ep.key));
@@ -61,10 +58,9 @@ async function setup() {
 
 const verifiedLibrary = { scan: async () => {}, verify: async () => true };
 
-test.each(["old","converted"])("TV view enumeration uses one data query and keeps staged files separate from recovery scope (%s)", async storage => {
+test("TV view enumeration uses one data query and keeps staged files separate from recovery scope", async () => {
   const s = await setup();
   try {
-    if (storage === "converted") convertApplication(s.db);
     const [one, two, three] = s.request.episodeIds;
     const old = await s.makeVersion([[one!, two!]]);
     await publishTvVersion({ repo: s.repo.tv, roots: s.roots, targetId: s.request.targetId, versionId: old, library: verifiedLibrary });
@@ -80,24 +76,22 @@ test.each(["old","converted"])("TV view enumeration uses one data query and keep
     // Check raw selections before rendering, including those an inner join
     // could hide. Both checks are fixed cost in round trips, not per file.
     const data = queries.filter(sql => !/FROM (sqlite_schema|lifecycle_installation)\b/.test(sql));
-    if (storage === "converted") expect(data.shift()).toContain("SELECT 1 FROM lifecycle_publications p");
+    expect(data.shift()).toContain("SELECT 1 FROM lifecycle_publications p");
     expect(data).toHaveLength(1);
     expect(data[0]).toContain("wanted_files");
-    expect(queries.length).toBeLessThanOrEqual(storage === "converted" ? 4 : 3);
+    expect(queries.length).toBeLessThanOrEqual(4);
     expect(tvViewEntries(s.repo.tv, s.roots, { targetId: s.request.targetId, includeStaged: false })).toHaveLength(1);
     expect(tvViewEntries(s.repo.tv, s.roots, { targetId: s.request.targetId + 1, includeStaged: true })).toEqual([]);
 
     // Fail closed if an inconsistent selection ever leaves half of a combined file active.
-    if (storage === "converted") s.db.run("DELETE FROM lifecycle_publications WHERE item_id=? AND status='active'",[`tv:${s.request.targetId}:${two}`]);
-    else s.db.query("DELETE FROM tv_active_episodes WHERE target_id=? AND episode_id=?").run(s.request.targetId, two!);
+    s.db.run("DELETE FROM lifecycle_publications WHERE item_id=? AND status='active'",[`tv:${s.request.targetId}:${two}`]);
     expect(() => tvViewEntries(s.repo.tv, s.roots)).toThrow("Cannot partially replace a combined episode file");
   } finally { await s.close(); }
 });
 
-test.each(["old","converted"])("a catalog rename cannot inherit Plex verification for the previous path (%s)", async storage => {
+test("a catalog rename cannot inherit Plex verification for the previous path", async () => {
   const s = await setup();
   try {
-    if (storage === "converted") convertApplication(s.db);
     const {targetId,episodeIds:[first]} = s.request;
     const versionId = await s.makeVersion([[first!]]);
     const repo = s.repo.tv;
@@ -122,7 +116,6 @@ test.each(["old","converted"])("a catalog rename cannot inherit Plex verificatio
 test("Plex verification cannot authorize a different episode restaged from the same pack", async () => {
   const s = await setup();
   try {
-    convertApplication(s.db);
     const { targetId,episodeIds } = s.request;
     const [first,second] = episodeIds;
     const versionId = await s.makeVersion([[first!],[second!]]);
@@ -147,7 +140,6 @@ test("Plex verification cannot authorize a different episode restaged from the s
 test("a replacement during reconciliation stays staged and is never sent for verification", async () => {
   const s = await setup();
   try {
-    convertApplication(s.db);
     const { targetId,episodeIds:[first,second] } = s.request;
     const versionId = await s.makeVersion([[first!],[second!]]);
     const repo = s.repo.tv;
@@ -168,14 +160,13 @@ test("a replacement during reconciliation stays staged and is never sent for ver
 test("a revision 10 subset cannot stand in for an approved full season", async () => {
   const s = await setup();
   try {
-    convertApplication(s.db);
     const { targetId,episodeIds:[first,second] } = s.request;
     const versionId = await s.makeVersion([[first!],[second!]]);
     const repo = s.repo.tv;
     repo.stagePublication(targetId,versionId,0,[first!]);
     previousPublications(s.db);
     s.db.run("UPDATE lifecycle_installation SET revision=10");
-    upgradeInstallation(s.db);
+    initializeApplication(s.db);
     await expect(publishTvVersion({repo,roots:s.roots,targetId,versionId,library:verifiedLibrary,
       guard:{ expectedRevision:0, validate() {}, async verifyRoster() { return true; } },
     })).rejects.toThrow("entire staged pack");
@@ -187,7 +178,6 @@ test("a revision 10 subset cannot stand in for an approved full season", async (
 test("withdrawal cannot turn a combined file into a single episode", async () => {
   const s = await setup();
   try {
-    convertApplication(s.db);
     const [one,two] = s.request.episodeIds;
     const version = await s.makeVersion([[one!,two!]]);
     expect(() => s.repo.tv.stagePublication(s.request.targetId,version,undefined,[two!])).toThrow("combined episode");
@@ -328,7 +318,7 @@ test("publication replay after promotion keeps owned bytes and finishes exactly 
     await expect(fs.lstat(oldLink)).rejects.toMatchObject({ code: "ENOENT" });
     expect(await fs.readFile(oldView.contentPath)).toEqual(oldBytes);
     expect(s.repo.tv.events(s.request.targetId).filter((event) => event.stage === "available")).toHaveLength(2);
-    expect(s.db.query("SELECT COUNT(*) AS n FROM tv_versions").get()).toEqual({ n: 2 });
+    expect(s.db.query("SELECT COUNT(*) AS n FROM tv_version_keys").get()).toEqual({ n: 2 });
   } finally { await s.close(); }
 });
 

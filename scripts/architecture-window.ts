@@ -62,12 +62,13 @@ export function measureWindow(first: string, last: string, start: string, end: s
   if (identity(before) !== identity(after)) throw new Error("Different installations");
   const initial = counters(before);
   const { cost, latency } = counters(after, before);
+  const video = { movie: snapshotVideo(after, "movie"), tv: snapshotVideo(after, "tv") };
   function screen(media: "movie" | "tv") {
     const past = initial.latency[media]?.complete_to_ready, next = latency[media]?.complete_to_ready;
     const samples = delta(next?.count ?? 0, past?.count);
     const seconds = delta(next?.sum ?? 0, past?.sum);
     if (!samples && seconds) throw new Error("Inconsistent timing counters");
-    const table = sql.raw<{id:number; created_at:string; finished_at:string|null}>(snapshotVideo(after,media).attempts).as("attempts");
+    const table = sql.raw<{id:number; created_at:string; finished_at:string|null}>(video[media].attempts).as("attempts");
     const cohort = typedGet(after, dbSql.selectFrom(table).leftJoin("acquisition_latency_receipts as r",
       join => join.onRef("r.acquisition_id", "=", "id").on("r.media", "=", media))
       .select(eb => [eb.fn.countAll<number>().as("created"), eb.fn.count<number>("r.acquisition_id").as("published"),
@@ -78,7 +79,7 @@ export function measureWindow(first: string, last: string, start: string, end: s
   function book(media: "audio" | "ebook") {
     // Both sides can be older than today's writable schema. Compare only
     // the columns recorded by the installation that produced the snapshot.
-    const attempts = snapshotVideo(after,"movie").shared
+    const attempts = video.movie.shared
       ? sql<{media_type:string;status:string;snatched_at:string}>`(SELECT o.media_type,a.phase AS status,a.created_at AS snatched_at
         FROM book_offers o JOIN lifecycle_acquisitions a ON a.id='book:' || o.id)`
       : sql<{media_type:string;status:string;snatched_at:string}>`(SELECT media_type,status,snatched_at FROM releases)`;

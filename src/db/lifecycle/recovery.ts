@@ -1,6 +1,5 @@
 import type { Database } from "bun:sqlite";
 import { recoveryReservation, type RecoveryOwner } from "@podible/engine/parts";
-import { z } from "zod";
 import { rankingId as digest } from "../../media/ranking";
 import { importRecovery } from "./import-recovery";
 
@@ -26,14 +25,13 @@ export function installRecovery(db: Database, added: readonly string[] = []) {
   }).immediate();
 }
 
-const legacyPrefix = "recover:choices:";
 type Row = {
   id:number; ranking_id:string|null; coordinator_job_id:number|null;
   decision:RecoveryOwner|null;
 };
 
 export class ChoiceRecovery {
-  constructor(private readonly db:Database, private readonly beforeWrite:()=>void, private readonly shared:boolean) {}
+  constructor(private readonly db:Database, private readonly beforeWrite:()=>void) {}
 
   private writing() {
     if (!this.db.inTransaction) throw new Error("Recovery requires a decision transaction");
@@ -73,7 +71,6 @@ export class ChoiceRecovery {
 
   // Resolve inside the rejection transaction, not at the start of a download.
   forPart(choice:string|undefined, original:string|undefined) {
-    if (!this.shared) return original ? this.legacy(original) : undefined;
     if (!choice) return original ? this.forRanking(original) : undefined;
     const row = this.byChoice(choice);
     if (!row && original) throw new Error("Missing ordered choice recovery");
@@ -82,7 +79,7 @@ export class ChoiceRecovery {
 
   forRanking(ranking:string) {
     digest.parse(ranking);
-    return this.shared ? this.sharedReservation(ranking) : this.legacy(ranking);
+    return this.sharedReservation(ranking);
   }
 
   private sharedReservation(ranking?:string, choice?:string) {
@@ -108,25 +105,7 @@ export class ChoiceRecovery {
   }
 
   successor(job:number) {
-    if (!this.shared) {
-      const key = this.db.query<{dedupe_key:string|null},[number]>("SELECT dedupe_key FROM jobs WHERE id=?").get(job)?.dedupe_key;
-      return key?.startsWith(legacyPrefix) ? {ranking:digest.parse(key.slice(legacyPrefix.length)),coordinator:null} : undefined;
-    }
     const row = this.db.query<Row,[number]>("SELECT * FROM lifecycle_choice_recovery WHERE successor_job_id=?").get(job);
     return row?.ranking_id ? {ranking:row.ranking_id,coordinator:row.coordinator_job_id} : undefined;
-  }
-
-  private legacy(ranking:string) {
-    const key = legacyPrefix + digest.parse(ranking);
-    const reservation = recoveryReservation(() => {
-      const saved = this.db.query<{value_json:string},[string]>("SELECT value_json FROM app_state WHERE key=?").get(key);
-      if (saved) return z.enum(["parent","child","stop"]).parse(JSON.parse(saved.value_json));
-      return this.db.query("SELECT 1 FROM jobs WHERE dedupe_key=?").get(key) ? "child" : undefined;
-    }, decision => {
-      this.writing();
-      this.db.run("INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)",
-        [key,JSON.stringify(decision),new Date().toISOString()]);
-    });
-    return { ranking, reservation, key, bind:undefined };
   }
 }

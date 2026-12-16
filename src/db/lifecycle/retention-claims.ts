@@ -1,7 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { RetentionClaims } from "@podible/engine/retention";
 import { executionJoin, liveExecution } from "../execution-link";
-import { usesLifecycle } from "./installation";
 
 // The catalog defines the removal boundary. The same check runs in the
 // preview snapshot and inside the transaction fencing each destructive step.
@@ -9,11 +8,11 @@ export function retentionClaims(db: Database, scope: { movie: number } | { serie
   const movie = "movie" in scope;
   const kind = movie ? "movie" : "tv";
   const id = movie ? scope.movie : scope.series;
-  const shared = usesLifecycle(db);
-  const targets = movie ? "SELECT ?1 AS id" : `SELECT id FROM ${shared ? "tv_target_keys" : "tv_targets"} WHERE entry_id=?1`;
+
+  const targets = movie ? "SELECT ?1 AS id" : `SELECT id FROM tv_target_keys WHERE entry_id=?1`;
   // A search can own the work before it knows which items a pack covers.
   // Conversely an item can be reserved without any catalog attempt key.
-  const sources = shared ? `
+  const sources = `
     items AS (SELECT id FROM lifecycle_items WHERE ${movie ? "id='movie:' || ?1" : "work_id='tv:' || ?1"}),
     owners AS (
       SELECT acquisition_id AS id FROM lifecycle_acquisition_items WHERE reserved=1 AND item_id IN items
@@ -27,9 +26,7 @@ export function retentionClaims(db: Database, scope: { movie: number } | { serie
     pending AS (
       SELECT 1 FROM lifecycle_publications WHERE item_id IN items AND status='staged'
       UNION ALL SELECT 1 FROM lifecycle_publication_intents WHERE scope IN (SELECT '${kind}:' || id FROM targets)
-    )` : `
-    attempts AS (SELECT id,finished_at,job_id FROM ${kind}_acquisitions WHERE target_id IN targets),
-    pending AS (SELECT 1 FROM ${kind}_publications WHERE target_id IN targets)`;
+    )`;
 
   // A failed job can leave an attempt open for retry. The execution, not
   // the attempt timestamp, decides whether a linked job can still write.

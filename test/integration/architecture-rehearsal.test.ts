@@ -3,8 +3,9 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
+import { finalizeJobJournalMigration, initializeApplication, openDatabase } from "../../src/db";
 import { runMigrations } from "../../src/db/offline-migrations";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { revision } from "../../src/db/lifecycle/installation";
 import { BooksRepo } from "../../src/repo";
 import { rehearse } from "../../scripts/rehearse-architecture";
@@ -20,14 +21,20 @@ function snapshots() {
   finalizeJobJournalMigration(app);
   journal.exec(`CREATE TABLE workflow_runs(id TEXT PRIMARY KEY, status TEXT, workflow TEXT, input TEXT);
     INSERT INTO workflow_runs VALUES ('run', 'waiting', 'media-tv_acquire-v1', '{"jobId":2,"generation":0}')`);
-  const repo = new BooksRepo(app);
-  repo.setJsonState("agent-usage:v1", { "tv:responses:private": { calls: 5, usd: 1.1, missing: 1, unpriced: 0 } });
-  repo.setJsonState("acquisition-latency:v1", { tv: { complete_to_ready: { sum: 50, count: 2 } } });
-  repo.createJob({ type: "movie_acquire", payload: { title: "private" } });
-  const linked = repo.createJob({ type: "tv_acquire" });
-  app.exec("UPDATE job_executions SET run_id='run' WHERE job_id=2; DELETE FROM job_executions WHERE job_id=1; DROP TABLE operation_cutover; DROP TABLE book_requests; DROP TABLE tv_episode_absences; DROP INDEX jobs_by_release; DROP TABLE operations; DELETE FROM schema_migrations WHERE id>=70");
-  app.exec("INSERT INTO job_commands(job_id,kind,generation,created_at) VALUES (1,'enqueue',0,'now')");
-  app.exec("DELETE FROM job_commands WHERE job_id=2");
+  app.exec(`
+    INSERT INTO app_state(key,value_json,updated_at) VALUES
+      ('agent-usage:v1','{"tv:responses:private":{"calls":5,"usd":1.1,"missing":1,"unpriced":0}}','now'),
+      ('acquisition-latency:v1','{"tv":{"complete_to_ready":{"sum":50,"count":2}}}','now');
+    INSERT INTO jobs(id,type,payload_json,created_at) VALUES
+      (1,'movie_acquire','{"title":"private"}','now'),(2,'tv_acquire',NULL,'now');
+    INSERT INTO job_executions(job_id,run_id) VALUES(2,'run');
+    INSERT INTO job_commands(job_id,kind,generation,created_at) VALUES (1,'enqueue',0,'now');
+    DROP TABLE book_requests;
+    DROP TABLE tv_episode_absences;
+    DROP INDEX jobs_by_release;
+    DROP TABLE operations;
+    DELETE FROM schema_migrations WHERE id>=70;
+  `);
   return { domain, execution, [Symbol.dispose]() { rmSync(dir, { recursive: true, force: true }); } };
 }
 
@@ -189,19 +196,24 @@ test("rehearsal fails closed for lost execution links or non-standalone backups"
 for (const admins of [0, 1, 2]) test(`book intake preserves known claims and only adopts with one admin (${admins})`, () => {
   using db = new Database(":memory:");
   runMigrations(db);
-  const repo = new BooksRepo(db);
-  const user = (name: string, isAdmin: boolean) => repo.identity.upsertUser({
-    provider: "local", providerUserId: name, username: name, isAdmin,
-  });
+  finalizeJobJournalMigration(db);
+  db.exec("DROP TABLE book_requests; DROP TABLE tv_episode_absences; DELETE FROM schema_migrations WHERE id>=73");
+  const user = (name: string, isAdmin: boolean) => db.query<{ id: number }, [string, string, number]>(`
+    INSERT INTO users(provider,provider_user_id,username,is_admin,created_at,updated_at)
+    VALUES('local',?, ?,?,'now','now') RETURNING id`).get(name, name, Number(isAdmin))!;
   const reader = user("reader", false);
   const owners = Array.from({ length: admins }, (_, i) => user("owner" + i, true));
-  const known = repo.catalog.createBook({ title: "Known", author: "Fixture", addedByUserId: reader.id });
-  const legacy = repo.catalog.createBook({ title: "Imported", author: "Fixture" });
-  const orphan = repo.catalog.createBook({ title: "Former user", author: "Fixture" });
-  db.query("UPDATE books SET added_by_user_id=9999 WHERE id=?").run(orphan.id);
-  db.exec("DROP TABLE book_requests; DROP TABLE tv_episode_absences; DELETE FROM schema_migrations WHERE id>=73");
+  const book = db.query<{ id: number; added_at: string }, [string, number | null, string]>(`
+    INSERT INTO books(title,author,added_by_user_id,added_at,updated_at)
+    VALUES(?,'Fixture',?,?,'now') RETURNING id,added_at`);
+  const known = book.get("Known", reader.id, "2026-01-01")!;
+  const legacy = book.get("Imported", null, "2026-01-02")!;
+  const orphan = book.get("Former user", 9999, "2026-01-03")!;
   runMigrations(db);
   runMigrations(db);
+  convertApplication(db);
+  initializeApplication(db);
+  const repo = new BooksRepo(db);
   const claims = (id: number) => repo.catalog.claims(repo.catalog.getBook(id)!);
   expect(claims(known.id)).toMatchObject([{ userId: reader.id, source: "direct", createdAt: known.added_at }]);
   expect(claims(legacy.id)).toMatchObject([{ userId: admins === 1 ? owners[0]!.id : null,

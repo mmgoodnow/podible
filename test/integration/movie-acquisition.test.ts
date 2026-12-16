@@ -1,14 +1,13 @@
 import { expect, spyOn, test } from "bun:test";
 import { TorrentNotFoundError } from "../../src/media/torrent-client";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import bencode from "bencode";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { openDatabase } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
-import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
+import { initializeApplication, openDatabase } from "../../src/db";
+import { convertAndStart, offlineDatabase } from "../fixtures/offline-lifecycle";
+import { application } from "../fixtures/application";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { BooksRepo } from "../../src/repo";
 import { LostLease } from "../../src/runtime/lease";
@@ -28,16 +27,16 @@ import { queueMovieEviction, type RetentionAdapters } from "../../src/media/rete
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import {
   createFixtureMovieServices,
+  fixtureFacts,
   fixtureMovie,
 } from "../fixtures/movie-services";
 
-async function setup(requestedPolicy = policy, store: "legacy" | "converted" | "fresh" = "legacy") {
+async function setup(requestedPolicy = policy, store: "converted" | "fresh" = "fresh") {
   const root = await fs.realpath(
     await fs.mkdtemp(path.join(os.tmpdir(), "movie-acquire-")),
   );
   const file = path.join(root, "app.sqlite");
-  const db = store === "fresh" ? openDatabase(file) : new Database(file);
-  if (store !== "fresh") runMigrations(db);
+  const db = application(file, store);
   const repo = new BooksRepo(db);
   const settings = defaultSettings();
   settings.movies = {
@@ -53,7 +52,6 @@ async function setup(requestedPolicy = policy, store: "legacy" | "converted" | "
     isAdmin: false,
   });
   const request = repo.movies.request(user.id, fixtureMovie, requestedPolicy);
-  if (store === "converted") convertApplication(db);
   const fixture = createFixtureMovieServices(root);
   const context = {
     repo,
@@ -129,7 +127,6 @@ test("new movie downloads write straight into canonical objects and publish the 
 test.each(["lost lease", "finish failure"] as const)("movie promotion and acquisition completion commit together: %s", async fault => {
   const s = await setup();
   try {
-    convertApplication(s.db);
     const { targetId } = s.request;
     const revision = s.repo.movies.target(targetId)!.revision;
     s.fixture.addOffer("atomic-publication", 1920);
@@ -165,7 +162,7 @@ test.each(["lost lease", "finish failure"] as const)("movie promotion and acquis
     expect(verifications).toBe(1);
     const version = s.repo.movies.importedVersion(acquisition.id);
     expect(version).not.toBeNull();
-    using db = new Database(path.join(s.root, "app.sqlite"));
+    using db = openDatabase(path.join(s.root, "app.sqlite"));
     const repo = new BooksRepo(db);
     const publication = () => ({
       selected: repo.movies.target(targetId)!.active_version_id,
@@ -286,11 +283,10 @@ for (const store of ["converted", "fresh"] as const) {
     });
 }
 
-for (const migration of ["shared","convert during restart"] as const)
+for (const migration of ["shared","revision 29"] as const)
 test(`lost acknowledgement of a reused movie repairs the missing target view without republishing (${migration})`, async () => {
   const s = await setup();
   try {
-    if (migration === "shared") convertApplication(s.db);
     const roots = movieRoots(s.root, s.repo.getSettings().movies.plexViewPath);
     const offer = s.fixture.addOffer("original", 1280);
     const original = s.enqueue();
@@ -317,8 +313,8 @@ test(`lost acknowledgement of a reused movie repairs the missing target view wit
     });
     await expect(publish()).rejects.toThrow("Lost reuse acknowledgement");
 
-    using db = new Database(path.join(s.root, "app.sqlite"));
-    if (migration !== "shared") convertApplication(db);
+    using db = openDatabase(path.join(s.root, "app.sqlite"));
+    if (migration === "revision 29") upgradePublishers(db);
     const repo = new BooksRepo(db);
     expect(repo.operations.get(run)?.status).toBe("running");
     expect(repo.movies.acquisition(reuse.id)?.finished_at).toBeTruthy();
@@ -352,32 +348,42 @@ test(`lost acknowledgement of a reused movie repairs the missing target view wit
   } finally { await s.close(); }
 });
 
-test("a malformed reuse decision cannot claim an existing manual selection during conversion", async () => {
-  const s = await setup();
-  try {
-    s.fixture.addOffer("original",1280);
-    const original = s.enqueue();
-    await acquireMovie(s.context,s.repo.getJob(original.job_id!)!,s.fixture.services);
-    const version = s.repo.movies.importedVersion(original.id)!;
-    expect(version).toBe(1);
-    const {targetId} = s.repo.movies.request(s.user.id,fixtureMovie,{
-      ...policy, minimumPreferenceGain:policy.minimumPreferenceGain + 1,
-    });
-    const other = queueMovieAcquisition(s.repo,targetId,"initial").acquisition;
-    s.repo.movies.selectVersion(targetId,version,0);
-    s.repo.movies.decision(other.id,{reusedVersionId:true});
-    s.repo.movies.finishAcquisition(other.id);
-    convertApplication(s.db);
-    expect(s.repo.movies.target(targetId)?.active_version_id).toBe(version);
-    expect(s.repo.movies.publishedItems(other)).toEqual([]);
-  } finally { await s.close(); }
+function upgradePublishers(db: Database) {
+  db.exec("ALTER TABLE lifecycle_publications DROP COLUMN publisher_id; UPDATE lifecycle_installation SET revision=29");
+  initializeApplication(db);
+}
+
+test.each([true, 1])("conversion requires an integer reuse decision to claim a manual selection (%o)", reusedVersionId => {
+  using db = offlineDatabase();
+  const now = new Date().toISOString();
+  db.run("INSERT INTO movies VALUES(1,?,?,?)", [fixtureMovie.tmdbId, JSON.stringify(fixtureMovie), now]);
+  for (const id of [1, 2]) {
+    db.run("INSERT INTO movie_targets(id,movie_id,policy_key,policy_json,created_at) VALUES(?,1,?,?,?)",
+      [id, "policy-" + id, JSON.stringify({ ...policy, minimumPreferenceGain: policy.minimumPreferenceGain + id }), now]);
+    db.run("INSERT INTO jobs(id,type,payload_json,created_at) VALUES(?,'movie_acquire',?,?)",
+      [id, JSON.stringify({ acquisitionId: id }), now]);
+    const run = "job:movie_acquire:" + id + ":0";
+    db.run("INSERT INTO job_executions(job_id,run_id) VALUES(?,?)", [id, run]);
+    db.run(`INSERT INTO operations(id,kind,stage,input_json,status,due_ms,updated_ms)
+      VALUES(?,'movie_acquire','verify-publication',?,?,0,?)`,
+      [run, JSON.stringify({ v: 1, jobId: id, generation: 0 }), id === 1 ? "done" : "ready", Date.now()]);
+    db.run("INSERT INTO movie_acquisitions VALUES(?,?,'initial',?,?,?,?)",
+      [id, id, id, id === 1 ? null : JSON.stringify({ reusedVersionId }), now, now]);
+  }
+  db.run("INSERT INTO movie_versions VALUES(1,1,1,?,?)", [JSON.stringify(fixtureFacts()), now]);
+  db.run("INSERT INTO managed_content_files VALUES('film','film.mkv',100,'{}',?)", [now]);
+  db.exec("INSERT INTO movie_version_files VALUES(1,'film',0); UPDATE movie_targets SET active_version_id=1,revision=1");
+  convertAndStart(db);
+  const repo = new BooksRepo(db);
+  expect(repo.movies.target(2)?.active_version_id).toBe(1);
+  expect(repo.movies.publishedItems(repo.movies.acquisition(2)!)).toEqual(reusedVersionId === 1
+    ? [{ itemId:"movie:2", versionId:1, episodeId:null }] : []);
 });
 
-for (const migration of ["shared","upgrade after failure","convert after failure"] as const)
+for (const migration of ["shared","upgrade after failure"] as const)
 test(`movie upgrade retry retires the old Plex link after post-selection cleanup fails (${migration})`, async () => {
   const s = await setup();
   try {
-    if (migration !== "convert after failure") convertApplication(s.db);
     const { targetId } = s.request;
     const roots = movieRoots(s.root, s.repo.getSettings().movies.plexViewPath);
     const tick = operationDispatcher(s.context);
@@ -411,12 +417,8 @@ test(`movie upgrade retry retires the old Plex link after post-selection cleanup
     await fs.rename(savedLink, oldLink);
     library.verify = verify;
 
-    using db = new Database(path.join(s.root, "app.sqlite"));
-    if (migration === "convert after failure") convertApplication(db);
-    if (migration === "upgrade after failure") {
-      db.exec("ALTER TABLE lifecycle_publications DROP COLUMN publisher_id; UPDATE lifecycle_installation SET revision=29");
-      upgradeInstallation(db);
-    }
+    using db = openDatabase(path.join(s.root, "app.sqlite"));
+    if (migration === "upgrade after failure") upgradePublishers(db);
     const repo = new BooksRepo(db);
     if (migration !== "shared") {
       expect(repo.getJobStatus(upgrade.job_id!)).toBe("failed");
@@ -546,7 +548,6 @@ for (const issue of ["missing", "duplicated"] as const) {
 for (const same of [true,false]) test(`a saved movie link can only refresh from the same listing (same: ${same})`, async () => {
   const s = await setup();
   try {
-    convertApplication(s.db);
     const { services, addOffer } = s.fixture;
     const offer = addOffer("chosen", 1920);
     const acquisition = s.enqueue();
@@ -574,7 +575,6 @@ for (const same of [true,false]) test(`a saved movie link can only refresh from 
 test("a movie cannot select a changed torrent under an existing cross-seed source key", async () => {
   const s = await setup();
   try {
-    convertApplication(s.db);
     const offer = s.fixture.addOffer("changed",1920);
     const acquisition = s.enqueue();
     rememberSelectedCopies(s.repo,{media:"movie",targetId:s.request.targetId},acquisition.id,
@@ -589,7 +589,6 @@ for (const change of ["review", "limit"] as const) {
   test(`a movie restart rechecks the saved ${change} before using a selection`, async () => {
     const s = await setup();
     try {
-      convertApplication(s.db);
       const {services, addOffer} = s.fixture;
       const offer = addOffer("chosen", 1920);
       const acquisition = s.enqueue();
@@ -622,7 +621,6 @@ for (const change of ["review", "limit"] as const) {
 test("a movie restart rejects conflicting transfer keys before recording a rejection or substituting", async () => {
   const s = await setup();
   try {
-    convertApplication(s.db);
     const healthy = s.fixture.addOffer("reviewed", 1920);
     const acquisition = s.enqueue();
     const job = acquisition.job_id!;
@@ -648,7 +646,7 @@ test("a movie restart rejects conflicting transfer keys before recording a rejec
     s.repo.movies.decision(acquisition.id, decision);
     s.fixture.addOffer("replacement", 1280);
 
-    using db = new Database(path.join(s.root, "app.sqlite"));
+    using db = openDatabase(path.join(s.root, "app.sqlite"));
     const repo = new BooksRepo(db);
     const resume = operationDispatcher({ ...s.context, repo, getSettings: () => repo.getSettings() });
     await expect(resume()).rejects.toThrow("Mismatched selection checkpoint");
@@ -706,7 +704,6 @@ test("movie restart consumes an absent add rejected for capacity before searchin
 test("a capacity rejection before restart leaves the movie blocked, not waiting for a new release", async () => {
   const s = await setup();
   try {
-    convertApplication(s.db);
     const {services} = s.fixture;
     s.fixture.addOffer("too-large",1920);
     const length = 1024 ** 5;
@@ -736,7 +733,6 @@ test("a capacity rejection before restart leaves the movie blocked, not waiting 
 for (const ranked of [false,true]) test("a rejected movie and its torrent aliases stay rejected across worker restart, ranked: "+ranked, async () => {
   const s = await setup();
   try {
-    convertApplication(s.db);
     const {services,addOffer} = s.fixture;
     const large = addOffer("oversized-movie",1920);
     const alias = addOffer("alias",1920);
@@ -793,10 +789,9 @@ for (const ranked of [false,true]) test("a rejected movie and its torrent aliase
   } finally { await s.close(); }
 });
 
-for (const shared of [false,true]) test("a stalled manual movie selection never authorizes an automatic replacement: "+shared, async () => {
+test("a stalled manual movie selection never authorizes an automatic replacement", async () => {
   const s = await setup();
   try {
-    if (shared) convertApplication(s.db);
     const manualOffer = s.fixture.addOffer("stalled",1920,true);
     s.fixture.addOffer("working",1280);
     const acquisition = s.enqueue();
@@ -807,15 +802,14 @@ for (const shared of [false,true]) test("a stalled manual movie selection never 
     expect(s.repo.movies.target(s.request.targetId)!.active_version_id).toBeNull();
     expect(s.repo.movies.events(s.request.targetId).at(-1)?.stage).toBe("blocked");
     expect(s.repo.movies.acquisition(acquisition.id)?.finished_at).toBeTruthy();
-    if (shared) expect(s.db.query(`SELECT reference ->> '$.action' FROM lifecycle_events
+    expect(s.db.query(`SELECT reference ->> '$.action' FROM lifecycle_events
       WHERE event='candidate-rejected'`).values()).toEqual([["stop"]]);
   } finally { await s.close(); }
 });
 
-for (const shared of [false,true]) test("a finished manual rejection is terminal before operation acknowledgement: "+shared, async () => {
+test("a finished manual rejection is terminal before operation acknowledgement", async () => {
   const s = await setup();
   try {
-    if (shared) convertApplication(s.db);
     const {services,addOffer,stats} = s.fixture;
     const manualOffer = addOffer("manually-selected-large-copy",1920);
     const other = addOffer("small",1280);
@@ -837,11 +831,7 @@ for (const shared of [false,true]) test("a finished manual rejection is terminal
   } finally { await s.close(); }
 });
 
-test.each([
-  { store: "original", rejected: false },
-  { store: "converted", rejected: false },
-  { store: "converted", rejected: true },
-])("a movie re-request after eviction republishes only the imported seed (%o)", async ({ store, rejected }) => {
+test.each([false, true])("a movie re-request after eviction republishes only the imported seed (rejected=%o)", async rejected => {
   const s = await setup();
   try {
     const { repo, fixture, request: { targetId } } = s;
@@ -878,9 +868,8 @@ test.each([
     const source = repo.movies.torrent(clientId, offer.infoHash!)!;
     const [seed] = await client.files({ clientId, nativeId: offer.infoHash! });
     const old = new Date(Date.now() - 90 * 86_400_000).toISOString();
-    s.db.run("UPDATE movie_requests SET created_at=? WHERE target_id=?", [old, targetId]);
+    s.db.run("UPDATE lifecycle_requests SET created_at=? WHERE id=?", [old, "movie:" + s.request.requestId]);
     s.db.run("UPDATE retention_events SET created_at=? WHERE namespace='movie-target' AND resource_id=?", [old, String(targetId)]);
-    if (store === "converted") convertApplication(s.db);
     const retentionAdapters: RetentionAdapters = {
       watchHistory: async () => ({ state: "watched", coverage: "global-all-users", playCount: 1,
         lastViewedAt: old, activePlayback: "none" }),
@@ -920,7 +909,6 @@ test.each([
 test("a new automatic search excludes prior movie transfers even under another listing", async () => {
   const s = await setup();
   try {
-    convertApplication(s.db);
     const {services,addOffer,stats} = s.fixture;
     const prior = addOffer("previous-download",1920,true);
     const first = s.enqueue();

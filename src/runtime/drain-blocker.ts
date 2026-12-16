@@ -1,6 +1,5 @@
 import type { Database } from "bun:sqlite";
 import { metricsWork } from "../db/operation-jobs";
-import { usesLifecycle } from "../db/lifecycle/installation";
 import { dispatch } from "../media/reuse-command";
 
 // Advisory while workers run. Check again after the last writer exits, and
@@ -14,9 +13,7 @@ export function drainBlocker(db: Database) {
     OR ((id LIKE 'job:%' OR kind=?) AND status IN ('waiting','ready')) LIMIT 2`).all(dispatch.kind);
   if (pending.some(row => row.kind !== metricsWork.kind || !metricsWork.accepts(row) || row.due_ms > Date.now()))
     return "operations";
-  const pendingPublications = usesLifecycle(db)
-    ? "SELECT 1 FROM lifecycle_publication_intents UNION ALL SELECT 1 FROM lifecycle_publications WHERE status='staged'"
-    : "SELECT 1 FROM movie_publications UNION ALL SELECT 1 FROM tv_publications";
+  const pendingPublications = "SELECT 1 FROM lifecycle_publication_intents UNION ALL SELECT 1 FROM lifecycle_publications WHERE status='staged'";
   if (db.query(`${pendingPublications}
     UNION ALL SELECT 1 FROM retention_evictions WHERE finished_at IS NULL
     UNION ALL SELECT 1 FROM tv_retention_evictions WHERE finished_at IS NULL LIMIT 1`).get()) return "publication or cleanup";

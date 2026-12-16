@@ -241,7 +241,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
       const ids = tvAcquisitionBatch(candidates.filter(episode =>
         (!resumed || resumed.episodeIds.includes(episode.id)) && (!intake.batchEpisodeIds || intake.batchEpisodeIds.includes(episode.id))
         && episode.airDate && Date.parse(episode.airDate) <= Date.now())).map(episode => episode.id);
-      if (!resumed && ids.length && (!intake.batchEpisodeIds || ids.length < intake.batchEpisodeIds.length) && repo.sharesBatches()) {
+      if (!resumed && ids.length && (!intake.batchEpisodeIds || ids.length < intake.batchEpisodeIds.length)) {
         intake.batchEpisodeIds = ids;
         repo.decision(acquisition.id,intake);
       }
@@ -257,7 +257,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   });
   if (resumed && JSON.stringify(snapshot.episodeIds) !== JSON.stringify(resumed.episodeIds))
     throw new Error("TV episode scope changed during inspection");
-  if (resumed && !intake.batchEpisodeIds && repo.sharesBatches()) {
+  if (resumed && !intake.batchEpisodeIds) {
     // A converted transfer may predate admission by batch. Only the checked
     // checkpoint, never the entire season request, authorizes this coverage.
     intake.batchEpisodeIds = snapshot.episodeIds;

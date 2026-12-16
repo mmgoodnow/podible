@@ -12,20 +12,20 @@ type BookReference = { id: number; path: string; identity_path: string | null; s
 export function retentionInventory(db: Database, targetId: number, root: string) {
   return db.transaction(() => {
     const tables = new Map<string, { file_id: string }[]>();
-    const { shared: converted, movie: members } = videoMembership(db);
-    const target = retentionMovieTarget(db, converted, targetId);
-    const ownedVersionIds = movieVersionsForTarget(db, converted, targetId);
+    const { movie: members } = videoMembership(db);
+    const target = retentionMovieTarget(db, targetId);
+    const ownedVersionIds = movieVersionsForTarget(db, targetId);
     const versions = target.active_version_id === null ? ownedVersionIds : [...ownedVersionIds, target.active_version_id];
-    const publicationConflict = moviePublicationConflict(db, converted, targetId, versions);
+    const publicationConflict = moviePublicationConflict(db, targetId, versions);
     const params = { $versions: JSON.stringify(versions) };
     const scope = `WITH files(id) AS (
       SELECT file_id FROM ${members} WHERE version_id IN (SELECT value FROM json_each($versions))
     )`;
     const files = db.query<ManagedFile, [typeof params]>(
-      `${scope} SELECT * FROM ${retentionFiles(converted)} WHERE id IN files ORDER BY id LIMIT 5001`
+      `${scope} SELECT * FROM ${retentionFiles()} WHERE id IN files ORDER BY id LIMIT 5001`
     ).all(params);
     if (files.length > 5000) throw new Error("Retention inventory exceeds bounded read budget");
-    for (const { name, quoted } of retentionRelations(db, converted)) {
+    for (const { name, quoted } of retentionRelations(db)) {
       if (name === "movie_version_files") continue;
       const rows = db.query<{ file_id: string }, [typeof params]>(
         `${scope} SELECT * FROM ${quoted} WHERE file_id IN files LIMIT 5001`
@@ -39,7 +39,7 @@ export function retentionInventory(db: Database, targetId: number, root: string)
       WHERE path IN paths OR identity_path IN paths OR source_path IN paths
       ORDER BY id LIMIT 5001`).all(JSON.stringify(files.map(file => root + "/" + file.relative_path)));
     if (bookReferences.length > 5000) throw new Error("Retention inventory exceeds bounded read budget");
-    const shared = sharedVersionFiles(db, converted, files.map(file => file.id), { movie: targetId, ownedVersionIds });
+    const shared = sharedVersionFiles(db, files.map(file => file.id), { movie: targetId, ownedVersionIds });
     if (shared.length) tables.set("lifecycle_version_files", shared);
     const associations = db.query<{file_id:string;version_id:number},[typeof params]>(
       `${scope} SELECT DISTINCT file_id,version_id FROM ${members}

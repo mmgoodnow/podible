@@ -1,4 +1,4 @@
-import { publicationReads } from "./lifecycle/publication-reads";
+import { publicationSql } from "./lifecycle/publication-reads";
 import type { Database } from "bun:sqlite";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { assertNoPendingTorrentRetirements } from "../media/torrent-retirement-admission";
@@ -73,13 +73,13 @@ export class SettingsStore {
   }
 
   hasLibraryStorageHistory(): boolean {
-    const policies = publicationReads(this.db);
+    const policies = publicationSql();
     const history = this.db.query<{ present: number }, []>(`
       SELECT EXISTS(SELECT 1 FROM books)
           OR EXISTS(SELECT 1 FROM ${policies.moviePolicies})
           OR EXISTS(SELECT 1 FROM ${policies.tvPolicies})
-          OR EXISTS(SELECT 1 FROM ${policies.shared ? "lifecycle_files" : "managed_content_files"})
-          OR EXISTS(SELECT 1 FROM ${policies.shared ? "lifecycle_transfers" : "media_torrents"}) AS present
+          OR EXISTS(SELECT 1 FROM lifecycle_files)
+          OR EXISTS(SELECT 1 FROM lifecycle_transfers) AS present
     `).get();
     return history?.present === 1;
   }

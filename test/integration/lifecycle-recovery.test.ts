@@ -1,31 +1,23 @@
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { openDatabase } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
-import { usesLifecycle } from "../../src/db/lifecycle/installation";
+import { offlineDatabase, offlineJob } from "../fixtures/offline-lifecycle";
 import { stageBookUpgrade } from "../../src/library/quality-state";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { BooksRepo } from "../../src/repo";
 import { saveBookRanking } from "../../src/worker/book-selection";
 import { fingerprint } from "../../src/media/ranking";
 
-type Decision = "parent" | "child" | "stop" | "dedupe-only";
+const decisions = ["child", "parent", "stop", "dedupe-only"] as const;
+type Decision = typeof decisions[number];
 
-function seed(repo: BooksRepo, decision: Decision) {
-  const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "reader" });
-  const book = repo.catalog.createBook({ title: "Edition " + decision, author: "Fixture", addedByUserId: reader.id });
-  const bookId = book.id;
-  repo.catalog.recordRequest(bookId, reader.id);
-  const parent = repo.createJob({ type: "acquire", bookId, payload: { bookId, media: ["audio"] } });
-  const claim = repo.operations.claim("acquire", {
-    id: repo.getJobExecution(parent.id)!.run_id, concurrency: 10, leaseMs: 30_000,
-  })!;
+function selection(bookId: number, title: string) {
   const part = (name: string) => ({
-    mediaType: "audio" as const, provider: "fixture", title: book.title + " " + name,
+    mediaType: "audio" as const, provider: "fixture", title: title + " " + name,
     guid: bookId + ":" + name, url: `https://fixture.invalid/${bookId}/${name}`,
     infoHash: fingerprint([bookId, name]).slice(0, 40), sizeBytes: 100, seeders: 1, leechers: 0, raw: {},
   });
@@ -38,6 +30,20 @@ function seed(repo: BooksRepo, decision: Decision) {
       selections: [{ manifestation, parts }, { manifestation, parts: [part("backup")] }],
     },
   };
+  const offers = parts.map(item => releaseOfferFromResult(item).key);
+  return { parts, offers, rules, review };
+}
+
+function seed(repo: BooksRepo, decision: Decision) {
+  const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "reader" });
+  const book = repo.catalog.createBook({ title: "Edition " + decision, author: "Fixture", addedByUserId: reader.id });
+  const bookId = book.id;
+  repo.catalog.recordRequest(bookId, reader.id);
+  const parent = repo.createJob({ type: "acquire", bookId, payload: { bookId, media: ["audio"] } });
+  const claim = repo.operations.claim("acquire", {
+    id: repo.getJobExecution(parent.id)!.run_id, concurrency: 10, leaseMs: 30_000,
+  })!;
+  const { parts, offers, rules, review } = selection(bookId, book.title);
   let ranking: string;
   if (decision === "dedupe-only") {
     // Legacy downloads carried a digest of the unused tail, not the full ranking.
@@ -49,11 +55,10 @@ function seed(repo: BooksRepo, decision: Decision) {
   const key = "recover:choices:" + ranking;
   const edition = repo.assets.addManifestation({ bookId, kind: "audio" });
   const choice = "book:" + edition.id;
-  const offers = parts.map(item => releaseOfferFromResult(item).key);
-  const choices = repo.acquisitionParts;
-  repo.transaction(() => choices?.start({ id: choice, owner: parent.id, version: choice, offers }));
+  const choices = repo.acquisitionParts!;
+  repo.transaction(() => choices.start({ id: choice, owner: parent.id, version: choice, offers }));
   stageBookUpgrade(repo, { bookId, media: "audio", candidateId: edition.id, parts: parts.length,
-    baseline: null, preflight: null, selection: choices ? undefined : { jobId: parent.id, offers } });
+    baseline: null, preflight: null });
 
   // A parent can take recovery after submitting only the first part.
   const downloads = parts.slice(0, decision === "parent" ? 1 : 2).map((item, position) => {
@@ -66,7 +71,7 @@ function seed(repo: BooksRepo, decision: Decision) {
     const job = repo.createJob({ type: "download", bookId, releaseId: release.id, previousJobId: parent.id,
       authorization: "request", payload: { infoHash, manifestationId: edition.id, sequenceInManifestation: position,
         remainingChoices: ranking } });
-    repo.transaction(() => choices?.delegate({ id: choice, position, writer: job.id,
+    repo.transaction(() => choices.delegate({ id: choice, position, writer: job.id,
       offer: offers[position]!, release: "book:" + release.id }));
     return job;
   });
@@ -86,13 +91,57 @@ function seed(repo: BooksRepo, decision: Decision) {
     decision: decision === "dedupe-only" ? "child" : decision, successor_job_id: successor?.id ?? null };
 }
 
+function seedOffline(db: Database, decision: Decision) {
+  const title = "Edition " + decision;
+  const bookId = Number(db.run(`INSERT INTO books(title,author,added_at,updated_at)
+    VALUES(?,'Fixture','then','then')`, [title]).lastInsertRowid);
+  db.run("INSERT INTO book_requests(book_id,user_id,source,created_at) VALUES(?,1,'direct','then')", [bookId]);
+  const parent = offlineJob(db, bookId, { bookId, media: ["audio"] }, { status: "done" });
+  const edition = Number(db.run(`INSERT INTO manifestations(book_id,kind,total_size,preferred_score,created_at,updated_at)
+    VALUES(?,'audio',0,-2,'then','then')`, [bookId]).lastInsertRowid);
+  const state = (key: string, value: unknown) =>
+    db.run("INSERT INTO app_state VALUES(?,?,'then')", [key, JSON.stringify(value)]);
+  const { parts, offers, rules, review } = selection(bookId, title);
+  const { selections, ...summary } = review.decision;
+  const tail = decision === "dedupe-only";
+  const plan = tail
+    ? { v: 1, sourceJob: parent.id, position: 0, rules, partIds: null,
+        decision: { ...summary, selections: selections.slice(1) } }
+    : { v: 1, acquisitionId: "discovery:" + parent.id, baseline: rules, first: 0, position: 0,
+        attempts: selections.map(selection => ({ selection, ids: null })), context: { review: summary, backup: false } };
+  const ranking = fingerprint(plan);
+  state((tail ? "release-selection:book:" : "acquisition:ranking:") + ranking, plan);
+  state("book-quality-upgrade:" + edition, { version: 1, status: "staged", candidateId: edition, bookId,
+    media: "audio", parts: parts.length, baseline: null, preflight: null, reason: null, assessment: null,
+    selection: { jobId: parent.id, offers } });
+
+  const downloads = parts.slice(0, decision === "parent" ? 1 : 2).map((part, position) => {
+    const failed = position === 0 && decision !== "parent";
+    const releaseId = Number(db.run(`INSERT INTO releases(book_id,provider,provider_guid,title,media_type,info_hash,url,
+      snatched_at,status,updated_at) VALUES(?,'fixture',?,?,'audio',?,?,'then',?,'then')`,
+      [bookId, part.guid, part.title, part.infoHash, part.url, failed ? "failed" : "snatched"]).lastInsertRowid);
+    const torrent = db.run(`INSERT INTO media_torrents(client_id,native_id,location_json,offer_key)
+      VALUES('fixture',?,'{}',?)`, [part.infoHash, offers[position]!]).lastInsertRowid;
+    db.run("INSERT INTO book_torrent_bindings VALUES(?,?,?,'then')", [torrent, bookId, releaseId]);
+    return offlineJob(db, bookId, { infoHash: part.infoHash, manifestationId: edition,
+      sequenceInManifestation: position, remainingChoices: ranking }, { releaseId, status: failed ? "cancelled" : "ready" });
+  });
+  const key = "recover:choices:" + ranking;
+  if (!tail) state(key, decision);
+  const successor = tail || decision === "child" ? offlineJob(db, bookId, {
+    bookId, media: ["audio"], priorFailure: true, forceAgent: true,
+    ...(tail ? { repairReviewJobId: downloads[0]!.id } : { remainingChoices: ranking }),
+  }, { dedupeKey: key }) : null;
+  return { ranking_id: ranking, choice_id: "book:" + edition, coordinator_job_id: parent.id,
+    decision: tail ? "child" : decision, successor_job_id: successor?.id ?? null };
+}
+
 function recoveries(db: Database) {
   return db.query(`SELECT ranking_id, choice_id, coordinator_job_id, decision, successor_job_id
     FROM lifecycle_choice_recovery ORDER BY ranking_id`).all();
 }
 
 function checkIntegrity(db: Database) {
-  expect(usesLifecycle(db)).toBe(true);
   expect(db.query("PRAGMA foreign_keys").values()).toEqual([[1]]);
   expect(db.query("PRAGMA foreign_key_check").values()).toEqual([]);
   expect(db.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
@@ -100,46 +149,44 @@ function checkIntegrity(db: Database) {
 
 function guardReopen(db: Database) {
   // Catch both replay of existing rows and a second scan for previously unseen decisions.
-  new BooksRepo(db).setJsonState("recover:choices:" + fingerprint("after upgrade"), "stop");
+  db.run("INSERT INTO app_state VALUES(?,?,'later')", ["recover:choices:" + fingerprint("after upgrade"), JSON.stringify("stop")]);
   db.exec(`CREATE TRIGGER reject_reimport BEFORE INSERT ON lifecycle_choice_recovery
     BEGIN SELECT RAISE(ABORT,'Repeated recovery migration'); END`);
 }
 
-function previousStore(file: string, legacy: boolean) {
-  using db = legacy ? new Database(file) : openDatabase(file);
-  if (legacy) {
-    db.exec("PRAGMA foreign_keys=ON");
-    runMigrations(db);
-    finalizeJobJournalMigration(db);
-  }
-  const repo = new BooksRepo(db);
-  const rows = (["child", "parent", "stop", "dedupe-only"] as const).map(decision => seed(repo, decision))
+function convertOffline(file: string) {
+  using db = offlineDatabase(file);
+  db.exec(`INSERT INTO users(id,provider,provider_user_id,username,created_at,updated_at)
+    VALUES(1,'local','reader','reader','then','then')`);
+  const rows = decisions.map(decision => seedOffline(db, decision))
     .sort((a, b) => a.ranking_id.localeCompare(b.ranking_id));
-  if (legacy) {
-    convertApplication(db);
-    // Conversion must install the decisions before any subsequent startup.
-    checkIntegrity(db);
-    expect(recoveries(db)).toEqual(rows);
-    guardReopen(db);
-  } else {
-    db.exec("DROP TABLE lifecycle_choice_recovery; UPDATE lifecycle_installation SET revision=26");
-  }
+  convertApplication(db);
+  // Conversion must install the decisions before any subsequent startup.
+  checkIntegrity(db);
+  expect(recoveries(db)).toEqual(rows);
+  guardReopen(db);
   return rows;
 }
 
-for (const path of ["shared upgrade", "legacy conversion"]) {
+function upgradeShared(file: string) {
+  using db = openDatabase(file);
+  const repo = new BooksRepo(db);
+  const rows = decisions.map(decision => seed(repo, decision))
+    .sort((a, b) => a.ranking_id.localeCompare(b.ranking_id));
+  db.exec("DROP TABLE lifecycle_choice_recovery; UPDATE lifecycle_installation SET revision=26");
+  using upgraded = openDatabase(file);
+  checkIntegrity(upgraded);
+  expect(recoveries(upgraded)).toEqual(rows);
+  guardReopen(upgraded);
+  return rows;
+}
+
+for (const [path, prepare] of [["shared upgrade", upgradeShared], ["offline conversion", convertOffline]] as const) {
   test(`${path} imports ranked book recovery owners and exact successor jobs only once`, () => {
     const root = mkdtempSync(join(tmpdir(), "lifecycle-recovery-"));
     const file = join(root, "app.sqlite");
     try {
-      const legacy = path === "legacy conversion";
-      const expected = previousStore(file, legacy);
-      if (!legacy) {
-        using db = openDatabase(file);
-        checkIntegrity(db);
-        expect(recoveries(db)).toEqual(expected);
-        guardReopen(db);
-      }
+      const expected = prepare(file);
       using reopened = openDatabase(file);
       checkIntegrity(reopened);
       expect(recoveries(reopened)).toEqual(expected);

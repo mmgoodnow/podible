@@ -10,7 +10,7 @@ import { retirementFixture } from "../fixtures/torrent-retirement";
 import { requestSharedItem } from "../fixtures/shared-version";
 import { daemonRemovalProof } from "../../src/media/torrent-retirement-transmission";
 import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
-import { DemandStore, VersionStore } from "@podible/lifecycle/store";
+import { DemandStore, InventoryStore, VersionStore } from "@podible/lifecycle/store";
 import { fixtureTvEntry, fixtureTvCatalog } from "../fixtures/tv-catalog";
 import { refreshNativeTvRequests, requestTvSelection } from "../../src/tv/service";
 
@@ -96,8 +96,8 @@ test("a second item's binding blocks retirement even after 30 seed days", async 
     const movie = repo.movies.request(book.userId, fixtureMovie, repo.getSettings().movies.qualityPolicy);
     const a = repo.movies.startAcquisition(movie.targetId, "initial", () =>
       repo.createJob({ type: "metadata_hydration" }).id).acquisition;
-    f.db.query("INSERT INTO movie_acquisition_downloads(acquisition_id,torrent_id) SELECT ?,torrent_id FROM book_torrent_bindings")
-      .run(a.id);
+    const transfer = f.db.query<{id:string},[]>("SELECT 'torrent:' || torrent_id AS id FROM book_torrent_owners").get()!;
+    repo.transaction(() => new InventoryStore(f.db).attach("movie:"+a.id, transfer.id, new Date().toISOString()));
     await retireTestRequest(f.ctx, f.job, book, f.service, f.daemon);
     expect(repo.catalog.getBookRow(book.itemId)).not.toBeNull();
     expect(f.readCount()).toBe(0);

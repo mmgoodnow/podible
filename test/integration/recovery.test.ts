@@ -6,6 +6,8 @@ import { promises as fs } from "node:fs";
 import { unlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { finalizeJobJournalMigration, initializeApplication, openDatabase } from "../../src/db";
+import { stagePublication } from "../../src/db/lifecycle/publications";
 import { runMigrations } from "../../src/db/offline-migrations";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { VersionStore } from "@podible/lifecycle/store";
@@ -20,7 +22,6 @@ import { movieViewEntries, reconcileMovieView } from "../../src/movies/publicati
 import { MovieRepo } from "../../src/movies/repo";
 import { reconcileTvView, tvRoots, tvViewEntries } from "../../src/tv/publication";
 import { TvRepo } from "../../src/tv/repo";
-import { testWorker } from "../fixtures/native-worker";
 import { recoveryRouter } from "../../src/rpc/recovery-router";
 import { executeMethod } from "../../src/rpc/framework";
 import { handleRpcMethod } from "../../src/rpc";
@@ -38,8 +39,7 @@ const tv = { key: "tvdb:77", tvdbId: 77, tmdbId: null, title: "Owned TV", aliase
 
 async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "recovery-")));
-  const db = new Database(path.join(root, "app.sqlite"));
-  runMigrations(db);
+  const db = openDatabase(path.join(root, "app.sqlite"));
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
   settings.movies.managedRoot = path.join(root, "movies"); settings.movies.plexViewPath = "/server/movies";
@@ -60,7 +60,7 @@ async function fixture() {
     ({ operationId, targets: [{ key, expectedRevision: preview(key).revision, action }] });
   const roots = (kind: "movies" | "tv") => ({ contentRoot: path.join(settings[kind].managedRoot, "objects"),
     viewRoot: path.join(settings[kind].managedRoot, "views", "plex", kind), serverViewRoot: settings[kind].plexViewPath });
-  const addVersion = async (kind: "movies" | "tv", selected = true) => {
+  const addVersion = async (kind: "movies" | "tv", selected = true, parts = 1) => {
     const request = kind === "movies" ? requestedMovie : requestedTv;
     const acquisition = kind === "movies"
       ? repo.movies.startAcquisition(request.targetId, "initial", () => seedJob(repo, { type: "metadata_hydration", status: "succeeded" }).id).acquisition
@@ -68,8 +68,16 @@ async function fixture() {
     const id = randomUUID(), relativePath = `files/${id.slice(0, 2)}/${id}.mkv`, canonical = path.join(roots(kind).contentRoot, relativePath);
     await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, "verified fixture bytes");
     const file = { id, relativePath, sizeBytes: 22, probe: {} };
-    const versionId = kind === "movies" ? repo.movies.recordVersion(acquisition.id, facts, [file])
-      : repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ ...file, episodeIds: requestedTv.episodeIds }]);
+    const files = [file];
+    for (let i = 1; i < parts; i++) {
+      const id = randomUUID(), relativePath = `files/${id.slice(0, 2)}/${id}.mkv`;
+      const member = path.join(roots(kind).contentRoot, relativePath);
+      await fs.mkdir(path.dirname(member), { recursive: true });
+      await fs.writeFile(member, "verified fixture bytes");
+      files.push({ ...file, id, relativePath });
+    }
+    const versionId = kind === "movies" ? repo.movies.recordVersion(acquisition.id, facts, files)
+      : repo.tv.recordVersion(acquisition.id, { identityVerified: true }, files.map(member => ({ ...member, episodeIds: requestedTv.episodeIds })));
     if (kind === "movies") {
       if (selected) repo.movies.selectVersion(request.targetId, versionId, repo.movies.target(request.targetId)!.revision);
       repo.movies.finishAcquisition(acquisition.id);
@@ -86,32 +94,42 @@ async function fixture() {
     const entry = selected ? (kind === "movies" ? movieViewEntries(repo.movies, roots(kind)) : tvViewEntries(repo.tv, roots(kind)))[0]! : null;
     return { canonical, file, versionId, view: entry ? path.join(roots(kind).viewRoot, entry.relativePath) : null };
   };
-  const modern = async () => {
-    const runtime = await testWorker({ repo, getSettings: () => repo.getSettings(), onLog() {} });
-    await runtime.stop();
-  };
-  return { root, db, repo, service, settings, user, requestedMovie, requestedTv, keys, roots, preview, command, addVersion, modern,
+  return { root, db, repo, service, settings, user, requestedMovie, requestedTv, keys, roots, preview, command, addVersion,
     async [Symbol.asyncDispose]() { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 const codes = (resource: { reasons: { code: string }[] }) => resource.reasons.map((reason) => reason.code);
 
-test("recovery pages and migration coverage preserve selected movie and TV identities across conversion", async () => {
-  await using f = await fixture();
-  await f.addVersion("movies");
-  await f.addVersion("tv");
-  const inventory = () => ({
-    pages: f.keys.map(({ namespace }) => f.repo.readRecoveryInventory({ namespace }).targetIds),
-    movies: readMigrationCoverage(f.db, "radarr", [movie.tmdbId]),
-    shows: readMigrationCoverage(f.db, "sonarr", [tv.tvdbId]),
-  });
-  const before = inventory();
-  expect(before).toEqual({
-    pages: [[f.requestedMovie.targetId], [f.requestedTv.targetId]],
-    movies: [{ catalogId: movie.tmdbId, candidates: 1, recordedFiles: 1 }],
-    shows: [{ catalogId: tv.tvdbId, candidates: 1, recordedFiles: 2 }],
-  });
-  convertApplication(f.db);
-  expect(inventory()).toEqual(before);
+test("recovery pages and migration coverage preserve selected movie and TV identities across conversion", () => {
+  using db = new Database(":memory:");
+  runMigrations(db);
+  finalizeJobJournalMigration(db);
+  db.exec(`
+    INSERT INTO managed_content_files(id,relative_path,size_bytes,probe_json,created_at) VALUES
+      ('film','film.mkv',22,'{}','fixture'), ('pair','pair.mkv',22,'{}','fixture');
+    INSERT INTO movies(id,tmdb_id,metadata_json,updated_at) VALUES(1,7,'{}','fixture');
+    INSERT INTO movie_targets(id,movie_id,policy_key,policy_json,created_at) VALUES(4,1,'default','{}','fixture');
+    INSERT INTO movie_acquisitions(id,target_id,reason,created_at) VALUES(1,4,'initial','fixture');
+    INSERT INTO movie_versions(id,movie_id,acquisition_id,facts_json,created_at) VALUES(2,1,1,'{}','fixture');
+    INSERT INTO movie_version_files(version_id,file_id,sequence) VALUES(2,'film',0);
+    UPDATE movie_targets SET active_version_id=2 WHERE id=4;
+    INSERT INTO tv_entries(id,catalog_key,metadata_json,updated_at) VALUES(1,'tvdb:77','{}','fixture');
+    INSERT INTO tv_entry_refs(entry_id,provider,instance,external_id,source) VALUES(1,'tvdb','','77','fixture');
+    INSERT INTO tv_targets(id,entry_id,policy_key,policy_json,created_at) VALUES(5,1,'default','{}','fixture');
+    INSERT INTO tv_episodes(id,episode_key,metadata_json,updated_at) VALUES(10,'a','{}','fixture'),(11,'b','{}','fixture');
+    INSERT INTO tv_entry_episodes(entry_id,episode_id) VALUES(1,10),(1,11);
+    INSERT INTO tv_acquisitions(id,target_id,reason,created_at) VALUES(1,5,'initial','fixture');
+    INSERT INTO tv_versions(id,entry_id,target_id,acquisition_id,facts_json,created_at) VALUES(3,1,5,1,'{}','fixture');
+    INSERT INTO tv_version_files(version_id,entry_id,file_id,sequence) VALUES(3,1,'pair',0);
+    INSERT INTO tv_version_file_episodes(version_id,file_id,entry_id,episode_id) VALUES(3,'pair',1,10),(3,'pair',1,11);
+    INSERT INTO tv_active_episodes(target_id,entry_id,episode_id,version_id) VALUES(5,1,10,3),(5,1,11,3);
+  `);
+  convertApplication(db);
+  initializeApplication(db);
+  const repo = new BooksRepo(db);
+  expect(repo.readRecoveryInventory({ namespace: "movie-target" }).targetIds).toEqual([4]);
+  expect(repo.readRecoveryInventory({ namespace: "tv-target" }).targetIds).toEqual([5]);
+  expect(readMigrationCoverage(db, "radarr", [movie.tmdbId])).toEqual([{ catalogId: movie.tmdbId, candidates: 1, recordedFiles: 1 }]);
+  expect(readMigrationCoverage(db, "sonarr", [tv.tvdbId])).toEqual([{ catalogId: tv.tvdbId, candidates: 1, recordedFiles: 2 }]);
 });
 
 test("read-only inventory keeps cross-domain target/request IDs separate and never creates intent/settings", async () => {
@@ -146,7 +164,7 @@ for (const [kind, index] of [["movies", 0], ["tv", 1]] as const) {
     expect(await fs.realpath(version.view!)).toBe(version.canonical);
     expect(await fs.readFile(version.canonical)).toEqual(bytes);
     expect(f.repo.retention.get(key)).toEqual(before);
-    const reopenedDb = new Database(path.join(f.root, "app.sqlite"));
+    const reopenedDb = openDatabase(path.join(f.root, "app.sqlite"));
     try {
       expect(new RecoveryService(new BooksRepo(reopenedDb)).recover(command)).toEqual(result);
     } finally { reopenedDb.close(); }
@@ -171,7 +189,6 @@ for (const [kind, index] of [["movies", 0], ["tv", 1]] as const) {
   for (const status of ["staged","active","incomplete"]) test(`${kind}: album publication blocks single-catalog loss recovery (${status})`, async () => {
     await using f = await fixture();
     const version = await f.addVersion(kind), key = f.keys[index]!;
-    convertApplication(f.db);
     await fs.unlink(version.canonical);
     expect(f.preview(key).action).toBe("queue-acquisition");
     const command = f.command(key, "queue-acquisition");
@@ -194,10 +211,9 @@ for (const [kind, index] of [["movies", 0], ["tv", 1]] as const) {
     expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   });
 
-  for (const shared of [false,true]) test(`${kind}: lost selected canonical bytes invalidate selection and atomically queue replacement without losing demand (shared=${shared})`, async () => {
+  test(`${kind}: lost selected canonical bytes invalidate selection and atomically queue replacement without losing demand`, async () => {
     await using f = await fixture();
     const version = await f.addVersion(kind), key = f.keys[index]!;
-    if (shared) convertApplication(f.db);
     await fs.unlink(version.canonical);
     const resource = f.preview(key);
     expect(resource.canonical.state).toBe("missing");
@@ -246,7 +262,6 @@ for (const [kind, index] of [["movies", 0], ["tv", 1]] as const) {
 
 test("supported unselected movie/TV recovery atomically queues existing acquisitions/outbox and retains all IDs", async () => {
   await using f = await fixture();
-  await f.modern();
   const requests = [f.repo.movies.requestById(f.requestedMovie.requestId), f.repo.tv.requestById(f.requestedTv.requestId)];
   const intents = f.keys.map((key) => f.repo.retention.get(key));
   const command = { operationId: randomUUID(), targets: f.keys.map((key) => ({ key, expectedRevision: f.preview(key).revision, action: "queue-acquisition" as const })) };
@@ -269,7 +284,6 @@ test("supported unselected movie/TV recovery atomically queues existing acquisit
 test("a mixed confirmed-loss batch can be read back and resumed after a partial commit and reconnect", async () => {
   await using f = await fixture();
   const lostMovie = await f.addVersion("movies"), lostTv = await f.addVersion("tv");
-  await f.modern();
   await fs.unlink(lostMovie.canonical); await fs.unlink(lostTv.canonical);
   const { resources } = f.service.preview({ targets: f.keys });
   expect(resources.map(({ canonical, action }) => [canonical.state, action]))
@@ -285,7 +299,7 @@ test("a mixed confirmed-loss batch can be read back and resumed after a partial 
   expect(f.repo.tv.activeEpisodes(f.requestedTv.targetId)).toHaveLength(2);
   f.db.exec("DROP TRIGGER fail_second_recovery");
 
-  using reopened = new Database(path.join(f.root, "app.sqlite"));
+  using reopened = openDatabase(path.join(f.root, "app.sqlite"));
   const repo = new BooksRepo(reopened), service = new RecoveryService(repo);
   const readInventory = repo.readRecoveryInventory.bind(repo);
   const read = spyOn(repo, "readRecoveryInventory").mockImplementation(input => {
@@ -329,7 +343,6 @@ test("legacy digest-only bindings are hydrated only by the original exact comman
 
 test("outbox failure rolls back acquisition, job, and success receipt; exact operation retry remains usable", async () => {
   await using f = await fixture();
-  await f.modern();
   const command = f.command(f.keys[0]!, "queue-acquisition");
   f.db.exec("CREATE TRIGGER reject_recovery_command BEFORE INSERT ON job_executions BEGIN SELECT RAISE(ABORT,'injected outbox outage'); END");
   expect(() => f.service.recover(command)).toThrow("injected outbox outage");
@@ -346,7 +359,6 @@ for (const [kind, index] of [["movies", 0], ["tv", 1]] as const) {
   test(`${kind}: loss invalidation, tombstones, presence observation and jobs roll back together on outbox failure`, async () => {
     await using f = await fixture();
     const version = await f.addVersion(kind), key = f.keys[index]!;
-    await f.modern();
     await fs.unlink(version.canonical);
     const selection = kind === "movies" ? f.repo.movies.target(f.requestedMovie.targetId) : f.repo.tv.activeEpisodes(f.requestedTv.targetId);
     const intent = f.repo.retention.get(key), command = f.command(key, "queue-acquisition");
@@ -380,7 +392,6 @@ test("a missing file restored before command is not invalidated or reacquired", 
 test("TV recovery cannot claim an episode publication outside its catalog version keys", async () => {
   await using f = await fixture();
   const version = await f.addVersion("tv"), key = f.keys[1]!;
-  convertApplication(f.db);
   await fs.unlink(version.canonical);
   expect(f.preview(key).action).toBe("queue-acquisition");
   const item = "tv:" + key.id + ":" + f.requestedTv.episodeIds[1];
@@ -398,86 +409,81 @@ test("TV recovery cannot claim an episode publication outside its catalog versio
   expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
-for (const converted of [false, true]) {
-  test(`reused movie repair restores only the selecting target's link (converted=${converted})`, async () => {
-    await using f = await fixture();
-    const version = await f.addVersion("movies");
-    await f.addVersion("movies", false);
-    if (converted) convertApplication(f.db);
-    const other = f.repo.movies.request(f.user.id, movie, {
-      ...defaultVideoQualityPolicy, minimumPreferenceGain: defaultVideoQualityPolicy.minimumPreferenceGain + 1,
-    });
-    const key = { namespace: "movie-target", id: String(other.targetId) } as const;
-    expect(f.preview(key).canonical.files).toEqual([]);
-    f.repo.movies.selectVersion(other.targetId, version.versionId, f.repo.movies.target(other.targetId)!.revision);
-    const owner = f.repo.movies.target(f.requestedMovie.targetId);
-    const selected = f.repo.movies.target(other.targetId);
-    const roots = f.roots("movies");
-    await reconcileMovieView(f.repo.movies, roots);
-    const link = movieViewEntries(f.repo.movies, roots).map(entry => path.join(roots.viewRoot, entry.relativePath))
-      .find(file => file !== version.view)!;
-    await fs.unlink(version.view!);
-    await fs.unlink(link);
-    const before = f.db.query("SELECT total_changes() AS n").get();
-    const preview = f.preview(key);
-    expect(preview).toMatchObject({ action: "repair-view", canonical: { state: "present" }, view: { state: "missing" } });
-    expect(preview.canonical.files.map(file => file.id)).toEqual([version.file.id]);
-    expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
-    const command = f.command(key, "repair-view");
-    const result = f.service.recover(command);
-    expect(result.results[0]).toMatchObject({ status: "repaired", jobIds: [] });
-    expect(f.service.recover(command)).toEqual(result);
-    expect(await fs.realpath(link)).toBe(version.canonical);
-    await expect(fs.lstat(version.view!)).rejects.toMatchObject({ code: "ENOENT" });
-    expect(f.preview(key).action).toBe("none");
-    expect(f.repo.movies.target(f.requestedMovie.targetId)).toEqual(owner);
-    expect(f.repo.movies.target(other.targetId)).toEqual(selected);
-    expect(f.repo.movies.acquisitions(other.targetId)).toEqual([]);
+test("reused movie repair restores only the selecting target's link", async () => {
+  await using f = await fixture();
+  const version = await f.addVersion("movies");
+  await f.addVersion("movies", false);
+  const other = f.repo.movies.request(f.user.id, movie, {
+    ...defaultVideoQualityPolicy, minimumPreferenceGain: defaultVideoQualityPolicy.minimumPreferenceGain + 1,
   });
+  const key = { namespace: "movie-target", id: String(other.targetId) } as const;
+  expect(f.preview(key).canonical.files).toEqual([]);
+  f.repo.movies.selectVersion(other.targetId, version.versionId, f.repo.movies.target(other.targetId)!.revision);
+  const owner = f.repo.movies.target(f.requestedMovie.targetId);
+  const selected = f.repo.movies.target(other.targetId);
+  const roots = f.roots("movies");
+  await reconcileMovieView(f.repo.movies, roots);
+  const link = movieViewEntries(f.repo.movies, roots).map(entry => path.join(roots.viewRoot, entry.relativePath))
+    .find(file => file !== version.view)!;
+  await fs.unlink(version.view!);
+  await fs.unlink(link);
+  const before = f.db.query("SELECT total_changes() AS n").get();
+  const preview = f.preview(key);
+  expect(preview).toMatchObject({ action: "repair-view", canonical: { state: "present" }, view: { state: "missing" } });
+  expect(preview.canonical.files.map(file => file.id)).toEqual([version.file.id]);
+  expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
+  const command = f.command(key, "repair-view");
+  const result = f.service.recover(command);
+  expect(result.results[0]).toMatchObject({ status: "repaired", jobIds: [] });
+  expect(f.service.recover(command)).toEqual(result);
+  expect(await fs.realpath(link)).toBe(version.canonical);
+  await expect(fs.lstat(version.view!)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(f.preview(key).action).toBe("none");
+  expect(f.repo.movies.target(f.requestedMovie.targetId)).toEqual(owner);
+  expect(f.repo.movies.target(other.targetId)).toEqual(selected);
+  expect(f.repo.movies.acquisitions(other.targetId)).toEqual([]);
+});
 
-  test(`loss shared by another selected target blocks single-target invalidation (converted=${converted})`, async () => {
-    await using f = await fixture();
-    const version = await f.addVersion("movies"), key = f.keys[0]!;
-    const replacement = await f.addVersion("movies", false);
-    if (converted) convertApplication(f.db);
-    const other = f.repo.movies.request(f.user.id, movie, { ...defaultVideoQualityPolicy, cut: "alternate" });
-    f.repo.movies.selectVersion(other.targetId, version.versionId, f.repo.movies.target(other.targetId)!.revision);
-    const reused = { namespace: "movie-target", id: String(other.targetId) } as const;
-    const stale = f.command(reused, "repair-view");
-    await fs.unlink(version.canonical);
-    expect(f.service.recover(stale).results[0]!.status).toBe("blocked");
-    for (const target of [key, reused]) {
-      expect(codes(f.preview(target))).toContain("loss-invalidation-blocked");
-      expect(f.service.recover(f.command(target, "queue-acquisition")).results[0]!.status).toBe("blocked");
-    }
-    const owner = f.repo.movies.target(f.requestedMovie.targetId)!;
-    expect(owner.active_version_id).toBe(version.versionId);
-    // Being the last selector does not transfer ownership of the lost bytes.
-    f.repo.movies.selectVersion(owner.id, replacement.versionId, owner.revision);
-    expect(f.preview(reused)).toMatchObject({ action: "blocked", canonical: { state: "missing" } });
-    for (const action of ["repair-view", "queue-acquisition"] as const)
-      expect(f.service.recover(f.command(reused, action)).results[0]!.status).toBe("blocked");
-    expect(f.repo.movies.target(other.targetId)!.active_version_id).toBe(version.versionId);
-    expect(f.repo.movies.target(owner.id)!.active_version_id).toBe(replacement.versionId);
-    expect(f.repo.listJobsByType("movie_acquire")).toHaveLength(0);
-    expect(f.db.query("SELECT * FROM media_content_losses").all()).toEqual([]);
-  });
+test("loss shared by another selected target blocks single-target invalidation", async () => {
+  await using f = await fixture();
+  const version = await f.addVersion("movies"), key = f.keys[0]!;
+  const replacement = await f.addVersion("movies", false);
+  const other = f.repo.movies.request(f.user.id, movie, { ...defaultVideoQualityPolicy, cut: "alternate" });
+  f.repo.movies.selectVersion(other.targetId, version.versionId, f.repo.movies.target(other.targetId)!.revision);
+  const reused = { namespace: "movie-target", id: String(other.targetId) } as const;
+  const stale = f.command(reused, "repair-view");
+  await fs.unlink(version.canonical);
+  expect(f.service.recover(stale).results[0]!.status).toBe("blocked");
+  for (const target of [key, reused]) {
+    expect(codes(f.preview(target))).toContain("loss-invalidation-blocked");
+    expect(f.service.recover(f.command(target, "queue-acquisition")).results[0]!.status).toBe("blocked");
+  }
+  const owner = f.repo.movies.target(f.requestedMovie.targetId)!;
+  expect(owner.active_version_id).toBe(version.versionId);
+  // Being the last selector does not transfer ownership of the lost bytes.
+  f.repo.movies.selectVersion(owner.id, replacement.versionId, owner.revision);
+  expect(f.preview(reused)).toMatchObject({ action: "blocked", canonical: { state: "missing" } });
+  for (const action of ["repair-view", "queue-acquisition"] as const)
+    expect(f.service.recover(f.command(reused, action)).results[0]!.status).toBe("blocked");
+  expect(f.repo.movies.target(other.targetId)!.active_version_id).toBe(version.versionId);
+  expect(f.repo.movies.target(owner.id)!.active_version_id).toBe(replacement.versionId);
+  expect(f.repo.listJobsByType("movie_acquire")).toHaveLength(0);
+  expect(f.db.query("SELECT * FROM media_content_losses").all()).toEqual([]);
+});
 
-  test(`reused movie repair rejects a selection for a different movie (converted=${converted})`, async () => {
-    await using f = await fixture();
-    const version = await f.addVersion("movies");
-    const other = f.repo.movies.request(f.user.id, movie, { ...defaultVideoQualityPolicy, cut: "alternate" });
-    f.repo.movies.selectVersion(other.targetId, version.versionId, f.repo.movies.target(other.targetId)!.revision);
-    const different = f.repo.movies.request(f.user.id, { ...movie, tmdbId: 8 }, defaultVideoQualityPolicy);
-    if (converted) convertApplication(f.db);
-    const key = { namespace: "movie-target", id: String(other.targetId) } as const;
-    expect(f.preview(key).action).toBe("repair-view");
-    f.db.run(`UPDATE ${converted ? "movie_version_keys" : "movie_versions"} SET movie_id=? WHERE id=?`,
-      [f.repo.movies.target(different.targetId)!.movie_id, version.versionId]);
-    expect(codes(f.preview(key))).toContain("inventory-unverified");
-    expect(f.service.recover(f.command(key, "repair-view")).results[0]!.status).toBe("blocked");
-  });
-}
+test("reused movie repair rejects a selection for a different movie", async () => {
+  await using f = await fixture();
+  const version = await f.addVersion("movies");
+  const other = f.repo.movies.request(f.user.id, movie, { ...defaultVideoQualityPolicy, cut: "alternate" });
+  f.repo.movies.selectVersion(other.targetId, version.versionId, f.repo.movies.target(other.targetId)!.revision);
+  const different = f.repo.movies.request(f.user.id, { ...movie, tmdbId: 8 }, defaultVideoQualityPolicy);
+  const key = { namespace: "movie-target", id: String(other.targetId) } as const;
+  expect(f.preview(key).action).toBe("repair-view");
+  f.db.run(`UPDATE movie_version_keys SET movie_id=? WHERE id=?`,
+    [f.repo.movies.target(different.targetId)!.movie_id, version.versionId]);
+  expect(codes(f.preview(key))).toContain("inventory-unverified");
+  expect(f.service.recover(f.command(key, "repair-view")).results[0]!.status).toBe("blocked");
+});
 
 test("revision fences reject changed policy, canonical bytes, withdrawal and intent without fallback", async () => {
   await using f = await fixture();
@@ -538,10 +544,10 @@ test("inspect uses bounded snapshot acquisitions/publications and never global d
     spyOn(TvRepo.prototype, method).mockImplementation(() => { throw new Error(`Forbidden TV ${method} read`); }));
   try {
     expect(f.service.preview({ targets: f.keys }).resources.map((resource) => resource.action)).toEqual(["none", "none"]);
-    f.db.query("INSERT INTO movie_publications(target_id,version_id,expected_revision,created_at) VALUES(?,?,1,'fixture')")
-      .run(f.requestedMovie.targetId, movieVersion.versionId);
-    f.db.query("INSERT INTO tv_publications(target_id,version_id,expected_revision,created_at) VALUES(?,?,1,'fixture')")
-      .run(f.requestedTv.targetId, tvVersion.versionId);
+    f.repo.transaction(() => {
+      stagePublication(f.db, "movie", f.requestedMovie.targetId, movieVersion.versionId, 1);
+      stagePublication(f.db, "tv", f.requestedTv.targetId, tvVersion.versionId, 1);
+    });
     for (const resource of f.service.preview({ targets: f.keys }).resources) {
       expect(resource.action).toBe("blocked");
       expect(codes(resource)).toContain("active-publication");
@@ -554,10 +560,9 @@ test("inspect uses bounded snapshot acquisitions/publications and never global d
 
 test("the short writer fence excludes another WAL writer before filesystem effects", async () => {
   await using f = await fixture();
-  f.db.exec("PRAGMA journal_mode=WAL");
   const version = await f.addVersion("movies"); await fs.unlink(version.view!);
   const command = f.command(f.keys[0]!, "repair-view");
-  const other = new Database(path.join(f.root, "app.sqlite")); other.exec("PRAGMA busy_timeout=0");
+  const other = openDatabase(path.join(f.root, "app.sqlite")); other.exec("PRAGMA busy_timeout=0");
   const transaction = f.repo.transaction.bind(f.repo), read = f.repo.readRecoveryInventory.bind(f.repo);
   let inside = false, checked = false;
   const transactionSpy = spyOn(f.repo, "transaction").mockImplementation((action) => transaction(() => {
@@ -608,13 +613,8 @@ test("durable receipt storage has a hard operation budget and never forgets rece
 
 test("mutation file limits block before holding a writer for a large selected movie", async () => {
   await using f = await fixture();
-  const selected = await f.addVersion("movies");
-  for (let sequence = 1; sequence <= 20; sequence++) {
-    const id = randomUUID(), relative = `files/${id.slice(0, 2)}/${id}.mkv`, canonical = path.join(f.roots("movies").contentRoot, relative);
-    await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, "verified fixture bytes");
-    f.db.query("INSERT INTO managed_content_files(id,relative_path,size_bytes,probe_json,created_at) VALUES(?,?,22,'{}','fixture')").run(id, relative);
-    f.db.query("INSERT INTO movie_version_files(version_id,file_id,sequence) VALUES(?,?,?)").run(selected.versionId, id, sequence);
-  }
+  const selected = await f.addVersion("movies", true, 21);
+  await fs.unlink(selected.view!);
   const key = f.keys[0]!;
   expect(f.preview(key).canonical.files).toHaveLength(21);
   expect(codes(f.preview(key))).toContain("mutation-limit");

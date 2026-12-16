@@ -1,11 +1,9 @@
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { VersionStore } from "@podible/lifecycle/store";
 import { recoverPublications } from "../../src/media/publication";
-import { finalizeJobJournalMigration } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
-import { videoVersionHistory } from "../../src/db/lifecycle/video-versions";
+import { convertAndStart, offlineDatabase } from "../fixtures/offline-lifecycle";
+import { versionHistory } from "../../src/db/lifecycle/video-versions";
 import { assertPublicationLinks } from "../../src/db/lifecycle/publication-reads";
 import { assertRetentionMembership } from "../../src/db/retention-relations";
 import { FileInventory } from "../../src/media/file-inventory";
@@ -37,10 +35,8 @@ test("unavailable Plex cannot leave a later abandoned publication blocking new w
   expect(actions).toEqual(["abort","verify"]);
 });
 
-function setup(db: Database) {
-  db.exec("PRAGMA foreign_keys=ON");
-  runMigrations(db);
-  finalizeJobJournalMigration(db);
+function fixture() {
+  const db = offlineDatabase();
   db.exec(`
     INSERT INTO movies(id,tmdb_id,metadata_json,updated_at) VALUES(2,42,'{}','then');
     INSERT INTO movie_targets(id,movie_id,policy_key,policy_json,created_at)
@@ -54,17 +50,36 @@ function setup(db: Database) {
     INSERT INTO tv_targets(id,entry_id,policy_key,policy_json,created_at) VALUES(8,7,'hd','{}','then');
     INSERT INTO tv_acquisitions(id,target_id,reason,created_at) VALUES(5,8,'initial','then'),(6,8,'upgrade','then');
   `);
+  return db;
+}
+
+function insertMovie(db: Database) {
+  db.exec(`INSERT INTO managed_content_files VALUES('film','film.mkv',100,'{}','then');
+    INSERT INTO movie_versions VALUES(1,2,5,'${JSON.stringify(facts)}','then');
+    INSERT INTO movie_version_files(version_id,file_id,sequence) VALUES(1,'film',0)`);
+  return 1;
+}
+
+function insertShow(db: Database) {
+  db.exec(`INSERT INTO managed_content_files VALUES('double','double.mkv',100,'{}','then'),('part-two','part-two.mkv',100,'{}','then');
+    INSERT INTO tv_versions VALUES(2,7,8,5,'${JSON.stringify(facts)}','then');
+    INSERT INTO tv_version_files VALUES(2,7,'double',0),(2,7,'part-two',1);
+    INSERT INTO tv_version_file_episodes VALUES(2,'double',7,11),(2,'double',7,12),(2,'part-two',7,12)`);
+  return 2;
+}
+
+function start(db: Database) {
+  convertAndStart(db);
   return {
-    movies: new MovieRepo(db, () => {}, () => null),
-    tv: new TvRepo(db, () => {}, () => null),
+    movies: new MovieRepo(db, () => {}),
+    tv: new TvRepo(db, () => {}),
   };
 }
 
 test("conversion preserves references, shared movie files and overlapping TV coverage without version views", () => {
-  using db = new Database(":memory:");
-  const { movies, tv } = setup(db);
-  const movie = movies.recordVersion(5, facts, [file("film")]);
-  const show = tv.recordVersion(5, facts, pack);
+  using db = fixture();
+  const movie = insertMovie(db);
+  const show = insertShow(db);
   db.exec(`
     UPDATE movie_targets SET active_version_id=${movie} WHERE id=4;
     INSERT INTO movie_publications VALUES(3,${movie},0,'then');
@@ -76,18 +91,15 @@ test("conversion preserves references, shared movie files and overlapping TV cov
     INSERT INTO movie_versions VALUES(80,2,6,'{}','then');
     DELETE FROM movie_versions WHERE id=80;
   `);
-  const snapshot = () => [movies.version(movie), tv.version(show)];
-  const before = snapshot();
-  convertApplication(db);
-  expect(snapshot()).toEqual(before);
+  const { movies, tv } = start(db);
+  expect(movies.version(movie)).toEqual({ id: movie, facts, files: [file("film")] });
+  expect(tv.version(show)).toEqual({ id: show, entryId: 7, targetId: 8, acquisitionId: 5, facts, files: pack, episodeIds: [11, 12] });
   for (const name of ["movie_versions","tv_versions","movie_version_files","tv_version_files","tv_version_file_episodes"])
     expect(db.query("SELECT type FROM sqlite_schema WHERE name=?").get(name)).toBeNull();
   expect(db.query(`SELECT DISTINCT "table" FROM pragma_foreign_key_list('receipts') ORDER BY 1`).values())
     .toEqual([["movie_version_keys"], ["tv_version_keys"]]);
   expect(db.query("SELECT item_id FROM lifecycle_version_files WHERE file_id='managed:film' ORDER BY 1").values())
     .toEqual([["movie:3"], ["movie:4"]]);
-  expect(movies.version(movie)?.files).toEqual([file("film")]);
-  expect(tv.version(show)?.files).toEqual(pack);
   expect(tv.activeEpisodes(8)).toEqual([{ episode_id: 11, version_id: show }]);
   expect(() => db.transaction(() => new VersionStore(db).recovery("tv:8","tv:" + show))()).toThrow("Incomplete staged publication");
   expect(db.query("SELECT item_id FROM lifecycle_publications WHERE status='staged' ORDER BY 1").values())
@@ -97,11 +109,10 @@ test("conversion preserves references, shared movie files and overlapping TV cov
 });
 
 test("recording evidence is required for publication and reuse, not ownership by the destination policy", () => {
-  using db = new Database(":memory:");
-  const { movies, tv } = setup(db);
+  using db = fixture();
+  const { movies, tv } = start(db);
   const movie = movies.recordVersion(5,facts,[file("film")]);
   const show = tv.recordVersion(5,facts,pack);
-  convertApplication(db);
   movies.selectVersion(3,movie,0);
   const inventory = new FileInventory(db);
   const reusable = () => [
@@ -134,9 +145,8 @@ test("recording evidence is required for publication and reuse, not ownership by
 });
 
 test("single-show availability seeks the entry's policies and then only their episodes", () => {
-  using db = new Database(":memory:");
-  const { tv } = setup(db);
-  convertApplication(db);
+  using db = fixture();
+  const { tv } = start(db);
   const query = db.query.bind(db);
   const plans: string[] = [];
   db.query = ((sql: string) => {
@@ -156,11 +166,10 @@ test("single-show availability seeks the entry's policies and then only their ep
 });
 
 test("acquisition and policy lookups seek individual versions rather than scanning the family", () => {
-  using db = new Database(":memory:");
-  setup(db);
-  convertApplication(db);
+  using db = fixture();
+  convertAndStart(db);
   for (const kind of ["movie","tv"] as const) {
-    const history = videoVersionHistory(db,kind);
+    const history = versionHistory(kind);
     for (const query of [
       `SELECT version_id FROM ${history} WHERE acquisition_id=?`,
       `SELECT h.version_id FROM ${history} h JOIN ${kind}_attempt_keys a ON a.id=h.acquisition_id
@@ -173,12 +182,14 @@ test("acquisition and policy lookups seek individual versions rather than scanni
 });
 
 test("revision 10 resumes two pending policies on the same version without crossing their fences", () => {
-  using db = new Database(":memory:");
-  const { movies } = setup(db);
-  const movie = movies.recordVersion(5, facts, [file("film")]);
-  const replacement = movies.recordVersion(6, facts, [file("other")]);
-  db.run("INSERT INTO movie_publications VALUES(3,?,0,'first'),(4,?,0,'second')",[movie,movie]);
-  convertApplication(db);
+  using db = fixture();
+  const movie = insertMovie(db);
+  const replacement = 2;
+  db.exec(`INSERT INTO managed_content_files VALUES('other','other.mkv',100,'{}','then');
+    INSERT INTO movie_versions VALUES(2,2,6,'${JSON.stringify(facts)}','then');
+    INSERT INTO movie_version_files(version_id,file_id,sequence) VALUES(2,'other',0);
+    INSERT INTO movie_publications VALUES(3,1,0,'first'),(4,1,0,'second')`);
+  const { movies } = start(db);
   const prior = movies.publications();
   expect(prior).toHaveLength(2);
   previousPublications(db);
@@ -199,11 +210,10 @@ test("revision 10 resumes two pending policies on the same version without cross
 });
 
 test("revision 10 rejects an orphaned intent and rolls back the schema before retry", () => {
-  using db = new Database(":memory:");
-  const { tv } = setup(db);
-  const show = tv.recordVersion(5,facts,pack);
+  using db = fixture();
+  const show = insertShow(db);
   db.run("INSERT INTO tv_publications VALUES(8,?,0,'then')",[show]);
-  convertApplication(db);
+  const { tv } = start(db);
   previousPublications(db);
   db.exec("UPDATE lifecycle_installation SET revision=10; DELETE FROM lifecycle_publications");
   expect(() => upgradeInstallation(db)).toThrow("ambiguous pending publication");
@@ -220,9 +230,8 @@ test("revision 10 rejects an orphaned intent and rolls back the schema before re
 });
 
 test("losing staged pack members never grants a smaller promotion or clears the cleanup hold", () => {
-  using db = new Database(":memory:");
-  const { tv } = setup(db);
-  convertApplication(db);
+  using db = fixture();
+  const { tv } = start(db);
   const show = tv.recordVersion(5,facts,[
     {...file("one"),episodeIds:[11]}, {...file("two"),episodeIds:[12]},
   ]);
@@ -239,10 +248,9 @@ test("losing staged pack members never grants a smaller promotion or clears the 
 });
 
 test("recording after conversion uses shared membership, sources and timestamps without adding demand", () => {
-  using db = new Database(":memory:");
-  const { movies, tv } = setup(db);
+  using db = fixture();
   db.exec("DELETE FROM tv_entry_episodes WHERE episode_id=12");
-  convertApplication(db);
+  const { movies, tv } = start(db);
   db.exec("INSERT INTO tv_entry_episodes VALUES(7,12)");
   const movie = movies.recordVersion(5, facts, [file("film")]);
   const show = tv.recordVersion(5, facts, pack);
@@ -275,9 +283,8 @@ test("recording after conversion uses shared membership, sources and timestamps 
 });
 
 test("reselecting one episode without a publisher does not give its original pack permission to repair it", () => {
-  using db = new Database(":memory:");
-  const { tv } = setup(db);
-  convertApplication(db);
+  using db = fixture();
+  const { tv } = start(db);
   const id = tv.recordVersion(5,facts,pack);
   const attempt = tv.acquisition(5)!;
   tv.stagePublication(8,id);
@@ -291,10 +298,9 @@ test("reselecting one episode without a publisher does not give its original pac
 });
 
 test("a second policy sharing an episode does not change the recording policy's pack", () => {
-  using db = new Database(":memory:");
-  const { tv } = setup(db);
+  using db = fixture();
   db.exec("INSERT INTO tv_targets(id,entry_id,policy_key,policy_json,created_at) VALUES(9,7,'sd','{}','then')");
-  convertApplication(db);
+  const { tv } = start(db);
   const id = tv.recordVersion(5,facts,pack);
   db.transaction(() => new VersionStore(db).share("tv:" + id,"tv:8:11","tv:9:11"))();
   expect(tv.version(id)?.files).toEqual(pack);
@@ -305,9 +311,8 @@ test("a second policy sharing an episode does not change the recording policy's 
 });
 
 test("lost pack membership cannot pass replay, staging or promotion with partial coverage", () => {
-  using db = new Database(":memory:");
-  const { tv, movies } = setup(db);
-  convertApplication(db);
+  using db = fixture();
+  const { tv, movies } = start(db);
   const id = tv.recordVersion(5,facts,pack);
   const movie = movies.recordVersion(5,facts,[file("film")]);
   db.transaction(() => new VersionStore(db).share("movie:" + movie,"movie:3","movie:4"))();
@@ -327,9 +332,8 @@ test("lost pack membership cannot pass replay, staging or promotion with partial
 });
 
 test.each(["catalog","inventory","episode"])("a missing %s row cannot turn a pack into a smaller publication or seed", missing => {
-  using db = new Database(":memory:");
-  const { tv } = setup(db);
-  convertApplication(db);
+  using db = fixture();
+  const { tv } = start(db);
   const id = tv.recordVersion(5,facts,pack);
   const inventory = new FileInventory(db);
   const scope = {media:"tv", targetId:8} as const;
@@ -359,9 +363,8 @@ test.each(["catalog","inventory","episode"])("a missing %s row cannot turn a pac
 });
 
 test("a mismatched item policy rolls back staging and direct selection before either becomes visible", () => {
-  using db = new Database(":memory:");
-  const { movies, tv } = setup(db);
-  convertApplication(db);
+  using db = fixture();
+  const { movies, tv } = start(db);
   const film = movies.recordVersion(5,facts,[file("original")]);
   const show = tv.recordVersion(5,facts,pack);
   db.run("UPDATE lifecycle_items SET policy_key='other' WHERE id IN ('movie:3','tv:8:12')");
@@ -373,9 +376,8 @@ test("a mismatched item policy rolls back staging and direct selection before ei
 });
 
 test("a hidden active movie cannot be overwritten as an empty slot or block an independent policy", () => {
-  using db = new Database(":memory:");
-  const { movies } = setup(db);
-  convertApplication(db);
+  using db = fixture();
+  const { movies } = start(db);
   const old = movies.recordVersion(5,facts,[file("original")]);
   const next = movies.recordVersion(6,facts,[file("upgrade")]);
   movies.selectVersion(3,old,0);
@@ -390,9 +392,8 @@ test("a hidden active movie cannot be overwritten as an empty slot or block an i
 });
 
 test("missing active episode identity blocks replacement even when the new pack only covers a visible episode", () => {
-  using db = new Database(":memory:");
-  const { tv } = setup(db);
-  convertApplication(db);
+  using db = fixture();
+  const { tv } = start(db);
   const old = tv.recordVersion(5,facts,pack);
   const next = tv.recordVersion(6,facts,[{...file("upgrade"),episodeIds:[11]}]);
   tv.stagePublication(8,old);
@@ -409,9 +410,8 @@ test("missing active episode identity blocks replacement even when the new pack 
 });
 
 test("a lost episode mapping cannot make an active version abortable", () => {
-  using db = new Database(":memory:");
-  const { tv } = setup(db);
-  convertApplication(db);
+  using db = fixture();
+  const { tv } = start(db);
   const id = tv.recordVersion(5,facts,pack);
   tv.stagePublication(8,id);
   tv.promotePublication(8,id,0);
@@ -422,9 +422,8 @@ test("a lost episode mapping cannot make an active version abortable", () => {
 });
 
 test("a failed shared version write rolls back numeric keys, inventory and coverage together", () => {
-  using db = new Database(":memory:");
-  const { movies, tv } = setup(db);
-  convertApplication(db);
+  using db = fixture();
+  const { movies, tv } = start(db);
   db.exec(`CREATE TEMP TRIGGER fail_source BEFORE INSERT ON lifecycle_file_sources
     BEGIN SELECT RAISE(ABORT,'blocked source'); END`);
   expect(() => movies.recordVersion(5, facts, [file("film")])).toThrow("blocked source");

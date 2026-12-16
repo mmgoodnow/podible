@@ -1,11 +1,8 @@
-import { Database } from "bun:sqlite";
+import { application } from "./application";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { finalizeJobJournalMigration } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { stewardshipBinding, type StewardshipConnection } from "../../src/media/torrent-stewardship";
 import { MINIMUM_SEED_SECONDS } from "../../src/media/torrent-stewardship-types";
@@ -19,8 +16,7 @@ export const retirementFixtureClient = "transmission:11111111-1111-4111-8111-111
 export const retirementFixtureHash = "a".repeat(40);
 export async function retirementFixture(options: { frozenSeedSeconds?: number; testBook?: boolean; converted?: boolean } = {}) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "torrent-retirement-")));
-  const db = new Database(path.join(root, "domain.sqlite")); runMigrations(db); finalizeJobJournalMigration(db);
-  if (options.converted) convertApplication(db);
+  const db = application(path.join(root, "domain.sqlite"), options.converted ? "converted" : "fresh");
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings(); settings.libraryRoot = root; repo.updateSettings(settings);
   const admin = options.testBook ? repo.identity.upsertUser({ provider: "local", providerUserId: "test", username: "Fixture", isAdmin: true }) : null;

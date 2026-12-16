@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { initializeApplication } from "../../src/db";
 import { IndexerError, indexerFailure } from "../../src/media/indexer-errors";
 import {
   IndexerGateway,
@@ -77,7 +77,7 @@ async function setup() {
     await fs.mkdtemp(path.join(os.tmpdir(), "indexer-feed-")),
   );
   const db = new Database(path.join(root, "app.sqlite"));
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
   Object.assign(settings.movies, {
@@ -178,7 +178,7 @@ async function setup() {
       | "release_considerations"
       | "jobs"
       | "job_executions"
-      | "movie_versions",
+      | "movie_version_keys",
   ) =>
     (db.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
   return {
@@ -977,7 +977,7 @@ test("a lost dispatch checkpoint replay after successful promotion uses the sour
     expect(s.repo.crossSeed.receipts().some(r => r.command.releaseId === releaseId && r.origin === "rss")).toBe(true);
     expect(s.repo.movies.acquisitions(request.targetId)).toHaveLength(2);
     expect(s.count("release_considerations")).toBe(1);
-    expect(s.count("movie_versions")).toBe(2);
+    expect(s.count("movie_version_keys")).toBe(2);
     expect(s.fixture.stats.snatches).toBe(2);
     expect(s.repo.movies.target(request.targetId)).toMatchObject({
       active_version_id: promoted.active_version_id,

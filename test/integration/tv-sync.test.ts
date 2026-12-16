@@ -1,11 +1,9 @@
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
-import { finalizeJobJournalMigration } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { seerrInstance } from "../../src/media/seerr";
 import { BooksRepo } from "../../src/repo";
@@ -40,9 +38,7 @@ function catalog(futureOnly = false): TvCatalogEntry {
 async function setup() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-sync-")));
   const appPath = path.join(root, "app.sqlite");
-  let db = new Database(appPath);
-  runMigrations(db);
-  finalizeJobJournalMigration(db);
+  let db = openDatabase(appPath);
   let repo = new BooksRepo(db);
 
   const settings = repo.ensureSettings();
@@ -89,9 +85,10 @@ async function setup() {
   const count = (table: string) => (db.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
   const restoreLegacyCanary = (externalRequestId: number, legacyCount = 1) => {
     const origin = repo.tv.origins(instance, externalRequestId)[0]!;
+    const targetId = repo.tv.requestById(origin.requestId)!.target_id;
     const episodeIds = repo.tv.requestedEpisodeIds(origin.requestId);
     for (const episodeId of episodeIds.slice(legacyCount))
-      db.query("DELETE FROM tv_request_episodes WHERE request_id=? AND episode_id=?").run(origin.requestId, episodeId);
+      db.run("DELETE FROM lifecycle_request_items WHERE id=? AND item_id=?", ["tv:" + origin.requestId, `tv:${targetId}:${episodeId}`]);
     db.query("UPDATE tv_request_origins SET source_json=? WHERE instance=? AND external_request_id=? AND entry_id=?")
       .run(JSON.stringify({ ...origin.source as object, episodeLimit: legacyCount }), instance, externalRequestId, origin.entryId);
     return repo.tv.origins(instance, externalRequestId)[0]!;
@@ -100,7 +97,7 @@ async function setup() {
     root, records, calls, services, context, instance, feedKey, sync, count, nativeOutbox, restoreLegacyCanary,
     setCatalog: (next: TvCatalogEntry) => { rawCatalog = structuredClone(next); },
     get repo() { return repo; }, get db() { return db; },
-    reopen: () => { db.close(); db = new Database(appPath); repo = new BooksRepo(db); },
+    reopen: () => { db.close(); db = openDatabase(appPath); repo = new BooksRepo(db); },
     close: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); },
   };
 }
@@ -427,7 +424,8 @@ test("normal TV sync hydrates three old unmodified origins per pass, persists it
     s.db.query("UPDATE tv_entries SET metadata_json=json_remove(metadata_json,'$.posterUrl')").run();
     expect(s.repo.tv.entry(ids[0]!)!.posterUrl).toBeNull();
     const originalMetadata = ids.map(id => s.repo.tv.entry(id)!);
-    const unchanged = () => ["tv_entry_refs", "tv_episodes", "tv_episode_numbering", "tv_targets", "tv_requests", "tv_request_episodes", "tv_acquisitions"]
+    const unchanged = () => ["tv_entry_refs", "tv_episodes", "tv_episode_numbering", "tv_target_keys", "lifecycle_publication_scopes",
+      "tv_request_keys", "lifecycle_requests", "lifecycle_request_items", "tv_attempt_keys", "lifecycle_acquisitions", "lifecycle_acquisition_items"]
       .map(table => s.db.query(`SELECT * FROM ${table}`).all());
     const before = unchanged();
     const calls: number[] = [];
@@ -575,10 +573,10 @@ test("a second anime fanout outbox failure rolls back both origins, memberships,
     s.records.set(101, sourceRequest(101, { seasons: [{ seasonNumber: 1, status: 2 }, { seasonNumber: 2, status: 2 }] }));
     s.db.exec(`CREATE TRIGGER fail_tv_outbox BEFORE INSERT ON job_executions
       WHEN (SELECT type FROM jobs WHERE id=NEW.job_id)='tv_acquire'
-        AND (SELECT COUNT(*) FROM tv_acquisitions)=2
+        AND (SELECT COUNT(*) FROM lifecycle_acquisitions)=2
       BEGIN SELECT RAISE(ABORT,'injected second TV outbox failure'); END`);
     await expect(s.sync()).rejects.toThrow("second TV outbox failure");
-    for (const table of ["tv_entries", "tv_episodes", "tv_entry_episodes", "tv_request_origins", "tv_requests", "tv_targets", "tv_acquisitions", "retention_resources", "users"])
+    for (const table of ["tv_entries", "tv_episodes", "tv_entry_episodes", "tv_request_origins", "lifecycle_requests", "tv_target_keys", "lifecycle_acquisitions", "retention_resources", "users"])
       expect(s.count(table)).toBe(0);
     expect(s.repo.listJobsByType("tv_acquire")).toEqual([]);
     expect(s.nativeOutbox()).toEqual([]);

@@ -1,6 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
 import { recover, RejectedRelease } from "@podible/engine/acquisition";
-import { Database } from "bun:sqlite";
 import { Usage, type ModelProvider, type ModelRequest } from "@openai/agents-core";
 import { promises as fs } from "node:fs";
 import { writeFileSync, renameSync } from "node:fs";
@@ -9,8 +8,6 @@ import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
 import { openDatabase } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
 import { installHandoffs } from "../../src/db/lifecycle/job-links";
 import { legacyWriterCommands } from "../fixtures/jobs";
 import { BooksRepo } from "../../src/repo";
@@ -60,8 +57,7 @@ function model(replies: unknown[] | ((request: ModelRequest) => unknown)) {
 async function fixture(media: MediaType = "audio", fileBacked = false) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "book-quality-")));
   const file = path.join(root, "app.sqlite");
-  let db = new Database(fileBacked ? file : ":memory:");
-  runMigrations(db);
+  let db = openDatabase(fileBacked ? file : ":memory:");
   let repo = new BooksRepo(db);
   const settings = defaultSettings({ libraryRoot: root });
   function reopen() {
@@ -76,7 +72,7 @@ async function fixture(media: MediaType = "audio", fileBacked = false) {
   let n = 0;
   const manifestation = () => repo.assets.addManifestation({ bookId: book.id, kind: media, label: "English original edition", language: "en" });
   async function add(id: number, mime: string, sequence = 0,
-    planned: boolean | { repairReviewJobId?: number } = false, infoHash?: string) {
+    planned?: { multipart?: boolean; repairReviewJobId?: number; audioEditionRequestId?: number }, infoHash?: string) {
     const ext = mime === "audio/mp4" ? ".m4b" : mime === "audio/mpeg" ? ".mp3" : mime === "application/pdf" ? ".pdf" : ".epub";
     const source = path.join(root, `source-${++n}${ext}`);
     await fs.writeFile(source, "%PDF-1.4\nVerified fixture bytes.");
@@ -85,15 +81,16 @@ async function fixture(media: MediaType = "audio", fileBacked = false) {
     const release = repo.bookReleases.create({ bookId: book.id, mediaType: media, title: `A complete book English original narrator Unabridged ${ext}`,
       provider: "fixture", url: `https://fixture.invalid/${n}`, infoHash: infoHash ?? n.toString(16).padStart(40, "0"), status: "imported" });
     const choices = repo.acquisitionParts;
-    const producerJobId = planned && choices ? repo.transaction(() => {
+    const producerJobId = planned ? repo.transaction(() => {
+      const { multipart, ...destination } = planned;
       const version = "book:" + id, offers = ["part-1","part-2"];
-      if (planned === true && !sequence) choices.start({id:version,version,owner:null,offers});
+      if (multipart && !sequence) choices.start({id:version,version,owner:null,offers});
       repo.bookTorrents.reserve({infoHash:release.info_hash,bookId:book.id,clientId:"fixture",rootPath:root,rootToken:randomUUID()});
       repo.bookTorrents.attach(release.info_hash,release.id);
       const job = repo.createJob({type:"download",releaseId:release.id,bookId:book.id,
         payload:{infoHash:release.info_hash,manifestationId:id,sequenceInManifestation:sequence,
-          ...(planned !== true && planned)}});
-      if (planned === true) choices.delegate({id:version,position:sequence,writer:job.id,offer:offers[sequence]!,release:"book:"+release.id});
+          ...destination}});
+      if (multipart) choices.delegate({id:version,position:sequence,writer:job.id,offer:offers[sequence]!,release:"book:"+release.id});
       return job.id;
     }) : undefined;
     return repo.assets.addAsset({ bookId: book.id, manifestationId: id, sequenceInManifestation: sequence, kind: "single", mime, producerJobId,
@@ -120,141 +117,133 @@ async function fixture(media: MediaType = "audio", fileBacked = false) {
     async close() { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 
-for (const storage of ["original", "converted"]) {
-  test(`a manual part cannot promote an earlier defective contribution (${storage})`, async () => {
-    const f = await fixture();
-    try {
-      const { repo, book } = f;
-      const old = f.manifestation();
-      await f.add(old.id, "audio/mp4");
-      const alternate = f.manifestation();
-      const first = await f.add(alternate.id, "audio/mpeg");
-      if (storage === "converted") convertApplication(f.db);
-      f.block(first.source_release_id!);
-      expect(() => repo.assets.addAsset({ bookId: book.id, manifestationId: alternate.id, sequenceInManifestation: 1,
-        kind: "single", mime: "audio/mpeg", totalSize: 10, durationMs: 1000,
-        files: [{ path: "manual.mp3", size: 10, start: 0, end: 9, durationMs: 1000 }] })).toThrow("confirmed defective");
-      expect(repo.assets.listAssetsByManifestation(alternate.id)).toHaveLength(1);
-      expect(repo.assets.editions(book.id).audio?.manifestation.id).toBe(old.id);
-    } finally { await f.close(); }
-  });
+test("a manual part cannot promote an earlier defective contribution", async () => {
+  const f = await fixture();
+  try {
+    const { repo, book } = f;
+    const old = f.manifestation();
+    await f.add(old.id, "audio/mp4");
+    const alternate = f.manifestation();
+    const first = await f.add(alternate.id, "audio/mpeg");
+    f.block(first.source_release_id!);
+    expect(() => repo.assets.addAsset({ bookId: book.id, manifestationId: alternate.id, sequenceInManifestation: 1,
+      kind: "single", mime: "audio/mpeg", totalSize: 10, durationMs: 1000,
+      files: [{ path: "manual.mp3", size: 10, start: 0, end: 9, durationMs: 1000 }] })).toThrow("confirmed defective");
+    expect(repo.assets.listAssetsByManifestation(alternate.id)).toHaveLength(1);
+    expect(repo.assets.editions(book.id).audio?.manifestation.id).toBe(old.id);
+  } finally { await f.close(); }
+});
 
-  test(`defective stored contributions cannot return through retry or fallback (${storage})`, async () => {
-    const f = await fixture();
-    try {
-      const { repo, book } = f;
-      const old = f.manifestation();
-      await f.add(old.id, "audio/mp4");
-      const alternate = f.manifestation();
-      const first = await f.add(alternate.id, "audio/mpeg");
-      if (storage === "converted") convertApplication(f.db);
-      f.block(first.source_release_id!);
-      const current = () => repo.assets.editions(book.id).audio?.manifestation.id;
-      expect(() => repo.assets.setManifestationPreference(alternate.id, 2)).toThrow("confirmed defective");
-      expect(() => repo.assets.setManifestationPreference(old.id, -1)).toThrow("confirmed defective");
-      expect(current()).toBe(old.id);
-      repo.bookReleases.setStatus(first.source_release_id!, "failed");
-      repo.assets.setManifestationPreference(old.id, -1);
-      expect(current()).toBeUndefined();
-      expect(() => repo.bookReleases.setStatus(first.source_release_id!, "imported")).toThrow("confirmed defective");
-      expect(repo.bookReleases.get(first.source_release_id!)?.status).toBe("failed");
-      expect(current()).toBeUndefined();
-    } finally { await f.close(); }
-  });
+test("defective stored contributions cannot return through retry or fallback", async () => {
+  const f = await fixture();
+  try {
+    const { repo, book } = f;
+    const old = f.manifestation();
+    await f.add(old.id, "audio/mp4");
+    const alternate = f.manifestation();
+    const first = await f.add(alternate.id, "audio/mpeg");
+    f.block(first.source_release_id!);
+    const current = () => repo.assets.editions(book.id).audio?.manifestation.id;
+    expect(() => repo.assets.setManifestationPreference(alternate.id, 2)).toThrow("confirmed defective");
+    expect(() => repo.assets.setManifestationPreference(old.id, -1)).toThrow("confirmed defective");
+    expect(current()).toBe(old.id);
+    repo.bookReleases.setStatus(first.source_release_id!, "failed");
+    repo.assets.setManifestationPreference(old.id, -1);
+    expect(current()).toBeUndefined();
+    expect(() => repo.bookReleases.setStatus(first.source_release_id!, "imported")).toThrow("confirmed defective");
+    expect(repo.bookReleases.get(first.source_release_id!)?.status).toBe("failed");
+    expect(current()).toBeUndefined();
+  } finally { await f.close(); }
+});
 
-  test(`defective legacy path import cannot publish or replace the selected ebook (${storage})`, async () => {
-    const f = await fixture("ebook");
-    try {
-      const { repo, book, settings } = f;
-      const old = f.manifestation();
-      await f.add(old.id, "application/pdf");
-      if (storage === "converted") convertApplication(f.db);
-      const source = path.join(f.root, "bad.pdf");
-      await fs.writeFile(source, "%PDF-1.4\nBad replacement");
-      const release = repo.bookReleases.create({ bookId: book.id, mediaType: "ebook", title: "Bad replacement",
-        provider: "fixture", url: "fixture", infoHash: "b".repeat(40), status: "downloaded" });
-      const job = repo.createJob({ type: "import", bookId: book.id, releaseId: release.id,
-        payload: { basePath: source, selectedPaths: [source] } });
-      f.block(release.id);
-      await expect(processImportJob({ repo, getSettings: () => settings, onLog() {} }, job)).rejects.toThrow("confirmed defective");
-      expect(repo.assets.findAssetByImportKey(`import:${job.id}`)).toBeNull();
-      expect(repo.bookReleases.get(release.id)?.status).toBe("downloaded");
-      expect(repo.assets.editions(book.id).ebook?.manifestation.id).toBe(old.id);
-    } finally { await f.close(); }
-  });
+test("defective legacy path import cannot publish or replace the selected ebook", async () => {
+  const f = await fixture("ebook");
+  try {
+    const { repo, book, settings } = f;
+    const old = f.manifestation();
+    await f.add(old.id, "application/pdf");
+    const source = path.join(f.root, "bad.pdf");
+    await fs.writeFile(source, "%PDF-1.4\nBad replacement");
+    const release = repo.bookReleases.create({ bookId: book.id, mediaType: "ebook", title: "Bad replacement",
+      provider: "fixture", url: "fixture", infoHash: "b".repeat(40), status: "downloaded" });
+    const job = repo.createJob({ type: "import", bookId: book.id, releaseId: release.id,
+      payload: { basePath: source, selectedPaths: [source] } });
+    f.block(release.id);
+    await expect(processImportJob({ repo, getSettings: () => settings, onLog() {} }, job)).rejects.toThrow("confirmed defective");
+    expect(repo.assets.findAssetByImportKey(`import:${job.id}`)).toBeNull();
+    expect(repo.bookReleases.get(release.id)?.status).toBe("downloaded");
+    expect(repo.assets.editions(book.id).ebook?.manifestation.id).toBe(old.id);
+  } finally { await f.close(); }
+});
 
-  test(`defective earlier part reported during review prevents upgrade (${storage})`, async () => {
-    const f = await fixture();
-    try {
-      const old = f.manifestation();
-      await f.add(old.id, "audio/mpeg");
-      if (storage === "converted") convertApplication(f.db);
-      const candidate = await f.stage(2);
-      const first = await f.add(candidate.id, "audio/mp4", 0, true);
-      await f.add(candidate.id, "audio/mp4", 1, true);
-      const review = model(() => { f.block(first.source_release_id!); return good; });
-      expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("retained");
-      expect(review.calls).toHaveLength(1);
-      expect(f.repo.getJsonState(bookUpgradeKey(candidate.id))).toMatchObject({ status: "retained" });
-      expect(f.repo.assets.editions(f.book.id).audio?.manifestation.id).toBe(old.id);
-      expect(f.repo.assets.getManifestation(candidate.id)?.preferred_score).toBe(PENDING_EDITION_SCORE);
-      expect(f.repo.assets.getManifestationWithContainers(candidate.id)).toBeNull();
-    } finally { await f.close(); }
-  });
+test("defective earlier part reported during review prevents upgrade", async () => {
+  const f = await fixture();
+  try {
+    const old = f.manifestation();
+    await f.add(old.id, "audio/mpeg");
+    const candidate = await f.stage(2);
+    const first = await f.add(candidate.id, "audio/mp4", 0, { multipart: true });
+    await f.add(candidate.id, "audio/mp4", 1, { multipart: true });
+    const review = model(() => { f.block(first.source_release_id!); return good; });
+    expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("retained");
+    expect(review.calls).toHaveLength(1);
+    expect(f.repo.getJsonState(bookUpgradeKey(candidate.id))).toMatchObject({ status: "retained" });
+    expect(f.repo.assets.editions(f.book.id).audio?.manifestation.id).toBe(old.id);
+    expect(f.repo.assets.getManifestation(candidate.id)?.preferred_score).toBe(PENDING_EDITION_SCORE);
+    expect(f.repo.assets.getManifestationWithContainers(candidate.id)).toBeNull();
+  } finally { await f.close(); }
+});
 
-  test(`defective multipart repair leaves the explicit selection intact (${storage})`, async () => {
-    const f = await fixture();
-    try {
-      const { repo, book } = f;
-      const old = f.manifestation(), original = await f.add(old.id, "audio/mpeg");
-      if (storage === "converted") {
-        await f.add(f.manifestation().id, "audio/mp4");
-        convertApplication(f.db);
-        f.db.run("UPDATE lifecycle_publications SET version_id=? WHERE item_id=?", ["book:" + old.id, "audio:" + book.id]);
-      }
-      const key = bookManualSelectionKey(book.id, "audio"), choice = { selectedAt: "manual" };
-      repo.setJsonState(key, choice);
-      const report = repo.createJob({ type: "import", bookId: book.id, releaseId: original.source_release_id,
-        payload: { userReportedIssue: true } });
-      const candidate = f.manifestation();
-      stageBookRepair(repo, { bookId: book.id, media: "audio", candidateId: candidate.id, parts: 2, reviewJobId: report.id });
-      const first = await f.add(candidate.id, "audio/mp4");
-      f.block(first.source_release_id!);
-      await f.add(candidate.id, "audio/mp4", 1);
-      expect(await finalizeBookUpgrade(repo, f.settings, candidate.id)).toBe("retained");
-      expect(repo.assets.editions(book.id).audio?.manifestation.id).toBe(old.id);
-      expect(repo.getJsonState<typeof choice>(key)).toEqual(choice);
-    } finally { await f.close(); }
-  });
+test("defective multipart repair leaves the explicit selection intact", async () => {
+  const f = await fixture();
+  try {
+    const { repo, book } = f;
+    const old = f.manifestation(), original = await f.add(old.id, "audio/mpeg");
+    await f.add(f.manifestation().id, "audio/mp4");
+    f.db.run("UPDATE lifecycle_publications SET version_id=? WHERE item_id=?", ["book:" + old.id, "audio:" + book.id]);
+    const key = bookManualSelectionKey(book.id, "audio"), choice = { selectedAt: "manual" };
+    repo.setJsonState(key, choice);
+    const report = repo.createJob({ type: "import", bookId: book.id, releaseId: original.source_release_id,
+      payload: { userReportedIssue: true } });
+    const candidate = f.manifestation();
+    stageBookRepair(repo, { bookId: book.id, media: "audio", candidateId: candidate.id, parts: 2, reviewJobId: report.id });
+    const first = await f.add(candidate.id, "audio/mp4", 0, { multipart: true, repairReviewJobId: report.id });
+    f.block(first.source_release_id!);
+    await f.add(candidate.id, "audio/mp4", 1, { multipart: true, repairReviewJobId: report.id });
+    expect(await finalizeBookUpgrade(repo, f.settings, candidate.id)).toBe("retained");
+    expect(repo.assets.editions(book.id).audio?.manifestation.id).toBe(old.id);
+    expect(repo.getJsonState("book-quality-repair:" + candidate.id)).toMatchObject({
+      reason: "Book contains a confirmed defective release",
+    });
+    expect(repo.getJsonState<typeof choice>(key)).toEqual(choice);
+  } finally { await f.close(); }
+});
 
-  test(`defective requested audio stays pending instead of becoming a ready alternate (${storage})`, async () => {
-    const f = await fixture();
-    try {
-      const { repo, book } = f;
-      const old = f.manifestation();
-      await f.add(old.id, "audio/mpeg");
-      if (storage === "converted") convertApplication(f.db);
-      const jobId = queueAudioEditionRequest(repo, book.id, "dramatized").jobId!;
-      const candidate = repo.assets.addManifestation({ bookId: book.id, kind: "audio", preferredScore: PENDING_EDITION_SCORE });
-      stageAudioEdition(repo, jobId, candidate.id, 2);
-      for (const index of [0, 1]) {
-        const asset = await f.add(candidate.id, "audio/mp4", index);
-        recordAudioEditionPart(repo, jobId, candidate.id, index, { releaseId: asset.source_release_id!, downloadJobId: jobId });
-        if (!index) f.block(asset.source_release_id!);
-      }
-      await finalizeAudioEdition(repo, jobId, candidate.id);
-      expect(readAudioEditionStatus(repo, book.id, "dramatized").status).not.toBe("ready");
-      expect(repo.assets.getManifestation(candidate.id)?.preferred_score).toBe(PENDING_EDITION_SCORE);
-      expect(repo.assets.editions(book.id).audio?.manifestation.id).toBe(old.id);
-    } finally { await f.close(); }
-  });
-}
+test("defective requested audio stays pending instead of becoming a ready alternate", async () => {
+  const f = await fixture();
+  try {
+    const { repo, book } = f;
+    const old = f.manifestation();
+    await f.add(old.id, "audio/mpeg");
+    const jobId = queueAudioEditionRequest(repo, book.id, "dramatized").jobId!;
+    const candidate = repo.assets.addManifestation({ bookId: book.id, kind: "audio", preferredScore: PENDING_EDITION_SCORE });
+    stageAudioEdition(repo, jobId, candidate.id, 2);
+    for (const index of [0, 1]) {
+      const asset = await f.add(candidate.id, "audio/mp4", index, { multipart: true, audioEditionRequestId: jobId });
+      recordAudioEditionPart(repo, jobId, candidate.id, index, { releaseId: asset.source_release_id!, downloadJobId: repo.assets.producerForAsset(asset.id)! });
+      if (!index) f.block(asset.source_release_id!);
+    }
+    await finalizeAudioEdition(repo, jobId, candidate.id);
+    expect(readAudioEditionStatus(repo, book.id, "dramatized").status).not.toBe("ready");
+    expect(repo.assets.getManifestation(candidate.id)?.preferred_score).toBe(PENDING_EDITION_SCORE);
+    expect(repo.assets.editions(book.id).audio?.manifestation.id).toBe(old.id);
+  } finally { await f.close(); }
+});
 
-test.each(["conversion","revision 28","failed","manual"])("an earlier first download waits for review after %s", async mode => {
+test.each(["revision 28","failed","manual"])("an earlier first download waits for review after %s", async mode => {
   const f = await fixture("ebook",true);
   try {
     const {book,settings} = f;
-    if (mode !== "conversion") convertApplication(f.db);
     const reader = f.repo.identity.upsertUser({provider:"local",providerUserId:"one",username:"one"});
     f.repo.catalog.recordRequest(book.id,reader.id);
     const client = new MockBookTorrentClient(path.join(f.root,".podible","downloads"));
@@ -283,11 +272,9 @@ test.each(["conversion","revision 28","failed","manual"])("an earlier first down
     // Recreate the previous binary's empty, immediately eligible edition.
     f.repo.assets.setManifestationPreference(id,0);
     expect(f.db.run("DELETE FROM app_state WHERE key=?",[bookUpgradeKey(id)]).changes).toBe(1);
-    if (mode === "conversion") convertApplication(f.db);
-    else {
-      legacyWriterCommands(f.db);
-      f.db.exec("DROP TABLE lifecycle_writer_destinations; UPDATE lifecycle_installation SET revision=28");
-    }
+
+    legacyWriterCommands(f.db);
+    f.db.exec("DROP TABLE lifecycle_writer_destinations; UPDATE lifecycle_installation SET revision=28");
     f.reopen();
     expect(f.repo.getJsonState(bookUpgradeKey(id))).toMatchObject({status:"staged",parts:1});
     expect(f.repo.assets.getManifestation(id)?.preferred_score).toBe(PENDING_EDITION_SCORE);
@@ -303,10 +290,9 @@ test.each(["conversion","revision 28","failed","manual"])("an earlier first down
   } finally {await f.close();}
 });
 
-test.each(["conversion","revision 26","revision 27"])("unfinished alternate is hidden during %s but complete alternates remain playable",async mode => {
+test.each(["revision 26","revision 27"])("unfinished alternate is hidden during %s but complete alternates remain playable",async mode => {
   const f = await fixture("audio",true);
   try {
-    if (mode !== "conversion") convertApplication(f.db);
     const current = f.manifestation();
     await f.add(current.id,"audio/mpeg");
     const alternate = f.manifestation();
@@ -316,8 +302,7 @@ test.each(["conversion","revision 26","revision 27"])("unfinished alternate is h
     await f.add(candidate.id,"audio/mp4");
     f.repo.assets.setManifestationPreference(candidate.id,-1);
     expect(f.repo.assets.getManifestationWithContainers(candidate.id)).not.toBeNull();
-    if (mode === "conversion") convertApplication(f.db);
-    else f.db.run("UPDATE lifecycle_installation SET revision=?", [mode === "revision 27" ? 27 : 26]);
+    f.db.run("UPDATE lifecycle_installation SET revision=?", [mode === "revision 27" ? 27 : 26]);
     f.reopen();
     expect(f.repo.assets.getManifestationWithContainers(candidate.id)).toBeNull();
     expect(f.repo.assets.listAssetsByManifestation(candidate.id)).toHaveLength(1);
@@ -332,10 +317,9 @@ test.each(["choice","producer","origin","crossed files","changed during review"]
     try {
       const old = f.manifestation();
       await f.add(old.id, "audio/mpeg");
-      convertApplication(f.db);
       const candidate = await f.stage(2);
-      const a = await f.add(candidate.id,"audio/mp4",0,true);
-      const b = await f.add(candidate.id,"audio/mp4",1,true);
+      const a = await f.add(candidate.id,"audio/mp4",0, { multipart: true });
+      const b = await f.add(candidate.id,"audio/mp4",1, { multipart: true });
       const version = "book:"+candidate.id;
       const loseChoice = () => expect(f.db.run("DELETE FROM lifecycle_choices WHERE version_id=?",[version]).changes).toBe(1);
       if (fault === "choice") loseChoice();
@@ -359,7 +343,6 @@ test.each(["valid","producer","destination","origin","file","hold","during revie
     try {
       const old = f.manifestation();
       await f.add(old.id, "audio/mpeg");
-      convertApplication(f.db);
       const candidate = await f.stage();
       const asset = await f.add(candidate.id,"audio/mp4",0,{});
       expect(f.repo.assets.getManifestationWithContainers(candidate.id)).toBeNull();
@@ -401,12 +384,12 @@ test("staged multipart audio is invisible until every verified part passes the a
   const f = await fixture();
   try {
     const old = f.manifestation(); await f.add(old.id, "audio/mpeg");
-    const candidate = await f.stage(2); await f.add(candidate.id, "audio/mp4", 0);
+    const candidate = await f.stage(2); await f.add(candidate.id, "audio/mp4", 0, { multipart: true });
     const review = model([good]);
     expect(f.chosen()).toBe(old.id);
     expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("waiting");
     expect(review.calls).toHaveLength(0);
-    await f.add(candidate.id, "audio/mp4", 1);
+    await f.add(candidate.id, "audio/mp4", 1, { multipart: true });
     expect(f.chosen()).toBe(old.id);
     expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("active");
     expect(f.chosen()).toBe(candidate.id);
@@ -423,7 +406,7 @@ test("visual ebook PDF can beat EPUB, but only a verified compatible judgment pr
   const f = await fixture("ebook");
   try {
     const old = f.manifestation(); await f.add(old.id, "application/epub+zip");
-    const candidate = await f.stage(); await f.add(candidate.id, "application/pdf");
+    const candidate = await f.stage(); await f.add(candidate.id, "application/pdf", 0, {});
     expect(f.chosen()).toBe(old.id);
     const review = model([{ ...good, requirements: { ...good.requirements, narration: "not-applicable" }, reason: "The visual cookbook PDF preserves the same edition's diagrams and layout." }]);
     expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("active");
@@ -437,7 +420,7 @@ test("manual choices and concurrent incumbent changes fence both staging and pro
   const f = await fixture();
   try {
     const old = f.manifestation(); await f.add(old.id, "audio/mpeg");
-    const candidate = await f.stage(); await f.add(candidate.id, "audio/mp4");
+    const candidate = await f.stage(); await f.add(candidate.id, "audio/mp4", 0, {});
     const review = model(() => { f.repo.setJsonState(bookManualSelectionKey(f.book.id, "audio"), { manual: true }); return good; });
     expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("retained");
     expect(f.chosen()).toBe(old.id);
@@ -447,7 +430,7 @@ test("manual choices and concurrent incumbent changes fence both staging and pro
   const g = await fixture();
   try {
     const old = g.manifestation(); await g.add(old.id, "audio/mpeg");
-    const candidate = await g.stage(); await g.add(candidate.id, "audio/mp4");
+    const candidate = await g.stage(); await g.add(candidate.id, "audio/mp4", 0, {});
     const review = model(() => { g.repo.assets.setManifestationPreference(old.id, 5); return good; });
     expect(await finalizeBookUpgrade(g.repo, g.settings, candidate.id, review.provider)).toBe("retained");
     expect(g.chosen()).toBe(old.id);
@@ -458,7 +441,7 @@ test("bad file sizes never invoke the reviewer or activate a candidate", async (
   const f = await fixture();
   try {
     const old = f.manifestation(); await f.add(old.id, "audio/mpeg");
-    const candidate = await f.stage(); const asset = await f.add(candidate.id, "audio/mp4");
+    const candidate = await f.stage(); const asset = await f.add(candidate.id, "audio/mp4", 0, {});
     const file = f.repo.assets.getAssetFiles(asset.id)[0]!;
     await fs.truncate(file.path, 1);
     const review = model([good]);
@@ -470,7 +453,6 @@ test("bad file sizes never invoke the reviewer or activate a candidate", async (
 test("relocation during the first physical proof cannot activate an unverified book file", async () => {
   const f = await fixture("audio", true);
   try {
-    convertApplication(f.db);
     const old = f.manifestation(); await f.add(old.id, "audio/mpeg");
     const candidate = await f.stage();
     const asset = await f.add(candidate.id, "audio/mp4", 0, {});
@@ -490,7 +472,6 @@ test.each([
 ] as const)("a late book review preserves the first %s decision (late: %s)", async (winner, late) => {
   const f = await fixture("audio", true);
   try {
-    convertApplication(f.db);
     const old = f.manifestation(); await f.add(old.id, "audio/mpeg");
     const candidate = await f.stage(); await f.add(candidate.id, "audio/mp4", 0, {});
     const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
@@ -521,11 +502,9 @@ test.each(["managed","historical","old report","lost registration","moved client
   const f = await fixture("ebook", true);
   try {
     const historical = mode === "historical" || mode === "old report";
-    if (!historical) convertApplication(f.db);
     const {repo,book} = f;
     const old = f.manifestation();
-    const original = await f.add(old.id,"application/pdf",0,{});
-    if (historical) convertApplication(f.db);
+    const original = await f.add(old.id,"application/pdf",0,historical ? undefined : {});
     const job = repo.createJob({type:"import",bookId:book.id,releaseId:original.source_release_id,
       payload:{userReportedIssue:true}});
     const candidate = repo.assets.ensureManifestation("book-repair:"+job.id, {
@@ -588,7 +567,6 @@ test("a local report cannot switch to a newly attached client during file select
   let source:ReturnType<typeof spyOn>|undefined;
   try {
     const old = f.manifestation(), asset = await f.add(old.id,"application/pdf");
-    convertApplication(f.db);
     const repo = f.repo, bookId = f.book.id;
     const release = repo.bookReleases.get(asset.source_release_id!)!;
     const job = repo.createJob({type:"import",bookId,releaseId:release.id,payload:{userReportedIssue:true}});
@@ -613,7 +591,6 @@ test("a local report cannot switch to a newly attached client during file select
 test("overlapping book repairs commit the verified preference only once", async () => {
   const f = await fixture("audio", true);
   try {
-    convertApplication(f.db);
     const { repo, book } = f;
     const original = await f.add(f.manifestation().id, "audio/mpeg");
     const report = repo.createJob({ type: "import", bookId: book.id, releaseId: original.source_release_id,
@@ -632,7 +609,6 @@ test("overlapping book repairs commit the verified preference only once", async 
 test.each(["kept","removed","redirected"])("a verified book upgrade pins its discovery handoff across review: %s", async handoff => {
   const f = await fixture("audio",true);
   try {
-    convertApplication(f.db);
     const {repo,book} = f;
     const old = f.manifestation();
     await f.add(old.id,"audio/mpeg");
@@ -675,7 +651,7 @@ test("same-size canonical replacement during the awaited reviewer cannot activat
   const f = await fixture();
   try {
     const old = f.manifestation(); await f.add(old.id, "audio/mpeg");
-    const candidate = await f.stage(); const asset = await f.add(candidate.id, "audio/mp4");
+    const candidate = await f.stage(); const asset = await f.add(candidate.id, "audio/mp4", 0, {});
     const file = f.repo.assets.getAssetFiles(asset.id)[0]!;
     const review = model(() => {
       writeFileSync(file.path + ".replacement", Buffer.alloc(file.size, 120));
@@ -692,7 +668,7 @@ test("missing imported files retain the staged candidate rather than promoting o
   const f = await fixture("ebook");
   try {
     const old = f.manifestation(); await f.add(old.id, "application/pdf");
-    const candidate = await f.stage(); const asset = await f.add(candidate.id, "application/epub+zip");
+    const candidate = await f.stage(); const asset = await f.add(candidate.id, "application/epub+zip", 0, {});
     await fs.unlink(f.repo.assets.getAssetFiles(asset.id)[0]!.path);
     const review = model([good]);
     expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("retained");
@@ -710,7 +686,7 @@ test("an imported upgrade without a reviewer stays retained", async () => {
   const f = await fixture();
   try {
     const old = f.manifestation(); await f.add(old.id, "audio/mpeg");
-    const candidate = await f.stage(); await f.add(candidate.id, "audio/mp4");
+    const candidate = await f.stage(); await f.add(candidate.id, "audio/mp4", 0, {});
     f.settings.agents.apiKey = "";
     expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id)).toBe("retained");
     expect(f.repo.getJsonState(bookUpgradeKey(candidate.id))).toMatchObject({
@@ -727,42 +703,37 @@ test("failure of an alternate recording does not rerank a saved publication", as
     await f.add(choice.id, "audio/mpeg");
     await f.add(f.manifestation().id, "audio/mp4");
     const alternate = await f.add(f.manifestation().id, "audio/mpeg");
-    convertApplication(f.db);
     f.db.run("UPDATE lifecycle_publications SET version_id=?", ["book:" + choice.id]);
     f.repo.bookReleases.setStatus(alternate.source_release_id!, "failed");
     expect(currentBookQualityBaseline(f.repo, f.book.id, "audio")?.id).toBe(choice.id);
   } finally { await f.close(); }
 });
 
-for (const storage of ["original", "converted"]) test(`an invalid preferred ebook does not hide the remaining valid upgrade baseline (${storage})`, async () => {
+test("an invalid preferred ebook does not hide the remaining valid upgrade baseline", async () => {
   const f = await fixture("ebook");
   try {
     const valid = f.manifestation(); await f.add(valid.id, "application/pdf");
     const invalid = f.manifestation(), invalidAsset = await f.add(invalid.id, "application/epub+zip");
     f.repo.assets.setManifestationPreference(invalid.id, 10);
-    if (storage === "converted") {
-      convertApplication(f.db);
-      f.db.exec(`CREATE TEMP TRIGGER no_fallback BEFORE INSERT ON lifecycle_publications
-        BEGIN SELECT RAISE(ABORT,'blocked fallback'); END;`);
-      expect(() => f.repo.bookReleases.setStatus(invalidAsset.source_release_id!, "failed")).toThrow("blocked fallback");
-      expect(f.repo.bookReleases.get(invalidAsset.source_release_id!)?.status).toBe("imported");
-      expect(f.repo.assets.editions(f.book.id).ebook?.manifestation.id).toBe(invalid.id);
-      f.db.exec("DROP TRIGGER no_fallback");
-    }
+    f.db.exec(`CREATE TEMP TRIGGER no_fallback BEFORE INSERT ON lifecycle_publications
+      BEGIN SELECT RAISE(ABORT,'blocked fallback'); END;`);
+    expect(() => f.repo.bookReleases.setStatus(invalidAsset.source_release_id!, "failed")).toThrow("blocked fallback");
+    expect(f.repo.bookReleases.get(invalidAsset.source_release_id!)?.status).toBe("imported");
+    expect(f.repo.assets.editions(f.book.id).ebook?.manifestation.id).toBe(invalid.id);
+    f.db.exec("DROP TRIGGER no_fallback");
     f.repo.bookReleases.setStatus(invalidAsset.source_release_id!, "failed", "Wrong imported ebook");
     expect(currentBookQualityBaseline(f.repo, f.book.id, "ebook")?.id).toBe(valid.id);
     expect(f.repo.assets.editions(f.book.id).ebookAsset?.mime).toBe("application/pdf");
     f.repo.bookReleases.setStatus(invalidAsset.source_release_id!, "imported");
     // Recovery of an alternate must not displace a working publication.
-    expect(f.repo.assets.editions(f.book.id).ebook?.manifestation.id).toBe(storage === "converted" ? valid.id : invalid.id);
+    expect(f.repo.assets.editions(f.book.id).ebook?.manifestation.id).toBe(valid.id);
   } finally { await f.close(); }
 });
 
-for (const storage of ["original", "converted"]) test(`RSS acquisition stages an ebook upgrade, download/import verifies and promotes it without changing audio or deleting old files (${storage})`, async () => {
+test("RSS acquisition stages an ebook upgrade, download/import verifies and promotes it without changing audio or deleting old files", async () => {
   const f = await fixture("ebook");
   try {
     const old = f.manifestation(); await f.add(old.id, "application/epub+zip");
-    if (storage === "converted") convertApplication(f.db);
     const audio = f.repo.assets.addManifestation({ bookId: f.book.id, kind: "audio" });
     const bytes = Buffer.from("%PDF-1.4\nSame visual edition, intact pages.");
     const torrent = bencode.encode({ info: { name: "illustrated.pdf", length: bytes.length, "piece length": 16384, pieces: Buffer.alloc(20) } });
@@ -789,12 +760,10 @@ for (const storage of ["original", "converted"]) test(`RSS acquisition stages an
     expect(f.chosen()).not.toBe(old.id);
     expect(f.repo.assets.listAssetsByManifestation(old.id)).toHaveLength(1);
     expect(f.repo.assets.getManifestation(audio.id)?.preferred_score).toBe(0);
-    if (storage === "converted") {
-      expect(f.db.query(`SELECT status,phase,item_id FROM lifecycle_acquisitions a
-        JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id WHERE reason='upgrade'`).values())
-        .toEqual([["finished","imported","ebook:" + f.book.id]]);
-      expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-    }
+    expect(f.db.query(`SELECT status,phase,item_id FROM lifecycle_acquisitions a
+      JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id WHERE reason='upgrade'`).values())
+      .toEqual([["finished","imported","ebook:" + f.book.id]]);
+    expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(review.calls).toHaveLength(4);
   } finally { await f.close(); }
 });
@@ -805,7 +774,6 @@ for (const at of ["queued", "search", "add", "lost-reply", "manual-after-lost", 
     const f = await fixture("ebook");
     const search = spyOn(service, "runSearchBatch");
     try {
-      convertApplication(f.db);
       const {repo,book} = f;
       const reader = repo.identity.upsertUser({provider:"local",providerUserId:"reader",username:"reader"});
       repo.catalog.recordRequest(book.id,reader.id);
@@ -966,7 +934,6 @@ test.each(["audio", "ebook", "mismatched audio", "lost both"] as const)("mixed b
   const search = spyOn(service, "runSearchBatch");
   const offline = spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected fetch"));
   try {
-    convertApplication(f.db);
     const bookId = f.book.id;
     const reader = f.repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "reader" });
     f.repo.catalog.recordRequest(bookId, reader.id);
@@ -1070,7 +1037,6 @@ for (const outcome of ["blocked", "changed-location", "manual-hold", "listing-re
     try {
       const old = f.manifestation();
       await f.add(old.id, "application/epub+zip");
-      convertApplication(f.db);
       const feed = feedIdentity({name:"Fixture",baseUrl:"https://fixture.invalid/api"},"ebook");
       f.repo.releaseInbox.ensureFeed(feed,"Fixture","ebook",new Date().toISOString());
       const torrentBytes = bencode.encode({info:{name:"book.pdf",length:100,"piece length":16384,pieces:Buffer.alloc(20)}});
@@ -1151,7 +1117,6 @@ for (const stage of ["observe-transfer", "inspect"]) {
     const f = await fixture("audio", true);
     const search = spyOn(service, "runSearchBatch");
     try {
-      convertApplication(f.db);
       const admin = f.repo.identity.upsertUser({provider:"local",providerUserId:"admin",username:"admin",isAdmin:true});
       f.repo.catalog.recordRequest(f.book.id, admin.id);
       const offers = ["original", "backup"].map(guid => {
@@ -1224,7 +1189,6 @@ test.each(["complete", "manual", "truncated", "explicit parent retry", "return a
   const search = spyOn(service, "runSearchBatch");
   const offline = spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected fetch outside the registration cache"));
   try {
-    convertApplication(f.db);
     const firstLost = scenario === "lost first add";
     if (firstLost) f.reopen();
     const bytes = Buffer.from("%PDF-1.4\nA complete book.");
@@ -1351,7 +1315,6 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
   const search = spyOn(service, "runSearchBatch");
   const upstream = spyOn(globalThis, "fetch");
   try {
-    convertApplication(f.db);
     const reader = f.repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "reader" });
     const bytes = Buffer.from("%PDF-1.4\nA complete book.");
     const descriptors = new Map<string, Uint8Array>();
@@ -1796,7 +1759,6 @@ test("a finishing multipart sibling cannot publish the incomplete upgrade or dis
   try {
     const old = f.manifestation();
     await f.add(old.id, "application/epub+zip");
-    convertApplication(f.db);
     const bytes = Buffer.from("%PDF-1.4\nIllustrated edition, second volume.");
     const offers = ["first", "second", "backup"].map((guid, index) => {
       const torrentBytes = bencode.encode({ info: { name: guid + ".pdf", length: bytes.length,
@@ -1860,7 +1822,6 @@ for (const outcome of ["parent-first", "child-first", "withdrawn", "withdrawn-du
     const search = spyOn(service, "runSearchBatch");
     const offline = spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected external fetch"));
     try {
-      convertApplication(f.db);
       const reader = f.repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "reader" });
       f.repo.catalog.recordRequest(f.book.id, reader.id);
       const offers = ["first", "second", "third", "backup"].map((guid, index) => {
@@ -1968,7 +1929,6 @@ test("a stale explicit performance cannot start another search after an interrup
   const f = await fixture("audio", true);
   const search = spyOn(service, "runSearchBatch");
   try {
-    convertApplication(f.db);
     const torrentBytes = bencode.encode({info:{name:"reading.m4b",length:100,"piece length":16384,pieces:Buffer.alloc(20)}});
     const infoHash = inspectMetainfo(torrentBytes).infoHash;
     const source = {provider:"Fixture",providerGuid:"reading",url:"https://fixture.invalid/reading",infoHash};
@@ -2003,7 +1963,6 @@ for (const scenario of [null, 0, 1, "multipart","multipart-only","imported-part"
   try {
     const old = f.manifestation();
     await f.add(old.id,"application/epub+zip");
-    convertApplication(f.db);
     const feed = feedIdentity({name:"Fixture",baseUrl:"https://fixture.invalid/api"},"ebook");
     f.repo.releaseInbox.ensureFeed(feed,"Fixture","ebook",new Date().toISOString());
     const offers = ["illustrated","standard","later"].map(guid => {
@@ -2022,7 +1981,7 @@ for (const scenario of [null, 0, 1, "multipart","multipart-only","imported-part"
     if (scenario === "imported-part") {
       // The hash belongs to another edition, with no download writer for this choice.
       const other = f.repo.assets.addManifestation({bookId:f.book.id,kind:"ebook",preferredScore:-1});
-      await f.add(other.id,"application/pdf",0,false,offers[0]!.infoHash);
+      await f.add(other.id,"application/pdf",0,undefined,offers[0]!.infoHash);
     }
     const ids = f.repo.releaseInbox.ingest(feed,offers.slice(0,multipart ? 3 : 2).map((offer,i) =>
       (scenario === "failed" || scenario === "imported-part") && i === 0 ? {...offer, infoHash:null} : offer),new Date().toISOString());
@@ -2223,7 +2182,6 @@ test("a rejected ebook upgrade survives replay without disqualifying a new searc
   try {
     const old = f.manifestation();
     await f.add(old.id, "application/epub+zip");
-    convertApplication(f.db);
     const feed = feedIdentity({ name:"Fixture",baseUrl:"https://fixture.invalid/api" },"ebook");
     f.repo.releaseInbox.ensureFeed(feed,"Fixture","ebook",new Date().toISOString());
     const offer = { title:"A complete book Author English Original PDF",provider:"Fixture",guid:"equal",
@@ -2260,7 +2218,7 @@ test("user-reported wrong-file repair can replace a held manual edition without 
   let legacy: ReturnType<typeof spyOn> | undefined, search: ReturnType<typeof spyOn> | undefined;
   try {
     const old = f.manifestation(), oldAsset = await f.add(old.id, "application/pdf");
-    f.db.query("UPDATE manifestations SET edition_note='Wrong translator and wrong language' WHERE id=?").run(old.id);
+    f.db.query("UPDATE manifestation_keys SET edition_note='Wrong translator and wrong language' WHERE id=?").run(old.id);
     const hold = { selectedAt: "original-manual-choice" };
     f.repo.setJsonState(bookManualSelectionKey(f.book.id, "ebook"), hold);
     const file = f.repo.assets.getAssetFiles(oldAsset.id)[0]!;
@@ -2307,13 +2265,16 @@ test("user-reported wrong-file repair can replace a held manual edition without 
 });
 
 test("replaying a pre-staging wrong-file publication reuses its asset without creating or rewiring a manifestation", async () => {
-  const f = await fixture("ebook");
+  const f = await fixture("ebook", true);
   let source: ReturnType<typeof spyOn> | undefined;
   try {
     const old = f.manifestation(), asset = await f.add(old.id, "application/pdf");
     const job = f.repo.createJob({ type: "import", bookId: f.book.id, releaseId: asset.source_release_id,
       payload: { userReportedIssue: true, rejectedSourcePaths: [] } });
     f.db.query("UPDATE assets SET import_key=? WHERE id=?").run(`import:${job.id}`, asset.id);
+    f.db.exec("DROP TABLE book_import_outputs");
+    f.reopen();
+    expect(f.repo.assets.findAssetByProducer(job.id)?.id).toBe(asset.id);
     const directory = path.join(f.root, "old-review"); await fs.mkdir(directory);
     await fs.writeFile(path.join(directory, "a.pdf"), "old review choice");
     await fs.writeFile(path.join(directory, "b.pdf"), "other choice");

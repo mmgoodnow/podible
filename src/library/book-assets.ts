@@ -2,9 +2,8 @@ import { assertPositiveInt } from "../db/positive-id";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { BookVersions, editionRows } from "../db/lifecycle/book-versions";
 import { bookOutput, bookProducer, editionPublisher, recordBookOutput, type EditionPublisher } from "../db/lifecycle/book-outputs";
-import { bookPublicationGuard, editionKeys, isBookEditionBlocked, readBookEditions } from "../db/lifecycle/book-editions";
-import { usesLifecycle } from "../db/lifecycle/installation";
-import { dbSql, preCutoverSql, typedGet, typedAll } from "../db/typed";
+import { bookPublicationGuard, isBookEditionBlocked, readBookEditions } from "../db/lifecycle/book-editions";
+import { dbSql, typedGet, typedAll } from "../db/typed";
 import { z } from "zod";
 import { claimAssetFiles, type AssetFileClaim } from "../media/file-inventory";
 import { blockedFile } from "../db/lifecycle/release-evidence";
@@ -59,10 +58,10 @@ export class BookAssets {
   constructor(private readonly db: Database, private readonly beforeWrite: () => void,
     private readonly hasActiveWork: (id: number) => boolean) {}
 
-  private writeManifestation<T>(write: (versions: BookVersions | null) => T): T {
+  private writeManifestation<T>(write: (versions: BookVersions) => T): T {
     return this.db.transaction(() => {
       this.beforeWrite();
-      return write(usesLifecycle(this.db) ? new BookVersions(this.db) : null);
+      return write(new BookVersions(this.db));
     }).immediate();
   }
 
@@ -106,8 +105,8 @@ export class BookAssets {
       if (!manifestation || manifestation.book_id !== input.bookId) {
         throw new Error(`Asset requires a manifestation for book ${input.bookId}`);
       }
-      const versions = usesLifecycle(this.db) ? new BookVersions(this.db) : null;
-      if (input.sourceReleaseId != null) versions?.requireSource(manifestation, input.sourceReleaseId);
+      const versions = new BookVersions(this.db);
+      if (input.sourceReleaseId != null) versions.requireSource(manifestation, input.sourceReleaseId);
       const sequence = input.sequenceInManifestation ?? 0;
       const publication = manifestation.preferred_score >= 0
         ? bookPublicationGuard(this.db, input.bookId, manifestation.kind) : null;
@@ -119,7 +118,7 @@ export class BookAssets {
       }).returningAll());
       if (!row) throw new Error("Asset insert returned no row");
       const asset = assetRow(row);
-      if (versions && producer !== undefined) recordBookOutput(this.db, producer, asset.id);
+      if (producer !== undefined) recordBookOutput(this.db, producer, asset.id);
 
       claimAssetFiles(this.db, asset.id, input.files, now);
 
@@ -149,9 +148,7 @@ export class BookAssets {
         duration_ms: input.durationMs ?? null, total_size: input.totalSize ?? 0,
         preferred_score: input.preferredScore ?? 0, updated_at: now,
       };
-      const row = versions
-        ? this.getManifestation(versions.create(facts, now))
-        : typedGet(this.db, preCutoverSql(this.db).insertInto("manifestations").values({ ...facts, created_at: now }).returningAll());
+      const row = this.getManifestation(versions.create(facts, now));
       if (!row) throw new Error("Manifestation insert returned no row");
       return edition(row);
     });
@@ -164,18 +161,18 @@ export class BookAssets {
 
   findAssetByProducer(jobId: number): AssetRow | null {
     assertPositiveInt(jobId);
-    if (!usesLifecycle(this.db)) return this.findAssetByImportKey(`import:${jobId}`);
+
     const row = bookOutput(this.db, jobId);
     return row && assetRow(row);
   }
 
   producerForAsset(assetId: number): number | null {
     assertPositiveInt(assetId);
-    return usesLifecycle(this.db) ? bookProducer(this.db, assetId) : null;
+    return bookProducer(this.db, assetId);
   }
 
   editionPublisher(input: Parameters<typeof editionPublisher>[1]) {
-    return usesLifecycle(this.db) ? editionPublisher(this.db,input) : null;
+    return editionPublisher(this.db,input);
   }
 
   getManifestation(manifestationId: number): ManifestationRow | null {
@@ -193,10 +190,10 @@ export class BookAssets {
       if (score > manifestation.preferred_score && this.isManifestationBlocked(manifestationId))
         throw new Error("Book contains a confirmed defective release");
       const publication = bookPublicationGuard(this.db, manifestation.book_id, manifestation.kind);
-      const table = versions ? "manifestation_keys" : "manifestations";
+      const table = "manifestation_keys";
       this.db.query(`UPDATE ${table} SET preferred_score = ?, updated_at = ? WHERE id = ?`)
         .run(score, nowIso(), manifestationId);
-      if (score >= 0 || publication.previous === manifestationId) versions?.publish(manifestation,publisher);
+      if (score >= 0 || publication.previous === manifestationId) versions.publish(manifestation,publisher);
       publication.verify();
     });
   }
@@ -211,7 +208,7 @@ export class BookAssets {
         return existing;
       }
       const manifestation = this.addManifestation(input);
-      const table = editionKeys(this.db);
+      const table = "manifestation_keys";
       this.db.query(`UPDATE ${table} SET acquisition_key = ? WHERE id = ?`).run(key, manifestation.id);
       return manifestation;
     });
@@ -247,7 +244,7 @@ export class BookAssets {
 
   // Sums duration / size across the manifestation's containers and writes
   // them back. Called whenever a container is added/removed/changed.
-  private recomputeManifestationAggregates(manifestation: ManifestationRow, versions: BookVersions | null): void {
+  private recomputeManifestationAggregates(manifestation: ManifestationRow, versions: BookVersions): void {
     const row = this.db
       .query(
         `SELECT
@@ -258,11 +255,11 @@ export class BookAssets {
       )
       .get(manifestation.id) as { duration_ms: number; total_size: number; container_count: number };
     const durationMs = row.container_count > 0 && row.duration_ms > 0 ? row.duration_ms : null;
-    const table = versions ? "manifestation_keys" : "manifestations";
+    const table = "manifestation_keys";
     this.db
       .query(`UPDATE ${table} SET duration_ms = ?, total_size = ?, updated_at = ? WHERE id = ?`)
       .run(durationMs, row.total_size, nowIso(), manifestation.id);
-    versions?.refresh(manifestation);
+    versions.refresh(manifestation);
   }
 
   pruneEmptyManifestationIfUnreferenced(manifestationId: number): boolean {
@@ -275,11 +272,8 @@ export class BookAssets {
         this.recomputeManifestationAggregates(manifestation, versions);
         return false;
       }
-      if (versions) {
-        versions.remove(manifestation);
-        return true;
-      }
-      return Number(this.db.query("DELETE FROM manifestations WHERE id = ?").run(manifestationId).changes) > 0;
+      versions.remove(manifestation);
+      return true;
     });
   }
 
@@ -321,42 +315,30 @@ export class BookAssets {
 
   getAssetFiles(assetId: number): AssetFileRow[] {
     assertPositiveInt(assetId);
-    if (usesLifecycle(this.db)) return typedAll(this.db, dbSql.selectFrom("asset_file_keys as k")
+    return typedAll(this.db, dbSql.selectFrom("asset_file_keys as k")
       .innerJoin("lifecycle_files as f", "f.id", "k.inventory_id")
       .select(["k.id","k.asset_id","f.path","k.source_path","f.size_bytes as size","k.start","k.end",
         "k.duration_ms","k.title","k.updated_at","k.identity_path"])
       .where("k.asset_id", "=", assetId).orderBy("k.start").orderBy("k.id"));
-    return typedAll(this.db, preCutoverSql(this.db).selectFrom("asset_files").selectAll().where("asset_id", "=", assetId)
-      .orderBy("start").orderBy("id"));
   }
 
   relocateAssetFile(fileId: number, expectedPath: string, canonicalPath: string): void {
     assertPositiveInt(fileId);
-    const shared = usesLifecycle(this.db);
+
     const checkAlreadyMoved = () => {
-      const current = shared
-        ? typedGet(this.db, dbSql.selectFrom("lifecycle_files").select("path").where("id", "=", "asset:" + fileId))
-        : typedGet(this.db, preCutoverSql(this.db).selectFrom("asset_files").select("path").where("id", "=", fileId));
+      const current = typedGet(this.db, dbSql.selectFrom("lifecycle_files").select("path").where("id", "=", "asset:" + fileId));
       if (current?.path !== canonicalPath) throw new Error("Book file changed during canonical adoption");
     };
-    if (shared) {
-      return immediateTransaction(this.db, this.beforeWrite, () => {
-        if (!new InventoryStore(this.db).relocate("asset:" + fileId, expectedPath, canonicalPath))
-          return checkAlreadyMoved();
-        this.db.query("UPDATE asset_file_keys SET identity_path=COALESCE(identity_path,?) WHERE id=?")
-          .run(expectedPath, fileId);
-      });
-    }
-    this.beforeWrite();
-    const result = this.db.query(
-      "UPDATE asset_files SET identity_path = COALESCE(identity_path, path), path = ? WHERE id = ? AND path = ?"
-    ).run(canonicalPath, fileId, expectedPath);
-    if (!result.changes) checkAlreadyMoved();
+    return immediateTransaction(this.db, this.beforeWrite, () => {
+      if (!new InventoryStore(this.db).relocate("asset:" + fileId, expectedPath, canonicalPath))
+        return checkAlreadyMoved();
+      this.db.query("UPDATE asset_file_keys SET identity_path=COALESCE(identity_path,?) WHERE id=?")
+        .run(expectedPath, fileId);
+    });
   }
 
   hasAssetFilePath(filePath: string): boolean {
-    if (usesLifecycle(this.db)) return !!typedGet(this.db, dbSql.selectFrom("lifecycle_files as f")
+    return !!typedGet(this.db, dbSql.selectFrom("lifecycle_files as f")
       .innerJoin("asset_file_keys as k", "k.inventory_id", "f.id").select("k.id").where("f.path", "=", filePath).limit(1));
-    return !!typedGet(this.db, preCutoverSql(this.db).selectFrom("asset_files").select("id").where("path", "=", filePath).limit(1));
   }
 }

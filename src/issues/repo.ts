@@ -16,9 +16,8 @@ type ReportRow = {
 };
 const assessmentPrefix = "screen-issue-assessment:v1:";
 
-function publishedMovie(shared: boolean) {
-  return shared ? "t.active_version_id IS NOT NULL"
-    : "EXISTS (SELECT 1 FROM movie_versions v WHERE v.id=t.active_version_id AND v.movie_id=t.movie_id)";
+function publishedMovie() {
+  return "t.active_version_id IS NOT NULL";
 }
 
 function readAssessment(json: string | null | undefined): ScreenIssueAssessment | null {
@@ -42,7 +41,7 @@ export class ScreenIssuesRepo {
   create(userId: number, input: CreateScreenIssue, enqueueDiagnosis: (reportId: number) => JobRow): ScreenIssue | null {
     return immediateTransaction(this.db, this.beforeWrite, () => {
       const { subject, category, description } = input;
-      const history = requestReads(this.db);
+      const history = requestReads;
       const title = subject.media === "movie" ? this.movie(userId, subject.tmdbId, history) : this.show(userId, subject.entryId, history);
       if (!title?.visible) return null;
       const episodeId = subject.media === "tv" ? subject.episodeId ?? null : null;
@@ -132,17 +131,17 @@ export class ScreenIssuesRepo {
     });
   }
 
-  private movie(userId: number, tmdbId: number, history: ReturnType<typeof requestReads>) {
-    const { movies, shared } = publicationSql(history.shared);
+  private movie(userId: number, tmdbId: number, history: typeof requestReads) {
+    const { movies } = publicationSql();
     return this.db.query<SubjectRow, [number, number]>(`SELECT m.id,json_extract(m.metadata_json,'$.title') AS title,
       EXISTS (SELECT 1 FROM ${movies} t WHERE t.movie_id=m.id AND (
-        ${publishedMovie(shared)}
+        ${publishedMovie()}
         OR EXISTS (SELECT 1 FROM ${history.movie} r WHERE r.target_id=t.id AND r.user_id=? AND r.withdrawn_at IS NULL))) AS visible
       FROM movies m WHERE m.tmdb_id=?`).get(userId, tmdbId);
   }
 
-  private show(userId: number, entryId: number, history: ReturnType<typeof requestReads>) {
-    const { tvPolicies, episodes } = publicationSql(history.shared);
+  private show(userId: number, entryId: number, history: typeof requestReads) {
+    const { tvPolicies, episodes } = publicationSql();
     return this.db.query<SubjectRow, [number, number]>(`SELECT e.id,json_extract(e.metadata_json,'$.title') AS title,
       EXISTS (SELECT 1 FROM ${tvPolicies} t WHERE t.entry_id=e.id AND (
         EXISTS (SELECT 1 FROM ${episodes} a WHERE a.target_id=t.id AND a.entry_id=e.id)
@@ -152,10 +151,10 @@ export class ScreenIssuesRepo {
 
   // Read only the committed publication projection, never Plex, the filesystem, or the report text.
   private triage(userId: number, media: "movie" | "tv", titleId: number, episodeId: number | null,
-    history = requestReads(this.db)): ScreenIssueFinding {
-    const publication = publicationSql(history.shared);
+    history = requestReads): ScreenIssueFinding {
+    const publication = publicationSql();
     const published = media === "movie"
-      ? this.db.query(`SELECT 1 FROM ${publication.movies} t WHERE t.movie_id=? AND ${publishedMovie(publication.shared)} LIMIT 1`).get(titleId)
+      ? this.db.query(`SELECT 1 FROM ${publication.movies} t WHERE t.movie_id=? AND ${publishedMovie()} LIMIT 1`).get(titleId)
       : this.db.query(`SELECT 1 FROM ${publication.episodes} a WHERE a.entry_id=? AND (? IS NULL OR a.episode_id=?) LIMIT 1`)
           .get(titleId, episodeId, episodeId);
     if (published) return "publication-recorded";
@@ -169,7 +168,7 @@ export class ScreenIssuesRepo {
           WHERE t.entry_id=? AND EXISTS (
             SELECT 1 FROM ${history.tv} r JOIN ${history.wanted} ep ON ep.request_id=r.id AND ep.entry_id=t.entry_id
             WHERE r.target_id=t.id AND r.user_id=? AND r.withdrawn_at IS NULL AND (? IS NULL OR ep.episode_id=?)
-              AND EXISTS (SELECT 1 FROM ${history.shared ? "tv_version_keys" : "tv_versions"} v
+              AND EXISTS (SELECT 1 FROM tv_version_keys v
                 JOIN ${videoMembers(this.db,"tv")} f ON f.version_id=v.id
                 WHERE v.target_id=t.id AND f.entry_id=t.entry_id AND f.file_id=l.file_id AND f.episode_id=ep.episode_id))
           LIMIT 1`).get(titleId, userId, episodeId, episodeId);

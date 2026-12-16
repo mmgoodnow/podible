@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { LifecycleStore } from "@podible/lifecycle/store";
-import { finalizeJobJournalMigration } from "../../src/db";
+import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
 import { runMigrations } from "../../src/db/offline-migrations";
 import { convertLifecycle as convert } from "../../src/db/lifecycle/convert";
 import { convertApplication } from "../../src/db/lifecycle/application";
@@ -89,9 +89,7 @@ test("mixed catalog reopens with only one writable request and attempt history",
       using db = new Database(path);
       convertApplication(db);
     }
-    using db = new Database(path);
-    db.exec("PRAGMA foreign_keys=ON");
-    runMigrations(db);
+    using db = openDatabase(path);
     const repo = new BooksRepo(db);
     expect(repo.bookReleases.get(8)?.status).toBe("imported");
     expect(repo.movies.latestAcquisition(4)?.reason).toBe("upgrade");
@@ -168,7 +166,7 @@ test("rehearsal reopens the migrated copy and leaves the source byte-for-byte in
     const output = join(directory,"candidate");
     expect(stageLifecycle(source,output)).toMatchObject({counts:{files:10,versions:7}});
     expect(() => stageLifecycle(source,output)).toThrow();
-    using candidate = new Database(join(output,"podible.sqlite"),{readwrite:true});
+    using candidate = openDatabase(join(output,"podible.sqlite"));
     expect(candidate.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
     expect(candidate.query("SELECT 1 FROM sqlite_schema WHERE name='movie_targets'").get()).toBeNull();
     expect(new BooksRepo(candidate).assets.editions(1).audio?.manifestation.id).toBe(1);

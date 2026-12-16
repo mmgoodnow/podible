@@ -1,6 +1,5 @@
 import type { AssetRow, JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
-import { bookTransferIntent } from "../media/book-search";
 
 type Reader = Pick<BooksRepo,"acquisitionParts"|"getJob"> & {
   assets:Pick<BooksRepo["assets"],"getAssetFiles"|"producerForAsset"|"editionPublisher">;
@@ -13,7 +12,7 @@ type Publication = {
 };
 
 function assigned(choices:Reader["acquisitionParts"], writer:JobRow, intent:Publication, index:number, hash:string) {
-  const part = choices ? choices.destination(writer) : legacyPart(writer);
+  const part = choices.destination(writer);
   if (writer.id === intent.reviewJobId) return writer.type === "import" && intent.parts === 1 &&
     part && "userReportedIssue" in part && part.userReportedIssue &&
     intent.reported?.releaseId === writer.release_id && intent.reported.nativeId === hash;
@@ -22,17 +21,11 @@ function assigned(choices:Reader["acquisitionParts"], writer:JobRow, intent:Publ
     part.repairReviewJobId === intent.reviewJobId;
 }
 
-function legacyPart(writer:JobRow) {
-  try { return bookTransferIntent.safeParse(JSON.parse(writer.payload_json ?? "{}")).data; }
-  catch { return undefined; }
-}
-
 // The output, not the latest download of the same release, identifies
-// the writer. Only pre-conversion storage lacks ordered reservations.
+// the writer.
 export function bookPartWriters(repo:Reader, intent:Publication,
   assets:readonly AssetRow[]) {
   const choices = repo.acquisitionParts;
-  if (!choices) return {kind:"unmapped"} as const;
   const mismatch = {kind:"mismatch"} as const;
   if (intent.parts !== assets.length) return mismatch;
   const version = "book:" + intent.candidateId;
@@ -71,16 +64,4 @@ export function importedBookWriters(repo:BooksRepo, intent:Publication) {
   if (assets.length !== intent.parts) return;
   const parts = bookPartWriters(repo,intent,assets);
   if (parts.kind === "mapped") return parts.writers;
-  if (parts.kind === "mismatch") return;
-  const writers:JobRow[] = [];
-  for (const [index,asset] of assets.entries()) {
-    const release = asset.source_release_id && repo.bookReleases.get(asset.source_release_id);
-    if (!release || asset.sequence_in_manifestation !== index) return;
-    const writer = repo.listReleaseDownloadJobs(release.id)[0];
-    if (!writer || writer.type !== "download" || writer.book_id !== intent.bookId ||
-        repo.assets.findAssetByProducer(writer.id)?.id !== asset.id ||
-        !assigned(null,writer,intent,index,release.info_hash)) return;
-    writers.push(writer);
-  }
-  return writers;
 }

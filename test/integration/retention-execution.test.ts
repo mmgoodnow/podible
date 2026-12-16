@@ -1,18 +1,14 @@
 import { expect, spyOn, test } from "bun:test";
-import { AttemptStore, VersionStore } from "@podible/lifecycle/store";
+import { AttemptStore, InventoryStore, VersionStore } from "@podible/lifecycle/store";
 import { setJob } from "../fixtures/jobs";
-import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { finalizeJobJournalMigration } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { openDatabase } from "../../src/db";
 import { publishSharedVersion, requestSharedItem } from "../fixtures/shared-version";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
-import { InventoryStore } from "@podible/lifecycle/store";
 import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { movieViewEntries, reconcileMovieView } from "../../src/movies/publication";
@@ -21,7 +17,6 @@ import { testWorker } from "../fixtures/native-worker";
 import type { WorkerContext } from "../../src/worker/context";
 import { LostLease } from "../../src/runtime/lease";
 import { DEFAULT_RETENTION_POLICY, retentionPreviewSchema } from "../../src/media/retention-policy-types";
-import { RETENTION_EXECUTION_SCHEMA_SQL } from "../../src/media/retention-execution-schema";
 import { inspectRetentionCandidate, previewRetention, queueMovieEviction, type RetentionAdapters } from "../../src/media/retention-policy";
 import { observeRetentionDisk } from "../../src/media/retention-filesystem";
 import { runRetentionCleanup } from "../../src/media/retention-execution";
@@ -35,13 +30,10 @@ const clientId = "transmission:11111111-1111-4111-8111-111111111111";
 const facts = { identityVerified: true, cut: "theatrical", source: "web" as const, width: 1920, height: 1080,
   videoCodec: "h264", dynamicRange: "sdr" as const, audioLanguages: ["en"], proper: false };
 
-async function fixture(native = false) {
+async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "retention-execution-")));
   const databasePath = path.join(root, "app.sqlite");
-  let db = new Database(databasePath);
-  runMigrations(db);
-  if (!db.query("SELECT 1 FROM sqlite_master WHERE name='retention_evictions'").get()) db.exec(RETENTION_EXECUTION_SCHEMA_SQL);
-  if (native) finalizeJobJournalMigration(db);
+  let db = openDatabase(databasePath);
   let repo = new BooksRepo(db);
   const settings = repo.getSettings();
   settings.movies.managedRoot = path.join(root, "movies");
@@ -91,11 +83,11 @@ async function fixture(native = false) {
     const versionId = repo.movies.recordVersion(acquisition.id, facts,
       files.map((file) => ({ id: file.fileId, relativePath: file.relativePath, sizeBytes: 5000, probe: {} })));
     repo.movies.selectVersion(requested.targetId, versionId, 0); repo.movies.finishAcquisition(acquisition.id);
-    if (!native) db.query("UPDATE operations SET status='done' WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run(acquisition.job_id);
+    setJob(repo, acquisition.job_id!, { status: "succeeded" });
     const key = { namespace: "movie-target", id: String(requested.targetId) };
     const old = new Date(Date.now() - 90 * 86_400_000).toISOString();
     db.query("UPDATE retention_events SET created_at=? WHERE namespace=? AND resource_id=?").run(old, key.namespace, key.id);
-    db.query("UPDATE movie_requests SET created_at=? WHERE target_id=?").run(old, requested.targetId);
+    db.query("UPDATE lifecycle_requests SET created_at=? WHERE id=?").run(old, "movie:" + requested.requestId);
     const hash = number.toString(16).padStart(40, "0"), seedRoot = path.join(settings.movies.managedRoot, "downloads", hash);
     await fs.mkdir(seedRoot, { recursive: true });
     const seedFiles = [];
@@ -116,7 +108,7 @@ async function fixture(native = false) {
   return { root, roots, contentRoot, settings, user, context, execution, adapters, add, watches, torrents, rpcCalls, saved,
     get repo() { return repo; }, get db() { return db; }, get watchCalls() { return watchCalls; },
     setAvailable(value: number) { available = value; },
-    async reopen() { db.close(); db = new Database(databasePath); repo = new BooksRepo(db); },
+    async reopen() { db.close(); db = openDatabase(databasePath); repo = new BooksRepo(db); },
     async [Symbol.asyncDispose]() { db.close(); await fs.rm(root, { recursive: true, force: true }); },
   };
 }
@@ -124,7 +116,6 @@ async function fixture(native = false) {
 test("reconciliation keeps the existing link when the active movie no longer matches its catalog key", async () => {
   await using f = await fixture();
   const first = await f.add(1), other = await f.add(2);
-  convertApplication(f.db);
   const entry = movieViewEntries(f.repo.movies,f.roots).find(row => row.contentPath === first.canonical)!;
   const link = path.join(f.roots.viewRoot,entry.relativePath);
   const before = await fs.readlink(link);
@@ -138,7 +129,6 @@ test("reconciliation keeps the existing link when the active movie no longer mat
 test("a returning request cannot restore a version that changed movie identity", async () => {
   await using f = await fixture();
   const first = await f.add(1), other = await f.add(2);
-  convertApplication(f.db);
   const targetId = first.requested.targetId;
   const queued = await queueMovieEviction(f.repo,{targetId,expectedRevision:1,reason:"Check restore"},f.adapters);
   f.repo.movies.request(f.user.id,first.movie,defaultVideoQualityPolicy);
@@ -167,11 +157,13 @@ test("movie preview checks current claims instead of counting past searches", as
   await using f = await fixture();
   const movie = await f.add(1);
   const targetId = movie.requested.targetId;
-  f.db.run(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<5001)
-    INSERT INTO movie_acquisitions(target_id,reason,created_at,finished_at)
-    SELECT ?, 'upgrade', '2025-01-01', '2025-01-02' FROM n`, [targetId]);
-  expect((await inspectRetentionCandidate(f.repo, targetId, f.adapters)).candidate.eligible).toBe(true);
-  convertApplication(f.db);
+  f.db.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<5001)
+    INSERT INTO movie_attempt_keys(target_id) SELECT ${targetId} FROM n;
+    INSERT INTO lifecycle_acquisitions(id,reason,status,created_at,finished_at)
+      SELECT 'movie:' || id,'upgrade','finished','2025-01-01','2025-01-02' FROM movie_attempt_keys
+      WHERE id > ${movie.acquisition.id};
+    INSERT INTO lifecycle_acquisition_items(acquisition_id,item_id)
+      SELECT 'movie:' || id,'movie:' || target_id FROM movie_attempt_keys WHERE id > ${movie.acquisition.id}`);
   expect((await inspectRetentionCandidate(f.repo, targetId, f.adapters)).candidate.eligible).toBe(true);
   new AttemptStore(f.db).start({ id: "independent", reason: "repair",
     createdAt: new Date().toISOString(), itemIds: ["movie:" + targetId] });
@@ -181,7 +173,6 @@ test("movie preview checks current claims instead of counting past searches", as
 for (const conflict of ["retry", "unlinked", "item"] as const) test(`movie cleanup rechecks acquisition ownership: ${conflict}`, async () => {
   await using f = await fixture();
   const movie = await f.add(1);
-  convertApplication(f.db);
   const targetId = movie.requested.targetId;
   const queued = await queueMovieEviction(f.repo, { targetId, expectedRevision: 1, reason: "Ownership test" }, f.adapters);
   f.repo.retention.assertEviction(queued.evictionId);
@@ -197,7 +188,6 @@ for (const conflict of ["retry", "unlinked", "item"] as const) test(`movie clean
 for (const late of [false, true]) test(`movie cleanup protects an unprojected version (late=${late})`, async () => {
   await using f = await fixture();
   const movie = await f.add(1);
-  convertApplication(f.db);
   expect((await previewRetention(f.repo, f.adapters)).candidates[0]?.eligible).toBe(true);
   const queued = late && await queueMovieEviction(f.repo, {
     targetId: movie.requested.targetId, expectedRevision: 1, reason: "Shared file test",
@@ -212,7 +202,6 @@ for (const late of [false, true]) test(`movie cleanup protects an unprojected ve
 test("movie eviction without compatibility views rejects an unmapped active version at the deletion fence", async () => {
   await using f = await fixture();
   const movie = await f.add(1), targetId = movie.requested.targetId;
-  convertApplication(f.db);
   expect(f.db.query(`SELECT name FROM sqlite_schema
     WHERE name IN ('movie_targets','tv_targets','tv_active_episodes')`).all()).toEqual([]);
   const queued = await queueMovieEviction(f.repo, { targetId, expectedRevision: 1, reason: "Check selection" }, f.adapters);
@@ -229,7 +218,6 @@ test("movie eviction without compatibility views rejects an unmapped active vers
 test("a movie claim without a catalog policy key still blocks deletion of the selected version", async () => {
   await using f = await fixture();
   const movie = await f.add(1), targetId = movie.requested.targetId;
-  convertApplication(f.db);
   const queued = await queueMovieEviction(f.repo, { targetId, expectedRevision: 1, reason: "Check reuse" }, f.adapters);
   f.db.run(`INSERT INTO lifecycle_items(id,work_id,format,policy_key)
     SELECT 'movie:999',work_id,format,'other' FROM lifecycle_items WHERE id=?`, ["movie:" + targetId]);
@@ -243,10 +231,9 @@ test("a movie claim without a catalog policy key still blocks deletion of the se
   expect(() => f.repo.retention.assertEviction(queued.evictionId)).toThrow(/selected outside/);
 });
 
-test("converted movie retention fingerprints scoped file metadata during inspection", async () => {
+test("movie retention fingerprints scoped file metadata during inspection", async () => {
   await using f = await fixture();
   const movie = await f.add(1), other = await f.add(2);
-  convertApplication(f.db);
   const inspect = (id: string) => inspectRetentionCandidate(f.repo, movie.requested.targetId, {
     ...f.adapters, watchHistory: async input => {
       f.db.run("UPDATE managed_content_file_keys SET probe_json='{\"changed\":true}' WHERE id=?", [id]);
@@ -259,10 +246,9 @@ test("converted movie retention fingerprints scoped file metadata during inspect
   expect(changed.detail?.observation.presence).toBe("unknown");
 });
 
-for (const missing of ["key", "inventory", "membership"]) test(`converted movie retention blocks a missing multipart ${missing}`, async () => {
+for (const missing of ["key", "inventory", "membership"]) test(`movie retention blocks a missing multipart ${missing}`, async () => {
   await using f = await fixture();
   const movie = await f.add(1, 1, 180, 2);
-  convertApplication(f.db);
   const inspect = () => inspectRetentionCandidate(f.repo, movie.requested.targetId, f.adapters);
   expect((await inspect()).candidate.eligible).toBe(true);
   f.db.exec("PRAGMA foreign_keys=OFF");
@@ -274,10 +260,9 @@ for (const missing of ["key", "inventory", "membership"]) test(`converted movie 
   expect(result.detail?.observation.presence).toBe("unknown");
 });
 
-test("converted retention protects a movie used by an additional seed", async () => {
+test("retention protects a movie used by an additional seed", async () => {
   await using f = await fixture();
   const movie = await f.add(1);
-  convertApplication(f.db);
   expect((await previewRetention(f.repo, f.adapters)).candidates[0]?.eligible).toBe(true);
   const extra = new TorrentRecordsRepo(f.db).reserve({ clientId, nativeId: "f".repeat(40) },
     { rootId: "movies", relativePath: "extra" }, "extra");
@@ -291,12 +276,12 @@ test("converted retention protects a movie used by an additional seed", async ()
 
 test("unrelated file references do not exhaust the budget; a new consumer still blocks removal", async () => {
   await using f = await fixture();
-  await f.add(1);
+  const movie = await f.add(1);
   f.db.exec(`CREATE TABLE extra_consumer(file_id TEXT);
     WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<5100)
       INSERT INTO extra_consumer SELECT 'other-' || i FROM n`);
   expect((await previewRetention(f.repo, f.adapters)).candidates[0]?.eligible).toBe(true);
-  f.db.exec("INSERT INTO extra_consumer SELECT file_id FROM movie_version_files");
+  f.db.run("INSERT INTO extra_consumer VALUES(?)", [movie.fileId]);
   expect((await previewRetention(f.repo, f.adapters)).candidates[0]?.eligible).toBe(false);
 });
 
@@ -359,11 +344,8 @@ test("pressure leaves test requests to their seed-time retirement policy", async
   expect(f.repo.retention.get(movie.key)?.desiredPresence).toBe("present");
 });
 
-test.each(["original","converted"])("eviction intent, selection retirement and outbox roll back together on enqueue failure (%s)", async storage => {
+test("eviction intent, selection retirement and outbox roll back together on enqueue failure", async () => {
   await using f = await fixture(); const movie = await f.add(1);
-  if (storage === "converted") convertApplication(f.db);
-  const runtime = await testWorker(f.context, { processJob: async () => "done" });
-  await runtime.stop();
   f.db.exec("CREATE TRIGGER reject_retention_job BEFORE INSERT ON job_executions BEGIN SELECT RAISE(ABORT,'fixture outbox unavailable'); END");
   await expect(queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Operator cleanup" }, f.adapters)).rejects.toThrow("outbox unavailable");
   expect(f.repo.retention.get(movie.key)).toMatchObject({ desiredPresence: "present", revision: 1 });
@@ -433,7 +415,7 @@ test.each(["re-request", "replacement", "sharing", "playback"])("fresh %s after 
   expect((await fs.stat(movie.seed)).size).toBe(5000);
 });
 
-test.each(["staging-created", "staging-initialized", "view-retired", "file-staged", "file-unlinked"])("SQLite/SQLite restart recovers eviction after %s without deleting seed storage or replaying intent", async (checkpoint) => {
+test.each(["staging-created", "staging-initialized", "view-retired", "file-staged", "file-unlinked"])("SQLite worker restart recovers eviction after %s without deleting seed storage or replaying intent", async (checkpoint) => {
   await using f = await fixture(); const movie = await f.add(1, 1, 180, 2);
   const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Crash acceptance" }, f.adapters);
   f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(queued.jobId);
@@ -478,7 +460,6 @@ test.each(["staging-created", "staging-initialized", "view-retired", "file-stage
 test("a stale cleanup cannot outlive newer shared demand across restart", async () => {
   await using f = await fixture();
   const movie = await f.add(1);
-  convertApplication(f.db);
   const targetId = movie.requested.targetId;
   const now = Date.now(), day = 86_400_000;
   const queued = await queueMovieEviction(f.repo, { targetId, expectedRevision: 1, reason: "Interrupted cleanup" },
@@ -495,19 +476,17 @@ test("a stale cleanup cannot outlive newer shared demand across restart", async 
 test("fresh shared demand protects a movie before cleanup", async () => {
   await using f = await fixture();
   const movie = await f.add(1);
-  convertApplication(f.db);
   requestSharedItem(f.db, "movie:" + movie.requested.targetId);
   const preview = await inspectRetentionCandidate(f.repo, movie.requested.targetId, f.adapters);
   expect(preview.candidate.blockers).toContain("fresh-or-unknown-request");
 });
 
-for (const storage of ["original","converted","shared demand"]) test.each(["file-staged", "file-unlinked"])(`new demand at %s restores proven bytes or preserves honest missing recovery (${storage})`, async (checkpoint) => {
+for (const source of ["movie request", "shared demand"]) test.each(["file-staged", "file-unlinked"])(`new demand at %s restores proven bytes or preserves honest missing recovery (${source})`, async (checkpoint) => {
   await using f = await fixture(); const movie = await f.add(1);
-  if (storage !== "original") convertApplication(f.db);
   const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Demand race" }, f.adapters);
   f.adapters.afterCheckpoint = async (name) => {
     if (name !== checkpoint) return;
-    if (storage === "shared demand") requestSharedItem(f.db, "movie:" + movie.requested.targetId);
+    if (source === "shared demand") requestSharedItem(f.db, "movie:" + movie.requested.targetId);
     else f.repo.movies.request(f.user.id, movie.movie, defaultVideoQualityPolicy);
   };
   await expect(runRetentionCleanup({ ...f.context, execution: f.execution }, f.repo.getJob(queued.jobId)!, f.adapters)).resolves.toBe("done");
@@ -590,10 +569,8 @@ test.each(["file-staged", "file-unlinked", "file-restored-linked", "demand-super
 }, 20_000);
 
 test.each(["original", "same-size replacement"])("movie view repair after demand-superseded checks canonical bytes: %s", async kind => {
-  await using f = await fixture(true);
+  await using f = await fixture();
   const movie = await f.add(1);
-  for (const job of f.repo.listJobsByType("metadata_hydration")) f.repo.markJobCancelled(job.id);
-  convertApplication(f.db);
   const entry = movieViewEntries(f.repo.movies, f.roots).find(row => row.contentPath === movie.canonical)!;
   const link = path.join(f.roots.viewRoot, entry.relativePath);
   const target = await fs.readlink(link);
@@ -683,7 +660,6 @@ test.each(["file-staged", "file-unlinked", "demand-superseded"])("pressure job r
 test.each(["canonical", "staged"])("movie eviction rejects a %s file reappearing during final disk observation", async kind => {
   await using f = await fixture();
   const movie = await f.add(1);
-  convertApplication(f.db);
   const { evictionId, jobId } = await queueMovieEviction(f.repo, {
     targetId: movie.requested.targetId, expectedRevision: 1, reason: "Final absence check",
   }, f.adapters);
@@ -718,7 +694,6 @@ test.each(["canonical", "staged"])("movie eviction rejects a %s file reappearing
 test("movie eviction cannot publish staging after lease loss at staging-initialized", async () => {
   await using f = await fixture();
   const movie = await f.add(1);
-  convertApplication(f.db);
   const { evictionId, jobId } = await queueMovieEviction(f.repo, {
     targetId: movie.requested.targetId, expectedRevision: 1, reason: "Staging lease fence",
   }, f.adapters);
@@ -775,7 +750,6 @@ test("supersession never overwrites a new canonical file or restores corrupted s
 test.each(["staged replacement", "owner swap", "lost lease"])("movie supersession stops after file-restored-linked: %s", async kind => {
   await using f = await fixture();
   const movie = await f.add(1);
-  convertApplication(f.db);
   const queued = await queueMovieEviction(f.repo, {
     targetId: movie.requested.targetId, expectedRevision: 1, reason: "Recovery ownership",
   }, f.adapters);
@@ -882,10 +856,9 @@ test("playback starting during final seed hashing is re-observed before unlink",
 
 for (const checkpoint of ["file-staged", "file-unlinked"]) {
   test(`application movie cleanup resumes after ${checkpoint} without touching seed copies`, async () => {
-    await using f = await fixture(true);
+    await using f = await fixture();
     const movie = await f.add(1);
     const files = [{ ...movie, bytes: await fs.readFile(movie.seed) }];
-    for (const job of f.repo.listJobsByType("metadata_hydration")) f.repo.markJobCancelled(job.id);
     const queued = await queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Restart test" }, f.adapters);
     const id = queued.jobId!;
     f.db.query("UPDATE jobs SET max_attempts=1 WHERE id=?").run(id);

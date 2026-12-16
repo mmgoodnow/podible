@@ -1,10 +1,9 @@
 import { pendingPublications } from "./db/lifecycle/publications";
 import { decisionCounts, jobDecisions, recentStopIds } from "./db/lifecycle/decisions";
 import { publicationSql } from "./db/lifecycle/publication-reads";
-import { bookOfferKeys } from "./db/lifecycle/book-attempts";
 import { publishedBooks } from "./db/lifecycle/book-editions";
-import { videoTransferSource } from "./db/lifecycle/transfer-links";
-import { torrentReads } from "./db/lifecycle/transfers";
+import { sharedVideoTransfers } from "./db/lifecycle/transfer-links";
+import { torrentSql } from "./db/lifecycle/transfers";
 import { requestReads } from "./db/lifecycle/request-reads";
 import { sharedVideoHistory, videoHistory } from "./db/lifecycle/video-attempts";
 import { versionHistory } from "./db/lifecycle/video-versions";
@@ -53,12 +52,12 @@ export class ActivityReads {
       EXISTS(SELECT 1 FROM published WHERE book_id=b.id AND kind='ebook') AS ebook_ready
       FROM json_each(?) ids JOIN jobs j ON j.id=ids.value
       LEFT JOIN job_executions e ON e.job_id=j.id LEFT JOIN operations o ON o.id=e.run_id
-      LEFT JOIN books b ON b.id=j.book_id LEFT JOIN ${bookOfferKeys(this.db)} r ON r.id=j.release_id`).all(JSON.stringify(jobIds));
+      LEFT JOIN books b ON b.id=j.book_id LEFT JOIN book_offers r ON r.id=j.release_id`).all(JSON.stringify(jobIds));
     return new Map(rows.map(row => [row.job_id, row]));
   }
 
   movieAcquisitions(jobIds: number[]) {
-    const history = requestReads(this.db);
+    const history = requestReads;
     const {attempts,keys} = videoHistory(this.db,"movie");
     return this.db.query<MovieActivity, [string]>(`SELECT a.id,a.job_id,a.target_id,a.finished_at,
       CASE WHEN a.finished_at IS NULL THEN a.decision_json END AS decision_json, json_extract(m.metadata_json,'$.title') AS title, m.tmdb_id,
@@ -66,7 +65,7 @@ export class ActivityReads {
       EXISTS(SELECT 1 FROM ${history.movie} r WHERE r.target_id=t.id AND r.withdrawn_at IS NULL) AS active_request,
       COALESCE(rr.desired_presence='evicted',0) AS evicted,
       (SELECT e.stage FROM movie_events e WHERE e.target_id=t.id AND e.acquisition_id=a.id ORDER BY e.id DESC LIMIT 1) AS stage
-      FROM ${publicationSql(history.shared).movies} t JOIN ${keys} latest ON latest.id=(
+      FROM ${publicationSql().movies} t JOIN ${keys} latest ON latest.id=(
         SELECT id FROM ${keys} WHERE target_id=t.id ORDER BY id DESC LIMIT 1
       )
       JOIN ${attempts} a ON a.target_id=t.id
@@ -78,8 +77,8 @@ export class ActivityReads {
   }
 
   tvAcquisitions(jobIds: number[]) {
-    const history = requestReads(this.db);
-    const { tvPolicies, episodes } = publicationSql(history.shared);
+    const history = requestReads;
+    const { tvPolicies, episodes } = publicationSql();
     const {attempts,keys} = videoHistory(this.db,"tv");
     return this.db.query<TvActivity, [string]>(`SELECT a.id,a.job_id,a.target_id,a.finished_at,a.decision_json,
       json_extract(e.metadata_json,'$.title') AS title, t.entry_id, r.user_id AS request_user_id, r.id AS request_id,
@@ -100,7 +99,7 @@ export class ActivityReads {
       JOIN tv_entries e ON e.id=t.entry_id
       LEFT JOIN ${history.tv} r ON r.id=a.request_id AND r.target_id=t.id
       LEFT JOIN ${pendingPublications(this.db,"tv")} p ON p.target_id=t.id
-      LEFT JOIN ${versionHistory(history.shared,"tv")} h ON h.version_id=p.version_id
+      LEFT JOIN ${versionHistory("tv")} h ON h.version_id=p.version_id
       LEFT JOIN retention_resources rr ON rr.namespace='tv-target' AND rr.resource_id=CAST(t.id AS TEXT)
       WHERE EXISTS (SELECT 1 FROM ${history.tv} WHERE target_id=t.id)
         AND (a.job_id IN (SELECT value FROM json_each(?))
@@ -110,11 +109,11 @@ export class ActivityReads {
 
   acquisitionTorrents(media: "movie" | "tv", jobIds: number[]) {
     if (!jobIds.length) return [];
-    const { shared, records } = torrentReads(this.db);
-    const attempts = shared ? sharedVideoHistory(media) : media + "_acquisitions";
+    const { records } = torrentSql();
+    const attempts = sharedVideoHistory(media);
     return this.db.query<{ id: number; client_id: string; native_id: string; location_json: string; job_id: number }, [string]>(
       `SELECT t.id,t.client_id,t.native_id,t.location_json,a.job_id
-      FROM ${attempts} a JOIN ${videoTransferSource(shared)(media)} d ON d.acquisition_id=a.id
+      FROM ${attempts} a JOIN ${sharedVideoTransfers(media)} d ON d.acquisition_id=a.id
       JOIN ${records} t ON t.id=d.torrent_id
       WHERE a.job_id IN (SELECT value FROM json_each(?)) ORDER BY a.id,t.id DESC`).all(JSON.stringify(jobIds));
   }

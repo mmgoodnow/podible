@@ -1,8 +1,8 @@
 import { videoMembership } from "../db/lifecycle/video-members";
 import { publicationSql } from "../db/lifecycle/publication-reads";
-import { bookEdges, videoTransfers, videoTransferSource, hasOtherOwner } from "../db/lifecycle/transfer-links";
+import { bookEdges, sharedVideoTransfers, hasOtherOwner } from "../db/lifecycle/transfer-links";
 import { videoHistory } from "../db/lifecycle/video-attempts";
-import { videoVersionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
+import { versionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import { FileInventory, inventoryScopeSchema, isBookFormat } from "./file-inventory";
 import { formatJobs, managedRoots } from "./formats";
 import { createHash } from "node:crypto";
@@ -12,10 +12,9 @@ import type { TorrentRef } from "./torrent-client";
 import type { TorrentRecord } from "./torrent-records-schema";
 import type { DownloadLocation } from "./torrent-client";
 import { immediateTransaction } from "../db-transaction";
-import { usesLifecycle } from "../db/lifecycle/installation";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
-import { torrentReads, torrentSql } from "../db/lifecycle/transfers";
+import { torrentSql } from "../db/lifecycle/transfers";
 import { TorrentRecordsRepo } from "./torrent-records";
 import { reuseDigest, type ReusePlan } from "./reuse-plan";
 
@@ -96,7 +95,7 @@ export class CrossSeedRepo {
   }
   recordOutcome(receipt: CrossSeedReceipt, outcome: CrossSeedOutcome, sourceIds: string[]) {
     immediateTransaction(this.db, this.beforeWrite, () => {
-      if (outcome.kind === "seeding" && usesLifecycle(this.db)) {
+      if (outcome.kind === "seeding") {
         const operation = receipt.command.operationId;
         const registration = this.optimisticRegistration(operation);
         if (outcome.torrentId === undefined || !this.hasRegistration({ ...receipt, outcome }) ||
@@ -110,10 +109,6 @@ export class CrossSeedRepo {
             throw new Error("Seed operation changed its registration or files");
         }
         new InventoryStore(this.db).recordSeed("torrent:" + outcome.torrentId,outcome.torrentId,operation,outcome.at,seedFiles(sourceIds));
-      } else if (outcome.kind === "seeding" && outcome.torrentId !== undefined && sourceIds.length) {
-        this.db.query(`INSERT OR IGNORE INTO cross_seed_file_history(source_id,torrent_id,operation_id,seeded_at)
-          SELECT value,?,?,? FROM json_each(?)`)
-          .run(outcome.torrentId, receipt.command.operationId, outcome.at, JSON.stringify(sourceIds));
       }
       // A feed may have identified a saved search copy while the worker was busy.
       const current = this.receipt(receipt.command.operationId);
@@ -162,7 +157,7 @@ export class CrossSeedRepo {
         return;
       }
       // Protect adopted bytes during the wait for the first client observation.
-      if (usesLifecycle(this.db)) new InventoryStore(this.db).recordSeed("torrent:" + record.id,record.id,
+      new InventoryStore(this.db).recordSeed("torrent:" + record.id,record.id,
         operationId,null,seedFiles(sourceFiles(input.plan)));
       this.save(optimisticPrefix + operationId, { ...input, operationId, torrentId: record.id,
         status: this.isIncompatible(input.ref.nativeId, input.planId) ? "removing" : "monitoring", recordedAt: new Date().toISOString() });
@@ -199,17 +194,14 @@ export class CrossSeedRepo {
       if (!registration || registration.status === "removed") return;
       if (registration.status !== "removing" || !this.isIncompatible(registration.ref.nativeId, registration.planId) ||
         this.registrationOwner(registration.ref) !== operationId) throw new Error("Optimistic removal ownership changed");
-      const { shared, records, keys } = torrentReads(this.db);
+      const { records, keys } = torrentSql();
       const row = this.db.query<TorrentRecord,[number]>(`SELECT * FROM ${records} WHERE id=?`).get(registration.torrentId);
       if (!row || row.client_id !== registration.ref.clientId || row.native_id !== registration.ref.nativeId ||
         reuseDigest(JSON.parse(row.location_json)) !== reuseDigest(registration.location)) throw new Error("Optimistic removal registry changed");
       if (hasOtherOwner(this.db,registration.torrentId,operationId))
         throw new Error("Primary torrent cannot be removed by optimistic monitoring");
       new RegistrationJournal(this.db).finishSeedRemoval(seedRef(registration.ref),operationId);
-      if (shared)
-        new InventoryStore(this.db).retractSeed("torrent:" + registration.torrentId,operationId);
-      else this.db.query("DELETE FROM cross_seed_file_history WHERE operation_id=? AND torrent_id=?")
-        .run(operationId,registration.torrentId);
+      new InventoryStore(this.db).retractSeed("torrent:" + registration.torrentId,operationId);
       this.db.query(`DELETE FROM ${keys} WHERE id=?`).run(registration.torrentId);
       this.db.query("DELETE FROM app_state WHERE key=?").run(crossSeedRegistrationKey(registration.ref));
       this.save(optimisticPrefix + operationId, { ...registration, status: "removed" });
@@ -247,7 +239,7 @@ export class CrossSeedRepo {
       SELECT json_extract(op.value_json,'$.command.operationId') AS operationId,t.id AS torrentId,
         t.client_id AS clientId,t.native_id AS nativeId,t.location_json AS locationJson
       FROM app_state op
-      JOIN ${torrentReads(this.db).records} t ON t.id=json_extract(op.value_json,'$.outcome.torrentId') AND t.ownership_tag='Podible TV'
+      JOIN ${torrentSql().records} t ON t.id=json_extract(op.value_json,'$.outcome.torrentId') AND t.ownership_tag='Podible TV'
       LEFT JOIN app_state p ON p.key='cross-seed:optimistic:' || json_extract(op.value_json,'$.command.operationId')
       LEFT JOIN app_state c ON c.key='cross-seed:layout-coverage:' || json_extract(op.value_json,'$.command.operationId')
         AND json_extract(c.value_json,'$.torrentId')=t.id AND json_extract(c.value_json,'$.locationJson')=t.location_json
@@ -270,7 +262,7 @@ export class CrossSeedRepo {
   }
   showRegistrations(entryId: number) {
     const members = videoMembership(this.db);
-    const { tvPolicies } = publicationSql(members.shared);
+    const { tvPolicies } = publicationSql();
     const rows = this.db.query<{
       title: string | null; provider: string | null; jobId: number; registered: 0 | 1;
       reusedBytes: number | null; episodeIds: string | null;
@@ -279,7 +271,7 @@ export class CrossSeedRepo {
         SELECT op.*,t.id AS torrent_id,t.location_json,
           row_number() OVER (PARTITION BY t.id IS NOT NULL ORDER BY op.updated_at DESC,op.key) AS position
         FROM app_state op
-        LEFT JOIN ${torrentSql(members.shared).records} t ON t.id=json_extract(op.value_json,'$.outcome.torrentId')
+        LEFT JOIN ${torrentSql().records} t ON t.id=json_extract(op.value_json,'$.outcome.torrentId')
           AND t.ownership_tag='Podible TV'
         WHERE op.key>='cross-seed:operation:' AND op.key<'cross-seed:operation:~'
           AND json_extract(op.value_json,'$.command.scope.media')='tv'
@@ -323,18 +315,14 @@ export class CrossSeedRepo {
   }
   owns(scope: CrossSeedScope, clientId: string, nativeId: string): boolean {
     crossSeedScopeSchema.parse(scope);
-    const { shared, records } = torrentReads(this.db);
+    const { records } = torrentSql();
     if (isBookFormat(scope.media)) return !!this.db.query(`SELECT 1 FROM ${records} t
-      JOIN ${shared ? bookEdges : "book_torrent_bindings"} b ON b.torrent_id=t.id JOIN ${shared ? "book_offers" : "releases"} r ON r.id=b.release_id
+      JOIN ${bookEdges} b ON b.torrent_id=t.id JOIN book_offers r ON r.id=b.release_id
       WHERE b.book_id=? AND r.book_id=b.book_id AND r.media_type=? AND t.client_id=? AND t.native_id=? LIMIT 1`)
       .get(scope.targetId, scope.media, clientId, nativeId);
-    if (shared) return !!this.db.query(`SELECT 1 FROM lifecycle_transfers t
+    return !!this.db.query(`SELECT 1 FROM lifecycle_transfers t
       JOIN lifecycle_acquisition_transfers x ON x.transfer_id=t.id
       JOIN ${scope.media}_attempt_keys d ON x.acquisition_id='${scope.media}:' || d.id
-      WHERE d.target_id=? AND t.client_id=? AND t.native_id=? LIMIT 1`)
-      .get(scope.targetId, clientId, nativeId);
-    return !!this.db.query(`SELECT 1 FROM ${records} t
-      JOIN ${videoTransferSource(shared)(scope.media)} d ON d.torrent_id=t.id
       WHERE d.target_id=? AND t.client_id=? AND t.native_id=? LIMIT 1`)
       .get(scope.targetId, clientId, nativeId);
   }
@@ -357,12 +345,12 @@ export class CrossSeedRepo {
     crossSeedScopeSchema.parse(scope);
     const media = scope.media;
     const book = isBookFormat(media);
-    const { shared, records } = torrentReads(this.db);
+    const { records } = torrentSql();
     const query = this.db.query<TorrentRecord, (number | string)[]>(book ? `SELECT DISTINCT t.* FROM ${records} t
-      JOIN ${shared ? bookEdges : "book_torrent_bindings"} b ON b.torrent_id=t.id JOIN ${shared ? "book_offers" : "releases"} r ON r.id=b.release_id
+      JOIN ${bookEdges} b ON b.torrent_id=t.id JOIN book_offers r ON r.id=b.release_id
       WHERE b.book_id=? AND r.book_id=b.book_id AND r.media_type=? AND t.id>? ORDER BY t.id LIMIT 128`
       : `SELECT DISTINCT t.* FROM ${records} t
-      JOIN ${videoTransferSource(shared)(media)} d ON d.torrent_id=t.id
+      JOIN ${sharedVideoTransfers(media)} d ON d.torrent_id=t.id
       WHERE d.target_id=? AND t.id>? ORDER BY t.id LIMIT 128`);
     let cursor = 0;
     for (;;) {
@@ -379,10 +367,10 @@ export class CrossSeedRepo {
     if (!/^tv:(attempt|reuse):\d+$/.test(attempt) || source.ref.nativeId !== source.manifest.infoHash)
       throw new Error("Invalid TV source identity");
     immediateTransaction(this.db, this.beforeWrite, () => {
-      const { shared, records } = torrentReads(this.db);
+      const { records } = torrentSql();
       const owner = this.db.query<{ id: number; generation: number }, [number, number, string, string, string]>(`
         SELECT t.id,j.execution_generation generation FROM jobs j
-        JOIN ${videoHistory(this.db,"tv").attempts} a ON a.job_id=j.id JOIN ${videoTransferSource(shared)("tv")} d ON d.acquisition_id=a.id
+        JOIN ${videoHistory(this.db,"tv").attempts} a ON a.job_id=j.id JOIN ${sharedVideoTransfers("tv")} d ON d.acquisition_id=a.id
         JOIN ${records} t ON d.torrent_id=t.id WHERE j.id=? AND j.type='tv_acquire' AND a.id=?
         AND t.client_id=? AND t.native_id=? AND t.ownership_tag='Podible TV'
         AND json_extract(t.location_json,'$.rootId')='tv' AND json_extract(t.location_json,'$.relativePath')=?`)
@@ -402,8 +390,8 @@ export class CrossSeedRepo {
     if (scope.media !== "tv") return;
     const query = this.db.query<{ job_id: number | null; source_json: string | null }, [number, number, number]>(`SELECT DISTINCT a.job_id,
       CASE WHEN json_type(v.facts_json,'$.source')='object' THEN json_extract(v.facts_json,'$.source') ELSE p.value_json END AS source_json
-      FROM ${videoTransfers(this.db,"tv")} d JOIN ${videoHistory(this.db,"tv").attempts} a ON a.id=d.acquisition_id
-      LEFT JOIN ${videoVersionHistory(this.db,"tv")} h ON h.acquisition_id=a.id
+      FROM ${sharedVideoTransfers("tv")} d JOIN ${videoHistory(this.db,"tv").attempts} a ON a.id=d.acquisition_id
+      LEFT JOIN ${versionHistory("tv")} h ON h.acquisition_id=a.id
       LEFT JOIN ${videoVersionKeys(this.db,"tv")} v ON v.id=h.version_id
       LEFT JOIN jobs j ON j.id=a.job_id
       LEFT JOIN app_state p ON p.key >= 'tv:download-proof:v1:'||j.id||':'||j.execution_generation||':'||d.torrent_id||':'

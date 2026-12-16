@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { offlineDatabase, convertAndStart } from "../fixtures/offline-lifecycle";
 import { defaultSettings } from "../../src/settings";
 import { planLibraryMigration, previewLibraryMigration, readMigrationCoverage } from "../../src/media/library-migration";
 
@@ -105,8 +105,7 @@ test("joint scan preserves partial failure and uses exact IDs without claiming f
 });
 
 test("coverage selects the real TMDB and unscoped TVDB IDs and counts distinct active episodes", () => {
-  using db = new Database(":memory:");
-  runMigrations(db);
+  using db = offlineDatabase();
   db.exec(`
     INSERT INTO movies(id,tmdb_id,metadata_json,updated_at) VALUES (1,10,'{}',''),(2,11,'{}','');
     INSERT INTO movie_targets(id,movie_id,policy_key,policy_json,created_at) VALUES (1,1,'policy','{}','');
@@ -122,8 +121,13 @@ test("coverage selects the real TMDB and unscoped TVDB IDs and counts distinct a
     INSERT INTO tv_acquisitions(id,target_id,reason,created_at) VALUES (1,1,'initial',''),(2,2,'initial','');
     INSERT INTO tv_versions(id,entry_id,target_id,acquisition_id,facts_json,created_at)
       VALUES (1,1,1,1,'{}',''),(2,1,2,2,'{}','');
+    INSERT INTO managed_content_files VALUES('film','film.mkv',99,'{}','now'),('ep','ep.mkv',99,'{}','now');
+    INSERT INTO movie_version_files VALUES(1,'film',0);
+    INSERT INTO tv_version_files VALUES(1,1,'ep',0),(2,1,'ep',0);
+    INSERT INTO tv_version_file_episodes VALUES(1,'ep',1,1),(2,'ep',1,1);
     INSERT INTO tv_active_episodes(target_id,entry_id,episode_id,version_id) VALUES (1,1,1,1),(2,1,1,2);
   `);
+  convertAndStart(db);
   expect(readMigrationCoverage(db, "radarr", [10, 11, 99])).toEqual([
     { catalogId: 10, candidates: 1, recordedFiles: 1 }, { catalogId: 11, candidates: 1, recordedFiles: 0 },
   ]);

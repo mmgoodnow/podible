@@ -66,10 +66,6 @@ export function transfer(run: TvRun, packs: ReturnType<typeof search>) {
       emit(`${attempt}:retained-source`, "replacing", "Torrent was rejected for these episodes; trying another release"); return new RejectedRelease("blocked", offer.key, metadata.infoHash);
     }
     if (tvMetainfoBlockers(metadata).length) {
-      if (!repo.sharesBatches()) {
-        (intake.unsupported ??= []).push({ key: offer.key, hash: metadata.infoHash });
-        repo.decision(acquisition.id, intake);
-      }
       emit(`${attempt}:unsupported-packaging`, "replacing", "Release has no directly playable video; archive extraction is unsupported, trying another release");
       return new RejectedRelease("unsupported", offer.key, metadata.infoHash);
     }

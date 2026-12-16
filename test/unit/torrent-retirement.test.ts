@@ -15,14 +15,15 @@ import type { RpcContext } from "../../src/rpc/shared";
 import { readConsumerCount } from "../../src/media/torrent-retirement-query";
 import { stewardshipBinding } from "../../src/media/torrent-stewardship";
 import { hashSessionToken } from "../../src/auth";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { openDatabase } from "../../src/db";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
+import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import { InventoryStore, LifecycleStore } from "@podible/lifecycle/store";
 import { RetirementStore } from "@podible/lifecycle/retirement";
-import { Database } from "bun:sqlite";
 import { BooksRepo } from "../../src/repo";
 
 test("an item removal and a producer cannot both own a client registration across restart", async () => {
-  const s = await retirementFixture({converted:true});
+  const s = await retirementFixture({ converted: true });
   try {
     const lifecycle = new LifecycleStore(s.db,() => "2000-01-01T00:00:00.000Z");
     lifecycle.request({ id:"request",userId:1,workId:"album",family:"fixture",items:[{id:"a",format:"part",policyKey:"default"}] });
@@ -39,7 +40,7 @@ test("an item removal and a producer cannot both own a client registration acros
     expect(store.claim("album",transfer.id,"op","1",authorize)).toBe(false);
     finishTorrentUse(s.repo,s.ref,token);
     expect(store.claim("album",transfer.id,"op","2",authorize)).toBe(true);
-    using reopened = new Database(s.db.filename);
+    using reopened = openDatabase(s.db.filename);
     const repo = new BooksRepo(reopened);
     expect(() => assertNoPendingTorrentRetirements(repo)).toThrow("unresolved");
     expect(() => admitTorrentUse(repo,s.ref,randomUUID())).toThrow("retiring");
@@ -53,7 +54,6 @@ test("an item removal and a producer cannot both own a client registration acros
 test("uncertain maintenance dispatch fences lifecycle attachment on another connection and after reconciliation", async () => {
   const s = await retirementFixture();
   try {
-    convertApplication(s.db);
     const locator = {...s.locator,operationId:randomUUID()};
     s.loseAck();
     expect((await s.service.execute(s.ctx,s.job,locator)).status).toBe("pending");
@@ -61,8 +61,7 @@ test("uncertain maintenance dispatch fences lifecycle attachment on another conn
     s.db.exec(`UPDATE app_state SET value_json=json_remove(value_json,'$.claim.ref')
       WHERE key GLOB 'torrent-retirement:admission:v1:*';
       DELETE FROM app_state WHERE key IN ('torrent-retirement:claims:v1','torrent-retirement:pending:v1')`);
-    using reopened = new Database(s.db.filename);
-    reopened.exec("PRAGMA foreign_keys=ON");
+    using reopened = openDatabase(s.db.filename);
     expect(new TorrentRetirement(new BooksRepo(reopened)).pending().map(p => p.operationId)).toEqual([locator.operationId]);
     const bind = reopened.transaction(() => new InventoryStore(reopened).attach("other","torrent:1","now"));
     expect(() => bind()).toThrow("retiring");
@@ -74,14 +73,14 @@ test("uncertain maintenance dispatch fences lifecycle attachment on another conn
 
 test.each(["bindingDigest","configurationDigest","consumerRevision"])(
   "maintenance rejects an inconsistent %s before recovering a lost reply", async field => {
-    const s = await retirementFixture({converted:true});
+    const s = await retirementFixture({ converted: true });
     try {
       const locator = {...s.locator,operationId:randomUUID()};
       s.loseAck();
       expect((await s.service.execute(s.ctx,s.job,locator)).status).toBe("pending");
       expect(s.db.run(`UPDATE app_state SET value_json=json_set(value_json,?,?)
         WHERE key GLOB 'torrent-retirement:admission:v1:*'`,["$.claim."+field,"f".repeat(64)]).changes).toBe(1);
-      using copy = new Database(s.db.filename);
+      using copy = openDatabase(s.db.filename);
       const service = new TorrentRetirement(new BooksRepo(copy));
       expect(() => service.pending()).toThrow(/retirement/i);
       const reads = s.readCount();
@@ -93,13 +92,13 @@ test.each(["bindingDigest","configurationDigest","consumerRevision"])(
   });
 
 test.each(["pending","retired"] as const)("the shared %s record excludes a duplicate candidate without the binding index", async status => {
-  const s = await retirementFixture({converted:true});
+  const s = await retirementFixture({ converted: true });
   try {
     if (status === "pending") s.loseAck();
     const operationId = randomUUID();
     expect((await s.service.execute(s.ctx,s.job,{...s.locator,operationId})).status).toBe(status);
     expect(s.db.run("DELETE FROM app_state WHERE key GLOB 'torrent-retirement:binding:v1:*'").changes).toBe(1);
-    using reopened = new Database(s.db.filename);
+    using reopened = openDatabase(s.db.filename);
     const repo = new BooksRepo(reopened);
     const service = new TorrentRetirement(repo,s.adapters);
     expect(service.preview().items[0]).toMatchObject({eligible:false,disposition:status === "pending" ? "pending" : "complete"});
@@ -114,7 +113,7 @@ test.each(["pending","retired"] as const)("the shared %s record excludes a dupli
 });
 
 test("an absent record cannot overwrite another binding's retirement owner", async () => {
-  const s = await retirementFixture({converted:true});
+  const s = await retirementFixture({ converted: true });
   try {
     const operationId = randomUUID(), other = randomUUID();
     s.loseAck();
@@ -129,7 +128,7 @@ test("an absent record cannot overwrite another binding's retirement owner", asy
 });
 
 test("a contradictory pending source vetoes a maintenance nomination, including inside dispatch", async () => {
-  const s = await retirementFixture({converted:true});
+  const s = await retirementFixture({ converted: true });
   try {
     expect(s.service.preview().items[0]?.eligible).toBe(true);
     s.setReadHook(() => {
@@ -150,7 +149,6 @@ test("a contradictory pending source vetoes a maintenance nomination, including 
 test("a transfer consumer with no matching catalog key prevents retirement and reassignment", async () => {
   const s = await retirementFixture();
   try {
-    convertApplication(s.db);
     expect(readConsumerCount(s.db,s.binding)).toMatchObject({complete:true,count:0});
     const previous = s.repo.bookTorrents.get(s.binding.hash)!;
     const next = s.repo.catalog.createBook({ title: "Replacement", author: "Fixture" });
@@ -243,7 +241,7 @@ test("orphan checks reject attached books, admitted async producers, source-file
     finishTorrentUse(s.repo, ref, token);
     expect(s.service.preview().items[0]!.eligible).toBe(true);
     const book = s.repo.catalog.createBook({ title: "Current owner", author: "Fixture" });
-    s.db.query("UPDATE book_torrent_bindings SET book_id=?").run(book.id);
+    s.db.query("UPDATE book_torrent_owners SET book_id=?").run(book.id);
     expect(s.service.preview().items[0]!.eligible).toBe(false);
     expect(s.removeCount()).toBe(0);
   } finally { await s.close(); }
@@ -271,7 +269,7 @@ test("durable claim excludes the real producer wrapper and settings writer; safe
 });
 
 test("a changed dispatch receipt blocks removal even when client counters did not change", async () => {
-  const s = await retirementFixture({converted:true});
+  const s = await retirementFixture({ converted: true });
   try {
     const operationId = randomUUID();
     const send = s.daemon.removeRecord;
@@ -290,7 +288,7 @@ test("a changed dispatch receipt blocks removal even when client counters did no
 });
 
 test.each(["repeated","missing","late"] as const)("record removal refuses %s authorization and retains the claim", async fault => {
-  const s = await retirementFixture({converted:true});
+  const s = await retirementFixture({ converted: true });
   try {
     const operationId = randomUUID();
     let send = () => {};
@@ -458,7 +456,9 @@ test("binding, daemon session, seed-time and all-tracker evidence changes cannot
     try {
       const operationId = randomUUID(); s.rejectBeforeEffect();
       await s.service.execute(s.ctx, s.job, { ...s.locator, operationId });
-      if (change === "binding") s.db.query("UPDATE media_torrents SET root_token=? WHERE native_id=?").run(randomUUID(), retirementFixtureHash);
+      if (change === "binding") expect(s.db.run(`UPDATE torrent_keys SET root_token=? WHERE transfer_id=(
+        SELECT id FROM lifecycle_transfers WHERE client_id=? AND native_id=?)`,
+        [randomUUID(), retirementFixtureClient, retirementFixtureHash]).changes).toBe(1);
       if (change === "session") s.identities.sessionDigest = retirementDigest("replacement daemon session");
       if (change === "seed") s.record()!.secondsSeeding = 1;
       if (change === "tracker") (s.record()!.trackerStats as Record<string, any>[])[1]!.lastAnnounceSucceeded = true;
@@ -546,30 +546,44 @@ test("targeted orphan consumer SQL ignores more than 2000 unrelated links/assets
     const stamp = new Date(s.now()).toISOString();
     const asset = s.db.query("INSERT INTO assets(book_id,kind,mime,total_size,created_at,updated_at) VALUES(?,'single','audio/mp4',1,?,?) RETURNING id")
       .get(owner.id, stamp, stamp) as { id: number };
-    const insertFile = s.db.query("INSERT INTO asset_files(asset_id,path,source_path,size,start,end,duration_ms,updated_at) VALUES(?,?,?,1,0,1,1,?)");
-    s.db.transaction(() => { for (let index = 0; index < 2005; index++) insertFile.run(asset.id, `/unrelated/content/${index}`, `/unrelated/source/${index}`, stamp); })();
-    const movie = s.db.query("INSERT INTO movies(tmdb_id,metadata_json,updated_at) VALUES(99001,'{}',?) RETURNING id").get(stamp) as { id: number };
-    const target = s.db.query("INSERT INTO movie_targets(movie_id,policy_key,policy_json,created_at) VALUES(?,'fixture','{}',?) RETURNING id").get(movie.id, stamp) as { id: number };
-    const acquisition = s.db.query("INSERT INTO movie_acquisitions(target_id,reason,created_at) VALUES(?,'initial',?) RETURNING id").get(target.id, stamp) as { id: number };
-    const insertTorrent = s.db.query("INSERT INTO media_torrents(client_id,native_id,location_json,offer_key) VALUES('fixture:unrelated',?,'{}','fixture') RETURNING id");
-    const insertLink = s.db.query("INSERT INTO movie_acquisition_downloads(acquisition_id,torrent_id) VALUES(?,?)");
-    s.db.transaction(() => { for (let index = 0; index < 2005; index++) {
-      const row = insertTorrent.get(index.toString(16).padStart(40, "0")) as { id: number }; insertLink.run(acquisition.id, row.id);
-    } })();
+    const fileKey = s.db.query("INSERT INTO asset_file_keys(asset_id,source_path,start,end,duration_ms,updated_at) VALUES(?,?,0,1,1,?) RETURNING inventory_id");
+    const file = s.db.query("INSERT INTO lifecycle_files(id,path,size_bytes) VALUES(?,?,1)");
+    const insertFile = s.db.transaction((content: string, source: string) => {
+      const key = fileKey.get(asset.id, source, stamp) as { inventory_id: string };
+      file.run(key.inventory_id, content);
+    });
+    const user = s.repo.identity.upsertUser({ provider: "local", providerUserId: "viewer", username: "viewer", isAdmin: true });
+    const target = s.repo.movies.request(user.id, { tmdbId: 99001, title: "Movie", originalTitle: "Movie", year: 2024,
+      overview: "", originalLanguage: "en", posterUrl: null, imdbId: null }, defaultVideoQualityPolicy);
+    const acquisition = s.repo.movies.startAcquisition(target.targetId, "initial", () => s.repo.createJob({ type: "reconcile" }).id).acquisition;
+    const torrent = s.db.query("INSERT INTO torrent_keys(location_json,offer_key) VALUES('{}','fixture') RETURNING transfer_id");
+    const transfer = s.db.query("INSERT INTO lifecycle_transfers(id,client_id,native_id) VALUES(?,'fixture:unrelated',?)");
+    const link = s.db.query("INSERT INTO lifecycle_acquisition_transfers(acquisition_id,transfer_id) VALUES(?,?)");
+    s.db.transaction(() => {
+      for (let index = 0; index < 2005; index++) {
+        insertFile(`/unrelated/content/${index}`, `/unrelated/source/${index}`);
+        const key = torrent.get() as { transfer_id: string };
+        transfer.run(key.transfer_id, index.toString(16).padStart(40, "0"));
+        link.run("movie:" + acquisition.id, key.transfer_id);
+      }
+    })();
     expect(readConsumerCount(s.db, s.binding)).toMatchObject({ complete: true, count: 0, activePublications: 0 });
     expect(s.service.preview().items[0]).toMatchObject({ eligible: true });
     const hash = "f".repeat(40);
-    const row = s.db.query("INSERT INTO media_torrents(client_id,native_id,location_json,offer_key) VALUES(?,?,?,'orphan') RETURNING *")
-      .get(retirementFixtureClient, hash, JSON.stringify({ rootId: "movies", relativePath: hash })) as Record<string, unknown>;
-    const screen = stewardshipBinding(s.repo, "screen", row, retirementFixtureClient)!;
+    const ref = { clientId: retirementFixtureClient, nativeId: hash }, location = { rootId: "movies", relativePath: hash };
+    const row = new TorrentRecordsRepo(s.db).reserve(ref, location, "orphan", { ownership_tag: "Podible Movies" });
+    const screen = stewardshipBinding(s.repo, "screen", { ...row }, retirementFixtureClient)!;
     expect(readConsumerCount(s.db, screen)).toMatchObject({ complete: true, count: 0 });
-    insertFile.run(asset.id, "/unrelated/consumer", path.join(screen.directory, "wanted.mkv"), stamp);
+    insertFile("/unrelated/consumer", path.join(screen.directory, "wanted.mkv"));
     expect(readConsumerCount(s.db, screen).count).toBe(1);
-    const version = s.db.query("INSERT INTO movie_versions(movie_id,acquisition_id,facts_json,created_at) VALUES(?,?,'{}',?) RETURNING id")
-      .get(movie.id, acquisition.id, stamp) as { id: number };
-    s.db.query("INSERT INTO movie_publications(target_id,version_id,expected_revision,created_at) VALUES(?,?,0,?)").run(target.id, version.id, stamp);
-    expect(readConsumerCount(s.db, screen).activePublications).toBe(0); // Unrelated publication is not a consumer.
-    insertLink.run(acquisition.id, Number(row.id));
+    const id = randomUUID();
+    const version = s.repo.movies.recordVersion(acquisition.id, { identityVerified: true, source: "web", cut: "theatrical",
+      width: 1920, height: 1080, videoCodec: "h264", dynamicRange: "sdr", audioLanguages: ["en"], proper: false },
+      [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 1, probe: {} }]);
+    s.repo.movies.stagePublication(target.targetId, version);
+    expect(readConsumerCount(s.db, screen).activePublications).toBe(0);
+    expect(s.repo.movies.bindDownload(acquisition.id, ref, location, "orphan")).toBe(row.id);
+    expect(s.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(readConsumerCount(s.db, screen)).toMatchObject({ complete: true, activePublications: 1 });
     expect(readConsumerCount(s.db, screen).count).toBeGreaterThan(1);
   } finally { await s.close(); }

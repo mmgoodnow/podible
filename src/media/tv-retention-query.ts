@@ -17,7 +17,7 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
   return db.transaction(() => {
     const all = (sql: string, ...params: SQLQueryBindings[]) => db.query(sql).all(...params) as Row[];
     const members = videoMembership(db);
-    const publications = publicationSql(members.shared);
+    const publications = publicationSql();
     assertPublicationLinks(db, "tv", scope.targetId);
     const target = all(`SELECT id,entry_id,revision FROM ${publications.tv} WHERE id=?`, scope.targetId)[0];
     const empty: TvRetentionInventory = { target: null, work: null, episodes: [], requests: [], selectedEpisodeIds: [], files: [],
@@ -30,7 +30,7 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
     const episodes = all(`SELECT e.id,e.episode_key,e.metadata_json FROM tv_episodes e
       JOIN tv_episode_numbering n ON n.episode_id=e.id WHERE n.entry_id=? AND n.scheme=? AND n.season=?
       ORDER BY e.id LIMIT 51`, entryId, scope.scheme, scope.seasonNumber);
-    const history = requestReads(db);
+    const history = requestReads;
     const ids = episodes.map((episode) => Number(episode.id)), marks = ids.map(() => "?").join(",") || "NULL";
     const requests = all(`SELECT DISTINCT r.* FROM ${history.tv} r JOIN ${publications.tvPolicies} t ON t.id=r.target_id
       JOIN ${history.episodes} e ON e.request_id=r.id WHERE t.entry_id=? AND e.episode_id IN (${marks}) ORDER BY r.id LIMIT 101`, entryId, ...ids);
@@ -50,21 +50,21 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
       WHERE r.target_id=? ORDER BY e.episode_id LIMIT 501`, scope.targetId);
     if (selected.some(row => row.file_id == null)) throw new Error("TV retention selection has missing membership");
     const fileIds = [...new Set(selected.map((row) => String(row.file_id)))], fileMarks = fileIds.map(() => "?").join(",") || "NULL";
-    assertRetentionMembership(db, "tv", [...new Set(selected.map(row => Number(row.version_id)))], members.shared);
-    const files = all(`SELECT id,relative_path,size_bytes FROM ${retentionFiles(members.shared)}
+    assertRetentionMembership(db, "tv", [...new Set(selected.map(row => Number(row.version_id)))]);
+    const files = all(`SELECT id,relative_path,size_bytes FROM ${retentionFiles()}
       WHERE id IN (${fileMarks}) ORDER BY id LIMIT 21`, ...fileIds);
     if (fileIds.length <= 20 && files.length !== fileIds.length) throw new Error("TV retention file inventory is incomplete");
     const coverage = all(`SELECT DISTINCT file_id,episode_id FROM ${members.tv}
       WHERE file_id IN (${fileMarks}) ORDER BY file_id,episode_id LIMIT 1001`, ...fileIds);
     const associations = all(`SELECT DISTINCT f.file_id,v.target_id FROM ${members.tv} f
-      JOIN ${members.shared ? "tv_version_keys" : "tv_versions"} v ON v.id=f.version_id WHERE f.file_id IN (${fileMarks}) LIMIT 1001`, ...fileIds);
+      JOIN tv_version_keys v ON v.id=f.version_id WHERE f.file_id IN (${fileMarks}) LIMIT 1001`, ...fileIds);
     const downloads = tvSeedBindings(db, fileIds);
     const hasLossTable = !!all("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_content_losses'").length;
     const losses = hasLossTable ? all(`SELECT file_id FROM media_content_losses WHERE file_id IN (${fileMarks}) LIMIT 21`, ...fileIds) : [];
     const shared = new Set(associations.filter((row) => row.target_id !== scope.targetId).map((row) => String(row.file_id)));
-    for (const row of sharedVersionFiles(db, members.shared, fileIds, { tv: scope.targetId, episodes: ids })) shared.add(row.file_id);
+    for (const row of sharedVersionFiles(db, fileIds, { tv: scope.targetId, episodes: ids })) shared.add(row.file_id);
     let referencesKnown = true;
-    for (const { name, quoted } of retentionRelations(db, members.shared)) {
+    for (const { name, quoted } of retentionRelations(db)) {
       if (["tv_version_files", "tv_version_file_episodes", "media_content_losses"].includes(name)) continue;
       for (const row of all(`SELECT DISTINCT file_id FROM ${quoted} WHERE file_id IN (${fileMarks}) LIMIT 21`, ...fileIds)) shared.add(String(row.file_id));
     }

@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import type { ChapterAnalysisRow, ManifestationTranscriptRow } from "../app-types";
 import { dbSql, typedGet } from "../db/typed";
-import { editionKeys, readBookEditions } from "../db/lifecycle/book-editions";
+import { readBookEditions } from "../db/lifecycle/book-editions";
 import { immediateTransaction } from "../db-transaction";
 
 const status = z.enum(["pending", "succeeded", "failed"]);
@@ -50,7 +50,7 @@ export class ChapterStore {
   booksNeedingCuration(): number[] {
     const candidates = this.db.query<{ book_id: number }, []>(`
       SELECT DISTINCT m.book_id FROM chapter_analysis a
-      JOIN ${editionKeys(this.db)} m ON m.id=a.manifestation_id
+      JOIN manifestation_keys m ON m.id=a.manifestation_id
       WHERE a.status='succeeded' AND a.chapters_json IS NULL AND m.kind='audio'
         AND EXISTS (SELECT 1 FROM assets WHERE book_id=m.book_id AND mime='application/epub+zip')`).all();
     return candidates.map(row => row.book_id).filter(id => {

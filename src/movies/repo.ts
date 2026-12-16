@@ -1,12 +1,11 @@
-import { assertPublicationLinks, checkSharedLinks, publicationReads, publishedItems } from "../db/lifecycle/publication-reads";
+import { assertPublicationLinks, checkSharedLinks, publicationSql, publishedItems } from "../db/lifecycle/publication-reads";
 import { videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
-import { canInterruptDownload, canPauseWithdrawnVideo, videoTransferSource, withdrawalCandidates } from "../db/lifecycle/transfer-links";
-import { torrentReads } from "../db/lifecycle/transfers";
+import { canInterruptDownload, canPauseWithdrawnVideo, sharedVideoTransfers, withdrawalCandidates } from "../db/lifecycle/transfer-links";
+import { torrentSql } from "../db/lifecycle/transfers";
 import { requests } from "../db/lifecycle/demand";
 import { pendingPublications, publicationScope, selectMovie, stagePublication, clearPublication, publicationOwner, publicationRecovery, type PendingPublication } from "../db/lifecycle/publications";
-import { usesLifecycle } from "../db/lifecycle/installation";
-import { attributedVideoVersions, recordMovieVersion, videoVersionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
+import { attributedVideoVersions, recordMovieVersion, versionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import { allocateVideo, finishVideoAttempt, openVideoJobs, recordVideoDecision, startVideoAttempt, videoAttempts, type ResumeVideo } from "../db/lifecycle/video-attempts";
 import type { VideoAttempt } from "../media/video-attempt";
 import { bindTransfer } from "../db/lifecycle/bindings";
@@ -23,7 +22,6 @@ import type {
   TorrentRef,
   TorrentSnapshot,
 } from "../media/torrent-client";
-import type { JobRow } from "../app-types";
 import {
   catalogMovieSchema,
   type CatalogMovie,
@@ -55,7 +53,6 @@ export class MovieRepo {
   constructor(
     private db: Database,
     private beforeWrite: () => void,
-    private getJob: (id: number) => JobRow | null,
   ) {}
   transaction<T>(fn: SyncTransactionCallback<T>): T {
     return immediateTransaction(this.db, this.beforeWrite, fn);
@@ -88,12 +85,12 @@ export class MovieRepo {
       : null;
   }
   availableByTmdb(tmdbId: number): boolean {
-    return !!this.db.query(`SELECT 1 FROM movies m JOIN ${publicationReads(this.db).movies} t ON t.movie_id=m.id
+    return !!this.db.query(`SELECT 1 FROM movies m JOIN ${publicationSql().movies} t ON t.movie_id=m.id
       WHERE m.tmdb_id=? AND t.active_version_id IS NOT NULL LIMIT 1`).get(tmdbId);
   }
   availableCatalog(query: string, limit: number): CatalogMovie[] {
     return (this.db.query(`SELECT m.metadata_json FROM movies m
-      WHERE EXISTS(SELECT 1 FROM ${publicationReads(this.db).movies} t WHERE t.movie_id=m.id AND t.active_version_id IS NOT NULL)
+      WHERE EXISTS(SELECT 1 FROM ${publicationSql().movies} t WHERE t.movie_id=m.id AND t.active_version_id IS NOT NULL)
       AND (instr(lower(json_extract(m.metadata_json,'$.title')),lower(?)) > 0
         OR instr(lower(json_extract(m.metadata_json,'$.originalTitle')),lower(?)) > 0)
       ORDER BY m.id DESC LIMIT ?`).all(query, query, limit) as { metadata_json: string }[])
@@ -107,23 +104,23 @@ export class MovieRepo {
   }
   target(id: number): MovieTarget | null {
     return this.db
-      .query(`SELECT * FROM ${publicationReads(this.db).movies} WHERE id=?`)
+      .query(`SELECT * FROM ${publicationSql().movies} WHERE id=?`)
       .get(id) as MovieTarget | null;
   }
   targets(options?: { forPublication: true }): MovieTarget[] {
-    const reads = publicationReads(this.db);
-    if (options?.forPublication && reads.shared) checkSharedLinks(this.db,"movie");
+    const reads = publicationSql();
+    if (options?.forPublication) checkSharedLinks(this.db,"movie");
     return this.db
       .query(`SELECT * FROM ${reads.movies} ORDER BY id`)
       .all() as MovieTarget[];
   }
   hasTargets(): boolean {
-    return Boolean(this.db.query(`SELECT 1 FROM ${publicationReads(this.db).moviePolicies} LIMIT 1`).get());
+    return Boolean(this.db.query(`SELECT 1 FROM ${publicationSql().moviePolicies} LIMIT 1`).get());
   }
   publishedVersionsForMovie(movieId: number): { id: number; facts: VideoFacts }[] {
     return (this.db.query(`SELECT v.id,v.facts_json FROM ${videoVersionKeys(this.db,"movie")} v
       JOIN ${attributedVideoVersions(this.db,"movie")} h ON h.version_id=v.id WHERE v.movie_id=?
-      AND EXISTS(SELECT 1 FROM ${publicationReads(this.db).movies} t WHERE t.active_version_id=v.id)
+      AND EXISTS(SELECT 1 FROM ${publicationSql().movies} t WHERE t.active_version_id=v.id)
       AND EXISTS(SELECT 1 FROM ${videoMembers(this.db,"movie")} f WHERE f.version_id=v.id)
       AND NOT EXISTS(SELECT 1 FROM ${videoMembers(this.db,"movie")} f JOIN media_content_losses l ON l.file_id=f.file_id WHERE f.version_id=v.id)
       ORDER BY v.id`).all(movieId) as { id: number; facts_json: string }[])
@@ -157,26 +154,26 @@ export class MovieRepo {
   requests(userId: number) {
     return this.db
       .query(
-        `SELECT id,target_id AS targetId,created_at AS createdAt FROM ${requestReads(this.db).movie} WHERE user_id=? ORDER BY id DESC`,
+        `SELECT id,target_id AS targetId,created_at AS createdAt FROM ${requestReads.movie} WHERE user_id=? ORDER BY id DESC`,
       )
       .all(userId) as { id: number; targetId: number; createdAt: string }[];
   }
   requestsForMovie(userId: number, tmdbId: number): { id: number }[] {
     return this.db.query<{ id: number }, [number, number]>(`SELECT r.id FROM movies m
-      JOIN ${publicationReads(this.db).moviePolicies} t ON t.movie_id=m.id JOIN ${requestReads(this.db).movie} r ON r.target_id=t.id
+      JOIN ${publicationSql().moviePolicies} t ON t.movie_id=m.id JOIN ${requestReads.movie} r ON r.target_id=t.id
       WHERE m.tmdb_id=? AND r.user_id=? ORDER BY r.id DESC`).all(tmdbId, userId);
   }
   canAccessTarget(userId: number, targetId: number): boolean {
     return Boolean(
       this.db
-        .query(`SELECT 1 FROM ${requestReads(this.db).movie} WHERE user_id=? AND target_id=?`)
+        .query(`SELECT 1 FROM ${requestReads.movie} WHERE user_id=? AND target_id=?`)
         .get(userId, targetId),
     );
   }
   requestById(id: number) {
     return this.db
       .query(
-        `SELECT id,user_id,target_id,withdrawn_at,created_at FROM ${requestReads(this.db).movie} WHERE id=?`,
+        `SELECT id,user_id,target_id,withdrawn_at,created_at FROM ${requestReads.movie} WHERE id=?`,
       )
       .get(id) as {
       id: number;
@@ -188,7 +185,7 @@ export class MovieRepo {
   }
   demand(target: { id: number; movie_id: number }): ItemDemand {
     const claims = this.db.query<RequestClaim, [number]>(`
-      SELECT ${claimColumns} FROM ${requestReads(this.db).movieClaims} r
+      SELECT ${claimColumns} FROM ${requestReads.movieClaims} r
       WHERE r.target_id=? ORDER BY r.id`).all(target.id);
     const evicted = !!this.db.query("SELECT 1 FROM retention_resources WHERE namespace='movie-target' AND resource_id=? AND desired_presence='evicted'").get(String(target.id));
     return { item: { media: "movie", id: target.movie_id }, claims, evicted };
@@ -198,7 +195,7 @@ export class MovieRepo {
     return (
       this.db
         .query(
-          `SELECT COUNT(*) AS n FROM ${requestReads(this.db).movie} WHERE target_id=? AND withdrawn_at IS NULL`,
+          `SELECT COUNT(*) AS n FROM ${requestReads.movie} WHERE target_id=? AND withdrawn_at IS NULL`,
         )
         .get(targetId) as { n: number }
     ).n;
@@ -275,10 +272,10 @@ export class MovieRepo {
     return withdrawalCandidates(this.db, "movie", client);
   }
   downloads(targetId: number, acquisitionId?: number) {
-    const { shared, records } = torrentReads(this.db);
+    const { records } = torrentSql();
     return this.db
       .query(
-        `SELECT t.* FROM ${records} t JOIN ${videoTransferSource(shared)("movie")} d ON d.torrent_id=t.id
+        `SELECT t.* FROM ${records} t JOIN ${sharedVideoTransfers("movie")} d ON d.torrent_id=t.id
       WHERE d.target_id=? ${acquisitionId === undefined ? "" : "AND d.acquisition_id=?"}
       ORDER BY d.acquisition_id DESC,t.id DESC`,
       )
@@ -299,7 +296,7 @@ export class MovieRepo {
   }
   importedVersion(acquisitionId: number) {
     return this.db.query<{ version_id: number }, [number]>(
-      `SELECT version_id FROM ${videoVersionHistory(this.db,"movie")} WHERE acquisition_id=?`,
+      `SELECT version_id FROM ${versionHistory("movie")} WHERE acquisition_id=?`,
     ).get(acquisitionId)?.version_id ?? null;
   }
   acquisitions(targetId: number): MovieAcquisition[] {
@@ -309,10 +306,10 @@ export class MovieRepo {
     return videoAttempts(this.db,"movie",{targetId,latest:true})[0] ?? null;
   }
   openJobs(targetId: number) {
-    return openVideoJobs(this.db,"movie",targetId,this.getJob);
+    return openVideoJobs(this.db,"movie",targetId);
   }
   currentAcquisition(targetId: number, exclude?: number, resume?: ResumeVideo) {
-    return allocateVideo(this.db, "movie", targetId, this.getJob, [targetId],
+    return allocateVideo(this.db, "movie", targetId, [targetId],
       attempt => attempt.id === exclude ? null : [targetId], resume).joined[0];
   }
   latestTransferStage(targetId: number, acquisitionId: number): MovieStage | undefined {
@@ -414,24 +411,8 @@ export class MovieRepo {
       const prior = this.importedVersion(acquisitionId);
       if (prior !== null) return verifyRecordedVersion(this.db,"movie",this.version(prior),facts,files);
       const now = new Date().toISOString();
-      if (usesLifecycle(this.db)) {
-        for (const file of files) claimManagedFile(this.db, file, now);
-        return recordMovieVersion(this.db, target, acquisitionId, JSON.stringify(facts), now, files);
-      }
-      const version = this.db
-        .query(
-          "INSERT INTO movie_versions(movie_id,acquisition_id,facts_json,created_at) VALUES(?,?,?,?) RETURNING id",
-        )
-        .get(target.movie_id, acquisitionId, JSON.stringify(facts), now) as {
-        id: number;
-      };
-      for (const [index, file] of files.entries()) {
-        claimManagedFile(this.db, file, now);
-        this.db
-          .query("INSERT INTO movie_version_files VALUES(?,?,?)")
-          .run(version.id, file.id, index);
-      }
-      return version.id;
+      for (const file of files) claimManagedFile(this.db, file, now);
+      return recordMovieVersion(this.db, target, acquisitionId, JSON.stringify(facts), now, files);
     });
   }
   private versionMovieId(versionId: number) {

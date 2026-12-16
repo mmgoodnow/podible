@@ -1171,7 +1171,12 @@ export function runMigrations(db: Database): void {
   apply(54, () => db.exec("ALTER TABLE indexer_feeds ADD COLUMN gap_diagnostics_json TEXT NULL"));
   apply(55, () => {
     db.exec("ALTER TABLE media_torrents ADD COLUMN stewardship_binding_json TEXT NULL");
-    backfillStewardshipStatusIndex(db);
+    backfillStewardshipStatusIndex(db, {
+      records: "media_torrents", keys: "media_torrents",
+      registrations: `(SELECT torrent_id,book_id,
+        CASE WHEN release_id IS NULL THEN '[]' ELSE json_array(release_id) END AS release_ids
+        FROM book_torrent_bindings)`,
+    });
   });
   apply(56, () => db.exec(TRANSFER_METRICS_SCHEMA_SQL));
   apply(57, () => {

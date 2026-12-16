@@ -1,5 +1,5 @@
 import { sharedVideoHistory } from "../db/lifecycle/video-attempts";
-import { publicationReads } from "../db/lifecycle/publication-reads";
+import { publicationSql } from "../db/lifecycle/publication-reads";
 import type { Database } from "bun:sqlite";
 import type { IndexerMedia } from "./indexer-gateway";
 
@@ -82,9 +82,9 @@ WHERE s.media='tv';
 `;
 
 export function releaseActions(db: Database, ids: number[]) {
-  const { shared, moviePolicies, tvPolicies } = publicationReads(db);
-  const seeds = shared ? `(SELECT source_key AS source_id,registration_no AS torrent_id,operation_id,seeded_at
-    FROM lifecycle_seed_files WHERE seeded_at IS NOT NULL)` : "cross_seed_file_history";
+  const { moviePolicies, tvPolicies } = publicationSql();
+  const seeds = `(SELECT source_key AS source_id,registration_no AS torrent_id,operation_id,seeded_at
+    FROM lifecycle_seed_files WHERE seeded_at IS NOT NULL)`;
   type Row = Omit<ReleaseAction, "href" | "seedOrdinal"> & {
     releaseId: number; tmdbId: number | null; entryId: number | null; minOrdinal: number | null; maxOrdinal: number | null;
   };
@@ -98,8 +98,8 @@ export function releaseActions(db: Database, ids: number[]) {
         WHEN json_extract(j.payload_json,'$.considerUpgrade')=1 THEN 'upgrade' ELSE 'initial' END,
         'candidate',NULL
       FROM ids CROSS JOIN release_considerations c ON c.release_id=ids.id
-      LEFT JOIN ${shared ? sharedVideoHistory("movie") : "movie_acquisitions"} ma ON c.target_kind='movie' AND ma.job_id=c.job_id
-      LEFT JOIN ${shared ? sharedVideoHistory("tv") : "tv_acquisitions"} ta ON c.target_kind='tv' AND ta.job_id=c.job_id
+      LEFT JOIN ${sharedVideoHistory("movie")} ma ON c.target_kind='movie' AND ma.job_id=c.job_id
+      LEFT JOIN ${sharedVideoHistory("tv")} ta ON c.target_kind='tv' AND ta.job_id=c.job_id
       LEFT JOIN jobs j ON c.target_kind IN ('book:audio','book:ebook') AND j.id=c.job_id
       WHERE c.target_kind IN ('movie','tv','book:audio','book:ebook')
       UNION ALL

@@ -1,7 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
-import { fileDefectCandidates } from "./origins";
-import { usesLifecycle } from "./installation";
+import { defectCandidates } from "./origins";
 
 const id = z.number().int().positive().safe();
 export const sourceSchema = z.object({
@@ -28,19 +27,21 @@ export function blockedOffer(db: Database, offer: { key:string; infoHash:string 
   return rows.some(row => evidenceSchema.parse(JSON.parse(row.value_json)).status === "confirmed-nuked");
 }
 
-// null means a legacy video needs the pre-conversion provenance lookup.
-export function blockedFile(db: Database, fileId: string): boolean | null {
+export function blockedFile(db: Database, fileId: string): boolean {
   if (!db.query("SELECT 1 FROM app_state WHERE key>=? AND key<? LIMIT 1").get(prefix,prefix+"~")) return false;
   const asset = fileId.startsWith("asset:") ? fileId.slice("asset:".length) : null;
   if (asset !== null) {
     // Historical book imports can have a release hash but no managed registration.
-    const shared = usesLifecycle(db);
-    const release = db.query<{info_hash:string},[string]>(`SELECT r.info_hash FROM ${shared ? "asset_file_keys" : "asset_files"} f
-      JOIN assets a ON a.id=f.asset_id JOIN ${shared ? "book_offers" : "releases"} r ON r.id=a.source_release_id WHERE f.id=?`).get(asset);
+
+    const release = db.query<{info_hash:string},[string]>(`SELECT r.info_hash FROM asset_file_keys f
+      JOIN assets a ON a.id=f.asset_id JOIN book_offers r ON r.id=a.source_release_id WHERE f.id=?`).get(asset);
     if (release && blockedOffer(db,{key:"",infoHash:release.info_hash})) return true;
   }
-  const origins = fileDefectCandidates(db,fileId);
-  if (!origins) return asset === null ? null : false;
+  return blockedOrigin(db, { fileId });
+}
+
+export function blockedOrigin(db: Database, scope: { fileId: string } | { versionId: string }) {
+  const origins = defectCandidates(db, scope);
   return origins.some(row => blockedOffer(db,row) ||
     !!row.heldHash && blockedOffer(db,{key:"",infoHash:row.heldHash}));
 }

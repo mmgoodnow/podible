@@ -2,8 +2,8 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import bencode from "bencode";
 import { createHash } from "node:crypto";
-import { Database } from "bun:sqlite";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { runSnatch } from "../../src/library/service";
 import { bookDownloadClient } from "../../src/media/book-torrents";
@@ -153,8 +153,7 @@ try {
     console.log("verified deferred initial download start on the real daemon");
   }
   {
-    using rotationDb = new Database(":memory:");
-    runMigrations(rotationDb);
+    using rotationDb = openDatabase(":memory:");
     const rotationRepo = new BooksRepo(rotationDb);
     const primary = "http://127.0.0.1:18080/new/announce";
     const backup = "http://127.0.0.2:18080/new/announce";
@@ -163,9 +162,8 @@ try {
     for (const [key, bytes] of [["old", metainfo], ["new", donor], ["independent", independent]] as const)
       rotationRepo.registrationCache.put({ key, provider: "Loopback", url: "http://127.0.0.1:18080/torrent",
         infoHash: infoHashFromTorrentBytes(bytes), torrentBytes: bytes, observedFetch: key !== "old" });
-    rotationDb.query(`INSERT INTO media_torrents(client_id,native_id,location_json,offer_key,backend,ownership_tag)
-      VALUES(?,?,?,'','transmission','Podible Movies')`)
-      .run(ref.clientId, ref.nativeId, JSON.stringify({ rootId: "movies", relativePath: "one" }));
+    new TorrentRecordsRepo(rotationDb).reserve(ref, { rootId: "movies", relativePath: "one" }, "",
+      { backend: "transmission", ownership_tag: "Podible Movies" });
     const provider = rotationRepo.trackerAnnounces.pendingProvider();
     const rotation = provider && await rotationRepo.trackerAnnounces.reconcile(provider,
       { rpc, clientId: ref.clientId, roots: { movies: path.join(root, "downloads") } });
@@ -230,8 +228,7 @@ try {
     }),
   );
   torrentFiles.set("/torrent/book", bookTorrent);
-  using bookDb = new Database(":memory:");
-  runMigrations(bookDb);
+  using bookDb = openDatabase(":memory:");
   const bookRepo = new BooksRepo(bookDb);
   const settings = bookRepo.ensureSettings();
   settings.libraryRoot = libraryRoot;

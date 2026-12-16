@@ -22,7 +22,7 @@ for (const domain of ["books", "movies", "tv"] as const) test(`${domain} transac
   const f = await fixture(); let guards = 0;
   try {
     const guard = () => { guards++; };
-    const repo = domain === "books" ? new BooksRepo(f.db, guard) : domain === "movies" ? new MovieRepo(f.db, guard, () => null) : new TvRepo(f.db, guard, () => null);
+    const repo = domain === "books" ? new BooksRepo(f.db, guard) : domain === "movies" ? new MovieRepo(f.db, guard) : new TvRepo(f.db, guard);
     repo.transaction(() => {
       f.db.query("SELECT count(*) FROM app_state").get();
       expect(() => f.writer.query("INSERT INTO app_state VALUES('competitor','true','fixture')").run()).toThrow("database is locked");

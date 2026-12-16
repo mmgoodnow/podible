@@ -1,11 +1,22 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { initializeApplication } from "../../src/db";
+import { convertAndStart, offlineDatabase } from "../fixtures/offline-lifecycle";
 import { runMigrations } from "../../src/db/offline-migrations";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings, parseSettings } from "../../src/settings";
 import { movieSettingsSchema } from "../../src/movies/settings";
 import { reconcileMovies } from "../../src/movies/maintenance";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
+
+function migrateSettings(raw: unknown, migration: 39 | 40) {
+  using db = offlineDatabase();
+  db.query("INSERT INTO settings(id,value_json) VALUES(1,?)").run(JSON.stringify(raw));
+  db.query("DELETE FROM schema_migrations WHERE id=?").run(migration);
+  runMigrations(db);
+  convertAndStart(db);
+  return new BooksRepo(db).getSettings().movies;
+}
 
 test("stored movie settings drop retired controls without resetting the quality policy", () => {
   const settings = defaultSettings();
@@ -21,8 +32,6 @@ test("stored movie settings drop retired controls without resetting the quality 
 
 test("movies have no feature flag; migration removes old flags without changing other settings", () => {
   for (const enabled of [false, true]) {
-    const db = new Database(":memory:");
-    runMigrations(db);
     const settings = defaultSettings();
     const raw = {
       ...settings,
@@ -33,23 +42,17 @@ test("movies have no feature flag; migration removes old flags without changing 
         shadow: { ...settings.movies.shadow, enabled: true },
       },
     };
-    db.query("INSERT INTO settings(id,value_json) VALUES(1,?)").run(
-      JSON.stringify(raw),
-    );
-    db.query("DELETE FROM schema_migrations WHERE id=39").run();
-    runMigrations(db);
-    const repo = new BooksRepo(db);
-    expect(repo.getSettings().movies).not.toHaveProperty("enabled");
-    expect(repo.getSettings().movies.tmdbAccessToken).toBe("preserve-token");
-    expect(repo.getSettings().movies.shadow.enabled).toBe(true);
+    const movies = migrateSettings(raw, 39);
+    expect(movies).not.toHaveProperty("enabled");
+    expect(movies.tmdbAccessToken).toBe("preserve-token");
+    expect(movies.shadow.enabled).toBe(true);
     expect(movieSettingsSchema.safeParse(raw.movies).success).toBe(false);
-    db.close();
   }
 });
 
 test("movie maintenance does not require configuration when there are no native requests", async () => {
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   repo.ensureSettings();
   try {
@@ -62,10 +65,7 @@ test("movie maintenance does not require configuration when there are no native 
 });
 test("policy migration corrects untouched stock defaults but preserves customized constraints", () => {
   for (const custom of [false, true]) {
-    const db = new Database(":memory:");
-    runMigrations(db);
-    const repo = new BooksRepo(db),
-      settings = repo.ensureSettings();
+    const settings = defaultSettings();
     settings.movies.qualityPolicy = {
       ...defaultVideoQualityPolicy,
       cut: "theatrical",
@@ -73,15 +73,12 @@ test("policy migration corrects untouched stock defaults but preserves customize
       allowHdr: false,
       minimumPreferenceGain: custom ? 30 : 10,
     };
-    repo.updateSettings(settings);
-    db.query("DELETE FROM schema_migrations WHERE id=40").run();
-    runMigrations(db);
-    expect(repo.getSettings().movies.qualityPolicy.cut).toBe(
+    const { qualityPolicy } = migrateSettings(settings, 40);
+    expect(qualityPolicy.cut).toBe(
       custom ? "theatrical" : null,
     );
-    expect(repo.getSettings().movies.qualityPolicy.audioLanguages).toEqual(
+    expect(qualityPolicy.audioLanguages).toEqual(
       custom ? ["en"] : [],
     );
-    db.close();
   }
 });

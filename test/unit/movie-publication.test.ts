@@ -11,9 +11,8 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { openDatabase } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { initializeApplication } from "../../src/db";
+import { application } from "../fixtures/application";
 import { BooksRepo } from "../../src/repo";
 import { initializeManagedContent } from "../../src/media/library-view";
 import {
@@ -25,11 +24,10 @@ import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { factsFromVideoProbe } from "@podible/video/probe";
 import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
 
-test.each(["fresh", "converted"])("movie publication checks only the staged profile's paths for a shared version (%s)", async storage => {
+test.each(["fresh", "converted"] as const)("movie publication checks only the staged profile's paths for a shared version (%s)", async storage => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "movie-profiles-")));
   try {
-    using db = storage === "fresh" ? openDatabase(path.join(root, "app.sqlite")) : new Database(":memory:");
-    if (storage === "converted") runMigrations(db);
+    using db = application(path.join(root, "app.sqlite"), storage);
     const repo = new BooksRepo(db);
     const movies = repo.movies;
     const user = repo.identity.upsertUser({ provider: "local", providerUserId: "profiles", username: "tester", isAdmin: false });
@@ -45,7 +43,6 @@ test.each(["fresh", "converted"])("movie publication checks only the staged prof
     await publishMovieVersion({ repo: movies, roots, targetId: initial.targetId, versionId,
       library: { async scan() {}, async verify() { return true; } } });
     movies.finishAcquisition(source.id);
-    if (storage === "converted") convertApplication(db);
 
     const { targetId } = movies.request(user.id, fixtureMovie, { ...policy, minimumPreferenceGain: policy.minimumPreferenceGain + 1 });
     expect(targetId).not.toBe(initial.targetId);
@@ -91,7 +88,7 @@ test("movie upgrade keeps the old playable view until verified and recovers a cr
     await mkdtemp(path.join(os.tmpdir(), "movie-publication-")),
   );
   const db = new Database(":memory:");
-  runMigrations(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const user = repo.identity.upsertUser({
     provider: "local",
@@ -120,7 +117,7 @@ test("movie upgrade keeps the old playable view until verified and recovers a cr
     const acquisition = repo.movies.startAcquisition(
       requested.targetId,
       n === 1 ? "initial" : "upgrade",
-      () => repo.createJob({ type: "reconcile" }).id,
+      acquisitionId => repo.createJob({ type: "movie_acquire", payload: { acquisitionId } }).id,
     ).acquisition;
     await mkdir(`${roots.contentRoot}/object-${n}`);
     await writeFile(`${roots.contentRoot}/object-${n}/movie.mkv`, `movie ${n}`);
@@ -215,7 +212,7 @@ test("movie upgrade keeps the old playable view until verified and recovers a cr
       ),
     ).toBe("movie 2");
     const remainingPath = path.join(roots.viewRoot, movieViewEntries(repo.movies, roots)[0]!.relativePath);
-    db.query("UPDATE movie_targets SET active_version_id=NULL WHERE id=?").run(requested.targetId);
+    db.query("DELETE FROM lifecycle_publications WHERE status='active' AND item_id=?").run("movie:" + requested.targetId);
     let checks = 0;
     await expect(reconcileMovieView(repo.movies, roots, () => {
       if (++checks > 1) throw new Error("cancelled cleanup");

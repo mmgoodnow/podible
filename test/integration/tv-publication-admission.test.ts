@@ -1,12 +1,9 @@
-import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { finalizeJobJournalMigration } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { publishTvVersion, tvRoots } from "../../src/tv/publication";
@@ -20,14 +17,9 @@ async function until(check: () => boolean | Promise<boolean>) {
   while (!await check()) { if (Date.now() > end) throw new Error("Publication admission timed out"); await Bun.sleep(10); }
 }
 
-for (const converted of [false,true])
-test.each([false, true])(`reconciliation clears an abandoned publication; converted=${converted}, selected=%s`, async selected => {
+test.each([false, true])(`reconciliation clears an abandoned publication; selected=%s`, async selected => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-abandoned-publication-")));
-  const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
-  if (converted) {
-    finalizeJobJournalMigration(db);
-    convertApplication(db);
-  }
+  const db = openDatabase(path.join(root, "app.sqlite"));
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.tv.managedRoot = root; settings.tv.plexViewPath = "/server/tv"; repo.updateSettings(settings);
   const roots = tvRoots(root, settings.tv.plexViewPath); await prepareVideoStorage(repo, roots.contentRoot);
@@ -60,7 +52,7 @@ test.each([false, true])(`reconciliation clears an abandoned publication; conver
     expect(repo.tv.publicationAcquisitionId(request.targetId)).toBe(owner.id);
     expect(repo.tv.transaction(() => repo.tv.publicationRecovery(repo.tv.publications()[0]!))).toBe("wait");
     repo.markJobCancelled(owner.job_id!);
-    if (selected && converted) {
+    if (selected) {
       await reconcileTv({repo,getSettings:() => settings,tvServices:{
         ...fixture.services,search:async () => { throw new Error("Unexpected search"); },
         decider:() => { throw new Error("Unexpected agent"); },

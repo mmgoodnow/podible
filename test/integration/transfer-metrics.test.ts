@@ -1,11 +1,12 @@
 import { test, expect } from "bun:test";
 import { Database } from "bun:sqlite";
+import { finalizeJobJournalMigration, initializeApplication, openDatabase } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
+import { runMigrations } from "../../src/db/offline-migrations";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
 import { BooksRepo } from "../../src/repo";
 import { collectTransferMetrics } from "../../src/media/transfer-metrics-collect";
 import { crossSeedCommandSchema, crossSeedStateKey } from "../../src/media/cross-seed-state";
@@ -16,7 +17,8 @@ import { metricsId, observeTransfers } from "../../src/worker/metrics-operation"
 
 async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "transfer-metrics-")));
-  const db = new Database(path.join(root, "app.sqlite")); runMigrations(db); const repo = new BooksRepo(db);
+  const db = openDatabase(path.join(root, "app.sqlite"));
+  const repo = new BooksRepo(db);
   const settings = repo.ensureSettings(); settings.movies.managedRoot = root; settings.libraryRoot = path.join(root, "library"); repo.updateSettings(settings);
   const clientId = `transmission:${randomUUID()}`;
   let now = Date.parse("2026-11-05T12:00:00Z"), calls = 0;
@@ -67,14 +69,11 @@ test("an unregistered format or mismatched storage root cannot acquire a reuse r
   } finally { await f.close(); }
 });
 
-test.each(["legacy", "shared"])("%s collector persists all registered movie/book reuse telemetry, sanitizes trackers, and attributes multi-tracker traffic once", async layout => {
+test("collector persists all registered movie/book reuse telemetry, sanitizes trackers, and attributes multi-tracker traffic once", async () => {
   const f = await fixture();
   try {
-    if (layout === "shared") {
-      convertApplication(f.db);
-      // An external transfer has no local registration for the collector to sample.
-      f.db.run("INSERT INTO lifecycle_transfers(id,client_id,native_id) VALUES('external','other','external')");
-    }
+    // An external transfer has no local registration for the collector to sample.
+    f.db.run("INSERT INTO lifecycle_transfers(id,client_id,native_id) VALUES('external','other','external')");
     const first = await f.add(1), second = await f.add(2, ["tracker.example", "other.example"], true), book = await f.add(3, ["book.example"], true, true);
     expect(f.repo.transferMetrics.inventoryCount()).toBe(3);
     expect(f.repo.transferMetrics.status().summary).toBeNull();
@@ -232,7 +231,24 @@ test("sample and deadline commit together, with retry after a failed commit", as
   } finally { await f.close(); }
 });
 
-test("metrics collection executes durably without torrent controls and preserves schema56 data across migration replay", async () => {
+test("historical transfer samples and collection time survive offline conversion", () => {
+  using db = new Database(":memory:");
+  runMigrations(db);
+  finalizeJobJournalMigration(db);
+  const at = "2026-11-05T12:00:00.000Z";
+  const sample = { summary: { seedingTorrents: 1, uploadedBytes: 1000 }, reuse: { verifiedReusedBytes: 96 }, trackers: [] };
+  db.run("INSERT INTO transfer_metric_samples(resolution,bucket,observed_at,snapshot_json) VALUES('raw',?,?,?)",
+    [at.slice(0, 16), at, JSON.stringify(sample)]);
+  db.run("INSERT INTO app_state(key,value_json,updated_at) VALUES('transfer-metrics:collection',?,?)",
+    [JSON.stringify({ at, since: at, unavailableReason: null }), at]);
+  convertApplication(db);
+  initializeApplication(db);
+  const status = new BooksRepo(db).transferMetrics.status({ hours: 24 }, Date.parse(at));
+  expect(status.trackingSince).toBe(at);
+  expect(status.history).toMatchObject([{ at, seedingTorrents: 1, uploadedBytes: 1000, reusedBytes: 96 }]);
+});
+
+test("metrics collection executes durably without torrent controls and survives reopening", async () => {
   const f = await fixture();
   try {
     await f.add(1);
@@ -245,9 +261,8 @@ test("metrics collection executes durably without torrent controls and preserves
       }
       expect(f.repo.getJob(job.id)).toMatchObject({ status: "succeeded", error: null });
     } finally { await runtime.stop(); }
-    runMigrations(f.db);
-    expect(f.db.query("SELECT id FROM schema_migrations WHERE id=56").get()).toBeDefined();
-    expect(f.repo.transferMetrics.status({}, f.now()).summary!.seedingTorrents).toBe(1);
+    using reopened = openDatabase(f.db.filename);
+    expect(new BooksRepo(reopened).transferMetrics.status({}, f.now()).summary!.seedingTorrents).toBe(1);
   } finally { await f.close(); }
 });
 
@@ -266,7 +281,7 @@ test("tracker changes lose traffic attribution, retirement preserves totals, and
     torrent.row.trackerStats = [{ ...torrent.row.trackerStats[0]!, announce: "https://different.example/private" }];
     torrent.row.uploadedEver = 1100; f.advance(); await collectTransferMetrics(f.repo, f.adapters);
     expect(f.repo.transferMetrics.status({}, f.now()).trackers.find(t => t.host === "different.example")!.uploadedBytes).toBeNull();
-    f.db.query("DELETE FROM media_torrents WHERE id=?").run(torrent.record.id);
+    f.db.query("DELETE FROM torrent_keys WHERE id=?").run(torrent.record.id);
     f.advance(); await collectTransferMetrics(f.repo, f.adapters);
     const retired = f.repo.transferMetrics.status({}, f.now());
     expect(retired.summary!.seedingTorrents).toBe(0); expect(retired.summary!.uploadedBytes).toBe(1100);
@@ -297,7 +312,7 @@ test("paused copies do not inflate seeding coverage; seed time survives resets, 
     const missing = f.repo.transferMetrics.status({}, f.now());
     expect(missing.summary!.seedSeconds).toBe(270);
     expect(missing.history.at(-1)!.trackers).toEqual([]);
-    f.db.query("DELETE FROM media_torrents WHERE id=?").run(book.record.id);
+    f.db.query("DELETE FROM torrent_keys WHERE id=?").run(book.record.id);
     f.advance(); await collectTransferMetrics(f.repo, f.adapters);
     const retired = f.repo.transferMetrics.status({}, f.now());
     expect(retired.summary!.seedSeconds).toBe(270); expect(retired.summary!.seedingTorrents).toBe(0);

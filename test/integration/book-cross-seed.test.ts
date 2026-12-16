@@ -1,12 +1,10 @@
-import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import bencode from "bencode";
 import { createHash, randomUUID } from "node:crypto";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { stewardshipBindingPage, TorrentStewardship, verifyStewardshipDirectory } from "../../src/media/torrent-stewardship";
 import { adoptBookContent, bookContentRoot } from "../../src/library/book-storage";
@@ -24,7 +22,7 @@ import type { WorkerContext } from "../../src/worker/context";
 
 async function fixture(media: "audio" | "ebook", withRelease = false) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "book-reuse-")));
-  const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
+  const db = openDatabase(path.join(root, "app.sqlite"));
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.libraryRoot = path.join(root, "library"); repo.updateSettings(settings);
   const book = repo.catalog.createBook({ title: "Reusable book", author: "Writer" });
@@ -86,8 +84,6 @@ for (const media of ["audio", "ebook"] as const) test(`${media} cross-seed exclu
     const plan = () => crossSeedPlan(f.repo, f.settings, f.command, f.metainfo);
     expect((await plan()).sources).toHaveLength(1);
     f.repo.releaseHealth.recordConfirmedNuke({ reportId: randomUUID(), sourceTorrentId: torrent.id, reason: "Bad part" }, admin.id);
-    expect((await plan()).sources).toEqual([]);
-    convertApplication(f.db);
     expect((await plan()).sources).toEqual([]);
     const file = path.join(f.root, "second.mp3");
     await fs.writeFile(file, "other123");
@@ -165,7 +161,9 @@ for (const media of ["audio", "ebook"] as const) test(`${media} initial canonica
     await sealCanonicalDownload(contentRoot, sourceRoot, { id: "original-client", sealDownload: async () => {} } as unknown as TorrentClient,
       { clientId: "original-client", nativeId: plan.infoHash });
     await finalizeCanonicalDownloadFile(contentRoot, sourceRoot, view, 8);
-    f.db.query("UPDATE asset_files SET path=?,source_path=? WHERE asset_id=?").run(canonical, view, f.asset.id);
+    const assetFile = f.repo.assets.getAssetFiles(f.asset.id)[0]!;
+    f.repo.assets.relocateAssetFile(assetFile.id, assetFile.path, canonical);
+    f.db.run("UPDATE asset_file_keys SET source_path=? WHERE id=?", [view, assetFile.id]);
     expect((await crossSeedPlan(f.repo, f.settings, f.command, f.metainfo)).sources.map(source => source.path)).toEqual([canonical]);
     const receipt = queueCrossSeed(f.repo, f.command);
     const runtime = await testWorker(f.ctx, {
@@ -191,10 +189,10 @@ for (const media of ["audio", "ebook"] as const) test(`${media} initial canonica
 test("book inventory rejects foreign paths and missing or changed ownership records without adopting them", async () => {
   const f = await fixture("audio");
   try {
-    const setPath = (value: string) => f.db.query("UPDATE asset_files SET path=? WHERE asset_id=?").run(value, f.asset.id);
-    setPath(f.source);
+    const file = f.repo.assets.getAssetFiles(f.asset.id)[0]!;
+    f.repo.assets.relocateAssetFile(file.id, f.canonical, f.source);
     await expect(crossSeedPlan(f.repo, f.settings, f.command, f.metainfo)).rejects.toThrow("registered canonical");
-    setPath(f.canonical);
+    f.repo.assets.relocateAssetFile(file.id, f.source, f.canonical);
     const marker = path.join(path.dirname(f.canonical), ".podible-file.json"), record = await fs.readFile(marker, "utf8");
     await fs.unlink(marker);
     expect((await crossSeedPlan(f.repo, f.settings, f.command, f.metainfo)).sources).toHaveLength(0);
@@ -222,14 +220,15 @@ test("book scopes enforce retained media, release association, deletion fencing,
     expect(queued).toHaveLength(1);
     expect(queueSelectedCrossSeeds(f.repo, f.scope, release.id, selected.key)[0]!.jobId).toBe(queued[0]!.jobId);
     const revision = f.repo.crossSeed.contentRevision(f.scope);
-    f.db.query("UPDATE asset_files SET path=path || '.changed' WHERE asset_id=?").run(f.asset.id);
+    const file = f.repo.assets.getAssetFiles(f.asset.id)[0]!;
+    f.repo.assets.relocateAssetFile(file.id, file.path, file.path + ".changed");
     expect(f.repo.crossSeed.contentRevision(f.scope)).not.toBe(revision);
     f.repo.bookTorrents.reserve({ bookId: f.book.id, infoHash: release.info_hash, clientId: f.client.id,
       rootPath: path.join(f.settings.libraryRoot, ".podible", "downloads"), rootToken: randomUUID() });
     f.repo.bookTorrents.attach(release.info_hash, release.id);
     expect(f.repo.crossSeed.owns(f.scope, f.client.id, release.info_hash)).toBe(true);
     expect(f.repo.crossSeed.owns({ ...f.scope, media: "audio" }, f.client.id, release.info_hash)).toBe(false);
-    f.db.query("DELETE FROM books WHERE id=?").run(f.book.id);
+    expect(f.repo.catalog.deleteBook(f.book.id)).toBe(true);
     expect(() => assertCrossSeedDemand(f.repo, f.scope)).toThrow("book is missing");
   } finally { await f.close(); }
 });

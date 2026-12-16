@@ -3,12 +3,10 @@ import type { WorkerContext } from "../../src/worker/context";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import { claimJob } from "../../src/worker/operation-admission";
 import { expect, setSystemTime, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { finalizeJobJournalMigration } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { initializeApplication, openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import {
   queueMovieAcquisition,
@@ -16,8 +14,6 @@ import {
 } from "../../src/movies/service";
 import { acquireMovie } from "../../src/movies/acquisition";
 import { reconcileMovies } from "../../src/movies/maintenance";
-import { convertApplication } from "../../src/db/lifecycle/application";
-import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
 import { jobAdmissionBlocked } from "../../src/worker/locks";
 import { readConsumerCount } from "../../src/media/torrent-retirement-query";
 import {
@@ -25,17 +21,14 @@ import {
   fixtureMovie,
 } from "../fixtures/movie-services";
 
-test.each([false,true])("a reused movie belongs to its publisher, not the original downloader or a queued replacement; converted=%s", async converted => {
+test("a reused movie belongs to its publisher, not the original downloader or a queued replacement after revision 13", async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"movie-publisher-")));
   try {
-    using db = new Database(":memory:");
-    runMigrations(db);
-    finalizeJobJournalMigration(db);
+    using db = openDatabase(":memory:");
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     settings.movies = { ...settings.movies, managedRoot:root, plexViewPath:"/view" };
     repo.updateSettings(settings);
-    if (converted) convertApplication(db);
     const user = repo.identity.upsertUser({provider:"local",providerUserId:"publisher",username:"test"});
     const policy = settings.movies.qualityPolicy;
     const first = repo.movies.request(user.id,fixtureMovie,policy);
@@ -60,18 +53,14 @@ test.each([false,true])("a reused movie belongs to its publisher, not the origin
     expect(repo.movies.publicationAcquisitionId(targetId)).toBe(publisher.id);
     expect(() => repo.movies.stagePublication(targetId,version,initial.id)).toThrow("Another publication");
     repo.retryJob(earlier.job_id!);
-    if (converted) {
-      db.exec("ALTER TABLE lifecycle_publication_intents DROP COLUMN publisher_id; UPDATE lifecycle_installation SET revision=13");
-      upgradeInstallation(db);
-    }
+    db.exec("ALTER TABLE lifecycle_publication_intents DROP COLUMN publisher_id; UPDATE lifecycle_installation SET revision=13");
+    initializeApplication(db);
     expect(jobAdmissionBlocked(repo,job)).toBe(true);
     expect(jobAdmissionBlocked(repo,repo.getJob(initial.job_id!)!)).toBe(false);
     await expect(reconcileMovies(ctx)).rejects.toThrow("Incomplete staged publications");
     repo.markJobCancelled(earlier.job_id!);
-    if (converted) {
-      db.exec("ALTER TABLE lifecycle_publication_intents DROP COLUMN publisher_id; UPDATE lifecycle_installation SET revision=13");
-      upgradeInstallation(db);
-    } else convertApplication(db);
+    db.exec("ALTER TABLE lifecycle_publication_intents DROP COLUMN publisher_id; UPDATE lifecycle_installation SET revision=13");
+    initializeApplication(db);
     expect(repo.movies.publicationAcquisitionId(targetId)).toBe(publisher.id);
     expect(db.query("SELECT publisher_id FROM lifecycle_publication_intents").values()).toEqual([["movie:" + publisher.id]]);
     expect(jobAdmissionBlocked(repo,job)).toBe(false);
@@ -98,14 +87,11 @@ test("staged movie reuse resumes the original publisher and version after a sibl
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "movie-reuse-")));
   const filename = path.join(root, "app.sqlite");
   async function interruptAndUpgrade() {
-    using db = new Database(filename);
-    runMigrations(db);
-    finalizeJobJournalMigration(db);
+    using db = openDatabase(filename);
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view" };
     repo.updateSettings(settings);
-    convertApplication(db);
     const user = repo.identity.upsertUser({ provider: "local", providerUserId: "reuse", username: "test" });
     const policy = settings.movies.qualityPolicy;
     const first = repo.movies.request(user.id, fixtureMovie, policy);
@@ -142,7 +128,7 @@ test("staged movie reuse resumes the original publisher and version after a sibl
   }
   try {
     const { first, targetId, publisher, original, better, stagedPaths } = await interruptAndUpgrade();
-    using db = new Database(filename);
+    using db = openDatabase(filename);
     const repo = new BooksRepo(db);
     expect(repo.movies.target(targetId)?.active_version_id).toBeNull();
     expect(repo.movies.publicationAcquisitionId(targetId)).toBe(publisher.id);
@@ -175,9 +161,7 @@ test("staged movie reuse resumes the original publisher and version after a sibl
 test("a damaged sibling policy holds the original torrent without stopping other recovery", async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"movie-policy-")));
   try {
-    using db = new Database(":memory:");
-    runMigrations(db);
-    finalizeJobJournalMigration(db);
+    using db = openDatabase(":memory:");
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     settings.movies = { ...settings.movies, managedRoot:root, plexViewPath:"/view" };
@@ -192,14 +176,14 @@ test("a damaged sibling policy holds the original torrent without stopping other
     const source = repo.movies.downloads(targetId)[0]!;
     const binding = {key:"fixture",media:"movies" as const,label:"fixture",hash:source.native_id,
       clientId:source.client_id,directory:root,root,rootToken:null,bindingDigest:"fixture"};
-    for (const key of ["damaged","healthy"]) {
-      db.run(`INSERT INTO movie_targets(movie_id,policy_key,policy_json,created_at)
-        SELECT movie_id,?,policy_json,created_at FROM movie_targets WHERE id=?`,[key,targetId]);
-      db.run(`INSERT INTO movie_publications SELECT last_insert_rowid(),active_version_id,0,created_at
-        FROM movie_targets WHERE id=?`,[targetId]);
+    const version = repo.movies.target(targetId)!.active_version_id!;
+    const policy = settings.movies.qualityPolicy;
+    for (const delta of [1, 2]) {
+      const sibling = repo.movies.request(user.id, fixtureMovie, {
+        ...policy, minimumPreferenceGain: policy.minimumPreferenceGain + delta,
+      });
+      repo.movies.stagePublication(sibling.targetId, version);
     }
-    expect(readConsumerCount(db,binding).activePublications).toBe(2);
-    convertApplication(db);
     const [damaged] = repo.movies.publications();
     expect(readConsumerCount(db,binding).activePublications).toBe(2);
     db.run("DELETE FROM lifecycle_publications WHERE scope=?",["movie:" + damaged!.target_id]);
@@ -216,9 +200,7 @@ test.each(["manual", "feed"] as const)("SIGKILL during Plex verification resumes
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "movie-crash-")));
   const filename = path.join(root, "app.sqlite");
   try {
-    using db = new Database(filename);
-    db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000");
-    runMigrations(db);
+    using db = openDatabase(filename);
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view" };
@@ -275,8 +257,7 @@ test.each(["lost acknowledgement", "changed cache", "resume", "withdrawn", "chan
       }, repo.getJob(id)!, services);
       let jobId: number, targetId: number, requestId: number;
       {
-        using db = new Database(filename);
-        runMigrations(db);
+        using db = openDatabase(filename);
         const repo = new BooksRepo(db);
         const settings = repo.ensureSettings();
         settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view" };
@@ -303,7 +284,7 @@ test.each(["lost acknowledgement", "changed cache", "resume", "withdrawn", "chan
       fixture.clearOffers();
       if (scenario === "stalled") fixture.addOffer("replacement", 1920);
       else services.fetchMetainfo = async () => { throw new Error("Unexpected metadata fetch"); };
-      using db = new Database(filename);
+      using db = openDatabase(filename);
       const repo = new BooksRepo(db);
       let reads = 0;
       services.client.inspect = async ref => {
@@ -313,7 +294,7 @@ test.each(["lost acknowledgement", "changed cache", "resume", "withdrawn", "chan
         return observation;
       };
       if (scenario === "withdrawn") repo.movies.withdrawRequest(requestId);
-      if (scenario === "changed ownership") db.exec("UPDATE media_torrents SET ownership_tag='Podible TV'");
+      if (scenario === "changed ownership") db.exec("UPDATE torrent_keys SET ownership_tag='Podible TV'");
       if (scenario === "changed cache") db.exec("UPDATE torrent_cache SET key='another provider'");
       if (scenario === "resume" || scenario === "stalled" || scenario === "lost acknowledgement") {
         await run(repo,jobId);
@@ -342,8 +323,7 @@ test("a fresh worker resumes an imported movie from SQLite alone, without search
   try {
     let jobId: number, targetId: number, acquisitionId: number;
     {
-      using db = new Database(filename);
-      runMigrations(db);
+      using db = openDatabase(filename);
       const repo = new BooksRepo(db);
       const settings = repo.ensureSettings();
       settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view" };
@@ -359,7 +339,7 @@ test("a fresh worker resumes an imported movie from SQLite alone, without search
     const before = { ...fixture.stats };
     fixture.clearOffers();
     fixture.setPlexVerified(true);
-    using db = new Database(filename);
+    using db = openDatabase(filename);
     const repo = new BooksRepo(db);
     const settings = repo.getSettings();
     repo.updateSettings({ ...settings, movies: { ...settings.movies, plexViewPath: "/other" } });
@@ -381,9 +361,7 @@ test("a fresh worker resumes an imported movie from SQLite alone, without search
 test("an aborted movie search holds its lane until the provider actually exits", async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "movie-abort-")));
   try {
-    using db = new Database(":memory:");
-    runMigrations(db);
-    finalizeJobJournalMigration(db);
+    using db = openDatabase(":memory:");
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view" };
@@ -428,11 +406,8 @@ test("two SQLite workers admit independent movies but serialize the same item an
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "movie-admission-"));
   try {
     const file = path.join(root, "app.sqlite");
-    using db = new Database(file);
-    db.exec("PRAGMA journal_mode=WAL");
-    runMigrations(db);
-    finalizeJobJournalMigration(db);
-    using second = new Database(file);
+    using db = openDatabase(file);
+    using second = openDatabase(file);
     const a = new BooksRepo(db), b = new BooksRepo(second);
     const settings = a.ensureSettings();
     const user = a.identity.upsertUser({ provider: "local", providerUserId: "test", username: "test", isAdmin: false });
@@ -463,8 +438,7 @@ test("reconciliation does not search; explicit recovery and upgrades preserve cu
   const root = await fs.realpath(
     await fs.mkdtemp(path.join(os.tmpdir(), "movie-maintenance-")),
   );
-  const db = new Database(":memory:");
-  runMigrations(db);
+  const db = openDatabase(":memory:");
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
   settings.movies = {
@@ -509,7 +483,7 @@ test("reconciliation does not search; explicit recovery and upgrades preserve cu
     const old = repo.movies.target(requested.targetId)!.active_version_id;
     fixture.addOffer("scheduled-upgrade", 1920);
     db.query(
-      "UPDATE movie_acquisitions SET created_at='2020-01-01T00:00:00.000Z'",
+      "UPDATE lifecycle_acquisitions SET created_at='2020-01-01T00:00:00.000Z'",
     ).run();
     await reconcileMovies(ctx);
     expect(repo.movies.acquisitions(requested.targetId)).toHaveLength(2);
@@ -550,9 +524,7 @@ test("SQLite owns a movie through registration, a database reopen, a torrent wak
     let id: string, jobId: number, targetId: number;
     const kind = "movie_acquire";
     {
-      using db = new Database(filename);
-      runMigrations(db);
-      finalizeJobJournalMigration(db);
+      using db = openDatabase(filename);
       const repo = new BooksRepo(db);
       const settings = repo.ensureSettings();
       settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view", plexSectionId: section };
@@ -596,7 +568,7 @@ test("SQLite owns a movie through registration, a database reopen, a torrent wak
     }
     let staged: number;
     {
-      using db = new Database(filename);
+      using db = openDatabase(filename);
       const repo = new BooksRepo(db);
       expect(repo.getJob(jobId)?.next_run_at).not.toBeNull();
       expect(repo.operations.signalTransfers("torrent:" + offer.infoHash)).toBe(1);
@@ -615,7 +587,7 @@ test("SQLite owns a movie through registration, a database reopen, a torrent wak
       expect(repo.movies.target(targetId)?.active_version_id).toBeNull();
       staged = repo.movies.publications().find(p => p.target_id === targetId)!.version_id;
     }
-    using db = new Database(filename);
+    using db = openDatabase(filename);
     const repo = new BooksRepo(db);
     expect(repo.operations.get(id)).toMatchObject({ stage: "verify-publication", status: "waiting", lease: null });
     expect(await operationDispatcher(context(repo))()).toBe(true);
@@ -637,14 +609,11 @@ test("SQLite owns a movie through registration, a database reopen, a torrent wak
 test("a Plex wait frees the movie slot and only the matching section resumes verification", async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "movie-plex-wait-")));
   try {
-    using db = new Database(path.join(root, "app.sqlite"));
-    runMigrations(db);
-    finalizeJobJournalMigration(db);
+    using db = openDatabase(path.join(root, "app.sqlite"));
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view", plexSectionId: "7" };
     repo.updateSettings(settings);
-    convertApplication(db);
     const user = repo.identity.upsertUser({ provider: "local", providerUserId: "plex-wait", username: "test" });
     const fixture = createFixtureMovieServices(root);
     fixture.services.timing = { ...fixture.services.timing, plexAttempts: 3, plexRetryMs: 60_000 };
@@ -721,14 +690,11 @@ test("a Plex wait frees the movie slot and only the matching section resumes ver
 test("explicit movie retry renews the Plex verification budget after errors past the deadline", async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "movie-plex-retry-")));
   try {
-    using db = new Database(path.join(root, "app.sqlite"));
-    runMigrations(db);
-    finalizeJobJournalMigration(db);
+    using db = openDatabase(path.join(root, "app.sqlite"));
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view", plexSectionId: "7" };
     repo.updateSettings(settings);
-    convertApplication(db);
     const user = repo.identity.upsertUser({ provider: "local", providerUserId: "plex-retry", username: "test" });
     const { targetId } = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
     const acquisition = queueMovieAcquisition(repo, targetId, "initial").acquisition;
@@ -792,9 +758,7 @@ test("explicit movie retry renews the Plex verification budget after errors past
 test("an indexer wait frees its slot; cancellation fences the old claim and retry stays in SQLite", async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "movie-defer-")));
   try {
-    using db = new Database(":memory:");
-    runMigrations(db);
-    finalizeJobJournalMigration(db);
+    using db = openDatabase(":memory:");
     const repo = new BooksRepo(db);
     const settings = repo.ensureSettings();
     settings.movies = { ...settings.movies, managedRoot: root, plexViewPath: "/view" };

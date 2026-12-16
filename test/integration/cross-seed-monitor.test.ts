@@ -1,12 +1,11 @@
 import { setJob, seedJob } from "../fixtures/jobs";
-import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { InventoryStore } from "@podible/lifecycle/store";
+import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { crossSeedCommandSchema, crossSeedCommandHash, crossSeedRegistrationKey, crossSeedStateKey } from "../../src/media/cross-seed-state";
 import { planContentReuse, reuseDigest } from "../../src/media/reuse-plan";
@@ -20,7 +19,7 @@ import { testWorker } from "../fixtures/native-worker";
 async function fixture(mode: "optimistic" | "verified" | "clone" = "optimistic") {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "optimistic-monitor-")));
   const app = path.join(root, "app.sqlite");
-  let db = new Database(app); runMigrations(db); let repo = new BooksRepo(db);
+  let db = openDatabase(app); let repo = new BooksRepo(db);
   const settings = repo.ensureSettings(); settings.movies.managedRoot = root; repo.updateSettings(settings);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "monitor", username: "monitor", isAdmin: true });
   const request = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
@@ -99,7 +98,7 @@ async function fixture(mode: "optimistic" | "verified" | "clone" = "optimistic")
       inFlightJobId = repo.createJob({ type: "torrent_reuse", nextRunAt: new Date(Date.now()+3600000).toISOString(), payload: { operationId: command.operationId } }).id;
       repo.setJsonState(crossSeedStateKey(command.operationId), { ...repo.crossSeed.receipt(command.operationId)!, jobId: inFlightJobId });
     },
-    restart: async () => { await runtime?.stop(); runtime = undefined; db.close(); db = new Database(app); repo = new BooksRepo(db); },
+    restart: async () => { await runtime?.stop(); runtime = undefined; db.close(); db = openDatabase(app); repo = new BooksRepo(db); },
     close: async () => { await runtime?.stop(); db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 
@@ -131,16 +130,30 @@ test("scheduled monitoring blacklists an exact candidate/plan before record-only
   } finally { guarded.mockRestore(); await f.close(); }
 });
 
-test.each(["monitoring","removing"])("a failed stop protects seed files and admission until confirmed absent (converted while %s)", async status => {
+test.each(["monitoring","removing"])("a failed stop protects seed files and admission until confirmed absent (upgraded while %s)", async status => {
   const f = await fixture();
   try {
-    f.db.exec("INSERT INTO managed_content_files VALUES('source','source.mkv',15,'{}','now')");
-    if (status === "removing") {
-      const previous = f.repo.crossSeed.optimisticRegistration(f.command.operationId)!;
-      f.repo.setJsonState("cross-seed:optimistic:" + f.command.operationId,{...previous,status});
-      f.repo.setJsonState("cross-seed:incompatible:" + reuseDigest([f.ref.nativeId,f.plan.id]),{});
-    }
-    convertApplication(f.db);
+    f.db.transaction(() => {
+      new InventoryStore(f.db).claim({ id: "managed:source", path: "source.mkv", sizeBytes: f.bytes.length });
+      f.db.exec("INSERT INTO managed_content_file_keys(id,probe_json,created_at) VALUES('source','{}','now')");
+    })();
+    if (status === "removing") f.repo.crossSeed.markIncompatible(f.ref.nativeId, f.plan.id, "mismatch", f.command.operationId);
+    // Revision 18 had no feed history before confirmation or after detecting
+    // a mismatch. Startup must recover the file claim from the saved plan.
+    f.db.exec(`UPDATE lifecycle_installation SET revision=18;
+      DROP TABLE lifecycle_seed_files;
+      CREATE TABLE lifecycle_seed_files(
+        transfer_id TEXT NOT NULL REFERENCES lifecycle_transfers ON DELETE CASCADE,
+        file_id TEXT NOT NULL REFERENCES lifecycle_files ON DELETE CASCADE,
+        acquisition_id TEXT,
+        FOREIGN KEY(acquisition_id,transfer_id) REFERENCES lifecycle_acquisition_transfers,
+        UNIQUE(transfer_id,file_id,acquisition_id)
+      ) STRICT;
+      CREATE UNIQUE INDEX lifecycle_imported_seeds ON lifecycle_seed_files(transfer_id,file_id) WHERE acquisition_id IS NULL;
+      CREATE INDEX lifecycle_seed_consumers_by_file ON lifecycle_seed_files(file_id);
+      CREATE TABLE cross_seed_file_history(source_id TEXT NOT NULL,torrent_id INTEGER NOT NULL,
+        operation_id TEXT NOT NULL,seeded_at TEXT NOT NULL,PRIMARY KEY(source_id,torrent_id)) WITHOUT ROWID;`);
+    await f.restart();
     const receipt = f.repo.crossSeed.receipt(f.command.operationId)!;
     expect(f.db.query("SELECT file_id FROM lifecycle_seed_files WHERE seeded_at IS NULL").values()).toEqual([["managed:source"]]);
     if (status === "monitoring") f.repo.crossSeed.recordOutcome(receipt,receipt.outcome!,["source"]);
@@ -247,7 +260,7 @@ test.each(["foreign-owner", "changed-source", "primary-binding", "active-job"])(
     if (failure === "active-job") f.inFlight();
     if (failure === "primary-binding") {
       const acquisition = f.repo.movies.startAcquisition(f.command.scope.targetId, "initial", () => f.repo.createJob({ type: "metadata_hydration" }).id).acquisition;
-      f.db.query("INSERT INTO movie_acquisition_downloads(acquisition_id,torrent_id) VALUES(?,?)").run(acquisition.id, f.record.id);
+      f.db.query("INSERT INTO lifecycle_acquisition_transfers(acquisition_id,transfer_id) VALUES('movie:' || ?,'torrent:' || ?)").run(acquisition.id, f.record.id);
     }
     await f.collect(); expect(f.counts()).toEqual({ stops: 0, removals: 0 });
     expect(f.repo.crossSeed.isIncompatible(f.ref.nativeId, f.plan.id)).toBe(false);

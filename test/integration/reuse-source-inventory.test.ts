@@ -5,9 +5,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
-import { torrentReads } from "../../src/db/lifecycle/transfers";
+import { application } from "../fixtures/application";
 import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { crossSeedPlan } from "../../src/media/cross-seed";
@@ -23,7 +21,7 @@ import { rehearseSources } from "../../scripts/rehearse-tv-sources";
 
 async function fixture(options: { sealed?: boolean; published?: boolean; journal?: boolean; oldTorrents?: number; oldProofs?: number } = {}) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "reuse-source-inventory-")));
-  const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
+  const db = application(path.join(root, "app.sqlite"), options.journal ? "converted" : "fresh");
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.tv.managedRoot = root; repo.updateSettings(settings);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "inventory", username: "inventory", isAdmin: true });
@@ -201,7 +199,7 @@ test("incomplete or unsealed canonical downloads cannot enter the source pool", 
   const complete = await fixture();
   try {
     const snapshot = { ...complete.source, state: "downloading", complete: false, bytesDone: 3, sizeBytes: 15, message: null };
-    complete.db.query(`UPDATE ${torrentReads(complete.db).keys} SET observation_json=? WHERE id=?`).run(JSON.stringify(snapshot), complete.torrentId);
+    complete.db.query(`UPDATE torrent_keys SET observation_json=? WHERE id=?`).run(JSON.stringify(snapshot), complete.torrentId);
     expect(await complete.inventory()).toHaveLength(0);
   } finally { await complete.close(); }
 });
@@ -218,21 +216,19 @@ test("same-size mutation and replaced inodes of unpublished members are not trus
   } finally { await f.close(); }
 });
 
-test.each([false, true])("foreign ownership, other targets, changed client identities and escaped roots cannot contribute files (converted: %s)", async converted => {
+test("foreign ownership, other targets, changed client identities and escaped roots cannot contribute files", async () => {
   const f = await fixture();
   try {
-    if (converted) convertApplication(f.db);
-    const { keys, shared } = torrentReads(f.db);
-    const setClient = (client: string) => f.db.query(`UPDATE ${shared ? "lifecycle_transfers" : keys} SET client_id=? WHERE id=?`)
-      .run(client, shared ? "torrent:" + f.torrentId : f.torrentId);
+    const setClient = (client: string) => f.db.query(`UPDATE lifecycle_transfers SET client_id=? WHERE id=?`)
+      .run(client, "torrent:" + f.torrentId);
     expect(await f.inventory()).toHaveLength(3);
-    f.db.query(`UPDATE ${keys} SET ownership_tag='Podible Movies' WHERE id=?`).run(f.torrentId);
+    f.db.query(`UPDATE torrent_keys SET ownership_tag='Podible Movies' WHERE id=?`).run(f.torrentId);
     expect(await f.inventory()).toHaveLength(0);
-    f.db.query(`UPDATE ${keys} SET ownership_tag='Podible TV' WHERE id=?`).run(f.torrentId);
+    f.db.query(`UPDATE torrent_keys SET ownership_tag='Podible TV' WHERE id=?`).run(f.torrentId);
     setClient(`transmission:${randomUUID()}`);
     expect(await f.inventory()).toHaveLength(0);
     setClient(f.source.ref.clientId);
-    f.db.query(`UPDATE ${keys} SET location_json=? WHERE id=?`)
+    f.db.query(`UPDATE torrent_keys SET location_json=? WHERE id=?`)
       .run(JSON.stringify({ rootId: "tv", relativePath: "../foreign" }), f.torrentId);
     await expect(f.inventory()).rejects.toThrow("escaped");
     expect(f.repo.crossSeed.sourceDownloads({ media: "tv", targetId: f.scope.targetId + 1 })).toEqual([]);

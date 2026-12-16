@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { copyTerminalHistory, verifyTerminalHistory } from "./terminal-history";
-import { runMigrations } from "../src/db/offline-migrations";
+import { openDatabase } from "../src/db";
 import { OperationStore, type Claim } from "../src/db/operations";
 import { jobOperationInput, operationId, operationJobs } from "../src/db/operation-jobs";
 import { jobPolicy } from "../src/job-types";
@@ -43,9 +43,6 @@ async function convert(domain: string, journal: string,
     copyFileSync(domain, path);
     using db = new Database(path, constants.SQLITE_OPEN_READWRITE | constants.SQLITE_OPEN_URI);
     db.exec("PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE");
-    runMigrations(db);
-    const sources = convertTvEvidence(path, journal);
-    if (sources.incomplete) throw new Error("Unresolved TV sources");
     const uri = pathToFileURL(journal);
     uri.search = "?mode=ro&immutable=1";
     db.query("ATTACH DATABASE ? AS history").run(uri.toString());
@@ -72,10 +69,15 @@ async function convert(domain: string, journal: string,
     if (rows.length > 1) throw new Error("Unmapped concurrent active work");
     // A rehearsal may exercise a simulated wake. Never ship the result of
     // an experiment, an expired lease or a partially published file change.
-    if (destination && (exercise || rows.length || drainBlocker(db)))
+    if (destination && (exercise || rows.length))
       throw new Error("Drain active work before staging");
     const archive = copyTerminalHistory(db, journal);
     if (archive.count !== inactive) throw new Error("Historical count mismatch");
+    // The converter needs archived terminal states and the original run IDs.
+    // Complete conversion before consulting the shared publication drain fence.
+    const sources = convertTvEvidence(path, journal);
+    if (sources.incomplete) throw new Error("Unresolved TV sources");
+    if (destination && drainBlocker(db)) throw new Error("Drain active work before staging");
     // Release old tokens only on the private copy, after checking the linked run.
     db.exec("UPDATE job_executions SET owner_token=NULL WHERE run_id IN (SELECT run_id FROM terminal_history)");
     function bindApplication() {
@@ -125,7 +127,7 @@ async function convert(domain: string, journal: string,
       if (operations.claim(row.type, options)) throw new Error("Early wake");
       now++;
       bindApplication();
-      using reopened = new Database(path);
+      using reopened = openDatabase(path);
       const resumed = new OperationStore(reopened, () => {}, () => exercise ? Math.max(now, Date.now()) : now);
       const api = new BooksRepo(reopened);
       if (api.getJobStatus(row.id) !== "queued") throw new Error("API handoff failed");
@@ -146,22 +148,26 @@ async function convert(domain: string, journal: string,
       results.push({ ...progress, round: cursor.round, wake: new Date(now).toISOString() });
     }
     db.exec("DETACH DATABASE history");
-    using detached = new Database(path);
-    const api = new BooksRepo(detached);
-    const activity = api.listActivityJobs();
     const failed = terminal.filter(row => row.status === "failed").reduce((sum, row) => sum + row.n, 0);
-    if (activity.length !== failed + rows.length ||
-        activity.filter(job => job.status === "failed").length !== failed)
-      throw new Error("Activity mismatch");
-    const report = { inactive, failed, sources, verified: verifyTerminalHistory(detached, archive, operationJobs(detached, new OperationStore(detached, () => {})).reader), backfills: results };
+    let verified: number;
+    {
+      using detached = openDatabase(path);
+      const activity = new BooksRepo(detached).listActivityJobs();
+      if (activity.length !== failed + rows.length ||
+          activity.filter(job => job.status === "failed").length !== failed)
+        throw new Error("Activity mismatch");
+      verified = verifyTerminalHistory(detached, archive, operationJobs(detached, new OperationStore(detached, () => {})).reader);
+    }
+    const report = { inactive, failed, sources, verified, backfills: results };
     if (stamp() !== before) throw new Error("Backup changed during conversion");
     if (destination) {
       // Preserve rowids referenced by registration receipts. VACUUM INTO
-      // can renumber them. Our private main database is not using WAL.
+      // can renumber them. Fold startup's WAL back into the private file.
+      db.exec("PRAGMA main.journal_mode=DELETE");
       // macOS SQLite may leave an inert -shm after switching this private
       // copy from WAL to DELETE. Require the actual mode and no write log;
       // external backups and staged output still reject every sidecar.
-      if (db.inTransaction || detached.inTransaction ||
+      if (db.inTransaction ||
           db.query<{ journal_mode: string }, []>("PRAGMA main.journal_mode").get()?.journal_mode !== "delete" ||
           existsSync(path + "-wal") || existsSync(path + "-journal"))
         throw new Error("Private copy not ready for staging");
@@ -170,7 +176,8 @@ async function convert(domain: string, journal: string,
       try {
         copyFileSync(path, output, fsConstants.COPYFILE_EXCL);
         {
-          using staged = new Database(output);
+          // Startup already ran on the private copy. Do not re-enable WAL on the export.
+          using staged = new Database(output, { readonly: true });
           const reopened = new BooksRepo(staged);
           if (reopened.listActivityJobs().length !== failed ||
               staged.query<{ integrity_check: string }, []>("PRAGMA integrity_check").get()?.integrity_check !== "ok" ||

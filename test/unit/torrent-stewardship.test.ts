@@ -1,11 +1,10 @@
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { hasTorrentStewardshipBindings, TorrentStewardship, type StewardshipConnection } from "../../src/media/torrent-stewardship";
 import { MINIMUM_SEED_SECONDS, STEWARDSHIP_INTERVAL_MS } from "../../src/media/torrent-stewardship-types";
@@ -30,7 +29,7 @@ function tracker(now: number, result = "Success", succeeded = true) {
 }
 async function setup() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "torrent-stewardship-")));
-  const db = new Database(path.join(root, "domain.sqlite")); runMigrations(db);
+  const db = openDatabase(path.join(root, "domain.sqlite"));
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.libraryRoot = path.join(root, "library"); settings.movies.managedRoot = path.join(root, "movies"); settings.tv.managedRoot = path.join(root, "tv");
   repo.updateSettings(settings);
@@ -43,8 +42,8 @@ async function setup() {
   for (const media of ["movies", "tv"] as const) {
     const directory = path.join(settings[media === "movies" ? "movies" : "tv"].managedRoot, "downloads", hashes[media]);
     await fs.mkdir(directory, { recursive: true });
-    db.query("INSERT INTO media_torrents(client_id,native_id,location_json,offer_key) VALUES(?,?,?,?)")
-      .run(privateId, hashes[media], JSON.stringify({ rootId: media, relativePath: hashes[media] }), "private-source");
+    new TorrentRecordsRepo(db).reserve({ clientId: privateId, nativeId: hashes[media] },
+      { rootId: media, relativePath: hashes[media] }, "private-source");
   }
   let now = nowStart;
   const rows: DaemonRow[] = (["books", "movies", "tv"] as const).map((media) => ({
@@ -72,7 +71,7 @@ test("status is bounded and read-only: never queries the daemon, initializes set
     expect(s.service.status({ source: "books" }).items[0]).toMatchObject({ media: "books", observation: null, stale: true, retirementAllowed: false });
     expect(s.service.status({ source: "screen" }).items.map((item) => item.media)).toEqual(["movies", "tv"]);
     expect(s.calls).toEqual([]); expect(s.db.query("SELECT * FROM app_state").all()).toEqual(before);
-    const empty = new Database(":memory:"); runMigrations(empty);
+    const empty = openDatabase(":memory:");
     try {
       new TorrentStewardship(new BooksRepo(empty), { connection: null }).status();
       expect((empty.query("SELECT COUNT(*) AS n FROM settings").get() as { n: number }).n).toBe(0);
@@ -80,10 +79,9 @@ test("status is bounded and read-only: never queries the daemon, initializes set
   } finally { await s.close(); }
 });
 
-test.each(["legacy", "shared"])("%s collection rotates bounded books/movie/TV batches and persists safe actual seed observations across repository recreation", async layout => {
+test("collection rotates bounded books/movie/TV batches and persists safe actual seed observations across repository recreation", async () => {
   const s = await setup();
   try {
-    if (layout === "shared") convertApplication(s.db);
     expect(await s.collect()).toMatchObject({ source: "books", observedCount: 1 });
     expect(await s.collect()).toMatchObject({ source: "screen", observedCount: 2 });
     expect(s.calls.map((call) => call.ids)).toEqual([[hashes.books], [hashes.movies, hashes.tv]]);
@@ -91,7 +89,7 @@ test.each(["legacy", "shared"])("%s collection rotates bounded books/movie/TV ba
       expect(call.ids.length).toBeLessThanOrEqual(50);
       for (const forbidden of ["metainfo", "torrentFile", "magnetLink", "trackerList", "files", "name"]) expect(call.fields).not.toContain(forbidden);
     }
-    const reopened = new Database(path.join(s.root, "domain.sqlite"));
+    const reopened = openDatabase(path.join(s.root, "domain.sqlite"));
     try {
       const persisted = new TorrentStewardship(new BooksRepo(reopened), { connection: s.engine, now: s.now }).status();
       expect(persisted.items[0]!.observation).toMatchObject({ ownership: "verified-private-binding", trackerState: "healthy", state: "seeding",
@@ -106,8 +104,8 @@ test.each(["legacy", "shared"])("%s collection rotates bounded books/movie/TV ba
 test("only the current private client bindings are queried, never foreign/rTorrent rows or empty ids", async () => {
   const s = await setup();
   try {
-    s.db.query("UPDATE media_torrents SET client_id=? WHERE native_id=?").run(foreignId, hashes.books);
-    s.db.query("UPDATE media_torrents SET client_id=? WHERE native_id=?").run("rtorrent:external", hashes.movies);
+    s.db.query("UPDATE lifecycle_transfers SET client_id=? WHERE native_id=?").run(foreignId, hashes.books);
+    s.db.query("UPDATE lifecycle_transfers SET client_id=? WHERE native_id=?").run("rtorrent:external", hashes.movies);
     expect(await s.collect()).toMatchObject({ source: "books", observedCount: 0, excludedCount: 1 });
     expect(s.calls).toEqual([]);
     expect(await s.collect()).toMatchObject({ source: "screen", observedCount: 1, excludedCount: 1 });
@@ -164,7 +162,7 @@ test("three distinct consistent spaced announcements establish repeated unregist
     s.advance(); s.rows[0]!.trackerStats = [tracker(s.now(), "Torrent not found", false)];
     await s.collectBooks(); expect(s.bookObservation()).toMatchObject({ consistentUnregisteredAnnouncements: 3, repeatedUnregistered: true, seedProtection: "minimum-met" });
     expect(s.service.status().items[0]!.retirementAllowed).toBe(false);
-    expect(s.db.query("SELECT * FROM media_torrents").all()).toHaveLength(3);
+    expect(s.db.query("SELECT * FROM torrent_keys").all()).toHaveLength(3);
     expect(await fs.stat(path.join(s.bookRoot, hashes.books))).toBeDefined();
     s.rows[0]!.secondsSeeding = 1;
     s.advance(); s.rows[0]!.trackerStats = [tracker(s.now(), "Unregistered torrent", false)];
@@ -222,7 +220,7 @@ test("binding changes during daemon I/O cannot attribute observations to a rebou
   try {
     const service = new TorrentStewardship(s.repo, { now: s.now, connection: { clientId: privateId, async get(ids, fields) {
       const value = await s.engine.get(ids, fields);
-      s.db.query("UPDATE book_torrent_bindings SET book_id=book_id+1").run();
+      s.db.query("UPDATE book_torrent_owners SET book_id=book_id+1").run();
       return value;
     } } });
     expect(await service.collect({ operationId: randomUUID() })).toMatchObject({ observedCount: 0 });
@@ -273,7 +271,7 @@ test("routine acquisition telemetry updates do not invalidate the binding, while
   try {
     await s.collect(); await s.collect();
     const before = s.service.status({ source: "screen" }).items[0]!.observation;
-    s.db.query("UPDATE media_torrents SET observation_json=? WHERE native_id=?").run(JSON.stringify({ complete: true }), hashes.movies);
+    s.db.query("UPDATE torrent_keys SET observation_json=? WHERE transfer_id IN (SELECT id FROM lifecycle_transfers WHERE native_id=?)").run(JSON.stringify({ complete: true }), hashes.movies);
     expect(s.service.status({ source: "screen" }).items[0]!.observation).toEqual(before);
     s.rows[0]!.error = 3;
     await s.collectBooks();
@@ -366,8 +364,8 @@ test("real Reflow cancellation during daemon I/O fences all observation/receipt 
     }
     await Bun.sleep(30);
     expect(s.db.query("SELECT * FROM app_state WHERE key LIKE 'torrent-stewardship:%'").all()).toEqual([]);
-    expect(s.db.query("SELECT * FROM book_torrent_bindings").all()).toHaveLength(1);
-    expect(s.db.query("SELECT * FROM media_torrents").all()).toHaveLength(3);
+    expect(s.db.query("SELECT * FROM book_torrent_owners").all()).toHaveLength(1);
+    expect(s.db.query("SELECT * FROM torrent_keys").all()).toHaveLength(3);
     expect(s.service.status().items[0]!.observation).toBeNull();
   } finally { release(); await runtime?.stop(); await s.close(); }
 }, 15_000);
@@ -375,10 +373,10 @@ test("real Reflow cancellation during daemon I/O fences all observation/receipt 
 test("scheduler eligibility retains orphaned book seed bindings instead of depending on current books or request targets", async () => {
   const s = await setup();
   try {
-    s.db.query("DELETE FROM books").run(); s.db.query("DELETE FROM media_torrents WHERE id NOT IN (SELECT torrent_id FROM book_torrent_bindings)").run();
+    s.db.query("DELETE FROM books").run(); s.db.query("DELETE FROM torrent_keys WHERE id NOT IN (SELECT torrent_id FROM book_torrent_owners)").run();
     expect(s.repo.catalog.hasBooks()).toBe(false); expect(s.repo.movies.hasTargets()).toBe(false); expect(s.repo.tv.hasTargets()).toBe(false);
     expect(hasTorrentStewardshipBindings(s.repo)).toBe(true);
-    s.db.query("DELETE FROM book_torrent_bindings").run();
+    s.db.query("DELETE FROM book_torrent_owners").run();
     expect(hasTorrentStewardshipBindings(s.repo)).toBe(false);
   } finally { await s.close(); }
 });

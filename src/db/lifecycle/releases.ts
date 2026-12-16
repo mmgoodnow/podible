@@ -1,6 +1,5 @@
 import { ReleaseStore } from "@podible/lifecycle/store";
 import type { Database } from "bun:sqlite";
-import { usesLifecycle } from "./installation";
 
 // SQLite's ->> also returns text for arrays and objects. Only JSON strings
 // identify offers or providers, and historical JSON may be malformed.
@@ -27,7 +26,7 @@ export const tvEvidence = `
 export const supportedProvider = "CASE WHEN count(DISTINCT provider)=1 THEN min(provider) ELSE 'unknown' END";
 
 export function reserveRelease(db: Database, offerKey: string) {
-  if (!usesLifecycle(db) || !offerKey) return;
+  if (!offerKey) return;
   new ReleaseStore(db).reserve("offer:" + offerKey);
 }
 
@@ -39,7 +38,7 @@ function attachOffer(store: ReleaseStore, acquisition: string, key: string) {
 }
 
 export function bindRelease(db: Database, family: "movie" | "tv" | "book", attemptId: number, torrentId: number) {
-  if (!usesLifecycle(db)) return;
+
   const store = new ReleaseStore(db);
   const acquisition = family + ":" + attemptId;
   const row = db.query<{ offer_key: string }, [string, number]>(`
@@ -50,7 +49,7 @@ export function bindRelease(db: Database, family: "movie" | "tv" | "book", attem
 }
 
 export function recordTvRejectionRelease(db: Database, acquisitionId: number, offerKey: string) {
-  if (!usesLifecycle(db)) return;
+
   attachOffer(new ReleaseStore(db), "tv:" + acquisitionId, offerKey);
 }
 
@@ -74,7 +73,7 @@ function refreshProvider(db: Database, id: string) {
 }
 
 export function recordDecisionReleases(db: Database, kind: "movie" | "tv", id: number, decisionJson: string) {
-  if (!usesLifecycle(db) || kind !== "movie") return;
+  if (kind !== "movie") return;
   const store = new ReleaseStore(db);
   const acquisition = "movie:" + id;
   const keys = db.query<{ key: string }, [string,string]>(`
@@ -101,7 +100,7 @@ export function recordDecisionReleases(db: Database, kind: "movie" | "tv", id: n
 }
 
 export function recordTvVersionReleases(db: Database, acquisitionId: number, factsJson: string) {
-  if (!usesLifecycle(db)) return;
+
   const store = new ReleaseStore(db);
   const acquisition = "tv:" + acquisitionId;
   const keys = db.query<{ key: string }, [string,string]>(`
@@ -114,7 +113,7 @@ export function recordTvVersionReleases(db: Database, acquisitionId: number, fac
 }
 
 export function removeBookReleases(db: Database, bookId: number) {
-  if (!usesLifecycle(db)) return;
+
   if (!db.inTransaction) throw new Error("Removing book releases requires a transaction");
   const attempts = "SELECT 'book:' || id FROM book_offers WHERE book_id=?";
   db.run(`DELETE FROM lifecycle_acquisition_releases WHERE acquisition_id IN (${attempts})`, [bookId]);

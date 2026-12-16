@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { initializeApplication, finalizeJobJournalMigration } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import type { MediaType } from "../../src/app-types";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
@@ -59,10 +59,9 @@ function release(
     raw: {},
   };
 }
-function setup(native = false) {
+function setup() {
   const db = new Database(":memory:");
   initializeApplication(db);
-  if (native) finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db);
   repo.ensureSettings();
   const ctx: BookFeedContext & IndexerFeedContext = {
@@ -378,7 +377,7 @@ test("same-revision receipts deduplicate a new matching job, while a new prefere
 });
 
 test("SQLite feed dispatch preserves a paid decision while another acquisition is busy", async () => {
-  const f = setup(true);
+  const f = setup();
   try {
     const book = f.book();
     const releaseIds = f.ingest([release("one")]);

@@ -1,11 +1,10 @@
-import { assertPublicationLinks, checkSharedLinks, oldPublisherEvidence, publicationReads, publicationSql } from "./publication-reads";
+import { assertPublicationLinks, checkSharedLinks, oldPublisherEvidence, publicationSql } from "./publication-reads";
 import { videoMembers } from "./video-members";
 import { versionHistory } from "./video-versions";
 import type { Database } from "bun:sqlite";
 import { IncompletePublication, VersionStore } from "@podible/lifecycle/store";
 import { executionJoin, liveExecution } from "../execution-link";
 import { publicationBatches, publicationScopeColumn } from "@podible/lifecycle/schema";
-import { usesLifecycle } from "./installation";
 
 type Family = "movie" | "tv";
 
@@ -23,7 +22,7 @@ function publisherExecution(db: Database, family: Family, owner: number, shared:
 function previousPublisher(db: Database, family: Family, target: number, version: number, converted: boolean, active = false) {
   const table = family + (converted ? "_attempt_keys" : "_acquisitions");
   const rows = db.query<{id:number},[number,number]>(`
-    SELECT a.id FROM ${table} a JOIN ${versionHistory(converted,family)} v ON v.version_id=?1
+    SELECT a.id FROM ${table} a JOIN ${converted ? versionHistory(family) : `(SELECT id AS version_id,acquisition_id,created_at FROM ${family}_versions)`} v ON v.version_id=?1
     WHERE a.target_id=?2 AND ${oldPublisherEvidence(family)}`).all(version,target);
   if (rows.length < 2) return rows[0]?.id ?? null;
   if (active) return "ambiguous";
@@ -41,7 +40,7 @@ function previousPublisher(db: Database, family: Family, target: number, version
 // Only resume old, unacknowledged promotions, including retryable cleanup
 // failures. An archived job or a second matching attempt is not proof.
 export function bindActivePublishers(db: Database) {
-  const {movies,episodes} = publicationSql(true);
+  const {movies,episodes} = publicationSql();
   for (const family of ["movie","tv"] as const) {
     const selected = family === "movie"
       ? `SELECT id AS target_id,active_version_id AS version_id FROM ${movies}`
@@ -81,9 +80,8 @@ export function bindPublishers(db: Database, converted: boolean) {
 }
 
 export function publicationOwner(db: Database, family: Family, target: number) {
-  const shared = usesLifecycle(db);
   const scope = family + ":" + target;
-  if (shared) {
+  {
     const row = db.query<{publisher_id:string|null; id:number|null},[number,string]>(`
       SELECT f.publisher_id,k.id FROM lifecycle_publication_intents f
       LEFT JOIN ${family}_attempt_keys k ON '${family}:' || k.id=+f.publisher_id AND k.target_id=?
@@ -97,9 +95,8 @@ export function publicationOwner(db: Database, family: Family, target: number) {
   // Never let one unbound historical intent prevent other titles starting.
   const row = db.query<{version_id:number},[number]>(
     `SELECT version_id FROM ${pendingPublications(db,family)} WHERE target_id=?`).get(target);
-  if (!row && shared) throw new IncompletePublication(scope);
-  if (!row) return undefined;
-  const owner = previousPublisher(db,family,target,row.version_id,shared);
+  if (!row) throw new IncompletePublication(scope);
+  const owner = previousPublisher(db,family,target,row.version_id,true);
   if (owner === "ambiguous") throw new IncompletePublication(scope);
   return owner;
 }
@@ -114,17 +111,13 @@ export function publicationRecovery(db: Database, family: Family, row: PendingPu
   if (!db.query(`SELECT 1 FROM ${pendingPublications(db,family)}
       WHERE target_id=? AND version_id=? AND expected_revision=?`).get(target,version,revision)) return "gone";
   const owner = publicationOwner(db,family,target);
-  const shared = usesLifecycle(db);
+
   if (owner != null) {
-    const live = publisherExecution(db,family,owner,shared);
+    const live = publisherExecution(db,family,owner,true);
     if (live === null) throw new IncompletePublication(scope);
     if (live) return "wait";
   }
-  if (shared) return new VersionStore(db).recovery(scope,family + ":" + version);
-  const selected = family === "movie"
-    ? "SELECT 1 FROM movie_targets WHERE id=? AND active_version_id=?"
-    : "SELECT 1 FROM tv_active_episodes WHERE target_id=? AND version_id=?";
-  return db.query(selected).get(target,version) ? "verify" : "abort";
+  return new VersionStore(db).recovery(scope,family + ":" + version);
 }
 
 // Keep the optimistic concurrency fence for the whole operation, even
@@ -193,7 +186,6 @@ export function upgradeBatches(db: Database) {
 }
 
 export function pendingPublications(db: Database, family: Family) {
-  if (!usesLifecycle(db)) return family + "_publications";
   return `(SELECT t.id AS target_id,v.id AS version_id,f.expected_revision,f.created_at
     FROM lifecycle_publication_intents f
     JOIN ${family}_target_keys t ON f.scope=t.scope
@@ -201,20 +193,17 @@ export function pendingPublications(db: Database, family: Family) {
 }
 
 export function publicationScope(db: Database, family: Family, work: number, key: string, policy: string, at: string) {
-  const converted = usesLifecycle(db);
-  const table = family + (converted ? "_target_keys" : "_targets");
+  const table = family + ("_target_keys");
   const column = family === "movie" ? "movie_id" : "entry_id";
   const row = db.query<{ id: number }, [number,string,string,string]>(`
     INSERT INTO ${table}(${column},policy_key,policy_json,created_at) VALUES(?,?,?,?)
     ON CONFLICT(${column},policy_key) DO UPDATE SET policy_key=excluded.policy_key RETURNING id
   `).get(work,key,policy,at)!;
-  if (converted) new VersionStore(db).ensureScope(family + ":" + row.id);
+  new VersionStore(db).ensureScope(family + ":" + row.id);
   return row;
 }
 
 export function advanceTv(db: Database, target: number, revision: number) {
-  if (!usesLifecycle(db))
-    return db.run("UPDATE tv_targets SET revision=revision+1 WHERE id=? AND revision=?",[target,revision]);
   return new VersionStore(db).advance("tv:" + target,revision);
 }
 
@@ -235,15 +224,11 @@ function publicationItems(db: Database, family: Family, target: number, version:
 export function stagePublication(db: Database, family: Family, target: number, id: number, revision: number,
   selected?: readonly string[], publisherId?: number) {
   const at = new Date().toISOString();
-  const shared = usesLifecycle(db);
-  const table = family + (shared ? "_attempt_keys" : "_acquisitions");
+
+  const table = family + ("_attempt_keys");
   if (publisherId !== undefined && !db.query(`SELECT 1 FROM ${table} WHERE id=? AND target_id=?`).get(publisherId,target))
     throw new Error("Publisher does not own this scope");
-  if (!shared) {
-    db.run(`INSERT INTO ${family}_publications(target_id,version_id,expected_revision,created_at) VALUES(?,?,?,?)`,
-      [target,id,revision,at]);
-    return;
-  }
+
   const scope = family + ":" + target;
   const version = family + ":" + id;
   const store = new VersionStore(db);
@@ -259,7 +244,6 @@ export function stagePublication(db: Database, family: Family, target: number, i
 }
 
 export function stagedEpisodes(db: Database, version: number) {
-  if (!usesLifecycle(db)) return null;
   return db.query<{ episode: number }, [string]>(`
     SELECT i.episode_id AS episode FROM lifecycle_publications p JOIN lifecycle_tv_items i USING(item_id)
     WHERE p.version_id=? AND p.status='staged' ORDER BY i.episode_id`)
@@ -267,19 +251,12 @@ export function stagedEpisodes(db: Database, version: number) {
 }
 
 export function clearPublication(db: Database, family: Family, target: number, id: number) {
-  if (!usesLifecycle(db)) {
-    db.run(`DELETE FROM ${family}_publications WHERE target_id=? AND version_id=?`,[target,id]);
-    return;
-  }
   const scope = family + ":" + target;
   const version = family + ":" + id;
   new VersionStore(db).clear(scope,version);
 }
 
 export function selectMovie(db: Database, target: number, version: number | null, revision: number, verified = false) {
-  if (!usesLifecycle(db))
-    return db.run("UPDATE movie_targets SET active_version_id=?,revision=revision+1 WHERE id=? AND revision=?",
-      [version,target,revision]);
   const scope = "movie:" + target;
   const store = new VersionStore(db);
   if (verified || db.query("SELECT 1 FROM lifecycle_publication_intents WHERE scope=?").get(scope)) {
@@ -301,11 +278,6 @@ export function selectMovie(db: Database, target: number, version: number | null
 
 export function promoteEpisodes(db: Database, target: number, entry: number, episodes: readonly number[],
   version: number, revision: number) {
-  if (!usesLifecycle(db)) {
-    if (!advanceTv(db,target,revision).changes) throw new Error("TV target changed during publication");
-    for (const episode of episodes) selectEpisode(db,target,entry,episode,version);
-    return;
-  }
   const scope = "tv:" + target;
   const items = episodes.map(episode => scope + ":" + episode);
   new VersionStore(db).promote("tv:" + version,items,items,{scope,revision});
@@ -313,12 +285,6 @@ export function promoteEpisodes(db: Database, target: number, entry: number, epi
 }
 
 export function selectEpisode(db: Database, target: number, entry: number, episode: number, version: number, restore = false) {
-  if (!usesLifecycle(db)) {
-    db.run(`INSERT INTO tv_active_episodes(target_id,entry_id,episode_id,version_id) VALUES(?,?,?,?)
-      ${restore ? "" : "ON CONFLICT(target_id,episode_id) DO UPDATE SET version_id=excluded.version_id"}`,
-      [target,entry,episode,version]);
-    return;
-  }
   const item = `tv:${target}:${episode}`;
   if (restore && db.query("SELECT 1 FROM lifecycle_publications WHERE item_id=? AND status='active'").get(item))
     throw new Error("TV season selection changed");
@@ -327,8 +293,6 @@ export function selectEpisode(db: Database, target: number, entry: number, episo
 }
 
 export function deselectEpisode(db: Database, target: number, episode: number, version: number) {
-  if (!usesLifecycle(db))
-    return db.run("DELETE FROM tv_active_episodes WHERE target_id=? AND episode_id=? AND version_id=?",[target,episode,version]);
   return db.run("DELETE FROM lifecycle_publications WHERE item_id=? AND version_id=? AND status='active'",
     [`tv:${target}:${episode}`,"tv:" + version]);
 }
@@ -336,7 +300,7 @@ export function deselectEpisode(db: Database, target: number, episode: number, v
 export function clearEpisodes(db: Database, target: number, file?: string) {
   assertPublicationLinks(db,"tv",target);
   const selected = db.query<{ episode_id: number; version_id: number }, [number,string|null,string|null]>(`
-    SELECT episode_id,version_id FROM ${publicationReads(db).episodes} a WHERE target_id=? AND (? IS NULL OR EXISTS(
+    SELECT episode_id,version_id FROM ${publicationSql().episodes} a WHERE target_id=? AND (? IS NULL OR EXISTS(
       SELECT 1 FROM ${videoMembers(db,"tv")} f WHERE f.file_id=? AND f.version_id=a.version_id
         AND f.episode_id=a.episode_id))`).all(target,file ?? null,file ?? null);
   for (const row of selected) deselectEpisode(db,target,row.episode_id,row.version_id);

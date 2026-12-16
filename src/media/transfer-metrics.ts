@@ -1,6 +1,6 @@
 import { publishedBooks } from "../db/lifecycle/book-editions";
-import { publicationReads } from "../db/lifecycle/publication-reads";
-import { bookRegistrationSql, videoTransferSource } from "../db/lifecycle/transfer-links";
+import { publicationSql } from "../db/lifecycle/publication-reads";
+import { bookRegistrationSql, sharedVideoTransfers } from "../db/lifecycle/transfer-links";
 import { torrentSql } from "../db/lifecycle/transfers";
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
@@ -90,9 +90,9 @@ export class TransferMetricsRepo {
   private contentSources?: ReturnType<TransferMetricsRepo["catalogSources"]>;
   private get sources() { return this.contentSources ??= this.catalogSources(); }
   private catalogSources() {
-    const { shared, moviePolicies, tvPolicies } = publicationReads(this.db);
-    const transfers = videoTransferSource(shared);
-    return { ...torrentSql(shared), registrations: bookRegistrationSql(shared), moviePolicies, tvPolicies, offers: shared ? "book_offers" : "releases",
+    const { moviePolicies, tvPolicies } = publicationSql();
+    const transfers = sharedVideoTransfers;
+    return { ...torrentSql(), registrations: bookRegistrationSql(), moviePolicies, tvPolicies, offers: "book_offers",
       refs: `SELECT target_id,'movie' FROM ${transfers("movie")} WHERE torrent_id=?1
         UNION SELECT target_id,'tv' FROM ${transfers("tv")} WHERE torrent_id=?1` };
   }
@@ -212,7 +212,7 @@ export class TransferMetricsRepo {
     return { ...sample, stale: sample.stale || !(age >= 0 && age <= 180_000) };
   }
   publishedCounts() {
-    const { movies, episodes } = publicationReads(this.db);
+    const { movies, episodes } = publicationSql();
     return this.db.query(`WITH published_books AS (${publishedBooks(this.db)}),
     published_episodes AS (SELECT entry_id,episode_id FROM ${episodes})
     SELECT (SELECT count(DISTINCT book_id) FROM published_books) AS books,

@@ -5,6 +5,8 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
+import { finalizeJobJournalMigration, initializeApplication, openDatabase } from "../../src/db";
+import { convertApplication } from "../../src/db/lifecycle/application";
 import { runMigrations } from "../../src/db/offline-migrations";
 import { selectMovie } from "../../src/db/lifecycle/publications";
 import { createPodibleFetchHandler } from "../../src/http";
@@ -24,8 +26,7 @@ import { fixtureTvCatalog } from "../fixtures/tv-catalog";
 async function fixture() {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "podible-notifications-")));
   const database = path.join(root, "app.sqlite");
-  const db = new Database(database);
-  runMigrations(db);
+  const db = openDatabase(database);
   const repo = new BooksRepo(db);
   const user = (name: string, isAdmin = false) => repo.identity.upsertUser({ provider: "local", providerUserId: name, username: name, isAdmin });
   const roots = { contentRoot: path.join(root, "objects"), viewRoot: path.join(root, "movies"), serverViewRoot: "/plex/movies" };
@@ -153,7 +154,7 @@ test("movie publication atomically queues email and Pushover once, including a w
     expect(db.query("SELECT key FROM app_state WHERE key GLOB 'notifications:inbox:*'").all()).toEqual([]);
 
     await publishMovieVersion(input);
-    const reopened = new Database(f.database);
+    const reopened = openDatabase(f.database);
     try {
       const { emails, pushes } = await drainDeliveries(new BooksRepo(reopened), 3);
       expect(emails.map(email => email.to[0]).sort()).toEqual([addressFor(owner), addressFor(watcher)].sort());
@@ -320,25 +321,29 @@ test("a TV publication batches notice and watch statements across recipients and
   } finally { await f.close(); }
 });
 
-test("migration drops only inbox history and removes the inbox footer from queued mail", async () => {
-  const f = await fixture();
-  try {
-    const { repo, db } = f;
-    const pending = "notifications:delivery:v1:pending:email";
-    const watch = "notifications:watch:v1:movie:406:1";
-    const done = "notifications:delivery:v1:done:email";
-    const inbox = "notifications:inbox:v1:1:retired";
-    const message = { title: "Available in Plex", message: "Ready in Plex." };
-    const delivery = { channel: "email", attempts: 1, message, binding: "unchanged" };
-    repo.setJsonState(pending, { ...delivery, message: { ...message, message: message.message + "\n\nOpen Podible to view your notification." } });
-    repo.setJsonState(watch, { userId: 1 });
-    repo.setJsonState(done, { state: "accepted" });
-    repo.setJsonState(inbox, { readAt: "old" });
-    db.query("DELETE FROM schema_migrations WHERE id=66").run();
-    runMigrations(db);
-    expect(repo.getJsonState(inbox)).toBeNull();
-    expect(repo.getJsonState<{ userId: number }>(watch)).toEqual({ userId: 1 });
-    expect(repo.getJsonState<{ state: string }>(done)).toEqual({ state: "accepted" });
-    expect(repo.getJsonState<typeof delivery>(pending)).toEqual(delivery);
-  } finally { await f.close(); }
+test("migration drops only inbox history and removes the inbox footer from queued mail", () => {
+  using db = new Database(":memory:");
+  runMigrations(db);
+  db.run("DELETE FROM schema_migrations WHERE id=66");
+  const insert = db.query("INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,'fixture')");
+  const seed = (key: string, value: unknown) => insert.run(key, JSON.stringify(value));
+  const pending = "notifications:delivery:v1:pending:email";
+  const watch = "notifications:watch:v1:movie:406:1";
+  const done = "notifications:delivery:v1:done:email";
+  const inbox = "notifications:inbox:v1:1:retired";
+  const message = { title: "Available in Plex", message: "Ready in Plex." };
+  const delivery = { channel: "email", attempts: 1, message, binding: "unchanged" };
+  seed(pending, { ...delivery, message: { ...message, message: message.message + "\n\nOpen Podible to view your notification." } });
+  seed(watch, { userId: 1 });
+  seed(done, { state: "accepted" });
+  seed(inbox, { readAt: "old" });
+  runMigrations(db);
+  finalizeJobJournalMigration(db);
+  convertApplication(db);
+  initializeApplication(db);
+  const repo = new BooksRepo(db);
+  expect(repo.getJsonState(inbox)).toBeNull();
+  expect(repo.getJsonState<{ userId: number }>(watch)).toEqual({ userId: 1 });
+  expect(repo.getJsonState<{ state: string }>(done)).toEqual({ state: "accepted" });
+  expect(repo.getJsonState<typeof delivery>(pending)).toEqual(delivery);
 });

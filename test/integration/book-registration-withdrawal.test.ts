@@ -1,8 +1,6 @@
-import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import type { Database } from "bun:sqlite";
+import { initializeApplication, openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 
 function fixture(db: Database) {
@@ -31,19 +29,19 @@ function fixture(db: Database) {
   return { repo, first, second, bookId, start };
 }
 
-for (const layout of ["fresh", "converted"]) {
+for (const layout of ["fresh", "revision 25"]) {
   test(`last withdrawal retries the failed discovery once with both original pins (${layout})`, () => {
-    using db = layout === "fresh" ? openDatabase(":memory:") : new Database(":memory:");
-    if (layout === "converted") {
-      runMigrations(db);
-      finalizeJobJournalMigration(db);
-    }
+    using db = openDatabase(":memory:");
     const { repo, first, second, bookId, start } = fixture(db);
     repo.catalog.recordRequest(bookId, second);
     const owner = start();
     repo.operations.checkpoint(owner.claim, owner.state);
     expect(owner.fail()).toBe("failed");
-    if (layout === "converted") convertApplication(db);
+    if (layout === "revision 25") {
+      db.exec(`UPDATE lifecycle_acquisitions SET status='finished',finished_at='old';
+        UPDATE lifecycle_installation SET revision=25`);
+      initializeApplication(db);
+    }
     const current = new BooksRepo(db);
     const failed = current.operations.get(owner.id)!;
     expect(current.catalog.withdrawRequest(bookId, first)).toBe(true);

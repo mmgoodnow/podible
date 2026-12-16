@@ -6,9 +6,10 @@ import { join } from "node:path";
 import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
 import { runMigrations } from "../../src/db/offline-migrations";
 import { convertApplication } from "../../src/db/lifecycle/application";
-import { revision, usesLifecycle } from "../../src/db/lifecycle/installation";
+import { revision } from "../../src/db/lifecycle/installation";
 import { BooksRepo } from "../../src/repo";
 import { triggerAutoAcquire } from "../../src/library/service";
+import { convertAndStart, offlineDatabase, offlineJob } from "../fixtures/offline-lifecycle";
 import { previousPublications } from "../fixtures/previous-publications";
 
 function fixture() {
@@ -32,7 +33,7 @@ test("first boot and offline conversion install identical application objects an
   finalizeJobJournalMigration(converted);
   convertApplication(converted);
   using fresh = openDatabase(f.file);
-  expect(usesLifecycle(fresh)).toBe(true);
+  expect(fresh.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
   expect(fresh.query("SELECT name FROM sqlite_schema WHERE name IN ('movie_versions','tv_versions','media_torrents')").all()).toEqual([]);
   expect(schema(fresh)).toEqual(schema(converted));
   const migrations = (db: Database) => db.query("SELECT id FROM schema_migrations ORDER BY id").values();
@@ -45,7 +46,7 @@ test("first boot and offline conversion install identical application objects an
   expect(() => fresh.run("UPDATE jobs SET acquisition_id='missing' WHERE id=?", [job.id])).toThrow(/FOREIGN KEY/);
   using worker = openDatabase(f.file);
   expect(new BooksRepo(worker).getJob(job.id)).toEqual(job);
-  expect(usesLifecycle(worker)).toBe(true);
+  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
 });
 
 test("revision 24 never discards a physical torrent table and rolls back interrupted view removal", () => {
@@ -66,7 +67,7 @@ test("revision 24 never discards a physical torrent table and rolls back interru
   using worker = openDatabase(f.file);
   expect(worker.query("SELECT id FROM preserved").values()).toEqual([[42]]);
   expect(worker.query("SELECT name FROM sqlite_schema WHERE name='media_torrents'").all()).toEqual([]);
-  expect(usesLifecycle(worker)).toBe(true);
+  expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
 });
 
 test("revision 19 recovers explicit download requirements but not guesses, even after interrupted DDL", () => {
@@ -170,7 +171,7 @@ test("opening revision 14 preserves history without treating surviving links as 
     UPDATE lifecycle_installation SET revision=14`);
   db.close();
   using upgraded = openDatabase(f.file);
-  expect(usesLifecycle(upgraded)).toBe(true);
+  expect(upgraded.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
   expect(upgraded.query("SELECT id,file_manifest FROM lifecycle_versions").get()).toEqual({id:"historical",file_manifest:null});
   expect(upgraded.query("PRAGMA foreign_key_check").values()).toEqual([]);
   expect(upgraded.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
@@ -288,23 +289,25 @@ test("ending a discovery and handing its item to a transfer are fenced by the sa
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
-test("a lost book add prevents duplicate searches before conversion and resumes afterward", () => {
-  using db = new Database(":memory:");
-  db.exec("PRAGMA foreign_keys=ON");
-  runMigrations(db);
-  finalizeJobJournalMigration(db);
-  const { repo,id } = readers(db);
-  const search = triggerAutoAcquire(repo,id,["ebook"]);
-  const run = repo.getJobExecution(search)!.run_id;
-  const claim = repo.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000})!;
-  repo.operations.checkpoint(claim,{v:1,book:id,ebook:{adding:{key:"pending"}}},"select");
-  repo.operations.advance(claim,() => ({to:"retry",reason:"fixture",limit:1,at:Date.now()}));
-  expect(repo.bookReservations(id,["ebook"])).toEqual([{job:search,items:["ebook"],specific:false}]);
-  expect(() => triggerAutoAcquire(repo,id,["ebook"])).toThrow("Retry job " + search);
-  expect(repo.listJobsByType("acquire")).toHaveLength(1);
-  const audio = triggerAutoAcquire(repo,id,["audio"]);
-  convertApplication(db);
+function offlineReader() {
+  const db = offlineDatabase();
+  db.exec(`INSERT INTO users(id,provider,provider_user_id,username,created_at,updated_at)
+      VALUES(1,'local','first','first','then','then');
+    INSERT INTO books(id,title,author,added_by_user_id,added_at,updated_at) VALUES(7,'Atlas','Writer',1,'then','then');
+    INSERT INTO book_requests(book_id,user_id,source,created_at) VALUES(7,1,'direct','then')`);
+  return db;
+}
+
+test("offline conversion resumes a lost book add without duplicating either search", () => {
+  using db = offlineReader();
+  const id = 7;
+  const { id: search, run } = offlineJob(db,id,{bookId:id,media:["ebook"]},{
+    status:"failed",checkpoint:{v:1,book:id,ebook:{adding:{key:"pending"}}},
+  });
+  const { id: audio } = offlineJob(db,id,{bookId:id,media:["audio"]});
+  convertAndStart(db);
   const next = new BooksRepo(db);
+  expect(next.bookReservations(id,["ebook"])).toEqual([{job:search,items:["ebook"],specific:false}]);
   expect(triggerAutoAcquire(next,id,["ebook"])).toBe(search);
   expect(next.getJobExecution(search)!.run_id).toBe(run);
   expect(triggerAutoAcquire(next,id,["audio"])).toBe(audio);
@@ -312,18 +315,13 @@ test("a lost book add prevents duplicate searches before conversion and resumes 
 });
 
 test("a checkpointed format is not reserved by its waiting sibling, even across conversion and retry", () => {
-  using db = new Database(":memory:");
-  db.exec("PRAGMA foreign_keys=ON");
-  runMigrations(db);
-  finalizeJobJournalMigration(db);
-  const { repo,id } = readers(db);
-  const search = triggerAutoAcquire(repo,id);
-  const run = repo.getJobExecution(search)!.run_id;
-  const claim = repo.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000})!;
+  using db = offlineReader();
+  const id = 7;
   const state = {v:1,book:id,audio:"queued"};
-  repo.operations.checkpoint(claim,state,"select");
-  convertApplication(db);
+  const { id: search, run } = offlineJob(db,id,{bookId:id,media:["audio","ebook"]},{checkpoint:state});
+  convertAndStart(db);
   const next = new BooksRepo(db);
+  const claim = next.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000})!;
   expect(next.bookReservations(id,["audio"])).toEqual([]);
   expect(triggerAutoAcquire(next,id,["ebook"])).toBe(search);
   const replacement = triggerAutoAcquire(next,id,["audio"]);
@@ -375,16 +373,12 @@ test("neither a limited feed batch nor operator exclusions replace a full search
 });
 
 test("offline conversion preserves search identity and keeps specific performances separate", () => {
-  using db = new Database(":memory:");
-  db.exec("PRAGMA foreign_keys=ON");
-  runMigrations(db);
-  finalizeJobJournalMigration(db);
-  const { repo,id } = readers(db);
-  const specific = repo.createJob({type:"acquire",bookId:id,payload:{bookId:id,media:["audio"],audioEdition:"narrated"}});
-  const cancelled = repo.createJob({type:"acquire",bookId:id,payload:{bookId:id,media:["audio","audio"]}}).id;
-  repo.markJobCancelled(cancelled);
-  const ebook = triggerAutoAcquire(repo,id,["ebook"]);
-  convertApplication(db);
+  using db = offlineReader();
+  const id = 7;
+  const specific = offlineJob(db,id,{bookId:id,media:["audio"],audioEdition:"narrated"});
+  const { id: cancelled } = offlineJob(db,id,{bookId:id,media:["audio","audio"]},{status:"cancelled"});
+  const { id: ebook } = offlineJob(db,id,{bookId:id,media:["ebook"]});
+  convertAndStart(db);
   const next = new BooksRepo(db);
   expect(triggerAutoAcquire(next,id,["ebook"])).toBe(ebook);
   expect(next.bookReservations(id,["audio"])).toEqual([{job:specific.id,items:["audio"],specific:true}]);
@@ -489,14 +483,13 @@ test("startup refuses a pre-cutover database without changing even its journal m
   {
     using source = new Database(f.file);
     runMigrations(source);
-    new BooksRepo(source);
     source.run("INSERT INTO app_state VALUES ('sentinel','untouched','test')");
     source.exec("PRAGMA journal_mode=DELETE");
   }
   expect(() => openDatabase(f.file)).toThrow("offline lifecycle converter");
   using reopened = new Database(f.file,{readonly:true});
   expect(reopened.query("PRAGMA journal_mode").values()).toEqual([["delete"]]);
-  expect(usesLifecycle(reopened)).toBe(false);
+  expect(reopened.query("SELECT name FROM sqlite_schema WHERE name='lifecycle_installation'").get()).toBeNull();
   expect(reopened.query("SELECT type FROM sqlite_schema WHERE name='movie_requests'").values()).toEqual([["table"]]);
   expect(reopened.query("SELECT * FROM app_state").values()).toContainEqual(["sentinel","untouched","test"]);
 });

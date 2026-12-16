@@ -1,6 +1,5 @@
 import type { Database } from "bun:sqlite";
 import type { TorrentRecord } from "../../media/torrent-records-schema";
-import { usesLifecycle } from "./installation";
 
 // Only read through a proved origin. The registration's original offer is
 // not necessarily the one that supplied this TV version.
@@ -10,16 +9,15 @@ const versionOffer = `JOIN lifecycle_version_releases r
 // Denial evidence only. Without a proved origin, any attempt for this
 // contribution could have supplied the bytes. Never use these rows to
 // authorize replacement, retirement, or control of a registration.
-export function fileDefectCandidates(db: Database, fileId: string) {
-  if (!usesLifecycle(db)) return null;
+export function defectCandidates(db: Database, scope: { fileId: string } | { versionId: string }) {
   return db.query<{ key: string; infoHash: string; heldHash: string | null }, [string]>(`
     SELECT DISTINCT coalesce(substr(r.release_id,length('offer:')+1),k.offer_key,'') AS key,
       coalesce(t.native_id,'') AS infoHash,h.native_id AS heldHash
-    FROM lifecycle_version_files f
-    JOIN lifecycle_versions v ON v.id=f.version_id
+    FROM lifecycle_versions v
+    LEFT JOIN lifecycle_version_files f ON f.version_id=v.id
     LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
-    LEFT JOIN lifecycle_origin_holds h USING(version_id)
-    LEFT JOIN lifecycle_version_transfers o ON o.version_id=f.version_id
+    LEFT JOIN lifecycle_origin_holds h ON h.version_id=v.id
+    LEFT JOIN lifecycle_version_transfers o ON o.version_id=v.id
       AND o.acquisition_id=coalesce(s.acquisition_id,v.acquisition_id) AND h.version_id IS NULL
     LEFT JOIN lifecycle_version_releases r ON r.version_id=o.version_id
       AND r.acquisition_id=o.acquisition_id AND r.release_id GLOB 'offer:?*'
@@ -27,13 +25,11 @@ export function fileDefectCandidates(db: Database, fileId: string) {
       AND (o.transfer_id IS NULL OR a.transfer_id=o.transfer_id)
     LEFT JOIN lifecycle_transfers t ON t.id=a.transfer_id
     LEFT JOIN torrent_keys k ON k.transfer_id=a.transfer_id
-    WHERE f.file_id=?`).all(fileId);
+    WHERE ${"fileId" in scope ? "f.file_id" : "v.id"}=?`).all("fileId" in scope ? scope.fileId : scope.versionId);
 }
 
-// null means an unconverted installation; an empty result is deliberately
-// different: no verified download, even if an attempt has one candidate.
+// An empty result means no verified download, even for a single candidate.
 export function versionDownloads(db: Database, versionId: string) {
-  if (!usesLifecycle(db)) return null;
   return db.query<TorrentRecord,[string]>(`
     SELECT DISTINCT k.id,t.client_id,t.native_id,k.location_json,substr(r.release_id,length('offer:')+1) AS offer_key,
       k.observation_json,k.backend,k.root_path,k.root_token,k.ownership_tag,k.stewardship_binding_json
@@ -54,7 +50,6 @@ export function versionDownloads(db: Database, versionId: string) {
 }
 
 export function lostFileDownloads(db: Database, namespace: "movie-target" | "tv-target", targetId: number) {
-  if (!usesLifecycle(db)) return null;
   return db.query<{ offer_key: string; native_id: string },[string,number]>(`
     SELECT DISTINCT substr(r.release_id,length('offer:')+1) AS offer_key,t.native_id FROM media_content_losses l
     JOIN lifecycle_file_sources s ON s.file_id='managed:' || l.file_id
@@ -74,7 +69,6 @@ type Binding = Pick<TorrentRecord,"id"|"client_id"|"native_id"|"location_json"> 
 // Preview and execution must agree on every file, including when the active
 // selection has already been retired. A partial answer is not a safe plan.
 export function fileOrigins(db: Database, fileIds: string[], itemId?: string) {
-  if (!usesLifecycle(db)) return null;
   const rows = db.query<(TorrentRecord & { file_id: string }) | { id: null },[string,string|null]>(`
     SELECT DISTINCT k.id,t.client_id,t.native_id,k.location_json,k.offer_key,k.observation_json,
       k.backend,k.root_path,k.root_token,k.ownership_tag,k.stewardship_binding_json,ids.value AS file_id
@@ -96,10 +90,6 @@ export function fileOrigins(db: Database, fileIds: string[], itemId?: string) {
 
 export function tvSeedBindings(db: Database, fileIds: string[]): Binding[] {
   const origins = fileOrigins(db,fileIds);
-  if (origins) return origins.map(({ id,client_id,native_id,location_json,file_id }) =>
+  return origins.map(({ id,client_id,native_id,location_json,file_id }) =>
     ({ id,client_id,native_id,location_json,file_id }));
-  return db.query<Binding,[string]>(`SELECT DISTINCT t.id,t.client_id,t.native_id,t.location_json,f.file_id
-    FROM media_torrents t JOIN tv_acquisition_downloads d ON d.torrent_id=t.id JOIN tv_versions v ON v.acquisition_id=d.acquisition_id
-    JOIN tv_version_files f ON f.version_id=v.id WHERE f.file_id IN (SELECT value FROM json_each(?))
-    ORDER BY t.id,f.file_id LIMIT 401`).all(JSON.stringify(fileIds));
 }

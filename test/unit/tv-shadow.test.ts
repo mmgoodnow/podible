@@ -1,9 +1,8 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { observedFiles } from "../../src/media/observed-files";
 import { evaluateTvShadow, projectTvShadowObservation, queueTvShadowCase, syncTvShadow, type TVShadowServices } from "../../src/tv/shadow";
@@ -25,8 +24,7 @@ const probe = { format: { duration: "1440" }, streams: [
 ] };
 async function setup(names = ["episode.mkv"]) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-shadow-")));
-  const db = new Database(":memory:");
-  runMigrations(db);
+  const db = openDatabase(":memory:");
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.tv.sonarrUrl = "https://sonarr.invalid/sonarr";
   settings.tv.sonarrApiKey = "opaque-sonarr-private";
@@ -107,8 +105,8 @@ describe("TV immutable audit capture", () => {
       expect(await fs.readFile(path.join(f.root, name), "utf8")).toBe("unchanged fixture media");
     expect(f.repo.tv.targets()).toEqual([]);
     expect(f.repo.movies.targets()).toEqual([]);
-    expect(f.db.query("SELECT COUNT(*) AS n FROM tv_acquisition_downloads").get()).toEqual({ n: 0 });
-    expect(f.db.query("SELECT COUNT(*) AS n FROM media_torrents").get()).toEqual({ n: 0 });
+    expect(f.db.query("SELECT COUNT(*) AS n FROM lifecycle_acquisition_transfers").get()).toEqual({ n: 0 });
+    expect(f.db.query("SELECT COUNT(*) AS n FROM torrent_keys").get()).toEqual({ n: 0 });
     expect(f.db.query("SELECT COUNT(*) AS n FROM job_executions WHERE job_id=?").get(captured.jobId!)).toEqual({ n: 1 });
     expect(f.repo.getJob(captured.jobId!)?.status).toBe("queued");
   });

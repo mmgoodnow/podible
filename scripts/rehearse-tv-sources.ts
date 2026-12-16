@@ -1,7 +1,10 @@
-import { upgradeInstallation } from "../src/db/lifecycle/upgrade";
-import { videoHistory } from "../src/db/lifecycle/video-attempts";
-import { videoVersionHistory, videoVersionKeys } from "../src/db/lifecycle/video-versions";
-import { videoTransfers } from "../src/db/lifecycle/transfer-links";
+import { finalizeJobJournalMigration, initializeApplication } from "../src/db";
+import { convertApplication } from "../src/db/lifecycle/application";
+import { bindTvSource } from "../src/db/lifecycle/file-proofs";
+import { runMigrations } from "../src/db/offline-migrations";
+import { sharedVideoHistory } from "../src/db/lifecycle/video-attempts";
+import { versionHistory } from "../src/db/lifecycle/video-versions";
+import { sharedVideoTransfers } from "../src/db/lifecycle/transfer-links";
 import { Database, constants } from "bun:sqlite";
 import { copyFileSync, existsSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -34,15 +37,24 @@ export function rehearseSources(domain: string, execution: string) {
 
 // Call only on a disposable application copy, before changing any execution IDs.
 export function convertTvEvidence(path: string, execution: string) {
-  const versions: string[] = [];
+  const versions: { key: string; id: number }[] = [];
   const downloads: { targetId: number; torrentId: number; hash: string }[] = [];
   let missing = 0, incomplete = 0;
   {
     using db = new Database(path);
-    upgradeInstallation(db);
+    db.exec("PRAGMA foreign_keys=ON");
+    if (!db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_installation'").get()) {
+      if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tv_acquisitions'").get() ||
+          db.query("SELECT 1 FROM sqlite_schema WHERE name GLOB 'lifecycle_*'").get())
+        throw new Error("Unsupported lifecycle snapshot");
+      runMigrations(db);
+      finalizeJobJournalMigration(db);
+      convertApplication(db);
+    }
+    initializeApplication(db);
     using history = immutable(execution);
     const repo = new SettingsStore(db);
-    const tv = new TvRepo(db, () => {}, () => { throw new Error("Offline job lookup"); });
+    const tv = new TvRepo(db, () => {});
     const seeds = new CrossSeedRepo(db);
     const run = history.query<{ input: string; workflow: string }, [string]>(
       "SELECT input,workflow FROM workflow_runs WHERE id=?");
@@ -53,11 +65,11 @@ export function convertTvEvidence(path: string, execution: string) {
     const jobs = db.query<{ job: number; acquisition: number; target: number; generation: number;
       runId: string; version: number | null }, []>(`
       SELECT a.job_id job,a.id acquisition,a.target_id target,j.execution_generation generation,e.run_id runId,v.id version
-      FROM ${videoHistory(db,"tv").attempts} a LEFT JOIN jobs j ON j.id=a.job_id LEFT JOIN job_executions e ON e.job_id=j.id
-      LEFT JOIN ${videoVersionHistory(db,"tv")} h ON h.acquisition_id=a.id
-      LEFT JOIN ${videoVersionKeys(db,"tv")} v ON v.id=h.version_id
+      FROM ${sharedVideoHistory("tv")} a LEFT JOIN jobs j ON j.id=a.job_id LEFT JOIN job_executions e ON e.job_id=j.id
+      LEFT JOIN ${versionHistory("tv")} h ON h.acquisition_id=a.id
+      LEFT JOIN tv_version_keys v ON v.id=h.version_id
       WHERE json_type(v.facts_json,'$.source') IS NOT 'object' AND (v.id IS NOT NULL OR
-        EXISTS (SELECT 1 FROM ${videoTransfers(db,"tv")} d WHERE d.acquisition_id=a.id))`).all();
+        EXISTS (SELECT 1 FROM ${sharedVideoTransfers("tv")} d WHERE d.acquisition_id=a.id))`).all();
     db.transaction(() => {
       for (const row of jobs) {
         const owner = run.get(row.runId);
@@ -65,12 +77,17 @@ export function convertTvEvidence(path: string, execution: string) {
           throw new Error("Wrong owner");
         const receipts = steps.all(row.runId).map(r => ({ name: r.name, output: JSON.parse(r.output) }));
         if (row.version !== null) {
-          const version = tv.versionSources(row.target).find(v => v.version.id === row.version)!;
-          const proof = recoverVersionSource(version.version, version.downloads, receipts);
+          // A version with no source has no proved downloads yet. The receipt
+          // must identify an exact registration on its own acquisition.
+          const version = tv.version(row.version);
+          if (!version || version.targetId !== row.target || version.acquisitionId !== row.acquisition)
+            throw new Error("Wrong version owner");
+          const proof = recoverVersionSource(version, tv.acquisitionDownloads(row.acquisition), receipts);
           if (!proof) { incomplete++; continue; }
           const key = tvVersionProofKey(row.version, row.job, row.generation);
+          bindTvSource(db, row.version, row.acquisition, JSON.stringify({ ...version.facts as object, source: proof.source }));
           repo.setJsonState(key, proof.source);
-          versions.push(key);
+          versions.push({ key, id: row.version });
         } else {
           const evidence = receipts.filter(r => r.name.endsWith(":source-evidence"));
           if (!evidence.length) missing++;
@@ -87,7 +104,14 @@ export function convertTvEvidence(path: string, execution: string) {
   }
   using reopened = new Database(path, { readonly: true });
   const restored = new SettingsStore(reopened);
-  for (const key of versions) tvSourceSchema.parse(restored.getJsonState(key));
+  const tv = new TvRepo(reopened, () => {});
+  for (const { key, id } of versions) {
+    const source = tvSourceSchema.parse(restored.getJsonState(key));
+    const bindings = tv.versionDownloads(id);
+    if (bindings.length !== 1 || bindings[0]!.client_id !== source.ref.clientId ||
+        bindings[0]!.native_id !== source.ref.nativeId || bindings[0]!.offer_key !== source.offerKey)
+      throw new Error("Missing version source after reopen");
+  }
   for (const { targetId, torrentId, hash } of downloads) {
     const rows = [...new CrossSeedRepo(reopened).sourceProofs({ media: "tv", targetId }, torrentId)];
     if (!rows.some(r => r.source_json && tvSourceSchema.parse(JSON.parse(r.source_json)).ref.nativeId === hash))

@@ -1,15 +1,13 @@
 import { requestReads } from "../db/lifecycle/request-reads";
-import { bookRegistrationSql, videoTransfers, videoTransferSource } from "../db/lifecycle/transfer-links";
-import { torrentReads } from "../db/lifecycle/transfers";
+import { bookRegistrationSql, sharedVideoTransfers } from "../db/lifecycle/transfer-links";
+import { torrentSql } from "../db/lifecycle/transfers";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { versionHistory } from "../db/lifecycle/video-versions";
 import type { Database } from "bun:sqlite";
 import { pendingPublications, advanceTv, clearEpisodes, selectMovie } from "../db/lifecycle/publications";
-import { assertPublicationLinks, publicationReads } from "../db/lifecycle/publication-reads";
+import { assertPublicationLinks, publicationSql } from "../db/lifecycle/publication-reads";
 import { exclusiveRequestInventory, retainedHistory } from "@podible/lifecycle/retirement";
 import { executionJoin, liveExecution } from "../db/execution-link";
-import { editionKeys } from "../db/lifecycle/book-editions";
-import { bookOfferKeys } from "../db/lifecycle/book-attempts";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import type { RetirementBinding } from "./torrent-retirement-types";
@@ -43,7 +41,7 @@ export class TestRequests {
   mark(type: Kind, itemId: number, requestId: number, userId: number) {
     if (!this.db.inTransaction || !this.db.query("SELECT 1 FROM users WHERE id=? AND is_admin=1").get(userId))
       throw new Error("Test requests require an administrator and atomic creation");
-    const { n } = this.db.query(`SELECT coalesce(max(id),0) n FROM ${torrentReads(this.db).keys}`).get() as { n: number };
+    const { n } = this.db.query(`SELECT coalesce(max(id),0) n FROM ${torrentSql().keys}`).get() as { n: number };
     this.save({ kind: type, itemId, requestId, userId, afterTorrent: n, createdAt: new Date().toISOString(),
       phase: "testing", registrations: [] });
   }
@@ -95,14 +93,14 @@ export class TestRequests {
     const { kind: type, itemId, requestId, userId } = test;
     const done = test.phase === "withdrawn";
     if (JSON.stringify(this.get(type, itemId)) !== JSON.stringify(test) || test.phase === "retired") return null;
-    const history = requestReads(this.db);
-    const reads = publicationReads(this.db);
-    const { shared } = reads;
-    const claim = shared && !(done && type === "book") ? this.claim(test) : null;
-    if (shared && !(done && type === "book") && !claim) return null;
+    const history = requestReads;
+    const reads = publicationSql();
+
+    const claim = !(done && type === "book") ? this.claim(test) : null;
+    if (!(done && type === "book") && !claim) return null;
     const exists = (sql: string, ...args: (number | string)[]) => !!this.db.query(sql).get(...args);
-    const books = bookRegistrationSql(shared);
-    const transfers = videoTransferSource(shared);
+    const books = bookRegistrationSql();
+    const transfers = sharedVideoTransfers;
     const source = type === "book" ? books : transfers(type);
     if (type === "book") {
       if (done ? exists("SELECT 1 FROM books WHERE id=?", itemId) :
@@ -110,10 +108,8 @@ export class TestRequests {
       if (exists(`SELECT 1 FROM ${history.book} WHERE book_id=? AND user_id<>?`, itemId, userId)) return null;
       if (this.busy(itemId)) return null;
     } else {
-      if (shared) {
-        try { assertPublicationLinks(this.db, type, itemId); }
-        catch { return null; }
-      }
+      try { assertPublicationLinks(this.db, type, itemId); }
+      catch { return null; }
       const parent = type === "movie" ? "movie_id" : "entry_id";
       const policies = type === "movie" ? reads.moviePolicies : reads.tvPolicies;
       if (!exists(`SELECT 1 FROM ${history[type]} WHERE id=? AND user_id=? AND target_id=? AND withdrawn_at IS ${done ? "NOT " : ""}NULL`, requestId, userId, itemId)
@@ -131,18 +127,15 @@ export class TestRequests {
       ? "book_torrent_owners d LEFT JOIN torrent_keys k ON k.id=d.torrent_id"
       : `${type}_attempt_keys d JOIN lifecycle_acquisition_transfers x ON x.acquisition_id='${type}:' || d.id
           LEFT JOIN torrent_keys k ON k.transfer_id=x.transfer_id`;
-    const inventory = shared
-      ? `SELECT DISTINCT k.id,t.client_id clientId,t.native_id hash FROM ${links}
-          LEFT JOIN lifecycle_transfers t ON t.id=k.transfer_id`
-      : `SELECT DISTINCT t.id,t.client_id clientId,t.native_id hash FROM ${source} d
-          LEFT JOIN media_torrents t ON t.id=d.torrent_id`;
+    const inventory = `SELECT DISTINCT k.id,t.client_id clientId,t.native_id hash FROM ${links}
+          LEFT JOIN lifecycle_transfers t ON t.id=k.transfer_id`;
     const rows = this.db.query(`${inventory} WHERE d.${owner}=? ORDER BY 1 LIMIT 65`).all(itemId);
-    const offers = bookOfferKeys(this.db);
+    const offers = "book_offers";
     // No result is also a test outcome. Never infer "nothing downloaded" from
     // missing bindings if there is any evidence of an import or release.
     if (!rows.length && !done && (type === "book"
-      ? exists(`SELECT 1 FROM ${offers} WHERE book_id=? UNION ALL SELECT 1 FROM ${editionKeys(this.db)} WHERE book_id=?`, itemId, itemId)
-      : exists(`SELECT 1 FROM ${versionHistory(shared,type)} h
+      ? exists(`SELECT 1 FROM ${offers} WHERE book_id=? UNION ALL SELECT 1 FROM manifestation_keys WHERE book_id=?`, itemId, itemId)
+      : exists(`SELECT 1 FROM ${versionHistory(type)} h
           JOIN ${videoHistory(this.db,type).keys} a ON a.id=h.acquisition_id WHERE a.target_id=?`, itemId))) return null;
     const parsed = z.array(registration).max(64).safeParse(rows);
     if (!parsed.success || (done && JSON.stringify(parsed.data) !== JSON.stringify(test.registrations))) return null;
@@ -194,7 +187,7 @@ export class TestRequests {
     if (test?.phase !== "withdrawn" || !registration)
       throw new Error("No matching withdrawn test request");
     if (type === "book") return undefined; // Deletion already removed the book's own links.
-    const history = this.history(test,registration.id,type + ":" + test.requestId,videoTransfers(this.db,type));
+    const history = this.history(test,registration.id,type + ":" + test.requestId,sharedVideoTransfers(type));
     if (!history) throw new Error("Test transfer ownership changed");
     return history;
   }

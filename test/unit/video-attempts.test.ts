@@ -1,10 +1,8 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
-import { finalizeJobJournalMigration } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
-import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
+import { initializeApplication } from "../../src/db";
+import { convertAndStart, offlineDatabase } from "../fixtures/offline-lifecycle";
 import { AttemptStore } from "@podible/lifecycle/store";
 import { BooksRepo } from "../../src/repo";
 import { queueTvAcquisition, queueTvPackFallback } from "../../src/tv/acquisition-input";
@@ -17,9 +15,7 @@ import { fixtureTvEntry } from "../fixtures/tv-catalog";
 import { previousPublications } from "../fixtures/previous-publications";
 
 function setup(db: Database) {
-  runMigrations(db);
-  finalizeJobJournalMigration(db);
-  convertApplication(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "1", username: "viewer", isAdmin: false });
   return { repo, user };
@@ -84,7 +80,7 @@ for (const kind of ["movie", "tv"] as const) {
   });
 }
 
-test("converted movie enqueue sees its attempt and rolls back the key, attempt and events together", () => {
+test("movie enqueue sees its attempt and rolls back the key, attempt and events together", () => {
   using db = new Database(":memory:");
   const { repo, user } = setup(db);
   const { targetId } = repo.movies.request(user.id, fixtureMovie, policy);
@@ -211,7 +207,7 @@ for (const damage of ["membership","reservation","transfer"] as const)
     db.exec(`ALTER TABLE lifecycle_acquisitions DROP COLUMN authority;
       ALTER TABLE lifecycle_acquisitions DROP COLUMN reservation_manifest;
       UPDATE lifecycle_installation SET revision=19`);
-    upgradeInstallation(db);
+    initializeApplication(db);
     if (damage === "reservation") {
       expect(() => repo.tv.decision(acquisition.id,{batchEpisodeIds:owner.episodeIds})).toThrow(/authorization/);
     } else {
@@ -244,35 +240,67 @@ test("a stalled pack fallback only reserves the remainder after another viewer t
   expect(repo.tv.openJobs(both.targetId)).toEqual([]);
 });
 
+function historicalRequests(db: Database) {
+  const entry = fixtureTvEntry();
+  db.run("INSERT INTO tv_entries VALUES(1,?,?,'then')", [entry.key, JSON.stringify(entry)]);
+  db.run("INSERT INTO tv_targets VALUES(1,1,'policy',?,0,'then')", [JSON.stringify(policy)]);
+  for (const id of [1, 2]) {
+    const episode = entry.episodes[id]!;
+    db.run("INSERT INTO tv_episodes VALUES(?,?,?,'then')", [id, episode.key, JSON.stringify(episode)]);
+    db.run("INSERT INTO tv_entry_episodes VALUES(1,?)", [id]);
+  }
+  for (const id of [1, 2, 3]) {
+    db.run(`INSERT INTO users(id,provider,provider_user_id,username,created_at,updated_at)
+      VALUES(?,'local',?,?,'then','then')`, [id, String(id), "viewer-" + id]);
+    db.run("INSERT INTO tv_requests VALUES(?,?,1,?,NULL,'then')", [id, id, id === 3 ? "second" : "both"]);
+    if (id !== 3) db.run("INSERT INTO tv_request_episodes VALUES(?,1,1)", [id]);
+    db.run("INSERT INTO tv_request_episodes VALUES(?,1,2)", [id]);
+    db.run("INSERT INTO jobs(id,type,payload_json,created_at) VALUES(?,'tv_acquire',?,'then')",
+      [id, JSON.stringify({ acquisitionId: id })]);
+    const run = "job:tv_acquire:" + id + ":0";
+    db.run("INSERT INTO job_executions(job_id,run_id) VALUES(?,?)", [id, run]);
+    db.run(`INSERT INTO operations(id,kind,stage,input_json,status,due_ms,updated_ms)
+      VALUES(?,'tv_acquire','acquire',json_object('v',1,'jobId',?,'generation',0),'ready',0,0)`, [run,id]);
+    db.run("INSERT INTO tv_acquisitions VALUES(?,1,?,?,?,?,NULL,'then')",
+      [id, id === 3 ? 3 : 1, id === 2 ? "upgrade" : "initial", id,
+        id === 3 ? null : JSON.stringify({ batchEpisodeIds: [id] })]);
+  }
+  convertAndStart(db);
+  const repo = new BooksRepo(db);
+  return {
+    owner: { requestId: 1 }, viewer: { requestId: 2 }, other: { requestId: 3 },
+    pack: repo.tv.acquisition(1)!, upgrade: repo.tv.acquisition(2)!, unscoped: repo.tv.acquisition(3)!,
+  };
+}
+
+function sharedRequests(db: Database) {
+  initializeApplication(db);
+  const repo = new BooksRepo(db);
+  const request = (id:string, episodes = ["tvdb:7001","tvdb:7002"]) => {
+    const user = repo.identity.upsertUser({provider:"local",providerUserId:id,username:id});
+    return repo.tv.request(user.id,fixtureTvEntry(),policy,episodes);
+  };
+  const owner = request("owner"), viewer = request("viewer");
+  const other = request("other",["tvdb:7002"]);
+  const [first,second] = owner.episodeIds;
+  const pack = queueTvAcquisition(repo,owner.requestId,"initial",[first!]).acquisition;
+  const upgrade = queueTvAcquisition(repo,owner.requestId,"upgrade",[second!]).acquisition;
+  const unscoped = queueTvAcquisition(repo,other.requestId).acquisition;
+  return { owner, viewer, other, pack, upgrade, unscoped };
+}
+
 for (const storage of ["shared","offline conversion","revision 9"]) {
   test(`only the original request can authorize a promotion or unscoped search (${storage})`, () => {
-    using db = new Database(":memory:");
-    runMigrations(db);
-    finalizeJobJournalMigration(db);
-    if (storage !== "offline conversion") convertApplication(db);
-    const repo = new BooksRepo(db);
-    const request = (id:string, episodes = ["tvdb:7001","tvdb:7002"]) => {
-      const user = repo.identity.upsertUser({provider:"local",providerUserId:id,username:id});
-      return repo.tv.request(user.id,fixtureTvEntry(),policy,episodes);
-    };
-    const owner = request("owner"), viewer = request("viewer");
-    const other = request("other",["tvdb:7002"]);
-    const [first,second] = owner.episodeIds;
-    const pack = queueTvAcquisition(repo,owner.requestId,"initial",[first!]).acquisition;
-    const upgrade = queueTvAcquisition(repo,owner.requestId,"upgrade",[second!]).acquisition;
-    const unscoped = queueTvAcquisition(repo,other.requestId).acquisition;
-    if (storage === "offline conversion") convertApplication(db);
+    const offline = storage === "offline conversion";
+    using db = offline ? offlineDatabase() : new Database(":memory:");
+    const { owner, viewer, other, pack, upgrade, unscoped } = offline ? historicalRequests(db) : sharedRequests(db);
     if (storage === "revision 9") {
       previousPublications(db);
       db.exec(`DROP INDEX lifecycle_required_request;
         ALTER TABLE lifecycle_acquisitions DROP COLUMN required_request_id;
-        CREATE VIEW movie_requests AS SELECT 1;
-        CREATE VIEW tv_requests AS SELECT 1;
-        CREATE VIEW book_requests AS SELECT 1;
-        CREATE VIEW tv_request_episodes AS SELECT 1;
         UPDATE lifecycle_installation SET revision=9`);
-      upgradeInstallation(db);
-      upgradeInstallation(db);
+      initializeApplication(db);
+      initializeApplication(db);
     }
     expect(db.query(`SELECT name FROM sqlite_schema WHERE name IN
       ('movie_requests','tv_requests','book_requests','tv_request_episodes')`).all()).toEqual([]);
@@ -310,12 +338,12 @@ test("a revision 6 pack retains evidence for extra items without reserving them"
   previousPublications(db);
   db.exec(`DROP INDEX lifecycle_required_request; ALTER TABLE lifecycle_acquisitions DROP COLUMN required_request_id;
     ALTER TABLE lifecycle_acquisition_items DROP COLUMN reserved; UPDATE lifecycle_installation SET revision=6`);
-  upgradeInstallation(db);
+  initializeApplication(db);
   check();
   expect(queueTvAcquisition(repo,requestId,"initial",[episodeIds[1]!]).shared).toBe(false);
 });
 
-test("converted TV decisions add only proven batch coverage and replay without duplicate events", () => {
+test("TV decisions add only proven batch coverage and replay without duplicate events", () => {
   using db = new Database(":memory:");
   const { repo, user } = setup(db);
   const { targetId, requestId, episodeIds } = repo.tv.request(user.id, fixtureTvEntry(), policy, ["tvdb:7001", "tvdb:7002"]);

@@ -5,7 +5,6 @@ import type { Database } from "bun:sqlite";
 import { sql } from "kysely";
 import { z } from "zod";
 import { bookReleaseRows } from "../db/lifecycle/book-attempts";
-import { usesLifecycle } from "../db/lifecycle/installation";
 import { dbSql, typedAll, typedGet } from "../db/typed";
 import { BookTorrentsRepo, type BookTorrentBinding } from "./book-torrents";
 import { initializeManagedContent } from "./library-view";
@@ -114,7 +113,7 @@ function sameBinding(a: BookTorrentBinding, b: BookTorrentBinding) {
 /** The only database write is the post-verification, atomic ownership cutover. */
 export function migrationRepository(db: Database): MigrationRepository {
   const bindings = new BookTorrentsRepo(db);
-  const shared = usesLifecycle(db);
+
   const rows = bookReleaseRows(db);
   const releases = dbSql.selectFrom(rows)
     .select(["r.id", "r.book_id as bookId", sql<string>`lower(r.info_hash)`.as("infoHash"), "r.status"]);
@@ -158,7 +157,7 @@ export function migrationRepository(db: Database): MigrationRepository {
           requireSafe(path.isAbsolute(file.source) && file.destination.startsWith(
             path.join(binding.root_path, binding.relative_path) + path.sep,
           ), "invalid-source-mapping");
-          const filesTable = shared ? "asset_file_keys" : "asset_files";
+          const filesTable = "asset_file_keys";
           db.query(`UPDATE ${filesTable} SET source_path = ?
             WHERE source_path = ? AND asset_id IN
               (SELECT id FROM assets WHERE source_release_id = ?)`)

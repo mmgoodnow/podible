@@ -1,12 +1,9 @@
-import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
-import { finalizeJobJournalMigration } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
 import { movieRequestViewSchema } from "../../src/movies/contracts";
@@ -17,10 +14,7 @@ import { createFixtureSeerrSource, seerrRequest } from "../fixtures/seerr";
 
 async function setup() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "shared-demand-movies-")));
-  const db = new Database(path.join(root, "app.sqlite"));
-  runMigrations(db);
-  finalizeJobJournalMigration(db);
-  convertApplication(db);
+  const db = openDatabase(path.join(root, "app.sqlite"));
   expect(db.query("SELECT type FROM sqlite_schema WHERE name='movie_requests'").get()).toBeNull();
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();

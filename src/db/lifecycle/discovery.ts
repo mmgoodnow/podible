@@ -5,7 +5,6 @@ import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { bookFormats, bookJobs, type BookFormat } from "../../media/formats";
 import { bookSearchOptions, bookTransferIntent, directedSearch, hasPendingBookAdd } from "../../media/book-search";
-import { usesLifecycle } from "./installation";
 import { validExecutionLink } from "../execution-link";
 import { linkJob, reservationWriter, reservedJobs } from "./job-links";
 import type { AcquisitionParts } from "./parts";
@@ -53,7 +52,6 @@ export function linkDiscovery(db: Database, job: Search) {
 }
 
 export function assertDiscovery(db: Database, job: Search) {
-  if (!usesLifecycle(db)) return;
   const { id, reason, itemIds } = reservation(job);
   const rows = db.query<{item_id:string},[number,string,string]>(`
     SELECT m.item_id FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
@@ -136,15 +134,14 @@ export function bookTransferObservers(db: Database, bookId: number, attempt?: st
 // Never take a live lease away. The losing transaction hands the pin to
 // observation, without resetting the budget of an already failing observer.
 export function withdrawnAtFailure(db:Database, row:{id:string;kind:string;stage:string;state_json:string|null}) {
-  if (row.kind !== bookJobs.acquire || row.stage === "settle-add" ||
-      !usesLifecycle(db) || !hasPendingBookAdd(row.state_json)) return;
+  if (row.kind !== bookJobs.acquire || row.stage === "settle-add" || !hasPendingBookAdd(row.state_json)) return;
   const owner = db.query<{attempt:string},[string]>(`${registrationOwners} AND o.id=?`).get(row.id);
   if (owner && reservationAction(new AttemptStore(db).reservation(owner.attempt)) === "cancel") return "settle-add";
 }
 
 export function syncDiscovery(db: Database, runId: string, kind: string,
   change: { status?:string; updated_ms:number; state_json?:string|null; stage?:string }) {
-  if (kind !== bookJobs.acquire || !usesLifecycle(db)) return;
+  if (kind !== bookJobs.acquire) return;
   const link = db.query<{id:string;book_id:number},[string]>(`
     SELECT a.id,j.book_id FROM job_executions e JOIN jobs j ON j.id=e.job_id
     JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
@@ -173,8 +170,8 @@ type ChoiceJob = Pick<JobRow,"id"|"type"|"book_id"|"release_id"|"payload_json">;
 
 // The worker's serialized instructions are not authority to change a
 // durable writer's destination, or to reclaim a slot after replacement.
-export function bookChoice(db:Database, choices:AcquisitionParts|null, job:ChoiceJob) {
-  if (!choices || job.type !== bookJobs.download) return null;
+export function bookChoice(db:Database, choices:AcquisitionParts, job:ChoiceJob) {
+  if (job.type !== bookJobs.download) return null;
   const current = choices.delegateFor("book:"+job.release_id);
   if (current && current.writer !== job.id) throw new Error("Ordered part has been replaced");
   const intent = choices.requireDestination(job);
@@ -194,9 +191,9 @@ export function bookChoice(db:Database, choices:AcquisitionParts|null, job:Choic
 
 // A handoff records ancestry. The current coordinator may have inherited
 // a live writer from a cancelled search of the same ordered edition.
-function ownPart(db:Database, choices:AcquisitionParts|null, parent:JobRow,
+function ownPart(db:Database, choices:AcquisitionParts, parent:JobRow,
   attempt:{id:string;state_json:string|null}, row:ReturnType<typeof reservedJobs>[number]) {
-  if (!choices || parent.type !== bookJobs.acquire || parent.status !== "failed" ||
+  if (parent.type !== bookJobs.acquire || parent.status !== "failed" ||
       attempt.id !== "discovery:"+parent.id || !attempt.state_json || row.kind !== bookJobs.download) return false;
   const child = db.query<ChoiceJob,[number,number|null]>(`
     SELECT j.id,j.type,j.book_id,j.release_id,j.payload_json FROM jobs j
@@ -214,7 +211,7 @@ function ownPart(db:Database, choices:AcquisitionParts|null, parent:JobRow,
 
 // A request-backed search checks reserved membership before starting a format.
 // Never surrender a saved selection or an unresolved registration to a different writer.
-function canYieldFormat(db:Database, store:AttemptStore, choices:AcquisitionParts|null, parent:JobRow,
+function canYieldFormat(db:Database, store:AttemptStore, choices:AcquisitionParts, parent:JobRow,
   attempt:{id:string;state_json:string|null}, items:readonly string[], row:ReturnType<typeof reservedJobs>[number]) {
   if (parent.type !== bookJobs.acquire || parent.status !== "failed" || attempt.id !== "discovery:"+parent.id ||
       !attempt.state_json || row.kind !== bookJobs.download || store.authority(attempt.id) !== "request") return false;
@@ -233,14 +230,13 @@ function canYieldFormat(db:Database, store:AttemptStore, choices:AcquisitionPart
     JOIN lifecycle_transfers t ON t.id=x.transfer_id AND t.native_id=b.info_hash
     WHERE j.id=? AND j.acquisition_id=? AND j.acquisition_id=r.release_id AND j.book_id=? AND b.media_type=?`)
     .get(row.jobId,row.attempt,parent.book_id,format);
-  if (!writer || !choices || choices.requireDestination(writer).infoHash !== writer.hash ||
+  if (!writer || choices.requireDestination(writer).infoHash !== writer.hash ||
       store.authority(row.attempt) === "unknown") return false;
   bookChoice(db,choices,writer);
   return true;
 }
 
-export function retryReservation(db: Database, job: JobRow, choices:AcquisitionParts|null, at: string) {
-  if (!usesLifecycle(db)) return;
+export function retryReservation(db: Database, job: JobRow, choices:AcquisitionParts, at: string) {
   const jobId = job.id;
   const siblings = bookChoice(db,choices,job)?.slots;
   const attempt = db.query<{id:string;reason:string;phase:string|null;status:string;state_json:string|null;stage:string},[number]>(`
@@ -290,19 +286,6 @@ function specificJob(db: Database, row: {kind:string;reason:string;jobId:number}
 }
 
 export function bookWriters(db: Database, bookId:number, formats:readonly BookFormat[]) {
-  if (!usesLifecycle(db)) {
-    // Before conversion there is no reservation proof for an automatic
-    // restart. Do not create a competing search over an unresolved add.
-    const failed = db.query<{id:number; checkpoint:string},[number]>(`
-      SELECT j.id,o.state_json AS checkpoint FROM jobs j
-      JOIN job_executions e ON e.job_id=j.id JOIN operations o ON o.id=e.run_id
-      WHERE j.type='acquire' AND j.book_id=? AND o.status='failed' AND o.state_json IS NOT NULL`).all(bookId);
-    const held = failed.flatMap(row => {
-      const items = formats.filter(format => hasPendingBookAdd(row.checkpoint,[format]));
-      return items.length ? [{ job:row.id,items,specific:false,writer:null }] : [];
-    });
-    return held.length ? held : null;
-  }
   const keys = new Map(formats.map(format => [format + ":" + bookId,format]));
   const jobs = reservedJobs(db,[...keys.keys()]);
   return jobs.flatMap(row => {

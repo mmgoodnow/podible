@@ -50,8 +50,8 @@ export class NotificationsRepo {
   }
 
   private eligibleWatch(userId: number, { kind, tmdbId }: WatchTitle): Watch | null {
-    const history = requestReads(this.db);
-    const publication = publicationSql(history.shared);
+    const history = requestReads;
+    const publication = publicationSql();
     if (kind === "movie") {
       const pending = this.db.query(`SELECT 1 FROM movies m
         WHERE m.tmdb_id=? AND NOT EXISTS (SELECT 1 FROM ${publication.movies} t WHERE t.movie_id=m.id AND t.active_version_id IS NOT NULL)
@@ -91,9 +91,9 @@ export class NotificationsRepo {
 
   /** Called inside the Plex-verified promotion transaction when this target was unavailable. */
   moviePublished(targetId: number, revision: number) {
-    const history = requestReads(this.db);
+    const history = requestReads;
     const movie = this.db.query<{ tmdbId: number; title: string }, [number]>(`SELECT m.tmdb_id AS tmdbId,
-      json_extract(m.metadata_json,'$.title') AS title FROM ${publicationSql(history.shared).moviePolicies} t
+      json_extract(m.metadata_json,'$.title') AS title FROM ${publicationSql().moviePolicies} t
       JOIN movies m ON m.id=t.movie_id WHERE t.id=?`).get(targetId)!;
     const owners = this.db.query<{ userId: number }, [number]>(`SELECT user_id AS userId FROM ${history.movie} r
       WHERE target_id=? AND withdrawn_at IS NULL
@@ -111,11 +111,11 @@ export class NotificationsRepo {
   /** Match newly verified episodes to exact request membership and to explicit, entry-scoped watches. */
   tvPublished(targetId: number, revision: number, episodeIds: number[]) {
     if (!episodeIds.length) return;
-    const history = requestReads(this.db);
+    const history = requestReads;
     const ids = JSON.stringify(episodeIds);
     const entry = this.db.query<{ id: number; tmdbId: number | null; title: string }, [number]>(`SELECT e.id,
       json_extract(e.metadata_json,'$.tmdbId') AS tmdbId,json_extract(e.metadata_json,'$.title') AS title
-      FROM ${publicationSql(history.shared).tvPolicies} t JOIN tv_entries e ON e.id=t.entry_id WHERE t.id=?`).get(targetId)!;
+      FROM ${publicationSql().tvPolicies} t JOIN tv_entries e ON e.id=t.entry_id WHERE t.id=?`).get(targetId)!;
     const episodes = this.db.query<{ id: number; title: string; season: number; number: number }, [string, number]>(`
       SELECT e.id,json_extract(e.metadata_json,'$.title') AS title,n.season,n.episode AS number
       FROM tv_episode_numbering n JOIN tv_episodes e ON e.id=n.episode_id JOIN json_each(?) ids ON ids.value=e.id

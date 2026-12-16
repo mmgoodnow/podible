@@ -1,5 +1,4 @@
 import { retentionInventory } from "./db/retention-inventory";
-import { usesLifecycle } from "./db/lifecycle/installation";
 import { BookCatalog } from "./library/book-catalog";
 import { BookAssets } from "./library/book-assets";
 import { IdentityStore } from "./db/identity-store";
@@ -22,7 +21,7 @@ import { TransferMetricsRepo } from "./media/transfer-metrics";
 import { TrackerAnnounceState } from "./media/tracker-announce-state";
 import { ReleaseHealthRepo } from "./media/release-health";
 import { TorrentRecordsRepo } from "./media/torrent-records";
-import { torrentReads } from "./db/lifecycle/transfers";
+import { torrentSql } from "./db/lifecycle/transfers";
 import type { TorrentRef, DownloadLocation } from "./media/torrent-client";
 import type { CrossSeedScope } from "./media/cross-seed-state";
 import { BookTorrentsRepo } from "./media/book-torrents";
@@ -86,9 +85,9 @@ export class BooksRepo extends JobStore {
     return new MovieShadowRepo(this.db, this.beforeWrite, (id) => this.getJob(id));
   }
   get movies() {
-    return new MovieRepo(this.db, this.beforeWrite, (id) => this.getJob(id));
+    return new MovieRepo(this.db, this.beforeWrite);
   }
-  get tv() { return new TvRepo(this.db, this.beforeWrite, (id) => this.getJob(id)); }
+  get tv() { return new TvRepo(this.db, this.beforeWrite); }
   get tvShadow() { return new TvShadowRepo(this.db, this.beforeWrite, (id) => this.getJob(id)); }
   retentionInventory(id: number, root: string) { return retentionInventory(this.db, id, root); }
   get retention() { return new RetentionRepo(this.db, this.beforeWrite); }
@@ -109,7 +108,7 @@ export class BooksRepo extends JobStore {
   readStewardshipTitles(input: StewardshipTitleInput) { return readStewardshipTitles(this.db, input); }
   setStewardshipBindingProof(clientId: string, hash: string, proof: { key: string; bindingDigest: string; contextJson: string }) {
     this.beforeWrite();
-    const { keys, records } = torrentReads(this.db);
+    const { keys, records } = torrentSql();
     this.db.query(`UPDATE ${keys} SET stewardship_binding_json=?
       WHERE id=(SELECT id FROM ${records} WHERE client_id=? AND native_id=?)`)
       .run(JSON.stringify(proof), clientId, hash);
@@ -123,7 +122,7 @@ export class BooksRepo extends JobStore {
     this.catalog = this.scope(new BookCatalog(db, beforeWrite, this.bookReleases, this.assets, this.identity,
       id => this.jobRows("WHERE j.book_id = ?", [id]).some(job =>
         ["queued", "running"].includes(job.status) && ["acquire", "download", "import", "reconcile"].includes(job.type)),
-      id => this.retireBookJobs(id), hash => this.operations.signalTransfers("torrent:" + hash),
+      id => this.retireBookJobs(id),
       this));
   }
 
@@ -197,10 +196,8 @@ export class BooksRepo extends JobStore {
   getHealthSummary(): { jobs: Record<string, number>; releases: Record<string, number>; queueSize: number } {
     const jobs: Record<string, number> = {};
     for (const job of this.jobRows()) jobs[job.status] = (jobs[job.status] ?? 0) + 1;
-    const counts = this.db.query<{ status: string; c: number }, []>(usesLifecycle(this.db)
-      ? `SELECT a.phase AS status,COUNT(*) AS c FROM book_offers o
-         JOIN lifecycle_acquisitions a ON a.id='book:' || o.id GROUP BY a.phase`
-      : "SELECT status,COUNT(*) AS c FROM releases GROUP BY status").all();
+    const counts = this.db.query<{ status: string; c: number }, []>(`SELECT a.phase AS status,COUNT(*) AS c FROM book_offers o
+         JOIN lifecycle_acquisitions a ON a.id='book:' || o.id GROUP BY a.phase`).all();
     const releases = Object.fromEntries(counts.map(row => [row.status, row.c]));
     return { jobs, releases, queueSize: jobs.queued ?? 0 };
   }

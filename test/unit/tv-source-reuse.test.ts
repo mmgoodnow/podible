@@ -1,12 +1,10 @@
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { randomUUID, createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import type { TorrentClient, TorrentSnapshot } from "../../src/media/torrent-client";
@@ -15,8 +13,7 @@ import { completeTvSource, reusableTvSources, tvSourceFiles, tvSourceSchema } fr
 
 async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-source-proof-")));
-  const db = new Database(path.join(root, "app.sqlite"));
-  runMigrations(db);
+  const db = openDatabase(path.join(root, "app.sqlite"));
   const repo = new BooksRepo(db);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "source-proof", username: "reader", isAdmin: false });
   const request = repo.tv.request(user.id, {
@@ -82,8 +79,6 @@ test.each([true, false])("TV file defects respect exact origins and deny ambiguo
     const blocked = () => f.repo.releaseHealth.isContentFileBlocked("verified-0");
     expect(blocked()).toBe(false);
     report(failed);
-    expect(blocked()).toBe(!withSource);
-    convertApplication(f.db);
     expect(blocked()).toBe(!withSource);
     const reuse = () => reusableTvSources(f.repo, f.request.targetId, -1, [f.request.episodeIds[1]!]);
     expect((await reuse()).sources).toHaveLength(withSource ? 1 : 0);

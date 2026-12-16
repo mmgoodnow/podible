@@ -1,18 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import { openDatabase } from "../../src/db";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { RetentionRepo, RetentionRevisionConflictError } from "../../src/media/retention-repo";
-import { RETENTION_SCHEMA_SQL } from "../../src/media/retention-schema";
 import { recoveryDecision, type ResourceKey } from "../../src/media/retention";
 
 const key: ResourceKey = { namespace: "movie-target", id: "7" };
 function database() {
-  const db = new Database(":memory:");
-  db.exec("PRAGMA foreign_keys=ON");
-  db.exec(RETENTION_SCHEMA_SQL);
-  return db;
+  return openDatabase(":memory:");
 }
 const change = (expectedRevision: number, reason = "User intent") => ({ expectedRevision, reason });
 
@@ -211,13 +207,12 @@ describe("retention lifecycle repository", () => {
     try {
       const filename = path.join(directory, "retention.sqlite");
       {
-        using db = new Database(filename);
-        db.exec(RETENTION_SCHEMA_SQL);
+        using db = openDatabase(filename);
         const repo = new RetentionRepo(db);
         repo.request(key, change(0));
         repo.evict(key, change(1, "Durable intentional eviction"));
       }
-      using db = new Database(filename);
+      using db = openDatabase(filename);
       const repo = new RetentionRepo(db);
       expect(repo.get(key)).toMatchObject({ desiredPresence: "evicted", revision: 2 });
       expect(repo.events(key).map((event) => event.action)).toEqual(["requested", "evicted"]);

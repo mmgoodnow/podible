@@ -1,15 +1,12 @@
 import { MetainfoHold } from "../../src/media/metainfo-client";
-import { Database } from "bun:sqlite";
 import { test, expect, spyOn } from "bun:test";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import bencode from "bencode";
 import { createHash, randomUUID } from "node:crypto";
-import { finalizeJobJournalMigration } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
-import { torrentReads } from "../../src/db/lifecycle/transfers";
+import { openDatabase } from "../../src/db";
+import { InventoryStore } from "@podible/lifecycle/store";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
@@ -33,10 +30,9 @@ import type { WorkerContext } from "../../src/worker/context";
 import { materializeReuseLayout } from "../../src/media/reuse-layout";
 import { publishTvVersion, tvRoots, tvViewEntries } from "../../src/tv/publication";
 
-async function fixture(original = "abcdefgh", desired = "abcdefgh", sidecar = "", native = false, descriptor?: Uint8Array) {
+async function fixture(original = "abcdefgh", desired = "abcdefgh", sidecar = "", cancelAcquisitionJob = false, descriptor?: Uint8Array) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "podible-cross-seed-")));
-  const db = new Database(path.join(root, "app.sqlite")); runMigrations(db);
-  if (native) finalizeJobJournalMigration(db);
+  const db = openDatabase(path.join(root, "app.sqlite"));
   const repo = new BooksRepo(db), settings = repo.ensureSettings();
   settings.movies.managedRoot = root; repo.updateSettings(settings);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "reuse", username: "reuse", isAdmin: true });
@@ -49,7 +45,7 @@ async function fixture(original = "abcdefgh", desired = "abcdefgh", sidecar = ""
   const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id: fileId, relativePath, sizeBytes: original.length, probe: {} }]);
   repo.movies.selectVersion(request.targetId, version, repo.movies.target(request.targetId)!.revision);
   repo.movies.finishAcquisition(acquisition.id);
-  if (native) repo.markJobCancelled(acquisition.job_id!);
+  if (cancelAcquisitionJob) repo.markJobCancelled(acquisition.job_id!);
   const files = [{ path: "Pack/renamed.mkv", bytes: Buffer.from(desired) }, ...(sidecar ? [{ path: "Pack/tracker.nfo", bytes: Buffer.from(sidecar) }] : [])];
   const data = Buffer.concat(files.map(file => file.bytes)), pieces: Buffer[] = [];
   for (let i = 0; i < data.length; i += 4) pieces.push(createHash("sha1").update(data.subarray(i, i + 4)).digest());
@@ -400,23 +396,20 @@ test("later imports inherit source copies and reconsider a skipped reuse plan on
   } finally { await f.cleanup(); }
 });
 
-for (const storage of ["original","converted"]) test(`cross-seed durable pipeline reuses renamed media without a full scan or changing library selection (${storage})`, async () => {
+test("cross-seed durable pipeline reuses renamed media without a full scan or changing library selection", async () => {
   const f = await fixture();
   try {
-    if (storage === "converted") convertApplication(f.db);
     const first = queueCrossSeed(f.repo, f.command);
     expect(queueCrossSeed(f.repo, f.command).jobId).toBe(first.jobId);
     expect(() => queueCrossSeed(f.repo, { ...f.command, policy: { ...f.command.policy, maximumExtraBytes: 2 } })).toThrow("another command");
     const result = await execute(f, first);
     expect(result.outcome).toMatchObject({ kind: "seeding", reusedBytes: 8, downloadedBytes: 0, totalBytes: 8, verification: "assumed" });
     expect(result.outcome?.accountingVersion).toBeUndefined();
-    if (storage === "converted") {
-      expect(f.db.query(`SELECT t.native_id,f.path FROM lifecycle_transfer_files x
-        JOIN lifecycle_transfers t ON x.transfer_id=t.id JOIN lifecycle_files f ON x.file_id=f.id`).values())
-        .toEqual([[f.metadata.infoHash,path.relative(path.join(f.root,"objects"), f.canonical)]]);
-      expect(f.db.query("SELECT * FROM lifecycle_acquisition_transfers").all()).toEqual([]);
-      expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-    }
+    expect(f.db.query(`SELECT t.native_id,f.path FROM lifecycle_transfer_files x
+      JOIN lifecycle_transfers t ON x.transfer_id=t.id JOIN lifecycle_files f ON x.file_id=f.id`).values())
+      .toEqual([[f.metadata.infoHash,path.relative(path.join(f.root,"objects"), f.canonical)]]);
+    expect(f.db.query("SELECT * FROM lifecycle_acquisition_transfers").all()).toEqual([]);
+    expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(await fs.readFile(f.canonical, "utf8")).toBe("abcdefgh");
     expect(f.repo.movies.target(f.command.scope.targetId)!.active_version_id).toBe(f.version);
     expect(f.counts()).toEqual({ adds: 1, resumes: 1, stops: 0 });
@@ -425,19 +418,16 @@ for (const storage of ["original","converted"]) test(`cross-seed durable pipelin
   } finally { await f.cleanup(); }
 });
 
-test.each(["legacy", "converted"])("a missing transfer identity cannot authorize seed removal (%s)", async storage => {
+test("a missing transfer identity cannot authorize seed removal", async () => {
   const f = await fixture();
   try {
-    if (storage === "converted") convertApplication(f.db);
     const receipt = await execute(f);
     const { operationId } = f.command;
     const seed = f.repo.crossSeed.optimisticRegistration(operationId)!;
     expect(f.repo.crossSeed.ownsOptimisticRegistration(operationId)).toBe(true);
     f.repo.crossSeed.markIncompatible(seed.ref.nativeId, seed.planId, "mismatch", operationId);
     f.db.exec("PRAGMA foreign_keys=OFF");
-    const deletion = storage === "converted"
-      ? f.db.run("DELETE FROM lifecycle_transfers WHERE id=?", ["torrent:" + seed.torrentId])
-      : f.db.run("DELETE FROM media_torrents WHERE id=?", [seed.torrentId]);
+    const deletion = f.db.run("DELETE FROM lifecycle_transfers WHERE id=?", ["torrent:" + seed.torrentId]);
     expect(deletion.changes).toBe(1);
     expect(f.repo.crossSeed.hasRegistration(receipt)).toBe(false);
     expect(f.repo.crossSeed.ownsOptimisticRegistration(operationId)).toBe(false);
@@ -453,7 +443,7 @@ test("a 400 GiB reusable source is admitted without reading its payload; extra d
   try {
     await fs.chmod(f.canonical, 0o600); await fs.truncate(f.canonical, size);
     const file = f.repo.movies.version(f.version)!.files[0]!;
-    f.db.query("UPDATE managed_content_files SET size_bytes=? WHERE id=?").run(size, file.id);
+    f.db.query("UPDATE lifecycle_files SET size_bytes=? WHERE id='managed:' || ?").run(size, file.id);
     guard = spyOn(fs, "open").mockImplementation((async (...args: Parameters<typeof fs.open>) => {
       const handle = await open(...args);
       if (String(args[0]) === f.canonical) {
@@ -559,20 +549,17 @@ test("missing sidecars do not silently cause a full client scan", async () => {
   } finally { await f.cleanup(); }
 });
 
-for (const storage of ["original","converted"]) test(`same-length tail mismatch removes only its incompatible registration when the client detects it (${storage})`, async () => {
+test("same-length tail mismatch removes only its incompatible registration when the client detects it", async () => {
   const f = await fixture("abcdefgX", "abcdefgh", "");
   try {
-    if (storage === "converted") convertApplication(f.db);
     const client = f.adapters.client!(f.command.scope), inspect = client.inspect.bind(client);
     client.inspect = async ref => ({ ...await inspect(ref), ...(f.counts().resumes ? { integrityError: "piece-mismatch" as const } : {}) });
     const result = await execute(f);
     expect(result.outcome).toMatchObject({ kind: "incompatible" });
     expect(f.repo.crossSeed.isIncompatible(f.metadata.infoHash, result.outcome!.planId!)).toBe(true);
-    if (storage === "converted") {
-      expect(f.db.query("SELECT * FROM lifecycle_transfer_files").all()).toEqual([]);
-      expect(f.db.query("SELECT * FROM lifecycle_transfers").all()).toEqual([]);
-      expect(f.db.query("SELECT count(*) FROM lifecycle_files").values()).toEqual([[1]]);
-    }
+    expect(f.db.query("SELECT * FROM lifecycle_transfer_files").all()).toEqual([]);
+    expect(f.db.query("SELECT * FROM lifecycle_transfers").all()).toEqual([]);
+    expect(f.db.query("SELECT count(*) FROM lifecycle_files").values()).toEqual([[1]]);
     expect(await fs.readFile(f.canonical, "utf8")).toBe("abcdefgX");
     expect(f.repo.movies.target(f.command.scope.targetId)!.active_version_id).toBe(f.version);
   } finally { await f.cleanup(); }
@@ -592,7 +579,7 @@ test("a lost add checkpoint reconciles the same owned record and never repeats p
     });
     expect(lost).toBe(true); expect(result.outcome?.kind).toBe("seeding");
     expect(f.counts()).toEqual({ adds: 2, resumes: 1, stops: 0 });
-    expect(f.db.query(`SELECT COUNT(*) FROM ${torrentReads(f.db).keys}`).values()).toEqual([[1]]);
+    expect(f.db.query(`SELECT COUNT(*) FROM torrent_keys`).values()).toEqual([[1]]);
     expect(f.repo.movies.target(f.command.scope.targetId)!.active_version_id).toBe(f.version);
     expect(await fs.readFile(f.canonical, "utf8")).toBe("abcdefgh");
   } finally { await f.cleanup(); }
@@ -954,7 +941,10 @@ test("an old operation receipt does not permanently own a registry identity afte
     await execute(f);
     const ref = { clientId: f.adapters.client!(f.command.scope).id, nativeId: f.metadata.infoHash };
     const retired = f.repo.reuseTorrent(ref)!;
-    f.db.query(`DELETE FROM ${torrentReads(f.db).keys} WHERE id=?`).run(retired.id);
+    f.db.transaction(() => {
+      new InventoryStore(f.db).retractSeed("torrent:" + retired.id, f.command.operationId);
+      expect(f.db.run("DELETE FROM torrent_keys WHERE id=?", [retired.id]).changes).toBe(1);
+    })();
     const operationId = randomUUID();
     f.repo.reserveReuseTorrent(ref, JSON.parse(retired.location_json), "fresh-retained-offer", f.command.scope, operationId);
     expect(f.repo.crossSeed.registrationOwner(ref)).toBe(operationId);

@@ -10,6 +10,7 @@ import { RejectedRelease } from "@podible/engine/acquisition";
 import { reviewedSelection } from "../../src/worker/video-selection";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
+import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
 import { runMigrations } from "../../src/db/offline-migrations";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { LostLease } from "../../src/runtime/lease";
@@ -292,11 +293,46 @@ function fixtureServices(root: string) {
   };
 }
 
-async function setup(keys = ["tvdb:201", "tvdb:202", "tvdb:203", "tvdb:204"], input = catalog(), nativeSeason?: number) {
+// Request-local jobs could reserve the same episode before shared allocation.
+function overlappingJobs(file: string) {
+  using db = new Database(file);
+  db.exec("PRAGMA foreign_keys=ON");
+  runMigrations(db);
+  finalizeJobJournalMigration(db);
+  db.exec("CREATE TABLE operation_cutover(version INTEGER PRIMARY KEY) STRICT; INSERT INTO operation_cutover VALUES(1)");
+  const now = new Date().toISOString(), entry = catalog();
+  const policy = JSON.stringify(defaultVideoQualityPolicy, (_, value) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+  db.run("INSERT INTO tv_entries(id,catalog_key,metadata_json,updated_at) VALUES(1,?,?,?)", [entry.key, JSON.stringify(entry), now]);
+  db.run("INSERT INTO tv_targets(id,entry_id,policy_key,policy_json,created_at) VALUES(1,1,?,?,?)",
+    [createHash("sha256").update(policy).digest("hex"), policy, now]);
+  for (const [id, viewer, batch] of [[1, "tv-acquisition", [1, 2]], [2, "first", [1]]] as const) {
+    const episode = entry.episodes[id - 1]!;
+    db.run("INSERT INTO tv_episodes(id,episode_key,metadata_json,updated_at) VALUES(?,?,?,?)",
+      [id, episode.key, JSON.stringify(episode), now]);
+    db.run("INSERT INTO tv_entry_episodes(entry_id,episode_id) VALUES(1,?)", [id]);
+    db.run("INSERT INTO users(id,provider,provider_user_id,username,created_at,updated_at) VALUES(?,'local',?,?,?,?)",
+      [id, viewer, viewer, now, now]);
+    db.run("INSERT INTO tv_requests(id,user_id,target_id,request_key,created_at) VALUES(?,?,1,'direct',?)", [id, id, now]);
+    db.run("INSERT INTO jobs(id,type,payload_json,created_at) VALUES(?,'tv_acquire',?,?)", [id, JSON.stringify({ acquisitionId: id }), now]);
+    const run = `job:tv_acquire:${id}:0`;
+    db.run("INSERT INTO job_executions(job_id,run_id) VALUES(?,?)", [id, run]);
+    db.run(`INSERT INTO operations(id,kind,stage,input_json,status,due_ms,updated_ms)
+      VALUES(?,'tv_acquire','acquire',?,'ready',0,?)`, [run, JSON.stringify({ v: 1, jobId: id, generation: 0 }), Date.parse(now)]);
+    db.run(`INSERT INTO tv_acquisitions(id,target_id,request_id,reason,job_id,decision_json,created_at)
+      VALUES(?,1,?,'initial',?,?,?)`, [id, id, id, JSON.stringify({ batchEpisodeIds: batch }), now]);
+  }
+  db.exec("INSERT INTO tv_request_episodes(request_id,entry_id,episode_id) VALUES(1,1,1),(1,1,2),(2,1,1)");
+  convertApplication(db);
+}
+
+async function setup(keys = ["tvdb:201", "tvdb:202", "tvdb:203", "tvdb:204"], input = catalog(), nativeSeason?: number,
+  stage?: (file: string) => void) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-acquire-")));
   const appPath = path.join(root, "app.sqlite");
-  let db = new Database(appPath);
-  runMigrations(db);
+  stage?.(appPath);
+  let db = openDatabase(appPath);
   let repo = new BooksRepo(db);
   const settings = defaultSettings();
   settings.agents.apiKey = "";
@@ -312,7 +348,7 @@ async function setup(keys = ["tvdb:201", "tvdb:202", "tvdb:203", "tvdb:204"], in
   return {
     root, request, fixture, context, enqueue, roots: tvRoots(root, settings.tv.plexViewPath),
     get repo() { return repo; }, get db() { return db; },
-    reopen: () => { db.close(); db = new Database(appPath); repo = new BooksRepo(db); },
+    reopen: () => { db.close(); db = openDatabase(appPath); repo = new BooksRepo(db); },
     close: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); },
   };
 }
@@ -327,7 +363,6 @@ for (const scenario of ["withdrawn", "shared", "renewed", "unrelated", "unknown"
   test("TV transfer withdrawal after restart: " + scenario, async () => {
     const s = await setup(["tvdb:201","tvdb:202"]);
     try {
-      convertApplication(s.db);
       const [batch] = queueTvSeasons(s.repo,s.request.requestId);
       const {client} = s.fixture.services;
       const offer = s.fixture.addRelease("attached", ["tvdb:201","tvdb:202"], { stalled:true });
@@ -382,7 +417,6 @@ for (const scenario of ["withdrawn", "shared", "renewed", "unrelated", "unknown"
 test("overlapping TV requests share only covered items; the last interested viewer cancels each batch", async () => {
   const s = await setup(["tvdb:201", "tvdb:202"]);
   try {
-    convertApplication(s.db);
     const other = s.repo.identity.upsertUser({ provider:"local",providerUserId:"other",username:"other",isAdmin:false });
     const [pack] = queueTvSeasons(s.repo,s.request.requestId);
     const second = s.repo.tv.request(other.id,catalog(),defaultVideoQualityPolicy,["tvdb:202","tvdb:203"]);
@@ -404,18 +438,17 @@ test("overlapping TV requests share only covered items; the last interested view
 
 test("a request for one episode cannot restart a failed pack overlapping another viewer's live episode", async () => {
   const keys = ["tvdb:201", "tvdb:202"];
-  const s = await setup(keys);
+  const s = await setup(keys, catalog(), undefined, overlappingJobs);
   try {
     const request = (id: string, key: string) => {
       const user = s.repo.identity.upsertUser({ provider: "local", providerUserId: id, username: id });
       return s.repo.tv.request(user.id, catalog(), defaultVideoQualityPolicy, [key]);
     };
-    // Request-local legacy jobs can arrive at cutover with overlapping reservations.
-    const pack = queueTvSeasons(s.repo, s.request.requestId)[0]!.acquisition;
+    const pack = s.repo.tv.acquisition(1)!;
     const first = request("first", keys[0]!);
-    const live = queueTvSeasons(s.repo, first.requestId)[0]!.acquisition;
-    expect(live.id).not.toBe(pack.id);
-    convertApplication(s.db);
+    const live = s.repo.tv.acquisition(2)!;
+    expect(pack.request_id).toBe(s.request.requestId);
+    expect(live.request_id).toBe(first.requestId);
     s.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [pack.job_id!]);
     s.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now() + 60_000, s.repo.getJobExecution(live.job_id!)!.run_id]);
     s.fixture.addPack("overlap", keys);
@@ -443,7 +476,6 @@ test.each(["verify-publication", "adding"])("a new TV season request retries the
   const keys = entry.episodes.map(ep => ep.key);
   const s = await setup(keys, entry, 2);
   try {
-    convertApplication(s.db);
     const { acquisition } = queueTvSeasons(s.repo, s.request.requestId)[0]!;
     const job = acquisition.job_id!;
     const run = s.repo.getJobExecution(job)!.run_id;
@@ -498,7 +530,6 @@ test.each(["verify-publication", "adding"])("a new TV season request retries the
 test.each(["queued","verifying"])("shared TV batch publishes only wanted episodes after restart and withdrawal while %s", async phase => {
   const s = await setup(["tvdb:201","tvdb:202"]);
   try {
-    convertApplication(s.db);
     const [pack] = queueTvSeasons(s.repo,s.request.requestId);
     const other = s.repo.identity.upsertUser({ provider:"local",providerUserId:"other",username:"other",isAdmin:false });
     const second = s.repo.tv.request(other.id,catalog(),defaultVideoQualityPolicy,["tvdb:202"]);
@@ -536,7 +567,6 @@ test.each(["queued","verifying"])("shared TV batch publishes only wanted episode
 test("a parked TV publication rechecks only wanted episodes after a stale wake and restart", async () => {
   const s = await setup(["tvdb:201", "tvdb:202"]);
   try {
-    convertApplication(s.db);
     const settings = s.repo.getSettings();
     settings.tv.plexSectionId = "16";
     s.repo.updateSettings(settings);
@@ -613,7 +643,6 @@ test("a parked TV publication rechecks only wanted episodes after a stale wake a
 test("a shared TV search retries after cooldown without reviewing or replaying an empty partial response", async () => {
   const s = await setup(["tvdb:201","tvdb:202"]);
   try {
-    convertApplication(s.db);
     const [pack] = queueTvSeasons(s.repo,s.request.requestId);
     const run = s.repo.getJobExecution(pack!.acquisition.job_id!)!.run_id;
     s.fixture.addPack("recovered", ["tvdb:201","tvdb:202"]);
@@ -639,7 +668,6 @@ test("a shared TV search retries after cooldown without reviewing or replaying a
 test("a late viewer does not join a narrowed search for other episodes", async () => {
   const s = await setup(["tvdb:201","tvdb:202","tvdb:203"]);
   try {
-    convertApplication(s.db);
     const [pack] = queueTvSeasons(s.repo,s.request.requestId);
     const other = s.repo.identity.upsertUser({ provider:"local",providerUserId:"other",username:"other",isAdmin:false });
     s.repo.tv.request(other.id,catalog(),defaultVideoQualityPolicy,["tvdb:202","tvdb:203"]);
@@ -691,7 +719,6 @@ test.each(["interrupted","combined"])("partial TV publication hands off uncovere
   const keys = ["tvdb:201","tvdb:202","tvdb:203"];
   const s = await setup(keys);
   try {
-    convertApplication(s.db);
     const [pack] = queueTvSeasons(s.repo,s.request.requestId);
     const other = s.repo.identity.upsertUser({ provider:"local",providerUserId:"other",username:"other",isAdmin:false });
     const second = s.repo.tv.request(other.id,catalog(),defaultVideoQualityPolicy,keys.slice(1));
@@ -769,7 +796,6 @@ test.each(["interrupted","combined"])("partial TV publication hands off uncovere
 test("last withdrawal while verifying leaves durable view cleanup, not a published or deleted pack", async () => {
   const s = await setup(["tvdb:201","tvdb:202"]);
   try {
-    convertApplication(s.db);
     const [pack] = queueTvSeasons(s.repo,s.request.requestId);
     s.fixture.addPack("withdrawn",["tvdb:201","tvdb:202"]);
     s.fixture.services.library.verify = async () => {
@@ -820,7 +846,6 @@ test("resuming a waiting TV batch clears temporary pack status on publication", 
 test("TV skips a confirmed pack and its hashless alias before registration", async () => {
   const s = await setup(["tvdb:201"]);
   try {
-    convertApplication(s.db);
     const a = s.enqueue();
     const bad = s.fixture.addPack("bad", ["tvdb:201"]);
     const alias = s.fixture.addPack("alias", ["tvdb:201"]);
@@ -847,7 +872,6 @@ test("TV skips a confirmed pack and its hashless alias before registration", asy
 test("a TV defect during registration preserves the binding and selects another release", async () => {
   const s = await setup(["tvdb:201"]);
   try {
-    convertApplication(s.db);
     const a = s.enqueue();
     const bad = s.fixture.addPack("damaged",["tvdb:201"]);
     s.fixture.addPack("good",["tvdb:201"]);
@@ -898,7 +922,6 @@ test.each(["miss","invalid","remaining"] as const)("a TV feed %s searches only t
 test("old reviewed alternatives cannot widen a feed after an unsupported release", async () => {
   const s = await setup(["tvdb:201"]);
   try {
-    convertApplication(s.db);
     const first = s.fixture.addRelease("incoming",["tvdb:201"]);
     const outside = s.fixture.addRelease("outside",["tvdb:201"]);
     const a = queueTvSeasons(s.repo,s.request.requestId)[0]!.acquisition;
@@ -1048,7 +1071,6 @@ test("TV restart consumes an absent add rejected for capacity before searching a
   const keys = ["tvdb:201"];
   const s = await setup(keys);
   try {
-    convertApplication(s.db);
     const first = s.fixture.addPack("first", keys);
     const fallback = s.fixture.addPack("fallback", keys);
     const { services } = s.fixture;
@@ -1347,14 +1369,12 @@ const engine = "sqlite";
 for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch", "revoked-during-plex", "equivalent", "better",
   "crash-after-promotion", "dispatch-write-failure", "token-rotated-while-parked", "revoked-during-add-recovery",
   "lower-quality", "partial-coverage", "partial-reuse", "lost-resume-ack", "previously-downloaded", "unmatched-layout", "unmatched-content", "below-half-reuse", "unchecked-content", "roster-race"] as const) {
-  for (const storage of ["better", "revoked-during-plex", "crash-after-promotion", "dispatch-write-failure", "token-rotated-while-parked", "revoked-during-add-recovery"].includes(variant) ?
-    ["original", "converted"] : ["original"]) test(`TV feed season-pack promotion: ${engine} ${variant} (${storage})`, async () => {
+  test(`TV feed season-pack promotion: ${engine} ${variant}`, async () => {
     const entry = { ...seasonCatalog(2), key: "tvdb:307375", tmdbId: 4294 };
     const s = await setup(entry.episodes.map(episode => episode.key), entry, 2);
     let runtime: Pick<Runtime, "reconcile" | "stop"> | undefined;
     let concurrent: Database | undefined;
     try {
-      if (storage === "converted") convertApplication(s.db);
       // Distinct sizes allow the reuse planner to match opaque canonical filenames; file 1 ends on a piece boundary.
       const singleBytes = [Buffer.alloc(2 * fixturePieceBytes, 0x31), Buffer.alloc(fixturePieceBytes, 0x32)];
       {
@@ -1492,7 +1512,7 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
       const stagedLinks: string[] = [];
       let tokenRotated = false;
       let scans = 0, raced = false;
-      if (variant === "roster-race" || variant === "revoked-during-plex") concurrent = new Database(s.db.filename);
+      if (variant === "roster-race" || variant === "revoked-during-plex") concurrent = openDatabase(s.db.filename);
       s.fixture.services.library = {
         scan: async () => { scans++; },
         verify: async (work, files) => {
@@ -1677,12 +1697,10 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
         expect(await fs.readFile(old.contentPath)).toEqual(old.bytes);
       }
       const candidate = s.repo.tv.versionSources(s.request.targetId).find(row => row.acquisition.id === upgrade.id)?.version;
-      if (storage === "converted") {
-        const items = s.db.query(`SELECT item_id FROM lifecycle_acquisition_items WHERE acquisition_id=?
-          ORDER BY item_id`).values("tv:" + upgrade.id);
-        expect(items).toEqual(s.request.episodeIds.map(id => [`tv:${s.request.targetId}:${id}`]).sort());
-        expect(s.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-      }
+      const items = s.db.query(`SELECT item_id FROM lifecycle_acquisition_items WHERE acquisition_id=?
+        ORDER BY item_id`).values("tv:" + upgrade.id);
+      expect(items).toEqual(s.request.episodeIds.map(id => [`tv:${s.request.targetId}:${id}`]).sort());
+      expect(s.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
       if (variant === "equivalent" || variant === "better" || variant === "partial-reuse" || variant === "lost-resume-ack" || variant === "crash-after-promotion") {
         expect(candidate).toBeDefined();
         expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual(s.request.episodeIds.map(episode_id => ({ episode_id, version_id: candidate!.id })));
@@ -1893,7 +1911,6 @@ test("SQLite keeps one writer when two batches share a canonical pack across res
   entry.episodes.forEach((ep,i) => { ep.numbering[0]!.season = i + 1; });
   const s = await setup(entry.episodes.map(ep => ep.key),entry);
   try {
-    convertApplication(s.db);
     const {client} = s.fixture.services;
     client.capabilities.canonicalDownloads = true;
     s.fixture.addPack("one-writer",entry.episodes.map(ep => ep.key));
@@ -1946,7 +1963,6 @@ test.each(["complete","stalled","withdrawn","removed","cancel-during-match"] as 
   entry.episodes.forEach((ep,i) => { ep.numbering[0]!.season = i + 1; });
   const s = await setup(entry.episodes.map(ep => ep.key),entry);
   try {
-    convertApplication(s.db);
     const [first,second] = queueTvSeasons(s.repo,s.request.requestId);
     const {services} = s.fixture;
     const offer = s.fixture.addPack("in-flight",entry.episodes.map(ep => ep.key));
@@ -2060,7 +2076,6 @@ test.each(["unrelated", "stalled", "stops", "matching"] as const)("sibling pack 
 test.each(["resume","tamper"] as const)("TV uses only reviewed fallback downloads after a restart: %s", async scenario => {
   const s = await setup(["tvdb:201"]);
   try {
-    convertApplication(s.db);
     const bad = s.fixture.addRelease("bad",["tvdb:201"],{invalid:true});
     const copy = s.fixture.addRelease("cross-seed-only",["tvdb:201"]);
     const good = s.fixture.addRelease("second",["tvdb:201"]);
@@ -2167,17 +2182,15 @@ test("large-series execution is bounded by season without truncating durable req
       const original = decider(entry);
       return { ...original, select: async input => ({ ...await original.select(input), matchingOffers: [copy] }) };
     };
-    const legacy = s.enqueue();
+    const batches = queueTvSeasons(s.repo, s.request.requestId);
+    expect(batches.map(({ acquisition }) => JSON.parse(acquisition.decision_json!).batchEpisodeIds)).toEqual([
+      s.request.episodeIds.slice(0, 64), s.request.episodeIds.slice(64, 65),
+      s.request.episodeIds.slice(65, 129), s.request.episodeIds.slice(129),
+    ]);
     for (const publishedCount of [64, 65, 129, 130]) {
       const next = s.repo.tv.acquisitions(s.request.targetId).filter(a => !a.finished_at).at(-1)!;
       await acquireTv(s.context, s.repo.getJob(next.job_id!)!, s.fixture.services);
       expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(publishedCount);
-      if (next.id === legacy.id) {
-        const followUps = s.repo.tv.acquisitions(s.request.targetId).filter(a => !a.finished_at).reverse();
-        expect(followUps.map(a => JSON.parse(a.decision_json!).batchEpisodeIds)).toEqual([
-          s.request.episodeIds.slice(64, 65), s.request.episodeIds.slice(65, 129), s.request.episodeIds.slice(129),
-        ]);
-      }
       const receipts = s.repo.crossSeed.receipts();
       expect(receipts).toHaveLength(1);
       expect(crossSeedOffer(s.repo, receipts[0]!.command).key).toBe(copy.key);
@@ -2195,11 +2208,10 @@ test("large-series execution is bounded by season without truncating durable req
   } finally { await s.close(); }
 }, 20_000);
 
-test.each(["original","converted"])("canonical loss invalidates only its exact TV file coverage and reimports a retained pack without replacing surviving episodes (%s)", async storage => {
+test("canonical loss invalidates only its exact TV file coverage and reimports a retained pack without replacing surviving episodes", async () => {
   const entry = seasonCatalog(3), s = await setup(entry.episodes.map(ep => ep.key), entry);
   let runtime: Runtime | undefined;
   try {
-    if (storage === "converted") convertApplication(s.db);
     const key = { namespace: "tv-target" as const, id: String(s.request.targetId) };
     s.repo.retention.request(key, { expectedRevision: 0, reason: "Explicit recovery test demand" });
     s.fixture.addPack("loss-season", entry.episodes.map(ep => ep.key));
@@ -2225,11 +2237,9 @@ test.each(["original","converted"])("canonical loss invalidates only its exact T
     expect(s.fixture.stats.searches).toBe(1);
     await assertOwnedViews(s);
     expect(() => s.repo.tv.stagePublication(s.request.targetId, version.id)).toThrow("confirmed missing");
-    if (storage === "converted") {
-      expect(s.db.query(`SELECT count(*),count(DISTINCT version_id) FROM lifecycle_publications
-        WHERE status='active' AND item_id GLOB 'tv:*'`).values()).toEqual([[3,2]]);
-      expect(s.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-    }
+    expect(s.db.query(`SELECT count(*),count(DISTINCT version_id) FROM lifecycle_publications
+      WHERE status='active' AND item_id GLOB 'tv:*'`).values()).toEqual([[3,2]]);
+    expect(s.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   } finally { await runtime?.stop(); await s.close(); }
 });
 
@@ -2391,6 +2401,12 @@ test("a failed operation retries delayed Plex without regenerating its plan, the
     s.repo.retryJob(initial.job_id!);
     runtime = await testWorker(s.context);
     await runtime.reconcile();
+    await until(runtime, () => s.repo.getJobStatus(initial.job_id!) === "succeeded", () => "waiting for recorded-version replay");
+    const missing = s.repo.tv.missingEpisodes(s.request.requestId);
+    expect(missing.map(ep => ep.key)).toEqual(["tvdb:202"]);
+    const recovery = queueTvSeasons(s.repo, s.request.requestId, "recovery");
+    expect(recovery).toHaveLength(1);
+    expect(JSON.parse(recovery[0]!.acquisition.decision_json!).batchEpisodeIds).toEqual([missing[0]!.id]);
     await until(runtime, () => {
       const failed = s.repo.tv.acquisitions(s.request.targetId).find((row) => row.job_id && s.repo.getJob(row.job_id)?.status === "failed");
       if (failed) throw new Error(`Legacy recovery failed: ${s.repo.getJob(failed.job_id!)?.error}`);
@@ -2412,7 +2428,6 @@ test("a failed operation retries delayed Plex without regenerating its plan, the
 test.each(["before-adopt","after-adopt"])("a SQLite inspection cannot authorize replaced bytes after interruption %s", async checkpoint => {
   const s = await setup(["tvdb:201"]);
   try {
-    convertApplication(s.db);
     const offer = s.fixture.addRelease(checkpoint,["tvdb:201"]);
     const job = s.enqueue().job_id!;
     const run = async (interrupt:boolean) => {
@@ -2470,7 +2485,7 @@ test.each(["replaced-copies", "missing-receipt"])("recorded publication requires
       await fs.writeFile(canonical, replacement);
       await fs.chmod(canonical, 0o444);
     } else {
-      s.db.query("UPDATE tv_versions SET facts_json=json_remove(facts_json,'$.source') WHERE id=?").run(version.id);
+      s.db.query("UPDATE tv_version_keys SET facts_json=json_remove(facts_json,'$.source') WHERE id=?").run(version.id);
     }
     s.fixture.setPlexVerified(true);
     s.repo.retryJob(initial.job_id!);
@@ -2518,7 +2533,6 @@ test.each([false, true])("SQLite restart publishes a recorded reused pack withou
 test("ordinary TV partial-pack settlement survives lease loss after Plex publication without replaying effects", async () => {
   const s = await setup();
   try {
-    convertApplication(s.db);
     const {targetId, requestId, episodeIds} = s.request;
     s.fixture.addRelease("partial", ["tvdb:201", "tvdb:202"]);
     const initial = s.enqueue();
@@ -2574,7 +2588,6 @@ test("ordinary TV partial-pack settlement survives lease loss after Plex publica
 test("ordinary TV partial-pack settlement rolls back promotion when finishing the acquisition fails", async () => {
   const s = await setup();
   try {
-    convertApplication(s.db);
     s.fixture.addRelease("partial", ["tvdb:201", "tvdb:202"]);
     const initial = s.enqueue();
     const revision = s.repo.tv.target(s.request.targetId)!.revision;
@@ -2668,7 +2681,6 @@ async function finishTvJob(s: Awaited<ReturnType<typeof setup>>, job: number) {
 test("a second retained TV pack gets its own probes when a blocked pack leaves the same reuse slot", async () => {
   const s = await setup(["tvdb:201"]);
   try {
-    convertApplication(s.db);
     // Both packs leave episode 203 at file index 1, so a stale probe looks usable.
     const first = s.fixture.addPack("first-pack", ["tvdb:201", "tvdb:203"]);
     await finishTvJob(s, s.enqueue().job_id!);
@@ -2722,7 +2734,6 @@ test("a second retained TV pack gets its own probes when a blocked pack leaves t
 test("a blocked retained TV pack missing from rediscovery resumes at search position zero", async () => {
   const s = await setup(["tvdb:201"]);
   try {
-    convertApplication(s.db);
     const pack = s.fixture.addPack("retained", ["tvdb:201", "tvdb:202"]);
     const initial = s.enqueue();
     await finishTvJob(s, initial.job_id!);
@@ -2761,7 +2772,6 @@ test("a blocked retained TV pack missing from rediscovery resumes at search posi
 test("a TV download blocked after binding skips further observations and waits on restart", async () => {
   const s = await setup(["tvdb:201"]);
   try {
-    convertApplication(s.db);
     const first = s.fixture.addRelease("first", ["tvdb:201"], { stalled:true });
     const replacement = s.fixture.addRelease("replacement", ["tvdb:201"]);
     const acquisition = s.enqueue();
@@ -2799,7 +2809,6 @@ test("a TV download blocked after binding skips further observations and waits o
 test("a rejected TV inspection after restart advances exactly once and never lends its probes to the replacement", async () => {
   const s = await setup(["tvdb:201","tvdb:202"]);
   try {
-    convertApplication(s.db);
     s.fixture.addRelease("wrong-episodes",["tvdb:201","tvdb:202"],{ invalid:true });
     const valid = s.fixture.addRelease("valid-pack",["tvdb:201","tvdb:202"]);
     const fetch = s.fixture.services.fetchMetainfo;
@@ -2871,23 +2880,22 @@ test("invalid TV import and stalled source are retained while a different comple
     const events = s.repo.tv.events(s.request.targetId);
     expect(events.some((event) => event.stage === "replacing" && event.message.includes("not the requested"))).toBe(true);
     expect(events.some((event) => event.stage === "replacing" && event.message.includes("stalled"))).toBe(true);
-    expect(s.db.query("SELECT COUNT(*) AS n FROM tv_versions").get()).toEqual({ n: 1 });
+    expect(s.db.query("SELECT COUNT(*) AS n FROM tv_version_keys").get()).toEqual({ n: 1 });
   } finally { await s.close(); }
 });
 
-for (const shared of [false,true]) test("archive-only TV metainfo is rejected before snatch and its durable exclusion survives a failed-job retry: "+shared, async () => {
+test("archive-only TV metainfo is rejected before snatch and its durable exclusion survives a failed-job retry", async () => {
   const s = await setup(["tvdb:201"]);
   let runtime: Runtime | undefined;
   try {
     const archive = s.fixture.addRelease("archive-only", ["tvdb:201"]);
-    if (shared) convertApplication(s.db);
-    const alias = shared ? s.fixture.addRelease("same-archive", ["tvdb:201"]) : null;
+    const alias = s.fixture.addRelease("same-archive", ["tvdb:201"]);
     const alternate = s.fixture.addRelease("playable-alternate", ["tvdb:201"]);
     const bytes = Buffer.from("synthetic archive bytes");
     const metainfo = bencode.encode({ info: { name: "scene.rar", length: bytes.length,
       "piece length": 16384, pieces: createHash("sha1").update(bytes).digest() } });
     archive.infoHash = inspectMetainfo(metainfo).infoHash;
-    if (alias) alias.infoHash = archive.infoHash;
+    alias.infoHash = archive.infoHash;
     const fetchMetainfo = s.fixture.services.fetchMetainfo;
     let archiveFetches = 0, interrupt = true;
     s.fixture.services.fetchMetainfo = async (offer) => {
@@ -2908,7 +2916,7 @@ for (const shared of [false,true]) test("archive-only TV metainfo is rejected be
     runtime = await testWorker(s.context);
     await until(runtime, () => s.repo.getJob(acquisition.job_id!)?.status === "succeeded", () => "archive admission replay");
     expect(archiveFetches).toBe(1);
-    if (shared) expect(s.db.query(`SELECT reference ->> '$.reason' FROM lifecycle_events WHERE event='candidate-rejected'
+    expect(s.db.query(`SELECT reference ->> '$.reason' FROM lifecycle_events WHERE event='candidate-rejected'
       AND reference ->> '$.acquisitionId'=?`).values("tv:"+acquisition.id)).toEqual([["unsupported"]]);
     expect(s.fixture.sourceAdds).toBe(1);
     expect(s.repo.tv.missingEpisodes(s.request.requestId)).toEqual([]);
@@ -2943,7 +2951,6 @@ test.each(["capacity","invalid-files"])("a restart after a stalled batch preserv
   const keys = ["tvdb:201","tvdb:202"];
   const s = await setup(keys);
   try {
-    convertApplication(s.db);
     const { services } = s.fixture;
     const stalled = s.fixture.addRelease("stalled-group",keys,{stalled:true});
     const second = s.fixture.addRelease("unusable-group",keys,{invalid:true});
@@ -2993,10 +3000,9 @@ test.each(["capacity","invalid-files"])("a restart after a stalled batch preserv
   } finally { await s.close(); }
 });
 
-test.each(["legacy","converted"])("exhausted stalled packs hand off once to smaller missing-only searches (%s)", async storage => {
+test("exhausted stalled packs hand off once to smaller missing-only searches", async () => {
   const s = await setup();
   try {
-    if (storage === "converted") convertApplication(s.db);
     s.fixture.addRelease("already-ready", ["tvdb:201"]);
     await acquireTv(s.context, s.repo.getJob(s.enqueue().job_id!)!, s.fixture.services);
     // The successful batch may already have queued recovery for the other episodes.
@@ -3021,13 +3027,11 @@ test.each(["legacy","converted"])("exhausted stalled packs hand off once to smal
     const children = s.repo.tv.acquisitions(s.request.targetId).filter(row => !row.finished_at);
     expect(children).toHaveLength(2);
     expect(children.every(row => JSON.parse(row.decision_json!).batchEpisodeIds.length === 1)).toBe(true);
-    if (storage === "converted") {
-      const history = s.repo.activityReads.decisions(children.map(child => child.job_id!));
-      for (const child of children)
-        expect(history.get(child.job_id!)?.some(d => d.reason === "stalled" && d.items === 1)).toBe(true);
-      expect(s.repo.activityReads.decisionCounts(Date.now())?.filter(d => d.reason === "stalled"))
-        .toEqual([{outcome:"next",reason:"stalled",count:1}]);
-    }
+    const history = s.repo.activityReads.decisions(children.map(child => child.job_id!));
+    for (const child of children)
+      expect(history.get(child.job_id!)?.some(d => d.reason === "stalled" && d.items === 1)).toBe(true);
+    expect(s.repo.activityReads.decisionCounts(Date.now())?.filter(d => d.reason === "stalled"))
+      .toEqual([{outcome:"next",reason:"stalled",count:1}]);
     await acquireTv(s.context, parentJob, s.fixture.services);
     expect(s.repo.tv.acquisitions(s.request.targetId).filter(row => !row.finished_at)).toEqual(children);
     for (const child of children) await acquireTv(s.context, s.repo.getJob(child.job_id!)!, s.fixture.services);
@@ -3123,7 +3127,7 @@ for (const blocked of [false,true]) test("SQLite restart replays a checkpointed 
     const runId = s.repo.getJobExecution(jobId)!.run_id;
     expect(s.repo.operations.get(runId)?.state_json).toBeTruthy();
     expect(s.fixture.sourceAdds).toBe(1);
-    expect(s.db.query("SELECT COUNT(*) AS n FROM tv_versions").get()).toEqual({ n: 0 });
+    expect(s.db.query("SELECT COUNT(*) AS n FROM tv_version_keys").get()).toEqual({ n: 0 });
     await runtime.stop(); runtime = undefined;
     s.reopen();
     if (blocked) {
@@ -3145,14 +3149,14 @@ for (const blocked of [false,true]) test("SQLite restart replays a checkpointed 
     expect(s.fixture.stats.snatches).toBe(expectedAdds);
     if (blocked) expect(s.fixture.inspections.map(row => row.key)).toEqual(["replacement"]);
     expect(s.repo.tv.missingEpisodes(s.request.requestId)).toEqual([]);
-    expect(s.db.query("SELECT COUNT(*) AS n FROM tv_versions").get()).toEqual({ n: 1 });
-    expect(s.db.query("SELECT COUNT(*) AS n FROM managed_content_files").get()).toEqual({ n: 1 });
+    expect(s.db.query("SELECT COUNT(*) AS n FROM tv_version_keys").get()).toEqual({ n: 1 });
+    expect(s.db.query("SELECT COUNT(*) AS n FROM managed_content_file_keys").get()).toEqual({ n: 1 });
     await assertOwnedViews(s);
     await runtime.stop(); runtime = undefined;
     runtime = await testWorker(s.context);
     await runtime.reconcile();
     expect(s.fixture.sourceAdds).toBe(expectedAdds);
-    expect(s.db.query("SELECT COUNT(*) AS n FROM tv_versions").get()).toEqual({ n: 1 });
+    expect(s.db.query("SELECT COUNT(*) AS n FROM tv_version_keys").get()).toEqual({ n: 1 });
   } finally { await runtime?.stop(); await s.close(); }
 }, 15_000);
 
@@ -3198,7 +3202,7 @@ test("SQLite retry rechecks caught-up Plex using the same staged TV version with
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual([{ episode_id: s.request.episodeIds[0]!, version_id: staged.version_id }]);
     expect(s.repo.tv.publications()).toEqual([]);
     expect(s.fixture.sourceAdds).toBe(1);
-    expect(s.db.query("SELECT COUNT(*) AS n FROM tv_versions").get()).toEqual({ n: 1 });
+    expect(s.db.query("SELECT COUNT(*) AS n FROM tv_version_keys").get()).toEqual({ n: 1 });
     await assertOwnedViews(s);
   } finally { await runtime?.stop(); await s.close(); }
 }, 15_000);

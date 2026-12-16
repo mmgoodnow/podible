@@ -1,7 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { bindRelease } from "./releases";
-import { usesLifecycle } from "./installation";
 import { bindBookSources } from "./file-proofs";
 import { installSeedConsumers } from "./seed-files";
 
@@ -32,20 +31,12 @@ export function migrateBindings(db: Database) {
 }
 
 export function bookOwners(db: Database) {
-  return usesLifecycle(db) ? "book_torrent_owners" : "book_torrent_bindings";
+  return "book_torrent_owners";
 }
 
 export function bindTransfer(db: Database, family: "movie" | "tv" | "book", attempt: number, torrent: number) {
   if (!db.inTransaction) throw new Error("Transfer binding requires a transaction");
-  if (!usesLifecycle(db)) {
-    if (family === "book") {
-      db.run("UPDATE book_torrent_bindings SET release_id=? WHERE torrent_id=?", [attempt,torrent]);
-    } else {
-      db.run(`INSERT OR IGNORE INTO ${family}_acquisition_downloads(acquisition_id,torrent_id) VALUES(?,?)`,
-        [attempt,torrent]);
-    }
-    return;
-  }
+
   const acquisition = family + ":" + attempt, transfer = "torrent:" + torrent;
   // Recovery can bind a previously imported version after its files exist.
   const inventory = new InventoryStore(db);

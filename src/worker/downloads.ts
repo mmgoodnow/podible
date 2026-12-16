@@ -5,7 +5,6 @@ import type { TorrentSnapshot } from "../media/torrent-client";
 import { downloadRemainingBytes } from "../media/download-lifecycle";
 import { waitForTorrentCompletion } from "./media-completion";
 import type { JobRow, ReleaseRow } from "../app-types";
-import { requestedForJob } from "./book-demand";
 import { assertWorkerActive, type WorkerContext } from "./context";
 
 type DownloadJobPayload = {
@@ -22,14 +21,9 @@ type DownloadJobPayload = {
 };
 
 export function bookDownloadAction(repo: WorkerContext["repo"], job: JobRow, release: ReleaseRow) {
-  const action = repo.downloadAction(job);
-  if (action !== null) return action;
-  // A manual choice can join an automatic download after the lease was taken.
-  const live = repo.getJob(job.id);
-  if (!live || live.release_id !== release.id || live.book_id !== release.book_id)
+  if (job.release_id !== release.id || job.book_id !== release.book_id)
     throw new Error("Missing download authorization");
-  return !repo.requiresRequest(live) || requestedForJob(repo,job.id,release.book_id,release.media_type)
-    ? "keep" : "cancel";
+  return repo.downloadAction(job);
 }
 
 export class DownloadNotWanted extends Error {}
@@ -54,7 +48,7 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
 
   const settings = ctx.getSettings();
   const payload:DownloadJobPayload = {
-    ...JSON.parse(job.payload_json ?? "{}"), ...ctx.repo.acquisitionParts?.requireDestination(job),
+    ...JSON.parse(job.payload_json ?? "{}"), ...ctx.repo.acquisitionParts.requireDestination(job),
   };
   if (job.book_id !== release.book_id) throw new Error("Download job does not own this book");
   ctx.repo.bookChoice(job);

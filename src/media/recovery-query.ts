@@ -26,7 +26,7 @@ function queryRecoveryInventory(db: Database, input: RecoveryReadInput) {
   if (!["movie-target", "tv-target"].includes(input.namespace)) throw new TypeError("Invalid recovery namespace");
   const all = (sql: string, ...params: SQLQueryBindings[]) => db.query(sql).all(...params) as Row[];
   const membership = videoMembership(db);
-  const reads = publicationSql(membership.shared);
+  const reads = publicationSql();
   if (input.targetId === undefined) {
     const after = input.afterTargetId ?? 0, limit = input.limit ?? 20;
     if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 20)
@@ -37,12 +37,12 @@ function queryRecoveryInventory(db: Database, input: RecoveryReadInput) {
   }
   const id = input.targetId;
   if (!Number.isSafeInteger(id) || id < 1) throw new TypeError("Invalid recovery target");
-  if (reads.shared) assertPublicationLinks(db, prefix, id);
+  assertPublicationLinks(db, prefix, id);
   const target = all(`SELECT * FROM ${movie ? reads.movies : reads.tv} WHERE id=?`, id)[0] ?? null;
   const entry = target ? all(movie ? "SELECT * FROM movies WHERE id=?" : "SELECT * FROM tv_entries WHERE id=?",
     Number(target[movie ? "movie_id" : "entry_id"]))[0] ?? null : null;
   const attempts = videoHistory(db,prefix);
-  const keys = videoVersionKeys(db,prefix), versionsByAttempt = versionHistory(reads.shared,prefix);
+  const keys = videoVersionKeys(db,prefix), versionsByAttempt = versionHistory(prefix);
   const historyLimit = input.fence ? 21 : 101, fileLimit = input.fence ? 21 : 501;
   // A second policy can select an existing version. Include that exact
   // selection in the fence, not the originating target's other history.
@@ -64,7 +64,7 @@ function queryRecoveryInventory(db: Database, input: RecoveryReadInput) {
     FROM ${members} f ${memberScope} ORDER BY f.version_id,f.sequence LIMIT ${fileLimit}`, ...scopeArgs);
   const files = all(`SELECT DISTINCT f.file_id AS id,f.relative_path,f.size_bytes,f.probe_json,f.created_at
     FROM ${membership.files(prefix)} f ${memberScope} ORDER BY f.file_id LIMIT ${fileLimit}`, ...scopeArgs);
-  const history = requestReads(db);
+  const history = requestReads;
   const requests = all(`SELECT * FROM ${history[prefix]} WHERE target_id=? ORDER BY id LIMIT 21`, id);
   const acquisitions = all(`SELECT * FROM ${attempts.attempts} WHERE target_id=? ORDER BY id DESC LIMIT ${historyLimit}`, id);
   const publications = all(`SELECT * FROM ${pendingPublications(db,prefix)} WHERE target_id=? LIMIT 2`, id);

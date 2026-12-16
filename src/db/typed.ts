@@ -10,8 +10,7 @@ import {
   SqliteIntrospector,
   SqliteQueryCompiler,
 } from "kysely";
-import type { DB, PreCutover } from "./schema";
-import { usesLifecycle } from "./lifecycle/installation";
+import type { DB } from "./schema";
 
 class CompileOnlyDriver extends DummyDriver {
   override async acquireConnection(): Promise<DatabaseConnection> {
@@ -30,13 +29,6 @@ const dialect = {
 // another connection outside the caller's transaction.
 type Statements<T> = Pick<Kysely<T>, "selectFrom" | "insertInto" | "updateTable" | "deleteFrom" | "getExecutor">;
 export const dbSql: Statements<DB> = new Kysely<DB>({ dialect });
-const legacy: Statements<PreCutover> = new Kysely<PreCutover>({ dialect });
-
-export function preCutoverSql(db: Database) {
-  if (usesLifecycle(db)) throw new Error("Legacy SQL is unavailable after lifecycle conversion");
-  return legacy;
-}
-
 export type TypedQuery<Row> = Compilable<Row> | CompiledQuery<Row>;
 type Parameter = null | string | number | bigint | Uint8Array;
 

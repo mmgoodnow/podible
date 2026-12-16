@@ -1,10 +1,8 @@
-import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { runMigrations } from "../../src/db/offline-migrations";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { openDatabase } from "../../src/db";
 import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { acquireMovie } from "../../src/movies/acquisition";
 import { queueMovieAcquisition } from "../../src/movies/service";
@@ -17,8 +15,7 @@ import { createPackJob, packServices } from "../fixtures/parallel-pilot/pack";
 
 async function fixture(media: "movies" | "tv") {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "blocked-registration-")));
-  const db = new Database(":memory:");
-  runMigrations(db);
+  const db = openDatabase(":memory:");
   const repo = new BooksRepo(db);
   const settings = repo.ensureSettings();
   settings[media].managedRoot = root;
@@ -111,7 +108,7 @@ test("TV binds a blocked pack after a lost add before resuming selection", async
   expect(f.repo.tv.torrent(services.client.id, cache.infoHash)).not.toBeNull();
 });
 
-test("a converted unbatched TV add can reconcile absence again after interrupted replacement", async () => {
+test("an unbatched TV add can reconcile absence again after interrupted replacement", async () => {
   await using f = await fixture("tv");
   const job = createPackJob(f.repo);
   const services = packServices({root:f.root,fault:"adding",trace() {},async checkpoint() {}});
@@ -127,7 +124,6 @@ test("a converted unbatched TV add can reconcile absence again after interrupted
   const run = () => acquireTv(f.ctx,job,services,store);
   await expect(run()).rejects.toThrow("Lost reply");
   const { acquisitionId, offer, cache, episodeIds } = store.adding!;
-  convertApplication(f.db);
   f.block(acquisitionId,offer.key,cache.infoHash);
   const search = services.search;
   services.search = async () => { throw new Error("Lost replacement search"); };

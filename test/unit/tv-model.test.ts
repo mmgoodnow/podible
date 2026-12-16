@@ -1,22 +1,18 @@
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { openDatabase } from "../../src/db";
+import { BooksRepo } from "../../src/repo";
 import { TvRepo } from "../../src/tv/repo";
 import { tvCatalogEntrySchema, type TvCatalogEntry, type TvContentFile } from "../../src/tv/types";
 import type { TorrentSnapshot } from "../../src/media/torrent-client";
 
 function setup() {
-  const db = new Database(":memory:");
-  runMigrations(db);
-  db.exec("PRAGMA foreign_keys=ON");
-  // These tests exercise the domain independently of Reflow's job journal.
+  const db = openDatabase(":memory:");
+  const jobs = new BooksRepo(db);
   const users = ["one", "two"].map((name) => (db.query(`INSERT INTO users(provider,provider_user_id,username,is_admin,created_at,updated_at)
     VALUES('local',?,?,0,?,?) RETURNING id`).get(name, name, new Date().toISOString(), new Date().toISOString()) as { id: number }).id);
   let fenced = false;
-  const repo = new TvRepo(db, () => { if (fenced) throw new Error("stale owner"); }, () => ({ status: "queued" }));
-  const enqueue = () => (db.query(`INSERT INTO jobs(type,status,book_id,release_id,payload_json,error,attempt_count,max_attempts,next_run_at,created_at,updated_at)
-    VALUES('reconcile','queued',NULL,NULL,NULL,NULL,0,3,NULL,?,?) RETURNING id`)
-    .get(new Date().toISOString(), new Date().toISOString()) as { id: number }).id;
+  const repo = new TvRepo(db, () => { if (fenced) throw new Error("stale owner"); });
+  const enqueue = (acquisitionId: number) => jobs.createJob({ type: "tv_acquire", payload: { acquisitionId } }).id;
   return { db, repo, users, enqueue, fence: () => { fenced = true; } };
 }
 
@@ -220,8 +216,9 @@ test("request-scoped acquisitions enqueue atomically and continuation creates ne
   const ctx = setup();
   try {
     const request = selected(ctx);
-    expect(() => ctx.repo.startAcquisition(request.targetId, "initial", () => { ctx.enqueue(); throw new Error("enqueue failed"); }, request.requestId)).toThrow("enqueue failed");
+    expect(() => ctx.repo.startAcquisition(request.targetId, "initial", id => { ctx.enqueue(id); throw new Error("enqueue failed"); }, request.requestId)).toThrow("enqueue failed");
     expect(ctx.db.query("SELECT COUNT(*) AS n FROM jobs").get()).toEqual({ n: 0 });
+    expect(ctx.db.query("SELECT COUNT(*) AS n FROM operations").get()).toEqual({ n: 0 });
     expect(ctx.repo.acquisitions(request.targetId)).toHaveLength(0);
     const a = ctx.repo.startAcquisition(request.targetId, "initial", ctx.enqueue, request.requestId);
     const again = ctx.repo.startAcquisition(request.targetId, "initial", ctx.enqueue, request.requestId);
@@ -250,7 +247,7 @@ test("versions require verified owned files with explicit stable episode coverag
     expect(() => ctx.repo.recordVersion(acquisition.id, facts, [{ ...content, sizeBytes: 43 }])).toThrow("different verified version");
     expect(ctx.repo.version(id)!.files).toEqual([content]);
     expect(ctx.repo.version(id)!.episodeIds).toEqual(content.episodeIds);
-    expect(ctx.db.query("SELECT relative_path FROM managed_content_files WHERE id=?").get(content.id)).toEqual({ relative_path: content.relativePath });
+    expect(ctx.db.query("SELECT path AS relative_path FROM lifecycle_files WHERE id='managed:' || ?").get(content.id)).toEqual({ relative_path: content.relativePath });
   } finally { ctx.db.close(); }
 });
 
@@ -306,7 +303,7 @@ test("stale publication cannot change any episode or refresh its original revisi
     const request = selected(ctx);
     const id = version(ctx, request, [file("stale", request.episodeIds)]);
     ctx.repo.stagePublication(request.targetId, id, 0);
-    ctx.db.query("UPDATE tv_targets SET revision=revision+1 WHERE id=?").run(request.targetId);
+    ctx.db.query("UPDATE lifecycle_publication_scopes SET revision=revision+1 WHERE id='tv:' || ?").run(request.targetId);
     ctx.repo.stagePublication(request.targetId, id);
     expect(ctx.repo.publications()[0]!.expected_revision).toBe(0);
     expect(() => ctx.repo.promotePublication(request.targetId, id, 0)).toThrow("changed");
@@ -351,7 +348,7 @@ test("content ownership, episode ownership and existing file coverage cannot be 
     expect(() => ctx.repo.recordVersion(b.id, facts, [file("owned", [request.episodeIds[1]!])])).toThrow("different episode coverage");
     const unchanged = ctx.repo.recordVersion(b.id, facts, [file("owned", [request.episodeIds[0]!])]);
     expect(unchanged).not.toBe(first);
-    expect(ctx.db.query("SELECT COUNT(*) AS n FROM managed_content_files").get()).toEqual({ n: 1 });
+    expect(ctx.db.query("SELECT COUNT(*) AS n FROM managed_content_file_keys").get()).toEqual({ n: 1 });
   } finally { ctx.db.close(); }
 });
 
@@ -372,8 +369,8 @@ test("TV torrent bindings share the neutral client table and preserve immutable 
     ctx.repo.observeDownload(id, snapshot);
     expect(JSON.parse(ctx.repo.torrent(ref.clientId, ref.nativeId)!.observation_json!)).toEqual(snapshot);
     expect(ctx.repo.downloads(request.targetId)).toHaveLength(1);
-    expect(ctx.db.query("SELECT COUNT(*) AS n FROM media_torrents").get()).toEqual({ n: 1 });
-    expect(ctx.db.query("SELECT COUNT(*) AS n FROM tv_acquisition_downloads").get()).toEqual({ n: 1 });
+    expect(ctx.db.query("SELECT COUNT(*) AS n FROM torrent_keys").get()).toEqual({ n: 1 });
+    expect(ctx.db.query("SELECT COUNT(*) AS n FROM lifecycle_acquisition_transfers").get()).toEqual({ n: 1 });
   } finally { ctx.db.close(); }
 });
 

@@ -6,8 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { finalizeJobJournalMigration } from "../../src/db";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { createAdminWebRouter, normalizedAdminError } from "../../src/rpc/admin-web-router";
 import type { AdminTransmissionReader } from "../../src/rpc/admin-torrents";
@@ -34,8 +33,7 @@ const server = (machineId = "server-a", overrides: Partial<PlexServerDevice> = {
 async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "admin-web-")));
   const db = new Database(":memory:");
-  runMigrations(db);
-  finalizeJobJournalMigration(db);
+  initializeApplication(db);
   const repo = new BooksRepo(db);
   const lifecycle = new Map<string, JobLifecycle>();
   const user = repo.identity.upsertUser({ provider: "plex", providerUserId: "private-provider-user-id", username: "admin", displayName: "Administrator", isAdmin: true });
@@ -493,7 +491,7 @@ describe("operational facts from the execution authority", () => {
       if (failure === "directory") rows[0]!.downloadDir = path.join(f.settings.movies.managedRoot, "downloads", "another");
       if (failure === "duplicate") rows.push({ ...rows[0]! });
       if (failure === "root" || failure === "traversal")
-        f.db.query("UPDATE media_torrents SET location_json=? WHERE id=?")
+        f.db.query("UPDATE torrent_keys SET location_json=? WHERE id=?")
           .run(JSON.stringify(failure === "root" ? { rootId: "tv", relativePath: "guarded" } : { rootId: "movies", relativePath: "../guarded" }), source.id);
       if (failure === "symlink") {
         await fs.rename(source.directory, `${source.directory}-real`);

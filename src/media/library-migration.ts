@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { Database } from "bun:sqlite";
-import { publicationReads } from "../db/lifecycle/publication-reads";
+import { publicationSql } from "../db/lifecycle/publication-reads";
 import { stat, statfs } from "node:fs/promises";
 import type { AppSettings } from "../app-types";
 
@@ -139,7 +139,7 @@ type LocalCoverage = { catalogId: number; candidates: number; recordedFiles: num
 // Compare exact catalog identities only. A recorded active version is not an independent file or Plex check.
 export function readMigrationCoverage(db: Database, source: Source, catalogIds: readonly number[]): LocalCoverage[] {
   if (!catalogIds.length) return [];
-  const { movies, episodes } = publicationReads(db);
+  const { movies, episodes } = publicationSql();
   const wanted = "WITH wanted(id) AS (SELECT DISTINCT value FROM json_each(?))";
   const sql = source === "radarr" ? `${wanted}
     SELECT m.tmdb_id AS catalogId, 1 AS candidates,

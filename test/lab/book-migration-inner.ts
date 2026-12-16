@@ -1,9 +1,8 @@
-import { Database } from "bun:sqlite";
 import bencode from "bencode";
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { runMigrations } from "../../src/db/offline-migrations";
+import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { prepareTransmission } from "../../src/media/managed-transmission";
@@ -20,8 +19,7 @@ const identity = prepareTransmission(engine);
 const rpc = new TransmissionRpc({ url: "http://127.0.0.1:9091/transmission/rpc",
   username: identity.username, password: identity.password });
 const database = path.join(config, "podible.sqlite");
-const db = new Database(database);
-runMigrations(db);
+const db = openDatabase(database);
 const repo = new BooksRepo(db);
 const fixtures = [];
 for (const [index, tag] of ["Podible", "LazyLibrarian", "Podible", ...Array<string>(12).fill("Podible")].entries()) {
