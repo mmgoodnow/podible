@@ -174,6 +174,11 @@ export class VersionStore {
       [acquisition,version,version,version,item]).changes) throw new Error("Unexpected version coverage");
     this.db.run("DELETE FROM lifecycle_version_files WHERE version_id=?",[version]);
     this.link(version,item,files,acquisition);
+    // Recomputing aggregates can replay the same file list. A real change
+    // to a member or its source, unlike a refresh, invalidates the old proof.
+    this.db.run(`UPDATE lifecycle_publications SET publisher_id=NULL
+      WHERE version_id=?1 AND publisher_id IS NOT NULL AND NOT EXISTS(
+        SELECT 1 FROM lifecycle_versions v WHERE v.id=?1 AND v.file_manifest=${fileManifest})`,[version]);
     this.seal(version);
   }
 
@@ -206,13 +211,13 @@ export class VersionStore {
     this.db.run("INSERT INTO lifecycle_publications(item_id,version_id,status,scope) VALUES(?,?,'staged',?)",[item,version,scope]);
   }
 
-  publish(item: string, version: string | null) {
+  publish(item: string, version: string | null, publisher: string | null = null) {
     if (version === null) {
       this.db.run("DELETE FROM lifecycle_publications WHERE item_id=? AND status='active'",[item]);
       return;
     }
     assertVersionMembership(this.db,version);
-    this.publishItem(item,version,null);
+    this.publishItem(item,version,publisher);
   }
 
   private publishItem(item: string, version: string, publisher: string | null) {

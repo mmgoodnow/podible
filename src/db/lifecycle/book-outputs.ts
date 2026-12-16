@@ -1,6 +1,53 @@
 import type { Database } from "bun:sqlite";
 import type { Selectable } from "kysely";
 import type { DB } from "../schema";
+import { reservationManifest } from "@podible/lifecycle/store";
+
+export type EditionPublisher = { version:string; item:string; acquisition:string };
+
+// A download job supplies files, not necessarily the decision to publish.
+// The pinned selection, the ordered choice and each handoff must agree.
+export function editionPublisher(db:Database, input:{
+  edition:number; writers:number[]; owner?:number|null; request?:number;
+  direct:"manual"|"report"|null;
+}): EditionPublisher | null {
+  const {edition,writers,owner,request,direct} = input;
+  if (!writers.length || (writers.length > 1 && !owner)) return null;
+  const rows = db.query<{version:string;item:string;writer:number;source:string;independent:number;parent:number|null},[number]>(`
+    SELECT m.version_id AS version,m.kind || ':' || m.book_id AS item,j.id AS writer,
+      a.id AS source,a.authority IN ('independent','both') AS independent,h.previous_job_id AS parent
+    FROM manifestation_keys m JOIN assets b ON b.manifestation_id=m.id
+    JOIN book_import_outputs x ON x.asset_id=b.id JOIN jobs j ON j.id=x.job_id
+    JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id AND a.id='book:' || b.source_release_id
+    LEFT JOIN lifecycle_job_handoffs h ON h.job_id=j.id AND h.item_id=m.kind || ':' || m.book_id
+    WHERE m.id=? AND a.reservation_manifest=${reservationManifest}
+    ORDER BY b.sequence_in_manifestation`).all(edition);
+  const first = rows[0];
+  if (!first || rows.length !== writers.length || rows.some((row,i) => row.writer !== writers[i])) return null;
+  const {version,item,source} = first;
+  if (direct === "report") return writers.length === 1 ? {version,item,acquisition:source} : null;
+  if (direct === "manual") return writers.length === 1 && !request && !first.parent && first.independent
+    ? {version,item,acquisition:source} : null;
+  // Handing off a choice releases its reservation, not its membership.
+  const discovery = `SELECT a.id,j.id AS job FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
+    JOIN lifecycle_acquisition_items i ON i.acquisition_id=a.id AND i.item_id=?2
+    WHERE j.type='acquire' AND a.id='discovery:' || j.id AND a.authority<>'unknown'
+      AND a.status<>'cancelled' AND a.reservation_manifest=${reservationManifest}`;
+  const selected = db.query<{id:string;job:number},[string,string]>(`${discovery}
+    AND a.id=(SELECT coordinator_id FROM lifecycle_versions WHERE id=?1)`).get(version,item);
+  if (!selected || (owner && selected.job !== owner) || (request && selected.job !== request)) return null;
+  // Returning demand can replace an individual writer. Only the recorded
+  // recovery coordinator for this exact ordered choice can supply that part.
+  if (rows.some(row => row.parent !== selected.job)) {
+    if (!owner) return null;
+    const replacement = db.query<{job:number},[string,string,number]>(`${discovery}
+      AND j.id=(SELECT r.coordinator_job_id FROM lifecycle_choice_recovery r
+        JOIN lifecycle_choices c ON c.id=r.choice_id WHERE c.version_id=?1 AND c.owner_job_id=?3)`)
+      .get(version,item,owner);
+    if (!replacement || rows.some(row => row.parent !== selected.job && row.parent !== replacement.job)) return null;
+  }
+  return {version,item,acquisition:selected.id};
+}
 
 // The old worker dispatched an import child; newer downloads publish directly.
 // Neither a release nor its acquisition uniquely identifies the publishing job.

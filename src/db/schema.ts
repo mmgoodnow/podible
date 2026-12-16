@@ -370,6 +370,7 @@ export interface DB {
     "acquisition_id": string | null;
     "created_at": string;
     "file_manifest": string | null;
+    "coordinator_id": string | null;
   };
 
   "lifecycle_works": {

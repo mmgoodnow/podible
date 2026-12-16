@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { installCatalogSuspensions } from "./catalog";
 import { installHandoffs } from "./job-links";
 
-export const revision = 30;
+export const revision = 31;
 
 export function markInstalled(db: Database) {
   if (!db.inTransaction) throw new Error("Lifecycle installation must be atomic");

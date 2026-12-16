@@ -4,7 +4,7 @@ import { hasPendingBookAdd } from "../../media/book-search";
 import { validExecutionLink } from "../execution-link";
 import { importItemRetirements } from "@podible/lifecycle/retirement";
 import { indexRegistrationClaims } from "@podible/lifecycle/registration";
-import { authorizationColumn, authorizationIndex, authorityColumn, coverageColumn, installPendingSources, installVersionReleases, publisherColumn, reservationColumn } from "@podible/lifecycle/schema";
+import { authorizationColumn, authorizationIndex, authorityColumn, coordinatorColumn, coverageColumn, installPendingSources, installVersionReleases, publisherColumn, reservationColumn } from "@podible/lifecycle/schema";
 import { importAuthority } from "./authority";
 import { classifyReservations, importAuthorizations } from "./acquisitions";
 import { importDiscovery } from "./discovery";
@@ -31,6 +31,8 @@ export function upgradeInstallation(db: Database) {
     // Never certify a partial inventory by snapshotting the surviving rows.
     if (!db.query("SELECT 1 FROM pragma_table_info('lifecycle_versions') WHERE name='file_manifest'").get())
       db.exec("ALTER TABLE lifecycle_versions ADD COLUMN file_manifest TEXT");
+    if (!db.query("SELECT 1 FROM pragma_table_info('lifecycle_versions') WHERE name='coordinator_id'").get())
+      db.exec(`ALTER TABLE lifecycle_versions ADD COLUMN ${coordinatorColumn}`);
     const needsAuthority = !db.query("SELECT 1 FROM pragma_table_info('lifecycle_acquisitions') WHERE name='authority'").get();
     if (needsAuthority)
       db.exec(`ALTER TABLE lifecycle_acquisitions ADD COLUMN ${authorityColumn};

@@ -3,12 +3,12 @@ import type { BooksRepo } from "../repo";
 import { bookTransferIntent } from "../media/book-search";
 
 type Reader = Pick<BooksRepo,"acquisitionParts"|"getJob"> & {
-  assets:Pick<BooksRepo["assets"],"getAssetFiles"|"producerForAsset">;
+  assets:Pick<BooksRepo["assets"],"getAssetFiles"|"producerForAsset"|"editionPublisher">;
   bookReleases:Pick<BooksRepo["bookReleases"],"get">;
 };
 
 type Publication = {
-  candidateId:number; bookId:number; parts:number; reviewJobId?:number; audioEditionRequestId?:number;
+  candidateId:number; bookId:number; parts:number; reviewJobId?:number; audioEditionRequestId?:number; manual?:boolean;
   reported?:{releaseId:number; nativeId:string; clientId:string|null};
 };
 
@@ -54,7 +54,12 @@ export function bookPartWriters(repo:Reader, intent:Publication,
   const choice = report?.clientId === null ? choices.localOutput(version,outputs[0]!) : choices.proof(version,"delegate",outputs);
   if (choice?.id !== version || (report && "origins" in choice &&
       choice.origins.some(origin => origin.clientId !== report.clientId))) return mismatch;
-  return {kind:"mapped",writers,choice} as const;
+  const publisher = repo.assets.editionPublisher({
+    edition:intent.candidateId, writers:writers.map(writer => writer.id),
+    owner:"owner" in choice ? choice.owner : undefined, request:intent.audioEditionRequestId,
+    direct:report ? "report" : intent.manual ? "manual" : null,
+  });
+  return {kind:"mapped",writers,choice:{...choice,publisher}} as const;
 }
 
 // A request returning after file commit must follow the actual writers.

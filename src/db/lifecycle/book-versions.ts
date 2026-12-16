@@ -3,6 +3,7 @@ import type { Database } from "bun:sqlite";
 import type { Insertable } from "kysely";
 import type { ManifestationRow } from "../../app-types";
 import { chooseBookPublications } from "./book-editions";
+import type { EditionPublisher } from "./book-outputs";
 import type { DB } from "../schema";
 import { dbSql, preCutoverSql, typedGet } from "../typed";
 import { bindBookSources } from "./file-proofs";
@@ -97,8 +98,16 @@ export class BookVersions {
     if (affected) this.publish(item);
   }
 
-  publish(item: Item) {
+  publish(item: Item, publisher?:EditionPublisher|null) {
     const winner = chooseBookPublications(this.db, item.book_id)[item.kind]?.manifestation.id;
-    this.store.publish(itemId(item), winner == null ? null : "book:" + winner);
+    const id = itemId(item);
+    const version = winner == null ? null : "book:" + winner;
+    if (publisher && (publisher.version !== version || publisher.item !== id))
+      throw new Error("Verified book publisher does not match the selected edition");
+    // Editing an alternate does not republish the incumbent. A new manual
+    // selection or replacing its files cannot inherit the old grant.
+    if (!publisher && this.db.query(`SELECT 1 FROM lifecycle_publications
+      WHERE item_id=? AND status='active' AND version_id=?`).get(id,version)) return;
+    this.store.publish(id,version,publisher?.acquisition);
   }
 }

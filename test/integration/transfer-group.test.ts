@@ -153,6 +153,8 @@ test.each(["automatic","manual","withdrawn","joined","late join","exhausted","ot
     } else {
       expect(visible()).toBe(id);
       expect(f.repo.getJsonState(bookUpgradeKey(id))).toMatchObject({status:"active"});
+      expect(f.db.query<{publisher_id:string|null},[string]>("SELECT publisher_id FROM lifecycle_publications WHERE version_id=? AND status='active'")
+        .get("book:"+id)?.publisher_id).toBe(scenario === "manual" ? "book:"+first.release.id : null);
     }
     expect(f.repo.assets.listAssetsByBook(f.book.id).map(row => row.id)).toEqual([asset.id]);
     expect(f.client.adds).toEqual(f.hashes.slice(0,scenario === "other choice" ? 2 : 1));
@@ -185,6 +187,7 @@ test("one dispatcher turn observes three transfers and routes completed siblings
   f.reopen();
   await f.tick();
   const files = f.repo.assets.editions(f.book.id).ebook?.containers;
+  expect(f.db.query("SELECT publisher_id IS NULL FROM lifecycle_publications WHERE status='active'").values()).toEqual([[1]]);
   expect(files?.map(asset => asset.id)).toEqual([0,1,2].map(i => f.repo.assets.findAssetByProducer(f.job(i).id)!.id));
   expect(f.client.adds).toEqual(f.hashes);
   expect(f.client.resumes).toEqual([]);

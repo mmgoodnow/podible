@@ -547,6 +547,8 @@ export async function runSnatch(
     if (runtime.choiceId) repo.acquisitionParts?.delegate({
       id:runtime.choiceId,position:partIndex,offer:offer.key,writer:job.id,release:"book:"+release.id,
     });
+    if (partIndex === 0 && registration?.previousJobId && !runtime.returningPart)
+      repo.acquisitionParts?.pinCoordinator("book:" + manifestationId,registration.previousJobId,job.id);
     if (runtime.audioEditionRequestId !== undefined)
       recordAudioEditionPart(repo, runtime.audioEditionRequestId, manifestationId, sequenceInManifestation,
         { releaseId: release.id, downloadJobId: job.id });

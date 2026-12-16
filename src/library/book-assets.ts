@@ -1,7 +1,7 @@
 import { assertPositiveInt } from "../db/positive-id";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { BookVersions, editionRows } from "../db/lifecycle/book-versions";
-import { bookOutput, bookProducer, recordBookOutput } from "../db/lifecycle/book-outputs";
+import { bookOutput, bookProducer, editionPublisher, recordBookOutput, type EditionPublisher } from "../db/lifecycle/book-outputs";
 import { bookPublicationGuard, editionKeys, isBookEditionBlocked, readBookEditions } from "../db/lifecycle/book-editions";
 import { usesLifecycle } from "../db/lifecycle/installation";
 import { dbSql, preCutoverSql, typedGet, typedAll } from "../db/typed";
@@ -173,13 +173,17 @@ export class BookAssets {
     return usesLifecycle(this.db) ? bookProducer(this.db, assetId) : null;
   }
 
+  editionPublisher(input: Parameters<typeof editionPublisher>[1]) {
+    return usesLifecycle(this.db) ? editionPublisher(this.db,input) : null;
+  }
+
   getManifestation(manifestationId: number): ManifestationRow | null {
     assertPositiveInt(manifestationId);
     const row = typedGet(this.db, dbSql.selectFrom(editionRows(this.db)).selectAll().where("id", "=", manifestationId));
     return row && edition(row);
   }
 
-  setManifestationPreference(manifestationId: number, score: number): void {
+  setManifestationPreference(manifestationId: number, score: number, publisher?: EditionPublisher | null): void {
     this.writeManifestation(versions => {
       assertPositiveInt(manifestationId);
       if (!Number.isSafeInteger(score)) throw new Error("Invalid manifestation preference");
@@ -191,7 +195,7 @@ export class BookAssets {
       const table = versions ? "manifestation_keys" : "manifestations";
       this.db.query(`UPDATE ${table} SET preferred_score = ?, updated_at = ? WHERE id = ?`)
         .run(score, nowIso(), manifestationId);
-      if (score >= 0 || publication.previous === manifestationId) versions?.publish(manifestation);
+      if (score >= 0 || publication.previous === manifestationId) versions?.publish(manifestation,publisher);
       publication.verify();
     });
   }

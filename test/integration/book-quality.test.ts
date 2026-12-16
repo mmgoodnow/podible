@@ -566,6 +566,13 @@ test.each(["managed","historical","old report","lost registration","moved client
       await expect(finish).rejects.toThrow("Invalid explicit book repair provenance");
     } else expect(await finish).toBe(valid ? "active" : "retained");
     expect(f.chosen()).toBe(valid ? candidate.id : old.id);
+    if (valid) expect(f.db.query("SELECT publisher_id FROM lifecycle_publications WHERE version_id=? AND status='active'")
+      .values("book:"+candidate.id)).toEqual([["book:"+original.source_release_id]]);
+    if (mode === "managed") {
+      await f.add(candidate.id,"application/pdf",1);
+      expect(f.db.query("SELECT publisher_id IS NULL FROM lifecycle_publications WHERE version_id=? AND status='active'")
+        .values("book:"+candidate.id)).toEqual([[1]]);
+    }
     expect(f.repo.assets.listAssetsByManifestation(old.id)).toHaveLength(1);
     if (historical) expect(f.db.query("SELECT 1 FROM lifecycle_transfers").get()).toBeNull();
   } finally { await f.close(); }
@@ -614,6 +621,48 @@ test("overlapping book repairs commit the verified preference only once", async 
     f.reopen();
     expect(f.repo.assets.getManifestation(candidate.id)?.preferred_score).toBe(1);
     expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id)).toBe("active");
+  } finally { await f.close(); }
+});
+
+test.each(["kept","removed","redirected"])("a verified book upgrade pins its discovery handoff across review: %s", async handoff => {
+  const f = await fixture("audio",true);
+  try {
+    convertApplication(f.db);
+    const {repo,book} = f;
+    const old = f.manifestation();
+    await f.add(old.id,"audio/mpeg");
+    const candidate = await f.stage();
+    const unrelated = repo.createJob({type:"acquire",bookId:book.id,payload:{media:["audio"]}});
+    const parent = repo.createJob({type:"acquire",bookId:book.id,payload:{media:["audio"]}});
+    const asset = await f.add(candidate.id,"audio/mp4",0,{});
+    const writer = repo.assets.producerForAsset(asset.id)!;
+    repo.transaction(() => {
+      repo.linkContinuation(parent.id,writer);
+      repo.acquisitionParts!.pinCoordinator("book:"+candidate.id,parent.id,writer);
+    });
+    if (handoff === "redirected")
+      expect(f.db.run("UPDATE lifecycle_job_handoffs SET previous_job_id=? WHERE job_id=?",[unrelated.id,writer]).changes).toBe(1);
+    const review = model(() => {
+      if (handoff === "removed")
+        expect(f.db.run("DELETE FROM lifecycle_job_handoffs WHERE job_id=?",[writer]).changes).toBe(1);
+      return good;
+    });
+    const status = await finalizeBookUpgrade(repo,f.settings,candidate.id,review.provider);
+    expect(review.calls).toHaveLength(1);
+    f.reopen();
+    expect(status).toBe(handoff === "removed" ? "retained" : "active");
+    expect(f.chosen()).toBe(handoff === "removed" ? old.id : candidate.id);
+    if (handoff === "redirected")
+      expect(f.db.query("SELECT publisher_id IS NULL FROM lifecycle_publications WHERE status='active'").values()).toEqual([[1]]);
+    if (handoff === "kept") {
+      const publication = () => f.db.query(`SELECT p.publisher_id,v.acquisition_id FROM lifecycle_publications p
+        JOIN lifecycle_versions v ON v.id=p.version_id WHERE p.status='active'`).values();
+      expect(publication()).toEqual([["discovery:"+parent.id,"book:"+asset.source_release_id]]);
+      f.repo.assets.setManifestationPreference(old.id,0);
+      expect(publication()).toEqual([["discovery:"+parent.id,"book:"+asset.source_release_id]]);
+      f.repo.assets.setManifestationPreference(old.id,5);
+      expect(f.db.query("SELECT publisher_id IS NULL FROM lifecycle_publications WHERE status='active'").values()).toEqual([[1]]);
+    }
   } finally { await f.close(); }
 });
 
@@ -1723,6 +1772,11 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
       return;
     }
     expect(published?.manifestation.id).toBe(original.manifestation_id!);
+    if (scenario === "same") {
+      const approved = f.repo.acquisitionParts!.get("book:"+original.manifestation_id)!.owner;
+      expect(f.db.query("SELECT publisher_id FROM lifecycle_publications WHERE status='active'").values())
+        .toEqual([["discovery:"+approved]]);
+    }
     expect(published?.containers.map(asset => asset.sequence_in_manifestation)).toEqual([0, 1]);
     expect(published?.containers[0]?.id).toBe(original.id);
     expect(client.adds).toEqual([first, second]);

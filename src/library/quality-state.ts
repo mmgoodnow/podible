@@ -15,7 +15,7 @@ import { PENDING_EDITION_SCORE } from "./asset-selection";
 
 type BookQualityStore = Pick<BooksRepo, "getJob" | "acquisitionParts" | "bookReleases" | "transaction" | "getJsonState" | "setJsonState"> & {
   assets: Pick<BooksRepo["assets"], "getManifestation" | "setManifestationPreference" | "listAssetsByManifestation" |
-    "producerForAsset" | "getAssetFiles" | "listManifestationsByBook" | "editions" | "isManifestationBlocked">;
+    "producerForAsset" | "editionPublisher" | "getAssetFiles" | "listManifestationsByBook" | "editions" | "isManifestationBlocked">;
   catalog: Pick<BooksRepo["catalog"], "getBookRow">;
   bookTorrents: Pick<BooksRepo["bookTorrents"],"get">;
 };
@@ -198,7 +198,8 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
     return false;
   }
   let assessment: BookQualityAssessment | null = null;
-  let evidence: { assets: Assets; facts: ReturnType<typeof factsFor>; ordered: boolean } | undefined;
+  let evidence: { assets: Assets; facts: ReturnType<typeof factsFor>; ordered: boolean;
+    publisher:ReturnType<BookQualityStore["assets"]["editionPublisher"]> } | undefined;
 
   // Every outcome, including a failed proof, must defer to an earlier finalizer.
   function finish(rejection: string | null) {
@@ -228,7 +229,7 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
     const status = rejection === null ? "active" : "retained";
     if (status === "active") {
       const score = initial ? 0 : Math.max(0, ...repo.assets.listManifestationsByBook(bookId).filter(row => row.kind === media).map(row => row.preferred_score)) + 1;
-      repo.assets.setManifestationPreference(candidateId, score);
+      repo.assets.setManifestationPreference(candidateId, score, evidence!.publisher);
     }
     repo.setJsonState(key, repairing
       ? { ...intent, status, reason: rejection ?? "Verified replacement of a user-reported invalid edition; original bytes retained" }
@@ -249,7 +250,7 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
       const parts = bookPartWriters(repo, intent, assets);
       const ordered = parts.kind !== "mismatch" && orderedParts(assets, intent);
       // The proof and review use the very same rows as the first binding.
-      evidence ??= { assets, facts, ordered };
+      evidence ??= { assets, facts, ordered, publisher:parts.kind === "mapped" ? parts.choice.publisher : null };
       return [{ itemId: media + ":" + bookId, identity: JSON.stringify([
         fingerprint(row, assets, facts), report?.id, report?.info_hash, ordered, parts.kind === "mapped" ? parts.choice : parts.kind,
         assets.map(a => [a.id, a.sequence_in_manifestation, a.source_release_id]),

@@ -38,6 +38,19 @@ export class AcquisitionParts {
     this.beforeWrite();
   }
 
+  // Freeze the approving acquisition before a delegated writer can run.
+  // A later request can supply another part but cannot reparent the choice.
+  pinCoordinator(version:string, parent:number, writer:number) {
+    this.writing();
+    const result = this.db.run(`UPDATE lifecycle_versions AS v SET coordinator_id=j.acquisition_id
+      FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
+      WHERE v.id=?1 AND j.id=?2 AND a.status='open' AND v.coordinator_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_publications WHERE version_id=v.id)
+        AND EXISTS (SELECT 1 FROM lifecycle_version_items i JOIN lifecycle_job_handoffs h USING(item_id)
+          WHERE i.version_id=v.id AND h.previous_job_id=j.id AND h.job_id=?3)`,[version,parent,writer]);
+    if (!result.changes) throw new Error("Invalid publication coordinator");
+  }
+
   start({id,owner,version=null,offers}: {
     id:string; owner:number|null; version?:string|null; offers:readonly string[];
   }) {

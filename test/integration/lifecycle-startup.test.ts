@@ -163,7 +163,8 @@ test("revision 18 combines history and independent seed obligations atomically a
 test("opening revision 14 preserves history without treating surviving links as a complete file manifest", () => {
   using f = fixture();
   const db = openDatabase(f.file);
-  db.exec(`ALTER TABLE lifecycle_versions DROP COLUMN file_manifest;
+  db.exec(`ALTER TABLE lifecycle_versions DROP COLUMN coordinator_id;
+    ALTER TABLE lifecycle_versions DROP COLUMN file_manifest;
     INSERT INTO lifecycle_versions VALUES('historical',NULL,'earlier');
     UPDATE lifecycle_installation SET revision=14`);
   db.close();

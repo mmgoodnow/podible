@@ -112,13 +112,13 @@ async function fixture(reply: (prompt: string) => unknown, options: { stalled?: 
   const status = async (edition: AudioEdition) => (await caller.book.audioEditionRequests(params)).requests.find((entry) => entry.edition === edition)!;
   const queue = (edition: AudioEdition) => caller.book.requestAudioEdition({ ...params, edition });
   const playback = async () => (await caller.library.get(params)).book.playback;
-  return { repo, book, caller, anonymous, params, status, queue, playback, complete, until, prompts, torrentClient, torrents,
+  return { db, repo, book, caller, anonymous, params, status, queue, playback, complete, until, prompts, torrentClient, torrents,
     async close() { await runtime.stop(); torznab.stop(); db.close(); await rm(root, { recursive: true, force: true }); } };
 }
 
-test("reader requests both performances, publishes ordered parts, and preserves the current audiobook and manual hold", async () => {
+test.each([false,true])("reader requests both performances, publishes ordered parts, and preserves the current audiobook and manual hold (converted: %s)", async converted => {
   const f = await fixture((prompt) => prompt.includes("**narrated**")
-    ? matching(prompt, "narrated", [releases[2]!.title]) : matching(prompt, "dramatized", releases.slice(0, 2).map((r) => r.title)));
+    ? matching(prompt, "narrated", [releases[2]!.title]) : matching(prompt, "dramatized", releases.slice(0, 2).map((r) => r.title)), {converted});
   try {
     const narrated = await f.queue("narrated");
     await f.until(() => f.repo.getJobStatus(narrated.jobId!) === "succeeded");
@@ -126,7 +126,10 @@ test("reader requests both performances, publishes ordered parts, and preserves 
     await f.until(async () => (await f.status("narrated")).status === "ready");
     const current = (await f.playback()).audio!;
     expect(current.label).toBe("Narrated audiobook");
+    const selected = () => f.db.query("SELECT version_id,publisher_id FROM lifecycle_publications WHERE status='active'").values();
+    if (converted) expect(selected()).toEqual([["book:"+current.manifestationId,"discovery:"+narrated.jobId]]);
     f.repo.assets.setManifestationPreference(current.manifestationId, 7);
+    expect(f.repo.assets.pruneEmptyManifestationIfUnreferenced(current.manifestationId)).toBe(false);
     const hold = bookManualSelectionKey(f.book.id, "audio");
     f.repo.setJsonState(hold, { selectedAt: "manual fixture" });
 
@@ -161,6 +164,7 @@ test("reader requests both performances, publishes ordered parts, and preserves 
     expect((await range.arrayBuffer()).byteLength).toBe(32);
     expect(await f.queue("dramatized")).toMatchObject({ status: "ready", manifestationId: staged.id, jobId: drama.jobId });
     expect(f.torrentClient.adds).toHaveLength(3);
+    if (converted) expect(selected()).toEqual([["book:"+current.manifestationId,"discovery:"+narrated.jobId]]);
     expect(f.prompts).toHaveLength(2);
     expect(f.prompts[0]).not.toContain("GraphicAudio Part");
     expect(f.prompts.join("\n")).not.toContain("global preference must not appear");
@@ -185,6 +189,10 @@ test.each(["intact","missing"])("converted requested audio verifies the first fi
     if (state === "intact") {
       await f.until(async () => (await f.status("dramatized")).status === "ready");
       expect((await f.playback()).audioOptions).toHaveLength(1);
+      expect(f.db.query(`SELECT p.publisher_id,v.acquisition_id IS NULL,count(DISTINCT s.acquisition_id)
+        FROM lifecycle_publications p JOIN lifecycle_versions v ON v.id=p.version_id
+        JOIN lifecycle_file_sources s ON s.version_id=p.version_id AND s.item_id=p.item_id
+        WHERE p.status='active' GROUP BY p.item_id`).values()).toEqual([["discovery:"+request.jobId,1,2]]);
     } else {
       await f.until(async () => (await f.status("dramatized")).status === "failed");
       expect((await f.playback()).audioOptions).toEqual([]);

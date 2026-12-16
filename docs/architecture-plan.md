@@ -40,7 +40,7 @@ replays the same situation across families. Delete the old decision paths.
 | Situation | What to consolidate | What should stay different |
 |---|---|---|
 | A choice needs multiple transfers | [Assignment and snapshot validation](../packages/engine/parts.ts), [part ownership](../src/db/lifecycle/parts.ts), [settling lost replies](../src/worker/settle-add.ts) and [whether to try another choice](../packages/engine/acquisition.ts) are shared. A [group read](../src/worker/transfer-group.ts) can now advance independent book importers. Their producer IDs and checkpoints are still separate, unlike the inline item worker. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
-| A job restarts during publication | The [engine](../packages/engine/activation.ts) pins the same evidence across verification and commit for new and recovered output. [Active items](../packages/lifecycle/versions.ts) record the publishing acquisition separately from file sources for video and the item worker. Book editions still need to distinguish the coordinator from the jobs importing individual parts. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
+| A job restarts during publication | The [engine](../packages/engine/activation.ts) pins the same evidence across verification and commit for new and recovered output. [Active items](../packages/lifecycle/versions.ts) record the publishing acquisition separately from file sources, including [book editions](../src/db/lifecycle/book-outputs.ts) assembled by several jobs. The book reader still consults download instructions to check assignments. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
 | The last requester leaves, or returns | [The engine](../packages/engine/demand.ts) plans stops, observer wakes, publisher recovery and review. [One transaction](../src/db/lifecycle/withdrawal.ts) applies the commands. Replace the distinction between delegated and inline observation when the worker paths converge. Reconcile views promptly; evaluate retirement only after grace. | A request can cover one format, a whole season or an exact performance. Withdrawal does not authorize file deletion. |
 | Cleanup is interrupted | [Movies and TV share file removal and restoration](../packages/engine/eviction.ts). [One inventory](../packages/lifecycle/retirement.ts) checks nominations from the catalog and the item worker. [Registration retirement](../packages/engine/retirement.ts) orders pending work, gates removal and confirms absence. [One journal](../packages/lifecycle/registration.ts) validates the claim, receipt and transition. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. Removing a torrent registration is not deleting files. |
 
@@ -1660,10 +1660,41 @@ after fixes on both migration paths. Eight interruption checks and eleven
 typechecking, web build, generated schema and runtime scripts.
 This is not a deployment rehearsal.
 
-**Next behavior gate:** Name the publishing acquisition for verified book
-editions. Preserve the exact coordinator of a multipart choice independently
-of which file arrived last. Do not grant it ownership of other downloads
-or turn an unrelated preference edit into permission to republish.
+### Who approved a book edition?
+
+Revision 31 records the approving acquisition on the version at the
+[first handoff](../src/library/service.ts). Publication checks the ordered
+writers, their files, item membership and handoffs before naming that
+acquisition on the active item. Each part keeps its own source. A direct
+manual selection or a reported reimport can supply its own approval.
+Missing or conflicting history grants no recovery rights. We do not guess
+an approver for old editions.
+
+Independent review found two problems. Redirecting a handoff to an
+unrelated search for the same book could make it the publisher, and
+resuming a partially imported edition under a later search could lose
+the original approval. [The first case](../test/integration/book-quality.test.ts)
+now requires the original approval, not just the current handoff.
+[The second](../test/integration/transfer-group.test.ts) accepts a new
+writer only through the recovery record for that same ordered choice.
+Rechecking the same selection preserves its publisher; switching editions
+by hand cannot give an old job permission to publish.
+
+Local evidence: eight interruption cases and twelve
+[isolated previous-worker restores](../scripts/check-worker-upgrade.ts)
+(18, 20 through 30) passed. No deployment data was used. Two full runs
+each stopped in a different movie restore test with returning demand.
+One caught a file identity check after linking; the other did not expose
+the underlying error. With diagnostics enabled the full suite and six
+repetitions of the retention tests passed. With diagnostics removed,
+3,138 tests across 280 files, typechecking, web build, generated schema
+and runtime scripts passed. Cause not established; no file safety checks
+were relaxed.
+
+**Next behavior gate:** Use the recorded assignment, not a download
+job's instructions, to prove which edition and position a writer may
+publish. Keep explicit performances and reported repairs scoped to their
+request. Exercise the same assignment check at import and publication.
 
 ### Migration and rollback
 

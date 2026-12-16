@@ -126,7 +126,7 @@ export async function finalizeAudioEdition(repo: BooksRepo, jobId: number, manif
         files[index]!.some(file => file.size <= 0 || file.duration_ms <= 0);
     })) throw new Error("Requested audiobook does not contain playable audio for all ordered parts");
     if (assets.some(asset => repo.bookReleases.get(asset.source_release_id!)?.status !== "imported")) return;
-    return {request, candidate, files:files.flat(), identity:JSON.stringify([
+    return {request, candidate, files:files.flat(), publisher:parts.kind === "mapped" ? parts.choice.publisher : null, identity:JSON.stringify([
       request, parts.kind === "mapped" ? parts.choice : null, assets.map(asset => asset.id),
       files.map(group => group.map(file => [file.id,file.path,file.size,file.duration_ms])),
     ])};
@@ -147,7 +147,7 @@ export async function finalizeAudioEdition(repo: BooksRepo, jobId: number, manif
     unverified() { throw new Error("Requested audiobook files could not be verified"); },
     promote() {
       const incumbent = repo.assets.editions(selected.request.bookId).audio;
-      repo.assets.setManifestationPreference(manifestationId, incumbent ? -1 : 0);
+      repo.assets.setManifestationPreference(manifestationId, incumbent ? -1 : 0, incumbent ? null : selected.publisher);
       selected.candidate.ready = true;
       repo.setJsonState(requestKey(jobId), selected.request);
     },
