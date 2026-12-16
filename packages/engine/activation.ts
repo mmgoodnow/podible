@@ -137,8 +137,8 @@ export function prepareActivation<T>(input: Publication<T>): Promise<() => T> {
   return prepare(input);
 }
 
-// Recovery has already read the bindings together with the files it will
-// verify. Never take a second, potentially different snapshot for that proof.
+// A local selection has already read the bindings together with the files
+// it will verify. Never take a second snapshot for that proof.
 async function prepare<T>(input: Publication<T>, initial?: readonly PublicationBinding[]): Promise<() => T> {
   const {publisher, assertActive} = input;
   const batch = input.batch && {...input.batch, scope:[...input.batch.scope]};
@@ -223,6 +223,31 @@ export async function activateVerified<T>(input: Publication<T> & {
   return input.transaction(commit);
 }
 
+// Local files are already in place. Verify exactly the selection that
+// supplied the bindings, then re-read only to compare under the write lock.
+export async function activateSelection<E,T>(input: {
+  read(): { bindings: readonly PublicationBinding[]; evidence: E } | undefined;
+  assertActive?(): void;
+  verify(evidence:E): Promise<boolean>;
+  transaction(commit: () => T): T;
+  promote(evidence:E): T;
+  changed(): NoInfer<T>;
+  unverified(): NoInfer<T>;
+}) {
+  input.assertActive?.();
+  const selected = input.read();
+  if (!selected?.bindings.length) return null;
+  const commit = await prepare<T>({
+    assertActive: input.assertActive,
+    bindings: () => input.read()?.bindings ?? [],
+    verify: () => input.verify(selected.evidence),
+    changed: input.changed,
+    unverified: input.unverified,
+    promote: () => input.promote(selected.evidence),
+  }, selected.bindings);
+  return { result:input.transaction(commit), evidence:selected.evidence };
+}
+
 type PublishedFile = { id: string | number; path: string; size: number };
 type SelectedMember = PublicationBinding & { files: readonly PublishedFile[] };
 
@@ -256,20 +281,21 @@ export async function recoverCommitted<T>(input: {
   changed: string;
   unavailable: string;
 }) {
-  input.assertActive();
-  const current = selection(input.read());
-  if (!current.bindings.length) return null;
-  const commit = await prepare<T>({
-    assertActive: () => input.assertActive(),
-    bindings: () => selection(input.read()).bindings,
-    verify: () => input.verify(current.files),
+  const committed = await activateSelection({
+    read() {
+      const {bindings,files} = selection(input.read());
+      return {bindings,evidence:files};
+    },
+    assertActive: input.assertActive,
+    transaction: input.transaction,
+    verify: input.verify,
     changed() { throw new Error(input.changed); },
     unverified() { throw new Error(input.unavailable); },
-    promote: () => input.acknowledge(),
-  }, current.bindings);
-  const receipt = input.transaction(commit);
+    promote: input.acknowledge,
+  });
+  if (!committed) return null;
   input.assertActive();
-  await input.reconcile(receipt);
+  await input.reconcile(committed.result);
   input.assertActive();
-  return current.files;
+  return committed.evidence;
 }

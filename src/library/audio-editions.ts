@@ -1,4 +1,4 @@
-import { activateVerified } from "@podible/engine/activation";
+import { activateSelection } from "@podible/engine/activation";
 import { physicalFileProof } from "../media/file-inventory";
 import { bookPartWriters } from "./book-parts";
 import { bookJobs } from "../media/formats";
@@ -132,20 +132,18 @@ export async function finalizeAudioEdition(repo: BooksRepo, jobId: number, manif
     ])};
   }
 
-  const selected = read();
-  if (!selected) return;
-  const itemId = "audio:" + selected.request.bookId;
-  await activateVerified({
-    batch:{scope:[itemId]},
+  await activateSelection({
     transaction:commit => repo.transaction(commit),
     assertActive:assertWanted,
-    bindings() {
+    read() {
       const current = read();
-      return current ? [{itemId,identity:current.identity}] : [];
+      if (!current) return;
+      return {bindings:[{itemId:"audio:" + current.request.bookId,identity:current.identity}], evidence:current};
     },
-    verify:async () => await physicalFileProof(selected.files) !== null,
+    verify:async selected => await physicalFileProof(selected.files) !== null,
+    changed() { throw new Error("Publication changed during verification"); },
     unverified() { throw new Error("Requested audiobook files could not be verified"); },
-    promote() {
+    promote(selected) {
       const incumbent = repo.assets.editions(selected.request.bookId).audio;
       repo.assets.setManifestationPreference(manifestationId, incumbent ? -1 : 0, incumbent ? null : selected.publisher);
       selected.candidate.ready = true;

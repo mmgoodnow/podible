@@ -2,7 +2,7 @@ import { acceptCandidate } from "@podible/engine/rules";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
-import { activateVerified } from "@podible/engine/activation";
+import { activateSelection } from "@podible/engine/activation";
 import { physicalFileProof } from "../media/file-inventory";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
@@ -198,15 +198,13 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
     return false;
   }
   let assessment: BookQualityAssessment | null = null;
-  let evidence: { assets: Assets; facts: ReturnType<typeof factsFor>; ordered: boolean;
-    publisher:ReturnType<BookQualityStore["assets"]["editionPublisher"]> } | undefined;
-
   // Every outcome, including a failed proof, must defer to an earlier finalizer.
-  function finish(rejection: string | null) {
+  function finish(outcome: string | { assets:Assets; publisher:ReturnType<BookQualityStore["assets"]["editionPublisher"]> }) {
+    let rejection = typeof outcome === "string" ? outcome : null;
     const current = schema.parse(repo.getJsonState(key));
     if (current.status !== "staged") return current.status;
     if (!isDeepStrictEqual(current, intent)) throw new Error("Book publication intent changed");
-    if (rejection === null) {
+    if (typeof outcome !== "string") {
       assertWanted?.();
       if (repo.assets.isManifestationBlocked(candidateId)) rejection = defective;
       else if (repairing) {
@@ -217,7 +215,7 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
         // Choosing the very same release joins its automatic writer. A
         // single selected part cannot authorize an entire automatic set.
         const selected = choice?.releaseId !== undefined
-          ? (intent.manual || intent.parts === 1) && evidence!.assets.some(a => a.source_release_id === choice.releaseId)
+          ? (intent.manual || intent.parts === 1) && outcome.assets.some(a => a.source_release_id === choice.releaseId)
           : intent.manual;
         if (repo.assets.editions(bookId)[media] || (choice !== null && !selected)) {
           repo.assets.setManifestationPreference(candidateId, -1);
@@ -227,9 +225,9 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
           !bookAutomaticUpgradeAllowed(repo, bookId, media)) rejection = changed;
     }
     const status = rejection === null ? "active" : "retained";
-    if (status === "active") {
+    if (status === "active" && typeof outcome !== "string") {
       const score = initial ? 0 : Math.max(0, ...repo.assets.listManifestationsByBook(bookId).filter(row => row.kind === media).map(row => row.preferred_score)) + 1;
-      repo.assets.setManifestationPreference(candidateId, score, evidence!.publisher);
+      repo.assets.setManifestationPreference(candidateId, score, outcome.publisher);
     }
     repo.setJsonState(key, repairing
       ? { ...intent, status, reason: rejection ?? "Verified replacement of a user-reported invalid edition; original bytes retained" }
@@ -237,27 +235,25 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
     return status;
   }
 
-  return activateVerified({
-    batch: { scope:[media + ":" + bookId] },
+  const activation = await activateSelection({
     assertActive,
     transaction: commit => repo.transaction(commit),
-    bindings() {
+    read() {
       const report = repairing ? validateBookRepair(repo, bookId, media, intent.reviewJobId) : null;
       const row = repo.assets.getManifestation(candidateId);
-      if (!row || row.book_id !== bookId || row.kind !== media) return [];
+      if (!row || row.book_id !== bookId || row.kind !== media) return;
       const assets = assetsFor(repo, row);
       const facts = factsFor(row, assets);
       const parts = bookPartWriters(repo, intent, assets);
       const ordered = parts.kind !== "mismatch" && orderedParts(assets, intent);
-      // The proof and review use the very same rows as the first binding.
-      evidence ??= { assets, facts, ordered, publisher:parts.kind === "mapped" ? parts.choice.publisher : null };
-      return [{ itemId: media + ":" + bookId, identity: JSON.stringify([
+      const evidence = { assets, facts, ordered, publisher:parts.kind === "mapped" ? parts.choice.publisher : null };
+      const bindings = [{ itemId: media + ":" + bookId, identity: JSON.stringify([
         fingerprint(row, assets, facts), report?.id, report?.info_hash, ordered, parts.kind === "mapped" ? parts.choice : parts.kind,
         assets.map(a => [a.id, a.sequence_in_manifestation, a.source_release_id]),
       ]) }];
+      return {bindings,evidence};
     },
-    async verify() {
-      const { assets, facts, ordered } = evidence!;
+    async verify({assets,facts,ordered}) {
       const physicalProof = () => physicalFileProof(assets.flatMap(asset => asset.files));
       if (repairing) return ordered && await physicalProof() !== null;
       if (!ordered) return reject("Incomplete or changed ordered parts");
@@ -282,6 +278,8 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
     },
     unverified: () => finish(reason),
     changed: () => finish(changed),
-    promote: () => finish(null),
+    promote: evidence => finish(evidence),
   });
+  if (!activation) throw new Error("Book publication candidate disappeared");
+  return activation.result;
 }

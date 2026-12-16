@@ -77,6 +77,26 @@ async function publish(repo: BooksRepo, root: string, group: ReturnType<typeof s
   } else expect(await finalizeBookUpgrade(repo, defaultSettings({ libraryRoot: root }), candidateId)).toBe("active");
 }
 
+test.each(["before verification","at commit"])("a requested edition rejects a path change %s", async phase => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "edition-path-")));
+  try {
+    using db = openDatabase(":memory:");
+    const repo = new BooksRepo(db);
+    const group = stage(repo,root,"audio",false,1);
+    const {request,candidateId,bookId} = group;
+    await produce(repo,root,group,0);
+    let changed = false;
+    await expect(finalizeAudioEdition(repo,request,candidateId,()=>{
+      if (changed || db.inTransaction !== (phase === "at commit")) return;
+      changed = true;
+      expect(db.run("UPDATE lifecycle_files SET path=?",[join(root,"missing.mp3")]).changes).toBe(1);
+    })).rejects.toThrow(phase === "at commit" ? "Publication changed" : "could not be verified");
+    expect(changed).toBe(true);
+    expect(readAudioEditionStatus(repo,bookId,"narrated").status).not.toBe("ready");
+    expect(repo.assets.editions(bookId).audio).toBeFalsy();
+  } finally { rmSync(root,{recursive:true,force:true}); }
+});
+
 test.each(["audio","repair"] as const)("an upgrade cannot turn a %s assignment into an ordinary import", kind => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "directed-upgrade-")));
   const file = join(root,"app.sqlite");

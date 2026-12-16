@@ -258,6 +258,22 @@ not in the shipped service. Startup rejects 31 through 34 before changing
 journal mode. The architecture check forbids ALTER and DROP TABLE throughout
 the runtime database modules. Retain the old image with its matching backup.
 
+### Pinning local publication evidence (local only)
+
+Requested audiobook publication used to read the files, check the request,
+then read a second set of bindings. A path change between those reads let
+the first files verify the second selection. A regression reproduced a
+successful return with a nonexistent replacement path.
+
+[activateSelection](../packages/engine/activation.ts) now takes the evidence
+and identities from one read, verifies those files, then compares against the
+current bindings under the commit lock. Requested editions, initial book
+selection, repairs, upgrades and committed book/video recovery share that
+decision. [Directed import tests](../test/integration/directed-book-parts.test.ts)
+cover a path change both before verification and at commit. This does not
+merge job scheduling or replace external publisher receipts with local file
+checks.
+
 ### Code size checkpoint
 
 Count committed code, not additions, with `cloc --git --quiet --by-file --json --skip-uniqueness --include-ext=ts,tsx,sql,css,swift REV`
