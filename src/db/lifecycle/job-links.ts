@@ -6,13 +6,13 @@ import { hasPendingBookAdd } from "../../media/book-search";
 
 import { executionJoin, liveExecution } from "../execution-link";
 import { installParts } from "./parts";
-import { importDirectedParts, importParts } from "./import-parts";
+import { importParts } from "./import-parts";
 import { installRecovery } from "./recovery";
 import { installBookOutputs } from "./book-outputs";
 
 // A continuation is not a new grant of demand or file ownership. Snapshot
 // the exact item overlap and the last event the new job could have seen.
-export function installHandoffs(db: Database, upgradeDirected = false) {
+export function installHandoffs(db: Database) {
   installBookOutputs(db);
   db.exec(`CREATE TABLE IF NOT EXISTS lifecycle_job_handoffs(
     job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
@@ -23,14 +23,12 @@ export function installHandoffs(db: Database, upgradeDirected = false) {
   ) STRICT;
   CREATE INDEX IF NOT EXISTS lifecycle_job_successors ON lifecycle_job_handoffs(previous_job_id);`);
   const installed = () => db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_choices'").get();
-  let added: string[] = [];
   if (!installed()) db.transaction(() => {
     if (installed()) return;
     installParts(db);
     importParts(db);
   }).immediate();
-  else if (upgradeDirected) added = importDirectedParts(db);
-  installRecovery(db, added);
+  installRecovery(db);
 }
 
 export function handoff(db: Database, previous: number, next: number) {

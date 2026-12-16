@@ -9,8 +9,6 @@ import { assertRetentionMembership } from "../../src/db/retention-relations";
 import { FileInventory } from "../../src/media/file-inventory";
 import { MovieRepo } from "../../src/movies/repo";
 import { TvRepo } from "../../src/tv/repo";
-import { previousPublications } from "../fixtures/previous-publications";
-import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
 import { drainBlocker } from "../../src/runtime/drain-blocker";
 
 const facts = {
@@ -179,54 +177,6 @@ test("acquisition and policy lookups seek individual versions rather than scanni
       expect(plan.map(row => row.detail).join("\n")).toContain("lifecycle_video_version_attempt (acquisition_id=?)");
     }
   }
-});
-
-test("revision 10 resumes two pending policies on the same version without crossing their fences", () => {
-  using db = fixture();
-  const movie = insertMovie(db);
-  const replacement = 2;
-  db.exec(`INSERT INTO managed_content_files VALUES('other','other.mkv',100,'{}','then');
-    INSERT INTO movie_versions VALUES(2,2,6,'${JSON.stringify(facts)}','then');
-    INSERT INTO movie_version_files(version_id,file_id,sequence) VALUES(2,'other',0);
-    INSERT INTO movie_publications VALUES(3,1,0,'first'),(4,1,0,'second')`);
-  const { movies } = start(db);
-  const prior = movies.publications();
-  expect(prior).toHaveLength(2);
-  previousPublications(db);
-  db.exec("UPDATE lifecycle_installation SET revision=10");
-  upgradeInstallation(db);
-  upgradeInstallation(db);
-  expect(movies.publications()).toEqual(prior);
-  expect(() => movies.selectVersion(3,replacement,0)).toThrow("Another publication is pending");
-  expect(movies.target(3)?.revision).toBe(0);
-  movies.selectVersion(4,movie,0,{plexVerified:true});
-  movies.clearPublication(4,movie);
-  expect(movies.publications()).toEqual(prior.slice(0,1));
-  expect(movies.target(3)?.active_version_id).toBeNull();
-  movies.selectVersion(3,movie,0,{plexVerified:true});
-  movies.clearPublication(3,movie);
-  expect(movies.publications()).toEqual([]);
-  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-});
-
-test("revision 10 rejects an orphaned intent and rolls back the schema before retry", () => {
-  using db = fixture();
-  const show = insertShow(db);
-  db.run("INSERT INTO tv_publications VALUES(8,?,0,'then')",[show]);
-  const { tv } = start(db);
-  previousPublications(db);
-  db.exec("UPDATE lifecycle_installation SET revision=10; DELETE FROM lifecycle_publications");
-  expect(() => upgradeInstallation(db)).toThrow("ambiguous pending publication");
-  expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[10]]);
-  expect(db.query("SELECT * FROM lifecycle_publication_intents").values()).toEqual([["tv:8",0,"then"]]);
-  expect(db.query("SELECT * FROM tv_publications").all()).toEqual([]);
-  db.run("INSERT INTO lifecycle_publications SELECT item_id,version_id,'staged' FROM lifecycle_version_items");
-  upgradeInstallation(db);
-  expect(tv.publications()).toMatchObject([{version_id:show,expected_revision:0}]);
-  tv.promotePublication(8,show,0);
-  tv.clearPublication(8,show);
-  expect(tv.activeEpisodes(8)).toHaveLength(2);
-  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
 test("losing staged pack members never grants a smaller promotion or clears the cleanup hold", () => {

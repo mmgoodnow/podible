@@ -22,7 +22,7 @@ import {
   fixtureMovie,
 } from "../fixtures/movie-services";
 
-test("a reused movie belongs to its publisher, not the original downloader or a queued replacement after revision 13", async () => {
+test("a reused movie belongs to its publisher, not the original downloader or a queued replacement on restart", async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"movie-publisher-")));
   try {
     using db = openDatabase(":memory:");
@@ -54,14 +54,9 @@ test("a reused movie belongs to its publisher, not the original downloader or a 
     expect(repo.movies.publicationAcquisitionId(targetId)).toBe(publisher.id);
     expect(() => repo.movies.stagePublication(targetId,version,initial.id)).toThrow("Another publication");
     repo.retryJob(earlier.job_id!);
-    db.exec("ALTER TABLE lifecycle_publication_intents DROP COLUMN publisher_id; UPDATE lifecycle_installation SET revision=13");
     initializeApplication(db);
-    expect(jobAdmissionBlocked(repo,job)).toBe(true);
-    expect(jobAdmissionBlocked(repo,repo.getJob(initial.job_id!)!)).toBe(false);
-    await expect(reconcileMovies(ctx)).rejects.toThrow("Incomplete staged publications");
+    expect(jobAdmissionBlocked(repo,repo.getJob(earlier.job_id!)!)).toBe(true);
     repo.markJobCancelled(earlier.job_id!);
-    db.exec("ALTER TABLE lifecycle_publication_intents DROP COLUMN publisher_id; UPDATE lifecycle_installation SET revision=13");
-    initializeApplication(db);
     expect(repo.movies.publicationAcquisitionId(targetId)).toBe(publisher.id);
     expect(db.query("SELECT publisher_id FROM lifecycle_publication_intents").values()).toEqual([["movie:" + publisher.id]]);
     expect(jobAdmissionBlocked(repo,job)).toBe(false);

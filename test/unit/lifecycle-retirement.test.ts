@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
-import { initializeApplication, openDatabase } from "../../src/db";
+import { openDatabase } from "../../src/db";
 import { expect, test } from "bun:test";
-import { assertNoRetirement, importItemRetirements, RetirementStore } from "@podible/lifecycle/retirement";
+import { assertNoRetirement, RetirementStore } from "@podible/lifecycle/retirement";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { AttemptStore, DemandStore, LifecycleStore, VersionStore } from "@podible/lifecycle/store";
 
@@ -87,89 +87,6 @@ test("claim is exclusive, survives restart and retires the registration without 
   }
   expect(reopened.query("SELECT file_id FROM lifecycle_transfer_files ORDER BY file_id").values()).toEqual([["a"],["b"]]);
   expect(reopened.query("SELECT id FROM lifecycle_files ORDER BY id").values()).toEqual([["a"],["b"]]);
-});
-
-function historicalClaim(db: Database, transferId = "source", finished = false) {
-  const intent = JSON.stringify({workId,transferId,operationId:"op"});
-  for (const id of ["a","b"]) {
-    db.run("INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES(?,'retiring',?,'1'),(?,'removal-proof',?,'1')",
-      [id,intent,id,JSON.stringify({intent,...authorize()})]);
-    if (finished) db.run("INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES(?,'retired',?,'2')",[id,intent]);
-  }
-}
-
-test.each(["missing","different"])("cannot repeat a removal with %s evidence for another item in the pack", fault => {
-  using db = fixture();
-  const store = new RetirementStore(db);
-  historicalClaim(db);
-  const mutation = fault === "missing" ? "DELETE FROM lifecycle_events" :
-    "UPDATE lifecycle_events SET reference=json_set(reference,'$.seedSeconds',1)";
-  expect(db.run(mutation+" WHERE item_id='b' AND event='removal-proof'").changes).toBe(1);
-  db.transaction(() => importItemRetirements(db))();
-  expect(store.claim(workId,"source","op","2",authorize)).toBe(false);
-  expect(() => assertNoRetirement(db,["a","b"])).toThrow(/retirement/);
-  // Reconciling confirmed absence is still possible without another command.
-  store.finish(workId,"source","op","3");
-  assertNoRetirement(db,["a","b"]);
-});
-
-test("revision 15 recovery keeps pending and retired registrations distinct and resumes the recorded proof", () => {
-  using db = fixture(true);
-  historicalClaim(db);
-  historicalClaim(db,"seed",true);
-  db.exec("UPDATE lifecycle_installation SET revision=15");
-  initializeApplication(db);
-  using reopened = Database.deserialize(db.serialize());
-  initializeApplication(reopened);
-  const store = new RetirementStore(reopened);
-  expect(store.pending(workId,"op")).toEqual([registration("source")]);
-  expect(store.candidates(workId)).toEqual([registration("source")]);
-  expect(store.claim(workId,"source","op","3",prior => {
-    expect(prior).toEqual(authorize());
-    return prior;
-  })).toBe(true);
-  store.finish(workId,"source","op","4");
-  expect(store.candidates(workId)).toEqual([]);
-  expect(reopened.query("PRAGMA foreign_key_check").all()).toEqual([]);
-});
-
-test("revision 16 drops only projections and never reimports an in-flight retirement", () => {
-  using db = fixture();
-  const store = new RetirementStore(db);
-  expect(store.claim(workId,"source","op","1",authorize)).toBe(true);
-  db.exec("UPDATE lifecycle_installation SET revision=16");
-  db.exec(`
-    CREATE VIEW movie_version_files AS SELECT * FROM lifecycle_version_files;
-    CREATE VIEW tv_version_files AS SELECT * FROM lifecycle_version_files;
-    CREATE VIEW tv_version_file_episodes AS SELECT * FROM lifecycle_version_files;
-    CREATE TRIGGER stop_upgrade BEFORE UPDATE ON lifecycle_installation
-      BEGIN SELECT RAISE(ABORT,'interrupt'); END;`);
-  const views = () => db.query("SELECT name FROM sqlite_schema WHERE type='view' AND name GLOB '*_version_file*'").all();
-  const claims = () => db.query("SELECT * FROM app_state ORDER BY key").all();
-  const before = claims();
-  expect(() => initializeApplication(db)).toThrow("interrupt");
-  expect(views()).toHaveLength(3);
-  expect(claims()).toEqual(before);
-  db.exec("DROP TRIGGER stop_upgrade");
-  initializeApplication(db);
-  expect(views()).toEqual([]);
-  expect(claims()).toEqual(before);
-  expect(store.pending(workId,"op")).toEqual([registration("source")]);
-  expect(store.claim(workId,"source","op","2",proof => {
-    expect(proof).toEqual(authorize());
-    return proof;
-  })).toBe(true);
-});
-
-test("upgrade rolls back if the old worker and a producer both claim the same registration", () => {
-  using db = fixture();
-  historicalClaim(db);
-  const ref = {clientId:"client",infoHash:"native:source"};
-  db.transaction(() => new RegistrationJournal(db).admit(ref,crypto.randomUUID()))();
-  db.exec("UPDATE lifecycle_installation SET revision=15");
-  expect(() => initializeApplication(db)).toThrow("in use");
-  expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[15]]);
-  expect(new RegistrationJournal(db).state(ref).users).toHaveLength(1);
 });
 
 test("the whole pack shares one dispatch record even if activity history is unavailable", () => {

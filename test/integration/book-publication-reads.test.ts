@@ -3,7 +3,6 @@ import { Database } from "bun:sqlite";
 import { finalizeJobJournalMigration, initializeApplication, openDatabase } from "../../src/db";
 import { runMigrations } from "../../src/db/offline-migrations";
 import { convertApplication } from "../../src/db/lifecycle/application";
-import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
 import { chapterInputs, queueChapterAnalysisForBook, queueChapterAnalysisForManifestation } from "../../src/library/chapter-analysis";
 import { preferredAudioManifestationsForBooks } from "../../src/library/media";
 import { currentBookQualityBaseline } from "../../src/library/quality-state";
@@ -58,32 +57,6 @@ test("all default readers follow a saved publication, not the highest score or a
   expect(chapterInputs(repo, explicit!)?.audio.manifestation.id).toBe(other);
   expect(chapterInputs(repo, explicit!)?.text).toBeNull();
   expect(await queueChapterAnalysisForManifestation(repo, bookId, pending)).toBeNull();
-});
-
-test("revision 11 upgrades only broken active editions and rolls back on publication failure", () => {
-  using db = openDatabase(":memory:");
-  const { bookId, edition, add, playback } = fixture(db);
-  const fallback = edition(0), broken = edition(1);
-  add(fallback);
-  add(broken);
-  const epub = add(edition(0, "ebook"), 0, "application/epub+zip");
-  const other = fixture(db);
-  other.add(other.edition(0));
-  db.run("DELETE FROM lifecycle_publications WHERE item_id=?", ["audio:" + other.bookId]);
-  db.run("DELETE FROM lifecycle_version_files WHERE version_id=?", ["book:" + broken]);
-  db.exec(`UPDATE lifecycle_installation SET revision=11;
-    CREATE TEMP TRIGGER stop_upgrade BEFORE INSERT ON lifecycle_publications
-      BEGIN SELECT RAISE(ABORT,'cannot publish'); END;`);
-  expect(() => upgradeInstallation(db)).toThrow("cannot publish");
-  expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[11]]);
-  expect(db.query("SELECT count(*) FROM manifestation_keys").values()).toEqual([[4]]);
-  db.exec("DROP TRIGGER stop_upgrade");
-  upgradeInstallation(db);
-  expect(playback().audio?.manifestationId).toBe(fallback);
-  expect(playback().ebook?.assetId).toBe(epub);
-  expect(other.playback().audio).toBeNull();
-  expect(db.query("SELECT item_id FROM lifecycle_publications ORDER BY item_id").values())
-    .toEqual([["audio:" + bookId], ["ebook:" + bookId]]);
 });
 
 test("conversion and playback reject missing parts, unsupported ebooks and damaged version links", async () => {

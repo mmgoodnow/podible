@@ -129,22 +129,15 @@ export function importParts(db: Database) {
   importGroups(db, "groups");
 }
 
-// Revision 26 already imported ordinary acquisitions. Never replay those
-// mappings, or interpret later deletion of a slot as a request to repair it.
-export function importDirectedParts(db: Database): string[] {
-  return importGroups(db, "directed");
-}
-
 // One-time upgrade only. Reuse the existing writer proof, without inventing
 // an ordered reservation or changing a version that already owns files.
 export function stagePendingSingles(db: Database) {
   importGroups(db, "singles");
 }
 
-function importGroups(db: Database, mode:"groups"|"directed"|"singles") {
+function importGroups(db: Database, mode:"groups"|"singles") {
   if (!db.inTransaction) throw new Error("Ordered choice import requires a transaction");
   const choices = new AcquisitionParts(db, () => {});
-  const created: string[] = [];
   const archived = db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='terminal_history'").get();
   const status = archived ? `coalesce(o.status,(SELECT CASE h.status WHEN 'succeeded' THEN 'done' ELSE h.status END
     FROM terminal_history h WHERE h.run_id=e.run_id AND h.job_id=j.id
@@ -232,8 +225,7 @@ function importGroups(db: Database, mode:"groups"|"directed"|"singles") {
       if (!proven) return;
       parts = proven.writers;
       owner = proven.owner;
-    } else if (mode === "directed") return;
-    else if (raw) {
+    } else if (raw) {
       const intent = staged.safeParse(parse(raw.value_json)).data;
       if (!intent || intent.candidateId !== edition || intent.bookId !== book || intent.media !== media ||
           parts.length > intent.parts) return;
@@ -251,7 +243,6 @@ function importGroups(db: Database, mode:"groups"|"directed"|"singles") {
     choices.start({ id, version:id, owner:selection?.jobId ?? owner, offers });
     parts.forEach(({writer,release,transfer},position) =>
       choices.bind({id,position,offer:offers[position]!,writer,release,transfer:transfer!}));
-    if (mode === "directed") created.push(id);
   }
 
   let group: Part[] = [];
@@ -263,5 +254,4 @@ function importGroups(db: Database, mode:"groups"|"directed"|"singles") {
     if (group.length <= limit) group.push(row);
   }
   importGroup(group);
-  return created;
 }

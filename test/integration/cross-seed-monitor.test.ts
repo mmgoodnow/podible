@@ -1,4 +1,4 @@
-import { setJob, seedJob } from "../fixtures/jobs";
+import { seedJob } from "../fixtures/jobs";
 import { expect, spyOn, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -57,6 +57,10 @@ async function fixture(mode: "optimistic" | "verified" | "clone" = "optimistic")
   const receipt = { command, commandHash: crossSeedCommandHash(command), jobId: job.id, createdAt: new Date().toISOString() };
   repo.setJsonState(crossSeedStateKey(command.operationId), receipt);
   const record = repo.reserveReuseTorrent(ref, location, "fixture", command.scope, command.operationId);
+  db.transaction(() => {
+    new InventoryStore(db).claim({ id: "managed:source", path: "source.mkv", sizeBytes: bytes.length });
+    db.exec("INSERT INTO managed_content_file_keys(id,probe_json,created_at) VALUES('source','{}','now')");
+  })();
   repo.crossSeed.recordOptimistic(command.operationId, { planId: plan.id, ref, location, plan });
   repo.setJsonState(crossSeedStateKey(command.operationId), { ...receipt, outcome: { kind: "seeding", at: new Date().toISOString(),
     reason: "Assumed candidate", torrentId: record.id, infoHash: hash, planId: plan.id, verification: "assumed" } });
@@ -130,29 +134,10 @@ test("scheduled monitoring blacklists an exact candidate/plan before record-only
   } finally { guarded.mockRestore(); await f.close(); }
 });
 
-test.each(["monitoring","removing"])("a failed stop protects seed files and admission until confirmed absent (upgraded while %s)", async status => {
+test.each(["monitoring","removing"])("a failed stop protects seed files and admission until confirmed absent (restarted while %s)", async status => {
   const f = await fixture();
   try {
-    f.db.transaction(() => {
-      new InventoryStore(f.db).claim({ id: "managed:source", path: "source.mkv", sizeBytes: f.bytes.length });
-      f.db.exec("INSERT INTO managed_content_file_keys(id,probe_json,created_at) VALUES('source','{}','now')");
-    })();
     if (status === "removing") f.repo.crossSeed.markIncompatible(f.ref.nativeId, f.plan.id, "mismatch", f.command.operationId);
-    // Revision 18 had no feed history before confirmation or after detecting
-    // a mismatch. Startup must recover the file claim from the saved plan.
-    f.db.exec(`UPDATE lifecycle_installation SET revision=18;
-      DROP TABLE lifecycle_seed_files;
-      CREATE TABLE lifecycle_seed_files(
-        transfer_id TEXT NOT NULL REFERENCES lifecycle_transfers ON DELETE CASCADE,
-        file_id TEXT NOT NULL REFERENCES lifecycle_files ON DELETE CASCADE,
-        acquisition_id TEXT,
-        FOREIGN KEY(acquisition_id,transfer_id) REFERENCES lifecycle_acquisition_transfers,
-        UNIQUE(transfer_id,file_id,acquisition_id)
-      ) STRICT;
-      CREATE UNIQUE INDEX lifecycle_imported_seeds ON lifecycle_seed_files(transfer_id,file_id) WHERE acquisition_id IS NULL;
-      CREATE INDEX lifecycle_seed_consumers_by_file ON lifecycle_seed_files(file_id);
-      CREATE TABLE cross_seed_file_history(source_id TEXT NOT NULL,torrent_id INTEGER NOT NULL,
-        operation_id TEXT NOT NULL,seeded_at TEXT NOT NULL,PRIMARY KEY(source_id,torrent_id)) WITHOUT ROWID;`);
     await f.restart();
     const receipt = f.repo.crossSeed.receipt(f.command.operationId)!;
     expect(f.db.query("SELECT file_id FROM lifecycle_seed_files WHERE seeded_at IS NULL").values()).toEqual([["managed:source"]]);

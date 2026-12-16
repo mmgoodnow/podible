@@ -3,7 +3,6 @@ import { expect, test } from "bun:test";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { initializeApplication } from "../../src/db";
 import { convertAndStart, offlineDatabase } from "../fixtures/offline-lifecycle";
-import { AttemptStore } from "@podible/lifecycle/store";
 import { BooksRepo } from "../../src/repo";
 import { queueTvAcquisition, queueTvPackFallback } from "../../src/tv/acquisition-input";
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
@@ -12,7 +11,6 @@ import { queueMovieAcquisition } from "../../src/movies/service";
 import { triggerAutoAcquire } from "../../src/library/service";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { fixtureTvEntry } from "../fixtures/tv-catalog";
-import { previousPublications } from "../fixtures/previous-publications";
 
 function setup(db: Database) {
   initializeApplication(db);
@@ -182,42 +180,6 @@ test("one lost episode of another viewer's request cannot authorize withdrawal",
   expect(repo.getJobStatus(acquisition.job_id!)).toBe("queued");
 });
 
-for (const damage of ["membership","reservation","transfer"] as const)
-  test("revision 19 cannot certify an incomplete " + damage, () => {
-    using db = new Database(":memory:");
-    const {repo,user} = setup(db);
-    const other = repo.identity.upsertUser({provider:"local",providerUserId:"other",username:"other"});
-    const owner = repo.tv.request(user.id,fixtureTvEntry(),policy,["tvdb:7001"]);
-    const viewer = repo.tv.request(other.id,fixtureTvEntry(),policy,["tvdb:7001","tvdb:7002"]);
-    const ids = damage === "reservation" ? viewer.episodeIds : owner.episodeIds;
-    const {acquisition} = queueTvAcquisition(repo,damage === "reservation" ? viewer.requestId : owner.requestId,"initial",ids);
-    const transfer = repo.tv.bindDownload(acquisition.id,{clientId:"fixture",nativeId:"a".repeat(40)},
-      {rootId:"tv",relativePath:"download"},"offer");
-    if (damage === "membership") {
-      db.run("DELETE FROM lifecycle_request_items WHERE id=? AND item_id=?",
-        ["tv:"+viewer.requestId,"tv:"+owner.targetId+":"+owner.episodeIds[0]]);
-      db.exec("DELETE FROM lifecycle_events WHERE event='requested'");
-    } else if (damage === "reservation") {
-      expect(db.run("DELETE FROM lifecycle_acquisition_items WHERE item_id=?",
-        ["tv:"+owner.targetId+":"+viewer.episodeIds[1]]).changes).toBe(1);
-    } else {
-      withdrawMediaRequest(repo,"tv",viewer.requestId);
-      db.exec("ALTER TABLE lifecycle_transfers DROP COLUMN consumer_manifest");
-    }
-    db.exec(`ALTER TABLE lifecycle_acquisitions DROP COLUMN authority;
-      ALTER TABLE lifecycle_acquisitions DROP COLUMN reservation_manifest;
-      UPDATE lifecycle_installation SET revision=19`);
-    initializeApplication(db);
-    if (damage === "reservation") {
-      expect(() => repo.tv.decision(acquisition.id,{batchEpisodeIds:owner.episodeIds})).toThrow(/authorization/);
-    } else {
-      withdrawMediaRequest(repo,"tv",owner.requestId);
-      expect(repo.getJobStatus(acquisition.job_id!)).toBe(damage === "membership" ? "queued" : "cancelled");
-      expect(repo.tv.canPauseWithdrawnDownload(transfer)).toBe(false);
-    }
-    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-  });
-
 test("a stalled pack fallback only reserves the remainder after another viewer takes one episode", () => {
   using db = new Database(":memory:");
   const {repo,user} = setup(db);
@@ -289,19 +251,11 @@ function sharedRequests(db: Database) {
   return { owner, viewer, other, pack, upgrade, unscoped };
 }
 
-for (const storage of ["shared","offline conversion","revision 9"]) {
+for (const storage of ["shared","offline conversion"]) {
   test(`only the original request can authorize a promotion or unscoped search (${storage})`, () => {
     const offline = storage === "offline conversion";
     using db = offline ? offlineDatabase() : new Database(":memory:");
     const { owner, viewer, other, pack, upgrade, unscoped } = offline ? historicalRequests(db) : sharedRequests(db);
-    if (storage === "revision 9") {
-      previousPublications(db);
-      db.exec(`DROP INDEX lifecycle_required_request;
-        ALTER TABLE lifecycle_acquisitions DROP COLUMN required_request_id;
-        UPDATE lifecycle_installation SET revision=9`);
-      initializeApplication(db);
-      initializeApplication(db);
-    }
     expect(db.query(`SELECT name FROM sqlite_schema WHERE name IN
       ('movie_requests','tv_requests','book_requests','tv_request_episodes')`).all()).toEqual([]);
     const next = new BooksRepo(db);
@@ -321,27 +275,6 @@ for (const storage of ["shared","offline conversion","revision 9"]) {
     expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   });
 }
-
-test("a revision 6 pack retains evidence for extra items without reserving them", () => {
-  using db = new Database(":memory:");
-  const { repo,user } = setup(db);
-  const { targetId,requestId,episodeIds } = repo.tv.request(user.id,fixtureTvEntry(),policy,["tvdb:7001","tvdb:7002"]);
-  const { acquisition } = queueTvAcquisition(repo,requestId,"initial",[episodeIds[0]!]);
-  const attempt = "tv:" + acquisition.id;
-  const extra = "tv:" + targetId + ":" + episodeIds[1];
-  new AttemptStore(db).cover(attempt,[extra],"evidence");
-  const check = () => {
-    expect(repo.tv.reservations(targetId,requestId)).toEqual([{job:acquisition,items:[episodeIds[0]!]}]);
-    expect(db.query("SELECT reserved FROM lifecycle_acquisition_items WHERE item_id=?").values(extra)).toEqual([[0]]);
-  };
-  check();
-  previousPublications(db);
-  db.exec(`DROP INDEX lifecycle_required_request; ALTER TABLE lifecycle_acquisitions DROP COLUMN required_request_id;
-    ALTER TABLE lifecycle_acquisition_items DROP COLUMN reserved; UPDATE lifecycle_installation SET revision=6`);
-  initializeApplication(db);
-  check();
-  expect(queueTvAcquisition(repo,requestId,"initial",[episodeIds[1]!]).shared).toBe(false);
-});
 
 test("TV decisions add only proven batch coverage and replay without duplicate events", () => {
   using db = new Database(":memory:");

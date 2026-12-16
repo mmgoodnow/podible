@@ -6,6 +6,7 @@ import path from "node:path";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 
 import { initializeApplication, openDatabase } from "../../src/db";
+import { importParts } from "../../src/db/lifecycle/import-parts";
 import { legacyWriterCommands } from "../fixtures/jobs";
 import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
 import { bookDownloadClient } from "../../src/media/book-torrents";
@@ -374,7 +375,9 @@ describe("snatch transport", () => {
       const releases = current.jobs.map(id => repo.getJob(id)!.release_id!);
       expect(releases).toEqual(old.jobs.map(id => repo.getJob(id)!.release_id!));
 
-      upgradeMultipart(f);
+      legacyWriterCommands(f.db);
+      f.db.transaction(() => importParts(f.db))();
+      initializeApplication(f.db);
       const restarted = new BooksRepo(f.db);
       restarted.catalog.recordRequest(book.id, reader.id);
       triggerAutoAcquire(restarted, book.id, ["ebook"]);
@@ -389,9 +392,7 @@ describe("snatch transport", () => {
   function upgradeMultipart(f: Awaited<ReturnType<typeof fixture>>) {
     legacyWriterCommands(f.db);
     f.db.exec(`DROP TABLE lifecycle_writer_destinations;
-      DROP TABLE lifecycle_choice_parts;
-      DROP TABLE lifecycle_choices;
-      UPDATE lifecycle_installation SET revision=26`);
+      UPDATE lifecycle_installation SET revision=31`);
     initializeApplication(f.db);
   }
 
@@ -716,22 +717,19 @@ describe("snatch transport", () => {
       const {db,repo} = f;
       const {release,jobId} = await f.snatch();
       const before = repo.bookTorrents.get(release.info_hash);
-      db.exec(`DROP INDEX book_format_hash;
-        CREATE UNIQUE INDEX ux_releases_info_hash ON book_offers(info_hash);
-        CREATE UNIQUE INDEX book_attempt_per_transfer ON lifecycle_acquisition_transfers(transfer_id)
-          WHERE acquisition_id GLOB 'book:*';
-        UPDATE lifecycle_installation SET revision=12;
+      db.exec(`DROP TABLE lifecycle_writer_destinations;
+        UPDATE lifecycle_installation SET revision=31;
         CREATE TRIGGER interrupt BEFORE UPDATE ON lifecycle_installation BEGIN SELECT RAISE(ABORT,'interrupted upgrade'); END;`);
       expect(()=>upgradeInstallation(db)).toThrow("interrupted upgrade");
       expect(db.query("SELECT acquisition_id FROM lifecycle_acquisition_transfers").values()).toEqual([["book:" + release.id]]);
-      expect(db.query("SELECT name FROM sqlite_schema WHERE name='book_attempt_per_transfer'").values())
-        .toEqual([["book_attempt_per_transfer"]]);
-      expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[12]]);
+      const destinations = () => db.query("SELECT name FROM sqlite_schema WHERE name='lifecycle_writer_destinations'").values();
+      expect(destinations()).toEqual([]);
+      expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[31]]);
       db.exec("DROP TRIGGER interrupt");
       upgradeInstallation(db);
       expect(repo.bookTorrents.get(release.info_hash)).toEqual(before);
       expect(repo.getJobStatus(jobId!)).toBe("queued");
-      expect(db.query("SELECT name FROM sqlite_schema WHERE name IN ('book_attempt_per_transfer','ux_releases_info_hash')").all()).toEqual([]);
+      expect(destinations()).toEqual([["lifecycle_writer_destinations"]]);
       expect(db.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
       expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally { await f.close(); }

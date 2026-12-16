@@ -4,6 +4,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../../src/db";
+import { importParts } from "../../src/db/lifecycle/import-parts";
 import { legacyWriterCommands } from "../fixtures/jobs";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
@@ -180,7 +181,8 @@ test("directed writers failed before or after output can retry after shared upgr
         [JSON.stringify(archived)]);
       db.exec("DELETE FROM operations WHERE id IN (SELECT run_id FROM terminal_history)");
       legacyWriterCommands(db);
-      db.exec("DROP TABLE lifecycle_writer_destinations; UPDATE lifecycle_installation SET revision=26");
+      db.transaction(() => importParts(db))();
+      db.exec("DROP TABLE lifecycle_writer_destinations; UPDATE lifecycle_installation SET revision=31");
     }
     using reopened = openDatabase(file);
     const repo = new BooksRepo(reopened);
@@ -195,57 +197,5 @@ test("directed writers failed before or after output can retry after shared upgr
       expect(repo.assets.listAssetsByManifestation(group.candidateId)).toHaveLength(2);
     }
     for (const group of cancelled) expect(repo.acquisitionParts!.get("book:"+group.candidateId)).toBeNull();
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
-
-test("pre-slot explicit audio and repair writers survive shared upgrade exactly once", async () => {
-  const rank = "b".repeat(64);
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "directed-parts-")));
-  const file = join(root, "app.sqlite");
-  try {
-    const { groups, invalid, pending } = await (async () => {
-      using db = openDatabase(file);
-      const repo = new BooksRepo(db);
-      const partial = stage(repo, root, "audio", true);
-      const child = partial.writers[1]!;
-      const claim = repo.operations.claim("import", { id: repo.getJobExecution(child.id)!.run_id, concurrency: 1, leaseMs: 30_000 })!;
-      await produce(repo, root, partial, 1);
-      repo.operations.advance(claim, () => ({ to: "done" }));
-      const groups = [stage(repo, root, "audio"), stage(repo, root, "repair"), partial, stage(repo, root, "repair", true)];
-      const audio = stage(repo, root, "audio", true);
-      const repair = stage(repo, root, "repair");
-      const moved = stage(repo, root, "repair", true);
-      const unbound = stage(repo, root, "audio", true);
-      const stripped = stage(repo, root, "repair");
-      const pending = stage(repo, root, "audio");
-      repo.setJsonState("acquisition:ranking:" + rank, { acquisitionId: "discovery:" + pending.request });
-      legacyWriterCommands(db);
-      db.exec("DROP TABLE lifecycle_writer_destinations");
-      db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.remainingChoices',?) WHERE type='download' AND book_id=?",
-        [rank, pending.bookId]);
-      db.run(`UPDATE app_state SET value_json=json_set(value_json, '$.candidate.parts."1".importJobId', ?)
-        WHERE key=?`, [audio.writers[0]!.id, "book-audio-edition-request:" + audio.request]);
-      db.run("UPDATE jobs SET payload_json='{}' WHERE id=?", [repair.request]);
-      db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.sequenceInManifestation',0) WHERE id=?", [moved.writers[1]!.id]);
-      db.run("UPDATE jobs SET dedupe_key=NULL WHERE id=?", [unbound.writers[1]!.id]);
-      db.run("UPDATE jobs SET payload_json=json_remove(payload_json,'$.repairReviewJobId') WHERE book_id=?", [stripped.bookId]);
-      db.exec("UPDATE lifecycle_installation SET revision=26");
-      return { groups, invalid:[audio,repair,moved,unbound,stripped], pending };
-    })();
-    {
-      using db = openDatabase(file);
-      const repo = new BooksRepo(db);
-      for (const group of groups) {
-        const choice = repo.acquisitionParts!.get("book:" + group.candidateId);
-        expect(choice?.slots.map(slot => slot.writer)).toEqual(group.writers.map(job => job.id));
-        await publish(repo, root, group);
-      }
-      for (const group of invalid) expect(repo.acquisitionParts!.get("book:" + group.candidateId)).toBeNull();
-      expect(repo.recoveries.forPart("book:" + pending.candidateId, rank)?.ranking).toBe(rank);
-      expect(db.run("DELETE FROM lifecycle_choices WHERE id=?", ["book:" + pending.candidateId]).changes).toBe(1);
-      expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-    }
-    using reopened = openDatabase(file);
-    expect(new BooksRepo(reopened).acquisitionParts!.get("book:" + pending.candidateId)).toBeNull();
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

@@ -240,7 +240,7 @@ test("defective requested audio stays pending instead of becoming a ready altern
   } finally { await f.close(); }
 });
 
-test.each(["revision 28","failed","manual"])("an earlier first download waits for review after %s", async mode => {
+test.each(["restart","failed","manual"])("an earlier first download waits for review after %s", async mode => {
   const f = await fixture("ebook",true);
   try {
     const {book,settings} = f;
@@ -269,12 +269,6 @@ test.each(["revision 28","failed","manual"])("an earlier first download waits fo
     if (mode === "manual") f.repo.setJsonState(bookManualSelectionKey(book.id,"ebook"),
       {releaseTitle:"first",selectedAt:new Date().toISOString()});
     const id = f.repo.assets.listManifestationsByBook(book.id)[0]!.id;
-    // Recreate the previous binary's empty, immediately eligible edition.
-    f.repo.assets.setManifestationPreference(id,0);
-    expect(f.db.run("DELETE FROM app_state WHERE key=?",[bookUpgradeKey(id)]).changes).toBe(1);
-
-    legacyWriterCommands(f.db);
-    f.db.exec("DROP TABLE lifecycle_writer_destinations; UPDATE lifecycle_installation SET revision=28");
     f.reopen();
     expect(f.repo.getJsonState(bookUpgradeKey(id))).toMatchObject({status:"staged",parts:1});
     expect(f.repo.assets.getManifestation(id)?.preferred_score).toBe(PENDING_EDITION_SCORE);
@@ -290,7 +284,7 @@ test.each(["revision 28","failed","manual"])("an earlier first download waits fo
   } finally {await f.close();}
 });
 
-test.each(["revision 26","revision 27"])("unfinished alternate is hidden during %s but complete alternates remain playable",async mode => {
+test.each([1, 2])("unfinished alternate stays hidden across restart with %i parts but complete alternates remain playable",async mode => {
   const f = await fixture("audio",true);
   try {
     const current = f.manifestation();
@@ -298,11 +292,8 @@ test.each(["revision 26","revision 27"])("unfinished alternate is hidden during 
     const alternate = f.manifestation();
     f.repo.assets.setManifestationPreference(alternate.id,-1);
     await f.add(alternate.id,"audio/mpeg");
-    const candidate = await f.stage(mode === "revision 27" ? 1 : 2);
+    const candidate = await f.stage(mode);
     await f.add(candidate.id,"audio/mp4");
-    f.repo.assets.setManifestationPreference(candidate.id,-1);
-    expect(f.repo.assets.getManifestationWithContainers(candidate.id)).not.toBeNull();
-    f.db.run("UPDATE lifecycle_installation SET revision=?", [mode === "revision 27" ? 27 : 26]);
     f.reopen();
     expect(f.repo.assets.getManifestationWithContainers(candidate.id)).toBeNull();
     expect(f.repo.assets.listAssetsByManifestation(candidate.id)).toHaveLength(1);
@@ -496,12 +487,12 @@ test.each([
   } finally { await f.close(); }
 });
 
-test.each(["managed","historical","old report","lost registration","moved client","revoked",
-  "missing pin","old managed","old observed","old moved","old unproven"])(
+test.each(["managed","historical","lost registration","moved client","revoked",
+  "missing pin"])(
   "a wrong-file report can publish another file from the same release after restart: %s", async mode => {
   const f = await fixture("ebook", true);
   try {
-    const historical = mode === "historical" || mode === "old report";
+    const historical = mode === "historical";
     const {repo,book} = f;
     const old = f.manifestation();
     const original = await f.add(old.id,"application/pdf",0,historical ? undefined : {});
@@ -522,29 +513,17 @@ test.each(["managed","historical","old report","lost registration","moved client
     repo.assets.addAsset({bookId:book.id,manifestationId:candidate.id,sequenceInManifestation:0,
       producerJobId:job.id,sourceReleaseId:original.source_release_id,kind:"single",mime:"application/pdf",totalSize:size,
       files:[{path:file,sourcePath:source,size,start:0,end:size-1,durationMs:0}]});
-    if (mode.startsWith("old ") || mode === "missing pin") {
+    if (mode === "missing pin") {
       expect(f.db.run("UPDATE app_state SET value_json=json_remove(value_json,'$.reported') WHERE key=?",[key]).changes).toBe(1);
-      if (mode === "old managed" || mode === "old moved" || mode === "old observed") {
-        const hash = repo.bookReleases.get(job.release_id!)!.info_hash;
-        const binding = repo.bookTorrents.get(hash)!;
-        if (mode === "old observed") {
-          expect(f.db.run("UPDATE torrent_keys SET observation_json=?",[
-            JSON.stringify({ref:{nativeId:hash,clientId:binding.client_id}})]).changes).toBe(1);
-        } else repo.setJsonState("canonical-book-download:"+binding.client_id+":"+hash,{rootToken:binding.root_token});
-      }
-      if (mode !== "missing pin") {
-        f.db.run("UPDATE manifestation_keys SET preferred_score=-1 WHERE id=?",[candidate.id]);
-        f.db.run("UPDATE lifecycle_installation SET revision=27");
-      }
     }
-    if (mode === "moved client" || mode === "old moved" || mode === "missing pin")
+    if (mode === "moved client" || mode === "missing pin")
       expect(f.db.run("UPDATE lifecycle_transfers SET client_id='different'").changes).toBe(1);
     f.reopen();
     expect(f.repo.assets.getManifestationWithContainers(candidate.id)).toBeNull();
     if (mode === "lost registration")
       expect(f.db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?",["book:"+candidate.id]).changes).toBe(1);
     const finish = finalizeBookUpgrade(f.repo,f.settings,candidate.id);
-    const valid = historical || mode === "managed" || mode === "old managed" || mode === "old observed";
+    const valid = historical || mode === "managed";
     if (mode === "revoked") {
       expect(f.db.run("UPDATE jobs SET payload_json='{}' WHERE id=?",[job.id]).changes).toBe(1);
       await expect(finish).rejects.toThrow("Invalid explicit book repair provenance");
@@ -1569,7 +1548,10 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
             expect(f.db.run(`UPDATE jobs SET dedupe_key=?, payload_json=json_set(payload_json, '$.remainingChoices', ?)
               WHERE id=?`, [key, originalRanking, legacyJob]).changes).toBe(1);
           }
-          if (migrate) f.db.exec("DROP TABLE lifecycle_choice_recovery");
+          if (migrate) {
+            f.db.exec("DROP TABLE lifecycle_choice_recovery");
+            installHandoffs(f.db);
+          }
           f.reopen();
           let successorRun: string | undefined;
           if (migrate) {
@@ -1696,6 +1678,7 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
         selection:{jobId:saved.owner,offers:saved.slots.map(slot => slot.offer)} });
       legacyWriterCommands(f.db);
       f.db.exec("DROP TABLE lifecycle_choice_parts; DROP TABLE lifecycle_choices");
+      installHandoffs(f.db);
     }
     f.reopen();
     review = reviewer(scenario === "reversed" ? [1, 0] : [0, 1]);
@@ -2273,6 +2256,7 @@ test("replaying a pre-staging wrong-file publication reuses its asset without cr
       payload: { userReportedIssue: true, rejectedSourcePaths: [] } });
     f.db.query("UPDATE assets SET import_key=? WHERE id=?").run(`import:${job.id}`, asset.id);
     f.db.exec("DROP TABLE book_import_outputs");
+    installHandoffs(f.db);
     f.reopen();
     expect(f.repo.assets.findAssetByProducer(job.id)?.id).toBe(asset.id);
     const directory = path.join(f.root, "old-review"); await fs.mkdir(directory);

@@ -1,11 +1,10 @@
 import { expect, spyOn, test } from "bun:test";
 import { TorrentNotFoundError } from "../../src/media/torrent-client";
-import type { Database } from "bun:sqlite";
 import bencode from "bencode";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { initializeApplication, openDatabase } from "../../src/db";
+import { openDatabase } from "../../src/db";
 import { convertAndStart, offlineDatabase } from "../fixtures/offline-lifecycle";
 import { application } from "../fixtures/application";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -283,8 +282,7 @@ for (const store of ["converted", "fresh"] as const) {
     });
 }
 
-for (const migration of ["shared","revision 29"] as const)
-test(`lost acknowledgement of a reused movie repairs the missing target view without republishing (${migration})`, async () => {
+test(`lost acknowledgement of a reused movie repairs the missing target view without republishing`, async () => {
   const s = await setup();
   try {
     const roots = movieRoots(s.root, s.repo.getSettings().movies.plexViewPath);
@@ -314,7 +312,6 @@ test(`lost acknowledgement of a reused movie repairs the missing target view wit
     await expect(publish()).rejects.toThrow("Lost reuse acknowledgement");
 
     using db = openDatabase(path.join(s.root, "app.sqlite"));
-    if (migration === "revision 29") upgradePublishers(db);
     const repo = new BooksRepo(db);
     expect(repo.operations.get(run)?.status).toBe("running");
     expect(repo.movies.acquisition(reuse.id)?.finished_at).toBeTruthy();
@@ -322,7 +319,7 @@ test(`lost acknowledgement of a reused movie repairs the missing target view wit
     const selected = repo.movies.target(targetId)!;
     expect(selected.active_version_id).toBe(version);
     expect(repo.movies.publishedItems(original).map(row => row.itemId))
-      .toEqual(migration === "shared" ? ["movie:" + s.request.targetId] : []);
+      .toEqual(["movie:" + s.request.targetId]);
     expect(repo.movies.publishedItems(reuse)).toEqual([{itemId:"movie:" + targetId,versionId:version!,episodeId:null}]);
     expect(repo.movies.publishedItems({...original,target_id:targetId})).toEqual([]);
     db.run("UPDATE movie_attempt_keys SET decision_json='{}' WHERE id=?", [reuse.id]);
@@ -347,11 +344,6 @@ test(`lost acknowledgement of a reused movie repairs the missing target view wit
     await expect(fs.lstat(otherLink)).rejects.toMatchObject({code:"ENOENT"});
   } finally { await s.close(); }
 });
-
-function upgradePublishers(db: Database) {
-  db.exec("ALTER TABLE lifecycle_publications DROP COLUMN publisher_id; UPDATE lifecycle_installation SET revision=29");
-  initializeApplication(db);
-}
 
 test.each([true, 1])("conversion requires an integer reuse decision to claim a manual selection (%o)", reusedVersionId => {
   using db = offlineDatabase();
@@ -380,7 +372,7 @@ test.each([true, 1])("conversion requires an integer reuse decision to claim a m
     ? [{ itemId:"movie:2", versionId:1, episodeId:null }] : []);
 });
 
-for (const migration of ["shared","upgrade after failure"] as const)
+for (const migration of ["shared","manual retry"] as const)
 test(`movie upgrade retry retires the old Plex link after post-selection cleanup fails (${migration})`, async () => {
   const s = await setup();
   try {
@@ -418,7 +410,6 @@ test(`movie upgrade retry retires the old Plex link after post-selection cleanup
     library.verify = verify;
 
     using db = openDatabase(path.join(s.root, "app.sqlite"));
-    if (migration === "upgrade after failure") upgradePublishers(db);
     const repo = new BooksRepo(db);
     if (migration !== "shared") {
       expect(repo.getJobStatus(upgrade.job_id!)).toBe("failed");

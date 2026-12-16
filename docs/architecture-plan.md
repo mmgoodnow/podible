@@ -26,6 +26,16 @@ mode. Only offline tools and historical test fixtures import the old schema
 migrations. Use the pinned old image with the original closed database
 for rollback rehearsal, not the new binary on unconverted storage.
 
+**Compatibility floor:** Cyprus is the only deployment. Support fresh installs,
+revision 31 (the cutover build) and revision 32, not intermediate development
+schemas. Never rebuild lost writer grants or multipart choices on restart.
+The [local rehearsal](../scripts/check-worker-upgrade.ts) uses `2dd217dc`
+to create a mixed library. It compares the prior rows after upgrade, exercises
+a queued book writer and reopens a separate restore with that same build.
+It also tests four interruptions with the previous dual worker. This replaces
+the old Reflow database-pair rehearsal and the matrix of development builds;
+it is not evidence of a second live cutover.
+
 - Restored a closed backup using the previous `0876077b` image twice in
   isolation. Compared book selections, users, sessions and operation states
   with a separately converted copy. Tested the staging command in `e187308b`.
@@ -428,7 +438,7 @@ could still be selected. [Regression tests](../test/unit/lifecycle-video-version
 reject missing, foreign or conflicting recording evidence for both
 publication and reuse, without requiring the receiving policy to own the
 original download. They also check indexed lookups in both families.
-The [offline rehearsal](../scripts/rehearse-architecture.ts) checks the
+The historical paired-database rehearsal (at `2571d50a`) checked the
 installation revision separately from the unchanged ownership records.
 File, target, release and transfer projections remain to be removed.
 

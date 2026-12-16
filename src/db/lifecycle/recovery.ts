@@ -3,13 +3,9 @@ import { recoveryReservation, type RecoveryOwner } from "@podible/engine/parts";
 import { rankingId as digest } from "../../media/ranking";
 import { importRecovery } from "./import-recovery";
 
-export function installRecovery(db: Database, added: readonly string[] = []) {
+export function installRecovery(db: Database) {
   const installed = () => db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_choice_recovery'").get();
-  if (installed()) {
-    // A revision can adopt more writers without reinstalling the recovery table.
-    if (added.length) importRecovery(db, new Set(added));
-    return;
-  }
+  if (installed()) return;
   db.transaction(() => {
     if (installed()) return;
     db.exec(`CREATE TABLE lifecycle_choice_recovery(

@@ -9,7 +9,6 @@ import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
 import { runMigrations } from "../../src/db/offline-migrations";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { createPodibleFetchHandler } from "../../src/http";
-import { fingerprint } from "../../src/media/ranking";
 import type { Coverage, ItemServices, Registration, Selection } from "../../src/media/item-family";
 import { BooksRepo } from "../../src/repo";
 import { mutexDiagnostics } from "../../src/runtime/keyed-mutex";
@@ -569,45 +568,6 @@ test("multipart album reconciles the second add after restart and retires only i
   await app.run(retire);
   expect(f.removals.sort()).toEqual(parts);
   for (const name of parts) expect(readFileSync(f.disc(name).path)).toEqual(Buffer.alloc(4096, name));
-});
-
-test.each(["register","verify","lost proof"])("revision 26 preserves a pre-slot multipart decision once (%s)", async phase => {
-  using f = fixture();
-  const {job} = await startMultipart(f,"lost");
-  const {db,repo} = f.app;
-  const op = f.app.operation(job);
-  const receipt = JSON.parse(op.state_json!);
-  const key = "acquisition:ranking:";
-  const plan = repo.getJsonState<{context:{baseline:unknown};acquisitionId:string}>(key + receipt.rankingId)!;
-  const old = {...plan,context:plan.context.baseline};
-  const rank = fingerprint(old);
-  repo.setJsonState(key+rank,old);
-  if (phase !== "register") {
-    f.records.get("transfer:part-2")!.complete = true;
-    await f.app.step(job);
-    const staged = f.app.operation(job);
-    expect(staged.stage).toBe("verify");
-    const {versionId,baseline} = JSON.parse(staged.state_json!);
-    const sources = repo.itemJobs.store.versionSources(versionId,plan.acquisitionId);
-    const coverage = repo.itemJobs.versionFiles(versionId,itemIds);
-    db.run("UPDATE operations SET state_json=? WHERE id=?",
-      [JSON.stringify({v:3,versionId,baseline,seal:fingerprint([versionId,sources,coverage])}),op.id]);
-  } else db.run("UPDATE operations SET state_json=? WHERE id=?",[JSON.stringify({...receipt,rankingId:rank}),op.id]);
-  db.run(`UPDATE lifecycle_events SET reference=json_set(reference,'$.cursor',?1,'$.rankingId',?1)
-    WHERE event='candidate-selected'`,[rank]);
-  db.exec("DELETE FROM lifecycle_choices; UPDATE lifecycle_installation SET revision=26");
-  const app = f.restart();
-  expect(app.db.query("SELECT writer_job_id FROM lifecycle_choice_parts").values()).toEqual([[job],[job]]);
-  expect(app.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-  if (phase === "lost proof") {
-    app.db.run("DELETE FROM lifecycle_choices");
-    await expect(f.restart().run(job)).rejects.toThrow("ordered choice");
-    expect(f.published.size).toBe(0);
-  } else {
-    await app.run(job);
-    app.expectTracks(1,[...f.published.keys()][0]!);
-  }
-  expect(f.registrations).toEqual(parts);
 });
 
 test("multipart album rejects a delegated slot before staging an inline choice", async () => {

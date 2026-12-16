@@ -340,33 +340,3 @@ function finishItems(journal: RegistrationJournal, intent: ItemIntent, updatedAt
   journal.saveIntent(itemContract,{...intent,phase:"retired",updatedAt},intent);
   journal.finish(intent,intent.operationId,{id:intent.fenceId,generation:intent.fenceGeneration},true);
 }
-
-// Revision 15 duplicated the intent and proof on every covered item. A
-// missing or conflicting proof permits absence reconciliation, not replay.
-export function importItemRetirements(db: Database) {
-  if (!db.inTransaction) throw new Error("Retirement conversion requires a transaction");
-  const journal = new RegistrationJournal(db);
-  const operations = db.query<{reference:string; at:string},[]>(`
-    SELECT reference,min(occurred_at) AS at FROM lifecycle_events
-    WHERE event='retiring' GROUP BY reference ORDER BY min(sequence)`).all();
-  for (const {reference,at} of operations) {
-    const command = commandSchema.parse(JSON.parse(reference));
-    const ref = db.query<RegistrationRef,[string]>(`
-      SELECT client_id AS clientId,native_id AS infoHash FROM lifecycle_transfers WHERE id=?`).get(command.transferId);
-    if (!ref) throw new Error("Retirement transfer missing during upgrade");
-    const rows = db.query<{id:string;proof:string|null;finished:string|null},[string]>(`
-      SELECT e.item_id AS id,
-        (SELECT p.reference FROM lifecycle_events p WHERE p.item_id=e.item_id AND p.event='removal-proof'
-          AND p.reference ->> '$.intent'=e.reference ORDER BY p.sequence DESC LIMIT 1) AS proof,
-        (SELECT d.occurred_at FROM lifecycle_events d WHERE d.item_id=e.item_id AND d.event='retired'
-          AND d.reference=e.reference AND d.sequence>e.sequence) AS finished
-      FROM lifecycle_events e WHERE e.event='retiring' AND e.reference=? ORDER BY e.item_id`).all(reference);
-    const first = rows[0]!;
-    if (rows.some(row => row.finished!==first.finished) || new Set(rows.map(row => row.id)).size!==rows.length)
-      throw new Error("Inconsistent retirement history");
-    const proof = first.proof && rows.every(row => row.proof===first.proof)
-      ? removalProofSchema.strip().safeParse(JSON.parse(first.proof)).data ?? null : null;
-    const intent = claimItems(journal,ref,command,rows.map(row => row.id),proof,at,null);
-    if (first.finished) finishItems(journal,intent,first.finished);
-  }
-}

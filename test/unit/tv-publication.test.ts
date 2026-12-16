@@ -5,7 +5,6 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { initializeApplication, openDatabase } from "../../src/db";
-import { previousPublications } from "../fixtures/previous-publications";
 import { BooksRepo } from "../../src/repo";
 import { adoptContentFile } from "../../src/media/content-store";
 import { prepareVideoStorage } from "../../src/media/video-storage";
@@ -157,15 +156,13 @@ test("a replacement during reconciliation stays staged and is never sent for ver
   } finally { await s.close(); }
 });
 
-test("a revision 10 subset cannot stand in for an approved full season", async () => {
+test("a staged subset cannot stand in for an approved full season", async () => {
   const s = await setup();
   try {
     const { targetId,episodeIds:[first,second] } = s.request;
     const versionId = await s.makeVersion([[first!],[second!]]);
     const repo = s.repo.tv;
     repo.stagePublication(targetId,versionId,0,[first!]);
-    previousPublications(s.db);
-    s.db.run("UPDATE lifecycle_installation SET revision=10");
     initializeApplication(s.db);
     await expect(publishTvVersion({repo,roots:s.roots,targetId,versionId,library:verifiedLibrary,
       guard:{ expectedRevision:0, validate() {}, async verifyRoster() { return true; } },

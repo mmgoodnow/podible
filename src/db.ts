@@ -4,8 +4,7 @@ import { Database } from "bun:sqlite";
 import { indexDecisions, installLifecycle } from "@podible/lifecycle/schema";
 import { markInstalled, usesLifecycle } from "./db/lifecycle/installation";
 import { installDestinations } from "./db/lifecycle/writer-destinations";
-import { upgradeInstallation } from "./db/lifecycle/upgrade";
-import { installHandoffs } from "./db/lifecycle/job-links";
+import { installedRevision, upgradeInstallation } from "./db/lifecycle/upgrade";
 import { indexReuseOffers } from "./db/reuse-offers";
 
 export function nowIso(): string {
@@ -33,6 +32,7 @@ export function initializeApplication(db: Database) {
   // Journal mode is persistent. Don't even change that on a legacy backup.
   if (!empty() && !db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_installation'").get())
     throw new Error("Missing lifecycle installation. Stage a closed backup with the offline lifecycle converter before starting Podible.");
+  if (!empty()) installedRevision(db);
   db.exec("PRAGMA journal_mode = WAL;");
   if (empty()) {
     const schema = readFileSync(new URL("./db/catalog.sql", import.meta.url), "utf8");
@@ -51,7 +51,6 @@ export function initializeApplication(db: Database) {
   upgradeInstallation(db);
   if (!usesLifecycle(db)) throw new Error("Incomplete lifecycle installation");
   indexDecisions(db);
-  installHandoffs(db);
   indexReuseOffers(db);
 }
 

@@ -4,7 +4,6 @@ import { versionHistory } from "./video-versions";
 import type { Database } from "bun:sqlite";
 import { IncompletePublication, VersionStore } from "@podible/lifecycle/store";
 import { executionJoin, liveExecution } from "../execution-link";
-import { publicationBatches, publicationScopeColumn } from "@podible/lifecycle/schema";
 
 type Family = "movie" | "tv";
 
@@ -141,50 +140,6 @@ export function preparePublications(db: Database) {
 
 // Only a migration may infer a batch from its staged rows. Reject missing,
 // orphaned or mixed-version groups rather than resuming the wrong release.
-function bindBatches(db: Database) {
-  db.exec(`
-    CREATE TEMP TABLE pending_members AS
-      SELECT p.item_id,p.version_id,t.scope FROM lifecycle_publications p
-        JOIN movie_target_keys t ON t.scope=p.item_id
-        JOIN movie_version_keys v ON v.version_id=p.version_id AND v.movie_id=t.movie_id
-        WHERE p.status='staged'
-      UNION ALL
-      SELECT p.item_id,p.version_id,t.scope FROM lifecycle_publications p
-        JOIN lifecycle_tv_items i ON i.item_id=p.item_id JOIN tv_target_keys t ON t.id=i.target_id
-        JOIN tv_version_keys v ON v.version_id=p.version_id AND v.target_id=t.id
-        WHERE p.status='staged';
-  `);
-  if (db.query(`
-      SELECT 1 FROM previous_publication_intents f LEFT JOIN pending_members m USING(scope)
-        GROUP BY f.scope HAVING count(DISTINCT m.version_id)<>1
-      UNION ALL SELECT 1 FROM pending_members m LEFT JOIN previous_publication_intents f USING(scope) WHERE f.scope IS NULL
-      UNION ALL SELECT 1 FROM lifecycle_publications p WHERE p.status='staged'
-        AND (p.version_id IN (SELECT version_id FROM tv_version_keys) OR p.version_id IN (SELECT version_id FROM movie_version_keys))
-        AND NOT EXISTS(SELECT 1 FROM pending_members m WHERE m.item_id=p.item_id)
-      LIMIT 1`).get()) throw new Error("Incomplete or ambiguous pending publication");
-  db.exec(`
-    INSERT INTO lifecycle_publication_intents(scope,expected_revision,created_at,version_id,item_count)
-      SELECT scope,expected_revision,created_at,version_id,count(*)
-      FROM previous_publication_intents JOIN pending_members USING(scope)
-      GROUP BY scope,expected_revision,created_at,version_id;
-    UPDATE lifecycle_publications AS p SET scope=m.scope FROM pending_members m
-      WHERE p.status='staged' AND p.item_id=m.item_id AND p.version_id=m.version_id;
-    DROP TABLE temp.pending_members;
-    DROP TABLE previous_publication_intents;
-  `);
-}
-
-export function upgradeBatches(db: Database) {
-  db.exec(`
-    DROP VIEW movie_publications;
-    DROP VIEW tv_publications;
-    ALTER TABLE lifecycle_publication_intents RENAME TO previous_publication_intents;
-    ALTER TABLE lifecycle_publications ADD COLUMN ${publicationScopeColumn};
-    ${publicationBatches}
-  `);
-  bindBatches(db);
-}
-
 export function pendingPublications(db: Database, family: Family) {
   return `(SELECT t.id AS target_id,v.id AS version_id,f.expected_revision,f.created_at
     FROM lifecycle_publication_intents f

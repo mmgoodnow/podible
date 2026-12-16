@@ -1,5 +1,4 @@
 import type { Database } from "bun:sqlite";
-import { installSeedFiles, installTransferFiles } from "@podible/lifecycle/schema";
 
 export function installSeedConsumers(db: Database) {
   // The normal source download is audited separately for independent seed
@@ -50,26 +49,4 @@ export function importSeedFiles(db: Database) {
   if (db.query(old + " EXCEPT " + current + " LIMIT 1").get() ||
       db.query(current + " EXCEPT " + old + " LIMIT 1").get())
     throw new Error("Seed history conversion mismatch");
-}
-
-// Only for an already converted installation. Preserve independent reuse
-// acquisitions and conservative ownerless links even without feed history.
-export function upgradeSeedFiles(db: Database) {
-  if (!db.inTransaction) throw new Error("Seed upgrade requires a transaction");
-  if (db.query("SELECT 1 FROM pragma_table_info('lifecycle_seed_files') WHERE name='operation_id'").get()) return;
-  db.exec(`CREATE TEMP TABLE prior_seed_links AS SELECT transfer_id,file_id,acquisition_id FROM lifecycle_seed_files;
-    DROP VIEW lifecycle_seed_consumers;
-    DROP VIEW lifecycle_transfer_files;
-    DROP TABLE lifecycle_seed_files;`);
-  installSeedFiles(db);
-  importSeedFiles(db);
-  db.exec(`INSERT INTO lifecycle_seed_files(transfer_id,file_id,acquisition_id)
-    SELECT transfer_id,file_id,acquisition_id FROM prior_seed_links WHERE 1
-    ON CONFLICT(transfer_id,file_id) WHERE acquisition_id IS NULL DO NOTHING`);
-  if (db.query(`SELECT * FROM prior_seed_links EXCEPT
-    SELECT transfer_id,file_id,acquisition_id FROM lifecycle_seed_files LIMIT 1`).get())
-    throw new Error("Seed membership conversion mismatch");
-  installTransferFiles(db);
-  installSeedConsumers(db);
-  db.exec("DROP TABLE temp.prior_seed_links; DROP TABLE cross_seed_file_history");
 }

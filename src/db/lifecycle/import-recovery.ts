@@ -81,9 +81,9 @@ function* pendingChoices(db: Database) {
   }
 }
 
-export function importRecovery(db: Database, added?: ReadonlySet<string>) {
+export function importRecovery(db: Database) {
   if (!db.inTransaction) throw new Error("Recovery import requires a transaction");
-  if (!added) importDecisions(db);
+  importDecisions(db);
 
   // Scope selection evidence to the exact format and handoff. A subsequent
   // decision from the same search may already describe a different edition.
@@ -147,7 +147,6 @@ export function importRecovery(db: Database, added?: ReadonlySet<string>) {
     choices.set(choice,{id,parent,superseded});
   }
   for (const row of delegates.iterate()) {
-    if (added && !added.has(row.choice)) continue;
     if (row.remaining === null && row.selected === null) continue;
     const id = ranking.parse(row.remaining ?? row.selected);
     const origin = source.get(id,row.book,row.parent);
@@ -156,9 +155,7 @@ export function importRecovery(db: Database, added?: ReadonlySet<string>) {
       throw new Error("Mismatched recovery ranking");
     consider(row.choice,{id,parent:origin?.id ?? null,superseded:!!origin?.cancelled || !!row.complete});
   }
-  if (!added) {
-    for (const {choice,id,parent} of pendingChoices(db)) consider(choice,{id,parent,superseded:false});
-  }
+  for (const {choice,id,parent} of pendingChoices(db)) consider(choice,{id,parent,superseded:false});
   for (const [choice,{id,parent}] of choices) {
     if (!bind.run(id,choice,parent).changes) throw new Error("Ambiguous recovery choice");
   }

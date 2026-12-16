@@ -5,7 +5,6 @@ import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { recordVideoDecision } from "../../src/db/lifecycle/video-attempts";
 import { ContentLossRepo } from "../../src/media/content-loss";
 import { ReleaseHealthRepo } from "../../src/media/release-health";
-import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
 import { readConsumerCount } from "../../src/media/torrent-retirement-query";
 import { convertAndStart, offlineDatabase } from "../fixtures/offline-lifecycle";
 import { bindTransfer } from "../../src/db/lifecycle/bindings";
@@ -50,29 +49,6 @@ function movie(extra = "") {
 const consumers = (db: Database) => readConsumerCount(db,{
   key: "key", media: "movies", label: "movie", hash: "aa", clientId: "a", directory: "/test",
   root: "/test", rootToken: null, bindingDigest: "digest",
-});
-
-test("revision 17 upgrades pending claims atomically and retries without following a changed receipt", () => {
-  using db = movie();
-  db.exec(`ALTER TABLE lifecycle_origin_holds DROP COLUMN expected_release;
-    ALTER TABLE lifecycle_origin_holds DROP COLUMN expected_transfer;
-    UPDATE lifecycle_installation SET revision=17;
-    CREATE TRIGGER stop_upgrade BEFORE UPDATE ON lifecycle_installation BEGIN SELECT RAISE(ABORT,'stop upgrade'); END;`);
-  expect(() => upgradeInstallation(db)).toThrow("stop upgrade");
-  expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[17]]);
-  expect(db.query("PRAGMA table_info(lifecycle_origin_holds)").values()).toHaveLength(3);
-  db.exec("DROP TRIGGER stop_upgrade");
-  upgradeInstallation(db);
-  expect(db.query("SELECT 1 FROM sqlite_schema WHERE name='media_torrents'").get()).toBeNull();
-  expect(db.query("SELECT expected_transfer,expected_release FROM lifecycle_origin_holds").values())
-    .toEqual([["torrent:1","offer:key"]]);
-  db.run("UPDATE movie_attempt_keys SET decision_json=NULL");
-  const bind = db.transaction((id: number) => bindTransfer(db,"movie",4,id));
-  bind(2);
-  expect(links(db)).toEqual([]);
-  bind(1);
-  expect(links(db)).toEqual([["torrent:1","managed:film"]]);
-  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
 test("a new movie records both source links or neither, without a mutable app-state pin", () => {

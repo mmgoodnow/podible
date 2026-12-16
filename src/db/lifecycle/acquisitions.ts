@@ -46,7 +46,7 @@ export function importAttempts(db: Database): void {
   importAuthorizations(db,"tv_acquisitions");
   importJobLinks(db);
   importDiscovery(db);
-  importAuthority(db,"catalog");
+  importAuthority(db);
 }
 
 // Until the batch is known only the originating request can authorize

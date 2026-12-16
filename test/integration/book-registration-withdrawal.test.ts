@@ -29,7 +29,7 @@ function fixture(db: Database) {
   return { repo, first, second, bookId, start };
 }
 
-for (const layout of ["fresh", "revision 25"]) {
+for (const layout of ["fresh", "restart"]) {
   test(`last withdrawal retries the failed discovery once with both original pins (${layout})`, () => {
     using db = openDatabase(":memory:");
     const { repo, first, second, bookId, start } = fixture(db);
@@ -37,9 +37,7 @@ for (const layout of ["fresh", "revision 25"]) {
     const owner = start();
     repo.operations.checkpoint(owner.claim, owner.state);
     expect(owner.fail()).toBe("failed");
-    if (layout === "revision 25") {
-      db.exec(`UPDATE lifecycle_acquisitions SET status='finished',finished_at='old';
-        UPDATE lifecycle_installation SET revision=25`);
+    if (layout === "restart") {
       initializeApplication(db);
     }
     const current = new BooksRepo(db);
