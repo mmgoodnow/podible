@@ -260,6 +260,11 @@ test.each(["fresh", "converted"] as const)("listeners share a disc through resta
     f.state.mirror = mirror;
     const reuse = await app.command("first", "reuse", owner);
     if (mirror === "mirror-a") {
+      db.run("DELETE FROM lifecycle_version_releases WHERE version_id=?",[remaster!]);
+      await expect(run(reuse.jobId!)).rejects.toThrow("Missing active files or origins");
+      expect(f.registrations).toEqual(["original","remaster"]);
+      db.run(`INSERT INTO lifecycle_version_releases SELECT version_id,acquisition_id,'release:remaster'
+        FROM lifecycle_version_transfers WHERE version_id=?`,[remaster!]);
       f.state.wrongDisc = true;
       await expect(run(reuse.jobId!)).rejects.toThrow("Reuse requires the exact active files");
       expect(db.query("SELECT * FROM lifecycle_seed_files").all()).toEqual([]);

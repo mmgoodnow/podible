@@ -68,6 +68,12 @@ it is not evidence of a second live cutover.
   now checks the same [denial evidence](../src/db/lifecycle/origins.ts)
   as file reuse. A hold cannot authorize replacement or retirement.
   [Regression](../test/integration/release-health.test.ts) failed before the fix.
+- [Shared origin proof](../packages/lifecycle/inventory.ts) checks the whole
+  version before selecting one file. Video repair and season retirement use
+  the imported release, not the registration's first listing. Local tests
+  reproduced retirement without a release pin and partial-file acceptance.
+  The [album test](../test/integration/album-lifecycle.test.ts) verifies a
+  missing pin prevents registration and restoring it permits retry.
 - Build `45587fc9` passed [CD](https://github.com/mmgoodnow/podible/actions/runs/49707091630),
   including the real Transmission lab, browser suites and Watchtower trigger.
   This is not an independent read of the running container.

@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { assignPart, completeParts, resumeParts, type PartOutput } from "@podible/engine/parts";
-import { fileManifest } from "@podible/lifecycle/store";
+import { fileManifest, versionsWithOrigins } from "@podible/lifecycle/store";
 import { cancelledExecution, executionJoin } from "../execution-link";
 import { writerDestination, requireDestination } from "./writer-destinations";
 
@@ -134,9 +134,8 @@ export class AcquisitionParts {
 
   proof(version:string, role:"inline"|"delegate", outputs:readonly PartOutput[]) {
     const row = this.db.query<{choiceId:string|null},[string,number]>(`
-      SELECT c.id AS choiceId FROM lifecycle_versions v LEFT JOIN lifecycle_choices c ON c.version_id=v.id
-      WHERE v.id=?1 AND v.file_manifest=${fileManifest} AND (?2=1 OR c.parts=?2)
-        AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds WHERE version_id=?1)
+      SELECT c.id AS choiceId FROM (${versionsWithOrigins}) v LEFT JOIN lifecycle_choices c USING(version_id)
+      WHERE v.version_id=?1 AND (?2=1 OR c.parts=?2)
         AND (SELECT count(*) FROM lifecycle_version_transfers WHERE version_id=?1)=?2
         AND (SELECT count(*) FROM lifecycle_version_releases WHERE version_id=?1)=?2`).get(version,outputs.length);
     if (!row) return null;

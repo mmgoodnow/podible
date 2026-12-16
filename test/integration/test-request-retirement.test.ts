@@ -154,8 +154,9 @@ test.each([true,false])("ordinary book adoption during client read cancels test 
 });
 
 for (const kind of ["movie", "tv"] as const) {
+  const movieFaults = ["missing origin","missing release","missing file","shared seed"];
   const faults = ["independent claim","unknown attachment","missing coverage","live writer",
-    ...(kind === "movie" ? ["missing origin","missing file","shared seed"] : [])];
+    ...(kind === "movie" ? movieFaults : [])];
   test.each(["original","converted",...faults])(kind + " test withdraws only after all registrations qualify and retires records without data deletion (%s)", async scenario => {
     const f = await retirementFixture({ converted: scenario !== "original" });
     try {
@@ -183,16 +184,17 @@ for (const kind of ["movie", "tv"] as const) {
           : repo.tv.startAcquisition(targetId, "initial", create, requestId).acquisition;
         if (kind === "tv") repo.tv.decision(a.id,{batchEpisodeIds:repo.tv.wantedEpisodeIds(requestId)});
         const torrent = repo[media].bindDownload(a.id, { clientId: f.daemon.clientId, nativeId: hash }, { rootId: media, relativePath: name }, "fixture");
-        if (kind === "movie" && name === "b" && ["converted","missing origin","missing file","shared seed"].includes(scenario)) {
+        if (kind === "movie" && name === "b" && (scenario === "converted" || movieFaults.includes(scenario))) {
           const files = [crypto.randomUUID(),crypto.randomUUID()].map(id => ({
             id,relativePath:`files/${id.slice(0,2)}/${id}.mkv`,sizeBytes:11,probe:{},
           }));
           const version = repo.movies.recordVersion(a.id,fixtureFacts(),files);
           repo.movies.selectVersion(targetId,version,repo.movies.target(targetId)!.revision);
-          if (scenario !== "missing origin")
-            f.db.run("INSERT INTO lifecycle_version_transfers VALUES(?,?,?)",["movie:" + version,"movie:" + a.id,"torrent:" + torrent]);
+          if (scenario !== "missing origin") repo.releaseHealth.bindMovieVersionSource(version,torrent);
+          if (scenario === "missing release")
+            f.db.run("DELETE FROM lifecycle_version_releases WHERE version_id=?",["movie:" + version]);
           const file = "managed:" + files[1]!.id;
-          if (scenario !== "converted")
+          if (scenario === "shared seed")
             f.db.run("INSERT INTO lifecycle_seed_files(transfer_id,file_id) VALUES('torrent:1',?)",[file]);
           if (scenario === "missing file") f.db.run("DELETE FROM lifecycle_version_files WHERE file_id=?",[file]);
           expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
@@ -229,7 +231,7 @@ for (const kind of ["movie", "tv"] as const) {
         }
         await step();
         expect(repo[media].requestById(requestId)?.withdrawn_at).toBeNull();
-        if (["missing origin","missing file","shared seed"].includes(scenario))
+        if (movieFaults.includes(scenario))
           expect(repo.movies.target(targetId)?.active_version_id).toBeTruthy();
         expect(records.size).toBe(2);
         return;

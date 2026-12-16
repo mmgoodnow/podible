@@ -241,6 +241,7 @@ for (const [reason,sql] of Object.entries({
   "missing reservation": "UPDATE lifecycle_acquisition_items SET reserved=0 WHERE item_id='a'",
   "unresolved identity": "INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES('pack',NULL,NULL)",
   "missing origin": "DELETE FROM lifecycle_version_transfers",
+  "missing release pin": "DELETE FROM lifecycle_version_releases",
   "partial mapping": "DELETE FROM lifecycle_file_sources WHERE item_id='b'",
   "missing pack file": "DELETE FROM lifecycle_version_files WHERE item_id='b'",
   "dangling inventory reference": "PRAGMA foreign_keys=OFF; DELETE FROM lifecycle_files WHERE id='b'; PRAGMA foreign_keys=ON",

@@ -2,11 +2,11 @@ import type { Database } from "bun:sqlite";
 import { reservationAction } from "@podible/engine/demand";
 import { DemandStore } from "./demand";
 import { AttemptStore, reservationManifest } from "./attempts";
-import { consumerManifest, InventoryStore, sourcePairs, versionContributions } from "./inventory";
-import { fileManifest, retainedVersionFiles, VersionStore } from "./versions";
+import { InventoryStore, sourcePairs, versionContributions, versionsWithOrigins } from "./inventory";
+import { VersionStore } from "./versions";
 import { ReleaseStore } from "./releases";
 export { ReleaseStore };
-export { consumerManifest, provenConsumers } from "./inventory";
+export { consumerManifest, provenConsumers, versionsWithOrigins } from "./inventory";
 export { attemptDemand, transferClaims, reservationManifest, type Authority } from "./attempts";
 export { IncompletePublication } from "./versions";
 export { DemandStore, AttemptStore, InventoryStore, VersionStore };
@@ -252,26 +252,18 @@ export class LifecycleStore {
       part.files.add(file);
       origins.set(owner,part);
     }
-    // A forward join cannot detect an extra origin with no files, or an
-    // item with no remaining file rows. Check the reverse edges as well.
-    if (!origins.size || !this.row(`SELECT 1 FROM lifecycle_versions v
-      WHERE v.id=?1 AND v.acquisition_id=?2 AND v.file_manifest=${fileManifest}
-        AND (SELECT count(*) FROM lifecycle_version_transfers WHERE version_id=v.id)=?3
-        AND (SELECT count(*) FROM lifecycle_version_releases WHERE version_id=v.id)=?3
-        AND (SELECT count(*) FROM lifecycle_version_files WHERE version_id=v.id)=?4
-        AND (SELECT count(*) FROM lifecycle_file_sources WHERE version_id=v.id)=?4
+    if (!origins.size || !this.row(`SELECT 1 FROM (${versionsWithOrigins}) v
+      WHERE v.version_id=?1 AND v.acquisition_id=?2
         AND NOT EXISTS (
           SELECT 1 FROM lifecycle_version_transfers o
           JOIN lifecycle_acquisitions a ON a.id=o.acquisition_id
-          JOIN lifecycle_transfers t ON t.id=o.transfer_id
-          WHERE o.version_id=v.id AND (
+          WHERE o.version_id=v.version_id AND (
             a.reservation_manifest IS NOT ${reservationManifest}
-            OR (?3>1 AND t.consumer_manifest IS NOT ${consumerManifest})
             OR a.reservation_manifest IS NOT (
               SELECT json_group_array(DISTINCT s.item_id ORDER BY s.item_id) FROM lifecycle_file_sources s
-              WHERE s.version_id=v.id AND (a.id=?2 OR s.acquisition_id=a.id))
+              WHERE s.version_id=v.version_id AND (a.id=?2 OR s.acquisition_id=a.id))
           )
-        )`,version,parent,origins.size,rows.length))
+        )`,version,parent))
       throw new Error("Missing or ambiguous staged source");
     return Array.from({length:origins.size},(_,index) => {
       const part = origins.get(contributor(version,parent,index));
@@ -296,18 +288,29 @@ export class LifecycleStore {
       new AttemptStore(this.db).finish(id,at);
     });
   }
+  // A partial withdrawal does not shrink the torrent's required file set.
+  // Check before registration and again inside the transaction recording it.
+  reuseFiles(members: readonly string[]) {
+    type File = {id:string; path:string; sizeBytes:number};
+    const files = new Map(members.map(item => [item,[] as File[]]));
+    const rows = this.db.query<File & {item_id:string},[string]>(`
+      SELECT p.item_id,f.id,f.path,f.size_bytes AS sizeBytes FROM lifecycle_publications p
+      JOIN (${versionsWithOrigins}) v USING(version_id)
+      JOIN lifecycle_version_files m USING(version_id,item_id)
+      JOIN lifecycle_files f ON f.id=m.file_id
+      WHERE p.status='active' AND p.item_id IN (SELECT value FROM json_each(?))
+      ORDER BY p.item_id,m.sequence,m.file_id`).all(JSON.stringify(members));
+    for (const {item_id,...file} of rows) files.get(item_id)!.push(file);
+    if (members.some(id => !files.get(id)!.length)) throw new Error("Missing active files or origins");
+    return files;
+  }
+
   reuse(acquisitionId: string, transferId: string, fileIds: readonly string[]) {
     this.transaction(at => {
       const members = this.open(acquisitionId,transferId);
       if (!this.row("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND reason='reuse'",acquisitionId))
         throw new Error("Not a reuse operation");
-      const files = new Set<string>();
-      // A partial withdrawal does not shrink the torrent's required file set.
-      const current = this.db.query<{item_id:string;id:string},[string]>(`SELECT f.item_id,f.id
-        FROM lifecycle_publications p JOIN (${retainedVersionFiles}) f USING(version_id,item_id)
-        WHERE status='active'`).all(JSON.stringify(members));
-      if (new Set(current.map(row => row.item_id)).size !== members.length) throw new Error("Missing active files");
-      for (const file of current) files.add(file.id);
+      const files = new Set([...this.reuseFiles(members).values()].flat().map(file => file.id));
       equalCoverage([...files],fileIds);
       const inventory = new InventoryStore(this.db);
       for (const file of files) inventory.seed(acquisitionId,transferId,file);

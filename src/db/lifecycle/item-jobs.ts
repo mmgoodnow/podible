@@ -217,9 +217,12 @@ export class ItemJobs {
     const reservation = new AttemptStore(this.db).reservation(id);
     if (reservation.authority !== "request" || reservation.uncertain)
       throw new Error("Incomplete acquisition authorization");
+    const reuse = action === "reuse" && phase === "acquire"
+      ? this.store.reuseFiles(items.map(item => item.id)) : null;
     const members = items.map(({ id,format,policyKey }) => {
       const { active,claims,evicted } = this.store.item(id);
-      return { id,format,policyKey,wanted:claims > 0 && !evicted,active,files:active ? this.files(active,id) : [] };
+      const files = reuse?.get(id) ?? (active ? this.files(active,id) : []);
+      return { id,format,policyKey,wanted:claims > 0 && !evicted,active,files };
     });
     if (phase === "acquire" && !members.some(item => item.wanted)) throw new Error("Item demand changed");
     return { workId,action,items: members };

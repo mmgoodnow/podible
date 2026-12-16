@@ -1,8 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { journalDigest, RegistrationJournal, removalIntent, removalProofSchema, type IntentContract, type RegistrationRef } from "./registration";
-import { fileManifest } from "./versions";
-import { consumerManifest, sourcePairs, versionContributions } from "./inventory";
+import { consumerManifest, sourcePairs, versionContributions, versionsWithOrigins } from "./inventory";
 import { incompleteClaims, reservationManifest } from "./attempts";
 import { registrationGraceEnd } from "@podible/engine/demand";
 import { claimHistory } from "./claims";
@@ -100,8 +99,8 @@ const consumers = `sources AS (
     UNION ALL
     SELECT b.id FROM bindings b JOIN lifecycle_seed_files s USING(transfer_id) WHERE s.file_id IS NULL
     UNION ALL
-    SELECT x.id FROM versions x JOIN lifecycle_versions v ON v.id=x.version_id
-      WHERE v.file_manifest IS NOT ${fileManifest}
+    SELECT x.id FROM versions x WHERE NOT EXISTS (
+      SELECT 1 FROM (${versionsWithOrigins}) intact WHERE intact.version_id=x.version_id)
     UNION ALL
     -- An attempt with a version but no exact origin is not versionless.
     SELECT b.id FROM bindings b JOIN lifecycle_versions v ON v.acquisition_id=b.acquisition_id
@@ -154,7 +153,6 @@ export function retainedHistory(db: Database, transfer: string, history: History
       UNION ALL SELECT 1 FROM versions v
         WHERE (?3 IS NOT NULL AND v.version_id<>?3)
           OR NOT EXISTS (SELECT 1 FROM sources s WHERE s.version_id=v.version_id)
-          OR EXISTS (SELECT 1 FROM lifecycle_origin_holds h WHERE h.version_id=v.version_id)
           OR EXISTS (SELECT 1 FROM lifecycle_publication_intents p WHERE p.version_id=v.version_id)
           OR EXISTS (SELECT 1 FROM lifecycle_publications p WHERE p.version_id=v.version_id
             AND (?5 OR p.status='staged'))
@@ -213,14 +211,6 @@ const eligible = `
       SELECT 1 FROM lifecycle_acquisition_items i JOIN lifecycle_version_files f USING(item_id)
       WHERE i.acquisition_id=s.acquisition_id AND f.file_id=s.file_id
     )
-    UNION ALL
-    -- A single known file cannot authorize a pack with missing origins.
-    SELECT v.id FROM versions v JOIN lifecycle_version_items i USING(version_id)
-    LEFT JOIN lifecycle_version_files f USING(version_id,item_id)
-    LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
-    LEFT JOIN lifecycle_version_transfers o USING(version_id,acquisition_id)
-    LEFT JOIN lifecycle_origin_holds h USING(version_id)
-    WHERE o.transfer_id IS NULL OR h.version_id IS NOT NULL
     UNION ALL
     SELECT m.id FROM members m JOIN lifecycle_items i ON i.id=m.item_id
     WHERE i.work_id<>?1

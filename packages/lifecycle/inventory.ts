@@ -1,9 +1,32 @@
 import type { Database } from "bun:sqlite";
 import { RegistrationJournal } from "./registration";
-import { assertVersionMembership } from "./versions";
+import { assertVersionMembership, fileManifest } from "./versions";
 
 export const consumerManifest = `(SELECT json_group_array(x.acquisition_id ORDER BY x.acquisition_id)
   FROM lifecycle_acquisition_transfers x WHERE x.transfer_id=t.id)`;
+
+// Prove the whole version before narrowing to a file or a contributor.
+// Local imports without a transfer can never authorize torrent operations.
+export const versionsWithOrigins = `
+  SELECT v.id AS version_id,v.acquisition_id FROM lifecycle_versions v
+  WHERE v.file_manifest=${fileManifest}
+    AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds WHERE version_id=v.id)
+    AND EXISTS (SELECT 1 FROM lifecycle_version_transfers WHERE version_id=v.id)
+    AND NOT EXISTS (
+      SELECT 1 FROM lifecycle_version_items i
+      LEFT JOIN lifecycle_version_files f USING(version_id,item_id)
+      LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
+      LEFT JOIN lifecycle_version_transfers o USING(version_id,acquisition_id)
+      WHERE i.version_id=v.id AND o.transfer_id IS NULL
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM lifecycle_version_transfers o
+      LEFT JOIN lifecycle_version_releases r USING(version_id,acquisition_id)
+      LEFT JOIN lifecycle_transfers t ON t.id=o.transfer_id
+      WHERE o.version_id=v.id AND (r.release_id IS NULL OR t.consumer_manifest IS NOT ${consumerManifest}
+        OR NOT EXISTS (SELECT 1 FROM lifecycle_file_sources s
+          WHERE s.version_id=o.version_id AND s.acquisition_id=o.acquisition_id))
+    )`;
 
 export const sourcePairs = `
   SELECT t.acquisition_id,t.transfer_id,r.release_id FROM lifecycle_acquisition_transfers t

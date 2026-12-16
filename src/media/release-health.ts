@@ -4,7 +4,7 @@ import { attributedVideoVersions, versionHistory, videoVersionKeys } from "../db
 import { videoMembers } from "../db/lifecycle/video-members";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import type { Database } from "bun:sqlite";
-import { versionDownloads } from "../db/lifecycle/origins";
+import { versionDownloads, videoOrigins } from "../db/lifecycle/origins";
 import { blockedFile, blockedOffer, blockedOrigin, evidenceSchema, sourceSchema, stateKey } from "../db/lifecycle/release-evidence";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { createHash } from "node:crypto";
@@ -140,16 +140,11 @@ export class ReleaseHealthRepo {
     return this.db.query<Target, [number]>(`
       SELECT target.id AS targetId,h.acquisition_id AS acquisitionId FROM ${movies} target
       JOIN ${versionHistory("movie")} h ON h.version_id=target.active_version_id
-      JOIN lifecycle_version_transfers o ON o.version_id=h.storage_id AND o.acquisition_id='movie:' || h.acquisition_id
-      JOIN lifecycle_version_releases r ON r.version_id=o.version_id AND r.acquisition_id=o.acquisition_id
-      JOIN torrent_keys k ON k.transfer_id=o.transfer_id
-      WHERE k.id=? AND r.release_id GLOB 'offer:?*'
-        AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds WHERE version_id=o.version_id)
+      JOIN ${videoOrigins} o ON o.version_id=h.storage_id AND o.acquisition_id='movie:' || h.acquisition_id
+      WHERE o.id=?
         AND EXISTS (SELECT 1 FROM lifecycle_version_items WHERE version_id=o.version_id AND item_id='movie:' || target.id)
         AND NOT EXISTS (
-          SELECT 1 FROM lifecycle_version_items i LEFT JOIN lifecycle_version_files f USING(version_id,item_id)
-          LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
-          WHERE i.version_id=o.version_id AND s.acquisition_id IS NOT o.acquisition_id)
+          SELECT 1 FROM lifecycle_file_sources s WHERE s.version_id=o.version_id AND s.acquisition_id IS NOT o.acquisition_id)
       ORDER BY target.id`).all(torrentId);
   }
 

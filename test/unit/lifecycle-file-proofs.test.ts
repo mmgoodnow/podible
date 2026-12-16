@@ -79,6 +79,7 @@ test("the movie import pins the selected offer even when the registration starte
     recordVideoDecision(db,"movie",4,"{}");
   })();
   expect(repo.versionSources(5)).toMatchObject([{id:1,offerKey:"second"}]);
+  expect(fileOrigins(db,["film"])).toMatchObject([{id:1,offer_key:"second"}]);
   expect(db.query("SELECT offer_key FROM torrent_keys WHERE id=1").values()).toEqual([["key"]]);
 });
 
@@ -143,8 +144,31 @@ test("a lost movie retries only its exact source, not other downloads from the s
   expect(losses.retryDownloads({namespace:"movie-target",id:"1"})).toEqual([]);
 });
 
+test.each([
+  "DELETE FROM lifecycle_version_releases",
+  "DELETE FROM lifecycle_version_files WHERE file_id='managed:tail'",
+  "UPDATE lifecycle_transfers SET consumer_manifest=NULL WHERE id='torrent:1'",
+])("a surviving file alone cannot authorize publication, reuse or repair: %s", damage => {
+  using db = movie(`
+    UPDATE movie_acquisitions SET finished_at='now';
+    INSERT INTO movie_acquisition_downloads VALUES(4,1),(4,2);
+    INSERT INTO media_content_losses VALUES('film','movie-target',1,'lost','now');
+    INSERT INTO managed_content_files(id,relative_path,size_bytes,probe_json,created_at) VALUES('tail','tail',11,'{}','now');
+    INSERT INTO movie_version_files(version_id,file_id,sequence) VALUES(5,'tail',1);`);
+  const losses = new ContentLossRepo(db, () => {}, () => null);
+  function check(count: number) {
+    expect(versionDownloads(db,"movie:5")).toHaveLength(count);
+    expect(fileOrigins(db,["film"])).toHaveLength(count);
+    expect(losses.retryDownloads({namespace:"movie-target",id:"1"})).toHaveLength(count);
+  }
+  check(1);
+  db.exec(damage);
+  check(0);
+});
+
 test("forgetting imported cross-seed history cannot remove a finished reuse obligation", () => {
   using db = movie(`
+    INSERT INTO movie_acquisition_downloads VALUES(4,1);
     UPDATE movie_targets SET active_version_id=5;
     INSERT INTO cross_seed_file_history(source_id,torrent_id,operation_id,seeded_at) VALUES('film',3,'seed','now');`);
   const store = new LifecycleStore(db);
@@ -158,7 +182,7 @@ test("forgetting imported cross-seed history cannot remove a finished reuse obli
     new InventoryStore(db).retractSeed("torrent:3","seed");
   })();
   expect(db.query("SELECT acquisition_id FROM lifecycle_seed_files").values()).toEqual([["mirror"]]);
-  expect(links(db)).toEqual([["torrent:3","managed:film"]]);
+  expect(links(db)).toEqual([["torrent:1","managed:film"],["torrent:3","managed:film"]]);
 });
 
 test("neither attached alternatives nor mutable catalog receipts replace recorded origins", () => {

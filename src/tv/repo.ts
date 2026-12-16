@@ -13,7 +13,7 @@ import { recordTvRejectionRelease, recordTvVersionReleases } from "../db/lifecyc
 import { allocateVideo, finishVideoAttempt, latestTvJob, openVideoJobs, recordVideoDecision, sharedVideoHistory, startVideoAttempt, tvAttemptDemand, videoAttempts, videoHistory, type ResumeVideo } from "../db/lifecycle/video-attempts";
 import { bindTransfer } from "../db/lifecycle/bindings";
 import { bindTvSource } from "../db/lifecycle/file-proofs";
-import { versionDownloads } from "../db/lifecycle/origins";
+import { originColumns, versionDownloads, videoOrigins } from "../db/lifecycle/origins";
 import { decisionEpisodes } from "./decision";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 import { createHash } from "node:crypto";
@@ -970,15 +970,11 @@ export class TvRepo {
     });
     if (!singles.length) return;
     // Read exact source bindings for the bounded season cohort, not all snatches for each acquisition.
-    const { records } = torrentSql();
-    const sourceJoin = `
-      JOIN lifecycle_version_transfers o ON o.version_id='tv:' || v.id AND o.acquisition_id='tv:' || h.acquisition_id
-      JOIN torrent_keys k ON k.transfer_id=o.transfer_id JOIN ${records} t ON t.id=k.id`;
     const bindings = this.db.query<TorrentRecord & { version_id: number; acquisition_id: number; facts_json: string }, [string]>(`
-      SELECT t.*,v.id AS version_id,h.acquisition_id,v.facts_json
+      SELECT v.id AS version_id,h.acquisition_id,v.facts_json,${originColumns}
       FROM tv_version_keys v
       JOIN ${versionHistory("tv")} h ON v.id=h.version_id
-      ${sourceJoin}
+      JOIN ${videoOrigins} o ON o.version_id=h.storage_id AND o.acquisition_id='tv:' || h.acquisition_id
       WHERE v.id IN (SELECT value FROM json_each(?))
     `).all(json([version.id, ...singles.map(row => row.version_id)]));
     const byVersion = new Map(bindings.map(binding => [binding.version_id, binding]));
