@@ -7,7 +7,7 @@ import { runMigrations } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { runSnatch } from "../../src/library/service";
 import { bookDownloadClient } from "../../src/media/book-torrents";
-import { processDownloadJob } from "../../src/worker/downloads";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { bookViewEntries } from "../../src/library/book-storage";
 import { reconcileBookStorage } from "../../src/library/book-publication";
 import {
@@ -259,21 +259,21 @@ try {
   );
   const downloadClient = bookDownloadClient(bookRepo, settings, bookClient);
   const bookDeadline = Date.now() + 90_000;
-  while (
-    !(await downloadClient.inspect(snatch.release.info_hash)).complete
-  ) {
+  // The registration stays paused until its committed job holds the lease.
+  const dispatch = operationDispatcher({
+    repo: bookRepo, getSettings: () => settings, bookTorrentClient: bookClient,
+  });
+  while (bookRepo.getJob(snatch.jobId!)!.status !== "succeeded") {
     if (Date.now() > bookDeadline)
-      throw new Error("Book webseed transfer timed out");
-    await Bun.sleep(200);
+      throw new Error("Book webseed transfer and import timed out");
+    if (!await dispatch()) {
+      await Bun.sleep(200);
+      if ((await downloadClient.inspect(snatch.release.info_hash)).complete)
+        bookRepo.operations.signalTransfers("torrent:" + snatch.release.info_hash);
+    }
   }
-  await processDownloadJob(
-    {
-      repo: bookRepo,
-      getSettings: () => settings,
-      bookTorrentClient: bookClient,
-    },
-    bookRepo.getJob(snatch.jobId!)!,
-  );
+  if (!(await downloadClient.inspect(snatch.release.info_hash)).complete)
+    throw new Error("Book job finished without a complete transfer");
   if (bookRepo.listJobsByType("import").length) throw new Error("Unexpected separate import job");
   const asset = bookRepo.assets.listAssetsByBook(book.id)[0]!;
   const imported = bookRepo.assets.getAssetFiles(asset.id)[0]!;

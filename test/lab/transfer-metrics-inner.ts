@@ -10,6 +10,7 @@ import { managedTransmission, managedTvTransmission, managedBookTransmission, pr
 import { TransmissionRpc } from "../../src/media/transmission-client";
 import { collectTransferMetrics } from "../../src/media/transfer-metrics-collect";
 import { runSnatch } from "../../src/library/service";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 
 const root = await fs.realpath(await fs.mkdtemp("/tmp/transfer-metrics-lab-"));
 const engine = path.join(root, "engine"), identity = prepareTransmission(engine);
@@ -57,7 +58,14 @@ try {
   const snatch = await runSnatch(repo, settings, { bookId: bookRow.id, provider: "Local fixture", title: "Telemetry fixture PDF", mediaType: "ebook",
     url: `http://127.0.0.1:${webseed.port}/torrents/fixture.pdf`, sizeBytes: 65536 }, { bookTorrentClient: book });
   const bookRef = { clientId: movieRef.clientId, nativeId: snatch.release.info_hash };
-  await until(async () => (await movie.inspect(movieRef)).complete && (await tv.inspect(tvRef)).complete && (await book.inspect(bookRef)).complete);
+  const dispatch = operationDispatcher({repo, getSettings: () => settings, bookTorrentClient: book});
+  await until(async () => {
+    if (!(await book.inspect(bookRef)).complete) {
+      await dispatch();
+      return false;
+    }
+    return (await movie.inspect(movieRef)).complete && (await tv.inspect(tvRef)).complete;
+  });
   const connection = { clientId: movieRef.clientId, get: (ids: string[], fields: readonly string[]) => rpc.call("torrent-get", { ids, fields: [...fields] }) };
   await until(async () => {
     const result = await connection.get([movieRef.nativeId, tvRef.nativeId, bookRef.nativeId], ["status"]);

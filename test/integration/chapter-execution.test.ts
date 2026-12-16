@@ -46,6 +46,7 @@ test("worker transcribes a requested alternate with the active EPUB at execution
     extractChunkClip: async () => path.join(root, "clip.mp3"),
     transcribeChunk: async () => ({ words: [{ raw: "hello", token: "hello", startMs: 1000, endMs: 2000 }], segments: [] }),
     loadEpubEntries: async file => { reads.push(path.basename(file)); return []; },
+    runAgenticCuration: async () => ({ result: null, finalOutput: null, newItems: [], rawResponses: [] }),
   } });
   try {
     await runtime.reconcile();
