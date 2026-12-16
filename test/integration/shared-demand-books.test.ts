@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { initializeApplication } from "../../src/db";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { convertApplication } from "../fixtures/cutover/application";
 import { runSnatch } from "../../src/library/service";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";

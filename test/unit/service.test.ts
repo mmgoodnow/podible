@@ -6,7 +6,7 @@ import path from "node:path";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 
 import { initializeApplication, openDatabase } from "../../src/db";
-import { importParts } from "../../src/db/lifecycle/import-parts";
+import { importParts } from "../fixtures/cutover/import-parts";
 import { legacyWriterCommands } from "../fixtures/jobs";
 import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
 import { bookDownloadClient } from "../../src/media/book-torrents";

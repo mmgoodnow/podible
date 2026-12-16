@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
-import { convertLifecycle } from "../../src/db/lifecycle/convert";
+import { convertLifecycle } from "../fixtures/cutover/convert";
 
 const start = "2026-01-01T00:00:00.000Z";
 const end = "2026-01-02T00:00:00.000Z";

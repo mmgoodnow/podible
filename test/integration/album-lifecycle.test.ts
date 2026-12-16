@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { openDatabase } from "../../src/db";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { convertApplication } from "../fixtures/cutover/application";
 import { createPodibleFetchHandler } from "../../src/http";
 import type { Coverage, ItemServices, Registration, Selection } from "../../src/media/item-family";
 import { BooksRepo } from "../../src/repo";

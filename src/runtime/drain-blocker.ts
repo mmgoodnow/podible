@@ -2,8 +2,7 @@ import type { Database } from "bun:sqlite";
 import { metricsWork } from "../db/operation-jobs";
 import { dispatch } from "../media/reuse-command";
 
-// Advisory while workers run. Check again after the last writer exits, and
-// independently validate the frozen backups in the offline converter.
+// Advisory while workers run. Check again after the last writer exits.
 export function drainBlocker(db: Database) {
   if (db.query("SELECT 1 FROM job_commands LIMIT 1").get()) return "commands";
   // Draining suspends observations, so nobody will reclaim a dead sampler.

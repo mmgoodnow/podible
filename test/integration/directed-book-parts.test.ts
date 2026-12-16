@@ -4,7 +4,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../../src/db";
-import { importParts } from "../../src/db/lifecycle/import-parts";
+import { importParts } from "../fixtures/cutover/import-parts";
 import { legacyWriterCommands } from "../fixtures/jobs";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";

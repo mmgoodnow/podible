@@ -9,7 +9,7 @@ import path from "node:path";
 import { initializeApplication, openDatabase } from "../../src/db";
 import { stagePublication } from "../../src/db/lifecycle/publications";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { convertApplication } from "../fixtures/cutover/application";
 import { VersionStore } from "@podible/lifecycle/store";
 import { RecoveryService } from "../../src/media/recovery";
 import { readMigrationCoverage } from "../../src/media/library-migration";

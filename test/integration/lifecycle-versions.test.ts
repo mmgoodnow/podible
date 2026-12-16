@@ -3,11 +3,10 @@ import { expect, test } from "bun:test";
 import { LifecycleStore } from "@podible/lifecycle/store";
 import { openDatabase } from "../../src/db";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
-import { convertLifecycle as convert } from "../../src/db/lifecycle/convert";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { convertLifecycle as convert } from "../fixtures/cutover/convert";
+import { convertApplication } from "../fixtures/cutover/application";
 import { BooksRepo } from "../../src/repo";
-import { rehearseLifecycle, stageLifecycle } from "../../scripts/rehearse-lifecycle";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -143,7 +142,7 @@ test("failed application conversion rolls back even the last table rename", () =
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
-test("rehearsal reopens the migrated copy and leaves the source byte-for-byte intact", () => {
+test("a converted library keeps the selected edition and seed links", () => {
   using db = fixture();
   db.exec(`
     INSERT INTO media_torrents(id,client_id,native_id,location_json,offer_key)
@@ -151,28 +150,10 @@ test("rehearsal reopens the migrated copy and leaves the source byte-for-byte in
     INSERT INTO book_torrent_bindings(torrent_id,book_id,release_id,created_at) VALUES(2,1,8,'${now}');
     INSERT INTO retention_resources VALUES('movie-target','4','evicted','present',1,'${now}');
   `);
-  const directory = mkdtempSync(join(tmpdir(), "migration-test-"));
-  try {
-    const source = join(directory, "backup.sqlite");
-    const bytes = db.serialize();
-    writeFileSync(source, bytes);
-    expect(rehearseLifecycle(source)).toMatchObject({
-      counts: { works: 3, files: 10, versions: 7 },
-      application: { requests: 1, attempts: 5, coverage: 6, reservations: 3, files: 10, transfers: 1, bindings: 1, fileLinks: 3,
-        suspendedItems: 1, versionReleases: 1 },
-    });
-    expect(readFileSync(source).equals(bytes)).toBe(true);
-    const output = join(directory,"candidate");
-    expect(stageLifecycle(source,output)).toMatchObject({counts:{files:10,versions:7}});
-    expect(() => stageLifecycle(source,output)).toThrow();
-    using candidate = openDatabase(join(output,"podible.sqlite"));
-    expect(candidate.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
-    expect(candidate.query("SELECT 1 FROM sqlite_schema WHERE name='movie_targets'").get()).toBeNull();
-    expect(new BooksRepo(candidate).assets.editions(1).audio?.manifestation.id).toBe(1);
-    expect(readFileSync(source).equals(bytes)).toBe(true);
-    writeFileSync(source + "-wal", "");
-    expect(() => rehearseLifecycle(source)).toThrow("closed");
-  } finally { rmSync(directory, { recursive: true, force: true }); }
+  convertApplication(db);
+  expect(db.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
+  expect(db.query("SELECT count(*) FROM lifecycle_transfer_files WHERE transfer_id='torrent:2'").values()).toEqual([[3]]);
+  expect(new BooksRepo(db).assets.editions(1).audio?.manifestation.id).toBe(1);
 });
 
 test("imports ordered library versions, policy-specific movie selections and exact TV coverage", () => {

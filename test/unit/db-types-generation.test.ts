@@ -6,7 +6,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { openDatabase } from "../../src/db";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { convertApplication } from "../fixtures/cutover/application";
 import { generateDatabaseTypes, renderDatabaseTypes, updateDatabaseTypes } from "../../scripts/generate-db-types";
 
 describe("migration-owned DB types", () => {

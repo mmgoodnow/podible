@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { bindPublishers } from "./publications";
+import { bindPublishers } from "../../../src/db/lifecycle/publications";
 import { fileManifest } from "@podible/lifecycle/store";
 
 function reject(db: Database, message: string, sql: string) {

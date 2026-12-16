@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { initializeApplication, openDatabase } from "../../src/db";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { convertApplication } from "../fixtures/cutover/application";
 import { chapterInputs, queueChapterAnalysisForBook, queueChapterAnalysisForManifestation } from "../../src/library/chapter-analysis";
 import { preferredAudioManifestationsForBooks } from "../../src/library/media";
 import { currentBookQualityBaseline } from "../../src/library/quality-state";

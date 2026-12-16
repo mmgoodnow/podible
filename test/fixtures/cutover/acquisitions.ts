@@ -1,9 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { consumerManifest } from "@podible/lifecycle/store";
 import { importAuthority } from "./authority";
-import { importJobLinks } from "./job-links";
-import { importDiscovery } from "./discovery";
-import { movieEvidence, supportedProvider, tvEvidence } from "./releases";
+import { importJobLinks } from "../../../src/db/lifecycle/job-links";
+import { importDiscovery } from "../../../src/db/lifecycle/discovery";
+import { movieEvidence, supportedProvider, tvEvidence } from "../../../src/db/lifecycle/releases";
 
 export function importAttempts(db: Database): void {
   const archived = db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='terminal_history'").get();
@@ -43,7 +43,7 @@ export function importAttempts(db: Database): void {
   `);
   importEpisodeScope(db);
   classifyReservations(db);
-  importAuthorizations(db,"tv_acquisitions");
+  importAuthorizations(db);
   importJobLinks(db);
   importDiscovery(db);
   importAuthority(db);
@@ -51,9 +51,9 @@ export function importAttempts(db: Database): void {
 
 // Until the batch is known only the originating request can authorize
 // the acquisition. An approved season promotion never becomes shareable.
-export function importAuthorizations(db: Database, keys: "tv_acquisitions" | "tv_attempt_keys") {
+function importAuthorizations(db: Database) {
   db.exec(`UPDATE lifecycle_acquisitions AS a SET required_request_id='tv:' || k.request_id
-    FROM ${keys} k WHERE a.id='tv:' || k.id AND k.request_id IS NOT NULL AND (
+    FROM tv_acquisitions k WHERE a.id='tv:' || k.id AND k.request_id IS NOT NULL AND (
       a.reason='upgrade' OR NOT EXISTS (
         SELECT 1 FROM lifecycle_acquisition_items m WHERE m.acquisition_id=a.id AND m.reserved=1
       )
@@ -62,13 +62,13 @@ export function importAuthorizations(db: Database, keys: "tv_acquisitions" | "tv
 
 // File coverage and rejected candidates are useful for provenance but never
 // authorize a job to reserve a second viewer's episodes.
-export function classifyReservations(db: Database, attempts: "tv_acquisitions" | "tv_attempt_keys" = "tv_acquisitions") {
+function classifyReservations(db: Database) {
   db.exec(`
     UPDATE lifecycle_acquisition_items AS m SET reserved=EXISTS(
       SELECT 1 FROM json_each(CASE WHEN json_valid(a.decision_json)
         THEN a.decision_json ELSE '{}' END,'$.batchEpisodeIds') ep
       WHERE ep.type='integer' AND m.item_id='tv:' || a.target_id || ':' || ep.value
-    ) FROM ${attempts} a WHERE m.acquisition_id='tv:' || a.id;
+    ) FROM tv_acquisitions a WHERE m.acquisition_id='tv:' || a.id;
   `);
 }
 

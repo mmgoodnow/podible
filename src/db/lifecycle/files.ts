@@ -14,7 +14,7 @@ export function bookPathClaims(db: Database) {
     FROM asset_file_keys k JOIN lifecycle_files f ON f.id=k.inventory_id)`;
 }
 
-/** The offline converter has populated inventory and disabled FK enforcement. */
+/** Only for the pre-cutover test fixture, after populating its inventory. */
 export function migrateFiles(db: Database) {
   if (!db.inTransaction) throw new Error("File migration requires a transaction");
 

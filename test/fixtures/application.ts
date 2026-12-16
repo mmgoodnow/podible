@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { openDatabase } from "../../src/db";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { convertApplication } from "./cutover/application";
 import { installPreCutoverSchema } from "./pre-cutover";
 
 // Both paths must enter through the normal application startup, including

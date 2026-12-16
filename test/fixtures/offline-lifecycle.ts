@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { convertApplication } from "./cutover/application";
 import { installPreCutoverSchema } from "./pre-cutover";
 
 // Only SQL fixtures and the offline converter can use this database until startup.

@@ -19,8 +19,8 @@ for one layer, not for integration with the server.
 
 Cyprus switched to revision 31 on CD build `2dd217dc`. No automatic
 conversion on startup. Removing the old runtime paths does not depend on
-worker consolidation. Do not maintain dual writes. Keep the old image and
-offline converter available for the rollback window. The new application
+worker consolidation. Do not maintain dual writes. Keep the previous image
+and closed original for rollback, not a converter in each release. The new application
 refuses databases without an installation marker before switching journal
 mode. Tests use an [empty schema 74 fixture](../test/fixtures/pre-cutover.sql)
 instead of shipping the historical installer. Use the pinned old image with the original closed database
@@ -61,15 +61,15 @@ it is not evidence of a second live cutover.
 - The running application has one schema. Removed pre-conversion reads,
   writes, layout branches and the alternate generated database type.
   [Boundary tests](../test/unit/media-boundaries.test.ts) guard against
-  bringing those branches back. Only the offline converter reconstructs
+  bringing those branches back. Only the cutover fixtures reconstruct
   old book outputs, multipart choices and recovery decisions. Fresh installs
   create the operation marker atomically, without fabricating a migration
   history. A missing marker blocks startup even with an empty queue.
 - The two-database Reflow importer was retired after the only deployment
   switched. Archived job results remain readable and retryable. Keep the
-  single-database converter for the closed Cyprus backup during the rollback
-  window. After that window, retire it from main; keep the pinned build
-  with the backup. This does not affect Sonarr/Radarr library import.
+  closed backup with its matching build. The staging CLI is retired; the
+  old schema and conversion entry points are now test fixtures only.
+  This does not affect Sonarr/Radarr library import.
 - Independent review reproduced a held movie source that blocked file
   reuse but not republication. The [publication gate](../src/media/release-health.ts)
   now checks the same [denial evidence](../src/db/lifecycle/origins.ts)
@@ -218,6 +218,12 @@ this excludes conversion helpers in mixed modules. Neither the removed
 scripts nor the test-only schema 74 snapshot count as backend lines.
 The migration deletions do not count as unifying worker behavior.
 
+After the multipart checks (`12daadb4`), the backend was 69,313 lines.
+Retiring the staging CLI removed 147 script code lines. The backend count
+fell to **68,404**, still 10,795 above Dec 1. Of the 909-line drop, 889
+were seven modules moved to test fixtures, not deleted. Tests still exercise
+converted data. Helpers in mixed modules remain to be separated or removed.
+
 Moving implementations into a
 package is not a reduction. For consolidation, compare the combined old
 and new paths and identify what was deleted. Account separately for newly
@@ -256,7 +262,7 @@ replays the same situation across families. Delete the old decision paths.
 
 | Owner | What it owns | Current evidence / remaining gate |
 |---|---|---|
-| [Lifecycle storage](../packages/lifecycle/schema.ts) | Work, item, demand, release, attempt, transfer, file, version, publication and the links between them | Fresh and [converted application databases](../src/db/lifecycle/application.ts) use all nine shared records. Catalog keys preserve numeric IDs. None of the 24 old relations remain as tables or views on these installations. **Startup does not convert production.** |
+| [Lifecycle storage](../packages/lifecycle/schema.ts) | Work, item, demand, release, attempt, transfer, file, version, publication and the links between them | Fresh and [converted application databases](../test/fixtures/cutover/application.ts) use all nine shared records. Catalog keys preserve numeric IDs. None of the 24 old relations remain as tables or views on these installations. **Startup does not convert production.** |
 | Engine | Shared selection loop and lifecycle decisions. A request is not ownership, and an eviction is not a withdrawal. | All three families use the same [request](../packages/lifecycle/demand.ts) and [acquisition](../packages/lifecycle/attempts.ts) writers on converted databases. The engine bounds discovery and recovery. Withdrawal acts on the actual reservation, not a count of requests for the work. The maintenance sweep and item commands still nominate work separately. |
 | [Operations](../packages/operations/store.ts) | Fair admission, leases, cancellation, progress, checkpoints, retry and recovery | Shared transitions run through the app's typed SQLite adapter. Cooperative inactivity abort keeps the lease until the handler settles. Stall count, current stalls and runnable queue age are exported. |
 | Transfer and storage | One registration per client identity, provenance, physical safety, publication and retirement | [Shared inventory](../packages/lifecycle/inventory.ts) records [version origins](../src/db/lifecycle/origins.ts) separately from seed obligations. The same seed records supply release-feed ordering and block unsafe retirement. Cross-seed jobs still have separate operation receipts; defective release handling still needs shared recovery. |
@@ -415,7 +421,7 @@ that both single-show lookups seek by entry and then by policy.
 **Shared revision 23 (local):** Shared databases no longer expose
 `managed_content_files` or `releases`. Paths and sizes come from inventory;
 book offers identify a release, and the acquisition records its outcome.
-The [offline conversion](../src/db/lifecycle/application.ts) compares both
+The [offline conversion](../test/fixtures/cutover/application.ts) compares both
 old relations in both directions before committing. The [worker rehearsal](../scripts/check-worker-upgrade.ts)
 upgrades copies from revisions 20, 21 and 22 and reopens restored copies
 with the corresponding old workers. Pre-cutover databases are unchanged.
@@ -437,7 +443,7 @@ No production conversion was run as part of this step.
 
 **Shared revision 22 (local):** Book file paths and byte counts come from
 the same inventory as video. The book catalog keeps part order, timing and
-source paths. No `asset_files` view is installed. The [conversion](../src/db/lifecycle/application.ts)
+source paths. No `asset_files` view is installed. The [conversion](../test/fixtures/cutover/application.ts)
 compares every file row in both directions. [Retention](../src/db/lifecycle/files.ts)
 checks both sides of each file mapping and protects current, original
 and seed paths. An interrupted view removal [rolls back](../test/unit/lifecycle-files.test.ts).
@@ -492,7 +498,7 @@ and [transfer consumer set](../packages/lifecycle/inventory.ts) have separate
 integrity checks. Adding a consumer cannot certify a previously damaged set.
 Only an intentional detach can make a previously occupied transfer an orphan.
 
-The [conversion](../src/db/lifecycle/authority.ts) uses original catalog
+The [conversion](../test/fixtures/cutover/authority.ts) uses original catalog
 membership during offline import. Upgrading an already shared installation
 cannot reconstruct every historical TV request from the series key. Where
 original membership is unknown, an active viewer can veto cancellation but
@@ -686,7 +692,7 @@ These checks do not retire pre-cutover writers or complete shared selection.
 of ended requests are different. Library intake with no requester still has
 library intent. Withdrawing the last reader does not manufacture that intent
 or remove the book. Pre-conversion migration 74 stores the withdrawal date
-instead of deleting the request. [Conversion](../src/db/lifecycle/application.ts)
+instead of deleting the request. [Conversion](../test/fixtures/cutover/application.ts)
 preserves the ID and date, then drops the legacy lifetime columns. Older
 snapshots cannot recover withdrawals already deleted. Do not infer them.
 Restore the pre-upgrade backup rather than running an old binary against
@@ -1458,7 +1464,7 @@ Independent review reproduced a stranded second part, concurrent retries
 of a replaced edition, stale destinations and missing sibling links after
 upgrade. [Return tests](../test/integration/book-quality.test.ts) cover both
 orders of recovery and import after a lost registration reply. The
-[one-time import](../src/db/lifecycle/import-parts.ts) uses consistent
+[one-time import](../test/fixtures/cutover/import-parts.ts) uses consistent
 old job, version and transfer records, not the newest job for a release.
 [Album tests](../test/integration/album-lifecycle.test.ts) reject missing
 writers and prevent publishers changing the file order or track assignments
@@ -1558,7 +1564,7 @@ The [choice record](../src/db/lifecycle/recovery.ts) now names the current
 coordinator. The [engine](../packages/engine/acquisition.ts) commits one
 decision with the rejection and any successor. The losing writer records its
 own failure but cannot start another search. A stopped choice stays stopped.
-The [one-time import](../src/db/lifecycle/import-recovery.ts) preserves
+The [one-time import](../test/fixtures/cutover/import-recovery.ts) preserves
 existing decisions, including jobs queued before explicit handoffs.
 Pre-conversion databases still use the old reservation keys.
 
@@ -1573,7 +1579,7 @@ reconciliation; interrupting after commit cannot resubmit that choice.
 
 Independent review reproduced one more upgrade ordering: the inherited
 part had already queued a successor using its original ranking while the
-returning search still had an unresolved add. [Import](../src/db/lifecycle/import-recovery.ts)
+returning search still had an unresolved add. [Import](../test/fixtures/cutover/import-recovery.ts)
 preserves that job and ties it to the current coordinator for the same item.
 It waits for settlement and uses the current alternatives only if it has
 not already begun its own selection. Re-review confirmed the seven book
@@ -1824,7 +1830,7 @@ followed by a different manual selection now settles the old admission
 without submitting another download. Selecting the same release joins
 the existing job, resumes its failed writer, or queues a review of only
 the committed edition if the writer already succeeded. Revision 29 and
-offline conversion stage proven [older single writers](../src/db/lifecycle/import-parts.ts),
+offline conversion stage proven [older single writers](../test/fixtures/cutover/import-parts.ts),
 including retryable failures. Old title-only holds need independent
 authority and an unambiguous matching release. Published editions are
 not rewritten. All seven local probes passed on recheck.
@@ -1912,48 +1918,17 @@ revision 31 production handoff.
 
 ### Migration and rollback
 
-Run `bun run rehearse:lifecycle /path/to/closed-backup.sqlite` on a **closed
-backup of the current application schema**, never a live WAL database. Budget
-space for two private copies plus SQLite working space. One checks complete
-inventory parity. The other compares all 24 original relations against
-direct queries, plus a separate comparison
-of the original cross-seed file history with the shared seed records.
-After reopening both copies, the rehearsal compares catalog
-identity, request membership, job reservations, additional file coverage, transfer
-and file identities, acquisition and job bindings, releases, suspended items,
-version coverage, contributing releases, file sources, video publications,
-publication scopes and pending batches
-in both directions. The raw inventory does
-not choose between book alternatives; application tests check those choices.
-The default rehearsal discards both copies. A failed conversion rolls
-back the schema and rows together; a valid conversion must reopen, pass SQLite
-integrity and foreign key checks, and match source counts. The source must be
-unchanged. [Mixed catalog and rollback tests](../test/integration/lifecycle-versions.test.ts).
+The one-time conversion is complete. **Do not run it on the current Cyprus
+database.** The [archived command](https://github.com/mmgoodnow/podible/blob/12daadb4dfdd82574721d64580e0f249481facc2/scripts/rehearse-lifecycle.ts)
+and [runbook](https://github.com/mmgoodnow/podible/blob/12daadb4dfdd82574721d64580e0f249481facc2/docs/architecture-plan.md#migration-and-rollback)
+are pinned together for an isolated rehearsal on a closed pre-cutover copy.
+They are not part of startup, rollback or the current image. The [mixed
+catalog tests](../test/integration/lifecycle-versions.test.ts) still exercise
+converted rows, identity, foreign key checks and rollback on failure.
 
-**Separate database handoff:** This does not require merging the remaining
-worker paths. Use the exact CD build, not a development checkout. After
-rehearsing on a backup and testing the restore with the previous worker:
-
-1. Confirm the supervisor is open and `drainBlocker` is clear. Request
-   `bun scripts/drain-worker.ts begin` inside the running container and
-   require `status` to return `closed`. Transmission stays up. Do not
-   bypass an unconfirmed drain or copy a live SQLite file.
-2. Keep the closed original for rollback. Take a fresh self-contained backup
-   and run `bun run rehearse:lifecycle --stage BACKUP NEW_DIRECTORY` in
-   isolation. The output is a private `podible.sqlite`, not an installation.
-   Staging compares users, sessions, settings, operations, job links and
-   book selections as well as the inventory. It rejects running leases,
-   missing acquisition membership and unresolved file origins.
-3. Reconcile differences from rehearsal, including any newly finished
-   work. Reopen the candidate with the intended binary without starting
-   application workers. Check the worker is still closed and no SQLite
-   sidecars are present. Preserve the original and atomically replace
-   the database on the same filesystem. Verify the installed copy before
-   `bun scripts/drain-worker.ts resume`. Check readiness, fresh transfer
-   observations and the single active scheduler.
-4. On failure before resume, retain the failed candidate separately,
-   restore the original if it was replaced, and verify it before resume.
-   Never roll the database back blindly once a worker has resumed.
+Use the previous compatible image with its own closed backup. Cyprus has
+resumed writes: reconcile effects since that backup before any restore.
+Never use an old image on the upgraded database or overwrite a live WAL.
 
 The [cross-build check](../scripts/check-worker-upgrade.ts) kills a local
 movie upgrade after client acceptance or during Plex verification. It tests

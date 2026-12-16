@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
 import { Database } from "bun:sqlite";
 import { initializeApplication, openDatabase } from "../../src/db";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { convertApplication } from "../fixtures/cutover/application";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { promises as fs } from "node:fs";
 import path from "node:path";

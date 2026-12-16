@@ -1,10 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { cancelledExecution, executionJoin, liveExecution } from "../execution-link";
-import { bookTransferIntent } from "../../media/book-search";
-import { PENDING_EDITION_SCORE } from "../../library/asset-selection";
-import { AcquisitionParts } from "./parts";
+import { cancelledExecution, executionJoin, liveExecution } from "../../../src/db/execution-link";
+import { bookTransferIntent } from "../../../src/media/book-search";
+import { PENDING_EDITION_SCORE } from "../../../src/library/asset-selection";
+import { AcquisitionParts } from "../../../src/db/lifecycle/parts";
 
 const limit = 256;
 const staged = z.object({

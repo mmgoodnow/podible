@@ -9,7 +9,6 @@
     "start": "bun run server.ts",
     "dev": "bun --watch dev.ts",
     "build": "bun run scripts/build-web.ts",
-    "rehearse:lifecycle": "bun run scripts/rehearse-lifecycle.ts",
     "dev-login": "bun run scripts/dev-login.ts",
     "migrate:book-torrents": "bun run scripts/migrate-book-torrents.ts",
     "rotate:tracker-announces": "bun run scripts/rotate-tracker-announces.ts",

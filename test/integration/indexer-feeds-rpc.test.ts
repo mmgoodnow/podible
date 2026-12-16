@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { convertApplication } from "../fixtures/cutover/application";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { BooksRepo } from "../../src/repo";
 import { hashSessionToken } from "../../src/auth";

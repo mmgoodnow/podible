@@ -1,10 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { rebuildInventory } from "@podible/lifecycle/schema";
+import { rebuildInventory } from "../fixtures/cutover/application";
 import { openDatabase } from "../../src/db";
 import { convertAndStart, offlineDatabase } from "../fixtures/offline-lifecycle";
-import { importTransfers } from "../../src/db/lifecycle/acquisitions";
+import { importTransfers } from "../fixtures/cutover/acquisitions";
 import { migrateTransfers, torrentSql } from "../../src/db/lifecycle/transfers";
 import { crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";

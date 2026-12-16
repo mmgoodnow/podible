@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { installLifecycle } from "@podible/lifecycle/schema";
-import { exportSuspensions, importCatalog } from "./catalog";
+import { exportSuspensions, importCatalog } from "../../../src/db/lifecycle/catalog";
 import { importAttempts, importTransfers, importReleases } from "./acquisitions";
-import { importTransferFiles } from "./file-proofs";
+import { importTransferFiles } from "../../../src/db/lifecycle/file-proofs";
 import { importVersions } from "./versions";
 
 const parity = {

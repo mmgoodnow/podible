@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { reservationManifest } from "@podible/lifecycle/store";
-import { reservation } from "./discovery";
+import { reservation } from "../../../src/db/lifecycle/discovery";
 
 // Only during conversion. Old download jobs without an explicit requirement
 // may be manual, or may predate the flag. Neither proves permission to pause.

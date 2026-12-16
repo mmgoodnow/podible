@@ -12,7 +12,7 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
 import { openDatabase } from "../../src/db";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { convertApplication } from "../fixtures/cutover/application";
 import { LostLease } from "../../src/runtime/lease";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../../src/db";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { convertApplication } from "../fixtures/cutover/application";
 import { offlineDatabase, offlineJob } from "../fixtures/offline-lifecycle";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { BooksRepo } from "../../src/repo";

@@ -1,14 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { indexRegistrationClaims } from "./registration";
 
-// Install once on an isolated destination. IDs are opaque: family adapters
-// assign stable IDs to catalog objects; no query parses an ID to route work.
-export function installDemand(db: Database) {
-  if (!(db.query("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys)
-    throw new Error("Lifecycle storage requires foreign keys");
-  createDemand(db);
-}
-
 export const retentionResources = `
 CREATE TABLE IF NOT EXISTS retention_resources (
   namespace TEXT NOT NULL CHECK (length(namespace) BETWEEN 1 AND 64),
@@ -86,7 +78,7 @@ export const authorityColumn = "authority TEXT NOT NULL DEFAULT 'unknown' CHECK 
 export const coverageColumn = "reservation_manifest TEXT CHECK(reservation_manifest IS NULL OR json_type(reservation_manifest)='array')";
 export const authorizationIndex = "CREATE INDEX lifecycle_required_request ON lifecycle_acquisitions(required_request_id) WHERE required_request_id IS NOT NULL";
 
-export function installAttempts(db: Database) {
+function installAttempts(db: Database) {
   db.exec(`
     CREATE TABLE lifecycle_acquisitions(
       id TEXT PRIMARY KEY, reason TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('open','finished','cancelled')),
@@ -106,28 +98,6 @@ export function installAttempts(db: Database) {
     ) STRICT;
     CREATE INDEX lifecycle_item_attempts ON lifecycle_acquisition_items(item_id);
   `);
-}
-
-// SQLite requires FK enforcement off to rebuild referenced parent tables.
-// Validate the entire graph before committing and restore enforcement on error.
-export function rebuildInventory(db: Database, convert: () => void) {
-  if (db.inTransaction) throw new Error("Expected a standalone backup");
-  const legacy = db.query<{ legacy_alter_table: number }, []>("PRAGMA legacy_alter_table").get()!;
-  try {
-    // Older SQLite builds leave incoming references pointing at the original
-    // name when FK checks are disabled and legacy ALTER behavior is enabled.
-    db.exec("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=OFF");
-    db.transaction(() => {
-      createDemand(db);
-      installAttempts(db);
-      installInventory(db);
-      installVersions(db);
-      convert();
-      if (db.query("PRAGMA foreign_key_check").get()) throw new Error("Lifecycle conversion broke a reference");
-    }).immediate();
-  } finally {
-    db.exec(`PRAGMA foreign_keys=ON; PRAGMA legacy_alter_table=${legacy.legacy_alter_table}`);
-  }
 }
 
 function installInventory(db: Database) {
@@ -230,7 +200,7 @@ export const destinationSchema = `CREATE TABLE lifecycle_writer_destinations(
 CREATE INDEX lifecycle_destination_versions ON lifecycle_writer_destinations(version_id,position);`;
 
 export function installLifecycle(db: Database) {
-  installDemand(db);
+  createDemand(db);
   installAttempts(db);
   installInventory(db);
   installVersions(db);

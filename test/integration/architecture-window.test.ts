@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { measureWindow } from "../../scripts/architecture-window";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { convertApplication } from "../fixtures/cutover/application";
 
 const start = "2026-12-01T00:00:00.000Z", end = "2026-12-08T00:00:00.000Z";
 

@@ -1,29 +1,48 @@
 import type { Database } from "bun:sqlite";
-import { rebuildInventory } from "@podible/lifecycle/schema";
-import { importCatalog } from "./catalog";
+import { installLifecycle } from "@podible/lifecycle/schema";
+import { importCatalog } from "../../../src/db/lifecycle/catalog";
 import { importAttempts, importTransfers, importReleases } from "./acquisitions";
 import { importVersions } from "./versions";
-import { migrateVideoVersions, versionHistory } from "./video-versions";
-import { videoMembers } from "./video-members";
-import { migrateBookVersions } from "./book-versions";
-import { hidePendingEditions } from "./book-editions";
+import { migrateVideoVersions, versionHistory } from "../../../src/db/lifecycle/video-versions";
+import { videoMembers } from "../../../src/db/lifecycle/video-members";
+import { migrateBookVersions } from "../../../src/db/lifecycle/book-versions";
+import { hidePendingEditions } from "../../../src/db/lifecycle/book-editions";
 import { importParts, stagePendingSingles } from "./import-parts";
 import { importRecovery } from "./import-recovery";
-import { importBookOutputs } from "./book-outputs";
-import { bindActivePublishers, preparePublications, pendingPublications } from "./publications";
-import { publicationSql } from "./publication-reads";
-import { migrateFiles } from "./files";
-import { migrateTransfers, torrentSql } from "./transfers";
-import { importTransferFiles } from "./file-proofs";
-import { migrateBindings } from "./bindings";
-import { bookReleaseRows, migrateBookAttempts } from "./book-attempts";
-import { dbSql } from "../typed";
-import { migrateVideoAttemptKeys } from "./job-links";
-import { markInstalled } from "./installation";
-import { importDestinations } from "./writer-destinations";
-import { videoHistory } from "./video-attempts";
-import { bookEdges, sharedVideoTransfers } from "./transfer-links";
-import { requestReads } from "./request-reads";
+import { importBookOutputs } from "../../../src/db/lifecycle/book-outputs";
+import { bindActivePublishers, preparePublications, pendingPublications } from "../../../src/db/lifecycle/publications";
+import { publicationSql } from "../../../src/db/lifecycle/publication-reads";
+import { migrateFiles } from "../../../src/db/lifecycle/files";
+import { migrateTransfers, torrentSql } from "../../../src/db/lifecycle/transfers";
+import { importTransferFiles } from "../../../src/db/lifecycle/file-proofs";
+import { migrateBindings } from "../../../src/db/lifecycle/bindings";
+import { bookReleaseRows, migrateBookAttempts } from "../../../src/db/lifecycle/book-attempts";
+import { dbSql } from "../../../src/db/typed";
+import { migrateVideoAttemptKeys } from "../../../src/db/lifecycle/job-links";
+import { markInstalled } from "../../../src/db/lifecycle/installation";
+import { importDestinations } from "../../../src/db/lifecycle/writer-destinations";
+import { videoHistory } from "../../../src/db/lifecycle/video-attempts";
+import { bookEdges, sharedVideoTransfers } from "../../../src/db/lifecycle/transfer-links";
+import { requestReads } from "../../../src/db/lifecycle/request-reads";
+
+// SQLite requires FK enforcement off to rebuild referenced parent tables.
+// Validate the entire graph before committing and restore enforcement on error.
+export function rebuildInventory(db: Database, convert: () => void) {
+  if (db.inTransaction) throw new Error("Expected a standalone backup");
+  const legacy = db.query<{ legacy_alter_table: number }, []>("PRAGMA legacy_alter_table").get()!;
+  try {
+    // Older SQLite builds leave incoming references pointing at the original
+    // name when FK checks are disabled and legacy ALTER behavior is enabled.
+    db.exec("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=OFF");
+    db.transaction(() => {
+      installLifecycle(db);
+      convert();
+      if (db.query("PRAGMA foreign_key_check").get()) throw new Error("Lifecycle conversion broke a reference");
+    }).immediate();
+  } finally {
+    db.exec(`PRAGMA foreign_keys=ON; PRAGMA legacy_alter_table=${legacy.legacy_alter_table}`);
+  }
+}
 
 // Numeric IDs referenced by Seerr, jobs and clients stay in the catalog.
 // Only the shared store holds lifetimes, source and episode coverage.

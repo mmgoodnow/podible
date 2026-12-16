@@ -27,10 +27,12 @@ export function openDatabase(dbPath: string): Database {
 // install from an empty catalog, an absent marker, or a partial conversion.
 export function initializeApplication(db: Database) {
   db.exec("PRAGMA foreign_keys = ON;");
+  if (!db.query<{ foreign_keys: number }, []>("PRAGMA foreign_keys").get()?.foreign_keys)
+    throw new Error("Lifecycle storage requires foreign keys");
   const empty = () => !db.query("SELECT 1 FROM sqlite_schema LIMIT 1").get();
   // Journal mode is persistent. Don't even change that on a legacy backup.
   if (!empty() && !db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_installation'").get())
-    throw new Error("Missing lifecycle installation. Stage a closed backup with the offline lifecycle converter before starting Podible.");
+    throw new Error("Missing lifecycle installation. Use the matching Podible build for this database.");
   if (!empty()) installedRevision(db);
   db.exec("PRAGMA journal_mode = WAL;");
   if (empty()) {

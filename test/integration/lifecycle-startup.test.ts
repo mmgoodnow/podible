@@ -3,9 +3,9 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openDatabase } from "../../src/db";
+import { initializeApplication, openDatabase } from "../../src/db";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
-import { convertApplication } from "../../src/db/lifecycle/application";
+import { convertApplication } from "../fixtures/cutover/application";
 import { revision } from "../../src/db/lifecycle/installation";
 import { BooksRepo } from "../../src/repo";
 import { triggerAutoAcquire } from "../../src/library/service";
@@ -24,6 +24,16 @@ function schema(db: Database) {
     SELECT name,type,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type,name`)
     .all().map(row => ({ ...row, sql: row.sql.replace(/[ \t]+$/gm, "") }));
 }
+
+test("startup refuses to install tables when SQLite cannot enable foreign keys", () => {
+  using db = new Database(":memory:");
+  db.exec("PRAGMA foreign_keys=OFF");
+  db.transaction(() => {
+    // SQLite ignores changes to foreign_keys inside an existing transaction.
+    expect(() => initializeApplication(db)).toThrow("requires foreign keys");
+    expect(schema(db)).toEqual([]);
+  })();
+});
 
 test("first boot and offline conversion install identical application objects and job constraints", () => {
   using f = fixture();
@@ -261,7 +271,7 @@ test("startup refuses a pre-cutover database without changing even its journal m
     source.run("INSERT INTO app_state VALUES ('sentinel','untouched','test')");
     source.exec("PRAGMA journal_mode=DELETE");
   }
-  expect(() => openDatabase(f.file)).toThrow("offline lifecycle converter");
+  expect(() => openDatabase(f.file)).toThrow("Missing lifecycle installation");
   using reopened = new Database(f.file,{readonly:true});
   expect(reopened.query("PRAGMA journal_mode").values()).toEqual([["delete"]]);
   expect(reopened.query("SELECT name FROM sqlite_schema WHERE name='lifecycle_installation'").get()).toBeNull();
