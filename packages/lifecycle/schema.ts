@@ -206,14 +206,9 @@ export function installLifecycle(db: Database) {
   installVersions(db);
 }
 
-export function installPendingSources(db: Database) {
-  db.exec(`ALTER TABLE lifecycle_origin_holds ADD COLUMN expected_transfer TEXT REFERENCES lifecycle_transfers(id);
-    ALTER TABLE lifecycle_origin_holds ADD COLUMN expected_release TEXT;`);
-}
-
 // A registration can be advertised under different offers. Record which
 // release actually supplied each contribution, not just which ones we tried.
-export function installVersionReleases(db: Database) {
+function installVersionReleases(db: Database) {
   db.exec(`
     CREATE TABLE lifecycle_version_releases(
       version_id TEXT NOT NULL, acquisition_id TEXT NOT NULL, release_id TEXT NOT NULL,
@@ -289,7 +284,8 @@ function installVersions(db: Database) {
     -- cannot establish ownership. NULL identity means the scope is unknown.
     CREATE TABLE lifecycle_origin_holds(
       version_id TEXT PRIMARY KEY REFERENCES lifecycle_versions ON DELETE CASCADE,
-      client_id TEXT, native_id TEXT
+      client_id TEXT, native_id TEXT,
+      expected_transfer TEXT REFERENCES lifecycle_transfers(id), expected_release TEXT
     ) STRICT;
     CREATE INDEX lifecycle_held_transfers ON lifecycle_origin_holds(client_id,native_id);
     CREATE TABLE lifecycle_publications(
@@ -308,7 +304,6 @@ function installVersions(db: Database) {
   `);
   installVersionReleases(db);
   installTransferFiles(db);
-  installPendingSources(db);
   installParts(db);
   db.exec(destinationSchema);
 }

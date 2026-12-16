@@ -1,8 +1,9 @@
+import { importCatalog, exportSuspensions } from "../fixtures/cutover/catalog";
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { installLifecycle } from "@podible/lifecycle/schema";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
-import { exportSuspensions, importCatalog } from "../../src/db/lifecycle/catalog";
+
 
 const added = "2026-01-01T00:00:00.000Z";
 const requested = "2026-02-01T00:00:00.000Z";

@@ -12,6 +12,17 @@ test("application code cannot read replay tables", async () => {
   expect(readers).toEqual([]);
 });
 
+test("installers build the current tables without a historical conversion", async () => {
+  for (const root of [path.join(src, "db"), path.join(src, "../packages/lifecycle")]) {
+    for await (const file of new Bun.Glob("**/*.{ts,sql}").scan(root)) {
+      const source = await Bun.file(path.join(root, file)).text();
+      expect(source, file).not.toMatch(/\bDROP\s+TABLE\b/i);
+      if (file !== "lifecycle/upgrade.ts") expect(source, file).not.toMatch(/\bALTER\s+TABLE\b/i);
+      expect(source, file).not.toContain("fixtures/cutover");
+    }
+  }
+});
+
 test("only startup and upgrades can probe the lifecycle installation", async () => {
   const probes = [];
   for await (const file of new Bun.Glob("**/*.ts").scan(src)) {

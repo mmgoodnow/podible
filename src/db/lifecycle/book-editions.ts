@@ -26,49 +26,6 @@ export function bookPublicationGuard(db: Database, bookId: number, kind: Manifes
   };
 }
 
-// Older writers used the alternate score for both complete editions and
-// upgrades awaiting verification. Only reclassify an exact, staged intent.
-export function hidePendingEditions(db:Database) {
-  if (!db.inTransaction) throw new Error("Pending edition upgrade requires a transaction");
-  db.run(`UPDATE manifestation_keys AS m SET preferred_score=?
-    WHERE preferred_score=-1 AND NOT EXISTS (
-      SELECT 1 FROM lifecycle_publications p WHERE p.version_id=m.version_id AND p.status='active'
-    ) AND EXISTS (
-      SELECT 1 FROM app_state WHERE key IN ('book-quality-upgrade:' || m.id,'book-quality-repair:' || m.id)
-        AND CASE WHEN json_valid(value_json) THEN
-          value_json ->> '$.status'='staged' AND value_json ->> '$.candidateId'=m.id
-          AND value_json ->> '$.bookId'=m.book_id AND value_json ->> '$.media'=m.kind
-          AND json_type(value_json,'$.parts')='integer' AND value_json ->> '$.parts'>0
-        END
-    )`,[PENDING_EDITION_SCORE]);
-
-  // Older same-release repairs had no source pin. A current client ID
-  // alone cannot establish which client was inspected. Require an earlier
-  // observation or an owned download marker, or a wholly unmanaged source.
-  db.run(`UPDATE app_state AS plan SET value_json=json_set(plan.value_json,'$.reported',
-      json_object('releaseId',b.id,'nativeId',b.info_hash,'clientId',t.client_id))
-    FROM manifestation_keys m
-    JOIN jobs j ON m.acquisition_key='book-repair:' || j.id AND j.book_id=m.book_id AND j.type='import'
-    JOIN book_offers b ON b.id=j.release_id AND b.book_id=m.book_id AND b.media_type=m.kind
-      AND j.acquisition_id='book:' || b.id
-    LEFT JOIN lifecycle_acquisition_transfers x ON x.acquisition_id=j.acquisition_id
-    LEFT JOIN lifecycle_transfers t ON t.id=x.transfer_id
-    LEFT JOIN torrent_keys k ON k.transfer_id=t.id
-    LEFT JOIN app_state marker ON marker.key='canonical-book-download:' || t.client_id || ':' || t.native_id
-    WHERE plan.key='book-quality-repair:' || m.id AND m.preferred_score=?
-      AND CASE WHEN json_valid(plan.value_json) AND json_valid(j.payload_json) THEN
-        json_type(plan.value_json,'$.reported') IS NULL AND plan.value_json ->> '$.status'='staged'
-        AND plan.value_json ->> '$.reviewJobId'=j.id AND plan.value_json ->> '$.candidateId'=m.id
-        AND plan.value_json ->> '$.parts'=1 AND json_type(j.payload_json,'$.userReportedIssue')='true' END
-      AND CASE WHEN x.transfer_id IS NULL THEN
-        NOT EXISTS (SELECT 1 FROM lifecycle_transfers WHERE native_id=b.info_hash)
-      ELSE t.native_id=b.info_hash AND t.client_id<>'' AND (
-        CASE WHEN json_valid(k.observation_json) THEN k.observation_json ->> '$.ref.clientId'=t.client_id
-          AND k.observation_json ->> '$.ref.nativeId'=t.native_id END
-        OR CASE WHEN json_valid(marker.value_json) THEN marker.value_json ->> '$.rootToken'=k.root_token END
-      ) END`,[PENDING_EDITION_SCORE]);
-}
-
 // A container without files can survive a failed import. A replacement at the
 // same position repairs it; a different part of a recording does not.
 function availableEditions() {

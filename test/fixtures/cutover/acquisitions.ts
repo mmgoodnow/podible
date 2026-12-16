@@ -1,8 +1,7 @@
+import { importJobLinks, importDiscovery } from "./jobs";
 import type { Database } from "bun:sqlite";
 import { consumerManifest } from "@podible/lifecycle/store";
 import { importAuthority } from "./authority";
-import { importJobLinks } from "../../../src/db/lifecycle/job-links";
-import { importDiscovery } from "../../../src/db/lifecycle/discovery";
 import { movieEvidence, supportedProvider, tvEvidence } from "../../../src/db/lifecycle/releases";
 
 export function importAttempts(db: Database): void {

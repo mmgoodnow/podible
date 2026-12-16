@@ -52,7 +52,7 @@ export function editionPublisher(db:Database, input:{
 
 // The old worker dispatched an import child; newer downloads publish directly.
 // Neither a release nor its acquisition uniquely identifies the publishing job.
-const producer = `
+export const bookOutputJoin = `
   FROM jobs j JOIN assets a ON a.book_id=j.book_id AND a.source_release_id=j.release_id
   JOIN book_offers b ON b.id=j.release_id AND b.book_id=j.book_id
   JOIN manifestation_keys m ON m.id=a.manifestation_id AND m.book_id=b.book_id AND m.kind=b.media_type
@@ -66,16 +66,11 @@ export function installBookOutputs(db: Database) {
   ) STRICT`);
 }
 
-export function importBookOutputs(db: Database) {
-  db.exec(`INSERT INTO book_import_outputs(job_id,asset_id)
-    SELECT j.id,a.id ${producer} AND a.import_key='import:' || j.id`);
-}
-
 export function recordBookOutput(db: Database, jobId: number, assetId: number) {
   if (!db.inTransaction) throw new Error("Book output requires an asset transaction");
   const current = db.query<Parameters<typeof requireDestination>[1] & {edition:number;position:number},[number,number]>(
     `SELECT j.id,j.type,j.book_id,j.release_id,j.payload_json,a.manifestation_id AS edition,
-      a.sequence_in_manifestation AS position ${producer} AND j.id=? AND a.id=?`).get(jobId,assetId);
+      a.sequence_in_manifestation AS position ${bookOutputJoin} AND j.id=? AND a.id=?`).get(jobId,assetId);
   if (!current) throw new Error("Book output does not match its producer");
   const grant = requireDestination(db,current);
   if (grant.manifestationId !== null &&
@@ -86,10 +81,10 @@ export function recordBookOutput(db: Database, jobId: number, assetId: number) {
 
 export function bookOutput(db: Database, jobId: number) {
   return db.query<Selectable<DB["assets"]>,[number]>(`
-    SELECT a.* ${producer} AND j.id=?1 AND a.id=(SELECT asset_id FROM book_import_outputs WHERE job_id=?1)`).get(jobId);
+    SELECT a.* ${bookOutputJoin} AND j.id=?1 AND a.id=(SELECT asset_id FROM book_import_outputs WHERE job_id=?1)`).get(jobId);
 }
 
 export function bookProducer(db: Database, assetId: number) {
   return db.query<{id:number},[number]>(`
-    SELECT j.id ${producer} AND a.id=?1 AND j.id=(SELECT job_id FROM book_import_outputs WHERE asset_id=?1)`).get(assetId)?.id ?? null;
+    SELECT j.id ${bookOutputJoin} AND a.id=?1 AND j.id=(SELECT job_id FROM book_import_outputs WHERE asset_id=?1)`).get(assetId)?.id ?? null;
 }

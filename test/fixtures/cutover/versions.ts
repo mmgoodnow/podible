@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { bindPublishers } from "../../../src/db/lifecycle/publications";
+import { bindPublishers } from "./publishers";
 import { fileManifest } from "@podible/lifecycle/store";
 
 function reject(db: Database, message: string, sql: string) {
@@ -142,7 +142,7 @@ export function importVersions(db: Database): void {
       FROM lifecycle_publication_intents f WHERE p.status='staged' AND f.version_id=p.version_id
         AND (f.scope=p.item_id OR f.scope GLOB 'tv:*');
   `);
-  bindPublishers(db,false);
+  bindPublishers(db);
   db.exec(`INSERT INTO lifecycle_file_sources(version_id,item_id,file_id,acquisition_id)
     SELECT f.version_id,f.item_id,f.file_id,v.acquisition_id FROM lifecycle_version_files f
     JOIN lifecycle_versions v ON f.version_id=v.id

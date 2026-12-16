@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { initializeApplication, openDatabase } from "../../src/db";
 import { reviewProducer } from "../../src/db/lifecycle/book-attempts";
-import { importBookOutputs, installBookOutputs } from "../../src/db/lifecycle/book-outputs";
+import { installBookOutputs } from "../../src/db/lifecycle/book-outputs";
+import { importBookOutputs } from "../fixtures/cutover/editions";
 import { BooksRepo } from "../../src/repo";
 
 function fixture(db: Database) {

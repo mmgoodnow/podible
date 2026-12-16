@@ -21,27 +21,6 @@ export function editionRows(db: Database) {
       "k.updated_at", "k.acquisition_key"]).as("m");
 }
 
-/** After importVersions, before the application installation marker exists. */
-export function migrateBookVersions(db: Database) {
-  if (!db.inTransaction) throw new Error("Book version migration requires a transaction");
-  // Older databases appended selection_note and language during upgrades.
-  const columns = db.query<{ name: string }, []>("PRAGMA table_info(manifestations)").all()
-    .map(({ name }) => name === "created_at" ? "v.created_at" : `k."${name.replaceAll('"', '""')}"`).join(",");
-  // Preserve numeric keys, their AUTOINCREMENT high water mark and incoming FKs.
-  // The key is allocated before its version, in the same transaction.
-  db.exec(`
-    ALTER TABLE manifestations RENAME TO manifestation_keys;
-    ALTER TABLE manifestation_keys DROP COLUMN created_at;
-    ALTER TABLE manifestation_keys ADD COLUMN version_id TEXT AS ('book:' || id)
-      REFERENCES lifecycle_versions(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED;
-    CREATE UNIQUE INDEX manifestation_version ON manifestation_keys(version_id);
-  `);
-  const versions = new BookVersions(db);
-  for (const item of db.query<Item, []>("SELECT DISTINCT book_id,kind FROM manifestation_keys").all())
-    versions.publish(item);
-  return `(SELECT ${columns} FROM manifestation_keys k JOIN lifecycle_versions v ON v.id=k.version_id)`;
-}
-
 export class BookVersions {
   private readonly store: VersionStore;
 

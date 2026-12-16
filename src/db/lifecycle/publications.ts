@@ -1,103 +1,32 @@
-import { assertPublicationLinks, checkSharedLinks, oldPublisherEvidence, publicationSql } from "./publication-reads";
+import { assertPublicationLinks, checkSharedLinks, publicationSql } from "./publication-reads";
 import { videoMembers } from "./video-members";
-import { versionHistory } from "./video-versions";
 import type { Database } from "bun:sqlite";
 import { IncompletePublication, VersionStore } from "@podible/lifecycle/store";
 import { executionJoin, liveExecution } from "../execution-link";
 
 type Family = "movie" | "tv";
 
-function publisherExecution(db: Database, family: Family, owner: number, shared: boolean) {
-  const link = shared ? "j.acquisition_id=?" : `j.id=(SELECT job_id FROM ${family}_acquisitions WHERE id=?)`;
-  const jobs = db.query<{live:number|null},[string,number,string|number]>(`
+export function publisherExecution(db: Database, family: Family, owner: number) {
+  const jobs = db.query<{live:number|null},[string,number,string]>(`
     SELECT CASE WHEN j.type=? AND json_extract(j.payload_json,'$.acquisitionId') IS ?
       THEN ${liveExecution(db)} END AS live FROM jobs j ${executionJoin}
-    WHERE ${link} LIMIT 2`).all(family + "_acquire",owner,shared ? family + ":" + owner : owner);
+    WHERE j.acquisition_id=? LIMIT 2`).all(family + "_acquire",owner,family + ":" + owner);
   return jobs.length === 1 ? jobs[0]!.live : null;
-}
-
-// A version can be reused by a different policy. Its original download
-// is not the job publishing it there. Only old intents lack this binding.
-function previousPublisher(db: Database, family: Family, target: number, version: number, converted: boolean, active = false) {
-  const table = family + (converted ? "_attempt_keys" : "_acquisitions");
-  const rows = db.query<{id:number},[number,number]>(`
-    SELECT a.id FROM ${table} a JOIN ${converted ? versionHistory(family) : `(SELECT id AS version_id,acquisition_id,created_at FROM ${family}_versions)`} v ON v.version_id=?1
-    WHERE a.target_id=?2 AND ${oldPublisherEvidence(family)}`).all(version,target);
-  if (rows.length < 2) return rows[0]?.id ?? null;
-  if (active) return "ambiguous";
-  // A cancelled reuse can be followed by another attempt at the very same
-  // version. Don't prefer an attempt just because it has the largest ID.
-  let owner: number | null = null;
-  for (const {id} of rows) {
-    const live = publisherExecution(db,family,id,converted);
-    if (live === null || (live && owner !== null)) return "ambiguous";
-    if (live) owner = id;
-  }
-  return owner;
-}
-
-// Only resume old, unacknowledged promotions, including retryable cleanup
-// failures. An archived job or a second matching attempt is not proof.
-export function bindActivePublishers(db: Database) {
-  const {movies,episodes} = publicationSql();
-  for (const family of ["movie","tv"] as const) {
-    const selected = family === "movie"
-      ? `SELECT id AS target_id,active_version_id AS version_id FROM ${movies}`
-      : `SELECT target_id,version_id FROM ${episodes}`;
-    const rows = db.query<{id:number; target_id:number; version_id:number},[]>(`
-      SELECT DISTINCT k.id,k.target_id,s.version_id FROM operations o
-      JOIN job_executions e ON e.run_id=o.id JOIN jobs j ON j.id=e.job_id
-      JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
-      JOIN ${family}_attempt_keys k ON a.id='${family}:' || k.id
-      JOIN (${selected}) s ON s.target_id=k.target_id
-      WHERE j.type='${family}_acquire' AND o.status IN ('ready','running','waiting','failed')
-        AND a.status='finished' AND s.version_id IS NOT NULL`).all();
-    for (const {id,target_id:target,version_id:version} of rows) {
-      if (previousPublisher(db,family,target,version,true,true) !== id || publisherExecution(db,family,id,true) === null)
-        continue;
-      db.run(`UPDATE lifecycle_publications SET publisher_id=?
-        WHERE status='active' AND publisher_id IS NULL AND version_id=?
-          AND ${family === "movie" ? "item_id='movie:' || ?" : "item_id IN (SELECT item_id FROM lifecycle_tv_items WHERE target_id=?)"}`,
-        [family + ":" + id,family + ":" + version,target]);
-    }
-  }
-}
-
-export function bindPublishers(db: Database, converted: boolean) {
-  for (const family of ["movie","tv"] as const) {
-    const rows = db.query<{target:number; version:number},[]>(converted ? `
-      SELECT t.id AS target,v.id AS version FROM lifecycle_publication_intents f
-      JOIN ${family}_target_keys t ON t.scope=f.scope
-      JOIN ${family}_version_keys v ON v.version_id=f.version_id WHERE f.publisher_id IS NULL`
-      : `SELECT target_id AS target,version_id AS version FROM ${family}_publications`).all();
-    for (const {target,version} of rows) {
-      const owner = previousPublisher(db,family,target,version,converted);
-      if (typeof owner === "number") db.run("UPDATE lifecycle_publication_intents SET publisher_id=? WHERE scope=?",
-        [family + ":" + owner,family + ":" + target]);
-    }
-  }
 }
 
 export function publicationOwner(db: Database, family: Family, target: number) {
   const scope = family + ":" + target;
-  {
-    const row = db.query<{publisher_id:string|null; id:number|null},[number,string]>(`
-      SELECT f.publisher_id,k.id FROM lifecycle_publication_intents f
-      LEFT JOIN ${family}_attempt_keys k ON '${family}:' || k.id=+f.publisher_id AND k.target_id=?
-      WHERE f.scope=?`).get(target,scope);
-    if (!row) return undefined;
-    if (row.publisher_id !== null) {
-      if (row.id === null) throw new IncompletePublication(scope);
-      return row.id;
-    }
-  }
-  // Never let one unbound historical intent prevent other titles starting.
-  const row = db.query<{version_id:number},[number]>(
-    `SELECT version_id FROM ${pendingPublications(db,family)} WHERE target_id=?`).get(target);
-  if (!row) throw new IncompletePublication(scope);
-  const owner = previousPublisher(db,family,target,row.version_id,true);
-  if (owner === "ambiguous") throw new IncompletePublication(scope);
-  return owner;
+  const row = db.query<{publisher_id:string|null; id:number|null},[number,string]>(`
+    SELECT f.publisher_id,k.id FROM lifecycle_publication_intents f
+    LEFT JOIN ${family}_attempt_keys k ON '${family}:' || k.id=+f.publisher_id AND k.target_id=?
+    WHERE f.scope=?`).get(target,scope);
+  if (!row) return undefined;
+  if (row.id !== null) return row.id;
+  // A standalone publication can have no writer. Once attempts exist,
+  // guessing from the version or a prior reuse decision could admit a different job.
+  if (row.publisher_id !== null || db.query(`SELECT 1 FROM ${family}_attempt_keys WHERE target_id=? LIMIT 1`).get(target))
+    throw new IncompletePublication(scope);
+  return null;
 }
 
 export type PendingPublication = { target_id:number; version_id:number; expected_revision:number };
@@ -112,30 +41,11 @@ export function publicationRecovery(db: Database, family: Family, row: PendingPu
   const owner = publicationOwner(db,family,target);
 
   if (owner != null) {
-    const live = publisherExecution(db,family,owner,true);
+    const live = publisherExecution(db,family,owner);
     if (live === null) throw new IncompletePublication(scope);
     if (live) return "wait";
   }
   return new VersionStore(db).recovery(scope,family + ":" + version);
-}
-
-// Keep the optimistic concurrency fence for the whole operation, even
-// when a season pack has one staged publication per episode.
-export function preparePublications(db: Database) {
-  db.exec(`
-    DROP TABLE movie_publications;
-    DROP TABLE tv_publications;
-    DROP TABLE tv_active_episodes;
-  `);
-  for (const family of ["movie","tv"]) {
-    db.exec(`
-      ALTER TABLE ${family}_targets RENAME TO ${family}_target_keys;
-      ALTER TABLE ${family}_target_keys DROP COLUMN revision;
-      ALTER TABLE ${family}_target_keys ADD COLUMN scope TEXT AS ('${family}:' || id)
-        REFERENCES lifecycle_publication_scopes(id) DEFERRABLE INITIALLY DEFERRED;
-    `);
-  }
-  db.exec("ALTER TABLE movie_target_keys DROP COLUMN active_version_id");
 }
 
 // Only a migration may infer a batch from its staged rows. Reject missing,

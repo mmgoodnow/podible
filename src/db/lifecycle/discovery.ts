@@ -61,43 +61,9 @@ export function assertDiscovery(db: Database, job: Search) {
     throw new Error("Book search no longer matches its reservation");
 }
 
-export function importDiscovery(db: Database) {
-  // The old client could retry a transfer without changing the last failed
-  // release phase. Preserve that diagnostic but restore its live ownership.
-  db.exec(`UPDATE lifecycle_acquisitions SET status='open',finished_at=NULL
-    WHERE status='finished' AND phase='failed' AND id IN (
-      SELECT j.acquisition_id FROM jobs j JOIN job_executions e ON e.job_id=j.id
-      JOIN operations o ON o.id=e.run_id AND o.status IN ('ready','running','waiting')
-      WHERE j.type IN ('download','import') AND j.release_id IS NOT NULL)`);
-  const archive = db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='terminal_history'").get();
-  const batch = db.query<Search & { status:string|null; at:string|null; state_json:string|null },[number]>(`
-    SELECT j.id,j.book_id,j.payload_json,j.created_at,o.state_json,
-      coalesce(o.status,${archive ? "h.status" : "NULL"}) AS status,
-      coalesce(strftime('%Y-%m-%dT%H:%M:%fZ',o.updated_ms/1000.0,'unixepoch'),${archive ? "h.updated_at" : "NULL"}) AS at
-    FROM jobs j LEFT JOIN job_executions e ON e.job_id=j.id LEFT JOIN operations o ON o.id=e.run_id
-    ${archive ? "LEFT JOIN terminal_history h ON h.job_id=j.id AND h.run_id=e.run_id AND h.generation=j.execution_generation AND h.type=j.type" : ""}
-    WHERE j.type='acquire' AND j.book_id IS NOT NULL AND j.release_id IS NULL AND j.acquisition_id IS NULL
-      AND j.id>?
-    ORDER BY j.id LIMIT 256`);
-  const attempts = new AttemptStore(db);
-  let cursor = 0;
-  for (;;) {
-    const rows = batch.all(cursor);
-    if (!rows.length) return;
-    for (const row of rows) {
-      linkDiscovery(db,row);
-      if (row.state_json) releaseHandedOff(db,"discovery:" + row.id,row.book_id,row.state_json);
-      if (row.status === "succeeded" || row.status === "done" || row.status === "cancelled" ||
-          (row.status === "failed" && !hasPendingBookAdd(row.state_json)))
-        attempts.finish("discovery:" + row.id,row.at ?? row.created_at,row.status === "cancelled" ? "cancelled" : "finished");
-      cursor = row.id;
-    }
-  }
-}
-
 // A waiting sibling can leave the parent alive for hours. The queued
 // format belongs to its transfer now, even if that transfer later fails.
-function releaseHandedOff(db: Database, id: string, book: number, checkpoint: string) {
+export function releaseHandedOff(db: Database, id: string, book: number, checkpoint: string) {
   const state = z.record(z.string(),z.unknown()).parse(JSON.parse(checkpoint));
   new AttemptStore(db).handoff(id,bookFormats.filter(format => state[format] === "queued")
     .map(format => format + ":" + book));

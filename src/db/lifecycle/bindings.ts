@@ -2,33 +2,6 @@ import type { Database } from "bun:sqlite";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { bindRelease } from "./releases";
 import { bindBookSources } from "./file-proofs";
-import { installSeedConsumers } from "./seed-files";
-
-/** The book owner survives withdrawal and even catalog deletion. It is not
- * itself an acquisition or evidence that any particular file was downloaded. */
-export function migrateBindings(db: Database) {
-  db.exec(`
-    CREATE TABLE book_torrent_owners(
-      torrent_id INTEGER PRIMARY KEY REFERENCES torrent_keys(id),
-      book_id INTEGER NOT NULL, created_at TEXT NOT NULL
-    );
-    INSERT INTO book_torrent_owners SELECT torrent_id,book_id,created_at FROM book_torrent_bindings;
-    DROP TABLE book_torrent_bindings;
-    CREATE INDEX book_owner_by_book ON book_torrent_owners(book_id);
-    CREATE UNIQUE INDEX book_transfer_per_attempt ON lifecycle_acquisition_transfers(acquisition_id)
-      WHERE acquisition_id GLOB 'book:*';
-    CREATE UNIQUE INDEX book_offer_by_attempt ON book_offers('book:' || id);
-    DROP INDEX ux_releases_info_hash;
-    CREATE UNIQUE INDEX book_format_hash ON book_offers(info_hash,media_type);
-  `);
-  for (const kind of ["movie", "tv"]) {
-    db.exec(`
-      DROP TABLE ${kind}_acquisition_downloads;
-      CREATE UNIQUE INDEX ${kind}_key_by_attempt ON ${kind}_attempt_keys('${kind}:' || id);
-    `);
-  }
-  installSeedConsumers(db);
-}
 
 export function bookOwners(db: Database) {
   return "book_torrent_owners";

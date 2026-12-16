@@ -21,33 +21,6 @@ export function reviewProducer(db: Database, reviewId: number, assets: number[])
     .get(JSON.stringify(assets),reviewId)?.id;
 }
 
-/** Called inside the offline conversion, after attempts and their items exist. */
-export function migrateBookAttempts(db: Database) {
-  if (!db.inTransaction) throw new Error("Book attempt migration requires a transaction");
-  if (db.query(`SELECT 1 FROM releases o WHERE NOT EXISTS (
-    SELECT 1 FROM lifecycle_acquisition_releases x JOIN lifecycle_releases r ON r.id=x.release_id
-    WHERE x.acquisition_id='book:' || o.id AND x.release_id=x.acquisition_id
-      AND r.provider=o.provider AND r.external_id IS o.provider_guid
-  ) LIMIT 1`).get()) throw new Error("Book release identity mismatch");
-  // Rename in place so jobs, assets and torrent bindings keep referencing the numeric key.
-  db.exec(`
-    DROP INDEX IF EXISTS idx_releases_book_status;
-    DROP INDEX IF EXISTS idx_releases_provider_guid;
-    DROP INDEX IF EXISTS ux_releases_provider_guid;
-    ALTER TABLE releases RENAME TO book_offers;
-    ALTER TABLE book_offers DROP COLUMN provider;
-    ALTER TABLE book_offers DROP COLUMN provider_guid;
-    ALTER TABLE book_offers DROP COLUMN snatched_at;
-    ALTER TABLE book_offers DROP COLUMN status;
-    ALTER TABLE book_offers DROP COLUMN error;
-    ALTER TABLE book_offers DROP COLUMN updated_at;
-    -- A provider may reuse a GUID for a corrected release (migration 44).
-    CREATE INDEX idx_releases_provider_guid ON lifecycle_releases(provider,external_id);
-    CREATE UNIQUE INDEX book_release_owner ON lifecycle_acquisition_releases(release_id)
-      WHERE release_id GLOB 'book:*';
-  `);
-}
-
 type BookOffer = Selectable<DB["book_offers"]> & { provider: string; provider_guid: string | null };
 
 export function bookReleaseRows(db: Database) {

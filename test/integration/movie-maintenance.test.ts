@@ -59,6 +59,15 @@ test("a reused movie belongs to its publisher, not the original downloader or a 
     repo.markJobCancelled(earlier.job_id!);
     expect(repo.movies.publicationAcquisitionId(targetId)).toBe(publisher.id);
     expect(db.query("SELECT publisher_id FROM lifecycle_publication_intents").values()).toEqual([["movie:" + publisher.id]]);
+    // Two attempts reference this version. The surviving live job is not
+    // evidence of which attempt staged the publication.
+    db.run("UPDATE lifecycle_publication_intents SET publisher_id=NULL WHERE scope=?", ["movie:" + targetId]);
+    initializeApplication(db);
+    expect(() => repo.movies.publicationAcquisitionId(targetId)).toThrow("Incomplete staged publication");
+    expect(jobAdmissionBlocked(repo,job)).toBe(true);
+    await expect(reconcileMovies(ctx)).rejects.toThrow("Incomplete staged publications");
+    expect(repo.movies.publications()).toHaveLength(1);
+    db.run("UPDATE lifecycle_publication_intents SET publisher_id=? WHERE scope=?", ["movie:" + publisher.id, "movie:" + targetId]);
     expect(jobAdmissionBlocked(repo,job)).toBe(false);
     await reconcileMovies(ctx);
     expect(repo.movies.publications()).toHaveLength(1);

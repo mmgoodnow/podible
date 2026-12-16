@@ -237,7 +237,18 @@ After the multipart checks (`12daadb4`), the backend was 69,313 lines.
 Retiring the staging CLI removed 147 script code lines. The backend count
 fell to **68,404**, still 10,795 above Dec 1. Of the 909-line drop, 889
 were seven modules moved to test fixtures, not deleted. Tests still exercise
-converted data. Helpers in mixed modules remain to be separated or removed.
+converted data.
+
+After removing the separate example album worker (`c60be702`): 68,414
+backend lines and 79,289 test lines. Separating the remaining table rebuilds
+and historical receipt readers leaves **67,819** backend lines (+10,210
+since Dec 1, -4,177 from cutover) and 79,815 test lines. That last step
+is a net reduction of 69 lines across both, not 595. The
+[fixtures](../test/fixtures/cutover/application.ts) exercise the original
+handoff; they are not another supported upgrade path. New databases create
+the current tables directly. Only [post-cutover revisions](../src/db/lifecycle/upgrade.ts)
+can upgrade in place. Do not drop the lower revisions on CD success alone:
+confirm the actual Cyprus revision at the next authorized production check.
 
 Moving implementations into a
 package is not a reduction. For consolidation, compare the combined old
@@ -530,7 +541,7 @@ A pending file protects the registration but does not count as known content.
 Adoption resolves the exact inventory key, never a similar path or size.
 An acquisition's independent reuse obligations survive a failed registration.
 
-[Conversion](../src/db/lifecycle/seed-files.ts) compares the old history in
+[Conversion](../test/fixtures/cutover/origins.ts) compares the old history in
 both directions, preserves independent links, and imports active registrations
 that predate confirmation or were interrupted during removal. Historical
 results without a registration remain visible without creating a transfer.
@@ -555,7 +566,7 @@ but even an existing contributor must pass the retirement check again.
 Video imports distinguish the selected offer from the first listing of a
 torrent. Contradictory TV evidence does not authorize reuse.
 
-[Conversion](../src/db/lifecycle/file-proofs.ts) reads historical claims once.
+[Conversion](../test/fixtures/cutover/origins.ts) reads historical claims once.
 When the exact registration is known but not yet attached, save the expected
 transfer and offer. Only that attachment can clear the hold. Unknown claims
 remain unresolved. [Local tests](../test/unit/lifecycle-file-proofs.test.ts)
@@ -830,10 +841,12 @@ alone, clears abandoned unselected batches before contacting Plex, and
 rechecks selected paths without selecting again. The final ownership check
 and acknowledgement share one write transaction. Broken links, incomplete
 packs and ambiguous old publishers hold the affected scope. For older
-records, [conversion](../src/db/lifecycle/publications.ts) distinguishes
-cancelled reuse attempts from a single remaining live publisher. It does
-not guess from the most recent attempt. Only unbound or pre-cutover records
-need historical lookup. No automatic conversion of a pre-cutover database.
+records, only the [conversion fixture](../test/fixtures/cutover/publishers.ts)
+distinguishes cancelled reuse attempts from a single remaining live publisher.
+At runtime, an unbound intent in a scope with attempts blocks admission and
+recovery. A decision mentioning a version cannot restore a lost writer.
+An independent publication without any attempts still needs no writer.
+No automatic conversion of a pre-cutover database.
 
 Independent review found repeated reuse could block startup and admission,
 a retry could race cleanup, and Plex failure could strand unrelated

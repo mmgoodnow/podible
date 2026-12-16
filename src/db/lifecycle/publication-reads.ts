@@ -20,18 +20,6 @@ export function publicationSql() {
 
 type PublishedItem = { itemId:string; versionId:number; episodeId:number|null };
 
-// Only historical writers lack an explicit link to the active selection.
-// Do not reuse this inference on a shared library after the upgrade.
-export function oldPublisherEvidence(family: "movie" | "tv") {
-  return family === "tv" ? "a.id=v.acquisition_id" : `(a.id=v.acquisition_id OR
-    CASE WHEN json_valid(a.decision_json) THEN
-      json_type(a.decision_json,'$.reusedVersionId')='integer'
-      AND json_extract(a.decision_json,'$.reusedVersionId')=v.version_id
-      AND NOT EXISTS (SELECT 1 FROM json_each(a.decision_json)
-        WHERE key IN ('adding','transfer','publication','manualOffer','feedOffers'))
-    END)`;
-}
-
 export function publishedItems(db: Database, family: "movie" | "tv", attempt: {id:number; target_id:number}) {
   const {movies,episodes} = publicationSql();
   assertPublicationLinks(db,family,attempt.target_id);

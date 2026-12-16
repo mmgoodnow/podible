@@ -1,9 +1,8 @@
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { openDatabase } from "../../src/db";
+import { initializeApplication, openDatabase } from "../../src/db";
 import { convertAndStart, offlineDatabase } from "../fixtures/offline-lifecycle";
-import { backfillFileProofs } from "../../src/db/lifecycle/file-proofs";
 import { crossSeedCommandHash, crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 import { readTvRetentionInventory } from "../../src/media/tv-retention-query";
 import { BooksRepo } from "../../src/repo";
@@ -172,7 +171,7 @@ test.each(["hash", "offer", "location", "original offer", "original location"])(
   expect(db.query("SELECT version_id FROM lifecycle_origin_holds").values()).toEqual([["tv:" + second.versionId]]);
 });
 
-test("shared-install backfill repairs held TV aliases without rewriting independent seed consumers", () => {
+test("startup never infers a lost source from held TV aliases or rewrites independent seed consumers", () => {
   using db = openDatabase(":memory:");
   const f = pack(db);
   const first = f.adopt(0, "first");
@@ -186,21 +185,12 @@ test("shared-install backfill repairs held TV aliases without rewriting independ
   db.run("INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES(?,NULL,NULL)", ["tv:" + first.versionId]);
   const links = () => db.query("SELECT file_id,transfer_id FROM lifecycle_seed_consumers").values();
   const downloads = () => f.repo.tv.versionDownloads(second.versionId);
-  expect(() => db.transaction(() => {
-    backfillFileProofs(db);
-    expect(links()).toEqual([[late, "torrent:" + mirror]]);
-    expect(downloads()).toHaveLength(1);
-    throw new Error("Abort upgrade");
-  })()).toThrow("Abort upgrade");
-  expect(links()).toEqual([[late, "torrent:" + mirror]]);
-  expect(downloads()).toEqual([]);
-
   for (let i = 0; i < 2; i++) {
-    db.transaction(() => backfillFileProofs(db))();
+    initializeApplication(db);
     expect(links()).toEqual([[late, "torrent:" + mirror]]);
-    expect(downloads()).toMatchObject([{ id: first.torrentId, offer_key: "second" }]);
-    expect(db.query("SELECT version_id,client_id,native_id FROM lifecycle_origin_holds").all())
-      .toEqual([{ version_id: "tv:" + first.versionId, client_id: null, native_id: null }]);
+    expect(downloads()).toEqual([]);
+    expect(db.query("SELECT version_id FROM lifecycle_origin_holds ORDER BY version_id").values())
+      .toEqual([["tv:" + first.versionId], [held]].sort());
     expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   }
 });

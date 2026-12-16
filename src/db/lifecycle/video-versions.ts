@@ -38,43 +38,6 @@ export function attributedVideoVersions(db: Database, kind: Video) {
         OR k.id IS NULL OR inventory.id IS NULL)))`;
 }
 
-/** After importVersions and before creating the publication views. */
-export function migrateVideoVersions(db: Database) {
-  if (!db.inTransaction) throw new Error("Video version migration requires a transaction");
-  db.exec(`
-    DROP TABLE tv_version_file_episodes;
-    DROP TABLE tv_version_files;
-    DROP TABLE movie_version_files;
-    CREATE UNIQUE INDEX lifecycle_video_version_attempt ON lifecycle_versions(acquisition_id)
-      WHERE acquisition_id GLOB 'movie:*' OR acquisition_id GLOB 'tv:*';
-  `);
-
-  // Rename first to retarget inbound FKs. Rebuild to remove the inline
-  // acquisition constraints, keeping even previously deleted IDs reserved.
-  for (const kind of ["movie", "tv"]) {
-    const movie = kind === "movie";
-    const keys = kind + "_version_keys";
-    const columns = movie ? "movie_id" : "target_id,entry_id";
-    db.exec(`
-      ALTER TABLE ${kind}_versions RENAME TO ${keys};
-      CREATE TABLE new_${keys}(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ${movie ? "movie_id INTEGER NOT NULL REFERENCES movies(id)" : "target_id INTEGER NOT NULL, entry_id INTEGER NOT NULL"},
-        facts_json TEXT NOT NULL,
-        version_id TEXT AS ('${kind}:' || id) UNIQUE
-          REFERENCES lifecycle_versions(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
-        ${movie ? "" : `, UNIQUE(id,entry_id), UNIQUE(id,target_id),
-          FOREIGN KEY(target_id,entry_id) REFERENCES tv_target_keys(id,entry_id)`}
-      );
-      INSERT INTO new_${keys}(id,${columns},facts_json) SELECT id,${columns},facts_json FROM ${keys};
-      UPDATE sqlite_sequence SET seq=(SELECT seq FROM sqlite_sequence WHERE name='${keys}')
-        WHERE name='new_${keys}' AND EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='${keys}');
-      DROP TABLE ${keys};
-      ALTER TABLE new_${keys} RENAME TO ${keys};
-    `);
-  }
-}
-
 export function recordMovieVersion(db: Database, target: { id: number; movie_id: number },
   acquisitionId: number, facts: string, createdAt: string, files: { id: string }[]) {
   const { id } = db.query<{ id: number }, [number, string]>(
