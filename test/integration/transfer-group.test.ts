@@ -4,7 +4,8 @@ import {mkdtempSync,realpathSync,rmSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
 import {openDatabase} from "../../src/db";
-import {runSnatchGroup} from "../../src/library/service";
+import {runSnatch,runSnatchGroup,triggerAutoAcquire} from "../../src/library/service";
+import {bookUpgradeKey} from "../../src/library/quality-state";
 import {inspectMetainfo} from "../../src/media/metainfo";
 import {torrentCacheKeyFor} from "../../src/media/torrent-cache";
 import type {TorrentRef} from "../../src/media/torrent-client";
@@ -45,7 +46,7 @@ function fixture() {
     const infoHash = inspectMetainfo(torrentBytes).infoHash;
     const source = {provider:"fixture",providerGuid:title,url:"https://fixture.invalid/"+title,infoHash};
     repo.registrationCache.put({...source,key:torrentCacheKeyFor(source),torrentBytes});
-    return {...source,title};
+    return {...source,title,torrentBytes};
   });
   const hashes = parts.map(part => part.infoHash);
   const job = (i:number) => repo.listReleaseDownloadJobs(repo.bookReleases.byInfoHash(hashes[i]!)!.id)[0]!;
@@ -53,7 +54,24 @@ function fixture() {
   const tick = () => operationDispatcher({repo,getSettings:()=>settings,bookTorrentClient:client,
     downloadNetworkAvailable:async () => true,onLog(){}})();
   return {client,hashes,op,job,tick,book,
+    get db() {return db;},
     get repo() {return repo;},
+    async one(index:number, mode:"automatic"|"manual"|"join") {
+      const {torrentBytes,...part} = parts[index]!;
+      const item = {bookId:book.id,mediaType:"ebook" as const};
+      if (mode === "automatic") {
+        const result = await runSnatchGroup(repo,settings,{...item,parts:[part],
+          manifestation:{label:null,editionNote:null,selectionNote:"First choice"}},
+          {automatic:true,requiresDemand:true,bookTorrentClient:client});
+        return result.results[0]!;
+      }
+      return runSnatch(repo,settings,{...item,...part},{bookTorrentClient:client,
+        registration:mode === "join" ? {restore:()=>torrentBytes,pin(){},bound(){}} : undefined});
+    },
+    renew() {
+      repo.catalog.recordRequest(book.id,reader.id);
+      return triggerAutoAcquire(repo,book.id,["ebook"]);
+    },
     async start(state:"downloading"|"inactive" = "downloading") {
       await runSnatchGroup(repo,settings,{bookId:book.id,mediaType:"ebook",manifestation:{label:null,editionNote:null},parts},
         {automatic:true,requiresDemand:true,bookTorrentClient:client});
@@ -76,6 +94,69 @@ function fixture() {
     [Symbol.dispose]() {db.close();rmSync(root,{recursive:true,force:true});},
   };
 }
+
+test.each(["automatic","manual","withdrawn","joined","late join","exhausted","other choice","lost origin"])(
+  "a first edition waits for publication after the file claim: %s", async scenario => {
+    using f = fixture();
+    const first = await f.one(0,scenario === "manual" ? "manual" : "automatic");
+    f.complete(0);
+    expect(await f.tick()).toBe(true);
+    // Fail only the publication transaction. The file must survive, but
+    // neither the library nor a reader should see the candidate yet.
+    f.db.exec(`CREATE TEMP TRIGGER interrupt_promotion BEFORE UPDATE OF preferred_score ON manifestation_keys
+      WHEN NEW.preferred_score>=0 BEGIN SELECT raise(ABORT,'interrupted promotion'); END`);
+    await expect(f.tick()).rejects.toThrow("interrupted promotion");
+    const asset = f.repo.assets.findAssetByProducer(first.jobId!)!;
+    const id = asset.manifestation_id!;
+    const visible = () => f.repo.assets.editions(f.book.id).ebook?.manifestation.id;
+    expect(visible()).toBeUndefined();
+    expect(f.repo.assets.getManifestationWithContainers(id)).toBeNull();
+    expect(f.repo.getJsonState(bookUpgradeKey(id))).toMatchObject({status:"staged",parts:1});
+    if (scenario === "exhausted") {
+      for (let i=0;i<6 && f.op(0).status==="ready";i++) {
+        f.expireBackoff(0);
+        await expect(f.tick()).rejects.toThrow("interrupted promotion");
+      }
+      expect(f.job(0).status).toBe("failed");
+    }
+    f.reopen();
+    expect(visible()).toBeUndefined();
+    if (scenario === "lost origin")
+      expect(f.db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?",["book:"+id]).changes).toBe(1);
+    if (scenario === "joined") expect(await f.one(0,"join")).toMatchObject({idempotent:true,jobId:first.jobId});
+    if (scenario === "other choice") await f.one(1,"manual");
+    if (["withdrawn","joined","late join","manual"].includes(scenario)) expect(f.withdraw()).toBe(true);
+    if (scenario === "exhausted") {
+      expect((await f.one(0,"join")).jobId).toBe(first.jobId);
+      expect(f.repo.listJobsByType("acquire")).toHaveLength(0);
+      expect(f.withdraw()).toBe(true);
+    } else f.expireBackoff(0);
+    for (let n=0;n<3 && f.job(0).status!=="succeeded";n++) expect(await f.tick()).toBe(true);
+    expect(f.job(0).status).toBe("succeeded");
+    if (scenario === "withdrawn" || scenario === "late join") {
+      expect(visible()).toBeUndefined();
+      f.reopen();
+      const next = scenario === "withdrawn" ? f.renew() : (await f.one(0,"join")).jobId!;
+      if (scenario === "late join") {
+        expect(next).toBeGreaterThan(first.jobId!);
+        f.reopen();
+        expect((await f.one(0,"join")).jobId).toBe(next);
+        expect(f.repo.listJobsByType("acquire")).toHaveLength(1);
+      }
+      expect(await f.tick()).toBe(true);
+      expect(f.repo.getJobStatus(next)).toBe("succeeded");
+    }
+    if (scenario === "other choice" || scenario === "lost origin") {
+      expect(visible()).toBeUndefined();
+      expect(f.repo.getJsonState(bookUpgradeKey(id))).toMatchObject({status:"retained"});
+      if (scenario === "lost origin") expect(f.repo.assets.getManifestationWithContainers(id)).toBeNull();
+    } else {
+      expect(visible()).toBe(id);
+      expect(f.repo.getJsonState(bookUpgradeKey(id))).toMatchObject({status:"active"});
+    }
+    expect(f.repo.assets.listAssetsByBook(f.book.id).map(row => row.id)).toEqual([asset.id]);
+    expect(f.client.adds).toEqual(f.hashes.slice(0,scenario === "other choice" ? 2 : 1));
+  });
 
 test("one dispatcher turn observes three transfers and routes completed siblings to their original importers", async () => {
   using f = fixture();

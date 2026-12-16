@@ -7,6 +7,7 @@ import { migrateVideoVersions, videoVersionHistory } from "./video-versions";
 import { videoMembers } from "./video-members";
 import { migrateBookVersions } from "./book-versions";
 import { hidePendingEditions } from "./book-editions";
+import { stagePendingSingles } from "./import-parts";
 import { preparePublications, pendingPublications } from "./publications";
 import { publicationReads } from "./publication-reads";
 import { migrateFiles } from "./files";
@@ -126,5 +127,6 @@ export function convertApplication(db: Database) {
     }
     // Apply the new visibility policy only after proving lossless conversion.
     hidePendingEditions(db);
+    stagePendingSingles(db);
   });
 }

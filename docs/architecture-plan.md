@@ -40,7 +40,7 @@ replays the same situation across families. Delete the old decision paths.
 | Situation | What to consolidate | What should stay different |
 |---|---|---|
 | A choice needs multiple transfers | [Assignment and snapshot validation](../packages/engine/parts.ts), [part ownership](../src/db/lifecycle/parts.ts), [settling lost replies](../src/worker/settle-add.ts) and [whether to try another choice](../packages/engine/acquisition.ts) are shared. A [group read](../src/worker/transfer-group.ts) can now advance independent book importers. Their producer IDs and checkpoints are still separate, unlike the inline item worker. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
-| A job restarts during publication | The [engine](../packages/engine/activation.ts) verifies accepted writes and repairs committed output. The [same check](../packages/engine/parts.ts) now matches single and multipart managed outputs to their producer and file origins for staged books and the item worker. Initial single book imports and finished video acquisitions still have separate recovery paths. The durable publication should identify the responsible job and outstanding work without parsing a family decision. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
+| A job restarts during publication | The [engine](../packages/engine/activation.ts) pins the same evidence across verification and commit for new and recovered output. The [same check](../packages/engine/parts.ts) matches managed outputs to their producer and file origins for initial editions, upgrades and the item worker. The durable publication should identify the responsible job and outstanding work without parsing a family decision. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
 | The last requester leaves, or returns | [The engine](../packages/engine/demand.ts) plans stops, observer wakes, publisher recovery and review. [One transaction](../src/db/lifecycle/withdrawal.ts) applies the commands. Replace the distinction between delegated and inline observation when the worker paths converge. Reconcile views promptly; evaluate retirement only after grace. | A request can cover one format, a whole season or an exact performance. Withdrawal does not authorize file deletion. |
 | Cleanup is interrupted | [Movies and TV share file removal and restoration](../packages/engine/eviction.ts). [One inventory](../packages/lifecycle/retirement.ts) checks nominations from the catalog and the item worker. [Registration retirement](../packages/engine/retirement.ts) orders pending work, gates removal and confirms absence. [One journal](../packages/lifecycle/registration.ts) validates the claim, receipt and transition. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. Removing a torrent registration is not deleting files. |
 
@@ -1601,12 +1601,42 @@ generated database types, runtime entrypoints, eight interruption checks
 and nine [isolated previous-worker restores](../scripts/check-worker-upgrade.ts)
 (18 and 20 through 27) passed. No production backup or client was used.
 
-**Next behavior gate:** Bring ordinary first downloads through the same
-publication proof. A single book can currently become available in
-[the importer](../src/library/importer.ts), while a multipart book waits
-for review. Prove automatic, manual and returning demand across a restart
-without changing the user's explicit choice. Keep migration and production
-authorization separate.
+### First downloads and recovery
+
+Recording a file is not permission to make it available. The first
+[download job](../src/library/service.ts) and its publication intent now
+commit together, whether the selection needs one transfer or several.
+The [worker](../src/worker/acquire.ts) and manual requests use the
+[same producer proof](../src/library/book-parts.ts). Returning demand
+can finish the review after withdrawal without a search or a second add.
+First downloads do not need a model call to compare editions.
+
+Independent review reproduced six failures plus a control. A lost add
+followed by a different manual selection now settles the old admission
+without submitting another download. Selecting the same release joins
+the existing job, resumes its failed writer, or queues a review of only
+the committed edition if the writer already succeeded. Revision 29 and
+offline conversion stage proven [older single writers](../src/db/lifecycle/import-parts.ts),
+including retryable failures. Old title-only holds need independent
+authority and an unambiguous matching release. Published editions are
+not rewritten. All seven local probes passed on recheck.
+
+[Activation](../packages/engine/activation.ts) now uses one check for
+initial selection and recovery of committed files. It reads the exact
+bindings once before verifying and again under the write lock. Recovery
+can acknowledge the selection and repair a view, never select again.
+[Lock and lease tests](../test/unit/media-publication.test.ts) complement
+[real dispatcher restarts](../test/integration/transfer-group.test.ts).
+Local acceptance: 3,129 tests across 280 files, typechecking, web build,
+generated schema, runtime scripts, eight interruption cases and ten
+[isolated previous-worker restores](../scripts/check-worker-upgrade.ts)
+(18, 20 through 28) passed. Startup does not convert a pre-cutover library.
+
+**Next behavior gate:** Keep the publisher of a selected version when
+clearing its staging record. A movie acquired once can be published to
+two different quality policies. The second publisher must be able to
+repair its own view after restart without consulting a decision payload
+or claiming the original download. Exercise partial TV coverage too.
 
 ### Migration and rollback
 

@@ -13,12 +13,12 @@ import { rejectedBookOffer, selectSearchCandidates } from "../library/agents";
 import { retainedRegistration } from "../library/book-releases";
 import { dispatchSnatchGroup, rejectedSnatch } from "../library/service";
 import { currentBookQualityBaseline, bookAutomaticUpgradeAllowed, pendingBookReview, finalizeBookUpgrade, validateBookRepair } from "../library/quality-state";
-import { bookPartWriters } from "../library/book-parts";
+import { importedBookWriters } from "../library/book-parts";
 import { assessBookUpgrade } from "../library/quality-agent";
 import { assessBookQuality, type BookQualityAssessment } from "../library/quality";
 import type { JobRow, MediaType } from "../app-types";
 import { assertWorkerActive, durableStep, workerLog, type WorkerContext } from "./context";
-import { bookTransferIntent, directedSearch } from "../media/book-search";
+import { directedSearch } from "../media/book-search";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { selectWithIndexerRecovery } from "./indexer-search";
 import { z } from "zod";
@@ -28,6 +28,7 @@ import { normalizeInfoHash } from "../media/torrent";
 import { releaseOfferFromResult } from "../media/release-offer";
 
 export type AcquirePayload = {
+  publicationOnly?: {edition:number;release:number};
   remainingChoices?: string;
   oneShot?: boolean;
   bookId?: number;
@@ -55,30 +56,20 @@ class DemandEnded extends Error {}
 
 // Import closes each transfer reservation before the edition review. If the
 // last reader left then, the next ordinary request owns the unfinished review.
-async function resumeBookReview(ctx: WorkerContext, bookId: number, media: MediaType, wanted: () => boolean) {
+async function resumeBookReview(ctx: WorkerContext, bookId: number, media: MediaType, wanted: () => boolean,
+  selected?:AcquirePayload["publicationOnly"]) {
   const {repo} = ctx;
-  if (!bookAutomaticUpgradeAllowed(repo,bookId,media)) return false;
+  if (!selected && !bookAutomaticUpgradeAllowed(repo,bookId,media)) return false;
   for (const edition of repo.assets.listManifestationsByBook(bookId)) {
+    if (selected && selected.edition !== edition.id) continue;
     if (edition.kind !== media || edition.preferred_score >= 0) continue;
     const intent = pendingBookReview(repo,bookId,media,edition.id);
     if (!intent) continue;
-    if (intent.baseline === null && repo.assets.editions(bookId)[media]) continue;
-    const assets = repo.assets.listAssetsByManifestation(edition.id);
-    if (assets.length !== intent.parts) continue;
-    const parts = bookPartWriters(repo, intent, assets);
-    if (parts.kind === "mismatch") continue;
-    if (parts.kind === "mapped") {
-      if (!parts.writers.every(writer => writer.status === "succeeded" && repo.requiresRequest(writer))) continue;
-    } else if (!assets.every((asset,index) => {
-      if (!asset.source_release_id || asset.sequence_in_manifestation !== index) return false;
-      const owner = repo.listReleaseDownloadJobs(asset.source_release_id)[0];
-      if (!owner || owner.type !== "download" || owner.status !== "succeeded" ||
-          owner.book_id !== bookId || !repo.requiresRequest(owner) ||
-          repo.assets.findAssetByProducer(owner.id)?.id !== asset.id) return false;
-      const part = bookTransferIntent.parse(JSON.parse(owner.payload_json ?? "{}"));
-      return part.manifestationId === edition.id && part.sequenceInManifestation === index &&
-        part.audioEditionRequestId === undefined && part.repairReviewJobId === undefined;
-    })) continue;
+    if (!selected && intent.baseline === null && repo.assets.editions(bookId)[media]) continue;
+    const writers = importedBookWriters(repo,intent);
+    if (!writers?.every(writer => writer.status === "succeeded" && (selected || repo.requiresRequest(writer)))) continue;
+    if (selected && (intent.baseline !== null || intent.parts !== 1 || writers[0]?.release_id !== selected.release))
+      throw new Error("Selected edition changed before review");
     if (!wanted()) return false;
     try {
       const status = await finalizeBookUpgrade(repo,ctx.getSettings(),edition.id,ctx.modelProvider,
@@ -143,6 +134,16 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
     return "done";
   }
   const mediaList: MediaType[] = payload.media?.length ? [...new Set(payload.media)] : [...bookFormats];
+  if (payload.publicationOnly !== undefined) {
+    const selected = z.strictObject({edition:z.int().positive(),release:z.int().positive()}).parse(payload.publicationOnly);
+    if (!payload.oneShot || mediaList.length !== 1 || job.book_id !== book.id)
+      throw new Error("Invalid book publication request");
+    const media = mediaList[0]!;
+    await resumeBookReview(ctx,book.id,media,() => true,selected);
+    if (pendingBookReview(ctx.repo,book.id,media,selected.edition))
+      throw new Error("Cannot prove ownership of the selected edition");
+    return "done";
+  }
   const skipped = new Set<MediaType>();
   const held = new Set<MediaType>();
   const authority = ctx.repo.jobAuthority(job);
@@ -208,11 +209,12 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
           throw new Error("Submitted book part changed ownership");
         return part.status === "failed" && !retainedRegistration(part);
       });
-      // An automatic retry can replace a user's choice even before the first import.
-      const replacement = !repair && !audioEdition && !!(baseline || payload.priorFailure || payload.remainingChoices || failedPart);
+      // An explicit selection supersedes even a first download. A pending
+      // add still needs observation, but must not acquire another writer.
+      const automatic = !repair && !audioEdition;
       const allowed = () => {
         if (delegated() || !wanted(media) || !feedEligible) return false;
-        if (!replacement || bookAutomaticUpgradeAllowed(ctx.repo, book.id, media)) return true;
+        if (!automatic || bookAutomaticUpgradeAllowed(ctx.repo, book.id, media)) return true;
         held.add(media);
         return false;
       };

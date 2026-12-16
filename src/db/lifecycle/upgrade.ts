@@ -17,6 +17,7 @@ import { hidePendingEditions, invalidActiveEditions } from "./book-editions";
 import { BookVersions } from "./book-versions";
 import { installHandoffs } from "./job-links";
 import { importInlineChoices } from "./import-inline-choices";
+import { stagePendingSingles } from "./import-parts";
 
 // Revision 5 had a snapshot column. Leave it untouched but never consult
 // it. Only already-converted installations may receive this online upgrade.
@@ -68,6 +69,7 @@ export function upgradeInstallation(db: Database) {
       importInlineChoices(db);
     }
     if (row.revision < 28) hidePendingEditions(db);
+    if (row.revision < 29) stagePendingSingles(db);
     db.run("UPDATE lifecycle_installation SET revision=? WHERE revision=?",[revision,row.revision]);
     if (!usesLifecycle(db)) throw new Error("Incomplete lifecycle installation");
   }).immediate();

@@ -56,3 +56,24 @@ export function bookPartWriters(repo:Reader, intent:Publication,
       choice.origins.some(origin => origin.clientId !== report.clientId))) return mismatch;
   return {kind:"mapped",writers,choice} as const;
 }
+
+// A request returning after file commit must follow the actual writers.
+// Their status decides whether to resume inspection or only publication.
+export function importedBookWriters(repo:BooksRepo, intent:Publication) {
+  const assets = repo.assets.listAssetsByManifestation(intent.candidateId);
+  if (assets.length !== intent.parts) return;
+  const parts = bookPartWriters(repo,intent,assets);
+  if (parts.kind === "mapped") return parts.writers;
+  if (parts.kind === "mismatch") return;
+  const writers:JobRow[] = [];
+  for (const [index,asset] of assets.entries()) {
+    const release = asset.source_release_id && repo.bookReleases.get(asset.source_release_id);
+    if (!release || asset.sequence_in_manifestation !== index) return;
+    const writer = repo.listReleaseDownloadJobs(release.id)[0];
+    if (!writer || writer.type !== "download" || writer.book_id !== intent.bookId ||
+        repo.assets.findAssetByProducer(writer.id)?.id !== asset.id ||
+        !assigned(writer,intent,index,release.info_hash)) return;
+    writers.push(writer);
+  }
+  return writers;
+}

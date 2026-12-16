@@ -82,7 +82,7 @@ const publication = z.object({
 });
 const intentSchema = z.union([
   publication.extend({ baseline: baselineSchema, preflight: bookQualityAssessmentSchema, assessment: bookQualityAssessmentSchema.nullable() }),
-  publication.extend({ baseline: z.null(), preflight: z.null(), assessment: z.null(), parts: z.number().int().min(2),
+  publication.extend({ baseline: z.null(), preflight: z.null(), assessment: z.null(),
     manual: z.literal(true).optional(), selection: selection.optional() }).refine(intent => !intent.selection || intent.selection.offers.length === intent.parts),
 ]);
 export type BookUpgradeBaseline = z.infer<typeof baselineSchema>;
@@ -212,9 +212,15 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
         if (intent.manualStamp !== JSON.stringify(repo.getJsonState(bookManualSelectionKey(bookId, media)))) rejection = changed;
       } else if (intent.baseline === null) {
         // A verified initial edition may become an alternate, never replace a concurrent selection.
-        if (repo.assets.editions(bookId)[media] || (!intent.manual && !bookAutomaticUpgradeAllowed(repo, bookId, media))) {
+        const choice = repo.getJsonState<{releaseId?:number}>(bookManualSelectionKey(bookId,media));
+        // Choosing the very same release joins its automatic writer. A
+        // single selected part cannot authorize an entire automatic set.
+        const selected = choice?.releaseId !== undefined
+          ? (intent.manual || intent.parts === 1) && evidence!.assets.some(a => a.source_release_id === choice.releaseId)
+          : intent.manual;
+        if (repo.assets.editions(bookId)[media] || (choice !== null && !selected)) {
           repo.assets.setManifestationPreference(candidateId, -1);
-          rejection = intent.manual ? "Verified manual alternate" : changed;
+          rejection = selected ? "Verified manual alternate" : changed;
         }
       } else if (currentBookQualityBaseline(repo, bookId, media)?.fingerprint !== intent.baseline.fingerprint ||
           !bookAutomaticUpgradeAllowed(repo, bookId, media)) rejection = changed;

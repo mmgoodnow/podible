@@ -232,7 +232,7 @@ describe("snatch transport", () => {
       } finally { await f.close(); }
     });
 
-  test.each([true,false])("withdrawal after import recovers the asset without changing publication (staged=%s)", async staged => {
+  test.each([1,2])("returning demand publishes committed files without another search (%i parts)", async count => {
     const f = await fixture();
     try {
       convertApplication(f.db);
@@ -241,10 +241,9 @@ describe("snatch transport", () => {
       repo.catalog.recordRequest(book.id,reader.id);
       const {results,manifestationId} = await runSnatchGroup(repo,settings,{
         bookId:book.id,mediaType:"ebook",manifestation:{label:null,editionNote:null},forceManifestation:true,
-        parts:(staged ? [1,2] : [1]).map(i => ({provider:"fixture",title:book.title,url:"https://fixture.invalid/book-"+i+".pdf"})),
+        parts:Array.from({length:count},(_,i) => ({provider:"fixture",title:book.title,url:"https://fixture.invalid/book-"+i+".pdf"})),
       },{automatic:true,requiresDemand:true,bookTorrentClient:client});
-      if (staged) expect(repo.getJsonState(bookUpgradeKey(manifestationId!))).toMatchObject({status:"staged",parts:2});
-      else expect(repo.getJsonState(bookUpgradeKey(manifestationId!))).toBeNull();
+      expect(repo.getJsonState(bookUpgradeKey(manifestationId!))).toMatchObject({status:"staged",parts:count});
       const ids = [];
       for (const [index,{release,jobId}] of results.entries()) {
         const source = client.records.get(release.info_hash)!.files[0]!.path;
@@ -257,7 +256,7 @@ describe("snatch transport", () => {
         });
         ids.push(asset.assetId);
       }
-      expect(Boolean(repo.assets.editions(book.id).ebook)).toBe(!staged);
+      expect(repo.assets.editions(book.id).ebook).toBeNull();
       client.records.clear();
       expect(repo.catalog.withdrawRequest(book.id,reader.id)).toBe(true);
       const tick = operationDispatcher({repo:new BooksRepo(f.db),getSettings:()=>settings,
@@ -268,25 +267,23 @@ describe("snatch transport", () => {
         expect(repo.bookReleases.get(release.id)?.status).toBe("imported");
         expect(repo.assets.findAssetByProducer(jobId!)?.id).toBe(ids[index]);
       }
-      expect(Boolean(repo.assets.editions(book.id).ebook)).toBe(!staged);
-      if (staged) {
-        const search = spyOn(service,"runSearchBatch").mockResolvedValue({results:[],failures:[]});
-        try {
-          repo.catalog.recordRequest(book.id,reader.id);
-          const renewed = triggerAutoAcquire(repo,book.id,["ebook"]);
-          expect(await tick()).toBe(true);
-          expect(repo.getJobStatus(renewed)).toBe("succeeded");
-          expect(repo.getJsonState(bookUpgradeKey(manifestationId!))).toMatchObject({
-            status:"active",reason:"Verified initial edition",
-          });
-          const active = repo.assets.editions(book.id).ebook;
-          expect(active?.manifestation.id).toBe(manifestationId!);
-          expect(active?.containers.map(row => row.id)).toEqual(ids);
-          expect(search).not.toHaveBeenCalled();
-          expect(repo.listJobsByType("download")).toHaveLength(2);
-          expect(client.adds).toHaveLength(2);
-        } finally { search.mockRestore(); }
-      }
+      expect(repo.assets.editions(book.id).ebook).toBeNull();
+      const search = spyOn(service,"runSearchBatch").mockResolvedValue({results:[],failures:[]});
+      try {
+        repo.catalog.recordRequest(book.id,reader.id);
+        const renewed = triggerAutoAcquire(repo,book.id,["ebook"]);
+        expect(await tick()).toBe(true);
+        expect(repo.getJobStatus(renewed)).toBe("succeeded");
+        expect(repo.getJsonState(bookUpgradeKey(manifestationId!))).toMatchObject({
+          status:"active",reason:"Verified initial edition",
+        });
+        const active = repo.assets.editions(book.id).ebook;
+        expect(active?.manifestation.id).toBe(manifestationId!);
+        expect(active?.containers.map(row => row.id)).toEqual(ids);
+        expect(search).not.toHaveBeenCalled();
+        expect(repo.listJobsByType("download")).toHaveLength(count);
+        expect(client.adds).toHaveLength(count);
+      } finally { search.mockRestore(); }
     } finally { await f.close(); }
   });
 

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { cancelledExecution, executionJoin, liveExecution } from "../execution-link";
 import { bookTransferIntent } from "../../media/book-search";
+import { PENDING_EDITION_SCORE } from "../../library/asset-selection";
 import { AcquisitionParts } from "./parts";
 
 const limit = 256;
@@ -125,16 +126,22 @@ function directedProof(db: Database, status: string) {
 // One pass at installation. Keep invalid siblings in the group: filtering one
 // out could turn a damaged selection into a seemingly complete shorter one.
 export function importParts(db: Database) {
-  importGroups(db, false);
+  importGroups(db, "groups");
 }
 
 // Revision 26 already imported ordinary acquisitions. Never replay those
 // mappings, or interpret later deletion of a slot as a request to repair it.
 export function importDirectedParts(db: Database): string[] {
-  return importGroups(db, true);
+  return importGroups(db, "directed");
 }
 
-function importGroups(db: Database, directedOnly:boolean) {
+// One-time upgrade only. Reuse the existing writer proof, without inventing
+// an ordered reservation or changing a version that already owns files.
+export function stagePendingSingles(db: Database) {
+  importGroups(db, "singles");
+}
+
+function importGroups(db: Database, mode:"groups"|"directed"|"singles") {
   if (!db.inTransaction) throw new Error("Ordered choice import requires a transaction");
   const choices = new AcquisitionParts(db, () => {});
   const created: string[] = [];
@@ -196,13 +203,36 @@ function importGroups(db: Database, directedOnly:boolean) {
     let selection: z.infer<typeof staged>["selection"];
     let owner: number | null = null;
     const claims = (audioClaims.get(edition) ?? 0) + (repairClaim.get(edition) ? 1 : 0);
+    if (mode === "singles") {
+      if (raw || claims || parts.length !== 1 || first.status === "done" || first.directed) return;
+      // Before holds recorded release IDs, require both independent authority
+      // and a unique matching release. Never infer authority from a title.
+      const manual = !!db.query(`SELECT 1 FROM lifecycle_acquisitions a
+        JOIN book_offers b ON a.id='book:' || b.id
+        JOIN app_state s ON s.key='book-quality-manual:' || b.book_id || ':' || b.media_type
+        WHERE a.id=? AND a.authority IN ('independent','both') AND CASE WHEN json_valid(s.value_json)
+          THEN json_type(s.value_json,'$.releaseId') IS NULL AND s.value_json ->> '$.releaseTitle'=b.title END
+          AND NOT EXISTS (SELECT 1 FROM book_offers other WHERE other.book_id=b.book_id
+            AND other.media_type=b.media_type AND other.title=b.title AND other.id<>b.id)`).get(first.release);
+      const staged = db.run(`UPDATE manifestation_keys AS m SET preferred_score=? WHERE m.id=? AND preferred_score=0
+        AND NOT EXISTS (SELECT 1 FROM assets WHERE manifestation_id=m.id)
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_publications WHERE version_id=m.version_id)
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE version_id=m.version_id)
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_choice_parts WHERE writer_job_id=?)
+        AND EXISTS (SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND authority<>'unknown')`,
+        [PENDING_EDITION_SCORE,edition,first.writer,first.release]);
+      if (staged.changes) db.run("INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)",
+        ["book-quality-upgrade:"+edition,JSON.stringify({version:1,bookId:book,media,candidateId:edition,
+          parts:1,manual:manual || undefined,baseline:null,preflight:null,assessment:null,status:"staged",reason:null}),new Date().toISOString()]);
+      return;
+    }
     if (claims || parts.some(p => p.directed)) {
       if (raw || claims !== 1) return;
       const proven = prove(parts);
       if (!proven) return;
       parts = proven.writers;
       owner = proven.owner;
-    } else if (directedOnly) return;
+    } else if (mode === "directed") return;
     else if (raw) {
       const intent = staged.safeParse(parse(raw.value_json)).data;
       if (!intent || intent.candidateId !== edition || intent.bookId !== book || intent.media !== media ||
@@ -221,7 +251,7 @@ function importGroups(db: Database, directedOnly:boolean) {
     choices.start({ id, version:id, owner:selection?.jobId ?? owner, offers });
     parts.forEach(({writer,release,transfer},position) =>
       choices.bind({id,position,offer:offers[position]!,writer,release,transfer:transfer!}));
-    if (directedOnly) created.push(id);
+    if (mode === "directed") created.push(id);
   }
 
   let group: Part[] = [];
