@@ -71,12 +71,12 @@ export function exactCoverage(expected: readonly string[], actual: readonly stri
 // missing, still-wanted work may authorize a replacement acquisition.
 export function publicationRepair(input: {
   content: "present" | "missing" | "unknown" | "not-selected";
-  view: "present" | "missing" | "conflict" | "unknown" | "not-selected" | "unchecked";
+  view: "present" | "missing" | "conflict" | "unknown" | "not-selected";
   missingDemand: boolean;
 }) {
   const { content, view, missingDemand } = input;
   if (content === "unknown" || view === "unknown" || view === "conflict") return "blocked";
-  if (content === "present" && (view === "missing" || view === "unchecked")) return "repair-view";
+  if (content === "present" && view === "missing") return "repair-view";
   if (missingDemand) return "queue-acquisition";
   return "none";
 }
@@ -124,7 +124,13 @@ function matches(expected: ReadonlyMap<string,string>, bindings: readonly Public
 
 // The returned action belongs in the same write transaction as activation
 // and, for dispatched work, acknowledgement of the operation.
-export async function prepareActivation<T>(input: Publication<T>): Promise<() => T> {
+export function prepareActivation<T>(input: Publication<T>): Promise<() => T> {
+  return prepare(input);
+}
+
+// Recovery has already read the bindings together with the files it will
+// verify. Never take a second, potentially different snapshot for that proof.
+async function prepare<T>(input: Publication<T>, initial?: readonly PublicationBinding[]): Promise<() => T> {
   const {publisher, assertActive} = input;
   const batch = input.batch && {...input.batch, scope:[...input.batch.scope]};
   const receipts = publisher?.receipts;
@@ -159,7 +165,7 @@ export async function prepareActivation<T>(input: Publication<T>): Promise<() =>
     };
   }
 
-  const expected = snapshot(input.bindings());
+  const expected = snapshot(initial ?? input.bindings());
   const wanted = [...expected.keys()];
   if (!wanted.length) throw new Error("Empty publication");
   if (batch) assertScope(batch, wanted);
@@ -236,15 +242,15 @@ export async function recoverCommitted<T>(input: {
   input.assertActive();
   const current = selection(input.read());
   if (!current.bindings.length) return null;
-  const proof = snapshot(current.bindings);
-  const verified = await input.verify(current.files);
-  const action = publicationRepair({ content: verified ? "present" : "unknown", view: "unchecked", missingDemand: false });
-  if (action !== "repair-view") throw new Error(input.unavailable);
-  const receipt = input.transaction(() => {
-    input.assertActive();
-    if (!matches(proof, selection(input.read()).bindings)) throw new Error(input.changed);
-    return input.acknowledge();
-  });
+  const commit = await prepare<T>({
+    assertActive: () => input.assertActive(),
+    bindings: () => selection(input.read()).bindings,
+    verify: () => input.verify(current.files),
+    changed() { throw new Error(input.changed); },
+    unverified() { throw new Error(input.unavailable); },
+    promote: () => input.acknowledge(),
+  }, current.bindings);
+  const receipt = input.transaction(commit);
   input.assertActive();
   await input.reconcile(receipt);
   input.assertActive();

@@ -86,16 +86,25 @@ test("repair needs surviving bytes and replacement needs independent evidence of
   expect(publicationRepair({content:"present",view:"present",missingDemand:false})).toBe("none");
 });
 
-test.each(["intact","selection","path","conflict","absent","gone"])(
+test.each(["intact","selection","path","conflict","absent","gone","lost lease","changed under lock"])(
   "committed recovery checks one physical file for both members: %s", async state => {
     const file = { id:"shared", path:"first", size:10 };
     const members = ["a","b"].map(itemId => ({ itemId,identity:"1",files:[{...file}] }));
     if (state === "conflict") members[0]!.files[0]!.size++;
     const effects:string[] = [];
+    let locked = false;
+    let reads = 0;
     const recover = recoverCommitted({
-      read:() => state === "gone" ? [] : members,
-      assertActive() {},
-      transaction:commit => commit(),
+      read() {
+        expect(locked).toBe(reads++ > 0);
+        return state === "gone" ? [] : members;
+      },
+      assertActive() { if (locked && state === "lost lease") throw new Error("expired"); },
+      transaction(commit) {
+        locked = true;
+        if (state === "changed under lock") members[0]!.identity = "new";
+        try { return commit(); } finally { locked = false; }
+      },
       async verify(files) {
         expect(files).toEqual([file]);
         effects.push("verify");
@@ -103,8 +112,8 @@ test.each(["intact","selection","path","conflict","absent","gone"])(
         if (state === "path") for (const member of members) member.files[0]!.path = "second";
         return state !== "absent";
       },
-      acknowledge() { effects.push("ack"); },
-      async reconcile() { effects.push("repair"); },
+      acknowledge() { expect(locked).toBe(true); effects.push("ack"); },
+      async reconcile() { expect(locked).toBe(false); effects.push("repair"); },
       changed:"changed", unavailable:"unavailable",
     });
     if (state === "intact") {
@@ -114,7 +123,9 @@ test.each(["intact","selection","path","conflict","absent","gone"])(
       expect(await recover).toBeNull();
       expect(effects).toEqual([]);
     } else {
-      await expect(recover).rejects.toThrow(state === "conflict" ? "Conflicting" : state === "absent" ? "unavailable" : "changed");
+      const failure = state === "conflict" ? "Conflicting" : state === "absent" ? "unavailable"
+        : state === "lost lease" ? "expired" : "changed";
+      await expect(recover).rejects.toThrow(failure);
       expect(effects).toEqual(state === "conflict" ? [] : ["verify"]);
     }
   });
