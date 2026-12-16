@@ -15,58 +15,48 @@ acquisition, transfer, ownership, publication, scheduling or retention tables,
 or new conditionals in their owners. A passing isolated album test is evidence
 for one layer, not for integration with the server.
 
-### Attack plan (2026-12-16, local main)
+### Replacement plan (2026-12-16)
 
-**The remaining problem is who directs the work.** Shared storage and
-the acquisition loop are real. But an adapter can still run an entire
-workflow. Adding a family means deciding how to put those pieces together
-again. This order supersedes earlier next steps and percentage estimates.
+**Build against the [product contract](lifecycle-requirements.md), then
+switch all families together.** This replaces the incremental family plan
+and earlier progress estimates. No per-family rollout, dual writes or
+permanent compatibility layer. One integration switch does not mean
+debugging the first run on the only live library.
 
-```text
-Today: request -> dispatcher -> shared lease and waits
-                                  | movie     -> assemble stages -> acquire
-                                  | TV        -> assemble stages -> acquire
-                                  | book      -> acquire -> separate download/import jobs
-                                  | item      -> assemble stages -> acquire (album test)
+1. **Define the outcomes first (current).** Review the numbered scenarios
+   against user journeys and failure consequences. Map every lifecycle entry
+   in [job policy](../src/job-types.ts) to a scenario or an explicit non-goal.
+   Write black-box acceptance fixtures from these outcomes, not golden copies
+   of current outputs. Identify safety-critical unknowns before building.
+2. **Build one replacement off the live path.** Keep proven SQLite records,
+   operations and provider clients where they satisfy the contract. Replace
+   control flow, not every dependency. One engine consumes commands and
+   observations, commits intent under a claim and dispatches bounded effects.
+   Families provide typed facts and rules, not a run callback. Exercise all
+   families against the same harness; no production switch during construction.
+3. **Switch the entire application locally.** In one integration change route
+   requests, feeds, imports, recovery, reuse and maintenance through the new
+   engine. Remove superseded runners, their registrations and alternate write
+   paths. Translate outstanding work once offline, accounting for every live
+   claim and ambiguous effect. Keep the old baseline in Git, not in the app.
+4. **Break it and fix it.** Run the full suite, contract scenarios, mixed
+   workloads and crash matrix on isolated fresh and converted copies. Record
+   each mismatch by requirement ID and disposition. Fix real regressions;
+   rewrite or remove incidental assertions with reasons. Block release on
+   unexplained effects, missing history, lost work or unsafe cleanup. Prove
+   the album uses the same composition and enforce write/dependency boundaries.
+5. **Release separately.** Independent review of demonstrated risks, normal
+   acceptance, isolated migration and previous-image restore rehearsal first.
+   With explicit cutover authorization, drain writers, preserve the closed
+   original and deploy via normal CD. Verify all families and in-flight work.
+   Follow the rollback constraints below. Never use the live client for
+   side-by-side replay.
 
-Goal:  request -> dispatcher -> one persisted acquisition -> verified versions
-                                    |          |
-                              family rules   client, storage and publisher I/O
-```
-
-Evidence: [five handler entries](../src/worker/media-adapters.ts) share
-[a claim wrapper](../src/worker/acquisition-operation.ts), but its run
-callback can return the next transition. [Movies](../src/movies/acquisition.ts),
-[TV](../src/tv/acquisition.ts), [books](../src/worker/acquire.ts) and
-[items](../src/worker/item-operation.ts) each configure
-[acquire](../packages/engine/acquisition.ts). [Book downloads](../src/worker/downloads.ts)
-can resume separately. The [album test](../test/integration/album-lifecycle.test.ts)
-injects the item registry and services into the actual server and dispatcher.
-It proves the extension works, not that normal requests use that implementation.
-
-**Boundary:** job types identify existing work, not different algorithms.
-The worker loads the persisted choice, covered items, transfer parts and
-publication evidence under the claim. The engine picks the next action,
-records intent before writes and reconciles uncertain results on restart.
-Families interpret offers, coverage, preferences and file contents. Providers
-perform effects and report evidence. Neither schedules the next step.
-Keep the existing engine; don't promote the item worker to a parallel platform.
-
-| Order | Change and deletion | Evidence required to move on |
-|---|---|---|
-| 1. Movie + album | Put normal movie requests and the synthetic family through one stage builder and restart path. Remove their independent orchestration for initial acquisition and upgrade. Keep existing request and job IDs. | Through the server and dispatcher, interrupt registration and publication separately. Both resume without a second write; failed verification leaves the old version active. The test adds a family and fake external services, not a workflow. |
-| 2. Packs + multipart | Move TV and books onto that path. One acquisition owns many items and many transfers. Preserve existing producer IDs as evidence, not independent control loops. Delete delegated vs inline progression and family acquisition runners. | One pack covers several episodes; several parts form one edition. Restart with one part missing, withdraw one requester, then finish. No duplicate add, incomplete publication, stopped shared pack or substitution of an explicit performance. |
-| 3. Reuse + repair | Use the same choice, inventory and registration history for reuse and replacement. Delete independent receipt-based recovery decisions. Keep seed-only registration incapable of downloading repair bytes. | Lose a client reply, report a defect during registration, restart. Account for the actual client registration even if commit was refused. No second add or silent orphan. |
-| 4. Withdrawal through retirement | Remove the item worker's private retirement sequence and parallel cleanup decisions. Drive grace, eviction, restoration and seed review from shared demand and ownership. | Run the same interrupted cleanup scenarios across all four families. Returning demand, unknown ownership, shared files and unmet seed time must each prevent unsafe removal. |
-| 5. Enforce and release | Restrict workflow entry points and writes to their owners. Remove remaining bypasses. Check activity, diagnostics and metrics against the same decisions. | Mixed workloads on fresh and converted copies; unknown family rejected before effects; lease stalls bounded; full acceptance, independent review of demonstrated risks, parity and previous-image restore. |
-
-**How to pick the next change:** start at the first unmet row. Follow one
-real request across a restart and identify the production code that will
-disappear. A helper extraction, test count or file move is not a milestone.
-Report which paths converged, what was deleted, what was exercised and
-what still diverges. Interrupt for reproducible safety failures, not
-speculative review suggestions. No new general migration framework for one
-installation. The revision 35 release gate below is separate from local work.
+Baseline: [the dispatcher](../src/worker/media-adapters.ts) shares leases
+but delegates whole workflows. The [album fixture](../test/integration/album-lifecycle.test.ts)
+supplies services the ordinary application does not. Green tests on this
+baseline do not establish replacement coverage. Report contract outcomes
+proven, outstanding and blocked, plus old paths actually removed.
 
 ### Production handoff (2026-12-15 Pacific)
 
