@@ -12,40 +12,55 @@ const progress = z.object({
   }),
 });
 
-const located = z.object({
-  v: z.literal(1), name: z.string(), source: z.string(), client: z.string(),
-  root: z.string(), path: z.string(),
-  needsOwner: z.literal(true).optional(),
-  attachment: z.json().optional(),
-  saved: progress.optional(),
-}).strict();
-
-const registered = z.strictObject({
-  v:z.literal(2), attachment:z.json(),
-  members:z.array(z.strictObject({
-    id:z.string(),clientId:z.string(),nativeId:z.string(),source:z.string(),saved:progress.optional(),
-  })).min(1),
+const identity = {clientId:z.string(),nativeId:z.string(),source:z.string(),saved:progress.optional()};
+const subscription = z.strictObject({
+  v:z.literal(2), name:z.string().optional(), attachment:z.json().optional(), needsOwner:z.literal(true).optional(),
+  members:z.array(z.union([
+    z.strictObject({...identity,id:z.string()}),
+    z.strictObject({...identity,location:z.strictObject({rootId:z.string(),relativePath:z.string()})}),
+  ])).min(1),
 });
-const subscription = z.discriminatedUnion("v",[located,registered]);
+type Subscription = z.infer<typeof subscription>;
 export const transferStage = "observe-transfer";
 const stage = transferStage;
 type Json = z.infer<ReturnType<typeof z.json>>;
 type Wait = Extract<Transition,{to:"waiting"|"ready"}>;
 type Registration = {id:string;clientId:string;nativeId:string};
 
-export function transferSubscription(name:string, ref:TorrentRef, location:DownloadLocation, attachment?:Json) {
-  return located.parse({v:1,name,source:"torrent:"+ref.nativeId.toLowerCase(),
-    client:ref.clientId,root:location.rootId,path:location.relativePath,
-    ...(attachment === undefined ? {} : {attachment})});
+function member({clientId,nativeId}:TorrentRef) {
+  return {clientId,nativeId,source:"torrent:"+nativeId.toLowerCase()};
 }
 
-export function savedSubscription(value:z.infer<typeof located>, state:string|null, allowNewName = false) {
-  const previous = located.parse(JSON.parse(state ?? "null"));
-  if (allowNewName && previous.name !== value.name) return;
-  if (previous.name !== value.name || previous.source !== value.source || previous.client !== value.client ||
-      previous.root !== value.root || previous.path !== value.path)
+export function transferSubscription(name:string, ref:TorrentRef, location:DownloadLocation, attachment?:Json): Subscription {
+  const {rootId,relativePath} = location;
+  const id = member({clientId:ref.clientId,nativeId:ref.nativeId.toLowerCase()});
+  return {v:2,name,members:[{...id,location:{rootId,relativePath}}],
+    ...(attachment === undefined ? {} : {attachment})};
+}
+
+function registered(transfers:Registration[], attachment?:Json): Subscription {
+  return {v:2,members:transfers.map(t => ({...member(t),id:t.id})),attachment};
+}
+
+function sameMember(a:Subscription["members"][number], b:Subscription["members"][number]) {
+  return a.clientId===b.clientId && a.nativeId===b.nativeId && a.source===b.source &&
+    ("id" in a ? "id" in b && a.id===b.id : "location" in b &&
+      a.location.rootId===b.location.rootId && a.location.relativePath===b.location.relativePath);
+}
+
+export function savedSubscription(value:Subscription, state:string|null, allowNext = false) {
+  const previous = subscription.parse(JSON.parse(state ?? "null"));
+  if (allowNext && previous.name !== undefined && value.name !== undefined && previous.name !== value.name) return;
+  if (previous.name !== value.name || previous.members.length !== value.members.length ||
+      previous.members.some((m,i) => !sameMember(m,value.members[i]!)))
     throw new Error("Transfer subscription changed identity");
   return previous;
+}
+
+export function waitingForTransfers(current:Subscription, saved:readonly (SavedProgress|undefined)[], deadline:number) {
+  if (current.members.length !== saved.length) throw new Error("Missing transfer subscription");
+  const members = current.members.map((m,i) => saved[i] ? {...m,saved:saved[i]} : m);
+  return {to:"waiting" as const,stage,state:{...current,members},deadline};
 }
 
 export function transferAttachment(claim: Claim) {
@@ -125,26 +140,35 @@ export async function acquisitionTurn<T>(ops: Pick<OperationStore,"checkpoint" |
   const suspended = new Error("Acquisition suspended");
   let next: Wait | undefined;
   let attachment: Json | undefined;
-  let current: z.infer<typeof located> | undefined;
-  let registration: z.infer<typeof registered> | undefined;
+  let current: Subscription | undefined;
   function suspend(step: Wait): never {
     if (next) throw new Error("Conflicting acquisition waits");
     next = step;
     throw suspended;
   }
   const deadline = (delay:number) => now() + Math.max(1,Math.ceil(delay));
+  // Persist the watch set under the current lease before the client read.
+  // A racing completion increments wake_seq and wins over parking.
+  function subscribe(value:Subscription) {
+    for (const m of value.members) {
+      const prior = current?.members.find(p => sameMember(m,p));
+      if (prior?.saved) m.saved = prior.saved;
+    }
+    current = value;
+    ops.checkpoint(claim,value,stage);
+    return value.members.map(m => m.saved);
+  }
+  function parkGroup(saved:(SavedProgress|undefined)[],delay:number) {
+    if (!current) throw new Error("Missing transfer subscription");
+    return suspend(waitingForTransfers(current,saved,deadline(delay)));
+  }
   const transferWait: TransferWait = {
-    begin(name, ref, location) {
+    begin(name,ref,location) {
       const value = transferSubscription(name,ref,location,attachment);
-      const previous = claim.stage === stage ? savedSubscription(value,claim.state_json,true) : null;
-      if (!previous) return suspend({to:"ready",stage,state:value});
-      current = value;
-      return previous.saved;
+      if (claim.stage === stage) current = savedSubscription(value,claim.state_json,true);
+      return subscribe(value)[0];
     },
-    park(saved, delay) {
-      if (!current) throw new Error("Missing transfer subscription");
-      return suspend({to:"waiting",stage,state:located.parse({...current,saved}),deadline:deadline(delay)});
-    },
+    park: (saved,delay) => parkGroup([saved],delay),
   };
   try {
     const result = await run({
@@ -155,30 +179,14 @@ export async function acquisitionTurn<T>(ops: Pick<OperationStore,"checkpoint" |
         return suspend({to:"waiting",stage:"wait-provider",deadline:deadline(delay),state});
       },
       resumeGroup(transfers) {
-        // Authenticate the entire interrupted choice before recovery can replace it.
-        const prior = registered.parse(JSON.parse(claim.state_json ?? "null"));
-        if (prior.members.length !== transfers.length || prior.members.some((saved,i) => {
-          const {id,clientId,nativeId} = transfers[i]!;
-          return saved.id !== id || saved.clientId !== clientId || saved.nativeId !== nativeId ||
-            saved.source !== "torrent:"+nativeId.toLowerCase();
-        })) throw new Error("Transfer subscription changed identity");
-        registration = prior;
+        // Authenticate the interrupted choice before recovery can replace it.
+        current = savedSubscription(registered(transfers),claim.state_json);
       },
       subscribeGroup(transfers,receipt) {
-        if (claim.stage === stage && !registration) throw new Error("Unvalidated transfer subscription");
-        const members = transfers.map(({id,clientId,nativeId}) => {
-          const prior = registration?.members.find(m => m.id===id && m.clientId===clientId && m.nativeId===nativeId);
-          return {id,clientId,nativeId,source:"torrent:"+nativeId.toLowerCase(),...prior?.saved && {saved:prior.saved}};
-        });
-        registration = registered.parse({v:2,members,attachment:receipt});
-        ops.checkpoint(claim,registration,stage);
-        return members.map(m => m.saved);
+        if (claim.stage === stage && !current) throw new Error("Unvalidated transfer subscription");
+        return subscribe(registered(transfers,receipt));
       },
-      parkGroup(saved,delay) {
-        if (!registration || registration.members.length !== saved.length) throw new Error("Missing transfer subscription");
-        const members = registration.members.map((member,i) => saved[i] ? {...member,saved:saved[i]} : member);
-        return suspend({to:"waiting",stage,state:registered.parse({...registration,members}),deadline:deadline(delay)});
-      },
+      parkGroup,
     });
     if (next) throw new Error("Acquisition ignored a pending wait");
     return {parked:false,result};

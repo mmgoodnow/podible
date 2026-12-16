@@ -290,7 +290,6 @@ test(`lost acknowledgement of a reused movie repairs the missing target view wit
     const original = s.enqueue();
     const tick = operationDispatcher(s.context);
     expect(await tick()).toBe(true);
-    expect(await tick()).toBe(true);
     expect(s.repo.operations.signalTransfers("torrent:" + offer.infoHash)).toBe(1);
     expect(await tick()).toBe(true);
     expect(s.repo.getJobStatus(original.job_id!)).toBe("succeeded");
@@ -636,6 +635,7 @@ test("a movie restart rejects conflicting transfer keys before recording a rejec
     decision.transfer.offer.key = decision.transfer.selection.offerKey = unrelated.key;
     s.repo.movies.decision(acquisition.id, decision);
     s.fixture.addOffer("replacement", 1280);
+    expect(s.repo.operations.signalTransfers("torrent:" + healthy.infoHash)).toBe(1);
 
     using db = openDatabase(path.join(s.root, "app.sqlite"));
     const repo = new BooksRepo(db);

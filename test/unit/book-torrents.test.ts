@@ -142,7 +142,6 @@ test.each(["complete", "ordinary stall", "explicit stall", "manual stall"])("app
       downloadNetworkAvailable: async () => true };
     const step = () => operationDispatcher({ ...ctx, repo: new BooksRepo(f.db) })();
     expect(await step()).toBe(true);
-    expect(await step()).toBe(true);
     if (scenario !== "complete") {
       expect(f.repo.getJobStatus(job.id)).toBe("cancelled");
       const replacements = f.repo.listJobsByType("acquire").filter(j => j.id !== edition?.audioEditionRequestId);
@@ -152,7 +151,6 @@ test.each(["complete", "ordinary stall", "explicit stall", "manual stall"])("app
         const first = f.repo.listJobsByType("acquire")[0]!;
         f.repo.markJobCancelled(first.id);
         f.repo.retryJob(job.id);
-        await step();
         await step();
         expect(f.repo.getJobStatus(job.id)).toBe("cancelled");
         const replacement = f.repo.listJobsByType("acquire").filter(j => j.id !== first.id);
@@ -183,7 +181,6 @@ test.each(["removed", "client", "root token", "root path", "unchanged", "legacy 
       const id = f.repo.getJobExecution(job.id)!.run_id;
       const step = () => operationDispatcher({ repo: new BooksRepo(f.db), getSettings: () => f.settings,
         bookTorrentClient: f.client, onLog() {} })();
-      expect(await step()).toBe(true);
       await fs.writeFile(record.files[0]!.path, "0123456789");
       Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: 10 });
       spyOn(f.client, "files").mockRejectedValueOnce(new Error("Interrupted inspection"));
@@ -220,7 +217,6 @@ test("interrupted completion resumes the same verified import without polling th
     const { release, record } = await f.attach();
     f.repo.createJob({ type: "download", releaseId: release.id, bookId: f.book.id, payload: {} });
     const step = operationDispatcher({ repo: f.repo, getSettings: () => f.settings, bookTorrentClient: f.client, onLog() {} });
-    await step();
     await fs.writeFile(record.files[0]!.path, "0123456789");
     Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: 10 });
     f.db.exec(`CREATE TRIGGER interrupt BEFORE UPDATE ON operations WHEN NEW.kind='download' AND NEW.status='done'

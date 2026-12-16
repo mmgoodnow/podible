@@ -77,9 +77,7 @@ function fixture() {
       await runSnatchGroup(repo,settings,{bookId:book.id,mediaType:"ebook",manifestation:{label:null,editionNote:null},parts},
         {automatic:true,requiresDemand:true,bookTorrentClient:client});
       for (const hash of hashes) client.records.get(hash)!.snapshot.state = state;
-      expect(await tick()).toBe(true);
       expect(client.batches).toHaveLength(0);
-      for (const i of [0,1,2]) expect(op(i)).toMatchObject({stage:"observe-transfer",status:"ready"});
     },
     reopen() {db.close();db=openDatabase(file);repo=new BooksRepo(db);},
     complete(i:number) {
@@ -100,8 +98,9 @@ test.each(["automatic","manual","withdrawn","joined","late join","exhausted","ot
   "a first edition waits for publication after the file claim: %s", async scenario => {
     using f = fixture();
     const first = await f.one(0,scenario === "manual" ? "manual" : "automatic");
-    f.complete(0);
     expect(await f.tick()).toBe(true);
+    f.complete(0);
+    expect(f.signal(0)).toBe(1);
     // Fail only the publication transaction. The file must survive, but
     // neither the library nor a reader should see the candidate yet.
     f.db.exec(`CREATE TEMP TRIGGER interrupt_promotion BEFORE UPDATE OF preferred_score ON manifestation_keys
@@ -207,8 +206,9 @@ test.each([1,3])("a restart uses the recorded destinations for %i parts without 
 test.each(["redirect","missing assignment","reassigned during commit"])("a single download cannot publish after %s", async failure => {
   using f = fixture();
   await f.one(0,"automatic");
-  f.complete(0);
   expect(await f.tick()).toBe(true);
+  f.complete(0);
+  expect(f.signal(0)).toBe(1);
   const writer = f.job(0).id;
   const other = f.repo.assets.addManifestation({bookId:f.book.id,kind:"ebook",label:"Other"});
   if (failure === "reassigned during commit") {
@@ -266,11 +266,13 @@ test("one dispatcher turn observes three transfers and routes completed siblings
   expect(f.client.resumes).toEqual([]);
 });
 
-test("a wake racing a group read survives restart, without parking the member on a stale snapshot", async () => {
+test.each(["first","later"])("a wake racing the %s group read survives restart without parking on stale progress", async when => {
   using f = fixture();
   await f.start();
-  await f.tick();
-  expect(f.signal(0)).toBe(1);
+  if (when === "later") {
+    await f.tick();
+    expect(f.signal(0)).toBe(1);
+  }
   f.client.duringRead = () => {
     f.complete(2);
     expect(f.signal(2)).toBe(1);

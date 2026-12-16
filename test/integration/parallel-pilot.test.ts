@@ -97,7 +97,7 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
       if (fault === "transfer") {
         const op = repo.operations.get(runId)!;
         expect(op).toMatchObject({ stage: "observe-transfer", status: "waiting", lease: null });
-        expect(JSON.parse(op.state_json!).saved.progress.lastBytes).toBeGreaterThan(0);
+        expect(JSON.parse(op.state_json!).members[0].saved.progress.lastBytes).toBeGreaterThan(0);
       }
       if (changeMember) {
         const member = Array.from(new Bun.Glob("downloads/**/E1.mkv").scanSync({ cwd: root, onlyFiles: false }));

@@ -27,7 +27,7 @@ instead of shipping the historical installer. Use the pinned old image with the 
 for rollback rehearsal, not the new binary on unconverted storage.
 
 **Compatibility floor:** Cyprus is the only deployment. Support fresh installs,
-revision 31 (the cutover build) and revision 32, not intermediate development
+revisions 31 (the cutover build), 32 and 33, not intermediate development
 schemas. Never rebuild lost writer grants or multipart choices on restart.
 The [local rehearsal](../scripts/check-worker-upgrade.ts) uses `2dd217dc`
 to create a mixed library. It compares the prior rows after upgrade, exercises
@@ -184,6 +184,21 @@ the same writer waits through an outage, then replaces the choice once for
 the stalled part. A rechecking client cannot authorize retirement.
 Book parts still have separate writers; the observer cannot act under a
 sibling's lease.
+
+**Revision 33:** [All subscriptions](../src/worker/transfer-wait.ts) use
+ordered members and one wake query. The first read runs under the original
+lease instead of scheduling an extra turn for books, movies and TV. The
+[group test](../test/integration/transfer-group.test.ts) reproduced a missed
+completion on first enrollment. Peers now subscribe before the first read
+and remain due if the observer crashes. A concurrent signal invalidates the
+observer's snapshot of the peer, including across restart.
+
+Local evidence: [operation tests](../test/unit/operations.test.ts) interrupt
+the checkpoint upgrade from 31 and 32 and retry without losing clock, owner
+or attachment. Separately, build `f5c9c5a1` wrote a sleeping transfer to a
+scratch database. Its upgraded copy retained the deadline, attachment,
+offline state and byte count and accepted a wake; the old build reopened
+and woke the untouched original. No live database was used.
 
 ### Code size checkpoint
 

@@ -8,7 +8,7 @@ import { matchesTorrent, downloadComplete, type DownloadProgress } from "../medi
 import { TorrentNotFoundError, type DownloadLocation, type TorrentRef, type TorrentSnapshot } from "../media/torrent-client";
 import type { BooksRepo } from "../repo";
 import { passiveWait } from "@podible/engine/observation";
-import { savedSubscription, transferStage, transferSubscription } from "./transfer-wait";
+import { savedSubscription, transferStage, transferSubscription, waitingForTransfers } from "./transfer-wait";
 
 type Member = {ref:TorrentRef;location:DownloadLocation};
 type Subscriber = Member & {
@@ -49,14 +49,19 @@ export function groupObservation(repo:Store, claim:Claim, input:{
       if (!op || op.id === claim.id || op.kind !== claim.kind || op.lease || op.failures ||
           (op.status !== "ready" && op.status !== "waiting") ||
           (op.stage !== input.name && op.stage !== transferStage)) return [];
-      const job = repo.getJob(writer);
+      let job = repo.getJob(writer);
       if (!job || job.status !== "queued" || job.type !== claim.kind || input.choice(job)?.id !== choice.id) return [];
       const member = input.subscriber(job);
       if (!member || !member.current()) return [];
       const value = subscription(member);
       if (op.stage === input.name && op.status === "ready" && op.state_json === null) {
-        if (!ops.shareObservation(claim,op,{to:"ready",stage:transferStage,state:value})) return [];
+        // Ready operations ignore completion signals. Subscribe immediately
+        // but leave the peer due in case the reader crashes or loses a race.
+        if (!ops.shareObservation(claim,op,{to:"waiting",stage:transferStage,state:value,deadline:Date.now()})) return [];
         op = ops.get(link.run_id)!;
+        // Enrollment changes the projected due time. Fence the read against
+        // the enrolled state, not the state before our own write.
+        job = repo.getJob(writer)!;
       }
       if (op.stage !== transferStage) return [];
       const previous = savedSubscription(value,op.state_json);
@@ -65,7 +70,7 @@ export function groupObservation(repo:Store, claim:Claim, input:{
     });
     return {choice,peers};
   });
-  if (!enrolled?.peers.length || claim.stage !== transferStage) return;
+  if (!enrolled?.peers.length) return;
   const {choice,peers} = enrolled;
   const group = [input.owner,...peers.map(peer => peer.member)];
   return async () => {
@@ -83,8 +88,9 @@ export function groupObservation(repo:Store, claim:Claim, input:{
             !isDeepStrictEqual(live,job) || !member.current()) continue;
         const seen = snapshot[i+1];
         const complete = !!seen && downloadComplete(seen);
-        const wait = seen && !complete && !previous.saved?.offline &&
-          passiveWait(seen,previous.saved?.progress ?? member.initialProgress?.(seen));
+        const watched = previous.members[0]!;
+        const wait = seen && !complete && !watched.saved?.offline &&
+          passiveWait(seen,watched.saved?.progress ?? member.initialProgress?.(seen));
         if (!complete && !wait) {
           // A due action requires its own lease and a fresh read. Don't
           // have every paused part repeat the entire batch on startup.
@@ -94,8 +100,7 @@ export function groupObservation(repo:Store, claim:Claim, input:{
           continue;
         }
         const applied = ops.shareObservation(claim,op,wait
-          ? {to:"waiting",stage:transferStage,state:{...previous,saved:{progress:wait.progress,offline:false}},
-            deadline:Date.now()+wait.delay}
+          ? waitingForTransfers(previous,[{progress:wait.progress,offline:false}],Date.now()+wait.delay)
           : {to:"ready",stage:"inspect",state:member.inspection});
         if (applied) member.observed(complete);
       }

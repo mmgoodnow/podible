@@ -1,6 +1,6 @@
 import { providerStep } from "../../src/worker/provider-step";
 import { ProviderFailure } from "../../src/media/provider-failure";
-import { acquisitionTurn } from "../../src/worker/transfer-wait";
+import { acquisitionTurn, transferAttachment } from "../../src/worker/transfer-wait";
 import type { TransferWait } from "../../src/worker/media-completion";
 import { waitForTorrentCompletion } from "../../src/worker/media-completion";
 import { Database } from "bun:sqlite";
@@ -28,8 +28,10 @@ test.each(["transfer","provider"] as const)("a %s wait keeps its lease until the
   let competing;
   const result = await acquisitionTurn(f.a,claim,async waits => {
     try {
-      if (reason === "transfer") waits.transferWait.begin("copy",
-        {clientId:"client",nativeId:"id"}, {rootId:"root",relativePath:"path"});
+      if (reason === "transfer") {
+        waits.transferWait.begin("copy",{clientId:"client",nativeId:"id"}, {rootId:"root",relativePath:"path"});
+        waits.transferWait.park({offline:false,progress:{lastBytes:1,progressedAt:100,startedAt:100}},1000);
+      }
       return waits.deferProvider(1000);
     } finally {
       await Promise.resolve();
@@ -41,7 +43,7 @@ test.each(["transfer","provider"] as const)("a %s wait keeps its lease until the
   expect(competing).toBeNull();
   if (!result.parked) throw new Error("Expected suspension");
   f.a.advance(claim,() => result.next);
-  expect(f.b.get(claim.id)).toMatchObject({status:reason === "transfer" ? "ready" : "waiting",lease:null});
+  expect(f.b.get(claim.id)).toMatchObject({status:"waiting",lease:null});
 });
 
 test("stage state survives retry and lease loss but never bleeds into another stage", () => {
@@ -79,6 +81,36 @@ function fixture() {
   return { a, b, db, tick: (ms: number) => { now += ms; },
     [Symbol.dispose]() { second.close(); db.close(); rmSync(root, { recursive: true, force: true }); } };
 }
+
+test.each([31,32])("revision %i keeps the clock and attachment while upgrading a sleeping transfer exactly once", async prior => {
+  using f = fixture();
+  const attachment = {selection:"original",files:[1,2]};
+  const saved = {offline:true,progress:{lastBytes:4,startedAt:10,progressedAt:30,awaitingStart:true}};
+  const original = {v:1,name:"first",client:"daemon",source:"torrent:abcd",root:"media",path:"pack",
+    needsOwner:true,attachment,saved};
+  f.a.advance(f.a.claim(kind,limits)!,()=>({to:"waiting",stage:"observe-transfer",deadline:500,state:original}));
+  if (prior===31) f.db.exec("DROP TABLE lifecycle_writer_destinations");
+  f.db.run("UPDATE lifecycle_installation SET revision=?",[prior]);
+  const before = f.a.get("one")!;
+  f.db.exec("CREATE TEMP TRIGGER interrupt BEFORE UPDATE ON lifecycle_installation BEGIN SELECT raise(ABORT,'interrupt'); END");
+  expect(() => initializeApplication(f.db)).toThrow("interrupt");
+  expect(f.b.get("one")).toEqual(before);
+  f.db.exec("DROP TRIGGER interrupt");
+  initializeApplication(f.db);
+  const current = f.a.get("one")!;
+  expect(current).toEqual({...before,state_json:expect.any(String)});
+  expect(JSON.parse(current.state_json!)).toMatchObject({v:2,needsOwner:true,members:[{saved}]});
+  initializeApplication(f.db);
+  expect(f.a.get("one")).toEqual(current);
+  expect(f.b.signalTransfers("torrent:abcd")).toBe(1);
+  const claim = f.a.claim(kind,limits)!;
+  expect(transferAttachment(claim)).toEqual(attachment);
+  await acquisitionTurn(f.a,claim,async waits => {
+    waits.carry(attachment);
+    expect(waits.transferWait.begin("first",{clientId:"daemon",nativeId:"ABCD"},
+      {rootId:"media",relativePath:"pack"})).toEqual(saved);
+  });
+});
 
 test("one observed group can advance idle siblings but not absorb a concurrent signal or lease", () => {
   using f = fixture();
@@ -185,8 +217,7 @@ test("SQLite subscribes before reading and rechecks completion after a deferred 
       resumeWhenStable:async () => { starts++; },
     }),() => 100);
   expect(await run(f.a)).toEqual({parked:true});
-  expect(reads).toBe(0);
-  expect(await run(f.a)).toEqual({parked:true});
+  expect(reads).toBe(1);
   expect(starts).toBe(1);
   expect(f.b.signalTransfers("torrent:" + ref.nativeId)).toBe(1);
   expect(await run(f.b)).toMatchObject({parked:false,result:{complete:true}});
@@ -216,8 +247,9 @@ test.each(["movie", "tv", "books"])("SQLite transfer signals survive a race and 
     } }), () => now);
   }
   expect(await run()).toEqual({ parked: true });
-  expect(reads).toBe(0);
-  expect(await run()).toEqual({ parked: true });
+  expect(reads).toBe(1);
+  const checkpoint = JSON.parse(f.b.get("one")!.state_json!);
+  expect(checkpoint.members).toMatchObject([{...ref,source,location,saved:{progress:{startedAt:100}}}]);
   expect(f.b.get("one")!.due_ms).toBe(now);
   expect(await run()).toEqual({ parked: true });
   tick(700);

@@ -144,8 +144,8 @@ export class OperationStore extends Operations {
     const now = this.clock();
     let query = wakeQuery(now).where("stage", "=", stage).where("status", "in", ["waiting", "running"]);
     if (stage === "observe-transfer" && source !== undefined) {
-      query = query.where(sql<boolean>`(json_extract(state_json,'$.source')=${source} OR EXISTS (
-        SELECT 1 FROM json_each(state_json,'$.members') m WHERE m.value ->> '$.source'=${source}))`);
+      query = query.where(sql<boolean>`EXISTS (
+        SELECT 1 FROM json_each(state_json,'$.members') m WHERE m.value ->> '$.source'=${source})`);
     } else if (source !== undefined) query = query.where(prefix
       ? sql<string>`substr(json_extract(state_json,'$.source'),1,${source.length})`
       : sql<string>`json_extract(state_json, '$.source')`, "=", source);

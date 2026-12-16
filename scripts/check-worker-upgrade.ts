@@ -111,7 +111,7 @@ async function checkMixedLibrary() {
       const rows = (source:Database) => source.query(sql).values().map(row => JSON.stringify(row)).sort();
       assert.deepEqual(rows(db),rows(original),table);
     }
-    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[32]]);
+    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[33]]);
     const repo = new BooksRepo(db);
     assert.deepEqual(repo.activityReads.decisionCounts(Date.now()),[]);
     assert.equal(repo.activityReads.decisions([repo.movies.acquisition(1)!.job_id!]).size,0);

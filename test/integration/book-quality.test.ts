@@ -863,7 +863,6 @@ for (const at of ["queued", "search", "add", "lost-reply", "manual-after-lost", 
       if (child) {
         const download = repo.listJobsByType("download")[0]!;
         const tick = () => operationDispatcher({...ctx,repo:new BooksRepo(f.db)})();
-        expect(await tick()).toBe(true); // subscribe
         const inspect = client.inspect.bind(client);
         if (at === "handoff") withdraw();
         else if (at === "resume-read") {
@@ -925,7 +924,6 @@ for (const at of ["queued", "search", "add", "lost-reply", "manual-after-lost", 
       }
       if (wanted) {
         const tick = operationDispatcher({...ctx,repo:new BooksRepo(f.db)});
-        expect(await tick()).toBe(true);
         expect(await tick()).toBe(true);
         expect(client.resumes).toEqual([infoHash]);
       }
@@ -1125,7 +1123,7 @@ for (const outcome of ["blocked", "changed-location", "manual-hold", "listing-re
   });
 }
 
-for (const stage of ["observe-transfer", "inspect"]) {
+for (const stage of ["download", "observe-transfer", "inspect"]) {
   test.each(["automatic", "fixed", "manual hold before replacement"])("a book blocked after handoff at " + stage + " recovers once: %s", async mode => {
     const f = await fixture("audio", true);
     const search = spyOn(service, "runSearchBatch");
@@ -1155,9 +1153,15 @@ for (const stage of ["observe-transfer", "inspect"]) {
       const child = f.repo.listJobsByType("download")[0]!;
       const id = f.repo.getJobExecution(child.id)!.run_id;
       const hash = client.adds[0]!;
-      expect(await step()).toBe(true);
+      const snapshot = client.records.get(hash)!.snapshot;
+      if (stage !== "download") {
+        snapshot.state = "downloading";
+        expect(await step()).toBe(true);
+        snapshot.state = "inactive";
+      }
       if (stage === "inspect") {
-        Object.assign(client.records.get(hash)!.snapshot, {complete:true,state:"seeding",bytesDone:100});
+        Object.assign(snapshot, {complete:true,state:"seeding",bytesDone:100});
+        expect(f.repo.operations.signalTransfers("torrent:" + hash)).toBe(1);
         spyOn(client, "files").mockRejectedValueOnce(new Error("Interrupted inspection"));
         await expect(step()).rejects.toThrow("Interrupted inspection");
         f.db.run("UPDATE operations SET due_ms=0 WHERE id=?", [id]);
@@ -1166,6 +1170,7 @@ for (const stage of ["observe-transfer", "inspect"]) {
       const torrent = new TorrentRecordsRepo(f.db).get(client.id,hash)!;
       f.repo.releaseHealth.recordConfirmedNuke({reportId:randomUUID(),sourceTorrentId:torrent.id,reason:"Defective"},admin.id);
       f.reopen();
+      if (stage === "observe-transfer") expect(f.repo.operations.signalTransfers("torrent:" + hash)).toBe(1);
       expect(await step()).toBe(true);
       expect(f.repo.getJobStatus(child.id)).toBe("cancelled");
       expect(f.repo.bookReleases.get(child.release_id!)?.status).toBe("failed");
@@ -1279,10 +1284,8 @@ test.each(["complete", "manual", "truncated", "explicit parent retry", "return a
       const release = f.repo.bookReleases.byInfoHash(hash)!;
       const child = f.repo.listReleaseDownloadJobs(release.id)[0]!;
       const id = f.repo.getJobExecution(child.id)!.run_id;
-      for (let step = 0; step < 2; step++) {
-        const claim = f.repo.operations.claim("download", { id, concurrency: 1, leaseMs: 30_000 });
-        await machineHandlers(context()).download(claim!);
-      }
+      const claim = f.repo.operations.claim("download", { id, concurrency: 1, leaseMs: 30_000 });
+      await machineHandlers(context()).download(claim!);
       expect(f.repo.bookReleases.byInfoHash(hash)?.status).toBe("imported");
     }
     await complete(first!);
@@ -1380,7 +1383,6 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
       await fs.writeFile(record.files[0]!.path, bytes);
       Object.assign(record.snapshot, { state: "seeding", complete: true, bytesDone: bytes.length });
       if (subscribed) f.repo.operations.signalTransfers("torrent:" + hash);
-      else await turn(hash);
       await turn(hash);
       expect(download(hash).status).toBe("succeeded");
     }
@@ -1399,9 +1401,7 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
       const writers = hashes.map(hash => download(hash).id);
       const operation = (hash: string) => f.repo.operations.get(f.repo.getJobExecution(download(hash).id)!.run_id)!;
       await turn(first!);
-      await turn(first!);
       expect(operation(first!)).toMatchObject({ stage: "observe-transfer", status: "waiting" });
-      await turn(second!);
       if (failed) {
         // Exhaust the worker, not the release: the registered transfer still belongs to this slot.
         f.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [download(second!).id]);
@@ -1489,7 +1489,6 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
       }
       async function stall(hash: string) {
         await turn(hash);
-        await turn(hash);
         const { snapshot } = client.records.get(hash)!;
         snapshot.observedAt = new Date(Date.parse(snapshot.observedAt) + 11 * 60_000).toISOString();
         expect(f.repo.operations.signalTransfers("torrent:" + hash)).toBe(1);
@@ -1539,7 +1538,6 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
             // A still owns its slot, but exhausts its worker retries while B is pinned.
             const submissions: string[] = [];
             client.beforeAdd = hash => { submissions.push(hash); };
-            await turn(first!);
             f.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [survivor.id]);
             client.failResumeOnce = true;
             await expect(turn(first!)).rejects.toThrow("Lost resume acknowledgment");
@@ -1688,7 +1686,6 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
     }
     if (!interrupted) {
       await turn(second!);
-      await turn(second!);
     }
     expect(f.repo.catalog.withdrawRequest(f.book.id, reader.id)).toBe(true);
     expect(f.repo.catalog.claims(f.repo.catalog.getBook(f.book.id)!)).toEqual([]);
@@ -1805,7 +1802,6 @@ test("a finishing multipart sibling cannot publish the incomplete upgrade or dis
       await machineHandlers(context()).download(claim!);
     }
     await turn(first!);
-    await turn(first!);
     await turn(second!);
     const stalled = client.records.get(first!)!.snapshot;
     stalled.observedAt = new Date(Date.parse(stalled.observedAt) + 11 * 60_000).toISOString();
@@ -1817,6 +1813,7 @@ test("a finishing multipart sibling cannot publish the incomplete upgrade or dis
     const finished = client.records.get(second!)!;
     await fs.writeFile(finished.files[0]!.path, bytes);
     Object.assign(finished.snapshot, { state: "seeding", complete: true, bytesDone: bytes.length });
+    expect(f.repo.operations.signalTransfers("torrent:" + second)).toBe(1);
     await turn(second!);
     expect(f.repo.bookReleases.byInfoHash(second!)?.status).toBe("imported");
     expect(f.chosen()).toBe(old.id);
@@ -1875,7 +1872,6 @@ for (const outcome of ["parent-first", "child-first", "withdrawn", "withdrawn-du
       expect(f.repo.bookTorrents.get(lost.infoHash)?.releaseIds).toEqual([]);
       f.reopen();
       // The first part fails while the parent still owns an uncertain add.
-      expect(await tick()).toBe(true);
       expect(await tick()).toBe(true);
       const { snapshot, files } = client.records.get(first!.infoHash)!;
       if (withdrawDuringInspection) {
@@ -2115,7 +2111,6 @@ for (const scenario of [null, 0, 1, "multipart","multipart-only","imported-part"
       .toEqual(firstRejected ? [["ebook:"+f.book.id,scenario === "failed" ? "blocked" : "not-improved"]] : []);
     if (scenario === "stalled" || scenario === "exhausted" || scenario === "changed" || scenario === "blocked-backup") {
       const resume = () => operationDispatcher({...ctx,repo:new BooksRepo(f.db),downloadNetworkAvailable:async () => true})();
-      expect(await resume()).toBe(true);
       expect(await resume()).toBe(true);
       const hash = offers[0]!.infoHash;
       const record = client.records.get(hash)!;

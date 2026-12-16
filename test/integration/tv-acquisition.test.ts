@@ -2777,11 +2777,10 @@ test("a TV download blocked after binding skips further observations and waits o
     const run = s.repo.getJobExecution(job)!.run_id;
     const tick = operationDispatcher(s.context);
     expect(await tick()).toBe(true);
-    expect(await tick()).toBe(true);
     const waiting = s.repo.operations.get(run)!;
     expect(waiting.status).toBe("waiting");
     expect(waiting.stage).toBe("observe-transfer");
-    expect(JSON.parse(waiting.state_json!).source).toBe("torrent:" + first.infoHash);
+    expect(JSON.parse(waiting.state_json!).members[0].source).toBe("torrent:" + first.infoHash);
     const sourceTorrentId = s.repo.tv.acquisitionDownloads(acquisition.id)[0]!.id;
     const before = s.fixture.inspectedHashes.length;
 
@@ -2793,7 +2792,7 @@ test("a TV download blocked after binding skips further observations and waits o
     expect(await resume()).toBe(true);
     expect(s.fixture.inspectedHashes.slice(before)).not.toContain(first.infoHash);
     expect(s.fixture.sourceAdds).toBe(2);
-    expect(JSON.parse(s.repo.operations.get(run)!.state_json!).source).toBe("torrent:" + replacement.infoHash);
+    expect(JSON.parse(s.repo.operations.get(run)!.state_json!).members[0].source).toBe("torrent:" + replacement.infoHash);
     for (let i = 0; i < 10 && s.repo.getJobStatus(job) === "queued"; i++) {
       s.repo.operations.signalTransfers();
       expect(await resume()).toBe(true);

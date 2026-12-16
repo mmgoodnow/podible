@@ -344,7 +344,6 @@ test.each(["resume", "replace", "replace during review", "change transfer"])(
         jobId = attempt.job_id!;
         const tick = dispatch(repo);
         expect(await tick()).toBe(true);
-        expect(await tick()).toBe(true);
         expect(repo.operations.signalTransfers("torrent:" + offer.infoHash)).toBe(1);
         if (scenario === "replace during review") {
           await expect(tick()).rejects.toThrow("video source file changed");
@@ -634,9 +633,7 @@ test("SQLite owns a movie through registration, a database reopen, a torrent wak
       const handlers = machineHandlers({repo,getSettings:() => repo.getSettings(),movieServices:fixture.services});
       const advance = () => handlers.movie_acquire(repo.operations.claim(kind,limits)!);
       await advance();
-      expect(repo.operations.get(id)).toMatchObject({ stage: "observe-transfer", status: "ready" });
-      await advance();
-      expect(repo.operations.get(id)?.status).toBe("waiting");
+      expect(repo.operations.get(id)).toMatchObject({ stage: "observe-transfer", status: "waiting" });
     }
     fixture.clearOffers();
     let notify: (() => void) | undefined;
@@ -741,7 +738,6 @@ test("a Plex wait frees the movie slot and only the matching section resumes ver
       const claim = repo.operations.claim("movie_acquire", { leaseMs: 30_000, concurrency: 1 });
       expect(claim?.id).toBe(id);
       await machineHandlers(ctx).movie_acquire(claim!);
-      expect(await tick()).toBe(true);
       expect(repo.operations.signalTransfers("torrent:" + offer.infoHash)).toBe(1);
       const before = Date.now();
       expect(await tick()).toBe(true);
@@ -811,7 +807,6 @@ test("explicit movie retry renews the Plex verification budget after errors past
     fixture.services.timing = { ...fixture.services.timing, plexAttempts: 2, plexRetryMs: 60_000 };
     fixture.setPlexVerified(false);
     const tick = operationDispatcher({ repo, getSettings: () => repo.getSettings(), movieServices: fixture.services });
-    expect(await tick()).toBe(true);
     expect(await tick()).toBe(true);
     expect(repo.operations.signalTransfers("torrent:" + offer.infoHash)).toBe(1);
     expect(await tick()).toBe(true);

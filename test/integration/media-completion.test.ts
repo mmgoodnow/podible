@@ -33,7 +33,6 @@ test("returning demand resumes a withdrawn book after a lost pause reply and ele
     const snapshot = client.records.get(hash)!.snapshot;
     const id = repo.getJobExecution(jobId!)!.run_id;
     expect(await tick()).toBe(true);
-    expect(await tick()).toBe(true);
     expect(repo.operations.get(id)).toMatchObject({ stage: "observe-transfer", status: "waiting" });
     const pause = client.quiesce.bind(client);
     client.quiesce = async ref => {
@@ -55,7 +54,7 @@ test("returning demand resumes a withdrawn book after a lost pause reply and ele
     expect(client.resumes).toEqual([hash, hash]);
     expect(snapshot.state).toBe("downloading");
     expect(restarted.operations.get(id)).toMatchObject({ stage: "observe-transfer", status: "waiting" });
-    const saved = () => JSON.parse(restarted.operations.get(id)!.state_json!).saved.progress;
+    const saved = () => JSON.parse(restarted.operations.get(id)!.state_json!).members[0].saved.progress;
     const start = Date.parse(snapshot.observedAt);
     expect(saved()).toMatchObject({ lastBytes: 0, progressedAt: start, awaitingStart: true });
 

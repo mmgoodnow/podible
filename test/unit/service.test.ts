@@ -193,7 +193,6 @@ describe("snatch transport", () => {
         Object.assign(record.snapshot,{complete:true,state:"seeding",bytesDone:10});
         const tick = () => operationDispatcher({repo:new BooksRepo(f.db),getSettings:()=>settings,
           bookTorrentClient:client,downloadNetworkAvailable:async () => true,onLog() {}})();
-        expect(await tick()).toBe(true);
         const files = client.files.bind(client);
         client.files = async ref => {
           expect(repo.bookReleases.get(release.id)?.status).toBe("downloaded");
@@ -476,7 +475,7 @@ describe("snatch transport", () => {
         expect(JSON.parse(repo.getJob(first.jobId!)!.payload_json!)).not.toHaveProperty("requiresDemand");
         const hash = first.release.info_hash;
         const tick = () => operationDispatcher({repo:new BooksRepo(f.db),getSettings:()=>f.settings,bookTorrentClient:client})();
-        for (let i=0;i<parts.length*2;i++) expect(await tick()).toBe(true);
+        for (let i=0;i<parts.length;i++) expect(await tick()).toBe(true);
         if (scenario === "checking") client.records.get(hash)!.snapshot.state = "checking";
         if (scenario === "unknown") {
           f.db.exec("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at) VALUES('other','test','open','now')");
@@ -541,7 +540,7 @@ describe("snatch transport", () => {
       const a = await automatic("audio");
       const b = explicit ? await f.snatch({url,mediaType:"ebook"}) : await automatic("ebook");
       const tick = operationDispatcher({repo:new BooksRepo(f.db),getSettings:()=>f.settings,bookTorrentClient:client});
-      for (let i=0;i<4;i++) expect(await tick()).toBe(true);
+      for (let i=0;i<2;i++) expect(await tick()).toBe(true);
       expect(client.resumes).toEqual([a.release.info_hash]);
       if (sibling === "lost") {
         expect(f.db.run("DELETE FROM lifecycle_acquisition_transfers WHERE acquisition_id=?",["book:"+b.release.id]).changes).toBe(1);
@@ -601,7 +600,7 @@ describe("snatch transport", () => {
       const tick = operationDispatcher({repo:new BooksRepo(f.db),getSettings:()=>f.settings,
         bookTorrentClient:client,onLog() {}});
       // Each observer subscribes before reading the client.
-      for (let i=0; i<4; i++) expect(await tick()).toBe(true);
+      for (let i=0; i<2; i++) expect(await tick()).toBe(true);
       expect(client.resumes).toEqual([hash]);
       for (const {release} of [a,b]) {
         expect((await f.snatch({url,mediaType:release.media_type})).release.id).toBe(release.id);
@@ -760,7 +759,6 @@ describe("snatch transport", () => {
       expect(f.client.resumes).toEqual([]);
       expect(f.repo.bookTorrents.get(result.release.info_hash)?.releaseIds).toEqual([result.release.id]);
       const tick = operationDispatcher({repo:f.repo,getSettings:()=>f.settings,bookTorrentClient:f.client,onLog() {}});
-      expect(await tick()).toBe(true);
       f.client.failResumeOnce = true;
       await expect(tick()).rejects.toThrow("Lost resume acknowledgment");
       expect(f.repo.listJobsByType("download")).toHaveLength(1);

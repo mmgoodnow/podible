@@ -232,7 +232,6 @@ async function interruptedAdd(outcome: string) {
         expect(repo.getJobStatus(parent)).toBe("succeeded");
       }
       await turn("download", child.id);
-      await turn("download", child.id);
       const { snapshot } = client.records.get(first)!;
       snapshot.observedAt = new Date(Date.parse(snapshot.observedAt) + 11 * 60_000).toISOString();
       expect(repo.operations.signalTransfers("torrent:" + first)).toBe(1);

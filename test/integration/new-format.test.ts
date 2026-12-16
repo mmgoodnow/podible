@@ -166,7 +166,6 @@ test("a test-only format shares transfer wakeups, crash recovery and verified ac
       open(db).enqueue("original", "album", "search", { hash: original });
       expect(() => initializeJobs(db)).toThrow("Unconverted");
     }
-    expect(await tick()).toBe("ready");
     expect(await tick()).toBe("done");
     expect(selected()).toBe("original");
     complete = false;
@@ -177,9 +176,8 @@ test("a test-only format shares transfer wakeups, crash recovery and verified ac
     }
     await expect(tick()).rejects.toThrow("Lost add acknowledgement");
     now += 1001;
-    expect(await tick()).toBe("ready");
-    expect(observations).toBe(1);
     expect(await tick()).toBe("waiting");
+    expect(observations).toBe(2);
     complete = true;
     {
       using db = new Database(file);
