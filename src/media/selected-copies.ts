@@ -1,5 +1,3 @@
-import { isExecutionInterruption } from "../runtime/execution-control";
-import type { IndependentWork, OperationStore } from "../db/operations";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
@@ -97,30 +95,4 @@ export function selectedCopies(repo: Pick<BooksRepo, "getJsonState">, scope: Cro
   if (copies.some(copy => copy.scope.media !== scope.media || copy.scope.targetId !== scope.targetId || copy.selectedOfferKey !== selectedKey))
     throw new Error("Selected copies do not belong to this source and target");
   return [...new Map(copies.map(copy => [copy.offer.key, copy])).values()];
-}
-
-// Enqueue every matching copy and settle the independent follow-up in one
-// transaction. An adapter supplies selection evidence, never a retry policy.
-export function dispatchCopies<T>(operations: Pick<OperationStore, "claimIndependent" | "advance">,
-  dispatch: IndependentWork & { limit: number },
-  parse: (input: unknown) => T, keys: (selection: T) => readonly string[],
-  enqueue: (selection: T, key: string) => void, id?: string, now = Date.now) {
-  const claim = operations.claimIndependent(dispatch, id);
-  if (!claim) return false;
-  try {
-    operations.advance(claim, () => {
-      const selection = parse(JSON.parse(claim.input_json));
-      for (const key of new Set(keys(selection))) enqueue(selection, key);
-      return { to: "done" };
-    });
-  } catch (error) {
-    if (isExecutionInterruption(error)) throw error;
-    // The failed transaction rolled back all receipts. The fenced retry must
-    // itself succeed; cancellation or loss of ownership still propagates.
-    const reason = error instanceof z.ZodError ? "invalid-copy-evidence" : "reuse-enqueue-failed";
-    const delay = Math.min(3_600_000, 30_000 * 2 ** claim.failures);
-    operations.advance(claim, () => ({ to: "retry", reason, at: now() + delay, limit: dispatch.limit }));
-    console.warn(`[reuse] ${reason} operation=${claim.id} attempt=${claim.failures + 1}/${dispatch.limit}`);
-  }
-  return true;
 }

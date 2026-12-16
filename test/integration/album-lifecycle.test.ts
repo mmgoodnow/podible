@@ -1846,6 +1846,37 @@ test("demand returning during grace prevents the queued retirement even after th
   expect(f.app.db.query("SELECT * FROM lifecycle_events WHERE event IN ('retiring','retired')").all()).toEqual([]);
 });
 
+test("restart halfway through upgrade assessment keeps both tracks live and reuses the registered disc", async () => {
+  using f = fixture();
+  const first = await f.app.command("first");
+  await f.app.run(first.jobId!);
+  const [original] = f.published.keys();
+  const upgrade = await f.app.command("first", "upgrade", { requestId: first.requestId });
+  const family = f.services.families[0]!;
+  const assess = family.assess;
+  const inspected = new Set<string>();
+  family.assess = (item, choice, evidence) => {
+    if (evidence.phase === "imported") {
+      inspected.add(item.id);
+      if (inspected.size === 2) throw new Error("Interrupted inspection");
+    }
+    return assess(item, choice, evidence);
+  };
+  await expect(f.app.run(upgrade.jobId!)).rejects.toThrow("Interrupted inspection");
+  f.app.expectTracks(1, original!);
+  expect(f.published.size).toBe(1);
+  expect(f.registrations).toEqual(["original", "remaster"]);
+
+  family.assess = assess;
+  f.services.discover = async () => { throw new Error("Unexpected second search"); };
+  const app = f.restart();
+  await app.run(upgrade.jobId!);
+  expect(f.registrations).toEqual(["original", "remaster"]);
+  const remaster = [...f.published.keys()].find(key => key !== original);
+  expect(f.published.get(remaster!)).toEqual(itemIds.map(itemId => ({ itemId, files: [f.disc("remaster")] })));
+  app.expectTracks(1, remaster!);
+});
+
 test("partial disc coverage is rejected before staging or publication and can be retried", async () => {
   using f = fixture();
   const family = f.services.families[0]!;
