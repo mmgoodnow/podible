@@ -431,6 +431,33 @@ test("returning demand can publish before a withdrawn registration settles", asy
   expect(f.published.size).toBe(1);
 });
 
+test.each(["before","during","unrelated"])("reuse checks the actual file source, not only the mirror: %s", async phase => {
+  using f = fixture("fresh");
+  const {command,run,repo,db} = f.app;
+  const first = await command("first");
+  await run(first.jobId!);
+  const owner = {requestId:first.requestId};
+  await run((await command("first","upgrade",owner)).jobId!);
+  const job = (await command("first","reuse",owner)).jobId!;
+  if (phase === "during") {
+    const register = f.services.register;
+    f.services.register = async (...args) => {
+      await register(...args);
+      blockRelease(repo,"remaster");
+    };
+  } else blockRelease(repo,phase === "before" ? "remaster" : "original");
+  if (phase === "unrelated") {
+    await run(job);
+    expect(f.registrations).toContain("mirror-a");
+    return;
+  }
+  await expect(run(job)).rejects.toThrow("confirmed defective release");
+  expect(f.registrations.includes("mirror-a")).toBe(phase === "during");
+  expect(db.query("SELECT file_id FROM lifecycle_seed_files").values()).toEqual([]);
+  await expect(f.restart().run(job)).rejects.toThrow("confirmed defective release");
+  expect(f.registrations.filter(name=>name==="mirror-a")).toHaveLength(phase === "during" ? 1 : 0);
+});
+
 test("withdrawal fences in-flight reuse and settlement waits for the registration lock", async () => {
   using f = fixture("fresh");
   const {command,run,step,operation,db} = f.app;

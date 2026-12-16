@@ -327,6 +327,22 @@ test("an attached alternative is not an origin and cannot supply an extra unboun
   expect(() => snapshot(repo)).toThrow("staged source");
 });
 
+test("a reported part blocks only reuse of items that use its files", () => {
+  const tracks = ["track","other"];
+  using db = fixture(1,tracks);
+  const repo = new BooksRepo(db);
+  const store = repo.itemJobs.store;
+  stageChoice(db,[{itemId:"track",files:[file("z2"),file("z1")]},{itemId:"other",files:[file("a")]}]);
+  store.activate(versionId,tracks);
+  repo.setJsonState("release-health:torrent:1", {
+    version:1,status:"confirmed-nuked",source:{id:1,clientId:"test",nativeId:"a",offerKey:""},
+    reports:[{reportId:crypto.randomUUID(),reportedByUserId:1,reason:"Damaged",reportedAt:new Date().toISOString()}],
+  });
+  expect(store.reuseFiles(["track"]).get("track")).toHaveLength(2);
+  expect(()=>store.reuseFiles(["other"])).toThrow("confirmed defective release");
+  expect(()=>store.reuseFiles(tracks)).toThrow("confirmed defective release");
+});
+
 test("two tracks can share a file but cannot name different sources for it", () => {
   const tracks = ["track","other"];
   using db = fixture(1,tracks);

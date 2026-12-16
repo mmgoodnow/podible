@@ -5,8 +5,8 @@ import { videoMembers } from "../db/lifecycle/video-members";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import type { Database } from "bun:sqlite";
 import { versionDownloads, videoOrigins } from "../db/lifecycle/origins";
-import { blockedFile, blockedOffer, blockedOrigin, evidenceSchema, sourceSchema, stateKey } from "../db/lifecycle/release-evidence";
-import { InventoryStore } from "@podible/lifecycle/store";
+import { blockedFile, blockedOrigin } from "../db/lifecycle/release-evidence";
+import { assertEligible, blockedOffer, evidenceSchema, sourceSchema, stateKey, InventoryStore } from "@podible/lifecycle/store";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
@@ -112,7 +112,7 @@ export class ReleaseHealthRepo {
   }
 
   assertEligible(key: string, infoHash: string) {
-    if (this.isOfferBlocked({ key, infoHash })) throw new Error("Source is a confirmed defective release");
+    assertEligible(this.db,key,infoHash);
   }
 
   isContentFileBlocked(fileId: string, sourceTorrentId?: string): boolean {

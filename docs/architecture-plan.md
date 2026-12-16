@@ -348,6 +348,16 @@ No score substitutes for authorization or a successful restore.
 | Fourth family | 15% | 70% | The album uses the real RPC, dispatcher and verification gate. Eliminate the separate recovery and retirement paths before treating this as the recipe for a fourth family. |
 | Migration and rollback | 10% | 95% | Cyprus was converted after two isolated restores with the previous image. Preserve the closed original and monitor the new build. A rollback after new writes requires reconciliation, not an automatic restore. |
 
+### Reuse of defective files (local verification)
+
+Safety evidence, local only: the dispatcher previously accepted a healthy
+mirror backed by a confirmed defective source. Reuse now checks the actual
+file's pinned release and transfer at selection and commit. Tests cover
+reports before and during registration, restart, an unrelated superseded
+version and a healthy sibling part. If the client already accepted a write,
+refusing the receipt does not undo that external registration. This is not
+evidence of automated replacement or cleanup.
+
 ### Which decisions still have multiple owners?
 
 The next unit of work is a decision, not a family. Keep one durable record

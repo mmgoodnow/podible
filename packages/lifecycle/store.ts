@@ -3,9 +3,11 @@ import { z } from "zod";
 import { reservationAction } from "@podible/engine/demand";
 import { DemandStore } from "./demand";
 import { AttemptStore } from "./attempts";
-import { InventoryStore, provenOrigins, reservedOrigins, versionsWithOrigins } from "./inventory";
+import { InventoryStore, provenOrigins, reservedOrigins } from "./inventory";
 import { VersionStore } from "./versions";
 import { ReleaseStore } from "./releases";
+import { assertEligible, hasDefects } from "./defects";
+export { assertEligible, blockedOffer, hasDefects, evidenceSchema, sourceSchema, stateKey } from "./defects";
 export { ReleaseStore };
 export { choiceSlots, consumerManifest, provenConsumers, provenOrigins, unprovenSources, versionsWithOrigins } from "./inventory";
 export { attemptDemand, transferClaims, reservationManifest, type Authority } from "./attempts";
@@ -230,7 +232,8 @@ export class LifecycleStore {
       // requested. Never activate a member added back during verification.
       const wanted = new AttemptStore(this.db).wanted(id);
       equalCoverage(wanted,verifiedItems);
-      this.versionSources(versionId,id);
+      const sources = this.versionSources(versionId,id);
+      for (const {source} of sources) assertEligible(this.db,source.key,source.infoHash);
       new VersionStore(this.db).promote(versionId,members,wanted,{publisher:id});
       this.record(wanted,"activated",versionId,at);
       new AttemptStore(this.db).finish(id,at);
@@ -241,14 +244,25 @@ export class LifecycleStore {
   reuseFiles(members: readonly string[]) {
     type File = {id:string; path:string; sizeBytes:number};
     const files = new Map(members.map(item => [item,[] as File[]]));
-    const rows = this.db.query<File & {item_id:string},[string]>(`
-      SELECT p.item_id,f.id,f.path,f.size_bytes AS sizeBytes FROM lifecycle_publications p
-      JOIN (${versionsWithOrigins}) v USING(version_id)
+    const rows = this.db.query<File & {item_id:string;release_id:string;native_id:string},[string]>(`
+      SELECT p.item_id,f.id,f.path,f.size_bytes AS sizeBytes,o.release_id,o.native_id FROM lifecycle_publications p
       JOIN lifecycle_version_files m USING(version_id,item_id)
+      JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
+      JOIN (${provenOrigins}) o USING(version_id,acquisition_id,part)
       JOIN lifecycle_files f ON f.id=m.file_id
       WHERE p.status='active' AND p.item_id IN (SELECT value FROM json_each(?))
       ORDER BY p.item_id,m.sequence,m.file_id`).all(JSON.stringify(members));
-    for (const {item_id,...file} of rows) files.get(item_id)!.push(file);
+    // A mirror can be healthy while its source bytes are not. Check the
+    // actual contribution again under the same transaction as the seed.
+    const checked = hasDefects(this.db) ? new Set<string>() : null;
+    for (const {item_id,release_id,native_id,...file} of rows) {
+      if (checked) {
+        const key = JSON.stringify([release_id,native_id]);
+        if (!checked.has(key)) assertEligible(this.db,release_id,native_id);
+        checked.add(key);
+      }
+      files.get(item_id)!.push(file);
+    }
     if (members.some(id => !files.get(id)!.length)) throw new Error("Missing active files or origins");
     return files;
   }
