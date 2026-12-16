@@ -37,6 +37,35 @@ test("recovering an add checks the exact file list even when the hash and locati
   for (const expected of [[{path:"other.mkv",size:7}], [{path:"film.mkv",size:8}], []])
     await expect(client.inspect(ref,expected)).rejects.toThrow("file layout differs");
 });
+test("Transmission observes an ordered group in one read and never guesses a missing identity", async () => {
+  const refs = ["a","b","c"].map(letter => ({clientId:"engine",nativeId:letter.repeat(40)}));
+  const row = (i:number) => ({
+    hashString:refs[i]!.nativeId.toUpperCase(),downloadDir:"/managed/"+i,labels:["owned"],status:4,
+    leftUntilDone:i,sizeWhenDone:7,rateDownload:0,error:0,errorString:"",files:[],
+  });
+  let torrents = [row(2),row(0)];
+  const calls:string[][] = [];
+  const rpc = new TransmissionRpc({url:"http://127.0.0.1",username:"fixture",password:"fixture",
+    fetcher:(async (_url,init) => {
+      calls.push(JSON.parse(init!.body as string).arguments.ids);
+      return Response.json({result:"success",arguments:{torrents}});
+    }) as typeof fetch});
+  const client = new TransmissionAdapter({clientId:"engine",roots:{books:"/managed"},ownershipTag:"owned",rpc});
+  const result = await client.inspectGroup(refs);
+  expect(result.map(r => r?.location.relativePath ?? null)).toEqual(["0",null,"2"]);
+  expect(result[0]).toMatchObject({ref:refs[0],complete:true});
+  expect(result[2]).toMatchObject({ref:refs[2],complete:false});
+  await expect(client.inspectGroup([])).rejects.toThrow("Empty");
+  await expect(client.inspectGroup([refs[0]!,refs[0]!])).rejects.toThrow("Duplicate");
+  await expect(client.inspectGroup([...refs,{...refs[1]!,clientId:"other"}])).rejects.toThrow("another client");
+  expect(calls).toEqual([refs.map(ref => ref.nativeId)]);
+  await expect(client.inspectGroup(refs.slice(0,2))).rejects.toThrow("Unexpected torrent");
+  torrents = [row(1),row(1)];
+  await expect(client.inspectGroup(refs)).rejects.toThrow("Unexpected torrent");
+  torrents = [row(0),{...row(1),labels:["other"]}];
+  await expect(client.inspectGroup(refs)).rejects.toThrow("unmanaged");
+});
+
 test("only the exact Transmission local corrupt-piece error signals integrity mismatch", async () => {
   let error = 3, errorString = "Please Verify Local Data! Piece #123 is corrupt.";
   const hash = inspectMetainfo(metainfo).infoHash;

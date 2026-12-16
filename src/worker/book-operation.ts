@@ -1,7 +1,7 @@
 import { operationFailure } from "../job-outcome";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import type { MediaType } from "../app-types";
+import type { MediaType, ReleaseRow } from "../app-types";
 import { IndexerSearchError } from "../media/indexer-errors";
 import { bookQualityAssessmentSchema } from "../library/quality";
 import { registrationCacheRef } from "../db/registration-cache";
@@ -12,8 +12,9 @@ import { rankingId } from "../media/ranking";
 import { requestedForJob } from "./book-demand";
 import { registrationOnly, retainedRegistration } from "../library/book-releases";
 import type { AcquisitionAdapter } from "./acquisition-operation";
-import { bookDownloadAction, DownloadNotWanted, processDownloadJob } from "./downloads";
-import type { BookTorrentBinding } from "../media/book-torrents";
+import { bookDownloadAction, DownloadNotWanted, initialDownloadProgress, processDownloadJob } from "./downloads";
+import { bookTransfer, bookGroupReader, type BookTorrentBinding } from "../media/book-torrents";
+import { groupObservation } from "./transfer-group";
 import { bookFormats } from "../media/formats";
 import { pendingBookRegistration } from "./book-registration";
 
@@ -167,25 +168,70 @@ const inspectionBinding = z.strictObject({
   clientId: z.string(), rootId: z.string(), rootPath: z.string(), rootToken: z.string(), relativePath: z.string(),
 }).nullable();
 
+function identityOf(release:ReleaseRow, row:BookTorrentBinding|null) {
+  if (!row) return null;
+  if (row.book_id !== release.book_id || !row.releaseIds.includes(release.id))
+    throw new Error("Book inspection binding changed");
+  return { clientId:row.client_id,rootId:row.root_id,rootPath:row.root_path,
+    rootToken:row.root_token,relativePath:row.relative_path };
+}
+
+function inspectionReceipt(release:ReleaseRow, binding:z.infer<typeof inspectionBinding>) {
+  return {v:2,release:release.id,hash:release.info_hash,binding};
+}
+
+function observeEdition({ctx,job,claim,active}:Parameters<AcquisitionAdapter["run"]>[0], release:ReleaseRow) {
+  const {repo} = ctx;
+  if (!repo.bookChoice(job) || bookDownloadAction(repo,job,release) !== "keep") return;
+  const owner = bookTransfer(repo,release);
+  const read = bookGroupReader(owner.binding,ctx.bookTorrentClient);
+  if (!read) return;
+  return groupObservation(repo,claim,{
+    name:"download",job,owner,read,
+    choice: writer => repo.bookChoice(writer),
+    assertCurrent() {
+      active();
+      if (!isDeepStrictEqual(bookTransfer(repo,release),owner))
+        throw new Error("Ordered transfer changed during observation");
+      if (bookDownloadAction(repo,job,release) !== "keep") throw new DownloadNotWanted();
+    },
+    subscriber(writer) {
+      const part = writer.release_id && repo.bookReleases.get(writer.release_id);
+      if (!part || !["snatched","downloading"].includes(part.status)) return;
+      const member = bookTransfer(repo,part);
+      const {binding} = member;
+      if (binding.client_id !== owner.binding.client_id || binding.root_token !== owner.binding.root_token ||
+          binding.root_path !== owner.binding.root_path) return;
+      const identity = identityOf(part,binding);
+      return {
+        ...member,inspection:inspectionReceipt(part,identity),
+        initialProgress: seen => initialDownloadProgress(JSON.parse(writer.payload_json ?? "{}").telemetry,seen),
+        current: () => repo.bookReleases.get(part.id)?.status === part.status &&
+          !repo.assets.findAssetByProducer(writer.id) &&
+          isDeepStrictEqual(bookTransfer(repo,part),member) &&
+          !repo.releaseHealth.isOfferBlocked({key:"",infoHash:part.info_hash}) &&
+          bookDownloadAction(repo,writer,part) === "keep",
+        observed(complete) {
+          if (complete || part.status === "snatched") repo.bookReleases.setStatus(part.id,complete ? "downloaded" : "downloading");
+        },
+      };
+    },
+  });
+}
+
 export const bookDownload: AcquisitionAdapter = {
   failure: (ctx,claim,error) => operationFailure(error,
     ctx.repo.operations.get(claim.id)?.stage === "inspect" ? "import-failed" : "book-transfer-failed"),
-  async run({ctx,claim,job,active}, {transferWait}) {
+  async run(scope, {transferWait}) {
+    const {ctx,claim,job,active} = scope;
     const {repo} = ctx;
     const release = job.release_id && repo.bookReleases.get(job.release_id);
     if (!release) throw new Error("Missing book transfer");
     const receipt = { release: release.id, hash: release.info_hash };
     const committed = () => repo.assets.findAssetByProducer(job.id);
     const inspecting = claim.stage === "inspect";
-    const identityOf = (row: BookTorrentBinding | null) => {
-      if (!row) return null;
-      if (row.book_id !== release.book_id || !row.releaseIds.includes(release.id))
-        throw new Error("Book inspection binding changed");
-      return { clientId: row.client_id, rootId: row.root_id, rootPath: row.root_path,
-        rootToken: row.root_token, relativePath: row.relative_path };
-    };
     const assertBinding = (expected: z.infer<typeof inspectionBinding>) => {
-      if (!isDeepStrictEqual(expected, identityOf(repo.bookTorrents.get(receipt.hash))))
+      if (!isDeepStrictEqual(expected, identityOf(release,repo.bookTorrents.get(receipt.hash))))
         throw new Error("Book inspection binding changed");
     };
     // A committed import is acknowledged from its owned files, not the downloader.
@@ -203,10 +249,11 @@ export const bookDownload: AcquisitionAdapter = {
       let cancelled = false;
       await processDownloadJob({...ctx,transferWait},job,{
         inspecting,
+        observe: inspecting || committed() ? undefined : observeEdition(scope,release),
         inspect(observed) {
-          const binding = identityOf(observed);
+          const binding = identityOf(release,observed);
           assertBinding(binding);
-          repo.operations.checkpoint(claim, { v: 2, ...receipt, binding }, "inspect");
+          repo.operations.checkpoint(claim, inspectionReceipt(release,binding), "inspect");
         },
         cancelled() { cancelled = true; },
       });

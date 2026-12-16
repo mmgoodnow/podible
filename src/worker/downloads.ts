@@ -1,6 +1,7 @@
 import { continueTransfer, RejectedRelease } from "@podible/engine/acquisition";
 import { bookImportStages } from "./imports";
 import { bookDownloadClient, type BookTorrentBinding } from "../media/book-torrents";
+import type { TorrentSnapshot } from "../media/torrent-client";
 import { downloadRemainingBytes } from "../media/download-lifecycle";
 import { waitForTorrentCompletion } from "./media-completion";
 import type { JobRow, ReleaseRow } from "../app-types";
@@ -33,8 +34,16 @@ export function bookDownloadAction(repo: WorkerContext["repo"], job: JobRow, rel
 
 export class DownloadNotWanted extends Error {}
 
+export function initialDownloadProgress(telemetry:DownloadJobPayload["telemetry"], seen:TorrentSnapshot) {
+  const since = Date.parse(telemetry?.stagnantSince ?? "");
+  if (Number.isFinite(since)) return {
+    lastBytes:telemetry?.lastBytesDone ?? seen.bytesDone ?? -1, progressedAt:since, startedAt:since,
+  };
+}
+
 export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
-  progress?: { inspecting: boolean; inspect(binding: BookTorrentBinding | null): void; cancelled(): void }): Promise<"done"> {
+  progress?: { inspecting: boolean; observe?():Promise<TorrentSnapshot>;
+    inspect(binding: BookTorrentBinding | null): void; cancelled(): void }): Promise<"done"> {
   if (!job.release_id) {
     throw new Error("Download job missing release_id");
   }
@@ -66,12 +75,11 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
     ...stages,
     async download(binding) {
       const client = bookDownloadClient(ctx.repo, settings, ctx.bookTorrentClient, release.id);
-      const stagnantSince = Date.parse(payload.telemetry?.stagnantSince ?? "");
       const resume = () => client.resumeDownload(hash, () => { active(); if (progress) assertWanted(); });
       const { complete, seen: state } = await waitForTorrentCompletion(ctx, "download", {
         ref: { clientId: binding?.client_id ?? "legacy-rtorrent", nativeId: binding?.info_hash ?? hash },
         location: { rootId: binding?.root_id ?? "legacy", relativePath: binding?.relative_path ?? hash },
-        observe: () => client.inspect(hash),
+        observe: progress?.observe ?? (() => client.inspect(hash)),
         onObservation: seen => {
           if (progress) assertWanted();
           if (!seen.complete && ctx.repo.bookReleases.get(release.id)?.status === "snatched")
@@ -81,10 +89,7 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
         // Historical rTorrent records are observable but not restartable.
         resume: binding ? resume : undefined,
         resumeWhenStable: binding ? resume : undefined,
-        initialProgress: seen => Number.isFinite(stagnantSince) ? {
-          lastBytes: payload.telemetry?.lastBytesDone ?? seen.bytesDone ?? -1,
-          progressedAt: stagnantSince, startedAt: stagnantSince,
-        } : undefined,
+        initialProgress: seen => initialDownloadProgress(payload.telemetry,seen),
       });
       if (progress) assertWanted();
       if (!state) throw new Error("Missing book download observation");

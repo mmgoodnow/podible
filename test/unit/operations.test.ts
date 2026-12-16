@@ -80,6 +80,32 @@ function fixture() {
     [Symbol.dispose]() { second.close(); db.close(); rmSync(root, { recursive: true, force: true }); } };
 }
 
+test("one observed group can advance idle siblings but not absorb a concurrent signal or lease", () => {
+  using f = fixture();
+  const {a,b} = f;
+  a.enqueue("two",kind,"observe",{id:2});
+  const owner = a.claim(kind,limits)!;
+  const wait = {to:"waiting",stage:"observe",deadline:200,state:{part:2}} as const;
+  expect(a.shareObservation(owner,a.get("two")!,wait)).toBe(true);
+  const asleep = b.get("two")!;
+  expect(asleep).toMatchObject({status:"waiting",due_ms:200});
+  expect(b.wake("two")).toBe(true);
+  expect(a.shareObservation(owner,asleep,wait)).toBe(false);
+  expect(b.get("two")!.due_ms).toBe(100);
+  const due = a.get("two")!;
+  const own = b.claim(kind,{...limits,concurrency:2,id:"two"})!;
+  expect(a.shareObservation(owner,due,wait)).toBe(false);
+  expect(a.shareObservation(owner,b.get("two")!,wait)).toBe(false);
+  expect(b.advance(own,() => ({to:"retry",reason:"offline",at:103,limit:2}))).toBe("ready");
+  f.tick(4);
+  expect(a.shareObservation(owner,a.get("two")!,wait)).toBe(false);
+  expect(a.get("two")).toMatchObject({due_ms:103,failures:1});
+  b.cancel("two");
+  expect(a.shareObservation(owner,a.get("two")!,wait)).toBe(false);
+  f.tick(6);
+  expect(() => a.shareObservation(owner,due,wait)).toThrow(LostLease);
+});
+
 test("two connections share limits, renewal, reclaim, cancellation and fencing", () => {
   using f = fixture();
   const { a, b } = f;

@@ -606,6 +606,29 @@ export async function registerBookDownload<T>(
   return media ? withRegistrationLock({clientId:reserved.client_id,infoHash:metadata.infoHash}, register) : register();
 }
 
+function downloadBinding(repo:BookRepo, hash:string, releaseId?:number) {
+  const binding = repo.bookTorrents.get(hash);
+  if (!binding) return null;
+  if (!binding.releaseIds.length || (releaseId !== undefined && !binding.releaseIds.includes(releaseId)) ||
+      binding.releaseIds.some(id => {
+        const release = repo.bookReleases.get(id);
+        return release?.book_id !== binding.book_id || release.info_hash.toLowerCase() !== binding.info_hash;
+      }))
+    throw new Error("Book torrent release binding is missing or changed");
+  return binding;
+}
+
+export function bookTransfer(repo:BookRepo, release:{info_hash:string;id:number}) {
+  const binding = downloadBinding(repo,release.info_hash,release.id);
+  if (!binding) throw new Error("Missing ordered transfer");
+  return {binding,ref:refFor(binding),location:locationFor(binding)};
+}
+
+export function bookGroupReader(binding:BookTorrentBinding, override?:TorrentClient) {
+  const client = clientFor(binding,override);
+  return client.inspectGroup?.bind(client);
+}
+
 /** Missing binding means a pre-Transmission release. Never infer its backend from settings. */
 export function bookDownloadClient(
   repo: BookRepo,
@@ -614,17 +637,7 @@ export function bookDownloadClient(
   releaseId?: number,
 ): BookDownloadClient {
   const legacy = new RtorrentClient(settings.rtorrent);
-  const bindingFor = (hash: string) => {
-    const binding = repo.bookTorrents.get(hash);
-    if (!binding) return null;
-    if (!binding.releaseIds.length || (releaseId !== undefined && !binding.releaseIds.includes(releaseId)) ||
-        binding.releaseIds.some(id => {
-          const release = repo.bookReleases.get(id);
-          return release?.book_id !== binding.book_id || release.info_hash.toLowerCase() !== binding.info_hash;
-        }))
-      throw new Error("Book torrent release binding is missing or changed");
-    return binding;
-  };
+  const bindingFor = (hash:string) => downloadBinding(repo,hash,releaseId);
   return {
     async inspect(hash) {
       const binding = bindingFor(hash);

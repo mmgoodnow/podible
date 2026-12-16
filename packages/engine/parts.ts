@@ -51,6 +51,19 @@ export async function submitParts<P, R>(group: {
   return {results,assertAssigned};
 }
 
+// A group read is all-or-nothing. Independent outputs can proceed on
+// their own evidence only after every returned identity has been checked.
+export async function readPartSnapshot<P,R>(parts:readonly P[], read:()=>Promise<readonly (R|null)[]>,
+  validate:(part:P,row:R)=>void) {
+  const snapshot = await read();
+  if (!parts.length || snapshot.length !== parts.length) throw new Error("Incomplete registration snapshot");
+  for (const [i,row] of snapshot.entries()) {
+    if (row === undefined) throw new Error("Incomplete registration snapshot");
+    if (row !== null) validate(parts[i]!,row);
+  }
+  return snapshot;
+}
+
 // Move the subscription to the first incomplete member, then take another
 // snapshot to close the read/subscribe race. Never stitch together results
 // from different instants or spin if completion keeps changing.
@@ -64,19 +77,10 @@ export async function observeParts<P, R extends {complete:boolean}>(group: {
   for (let read = 0; read < 2; read++) {
     if (!Number.isSafeInteger(subscribed) || subscribed < 0 || subscribed >= group.parts.length)
       throw new Error("Invalid transfer subscription");
-    const snapshot = await group.snapshot(subscribed);
-    if (snapshot.length !== group.parts.length) throw new Error("Incomplete registration snapshot");
-    const rows: R[] = [];
-    let missing = -1;
-    for (const [index,row] of snapshot.entries()) {
-      if (row === null) {
-        missing = index;
-        continue;
-      }
-      group.validate(group.parts[index]!,row);
-      rows.push(row);
-    }
+    const snapshot = await readPartSnapshot(group.parts,() => group.snapshot(subscribed),group.validate);
+    const missing = snapshot.lastIndexOf(null);
     if (missing !== -1) return {missing:group.parts[missing]!};
+    const rows = snapshot.filter(row => row !== null);
     const pending = rows.findIndex(row => !row.complete);
     if (pending === -1) return {rows};
     if (pending === subscribed) return "waiting";

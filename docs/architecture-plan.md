@@ -39,7 +39,7 @@ replays the same situation across families. Delete the old decision paths.
 
 | Situation | What to consolidate | What should stay different |
 |---|---|---|
-| A choice needs multiple transfers | [Assignment and acknowledgement](../packages/engine/parts.ts), [part ownership](../src/db/lifecycle/parts.ts), [settling lost replies](../src/worker/settle-add.ts) and [whether to try another choice](../packages/engine/acquisition.ts) are shared. [Books](../src/worker/book-operation.ts) still create one job per part, while the [item worker](../src/worker/item-operation.ts) observes the group under one lease. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
+| A choice needs multiple transfers | [Assignment and snapshot validation](../packages/engine/parts.ts), [part ownership](../src/db/lifecycle/parts.ts), [settling lost replies](../src/worker/settle-add.ts) and [whether to try another choice](../packages/engine/acquisition.ts) are shared. A [group read](../src/worker/transfer-group.ts) can now advance independent book importers. Their producer IDs and checkpoints are still separate, unlike the inline item worker. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
 | A job restarts during publication | The [engine](../packages/engine/activation.ts) verifies accepted writes and repairs committed output. Shared installations use an [explicit producer](../src/db/lifecycle/book-outputs.ts) for imported book assets. Finding the right stage still differs for books, finished video acquisitions and item checkpoints. The durable publication should identify the responsible job and outstanding work without parsing a family decision. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
 | The last requester leaves, or returns | [The engine](../packages/engine/demand.ts) plans stops, observer wakes, publisher recovery and review. [One transaction](../src/db/lifecycle/withdrawal.ts) applies the commands. Replace the distinction between delegated and inline observation when the worker paths converge. Reconcile views promptly; evaluate retirement only after grace. | A request can cover one format, a whole season or an exact performance. Withdrawal does not authorize file deletion. |
 | Cleanup is interrupted | [Movies and TV share file removal and restoration](../packages/engine/eviction.ts). [Registration retirement](../packages/engine/retirement.ts) orders pending work, gates removal and confirms absence. [One journal](../packages/lifecycle/registration.ts) validates the claim, receipt and transition. The two adapters still discover candidates separately. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. Removing a torrent registration is not deleting files. |
@@ -1517,10 +1517,25 @@ generated database types, runtime entrypoints, eight interruption cases
 and eight isolated previous-worker restores passed. Independent review
 is pending. No production data or services were used.
 
-**Next behavior gate:** Assigning workers is shared; scheduling them is
-not. Remove the book-specific choice to spawn one observer per part.
-Preserve the ability to finish already leased jobs and independently
-committed imports without launching a second observer.
+**Multipart observation (local):** The [dispatcher test](../test/integration/transfer-group.test.ts)
+starts three volumes through the normal registration path. One admitted
+writer subscribes the eligible parts before reading. One Transmission
+request observes all three, matching by hash rather than response order.
+Progress and deadlines are independent. A completed sibling can proceed to
+inspection after restart under its original job ID. A missing or paused
+part, stall, retry or client error still requires its own worker. A wake,
+new lease or withdrawal during the read cannot be overwritten. Returning
+the wrong identity for the last part advances none of the group.
+
+This shares observation, not the import jobs. It does not combine old
+leases, retroactively change producer IDs, or infer that a partial edition
+is ready. Clients without group reads keep individual observation.
+Local acceptance: 3,082 tests across 280 files, typecheck, web build,
+generated database types, runtime entrypoints, eight interruption cases
+and eight isolated previous-worker restores passed. Independent review
+and production verification remain open.
+
+**Next behavior gate:**
 Converge the candidate inventories without losing existing claims. Remove fallbacks
 for unmapped historical imports only after proving ownership.
 

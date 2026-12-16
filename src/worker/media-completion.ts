@@ -75,6 +75,27 @@ type DownloadWatch = {
   initialProgress?: (seen: TorrentSnapshot) => DownloadProgress | undefined;
 };
 
+function progressWindow(seen:TorrentSnapshot, previous:DownloadProgress|undefined, stallMs:number, resumable:boolean) {
+  const {now,...next} = advanceDownloadProgress(seen,previous);
+  let progress:DownloadProgress = next;
+  if (resumable && previous) {
+    // An inactive client's old rate or missing telemetry is not progress.
+    // A higher byte count, however, proves that the restart did useful work.
+    if (next.lastBytes <= previous.lastBytes) progress = previous;
+    else if (previous.awaitingStart) progress = { ...next, awaitingStart:true };
+  }
+  return {progress,now,remaining:downloadDeadline(progress,stallMs)-now};
+}
+
+const parkDelay = (remaining:number, complete=false) => Math.min(complete ? 1000 : 60_000,remaining);
+
+// A sibling may record progress, but not make restart or recovery decisions.
+export function passiveWait(seen:TorrentSnapshot, previous?:DownloadProgress) {
+  if (seen.state !== "downloading" || seen.seedOnly || seen.integrityError || seen.errorKind === "storage") return;
+  const {progress,remaining} = progressWindow(seen,previous,DOWNLOAD_STALL_MS,false);
+  if (remaining > 0) return {progress,delay:parkDelay(remaining)};
+}
+
 export async function waitForTorrentCompletion(ctx: Partial<Pick<WorkerContext,
   "execution" | "transferWait" | "downloadNetworkAvailable" | "assertOperationActive" | "getSettings">>,
   name: string, watch: DownloadWatch) {
@@ -100,16 +121,10 @@ export async function waitForTorrentCompletion(ctx: Partial<Pick<WorkerContext,
       return { complete:false, seen };
     }
     const previous = progress ?? watch.initialProgress?.(seen);
-    const next = advanceDownloadProgress(seen, previous);
     const resumable = !complete && seen.state === "inactive" && !!watch.resume;
-    progress = next;
-    if (resumable && previous) {
-      // An inactive client's old rate or missing telemetry is not progress.
-      // A higher byte count, however, proves that the restart did useful work.
-      if (next.lastBytes <= previous.lastBytes) progress = previous;
-      else if (previous.awaitingStart) progress = { ...next, awaitingStart: true };
-    }
-    let remaining = downloadDeadline(progress, stallMs) - next.now;
+    const next = progressWindow(seen,previous,stallMs,resumable);
+    progress = next.progress;
+    let remaining = next.remaining;
     if (offline || remaining <= 0) {
       const online = !ctx.downloadNetworkAvailable ||
         await ctx.downloadNetworkAvailable();
@@ -130,7 +145,7 @@ export async function waitForTorrentCompletion(ctx: Partial<Pick<WorkerContext,
     const start = seen.state === "inactive" ? watch.resume : seen.state === "checking" ? watch.resumeWhenStable : undefined;
     if (start && !offline) await durableStep(ctx, `${name}:resume:${index}`, start);
     // The writer's seal is local, so it won't trigger a daemon event.
-    ctx.transferWait?.park({ progress, offline }, Math.min(complete ? 1000 : 60_000, remaining));
+    ctx.transferWait?.park({ progress, offline }, parkDelay(remaining,complete));
     const interval = watch.pollMs ?? downloadPollDecision(seen, ctx.getSettings?.().polling.rtorrentMs ?? 5000).pollMs;
     const delay = offline ? remaining : Math.min(interval, remaining);
     if (execution) await execution.sleep(`${name}:wait:${index}`, delay);

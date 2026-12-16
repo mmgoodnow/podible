@@ -1,11 +1,13 @@
 import { z } from "zod";
 import type { OperationStore, Claim, Transition } from "../db/operations";
 import type { TransferWait } from "./media-completion";
+import type { TorrentRef, DownloadLocation } from "../media/torrent-client";
 import { publicationWait, type PublicationWait } from "./publication-wait";
 
 const located = z.object({
   v: z.literal(1), name: z.string(), source: z.string(), client: z.string(),
   root: z.string(), path: z.string(),
+  needsOwner: z.literal(true).optional(),
   attachment: z.json().optional(),
   saved: z.object({
     offline: z.boolean(),
@@ -24,6 +26,21 @@ const stage = transferStage;
 type Json = z.infer<ReturnType<typeof z.json>>;
 type Wait = Extract<Transition,{to:"waiting"|"ready"}>;
 type Registration = {id:string;clientId:string;nativeId:string};
+
+export function transferSubscription(name:string, ref:TorrentRef, location:DownloadLocation, attachment?:Json) {
+  return located.parse({v:1,name,source:"torrent:"+ref.nativeId.toLowerCase(),
+    client:ref.clientId,root:location.rootId,path:location.relativePath,
+    ...(attachment === undefined ? {} : {attachment})});
+}
+
+export function savedSubscription(value:z.infer<typeof located>, state:string|null, allowNewName = false) {
+  const previous = located.parse(JSON.parse(state ?? "null"));
+  if (allowNewName && previous.name !== value.name) return;
+  if (previous.name !== value.name || previous.source !== value.source || previous.client !== value.client ||
+      previous.root !== value.root || previous.path !== value.path)
+    throw new Error("Transfer subscription changed identity");
+  return previous;
+}
 
 export function transferAttachment(claim: Claim) {
   if (claim.stage !== stage) return;
@@ -92,14 +109,9 @@ export async function acquisitionTurn<T>(ops: Pick<OperationStore,"checkpoint" |
   const deadline = (delay:number) => now() + Math.max(1,Math.ceil(delay));
   const transferWait: TransferWait = {
     begin(name, ref, location) {
-      const value = located.parse({ v: 1, name, source: "torrent:" + ref.nativeId.toLowerCase(),
-        client: ref.clientId, root: location.rootId, path: location.relativePath,
-        ...(attachment === undefined ? {} : {attachment}) });
-      const previous = claim.stage === stage ? located.parse(JSON.parse(claim.state_json ?? "null")) : null;
-      if (!previous || previous.name !== name) return suspend({to:"ready",stage,state:value});
-      if (previous.source !== value.source || previous.client !== value.client ||
-          previous.root !== value.root || previous.path !== value.path)
-        throw new Error("Transfer subscription changed identity");
+      const value = transferSubscription(name,ref,location,attachment);
+      const previous = claim.stage === stage ? savedSubscription(value,claim.state_json,true) : null;
+      if (!previous) return suspend({to:"ready",stage,state:value});
       current = value;
       return previous.saved;
     },

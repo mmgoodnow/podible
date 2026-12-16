@@ -1,0 +1,189 @@
+import {expect,test} from "bun:test";
+import bencode from "bencode";
+import {mkdtempSync,realpathSync,rmSync,writeFileSync} from "node:fs";
+import {join} from "node:path";
+import {tmpdir} from "node:os";
+import {openDatabase} from "../../src/db";
+import {runSnatchGroup} from "../../src/library/service";
+import {inspectMetainfo} from "../../src/media/metainfo";
+import {torrentCacheKeyFor} from "../../src/media/torrent-cache";
+import type {TorrentRef} from "../../src/media/torrent-client";
+import {BooksRepo} from "../../src/repo";
+import {defaultSettings} from "../../src/settings";
+import {operationDispatcher} from "../../src/worker/operation-dispatcher";
+import {MockBookTorrentClient} from "../mocks/book-torrents";
+
+class BatchClient extends MockBookTorrentClient {
+  batches:string[][] = [];
+  misroute = false;
+  duringRead = () => {};
+  async inspectGroup(refs:readonly TorrentRef[]) {
+    this.batches.push(refs.map(ref => ref.nativeId));
+    const snapshot = refs.map(ref => structuredClone(this.records.get(ref.nativeId)!.snapshot));
+    if (this.misroute) snapshot[2] = snapshot[1]!;
+    this.duringRead();
+    return snapshot;
+  }
+}
+
+function fixture() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(),"transfer-group-")));
+  const file = join(root,"app.sqlite");
+  let db = openDatabase(file);
+  let repo = new BooksRepo(db);
+  const settings = defaultSettings({libraryRoot:root});
+  repo.ensureSettings();
+  repo.updateSettings(settings);
+  const client = new BatchClient(join(root,".podible","downloads"));
+  const reader = repo.identity.upsertUser({provider:"local",providerUserId:"reader",username:"reader"});
+  const book = repo.catalog.createBook({title:"Three volumes",author:"An Author"});
+  repo.catalog.recordRequest(book.id,reader.id);
+  const bytes = Buffer.from("%PDF-1.4\nAn example.");
+  const parts = ["one","two","three"].map(title => {
+    const torrentBytes = bencode.encode({info:{name:title+".pdf",length:bytes.length,
+      "piece length":16384,pieces:Buffer.alloc(20)}});
+    const infoHash = inspectMetainfo(torrentBytes).infoHash;
+    const source = {provider:"fixture",providerGuid:title,url:"https://fixture.invalid/"+title,infoHash};
+    repo.registrationCache.put({...source,key:torrentCacheKeyFor(source),torrentBytes});
+    return {...source,title};
+  });
+  const hashes = parts.map(part => part.infoHash);
+  const job = (i:number) => repo.listReleaseDownloadJobs(repo.bookReleases.byInfoHash(hashes[i]!)!.id)[0]!;
+  const op = (i:number) => repo.operations.get(repo.getJobExecution(job(i).id)!.run_id)!;
+  const tick = () => operationDispatcher({repo,getSettings:()=>settings,bookTorrentClient:client,
+    downloadNetworkAvailable:async () => true,onLog(){}})();
+  return {client,hashes,op,job,tick,book,
+    get repo() {return repo;},
+    async start(state:"downloading"|"inactive" = "downloading") {
+      await runSnatchGroup(repo,settings,{bookId:book.id,mediaType:"ebook",manifestation:{label:null,editionNote:null},parts},
+        {automatic:true,requiresDemand:true,bookTorrentClient:client});
+      for (const hash of hashes) client.records.get(hash)!.snapshot.state = state;
+      expect(await tick()).toBe(true);
+      expect(client.batches).toHaveLength(0);
+      for (const i of [0,1,2]) expect(op(i)).toMatchObject({stage:"observe-transfer",status:"ready"});
+    },
+    reopen() {db.close();db=openDatabase(file);repo=new BooksRepo(db);},
+    complete(i:number) {
+      const record = client.records.get(hashes[i]!)!;
+      writeFileSync(record.files[0]!.path,bytes);
+      Object.assign(record.snapshot,{state:"seeding",complete:true,bytesDone:bytes.length});
+    },
+    signal(i:number) {return repo.operations.signalTransfers("torrent:"+hashes[i]);},
+    withdraw() {return repo.catalog.withdrawRequest(book.id,reader.id);},
+    [Symbol.dispose]() {db.close();rmSync(root,{recursive:true,force:true});},
+  };
+}
+
+test("one dispatcher turn observes three transfers and routes completed siblings to their original importers", async () => {
+  using f = fixture();
+  await f.start();
+  expect(await f.tick()).toBe(true);
+  expect(f.client.batches).toHaveLength(1);
+  expect([...f.client.batches[0]!].sort()).toEqual([...f.hashes].sort());
+  for (const i of [0,1,2]) expect(f.op(i)).toMatchObject({stage:"observe-transfer",status:"waiting"});
+  expect(await f.tick()).toBe(false);
+  f.reopen();
+  f.complete(1);
+  expect(f.signal(0)).toBe(1);
+  await f.tick();
+  expect(f.op(1)).toMatchObject({stage:"inspect",status:"ready"});
+  expect(f.op(2).status).toBe("waiting");
+  f.reopen();
+  await f.tick();
+  expect(f.job(1).status).toBe("succeeded");
+  expect(f.repo.assets.editions(f.book.id).ebook).toBeNull();
+  f.complete(0);
+  f.complete(2);
+  expect(f.signal(2)).toBe(1);
+  await f.tick();
+  expect(f.op(0).stage).toBe("inspect");
+  expect(f.client.batches.map(batch => batch.length)).toEqual([3,3,2]);
+  f.reopen();
+  await f.tick();
+  const files = f.repo.assets.editions(f.book.id).ebook?.containers;
+  expect(files?.map(asset => asset.id)).toEqual([0,1,2].map(i => f.repo.assets.findAssetByProducer(f.job(i).id)!.id));
+  expect(f.client.adds).toEqual(f.hashes);
+  expect(f.client.resumes).toEqual([]);
+});
+
+test("a wake racing a group read survives restart, without parking the member on a stale snapshot", async () => {
+  using f = fixture();
+  await f.start();
+  await f.tick();
+  expect(f.signal(0)).toBe(1);
+  f.client.duringRead = () => {
+    f.complete(2);
+    expect(f.signal(2)).toBe(1);
+  };
+  await f.tick();
+  expect(f.op(2).due_ms).toBeLessThanOrEqual(Date.now());
+  f.client.duringRead = () => {};
+  f.reopen();
+  await f.tick();
+  expect(f.job(2).status).toBe("succeeded");
+  expect(f.job(0).status).toBe("queued");
+});
+
+test("withdrawal during a group read cannot start sibling imports or resume a torrent", async () => {
+  using f = fixture();
+  await f.start();
+  await f.tick();
+  f.complete(1);
+  expect(f.signal(0)).toBe(1);
+  f.client.duringRead = () => {expect(f.withdraw()).toBe(true);};
+  await f.tick();
+  f.reopen();
+  expect(f.op(1).stage).not.toBe("inspect");
+  expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
+  expect(f.client.resumes).toEqual([]);
+});
+
+test("paused parts restart under their own leases without repeating the group read", async () => {
+  using f = fixture();
+  await f.start("inactive");
+  await f.tick();
+  expect(f.client.resumes).toHaveLength(1);
+  f.reopen();
+  await f.tick();
+  expect(f.client.resumes).toHaveLength(2);
+  await f.tick();
+  expect([...f.client.resumes].sort()).toEqual([...f.hashes].sort());
+  expect(f.client.batches).toHaveLength(1);
+  expect(await f.tick()).toBe(false);
+  expect(f.signal(1)).toBe(1);
+  await f.tick();
+  expect(f.client.batches.map(batch => batch.length)).toEqual([3,3]);
+  expect(f.client.resumes).toHaveLength(3);
+});
+
+test("a sibling claimed during a read keeps its lease and the right to inspect its own transfer", async () => {
+  using f = fixture();
+  await f.start();
+  await f.tick();
+  f.complete(1);
+  f.complete(2);
+  expect(f.signal(0)).toBe(1);
+  f.client.duringRead = () => {
+    expect(f.signal(1)).toBe(1);
+    const {kind,id} = f.op(1);
+    expect(f.repo.operations.claim(kind,{id,concurrency:4,leaseMs:30_000})).not.toBeNull();
+  };
+  await f.tick();
+  f.reopen();
+  expect(f.op(1)).toMatchObject({stage:"observe-transfer",status:"running"});
+  expect(f.repo.bookReleases.byInfoHash(f.hashes[1]!)?.status).toBe("downloading");
+  expect(f.op(2)).toMatchObject({stage:"inspect",status:"ready"});
+});
+
+test("a misdirected last member rejects the whole response before any inspection handoff", async () => {
+  using f = fixture();
+  await f.start();
+  await f.tick();
+  f.complete(1);
+  f.client.misroute = true;
+  expect(f.signal(0)).toBe(1);
+  await expect(f.tick()).rejects.toThrow("Transfer group changed identity or layout");
+  f.reopen();
+  for (const i of [1,2]) expect(f.op(i)).toMatchObject({stage:"observe-transfer",status:"waiting",failures:0});
+  expect(f.repo.bookReleases.byInfoHash(f.hashes[1]!)?.status).toBe("downloading");
+});

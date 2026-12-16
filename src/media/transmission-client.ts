@@ -155,9 +155,18 @@ export class TransmissionAdapter implements TorrentClient {
       throw new Error("Invalid torrent identity");
   }
   private async get(ref: TorrentRef) {
-    this.validateRef(ref);
+    return (await this.getGroup([ref]))[0];
+  }
+  private async getGroup(refs: readonly TorrentRef[]) {
+    const ids = new Set<string>();
+    for (const ref of refs) {
+      this.validateRef(ref);
+      if (ids.has(ref.nativeId)) throw new Error("Duplicate torrent identity");
+      ids.add(ref.nativeId);
+    }
+    if (!ids.size) throw new Error("Empty torrent group");
     const result = await this.options.rpc.call("torrent-get", {
-      ids: [ref.nativeId],
+      ids: [...ids],
       fields: [
         "hashString",
         "downloadDir",
@@ -173,15 +182,16 @@ export class TransmissionAdapter implements TorrentClient {
       ],
     });
     const torrents = z.array(torrentSchema).parse(result.torrents);
-    const row = torrents.find(
-      (t) => t.hashString.toLowerCase() === ref.nativeId,
-    );
-    if (row) {
+    const rows = new Map<string,z.infer<typeof torrentSchema>>();
+    for (const row of torrents) {
+      const id = row.hashString.toLowerCase();
+      if (!ids.has(id) || rows.has(id)) throw new Error("Unexpected torrent in response");
       if (!row.labels.includes(this.options.ownershipTag))
         throw new Error("Refusing to control an unmanaged torrent");
       this.location(row.downloadDir);
+      rows.set(id,row);
     }
-    return row;
+    return refs.map(ref => rows.get(ref.nativeId));
   }
   private async owned(ref: TorrentRef) {
     const row = await this.get(ref);
@@ -238,6 +248,13 @@ export class TransmissionAdapter implements TorrentClient {
     const row = await this.owned(ref);
     if (expectedFiles && !matchesManifest(row,expectedFiles))
       throw new Error("Torrent engine file layout differs from metainfo");
+    return this.snapshot(ref,row);
+  }
+  async inspectGroup(refs: readonly TorrentRef[]) {
+    const rows = await this.getGroup(refs);
+    return rows.map((row,i) => row ? this.snapshot(refs[i]!,row) : null);
+  }
+  private snapshot(ref:TorrentRef, row:z.infer<typeof torrentSchema>):TorrentSnapshot {
     const seedOnly = row.labels.includes(SEED_ONLY_LABEL) || Boolean(this.seedIntent(ref));
     const physicalBytesKnown = row.totalSize !== undefined && row.haveValid !== undefined && row.haveUnchecked !== undefined;
     if (![0, 1, 2, 3, 4, 5, 6].includes(row.status))

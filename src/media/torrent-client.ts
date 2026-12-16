@@ -42,6 +42,8 @@ export interface TorrentClient {
     seedOnly?: boolean;
   }): Promise<TorrentRef>;
   inspect(ref: TorrentRef, expectedFiles?: TorrentManifest): Promise<TorrentSnapshot>;
+  /** One client read, in request order. Only confirmed absence is null. */
+  inspectGroup?(refs: readonly TorrentRef[]): Promise<readonly (TorrentSnapshot | null)[]>;
   files(ref: TorrentRef): Promise<{ index: number; path: string }[]>;
   quiesce(ref: TorrentRef): Promise<void>;
   recheck(ref: TorrentRef): Promise<void>;

@@ -169,36 +169,62 @@ export class Operations {
           step = {to:"ready",stage,state:current.state_json === null ? undefined : JSON.parse(current.state_json)};
         }
       }
-      if ("stage" in step) this.policy.checkStage(current.id, current.kind, step.stage);
-      const now = this.clock();
-      const failures = step.to === "retry" ? current.failures + 1 : 0;
-      let status: Status, due = now;
-      switch (step.to) {
-        case "retry":
-          status = failures >= step.limit ? "failed" : "ready";
-          due = step.at;
-          break;
-        case "waiting":
-          status = "waiting";
-          if (current.wake_seq === claim.wake_seq) due = step.deadline;
-          break;
-        case "ready": case "done": case "cancelled": status = step.to; break;
-        default: throw new Error("Invalid operation transition");
-      }
-      if (!Number.isSafeInteger(due) || (step.to === "retry" && (!Number.isSafeInteger(step.limit) || step.limit < 1)))
-        throw new Error("Invalid operation timing or retry limit");
-      // Never carry one stage's cursor into a different handler. A retry, in
-      // contrast, must resume the exact input and cursor that failed.
-      const state_json = step.to === "retry" ? current.state_json :
-        step.to === "done" || step.to === "cancelled" || step.state === undefined ? null : this.policy.encodeState(step.state);
-      const changed = this.rows.update(leaseFence(claim, now), {
-        state_json,
-        stage: "stage" in step ? step.stage : current.stage, status, failures,
-        failure: step.to === "retry" ? step.reason : null, due_ms: due, updated_ms: now, lease: null,
-      });
-      if (!changed) throw new this.policy.LostLease("Operation lease lost during commit");
-      return status;
+      return this.commit(current, step, claim.wake_seq, now => leaseFence(claim, now));
     });
+  }
+
+  // A single client snapshot can advance several subscriptions. Never
+  // borrow a sibling's lease, consume its retry or mask a concurrent wake.
+  shareObservation(owner: Claim, observed: Operation, step: Extract<Transition,{to:"ready"|"waiting"}>) {
+    return this.rows.write(() => {
+      const leader = this.get(owner.id);
+      if (!leader || leader.status !== "running" || !owner.lease ||
+          leader.lease !== owner.lease || leader.due_ms <= this.clock())
+        throw new this.policy.LostLease("Observation lease expired or revoked");
+      const row = this.get(observed.id);
+      if (!row || row.id === owner.id || row.kind !== leader.kind || row.lease !== null ||
+          row.failures || (row.status !== "waiting" && (row.status !== "ready" || row.due_ms > this.clock())) ||
+          (Object.keys(row) as (keyof Operation)[]).some(key => row[key] !== observed[key])) return false;
+      if (step.to !== "ready" && step.to !== "waiting") throw new Error("Invalid observation transition");
+      const status = row.status;
+      this.commit(row,step,row.wake_seq,now => {
+        if (leader.due_ms <= now) throw new this.policy.LostLease("Observation lease expired");
+        return {id:row.id,statuses:[status]};
+      });
+      return true;
+    });
+  }
+
+  private commit(current:Operation, step:Transition, wakeSeq:number, fence:(now:number) => Fence) {
+    if ("stage" in step) this.policy.checkStage(current.id, current.kind, step.stage);
+    const now = this.clock();
+    const failures = step.to === "retry" ? current.failures + 1 : 0;
+    let status: Status, due = now;
+    switch (step.to) {
+      case "retry":
+        status = failures >= step.limit ? "failed" : "ready";
+        due = step.at;
+        break;
+      case "waiting":
+        status = "waiting";
+        if (current.wake_seq === wakeSeq) due = step.deadline;
+        break;
+      case "ready": case "done": case "cancelled": status = step.to; break;
+      default: throw new Error("Invalid operation transition");
+    }
+    if (!Number.isSafeInteger(due) || (step.to === "retry" && (!Number.isSafeInteger(step.limit) || step.limit < 1)))
+      throw new Error("Invalid operation timing or retry limit");
+    // Never carry one stage's cursor into a different handler. A retry, in
+    // contrast, must resume the exact input and cursor that failed.
+    const state_json = step.to === "retry" ? current.state_json :
+      step.to === "done" || step.to === "cancelled" || step.state === undefined ? null : this.policy.encodeState(step.state);
+    const changed = this.rows.update(fence(now), {
+      state_json,
+      stage: "stage" in step ? step.stage : current.stage, status, failures,
+      failure: step.to === "retry" ? step.reason : null, due_ms: due, updated_ms: now, lease: null,
+    });
+    if (!changed) throw new this.policy.LostLease("Operation lease lost during commit");
+    return status;
   }
 
   /** Save work completed by a parallel child without releasing the parent lease. */
