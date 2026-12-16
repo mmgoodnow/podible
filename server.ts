@@ -2,6 +2,7 @@ import { drainBlocker } from "./src/runtime/drain-blocker";
 import { drainedExit, handoffFence } from "./src/runtime/handoff";
 import { configDir, ensureConfigDir, booksDbPath, port } from "./src/config";
 import { openDatabase } from "./src/db";
+import { bindProbeCache } from "./src/media/probe-cache";
 import { createPodibleFetchHandler } from "./src/http";
 import { decodePlexTokenExpiry, pingPlexOwnerToken } from "./src/plex";
 import { renewPlexOwnerToken } from "./src/plex-owner";
@@ -47,6 +48,7 @@ export async function startServer(frontend?: HTMLBundle) {
       const [, result] = await Promise.all([server?.stop(), background.stop()]);
       if (result.forced) console.warn("[background] worker terminated after shutdown deadline; durable leases will recover work");
       if (exitCode === drainedExit && (result.forced || requests || drainBlocker(db))) exitCode = 1;
+      bindProbeCache();
       db.close();
       clearTimeout(deadline);
       process.exit(exitCode);
@@ -62,6 +64,7 @@ export async function startServer(frontend?: HTMLBundle) {
     await background.start();
     if (stopping) throw new Error("Server stopped during background startup");
     const repo = new BooksRepo(db);
+    bindProbeCache(repo);
     repo.ensureSettings();
     const current = repo.getSettings();
 

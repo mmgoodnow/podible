@@ -1,6 +1,5 @@
 import { spawnSync } from "node:child_process";
 
-import { loadJsonState, saveJsonState } from "../state";
 import { ChapterTiming, FfprobeChapter, ProbeData, ProbeFailure } from "../types";
 import { cleanMetaValue } from "../utils/strings";
 
@@ -25,10 +24,25 @@ const probeCache = new Map<
 let probeCacheLoaded = false;
 const PROBE_CACHE_STATE_KEY = "probe_cache_v1";
 
+type CacheStore = {
+  getJsonState<T>(key:string):T|null;
+  setJsonState(key:string,value:unknown):void;
+};
+let store: CacheStore | undefined;
+
+// The HTTP process and background worker each own a connection. Standalone
+// probes use memory only; never open a second database from configuration.
+export function bindProbeCache(owner?:CacheStore) {
+  store = owner;
+  probeCacheLoaded = false;
+  durationCache.clear();
+  probeCache.clear();
+}
+
 function ensureProbeCacheLoaded() {
   if (probeCacheLoaded) return;
   try {
-    const parsed = loadJsonState<Array<{ file: string; mtimeMs: number; data: ProbeData | null; error?: string }>>(
+    const parsed = store?.getJsonState<Array<{ file: string; mtimeMs: number; data: ProbeData | null; error?: string }>>(
       PROBE_CACHE_STATE_KEY
     );
     if (Array.isArray(parsed)) {
@@ -49,6 +63,7 @@ function ensureProbeCacheLoaded() {
 }
 
 function persistProbeCache() {
+  if (!store) return;
   try {
     const payload = Array.from(probeCache.entries()).map(([file, value]) => ({
       file,
@@ -56,7 +71,7 @@ function persistProbeCache() {
       data: value.data,
       error: value.error,
     }));
-    saveJsonState(PROBE_CACHE_STATE_KEY, payload);
+    store.setJsonState(PROBE_CACHE_STATE_KEY, payload);
   } catch (err) {
     console.warn(`Failed to persist ffprobe cache: ${(err as Error).message}`);
   }

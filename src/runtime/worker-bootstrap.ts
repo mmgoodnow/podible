@@ -1,4 +1,5 @@
 import { RecentWorkMatches } from "../media/feed-identity";
+import { bindProbeCache } from "../media/probe-cache";
 import { dirname } from "node:path";
 import { handoffFence } from "./handoff";
 import { createOperationRuntime } from "../worker/operation-runtime";
@@ -47,6 +48,7 @@ export async function bootBackgroundWorker(options: {
   try {
     db = openDatabase(data.databasePath);
     const repo = new BooksRepo(db);
+    bindProbeCache(repo);
     repo.ensureSettings();
     const context = { repo, recentWorkMatches: new RecentWorkMatches(), getSettings: () => repo.getSettings(), shouldStop: () => stopping,
       downloadNetworkAvailable: downloadNetworkProbe(),
@@ -86,6 +88,7 @@ export async function bootBackgroundWorker(options: {
     clearTimeout(acquisitionUpdate);
     if (runtime && !loopOwnsRuntime) await runtime.stop();
     await maintenance;
+    bindProbeCache();
     db?.close();
     post({ type: "stopped" });
     port.close();
