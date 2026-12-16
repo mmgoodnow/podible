@@ -60,17 +60,15 @@ const producer = `
   WHERE j.type IN ('import','download') AND j.acquisition_id='book:' || b.id`;
 
 export function installBookOutputs(db: Database) {
-  const installed = () => db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='book_import_outputs'").get();
-  if (installed()) return;
-  db.transaction(() => {
-    if (installed()) return;
-    db.exec(`CREATE TABLE book_import_outputs(
-      job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
-      asset_id INTEGER NOT NULL UNIQUE REFERENCES assets(id) ON DELETE CASCADE
-    ) STRICT;
-    INSERT INTO book_import_outputs(job_id,asset_id)
-      SELECT j.id,a.id ${producer} AND a.import_key='import:' || j.id;`);
-  }).immediate();
+  db.exec(`CREATE TABLE book_import_outputs(
+    job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+    asset_id INTEGER NOT NULL UNIQUE REFERENCES assets(id) ON DELETE CASCADE
+  ) STRICT`);
+}
+
+export function importBookOutputs(db: Database) {
+  db.exec(`INSERT INTO book_import_outputs(job_id,asset_id)
+    SELECT j.id,a.id ${producer} AND a.import_key='import:' || j.id`);
 }
 
 export function recordBookOutput(db: Database, jobId: number, assetId: number) {

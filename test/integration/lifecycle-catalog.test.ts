@@ -1,7 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { installLifecycle } from "@podible/lifecycle/schema";
-import { finalizeJobJournalMigration } from "../../src/db";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { exportSuspensions, importCatalog } from "../../src/db/lifecycle/catalog";
 
@@ -13,7 +12,6 @@ let db: Database;
 beforeEach(() => {
   db = new Database(":memory:");
   installPreCutoverSchema(db);
-  finalizeJobJournalMigration(db);
   db.exec("PRAGMA foreign_keys=ON");
   installLifecycle(db);
   db.exec(`

@@ -61,8 +61,15 @@ it is not evidence of a second live cutover.
 - The running application has one schema. Removed pre-conversion reads,
   writes, layout branches and the alternate generated database type.
   [Boundary tests](../test/unit/media-boundaries.test.ts) guard against
-  bringing those branches back. Offline conversion, comparison and
-  restore still need to understand the original database.
+  bringing those branches back. Only the offline converter reconstructs
+  old book outputs, multipart choices and recovery decisions. Fresh installs
+  create the operation marker atomically, without fabricating a migration
+  history. A missing marker blocks startup even with an empty queue.
+- The two-database Reflow importer was retired after the only deployment
+  switched. Archived job results remain readable and retryable. Keep the
+  single-database converter for the closed Cyprus backup during the rollback
+  window. After that window, retire it from main; keep the pinned build
+  with the backup. This does not affect Sonarr/Radarr library import.
 - Independent review reproduced a held movie source that blocked file
   reuse but not republication. The [publication gate](../src/media/release-health.ts)
   now checks the same [denial evidence](../src/db/lifecycle/origins.ts)
@@ -196,7 +203,12 @@ After the table above, shared feed dispatch reduced the backend to 71,343
 (`2571d50a`). Removing startup upgrades for development builds reduced
 it to 71,059 (`de7525c2`). Removing the old installer and obsolete schema
 definitions brought it to **69,342**, down 2,654 from cutover but still
-11,733 above Dec 1. These counts exclude the test-only schema 74 snapshot.
+11,733 above Dec 1. After the origin checks, shared transfer timing and
+Reflow cleanup: **69,291** (+11,682 since Dec 1). Six offline conversion
+modules (application, convert, acquisitions, versions, import-parts and
+import-recovery under src/db/lifecycle) account for 845 of those lines;
+this excludes conversion helpers in mixed modules. Neither the removed
+scripts nor the test-only schema 74 snapshot count as backend lines.
 The migration deletions do not count as unifying worker behavior.
 
 Moving implementations into a
@@ -2108,13 +2120,11 @@ Only mark work complete with a test or other reproducible evidence. A pilot is n
 | 8-10, 20 | Metadata retrieval | RegistrationCache owns typed reads, writes, tracker identity and telemetry under a single transaction. A 429 pauses new background metadata fetches on that provider and origin, including across worker restarts. Cache hits, other providers and primary acquisition remain available. torrent-cache.test.ts and cross-seed.test.ts exercise rollback, stale leases and recovery. |
 | 16-17, 38 | Live handoff | Cyprus is on the application worker. The seven-day comparison is pending. |
 
-## Offline rehearsal
+## Historical Reflow rehearsal
 
-Use `bun scripts/rehearse-handoff.ts APP_BACKUP EXECUTION_BACKUP` to exercise the combined converter. It converts TV evidence while the old execution IDs are still available, verifies historical ownership, accepts no live work except a proven sleeping backfill, checks integrity, opens the API against the copy and compares Activity and terminal records with the source. The output is **not** an installable database. With a sleeping backfill, also run `bun scripts/rehearse-backfill.ts APP_BACKUP EXECUTION_BACKUP` to exercise a new round with external services disabled.
-
-Run `bun run scripts/rehearse-architecture.ts APP_BACKUP EXECUTION_BACKUP` on a **matched pair of closed SQLite backups** taken with dispatch quiesced, never the live files. Allow space for two copies. The script refuses sidecars. It uses a temporary private directory, does not start workers and prints aggregates only.
-
-Current scope: finalized schema 69 through 73. Check integrity and foreign keys, identify orphaned jobs, inventory linked statuses and pending enqueue commands, migrate a copy twice, compare protected ownership records and activity totals, and restore the original pair into a fresh directory. This is a database rehearsal only. It does not exercise external systems, run old binaries, prove the two snapshots were taken at the same instant or convert Reflow histories. The report groups waiting and sleeping jobs under queued in `statuses`, but separates them in `executionStates`. An absent generation means zero, as in the existing worker. Block on mismatched job, generation or workflow, and on any unlinked nonterminal run. Resolve outstanding commands, including a possible crash between enqueue and attachment, through normal reconciliation before taking another backup.
+The two-database transition is complete. For the retained evidence, see the
+[baseline](architecture-baseline.md). For current single-database checks,
+use the [production handoff](#production-handoff-2026-12-15-pacific) above.
 
 Record snapshot times separately. Compare differences between two snapshots, not lifetime totals: seconds per sample = change in complete_to_ready.sum / change in count. No new samples means unknown. Compare completed reuse decisions and actual seeding receipts, not candidates alone. Model USD is estimated; check missing and unpriced counts. Publication counts are not a success rate without acquisition denominators. Jobs can finish without a publication. Use the same acquisition cohort and account for work still in progress before judging outcomes.
 

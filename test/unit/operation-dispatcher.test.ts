@@ -5,7 +5,7 @@ import { agentUsagePrometheus, recordAgentUsage } from "../../src/agent-usage";
 import { scheduleBookCopies } from "../../src/media/reuse-dispatch";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { initializeApplication, finalizeJobJournalMigration } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { BooksRepo } from "../../src/repo";
 import { machineHandlers, operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -16,20 +16,29 @@ import { metricsId } from "../../src/db/operations";
 
 function setup(db: Database) {
   initializeApplication(db);
-  finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db);
   repo.ensureSettings();
   const ctx = { repo, getSettings: () => repo.getSettings() };
   return { repo, ctx };
 }
 
+test("an absent operation marker cannot be recreated by starting the worker, even on an empty database", () => {
+  using db = new Database(":memory:");
+  initializeApplication(db);
+  db.exec("DROP TABLE IF EXISTS operation_cutover");
+  expect(() => new BooksRepo(db)).toThrow("Unconverted");
+  expect(db.query("SELECT 1 FROM sqlite_schema WHERE name='operation_cutover'").get()).toBeNull();
+});
+
 test("a fresh database always uses SQLite operations; pre-handoff work is never adopted silently", () => {
   using db = new Database(":memory:");
-  installPreCutoverSchema(db);
-  db.exec("INSERT INTO jobs(type,status,created_at,updated_at) VALUES ('metadata_hydration','queued','now','now')");
-  expect(() => new BooksRepo(db)).toThrow("Unconverted");
-  expect(db.query("SELECT status FROM jobs").get()).toEqual({status:"queued"});
-  db.exec("DELETE FROM jobs");
+  using old = new Database(":memory:");
+  installPreCutoverSchema(old);
+  old.exec("INSERT INTO jobs(type,created_at) VALUES ('metadata_hydration','now')");
+  expect(() => new BooksRepo(old)).toThrow("Unconverted");
+  expect(old.query("SELECT type FROM jobs").get()).toEqual({type:"metadata_hydration"});
+  initializeApplication(db);
+  expect(db.query("SELECT version FROM operation_cutover").values()).toEqual([[1]]);
   const current = new BooksRepo(db);
   const job = current.createJob({ type: "metadata_hydration" });
   const link = current.getJobExecution(job.id)!;

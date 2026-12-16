@@ -1,13 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { CompiledQuery, sql } from "kysely";
-import { initializeApplication, finalizeJobJournalMigration } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { dbSql, typedAll, typedGet, typedRun } from "../../src/db/typed";
 
 function database() {
   const db = new Database(":memory:");
   initializeApplication(db);
-  finalizeJobJournalMigration(db);
   return db;
 }
 

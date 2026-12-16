@@ -6,7 +6,7 @@ import { promises as fs } from "node:fs";
 import { unlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { finalizeJobJournalMigration, initializeApplication, openDatabase } from "../../src/db";
+import { initializeApplication, openDatabase } from "../../src/db";
 import { stagePublication } from "../../src/db/lifecycle/publications";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../../src/db/lifecycle/application";
@@ -102,7 +102,6 @@ const codes = (resource: { reasons: { code: string }[] }) => resource.reasons.ma
 test("recovery pages and migration coverage preserve selected movie and TV identities across conversion", () => {
   using db = new Database(":memory:");
   installPreCutoverSchema(db);
-  finalizeJobJournalMigration(db);
   db.exec(`
     INSERT INTO managed_content_files(id,relative_path,size_bytes,probe_json,created_at) VALUES
       ('film','film.mkv',22,'{}','fixture'), ('pair','pair.mkv',22,'{}','fixture');

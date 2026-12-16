@@ -1,5 +1,9 @@
 # Cyprus architecture baseline
 
+Historical evidence only. The two-database Reflow commands below were
+retired from main (last present in `38c191c3`). Do not run them against
+the current installation. See the [current handoff and rollback notes](architecture-plan.md#production-handoff-2026-12-15-pacific).
+
 Captured 2026-12-13 21:31:02 UTC on 3bddd46, schema 70. The seven-day window starts 2026-12-06 21:31:02 UTC. Compare another seven-day window after deployment, not moving averages or lifetime totals. This is **not** a quiesced cutover backup.
 
 | Signal | Observations |

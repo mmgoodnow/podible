@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
+import { openDatabase } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { installPreCutoverSchema } from "./pre-cutover";
 
@@ -10,7 +10,6 @@ export function application(file:string, layout:"fresh"|"converted") {
     using source = new Database(file);
     source.exec("PRAGMA foreign_keys=ON");
     installPreCutoverSchema(source);
-    finalizeJobJournalMigration(source);
     convertApplication(source);
   }
   return openDatabase(file);

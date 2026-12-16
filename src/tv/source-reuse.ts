@@ -4,7 +4,6 @@ import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import type { TorrentClient, TorrentSnapshot } from "../media/torrent-client";
 import { downloadComplete, matchesTorrent } from "../media/download-lifecycle";
-import { inspectMetainfo } from "../media/metainfo";
 import { inspectVideoMembers, videoFileIdentity } from "../media/video-members";
 
 const relative = z.string().min(1).refine((value) => !path.isAbsolute(value) && !/[\\\x00-\x1f\x7f]/.test(value) &&
@@ -28,32 +27,6 @@ function bound(source: TvSource, downloads: ReturnType<BooksRepo["tv"]["download
     try { const location = JSON.parse(download.location_json); return location.rootId === "tv" && location.relativePath === source.location.relativePath; }
     catch { return false; }
   });
-}
-
-type VersionSource = ReturnType<BooksRepo["tv"]["versionSources"]>[number];
-export function recoverVersionSource<V extends { id: number; facts: unknown }>(
-  version: V, downloads: VersionSource["downloads"], steps: Array<{ name: string; output: unknown }>,
-) {
-  const versions = steps.filter((step) => /^tv:attempt:\d+:version$/.test(step.name) && step.output === version.id);
-  if (versions.length !== 1) return null;
-  const prefix = versions[0]!.name.slice(0, -":version".length);
-  const snatch = steps.find((step) => step.name === `${prefix}:snatch`);
-  const intent = steps.find((step) => step.name === `${prefix}:download-intent`);
-  const metainfo = steps.filter((step) => new RegExp(`^${prefix}:metainfo:request:\\d+$`).test(step.name))
-    .map((step) => z.object({ ok: z.literal(true), value: z.string().max(12 * 1024 ** 2) }).safeParse(step.output))
-    .filter((result) => result.success);
-  if (!snatch || !intent || metainfo.length !== 1) return null;
-  const manifest = inspectMetainfo(Buffer.from(metainfo[0]!.data!.value, "base64"));
-  const refSchema = z.object({ clientId: z.string(), nativeId: z.string() });
-  const receipt = z.union([z.object({ ref: refSchema, location: z.unknown() }), refSchema]).parse(snatch.output);
-  const ref = "ref" in receipt ? receipt.ref : receipt;
-  const binding = downloads.find((download) => download.client_id === ref.clientId && download.native_id === ref.nativeId);
-  if (!binding) return null;
-  const prior = labels.parse(version.facts);
-  const intentOutput = z.object({ location: z.unknown() }).safeParse(intent.output).data;
-  const source = tvSourceSchema.parse({ ref, location: "ref" in receipt ? receipt.location : intentOutput?.location ?? intent.output,
-    manifest, offerKey: binding.offer_key, title: prior.releaseTitle, provider: prior.provider });
-  return bound(source, downloads) ? { source, prefix, version, steps } : null;
 }
 
 export async function reusableTvSources(repo: BooksRepo, targetId: number, acquisitionId: number, missingEpisodeIds: number[]) {

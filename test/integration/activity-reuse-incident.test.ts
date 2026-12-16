@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { initializeApplication, finalizeJobJournalMigration } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { queueCrossSeed } from "../../src/media/cross-seed";
 import { BooksRepo } from "../../src/repo";
 import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
@@ -16,7 +16,6 @@ test("Activity identifies a reuse metainfo failure without exposing or guessing 
   const db = new Database(domain);
   try {
     initializeApplication(db);
-    finalizeJobJournalMigration(db);
     const repo = new BooksRepo(db), settings = repo.getSettings();
     settings.prowlarr = { url: "http://prowlarr.invalid:9696", apiKey: "settings-secret" };
     repo.updateSettings(settings);

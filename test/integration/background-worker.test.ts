@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
+import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { BackgroundWorker } from "../../src/runtime/background-worker";
 import { createPodibleFetchHandler } from "../../src/http";
@@ -268,8 +268,6 @@ test("converted API and worker restart without a journal even with the periodic 
   const databasePath = path.join(root, "app.sqlite"), db = openDatabase(databasePath);
   const worker = new BackgroundWorker({ databasePath, entrypoint });
   try {
-    finalizeJobJournalMigration(db);
-    db.exec("CREATE TABLE operation_cutover(version INTEGER PRIMARY KEY); INSERT INTO operation_cutover VALUES (1)");
     const repo = new BooksRepo(db);
     repo.ensureSettings();
     const job = repo.createJob({ type: "metadata_hydration" });

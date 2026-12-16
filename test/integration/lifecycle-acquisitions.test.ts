@@ -1,6 +1,5 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { finalizeJobJournalMigration } from "../../src/db";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertLifecycle } from "../../src/db/lifecycle/convert";
 
@@ -11,7 +10,6 @@ function convert(fixture: string) {
   const db = new Database(":memory:");
   db.exec("PRAGMA foreign_keys=ON");
   installPreCutoverSchema(db);
-  finalizeJobJournalMigration(db);
   db.exec(fixture);
   convertLifecycle(db);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);

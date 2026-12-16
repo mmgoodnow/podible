@@ -370,6 +370,8 @@ CREATE TABLE retention_evictions (
   FOREIGN KEY(namespace,resource_id) REFERENCES retention_resources(namespace,resource_id) ON DELETE RESTRICT
 );
 
+CREATE TABLE operation_cutover(version INTEGER PRIMARY KEY) STRICT;
+INSERT INTO operation_cutover VALUES (1);
 CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
 
 CREATE TABLE screen_issues (

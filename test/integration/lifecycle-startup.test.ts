@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
+import { openDatabase } from "../../src/db";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { revision } from "../../src/db/lifecycle/installation";
@@ -29,14 +29,14 @@ test("first boot and offline conversion install identical application objects an
   using f = fixture();
   using converted = new Database(":memory:");
   installPreCutoverSchema(converted);
-  finalizeJobJournalMigration(converted);
   convertApplication(converted);
   using fresh = openDatabase(f.file);
   expect(fresh.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
   expect(fresh.query("SELECT name FROM sqlite_schema WHERE name IN ('movie_versions','tv_versions','media_torrents')").all()).toEqual([]);
   expect(schema(fresh)).toEqual(schema(converted));
-  const migrations = (db: Database) => db.query("SELECT id FROM schema_migrations ORDER BY id").values();
-  expect(migrations(fresh)).toEqual(migrations(converted));
+  // Only converted databases have a migration history. Fresh installs start here.
+  expect(fresh.query("SELECT count(*) FROM schema_migrations").values()).toEqual([[0]]);
+  expect(converted.query("SELECT count(*) FROM schema_migrations").values()).toEqual([[74]]);
   expect(fresh.query("PRAGMA foreign_keys").values()).toEqual([[1]]);
   expect(fresh.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
   expect(fresh.query("PRAGMA foreign_key_check").values()).toEqual([]);
@@ -61,7 +61,7 @@ test.each([5, 20, 30, revision + 1])("rejects revision %i before changing journa
   expect(original.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[value]]);
 });
 
-test.each(["lifecycle_choice_parts","lifecycle_writer_destinations"])("restart never reconstructs a lost %s from commands", table => {
+test.each(["operation_cutover","lifecycle_choice_parts","lifecycle_writer_destinations"])("restart never reconstructs a lost %s from commands", table => {
   using f = fixture();
   {
     using db = openDatabase(f.file);

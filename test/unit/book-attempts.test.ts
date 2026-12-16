@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { finalizeJobJournalMigration, initializeApplication } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { BookReleases } from "../../src/library/book-releases";
@@ -12,7 +12,6 @@ const offer = { bookId: 7, provider: "fixture", providerGuid: "guid", title: "At
 function historicalRelease(db: Database, status: "snatched" | "failed") {
   db.exec("PRAGMA foreign_keys=ON");
   installPreCutoverSchema(db);
-  finalizeJobJournalMigration(db);
   db.exec("INSERT INTO books(id,title,author,added_at,updated_at) VALUES(7,'Atlas','Author','then','then')");
   db.run(`INSERT INTO releases(id,book_id,provider,provider_guid,title,media_type,info_hash,url,snatched_at,status,error,updated_at)
     VALUES(11,7,'fixture','guid','Atlas','ebook',?,'fixture','then',?,?,'later')`,
@@ -23,8 +22,6 @@ test("download and import jobs share an acquisition link before and after conver
   using db = new Database(":memory:");
   historicalRelease(db, "snatched");
   db.exec(`
-    CREATE TABLE operation_cutover(version INTEGER PRIMARY KEY) STRICT;
-    INSERT INTO operation_cutover VALUES(1);
     INSERT INTO jobs(id,type,book_id,release_id,created_at) VALUES(5,'download',7,11,'then');
     INSERT INTO job_executions(job_id,run_id) VALUES(5,'job:download:5:0');
     INSERT INTO operations(id,kind,stage,input_json,status,due_ms,updated_ms)

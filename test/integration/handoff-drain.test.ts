@@ -7,7 +7,6 @@ import { tmpdir } from "node:os";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { handoffFence, drainedExit } from "../../src/runtime/handoff";
-import { stageHandoff } from "../../scripts/rehearse-handoff";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "drain-"));

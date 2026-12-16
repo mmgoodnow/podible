@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { finalizeJobJournalMigration, initializeApplication, openDatabase } from "../../src/db";
+import { initializeApplication, openDatabase } from "../../src/db";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { chapterInputs, queueChapterAnalysisForBook, queueChapterAnalysisForManifestation } from "../../src/library/chapter-analysis";
@@ -63,7 +63,6 @@ test("conversion and playback reject missing parts, unsupported ebooks and damag
   using db = new Database(":memory:");
   db.exec("PRAGMA foreign_keys=ON");
   installPreCutoverSchema(db);
-  finalizeJobJournalMigration(db);
   const bookId = 1, selected = 1, partial = 2;
   db.exec(`
     INSERT INTO books(id,title,author,added_at,updated_at) VALUES(1,'Atlas','Author','then','then');

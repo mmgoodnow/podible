@@ -16,8 +16,6 @@ import { captureReuseRoot, verifyContentReuse } from "../../src/media/reuse-layo
 import type { TorrentClient } from "../../src/media/torrent-client";
 import type { TvCatalogEntry } from "../../src/tv/types";
 import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
-import { copyTerminalHistory } from "../../scripts/terminal-history";
-import { rehearseSources } from "../../scripts/rehearse-tv-sources";
 
 async function fixture(options: { sealed?: boolean; published?: boolean; journal?: boolean; oldTorrents?: number; oldProofs?: number } = {}) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "reuse-source-inventory-")));
@@ -105,22 +103,6 @@ test("unpublished TV source proof belongs to one acquisition, transfer and execu
     expect(await f.inventory()).toHaveLength(3);
     f.db.query("UPDATE jobs SET execution_generation=execution_generation+1 WHERE id=?").run(job);
     expect([...f.repo.crossSeed.sourceProofs(f.scope, f.torrentId)].some(row => row.source_json)).toBe(false);
-  } finally { await f.close(); }
-});
-
-test("offline TV evidence migration works on closed copies and rejects another generation", async () => {
-  const f = await fixture({ published: false, journal: true });
-  const domain = path.join(f.root, "domain.backup"), history = path.join(f.root, "history.backup");
-  try {
-    f.db.query("VACUUM INTO ?").run(domain);
-    { using journal = new Database(path.join(f.root,"execution.sqlite")); journal.query("VACUUM INTO ?").run(history); }
-    expect(rehearseSources(domain, history)).toEqual({ versions: 0, evidence: 1, incomplete: 0, withoutReceipts: 0 });
-    {
-      using db = new Database(domain);
-      expect(db.query("SELECT 1 FROM app_state WHERE key GLOB 'tv:download-proof:*'").get()).toBeNull();
-      db.exec("UPDATE jobs SET execution_generation=10");
-    }
-    expect(() => rehearseSources(domain, history)).toThrow("Wrong owner");
   } finally { await f.close(); }
 });
 

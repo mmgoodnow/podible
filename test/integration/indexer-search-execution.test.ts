@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { initializeApplication, finalizeJobJournalMigration } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { testWorker } from "../fixtures/native-worker";
@@ -23,11 +23,10 @@ function torrent(name: string) {
   return bencode.encode({ info: { name, length: 10, "piece length": 16384, pieces: Buffer.alloc(20, 1) } });
 }
 
-async function fixture(native = false) {
+async function fixture() {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-indexer-execution-"));
   const db = new Database(path.join(root, "books.sqlite"));
   initializeApplication(db);
-  if (native) finalizeJobJournalMigration(db);
   const repo = new BooksRepo(db);
   const logs: string[] = [];
   const libraryRoot = path.join(root, "library");
@@ -38,7 +37,7 @@ async function fixture(native = false) {
 }
 
 test("a queued ebook outage survives restart while completed audio work is preserved", async () => {
-  const f = await fixture(true);
+  const f = await fixture();
   const calls = { audio: 0, ebook: 0, torrents: 0 };
   let recovered = false;
   const server = Bun.serve({ port: 0, fetch(request) {

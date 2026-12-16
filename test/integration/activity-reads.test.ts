@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { initializeApplication, finalizeJobJournalMigration } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
 
@@ -13,7 +13,6 @@ test("Activity hydrates only relevant operations and still reports broken links"
   const db = new Database(filename);
   try {
     initializeApplication(db);
-    finalizeJobJournalMigration(db);
     const repo = new BooksRepo(db);
     const now = Date.now();
     const queued = repo.createJob({ type: "full_library_refresh" });

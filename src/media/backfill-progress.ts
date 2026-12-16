@@ -30,38 +30,4 @@ export function totals(target: TargetProgress) {
     scanned: Number(target.retainedDone && target.providers.every(p => p.status === "completed" || p.status === "error")) };
 }
 
-export const backfillInput = z.object({
-  v: z.literal(1), requestId: z.string().uuid(), jobId: count.positive(), generation: count,
-}).strict();
 export const providerCursor = z.object({ v: z.literal(1), round: count.positive() }).strict();
-
-/** A completed round is a safe handoff only when the original inventory, every
- * provider receipt and the aggregate progress describe the same request. */
-export function verifyWaitingBackfill(read: (name: string) => unknown, input: z.infer<typeof backfillInput>) {
-  const id = input.requestId;
-  const state = backfillSummarySchema.parse(read(key(id)));
-  const inventory = inventorySchema.parse(read(key(id) + ":snapshot"));
-  if (state.jobId !== input.jobId || state.requestId !== id || state.status !== "waiting" ||
-      state.total !== inventory.targets.length || read(latestKey) !== id)
-    throw new Error("Backfill identity or inventory mismatch");
-  const sum = { scanned: 0, queued: 0, skipped: 0, errors: 0 };
-  let waiting = 0;
-  for (const [index, item] of inventory.targets.entries()) {
-    const progress = targetSchema.parse(read(targetKey(id, index)));
-    if (!progress.retainedDone || progress.scope.media !== item.scope.media ||
-        progress.scope.targetId !== item.scope.targetId || !progress.providers.length ||
-        new Set(progress.providers.map(p => p.key)).size !== progress.providers.length)
-      throw new Error("Incomplete backfill inventory");
-    for (const p of progress.providers) {
-      if (p.status === "pending" || (p.status === "waiting") !== (p.retryAt !== null))
-        throw new Error("Incomplete backfill round");
-      if (p.status === "waiting") waiting++;
-    }
-    const delta = totals(progress);
-    for (const field of ["scanned", "queued", "skipped", "errors"] as const) sum[field] += delta[field];
-  }
-  if (!waiting || sum.queued !== state.queued || sum.skipped !== state.skipped ||
-      sum.scanned !== state.scanned || sum.errors !== state.errors)
-    throw new Error("Backfill progress mismatch");
-  return { ...sum, total: state.total, waiting };
-}

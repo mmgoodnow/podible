@@ -6,7 +6,7 @@ import { PENDING_EDITION_SCORE } from "../../library/asset-selection";
 // A slot reserves a place in an ordered choice. A destination is the
 // immutable grant to one writer, including after that slot is reassigned.
 // Neither is proof of an output: that still requires the file inventory.
-const schema = `CREATE TABLE lifecycle_writer_destinations(
+export const destinationSchema = `CREATE TABLE lifecycle_writer_destinations(
   job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
   acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions ON DELETE CASCADE,
   version_id TEXT REFERENCES lifecycle_versions ON DELETE CASCADE,
@@ -120,8 +120,7 @@ function previousAssignments(db:Database) {
 // Read legacy instructions once, never on a subsequent startup. An
 // unverifiable instruction must not become permission to allocate a version.
 export function installDestinations(db:Database) {
-  if (db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_writer_destinations'").get()) return;
-  db.exec(schema);
+  db.exec(destinationSchema);
   const proven = previousAssignments(db);
   const rows = db.query<Writer,[]>(`SELECT id,type,book_id,release_id,payload_json FROM jobs
     WHERE type IN ('download','import') AND release_id IS NOT NULL`);

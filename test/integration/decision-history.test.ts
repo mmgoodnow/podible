@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { AttemptStore } from "@podible/lifecycle/store";
 import { recover, RejectedRelease } from "@podible/engine/acquisition";
 import { hashSessionToken } from "../../src/auth";
-import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
+import { openDatabase } from "../../src/db";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { createPodibleFetchHandler } from "../../src/http";
@@ -23,7 +23,6 @@ test.each(["fresh","converted"] as const)("Activity, diagnostics and metrics cou
   using db = layout === "fresh" ? openDatabase(":memory:") : new Database(":memory:");
   if (layout === "converted") {
     installPreCutoverSchema(db);
-    finalizeJobJournalMigration(db);
     convertApplication(db);
   }
   const repo = new BooksRepo(db);

@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { initializeApplication, finalizeJobJournalMigration } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { libraryFormats } from "../../src/media/formats";
 import { stewardshipBindingFromSettings } from "../../src/media/stewardship-binding";
 import { BooksRepo } from "../../src/repo";
@@ -8,7 +8,6 @@ import { BooksRepo } from "../../src/repo";
 test("every registered format survives feed ingestion and lookup with overlapping provider IDs", () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  finalizeJobJournalMigration(db);
   const { releaseInbox } = new BooksRepo(db);
   const now = new Date().toISOString();
   for (const mediaType of libraryFormats) {
@@ -28,7 +27,6 @@ test("every registered format survives feed ingestion and lookup with overlappin
 test("screen torrent ownership never falls back to another root", () => {
   using db = new Database(":memory:");
   initializeApplication(db);
-  finalizeJobJournalMigration(db);
   const settings = new BooksRepo(db).ensureSettings();
   settings.movies.managedRoot = "/film";
   settings.tv.managedRoot = "/series";

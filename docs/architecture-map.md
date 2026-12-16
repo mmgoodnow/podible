@@ -57,12 +57,12 @@ detecting lease loss, the worker signals cooperative I/O and holds the local
 resource until the callback exits. A request that reached the other service
 may still have taken effect.
 
-[Startup](../src/db/job-store.ts) opens one application database. A fresh
-database gets the same job schema as an offline conversion. Existing jobs
+[Startup](../src/db.ts) opens one application database. A fresh
+database gets its worker marker with its schema. A missing marker, jobs
 without a verified handoff, unrecognized commands and unsupported stages stop
 startup rather than silently losing work. The [application worker](../src/worker/operation-runtime.ts)
 runs jobs. [Terminal history](../src/db/terminal-history.ts) supplies old
-outcomes without replay. See [staging and rollback](architecture-baseline.md#offline-staging).
+outcomes without replay. See [staging and rollback](architecture-plan.md#production-handoff-2026-12-15-pacific).
 
 ## Who can remove a book?
 

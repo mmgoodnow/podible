@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hashSessionToken } from "../../src/auth";
-import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
+import { openDatabase } from "../../src/db";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { createPodibleFetchHandler } from "../../src/http";
@@ -180,7 +180,6 @@ function fixture(storage: "fresh" | "converted" = "converted") {
   if (storage === "converted") {
     using legacy = new Database(path);
     installPreCutoverSchema(legacy);
-    finalizeJobJournalMigration(legacy);
     convertApplication(legacy);
   }
   let db = openDatabase(path);

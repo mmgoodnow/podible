@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
-import { openDatabase } from "../../src/db";
+import { initializeApplication, openDatabase } from "../../src/db";
 import { reviewProducer } from "../../src/db/lifecycle/book-attempts";
-import { installBookOutputs } from "../../src/db/lifecycle/book-outputs";
+import { importBookOutputs, installBookOutputs } from "../../src/db/lifecycle/book-outputs";
 import { BooksRepo } from "../../src/repo";
 
 function fixture(db: Database) {
@@ -35,14 +35,15 @@ test("book outputs: exact historic producers on shared upgrade", () => {
   db.exec("DROP TABLE book_import_outputs");
   expect(() => db.transaction(() => {
     installBookOutputs(db);
+    importBookOutputs(db);
     throw new Error("interrupted upgrade");
   })()).toThrow("interrupted upgrade");
   expect(db.query("SELECT 1 FROM sqlite_schema WHERE name='book_import_outputs'").get()).toBeNull();
-  installBookOutputs(db);
+  db.transaction(() => { installBookOutputs(db); importBookOutputs(db); })();
   // Removing the old keys cannot erase a claim, nor can adding one create it.
   db.run("UPDATE assets SET import_key=NULL");
   db.run("UPDATE assets SET import_key=? WHERE id=?",["import:"+parent,unknown[0]!]);
-  installBookOutputs(db);
+  initializeApplication(db);
   expect(db.query("SELECT job_id,asset_id FROM book_import_outputs ORDER BY job_id").values())
     .toEqual([[child,first],[direct,second]]);
   for (const [producer,asset] of [[child,first],[direct,second]] as const) {

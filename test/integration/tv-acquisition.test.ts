@@ -10,7 +10,7 @@ import { RejectedRelease } from "@podible/engine/acquisition";
 import { reviewedSelection } from "../../src/worker/video-selection";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
-import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
+import { openDatabase } from "../../src/db";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { LostLease } from "../../src/runtime/lease";
@@ -298,8 +298,6 @@ function overlappingJobs(file: string) {
   using db = new Database(file);
   db.exec("PRAGMA foreign_keys=ON");
   installPreCutoverSchema(db);
-  finalizeJobJournalMigration(db);
-  db.exec("CREATE TABLE operation_cutover(version INTEGER PRIMARY KEY) STRICT; INSERT INTO operation_cutover VALUES(1)");
   const now = new Date().toISOString(), entry = catalog();
   const policy = JSON.stringify(defaultVideoQualityPolicy, (_, value) =>
     value && typeof value === "object" && !Array.isArray(value)

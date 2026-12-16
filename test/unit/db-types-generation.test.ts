@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
+import { openDatabase } from "../../src/db";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { generateDatabaseTypes, renderDatabaseTypes, updateDatabaseTypes } from "../../scripts/generate-db-types";
@@ -17,8 +17,7 @@ describe("migration-owned DB types", () => {
     using db = new Database(":memory:");
     installPreCutoverSchema(db);
     expect((db.query("SELECT name FROM pragma_table_info('jobs')").all() as { name: string }[]).map((c) => c.name))
-      .toContain("status");
-    finalizeJobJournalMigration(db);
+      .not.toContain("status");
     convertApplication(db);
     using fresh = openDatabase(":memory:");
     const current = renderDatabaseTypes(fresh);

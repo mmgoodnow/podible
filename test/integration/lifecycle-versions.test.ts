@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { LifecycleStore } from "@podible/lifecycle/store";
-import { finalizeJobJournalMigration, openDatabase } from "../../src/db";
+import { openDatabase } from "../../src/db";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertLifecycle as convert } from "../../src/db/lifecycle/convert";
 import { convertApplication } from "../../src/db/lifecycle/application";
@@ -17,7 +17,6 @@ function fixture() {
   const db = new Database(":memory:");
   db.exec("PRAGMA foreign_keys=ON");
   installPreCutoverSchema(db);
-  finalizeJobJournalMigration(db);
   db.exec(`
     INSERT INTO books(id,title,author,added_at,updated_at) VALUES (1,'Story','Author','${now}','${now}');
     INSERT INTO releases(id,book_id,provider,title,media_type,info_hash,url,snatched_at,status,updated_at)

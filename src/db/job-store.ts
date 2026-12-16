@@ -18,7 +18,7 @@ import type { RejectionReason } from "@podible/engine/acquisition";
 import { OperationStore } from "./operations";
 import type { JobWait } from "./job-status";
 import { jobPolicy } from "../job-types";
-import { finalizeJobJournalMigration, nowIso } from "../db";
+import { nowIso } from "../db";
 import type { JobRow, JobStatus, JobType } from "../app-types";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 
@@ -36,18 +36,10 @@ type CreateJobInput = {
   authorization?: "independent" | "request";
 };
 
-// Never infer that an existing journal is idle. Only initialize an empty
-// installation or accept the explicit handoff marker from the offline importer.
+// Only installation creates the marker. Missing evidence is not an empty queue.
 export function initializeJobs(db: Database, extra?: Parameters<typeof operationJobs>[2]) {
-  const converted = () => db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='operation_cutover'").get();
-  if (!converted()) db.transaction(() => {
-    if (!converted()) {
-      if (db.query("SELECT 1 FROM jobs UNION ALL SELECT 1 FROM job_commands LIMIT 1").get())
-        throw new Error("Unconverted jobs: stage the previous release's offline handoff before starting");
-      finalizeJobJournalMigration(db);
-      db.exec("CREATE TABLE operation_cutover(version INTEGER PRIMARY KEY) STRICT; INSERT INTO operation_cutover VALUES (1)");
-    }
-  }).immediate();
+  if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='operation_cutover'").get())
+    throw new Error("Unconverted jobs: missing operation cutover marker");
   const rows = db.query<{version:number}, []>("SELECT version FROM operation_cutover").all();
   if (rows.length !== 1 || rows[0]?.version !== 1) throw new Error("Invalid operation cutover");
   return operationJobs(db, new OperationStore(db, () => {}), extra);

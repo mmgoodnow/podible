@@ -9,7 +9,7 @@ export function installedRevision(db: Database) {
   const value = rows[0]?.revision;
   if (rows.length !== 1 || (value !== cutoverRevision && value !== revision))
     throw new Error("Unsupported lifecycle installation");
-  const required = ["lifecycle_requests","lifecycle_job_handoffs","book_import_outputs",
+  const required = ["operation_cutover","lifecycle_requests","lifecycle_job_handoffs","book_import_outputs",
     "lifecycle_choices","lifecycle_choice_parts","lifecycle_choice_recovery"];
   const tables = new Set(db.query<{name:string},[]>("SELECT name FROM sqlite_schema WHERE type='table'").all().map(row => row.name));
   if (!required.every(name => tables.has(name)) || tables.has("lifecycle_writer_destinations") !== (value === revision))

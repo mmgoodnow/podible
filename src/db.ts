@@ -3,7 +3,7 @@ import path from "node:path";
 import { Database } from "bun:sqlite";
 import { indexDecisions, installLifecycle } from "@podible/lifecycle/schema";
 import { markInstalled, usesLifecycle } from "./db/lifecycle/installation";
-import { installDestinations } from "./db/lifecycle/writer-destinations";
+import { destinationSchema } from "./db/lifecycle/writer-destinations";
 import { installedRevision, upgradeInstallation } from "./db/lifecycle/upgrade";
 import { indexReuseOffers } from "./db/reuse-offers";
 
@@ -40,32 +40,12 @@ export function initializeApplication(db: Database) {
       if (!empty()) return;
       installLifecycle(db);
       db.exec(schema);
-      // This baseline already includes the finalized job journal and the
-      // complete historical migration series through the last legacy release.
-      db.run(`WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<74)
-        INSERT INTO schema_migrations(id,applied_at) SELECT n,? FROM ids`, [nowIso()]);
       markInstalled(db);
-      installDestinations(db);
+      db.exec(destinationSchema);
     }).immediate();
   }
   upgradeInstallation(db);
   if (!usesLifecycle(db)) throw new Error("Incomplete lifecycle installation");
   indexDecisions(db);
   indexReuseOffers(db);
-}
-
-/** Finalize an empty schema, or the schema of a staged historical database. */
-export function finalizeJobJournalMigration(db: Database): void {
-  if (db.query("SELECT id FROM schema_migrations WHERE id = 34").get()) return;
-  db.transaction(() => {
-    const missing = db.query("SELECT id FROM jobs WHERE id NOT IN (SELECT job_id FROM job_executions) LIMIT 1").get();
-    if (missing) throw new Error("Cannot drop job lifecycle before journal migration completes");
-    db.exec(`DROP INDEX IF EXISTS idx_jobs_status_next_created;
-      ALTER TABLE jobs DROP COLUMN status;
-      ALTER TABLE jobs DROP COLUMN error;
-      ALTER TABLE jobs DROP COLUMN attempt_count;
-      ALTER TABLE jobs DROP COLUMN next_run_at;
-      ALTER TABLE jobs DROP COLUMN updated_at;
-      INSERT INTO schema_migrations VALUES (34, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));`);
-  })();
 }

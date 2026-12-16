@@ -8,7 +8,11 @@ import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
 import { openDatabase } from "../../src/db";
-import { installHandoffs } from "../../src/db/lifecycle/job-links";
+import { installBookOutputs, importBookOutputs } from "../../src/db/lifecycle/book-outputs";
+import { installParts } from "../../src/db/lifecycle/parts";
+import { importParts } from "../../src/db/lifecycle/import-parts";
+import { installRecovery } from "../../src/db/lifecycle/recovery";
+import { importRecovery } from "../../src/db/lifecycle/import-recovery";
 import { legacyWriterCommands } from "../fixtures/jobs";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
@@ -1550,7 +1554,7 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
           }
           if (migrate) {
             f.db.exec("DROP TABLE lifecycle_choice_recovery");
-            installHandoffs(f.db);
+            f.db.transaction(() => { installRecovery(f.db); importRecovery(f.db); })();
           }
           f.reopen();
           let successorRun: string | undefined;
@@ -1678,7 +1682,7 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
         selection:{jobId:saved.owner,offers:saved.slots.map(slot => slot.offer)} });
       legacyWriterCommands(f.db);
       f.db.exec("DROP TABLE lifecycle_choice_parts; DROP TABLE lifecycle_choices");
-      installHandoffs(f.db);
+      f.db.transaction(() => { installParts(f.db); importParts(f.db); })();
     }
     f.reopen();
     review = reviewer(scenario === "reversed" ? [1, 0] : [0, 1]);
@@ -2017,7 +2021,7 @@ for (const scenario of [null, 0, 1, "multipart","multipart-only","imported-part"
         f.db.run("UPDATE operations SET state_json=? WHERE id=?",[JSON.stringify({...state,ebook:{...receipt,...plan}}),op.id]);
         f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.remainingChoices',?) WHERE type='download'",[id]);
         f.db.exec("DROP TABLE lifecycle_choice_recovery");
-        installHandoffs(f.db);
+        f.db.transaction(() => { installRecovery(f.db); importRecovery(f.db); })();
         f.settings.agents.editionPreference = "New preference";
       }
       if (scenario === "tampered") {
@@ -2256,7 +2260,7 @@ test("replaying a pre-staging wrong-file publication reuses its asset without cr
       payload: { userReportedIssue: true, rejectedSourcePaths: [] } });
     f.db.query("UPDATE assets SET import_key=? WHERE id=?").run(`import:${job.id}`, asset.id);
     f.db.exec("DROP TABLE book_import_outputs");
-    installHandoffs(f.db);
+    f.db.transaction(() => { installBookOutputs(f.db); importBookOutputs(f.db); })();
     f.reopen();
     expect(f.repo.assets.findAssetByProducer(job.id)?.id).toBe(asset.id);
     const directory = path.join(f.root, "old-review"); await fs.mkdir(directory);

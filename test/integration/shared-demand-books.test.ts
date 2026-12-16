@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { finalizeJobJournalMigration, initializeApplication } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { runSnatch } from "../../src/library/service";
@@ -18,7 +18,6 @@ import { bookTorrentMetainfo, FakeBookTorrentClient } from "../mocks/book-torren
 function migrate(db: Database) {
   db.exec("PRAGMA foreign_keys = ON");
   installPreCutoverSchema(db);
-  finalizeJobJournalMigration(db);
 }
 
 function fixture(db: Database) {

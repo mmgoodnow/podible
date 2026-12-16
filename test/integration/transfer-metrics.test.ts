@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { Database } from "bun:sqlite";
-import { finalizeJobJournalMigration, initializeApplication, openDatabase } from "../../src/db";
+import { initializeApplication, openDatabase } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { promises as fs } from "node:fs";
@@ -234,7 +234,6 @@ test("sample and deadline commit together, with retry after a failed commit", as
 test("historical transfer samples and collection time survive offline conversion", () => {
   using db = new Database(":memory:");
   installPreCutoverSchema(db);
-  finalizeJobJournalMigration(db);
   const at = "2026-11-05T12:00:00.000Z";
   const sample = { summary: { seedingTorrents: 1, uploadedBytes: 1000 }, reuse: { verifiedReusedBytes: 96 }, trackers: [] };
   db.run("INSERT INTO transfer_metric_samples(resolution,bucket,observed_at,snapshot_json) VALUES('raw',?,?,?)",

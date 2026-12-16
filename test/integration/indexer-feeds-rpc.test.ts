@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { finalizeJobJournalMigration, initializeApplication } from "../../src/db";
+import { initializeApplication } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { BooksRepo } from "../../src/repo";
@@ -168,7 +168,6 @@ test("release feed reads are admin-only and expose only safe display fields and 
 function offlineDatabase(db: Database) {
   db.exec("PRAGMA foreign_keys=ON");
   installPreCutoverSchema(db);
-  finalizeJobJournalMigration(db);
 }
 
 function convertedRepo(db: Database) {

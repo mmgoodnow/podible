@@ -1,24 +1,17 @@
 import type { Database } from "bun:sqlite";
 import { recoveryReservation, type RecoveryOwner } from "@podible/engine/parts";
 import { rankingId as digest } from "../../media/ranking";
-import { importRecovery } from "./import-recovery";
 
 export function installRecovery(db: Database) {
-  const installed = () => db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_choice_recovery'").get();
-  if (installed()) return;
-  db.transaction(() => {
-    if (installed()) return;
-    db.exec(`CREATE TABLE lifecycle_choice_recovery(
-      id INTEGER PRIMARY KEY,
-      ranking_id TEXT UNIQUE,
-      choice_id TEXT UNIQUE REFERENCES lifecycle_choices(id) ON DELETE SET NULL,
-      coordinator_job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
-      decision TEXT CHECK(decision IN ('parent','child','stop')),
-      successor_job_id INTEGER UNIQUE REFERENCES jobs(id) ON DELETE SET NULL,
-      CHECK(successor_job_id IS NULL OR decision IS 'child')
-    ) STRICT`);
-    importRecovery(db);
-  }).immediate();
+  db.exec(`CREATE TABLE lifecycle_choice_recovery(
+    id INTEGER PRIMARY KEY,
+    ranking_id TEXT UNIQUE,
+    choice_id TEXT UNIQUE REFERENCES lifecycle_choices(id) ON DELETE SET NULL,
+    coordinator_job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
+    decision TEXT CHECK(decision IN ('parent','child','stop')),
+    successor_job_id INTEGER UNIQUE REFERENCES jobs(id) ON DELETE SET NULL,
+    CHECK(successor_job_id IS NULL OR decision IS 'child')
+  ) STRICT`);
 }
 
 type Row = {

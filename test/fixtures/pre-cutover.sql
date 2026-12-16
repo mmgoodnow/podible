@@ -1,4 +1,6 @@
 -- Empty schema 74 before journal finalization. From sqlite_schema in 2571d50a, in creation order.
+CREATE TABLE operation_cutover(version INTEGER PRIMARY KEY) STRICT;
+INSERT INTO operation_cutover VALUES (1);
 CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
 CREATE TABLE books (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -210,16 +212,11 @@ CREATE UNIQUE INDEX idx_assets_import_key ON assets(import_key);
 CREATE TABLE "jobs" (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         type TEXT NOT NULL,
-        status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
         book_id INTEGER REFERENCES books(id) ON DELETE CASCADE,
         release_id INTEGER REFERENCES releases(id) ON DELETE CASCADE,
-        payload_json TEXT, error TEXT,
-        attempt_count INTEGER NOT NULL DEFAULT 0,
-        max_attempts INTEGER NOT NULL DEFAULT 5,
-        next_run_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-        dedupe_key TEXT, execution_generation INTEGER NOT NULL DEFAULT 0
+        payload_json TEXT, max_attempts INTEGER NOT NULL DEFAULT 5,
+        created_at TEXT NOT NULL, dedupe_key TEXT, execution_generation INTEGER NOT NULL DEFAULT 0
       );
-CREATE INDEX idx_jobs_status_next_created ON jobs(status, next_run_at, created_at);
 CREATE UNIQUE INDEX idx_jobs_dedupe_key ON jobs(dedupe_key);
 CREATE TABLE job_executions (
         job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,

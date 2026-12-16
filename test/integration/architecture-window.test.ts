@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { measureWindow } from "../../scripts/architecture-window";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
-import { finalizeJobJournalMigration } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 
 const start = "2026-12-01T00:00:00.000Z", end = "2026-12-08T00:00:00.000Z";
@@ -20,7 +19,6 @@ function pair() {
   for (const path of [a, b]) {
     using db = new Database(path);
     installPreCutoverSchema(db);
-    finalizeJobJournalMigration(db);
     state(db, "job-journal-namespace", "fixture-private");
     state(db, "agent-usage:v1", { "private": { calls: path === a ? 6 : 9, usd: path === a ? 1 : 1.25, missing: 1, unpriced: 0 } });
     state(db, "acquisition-latency:v1", { tv: { complete_to_ready: path === a ?

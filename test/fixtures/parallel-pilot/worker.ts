@@ -1,14 +1,14 @@
 import { Database } from "bun:sqlite";
 import path from "node:path";
-import { initializeApplication, finalizeJobJournalMigration } from "../../../src/db";
+import { initializeApplication } from "../../../src/db";
 import { BooksRepo } from "../../../src/repo";
 import { defaultSettings } from "../../../src/settings";
-import { lab, parts, initParts } from "./lab";
+import { lab } from "./lab";
 import { packServices, createPackJob } from "./pack";
 import { chapterDeps, createChapterJob } from "./chapters";
 import { z } from "zod";
 
-const [root, engine, kind, fault] = z
+const [root, , kind, fault] = z
   .tuple([z.string(), z.literal("sqlite"), z.enum(["tv", "chapter"]), z.string()])
   .parse(process.argv.slice(2));
 if (process.env.CONFIG_DIR !== root || process.env.TMPDIR !== root)
@@ -17,7 +17,6 @@ const run = lab(root, fault);
 const db = new Database(path.join(root, "app.sqlite"));
 db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000");
 initializeApplication(db);
-if (engine === "sqlite") finalizeJobJournalMigration(db);
 const repo = new BooksRepo(db);
 const services = packServices(run);
 const settings = defaultSettings();
@@ -27,7 +26,7 @@ settings.tv.plexViewPath = path.join(root, "views", "plex", "tv");
 if (!repo.getJsonState<number>("pilot-job")) repo.updateSettings(settings);
 const ctx = { repo, getSettings: () => repo.getSettings(), tvServices: services, onLog() {} };
 // A loaded CI runner can deschedule the child for longer than 450 ms.
-const leaseMs = engine === "sqlite" ? 2500 : 450;
+const leaseMs = 2500;
 const previous = repo.getJsonState<number>("pilot-job");
 let tick: () => Promise<unknown>;
 {

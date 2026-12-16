@@ -509,6 +509,10 @@ export interface DB {
     "updated_at": string;
   };
 
+  "operation_cutover": {
+    "version": Generated<number>;
+  };
+
   "operations": {
     "id": string;
     "kind": string;
