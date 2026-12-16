@@ -12,3 +12,4 @@ web/dist
 .playwright-cli
 test
 scripts/check-worker-upgrade.ts
+scripts/prepare-multipart.ts

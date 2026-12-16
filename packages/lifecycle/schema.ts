@@ -151,7 +151,7 @@ export function installTransferFiles(db: Database) {
   db.exec(`
     CREATE VIEW lifecycle_transfer_files AS
       SELECT t.transfer_id,s.file_id FROM lifecycle_version_transfers t
-      JOIN lifecycle_file_sources s USING(version_id,acquisition_id)
+      JOIN lifecycle_file_sources s USING(version_id,acquisition_id,part)
       UNION SELECT transfer_id,file_id FROM lifecycle_seed_files
         WHERE transfer_id IS NOT NULL AND file_id IS NOT NULL;
   `);
@@ -208,12 +208,21 @@ export function installLifecycle(db: Database) {
 
 // A registration can be advertised under different offers. Record which
 // release actually supplied each contribution, not just which ones we tried.
-function installVersionReleases(db: Database) {
+export function installVersionOrigins(db: Database) {
   db.exec(`
+    CREATE TABLE lifecycle_version_transfers(
+      version_id TEXT NOT NULL REFERENCES lifecycle_versions ON DELETE CASCADE,
+      acquisition_id TEXT NOT NULL, transfer_id TEXT NOT NULL,
+      part INTEGER NOT NULL DEFAULT 0 CHECK(part>=0),
+      PRIMARY KEY(version_id,acquisition_id,part),
+      FOREIGN KEY(acquisition_id,transfer_id) REFERENCES lifecycle_acquisition_transfers
+    ) STRICT;
+    CREATE INDEX lifecycle_transfer_versions ON lifecycle_version_transfers(transfer_id,acquisition_id);
     CREATE TABLE lifecycle_version_releases(
       version_id TEXT NOT NULL, acquisition_id TEXT NOT NULL, release_id TEXT NOT NULL,
-      PRIMARY KEY(version_id,acquisition_id),
-      FOREIGN KEY(version_id,acquisition_id) REFERENCES lifecycle_version_transfers ON DELETE CASCADE,
+      part INTEGER NOT NULL DEFAULT 0 CHECK(part>=0),
+      PRIMARY KEY(version_id,acquisition_id,part),
+      FOREIGN KEY(version_id,acquisition_id,part) REFERENCES lifecycle_version_transfers ON DELETE CASCADE,
       FOREIGN KEY(acquisition_id,release_id) REFERENCES lifecycle_acquisition_releases ON DELETE CASCADE
     ) STRICT;
     CREATE INDEX lifecycle_release_versions ON lifecycle_version_releases(acquisition_id,release_id);
@@ -276,21 +285,12 @@ function installVersions(db: Database) {
     CREATE TABLE lifecycle_file_sources(
       version_id TEXT NOT NULL, item_id TEXT NOT NULL, file_id TEXT NOT NULL,
       acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions,
+      part INTEGER NOT NULL DEFAULT 0 CHECK(part>=0),
       PRIMARY KEY(version_id,item_id,file_id),
       FOREIGN KEY(version_id,item_id,file_id) REFERENCES lifecycle_version_files ON DELETE CASCADE
     ) STRICT;
     CREATE INDEX lifecycle_version_sources ON lifecycle_file_sources(version_id,acquisition_id,file_id);
     CREATE INDEX lifecycle_source_versions ON lifecycle_file_sources(acquisition_id,version_id);
-    -- An acquisition may try several transfers. Only the exact one that
-    -- supplied this version's files is an origin. A mixed edition can
-    -- have several contributing acquisitions.
-    CREATE TABLE lifecycle_version_transfers(
-      version_id TEXT NOT NULL REFERENCES lifecycle_versions ON DELETE CASCADE,
-      acquisition_id TEXT NOT NULL, transfer_id TEXT NOT NULL,
-      PRIMARY KEY(version_id,acquisition_id),
-      FOREIGN KEY(acquisition_id,transfer_id) REFERENCES lifecycle_acquisition_transfers
-    ) STRICT;
-    CREATE INDEX lifecycle_transfer_versions ON lifecycle_version_transfers(transfer_id,acquisition_id);
     -- Contradictory or incomplete historical evidence blocks retirement but
     -- cannot establish ownership. NULL identity means the scope is unknown.
     CREATE TABLE lifecycle_origin_holds(
@@ -314,7 +314,7 @@ function installVersions(db: Database) {
     ${publicationBatches}
   `);
   db.exec(sourcePairSchema);
-  installVersionReleases(db);
+  installVersionOrigins(db);
   installTransferFiles(db);
   installParts(db);
   db.exec(destinationSchema);

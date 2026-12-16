@@ -37,12 +37,13 @@ const completeChoice = `
     SELECT count(DISTINCT p.position) FROM (${choiceSlots}) p
     JOIN lifecycle_choice_parts first ON first.choice_id=p.choice_id AND first.position=0 AND first.role=p.role
     JOIN lifecycle_version_transfers o ON o.version_id=v.id AND o.transfer_id=p.transfer
-    JOIN lifecycle_version_releases r ON r.version_id=v.id AND r.acquisition_id=o.acquisition_id
+    JOIN lifecycle_version_releases r ON r.version_id=v.id AND r.acquisition_id=o.acquisition_id AND r.part=o.part
     WHERE p.choice_id=c.id AND p.position<c.parts AND p.valid AND p.offer<>'' AND p.release=r.release_id
       AND CASE p.role
         WHEN 'inline' THEN p.writer=c.owner_job_id AND p.offer=p.release
           AND p.acquisition_id=v.acquisition_id
-          AND (p.position=0)=(o.acquisition_id=v.acquisition_id)
+          AND CASE WHEN o.acquisition_id=v.acquisition_id THEN p.position=o.part
+            ELSE p.position>0 AND o.part=0 END
           AND EXISTS (SELECT 1 FROM reserved WHERE version_id=v.id AND acquisition_id=o.acquisition_id)
         WHEN 'delegate' THEN p.writer IS NOT c.owner_job_id AND p.acquisition_id=o.acquisition_id
           AND EXISTS (SELECT 1 FROM lifecycle_writer_destinations d WHERE d.job_id=p.writer
@@ -65,33 +66,33 @@ export const versionsWithOrigins = `
     -- Multiple items may share bytes, but a version assigns each file to one part.
     AND NOT EXISTS (
       SELECT 1 FROM lifecycle_file_sources s WHERE s.version_id=v.id
-      GROUP BY s.file_id HAVING min(s.acquisition_id)<>max(s.acquisition_id)
+      GROUP BY s.file_id HAVING min(s.acquisition_id)<>max(s.acquisition_id) OR min(s.part)<>max(s.part)
     )
     AND NOT EXISTS (
       SELECT 1 FROM lifecycle_version_items i
       LEFT JOIN lifecycle_version_files f USING(version_id,item_id)
       LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
-      LEFT JOIN lifecycle_version_transfers o USING(version_id,acquisition_id)
+      LEFT JOIN lifecycle_version_transfers o USING(version_id,acquisition_id,part)
       WHERE i.version_id=v.id AND o.transfer_id IS NULL
     )
     AND NOT EXISTS (
       SELECT 1 FROM lifecycle_version_transfers o
-      LEFT JOIN lifecycle_version_releases r USING(version_id,acquisition_id)
+      LEFT JOIN lifecycle_version_releases r USING(version_id,acquisition_id,part)
       LEFT JOIN lifecycle_transfers t ON t.id=o.transfer_id
       LEFT JOIN lifecycle_source_pairs pair USING(acquisition_id,transfer_id,release_id)
       WHERE o.version_id=v.id AND (pair.release_id IS NULL OR t.consumer_manifest IS NOT ${consumerManifest}
         OR NOT EXISTS (SELECT 1 FROM lifecycle_file_sources s
-          WHERE s.version_id=o.version_id AND s.acquisition_id=o.acquisition_id))
+          WHERE s.version_id=o.version_id AND s.acquisition_id=o.acquisition_id AND s.part=o.part))
     )`;
 
 // Positive evidence only. Readers must prove the version before filtering
 // down to a contributor, transfer or file. Cleanup still needs raw claims.
 export const provenOrigins = `
-  SELECT v.version_id,v.acquisition_id AS version_acquisition_id,v.choice_id,o.acquisition_id,
+  SELECT v.version_id,v.acquisition_id AS version_acquisition_id,v.choice_id,o.acquisition_id,o.part,
     o.transfer_id,r.release_id,t.native_id,t.client_id
   FROM (${versionsWithOrigins}) v
   JOIN lifecycle_version_transfers o USING(version_id)
-  JOIN lifecycle_version_releases r ON r.version_id=o.version_id AND r.acquisition_id=o.acquisition_id
+  JOIN lifecycle_version_releases r ON r.version_id=o.version_id AND r.acquisition_id=o.acquisition_id AND r.part=o.part
   JOIN lifecycle_transfers t ON t.id=o.transfer_id`;
 
 // A claimed source is not proof, but it prevents a damaged publication
@@ -171,14 +172,14 @@ export class InventoryStore {
       this.db.run(`UPDATE lifecycle_transfers AS t SET consumer_manifest=${row.intact ? consumerManifest : "NULL"} WHERE id=?`,[row.id]);
   }
 
-  source(version: string, acquisition: string, transfer: string, release: string) {
+  source(version: string, acquisition: string, transfer: string, release: string, part=0) {
     assertVersionMembership(this.db,version);
-    if (!this.db.query("SELECT 1 FROM lifecycle_file_sources WHERE version_id=? AND acquisition_id=?")
-      .get(version,acquisition)) throw new Error("No files from the specified acquisition");
-    const prior = this.db.query<{transfer_id:string;release_id:string|null},[string,string]>(`
+    if (!this.db.query("SELECT 1 FROM lifecycle_file_sources WHERE version_id=? AND acquisition_id=? AND part=?")
+      .get(version,acquisition,part)) throw new Error("No files from the specified acquisition");
+    const prior = this.db.query<{transfer_id:string;release_id:string|null},[string,string,number]>(`
       SELECT transfer_id,release_id FROM lifecycle_version_transfers
-      LEFT JOIN lifecycle_version_releases USING(version_id,acquisition_id)
-      WHERE version_id=? AND acquisition_id=?`).get(version,acquisition);
+      LEFT JOIN lifecycle_version_releases USING(version_id,acquisition_id,part)
+      WHERE version_id=? AND acquisition_id=? AND part=?`).get(version,acquisition,part);
     const held = this.db.query<{match:number|null},[string,string,string,string]>(`
       SELECT h.expected_transfer=? AND h.expected_release=? AND v.acquisition_id=?
         AND t.client_id=h.client_id AND t.native_id=h.native_id AS match
@@ -197,8 +198,8 @@ export class InventoryStore {
     this.db.transaction(() => {
       if (held) this.pair(acquisition,transfer,release);
       this.requirePair(acquisition,transfer,release);
-      this.db.run("INSERT INTO lifecycle_version_transfers VALUES(?,?,?)",[version,acquisition,transfer]);
-      this.db.run("INSERT INTO lifecycle_version_releases VALUES(?,?,?)",[version,acquisition,release]);
+      this.db.run("INSERT INTO lifecycle_version_transfers VALUES(?,?,?,?)",[version,acquisition,transfer,part]);
+      this.db.run("INSERT INTO lifecycle_version_releases VALUES(?,?,?,?)",[version,acquisition,release,part]);
       if (held) this.db.run("DELETE FROM lifecycle_origin_holds WHERE version_id=?",[version]);
     })();
   }

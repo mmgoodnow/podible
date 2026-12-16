@@ -22,7 +22,7 @@ export function publishSharedVersion(db: Database, fileId: string) {
       JOIN lifecycle_version_transfers USING(version_id,acquisition_id) WHERE file_id=?`).get(file)!;
     versions.record({ id: "mix:1", acquisitionId: null, createdAt: new Date().toISOString(),
       items: [{ itemId: "track:1", files: [{ id: file, sequence: 0, sourceId: origin.acquisition_id }] }] });
-    db.run("INSERT INTO lifecycle_version_transfers VALUES('mix:1',?,?)", [origin.acquisition_id, origin.transfer_id]);
+    db.run("INSERT INTO lifecycle_version_transfers VALUES('mix:1',?,?,0)", [origin.acquisition_id, origin.transfer_id]);
     versions.publish("track:1", "mix:1");
   })();
 }

@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { AttemptStore } from "./attempts";
 
-type FileRef = { id: string; sequence: number; sourceId?: string | null };
+type FileRef = { id: string; sequence: number; sourceId?: string | null; part?: number };
 type Coverage = { itemId: string; files: readonly FileRef[] };
 
 // A missing file may be invalidated for one selection only when every file
@@ -29,7 +29,8 @@ export function publicationFileUse(db: Database, fileIds: readonly string[],
 // An inner join on the surviving files cannot detect a missing final part.
 // Resolve the inventory ID rather than copying the membership ID. This
 // keeps existing seals stable but invalidates a dangling file reference.
-export const fileManifest = `(SELECT json_group_array(json_array(i.item_id,inventory.id,f.sequence,s.acquisition_id)
+export const fileManifest = `(SELECT json_group_array(json_array(i.item_id,inventory.id,f.sequence,
+    CASE WHEN s.part>0 THEN json_array(s.acquisition_id,s.part) ELSE s.acquisition_id END)
     ORDER BY i.item_id,f.sequence,f.file_id)
   FROM lifecycle_version_items i LEFT JOIN lifecycle_version_files f USING(version_id,item_id)
   LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
@@ -162,7 +163,7 @@ export class VersionStore {
       this.db.run("INSERT INTO lifecycle_version_files VALUES(?,?,?,?)",[version,item,file.id,file.sequence]);
       const source = file.sourceId === undefined ? acquisition : file.sourceId;
       if (source !== null)
-        this.db.run("INSERT INTO lifecycle_file_sources VALUES(?,?,?,?)",[version,item,file.id,source]);
+        this.db.run("INSERT INTO lifecycle_file_sources VALUES(?,?,?,?,?)",[version,item,file.id,source,file.part ?? 0]);
     }
   }
 
@@ -191,7 +192,7 @@ export class VersionStore {
     if (!this.db.run("INSERT INTO lifecycle_version_items VALUES(?,?) ON CONFLICT DO NOTHING",[version,to]).changes) return;
     this.db.run(`INSERT INTO lifecycle_version_files SELECT version_id,?,file_id,sequence
       FROM lifecycle_version_files WHERE version_id=? AND item_id=?`,[to,version,from]);
-    this.db.run(`INSERT INTO lifecycle_file_sources SELECT version_id,?,file_id,acquisition_id
+    this.db.run(`INSERT INTO lifecycle_file_sources SELECT version_id,?,file_id,acquisition_id,part
       FROM lifecycle_file_sources WHERE version_id=? AND item_id=?`,[to,version,from]);
     if (verified) this.seal(version);
   }

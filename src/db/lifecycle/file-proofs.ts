@@ -29,7 +29,7 @@ export function bindBookSources(db: Database, scope: {version:string} | {acquisi
   const inventory = new InventoryStore(db);
   if ("version" in scope) db.run(`DELETE FROM lifecycle_version_transfers AS o WHERE version_id=?
     AND NOT EXISTS (SELECT 1 FROM lifecycle_file_sources s
-      WHERE s.version_id=o.version_id AND s.acquisition_id=o.acquisition_id)`,[scope.version]);
+      WHERE s.version_id=o.version_id AND s.acquisition_id=o.acquisition_id AND s.part=o.part)`,[scope.version]);
   const sources = db.query<{version_id:string;acquisition_id:string;transfer_id:string},[string]>(`
     SELECT DISTINCT s.version_id,s.acquisition_id,d.transfer_id
     FROM lifecycle_file_sources s JOIN manifestation_keys v ON v.version_id=s.version_id

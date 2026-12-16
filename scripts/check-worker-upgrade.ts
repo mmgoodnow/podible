@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { copyFile, mkdtemp, mkdtempDisposable, rm } from "node:fs/promises";
 import { strict as assert } from "node:assert";
 import { openDatabase } from "../src/db";
+import { prepareMultipart } from "./prepare-multipart";
 import { BooksRepo } from "../src/repo";
 import os from "node:os";
 import path from "node:path";
@@ -97,21 +98,28 @@ async function checkMixedLibrary() {
     }
     assert.deepEqual(db.query("PRAGMA foreign_key_check").all(),[]);
     assert.deepEqual(db.query("PRAGMA integrity_check").values(),[["ok"]]);
+    if (process.env.CREATE==="yes") db.run("VACUUM INTO ?",[process.env.BACKUP]);
   `;
-  await $`CREATE=yes FIXTURE=${backup} bun -e ${oldWorker}`.cwd(video);
-  await copyFile(backup,candidate);
+  await $`CREATE=yes BACKUP=${backup} FIXTURE=${path.join(video,"live.sqlite")} bun -e ${oldWorker}`.cwd(video);
+  const unprepared = path.join(video,"unprepared.sqlite");
+  await copyFile(backup,unprepared);
+  assert.throws(()=>openDatabase(unprepared),/Prepare a copy/);
+  prepareMultipart(backup,candidate);
+  assert.throws(()=>prepareMultipart(backup,candidate),/Destination exists/);
   {
     using original = new Database(backup,{readonly:true});
     using db = openDatabase(candidate);
-    // Only writer grants and source pairs are new. Every previously stored row,
+    // Existing version sources acquire part zero. Every previously stored row,
     // including commands, ownership and publication history, must survive.
     for (const [table] of original.query<[string],[]>(`SELECT name FROM sqlite_schema WHERE type='table'
         AND name NOT GLOB 'sqlite_*' AND name<>'lifecycle_installation'`).values()) {
       const sql = 'SELECT * FROM "' + table.replaceAll('"','""') + '"';
       const rows = (source:Database) => source.query(sql).values().map(row => JSON.stringify(row)).sort();
-      assert.deepEqual(rows(db),rows(original),table);
+      const expanded = ["lifecycle_file_sources","lifecycle_version_transfers","lifecycle_version_releases"].includes(table);
+      const expected = rows(original).map(row => expanded ? JSON.stringify([...JSON.parse(row),0]) : row);
+      assert.deepEqual(rows(db),expected.sort(),table);
     }
-    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[34]]);
+    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[35]]);
     assert.deepEqual(db.query(`SELECT p.acquisition_id,p.release_id,t.client_id,t.native_id
       FROM lifecycle_source_pairs p JOIN lifecycle_transfers t ON t.id=p.transfer_id ORDER BY p.acquisition_id`).values(),
       [["book:2","book:2","fixture-books","e".repeat(40)],["movie:1","offer:fixture:film","fixture","a".repeat(40)]]);

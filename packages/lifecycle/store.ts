@@ -187,29 +187,17 @@ export class LifecycleStore {
           new Set(parts.map(part => part.releaseId)).size !== parts.length)
         throw new Error("Missing or ambiguous staged source");
       equalCoverage(fileIds,parts.flatMap(part => part.fileIds));
-      const owners = new Map<string,string>();
-      const attempts = new AttemptStore(this.db);
-      const releases = new ReleaseStore(this.db);
-      // Order belongs to the selection. Contributor IDs are opaque.
-      const contributors = parts.map((_,i) => i ? crypto.randomUUID() : acquisitionId);
+      const positions = new Map<string,number>();
       for (const [index,part] of parts.entries()) {
         inventory.requirePair(acquisitionId,part.transferId,part.releaseId);
-        const id = contributors[index]!;
-        for (const file of part.fileIds) owners.set(file,id);
-        if (!index) continue;
-        const itemIds = items.filter(item => item.files.some(file => owners.get(file.id) === id)).map(item => item.itemId);
-        attempts.start({id,reason:"item-part",createdAt:at,itemIds});
-        releases.attach(id,part.releaseId);
-        inventory.attach(id,part.transferId,at);
-        inventory.pair(id,part.transferId,part.releaseId);
-        attempts.finish(id,at);
+        for (const file of part.fileIds) positions.set(file,index);
       }
       for (const { files } of items) for (const file of files) inventory.claim(file);
       versions.record({ id: versionId, acquisitionId, createdAt: at, items: items.map(({ itemId, files }) =>
-        ({ itemId, files: files.map(({ id }, sequence) => ({ id, sequence, sourceId:owners.get(id)! })) })) });
+        ({ itemId, files: files.map(({ id }, sequence) => ({ id, sequence, part:positions.get(id)! })) })) });
       for (const item of members) versions.stage(item,versionId);
       for (const [index,part] of parts.entries())
-        inventory.source(versionId,contributors[index]!,part.transferId,part.releaseId);
+        inventory.source(versionId,acquisitionId,part.transferId,part.releaseId,index);
       this.record(members,"staged",versionId,at);
     });
   }
@@ -222,13 +210,13 @@ export class LifecycleStore {
       SELECT o.release_id AS key,o.native_id AS infoHash,o.transfer_id AS transferId,o.client_id AS clientId,
         json_group_array(DISTINCT s.file_id ORDER BY s.file_id) AS files
       FROM (${provenOrigins}) o
-      JOIN lifecycle_file_sources s USING(version_id,acquisition_id)
+      JOIN lifecycle_file_sources s USING(version_id,acquisition_id,part)
       LEFT JOIN lifecycle_choice_parts p ON p.choice_id=o.choice_id AND p.transfer_id=o.transfer_id
       WHERE o.version_id=?1 AND o.version_acquisition_id=?2 AND (
         p.role='inline' OR (o.choice_id IS NULL AND o.acquisition_id=?2 AND EXISTS (
           SELECT 1 FROM (${reservedOrigins}) WHERE version_id=?1 AND acquisition_id=?2))
       )
-      GROUP BY o.acquisition_id ORDER BY p.position`).all(version,parent);
+      GROUP BY o.acquisition_id,o.part ORDER BY p.position`).all(version,parent);
     if (!rows.length) throw new Error("Unrelated staged source");
     return rows.map(({files,...source}) => ({source,fileIds:sourceFiles.parse(JSON.parse(files))}));
   }

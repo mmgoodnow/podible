@@ -241,6 +241,7 @@ export interface DB {
     "item_id": string;
     "file_id": string;
     "acquisition_id": string;
+    "part": Generated<number>;
   };
 
   "lifecycle_files": {
@@ -363,12 +364,14 @@ export interface DB {
     "version_id": string;
     "acquisition_id": string;
     "release_id": string;
+    "part": Generated<number>;
   };
 
   "lifecycle_version_transfers": {
     "version_id": string;
     "acquisition_id": string;
     "transfer_id": string;
+    "part": Generated<number>;
   };
 
   "lifecycle_versions": {

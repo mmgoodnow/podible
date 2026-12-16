@@ -5,10 +5,10 @@ import { importDestinations } from "./writer-destinations";
 
 // Only the cutover build and subsequent Cyprus releases can open in place.
 const cutoverRevision = 31;
-export function installedRevision(db: Database) {
+export function installedRevision(db: Database, mode?: 'offline-copy') {
   const rows = db.query<{ revision: number }, []>("SELECT revision FROM lifecycle_installation LIMIT 2").all();
   const value = rows[0]?.revision;
-  if (rows.length !== 1 || (value !== cutoverRevision && value !== 32 && value !== 33 && value !== revision))
+  if (rows.length !== 1 || (value !== cutoverRevision && value !== 32 && value !== 33 && value !== 34 && value !== revision))
     throw new Error("Unsupported lifecycle installation");
   const required = ["operation_cutover","lifecycle_requests","lifecycle_job_handoffs","book_import_outputs",
     "lifecycle_choices","lifecycle_choice_parts","lifecycle_choice_recovery"];
@@ -16,6 +16,9 @@ export function installedRevision(db: Database) {
   if (!required.every(name => tables.has(name)) || tables.has("lifecycle_writer_destinations") !== (value !== cutoverRevision)
       || tables.has("lifecycle_source_pairs") !== (value >= 34))
     throw new Error("Incomplete lifecycle installation");
+  if (!mode && ["lifecycle_version_transfers","lifecycle_version_releases","lifecycle_file_sources"].some(table =>
+      !db.query("SELECT 1 FROM pragma_table_info(?) WHERE name='part'").get(table)))
+    throw new Error("Prepare a copy of this database before upgrading");
   return value;
 }
 
@@ -68,8 +71,10 @@ export function upgradeInstallation(db: Database) {
   db.transaction(() => {
     const prior = installedRevision(db);
     if (prior === revision) return;
-    db.exec(sourcePairSchema);
-    importSourcePairs(db);
+    if (prior < 34) {
+      db.exec(sourcePairSchema);
+      importSourcePairs(db);
+    }
     if (prior === cutoverRevision) {
       db.exec(destinationSchema);
       importDestinations(db);

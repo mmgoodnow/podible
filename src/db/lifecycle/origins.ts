@@ -5,7 +5,7 @@ import type { TorrentRecord } from "../../media/torrent-records-schema";
 // Only read through a proved origin. The registration's original offer is
 // not necessarily the one that supplied this version.
 export const videoOrigins = `(
-  SELECT o.version_id,o.acquisition_id,k.id,o.client_id,o.native_id,k.location_json,
+  SELECT o.version_id,o.acquisition_id,o.part,k.id,o.client_id,o.native_id,k.location_json,
     substr(o.release_id,length('offer:')+1) AS offer_key,k.observation_json,
     k.backend,k.root_path,k.root_token,k.ownership_tag,k.stewardship_binding_json
   FROM (${provenOrigins}) o
@@ -28,9 +28,9 @@ export function defectCandidates(db: Database, scope: { fileId: string } | { ver
     LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
     LEFT JOIN lifecycle_origin_holds h ON h.version_id=v.id
     LEFT JOIN lifecycle_version_transfers o ON o.version_id=v.id
-      AND o.acquisition_id=coalesce(s.acquisition_id,v.acquisition_id) AND h.version_id IS NULL
+      AND o.acquisition_id=coalesce(s.acquisition_id,v.acquisition_id) AND (s.part IS NULL OR s.part=o.part) AND h.version_id IS NULL
     LEFT JOIN lifecycle_version_releases r ON r.version_id=o.version_id
-      AND r.acquisition_id=o.acquisition_id AND r.release_id GLOB 'offer:?*'
+      AND r.acquisition_id=o.acquisition_id AND r.part=o.part AND r.release_id GLOB 'offer:?*'
     LEFT JOIN lifecycle_acquisition_transfers a ON a.acquisition_id=coalesce(s.acquisition_id,v.acquisition_id)
       AND (o.transfer_id IS NULL OR a.transfer_id=o.transfer_id)
     LEFT JOIN lifecycle_transfers t ON t.id=a.transfer_id
@@ -51,7 +51,7 @@ export function lostFileDownloads(db: Database, namespace: "movie-target" | "tv-
       AND s.item_id GLOB CASE WHEN l.namespace='movie-target' THEN 'movie:' || l.target_id
         ELSE 'tv:' || l.target_id || ':*' END
     JOIN lifecycle_acquisitions a ON a.id=s.acquisition_id AND a.status='finished'
-    JOIN ${videoOrigins} o ON o.version_id=s.version_id AND o.acquisition_id=s.acquisition_id
+    JOIN ${videoOrigins} o ON o.version_id=s.version_id AND o.acquisition_id=s.acquisition_id AND o.part=s.part
     WHERE l.namespace=? AND l.target_id=?
     ORDER BY offer_key,o.native_id LIMIT 100`).all(namespace,targetId);
 }
@@ -63,7 +63,7 @@ type Binding = Pick<TorrentRecord,"id"|"client_id"|"native_id"|"location_json"> 
 export function fileOrigins(db: Database, fileIds: string[], itemId?: string) {
   const rows = db.query<(TorrentRecord & { file_id: string }) | { id: null },[string,string|null]>(`
     WITH requested AS MATERIALIZED (
-      SELECT ids.value AS file_id,f.version_id,s.acquisition_id FROM json_each(?) ids
+      SELECT ids.value AS file_id,f.version_id,s.acquisition_id,s.part FROM json_each(?) ids
       LEFT JOIN lifecycle_version_files f ON f.file_id='managed:' || ids.value
         AND (?2 IS NULL OR f.item_id=?2)
       LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
@@ -71,7 +71,7 @@ export function fileOrigins(db: Database, fileIds: string[], itemId?: string) {
     SELECT DISTINCT ${originColumns},files.file_id FROM requested files
     LEFT JOIN (
       SELECT * FROM ${videoOrigins} WHERE version_id IN (SELECT version_id FROM requested)
-    ) o USING(version_id,acquisition_id)
+    ) o USING(version_id,acquisition_id,part)
     ORDER BY o.id,files.file_id LIMIT 401`).all(JSON.stringify(fileIds),itemId ?? null);
   const known: (TorrentRecord & { file_id: string })[] = [];
   for (const row of rows) {

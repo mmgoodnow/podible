@@ -242,8 +242,8 @@ test("restart verifies ordered files against both pinned origins without resubmi
 });
 
 test.each([
-  "UPDATE lifecycle_acquisitions SET reason='initial' WHERE reason='item-part'",
-  "UPDATE lifecycle_acquisitions SET reservation_manifest='[]' WHERE reason='item-part'",
+  "UPDATE lifecycle_file_sources SET part=0 WHERE file_id='a'",
+  "UPDATE lifecycle_acquisitions SET reservation_manifest='[]'",
   "DELETE FROM lifecycle_choices",
   "DELETE FROM lifecycle_choice_parts WHERE position=1",
   "UPDATE lifecycle_choice_parts SET position=2 WHERE position=1",
@@ -301,7 +301,7 @@ test.each(["lifecycle_version_releases","lifecycle_version_transfers","lifecycle
     using db = fixture();
     const repo = new BooksRepo(db);
     stageChoice(db);
-    expect(db.run("DELETE FROM "+table+" WHERE acquisition_id<>?",[acquisitionId]).changes).toBe(1);
+    expect(db.run("DELETE FROM "+table+" WHERE part=1").changes).toBe(1);
     expect(() => snapshot(repo)).toThrow();
     expect(() => repo.itemJobs.store.activate(versionId,["track"])).toThrow();
   });
@@ -320,8 +320,8 @@ test("an attached alternative is not an origin and cannot supply an extra unboun
   attempts.start({id:"extra",reason:"item-part",createdAt:at,itemIds:["track"]});
   store.attach({acquisitionId:"extra",...alternative});
   attempts.finish("extra",at);
-  db.run("INSERT INTO lifecycle_version_transfers VALUES(?,'extra','other')",[versionId]);
-  db.run("INSERT INTO lifecycle_version_releases VALUES(?,'extra','other')",[versionId]);
+  db.run("INSERT INTO lifecycle_version_transfers VALUES(?,'extra','other',0)",[versionId]);
+  db.run("INSERT INTO lifecycle_version_releases VALUES(?,'extra','other',0)",[versionId]);
   expect(() => snapshot(repo)).toThrow("staged source");
 });
 
@@ -333,9 +333,7 @@ test("two tracks can share a file but cannot name different sources for it", () 
   store.activate(versionId,tracks);
   expect(store.reuseFiles(tracks).get("other")).toHaveLength(2);
   // Even a consistent manifest cannot resolve conflicting source assignments.
-  db.run(`UPDATE lifecycle_file_sources SET acquisition_id=(
-    SELECT acquisition_id FROM lifecycle_file_sources WHERE item_id='other' AND file_id='a'
-  ) WHERE item_id='other' AND file_id='z1'`);
+  db.run(`UPDATE lifecycle_file_sources SET part=1 WHERE item_id='other' AND file_id='z1'`);
   db.run(`UPDATE lifecycle_versions AS v SET file_manifest=${fileManifest}`);
   expect(()=>store.reuseFiles(tracks)).toThrow("Missing active files or origins");
   expect(()=>store.versionSources(versionId,acquisitionId)).toThrow("Unrelated staged source");
@@ -351,14 +349,13 @@ test("a truncated file list cannot inherit an intact seal from surviving parts",
   expect(() => repo.itemJobs.store.versionSources(versionId,acquisitionId)).toThrow("staged source");
 });
 
-test("a contributor cannot claim a second item with no matching files even with a renewed reservation", () => {
+test("a multipart writer cannot claim a second item with no matching files even with a renewed reservation", () => {
   using db = fixture();
   const repo = new BooksRepo(db);
   const store = repo.itemJobs.store;
   stageChoice(db);
   store.request({id:"another",userId:1,workId:"album",family:"album",
     items:[{id:"other",format:"audio",policyKey:"standard"}]});
-  const owner = db.query<{id:string},[]>("SELECT id FROM lifecycle_acquisitions WHERE reason='item-part'").get()!;
-  new AttemptStore(db).reserve(owner.id,["track","other"]);
+  new AttemptStore(db).reserve(acquisitionId,["track","other"]);
   expect(() => snapshot(repo)).toThrow("staged source");
 });

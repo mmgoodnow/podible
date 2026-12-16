@@ -71,7 +71,7 @@ export function maintenanceCandidate(db: Database, ref: RegistrationRef) {
 const consumers = `sources AS (
     SELECT c.id, o.acquisition_id, o.version_id, s.item_id, s.file_id FROM candidates c
     JOIN lifecycle_version_transfers o ON o.transfer_id=c.id
-    LEFT JOIN lifecycle_file_sources s USING(version_id,acquisition_id)
+    LEFT JOIN lifecycle_file_sources s USING(version_id,acquisition_id,part)
   ), files AS (
     SELECT id,file_id FROM sources
     UNION SELECT c.id,s.file_id FROM candidates c JOIN lifecycle_seed_files s ON s.transfer_id=c.id
@@ -108,7 +108,7 @@ const consumers = `sources AS (
         WHERE o.version_id=v.id AND o.acquisition_id=b.acquisition_id)
     UNION ALL
     SELECT b.id FROM bindings b JOIN lifecycle_file_sources s USING(acquisition_id)
-      LEFT JOIN lifecycle_version_transfers o USING(version_id,acquisition_id)
+      LEFT JOIN lifecycle_version_transfers o USING(version_id,acquisition_id,part)
       WHERE o.transfer_id IS NULL
   )`;
 
@@ -184,7 +184,7 @@ const eligible = `
     SELECT b.id FROM bindings b LEFT JOIN lifecycle_acquisitions a ON a.id=b.acquisition_id
     LEFT JOIN lifecycle_acquisition_items i ON i.acquisition_id=b.acquisition_id
     WHERE a.status IS NOT 'finished' OR i.item_id IS NULL OR NOT (
-      EXISTS (SELECT 1 FROM lifecycle_version_transfers o JOIN lifecycle_file_sources s USING(version_id,acquisition_id)
+      EXISTS (SELECT 1 FROM lifecycle_version_transfers o JOIN lifecycle_file_sources s USING(version_id,acquisition_id,part)
         WHERE o.transfer_id=b.transfer_id AND o.acquisition_id=b.acquisition_id AND s.item_id=i.item_id)
       -- The parent reserves the union of the parts. Its transfer must
       -- actually contribute to the same version as the reserved item.

@@ -264,7 +264,7 @@ test.each(["fresh", "converted"] as const)("listeners share a disc through resta
       db.run("DELETE FROM lifecycle_version_releases WHERE version_id=?",[remaster!]);
       await expect(run(reuse.jobId!)).rejects.toThrow("Missing active files or origins");
       expect(f.registrations).toEqual(["original","remaster"]);
-      db.run(`INSERT INTO lifecycle_version_releases SELECT version_id,acquisition_id,'release:remaster'
+      db.run(`INSERT INTO lifecycle_version_releases SELECT version_id,acquisition_id,'release:remaster',part
         FROM lifecycle_version_transfers WHERE version_id=?`,[remaster!]);
       f.state.wrongDisc = true;
       await expect(run(reuse.jobId!)).rejects.toThrow("Reuse requires the exact active files");
@@ -631,9 +631,10 @@ test("multipart album reconciles the second add after restart and retires only i
   app.expectTracks(1, version!);
   expect(app.repo.acquisitionParts!.match(itemIds[0]!,parts.map(name => offer(name).release.id)))
     .toMatchObject({version,owner:job,slots:parts.map(name => ({writer:job,transfer:offer(name).transfer.id}))});
+  expect(app.db.query("SELECT count(*) FROM lifecycle_acquisitions").values()).toEqual([[1]]);
   expect(app.db.query(`SELECT item_id,file_id,transfer_id,release_id FROM lifecycle_file_sources
-    JOIN lifecycle_version_transfers USING(version_id,acquisition_id)
-    JOIN lifecycle_version_releases USING(version_id,acquisition_id)
+    JOIN lifecycle_version_transfers USING(version_id,acquisition_id,part)
+    JOIN lifecycle_version_releases USING(version_id,acquisition_id,part)
     WHERE version_id=? ORDER BY file_id`).values(version!))
     .toEqual(parts.map((name, i) => [tracks[i]!.id, f.disc(name).id, offer(name).transfer.id, offer(name).release.id]));
   for (const name of parts) expect(app.repo.itemJobs.registrationFiles(offer(name).transfer.id)).toEqual([f.disc(name)]);
@@ -836,7 +837,7 @@ test.each(["origin", "attachment", "pair", "writer", "selection"])("multipart al
   const [version] = f.published.keys();
   app.expectTracks(1, version!);
   const retire = (await app.command("first", "withdraw", { requestId })).jobId!;
-  // Leave the contributor's own binding intact when removing the reservation's attachment.
+  // A pinned version prevents removing the acquisition's transfer until its origin is gone.
   const sql = missing === "origin"
     ? "DELETE FROM lifecycle_version_transfers WHERE transfer_id='transfer:part-2' AND version_id=?"
     : missing === "selection"
@@ -849,7 +850,12 @@ test.each(["origin", "attachment", "pair", "writer", "selection"])("multipart al
        AND acquisition_id=(SELECT acquisition_id FROM lifecycle_versions WHERE id=?)`
     : `DELETE FROM lifecycle_acquisition_transfers WHERE transfer_id='transfer:part-2'
        AND acquisition_id=(SELECT acquisition_id FROM lifecycle_versions WHERE id=?)`;
+  if (sql.startsWith("DELETE FROM lifecycle_acquisition_transfers")) {
+    expect(() => app.db.query(sql).run(version!)).toThrow("FOREIGN KEY");
+    app.db.exec("PRAGMA foreign_keys=OFF");
+  }
   expect(app.db.query(sql).run(version!).changes).toBe(1);
+  app.db.exec("PRAGMA foreign_keys=ON");
   expireGrace(app.db, 1);
   f.state.seedSeconds = 30 * day;
   expect(app.repo.itemJobs.retirement.candidates(workId)).toEqual([]);

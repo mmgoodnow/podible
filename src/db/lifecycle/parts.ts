@@ -109,7 +109,7 @@ export class AcquisitionParts {
     const rows = this.db.query<{choiceId:string|null;file:string;release:string;transfer:string;nativeId:string;clientId:string},[string]>(`
       SELECT o.choice_id AS choiceId,f.file_id AS file,o.release_id AS release,o.transfer_id AS transfer,
         o.native_id AS nativeId,o.client_id AS clientId
-      FROM (${provenOrigins}) o JOIN lifecycle_file_sources s USING(version_id,acquisition_id)
+      FROM (${provenOrigins}) o JOIN lifecycle_file_sources s USING(version_id,acquisition_id,part)
       JOIN lifecycle_version_files f USING(version_id,item_id,file_id)
       WHERE o.version_id=? AND (o.choice_id IS NOT NULL OR o.acquisition_id=o.version_acquisition_id)
       ORDER BY f.item_id,f.sequence,f.file_id`).all(version);

@@ -26,9 +26,32 @@ mode. Tests use an [empty schema 74 fixture](../test/fixtures/pre-cutover.sql)
 instead of shipping the historical installer. Use the pinned old image with the original closed database
 for rollback rehearsal, not the new binary on unconverted storage.
 
-**Compatibility floor:** Cyprus is the only deployment. Support fresh installs,
-revisions 31 (the cutover build), 32, 33 and 34, not intermediate development
-schemas. Never rebuild lost writer grants or multipart choices on restart.
+**Revision 35: local only, coordinated cutover required before pushing.**
+Cyprus is the only deployment. New installations start at 35. The old
+primary key could only represent one transfer per acquisition per version.
+The file, transfer and release now carry a part number. Staging two parts
+records one acquisition, not a second synthetic acquisition just to store
+the remaining files. Existing contributions keep their IDs at position zero
+within each historical acquisition. Delegated book jobs still have their
+own producer identity; this does not merge the two execution paths.
+
+Do not send this build through CD against an unprepared database. With
+explicit approval, drain and stop writes, keep the prior image and closed
+original, and use a self-contained SQLite backup (`VACUUM INTO`).
+`bun run scripts/prepare-multipart.ts BACKUP NEW_FILE` accepts revisions
+31 through 34, expands the keys only on a private copy, checks the rows,
+integrity and foreign keys, checkpoints it and refuses to overwrite a file.
+Compare with the original and rehearse the previous image before switching
+the database and releasing via CD. Before new writes roll back by pairing
+the old image and original; later writes require reconciliation.
+Startup refuses an unprepared schema. Never rebuild lost writer grants or
+multipart choices on restart.
+
+Local evidence: the actual 34 build (`3c88b816`) staged two parts; the copy
+resumed, activated, reused all three files and nominated both transfers
+after withdrawal. The prior build reopened the original. The real dispatcher
+album test checks one acquisition, two correct file bindings, restart after
+a lost add reply and seed-gated removal. No live rehearsal or switch.
 The [local rehearsal](../scripts/check-worker-upgrade.ts) uses `2dd217dc`
 to create a mixed library. It compares the prior rows after upgrade, exercises
 a queued book writer and reopens a separate restore with that same build.
@@ -224,7 +247,7 @@ Two tracks may share a file, but not assign it to different parts of the
 same version. A two-track regression reproduced reuse accepting conflicting
 assignments even with an internally consistent manifest. The version-wide
 check now blocks publication, reuse and retirement before filtering by item.
-The separate contributor acquisitions used in multipart staging still exist.
+Revision 35 supersedes the separate contributor writes for new inline jobs.
 
 **Deletion gate:** once Cyprus is confirmed on 34, require 34 for existing
 installs. Remove the old writer grant importer, observation checkpoint

@@ -92,7 +92,7 @@ function captureReleases(db: Database) {
         WHEN v.version_id IS NULL THEN 'offer:' || t.offer_key
         WHEN json_valid(v.facts_json) THEN 'offer:' || coalesce(v.facts_json ->> '$.source.offerKey',t.offer_key) END
     WHERE 1
-    ON CONFLICT(version_id,acquisition_id) DO NOTHING`);
+    ON CONFLICT(version_id,acquisition_id,part) DO NOTHING`);
 }
 
 export function importTransferFiles(db: Database) {
