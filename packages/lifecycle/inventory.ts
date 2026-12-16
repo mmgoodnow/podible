@@ -1,17 +1,78 @@
 import type { Database } from "bun:sqlite";
+import { reservationManifest } from "./attempts";
 import { RegistrationJournal } from "./registration";
 import { assertVersionMembership, fileManifest } from "./versions";
 
 export const consumerManifest = `(SELECT json_group_array(x.acquisition_id ORDER BY x.acquisition_id)
   FROM lifecycle_acquisition_transfers x WHERE x.transfer_id=t.id)`;
 
+export const sourcePairs = `
+  SELECT t.acquisition_id,t.transfer_id,r.release_id FROM lifecycle_acquisition_transfers t
+  JOIN lifecycle_acquisition_releases r USING(acquisition_id)
+  WHERE NOT EXISTS (
+    SELECT 1 FROM lifecycle_acquisition_items m WHERE m.acquisition_id=t.acquisition_id AND m.reserved=1
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_events e WHERE e.item_id=m.item_id AND e.event='source-pair'
+        AND e.reference=json_array(t.acquisition_id,t.transfer_id,r.release_id))
+  )`;
+
+// A slot is authorized by the writer's acquisition, not merely by the
+// existence of a job. Unassigned slots are valid only during registration.
+export const choiceSlots = `
+  SELECT p.choice_id,p.position,p.offer,p.writer_job_id AS writer,p.release_id AS release,
+    p.transfer_id AS transfer,p.role,j.acquisition_id,
+    (p.release_id IS NULL OR (r.release_id IS NOT NULL AND t.transfer_id IS NOT NULL)) AS valid
+  FROM lifecycle_choice_parts p LEFT JOIN jobs j ON j.id=p.writer_job_id
+  LEFT JOIN lifecycle_acquisition_releases r ON r.acquisition_id=j.acquisition_id AND r.release_id=p.release_id
+  LEFT JOIN lifecycle_acquisition_transfers t ON t.acquisition_id=j.acquisition_id AND t.transfer_id=p.transfer_id`;
+
+// One writer reserves the union. Each additional contributor reserves
+// exactly the items served by its own files, not the entire edition.
+export const reservedOrigins = `
+  SELECT o.version_id,o.acquisition_id FROM lifecycle_version_transfers o
+  JOIN lifecycle_versions v ON v.id=o.version_id
+  JOIN lifecycle_acquisitions a ON a.id=o.acquisition_id
+  WHERE (a.id=v.acquisition_id OR (a.reason='item-part' AND a.status='finished'))
+    AND a.reservation_manifest=${reservationManifest}
+    AND a.reservation_manifest=(
+      SELECT json_group_array(DISTINCT s.item_id ORDER BY s.item_id) FROM lifecycle_file_sources s
+      WHERE s.version_id=v.id AND (a.id=v.acquisition_id OR s.acquisition_id=a.id)
+    )`;
+
+// Both sets must have the declared size. Each slot has a unique transfer,
+// so a match for every slot also rules out extra or substituted origins.
+const completeChoice = `
+  (SELECT count(*) FROM lifecycle_choice_parts WHERE choice_id=c.id)=c.parts
+  AND c.parts=(
+    SELECT count(DISTINCT p.position) FROM (${choiceSlots}) p
+    JOIN lifecycle_choice_parts first ON first.choice_id=p.choice_id AND first.position=0 AND first.role=p.role
+    JOIN lifecycle_version_transfers o ON o.version_id=v.id AND o.transfer_id=p.transfer
+    JOIN lifecycle_version_releases r ON r.version_id=v.id AND r.acquisition_id=o.acquisition_id
+    WHERE p.choice_id=c.id AND p.position<c.parts AND p.valid AND p.offer<>'' AND p.release=r.release_id
+      AND CASE p.role
+        WHEN 'inline' THEN p.writer=c.owner_job_id AND p.offer=p.release
+          AND p.acquisition_id=v.acquisition_id
+          AND (p.position=0)=(o.acquisition_id=v.acquisition_id)
+          AND EXISTS (SELECT 1 FROM reserved WHERE version_id=v.id AND acquisition_id=o.acquisition_id)
+          AND EXISTS (SELECT 1 FROM paired
+            WHERE acquisition_id=v.acquisition_id AND transfer_id=p.transfer AND release_id=p.release)
+        WHEN 'delegate' THEN p.writer IS NOT c.owner_job_id AND p.acquisition_id=o.acquisition_id
+          AND EXISTS (SELECT 1 FROM lifecycle_writer_destinations d WHERE d.job_id=p.writer
+            AND d.version_id=v.id AND d.position=p.position
+            AND d.acquisition_id=o.acquisition_id AND d.transfer_id=p.transfer)
+      END
+  )`;
+
 // Prove the whole version before narrowing to a file or a contributor.
 // Local imports without a transfer can never authorize torrent operations.
 export const versionsWithOrigins = `
-  SELECT v.id AS version_id,v.acquisition_id FROM lifecycle_versions v
+  WITH paired AS NOT MATERIALIZED (${sourcePairs}), reserved AS NOT MATERIALIZED (${reservedOrigins})
+  SELECT v.id AS version_id,v.acquisition_id,c.id AS choice_id FROM lifecycle_versions v
+  LEFT JOIN lifecycle_choices c ON c.version_id=v.id
   WHERE v.file_manifest=${fileManifest}
     AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds WHERE version_id=v.id)
-    AND EXISTS (SELECT 1 FROM lifecycle_version_transfers WHERE version_id=v.id)
+    AND (SELECT count(*) FROM lifecycle_version_transfers WHERE version_id=v.id)=coalesce(c.parts,1)
+    AND (SELECT count(*) FROM lifecycle_version_releases WHERE version_id=v.id)=coalesce(c.parts,1)
+    AND (c.id IS NULL OR (${completeChoice}))
     AND NOT EXISTS (
       SELECT 1 FROM lifecycle_version_items i
       LEFT JOIN lifecycle_version_files f USING(version_id,item_id)
@@ -28,34 +89,20 @@ export const versionsWithOrigins = `
           WHERE s.version_id=o.version_id AND s.acquisition_id=o.acquisition_id))
     )`;
 
-export const sourcePairs = `
-  SELECT t.acquisition_id,t.transfer_id,r.release_id FROM lifecycle_acquisition_transfers t
-  JOIN lifecycle_acquisition_releases r USING(acquisition_id)
-  WHERE NOT EXISTS (
-    SELECT 1 FROM lifecycle_acquisition_items m WHERE m.acquisition_id=t.acquisition_id AND m.reserved=1
-      AND NOT EXISTS (SELECT 1 FROM lifecycle_events e WHERE e.item_id=m.item_id AND e.event='source-pair'
-        AND e.reference=json_array(t.acquisition_id,t.transfer_id,r.release_id))
-  )`;
-
-// Every file in a grouped choice needs two links: the contributor that
-// supplied it, and the reservation that authorized that transfer and release.
-// Start from version files so a missing link cannot shrink the proof.
-export const versionContributions = `
-  SELECT v.id AS versionId,v.acquisition_id AS parent,f.item_id AS itemId,
-    s.acquisition_id AS owner,f.file_id AS file,r.release_id AS key,
-    t.native_id AS infoHash,t.id AS transferId,t.client_id AS clientId,
-    a.reason='item-part' AS isPart,
-    (m.item_id IS NOT NULL AND pt.transfer_id IS NOT NULL AND pr.release_id IS NOT NULL
-      AND (a.id=v.acquisition_id OR (a.reason='item-part' AND a.status='finished'))) AS valid
-  FROM lifecycle_versions v JOIN lifecycle_version_files f ON f.version_id=v.id
-  LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
-  LEFT JOIN lifecycle_acquisitions a ON a.id=s.acquisition_id
-  LEFT JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id AND m.item_id=f.item_id AND m.reserved=1
-  LEFT JOIN lifecycle_version_transfers o ON o.version_id=v.id AND o.acquisition_id=a.id
-  LEFT JOIN lifecycle_version_releases r ON r.version_id=v.id AND r.acquisition_id=a.id
-  LEFT JOIN lifecycle_transfers t ON t.id=o.transfer_id
-  LEFT JOIN lifecycle_acquisition_transfers pt ON pt.acquisition_id=v.acquisition_id AND pt.transfer_id=t.id
-  LEFT JOIN lifecycle_acquisition_releases pr ON pr.acquisition_id=v.acquisition_id AND pr.release_id=r.release_id`;
+// A claimed source is not proof, but it prevents a damaged publication
+// from being offered as a local import or a never-published download.
+export const unprovenSources = `
+  WITH claims(version_id,transfer_id) AS (
+    SELECT version_id,transfer_id FROM lifecycle_version_transfers
+    UNION ALL SELECT version_id,expected_transfer FROM lifecycle_origin_holds
+    UNION ALL SELECT c.version_id,p.transfer_id FROM lifecycle_choices c
+      LEFT JOIN lifecycle_choice_parts p ON p.choice_id=c.id
+      WHERE c.version_id IS NOT NULL
+    UNION ALL SELECT s.version_id,t.transfer_id FROM lifecycle_file_sources s
+      JOIN lifecycle_acquisition_transfers t USING(acquisition_id)
+  ), proven AS NOT MATERIALIZED (${versionsWithOrigins})
+  SELECT version_id,transfer_id FROM claims x
+  WHERE NOT EXISTS (SELECT 1 FROM proven WHERE version_id=x.version_id)`;
 
 export function provenConsumers(db:Database, clientId:string, nativeId:string) {
   return !!db.query(`SELECT 1 FROM lifecycle_transfers t WHERE client_id=? AND native_id=?

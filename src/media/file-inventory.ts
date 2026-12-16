@@ -1,5 +1,5 @@
 import { libraryFormats } from "./formats";
-import { InventoryStore, retainedVersionFiles } from "@podible/lifecycle/store";
+import { InventoryStore, retainedVersionFiles, unprovenSources } from "@podible/lifecycle/store";
 import { bookPathClaims } from "../db/lifecycle/files";
 import { attributedVideoVersions } from "../db/lifecycle/video-versions";
 import { createHash } from "node:crypto";
@@ -129,7 +129,12 @@ function retainedFiles(db:Database, scope:InventoryScope) {
   return {
     sql:`SELECT DISTINCT s.id,f.path AS relative_path,f.size_bytes FROM (${retainedVersionFiles}) f
       ${origin}
-      JOIN (${storage}) s ON s.inventory_id=f.id`,
+      JOIN (${storage}) s ON s.inventory_id=f.id
+      -- Independently adopted files have no source acquisition. They can
+      -- coexist with an unusable download without inheriting its claim.
+      WHERE NOT EXISTS (SELECT 1 FROM lifecycle_file_sources x
+        WHERE x.version_id=f.version_id AND x.item_id=f.item_id AND x.file_id=f.id)
+        OR NOT EXISTS (SELECT 1 FROM (${unprovenSources}) u WHERE u.version_id=f.version_id)`,
     args:[JSON.stringify(items)],
   };
 }

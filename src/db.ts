@@ -3,7 +3,6 @@ import path from "node:path";
 import { Database } from "bun:sqlite";
 import { indexDecisions, installLifecycle } from "@podible/lifecycle/schema";
 import { markInstalled, usesLifecycle } from "./db/lifecycle/installation";
-import { destinationSchema } from "./db/lifecycle/writer-destinations";
 import { installedRevision, upgradeInstallation } from "./db/lifecycle/upgrade";
 import { indexReuseOffers } from "./db/reuse-offers";
 
@@ -41,7 +40,6 @@ export function initializeApplication(db: Database) {
       installLifecycle(db);
       db.exec(schema);
       markInstalled(db);
-      db.exec(destinationSchema);
     }).immediate();
   }
   upgradeInstallation(db);

@@ -3,25 +3,6 @@ import { z } from "zod";
 import { bookTransferIntent } from "../../media/book-search";
 import { PENDING_EDITION_SCORE } from "../../library/asset-selection";
 
-// A slot reserves a place in an ordered choice. A destination is the
-// immutable grant to one writer, including after that slot is reassigned.
-// Neither is proof of an output: that still requires the file inventory.
-export const destinationSchema = `CREATE TABLE lifecycle_writer_destinations(
-  job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
-  acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions ON DELETE CASCADE,
-  version_id TEXT REFERENCES lifecycle_versions ON DELETE CASCADE,
-  position INTEGER CHECK(position>=0),
-  transfer_id TEXT REFERENCES lifecycle_transfers ON DELETE CASCADE,
-  purpose TEXT NOT NULL CHECK(purpose IN ('allocate','report','selection','specific','repair')),
-  requested_by INTEGER REFERENCES jobs(id) ON DELETE CASCADE,
-  review_first INTEGER NOT NULL CHECK(review_first IN (0,1)),
-  CHECK((version_id IS NULL)=(position IS NULL)),
-  CHECK((version_id IS NULL)=(purpose IN ('allocate','report'))),
-  CHECK((requested_by IS NOT NULL)=(purpose IN ('specific','repair'))),
-  CHECK(requested_by<job_id)
-) STRICT;
-CREATE INDEX lifecycle_destination_versions ON lifecycle_writer_destinations(version_id,position);`;
-
 const placement = bookTransferIntent.pick({manifestationId:true,sequenceInManifestation:true,
   audioEditionRequestId:true,repairReviewJobId:true});
 const command = placement.extend({infoHash:z.string().optional(),userReportedIssue:z.boolean().optional(),
@@ -119,8 +100,7 @@ function previousAssignments(db:Database) {
 
 // Read legacy instructions once, never on a subsequent startup. An
 // unverifiable instruction must not become permission to allocate a version.
-export function installDestinations(db:Database) {
-  db.exec(destinationSchema);
+export function importDestinations(db:Database) {
   const proven = previousAssignments(db);
   const rows = db.query<Writer,[]>(`SELECT id,type,book_id,release_id,payload_json FROM jobs
     WHERE type IN ('download','import') AND release_id IS NOT NULL`);

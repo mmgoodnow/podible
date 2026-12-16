@@ -9,7 +9,7 @@ import path from "node:path";
 import bencode from "bencode";
 import { openDatabase } from "../../src/db";
 import { installBookOutputs, importBookOutputs } from "../../src/db/lifecycle/book-outputs";
-import { installParts } from "../../src/db/lifecycle/parts";
+import { installParts } from "@podible/lifecycle/schema";
 import { importParts } from "../../src/db/lifecycle/import-parts";
 import { installRecovery } from "../../src/db/lifecycle/recovery";
 import { importRecovery } from "../../src/db/lifecycle/import-recovery";
@@ -394,6 +394,36 @@ test("staged multipart audio is invisible until every verified part passes the a
     expect(JSON.stringify(review.calls[0])).toContain("translation/translator");
     expect(JSON.stringify(review.calls[0])).toContain("transcoding alone does not improve sound quality");
     expect(JSON.stringify(f.repo.getJsonState(bookUpgradeKey(candidate.id)))).toContain("compatible");
+  } finally { await f.close(); }
+});
+
+test.each(["selection","writer","order","destination"])("multipart audio reuse needs the published %s after restart", async fault => {
+  const f = await fixture("audio",true);
+  try {
+    const old = f.manifestation(); await f.add(old.id,"audio/mpeg");
+    const candidate = await f.stage(2);
+    for (const index of [0,1]) await f.add(candidate.id,"audio/mp4",index,{multipart:true});
+    expect(await finalizeBookUpgrade(f.repo,f.settings,candidate.id,model([good]).provider)).toBe("active");
+    const item = "audio:"+f.book.id;
+    const files = () => f.repo.itemJobs.store.reuseFiles([item]).get(item);
+    expect(files()).toHaveLength(2);
+    const scope = {media:"audio",targetId:f.book.id} as const;
+    const size = files()![0]!.sizeBytes;
+    const inventory = () => f.repo.crossSeed.files(scope,[size]);
+    const before = inventory();
+    expect(before).toHaveLength(3);
+    expect(f.repo.crossSeed.sourceDownloads(scope)).toHaveLength(2);
+    if (fault === "selection") f.db.exec("DELETE FROM lifecycle_choices");
+    if (fault === "writer") f.db.exec(`UPDATE lifecycle_choice_parts SET writer_job_id=(
+      SELECT writer_job_id FROM lifecycle_choice_parts WHERE position=0) WHERE position=1`);
+    if (fault === "order") f.db.exec(`UPDATE lifecycle_choice_parts SET position=position+2;
+      UPDATE lifecycle_choice_parts SET position=3-position`);
+    if (fault === "destination") f.db.exec("DELETE FROM lifecycle_writer_destinations WHERE position=1");
+    f.reopen();
+    expect(() => files()).toThrow("Missing active files or origins");
+    expect(inventory()).toEqual([before[0]!]); // The original local import still works.
+    expect(f.repo.crossSeed.sourceDownloads(scope)).toEqual([]);
+    expect(f.chosen()).toBe(candidate.id);
   } finally { await f.close(); }
 });
 

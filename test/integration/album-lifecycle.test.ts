@@ -825,7 +825,7 @@ test.each(parts)("multipart album requires one snapshot with ownership of %s", a
   expect(app.db.query("SELECT 1 FROM lifecycle_events WHERE event='candidate-rejected'").all()).toEqual([]);
 });
 
-test.each(["origin", "attachment", "pair"])("multipart album protects both discs if the second %s is lost", async missing => {
+test.each(["origin", "attachment", "pair", "writer", "selection"])("multipart album protects both discs if the second %s is lost", async missing => {
   using f = fixture();
   const { job, requestId } = await startMultipart(f, "waiting");
   Object.assign(f.records.get("transfer:part-2")!,{complete:true,state:"seeding"});
@@ -839,6 +839,11 @@ test.each(["origin", "attachment", "pair"])("multipart album protects both discs
   // Leave the contributor's own binding intact when removing the reservation's attachment.
   const sql = missing === "origin"
     ? "DELETE FROM lifecycle_version_transfers WHERE transfer_id='transfer:part-2' AND version_id=?"
+    : missing === "selection"
+    ? "DELETE FROM lifecycle_choices WHERE version_id=?"
+    : missing === "writer"
+    ? `UPDATE lifecycle_choice_parts SET writer_job_id=NULL WHERE position=1
+       AND choice_id IN (SELECT id FROM lifecycle_choices WHERE version_id=?)`
     : missing === "pair"
     ? `DELETE FROM lifecycle_events WHERE sequence=(SELECT e.sequence FROM lifecycle_events e
        JOIN lifecycle_versions v ON v.id=? AND v.acquisition_id=e.reference ->> '$[0]'

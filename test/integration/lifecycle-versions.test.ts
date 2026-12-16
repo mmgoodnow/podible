@@ -228,13 +228,15 @@ test("converted items continue through the same commands after the original tabl
     UPDATE tv_acquisitions SET finished_at=created_at;
     UPDATE movie_acquisitions SET finished_at=created_at;`);
   convert(db);
-  // Keep only the tables installed by the standalone lifecycle package,
-  // including the retention ledger and admission journal. No family reads can help.
+  // Keep only shared lifecycle tables and the two job identity columns
+  // needed for writer grants. No family tables or payloads can help.
   db.exec("PRAGMA foreign_keys=OFF");
+  expect(db.query("SELECT id FROM jobs").all()).toEqual([]);
   const legacy = db.query<{ name: string }, []>(`SELECT name FROM sqlite_schema WHERE type='table'
     AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'lifecycle_%' AND name NOT IN ('retention_resources','app_state')`).all();
   db.exec("DELETE FROM app_state");
   for (const { name } of legacy) db.exec('DROP TABLE "' + name.replaceAll('"', '""') + '"');
+  db.exec("CREATE TABLE jobs(id INTEGER PRIMARY KEY, acquisition_id TEXT)");
   db.exec("PRAGMA foreign_keys=ON");
   const store = new LifecycleStore(db);
   for (const [family,workId,format,id,previous] of [

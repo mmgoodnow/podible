@@ -90,6 +90,18 @@ test("complete canonical pack with only one published episode supplies all membe
   } finally { await f.close(); }
 });
 
+test.each(["release","transfer","hold"])("a damaged TV %s blocks both published files and direct pack reuse", async fault => {
+  const f = await fixture();
+  try {
+    expect(await f.inventory()).toHaveLength(3);
+    if (fault === "hold") f.db.exec("INSERT INTO lifecycle_origin_holds(version_id) SELECT id FROM lifecycle_versions");
+    else f.db.exec("DELETE FROM lifecycle_version_"+fault+"s");
+    expect(f.repo.crossSeed.hasFiles(f.scope)).toBe(false);
+    expect(await f.inventory()).toEqual([]);
+    expect(f.repo.tv.activeEpisodes(f.scope.targetId)).toHaveLength(1);
+  } finally { await f.close(); }
+});
+
 test("unpublished TV source proof belongs to one acquisition, transfer and execution generation", async () => {
   const f = await fixture({ published: false });
   try {
@@ -165,11 +177,14 @@ test("published movie WEB quality is not parsed as a torrent file proof", async 
     await sealCanonicalDownload(f.contentRoot, sourceRoot, { id: ref.clientId, sealDownload: async () => {} } as unknown as TorrentClient, ref);
     const first = plan.files[0]!;
     const finalized = (await finalizeCanonicalDownloadFile(f.contentRoot, sourceRoot, path.join(sourceRoot, first.path), first.size))!;
-    f.repo.movies.recordVersion(acquisition.id, { ...fixtureFacts(), source: "web" }, [{ ...finalized, probe: {} }]);
+    const version = f.repo.movies.recordVersion(acquisition.id, { ...fixtureFacts(), source: "web" }, [{ ...finalized, probe: {} }]);
 
-    const sources = await completedCanonicalReuseSources({ repo: f.repo, scope,
-      root: await captureReuseRoot({ rootPath: f.contentRoot, markerName: ".podible-content.json" }),
-      downloadRoot: f.downloadRoot, sizes: plan.files.map(file => file.size) });
+    const root = await captureReuseRoot({ rootPath: f.contentRoot, markerName: ".podible-content.json" });
+    const inventory = () => completedCanonicalReuseSources({ repo: f.repo, scope, root,
+      downloadRoot:f.downloadRoot, sizes:plan.files.map(file => file.size) });
+    expect(await inventory()).toEqual([]); // Quality and an attachment do not prove the version's source.
+    f.repo.releaseHealth.bindMovieVersionSource(version, torrentId, "movie-offer");
+    const sources = await inventory();
     expect(sources.map(file => file.size)).toEqual([first.size]); // No evidence for the other members.
   } finally { await f.close(); }
 });

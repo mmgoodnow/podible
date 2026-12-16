@@ -1,31 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { assignPart, completeParts, resumeParts, type PartOutput } from "@podible/engine/parts";
-import { fileManifest, versionsWithOrigins } from "@podible/lifecycle/store";
+import { choiceSlots, fileManifest, versionsWithOrigins } from "@podible/lifecycle/store";
 import { cancelledExecution, executionJoin } from "../execution-link";
 import { writerDestination, requireDestination } from "./writer-destinations";
-
-// Planned slots are reservations, not proof that files exist. The latter
-// still requires inspection and the inventory's version/file sources.
-export function installParts(db: Database) {
-  db.exec(`CREATE TABLE IF NOT EXISTS lifecycle_choices(
-    id TEXT PRIMARY KEY, owner_job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
-    version_id TEXT UNIQUE REFERENCES lifecycle_versions(id) ON DELETE CASCADE,
-    parts INTEGER NOT NULL CHECK(parts>1)
-  ) STRICT;
-  CREATE TABLE IF NOT EXISTS lifecycle_choice_parts(
-    choice_id TEXT NOT NULL REFERENCES lifecycle_choices(id) ON DELETE CASCADE,
-    position INTEGER NOT NULL CHECK(position>=0), offer TEXT NOT NULL,
-    writer_job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
-    release_id TEXT, transfer_id TEXT, role TEXT CHECK(role IN ('inline','delegate','replaced')),
-    PRIMARY KEY(choice_id,position), UNIQUE(choice_id,offer), UNIQUE(choice_id,transfer_id),
-    CHECK((release_id IS NULL)=(transfer_id IS NULL)),
-    CHECK((release_id IS NULL)=(role IS NULL)),
-    CHECK(writer_job_id IS NULL OR release_id IS NOT NULL)
-  ) STRICT;
-  CREATE INDEX IF NOT EXISTS lifecycle_choice_writers ON lifecycle_choice_parts(writer_job_id);
-  CREATE UNIQUE INDEX IF NOT EXISTS lifecycle_current_delegate ON lifecycle_choice_parts(release_id)
-    WHERE role='delegate';`);
-}
 
 type Slot = { offer:string; writer:number|null; release:string|null; transfer:string|null; role:"inline"|"delegate"|"replaced"|null };
 type Choice = { id:string; owner:number|null; version:string|null; slots:Slot[] };
@@ -81,12 +58,8 @@ export class AcquisitionParts {
       "SELECT owner_job_id AS owner,version_id AS version,parts FROM lifecycle_choices WHERE id=?").get(id);
     if (!choice) return null;
     const slots = this.db.query<Slot & {position:number;valid:number},[string]>(`
-      SELECT p.position,p.offer,p.writer_job_id AS writer,p.release_id AS release,p.transfer_id AS transfer,p.role,
-        (p.release_id IS NULL OR (r.release_id IS NOT NULL AND t.transfer_id IS NOT NULL)) AS valid
-      FROM lifecycle_choice_parts p LEFT JOIN jobs j ON j.id=p.writer_job_id
-      LEFT JOIN lifecycle_acquisition_releases r ON r.acquisition_id=j.acquisition_id AND r.release_id=p.release_id
-      LEFT JOIN lifecycle_acquisition_transfers t ON t.acquisition_id=j.acquisition_id AND t.transfer_id=p.transfer_id
-      WHERE p.choice_id=? ORDER BY p.position`).all(id);
+      SELECT position,offer,writer,release,transfer,role,valid FROM (${choiceSlots})
+      WHERE choice_id=? ORDER BY position`).all(id);
     if (slots.length !== choice.parts || slots.some((slot,i) => slot.position !== i || !slot.valid))
       throw new Error("Incomplete ordered choice ownership");
     return {id,owner:choice.owner,version:choice.version,slots};
@@ -133,11 +106,10 @@ export class AcquisitionParts {
   }
 
   proof(version:string, role:"inline"|"delegate", outputs:readonly PartOutput[]) {
-    const row = this.db.query<{choiceId:string|null},[string,number]>(`
-      SELECT c.id AS choiceId FROM (${versionsWithOrigins}) v LEFT JOIN lifecycle_choices c USING(version_id)
-      WHERE v.version_id=?1 AND (?2=1 OR c.parts=?2)
-        AND (SELECT count(*) FROM lifecycle_version_transfers WHERE version_id=?1)=?2
-        AND (SELECT count(*) FROM lifecycle_version_releases WHERE version_id=?1)=?2`).get(version,outputs.length);
+    if (!outputs.length) return null;
+    const row = this.db.query<{choiceId:string|null},[string]>(`
+      SELECT choice_id AS choiceId FROM (${versionsWithOrigins}) WHERE version_id=?
+    `).get(version);
     if (!row) return null;
     const choice = row.choiceId === null ? this.singleWriter(version,outputs[0]!.writer) : this.get(row.choiceId);
     if (!choice || ("version" in choice && choice.version !== version)) return null;

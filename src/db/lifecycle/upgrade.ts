@@ -1,6 +1,7 @@
+import { destinationSchema } from "@podible/lifecycle/schema";
 import type { Database } from "bun:sqlite";
 import { revision, usesLifecycle } from "./installation";
-import { installDestinations } from "./writer-destinations";
+import { importDestinations } from "./writer-destinations";
 
 // Only the deployed cutover schema and the current schema can open in place.
 export const cutoverRevision = 31;
@@ -21,7 +22,8 @@ export function upgradeInstallation(db: Database) {
   if (installedRevision(db) === revision) return;
   db.transaction(() => {
     if (installedRevision(db) === revision) return;
-    installDestinations(db);
+    db.exec(destinationSchema);
+    importDestinations(db);
     db.run("UPDATE lifecycle_installation SET revision=? WHERE revision=?", [revision, cutoverRevision]);
     if (!usesLifecycle(db)) throw new Error("Incomplete lifecycle installation");
   }).immediate();

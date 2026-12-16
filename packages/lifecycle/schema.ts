@@ -187,6 +187,48 @@ export function installTransferFiles(db: Database) {
   `);
 }
 
+// Planned slots are reservations, not proof that files exist. The latter
+// still requires inspection and the inventory's version/file sources.
+export function installParts(db: Database) {
+  db.exec(`CREATE TABLE IF NOT EXISTS lifecycle_choices(
+    id TEXT PRIMARY KEY, owner_job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
+    version_id TEXT UNIQUE REFERENCES lifecycle_versions(id) ON DELETE CASCADE,
+    parts INTEGER NOT NULL CHECK(parts>1)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS lifecycle_choice_parts(
+    choice_id TEXT NOT NULL REFERENCES lifecycle_choices(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK(position>=0), offer TEXT NOT NULL,
+    writer_job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
+    release_id TEXT, transfer_id TEXT, role TEXT CHECK(role IN ('inline','delegate','replaced')),
+    PRIMARY KEY(choice_id,position), UNIQUE(choice_id,offer), UNIQUE(choice_id,transfer_id),
+    CHECK((release_id IS NULL)=(transfer_id IS NULL)),
+    CHECK((release_id IS NULL)=(role IS NULL)),
+    CHECK(writer_job_id IS NULL OR release_id IS NOT NULL)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS lifecycle_choice_writers ON lifecycle_choice_parts(writer_job_id);
+  CREATE UNIQUE INDEX IF NOT EXISTS lifecycle_current_delegate ON lifecycle_choice_parts(release_id)
+    WHERE role='delegate';`);
+}
+
+// A slot reserves a place in an ordered choice. A destination is the
+// immutable grant to one writer, including after that slot is reassigned.
+// Neither is proof of an output: that still requires the file inventory.
+export const destinationSchema = `CREATE TABLE lifecycle_writer_destinations(
+  job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+  acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions ON DELETE CASCADE,
+  version_id TEXT REFERENCES lifecycle_versions ON DELETE CASCADE,
+  position INTEGER CHECK(position>=0),
+  transfer_id TEXT REFERENCES lifecycle_transfers ON DELETE CASCADE,
+  purpose TEXT NOT NULL CHECK(purpose IN ('allocate','report','selection','specific','repair')),
+  requested_by INTEGER REFERENCES jobs(id) ON DELETE CASCADE,
+  review_first INTEGER NOT NULL CHECK(review_first IN (0,1)),
+  CHECK((version_id IS NULL)=(position IS NULL)),
+  CHECK((version_id IS NULL)=(purpose IN ('allocate','report'))),
+  CHECK((requested_by IS NOT NULL)=(purpose IN ('specific','repair'))),
+  CHECK(requested_by<job_id)
+) STRICT;
+CREATE INDEX lifecycle_destination_versions ON lifecycle_writer_destinations(version_id,position);`;
+
 export function installLifecycle(db: Database) {
   installDemand(db);
   installAttempts(db);
@@ -297,4 +339,6 @@ function installVersions(db: Database) {
   installVersionReleases(db);
   installTransferFiles(db);
   installPendingSources(db);
+  installParts(db);
+  db.exec(destinationSchema);
 }

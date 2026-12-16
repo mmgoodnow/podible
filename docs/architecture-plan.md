@@ -81,6 +81,13 @@ it is not evidence of a second live cutover.
   reproduced retirement without a release pin and partial-file acceptance.
   The [album test](../test/integration/album-lifecycle.test.ts) verifies a
   missing pin prevents registration and restoring it permits retry.
+- Ordered choices and writer grants now belong to the shared schema.
+  Publication, reuse and retirement check the selected transfers, releases,
+  writer assignments and file membership together. Contributor IDs are opaque,
+  not a way to infer part order. Local book, TV and album tests broke these
+  links after publication: neither the library nor the original download
+  could authorize another seed. Independently adopted files remained usable.
+  This does not yet unify scheduling of delegated and inline writers.
 - Build `45587fc9` passed [CD](https://github.com/mmgoodnow/podible/actions/runs/49707091630),
   including the real Transmission lab, browser suites and Watchtower trigger.
   This is not an independent read of the running container.

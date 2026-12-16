@@ -215,6 +215,31 @@ test("restart verifies ordered files against both pinned origins without resubmi
   expect(jobs.retirement.candidates("album").map(row => row.id)).toEqual(["transfer:a","transfer:z"]);
 });
 
+test.each([
+  "UPDATE lifecycle_acquisitions SET reason='initial' WHERE reason='item-part'",
+  "UPDATE lifecycle_acquisitions SET reservation_manifest='[]' WHERE reason='item-part'",
+  "DELETE FROM lifecycle_choices",
+  "DELETE FROM lifecycle_choice_parts WHERE position=1",
+  "UPDATE lifecycle_choice_parts SET position=2 WHERE position=1",
+  "UPDATE lifecycle_choice_parts SET role='replaced' WHERE position=1",
+  "UPDATE lifecycle_choice_parts SET role='delegate' WHERE position=1",
+  "UPDATE lifecycle_choice_parts SET offer='other' WHERE position=1",
+  "UPDATE lifecycle_choice_parts SET release_id='release:z' WHERE position=1",
+  "UPDATE lifecycle_choice_parts SET writer_job_id=NULL WHERE position=1",
+  "UPDATE jobs SET acquisition_id=NULL WHERE id=1",
+  "DELETE FROM lifecycle_events WHERE event='source-pair' AND reference ->> '$[1]'='transfer:a'",
+])("an incomplete selection cannot grant reuse or retirement: %s", sql => {
+  using db = fixture();
+  const jobs = new BooksRepo(db).itemJobs;
+  stageChoice(db);
+  jobs.store.activate(versionId,["track"]);
+  expect(jobs.store.reuseFiles(["track"]).get("track")).toHaveLength(3);
+  expect(db.run(sql).changes).toBe(1);
+  expect(() => jobs.store.reuseFiles(["track"])).toThrow("Missing active files or origins");
+  jobs.store.withdraw("request",1);
+  expect(jobs.retirement.candidates("album")).toEqual([]);
+});
+
 test("a different second transfer identity cannot inherit an earlier publication seal", async () => {
   using db = fixture();
   const repo = new BooksRepo(db);
@@ -249,7 +274,7 @@ test.each(["lifecycle_version_releases","lifecycle_version_transfers","lifecycle
   "missing second-part provenance in %s cannot downgrade to a singleton", table => {
     using db = fixture();
     const repo = new BooksRepo(db);
-    repo.itemJobs.store.stage(stage);
+    stageChoice(db);
     expect(db.run("DELETE FROM "+table+" WHERE acquisition_id<>?",[acquisitionId]).changes).toBe(1);
     expect(() => snapshot(repo)).toThrow();
     expect(() => repo.itemJobs.store.activate(versionId,["track"])).toThrow();

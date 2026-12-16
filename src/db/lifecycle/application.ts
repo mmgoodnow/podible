@@ -20,7 +20,7 @@ import { bookReleaseRows, migrateBookAttempts } from "./book-attempts";
 import { dbSql } from "../typed";
 import { migrateVideoAttemptKeys } from "./job-links";
 import { markInstalled } from "./installation";
-import { installDestinations } from "./writer-destinations";
+import { importDestinations } from "./writer-destinations";
 import { videoHistory } from "./video-attempts";
 import { bookEdges, sharedVideoTransfers } from "./transfer-links";
 import { requestReads } from "./request-reads";
@@ -135,6 +135,6 @@ export function convertApplication(db: Database) {
     hidePendingEditions(db);
     stagePendingSingles(db);
     bindActivePublishers(db);
-    installDestinations(db);
+    importDestinations(db);
   });
 }

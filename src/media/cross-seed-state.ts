@@ -12,7 +12,7 @@ import type { TorrentRef } from "./torrent-client";
 import type { TorrentRecord } from "./torrent-records-schema";
 import type { DownloadLocation } from "./torrent-client";
 import { immediateTransaction } from "../db-transaction";
-import { InventoryStore } from "@podible/lifecycle/store";
+import { InventoryStore, unprovenSources } from "@podible/lifecycle/store";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { torrentSql } from "../db/lifecycle/transfers";
 import { TorrentRecordsRepo } from "./torrent-records";
@@ -346,12 +346,13 @@ export class CrossSeedRepo {
     const media = scope.media;
     const book = isBookFormat(media);
     const { records } = torrentSql();
-    const query = this.db.query<TorrentRecord, (number | string)[]>(book ? `SELECT DISTINCT t.* FROM ${records} t
-      JOIN ${bookEdges} b ON b.torrent_id=t.id JOIN book_offers r ON r.id=b.release_id
-      WHERE b.book_id=? AND r.book_id=b.book_id AND r.media_type=? AND t.id>? ORDER BY t.id LIMIT 128`
-      : `SELECT DISTINCT t.* FROM ${records} t
-      JOIN ${sharedVideoTransfers(media)} d ON d.torrent_id=t.id
-      WHERE d.target_id=? AND t.id>? ORDER BY t.id LIMIT 128`);
+    const owners = book ? `JOIN ${bookEdges} b ON b.torrent_id=t.id JOIN book_offers r ON r.id=b.release_id
+      WHERE b.book_id=? AND r.book_id=b.book_id AND r.media_type=?`
+      : `JOIN ${sharedVideoTransfers(media)} d ON d.torrent_id=t.id WHERE d.target_id=?`;
+    const query = this.db.query<TorrentRecord, (number | string)[]>(`SELECT DISTINCT t.* FROM ${records} t
+      JOIN torrent_keys k ON k.id=t.id ${owners}
+      AND t.id>? AND NOT EXISTS (SELECT 1 FROM (${unprovenSources}) u WHERE u.transfer_id=k.transfer_id)
+      ORDER BY t.id LIMIT 128`);
     let cursor = 0;
     for (;;) {
       const rows = book ? query.all(scope.targetId, scope.media, cursor) : query.all(scope.targetId, cursor);

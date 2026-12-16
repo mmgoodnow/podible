@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { journalDigest, RegistrationJournal, removalIntent, removalProofSchema, type IntentContract, type RegistrationRef } from "./registration";
-import { consumerManifest, sourcePairs, versionContributions, versionsWithOrigins } from "./inventory";
+import { consumerManifest, versionsWithOrigins } from "./inventory";
 import { incompleteClaims, reservationManifest } from "./attempts";
 import { registrationGraceEnd } from "@podible/engine/demand";
 import { claimHistory } from "./claims";
@@ -178,16 +178,8 @@ const eligible = `
     FROM lifecycle_items i JOIN lifecycle_acquisition_items ai ON ai.item_id=i.id
     JOIN lifecycle_acquisition_transfers a USING(acquisition_id)
     WHERE i.work_id=?1 AND (?2 IS NULL OR a.transfer_id=?2)
-  ), ${inventory}, ${consumers}, contributions AS (
-    SELECT v.id,p.* FROM versions v JOIN (${versionContributions}) p ON p.versionId=v.version_id
-  ), grouped AS (
-    SELECT DISTINCT versionId FROM contributions WHERE isPart
-  ), blocked AS (
+  ), ${inventory}, ${consumers}, blocked AS (
     SELECT id FROM incomplete
-    UNION ALL
-    SELECT id FROM contributions p JOIN grouped USING(versionId)
-      WHERE valid IS NOT 1 OR NOT EXISTS (SELECT 1 FROM (${sourcePairs})
-        WHERE acquisition_id=p.parent AND transfer_id=p.transferId AND release_id=p.key)
     UNION ALL
     SELECT b.id FROM bindings b LEFT JOIN lifecycle_acquisitions a ON a.id=b.acquisition_id
     LEFT JOIN lifecycle_acquisition_items i ON i.acquisition_id=b.acquisition_id
@@ -196,9 +188,11 @@ const eligible = `
         WHERE o.transfer_id=b.transfer_id AND o.acquisition_id=b.acquisition_id AND s.item_id=i.item_id)
       -- The parent reserves the union of the parts. Its transfer must
       -- actually contribute to the same version as the reserved item.
-      OR EXISTS (SELECT 1 FROM contributions p JOIN grouped USING(versionId)
-        JOIN contributions sibling USING(id,versionId)
-        WHERE p.id=b.id AND p.parent=b.acquisition_id AND p.transferId=b.transfer_id AND sibling.itemId=i.item_id)
+      OR EXISTS (SELECT 1 FROM versions x JOIN lifecycle_versions v ON v.id=x.version_id
+        JOIN lifecycle_choices c ON c.version_id=v.id
+        JOIN lifecycle_choice_parts p ON p.choice_id=c.id AND p.role='inline'
+        JOIN lifecycle_version_items m ON m.version_id=v.id
+        WHERE x.id=b.id AND v.acquisition_id=b.acquisition_id AND p.transfer_id=b.transfer_id AND m.item_id=i.item_id)
       OR EXISTS (SELECT 1 FROM lifecycle_seed_files s JOIN lifecycle_version_files f USING(file_id)
         WHERE s.transfer_id=b.transfer_id AND s.acquisition_id=b.acquisition_id AND f.item_id=i.item_id)
     )

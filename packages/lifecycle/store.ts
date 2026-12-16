@@ -1,12 +1,13 @@
 import type { Database } from "bun:sqlite";
+import { z } from "zod";
 import { reservationAction } from "@podible/engine/demand";
 import { DemandStore } from "./demand";
-import { AttemptStore, reservationManifest } from "./attempts";
-import { InventoryStore, sourcePairs, versionContributions, versionsWithOrigins } from "./inventory";
+import { AttemptStore } from "./attempts";
+import { InventoryStore, reservedOrigins, sourcePairs, versionsWithOrigins } from "./inventory";
 import { VersionStore } from "./versions";
 import { ReleaseStore } from "./releases";
 export { ReleaseStore };
-export { consumerManifest, provenConsumers, versionsWithOrigins } from "./inventory";
+export { choiceSlots, consumerManifest, provenConsumers, unprovenSources, versionsWithOrigins } from "./inventory";
 export { attemptDemand, transferClaims, reservationManifest, type Authority } from "./attempts";
 export { IncompletePublication } from "./versions";
 export { DemandStore, AttemptStore, InventoryStore, VersionStore };
@@ -30,11 +31,9 @@ type Stage = {
   items: readonly { itemId: string; files: readonly { id: string; path: string; sizeBytes: number }[] }[];
 };
 
-// The first part retains the original acquisition and singleton layout.
-const contributor = (version: string, parent: string, index: number) =>
-  index === 0 ? parent : `item-part:${index}:${version}`;
 const sourcePair = (parent:string, transferId:string, releaseId:string) =>
   JSON.stringify([parent,transferId,releaseId]);
+const sourceFiles = z.array(z.string()).min(1);
 
 function equalCoverage(expected: readonly string[], actual: readonly string[]) {
   const ids = new Set(actual);
@@ -217,9 +216,11 @@ export class LifecycleStore {
       const owners = new Map<string,string>();
       const attempts = new AttemptStore(this.db);
       const releases = new ReleaseStore(this.db);
+      // Order belongs to the selection. Contributor IDs are opaque.
+      const contributors = parts.map((_,i) => i ? crypto.randomUUID() : acquisitionId);
       for (const [index,part] of parts.entries()) {
         this.assertSourcePair(acquisitionId,part.transferId,part.releaseId,parts.length === 1);
-        const id = contributor(versionId,acquisitionId,index);
+        const id = contributors[index]!;
         for (const file of part.fileIds) owners.set(file,id);
         if (!index) continue;
         const itemIds = items.filter(item => item.files.some(file => owners.get(file.id) === id)).map(item => item.itemId);
@@ -233,7 +234,7 @@ export class LifecycleStore {
         ({ itemId, files: files.map(({ id }, sequence) => ({ id, sequence, sourceId:owners.get(id)! })) })) });
       for (const item of members) versions.stage(item,versionId);
       for (const [index,part] of parts.entries())
-        inventory.source(versionId,contributor(versionId,acquisitionId,index),part.transferId,part.releaseId);
+        inventory.source(versionId,contributors[index]!,part.transferId,part.releaseId);
       this.record(members,"staged",versionId,at);
     });
   }
@@ -242,35 +243,23 @@ export class LifecycleStore {
   // must never make a multipart version look like a healthy singleton.
   versionSources(version: string, parent: string) {
     type Origin = { key:string; infoHash:string; transferId:string; clientId:string };
-    const rows = this.db.query<Origin & { owner:string; file:string; valid:number },[string,string]>(`
-      SELECT owner,file,key,infoHash,transferId,clientId,valid FROM (${versionContributions})
-      WHERE versionId=?1 AND parent=?2 ORDER BY file`).all(version,parent);
-    const origins = new Map<string,{source:Origin; files:Set<string>}>();
-    for (const {owner,file,valid,...source} of rows) {
-      if (!valid) throw new Error("Missing or ambiguous staged source");
-      const part = origins.get(owner) ?? {source,files:new Set<string>()};
-      part.files.add(file);
-      origins.set(owner,part);
-    }
-    if (!origins.size || !this.row(`SELECT 1 FROM (${versionsWithOrigins}) v
-      WHERE v.version_id=?1 AND v.acquisition_id=?2
-        AND NOT EXISTS (
-          SELECT 1 FROM lifecycle_version_transfers o
-          JOIN lifecycle_acquisitions a ON a.id=o.acquisition_id
-          WHERE o.version_id=v.version_id AND (
-            a.reservation_manifest IS NOT ${reservationManifest}
-            OR a.reservation_manifest IS NOT (
-              SELECT json_group_array(DISTINCT s.item_id ORDER BY s.item_id) FROM lifecycle_file_sources s
-              WHERE s.version_id=v.version_id AND (a.id=?2 OR s.acquisition_id=a.id))
-          )
-        )`,version,parent))
-      throw new Error("Missing or ambiguous staged source");
-    return Array.from({length:origins.size},(_,index) => {
-      const part = origins.get(contributor(version,parent,index));
-      if (!part) throw new Error("Missing or ambiguous staged source");
-      this.assertSourcePair(parent,part.source.transferId,part.source.key,origins.size === 1);
-      return {source:part.source,fileIds:[...part.files]};
-    });
+    const rows = this.db.query<Origin & { files:string },[string,string]>(`
+      SELECT r.release_id AS key,t.native_id AS infoHash,t.id AS transferId,t.client_id AS clientId,
+        json_group_array(DISTINCT s.file_id ORDER BY s.file_id) AS files
+      FROM (${versionsWithOrigins}) v
+      JOIN lifecycle_version_transfers o ON o.version_id=v.version_id
+      JOIN lifecycle_version_releases r ON r.version_id=v.version_id AND r.acquisition_id=o.acquisition_id
+      JOIN lifecycle_file_sources s ON s.version_id=v.version_id AND s.acquisition_id=o.acquisition_id
+      JOIN lifecycle_transfers t ON t.id=o.transfer_id
+      LEFT JOIN lifecycle_choice_parts p ON p.choice_id=v.choice_id AND p.transfer_id=t.id
+      WHERE v.version_id=?1 AND v.acquisition_id=?2 AND (
+        p.role='inline' OR (v.choice_id IS NULL AND o.acquisition_id=?2 AND EXISTS (
+          SELECT 1 FROM (${reservedOrigins}) WHERE version_id=?1 AND acquisition_id=?2))
+      )
+      GROUP BY o.acquisition_id ORDER BY p.position`).all(version,parent);
+    if (!rows.length) throw new Error("Unrelated staged source");
+    if (rows.length===1) this.assertSourcePair(parent,rows[0]!.transferId,rows[0]!.key,true);
+    return rows.map(({files,...source}) => ({source,fileIds:sourceFiles.parse(JSON.parse(files))}));
   }
 
   activate(versionId: string, verifiedItems: readonly string[]) {
