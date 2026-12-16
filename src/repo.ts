@@ -119,9 +119,7 @@ export class BooksRepo extends JobStore {
     db.exec("PRAGMA foreign_keys = ON;");
     super(db, beforeWrite, lifecycle);
     this.identity = this.scope(new IdentityStore(db));
-    this.assets = this.scope(new BookAssets(db, beforeWrite, id => this.jobRows(
-      "WHERE json_valid(j.payload_json) AND CAST(json_extract(j.payload_json, '$.manifestationId') AS INTEGER) = ?", [id]
-    ).some(job => job.status === "queued" || job.status === "running")));
+    this.assets = this.scope(new BookAssets(db, beforeWrite, id => this.hasEditionWork(id)));
     this.catalog = this.scope(new BookCatalog(db, beforeWrite, this.bookReleases, this.assets, this.identity,
       id => this.jobRows("WHERE j.book_id = ?", [id]).some(job =>
         ["queued", "running"].includes(job.status) && ["acquire", "download", "import", "reconcile"].includes(job.type)),

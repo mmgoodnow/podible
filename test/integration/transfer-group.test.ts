@@ -13,6 +13,7 @@ import {BooksRepo} from "../../src/repo";
 import {defaultSettings} from "../../src/settings";
 import {operationDispatcher} from "../../src/worker/operation-dispatcher";
 import {MockBookTorrentClient} from "../mocks/book-torrents";
+import {legacyWriterCommands} from "../fixtures/jobs";
 
 class BatchClient extends MockBookTorrentClient {
   batches:string[][] = [];
@@ -159,6 +160,78 @@ test.each(["automatic","manual","withdrawn","joined","late join","exhausted","ot
     expect(f.repo.assets.listAssetsByBook(f.book.id).map(row => row.id)).toEqual([asset.id]);
     expect(f.client.adds).toEqual(f.hashes.slice(0,scenario === "other choice" ? 2 : 1));
   });
+
+test.each(["lost","redirect","hash only","intact"])("upgrading a pending download: %s", async scenario => {
+  using f = fixture();
+  await f.one(0,"automatic");
+  const [edition] = f.repo.assets.listManifestationsByBook(f.book.id);
+  const other = f.repo.assets.addManifestation({bookId:f.book.id,kind:"ebook",label:"Other",preferredScore:0});
+  const id = f.job(0).id;
+  legacyWriterCommands(f.db);
+  f.db.exec("DROP TABLE lifecycle_writer_destinations; UPDATE lifecycle_installation SET revision=31");
+  if (scenario === "lost") f.db.run("UPDATE jobs SET payload_json=NULL WHERE id=?",[id]);
+  if (scenario === "redirect") f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.manifestationId',?) WHERE id=?",[other.id,id]);
+  if (scenario === "hash only") f.db.run("UPDATE jobs SET payload_json=json_object('infoHash',?) WHERE id=?",[f.hashes[0]!,id]);
+  if (scenario === "intact") f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.preferAgentImport',json('true')) WHERE id=?",[id]);
+  f.reopen();
+  if (scenario === "intact") {
+    f.db.run("UPDATE jobs SET payload_json=NULL WHERE id=?",[id]);
+    f.reopen();
+    expect(f.repo.acquisitionParts!.requireDestination(f.job(0))).toMatchObject({manifestationId:edition!.id,preferAgentImport:true});
+  } else {
+    expect(f.repo.acquisitionParts!.destination(f.job(0))).toBeNull();
+    f.complete(0);
+    await expect(f.tick()).rejects.toThrow("destination");
+    expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(0);
+    expect(f.repo.assets.listManifestationsByBook(f.book.id)).toHaveLength(2);
+  }
+});
+
+test.each([1,3])("a restart uses the recorded destinations for %i parts without job instructions", async count => {
+  using f = fixture();
+  if (count === 1) await f.one(0,"automatic");
+  else await f.start();
+  const [edition] = f.repo.assets.listManifestationsByBook(f.book.id);
+  expect(f.db.run("UPDATE jobs SET payload_json=NULL WHERE type='download'").changes).toBe(count);
+  f.reopen();
+  for (let i=0;i<count;i++) f.complete(i);
+  for (let n=0;n<count+3 && await f.tick();n++) f.reopen();
+  const active = f.repo.assets.editions(f.book.id).ebook!;
+  expect(active?.manifestation.id).toBe(edition!.id);
+  expect(active.containers.map(asset => f.repo.assets.producerForAsset(asset.id)))
+    .toEqual(Array.from({length:count},(_,i) => f.job(i).id));
+  expect(f.repo.assets.listManifestationsByBook(f.book.id)).toHaveLength(1);
+  expect(f.client.adds).toEqual(f.hashes.slice(0,count));
+});
+
+test.each(["redirect","missing assignment","reassigned during commit"])("a single download cannot publish after %s", async failure => {
+  using f = fixture();
+  await f.one(0,"automatic");
+  f.complete(0);
+  expect(await f.tick()).toBe(true);
+  const writer = f.job(0).id;
+  const other = f.repo.assets.addManifestation({bookId:f.book.id,kind:"ebook",label:"Other"});
+  if (failure === "reassigned during commit") {
+    f.db.exec(`CREATE TEMP TRIGGER move_destination AFTER INSERT ON assets BEGIN
+      UPDATE lifecycle_writer_destinations SET version_id='book:${other.id}' WHERE job_id=${writer};
+    END`);
+  } else if (failure === "redirect") {
+    expect(f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.manifestationId',?) WHERE id=?",
+      [other.id,writer]).changes).toBe(1);
+  } else {
+    expect(f.db.run("DELETE FROM lifecycle_writer_destinations WHERE job_id=?",[writer]).changes).toBe(1);
+    f.db.run("UPDATE jobs SET payload_json=NULL WHERE id=?",[writer]);
+  }
+  if (failure !== "reassigned during commit") f.reopen();
+  await expect(f.tick()).rejects.toThrow("destination");
+  expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(0);
+  if (failure === "reassigned during commit") {
+    expect(f.repo.acquisitionParts!.requireDestination(f.job(0)).manifestationId).not.toBe(other.id);
+    f.db.exec("DROP TRIGGER move_destination");
+  }
+  expect(f.repo.assets.editions(f.book.id).ebook).toBeNull();
+  expect(f.client.adds).toHaveLength(1);
+});
 
 test("one dispatcher turn observes three transfers and routes completed siblings to their original importers", async () => {
   using f = fixture();

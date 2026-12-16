@@ -378,6 +378,17 @@ export interface DB {
     "family": string;
   };
 
+  "lifecycle_writer_destinations": {
+    "job_id": Generated<number>;
+    "acquisition_id": string;
+    "version_id": string | null;
+    "position": number | null;
+    "transfer_id": string | null;
+    "purpose": string;
+    "requested_by": number | null;
+    "review_first": number;
+  };
+
   "managed_content_file_keys": {
     "id": string;
     "probe_json": string;

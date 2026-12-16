@@ -177,7 +177,7 @@ export function bookChoice(db:Database, choices:AcquisitionParts|null, job:Choic
   if (!choices || job.type !== bookJobs.download) return null;
   const current = choices.delegateFor("book:"+job.release_id);
   if (current && current.writer !== job.id) throw new Error("Ordered part has been replaced");
-  const intent = bookTransferIntent.parse(JSON.parse(job.payload_json ?? "{}"));
+  const intent = choices.requireDestination(job);
   const group = choices.delegated(job.id) ?? (intent.manifestationId ? choices.get("book:"+intent.manifestationId) : null);
   if (!group) return null;
   const position = intent.sequenceInManifestation ?? -1;
@@ -233,7 +233,7 @@ function canYieldFormat(db:Database, store:AttemptStore, choices:AcquisitionPart
     JOIN lifecycle_transfers t ON t.id=x.transfer_id AND t.native_id=b.info_hash
     WHERE j.id=? AND j.acquisition_id=? AND j.acquisition_id=r.release_id AND j.book_id=? AND b.media_type=?`)
     .get(row.jobId,row.attempt,parent.book_id,format);
-  if (!writer || bookTransferIntent.parse(JSON.parse(writer.payload_json ?? "{}")).infoHash !== writer.hash ||
+  if (!writer || !choices || choices.requireDestination(writer).infoHash !== writer.hash ||
       store.authority(row.attempt) === "unknown") return false;
   bookChoice(db,choices,writer);
   return true;
@@ -282,8 +282,7 @@ export function retryReservation(db: Database, job: JobRow, choices:AcquisitionP
 }
 
 function specificTransfer(db: Database, jobId: number) {
-  const job = db.query<{payload_json:string|null},[number]>("SELECT payload_json FROM jobs WHERE id=?").get(jobId)!;
-  return specificAttachment(attachment.parse(JSON.parse(job.payload_json ?? "{}")));
+  return !!db.query("SELECT 1 FROM lifecycle_writer_destinations WHERE job_id=? AND requested_by IS NOT NULL").get(jobId);
 }
 
 function specificJob(db: Database, row: {kind:string;reason:string;jobId:number}) {

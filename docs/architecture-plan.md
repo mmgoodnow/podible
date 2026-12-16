@@ -67,7 +67,7 @@ replays the same situation across families. Delete the old decision paths.
 | Situation | What to consolidate | What should stay different |
 |---|---|---|
 | A choice needs multiple transfers | [Assignment and snapshot validation](../packages/engine/parts.ts), [part ownership](../src/db/lifecycle/parts.ts), [settling lost replies](../src/worker/settle-add.ts) and [whether to try another choice](../packages/engine/acquisition.ts) are shared. A [group read](../src/worker/transfer-group.ts) can now advance independent book importers. Their producer IDs and checkpoints are still separate, unlike the inline item worker. | Which parts together constitute one complete edition, episode coverage and explicit user choices. |
-| A job restarts during publication | The [engine](../packages/engine/activation.ts) pins the same evidence across verification and commit for new and recovered output. [Active items](../packages/lifecycle/versions.ts) record the publishing acquisition separately from file sources, including [book editions](../src/db/lifecycle/book-outputs.ts) assembled by several jobs. The book reader still consults download instructions to check assignments. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
+| A job restarts during publication | The [engine](../packages/engine/activation.ts) pins the same evidence across verification and commit for new and recovered output. [Active items](../packages/lifecycle/versions.ts) record the publishing acquisition separately from file sources, including [book editions](../src/db/lifecycle/book-outputs.ts) assembled by several jobs. A [writer assignment](../src/db/lifecycle/writer-destinations.ts) survives loss of the command. | Plex proves paths and catalog IDs, a book proves local files, and an independent publisher reports each submitted item. A failed proof is not an indexing delay. |
 | The last requester leaves, or returns | [The engine](../packages/engine/demand.ts) plans stops, observer wakes, publisher recovery and review. [One transaction](../src/db/lifecycle/withdrawal.ts) applies the commands. Replace the distinction between delegated and inline observation when the worker paths converge. Reconcile views promptly; evaluate retirement only after grace. | A request can cover one format, a whole season or an exact performance. Withdrawal does not authorize file deletion. |
 | Cleanup is interrupted | [Movies and TV share file removal and restoration](../packages/engine/eviction.ts). [One inventory](../packages/lifecycle/retirement.ts) checks nominations from the catalog and the item worker. [Registration retirement](../packages/engine/retirement.ts) orders pending work, gates removal and confirms absence. [One journal](../packages/lifecycle/registration.ts) validates the claim, receipt and transition. | Which files are indivisible, what is eligible for eviction, and how the publishing service confirms removal. Removing a torrent registration is not deleting files. |
 
@@ -1718,10 +1718,16 @@ repetitions of the retention tests passed. With diagnostics removed,
 and runtime scripts passed. Cause not established; no file safety checks
 were relaxed.
 
-**Next behavior gate:** Use the recorded assignment, not a download
-job's instructions, to prove which edition and position a writer may
-publish. Keep explicit performances and reported repairs scoped to their
-request. Exercise the same assignment check at import and publication.
+**Revision 32 (local evidence):** A book writer now gets its destination in
+the enqueue transaction. Import, output commit and publication check the
+same assignment. A command can contradict it but cannot redirect it.
+The upgrade checks previous commands against reservations, staged selections,
+specific performances, repair requests and recorded outputs. Missing placement
+does not authorize allocating another edition. Required file review survives
+lost instructions, including after inspection. Tested single and multipart
+restart, corrupted assignments, reassignment during commit and the previous
+revision 31 worker upgrade and restore. This is separate from the verified
+revision 31 production handoff.
 
 ### Migration and rollback
 

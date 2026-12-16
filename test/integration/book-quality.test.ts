@@ -11,6 +11,7 @@ import bencode from "bencode";
 import { openDatabase, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { installHandoffs } from "../../src/db/lifecycle/job-links";
+import { legacyWriterCommands } from "../fixtures/jobs";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { adoptBookContent } from "../../src/library/book-storage";
@@ -282,7 +283,10 @@ test.each(["conversion","revision 28","failed","manual"])("an earlier first down
     f.repo.assets.setManifestationPreference(id,0);
     expect(f.db.run("DELETE FROM app_state WHERE key=?",[bookUpgradeKey(id)]).changes).toBe(1);
     if (mode === "conversion") convertApplication(f.db);
-    else f.db.run("UPDATE lifecycle_installation SET revision=28");
+    else {
+      legacyWriterCommands(f.db);
+      f.db.exec("DROP TABLE lifecycle_writer_destinations; UPDATE lifecycle_installation SET revision=28");
+    }
     f.reopen();
     expect(f.repo.getJsonState(bookUpgradeKey(id))).toMatchObject({status:"staged",parts:1});
     expect(f.repo.assets.getManifestation(id)?.preferred_score).toBe(PENDING_EDITION_SCORE);
@@ -1726,6 +1730,7 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
       const saved = f.repo.acquisitionParts!.get("book:"+original.manifestation_id)!;
       f.repo.setJsonState(key, { ...f.repo.getJsonState<object>(key),
         selection:{jobId:saved.owner,offers:saved.slots.map(slot => slot.offer)} });
+      legacyWriterCommands(f.db);
       f.db.exec("DROP TABLE lifecycle_choice_parts; DROP TABLE lifecycle_choices");
     }
     f.reopen();

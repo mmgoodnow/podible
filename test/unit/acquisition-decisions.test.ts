@@ -202,7 +202,7 @@ test("the bounded video cohort accepts twelve screened choices, but not thirteen
   expect(mock.questions).toEqual(["movie_release"]);
 });
 
-test("a reviewed managed book import cannot fall through to deterministic publish or replay an unowned path", async () => {
+test.each([true,false])("a reviewed managed book import cannot fall through to deterministic publish or replay an unowned path (instructions: %s)", async instructions => {
   using db = new Database(":memory:");
   runMigrations(db);
   const repo = new BooksRepo(db), book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
@@ -219,7 +219,7 @@ test("a reviewed managed book import cannot fall through to deterministic publis
         if (name === "import:agent-first:select") return { selectedPaths, mode: "agent", reason: "Fixture decision" } as T;
         throw new Error(`Unexpected effect: ${name}`);
       },
-    } }, job)).rejects.toThrow(reason);
+    } }, instructions ? job : {...job,payload_json:null})).rejects.toThrow(reason);
     expect(steps).toEqual(["import:source", "import:agent-first:inspect", "import:agent-first:select"]);
   }
   expect(repo.assets.findAssetByImportKey(`import:${job.id}`)).toBeNull();

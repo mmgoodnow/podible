@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { finalizeJobJournalMigration, openDatabase, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
+import { legacyWriterCommands } from "../fixtures/jobs";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { finalizeAudioEdition, queueAudioEditionRequest, readAudioEditionStatus, recordAudioEditionPart,
@@ -76,6 +77,26 @@ async function publish(repo: BooksRepo, root: string, group: ReturnType<typeof s
   } else expect(await finalizeBookUpgrade(repo, defaultSettings({ libraryRoot: root }), candidateId)).toBe("active");
 }
 
+test.each(["audio","repair"] as const)("an upgrade cannot turn a %s assignment into an ordinary import", kind => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "directed-upgrade-")));
+  const file = join(root,"app.sqlite");
+  try {
+    const jobs = [];
+    {
+      using db = openDatabase(file);
+      const repo = new BooksRepo(db);
+      for (const child of [true,false]) jobs.push(stage(repo,root,kind,child,1).writers[0]!);
+      legacyWriterCommands(db);
+      db.exec("DROP TABLE lifecycle_writer_destinations; UPDATE lifecycle_installation SET revision=31");
+      db.run("UPDATE jobs SET payload_json=json_object('infoHash',payload_json ->> '$.infoHash') WHERE id=?",[jobs[0]!.id]);
+      db.run("UPDATE jobs SET payload_json=json_remove(payload_json,'$.audioEditionRequestId','$.repairReviewJobId') WHERE id=?",[jobs[1]!.id]);
+    }
+    using db = openDatabase(file);
+    const repo = new BooksRepo(db);
+    for (const job of jobs) expect(repo.acquisitionParts!.destination({...job,payload_json:null})).toBeNull();
+  } finally { rmSync(root,{recursive:true,force:true}); }
+});
+
 test.each(["fresh","conversion"])("one-part directed imports keep their exact writer across restart (%s)", async storage => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "directed-single-")));
   const file = join(root, "app.sqlite");
@@ -98,8 +119,9 @@ test.each(["fresh","conversion"])("one-part directed imports keep their exact wr
         }
         const wrong = stage(repo,root,kind,false,1);
         await produce(repo,root,wrong,0);
-        expect(db.run(`UPDATE jobs SET payload_json=json_remove(payload_json,'$.repairReviewJobId','$.audioEditionRequestId')
-          WHERE id=?`,[wrong.writers[0]!.id]).changes).toBe(1);
+        const loseAssignment = storage === "fresh" ? "DELETE FROM lifecycle_writer_destinations WHERE job_id=?"
+          : "UPDATE jobs SET payload_json=json_remove(payload_json,'$.repairReviewJobId','$.audioEditionRequestId') WHERE id=?";
+        expect(db.run(loseAssignment,[wrong.writers[0]!.id]).changes).toBe(1);
         invalid.push(wrong);
       }
       if (storage === "conversion") convertApplication(db);
@@ -167,7 +189,10 @@ for (const storage of ["conversion", "shared upgrade"]) {
           [JSON.stringify(archived)]);
         db.exec("DELETE FROM operations WHERE id IN (SELECT run_id FROM terminal_history)");
         if (storage === "conversion") convertApplication(db);
-        else db.exec("UPDATE lifecycle_installation SET revision=26");
+        else {
+          legacyWriterCommands(db);
+          db.exec("DROP TABLE lifecycle_writer_destinations; UPDATE lifecycle_installation SET revision=26");
+        }
       }
       using reopened = openDatabase(file);
       const repo = new BooksRepo(reopened);
@@ -209,6 +234,10 @@ for (const storage of ["conversion", "shared upgrade"]) {
         const unbound = stage(repo, root, "audio", true);
         const stripped = stage(repo, root, "repair");
         const pending = stage(repo, root, "audio");
+        if (storage === "shared upgrade") {
+          legacyWriterCommands(db);
+          db.exec("DROP TABLE lifecycle_writer_destinations");
+        }
         repo.setJsonState("acquisition:ranking:" + rank, { acquisitionId: "discovery:" + pending.request });
         db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.remainingChoices',?) WHERE type='download' AND book_id=?",
           [rank, pending.bookId]);

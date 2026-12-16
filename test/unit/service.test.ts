@@ -9,6 +9,7 @@ import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { openDatabase, runMigrations } from "../../src/db";
 import { convertApplication } from "../../src/db/lifecycle/application";
 import { installHandoffs } from "../../src/db/lifecycle/job-links";
+import { legacyWriterCommands } from "../fixtures/jobs";
 import { upgradeInstallation } from "../../src/db/lifecycle/upgrade";
 import { bookDownloadClient } from "../../src/media/book-torrents";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
@@ -419,6 +420,7 @@ describe("snatch transport", () => {
       try {
         const { stopped, live, reader } = await withdrawnSibling(f, media);
         f.db.transaction(() => {
+          legacyWriterCommands(f.db);
           f.db.exec("DROP TABLE lifecycle_choice_parts; DROP TABLE lifecycle_choices");
           installHandoffs(f.db);
         })();

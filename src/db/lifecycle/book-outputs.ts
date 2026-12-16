@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { Selectable } from "kysely";
 import type { DB } from "../schema";
 import { reservationManifest } from "@podible/lifecycle/store";
+import { requireDestination } from "./writer-destinations";
 
 export type EditionPublisher = { version:string; item:string; acquisition:string };
 
@@ -74,9 +75,15 @@ export function installBookOutputs(db: Database) {
 
 export function recordBookOutput(db: Database, jobId: number, assetId: number) {
   if (!db.inTransaction) throw new Error("Book output requires an asset transaction");
-  const result = db.run(`INSERT INTO book_import_outputs(job_id,asset_id)
-    SELECT j.id,a.id ${producer} AND j.id=? AND a.id=?`, [jobId,assetId]);
-  if (!result.changes) throw new Error("Book output does not match its producer");
+  const current = db.query<Parameters<typeof requireDestination>[1] & {edition:number;position:number},[number,number]>(
+    `SELECT j.id,j.type,j.book_id,j.release_id,j.payload_json,a.manifestation_id AS edition,
+      a.sequence_in_manifestation AS position ${producer} AND j.id=? AND a.id=?`).get(jobId,assetId);
+  if (!current) throw new Error("Book output does not match its producer");
+  const grant = requireDestination(db,current);
+  if (grant.manifestationId !== null &&
+      (current.edition !== grant.manifestationId || current.position !== grant.sequenceInManifestation))
+    throw new Error("Book output changed destination");
+  db.run("INSERT INTO book_import_outputs(job_id,asset_id) VALUES(?,?)",[jobId,assetId]);
 }
 
 export function bookOutput(db: Database, jobId: number) {

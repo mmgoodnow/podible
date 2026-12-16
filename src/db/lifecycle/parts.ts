@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { assignPart, completeParts, resumeParts, type PartOutput } from "@podible/engine/parts";
 import { fileManifest } from "@podible/lifecycle/store";
 import { cancelledExecution, executionJoin } from "../execution-link";
+import { writerDestination, requireDestination } from "./writer-destinations";
 
 // Planned slots are reservations, not proof that files exist. The latter
 // still requires inspection and the inventory's version/file sources.
@@ -32,6 +33,14 @@ type Binding = { id:string; position:number; writer:number; offer:string; releas
 
 export class AcquisitionParts {
   constructor(private readonly db:Database, private readonly beforeWrite:()=>void) {}
+
+  destination(job:Parameters<typeof writerDestination>[1]) {
+    return writerDestination(this.db,job);
+  }
+
+  requireDestination(job:Parameters<typeof requireDestination>[1]) {
+    return requireDestination(this.db,job);
+  }
 
   private writing() {
     if (!this.db.inTransaction) throw new Error("Ordered choice requires a transaction");

@@ -94,7 +94,7 @@ try {
 
 // Last workers with version, file, release, publication or transfer views. All three
 // families deliberately share numeric IDs at the upgrade boundary.
-async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30, commit: string) {
+async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31, commit: string) {
   await using scratch = await mkdtempDisposable(path.join(os.tmpdir(), "podible-versions-"));
   const video = scratch.path;
   await $`git archive ${commit} src packages test/fixtures package.json bun.lock tsconfig.json | tar -x -C ${video}`;
@@ -124,9 +124,13 @@ async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27
         const candidate = repo.assets.addManifestation({bookId:book.id,kind:"audio",preferredScore:-1});
         stageBookRepair(repo,{bookId:book.id,media:"audio",candidateId:candidate.id,parts:1,reviewJobId:report.id});
       }
-      if (${baseline} === 28) {
+      if (${baseline} === 28 || ${baseline} === 31) {
         const infoHash = "e".repeat(40);
-        const pending = repo.assets.addManifestation({bookId:book.id,kind:"ebook"});
+        const pending = repo.assets.addManifestation({bookId:book.id,kind:"ebook",preferredScore:${baseline} === 31 ? -2 : 0});
+        if (${baseline} === 31) {
+          const {stageBookUpgrade} = await import("./src/library/quality-state");
+          stageBookUpgrade(repo,{bookId:book.id,media:"ebook",candidateId:pending.id,parts:1,baseline:null,preflight:null});
+        }
         const first = repo.bookReleases.create({bookId:book.id,provider:"test",title:"Pending",mediaType:"ebook",
           infoHash,url:"https://example.invalid/pending",status:"snatched"});
         repo.bookTorrents.reserve({infoHash,bookId:book.id,clientId:"fixture-books",rootPath:process.cwd(),rootToken:crypto.randomUUID()});
@@ -194,8 +198,13 @@ async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27
       assert.equal(repo.movies.target(1).active_version_id,1);
       assert.equal(repo.tv.activeEpisodes(1).length,2);
       assert.equal(db.query("SELECT 1 FROM pragma_table_info('lifecycle_publications') WHERE name='publisher_id'").all().length,
-        ${baseline} === 30 ? 1 : 0);
-      assert.deepEqual(db.query("SELECT 1 FROM pragma_table_info('lifecycle_versions') WHERE name='coordinator_id'").all(),[]);
+        ${baseline} >= 30 ? 1 : 0);
+      assert.equal(db.query("SELECT 1 FROM pragma_table_info('lifecycle_versions') WHERE name='coordinator_id'").all().length,
+        ${baseline} >= 31 ? 1 : 0);
+      if (${baseline} === 31) {
+        assert.equal(JSON.parse(repo.listReleaseDownloadJobs(2)[0].payload_json).manifestationId,2);
+        assert.deepEqual(db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_writer_destinations'").all(),[]);
+      }
     }
     assert.equal(repo.bookReleases.get(1).status,"imported");
     for (const family of ["movie","tv"]) {
@@ -221,6 +230,13 @@ async function checkMixedLibrary(baseline: 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27
     assert.equal(repo.bookReleases.get(1)?.status,"imported");
     assert.equal(repo.assets.producerForAsset(1),null);
     assert.deepEqual(db.query("SELECT 1 FROM lifecycle_versions WHERE coordinator_id IS NOT NULL").all(),[]);
+    if (baseline === 28 || baseline === 31) {
+      const writer = repo.listReleaseDownloadJobs(2)[0]!;
+      assert.equal(writer.status,"queued");
+      db.run("UPDATE jobs SET payload_json=NULL WHERE id=?",[writer.id]);
+      const grant = repo.acquisitionParts!.requireDestination(repo.getJob(writer.id)!);
+      assert.deepEqual([grant.manifestationId,grant.sequenceInManifestation,grant.infoHash],[2,0,"e".repeat(40)]);
+    }
     if (baseline === 27 || baseline === 28) {
       assert.equal(repo.assets.getManifestation(2)?.preferred_score,-2);
       assert.equal(repo.assets.editions(1).audio?.manifestation.id,1);
@@ -271,3 +287,4 @@ await checkMixedLibrary(27,"39951811dd8974067ab2af1eb01d2e85a36efc31");
 await checkMixedLibrary(28,"42160bb51c4c75c5d97c2b7e6b35366613ecdbbb");
 await checkMixedLibrary(29,"26179d8b96a44b738f3c25af506e918e0f692ed9");
 await checkMixedLibrary(30,"aed9db3b6d874d26561356dc351a8bc31e0b7713");
+await checkMixedLibrary(31,"31b64bce943edfa55929dff1d255bcca669ff58e");

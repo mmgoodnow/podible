@@ -182,7 +182,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
     return new RejectedRelease("wrong-file", String(release.id), release.info_hash, terminalError);
   }
 
-  if (payload.preferAgentFirst === true) {
+  if (payload.preferAgentFirst === true || importSource.freshDecisionReview === true) {
     // Old source receipts have no flag; never add a new gate to an in-flight legacy import.
     const requireReviewedSelection = importSource.freshDecisionReview === true;
     try {
@@ -278,7 +278,9 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
 }
 
 export async function processImportJob(ctx: WorkerContext, job: JobRow): Promise<"done"> {
-  const payload = job.payload_json ? (JSON.parse(job.payload_json) as ImportJobPayload) : {};
+  const payload:ImportJobPayload = {
+    ...JSON.parse(job.payload_json ?? "{}"), ...ctx.repo.acquisitionParts?.requireDestination(job),
+  };
   if (!job.release_id) {
     throw new Error("Import job missing release_id");
   }

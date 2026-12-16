@@ -86,6 +86,7 @@ for (const type of ["import","download"] as const) {
     db.exec("DROP TRIGGER reject_files");
     const asset = repo.assets.addAsset(write);
     expect(repo.assets.addAsset(write).id).toBe(asset.id);
+    expect(() => repo.assets.addAsset({...write,sequenceInManifestation:1})).toThrow("Import identity reused");
     expect(repo.assets.findAssetByProducer(producerJobId)?.id).toBe(asset.id);
     expect(repo.assets.producerForAsset(asset.id)).toBe(producerJobId);
     db.run("UPDATE assets SET import_key=NULL");

@@ -89,6 +89,7 @@ export class BookAssets {
             existing.book_id !== input.bookId ||
             existing.source_release_id !== (input.sourceReleaseId ?? null) ||
             existing.manifestation_id !== input.manifestationId ||
+            existing.sequence_in_manifestation !== (input.sequenceInManifestation ?? 0) ||
             (producer !== undefined && this.findAssetByProducer(producer)?.id !== existing.id)
           )
             throw new Error("Import identity reused for another container");

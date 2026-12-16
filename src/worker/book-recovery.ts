@@ -15,7 +15,7 @@ export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRo
   const transfer = job.type === bookJobs.download ? bookTransferIntent.parse(JSON.parse(job.payload_json ?? "{}")) : undefined;
   const currentChoice = () => repo.recoveries.forPart(repo.bookChoice(job)?.id,transfer?.remainingChoices);
   function replacement() {
-    if (payload.audioEditionRequestId !== undefined || transfer?.audioEditionRequestId !== undefined) return "fixed";
+    if (payload.audioEditionRequestId !== undefined) return "fixed";
     const ranking = currentChoice()?.ranking;
     if (ranking && !remainingPositions(readBookChoices(repo,ranking).first)) return "fixed";
     // Explicit repairs may replace the bad copy, but a stall alone cannot lift a manual hold.

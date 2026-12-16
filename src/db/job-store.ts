@@ -7,6 +7,7 @@ import { operationId, operationJobs } from "./operation-jobs";
 import { z } from "zod";
 import { handoff, linkJob, pendingRegistration } from "./lifecycle/job-links";
 import { AcquisitionParts } from "./lifecycle/parts";
+import { assignDestination, splitDestination } from "./lifecycle/writer-destinations";
 import { applyWithdrawal, type WithdrawalService } from "./lifecycle/withdrawal";
 import { ChoiceRecovery } from "./lifecycle/recovery";
 import { bookReleaseRows, reviewProducer } from "./lifecycle/book-attempts";
@@ -165,8 +166,10 @@ export class JobStore {
       const now = nowIso();
       if (input.authorization && (input.type !== "download" || !input.releaseId))
         throw new Error("Download authorization requires a release");
+      const destination = input.releaseId && (input.type === bookJobs.download || input.type === bookJobs.import) &&
+        usesLifecycle(this.db) ? splitDestination(input.payload) : null;
       const payload = input.authorization === "request" && !usesLifecycle(this.db)
-        ? Object.assign({},input.payload,{requiresDemand:true}) : input.payload;
+        ? Object.assign({},input.payload,{requiresDemand:true}) : destination?.options ?? input.payload;
       if (input.status && input.status !== "queued")
         throw new Error("New jobs must be enqueued, not assigned an execution status");
       const row = (this.db
@@ -195,6 +198,8 @@ export class JobStore {
         if (input.authorization) new AttemptStore(this.db).authorize(id,input.authorization);
       }
       if (!this.getJobExecution(row.id)) {
+        if (destination && !assignDestination(this.db,row.id,destination.grant))
+          throw new Error("Cannot assign writer destination");
         if (row.type === bookJobs.acquire && row.book_id !== null && row.release_id === null && usesLifecycle(this.db))
           linkDiscovery(this.db,{...row,book_id:row.book_id});
         if (input.previousJobId !== undefined) this.linkContinuation(input.previousJobId,row.id);
@@ -221,6 +226,15 @@ export class JobStore {
 
   bookChoice(job:JobRow) {
     return bookChoice(this.db,this.acquisitionParts,job);
+  }
+
+  protected hasEditionWork(id:number) {
+    if (usesLifecycle(this.db) && this.jobRows(
+      "JOIN lifecycle_writer_destinations d ON d.job_id=j.id WHERE d.version_id=?",["book:"+id]
+    ).some(job => job.status === "queued" || job.status === "running" || job.status === "failed")) return true;
+    const other = usesLifecycle(this.db) ? "j.type NOT IN ('download','import') AND " : "";
+    return this.jobRows("WHERE " + other + "json_valid(j.payload_json) AND CAST(json_extract(j.payload_json, '$.manifestationId') AS INTEGER) = ?",[id])
+      .some(job => job.status === "queued" || job.status === "running");
   }
 
   // Query live item membership, never the requester who happened to queue the job.

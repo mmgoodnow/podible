@@ -12,17 +12,19 @@ type Publication = {
   reported?:{releaseId:number; nativeId:string; clientId:string|null};
 };
 
-function assigned(writer:JobRow, intent:Publication, index:number, hash:string) {
-  // When an operator reports the wrong file, the reporting job can import
-  // another file from that same release. It has no new download payload.
+function assigned(choices:Reader["acquisitionParts"], writer:JobRow, intent:Publication, index:number, hash:string) {
+  const part = choices ? choices.destination(writer) : legacyPart(writer);
   if (writer.id === intent.reviewJobId) return writer.type === "import" && intent.parts === 1 &&
+    part && "userReportedIssue" in part && part.userReportedIssue &&
     intent.reported?.releaseId === writer.release_id && intent.reported.nativeId === hash;
-  let raw:unknown;
-  try { raw = JSON.parse(writer.payload_json ?? "{}"); } catch { return false; }
-  const part = bookTransferIntent.safeParse(raw).data;
   return part && part.infoHash === hash && part.manifestationId === intent.candidateId &&
     part.sequenceInManifestation === index && part.audioEditionRequestId === intent.audioEditionRequestId &&
     part.repairReviewJobId === intent.reviewJobId;
+}
+
+function legacyPart(writer:JobRow) {
+  try { return bookTransferIntent.safeParse(JSON.parse(writer.payload_json ?? "{}")).data; }
+  catch { return undefined; }
 }
 
 // The output, not the latest download of the same release, identifies
@@ -43,7 +45,7 @@ export function bookPartWriters(repo:Reader, intent:Publication,
     const writer = producer && repo.getJob(producer);
     const release = repo.bookReleases.get(asset.source_release_id);
     if (!writer || (writer.type !== "download" && writer.type !== "import") || writer.book_id !== intent.bookId ||
-        writer.release_id !== asset.source_release_id || !release || !assigned(writer,intent,index,release.info_hash)) return mismatch;
+        writer.release_id !== asset.source_release_id || !release || !assigned(choices,writer,intent,index,release.info_hash)) return mismatch;
     writers.push(writer);
     outputs.push({writer:writer.id,release:"book:"+asset.source_release_id,nativeId:release.info_hash,
       files:repo.assets.getAssetFiles(asset.id).map(file => "asset:"+file.id)});
@@ -77,7 +79,7 @@ export function importedBookWriters(repo:BooksRepo, intent:Publication) {
     const writer = repo.listReleaseDownloadJobs(release.id)[0];
     if (!writer || writer.type !== "download" || writer.book_id !== intent.bookId ||
         repo.assets.findAssetByProducer(writer.id)?.id !== asset.id ||
-        !assigned(writer,intent,index,release.info_hash)) return;
+        !assigned(null,writer,intent,index,release.info_hash)) return;
     writers.push(writer);
   }
   return writers;

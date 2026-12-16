@@ -53,7 +53,9 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
   }
 
   const settings = ctx.getSettings();
-  const payload = job.payload_json ? (JSON.parse(job.payload_json) as DownloadJobPayload) : {};
+  const payload:DownloadJobPayload = {
+    ...JSON.parse(job.payload_json ?? "{}"), ...ctx.repo.acquisitionParts?.requireDestination(job),
+  };
   if (job.book_id !== release.book_id) throw new Error("Download job does not own this book");
   ctx.repo.bookChoice(job);
   const active = () => assertWorkerActive(ctx);

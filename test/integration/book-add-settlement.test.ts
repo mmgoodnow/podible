@@ -194,11 +194,11 @@ async function interruptedAdd(outcome: string) {
           const source = join(root, "first.pdf");
           await writeFile(source, "%PDF-1.4".padEnd(100, " "));
           const path = await adoptBookContent(root, source);
-          const { manifestationId, sequenceInManifestation } = JSON.parse(child.payload_json!);
+          const { manifestationId, sequenceInManifestation } = repo.acquisitionParts!.requireDestination(child);
           repo.operations.checkpoint(claim, { v: 1, release: child.release_id, hash: first }, "inspect");
           repo.transaction(() => {
             repo.bookReleases.setStatus(child.release_id!, "imported");
-            repo.assets.addAsset({ bookId: book.id, manifestationId, sequenceInManifestation,
+            repo.assets.addAsset({ bookId: book.id, manifestationId:manifestationId!, sequenceInManifestation:sequenceInManifestation!,
               sourceReleaseId: child.release_id, producerJobId: child.id, kind: "single",
               mime: "application/pdf", totalSize: 100, durationMs: null,
               files: [{ path, sourcePath: source, size: 100, start: 0, end: 99, durationMs: 0 }] });

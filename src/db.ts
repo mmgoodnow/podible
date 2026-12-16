@@ -6,6 +6,7 @@ import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { Database } from "bun:sqlite";
 import { indexDecisions, installLifecycle } from "@podible/lifecycle/schema";
 import { markInstalled, usesLifecycle } from "./db/lifecycle/installation";
+import { installDestinations } from "./db/lifecycle/writer-destinations";
 import { upgradeInstallation } from "./db/lifecycle/upgrade";
 import { installHandoffs } from "./db/lifecycle/job-links";
 import { indexReuseOffers } from "./db/reuse-offers";
@@ -983,6 +984,7 @@ function initializeApplication(db: Database) {
       db.run(`WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<74)
         INSERT INTO schema_migrations(id,applied_at) SELECT n,? FROM ids`, [nowIso()]);
       markInstalled(db);
+      installDestinations(db);
     }).immediate();
   }
   if (db.query("SELECT 1 FROM sqlite_schema WHERE name GLOB 'lifecycle_*' LIMIT 1").get()) {
