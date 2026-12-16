@@ -159,6 +159,18 @@ no longer waits for its own acquisition. Matcher inputs are isolated from
 the authoritative rows. The change removes 130 net backend code lines.
 Feed dispatch does not yet unify the acquisition jobs it starts.
 
+### Transfer observation (local verification)
+
+The [engine](../packages/engine/observation.ts) uses a clock per transfer
+for books, movies, TV and general item jobs. A group shares one network
+probe, not one progress deadline. [Album tests](../test/integration/album-lifecycle.test.ts)
+reproduced a missed sibling wake and an indefinitely stalled part before
+the change. All members now subscribe before one snapshot. After restart,
+the same writer waits through an outage, then replaces the choice once for
+the stalled part. A rechecking client cannot authorize retirement.
+Book parts still have separate writers; the observer cannot act under a
+sibling's lease.
+
 ### Code size checkpoint
 
 Count committed code, not additions, with `cloc --git --quiet --by-file --json --skip-uniqueness --include-ext=ts,tsx,sql,css,swift REV`

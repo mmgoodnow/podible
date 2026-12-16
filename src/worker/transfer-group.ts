@@ -7,7 +7,7 @@ import type { Claim } from "../db/operations";
 import { matchesTorrent, downloadComplete, type DownloadProgress } from "../media/download-lifecycle";
 import { TorrentNotFoundError, type DownloadLocation, type TorrentRef, type TorrentSnapshot } from "../media/torrent-client";
 import type { BooksRepo } from "../repo";
-import { passiveWait } from "./media-completion";
+import { passiveWait } from "@podible/engine/observation";
 import { savedSubscription, transferStage, transferSubscription } from "./transfer-wait";
 
 type Member = {ref:TorrentRef;location:DownloadLocation};

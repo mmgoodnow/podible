@@ -1,24 +1,30 @@
 import { z } from "zod";
 import type { OperationStore, Claim, Transition } from "../db/operations";
+import type { SavedProgress } from "@podible/engine/observation";
 import type { TransferWait } from "./media-completion";
 import type { TorrentRef, DownloadLocation } from "../media/torrent-client";
 import { publicationWait, type PublicationWait } from "./publication-wait";
+
+const progress = z.object({
+  offline: z.boolean(),
+  progress: z.object({
+    lastBytes: z.number(), progressedAt: z.number().int(), startedAt: z.number().int(), awaitingStart: z.boolean().optional(),
+  }),
+});
 
 const located = z.object({
   v: z.literal(1), name: z.string(), source: z.string(), client: z.string(),
   root: z.string(), path: z.string(),
   needsOwner: z.literal(true).optional(),
   attachment: z.json().optional(),
-  saved: z.object({
-    offline: z.boolean(),
-    progress: z.object({
-      lastBytes: z.number(), progressedAt: z.number().int(), startedAt: z.number().int(), awaitingStart: z.boolean().optional(),
-    }),
-  }).optional(),
+  saved: progress.optional(),
 }).strict();
 
 const registered = z.strictObject({
-  v:z.literal(2), name:z.string(), source:z.string(), client:z.string(), native:z.string(), attachment:z.json(),
+  v:z.literal(2), attachment:z.json(),
+  members:z.array(z.strictObject({
+    id:z.string(),clientId:z.string(),nativeId:z.string(),source:z.string(),saved:progress.optional(),
+  })).min(1),
 });
 const subscription = z.discriminatedUnion("v",[located,registered]);
 export const transferStage = "observe-transfer";
@@ -53,9 +59,9 @@ export type AcquisitionWaits = {
   deferProvider(delay: number, state?: Json): never;
   carry(attachment: Json): void;
   // Registrations without a filesystem location carry an exact transfer ID.
-  resumeRegistration(transfer: Registration): void;
-  observeRegistration(transfer: Registration, attachment: Json): void;
-  waitForSignal(delay: number): never;
+  resumeGroup(transfers: Registration[]): void;
+  subscribeGroup(transfers: Registration[], attachment: Json): (SavedProgress | undefined)[];
+  parkGroup(saved: (SavedProgress | undefined)[], delay: number): never;
 };
 
 export type InspectionProgress<I> = {
@@ -148,27 +154,30 @@ export async function acquisitionTurn<T>(ops: Pick<OperationStore,"checkpoint" |
       deferProvider(delay,state) {
         return suspend({to:"waiting",stage:"wait-provider",deadline:deadline(delay),state});
       },
-      resumeRegistration({id,clientId,nativeId}) {
-        // Validate the interrupted transfer before recovery can reject it.
-        // The next observation in this turn may already be its replacement.
+      resumeGroup(transfers) {
+        // Authenticate the entire interrupted choice before recovery can replace it.
         const prior = registered.parse(JSON.parse(claim.state_json ?? "null"));
-        if (prior.name !== id || prior.client !== clientId || prior.native !== nativeId ||
-            prior.source !== "torrent:"+nativeId.toLowerCase())
-          throw new Error("Transfer subscription changed identity");
+        if (prior.members.length !== transfers.length || prior.members.some((saved,i) => {
+          const {id,clientId,nativeId} = transfers[i]!;
+          return saved.id !== id || saved.clientId !== clientId || saved.nativeId !== nativeId ||
+            saved.source !== "torrent:"+nativeId.toLowerCase();
+        })) throw new Error("Transfer subscription changed identity");
         registration = prior;
       },
-      observeRegistration({id,clientId,nativeId},receipt) {
+      subscribeGroup(transfers,receipt) {
         if (claim.stage === stage && !registration) throw new Error("Unvalidated transfer subscription");
-        const value = registered.parse({v:2,name:id,client:clientId,native:nativeId,
-          source:"torrent:"+nativeId.toLowerCase(),attachment:receipt});
-        // Checkpoint under the running lease before the first read. A signal
-        // racing that read increments wake_seq and defeats a stale wait.
-        ops.checkpoint(claim,value,stage);
-        registration = value;
+        const members = transfers.map(({id,clientId,nativeId}) => {
+          const prior = registration?.members.find(m => m.id===id && m.clientId===clientId && m.nativeId===nativeId);
+          return {id,clientId,nativeId,source:"torrent:"+nativeId.toLowerCase(),...prior?.saved && {saved:prior.saved}};
+        });
+        registration = registered.parse({v:2,members,attachment:receipt});
+        ops.checkpoint(claim,registration,stage);
+        return members.map(m => m.saved);
       },
-      waitForSignal(delay) {
-        if (!registration) throw new Error("Missing transfer subscription");
-        return suspend({to:"waiting",stage,state:registration,deadline:deadline(delay)});
+      parkGroup(saved,delay) {
+        if (!registration || registration.members.length !== saved.length) throw new Error("Missing transfer subscription");
+        const members = registration.members.map((member,i) => saved[i] ? {...member,saved:saved[i]} : member);
+        return suspend({to:"waiting",stage,state:registered.parse({...registration,members}),deadline:deadline(delay)});
       },
     });
     if (next) throw new Error("Acquisition ignored a pending wait");

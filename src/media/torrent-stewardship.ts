@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import { readTransmissionIdentity } from "./managed-transmission";
-import { TransmissionRpc } from "./transmission-client";
+import { completeTransmissionSeed, TransmissionRpc } from "./transmission-client";
 import { recordRetirementEvidence } from "./torrent-retirement-evidence";
 import {
   MINIMUM_SEED_SECONDS, stewardshipCollectParamsSchema, stewardshipCollectResultSchema,
@@ -320,14 +320,11 @@ export class TorrentStewardship {
           this.repo.setStewardshipBindingProof(target.clientId, target.hash,
             { key: target.key, bindingDigest: target.bindingDigest, contextJson: index.value.contextJson });
         }
+        const row = rows.find(item => item.hashString.toLowerCase() === target.hash);
         recordRetirementEvidence(this.repo, { bindingKey: target.key, bindingDigest: target.bindingDigest,
           observedAt: candidate.observedAt, ownershipVerified: candidate.ownership === "verified-private-binding",
-          complete: candidate.complete === true && (() => {
-            const row = rows.find((item) => item.hashString.toLowerCase() === target.hash);
-            return !!row?.totalSize && row.haveValid === row.totalSize && row.sizeWhenDone === row.totalSize &&
-              row.haveUnchecked === 0 && [0, 5, 6].includes(row.status) && row.error !== 3;
-          })(), actualSeedSeconds: candidate.actualSeedSeconds,
-          trackerStats: rows.find((row) => row.hashString.toLowerCase() === target.hash)?.trackerStats });
+          complete: candidate.complete === true && !!row && completeTransmissionSeed(row),
+          actualSeedSeconds: candidate.actualSeedSeconds, trackerStats: row?.trackerStats });
         observedCount++;
       }
       const result = stewardshipCollectResultSchema.parse({ ...params, collectedAt: new Date(now).toISOString(), ...currentCursor,

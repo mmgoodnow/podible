@@ -2,8 +2,8 @@ import { pauseIfUnneeded, resumeDownload, type DownloadClaim } from "../media/tr
 import { readCanonicalDownload, sealCanonicalDownload } from "../media/canonical-download";
 import { TorrentNotFoundError, type TorrentClient } from "../media/torrent-client";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
-import { advanceDownloadProgress, downloadComplete, downloadDeadline, DOWNLOAD_STALL_MS, assertDownloadObservation, downloadPollDecision,
-  type DownloadProgress } from "../media/download-lifecycle";
+import { downloadComplete, scheduleObservation, type DownloadProgress, type SavedProgress } from "@podible/engine/observation";
+import { assertDownloadObservation, downloadPollDecision } from "../media/download-lifecycle";
 import { assertWorkerActive, durableStep, type WorkerContext } from "./context";
 import { assertVideoStorage } from "../media/video-storage";
 import { currentEffects, effectPhaseReceipt } from "../runtime/execution-effects";
@@ -14,8 +14,6 @@ import { withPublicationLock } from "../media/publication";
 import { reconcileLibraryView, type PublishedViewEntry } from "../media/library-view";
 import path from "node:path";
 import { z } from "zod";
-
-type SavedProgress = { progress: DownloadProgress; offline: boolean };
 
 function physicalMember(root: string, file: {id:string;relativePath:string;sizeBytes:number}) {
   const source = path.resolve(root,file.relativePath);
@@ -88,36 +86,12 @@ type DownloadWatch = {
   initialProgress?: (seen: TorrentSnapshot) => DownloadProgress | undefined;
 };
 
-function progressWindow(seen:TorrentSnapshot, previous:DownloadProgress|undefined, stallMs:number, resumable:boolean) {
-  const {now,...next} = advanceDownloadProgress(seen,previous);
-  let progress:DownloadProgress = next;
-  if (resumable && previous) {
-    // An inactive client's old rate or missing telemetry is not progress.
-    // A higher byte count, however, proves that the restart did useful work.
-    if (next.lastBytes <= previous.lastBytes) progress = previous;
-    else if (previous.awaitingStart) progress = { ...next, awaitingStart:true };
-  }
-  return {progress,now,remaining:downloadDeadline(progress,stallMs)-now};
-}
-
-const parkDelay = (remaining:number, complete=false) => Math.min(complete ? 1000 : 60_000,remaining);
-
-// A sibling may record progress, but not make restart or recovery decisions.
-export function passiveWait(seen:TorrentSnapshot, previous?:DownloadProgress) {
-  if (seen.state !== "downloading" || seen.seedOnly || seen.integrityError || seen.errorKind === "storage") return;
-  const {progress,remaining} = progressWindow(seen,previous,DOWNLOAD_STALL_MS,false);
-  if (remaining > 0) return {progress,delay:parkDelay(remaining)};
-}
-
 export async function waitForTorrentCompletion(ctx: Partial<Pick<WorkerContext,
   "execution" | "transferWait" | "downloadNetworkAvailable" | "assertOperationActive" | "getSettings">>,
   name: string, watch: DownloadWatch) {
   const { execution } = ctx;
-  const stallMs = watch.stallMs ?? DOWNLOAD_STALL_MS;
   if (execution && ctx.transferWait) throw new Error("Conflicting transfer owners");
-  const prior = ctx.transferWait?.begin(name, watch.ref, watch.location);
-  let progress = prior?.progress;
-  let offline = prior?.offline ?? false;
+  let saved = ctx.transferWait?.begin(name, watch.ref, watch.location);
   for (let index = 0; ; index++) {
     // The SQLite subscription is committed before any client read. A wake
     // is only a hint: never replay an earlier observation or recovery verdict.
@@ -133,32 +107,20 @@ export async function waitForTorrentCompletion(ctx: Partial<Pick<WorkerContext,
     } else if (seen.seedOnly || seen.integrityError || (watch.canWait && !watch.canWait(seen))) {
       return { complete:false, seen };
     }
-    const previous = progress ?? watch.initialProgress?.(seen);
-    const resumable = !complete && seen.state === "inactive" && !!watch.resume;
-    const next = progressWindow(seen,previous,stallMs,resumable);
-    progress = next.progress;
-    let remaining = next.remaining;
-    if (offline || remaining <= 0) {
-      const online = !ctx.downloadNetworkAvailable ||
-        await ctx.downloadNetworkAvailable();
-      assertWorkerActive(ctx);
-      if (!online) {
-        offline = true;
-        remaining = 60_000;
-      } else {
-        // A pause can outlive its acknowledgement. Allow one guarded restart
-        // after a stall, or reconnection after an outage, within the original limit.
-        if (!offline && (!resumable || progress.awaitingStart)) return { complete: false, seen };
-        offline = false;
-        progress = { ...progress, progressedAt: next.now, awaitingStart: resumable };
-        remaining = downloadDeadline(progress, stallMs) - next.now;
-        if (remaining <= 0) return { complete: false, seen };
-      }
-    }
+    const initial = !saved && watch.initialProgress?.(seen);
+    const next = await scheduleObservation([{
+      seen,previous:initial ? {progress:initial,offline:false} : saved,
+      resumable:!complete && seen.state === "inactive" && !!watch.resume,
+    }], {stallMs:watch.stallMs,online:ctx.downloadNetworkAvailable,awaitingSeal:complete,
+      assertActive:() => assertWorkerActive(ctx)});
+    if (next.stalled !== undefined) return { complete:false, seen };
+    saved = next.saved[0]!;
+    const {offline} = saved;
+    const {remaining} = next;
     const start = seen.state === "inactive" ? watch.resume : seen.state === "checking" ? watch.resumeWhenStable : undefined;
     if (start && !offline) await durableStep(ctx, `${name}:resume:${index}`, start);
     // The writer's seal is local, so it won't trigger a daemon event.
-    ctx.transferWait?.park({ progress, offline }, parkDelay(remaining,complete));
+    ctx.transferWait?.park(saved,next.delay);
     const interval = watch.pollMs ?? downloadPollDecision(seen, ctx.getSettings?.().polling.rtorrentMs ?? 5000).pollMs;
     const delay = offline ? remaining : Math.min(interval, remaining);
     if (execution) await execution.sleep(`${name}:wait:${index}`, delay);

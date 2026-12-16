@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { acceptCandidate, admitItem, candidateRejection, fileClaims, resolveReleaseIndexes } from "@podible/engine/rules";
 import { bookDemand } from "../../src/worker/book-demand";
 import { rankedGroups } from "@podible/engine/choices";
-import { assignPart, observeParts, recoveryReservation, resumeParts, submitParts, type RecoveryOwner } from "@podible/engine/parts";
+import { assignPart, readPartSnapshot, recoveryReservation, resumeParts, submitParts, type RecoveryOwner } from "@podible/engine/parts";
 
 test.each(["inline","delegate"] as const)("a %s group cannot resume a gap or substitute another transfer", role => {
   const inline = role === "inline";
@@ -102,19 +102,11 @@ test.each(["missing","wrong writer","wrong release","wrong transfer"])("a delega
   expect(sent).toBe(1);
 });
 
-test("a changed subscription uses the entire second snapshot, never just its completed part", async () => {
-  const subscribed: number[] = [];
-  const group = {
-    parts:[0,1],subscribed:0,
-    snapshot:async (index:number) => {
-      subscribed.push(index);
-      return [{complete:index===0},{complete:index===1}];
-    },
-    validate() {},
-  };
-  await expect(observeParts(group)).resolves.toBe("waiting");
-  expect(subscribed).toEqual([0,1]);
-  await expect(observeParts({...group,snapshot:async () => [null]})).rejects.toThrow("Incomplete registration snapshot");
+test("a group read never combines parts from different snapshots", async () => {
+  const rows = [{complete:true},{complete:false}];
+  const read = (values:typeof rows) => readPartSnapshot([0,1],async () => values,() => {});
+  expect(await read(rows)).toEqual(rows);
+  await expect(read([rows[0]!])).rejects.toThrow("Incomplete registration snapshot");
 });
 
 test("neither a sibling nor a restarted parent can override a fixed choice", () => {

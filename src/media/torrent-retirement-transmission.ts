@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { readTransmissionIdentity } from "./managed-transmission";
-import { TransmissionRpc } from "./transmission-client";
+import { completeTransmissionSeed, TransmissionRpc } from "./transmission-client";
 import { boundedStewardshipFetch } from "./torrent-stewardship";
 import { allTrackerRetirementEvidence, knownTrackerSet, retirementDigest } from "./torrent-retirement-evidence";
 import { permitsRemoval, type RemovalObligation, type RemovalProof } from "@podible/engine/retirement";
@@ -38,8 +38,7 @@ export function validateDaemonBinding(binding: RetirementBinding, snapshot: Reti
 }
 export function completeDaemonRecord(binding: RetirementBinding, snapshot: RetirementDaemonSnapshot) {
   const row = validateDaemonBinding(binding, snapshot);
-  if (![0, 5, 6].includes(row.status) || row.leftUntilDone !== 0 || row.sizeWhenDone !== row.totalSize ||
-      row.haveValid !== row.totalSize || row.haveUnchecked !== 0 || row.error === 3 || !count.safeParse(row.secondsSeeding).success)
+  if (!completeTransmissionSeed(row) || !count.safeParse(row.secondsSeeding).success)
     throw new Error("Daemon record is not fully complete with a known actual seed counter");
   return row;
 }

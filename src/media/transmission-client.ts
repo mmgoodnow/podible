@@ -2,6 +2,7 @@ import path from "node:path";
 import { closeSync, fsyncSync, openSync, unlinkSync } from "node:fs";
 import { currentEffects } from "../runtime/execution-effects";
 import { z } from "zod";
+import { settledSeed } from "@podible/engine/observation";
 import { inspectMetainfo } from "./metainfo";
 import type { TorrentManifest } from "./torrent-client";
 import { persistSeedOnlyIntent, readSeedOnlyIntent } from "./seed-only-state";
@@ -12,6 +13,24 @@ import type {
   DownloadLocation,
   TorrentSnapshot,
 } from "./torrent-client";
+
+export function transmissionState(status: number): TorrentSnapshot["state"] {
+  switch (status) {
+    case 0: return "inactive";
+    case 1: case 2: return "checking";
+    case 3: case 4: return "downloading";
+    case 5: case 6: return "seeding";
+    default: throw new Error("Unknown torrent engine state");
+  }
+}
+
+export function completeTransmissionSeed(row: {
+  status:number; error:number; leftUntilDone:number;
+  totalSize?:number; sizeWhenDone?:number; haveValid?:number; haveUnchecked?:number;
+}) {
+  return settledSeed(transmissionState(row.status), row.error !== 3 && row.leftUntilDone === 0 &&
+    !!row.totalSize && row.haveValid === row.totalSize && row.sizeWhenDone === row.totalSize && row.haveUnchecked === 0);
+}
 
 export class TransmissionRpc {
   private sessionId = "";
@@ -257,20 +276,12 @@ export class TransmissionAdapter implements TorrentClient {
   private snapshot(ref:TorrentRef, row:z.infer<typeof torrentSchema>):TorrentSnapshot {
     const seedOnly = row.labels.includes(SEED_ONLY_LABEL) || Boolean(this.seedIntent(ref));
     const physicalBytesKnown = row.totalSize !== undefined && row.haveValid !== undefined && row.haveUnchecked !== undefined;
-    if (![0, 1, 2, 3, 4, 5, 6].includes(row.status))
-      throw new Error("Unknown torrent engine state");
     // Transmission's tr_stat_errtype: 1/2 are tracker responses, 3 is a local error.
     const errorKind = row.error === 0 ? null : row.error === 1 || row.error === 2 ? "tracker" : row.error === 3 ? "storage" : "unknown";
     return {
       ref,
       location: this.location(row.downloadDir),
-      state: [1, 2].includes(row.status)
-        ? "checking"
-        : row.status === 0
-          ? "inactive"
-          : [5, 6].includes(row.status)
-            ? "seeding"
-            : "downloading",
+      state: transmissionState(row.status),
       complete: physicalBytesKnown ? row.haveValid === row.totalSize && row.haveUnchecked === 0 : !seedOnly && row.leftUntilDone === 0,
       bytesDone: seedOnly && !physicalBytesKnown ? 0 : row.haveValid !== undefined ? row.haveValid + (row.haveUnchecked ?? 0) : row.sizeWhenDone - row.leftUntilDone,
       ...(physicalBytesKnown ? { verifiedBytes: row.haveValid, uncheckedBytes: row.haveUnchecked } : {}),

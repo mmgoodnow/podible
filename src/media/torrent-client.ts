@@ -1,24 +1,18 @@
+import type { TransferObservation } from "@podible/engine/observation";
+
 export type TorrentRef = { clientId: string; nativeId: string };
 export type DownloadLocation = { rootId: string; relativePath: string };
 export class TorrentNotFoundError extends Error {
   constructor() { super("Managed torrent record is missing"); this.name = "TorrentNotFoundError"; }
 }
-export type TorrentSnapshot = {
+export type TorrentSnapshot = TransferObservation & {
   ref: TorrentRef;
   location: DownloadLocation;
-  state: "downloading" | "seeding" | "checking" | "inactive";
-  complete: boolean;
-  bytesDone: number | null;
   verifiedBytes?: number;
   uncheckedBytes?: number;
   downloadedEver?: number;
   sizeBytes: number | null;
-  downloadBytesPerSecond: number | null;
   message: string | null;
-  /** Tracker availability is independent of local file integrity; absent classification is not proof of safety. */
-  errorKind?: "tracker" | "storage" | "unknown" | null;
-  integrityError?: "piece-mismatch" | null;
-  observedAt: string;
   completedAt?: string;
   seedOnly?: boolean;
 };

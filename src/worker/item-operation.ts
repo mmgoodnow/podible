@@ -1,5 +1,6 @@
 import { acquire, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
-import { observeParts, submitParts } from "@podible/engine/parts";
+import { downloadComplete, scheduleObservation } from "@podible/engine/observation";
+import { readPartSnapshot, submitParts } from "@podible/engine/parts";
 import { beginRetirementPass } from "@podible/engine/retirement";
 import { exactCoverage } from "@podible/engine/activation";
 import { candidateRejection } from "@podible/engine/rules";
@@ -187,26 +188,31 @@ export const itemAcquisition: AcquisitionAdapter = {
         const parts = choiceParts(choice);
         const prior = blocked(choice);
         if (prior) return prior;
-        const observed = await observeParts({
-          parts, subscribed: choice === chosen ? plan.part ?? 0 : 0,
-          async snapshot(index) {
-            assertActive();
-            waits.observeRegistration(parts[index]!.transfer,index ? {...state,part:index} : state);
-            const snapshot = parts.length === 1
-              ? [await services.observe(choice.transfer)]
-              : await services.observeGroup(parts.map(part => part.transfer));
-            assertActive();
-            checkCurrent();
-            return snapshot;
-          },
-          validate: (part,row) => ownedRegistration(row,part.transfer,seedOnly),
-        });
+        const transfers = parts.map(part => part.transfer);
+        const saved = waits.subscribeGroup(transfers,state);
+        const snapshot = await readPartSnapshot(parts,async () => parts.length === 1
+          ? [await services.observe(choice.transfer)] : services.observeGroup(transfers),
+          (part,row) => ownedRegistration(row,part.transfer,seedOnly));
+        assertActive();
+        checkCurrent();
         const failure = blocked(choice);
         if (failure) return failure;
-        if (observed === "waiting") return waits.waitForSignal(5000);
-        if ("missing" in observed)
-          return new RejectedRelease("missing-transfer",observed.missing.release.id,observed.missing.transfer.nativeId);
-        const {rows} = observed;
+        const missing = snapshot.lastIndexOf(null);
+        if (missing !== -1) {
+          const part = parts[missing]!;
+          return new RejectedRelease("missing-transfer",part.release.id,part.transfer.nativeId);
+        }
+        const rows = snapshot.filter(row => row !== null);
+        const pending = rows.flatMap((seen,index) => downloadComplete(seen) ? [] : [{seen,index,previous:saved[index]}]);
+        if (pending.length) {
+          const next = await scheduleObservation(pending,{online:ctx.downloadNetworkAvailable,assertActive});
+          if (next.stalled !== undefined) {
+            const part = parts[pending[next.stalled]!.index]!;
+            return new RejectedRelease("stalled",part.release.id,part.transfer.nativeId);
+          }
+          pending.forEach(({index},i) => { saved[index] = next.saved[i]; });
+          return waits.parkGroup(saved,next.delay);
+        }
         if (seedOnly) {
           if (!sameFiles(rows[0]!.files,files)) throw new Error("Reuse requires the exact active files");
           commit = () => {
@@ -264,7 +270,7 @@ export const itemAcquisition: AcquisitionAdapter = {
     const saved = chosen && pinned && {
       key:pinned.release.id, infoHash:pinned.transfer.nativeId, position:plan.position,
       read() {
-        if (claim.stage === transferStage) waits.resumeRegistration(pinned.transfer);
+        if (claim.stage === transferStage) waits.resumeGroup(choiceParts(chosen).map(part => part.transfer));
         return chosen;
       },
     };

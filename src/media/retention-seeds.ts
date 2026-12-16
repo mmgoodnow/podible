@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { privateTransmissionConnection } from "./managed-transmission";
-import type { TransmissionRpc } from "./transmission-client";
+import { transmissionState, type TransmissionRpc } from "./transmission-client";
+import { settledSeed } from "@podible/engine/observation";
 
 export type SeedReader = { clientId: string; rpc: Pick<TransmissionRpc, "call"> };
 
@@ -36,8 +37,8 @@ export async function observeSeedRecords(reader: SeedReader, ids: string[], dead
       const matches = rows.filter(row => row.hashString.toLowerCase() === id);
       const row = matches[0];
       if (!unique.includes(id) || matches.length !== 1 || !row || !row.labels.includes(label) ||
-          row.downloadDir !== directory || row.leftUntilDone !== 0 || row.error !== 0 ||
-          ![0, 5, 6].includes(row.status) || (label === "Podible TV" && row.files.length > 500) ||
+          row.downloadDir !== directory || row.error !== 0 || !settledSeed(transmissionState(row.status), row.leftUntilDone === 0) ||
+          (label === "Podible TV" && row.files.length > 500) ||
           new Set(row.files.map(file => file.name)).size !== row.files.length ||
           row.files.some(file => file.bytesCompleted !== file.length))
         throw new Error("Seed identity or completeness not verified");

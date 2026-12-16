@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { TransferObservation } from "@podible/engine/observation";
 import type { CandidateEvidence } from "@podible/engine/rules";
 
 // Only opaque identifiers cross checkpoints. Provider credentials, paths and
@@ -51,8 +52,8 @@ export function familyFor(families: readonly ItemFamily[] | undefined, key: stri
   return matches[0]!;
 }
 
-export type Registration = {
-  transfer: Transfer; owned: boolean; complete: boolean; seedOnly: boolean;
+export type Registration = TransferObservation & {
+  transfer: Transfer; owned: boolean; seedOnly: boolean;
   files: FileRecord[]; seedSeconds: number | null;
   // Stable only for this exact client session and record. No raw credentials.
   registrationDigest: string;

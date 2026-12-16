@@ -64,31 +64,6 @@ export async function readPartSnapshot<P,R>(parts:readonly P[], read:()=>Promise
   return snapshot;
 }
 
-// Move the subscription to the first incomplete member, then take another
-// snapshot to close the read/subscribe race. Never stitch together results
-// from different instants or spin if completion keeps changing.
-export async function observeParts<P, R extends {complete:boolean}>(group: {
-  parts: readonly P[];
-  subscribed: number;
-  snapshot(subscribe: number): Promise<readonly (R | null)[]>;
-  validate(part:P, row:R): void;
-}): Promise<{rows:R[]} | {missing:P} | "waiting"> {
-  let subscribed = group.subscribed;
-  for (let read = 0; read < 2; read++) {
-    if (!Number.isSafeInteger(subscribed) || subscribed < 0 || subscribed >= group.parts.length)
-      throw new Error("Invalid transfer subscription");
-    const snapshot = await readPartSnapshot(group.parts,() => group.snapshot(subscribed),group.validate);
-    const missing = snapshot.lastIndexOf(null);
-    if (missing !== -1) return {missing:group.parts[missing]!};
-    const rows = snapshot.filter(row => row !== null);
-    const pending = rows.findIndex(row => !row.complete);
-    if (pending === -1) return {rows};
-    if (pending === subscribed) return "waiting";
-    subscribed = pending;
-  }
-  return "waiting";
-}
-
 export type PartOutput = {
   writer:number; release:string; transfer?:string; nativeId:string; files:readonly string[];
 };

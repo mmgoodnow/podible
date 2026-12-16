@@ -1,0 +1,104 @@
+export type TransferObservation = {
+  state: "downloading" | "seeding" | "checking" | "inactive";
+  complete: boolean;
+  bytesDone: number | null;
+  downloadBytesPerSecond: number | null;
+  /** Tracker availability is independent of local file integrity; absent classification is not proof of safety. */
+  errorKind?: "tracker" | "storage" | "unknown" | null;
+  integrityError?: "piece-mismatch" | null;
+  observedAt: string;
+};
+
+export const DOWNLOAD_STALL_MS = 10 * 60_000;
+const DOWNLOAD_LIMIT_MS = 24 * 60 * 60_000;
+
+export function assertReadable(snapshot: TransferObservation) {
+  if (snapshot.errorKind === "storage" && !snapshot.integrityError)
+    throw new Error("Torrent client reported a storage error; download retained");
+}
+
+export function downloadComplete(snapshot: TransferObservation): boolean {
+  return snapshot.complete && snapshot.state !== "checking" && !snapshot.integrityError && snapshot.errorKind !== "storage";
+}
+
+// A final byte count can arrive before the client has stopped downloading.
+// It is not yet safe to rely on that registration as a surviving seed or retire it.
+export function settledSeed(state: TransferObservation["state"], complete: boolean) {
+  return complete && (state === "inactive" || state === "seeding");
+}
+
+export type DownloadProgress = { lastBytes: number; progressedAt: number; startedAt: number; awaitingStart?: boolean };
+
+export function advanceDownloadProgress(snapshot: TransferObservation, previous?: DownloadProgress) {
+  const now = Date.parse(snapshot.observedAt);
+  if (!Number.isFinite(now)) throw new Error("Invalid client observation time");
+  const active = snapshot.bytesDone === null || snapshot.bytesDone !== previous?.lastBytes ||
+    snapshot.state === "checking" || (snapshot.downloadBytesPerSecond ?? 0) > 0;
+  return {
+    lastBytes: snapshot.bytesDone ?? -1,
+    progressedAt: active || !previous ? now : previous.progressedAt,
+    startedAt: previous?.startedAt ?? now,
+    now,
+  };
+}
+
+function downloadDeadline(progress: DownloadProgress, stallMs: number) {
+  return Math.min(progress.startedAt + DOWNLOAD_LIMIT_MS, stallMs > 0 ? progress.progressedAt + stallMs : Infinity);
+}
+
+function progressWindow(seen:TransferObservation, previous:DownloadProgress|undefined, stallMs:number, resumable:boolean) {
+  const {now,...next} = advanceDownloadProgress(seen,previous);
+  let progress:DownloadProgress = next;
+  if (resumable && previous) {
+    // An inactive client's old rate or missing telemetry is not progress.
+    // A higher byte count, however, proves that the restart did useful work.
+    if (next.lastBytes <= previous.lastBytes) progress = previous;
+    else if (previous.awaitingStart) progress = { ...next, awaitingStart:true };
+  }
+  return {progress,now,remaining:downloadDeadline(progress,stallMs)-now};
+}
+
+const parkDelay = (remaining:number, complete=false) => Math.min(complete ? 1000 : 60_000,remaining);
+
+// A sibling may record progress, but not make restart or recovery decisions.
+export function passiveWait(seen:TransferObservation & {seedOnly?:boolean}, previous?:DownloadProgress) {
+  if (seen.state !== "downloading" || seen.seedOnly || seen.integrityError || seen.errorKind === "storage") return;
+  const {progress,remaining} = progressWindow(seen,previous,DOWNLOAD_STALL_MS,false);
+  if (remaining > 0) return {progress,delay:parkDelay(remaining)};
+}
+
+export type SavedProgress = {progress:DownloadProgress; offline:boolean};
+type Pending = {seen:TransferObservation; previous?:SavedProgress; resumable?:boolean};
+
+// One connectivity check for the whole snapshot, but each transfer keeps
+// its own clock. Never let a busy sibling renew another member's deadline.
+export async function scheduleObservation(pending: readonly Pending[], options: {
+  online?: () => Promise<boolean>;
+  assertActive(): void;
+  stallMs?: number;
+  awaitingSeal?: boolean;
+}) {
+  const stallMs = options.stallMs ?? DOWNLOAD_STALL_MS;
+  const clocks = pending.map(({seen,previous,resumable}) =>
+    progressWindow(seen,previous?.progress,stallMs,!!resumable));
+  const due = (clock:typeof clocks[number], i:number) => clock.remaining <= 0 || pending[i]!.previous?.offline;
+  const offline = clocks.some(due) && !!options.online && !await options.online();
+  options.assertActive();
+  const saved:SavedProgress[] = [];
+  let remaining = Infinity;
+  for (const [i,clock] of clocks.entries()) {
+    const {previous,resumable} = pending[i]!;
+    if (offline) clock.remaining = 60_000;
+    else if (due(clock,i)) {
+      // Grant one guarded restart, or a fresh stall window on reconnect,
+      // without extending the original hard deadline.
+      if (!previous?.offline && (!resumable || clock.progress.awaitingStart)) return {stalled:i};
+      clock.progress = {...clock.progress,progressedAt:clock.now,awaitingStart:!!resumable};
+      clock.remaining = downloadDeadline(clock.progress,stallMs) - clock.now;
+      if (clock.remaining <= 0) return {stalled:i};
+    }
+    remaining = Math.min(remaining,clock.remaining);
+    saved.push({progress:clock.progress,offline});
+  }
+  return {saved,remaining,delay:parkDelay(remaining,options.awaitingSeal)};
+}

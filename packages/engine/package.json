@@ -13,6 +13,7 @@
     "./acquisition": "./acquisition.ts",
     "./choices": "./choices.ts",
     "./parts": "./parts.ts",
+    "./observation": "./observation.ts",
     "./activation": "./activation.ts"
   }
 }

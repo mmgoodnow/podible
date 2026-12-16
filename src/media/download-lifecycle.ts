@@ -1,7 +1,7 @@
+import { assertReadable } from "@podible/engine/observation";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "./torrent-client";
 
-export const DOWNLOAD_STALL_MS = 10 * 60_000;
-const DOWNLOAD_LIMIT_MS = 24 * 60 * 60_000;
+export { DOWNLOAD_STALL_MS, advanceDownloadProgress, downloadComplete, type DownloadProgress } from "@podible/engine/observation";
 
 export function matchesTorrent(snapshot: TorrentSnapshot, ref: TorrentRef, location: DownloadLocation) {
   return snapshot.ref.clientId === ref.clientId && snapshot.ref.nativeId === ref.nativeId &&
@@ -11,37 +11,13 @@ export function matchesTorrent(snapshot: TorrentSnapshot, ref: TorrentRef, locat
 export function assertDownloadObservation(snapshot: TorrentSnapshot, ref: TorrentRef, location: DownloadLocation) {
   if (!matchesTorrent(snapshot, ref, location))
     throw new Error("Torrent observation changed identity or layout");
-  if (snapshot.errorKind === "storage" && !snapshot.integrityError)
-    throw new Error("Torrent client reported a storage error; download retained");
-}
-
-export function downloadComplete(snapshot: TorrentSnapshot): boolean {
-  return snapshot.complete && snapshot.state !== "checking" && !snapshot.integrityError && snapshot.errorKind !== "storage";
+  assertReadable(snapshot);
 }
 
 export function downloadRemainingBytes(snapshot: Pick<TorrentSnapshot, "sizeBytes" | "bytesDone">): number | null {
   return snapshot.sizeBytes !== null && snapshot.bytesDone !== null &&
     Number.isFinite(snapshot.sizeBytes) && Number.isFinite(snapshot.bytesDone)
     ? Math.max(0, snapshot.sizeBytes - snapshot.bytesDone) : null;
-}
-
-export type DownloadProgress = { lastBytes: number; progressedAt: number; startedAt: number; awaitingStart?: boolean };
-
-export function advanceDownloadProgress(snapshot: TorrentSnapshot, previous?: DownloadProgress) {
-  const now = Date.parse(snapshot.observedAt);
-  if (!Number.isFinite(now)) throw new Error("Invalid client observation time");
-  const active = snapshot.bytesDone === null || snapshot.bytesDone !== previous?.lastBytes ||
-    snapshot.state === "checking" || (snapshot.downloadBytesPerSecond ?? 0) > 0;
-  return {
-    lastBytes: snapshot.bytesDone ?? -1,
-    progressedAt: active || !previous ? now : previous.progressedAt,
-    startedAt: previous?.startedAt ?? now,
-    now,
-  };
-}
-
-export function downloadDeadline(progress: DownloadProgress, stallMs: number) {
-  return Math.min(progress.startedAt + DOWNLOAD_LIMIT_MS, stallMs > 0 ? progress.progressedAt + stallMs : Infinity);
 }
 
 export function downloadPollDecision(snapshot: TorrentSnapshot, configuredPollMs: number) {
