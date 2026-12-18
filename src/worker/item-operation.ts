@@ -1,3 +1,4 @@
+import { replacementAvailable } from "@podible/engine/choices";
 import { captureReuseFile, captureReuseRoot, reuseCandidate, stageSeedLayout } from "../media/reuse-layout";
 import { planContentReuse } from "../media/reuse-plan";
 import { prepared, resumePublication, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
@@ -273,7 +274,14 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
           validate:(part,row) => observedRegistration(row,part.transfer,false),
           blocked:() => { checkCurrent(); return blocked(choice); },
           online:ctx.downloadNetworkAvailable,assertActive,
-          canReplace:() => attempts.slice(plan.position+1).some(candidate => !assess(candidate)),
+          canReplace:() => {
+            const members = (option:ReleaseChoice) => option.parts.map(({release,transfer}) =>
+              ({key:release.id,hash:transfer.nativeId}));
+            return replacementAvailable({
+              allowed:true,position:plan.position,current:members(choice),members,
+              remaining:attempts.slice(plan.position+1),eligible:candidate => !assess(candidate),
+            });
+          },
         });
         if (next instanceof RejectedRelease) return next;
         if (next.kind !== "complete")

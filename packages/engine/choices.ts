@@ -78,6 +78,63 @@ export function rankedGroups<T>(options: readonly T[], members: (option:T) => re
   }).slice(0,remainingPositions(first));
 }
 
+// A stall is not a rejection. Probe the tail without moving its cursor.
+// Any overlapping transfer in an alternative can strand the whole group.
+type Member = {key:string;hash?:string|null;url?:string} | {key?:never;hash:string;url:string};
+export async function replacementAvailable<T,I=never>(input:{
+  allowed:boolean;
+  position:number;
+  end?:number;
+  current:readonly Member[];
+  remaining:readonly T[];
+  members(choice:T):readonly Member[];
+  eligible(choice:T):boolean;
+  search?(distinct:(part:Member)=>boolean):Promise<{choices:T[];retryInMs?:number}>;
+  coverage?:{
+    missing:readonly I[];
+    covers(choice:T,item:I):Promise<boolean>;
+    separately?(item:I,distinct:(part:Member)=>boolean):Promise<boolean>;
+  };
+  retain?(choices:T[]):void;
+}) {
+  const {position,current,coverage} = input;
+  if (!input.allowed || !current.length || !remainingPositions(position+1) ||
+      position+1 >= (input.end ?? Infinity) || (coverage && !coverage.missing.length)) return false;
+  const distinct = (part:Member) => !current.some(row => (row.key && row.key === part.key) ||
+    (row.hash && row.hash.toLowerCase() === part.hash?.toLowerCase()) || (row.url && row.url === part.url));
+  const usable = (choice:T) => {
+    const parts = input.members(choice);
+    return parts.length > 0 && parts.every(distinct) && input.eligible(choice);
+  };
+  let choices = input.remaining.filter(usable);
+  if (!choices.length && input.search) {
+    const result = await input.search(distinct);
+    choices = result.choices.filter(usable);
+    if (!choices.length && result.retryInMs !== undefined) return {retryInMs:result.retryInMs};
+  }
+  if (coverage) {
+    let gaps:I[]|undefined;
+    for (const choice of choices) {
+      const missing:I[] = [];
+      for (const item of coverage.missing) if (!await coverage.covers(choice,item)) missing.push(item);
+      if (!missing.length) {
+        if (!usable(choice)) return false;
+        input.retain?.([choice,...choices.filter(other => other !== choice && usable(other))]);
+        return true;
+      }
+      gaps ??= missing;
+    }
+    if (!coverage.separately) return false;
+    // A partial pack is not a substitute unless every gap can be filled.
+    const missing = gaps ?? coverage.missing;
+    for (const item of missing) if (!await coverage.separately(item,distinct)) return false;
+    return !choices.length || usable(choices[0]!);
+  }
+  if (!choices.length) return false;
+  input.retain?.(choices);
+  return true;
+}
+
 // A provider cooldown is not a failed acquisition attempt. A usable choice
 // can end a partial search, but a negative decision needs the missing sources.
 export async function discover<Batch extends { offers: readonly unknown[] }, Failure, Result>(input: {

@@ -1,5 +1,5 @@
 import type { RejectionPolicy } from "@podible/engine/acquisition";
-import { remainingPositions } from "@podible/engine/choices";
+import { remainingPositions, replacementAvailable } from "@podible/engine/choices";
 import { readBookChoices } from "./book-selection";
 import { bookRankings } from "../media/book-ranking";
 import { releaseOfferFromResult } from "../media/release-offer";
@@ -12,7 +12,7 @@ import { requestedForJob } from "./book-demand";
 
 export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRow,
   payload: { audioEditionRequestId?: number; repairReviewJobId?: number; userReportedIssue?: boolean },
-  onCancelled?: () => void): RejectionPolicy & { canReplace():boolean } {
+  onCancelled?: () => void): RejectionPolicy & { canReplace():Promise<boolean | {retryInMs:number}> } {
   const { repo } = ctx;
   const transfer = job.type === bookJobs.download ? bookTransferIntent.parse(JSON.parse(job.payload_json ?? "{}")) : undefined;
   const currentChoice = () => repo.recoveries.forPart(repo.bookChoice(job)?.id,transfer?.remainingChoices);
@@ -26,14 +26,18 @@ export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRo
     return requestedForJob(repo, job.id, release.book_id, release.media_type) ? "allowed" : "withdrawn";
   }
   return {
-    canReplace() {
+    async canReplace() {
       const id = currentChoice()?.ranking;
       if (replacement() !== "allowed" || !id || !repo.rankings.has(id)) return false;
       const plan = bookRankings.read(repo.rankings,id);
-      return plan.remaining.slice(0,remainingPositions(plan.position+1)).some(({selection}) =>
-        selection.parts.every(part => part.mediaType === release.media_type &&
-          part.infoHash?.toLowerCase() !== release.info_hash.toLowerCase() &&
-          part.url !== release.url && !repo.releaseHealth.isOfferBlocked(releaseOfferFromResult(part))));
+      const members = ({selection}:typeof plan.current) => selection.parts.map(part =>
+        ({key:releaseOfferFromResult(part).key,hash:part.infoHash,url:part.url}));
+      return replacementAvailable({
+        allowed:true,position:plan.position,remaining:plan.remaining,members,
+        current:[...members(plan.current),{hash:release.info_hash,url:release.url}],
+        eligible:({selection}) => selection.parts.every(part => part.mediaType === release.media_type &&
+          !repo.releaseHealth.isOfferBlocked(releaseOfferFromResult(part))),
+      });
     },
     transaction: decide => repo.transaction(decide),
     get substitution(): RejectionPolicy["substitution"] {

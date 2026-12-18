@@ -1,4 +1,4 @@
-import { discover, rankedChoices, searchPositions, searchSources, type Discovery, type SearchInput } from "@podible/engine/choices";
+import { discover, rankedChoices, replacementAvailable, searchSources, type Discovery, type SearchInput } from "@podible/engine/choices";
 import type { MovieRun } from "../movies/acquisition-input";
 import type { TvRun } from "../tv/acquisition-input";
 import { acceptCandidate } from "@podible/engine/rules";
@@ -185,55 +185,53 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
   // consume a position or quiesce the client just to find out what else exists.
   async function canReplace(plan:P, hash:string) {
     const position = spec.position(plan);
-    if (input.kind === "fixed" || input.kind === "feed-only" ||
-        position+1 >= Math.min(discovery.end ?? Infinity,searchPositions.length)) return false;
     const current = checkpoint.restoreChoice(position,load);
     if (!current || current === "skip") return false;
-    const replacement = (offer:ReleaseOffer) => offer.key !== current.offer.key &&
-      offer.infoHash?.toLowerCase() !== hash.toLowerCase() && eligible(offer);
-    const backups = (current.alternatives ?? []).filter(row => replacement(row.offer) && !spec.reject?.(row.review));
+    const member = (offer:ReleaseOffer) => ({key:offer.key,hash:offer.infoHash});
     const rules = {allowDecisions:false,limited:false,repair:null};
     try {
-      if (!backups.length) {
-        const query = spec.query(position,true);
-        query.starting?.("search");
-        const batch = await query.search(0);
-        active();
-        const offers = refreshFeedOffers(repo,scope.media,batch.offers).filter(replacement);
-        if (offers.length) {
-          const pick = await query.review(offers,{...rules,repair:spec.repair?.() ?? null});
+      return await replacementAvailable<Alternative<T>,Episode>({
+        allowed:input.kind !== "fixed" && input.kind !== "feed-only",
+        position,end:discovery.end,current:[{key:current.offer.key,hash}],
+        remaining:current.alternatives,members:row => [member(row.offer)],
+        eligible:row => eligible(row.offer) && !spec.reject?.(row.review),
+        async search(distinct) {
+          const query = spec.query(position,true);
+          query.starting?.("search");
+          const batch = await query.search(0);
           active();
-          const offer = offers.find(candidate => candidate.key === pick.offer?.key);
-          if (offer && replacement(offer) && !spec.reject?.(pick.review)) backups.push({offer,review:pick.review});
-        }
-        if (!backups.length && batch.deferred?.length) return {retryInMs:nextProviderDelay(batch.deferred)!};
-      }
-      // Never relinquish a live pack on the strength of a partial replacement.
-      if (packs && packs.count > 1) {
-        const proposed = backups[0]?.offer, missing = packs.missing();
-        let split = false;
-        if (!missing.length) return false;
-        for (const item of missing) {
-          const query = packs.single(item);
-          if (proposed && (await query.review([proposed],rules)).offer?.key === proposed.key) continue;
-          if (!packs.splittable) return false;
-          const candidates = (await query.search(0)).offers.filter(replacement);
-          if (!candidates.length) return false;
-          const pick = await query.review(candidates,rules);
-          if (!candidates.some(row => row.key === pick.offer?.key)) return false;
-          split = true;
-        }
-        active();
-        if (split) return true;
-      }
+          const offers = refreshFeedOffers(repo,scope.media,batch.offers).filter(o => distinct(member(o)) && eligible(o));
+          const pick = offers.length ? await query.review(offers,{...rules,repair:spec.repair?.() ?? null}) : null;
+          active();
+          const offer = offers.find(candidate => candidate.key === pick?.offer?.key);
+          return {choices:offer && pick ? [{offer,review:pick.review}] : [],
+            retryInMs:batch.deferred?.length ? nextProviderDelay(batch.deferred) ?? undefined : undefined};
+        },
+        coverage:packs && packs.count > 1 ? {
+          missing:packs.missing(),
+          async covers({offer},item) {
+            const result = await packs.single(item).review([offer],rules);
+            active();
+            return result.offer?.key === offer.key;
+          },
+          separately:!packs.splittable ? undefined : async (item,distinct) => {
+            const query = packs.single(item);
+            const candidates = (await query.search(0)).offers.filter(o => distinct(member(o)) && eligible(o));
+            if (!candidates.length) return false;
+            const pick = await query.review(candidates,rules);
+            active();
+            return candidates.some(row => row.key === pick.offer?.key && eligible(row));
+          },
+        } : undefined,
+        retain(backups) {
+          active();
+          save(position,current.offer,current.review,"defer",backups);
+        },
+      });
     } catch (error) {
       if (error instanceof ProviderFailure && error.retryable) return {retryInMs:providerDelay(error.retryAfterMs)};
       throw error;
     }
-    if (!backups.length) return false;
-    active();
-    save(position,current.offer,current.review,"defer",backups);
-    return true;
   }
 
   async function finish(reason?:string) {
