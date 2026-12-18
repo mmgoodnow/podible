@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { model } from "../fixtures/model";
 import JSZip from "jszip";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -98,15 +99,8 @@ describe("importer file selection", () => {
     const job = f.repo.createJob({ type: "import", bookId: f.release.book_id, releaseId: f.release.id,
       payload: { basePath: f.source, selectedPaths: inventory, preferAgentFirst: true } });
     await expect(processImportJob({
-      repo: f.repo, getSettings: () => defaultSettings({ libraryRoot: f.library }), onLog() {},
-      execution: {
-        key: "fixture", assertActive() {}, async sleep() { throw new Error("Unexpected wait"); },
-        async run<T>(name: string, handler: () => T | Promise<T>) {
-          if (name === "import:agent-first:select")
-            return { selectedPaths: inventory.slice(1), mode: "agent", reason: "Reviewed B and C" } as T;
-          return handler();
-        },
-      },
+      repo: f.repo, getSettings: () => defaultSettings({ libraryRoot: f.library, agents: { apiKey: "fixture" } }), onLog() {},
+      modelProvider: model([{ selectedIndices: [1, 2], confidence: 1, reason: "Reviewed B and C" }]).provider,
     }, job)).rejects.toThrow("Select exactly one ebook file");
     expect(f.repo.assets.listAssetsByBook(f.release.book_id)).toEqual([]);
     expect(f.repo.bookReleases.get(f.release.id)?.status).toBe("downloaded");
@@ -159,15 +153,9 @@ test("import status and file ownership commit together and replay without source
   expect(repo.assets.listAssetsByBook(bookId)).toHaveLength(0);
   const retry = repo.retryJob(job.id);
   expect(retry.payload_json).toBe(job.payload_json);
-  // Interrupt between the commit and the job acknowledgment.
-  await expect(processImportJob({ ...context(repo), execution: {
-    key: "interrupt", assertActive() {}, async sleep() {},
-    async run<T>(name: string, handler: () => T | Promise<T>) {
-      const value = await handler();
-      if (name === "import:deterministic:publish") throw new Error("lost acknowledgement");
-      return value;
-    },
-  } }, retry)).rejects.toThrow("lost acknowledgement");
+  // Commit the import but close the database before the worker acknowledges it.
+  await processImportJob(context(repo), retry);
+  expect(repo.getJobStatus(job.id)).toBe("queued");
   expect(repo.bookReleases.get(release.id)?.status).toBe("imported");
   const asset = repo.assets.findAssetByImportKey(`import:${job.id}`)!;
   expect(repo.assets.editions(bookId).ebookAsset?.id).toBe(asset.id);

@@ -2524,7 +2524,6 @@ export async function runNodeParallelAgenticChapterCurationDetailed(ctx: Chapter
       { maxConcurrency: nodeBoundaryMaxConcurrency, reports: nodeBoundaryReports }
     );
 
-    ctx.execution?.assertActive();
     ctx.assertOperationActive?.();
     if (nodeChapters && nodeChapters.length > 0) {
       const resolvedReports = nodeBoundaryReports.filter((report) => report.outcome === "accepted" || report.outcome === "skipped").length;

@@ -1,4 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import bencode from "bencode";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { ensureBookTorrentAdded } from "../../src/media/book-torrents";
+import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { bestReusableVersion } from "../../src/worker/publish-versions";
 import { recoveryProbes } from "../../src/tv/acquisition-input";
 import { CandidateHistory } from "@podible/engine/choices";
@@ -202,27 +208,50 @@ test("the bounded video cohort accepts twelve screened choices, but not thirteen
   expect(mock.questions).toEqual(["movie_release"]);
 });
 
-test.each([true,false])("a reviewed managed book import cannot fall through to deterministic publish or replay an unowned path (instructions: %s)", async instructions => {
+test.each([false, true])("managed review cannot publish by fallback or select an unowned file (invalid index: %s)", async invalid => {
   using db = new Database(":memory:");
   initializeApplication(db);
   const repo = new BooksRepo(db), book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
-  const release = repo.bookReleases.create({ bookId: book.id, provider: "fixture", title: "Dune Frank Herbert EPUB", mediaType: "ebook",
-    url: offer.url, infoHash: "a".repeat(40) });
-  const job = repo.createJob({ type: "import", bookId: book.id, releaseId: release.id, payload: { preferAgentFirst: true } });
-  for (const [selectedPaths, reason] of [[[], "did not confirm a safe file"], [["/unowned/book.epub"], "outside the owned torrent"]] as const) {
-    const steps: string[] = [];
-    await expect(processImportJob({ repo, getSettings: () => settings, modelProvider: noResponses, onLog() {}, execution: {
-      key: "fixture", assertActive() {}, async sleep() { throw new Error("Unexpected wait"); }, async run<T>(name: string) {
-        steps.push(name);
-        if (name === "import:source") return { freshDecisionReview: true, basePath: "/owned", selectedPaths: ["/owned/book.epub"] } as T;
-        if (name === "import:agent-first:inspect") return [] as T;
-        if (name === "import:agent-first:select") return { selectedPaths, mode: "agent", reason: "Fixture decision" } as T;
-        throw new Error(`Unexpected effect: ${name}`);
-      },
-    } }, instructions ? job : {...job,payload_json:null})).rejects.toThrow(reason);
-    expect(steps).toEqual(["import:source", "import:agent-first:inspect", "import:agent-first:select"]);
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "managed-review-")));
+  const client = new MockBookTorrentClient(path.join(root, ".podible", "downloads"));
+  const config = { ...settings, libraryRoot: root };
+  const mock = decisions(["abstain"]);
+  let reviews = 0;
+  const request = async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url.endsWith("/decisions")) return mock.fetcher(url, init!);
+    if (!url.endsWith("/responses")) throw new Error("Unexpected request");
+    reviews++;
+    expect(String(init?.body)).not.toContain("unowned.pdf");
+    const text = JSON.stringify({ selectedIndices: invalid ? [1] : [], confidence: 1, reason: "Fixture decision" });
+    return Response.json({ id: "resp_fixture", status: "completed", output: [
+      { type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] },
+    ] });
+  };
+  const transport = spyOn(globalThis, "fetch").mockImplementation(Object.assign(request, { preconnect: fetch.preconnect }));
+  try {
+    const torrent = bencode.encode({ info: { name: "Dune Frank Herbert.pdf", length: 10, "piece length": 16384, pieces: Buffer.alloc(20) } });
+    const binding = await ensureBookTorrentAdded(repo, config, book.id, torrent, { bookTorrentClient: client });
+    const release = repo.bookReleases.create({ bookId: book.id, provider: "fixture", title: "Dune Frank Herbert PDF",
+      mediaType: "ebook", url: offer.url, infoHash: binding.info_hash, status: "downloaded" });
+    repo.bookTorrents.attach(binding.info_hash, release.id);
+    const record = client.records.get(binding.info_hash)!;
+    Object.assign(record.snapshot, { complete: true, bytesDone: 10, state: "seeding" });
+    const file = record.files[0]!.path;
+    await fs.writeFile(file, "%PDF-1.4\n%");
+    const other = path.join(path.dirname(file), "unowned.pdf");
+    await fs.writeFile(other, "%PDF-1.4\n%");
+    const job = repo.createJob({ type: "import", bookId: book.id, releaseId: release.id,
+      payload: { preferAgentFirst: true, basePath: other, selectedPaths: [other] } });
+    await expect(processImportJob({ repo, getSettings: () => config, bookTorrentClient: client, onLog() {} }, job))
+      .rejects.toThrow(invalid ? "out-of-range file index" : "did not confirm a safe file");
+    expect(reviews).toBe(1);
+    expect(repo.assets.findAssetByImportKey(`import:${job.id}`)).toBeNull();
+    expect(repo.bookReleases.get(release.id)?.status).toBe("downloaded");
+  } finally {
+    transport.mockRestore();
+    await fs.rm(root, { recursive: true, force: true });
   }
-  expect(repo.assets.findAssetByImportKey(`import:${job.id}`)).toBeNull();
 });
 
 test("movie reuse requires proven eligibility and ranks tier before preference, then stable ID", () => {

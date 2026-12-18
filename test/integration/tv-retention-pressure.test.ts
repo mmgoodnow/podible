@@ -1,3 +1,4 @@
+import { claimMaintenance } from "../fixtures/pressure";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -29,9 +30,8 @@ async function fixture() {
   for (let number = 1; number <= 4; number++) {
     pressureSeason(repo, user, number);
   }
-  const ctx = { repo, getSettings: () => repo.getSettings(), execution: { key: "pressure-test", assertActive() {},
-    async run<T>(_name: string, action: () => T | Promise<T>) { return action(); }, async sleep() {} } };
   const job = repo.createJob({ type: "tv_retention_pressure" });
+  const ctx = claimMaintenance(repo, job.id)();
   const disk = (available: number | null): RetentionDisk => ({ state: available === null ? "unknown" : "known", filesystem: "fixture", device: "1",
     totalBytes: 100 * 1024 ** 3, availableBytes: available, observedAt: new Date().toISOString(), reason: "Fixture space" });
   return { db, root, repo, settings, ctx, job, disk, async [Symbol.asyncDispose]() { db.close(); await fs.rm(root, { recursive: true, force: true }); } };

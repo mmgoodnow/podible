@@ -1,6 +1,6 @@
 import { recoverPublications, withPublicationLock, type PublicationRecovery } from "../media/publication";
 import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage";
-import { assertWorkerActive, durableStep, type WorkerContext } from "./context";
+import { assertWorkerActive, type WorkerContext } from "./context";
 
 type Maintenance = {
   repo: WorkerContext["repo"]["movies" | "tv"];
@@ -15,7 +15,8 @@ type Maintenance = {
 export async function reconcileVideoLibrary(ctx: WorkerContext, input: Maintenance): Promise<"done"> {
   const {repo,roots} = input;
   const active = () => assertWorkerActive(ctx);
-  await durableStep(ctx, "video:storage", () => prepareVideoStorage(ctx.repo, roots.contentRoot));
+  active();
+  await prepareVideoStorage(ctx.repo, roots.contentRoot);
   await assertVideoStorage(ctx.repo, roots.contentRoot);
   await recoverPublications(repo.publications(), async row => {
     const {target_id:targetId,version_id:versionId} = row;

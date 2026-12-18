@@ -417,7 +417,7 @@ test("boundary normalization is bounded, distinct, and preserves a useful older 
   } finally { await s.close(); }
 });
 
-test("committed anchors survive restart and a lost persist checkpoint without duplicate fanout", async () => {
+test("committed anchors survive a later provider failure and restart without duplicate fanout", async () => {
   const s = await setup();
   let reopened: Database | undefined;
   let failedAfterCommit = false;
@@ -427,20 +427,16 @@ test("committed anchors survive restart and a lost persist checkpoint without du
     await syncIndexerFeeds(s.context);
     const fresh = Array.from({ length: 101 }, (_, i) => result(`restart-new-${i}`));
     s.setRows([...fresh, prior[4]!]);
-    const runtime = await s.start({ processJob: (ctx, job) => {
-      if (job.type !== "indexer_feed_sync") return processJob(ctx, job);
-      const execution = ctx.execution!;
-      return processJob({ ...ctx, execution: { ...execution,
-        run: <T>(name: string, action: () => T | Promise<T>): Promise<T> => execution.run(name, async () => {
-          const value = await action();
-          if (name.endsWith(":persist") && !failedAfterCommit) {
-            failedAfterCommit = true;
-            throw new Error("lost feed boundary checkpoint after commit");
-          }
-          return value;
-        }),
-      } }, job);
-    } });
+    const gateway = s.context.indexerFeedGateway!;
+    s.context.indexerFeedSources = async () => [source, { ...source, name: "Second", baseUrl: "https://second.invalid/api" }];
+    s.context.indexerFeedGateway = { page: async (...args) => {
+      if (args[0].name === "Second") {
+        failedAfterCommit = true;
+        throw new Error("second provider unavailable");
+      }
+      return gateway.page(...args);
+    } };
+    const runtime = await s.start();
     const sync = s.repo.createJob({ type: "indexer_feed_sync", maxAttempts: 1 });
     await until(async () => { await runtime.reconcile(); return s.repo.getJob(sync.id)?.status === "failed"; });
     expect(failedAfterCommit).toBe(true);
@@ -458,6 +454,7 @@ test("committed anchors survive restart and a lost persist checkpoint without du
     expect(repo.releaseInbox.feed(feedId)).toEqual(committed);
     s.context.repo = repo;
     s.context.getSettings = () => repo.getSettings();
+    s.context.indexerFeedSources = async () => [source];
     let networkReads = 0;
     s.context.indexerFeedGateway = { page: async () => { networkReads++; throw new Error("Completed feed pages must replay locally"); } };
     await s.start();
@@ -476,7 +473,7 @@ for (const failureAt of ["second-fanout", "cursor"]) {
   test(`feed ${failureAt} failure atomically rolls back inbox, fanout/outbox, and cursor before safe replay`, async () => {
     const s = await setup();
     try {
-      // Initialize journal-backed jobs, then hold dispatch so pending outbox rows are observable.
+      // Initialize jobs, then hold dispatch so pending outbox rows are observable.
       await s.start();
       await s.stop();
       s.setRows([result("old-head")]);
@@ -683,7 +680,7 @@ for (const outage of ["cooldown", "429", "503", "403"] as const) {
 test("real SQLite replays a later-page failure after storage repair/restart, then retries only the due feed", async () => {
   const s = await setup();
   try {
-    const prior = Array.from({ length: 5 }, (_, i) => result(`journal-anchor-${i}`));
+    const prior = Array.from({ length: 5 }, (_, i) => result(`prior-anchor-${i}`));
     s.setRows(prior);
     await syncIndexerFeeds(s.context);
     const before = s.repo.releaseInbox.feed(feedId)!;
@@ -715,7 +712,7 @@ test("real SQLite replays a later-page failure after storage repair/restart, the
     s.requests.length = 0;
     // A fresh gateway has no in-memory backoff/cache. Blocked pages must replay.
     s.context.indexerFeedGateway = s.gateway((url) => {
-      if (url.pathname === "/1/api") throw new Error("Journal page unexpectedly fetched again");
+      if (url.pathname === "/1/api") throw new Error("Blocked page unexpectedly fetched again");
       return new Response(xml([result("healthy-first")], 0, 1));
     });
     const restarted = await s.start();
@@ -887,9 +884,8 @@ test("matching dispatch rolls back acquisition/outbox with its consideration and
   }
 }, 15_000);
 
-test("a lost dispatch checkpoint replay after successful promotion uses the source receipt instead of queueing another upgrade", async () => {
+test("retrying an interrupted dispatch after successful promotion uses the source receipt instead of queueing another upgrade", async () => {
   const s = await setup();
-  let release = () => {};
   try {
     const request = s.request();
     const original = s.fixture.addOffer("replay-original", 1280);
@@ -900,7 +896,6 @@ test("a lost dispatch checkpoint replay after successful promotion uses the sour
       undefined,
       [original],
     ).acquisition;
-    let interrupted = false;
     let matches = 0;
     s.context.movieFeedMatcher = async ({ targets }) => {
       matches++;
@@ -910,32 +905,27 @@ test("a lost dispatch checkpoint replay after successful promotion uses the sour
         reason: "Causally stable fixture match",
       }));
     };
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    await s.start({
-      async processJob(ctx, job) {
-        const result = await processJob(ctx, job);
-        if (job.type === "movie_feed_match" && !interrupted) {
-          // The acquisition and its receipts committed, but the parent lease never acknowledged them.
-          interrupted = true;
-          await gate;
-          throw new Error("lost dispatch checkpoint after commit");
-        }
-        return result;
-      },
-    });
+    s.db.exec(`CREATE TRIGGER interrupt_dispatch BEFORE UPDATE OF status ON operations
+      WHEN NEW.kind='movie_feed_match' AND NEW.status='done'
+      BEGIN SELECT RAISE(ABORT,'dispatch interrupted'); END`);
+    const runtime = await s.start();
     await s.done(initial.job_id!);
     const originalVersion = s.repo.movies.target(
       request.targetId,
     )!.active_version_id!;
     s.setRows([fromOffer(s.fixture.addOffer("replay-upgrade", 1920))]);
     s.repo.createJob({ type: "indexer_feed_sync", maxAttempts: 1 });
-    await s.wait(() => interrupted);
+    await until(async () => {
+      await runtime.reconcile();
+      return s.repo.listJobsByType("movie_feed_match")[0]?.status === "failed";
+    });
     const match = s.repo.listJobsByType("movie_feed_match")[0]!;
     const sourceRunId = s.repo.getJobExecution(match.id)!.run_id;
     const upgrade = s.repo.movies.acquisitions(request.targetId)[0]!;
-    await s.done(upgrade.job_id!);
+    await until(async () => {
+      await runtime.reconcile();
+      return s.repo.getJobStatus(upgrade.job_id!) === "succeeded";
+    });
     const promoted = s.repo.movies.target(request.targetId)!;
     expect(promoted.active_version_id).not.toBe(originalVersion);
     const [releaseId] = JSON.parse(match.payload_json!).releaseIds as number[];
@@ -947,9 +937,9 @@ test("a lost dispatch checkpoint replay after successful promotion uses the sour
         match.id,
       ),
     ).toEqual({ job_id: upgrade.job_id! });
-    expect(s.repo.operations.get(sourceRunId)?.status).toBe("running");
-    release();
-    // The first interrupted attempt retries automatically.
+    expect(s.repo.operations.get(sourceRunId)?.status).toBe("failed");
+    s.db.exec("DROP TRIGGER interrupt_dispatch");
+    s.repo.retryJob(match.id);
     await s.done(match.id);
     await s.wait(() =>
       s.repo.listExecutionJobs().every((job) => job.status === "succeeded"),
@@ -968,7 +958,6 @@ test("a lost dispatch checkpoint replay after successful promotion uses the sour
     });
     expect(s.searches()).toBe(0);
   } finally {
-    release();
     await s.close();
   }
 }, 15_000);
@@ -1066,10 +1055,9 @@ test("redelivery of a handled release does not wait for its own movie acquisitio
     const [job] = s.repo.listJobsByType("movie_feed_match");
     await processJob(s.context, job!);
     expect(s.repo.movies.currentAcquisition(request.targetId)).toBeTruthy();
-    const retry = { ...s.context, deferProvider(): never { throw new Error("Already handled release parked again"); } };
-    await processJob(retry, job!);
+    await processJob(s.context, job!);
     const later = s.repo.createJob({ type: "movie_feed_match", payload: JSON.parse(job!.payload_json!) });
-    await processJob(retry, later);
+    await processJob(s.context, later);
     expect(s.repo.movies.acquisitions(request.targetId)).toHaveLength(1);
     expect(s.count("release_considerations")).toBe(1);
   } finally { await s.close(); }

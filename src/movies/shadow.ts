@@ -2,7 +2,7 @@ import { observedFiles } from "../media/observed-files";
 import type { JobRow, AppSettings } from "../app-types";
 import type { BooksRepo } from "../repo";
 import { TEXT_AGENT_MODEL } from "../ai-models";
-import { durableStep, type WorkerContext } from "../worker/context";
+import { assertWorkerActive, type WorkerContext } from "../worker/context";
 import { createMovieDecider } from "./agents";
 import type { MovieDecider } from "./operations";
 import { factsFromVideoProbe, probeVideo } from "@podible/video/probe";
@@ -63,13 +63,12 @@ export async function syncMovieShadow(
   const settings = ctx.getSettings();
   if (!settings.movies.shadow.enabled)
     throw new Error("Movie shadow mode is disabled");
-  // GETs are safe to repeat. Do not journal the whole lookback on every poll;
-  // immutable case fingerprints, not duplicate history snapshots, dedupe work.
   const observations = await services.observe();
   let created = 0;
   for (const observation of observations) {
     if (created >= settings.movies.shadow.maxCasesPerSync) break;
     const input = await shadowInventory(observation, settings.movies);
+    assertWorkerActive(ctx);
     ctx.repo.movieShadow.transaction(() => {
       const captured = ctx.repo.movieShadow.capture(input);
       if (captured.created) {
@@ -114,12 +113,12 @@ export async function evaluateMovieShadow(
       "Source files changed since capture; a later poll will create a new evidence snapshot";
   } else if (input.files.length) {
     for (const [index, file] of input.files.entries()) {
+      assertWorkerActive(ctx);
       try {
-        const probe = await durableStep(ctx, `shadow:probe:${index}`, () =>
-          services.probe(file.path),
-        );
+        const probe = await services.probe(file.path);
         result.probes.push({ index, name: file.name, probe });
       } catch {
+        assertWorkerActive(ctx);
         result.probeErrors.push({
           name: file.name,
           message: "File probe failed or timed out",
@@ -148,23 +147,22 @@ export async function evaluateMovieShadow(
         audioLanguages: [],
         proper: null,
       });
-      const decision = await durableStep(ctx, "shadow:inspect", () =>
-        services.inspect({
-          movie: { id: caseId, ...input.observation.movie },
-          policy: input.policy,
-          offer,
-          files: result.probes.map((p) => ({
-            ...p,
-            sizeBytes: input.files[p.index]!.sizeBytes,
-          })),
-          selection: {
-            offerKey: offer.key,
-            facts: claims,
-            reason:
-              "Independent read-only import review; no prior selection decision",
-          },
-        }),
-      );
+      assertWorkerActive(ctx);
+      const decision = await services.inspect({
+        movie: { id: caseId, ...input.observation.movie },
+        policy: input.policy,
+        offer,
+        files: result.probes.map((p) => ({
+          ...p,
+          sizeBytes: input.files[p.index]!.sizeBytes,
+        })),
+        selection: {
+          offerKey: offer.key,
+          facts: claims,
+          reason:
+            "Independent read-only import review; no prior selection decision",
+        },
+      });
       result.reason = decision.reason;
       if (decision.fileIndex === null) result.decision = "reject";
       else {
@@ -184,6 +182,7 @@ export async function evaluateMovieShadow(
     } else
       result.reason = "No candidate has readable audio/video probe evidence";
   }
+  assertWorkerActive(ctx);
   ctx.repo.movieShadow.finish(caseId, result);
   return "done" as const;
 }

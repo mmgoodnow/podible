@@ -2,7 +2,7 @@ import { ownsMaintenance } from "../worker/maintenance-operation";
 import path from "node:path";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
-import { durableStep, type WorkerContext } from "../worker/context";
+import { assertWorkerActive, type WorkerContext } from "../worker/context";
 import { movieProjection, reconcileMovieView } from "../movies/publication";
 import { createPlexWatchHistoryReader } from "./plex-watch-history";
 import { RetentionService } from "./retention-service";
@@ -87,14 +87,12 @@ export async function runRetentionCleanup(ctx: WorkerContext, job: JobRow, adapt
     return "done";
   }
   await runLibraryPressure(ctx, job.id, adapters, async (candidate, stillNeeded) => {
-    const eviction = await durableStep(ctx, "retention:plan:0", async () => {
-      const plan = await prepareMovieEviction(ctx.repo, { targetId: candidate.targetId, expectedRevision: candidate.revision,
-        reason: "Free disk space by removing a watched movie", mode: "pressure" },
-      { ...adapters, watchHistory: adapters.watchHistory ?? freshWatch });
-      if (!await stillNeeded(plan.device)) return null;
-      return ctx.repo.retention.queueEviction(plan, () => job.id);
-    });
-    if (!eviction) return;
+    const plan = await prepareMovieEviction(ctx.repo, { targetId: candidate.targetId, expectedRevision: candidate.revision,
+      reason: "Free disk space by removing a watched movie", mode: "pressure" },
+    { ...adapters, watchHistory: adapters.watchHistory ?? freshWatch });
+    if (!await stillNeeded(plan.device)) return;
+    assertWorkerActive(ctx);
+    const eviction = ctx.repo.retention.queueEviction(plan, () => job.id);
     await adapters.afterCheckpoint?.("intent-committed");
     await executeEviction(ctx, eviction, adapters);
   });

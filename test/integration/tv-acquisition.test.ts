@@ -1056,33 +1056,37 @@ test("a failed TV adoption group keeps sibling proofs reusable but does not publ
     const job = s.repo.getJob(s.enqueue().job_id!)!;
     let failure: string | undefined;
     let sibling: string | undefined;
-    const saved = new Map<string, unknown>();
-    const execution: NonNullable<WorkerContext["execution"]> = { key: "adoption-group-test", assertActive() {}, sleep: async () => {},
-      run: async <T>(name: string, action: () => T | Promise<T>) => {
-        if (saved.has(name)) return saved.get(name) as T;
-        if (!failure && name.endsWith(":adopt-group:0")) {
-          const files = await s.fixture.services.client.files({ clientId: s.fixture.services.client.id, nativeId: offer.infoHash! });
-          failure = await fs.realpath(files[1]!.path) + ".podible-finalized.json";
-          sibling = await fs.realpath(files[0]!.path) + ".podible-finalized.json";
-          await fs.mkdir(failure);
-        }
-        const value = await action(); saved.set(name, value); return value;
-      } };
-    const run = () => acquireTv({ ...s.context, execution }, job, s.fixture.services);
+    const tick = operationDispatcher(s.context, {
+      afterBatch: async phase => {
+        if (phase !== "probes" || failure) return;
+        const files = await s.fixture.services.client.files({ clientId: s.fixture.services.client.id, nativeId: offer.infoHash! });
+        failure = await fs.realpath(files[1]!.path) + ".podible-finalized.json";
+        sibling = await fs.realpath(files[0]!.path) + ".podible-finalized.json";
+        await fs.mkdir(failure);
+      },
+    });
+    const run = async () => {
+      for (let i=0; i<10 && s.repo.getJobStatus(job.id)==="queued"; i++) {
+        s.repo.operations.signalTransfers();
+        await tick();
+      }
+    };
     await expect(run()).rejects.toThrow("Invalid canonical download record");
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(0);
-    expect(saved.has("tv:attempt:0:adopt-group:0")).toBe(false);
+    expect(s.repo.tv.attemptVersionId(JSON.parse(job.payload_json!).acquisitionId)).toBeUndefined();
     const before = await fs.lstat(sibling!, { bigint: true });
     await fs.rmdir(failure!);
-    await run();
+    s.reopen();
+    s.repo.retryJob(job.id);
+    await finishTvJob(s, job.id);
     expect((await fs.lstat(sibling!, { bigint: true })).ino).toBe(before.ino);
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(3);
     await assertOwnedViews(s);
   } finally { await s.close(); }
 });
 
-if (process.env.PODIBLE_BENCH_TV_ADOPTION === "1") test("benchmark serial and grouped adoption of a 12-file canonical TV pack", async () => {
-  for (let trial = 0; trial < 5; trial++) for (const batchAdoption of trial % 2 === 0 ? [false, true] : [true, false]) {
+if (process.env.PODIBLE_BENCH_TV_ADOPTION === "1") test("benchmark SQLite acquisition of a 12-file canonical TV pack", async () => {
+  for (let trial = 0; trial < 5; trial++) {
     const entry = { ...seasonCatalog(12), key: "tvdb:307375", tmdbId: 4294 };
     const keys = entry.episodes.map(episode => episode.key), s = await setup(keys, entry, 2);
     try {
@@ -1090,19 +1094,11 @@ if (process.env.PODIBLE_BENCH_TV_ADOPTION === "1") test("benchmark serial and gr
       s.fixture.services.client.capabilities.canonicalDownloads = true;
       s.fixture.services.client.sealDownload = async () => {};
       const job = s.repo.getJob(s.enqueue().job_id!)!;
-      let time = 0, steps = 0;
-      const execution: NonNullable<WorkerContext["execution"]> = { key: "adoption-benchmark", assertActive() {}, sleep: async () => {},
-        run: async <T>(name: string, action: () => T | Promise<T>) => {
-          const start = performance.now(), result = await action();
-          if (name === "tv:target-snapshot") return { ...result as object, batchAdoption } as T;
-          if (/:(?:file-id|adopt|adopt-group):\d+$/.test(name) || name.endsWith(":adoption-mode")) {
-            time += performance.now() - start; steps++;
-          }
-          return result;
-        } };
-      await acquireTv({ ...s.context, execution }, job, s.fixture.services);
+      const start = performance.now();
+      await finishTvJob(s, job.id);
+      const time = performance.now() - start;
       expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(12);
-      console.log(JSON.stringify({ trial, batchAdoption, steps, adoptMs: Math.round(time * 10) / 10 }));
+      console.log(JSON.stringify({ trial, acquisitionMs: Math.round(time * 10) / 10 }));
     } finally { await s.close(); }
   }
 });
@@ -1491,19 +1487,24 @@ test("ordinary TV acquisition resumes the pre-pilot persisted configuration dige
       oldTv, settings.movies.plexUrl, s.fixture.services.client.id,
     ])).digest("hex");
     s.repo.setJsonState(TV_SEASON_PACK_PROMOTION_PILOT, [s.request.targetId]);
-    const { acquisition } = queueTvAcquisition(s.repo, s.request.requestId, "recovery", s.request.episodeIds);
+    const acquisition = s.enqueue("recovery");
     s.fixture.addRelease("legacy-recovery-single", ["tvdb:201"]);
-    s.context.execution = {
-      key: "legacy-tv-configuration", assertActive() {}, sleep: async () => {},
-      async run<T>(name: string, action: () => T | Promise<T>) {
-        if (name === "tv:configuration") {
-          expect(String(await action())).toBe(legacyHash);
-          return legacyHash as T;
-        }
-        return await action();
-      },
-    };
-    await acquireTv(s.context, s.repo.getJob(acquisition.job_id!)!, s.fixture.services);
+    const job = acquisition.job_id!;
+    const id = s.repo.getJobExecution(job)!.run_id;
+    const tick = operationDispatcher(s.context, { afterBatch: async phase => {
+      if (phase === "probes") throw new Error("Interrupted legacy inspection");
+    } });
+    await expect((async () => {
+      for (let i=0; i<10 && s.repo.getJobStatus(job)==="queued"; i++) {
+        s.repo.operations.signalTransfers();
+        await tick();
+      }
+    })()).rejects.toThrow("Interrupted legacy inspection");
+    expect(s.repo.operations.get(id)?.stage).toBe("inspect");
+    s.db.run("UPDATE operations SET state_json=json_set(state_json,'$.configuration',?) WHERE id=?", [legacyHash,id]);
+    s.reopen();
+    s.repo.retryJob(job);
+    await finishTvJob(s,job);
     expect(s.repo.tv.missingEpisodes(s.request.requestId)).toEqual([]);
   } finally { await s.close(); }
 });
@@ -1784,15 +1785,19 @@ test.each(["unrelated", "stalled", "stops", "matching"] as const)("sibling pack 
     const id = s.repo.tv.bindDownload(first!.acquisition.id, ref, location, siblingOffer.key);
     s.repo.tv.recordPackEvidence(id, { ref, location, title: siblingOffer.title, offerKey: siblingOffer.key,
       provider: siblingOffer.provider, manifest: inspectMetainfo(bytes) });
-    const sleeps: string[] = [];
+    const owner = s.repo.operations.claim("tv_acquire",{
+      id:s.repo.getJobExecution(first!.acquisition.job_id!)!.run_id,leaseMs:30000,concurrency:1,
+    })!;
+    s.repo.operations.advance(owner,() => ({to:"waiting",stage:"wait-provider",deadline:Date.now()+60_000}));
+    let waits = 0;
     let pending: { title: string; episodeCount: number } | undefined;
     const inspect = s.fixture.services.client.inspect;
     s.fixture.services.client.inspect = async current => {
       const seen = await inspect(current);
-      if (current.nativeId !== ref.nativeId || (kind === "matching" && sleeps.length)) return seen;
+      if (current.nativeId !== ref.nativeId || (kind === "matching" && waits)) return seen;
       return { ...seen, complete: false, bytesDone: 0, state: "downloading",
-        observedAt: new Date(1_800_000_000_000 + sleeps.length * 1000).toISOString(),
-        downloadBytesPerSecond: kind === "stalled" || (kind === "stops" && sleeps.length) ? 0 : 100 };
+        observedAt: new Date(1_800_000_000_000 + waits * 1000).toISOString(),
+        downloadBytesPerSecond: kind === "stalled" || (kind === "stops" && waits) ? 0 : 100 };
     };
     const fallback = s.fixture.addPack("scoped-alternative", [entry.episodes[1]!.key]);
     const queries: string[][] = [];
@@ -1800,16 +1805,25 @@ test.each(["unrelated", "stalled", "stops", "matching"] as const)("sibling pack 
       queries.push(episodes?.map(episode => episode.key) ?? []);
       return { offers: episodes?.length ? [fallback] : [], warnings: [] };
     };
-    await acquireTv({ ...s.context, execution: { key: "fixture", assertActive() {}, run: async (_name, fn) => fn(),
-      sleep: async name => {
-        sleeps.push(name);
+    const job = second!.acquisition.job_id!;
+    const run = s.repo.getJobExecution(job)!.run_id;
+    const tick = operationDispatcher(s.context);
+    for (let i=0; i<10 && s.repo.getJobStatus(job)==="queued"; i++) {
+      s.repo.operations.signalTransfers();
+      await tick();
+      const operation = s.repo.operations.get(run)!;
+      if (operation.status === "waiting" && operation.stage === "observe-transfer" &&
+          JSON.parse(operation.state_json!).members[0].nativeId === ref.nativeId) {
+        waits++;
         pending = JSON.parse(s.repo.tv.acquisition(second!.acquisition.id)!.decision_json!).waitingPack;
-      } } }, s.repo.getJob(second!.acquisition.job_id!)!, s.fixture.services);
+      }
+    }
+    expect(s.repo.getJobStatus(job)).toBe("succeeded");
     expect(queries).toEqual(kind === "matching" ? [[]] : [[], [entry.episodes[1]!.key]]);
     expect(s.fixture.stats.snatches).toBe(kind === "matching" ? 1 : 2);
     const waited = kind !== "unrelated";
     // The fixture advances one second per observation. One idle sample isn't a 1.5s stall.
-    expect(sleeps.filter(name => name.includes("pack"))).toHaveLength(kind === "matching" ? 1 : waited ? 2 : 0);
+    expect(waits).toBe(kind === "matching" ? 1 : waited ? 2 : 0);
     expect(pending).toEqual(waited ? { title: siblingOffer.title, episodeCount: 1 } : undefined);
     expect(s.repo.tv.activeEpisodes(s.request.targetId).map(episode => episode.episode_id)).toEqual([s.request.episodeIds[1]!]);
   } finally { await s.close(); }
@@ -1882,26 +1896,17 @@ test("lost TV snatch checkpoint reconciles a sibling registration instead of rep
     const offer = s.fixture.addPack("already-registered", ["tvdb:201"]);
     const metadata = inspectMetainfo(s.fixture.packs.get(offer.infoHash!)!.metainfo);
     const acquisition = s.enqueue(), job = s.repo.getJob(acquisition.job_id!)!;
-    const intendedLocation = { rootId: "tv", relativePath: "stale-early-intent" };
+    const intendedLocation = { rootId: "tv", relativePath: `acquisition-${acquisition.id}-0` };
     const effectiveLocation = { rootId: "tv", relativePath: "sibling-winner" };
-    const saved = new Map<string, unknown>();
-    const context: WorkerContext = { ...s.context, execution: {
-      key: "lost-snatch-fixture", assertActive() {}, sleep: async () => {},
-      async run<T>(name: string, handler: () => T | Promise<T>): Promise<T> {
-        if (saved.has(name)) return saved.get(name) as T;
-        if (name === "tv:attempt:0:snatch") {
-          // Another execution bound the same hash after this execution saved its intent.
-          await fs.mkdir(path.join(s.root, "downloads", effectiveLocation.relativePath), { recursive: true });
-          await s.fixture.services.client.ensureAdded({ metainfo: metadataBytes, location: effectiveLocation });
-          s.repo.tv.bindDownload(acquisition.id, { clientId: s.fixture.services.client.id, nativeId: metadata.infoHash }, effectiveLocation, offer.key);
-        }
-        const value = name === "tv:attempt:0:download-intent" ? { location: intendedLocation, canonicalDownload: true } : await handler();
-        saved.set(name, value); return value as T;
-      },
-    } };
     const metadataBytes = s.fixture.packs.get(offer.infoHash!)!.metainfo;
-    await acquireTv(context, job, s.fixture.services);
-    expect(saved.get("tv:attempt:0:snatch")).toMatchObject({ location: effectiveLocation });
+    s.fixture.services.fetchMetainfo = async () => {
+      await fs.mkdir(path.join(s.root, "downloads", effectiveLocation.relativePath), { recursive: true });
+      await s.fixture.services.client.ensureAdded({ metainfo: metadataBytes, location: effectiveLocation });
+      s.repo.tv.bindDownload(acquisition.id, { clientId: s.fixture.services.client.id, nativeId: metadata.infoHash }, effectiveLocation, offer.key);
+      return metadataBytes;
+    };
+    await finishTvJob(s,job.id);
+    expect(JSON.parse(s.repo.tv.acquisitionDownloads(acquisition.id)[0]!.location_json)).toEqual(effectiveLocation);
     expect(await fs.stat(path.join(s.root, "downloads", intendedLocation.relativePath)).catch(() => null)).toBeNull();
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toHaveLength(1);
     expect(s.fixture.stats.snatches).toBe(1);
@@ -2080,29 +2085,31 @@ test("a client outage reading a retained pack is not evidence to download anothe
   } finally { await s.close(); }
 });
 
-test.each(["probe:1", "adopt:1"])("a replaced pack source cannot replay cached %s evidence and falls back without replacing active links", async (checkpoint) => {
+test.each(["probes", "adopt"])("a replaced pack source cannot replay cached %s evidence and falls back without replacing active links", async (checkpoint) => {
   const s = await setup(["tvdb:201"]);
   try {
     const offer = s.fixture.addPack("changed-pack", ["tvdb:201", "tvdb:202"]);
-    await acquireTv(s.context, s.repo.getJob(s.enqueue().job_id!)!, s.fixture.services);
+    await finishTvJob(s,s.enqueue().job_id!);
     const original = (await assertOwnedViews(s))[0]!;
     extendRequest(s, ["tvdb:201", "tvdb:202"]);
     const recovery = s.enqueue("recovery"), job = s.repo.getJob(recovery.job_id!)!;
-    const saved = new Map<string, unknown>(); let crash = true;
-    const execution: NonNullable<WorkerContext["execution"]> = { key: "source-replay", assertActive() {}, sleep: async () => {},
-      run: async <T>(name: string, action: () => T | Promise<T>) => {
-        if (saved.has(name)) return saved.get(name) as T;
-        const value = await action(); saved.set(name, value);
-        if (crash && name === `tv:reuse:0:${checkpoint}`) { crash = false; throw new Error("fixture stopped after receipt"); }
-        return value;
-      } };
-    await expect(acquireTv({ ...s.context, execution }, job, s.fixture.services)).rejects.toThrow("fixture stopped after receipt");
-    expect(saved.has("tv:reuse:0:source-evidence")).toBe(true);
+    if (checkpoint === "adopt") s.db.exec(`CREATE TEMP TRIGGER interrupt_version BEFORE INSERT ON lifecycle_versions
+      BEGIN SELECT RAISE(ABORT,'Interrupted after adoption'); END`);
+    await expect(operationDispatcher(s.context, {
+      afterBatch: async phase => {
+        if (phase === checkpoint) throw new Error("Interrupted after " + phase);
+      },
+    })()).rejects.toThrow("Interrupted after");
+    const saved = s.repo.operations.get(s.repo.getJobExecution(job.id)!.run_id)!;
+    expect(saved.stage).toBe("inspect");
+    expect(JSON.parse(saved.state_json!)).toMatchObject({reusable:true,source:{offerKey:offer.key}});
+    s.reopen();
     const files = await s.fixture.services.client.files({ clientId: s.fixture.services.client.id, nativeId: offer.infoHash! });
     const changed = files[1]!.path, bytes = await fs.readFile(changed);
     await fs.writeFile(changed, Buffer.alloc(bytes.length, "x"));
     s.fixture.addRelease("fresh-second", ["tvdb:202"]);
-    await acquireTv({ ...s.context, execution }, job, s.fixture.services);
+    s.repo.retryJob(job.id);
+    await finishTvJob(s,job.id);
     expect(s.repo.tv.missingEpisodes(s.request.requestId)).toEqual([]);
     const views = await assertOwnedViews(s);
     expect(views.find((view) => view.relativePath === original.relativePath)?.contentPath).toBe(original.contentPath);

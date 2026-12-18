@@ -2,7 +2,7 @@ import { admitItem } from "@podible/engine/rules";
 import { createHash } from "node:crypto";
 import { matchFeedItems, readFeed } from "../worker/feed-matching";
 import type { JobRow } from "../app-types";
-import { durableStep, type WorkerContext } from "../worker/context";
+import type { WorkerContext } from "../worker/context";
 import { createMovieFeedMatcher, filmIdentity } from "./agents";
 import { releaseOfferFromResult } from "../media/offers";
 import { queueMovieAcquisition } from "./service";
@@ -23,18 +23,16 @@ export async function matchMovieFeed(
     admitItem(ctx.repo.movies.demand(row), {
       available: row.active_version_id !== null, allowReplacement: () => true,
     });
-  const targets = await durableStep(ctx, "rss:targets", () =>
-    ctx.repo.movies
-      .targets()
-      .filter(demand)
-      .map((target) => ({
-        targetId: target.id,
-        movie: ctx.repo.movies.movie(target.movie_id)!,
-      })),
-  );
+  const targets = ctx.repo.movies
+    .targets()
+    .filter(demand)
+    .map((target) => ({
+      targetId: target.id,
+      movie: ctx.repo.movies.movie(target.movie_id)!,
+    }));
   const matcher = ctx.movieFeedMatcher ?? createMovieFeedMatcher(ctx.getSettings(), ctx.modelProvider);
   return matchFeedItems(ctx, {
-    ...feed, prefix: "rss", step: "rss:match:", items: targets, adapter: filmIdentity, kind: () => "movie",
+    ...feed, decisionScope: "rss:match:", items: targets, adapter: filmIdentity, kind: () => "movie",
     match: batch => matcher({ targets: batch, offers: structuredClone(offers) }),
     current({ targetId }) {
       const target = ctx.repo.movies.target(targetId);

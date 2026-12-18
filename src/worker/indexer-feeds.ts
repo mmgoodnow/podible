@@ -11,7 +11,7 @@ import type { DiscoveredIndexer } from "../media/prowlarr";
 import { IndexerError, indexerFailure, type IndexerFailure } from "../media/indexer-errors";
 import { boundedFeedBoundary, feedIdentity, feedReleaseKey } from "../media/release-inbox";
 import { enqueueReleaseMatches } from "../media/enqueue-release-matches";
-import { assertWorkerActive, durableStep, type WorkerContext } from "./context";
+import { assertWorkerActive, type WorkerContext } from "./context";
 import type { FeedGapDiagnostics } from "../media/feed-gap";
 
 export const INDEXER_FEED_INTERVAL_MS = 15 * 60_000;
@@ -19,9 +19,6 @@ const PAGE_SIZE = 100;
 const MAX_PAGES = 10;
 
 type FeedPage = Awaited<ReturnType<typeof indexerGateway.page>>;
-type FeedPageResult =
-  | { kind: "success"; page: FeedPage }
-  | { kind: "failure"; failure: IndexerFailure };
 
 export type IndexerFeedContext = WorkerContext & {
   indexerFeedMediaSources?: (
@@ -39,11 +36,7 @@ export async function syncIndexerFeeds(
         JSON.stringify([ctx.getSettings().prowlarr, ctx.getSettings().torznab]),
       )
       .digest("hex");
-  const configuration = await durableStep(
-    ctx,
-    "feeds:configuration",
-    settingsKey,
-  );
+  const configuration = settingsKey();
   const active = () => {
     assertWorkerActive(ctx);
     if (settingsKey() !== configuration)
@@ -77,21 +70,18 @@ export async function syncIndexerFeeds(
   }
   const gateway = ctx.indexerFeedGateway ?? indexerGateway;
   for (const { source, media } of inventory) {
-    const id = feedIdentity(source, media),
-      prefix = "feed:" + id + ":boundary-v2";
+    const id = feedIdentity(source, media);
     const key = configuration + ":" + id;
     const receipt = ctx.syncReceipts?.feed(key);
     if (receipt === "committed") continue;
-    const feed = await durableStep(ctx, prefix + ":inventory", () => {
-      active();
-      const snapshot = ctx.repo.releaseInbox.ensureFeed(
-        id,
-        indexerFailure(source.name, null, null).provider,
-        media,
-        new Date().toISOString(),
-      );
-      return { ...snapshot, boundaryKeys: ctx.repo.releaseInbox.boundaryKeys(snapshot) };
-    });
+    active();
+    const snapshot = ctx.repo.releaseInbox.ensureFeed(
+      id,
+      indexerFailure(source.name, null, null).provider,
+      media,
+      new Date().toISOString(),
+    );
+    const feed = { ...snapshot, boundaryKeys: ctx.repo.releaseInbox.boundaryKeys(snapshot) };
     if (feed.retry_at && Date.parse(feed.retry_at) > Date.now()) continue;
     const results: SearchResult<IndexerMedia>[] = [];
     const anchors = new Set(feed.boundaryKeys);
@@ -110,35 +100,17 @@ export async function syncIndexerFeeds(
       pageIndex++
     ) {
       active();
-      const outcome = await durableStep<FeedPageResult | FeedPage>(
-        ctx,
-        prefix + ":page:" + pageIndex,
-        async (): Promise<FeedPageResult> => {
-          active();
-          try {
-            const page = await gateway.page(source, media, offset, PAGE_SIZE);
-            active();
-            return { kind: "success", page };
-          } catch (error) {
-            if (isExecutionInterruption(error)) throw error;
-            active();
-            if (!(error instanceof IndexerError)) throw error;
-            // Only the gateway's safe metadata, never the Error/cause/body.
-            const { provider, kind, status, retryAt, message } = error.failure;
-            return {
-              kind: "failure",
-              failure: { provider, kind, status, retryAt, message },
-            };
-          }
-        },
-      );
-      active();
-      if ("kind" in outcome && outcome.kind === "failure") {
-        failure = outcome.failure;
+      let page: FeedPage;
+      try {
+        page = await gateway.page(source, media, offset, PAGE_SIZE);
+      } catch (error) {
+        if (isExecutionInterruption(error)) throw error;
+        active();
+        if (!(error instanceof IndexerError)) throw error;
+        failure = error.failure;
         break;
       }
-      // Retain completed page checkpoints written before result envelopes.
-      const page = "kind" in outcome ? outcome.page : outcome;
+      active();
       pagesFetched++;
       reportedTotal = page.total;
       const first = page.results[0] ? feedReleaseKey(page.results[0]) : null;
@@ -174,40 +146,31 @@ export async function syncIndexerFeeds(
     if (failure) {
       // Discard every buffered page; no watermark or partial batch commits.
       // A failed SQLite write must not immediately hit a rate-limited provider again.
+      active();
       ctx.syncReceipts?.recordFeed(key, { status: failure.status, retryAt: failure.retryAt, previous: feed.last_success_at });
-      await durableStep(ctx, prefix + ":failure", () => {
-        active();
-        ctx.repo.releaseInbox.fail(
-          id,
-          failure,
-          new Date().toISOString(),
-          feed.last_success_at,
-        );
-      });
+      ctx.repo.releaseInbox.fail(id, failure, new Date().toISOString(), feed.last_success_at);
       continue;
     }
     if (!covered)
       gap =
         "The previous feed boundary was not found within the available/bounded feed history. Some releases may have been missed; no per-title search was started.";
-    await durableStep(ctx, prefix + ":persist", () =>
-      ctx.repo.transaction(() => {
-        active();
-        const now = new Date().toISOString();
-        const inserted = ctx.repo.releaseInbox.ingest(id, results, now);
-        enqueueReleaseMatches(ctx.repo, id, media, inserted);
-        const boundary = boundedFeedBoundary([...results.map(feedReleaseKey), ...feed.boundaryKeys]);
-        const diagnostics: FeedGapDiagnostics | null = gap ? {
-          version: 1, detectedAt: now, reason: stopReason,
-          previousSuccessAt: feed.last_success_at, previousPollAt: feed.last_polled_at,
-          previousPollFailed: feed.last_error !== null,
-          pagesFetched, resultsFetched: results.length, distinctResults: new Set(results.map(feedReleaseKey)).size,
-          anchorsExpected: anchors.size, pageSize: PAGE_SIZE, pageBudget: MAX_PAGES,
-          supportsPagination: source.supportsPagination ?? null, reportedTotal,
-        } : null;
-        ctx.repo.releaseInbox.succeed(id, head, gap, now, feed.head_key, boundary, feed.boundary_json, diagnostics);
-        ctx.syncReceipts?.recordFeed(key, "committed");
-      }),
-    );
+    ctx.repo.transaction(() => {
+      active();
+      const now = new Date().toISOString();
+      const inserted = ctx.repo.releaseInbox.ingest(id, results, now);
+      enqueueReleaseMatches(ctx.repo, id, media, inserted);
+      const boundary = boundedFeedBoundary([...results.map(feedReleaseKey), ...feed.boundaryKeys]);
+      const diagnostics: FeedGapDiagnostics | null = gap ? {
+        version: 1, detectedAt: now, reason: stopReason,
+        previousSuccessAt: feed.last_success_at, previousPollAt: feed.last_polled_at,
+        previousPollFailed: feed.last_error !== null,
+        pagesFetched, resultsFetched: results.length, distinctResults: new Set(results.map(feedReleaseKey)).size,
+        anchorsExpected: anchors.size, pageSize: PAGE_SIZE, pageBudget: MAX_PAGES,
+        supportsPagination: source.supportsPagination ?? null, reportedTotal,
+      } : null;
+      ctx.repo.releaseInbox.succeed(id, head, gap, now, feed.head_key, boundary, feed.boundary_json, diagnostics);
+      ctx.syncReceipts?.recordFeed(key, "committed");
+    });
   }
   if (discoveryError) throw new IndexerError(discoveryError);
   return "done";

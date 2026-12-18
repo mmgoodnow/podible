@@ -21,8 +21,8 @@ export function readRelease(encoded: string | Uint8Array, expected?: string | nu
 }
 
 export async function downloadDescriptor(
-  ctx: Pick<WorkerContext, "repo" | "execution" | "assertOperationActive" | "deferProvider">,
-  media: "movie" | "tv", prefix: string,
+  ctx: Pick<WorkerContext, "repo" | "assertOperationActive" | "deferProvider">,
+  media: "movie" | "tv",
   release: { offer: ReleaseOffer; restored?: boolean } | { cache: Parameters<RegistrationCache["resolve"]>[0];
     location: DownloadLocation; offer: Pick<ReleaseOffer, "provider" | "key" | "inboxId"> },
   fetch: MetainfoFetcher,
@@ -32,7 +32,7 @@ export async function downloadDescriptor(
     return readRelease(ctx.repo.registrationCache.resolve(release.cache, release.offer.provider), release.cache.infoHash);
   }
   const { offer } = release;
-  const bytes = await providerStep(ctx, `${prefix}:metainfo`, async () => {
+  const bytes = await providerStep(ctx, async () => {
     try {
       return await retrieveRelease(offer, () => refreshFeedOffer(ctx.repo, media, offer), fetch);
     } catch (error) {

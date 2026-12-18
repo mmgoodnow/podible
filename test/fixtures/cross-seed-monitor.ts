@@ -84,7 +84,7 @@ export async function fixture(mode: "optimistic" | "verified" | "clone" = "optim
   const collect = async () => {
     runtime ??= await testWorker({ repo, getSettings: () => repo.getSettings(), onLog() {} }, {
       processJob: async (ctx, input) => {
-        if (input.id === inFlightJobId) { await ctx.execution!.sleep("unfinished-source-job", 600_000); return "done"; }
+        if (input.id === inFlightJobId) throw new Error("Future reuse job ran early");
         return processStewardshipCollection(ctx, input, { connection: null, retirement: { daemon: null }, optimistic: { client: () => client } });
       }
     });

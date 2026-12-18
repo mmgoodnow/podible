@@ -27,7 +27,6 @@ import type { evaluateVideoQuality, assessVideoUpgrade } from "@podible/video/qu
 import type { queueMovieAcquisition, movieRequestView } from "../src/movies/service";
 import type { movieInputs } from "../src/worker/video-plan";
 import type { reconcileMovies } from "../src/movies/maintenance";
-import type { WorkerContext } from "../src/worker/context";
 import type { createOperationRuntime } from "../src/worker/operation-runtime";
 
 // These are the actual implementation types, not copied approximations.
@@ -111,7 +110,6 @@ export interface PrivateMovieApi {
     movieInputs: typeof movieInputs;
     reconcileMovies: typeof reconcileMovies;
   };
-  execution: NonNullable<WorkerContext["execution"]>;
   executionRuntime: Awaited<ReturnType<typeof createOperationRuntime>>;
 }
 

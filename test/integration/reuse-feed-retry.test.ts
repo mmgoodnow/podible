@@ -1,6 +1,5 @@
 import { RecentWorkMatches } from "../../src/media/feed-identity";
 import { matchRetainedItem } from "../../src/media/reuse-matching";
-import { feedDecisions } from "../../src/worker/feed-matching";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { APIError, APIUserAbortError } from "openai";
@@ -12,8 +11,7 @@ import { randomUUID } from "node:crypto";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { discoverCrossSeeds } from "../../src/media/cross-seed-feed";
-import { matchBookFeed } from "../../src/worker/book-feeds";
-import { testWorker } from "../fixtures/native-worker";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import type { WorkerContext } from "../../src/worker/context";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 
@@ -58,15 +56,7 @@ async function fixture(beforeMatch: () => void = () => {}, media: "movie" | "tv"
   }, tvFeedMatcher: async ({ targets }) => {
     beforeMatch(); return targets.map(target => ({ targetId: target.targetId, releaseIndexes: [0], reason: "Same work" }));
   } };
-  const checkpoints = new Map<string, unknown>(), sleeps: number[] = [];
-  const execution: NonNullable<WorkerContext["execution"]> = { key: "fixture", assertActive() {},
-    async run<T>(name: string, handler: () => T | Promise<T>): Promise<T> {
-      if (checkpoints.has(name)) return structuredClone(checkpoints.get(name)) as T;
-      const value = await handler(); checkpoints.set(name, structuredClone(value)); return value;
-    },
-    async sleep(_name, ms) { sleeps.push(ms); },
-  };
-  return { root, db, repo, ctx, execution, job, releaseIds, book, checkpoints, sleeps,
+  return { root, db, repo, ctx, job, releaseIds, book,
     async close() { db.close(); await rm(root, { recursive: true, force: true }); } };
 }
 
@@ -74,13 +64,20 @@ test("reuse matcher outages outlive the job retry budget, back off durably, and 
   let calls = 0;
   const f = await fixture(() => { if (++calls <= 8) throw calls === 3 ? new APIUserAbortError() : unavailable(); });
   try {
-    const ctx = { ...f.ctx, execution: f.execution };
-    await discoverCrossSeeds(ctx, f.job);
-    expect(calls).toBe(9);
-    expect(f.sleeps).toEqual([60_000, 120_000, 240_000, 480_000, 960_000, 1_800_000, 1_800_000, 1_800_000]);
-    expect(f.checkpoints.get("reuse-feed:match:0")).toEqual({ retry: true });
-    expect(JSON.stringify([...f.checkpoints])).not.toContain("SECRET_PROVIDER_BODY");
-    await discoverCrossSeeds(ctx, f.job);
+    const run = f.repo.getJobExecution(f.job.id)!.run_id;
+    for (let attempt = 1; attempt <= 8; attempt++) {
+      const started = Date.now();
+      await operationDispatcher(f.ctx)();
+      const row = f.repo.operations.get(run)!;
+      expect(row.status).toBe("waiting");
+      expect(row.due_ms).toBeGreaterThanOrEqual(started + 60_000);
+      expect(row.state_json).not.toContain("SECRET_PROVIDER_BODY");
+      expect(calls).toBe(attempt);
+      expect(f.repo.crossSeed.receipts()).toHaveLength(0);
+      f.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now(), run]);
+    }
+    await operationDispatcher(f.ctx)();
+    expect(f.repo.getJobStatus(f.job.id)).toBe("succeeded");
     expect(calls).toBe(9);
     expect(f.repo.crossSeed.receipts()).toHaveLength(1);
     expect(f.repo.crossSeed.receipts()[0]!.command.releaseId).toBe(f.releaseIds[0]);
@@ -118,15 +115,25 @@ for (const change of ["url", "release", "catalog"] as const) test(`shared negati
     f.repo.updateSettings(settings);
     const job = f.repo.createJob({ type: "book_feed_match", payload: { releaseIds: f.releaseIds, shareIdentity: 1 } });
     let attempts = 0;
-    const ctx = { ...f.ctx, execution: f.execution, bookFeedMatcher: async () => {
+    f.ctx.bookFeedMatcher = async () => {
       if (++attempts === 1) throw unavailable();
       return [];
-    } };
-    await matchBookFeed(ctx, job);
-    expect(f.sleeps).toEqual([60_000]);
-    expect(f.checkpoints.get("book-rss:match:0")).toEqual({ retry: true });
-    f.checkpoints.delete("identity:reuse"); // Lost the checkpoint after the enqueue committed.
-    await matchBookFeed(ctx, job);
+    };
+    const run = f.repo.getJobExecution(job.id)!.run_id;
+    f.db.run("UPDATE operations SET due_ms=? WHERE id<>?", [Date.now() + 120_000, run]);
+    await operationDispatcher(f.ctx)();
+    expect(f.repo.operations.get(run)?.status).toBe("waiting");
+    expect(f.repo.listJobsByType("torrent_reuse_feed")).toHaveLength(1);
+    f.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now(), run]);
+    f.db.exec(`CREATE TRIGGER interrupt_completion BEFORE UPDATE OF status ON operations
+      WHEN NEW.status='done' BEGIN SELECT RAISE(ABORT,'interrupted completion'); END`);
+    await expect(operationDispatcher(f.ctx)()).rejects.toThrow("interrupted completion");
+    f.db.exec("DROP TRIGGER interrupt_completion");
+    expect(f.repo.operations.get(run)?.status).toBe("ready");
+    f.db.run("UPDATE operations SET due_ms=? WHERE id<>?", [Date.now() + 120_000, run]);
+    f.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now(), run]);
+    await operationDispatcher(f.ctx)();
+    expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
     expect(attempts).toBe(2);
     const jobs = f.repo.listJobsByType("torrent_reuse_feed").filter(j => j.id !== f.job.id);
     expect(jobs).toHaveLength(1);
@@ -140,29 +147,24 @@ for (const change of ["url", "release", "catalog"] as const) test(`shared negati
       expect(f.repo.releaseInbox.ingest(entry.feed_id, [result], new Date().toISOString())).toEqual([]);
     }
     let rematches = 0;
-    await discoverCrossSeeds({ ...f.ctx, bookFeedMatcher: input => {
+    await discoverCrossSeeds({ ...f.ctx, bookFeedMatcher: async ({ targets }) => {
       rematches++;
-      return f.ctx.bookFeedMatcher!(input);
+      return targets.map(target => ({ bookId: target.bookId, media: target.media, releaseIndexes: [0], reason: "Same work" }));
     } }, jobs[0]!);
     expect(rematches).toBe(change === "url" ? 0 : 1);
     expect(f.repo.crossSeed.receipts()).toHaveLength(rematches);
   } finally { await f.close(); }
 });
 
-test("old successful matcher and queue receipts replay without another model call or reuse job", async () => {
-  const f = await fixture(() => { throw new Error("Completed matcher must not run again"); });
+test("repeated discovery uses the same registration receipt and job", async () => {
+  const f = await fixture();
   try {
-    // Pre-cooldown checkpoints stored the bare match array under this exact name.
-    f.checkpoints.set("reuse-feed:match:0", [{ bookId: f.book.id, media: "ebook", releaseIndexes: [0], reason: "Old match" }]);
-    const ctx = { ...f.ctx, execution: f.execution };
+    const ctx = f.ctx;
     await discoverCrossSeeds(ctx, f.job);
     const receipt = f.repo.crossSeed.receipts()[0]!;
-    // An old operation receipt also deduplicates a queue whose checkpoint was lost.
-    f.checkpoints.delete(`reuse-feed:queue:${f.book.id}:${f.releaseIds[0]}`);
     await discoverCrossSeeds(ctx, f.job);
     expect(f.repo.crossSeed.receipts()).toEqual([receipt]);
     expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(1);
-    expect(f.sleeps).toEqual([]);
   } finally { await f.close(); }
 });
 
@@ -171,17 +173,15 @@ test("permanent failures, run controls, and lost ownership never become provider
     new LostLease("fixture"), new LostLease("fixture")]) {
     const f = await fixture(() => { throw error; });
     try {
-      await expect(discoverCrossSeeds({ ...f.ctx, execution: f.execution }, f.job)).rejects.toBe(error);
-      expect(f.sleeps).toEqual([]);
+      await expect(discoverCrossSeeds(f.ctx, f.job)).rejects.toBe(error);
       expect(f.repo.crossSeed.receipts()).toEqual([]);
     } finally { await f.close(); }
   }
   const f = await fixture(() => { throw new APIUserAbortError(); });
   try {
     const lost = new LostLease("fixture");
-    f.execution.assertActive = () => { throw lost; };
-    await expect(discoverCrossSeeds({ ...f.ctx, execution: f.execution }, f.job)).rejects.toBe(lost);
-    expect(f.sleeps).toEqual([]);
+    await expect(discoverCrossSeeds({ ...f.ctx, assertOperationActive() { throw lost; } }, f.job)).rejects.toBe(lost);
+    expect(f.repo.crossSeed.receipts()).toEqual([]);
     await expect(discoverCrossSeeds(f.ctx, f.job)).rejects.toBeInstanceOf(APIUserAbortError);
   } finally { await f.close(); }
 });
@@ -189,62 +189,63 @@ test("permanent failures, run controls, and lost ownership never become provider
 for (const media of ["movie", "tv", "ebook"] as const) test(`${media} SQLite restart resumes a persisted cooldown without replaying failures or duplicating dispatch`, async () => {
   let calls = 0;
   const f = await fixture(() => { if (++calls <= 4) throw calls === 3 ? new APIUserAbortError() : unavailable(); }, media);
-  let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
-  const start = () => testWorker(f.ctx, {
-    processJob: (ctx, job) => {
-      if (job.id !== f.job.id) return Promise.resolve("done" as const);
-      return discoverCrossSeeds({ ...ctx, deferProvider: () => ctx.deferProvider!(1) },job);
-    },
-  });
-  const until = async (check: () => Promise<boolean>) => {
-    const deadline = Date.now() + 8000;
-    while (!await check()) {
-      if (Date.now() > deadline) throw new Error("Reuse feed regression timed out");
-      await runtime!.reconcile(); await Bun.sleep(10);
-    }
-  };
   try {
-    runtime = await start(); await runtime.reconcile();
-    await until(async () => {
-      const link = f.repo.getJobExecution(f.job.id);
-      return !!link && ["waiting", "failed"].includes(f.repo.operations.get(link.run_id)!.status);
-    });
-    const link = f.repo.getJobExecution(f.job.id)!;
+    const run = f.repo.getJobExecution(f.job.id)!.run_id;
+    f.db.run("UPDATE operations SET due_ms=? WHERE id<>?", [Date.now() + 120_000, run]);
+    await operationDispatcher(f.ctx)();
+    expect(f.repo.operations.get(run)?.status).toBe("waiting");
     expect(f.repo.getJobStatus(f.job.id)).toBe("queued");
     expect(calls).toBe(1);
-    await runtime.stop(); runtime = undefined;
-    expect(f.repo.operations.get(link.run_id)?.state_json).not.toContain("SECRET_PROVIDER_BODY");
-    runtime = await start(); await runtime.reconcile();
-    await until(async () => ["succeeded", "failed"].includes(f.repo.getJobStatus(f.job.id) ?? ""));
-    expect(f.repo.getJobStatus(f.job.id)).toBe("succeeded");
-    expect(f.repo.getJobExecution(f.job.id)?.run_id).toBe(link.run_id);
-    expect(calls).toBe(5);
-    expect(f.repo.crossSeed.receipts()).toHaveLength(1);
-    expect(f.repo.operations.get(link.run_id)?.status).toBe("done");
-  } finally { await runtime?.stop(); await f.close(); }
+    const db = new Database(f.db.filename);
+    try {
+      const repo = new BooksRepo(db);
+      const resume = operationDispatcher({ ...f.ctx, repo, getSettings: () => repo.getSettings() });
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        expect(repo.operations.get(run)?.state_json).not.toContain("SECRET_PROVIDER_BODY");
+        expect(repo.operations.get(run)?.status).toBe("waiting");
+        db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now(), run]);
+        await resume();
+      }
+      expect(repo.getJobStatus(f.job.id)).toBe("succeeded");
+      expect(repo.getJobExecution(f.job.id)?.run_id).toBe(run);
+      expect(calls).toBe(5);
+      expect(repo.crossSeed.receipts()).toHaveLength(1);
+      expect(repo.operations.get(run)?.status).toBe("done");
+    } finally { db.close(); }
+  } finally { await f.close(); }
 }, 15_000);
 
 test.each(["movie", "tv", "ebook"] as const)("a retry reuses %s identity but checks changed release evidence", async media => {
   let calls = 0;
   const f = await fixture(() => { calls++; }, media);
   try {
-    let saved: unknown = {};
-    const run = () => discoverCrossSeeds({ ...f.ctx,
-      feedDecisions: feedDecisions(saved, next => { saved = structuredClone(next); }),
-    }, f.job);
-    await run();
-    await run();
+    const id = f.repo.getJobExecution(f.job.id)!.run_id;
+    f.db.exec(`CREATE TRIGGER interrupt_reuse BEFORE UPDATE OF status ON operations
+      WHEN NEW.status='done' BEGIN SELECT RAISE(ABORT,'interrupted reuse'); END`);
+    const interrupt = async () => {
+      f.db.run("UPDATE operations SET due_ms=? WHERE id<>?", [Date.now() + 120_000, id]);
+      f.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now(), id]);
+      await expect(operationDispatcher(f.ctx)()).rejects.toThrow("interrupted reuse");
+      expect(f.repo.operations.get(id)?.state_json).not.toContain("fixture.invalid");
+    };
+    await interrupt();
+    await interrupt();
     expect(calls).toBe(1);
     const entry = f.repo.releaseInbox.entries(f.releaseIds)[0]!;
     const result = { ...entry.result, url: "https://fixture.invalid/rotated" };
     f.repo.releaseInbox.ingest(entry.feed_id, [result], new Date().toISOString());
-    await run();
+    await interrupt();
     expect(calls).toBe(1);
     f.repo.releaseInbox.ingest(entry.feed_id, [{ ...result, raw: { attr: [{ name: "year", value: "2021" }] } }],
       new Date().toISOString());
-    await run();
+    f.db.exec("DROP TRIGGER interrupt_reuse");
+    expect(f.repo.getJobStatus(f.job.id)).toBe("failed");
+    f.repo.retryJob(f.job.id);
+    f.db.run("UPDATE operations SET due_ms=? WHERE id<>?", [Date.now() + 120_000, id]);
+    await operationDispatcher(f.ctx)();
+    expect(f.repo.getJobStatus(f.job.id)).toBe("succeeded");
     expect(calls).toBe(2);
     expect(f.repo.crossSeed.receipts()).toHaveLength(1);
-    expect(JSON.stringify(saved)).not.toContain("fixture.invalid");
+    expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(1);
   } finally { await f.close(); }
 });

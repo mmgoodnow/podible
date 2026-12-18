@@ -5,7 +5,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
-import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { machineHandlers, operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { initializeApplication } from "../../src/db";
 import type { MediaType } from "../../src/app-types";
 import { BooksRepo } from "../../src/repo";
@@ -418,6 +418,24 @@ test("SQLite feed dispatch preserves a paid decision while another acquisition i
   } finally { f.close(); }
 });
 
+async function resumeBusyFeed(f: ReturnType<typeof setup>, ids: number[], busy: number, ready?: () => void) {
+  const started = Date.now();
+  f.db.run("UPDATE operations SET due_ms=? WHERE id=?", [started + 120_000, f.repo.getJobExecution(busy)!.run_id]);
+  const feed = f.job(ids);
+  const id = f.repo.getJobExecution(feed.id)!.run_id;
+  const tick = () => operationDispatcher({ ...f.ctx, repo: new BooksRepo(f.db) })();
+  expect(await tick()).toBe(true);
+  const waiting = f.repo.operations.get(id)!;
+  expect(waiting).toMatchObject({ status: "waiting", failures: 0 });
+  expect(waiting.due_ms).toBeGreaterThanOrEqual(started + 60_000);
+  expect(waiting.due_ms).toBeLessThanOrEqual(Date.now() + 60_000);
+  f.finish(busy);
+  ready?.();
+  f.repo.operations.wake(id);
+  expect(await tick()).toBe(true);
+  expect(f.repo.getJobStatus(feed.id)).toBe("succeeded");
+}
+
 test("busy book acquisition waits durably and then dispatches, rather than losing feed offers", async () => {
   const f = setup();
   try {
@@ -428,19 +446,7 @@ test("busy book acquisition waits durably and then dispatches, rather than losin
       bookId: book.id,
       payload: { bookId: book.id, media: ["audio"] },
     });
-    const sleeps: string[] = [];
-    f.ctx.execution = {
-      key: "test",
-      assertActive() {},
-      run: async (_name, handler) => handler(),
-      sleep: async (name, ms) => {
-        expect(ms).toBe(60_000);
-        sleeps.push(name);
-        f.finish(busy.id);
-      },
-    };
-    await matchBookFeed(f.ctx, f.job(ids));
-    expect(sleeps).toEqual(["book-rss:wait-for-targets:0"]);
+    await resumeBusyFeed(f, ids, busy.id);
     expect(f.repo.listJobsByType("acquire")).toHaveLength(2);
   } finally {
     f.close();
@@ -485,18 +491,7 @@ test("an acquisition with absent or empty media still blocks both formats", asyn
         bookId: book.id,
         payload: { bookId: book.id, media },
       });
-      let slept = false;
-      f.ctx.execution = {
-        key: "default-media",
-        assertActive() {},
-        run: async (_name, handler) => handler(),
-        sleep: async () => {
-          slept = true;
-          f.finish(busy.id);
-        },
-      };
-      await matchBookFeed(f.ctx, f.job(ids));
-      expect(slept).toBe(true);
+      await resumeBusyFeed(f, ids, busy.id);
       expect(f.repo.listJobsByType("acquire")).toHaveLength(2);
     } finally {
       f.close();
@@ -522,19 +517,7 @@ test("an in-flight import waits, then a newly-ready book is skipped without anot
       bookId: book.id,
       releaseId: released.id,
     });
-    let sleeps = 0;
-    f.ctx.execution = {
-      key: "test",
-      assertActive() {},
-      run: async (_name, handler) => handler(),
-      sleep: async () => {
-        sleeps++;
-        f.finish(busy.id);
-        f.ready(book.id, "audio");
-      },
-    };
-    await matchBookFeed(f.ctx, f.job(ids));
-    expect(sleeps).toBe(1);
+    await resumeBusyFeed(f, ids, busy.id, () => f.ready(book.id, "audio"));
     expect(f.repo.listJobsByType("acquire")).toHaveLength(0);
   } finally {
     f.close();
@@ -941,27 +924,15 @@ test("multipart RSS replay completes remaining parts after its first part has al
         reason: "Both ordered parts form the complete book",
       };
     });
-    await matchBookFeed(f.ctx, f.job(ids));
+    const feed = f.job(ids);
+    await matchBookFeed(f.ctx, feed);
+    f.finish(feed.id);
     const acquire = f.repo.listJobsByType("acquire")[0];
-    const checkpoints = new Map<string, unknown>();
-    f.ctx.execution = {
-      key: "rss-part-replay",
-      assertActive() {},
-      run: async <T>(
-        name: string,
-        handler: () => T | Promise<T>,
-      ): Promise<T> => {
-        if (checkpoints.has(name))
-          return structuredClone(checkpoints.get(name)) as T;
-        const output = await handler();
-        checkpoints.set(name, structuredClone(output));
-        return output;
-      },
-      sleep: async () => {
-        throw new Error("Unexpected wait");
-      },
-    };
-    await expect(processAcquireJob(f.ctx, acquire)).rejects.toThrow(
+    const id = f.repo.getJobExecution(acquire.id)!.run_id;
+    const run = () => machineHandlers({ ...f.ctx, repo: new BooksRepo(f.db) }).acquire(
+      f.repo.operations.claim("acquire", { id, concurrency: 1, leaseMs: 30_000 })!,
+    );
+    await expect(run()).rejects.toThrow(
       "Second-part transport interrupted",
     );
     const firstDownload = f.repo.listJobsByType("download")[0];
@@ -986,7 +957,9 @@ test("multipart RSS replay completes remaining parts after its first part has al
     expect(f.repo.catalog.getBook(book.id)?.audioStatus).toBe("wanted");
     expect(f.repo.assets.editions(book.id).options).toHaveLength(0);
     failSecond = false;
-    await processAcquireJob(f.ctx, acquire);
+    f.db.run("UPDATE operations SET due_ms=0 WHERE id=?", [id]);
+    await run();
+    expect(f.repo.getJobStatus(acquire.id)).toBe("succeeded");
     expect(attempts).toEqual([hashes[0], hashes[1], hashes[1]]);
     expect(selections).toBe(1);
     expect(f.repo.assets.listManifestationsByBook(book.id)).toHaveLength(1);

@@ -4,9 +4,9 @@ import { TorrentNotFoundError, type TorrentClient } from "../media/torrent-clien
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
 import { scheduleObservation, type DownloadProgress, type SavedProgress, type Replacement } from "@podible/engine/observation";
 import { assertDownloadIdentity, downloadPollDecision } from "../media/download-lifecycle";
-import { assertWorkerActive, durableStep, type WorkerContext } from "./context";
+import { assertWorkerActive, type WorkerContext } from "./context";
 import { assertVideoStorage } from "../media/video-storage";
-import { currentEffects, effectPhaseReceipt } from "../runtime/execution-effects";
+import { currentEffects } from "../runtime/execution-effects";
 import { recoverCommitted, verificationCheck, verificationWindow, type PublicationBatch } from "@podible/engine/activation";
 import { fingerprint } from "../media/ranking";
 import { physicalFileProof } from "../media/file-inventory";
@@ -88,12 +88,10 @@ type DownloadWatch = {
 };
 
 export async function waitForTorrentCompletion(ctx: Partial<Pick<WorkerContext,
-  "execution" | "transferWait" | "downloadNetworkAvailable" | "assertOperationActive" | "getSettings">>,
+  "transferWait" | "downloadNetworkAvailable" | "assertOperationActive" | "getSettings">>,
   name: string, watch: DownloadWatch) {
-  const { execution } = ctx;
-  if (execution && ctx.transferWait) throw new Error("Conflicting transfer owners");
   let saved = ctx.transferWait?.begin(name, watch.ref, watch.location);
-  for (let index = 0; ; index++) {
+  for (;;) {
     // The SQLite subscription is committed before any client read. A wake
     // is only a hint: never replay an earlier observation or recovery verdict.
     assertWorkerActive(ctx);
@@ -103,13 +101,11 @@ export async function waitForTorrentCompletion(ctx: Partial<Pick<WorkerContext,
       assertDownloadIdentity(seen, watch.ref, watch.location);
       watch.onObservation?.(seen);
     }
-    const restart = (start: DownloadWatch["resume"]) =>
-      start && (() => durableStep(ctx, `${name}:resume:${index}`, start));
     const next = await scheduleObservation([seen], [saved], {
       assertActive: () => assertWorkerActive(ctx), online: ctx.downloadNetworkAvailable,
       stallMs: watch.stallMs, initialProgress: watch.initialProgress, canReplace: watch.canReplace,
       isComplete: watch.isComplete, canWait: watch.canWait, readyForInspection: watch.readyForInspection,
-      resume: restart(watch.resume), resumeWhenStable: restart(watch.resumeWhenStable),
+      resume: watch.resume, resumeWhenStable: watch.resumeWhenStable,
     });
     if (next.kind !== "wait") return { complete: next.kind === "complete", seen };
     saved = next.saved[0]!;
@@ -117,8 +113,7 @@ export async function waitForTorrentCompletion(ctx: Partial<Pick<WorkerContext,
     ctx.transferWait?.park(saved,next.delay);
     const interval = watch.pollMs ?? downloadPollDecision(next.rows[0]!, ctx.getSettings?.().polling.rtorrentMs ?? 5000).pollMs;
     const delay = saved.offline || saved.storageBlocked ? remaining : Math.min(interval, remaining);
-    if (execution) await execution.sleep(`${name}:wait:${index}`, delay);
-    else await Bun.sleep(delay);
+    await Bun.sleep(delay);
   }
 }
 
@@ -212,14 +207,13 @@ export async function publishWhenVerified(ctx: Pick<WorkerContext, "onPlexChange
 // An attachment may be shared even when the original add was exclusive.
 // pauseIfUnneeded checks for new consumers under the registration lock.
 export async function finishAttachedDownload(
-  ctx: Pick<WorkerContext, "execution" | "transferWait" | "downloadNetworkAvailable" | "onAcquisitionChange">,
+  ctx: Pick<WorkerContext, "transferWait" | "downloadNetworkAvailable" | "onAcquisitionChange">,
   prefix: string,
   input: {
     client: TorrentClient;
     claim: DownloadClaim & { records: { observeDownload(id: number, seen: TorrentSnapshot): void } };
     contentRoot: string;
     sourceRoot: string;
-    stallStep: "stall" | "retain-stalled";
     stallMs?: number;
     pollMs?: number;
     shared?: boolean;
@@ -261,13 +255,10 @@ export async function finishAttachedDownload(
   if (!complete) {
     // Replacement alone never grants control over a shared or seed-only registration.
     if (seen && !shared && !seen.seedOnly)
-      await durableStep(ctx, `${prefix}:${input.stallStep}`, () => pauseIfUnneeded(client, { ...claim, observed: seen }));
+      await pauseIfUnneeded(client, { ...claim, observed: seen });
     return false;
   }
   if (shared) return true;
-  await durableStep(ctx, `${prefix}:seal-download`, async () => {
-    await sealCanonicalDownload(input.contentRoot, input.sourceRoot, client, ref, assertActive);
-    return { phases: effectPhaseReceipt() };
-  });
+  await sealCanonicalDownload(input.contentRoot, input.sourceRoot, client, ref, assertActive);
   return true;
 }

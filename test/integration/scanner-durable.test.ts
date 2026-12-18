@@ -6,7 +6,9 @@ import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { scanLibraryRoot } from "../../src/library/scanner";
-import type { WorkerContext } from "../../src/worker/context";
+import { claimJob } from "../../src/worker/operation-admission";
+import { runJobOperation } from "../../src/worker/job-operation";
+import { LostLease } from "../../src/runtime/lease";
 
 async function fixture(run: (repo: BooksRepo, root: string, db: Database) => Promise<void>) {
   const root = await mkdtemp(path.join(os.tmpdir(), "scanner-durable-"));
@@ -33,98 +35,85 @@ async function addPdf(root: string, title: string) {
   return dir;
 }
 
-function context(repo: BooksRepo, run: NonNullable<WorkerContext["execution"]>["run"]): WorkerContext {
-  return { repo, getSettings: () => repo.getSettings(), execution: {
-    key: "scan-test", run, sleep: async () => {}, assertActive: () => {},
-  } };
+function scan(repo: BooksRepo, root: string) {
+  const claim = claimJob(repo, "full_library_refresh")!;
+  return runJobOperation(repo, claim, "scan-failed", async (scoped, _, active) => {
+    await scanLibraryRoot(repo, root, { repo: scoped, getSettings: () => scoped.getSettings(), assertOperationActive: active });
+    return { to: "done" };
+  });
 }
 
-test("scanner resume reuses completed directory stages and stable discovery", async () => {
+test("scanner retry keeps committed assets and discovers new directories", async () => {
   await fixture(async (repo, root, db) => {
-    const firstDir = await addPdf(root, "A");
+    const job = repo.createJob({ type: "full_library_refresh", maxAttempts: 2 });
+    await addPdf(root, "A");
     await addPdf(root, "B");
-    db.exec("CREATE TABLE scan_checkpoints (name TEXT PRIMARY KEY, result TEXT NOT NULL)");
-    let interrupted = false;
-    let inStep = false;
-    const executed: string[] = [];
-    const ctx = context(repo, async (name, handler) => {
-      expect(inStep).toBe(false);
-      const saved = db.query("SELECT result FROM scan_checkpoints WHERE name = ?").get(name) as { result: string } | null;
-      if (saved) return JSON.parse(saved.result).value;
-      if (!interrupted && name.endsWith(`${JSON.stringify(["Author", "B"])}:files`)) {
-        interrupted = true;
-        throw new Error("interrupted before second directory");
-      }
-      executed.push(name);
-      inStep = true;
-      let value;
-      try {
-        value = await handler();
-      } finally {
-        inStep = false;
-      }
-      db.query("INSERT INTO scan_checkpoints VALUES (?, ?)").run(name, JSON.stringify({ value }));
-      return value;
-    });
-    await expect(scanLibraryRoot(repo, root, ctx)).rejects.toThrow("interrupted");
-    expect(repo.assets.listAssetsByBook(repo.catalog.findBookByTitleAuthor("A", "Author")!.id)).toHaveLength(1);
-    const completed = [...executed];
-    // A disappears between activations; replay must use its saved results.
-    await rm(firstDir, { recursive: true });
-    const result = await scanLibraryRoot(repo, root, ctx);
-    expect(result).toEqual({ booksCreated: 2, assetsCreated: 2 });
-    for (const name of completed) expect(executed.filter((value) => value === name)).toHaveLength(1);
-    expect(repo.assets.listAssetsByBook(repo.catalog.findBookByTitleAuthor("B", "Author")!.id)).toHaveLength(1);
+    db.exec(`CREATE TRIGGER interrupt BEFORE INSERT ON asset_file_keys
+      WHEN EXISTS (SELECT 1 FROM asset_file_keys)
+      BEGIN SELECT RAISE(ABORT, 'second publication interrupted'); END`);
+    await expect(scan(repo, root)).rejects.toThrow("second publication interrupted");
+    const a = repo.catalog.findBookByTitleAuthor("A", "Author")!;
+    const original = repo.assets.listAssetsByBook(a.id);
+    expect(original).toHaveLength(1);
+    db.exec("DROP TRIGGER interrupt");
+    db.exec("UPDATE operations SET due_ms=0 WHERE kind='full_library_refresh'");
+    await addPdf(root, "C");
+    await scan(repo, root);
+    expect(repo.getJob(job.id)?.status).toBe("succeeded");
+    expect(repo.assets.listAssetsByBook(a.id).map(asset => asset.id)).toEqual([original[0]!.id]);
+    for (const title of ["B", "C"]) {
+      const book = repo.catalog.findBookByTitleAuthor(title, "Author")!;
+      expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(1);
+    }
   });
 });
 
-test("scanner retries publication after a lost checkpoint without duplicate assets", async () => {
-  await fixture(async (repo, root) => {
+test("scanner reconciles a published asset after losing the operation lease", async () => {
+  await fixture(async (repo, root, db) => {
+    const job = repo.createJob({ type: "full_library_refresh" });
     await addPdf(root, "Book");
-    let failed = false;
-    const ctx = context(repo, async (name, handler) => {
-      const result = await handler();
-      if (!failed && name.endsWith(":ebook")) {
-        failed = true;
-        throw new Error("checkpoint not persisted");
-      }
-      return result;
-    });
-    await expect(scanLibraryRoot(repo, root, ctx)).rejects.toThrow("checkpoint not persisted");
-    await scanLibraryRoot(repo, root, ctx);
+    const claim = claimJob(repo, "full_library_refresh")!;
+    await expect(runJobOperation(repo, claim, "scan-failed", async (scoped, _, active) => {
+      await scanLibraryRoot(repo, root, { repo: scoped, getSettings: () => scoped.getSettings(), assertOperationActive: active });
+      db.exec("UPDATE operations SET due_ms=0 WHERE kind='full_library_refresh'");
+      return { to: "done" };
+    })).rejects.toThrow(LostLease);
     const book = repo.catalog.findBookByTitleAuthor("Book", "Author")!;
+    expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(1);
+    await scan(repo, root);
+    expect(repo.getJob(job.id)?.status).toBe("succeeded");
     expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(1);
     expect(repo.assets.listManifestationsByBook(book.id)).toHaveLength(1);
   });
 });
 
 test.each(["book.pdf", "book.mp3", "book.m4b"])("scanner rolls back %s manifestation and asset together on publication failure", async (filename) => {
-  await fixture(async (repo, root) => {
+  await fixture(async (repo, root, db) => {
     const dir = path.join(root, "Author", "Book");
     await mkdir(dir, { recursive: true });
     await writeFile(path.join(dir, filename), "fixture");
-    const addAsset = repo.assets.addAsset.bind(repo.assets);
-    repo.assets.addAsset = (input) => { addAsset(input); throw new Error("publication failed"); };
+    db.exec(`CREATE TRIGGER interrupt AFTER INSERT ON asset_file_keys
+      BEGIN SELECT RAISE(ABORT, 'publication failed'); END`);
     await expect(scanLibraryRoot(repo, root)).rejects.toThrow("publication failed");
     const book = repo.catalog.findBookByTitleAuthor("Book", "Author")!;
     expect(repo.assets.listManifestationsByBook(book.id)).toHaveLength(0);
     expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(0);
-    repo.assets.addAsset = addAsset;
+    db.exec("DROP TRIGGER interrupt");
     await scanLibraryRoot(repo, root);
     expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(1);
   });
 });
 
 test("scanner uses the context repository ownership guard before publication", async () => {
-  await fixture(async (repo, root) => {
+  await fixture(async (repo, root, db) => {
+    repo.createJob({ type: "full_library_refresh" });
     await addPdf(root, "Book");
-    let active = true;
-    const scoped = repo.forExecution(() => { if (!active) throw new Error("lost ownership"); });
-    const ctx = context(scoped, async (name, handler) => {
-      if (name.endsWith(":ebook")) active = false;
-      return handler();
-    });
-    await expect(scanLibraryRoot(repo, root, ctx)).rejects.toThrow("lost ownership");
+    const fetch = globalThis.fetch;
+    globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+      db.exec("UPDATE operations SET due_ms=0 WHERE kind='full_library_refresh'");
+      return fetch(...args);
+    }) as typeof fetch;
+    await expect(scan(repo, root)).rejects.toThrow("lost exclusive ownership");
     const book = repo.catalog.findBookByTitleAuthor("Book", "Author")!;
     expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(0);
     expect(repo.assets.listManifestationsByBook(book.id)).toHaveLength(0);

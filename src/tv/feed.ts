@@ -6,7 +6,7 @@ import type { JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
 import { releaseOfferFromResult, type ReleaseOffer } from "../media/release-offer";
 import { refreshFeedOffers } from "../media/feed-offers";
-import { assertWorkerActive, durableStep, type WorkerContext } from "../worker/context";
+import { assertWorkerActive, type WorkerContext } from "../worker/context";
 import { queueTvAcquisition } from "./acquisition-input";
 import { eligibleFeedSeason, episodeBatches, plausibleEpisodes, tvSeasonPackHint } from "@podible/tv/episodes";
 import type { TvEntry, TvEpisode } from "./types";
@@ -140,13 +140,10 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
   const seen = (index: number, target: Scope) => Boolean(
     ctx.repo.releaseInbox.considered(entries[index]!.id, "tv", target.targetId, target.revision) ||
     ctx.repo.releaseInbox.consideredForDispatch(entries[index]!.id, "tv", target.targetId, job.id));
-  const candidateTargets = await durableStep(ctx, `tv-rss:targets:${releaseRevision}`, () => {
-    return [...ctx.repo.tv.feedInventory(packSeasons.length > 0).values()].flatMap(item => {
-      const current = scope(ctx,item,packSeasons);
-      return current && entries.some((_, i) => !seen(i, current)) ? [current] : [];
-    });
+  const candidateTargets = [...ctx.repo.tv.feedInventory(packSeasons.length > 0).values()].flatMap(item => {
+    const current = scope(ctx,item,packSeasons);
+    return current && entries.some((_, i) => !seen(i, current)) ? [current] : [];
   });
-  // Only a replay with a promotion snapshot needs this extra live read; ordinary feed matching never does.
   const allowedAtMatch = candidateTargets.some(target => target.promotionSeasons) ?
     tvSeasonPackPromotionTargets(ctx.repo) : new Set<number>();
   const targets = candidateTargets.filter(target => !target.promotionSeasons || allowedAtMatch.has(target.targetId));
@@ -158,16 +155,15 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
     offers: structuredClone(projectedOffers),
   });
   return matchFeedItems<Scope, TvFeedMatch, Scope>(ctx, {
-    ...feed, prefix: "tv-rss", kind: () => "tv", items: targets, adapter: seriesIdentity,
-    step: `tv-rss:${joint ? "joint" : "match"}:${releaseRevision}:`,
+    ...feed, kind: () => "tv", items: targets, adapter: seriesIdentity,
+    decisionScope: `tv-rss:${joint ? "joint" : "match"}:${releaseRevision}:`,
     match: async batch => joint
       ? z.array(matchesSchema.element.extend({ reuseOnly: z.boolean().optional() })).max(1000).parse(await joint(projection(batch)))
       : validateMatches(await matcher(projection(batch)), batch, entries.length),
     current: item => currentScope(item.targetId),
     async refresh(original, current) {
       if (current.revision === original.revision) return;
-      const name = `tv-rss:rematch:${releaseRevision}:${current.targetId}:${current.revision}`;
-      const rows = await durableStep(ctx, name, () => matcher(projection([structuredClone(current)])));
+      const rows = await matcher(projection([structuredClone(current)]));
       assertWorkerActive(ctx);
       return validateMatches(rows, [current], entries.length);
     },

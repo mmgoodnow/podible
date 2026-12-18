@@ -3,7 +3,7 @@ import { assertWorkerActive } from "../worker/context";
 import path from "node:path";
 import { constants, promises as fs } from "node:fs";
 import { z } from "zod";
-import { durableStep, workerLog, type WorkerContext } from "../worker/context";
+import { workerLog, type WorkerContext } from "../worker/context";
 import { managedClient } from "./managed-transmission";
 import { formatJobs, managedRoots } from "./formats";
 import { managedPaths } from "./managed-storage";
@@ -125,8 +125,7 @@ export async function validateSeedLayout(ctx: WorkerContext, registration: Optim
     layout.definitionDigest !== reuseDigest({ id: registration.planId, root, capabilities }) ||
     layout.files.length !== registration.plan.files.length) throw new Error("Optimistic layout receipt changed");
   for (const [index, file] of registration.plan.files.entries()) {
-    if (ctx.assertOperationActive) ctx.assertOperationActive();
-    else ctx.execution!.assertActive();
+    assertWorkerActive(ctx);
     if (!file.source || file.size !== file.source.size) throw new Error("Optimistic member is not fully mapped");
     const current = await captureReuseFile({ root: file.source.root, sourceId: file.source.id, sourcePath: file.source.path,
       sourceTorrentId: file.source.sourceTorrentId, sha256: file.source.identity.sha256, hash: false });
@@ -152,9 +151,9 @@ export async function validateSeedLayout(ctx: WorkerContext, registration: Optim
 export async function processOptimisticCrossSeeds(ctx: WorkerContext, adapters: CrossSeedMonitorAdapters = {}): Promise<void> {
   if (!ownsMaintenance(ctx)) throw new Error("Optimistic monitoring requires durable execution");
   const cursor = ctx.repo.getJsonState<string>(cursorKey) ?? "";
-  const batch = await durableStep(ctx, "optimistic-monitor:batch", () => ctx.repo.crossSeed.optimisticRegistrations(25, cursor));
+  const batch = ctx.repo.crossSeed.optimisticRegistrations(25, cursor);
   for (const registration of batch) {
-    await durableStep(ctx, `optimistic-monitor:${registration.operationId}`, () => withRegistrationLock(
+    await withRegistrationLock(
       { clientId: registration.ref.clientId, infoHash: registration.ref.nativeId }, async () => {
         const active = () => assertWorkerActive(ctx);
         active();
@@ -176,9 +175,8 @@ export async function processOptimisticCrossSeeds(ctx: WorkerContext, adapters: 
         } catch {
           active(); workerLog(ctx, `[cross-seed-monitor] operation=${registration.operationId} retained for ownership/layout/removal reconciliation`);
         }
-      }));
+      });
   }
-  await durableStep(ctx, "optimistic-monitor:cursor", () => {
-    assertWorkerActive(ctx); ctx.repo.setJsonState(cursorKey, batch.length === 25 ? batch.at(-1)!.operationId : "");
-  });
+  assertWorkerActive(ctx);
+  ctx.repo.setJsonState(cursorKey, batch.length === 25 ? batch.at(-1)!.operationId : "");
 }

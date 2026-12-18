@@ -2278,13 +2278,7 @@ test("replaying a pre-staging wrong-file publication reuses its asset without cr
     f.db.transaction(() => { installBookOutputs(f.db); importBookOutputs(f.db); })();
     f.reopen();
     expect(f.repo.assets.findAssetByProducer(job.id)?.id).toBe(asset.id);
-    const review = model([{ selectedIndices: [0], confidence: 1, reason: "Persisted alternative selection" }]);
-    await processImportJob({ repo: f.repo, getSettings: () => f.settings, modelProvider: review.provider, onLog() {},
-      execution: { key: "old-review", assertActive() {}, async sleep() {},
-        async run<T>(name: string, handler: () => T | Promise<T>): Promise<T> {
-          if (name === "import:review:publish") return { assetId: asset.id, linkedFiles: f.repo.assets.getAssetFiles(asset.id).map(file => file.path) } as T;
-          return handler();
-        } } }, job);
+    await processImportJob({ repo: f.repo, getSettings: () => f.settings, onLog() {} }, job);
     expect(f.repo.assets.listManifestationsByBook(f.book.id)).toHaveLength(1);
     expect(f.repo.assets.findAssetByImportKey(`import:${job.id}`)?.manifestation_id).toBe(old.id);
     expect(f.repo.assets.getManifestation(old.id)?.preferred_score).toBe(0);

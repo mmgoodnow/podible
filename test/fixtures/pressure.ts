@@ -1,3 +1,6 @@
+import { maintenanceReceipts } from "../../src/worker/maintenance-operation";
+import { LostLease } from "../../src/runtime/lease";
+import { jobPolicy } from "../../src/job-types";
 import { expect } from "bun:test";
 import { LifecycleStore } from "@podible/lifecycle/store";
 import { adoptBookContent, bookViewEntries, reconcileBookView } from "../../src/library/book-storage";
@@ -50,12 +53,6 @@ export async function fixture() {
     } } },
   };
   const context: WorkerContext = { get repo() { return repo; }, getSettings: () => repo.getSettings(), onLog() {} };
-  const saved = new Map<string, unknown>();
-  const execution: NonNullable<WorkerContext["execution"]> = { key: "retention-fixture", assertActive() {}, sleep: async () => {},
-    run: async <T>(name: string, action: () => T | Promise<T>) => {
-      if (saved.has(name)) return structuredClone(saved.get(name)) as T;
-      const result = await action(); saved.set(name, structuredClone(result)); return result;
-    } };
   const add = async (number: number, playCount = 1, viewedDaysAgo = 180, parts = 1) => {
     const movie = { tmdbId: number, title: `Owned movie ${number}`, originalTitle: `Owned movie ${number}`, year: 2020,
       overview: "Fixture", originalLanguage: "en", posterUrl: null, imdbId: null };
@@ -94,7 +91,7 @@ export async function fixture() {
     await reconcileMovieView(repo.movies, roots);
     return { requested, acquisition, fileId, relativePath, canonical, versionId, key, seed: path.join(seedRoot, "movie.mkv"), hash, movie, files };
   };
-  return { root, roots, contentRoot, settings, user, context, execution, adapters, add, watches, torrents, rpcCalls, saved,
+  return { root, roots, contentRoot, settings, user, context, adapters, add, watches, torrents, rpcCalls,
     get repo() { return repo; }, get db() { return db; }, get watchCalls() { return watchCalls; },
     setAvailable(value: number) { available = value; },
     async reopen() { db.close(); db = openDatabase(databasePath); repo = new BooksRepo(db); },
@@ -121,4 +118,23 @@ export async function addEdition(f:Awaited<ReturnType<typeof fixture>>, volume=f
   new LifecycleStore(f.db).accessed(item,version);
   f.adapters.now = ()=>Date.now()+91*86400000;
   return {book,item,version,file,link};
+}
+
+export function claimMaintenance(repo: BooksRepo, jobId: number, signal?: AbortSignal) {
+  const job = repo.getJob(jobId)!;
+  const id = repo.getJobExecution(jobId)!.run_id;
+  if (jobPolicy[job.type].mode !== "maintenance") throw new Error("Not a maintenance job");
+  const claim = repo.operations.claim(job.type, { id, leaseMs: 60000, concurrency: 1 });
+  if (!claim || claim.stage !== jobPolicy[job.type].stage) throw new Error("Maintenance claim unavailable");
+  return (owner = repo): WorkerContext => {
+    const assertOperationActive = () => {
+      signal?.throwIfAborted();
+      const row = owner.operations.get(id);
+      if (!row || row.lease !== claim.lease || row.due_ms <= Date.now() || owner.getJobExecution(jobId)?.run_id !== id)
+        throw new LostLease();
+    };
+    assertOperationActive();
+    return { repo: owner, getSettings: () => owner.getSettings(), onLog() {}, activeLocks: new Set(["*"]),
+      assertOperationActive, maintenance: maintenanceReceipts(owner.operations, claim, assertOperationActive) };
+  };
 }

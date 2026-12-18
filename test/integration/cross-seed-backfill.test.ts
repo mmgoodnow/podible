@@ -145,7 +145,7 @@ for (const first of ["rss", "acquisition-search"] as const) {
       const copy = releaseOfferFromResult({ ...result(scope.media), seeders: 12 });
       rememberSelectedCopies(f.repo, scope, 1, primary, [copy]);
       const selected = () => queueSelectedCrossSeeds(new BooksRepo(f.db), scope, 1, primary.key);
-      const rss = () => discoverCrossSeeds({ ...f.ctx, repo: new BooksRepo(f.db), execution: undefined }, job);
+      const rss = () => discoverCrossSeeds({ ...f.ctx, repo: new BooksRepo(f.db) }, job);
       if (first === "rss") await rss();
       else selected();
       const [receipt] = f.repo.crossSeed.receipts();

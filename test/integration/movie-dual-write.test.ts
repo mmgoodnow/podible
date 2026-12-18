@@ -234,41 +234,28 @@ test("crash after atomic fanout but before cursor advancement retries without du
   }
 });
 
-test("Seerr feed baseline survives a crash before its checkpoint receipt", async () => {
+test("Seerr baseline survives failed polling and in-flight connection changes block writes", async () => {
   const s = await setup();
   try {
-    const checkpoints = new Map<string, unknown>();
-    let crashed = false;
-    const context: WorkerContext = {
-      ...s.ctx,
-      execution: {
-        key: "baseline-replay",
-        assertActive() {},
-        sleep: async () => {},
-        run: async <T>(name: string, action: () => T | Promise<T>) => {
-          if (checkpoints.has(name)) return checkpoints.get(name) as T;
-          const result = await action();
-          if (name === "seerr:feed" && !crashed) {
-            crashed = true;
-            throw new Error("process died before receipt");
-          }
-          checkpoints.set(name, structuredClone(result));
-          return result;
-        },
-      },
-    };
+    const context = s.ctx;
+    const { changes } = s.feed.source;
+    s.feed.source.changes = async () => { throw new Error("poll failed"); };
     const job = s.repo.createJob({ type: "movie_dual_write_sync" });
     await expect(syncSeerrRequests(context, job)).rejects.toThrow(
-      "process died",
+      "poll failed",
     );
+    s.feed.source.changes = changes;
     s.feed.records.set(101, seerrRequest(101));
     await syncSeerrRequests(context, job);
     expect(s.repo.movieSeerr.feed(s.instance)?.baselineId).toBe(100);
     expect(s.feed.calls.latest).toBe(1);
     expect(s.count("movie_request_origins")).toBe(1);
     const settings = s.repo.getSettings();
-    settings.movies.seerr.url = "https://other-seerr.invalid";
-    s.repo.updateSettings(settings);
+    s.feed.source.changes = async cursor => {
+      settings.movies.seerr.url = "https://other-seerr.invalid";
+      s.repo.updateSettings(settings);
+      return changes(cursor);
+    };
     await expect(syncSeerrRequests(context, job)).rejects.toThrow(
       "connection changed",
     );

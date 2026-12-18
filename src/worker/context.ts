@@ -43,21 +43,10 @@ export type WorkerContext = {
   connectPublisher?: () => void;
   publicationWait?: import("./publication-wait").PublicationWait;
   transferWait?: import("./media-completion").TransferWait;
-  execution?: {
-    key: string;
-    run<T>(name: string, handler: () => T | Promise<T>, options?: { timeoutMs?: number; retry?: false }): Promise<T>;
-    sleep(name: string, milliseconds: number): Promise<void>;
-    assertActive(): void;
-  };
 };
 
-export function assertWorkerActive(ctx?: Pick<WorkerContext, "execution" | "assertOperationActive">) {
-  ctx?.execution?.assertActive();
+export function assertWorkerActive(ctx?: Pick<WorkerContext, "assertOperationActive">) {
   ctx?.assertOperationActive?.();
-}
-
-export function durableStep<T>(ctx: Pick<WorkerContext, "execution">, name: string, handler: () => T | Promise<T>): Promise<T> {
-  return ctx.execution ? ctx.execution.run(name, handler) : Promise.resolve().then(handler);
 }
 
 export function workerLog(ctx: WorkerContext, message: string): void {

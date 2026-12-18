@@ -281,7 +281,7 @@ test("provider cooldown parks the job without spending attempts or holding the s
   const claim = f.a.claim(kind, limits)!;
   const start = Date.now();
   let calls = 0;
-  const result = await acquisitionTurn(f.a, claim, waits => providerStep(waits, "search", async () => {
+  const result = await acquisitionTurn(f.a, claim, waits => providerStep(waits, async () => {
     calls++;
     throw new ProviderFailure("temporary", 90_000, true);
   }));

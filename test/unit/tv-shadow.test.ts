@@ -295,21 +295,16 @@ describe("TV missing and changed evidence", () => {
     expect(row.result?.reason).toContain("changed since capture");
   });
 
-  test("resumed durable probe receipts cannot turn changed source into a rejection", async () => {
-    const f = await setup(), saved = new Map<string, unknown>();
-    const execution: NonNullable<WorkerContext["execution"]> = { key: "audit-case", assertActive() {}, sleep: async () => {},
-      run: async <T>(name: string, action: () => T | Promise<T>) => {
-        if (saved.has(name)) return saved.get(name) as T;
-        const value = await action(); saved.set(name, value); return value;
-      } };
+  test("retry after failed inspection checks the source before probing again", async () => {
+    const f = await setup();
     f.services.inspect = async () => { throw new Error("opaque-agent-private"); };
     await syncTvShadow(f.ctx);
     const job = f.repo.getJob(f.latest().jobId!)!;
-    await expect(evaluateTvShadow({ ...f.ctx, execution }, job)).rejects.toThrow("no decision was recorded");
+    await expect(evaluateTvShadow(f.ctx, job)).rejects.toThrow("no decision was recorded");
     expect(f.probes).toHaveLength(1);
     expect(f.latest().result).toBeNull();
     await fs.rename(path.join(f.root, "episode.mkv"), path.join(f.root, "moved.mkv"));
-    await evaluateTvShadow({ ...f.ctx, execution }, job);
+    await evaluateTvShadow(f.ctx, job);
     expect(f.latest().result?.decision).toBe("unobservable");
     expect(f.probes).toHaveLength(1);
   });

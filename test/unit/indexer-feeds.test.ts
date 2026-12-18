@@ -24,15 +24,7 @@ function setup() {
   return { db, repo, ctx };
 }
 
-function execution(): NonNullable<WorkerContext["execution"]> {
-  return {
-    key: "fixture", assertActive() {},
-    run: async (_name, handler) => handler(),
-    sleep: async () => { throw new Error("RSS must not sleep the whole job"); },
-  };
-}
-
-test("expected failure resolves inside the checkpoint without serializing the Error or cause", async () => {
+test("provider health persists only safe failure metadata", async () => {
   const { db, repo, ctx } = setup();
   try {
     const failure = indexerFailure(source.name, 429, Date.now() + 60_000);
@@ -42,26 +34,20 @@ test("expected failure resolves inside the checkpoint without serializing the Er
       body: "private upstream response", message: "hidden sensitive error body",
     });
     ctx.indexerFeedGateway = { page: async () => { throw error; } };
-    const outputs: unknown[] = [];
-    ctx.execution = { ...execution(), run: async (name, handler) => {
-      const output = await handler();
-      if (name.includes(":page:")) outputs.push(JSON.parse(JSON.stringify(output)));
-      return output;
-    } };
     expect(await syncIndexerFeeds(ctx)).toBe("done");
-    expect(outputs).toEqual([{ kind: "failure", failure }]);
-    const persisted = JSON.stringify({ outputs, feeds: repo.releaseInbox.feeds() });
+    const feeds = repo.releaseInbox.feeds();
+    expect(feeds[0]?.last_error).toBe(failure.message);
+    const persisted = JSON.stringify(feeds);
     for (const secret of ["secret-key", "secret.invalid", "private upstream", "hidden sensitive"]) {
       expect(persisted).not.toContain(secret);
     }
   } finally { db.close(); }
 });
 
-for (const error of [new TypeError("invalid page implementation"), new LostLease("fixture"), new LostLease("fixture")]) {
+for (const error of [new TypeError("invalid page implementation"), new LostLease("fixture"), new DOMException("Cancelled", "AbortError")]) {
   test(`RSS does not downgrade ${error.name} from the gateway into provider health`, async () => {
     const { db, repo, ctx } = setup();
     try {
-      ctx.execution = execution();
       ctx.indexerFeedGateway = { page: async () => { throw error; } };
       await expect(syncIndexerFeeds(ctx)).rejects.toBe(error);
       expect(repo.releaseInbox.feed(feedIdentity(source, "movie"))).toMatchObject({
@@ -77,10 +63,10 @@ for (const response of ["success", "failure"] as const) {
       const { db, repo, ctx } = setup();
       try {
         let changed = false;
-        const control = change === "cancellation" ? new LostLease("fixture") : new LostLease("fixture");
-        ctx.execution = { ...execution(), assertActive() {
+        const control = change === "cancellation" ? new DOMException("Cancelled", "AbortError") : new LostLease("fixture");
+        ctx.assertOperationActive = () => {
           if (changed && change !== "configuration") throw control;
-        } };
+        };
         ctx.indexerFeedGateway = { page: async () => {
           changed = true;
           if (change === "configuration") {
@@ -102,13 +88,9 @@ for (const response of ["success", "failure"] as const) {
   }
 }
 
-test("bare successful page checkpoints remain replayable without calling the gateway", async () => {
+test("a successful empty page records the poll", async () => {
   const { db, repo, ctx } = setup();
   try {
-    ctx.indexerFeedGateway = { page: async () => { throw new Error("Legacy page should replay"); } };
-    ctx.execution = { ...execution(), run: async <T>(name: string, handler: () => T | Promise<T>): Promise<T> =>
-      name.endsWith(":page:0") ? emptyPage as T : handler(),
-    };
     expect(await syncIndexerFeeds(ctx)).toBe("done");
     expect(repo.releaseInbox.feed(feedIdentity(source, "movie"))!.last_success_at).not.toBeNull();
   } finally { db.close(); }

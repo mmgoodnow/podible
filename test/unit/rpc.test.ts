@@ -540,7 +540,7 @@ describe("json-rpc handler", () => {
     }
   });
 
-  test("jobs.retry records a retry consumed by Reflow and rejects non-retryable jobs", async () => {
+  test("jobs.retry records a retry consumed by the worker and rejects non-retryable jobs", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
     const repo = new BooksRepo(db);
@@ -549,10 +549,8 @@ describe("json-rpc handler", () => {
     const failed = repo.createJob({ type: "metadata_hydration", maxAttempts: 1 });
     let attempts = 0;
     const runtime = await testWorker({ repo, getSettings: () => repo.getSettings(), onLog() {} }, {
-      processJob: async (ctx) => {
-        await ctx.execution!.run("retryable-work", () => {
-          if (++attempts === 1) throw new Error("temporary failure");
-        });
+      processJob: async () => {
+        if (++attempts === 1) throw new Error("temporary failure");
         return "done";
       },
     });

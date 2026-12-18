@@ -59,7 +59,6 @@ export function machineHandlers(ctx: WorkerContext, options: Options = {}): Reco
 
 // Each call runs at most one lease; SQLite controls concurrency.
 export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
-  if (ctx.execution) throw new Error("Cannot combine application and journal execution");
   if (options.stallMs !== undefined) validateStallMs(options.stallMs);
   const locks = ctx.activeLocks ??= new Set();
   const nextJob = createAdmission(ctx.repo, locks, options.leaseMs);

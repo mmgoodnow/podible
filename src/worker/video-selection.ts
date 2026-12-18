@@ -13,7 +13,6 @@ import { z } from "zod";
 import { refreshFeedOffer, refreshFeedOffers } from "../media/feed-offers";
 import { releaseOfferSchema, type ReleaseOffer } from "../media/release-offer";
 import type { ReleaseSearch } from "../media/offers";
-import { durableStep } from "./context";
 import { providerStep, waitForIndexers } from "./provider-step";
 import { readSelection, rememberSelectedCopies } from "../media/selected-copies";
 import { rankings } from "../media/ranking";
@@ -53,7 +52,7 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
   release(plan:P,offer:ReleaseOffer,review:T,restored:boolean):R;
   reject?(review:T):string|undefined;
   repair?():number|null;
-  miss(reason?:string):{message:string; decision?:object; report?(message:string,blocked:boolean):void; step?:string};
+  miss(reason?:string):{message:string; decision?:object; report?(message:string,blocked:boolean):void};
   promotion?:{valid():unknown; stop(message:string):"done"; stale:string; exhausted:string; defer(review:T,copies:ReleaseOffer[]):T};
   packs?:ReturnType<typeof packEvidence> & {
     source(plan:P):TvSource|null;
@@ -98,7 +97,6 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
   const withinLimit = (offer:ReleaseOffer) => fixed || (offer.sizeBytes ?? 0) <= (maximumBytes ?? Infinity);
   const eligible = (offer:ReleaseOffer) => withinLimit(offer) && !history.excludes(offer.key,offer.infoHash) &&
     !repo.releaseHealth.isOfferBlocked(offer);
-  const prefixFor = (position:number) => scope.media+":attempt:"+position;
   async function choose(position:number) {
     const sources = searchSources(input,history,eligible);
     const inScope = (offer:ReleaseOffer) => input.kind === "search" ||
@@ -125,57 +123,49 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
       if (reason) return new RejectedRelease(reason,offer.key,offer.infoHash ?? undefined);
       return {offer,review:saved.review,restored:true};
     }
-    const options = spec.query(position,false), prefix = prefixFor(position);
+    const options = spec.query(position,false);
     for (const [index,source] of sources.entries()) {
       active();
       options.starting?.(source.kind);
-      // Keep the first receipt stable. A recovery search in this same
-      // position must not replay the preceding feed miss.
-      const base = index ? prefix+":replacement" : prefix;
-      const phase = (wave:number) => wave ? base+":indexer-wave:"+wave : base;
       const choice = await discover({
-        search: wave => providerStep<ReleaseSearch>(ctx,phase(wave)+":search",async () =>
+        search: wave => providerStep<ReleaseSearch>(ctx,async () =>
           source.kind === "search" ? options.search(wave) : {offers:source.offers,warnings:[]}),
         async review(batch,wave) {
           const offers = refreshFeedOffers(repo,scope.media,batch.offers).filter(eligible);
           const repair = spec.repair?.() ?? null;
-          const key = phase(wave)+":select"+(repair === null ? "" : ":nuke:"+repair);
-          const result = await durableStep(ctx,key,async () => {
+          active();
+          // Alias searches may expand the inventory. Only the provider's
+          // response can add a listing, never a recommendation itself.
+          const inventory = new Map(offers.map(o => [o.key,o]));
+          const picked = await options.review(offers,{
+            discovered: source.kind === "search" ? found => {
+              for (const row of found) if (!inventory.has(row.key) && eligible(row)) inventory.set(row.key,row);
+            } : undefined,
+            limited:source.kind !== "search",repair,
+            allowDecisions:position === 0 && !wave && input.kind === "search" && repair === null &&
+              offers.length === batch.offers.length && !batch.deferred?.length && !batch.warnings.length,
+          });
+          if (input.kind === "fixed" && picked.offer?.key !== input.offer.key)
+            throw new Error("The selected manual release did not pass semantic review");
+          // A review chooses a key. The provider owns the download identity.
+          const {review} = picked;
+          const offer = picked.offer && inventory.get(picked.offer.key);
+          if (offer === undefined) throw new Error("Selection references an unknown release");
+          if (offer && history.excludes(offer.key,offer.infoHash)) throw new Error("Selection repeated a retained failed release");
+          const optional = (candidate:ReleaseOffer) => {
+            const known = inventory.get(candidate.key);
+            return known && known.key !== offer?.key && eligible(known) ? [known] : [];
+          };
+          const copies = (picked.matchingOffers ?? []).flatMap(optional);
+          const alternatives = fixed || promotion ? [] :
+            (picked.alternatives ?? []).flatMap(alt => optional(alt.offer).map(offer => ({...alt,offer})));
+          const result = {offer,review,matchingOffers:copies,deferred:picked.deferred};
+          repo.transaction(() => {
             active();
-            // Alias searches may expand the inventory. Only the provider's
-            // response can add a listing, never a recommendation itself.
-            const inventory = new Map(offers.map(o => [o.key,o]));
-            const picked = await options.review(offers,{
-              discovered: source.kind === "search" ? found => {
-                for (const row of found) if (!inventory.has(row.key) && eligible(row)) inventory.set(row.key,row);
-              } : undefined,
-              limited:source.kind !== "search",repair,
-              allowDecisions:position === 0 && !wave && input.kind === "search" && repair === null &&
-                offers.length === batch.offers.length && !batch.deferred?.length && !batch.warnings.length,
-            });
-            if (input.kind === "fixed" && picked.offer?.key !== input.offer.key)
-              throw new Error("The selected manual release did not pass semantic review");
-            // A review chooses a key. The provider owns the download identity.
-            const {review} = picked;
-            const offer = picked.offer && inventory.get(picked.offer.key);
-            if (offer === undefined) throw new Error("Selection references an unknown release");
-            if (offer && history.excludes(offer.key,offer.infoHash)) throw new Error("Selection repeated a retained failed release");
-            const optional = (candidate:ReleaseOffer) => {
-              const known = inventory.get(candidate.key);
-              return known && known.key !== offer?.key && eligible(known) ? [known] : [];
-            };
-            const copies = (picked.matchingOffers ?? []).flatMap(optional);
-            const alternatives = fixed || promotion ? [] :
-              (picked.alternatives ?? []).flatMap(alt => optional(alt.offer).map(offer => ({...alt,offer})));
-            const selection = {offer,review,matchingOffers:copies,deferred:picked.deferred};
-            repo.transaction(() => {
-              active();
-              const id = !offer ? undefined : promotion
-                ? save(position,offer,promotion.defer(review,copies),"defer")
-                : save(position,offer,review,copies,alternatives);
-              run.repo.decision(acquisitionId,{...spec.decision(selection,id),attempt:position});
-            });
-            return selection;
+            const id = !offer ? undefined : promotion
+              ? save(position,offer,promotion.defer(review,copies),"defer")
+              : save(position,offer,review,copies,alternatives);
+            run.repo.decision(acquisitionId,{...spec.decision(result,id),attempt:position});
           });
           const invalidated = !result.offer && repair === null && spec.repair?.() != null;
           return {result,picked:!!result.offer,invalidated,deferred:result.deferred};
@@ -183,7 +173,7 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
         async wait(deferred,wave) {
           active();
           options.waiting?.(deferred.map(row => row.provider),wave);
-          await waitForIndexers(ctx,phase(wave)+":wait-indexers",deferred,wave);
+          await waitForIndexers(ctx,deferred,wave);
         },
       });
       if (choice.offer && repo.releaseHealth.isOfferBlocked(choice.offer))
@@ -255,9 +245,8 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
     const message = history.capacityBlocked ? capacityStop : miss.message;
     if (miss.report) miss.report(message,history.capacityBlocked);
     else emit("blocked","blocked",message);
-    const close = () => run.repo.finishAcquisition(acquisitionId);
-    if (miss.step) await durableStep(ctx,miss.step,close);
-    else close();
+    active();
+    run.repo.finishAcquisition(acquisitionId);
     return "done" as const;
   }
 
@@ -286,10 +275,9 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
         alternatives.insertRetained(...available.map(row => packs.reuse(row.source,row.skipFileIndexes)));
         return "retry" as const;
       }
-      const prefix = prefixFor(position);
-      const live = await durableStep(ctx,prefix+":pack-candidate-v2",packs.candidates);
+      const live = await packs.candidates();
       for (const row of live) {
-        if (!packs.blocked(row.source) && (await packs.coverPack(prefix+":pack-coverage:"+row.id,row.source)).length === packs.count)
+        if (!packs.blocked(row.source) && (await packs.coverPack(row.source)).length === packs.count)
           return packs.sibling(plan,row,review.reason);
       }
       if ((!position && packs.scopedRetry) || position+1 < (discovery.end ?? 0)) return "retry" as const;
@@ -344,7 +332,6 @@ export function movieSelection(run:MovieRun) {
     },
     release:(attempt,offer,review,restored) => ({attempt,prefix:"movie:attempt:"+attempt,offer,selection:{...review,offerKey:offer.key},restored}),
     miss:reason => ({
-      step:reason === undefined ? "movie:finish-exhausted" : "movie:finish-no-candidate",
       message:reason === undefined ? "Acquisition attempts exhausted; inspect releases or retry to search again" : current ? reason : "No matching release has been found yet. Watching incoming indexer releases automatically.",
       report:(message,blocked) => emit("blocked",current ? "retained" : blocked || reason === undefined ? "blocked" : "waiting",message),
     }),
@@ -375,13 +362,13 @@ function packEvidence(run:TvRun,single:(item:Episode) => Search<PackReview>) {
   // A paused add may still be waiting for its writer to start it.
   const canWaitForPack = (seen:TorrentSnapshot) => !seen.complete && seen.state !== "seeding" &&
     !seen.seedOnly && !seen.integrityError && seen.errorKind !== "storage";
-  const coverPack = (name:string,source:TvSource) => durableStep(ctx,name,async () => {
+  async function coverPack(source:TvSource) {
     active();
     try {
       const matches = await services.decider(entry).matchPack?.({entry,episodes,title:source.title,files:source.manifest.files});
       return [...new Set(matches)].filter(item => snapshot.episodeIds.includes(item));
     } catch { return []; }
-  });
+  }
   return {
     count:episodes.length,single,missing:run.missing,splittable:!intake.stalledPacks,
     scopedRetry:!!intake.searchGroup && !intake.feedOffers?.length,
@@ -414,10 +401,9 @@ function packEvidence(run:TvRun,single:(item:Episode) => Search<PackReview>) {
       return viable;
     },
     async split() {
-      const committed = await durableStep(ctx,"tv:split-stalled-pack",() => ctx.repo.transaction(() => {
+      const committed = ctx.repo.transaction(() => {
         active();
         const prior = repo.acquisition(id);
-        // The application transaction can precede the workflow receipt.
         if (prior?.finished_at) return Boolean(JSON.parse(prior.decision_json ?? "{}").splitStalledPack);
         const missing = new Set(run.missing().map(item => item.id));
         const split = history.splitAfterStall(intake.stalledPacks ? "already-split" : "splittable",snapshot.episodeIds,missing);
@@ -428,7 +414,7 @@ function packEvidence(run:TvRun,single:(item:Episode) => Search<PackReview>) {
         repo.event(target.id,id,"tv-acquisition:"+id+":pack-fallback","replacing",
           "Pack downloads stalled; searching for the remaining episodes in smaller groups");
         return true;
-      }));
+      });
       if (committed) ctx.onAcquisitionChange?.();
       return committed;
     },

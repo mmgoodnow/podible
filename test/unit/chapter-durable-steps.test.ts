@@ -5,34 +5,17 @@ import os from "node:os";
 import path from "node:path";
 
 import { initializeApplication } from "../../src/db";
-import { processChapterAnalysisJob, loadStoredManifestationTranscriptPayload } from "../../src/library/chapter-analysis";
+import { loadStoredManifestationTranscriptPayload } from "../../src/library/chapter-analysis";
 import { chapterArtifactStep } from "../../src/library/chapter-execution";
 import type { ChapterCurationContext } from "../../src/library/chapter-curation-tools";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
-import type { WorkerContext } from "../../src/worker/context";
+import { z } from "zod";
+import { advanceChapters } from "../../src/worker/chapter-operation";
+import { claimJob } from "../../src/worker/operation-admission";
 
-// File-backed journal models replay of completed steps without coupling these
-// domain acceptance tests to the worker/runtime's own lease tests.
-function journal(db: Database, afterStep?: (name: string) => void) {
-  db.run("CREATE TABLE IF NOT EXISTS chapter_test_steps (name TEXT PRIMARY KEY, value TEXT NOT NULL)");
-  let active = true;
-  const execution: NonNullable<WorkerContext["execution"]> = {
-    key: "chapter-test-run",
-    assertActive() { if (!active) throw new Error("stale chapter owner"); },
-    async run<T>(name: string, handler: () => T | Promise<T>): Promise<T> {
-      execution.assertActive();
-      const saved = db.query("SELECT value FROM chapter_test_steps WHERE name = ?").get(name) as { value: string } | null;
-      if (saved) return JSON.parse(saved.value).value as T;
-      const value = await handler();
-      execution.assertActive();
-      db.run("INSERT INTO chapter_test_steps VALUES (?, ?)", [name, JSON.stringify({ value })]);
-      afterStep?.(name);
-      return value;
-    },
-    async sleep() {},
-  };
-  return { execution, cancel() { active = false; } };
+function expire(db: Database) {
+  db.exec("UPDATE operations SET due_ms=0 WHERE kind='chapter_analysis'");
 }
 
 async function fixture() {
@@ -59,63 +42,76 @@ async function fixture() {
   const job = repo.createJob({ type: "chapter_analysis", bookId: book.id,
     payload: { manifestationId: manifestation.id, ebookAssetId: ebook.id } });
   const ctx = { repo, getSettings: () => defaultSettings({ agents: { apiKey: "fake", timeoutMs: 1000 } }), onLog() {} };
-  return { root, db, dbPath, repo, manifestation, job, ctx };
+  await advanceChapters(ctx, claimJob(repo, "chapter_analysis")!);
+  const advance = (deps: Parameters<typeof advanceChapters>[2], current = repo) =>
+    advanceChapters({ ...ctx, repo: current }, claimJob(current, "chapter_analysis")!, deps);
+  return { root, db, dbPath, repo, manifestation, job, advance };
 }
 
 describe("durable chapter pipeline", () => {
   test.each(["chunk", "publication"])("resumes after %s checkpoint and reopening without repeating paid chunks", async (interruption) => {
     const f = await fixture();
+    let interrupted = false;
     let paid = 0;
     let curated = 0;
-    let fail = true;
     const deps = {
       loadEpubEntries: async () => [],
-      extractChunkClip: async () => path.join(f.root, "clip.mp3"),
+      extractChunkClip: async () => {
+        if (interruption === "chunk" && paid === 1 && !interrupted) {
+          interrupted = true;
+          expire(f.db);
+        }
+        return path.join(f.root, "clip.mp3");
+      },
       transcribeChunk: async () => { paid++; return { words: [{ raw: "hello", token: "hello", startMs: 1000, endMs: 2000 }], segments: [] }; },
       runAgenticCuration: async () => { curated++; return { result: null, finalOutput: null, newItems: [], rawResponses: [] }; },
     };
     try {
-      const first = journal(f.db, (name) => {
-        if ((interruption === "chunk" ? name.startsWith("chapter:asset:") : name === "chapter:publish-transcript") && fail) {
-          fail = false;
-          throw new Error("process interrupted");
-        }
-      });
-      await expect(processChapterAnalysisJob({ ...f.ctx, execution: first.execution }, f.job, deps)).rejects.toThrow("process interrupted");
+      if (interruption === "chunk") {
+        await expect(f.advance(deps)).rejects.toThrow("lost exclusive ownership");
+      } else {
+        await f.advance(deps);
+        expect(f.repo.chapters.transcript(f.manifestation.id)?.status).toBe("succeeded");
+      }
       expect(paid).toBe(interruption === "chunk" ? 1 : 2);
       f.db.close();
       const reopened = new Database(f.dbPath);
       try {
         const repo = new BooksRepo(reopened);
-        await processChapterAnalysisJob({ ...f.ctx, repo, execution: journal(reopened).execution }, f.job, deps);
+        if (interruption === "chunk") await f.advance(deps, repo);
+        const claim = claimJob(repo, "chapter_analysis")!;
+        expect(claim.stage).toBe("curate");
+        expect(JSON.parse(claim.state_json!).transcript).toBe(repo.chapters.transcript(f.manifestation.id)?.transcript_path);
+        expect(claim.state_json).not.toContain('"words":');
+        await advanceChapters({ repo, getSettings: () => defaultSettings({ agents: { apiKey: "fake", timeoutMs: 1000 } }), onLog() {} }, claim, deps);
+        expect(repo.getJob(f.job.id)?.status).toBe("succeeded");
         expect(paid).toBe(2);
         expect(curated).toBe(1);
         const transcript = await loadStoredManifestationTranscriptPayload(repo, f.manifestation.id);
         expect(transcript?.words.map((w) => w.startMs)).toEqual([1000, 61_000]);
         expect(repo.chapters.transcript(f.manifestation.id)?.status).toBe("succeeded");
         expect(repo.chapters.analysis(f.manifestation.id)?.status).toBe("succeeded");
-        const steps = reopened.query("SELECT value FROM chapter_test_steps").all() as { value: string }[];
-        expect(steps.every((s) => !s.value.includes('"words":'))).toBe(true);
       } finally { reopened.close(); }
     } finally { try { f.db.close(); } catch {} await rm(f.root, { recursive: true, force: true }); }
   });
 
   test.each(["transcription", "curation"])("stale owner during %s cannot publish or mark failure", async (stage) => {
     const f = await fixture();
-    const owner = journal(f.db);
     try {
-      await expect(processChapterAnalysisJob({ ...f.ctx, execution: owner.execution }, f.job, {
+      const deps = {
         loadEpubEntries: async () => [],
         extractChunkClip: async () => path.join(f.root, "clip.mp3"),
         transcribeChunk: async () => {
-          if (stage === "transcription") owner.cancel();
+          if (stage === "transcription") expire(f.db);
           return { words: [{ raw: "hello", token: "hello", startMs: 1000, endMs: 2000 }], segments: [] };
         },
         runAgenticCuration: async () => {
-          owner.cancel();
+          expire(f.db);
           return { result: null, finalOutput: null, newItems: [], rawResponses: [] };
         },
-      })).rejects.toThrow("stale chapter owner");
+      };
+      if (stage === "curation") await f.advance(deps);
+      await expect(f.advance(deps)).rejects.toThrow("lost exclusive ownership");
       expect(f.repo.chapters.analysis(f.manifestation.id)?.status).not.toBe("succeeded");
       expect(f.repo.chapters.analysis(f.manifestation.id)?.status).not.toBe("failed");
       if (stage === "transcription") expect(f.repo.chapters.transcript(f.manifestation.id)?.status).not.toBe("succeeded");
@@ -125,9 +121,8 @@ describe("durable chapter pipeline", () => {
   test("curation resumes completed node decisions after ownership loss", async () => {
     const f = await fixture();
     const calls: number[] = [];
-    const first = journal(f.db, (name) => {
-      if (name === "chapter:curation:node:1") first.cancel();
-    });
+    let resuming = false;
+    const decision = z.object({ accepted: z.boolean(), node: z.number() });
     const deps = {
       loadEpubEntries: async () => [],
       extractChunkClip: async () => path.join(f.root, "clip.mp3"),
@@ -136,16 +131,23 @@ describe("durable chapter pipeline", () => {
         for (const node of [1, 2]) {
           await chapterArtifactStep(ctx, `chapter:curation:node:${node}`, async () => {
             calls.push(node);
-            return { accepted: true, node };
-          });
+            return { accepted: true, node, evidence: "large transcript ".repeat(1000) };
+          }, decision);
+          if (node === 1 && calls.length === 1 && !resuming) expire(f.db);
         }
         return { result: null, finalOutput: null, newItems: [], rawResponses: [] };
       },
     };
     try {
-      await expect(processChapterAnalysisJob({ ...f.ctx, execution: first.execution }, f.job, deps)).rejects.toThrow("stale chapter owner");
+      await f.advance(deps);
+      await expect(f.advance(deps)).rejects.toThrow("lost exclusive ownership");
+      const state = f.repo.operations.get(f.repo.getJobExecution(f.job.id)!.run_id)!.state_json!;
+      expect(Object.values(JSON.parse(state).decisions)).toEqual([{ accepted: true, node: 1 }]);
+      expect(state.length).toBeLessThan(1000);
+      expect(state).not.toContain("large transcript");
+      resuming = true;
       expect(calls).toEqual([1]);
-      await processChapterAnalysisJob({ ...f.ctx, execution: journal(f.db).execution }, f.job, deps);
+      await f.advance(deps);
       expect(calls).toEqual([1, 2]);
       expect(f.repo.chapters.analysis(f.manifestation.id)?.status).toBe("succeeded");
     } finally { f.db.close(); await rm(f.root, { recursive: true, force: true }); }
@@ -153,7 +155,6 @@ describe("durable chapter pipeline", () => {
 
   test.each(["cancelled", "failed"])("%s replacement retains the last successful transcript", async (outcome) => {
     const f = await fixture();
-    const owner = journal(f.db);
     try {
       const transcriptPath = path.join(f.root, "successful-transcript.json");
       const content = JSON.stringify({ version: 1, text: "previous success", words: [{ text: "previous", token: "previous", startMs: 100, endMs: 200 }] });
@@ -161,33 +162,16 @@ describe("durable chapter pipeline", () => {
       f.repo.chapters.saveTranscript({ manifestationId: f.manifestation.id, status: "succeeded", source: "whisper_transcript",
         algorithmVersion: "existing", fingerprint: "older-audio-fingerprint", transcriptPath, error: null });
       const before = f.repo.chapters.transcript(f.manifestation.id);
-      await expect(processChapterAnalysisJob({ ...f.ctx, execution: owner.execution }, f.job, {
+      await expect(f.advance({
         loadEpubEntries: async () => [],
         extractChunkClip: async () => path.join(f.root, "clip.mp3"),
         transcribeChunk: async () => {
-          if (outcome === "cancelled") owner.cancel();
+          if (outcome === "cancelled") expire(f.db);
           throw new Error("replacement failed");
         },
-      })).rejects.toThrow(outcome === "cancelled" ? "stale chapter owner" : "replacement failed");
+      })).rejects.toThrow(outcome === "cancelled" ? "lost exclusive ownership" : "replacement failed");
       expect(f.repo.chapters.transcript(f.manifestation.id)).toEqual(before);
       expect(await Bun.file(transcriptPath).text()).toBe(content);
     } finally { f.db.close(); await rm(f.root, { recursive: true, force: true }); }
-  });
-
-  test("curation artifacts resume completed decisions and keep large evidence out of the journal", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "podible-curation-durable-"));
-    const db = new Database(path.join(root, "steps.sqlite"));
-    let calls = 0;
-    const ctx = { execution: journal(db).execution };
-    try {
-      const decide = async () => { calls++; return { accepted: true, evidence: "large transcript ".repeat(1000) }; };
-      const first = await chapterArtifactStep(ctx, "curation:node:1", decide);
-      const replay = await chapterArtifactStep(ctx, "curation:node:1", decide);
-      expect(replay).toEqual(first);
-      expect(calls).toBe(1);
-      const row = db.query("SELECT value FROM chapter_test_steps").get() as { value: string };
-      expect(row.value.length).toBeLessThan(1000);
-      expect(row.value).not.toContain("large transcript");
-    } finally { db.close(); await rm(root, { recursive: true, force: true }); }
   });
 });

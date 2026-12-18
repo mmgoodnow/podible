@@ -18,7 +18,7 @@ import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { publishTvVersion, tvRoots } from "../../src/tv/publication";
 import { tvSourceFiles } from "../../src/tv/source-reuse";
-import type { WorkerContext } from "../../src/worker/context";
+import { claimMaintenance } from "./pressure";
 
 export async function packFixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "tv-pack-retirement-")));
@@ -118,9 +118,8 @@ export async function packFixture() {
       return plexVerified;
     } } };
   const job = repo.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
-  const context = (owner = repo): WorkerContext => ({ repo: owner, getSettings: () => owner.getSettings(), onLog() {}, activeLocks: new Set(["*"]), execution: {
-    key: randomUUID(), assertActive() {}, async run(_name, action) { return action(); }, async sleep() {},
-  } });
+  let owned: ReturnType<typeof claimMaintenance> | undefined;
+  const context = (owner = repo) => (owned ??= claimMaintenance(owner, job.id))(owner);
   const locator = (index = 0) => ({ source: "screen" as const, clientId, infoHash: old[index]!.ref.nativeId,
     packNomination: { targetId, packVersionId: pack.versionId }, operationId: randomUUID() });
   const execute = (options: TorrentRetirementAdapters = {}, input = locator()) =>

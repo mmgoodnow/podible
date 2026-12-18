@@ -1,7 +1,11 @@
 import { expect, test } from "bun:test";
 import type { TorrentSnapshot } from "../../src/media/torrent-client";
 import { publishWhenVerified, waitForTorrentCompletion } from "../../src/worker/media-completion";
-import type { WorkerContext } from "../../src/worker/context";
+import { Database } from "bun:sqlite";
+import { initializeApplication } from "../../src/db";
+import { BooksRepo } from "../../src/repo";
+import { OperationStore } from "../../src/db/operations";
+import { acquisitionTurn } from "../../src/worker/transfer-wait";
 import { downloadNetworkProbe } from "../../src/worker/download-network";
 import { publicationWait } from "../../src/worker/publication-wait";
 import { publicationCursor, verificationStage } from "../../src/media/publication-cursor";
@@ -32,21 +36,43 @@ const base: TorrentSnapshot = {
   message: "Tracker unavailable", errorKind: "tracker", observedAt: "2026-01-01T00:00:00Z",
 };
 
+async function observeTurns(ctx: Parameters<typeof waitForTorrentCompletion>[0],
+  watch: Parameters<typeof waitForTorrentCompletion>[2], elapsed: (delay: number) => void, revokeOnProbe = false) {
+  using db = new Database(":memory:");
+  initializeApplication(db);
+  const repo = new BooksRepo(db);
+  const job = repo.createJob({ type: "tv_acquire", payload: { acquisitionId: 1 } });
+  const id = repo.getJobExecution(job.id)!.run_id;
+  let now = Date.now();
+  const ops = new OperationStore(db, () => {}, () => now);
+  for (;;) {
+    const claim = ops.claim(job.type, { id, concurrency: 1, leaseMs: 30_000 })!;
+    const assertOperationActive = () => {
+      if (ops.get(id)?.lease !== claim.lease) throw new Error("Lost claim");
+    };
+    const downloadNetworkAvailable = revokeOnProbe ? async () => { ops.cancel(id); return true; } : ctx.downloadNetworkAvailable;
+    const turn = await acquisitionTurn(ops, claim, ({transferWait}) =>
+      waitForTorrentCompletion({ ...ctx, transferWait, assertOperationActive, downloadNetworkAvailable }, "watch", watch), () => now);
+    if (!turn.parked) {
+      ops.advance(claim, () => ({to:"done"}));
+      return turn.result;
+    }
+    ops.advance(claim, () => turn.next);
+    const row = ops.get(id)!;
+    expect(row.status).toBe("waiting");
+    elapsed(row.due_ms - now);
+    now = row.due_ms;
+  }
+}
+
 for (const mode of ["poll", "shared"] as const) {
   function simulate(samples: Partial<TorrentSnapshot>[], network: boolean[]) {
     let time = Date.parse(base.observedAt);
     const delays: number[] = [];
-    const wait = async (_name: string, delay: number) => {
-      delays.push(delay);
-      time += delay;
-    };
-    const execution: NonNullable<WorkerContext["execution"]> = {
-      key: "fixture", assertActive() {}, run: async (_name, work) => work(), sleep: wait,
-    };
-    const result = waitForTorrentCompletion({ execution, downloadNetworkAvailable: async () => {
+    const result = observeTurns({ downloadNetworkAvailable: async () => {
       if (!network.length) throw new Error("Unexpected network probe");
       return network.shift()!;
-    } }, "watch", {
+    } }, {
       ref: base.ref, location: base.location, stallMs: 10_000, pollMs: 10_000,
       readyForInspection: mode === "shared" ? async () => true : undefined,
       observe: async () => {
@@ -54,7 +80,7 @@ for (const mode of ["poll", "shared"] as const) {
         return { ...base, ...samples.shift(), observedAt: new Date(time).toISOString() };
       },
       resume: async () => { throw new Error("Should not resume"); },
-    });
+    }, delay => { delays.push(delay); time += delay; });
     return { result, delays };
   }
   test(`${mode}: tracker warning waits; progress renews the stall window, not the 24-hour deadline`, async () => {
@@ -88,29 +114,20 @@ test.each(["stuck", "progress", "offline", "shared", "limit", "offline limit", "
     const elapsed = scenario === "limit" ? 24 * 60 : scenario === "offline limit" ? 24 * 60 - 1 : 11;
     let now = startedAt + elapsed * minute;
     let online = !scenario.startsWith("offline");
-    let active = true;
     const starts: number[] = [];
-    const execution: NonNullable<WorkerContext["execution"]> = {
-      key: "inactive", run: async (_, work) => work(),
-      assertActive() { if (!active) throw new Error("Lost claim"); },
-      async sleep(_, delay) {
-        now += delay;
-        if (now > startedAt + (elapsed + 15) * minute) throw new Error("Unbounded inactive wait");
-        online = true;
-      },
-    };
-    const result = waitForTorrentCompletion({
-      execution, downloadNetworkAvailable: async () => {
-        if (scenario === "lost claim") active = false;
-        return online;
-      },
-    }, "watch", {
+    const result = observeTurns({
+      downloadNetworkAvailable: async () => online,
+    }, {
       ref: base.ref, location: base.location, pollMs: 5 * minute,
       initialProgress: () => ({ startedAt, progressedAt: startedAt, lastBytes: 0 }),
       observe: async () => ({ ...base, state: "inactive", observedAt: new Date(now).toISOString(),
         bytesDone: scenario === "progress" && starts.length ? 10 : 0 }),
       resume: scenario === "shared" ? undefined : async () => { starts.push((now - startedAt) / minute); },
-    });
+    }, delay => {
+      now += online ? 5 * minute : delay;
+      if (now > startedAt + (elapsed + 15) * minute) throw new Error("Unbounded inactive wait");
+      online = true;
+    }, scenario === "lost claim");
     if (scenario === "lost claim") await expect(result).rejects.toThrow("Lost claim");
     else expect((await result).complete).toBe(false);
     const expected = { stuck: [11, 16], progress: [11, 16, 21], offline: [12, 17] };
@@ -119,18 +136,10 @@ test.each(["stuck", "progress", "offline", "shared", "limit", "offline limit", "
 
 test("a storage error retries the client read rather than persisting a failed snapshot", async () => {
   let reads = 0;
-  const saved = new Map<string, unknown>();
-  const execution: NonNullable<WorkerContext["execution"]> = {
-    key: "test", assertActive() {}, async sleep(_,delay) { expect(delay).toBe(60_000); },
-    async run<T>(name: string, work: () => T | Promise<T>) {
-      if (!saved.has(name)) saved.set(name, await work());
-      return saved.get(name) as T;
-    },
-  };
-  const run = () => waitForTorrentCompletion({ execution }, "retry", {
+  const run = () => observeTurns({}, {
     ref: base.ref, location: base.location,
     observe: async () => ++reads === 1 ? { ...base, errorKind: "storage" } : { ...base, state:"seeding",complete: true },
-  });
+  }, delay => expect(delay).toBe(60_000));
   expect((await run()).complete).toBe(true);
   expect(reads).toBe(2);
 });

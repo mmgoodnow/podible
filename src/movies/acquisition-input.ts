@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { openVideoAttempt, startReview } from "../worker/video-attempt";
 import type { JobRow } from "../app-types";
-import { durableStep, type WorkerContext } from "../worker/context";
+import { type WorkerContext } from "../worker/context";
 import { assessVideoUpgrade, evaluateVideoQuality, videoQualityPolicySchema } from "@podible/video/quality";
 import type { MovieServices } from "./operations";
 import { assessConfirmedNukeReplacement } from "../media/release-health";
@@ -48,12 +48,9 @@ export async function prepareMovie(
   const movie = target && repo.movie(target.movie_id);
   if (!target || !movie) throw Error("Invalid movie acquisition identity");
   const roots = configuredRoots();
-  const configuration = await durableStep(ctx, "movie:configuration", () =>
-    movieConfigurationIdentity(ctx,services),
-  );
+  const configuration = movieConfigurationIdentity(ctx,services);
   const active = () => {
     ctx.assertOperationActive?.();
-    ctx.execution?.assertActive();
     if (movieConfigurationIdentity(ctx,services) !== configuration)
       throw new Error(
         "Movie storage/client configuration changed; start a new acquisition",
@@ -74,15 +71,14 @@ export async function prepareMovie(
       verifying.versionId !== (pinned.publication?.versionId ?? pinned.reusedVersionId)))
     throw new Error("Pending movie publication changed identity");
   const manual = { manualOffer, feedOffers };
-  const initial = await durableStep(ctx, "movie:target-snapshot", () => {
-    const repairs = ctx.repo.contentLoss.retryDownloads({ namespace: "movie-target", id: String(target.id) });
-    const retry = new Set(repairs.map(d => d.offer_key));
-    // Eviction permits selection again, not missing-seed recovery.
-    const retired = target.active_version_id === null
-      ? ctx.repo.releaseHealth.importedMovieSources(target.id, ctx.repo.retention.retiredFileIds(target.id))
-      : null;
-    const prior = repo.downloads(target.id).filter(download => !retry.has(download.offer_key) && !retired?.has(download.id));
-    return {
+  const repairs = ctx.repo.contentLoss.retryDownloads({ namespace: "movie-target", id: String(target.id) });
+  const retry = new Set(repairs.map(d => d.offer_key));
+  // Eviction permits selection again, not missing-seed recovery.
+  const retired = target.active_version_id === null
+    ? ctx.repo.releaseHealth.importedMovieSources(target.id, ctx.repo.retention.retiredFileIds(target.id))
+    : null;
+  const prior = repo.downloads(target.id).filter(download => !retry.has(download.offer_key) && !retired?.has(download.id));
+  const initial = {
     policy: JSON.parse(target.policy_json),
     current: target.active_version_id
       ? repo.version(target.active_version_id)!.facts
@@ -91,7 +87,7 @@ export async function prepareMovie(
     priorKeys: prior.map(download => download.offer_key),
     priorHashes: prior.map(download => download.native_id),
     lossRecoveryKeys: [...retry],
-  }; });
+  };
   const policy = videoQualityPolicySchema.parse(initial.policy);
   // Compare inside the transaction that commits a new choice. Do not
   // prevent reconciliation of an add the client may have accepted already.

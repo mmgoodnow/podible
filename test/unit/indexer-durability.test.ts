@@ -80,7 +80,7 @@ describe("safe indexer failures and backoff", () => {
     expect(await empty.search([source], "Dune", "audio")).toEqual({ results: [], failures: [] });
   });
 
-  test("fetch errors are sanitized, but Reflow ownership errors are not swallowed", async () => {
+  test("fetch errors are sanitized, but worker ownership errors are not swallowed", async () => {
     const broken = new TorznabSearchClient(async (url) => { throw new Error(`fetch failed ${url.href}`); });
     const batch = await broken.search([source], "Dune", "audio");
     expect(batch.failures[0]?.kind).toBe("unavailable");
@@ -260,88 +260,43 @@ describe("book discovery and durable search phases", () => {
     } finally { await server.stop(true); }
   });
 
-  test("legacy array checkpoint replays without fetching or changing the selection name", async () => {
-    const steps: string[] = [];
-    const ctx = { getSettings() { throw new Error("must replay"); }, onLog() {}, execution: {
-      key: "fixture", assertActive() {}, async sleep() { throw new Error("must not wait"); },
-      async run<T>(name: string, handler: () => T | Promise<T>): Promise<T> {
-        steps.push(name);
-        return name === "audio:search" ? [] as T : handler();
-      },
-    } } as unknown as WorkerContext;
-    const decision = await selectWithIndexerRecovery(ctx, { query: "Dune", media: "audio", jobId: 1, bookId: 1 }, async (_results, name) => {
-      expect(name).toBe("audio:selection");
-      return { selections: [] };
-    });
-    expect(decision.selections).toHaveLength(0);
-    expect(steps).toEqual(["audio:search"]);
-  });
-
-  test("deferred checkpoints wait, use fresh retry phases, and allow completed replay", async () => {
-    const checkpoints = new Map<string, unknown>([["audio:search", { kind: "indexer-search-deferred", results: [], failures: [{ provider: "MAM", kind: "unavailable", status: 429, retryAt: Date.now() + 60_000, message: "MAM unavailable" }] }], ["audio:search:retry:1", []]]);
-    const waits: string[] = [];
-    const names: string[] = [];
-    let selections = 0;
-    const ctx = { getSettings() { throw new Error("must replay"); }, onLog() {}, execution: {
-      key: "fixture", assertActive() {}, async sleep(name: string, ms: number) { expect(ms).toBeGreaterThan(59_000); waits.push(name); },
-      async run<T>(name: string, handler: () => T | Promise<T>): Promise<T> {
-        names.push(name);
-        if (!checkpoints.has(name)) checkpoints.set(name, await handler());
-        return checkpoints.get(name) as T;
-      },
-    } } as unknown as WorkerContext;
-    const request = { query: "Dune", media: "audio" as const, jobId: 1, bookId: 1 };
-    const select = async (_results: unknown, name: string) => ctx.execution!.run(name, () => { selections++; return { selections: [] }; });
-    await selectWithIndexerRecovery(ctx, request, select);
-    await selectWithIndexerRecovery(ctx, request, select);
-    expect(waits).toEqual(["audio:search:wait:0", "audio:search:wait:0"]);
-    expect(names).toContain("audio:search:retry:1");
-    expect(names).toContain("audio:selection:retry:1");
-    expect(selections).toBe(1);
-  });
-
-  test("rejected healthy results do not permanently finalize a partial provider outage", async () => {
-    const healthy = parseTorznabSearch(RSS, "Healthy", "audio");
-    const recovered = parseTorznabSearch(RSS, "Recovered", "audio");
-    const checkpoints = new Map<string, unknown>([
-      ["audio:search", { kind: "indexer-search-deferred", results: healthy, failures: [{ provider: "Missing", kind: "unavailable", status: 429, retryAt: Date.now() + 60_000, message: "Missing unavailable" }] }],
-      ["audio:search:retry:1", recovered],
-    ]);
-    const selections: string[] = [];
-    const waits: string[] = [];
-    const ctx = { onLog() {}, execution: {
-      key: "fixture", assertActive() {}, async sleep(name: string) { waits.push(name); },
-      async run<T>(name: string, handler: () => T | Promise<T>): Promise<T> {
-        if (!checkpoints.has(name)) checkpoints.set(name, await handler());
-        return checkpoints.get(name) as T;
-      },
-    } } as unknown as WorkerContext;
-    const decision = await selectWithIndexerRecovery(ctx, { query: "Dune", media: "audio", jobId: 1, bookId: 1 }, async (results, name) => ctx.execution!.run(name, () => {
-      selections.push(name);
-      return { selections: results[0]?.provider === "Healthy" ? [] : [results[0]!] };
-    }));
-    expect(decision.selections[0]?.provider).toBe("Recovered");
-    expect(selections).toEqual(["audio:selection", "audio:selection:retry:1"]);
-    expect(waits).toEqual(["audio:search:wait:0"]);
-  });
-
-  test("configuration failure and cancellation escape without no-result selection or generic attempts", async () => {
-    const server = Bun.serve({ port: 0, fetch() { return new Response("private", { status: 403 }); } });
+  test("a partial outage defers an empty pick, but allows an eligible result", async () => {
+    const healthy = Bun.serve({port:0,fetch:() => new Response(RSS)});
+    const busy = Bun.serve({port:0,fetch:() => new Response(null,{status:429,headers:{"Retry-After":"120"}})});
     try {
-      for (const kind of ["configuration", "unavailable"] as const) {
-        const cancelled = new LostLease("fixture");
-        const ctx = { onLog() {}, repo: { catalog: { getBookRow: () => null }, transaction: (fn: () => void) => fn(), getJsonState: () => null, setJsonState() {} },
-          getSettings: () => defaultSettings({ torznab: [{ name: "MAM", baseUrl: server.url.origin }] }), execution: {
-          key: "fixture", assertActive() {}, async sleep() { throw cancelled; },
-          async run<T>(_name: string, handler: () => T | Promise<T>) {
-            if (kind === "configuration") return handler();
-            return { kind: "indexer-search-deferred", results: [], failures: [{ provider: "MAM", kind, status: 429, retryAt: Date.now() + 60_000, message: "Safe failure" }] } as T;
-          },
-        } } as unknown as WorkerContext;
-        const pending = selectWithIndexerRecovery(ctx, { query: "Dune", media: "audio", jobId: 1, bookId: 1 }, async () => { throw new Error("must not select no-results"); });
-        if (kind === "configuration") await expect(pending).rejects.toBeInstanceOf(IndexerSearchError);
-        else await expect(pending).rejects.toBe(cancelled);
-      }
+      const ctx = searchContext([healthy,busy]);
+      const request = {query:"Dune",media:"audio" as const,jobId:1,bookId:1};
+      const batches:boolean[] = [];
+      const search = (pick:boolean) => selectWithIndexerRecovery(ctx,request,async (results,complete) => {
+        batches.push(complete);
+        return {selections:pick ? results : []};
+      });
+      await expect(search(false)).rejects.toBeInstanceOf(IndexerSearchError);
+      expect((await search(true)).selections[0]?.provider).toBe("Source0");
+      expect(batches).toEqual([false,false]);
+    } finally {
+      await healthy.stop(true);
+      await busy.stop(true);
+    }
+  });
+
+  test("configuration failure and cancellation never become an empty pick", async () => {
+    const server = Bun.serve({port:0,fetch:() => new Response(null,{status:403})});
+    try {
+      const ctx = searchContext([server]);
+      const search = () => selectWithIndexerRecovery(ctx,{query:"Dune",media:"audio",jobId:1,bookId:1},
+        async () => { throw new Error("must not select no-results"); });
+      await expect(search()).rejects.toBeInstanceOf(IndexerSearchError);
+      const lost = new LostLease("fixture");
+      ctx.assertOperationActive = () => {throw lost;};
+      await expect(search()).rejects.toBe(lost);
     } finally { await server.stop(true); }
   });
+
+  function searchContext(servers:{url:URL}[]) {
+    const torznab = servers.map(({url},i) => ({name:"Source"+i,baseUrl:url.origin}));
+    return {onLog() {},getSettings:() => defaultSettings({torznab}),
+      repo:{catalog:{getBookRow:() => null},transaction:(fn:() => void) => fn(),getJsonState:() => null,setJsonState() {}},
+    } as unknown as WorkerContext;
+  }
 });

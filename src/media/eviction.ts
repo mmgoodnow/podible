@@ -2,8 +2,8 @@ import { lstatSync, readFileSync, unlinkSync, readlinkSync as readFileLink, open
 import path from "node:path";
 import { z } from "zod";
 import { evict, type EvictionOutcome, type Restoration } from "@podible/engine/eviction";
-import { assertWorkerActive, durableStep, type WorkerContext } from "../worker/context";
-import { ownsMaintenance, retentionDisk, retentionProof } from "../worker/maintenance-operation";
+import { assertWorkerActive, type WorkerContext } from "../worker/context";
+import { ownsMaintenance } from "../worker/maintenance-operation";
 import { evictionFiles, originalProof } from "./eviction-files";
 import { observeRecoveryMount, observeRecoveryView, repairRecoveryView, recoveryContained, recoveryDirectory, type RecoveryMount } from "./recovery-filesystem";
 import { withPublicationLock } from "./publication";
@@ -118,7 +118,7 @@ export async function executeFileEviction(ctx: WorkerContext, reservation: Reser
     reclaimableAllocation: policy.reclaimableAllocation, afterCheckpoint, removeFence, restoreFence,
   });
   const readProof = async (file: File) => {
-    const proof = await retentionProof(ctx, key + ":proof:" + file.id, async () => {
+    const proof = await ctx.maintenance.proof(key + ":proof:" + file.id, async () => {
       if (reservation.finishedAt) throw new Error("Missing original proof for restored file");
       if (revision() === null) policy.assertCurrent();
       return { sha256: await originalProof(contentRoot, file, digest) };
@@ -156,12 +156,12 @@ export async function executeFileEviction(ctx: WorkerContext, reservation: Reser
 
   // Save all original proofs before the first rename. These checkpoint names
   // and the staging directory must survive upgrades with work in flight.
-  const before = measurement(await retentionDisk(ctx, key + ":disk-before", async () => {
+  const before = measurement(await ctx.maintenance.disk(key + ":disk-before", async () => {
     if (revision() === null) policy.assertCurrent();
     return observe();
   }),plan.device);
   for (const file of plan.files) await readProof(file);
-  const outcome = await durableStep(ctx, key + ":execute", () => evict({
+  const outcome = await evict({
     files: plan.files, storage, assertCurrent: active, supersedingRevision: revision,
     async retireView() {
       await policy.retireView(removeFence, active);
@@ -187,7 +187,7 @@ export async function executeFileEviction(ctx: WorkerContext, reservation: Reser
         policy.supersede(evidence);
       });
     },
-  }));
+  });
   if (outcome === "superseded") await afterCheckpoint?.("demand-superseded");
   await reconcile(outcome);
 }

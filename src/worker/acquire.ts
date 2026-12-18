@@ -17,7 +17,7 @@ import { importedBookWriters } from "../library/book-parts";
 import { assessBookUpgrade } from "../library/quality-agent";
 import { assessBookQuality, type BookQualityAssessment } from "../library/quality";
 import type { JobRow, MediaType } from "../app-types";
-import { assertWorkerActive, durableStep, workerLog, type WorkerContext } from "./context";
+import { assertWorkerActive, workerLog, type WorkerContext } from "./context";
 import { directedSearch } from "../media/book-search";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { selectWithIndexerRecovery } from "./indexer-search";
@@ -129,7 +129,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
   if (!payload.bookId) {
     return null;
   }
-  const book = await durableStep(ctx, "book", () => ctx.repo.catalog.getBookRow(payload.bookId!));
+  const book = ctx.repo.catalog.getBookRow(payload.bookId!);
   if (!book) {
     return null;
   }
@@ -179,11 +179,11 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
         if (!wanted(media)) return {result};
       }
       const feedEligible = payload.feedCandidateIds
-        ? await durableStep(ctx, `${media}:feed-eligibility`, () => feedNeedsBook(ctx, book.id, media, payload.considerUpgrade))
+        ? feedNeedsBook(ctx, book.id, media, payload.considerUpgrade)
         : true;
       const repair = payload.repairReviewJobId === undefined ? null :
         validateBookRepair(ctx.repo, book.id, media, payload.repairReviewJobId);
-      const baseline = audioEdition ? null : await durableStep(ctx, `${media}:quality-baseline`, () => repair ? null : currentBookQualityBaseline(ctx.repo, book.id, media));
+      const baseline = audioEdition ? null : repair ? null : currentBookQualityBaseline(ctx.repo, book.id, media);
       const rejected = ctx.repo.candidateHistory(job.id,"discovery:"+job.id,media+":"+book.id);
       const rules = fingerprint([book.id,book.title,book.author,media,audioEdition,payload.repairReviewJobId,
         baseline?.fingerprint,settings.agents.editionPreference]);
@@ -287,7 +287,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
         first: initialPosition, saved: saved ?? retained, continuation: !!(saved?.ranking?.backup ?? retained), substitution,
       }, result, async ({ranking, backup, position:first}) => {
         const feedSelection = ranking?.partIds ? { partIds: ranking.partIds, decision: ranking.decision } : payload.feedCandidateIds
-          ? await durableStep(ctx, `${media}:feed-selection`, async () => {
+          ? await (async () => {
               const candidates = currentFeedCandidates(ctx, payload.feedCandidateIds!, media);
               const decision = await select(candidates.map((candidate) => candidate.result), first);
               const partIds = decision.selections.map((selection) => selection.parts.map((part) => {
@@ -296,11 +296,11 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
                 return candidate.id;
               }));
               return { decision, partIds };
-            })
+            })()
           : null;
         const decision = ranking?.decision ?? feedSelection?.decision ?? await selectWithIndexerRecovery(
           ctx, { query, media, jobId: job.id, bookId: book.id },
-          (results, stepName, completeFreshBatch) => durableStep(ctx, stepName, () => select(results, first, completeFreshBatch)),
+          (results, completeFreshBatch) => select(results, first, completeFreshBatch),
         );
         if (!allowed()) return null;
         if (progress && (!ranking || !saved) && decision.selections.length) {
@@ -331,7 +331,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
           if (delegated()) return "done" as const;
           const selection = decision.selections[selectionIndex]!;
           const groupEligible = payload.feedCandidateIds
-            ? await durableStep(ctx, `${media}:feed-group:${selectionIndex}:eligibility`, () => feedNeedsBook(ctx, book.id, media, payload.considerUpgrade))
+            ? feedNeedsBook(ctx, book.id, media, payload.considerUpgrade)
             : true;
           if (!groupEligible) return "done" as const;
           // Resolve server-owned IDs again after agent work/replay: feed polling may
@@ -380,13 +380,13 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
             if (parts.some(part => currentReleases.some(release =>
               (part.infoHash && part.infoHash.toLowerCase() === release.info_hash.toLowerCase()) || part.url === release.url)))
               return new RejectedRelease("not-improved",key,hash);
-            const assessment = approved?.assessment ?? await durableStep(ctx, `${media}:selection:${selectionIndex}:quality`, () => assessBookUpgrade(settings, {
+            const assessment = approved?.assessment ?? await assessBookUpgrade(settings, {
               title: book.title, author: book.author, description: book.description?.slice(0, 8000) ?? null,
               media, editionPreference: settings.agents.editionPreference, phase: "release", current: baseline.facts,
               candidate: { manifestation: selection.manifestation, parts: parts.map(part => ({
                 title: part.title, provider: part.provider, sizeBytes: part.sizeBytes,
               })) },
-            }, ctx.modelProvider));
+            }, ctx.modelProvider);
             if (!assessment || !acceptCandidate("release", { eligibility: "eligible", improvesOrRepairs: () => assessBookQuality(assessment).upgrade })) {
               result.noResultReason = assessment?.reason ?? "No book quality reviewer configured";
               return assessment ? new RejectedRelease("not-improved",key,hash) : "retry" as const;
@@ -450,10 +450,8 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
               onLog: (line) => workerLog(ctx, `[acquire] job=${job.id} book=${book.id} media=${media} ${line}`),
               preferAgentImport: !audioEdition && decision.mode === "agent",
               bookTorrentClient: ctx.bookTorrentClient,
-              execution: ctx.execution,
               assertActive: ctx.assertOperationActive,
-              operationKey: `acquire:${audioEdition ? job.id : ctx.execution?.key ?? job.id}:${media}:${selectionIndex}`,
-              stepPrefix: `${media}:selection:${selectionIndex}`,
+              operationKey: `acquire:${job.id}:${media}:${selectionIndex}`,
               feedReleaseIdsByPart: feedSelection?.partIds[selectionIndex],
               selectedCopiesByPart: parts.map((part, index) => ({
                 selected: part,
@@ -475,7 +473,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
           return {assertAssigned};
         };
         const selection = prepared({
-          items: [{ media, id: book.id }], assertActive: ctx.assertOperationActive ?? (() => ctx.execution?.assertActive()),
+          items: [{ media, id: book.id }], assertActive: () => assertWorkerActive(ctx),
           discovery: {
             first: first + (plan?.approved?.position ?? 0), end: first + decision.selections.length,
             attempt: (position: number) => position - first,
@@ -547,8 +545,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
       const detail = noResultReasons.length > 0 ? noResultReasons.join(" | ") : "no candidate selected";
       throw new Error(`Auto-acquire found no usable release for book ${book.id}; ${detail}`);
     }
-    if (audioEdition && !snatchSucceeded) await durableStep(ctx, "audio:edition:no-match", () =>
-      ctx.repo.transaction(() => markAudioEditionNoMatch(ctx.repo, job.id)));
+    if (audioEdition && !snatchSucceeded) ctx.repo.transaction(() => markAudioEditionNoMatch(ctx.repo, job.id));
 
     return "done" as const;
   });

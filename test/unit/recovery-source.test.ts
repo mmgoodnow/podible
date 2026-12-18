@@ -18,9 +18,7 @@ test("source recovery rejects symlink/wrong-size ambiguity and waits past stale 
   await fs.mkdir(sourceRoot, { recursive: true });
   const ref = await fixture.services.client.ensureAdded({ metainfo, location: { rootId: "movies", relativePath: "recovery" } });
   const full = path.join(sourceRoot, metadata.files[0]!.path);
-  const ctx = { repo, getSettings: () => repo.getSettings(), execution: {
-    key: "test", assertActive() {}, async run<T>(_name: string, action: () => T | Promise<T>) { return action(); }, async sleep() {},
-  } };
+  const ctx = { repo, getSettings: () => repo.getSettings() };
   const location = { rootId: "movies", relativePath: "recovery" };
   const claim = { ref, location, owner: "Podible Movies", acquisitionId: 1, downloadId: 1, assertActive() {},
     records: { torrent: () => ({ id: 1, ownership_tag: "Podible Movies", location_json: JSON.stringify(location) }),

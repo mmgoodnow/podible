@@ -1,3 +1,4 @@
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { discoverCrossSeeds } from "../../src/media/cross-seed-feed";
 import { enqueueReleaseMatches } from "../../src/media/enqueue-release-matches";
 import { expect, test } from "bun:test";
@@ -66,15 +67,23 @@ async function fixture(action: (f: Fixture) => Promise<void> | void) {
   const f = setup();
   try { await action(f); } finally { f.db.close(); }
 }
-function execution(f: Fixture, onSleep?: () => void) {
-  const steps = new Map<string, unknown>();
-  const sleeps: { name: string; delay: number }[] = [];
-  f.ctx.execution = { key: "tv-feed-fixture", assertActive() {},
-    async run<T>(name: string, handler: () => T | Promise<T>): Promise<T> {
-      if (steps.has(name)) return structuredClone(steps.get(name)) as T;
-      const value = await handler(); steps.set(name, structuredClone(value)); return value;
-    }, async sleep(name, delay) { sleeps.push({ name, delay }); onSleep?.(); } };
-  return { sleeps, steps };
+async function waitOnBusyTarget(f: Fixture) {
+  const job = f.job();
+  const run = f.repo.getJobExecution(job.id)!.run_id;
+  f.db.run("UPDATE operations SET due_ms=? WHERE id<>?", [Date.now() + 120_000, run]);
+  f.ctx.tvFeedMatcher = f.matches;
+  const started = Date.now();
+  await operationDispatcher(f.ctx)();
+  const row = f.repo.operations.get(run)!;
+  expect(row.status).toBe("waiting");
+  expect(row.due_ms).toBeGreaterThanOrEqual(started + 60_000);
+  expect(row.due_ms).toBeLessThanOrEqual(Date.now() + 60_000);
+  expect(f.receipts()).toEqual([]);
+  return async () => {
+    f.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now(), run]);
+    await operationDispatcher(f.ctx)();
+    expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
+  };
 }
 function publish(f: Fixture, episodeIds: number[]) {
   const a = f.repo.tv.startAcquisition(f.requested.targetId, "initial", id =>
@@ -90,7 +99,6 @@ function publish(f: Fixture, episodeIds: number[]) {
 }
 
 test("joint TV routing shares series evidence, never episode coverage, and survives replay", () => fixture(async f => {
-  const { steps } = execution(f);
   const id = f.requested.targetId;
   const entry = f.repo.tv.entry(f.repo.tv.target(id)!.entry_id!)!;
   publish(f, [entry.episodes[1]!.id]);
@@ -104,9 +112,17 @@ test("joint TV routing shares series evidence, never episode coverage, and survi
       { targetId: id, releaseIndexes: [1], reason: "Already owned episode", reuseOnly: true },
     ];
   };
-  await matchTvFeed(f.ctx, job);
-  steps.delete("identity:reuse");
-  await matchTvFeed(f.ctx, job);
+  const run = f.repo.getJobExecution(job.id)!.run_id;
+  f.db.run("UPDATE operations SET due_ms=? WHERE id<>?", [Date.now() + 120_000, run]);
+  f.db.exec(`CREATE TRIGGER interrupt_completion BEFORE UPDATE OF status ON operations
+    WHEN NEW.status='done' BEGIN SELECT RAISE(ABORT,'interrupted completion'); END`);
+  await expect(operationDispatcher(f.ctx)()).rejects.toThrow("interrupted completion");
+  f.db.exec("DROP TRIGGER interrupt_completion");
+  expect(f.repo.operations.get(run)?.status).toBe("ready");
+  f.db.run("UPDATE operations SET due_ms=? WHERE id<>?", [Date.now() + 120_000, run]);
+  f.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now(), run]);
+  await operationDispatcher(f.ctx)();
+  expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
   expect(f.decision().feedOffers.map(row => row.inboxId)).toEqual([f.ids[0]]);
   const jobs = f.repo.listJobsByType("torrent_reuse_feed");
   expect(jobs).toHaveLength(1);
@@ -195,13 +211,10 @@ test("RSS allocates a shared episode once and keeps it for the remaining viewer"
 test("a partial overlap defers a whole RSS receipt until both episodes can be considered", () => fixture(async f => {
   const both = f.repo.tv.request(f.users[1]!.id,f.input,f.settings.movies.qualityPolicy,["tvdb:101","tvdb:102"]);
   const first = queueTvAcquisition(f.repo,f.requested.requestId,"initial",[both.episodeIds[0]!]).acquisition;
-  const run = execution(f,() => {
-    expect(f.receipts()).toHaveLength(0);
-    expect(f.acquisitions()).toHaveLength(1);
-    f.repo.tv.finishAcquisition(first.id);
-  });
-  await matchTvFeed(f.ctx,f.job(),f.matches);
-  expect(run.sleeps).toHaveLength(1);
+  const resume = await waitOnBusyTarget(f);
+  expect(f.acquisitions()).toHaveLength(1);
+  f.repo.tv.finishAcquisition(first.id);
+  await resume();
   const dispatched = f.acquisitions().filter(a => a.id !== first.id);
   const items = dispatched.flatMap(a => JSON.parse(a.decision_json!).feedEvidence.requestedEpisodeIds);
   expect(items.sort()).toEqual([...both.episodeIds].sort());
@@ -311,7 +324,6 @@ test("scope changes are semantically rechecked before dispatch and retain reques
 }));
 
 test("source-job receipts survive revision changes and prevent replay into a later target state", () => fixture(async f => {
-  execution(f);
   const job = f.job();
   await matchTvFeed(f.ctx, job, f.matches);
   f.repo.tv.finishAcquisition(f.acquisitions()[0]!.id);
@@ -383,12 +395,9 @@ test("receipt insertion failure rolls back acquisition, immutable evidence, job 
 
 test("busy targets defer without receipts, then dispatch after durable waiting", () => fixture(async f => {
   const active = queueTvAcquisition(f.repo, f.requested.requestId).acquisition;
-  await expect(matchTvFeed(f.ctx, f.job(), f.matches)).rejects.toThrow("requires durable execution");
-  expect(f.receipts()).toEqual([]);
-  const run = execution(f, () => f.repo.tv.finishAcquisition(active.id));
-  await matchTvFeed(f.ctx, f.job(), f.matches);
-  expect(run.sleeps).toHaveLength(1);
-  expect(run.sleeps[0]!.delay).toBe(60_000);
+  const resume = await waitOnBusyTarget(f);
+  f.repo.tv.finishAcquisition(active.id);
+  await resume();
   expect(f.acquisitions()).toHaveLength(2);
   expect(f.receipts()).toHaveLength(2);
 }));
@@ -454,9 +463,8 @@ for (const manualFirst of [false, true]) {
 }
 
 test("execution ownership loss after semantic work prevents dispatch and receipts", () => fixture(async f => {
-  execution(f);
   let lost = false;
-  f.ctx.execution!.assertActive = () => { if (lost) throw new Error("stale execution"); };
+  f.ctx.assertOperationActive = () => { if (lost) throw new Error("stale execution"); };
   await expect(matchTvFeed(f.ctx, f.job(), async input => { lost = true; return f.matches(input); })).rejects.toThrow("stale execution");
   expect(f.acquisitions()).toEqual([]);
   expect(f.receipts()).toEqual([]);
@@ -467,7 +475,6 @@ test("all bounded target batches must succeed before any dispatch; successful du
     const entry = catalog(`anidb:${10_000 + i}`, 10_000 + i * 10);
     f.repo.tv.request(f.users[0]!.id, entry, f.settings.movies.qualityPolicy, [entry.episodes[0]!.key]);
   }
-  execution(f);
   const job = f.job();
   let calls = 0, fail = true;
   const matcher: TvFeedMatcher = async input => {
@@ -476,11 +483,17 @@ test("all bounded target batches must succeed before any dispatch; successful du
     if (input.targets.length === 1 && fail) throw new ReleaseIndexerError("retryable semantic/provider failure", 10_000);
     return f.matches(input);
   };
-  await expect(matchTvFeed(f.ctx, job, matcher)).rejects.toThrow("retryable");
+  f.ctx.tvFeedMatcher = matcher;
+  const run = f.repo.getJobExecution(job.id)!.run_id;
+  await expect(operationDispatcher(f.ctx)()).rejects.toThrow("retryable");
+  expect(f.repo.operations.get(run)?.status).toBe("ready");
+  expect(calls).toBe(2);
   expect(f.repo.listJobsByType("tv_acquire")).toEqual([]);
   expect(f.receipts()).toEqual([]);
   fail = false;
-  await matchTvFeed(f.ctx, job, matcher);
+  f.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now(), run]);
+  await operationDispatcher(f.ctx)();
+  expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
   expect(calls).toBe(3);
   expect(f.repo.listJobsByType("tv_acquire")).toHaveLength(101);
 }));

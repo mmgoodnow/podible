@@ -468,7 +468,7 @@ test.each(["identity", "refs", "configuration", "cancelled"] as const)("artwork 
     const instance = sonarrInstance(connection.url);
     const entry = s.repo.tv.upsertEntry({ ...catalog(), refs: [{ provider: "sonarr", id: "7", instance, source: "sonarr:series" }] });
     let active = true;
-    s.context.execution = { key: "artwork-test", assertActive() { if (!active) throw new Error("Cancelled"); }, async run(_name, action) { return action(); }, async sleep() {} };
+    s.context.assertOperationActive = () => { if (!active) throw new Error("Cancelled"); };
     const catalogReader = new SonarrCatalog(connection, async () => {
       if (change === "identity") s.db.query("UPDATE tv_entries SET metadata_json=json_set(metadata_json,'$.tmdbId',999) WHERE id=?").run(entry.id);
       if (change === "refs") s.db.query("UPDATE tv_entry_refs SET external_id='8' WHERE provider='sonarr'").run();
@@ -485,27 +485,25 @@ test.each(["identity", "refs", "configuration", "cancelled"] as const)("artwork 
   } finally { await s.close(); }
 });
 
-test("artwork checkpoint replay retains the original identity guard instead of rebinding cached artwork", async () => {
+test("artwork retry after rollback cannot bind old artwork to a changed reference", async () => {
   const s = await setup();
   try {
     const connection = { url: s.repo.getSettings().tv.sonarrUrl, apiKey: s.repo.getSettings().tv.sonarrApiKey };
     const instance = sonarrInstance(connection.url);
     const entry = s.repo.tv.upsertEntry({ ...catalog(), refs: [{ provider: "sonarr", id: "7", instance, source: "sonarr:series" }] });
-    const checkpoints = new Map<string, unknown>(); let crash = true, calls = 0;
-    s.context.execution = { key: "artwork-replay", assertActive() {}, async sleep() {}, async run<T>(name: string, action: () => T | Promise<T>): Promise<T> {
-      if (checkpoints.has(name)) return checkpoints.get(name) as T;
-      if (name.startsWith("tv-artwork:write:") && crash) { crash = false; throw new Error("Lost write step"); }
-      const result = await action(); checkpoints.set(name, result); return result;
-    } };
+    let calls = 0;
+    s.db.exec("CREATE TRIGGER reject_art BEFORE UPDATE ON tv_entries BEGIN SELECT RAISE(ABORT,'art rollback'); END");
     const reader = new SonarrCatalog(connection, async () => {
       calls++;
       return Response.json({ id: 7, tvdbId: entry.tvdbId, tmdbId: entry.tmdbId, title: "Known", seriesType: "standard",
         images: [{ coverType: "poster", remoteUrl: "https://artworks.thetvdb.com/banners/posters/old.jpg" }] });
     });
-    await expect(hydrateMissingTvArtwork(s.context, reader)).rejects.toThrow("Lost write step");
+    await expect(hydrateMissingTvArtwork(s.context, reader)).rejects.toThrow("art rollback");
+    expect(s.repo.getJsonState(`tv-artwork-cursor:${instance}`) ?? null).toBeNull();
+    s.db.exec("DROP TRIGGER reject_art");
     s.db.query("UPDATE tv_entry_refs SET external_id='8' WHERE provider='sonarr'").run();
     await hydrateMissingTvArtwork(s.context, reader);
-    expect(calls).toBe(1);
+    expect(calls).toBe(2);
     expect(s.repo.tv.entry(entry.id)!.posterUrl).toBeNull();
   } finally { await s.close(); }
 });

@@ -10,7 +10,7 @@ import {
   type BookFeedTarget,
 } from "../library/feed-matcher";
 import type { TorznabResult } from "../library/torznab";
-import { durableStep, type WorkerContext } from "./context";
+import type { WorkerContext } from "./context";
 import { bookDemand } from "./book-demand";
 import { retainedRegistration } from "../library/book-releases";
 
@@ -71,26 +71,24 @@ export async function matchBookFeed(
   const feed = readFeed(ctx, job, bookFormats, "book");
   const releases = feed.entries.map((entry) => entry.result as TorznabResult);
   const media = new Set(releases.map((release) => release.mediaType));
-  const targets = await durableStep(ctx, "book-rss:targets", () =>
-    ctx.repo.catalog.listAllBooks().flatMap((book) =>
-      [...media].flatMap((kind): BookFeedTarget[] =>
-        !bookDemand(ctx.repo, book, kind, !!ctx.modelProvider || !!ctx.getSettings().agents.apiKey.trim())
-          ? []
-          : [
-              {
-                bookId: book.id,
-                media: kind,
-                title: book.title,
-                author: book.author,
-                language: book.language,
-              },
-            ],
-      ),
+  const targets = ctx.repo.catalog.listAllBooks().flatMap((book) =>
+    [...media].flatMap((kind): BookFeedTarget[] =>
+      !bookDemand(ctx.repo, book, kind, !!ctx.modelProvider || !!ctx.getSettings().agents.apiKey.trim())
+        ? []
+        : [
+            {
+              bookId: book.id,
+              media: kind,
+              title: book.title,
+              author: book.author,
+              language: book.language,
+            },
+          ],
     ),
   );
   const kind = (item: BookFeedTarget) => "book:" + item.media;
   return matchFeedItems(ctx, {
-    ...feed, prefix: "book-rss", step: "book-rss:match:", items: targets, adapter: bookIdentity, kind,
+    ...feed, decisionScope: "book-rss:match:", items: targets, adapter: bookIdentity, kind,
     match: batch => (ctx.bookFeedMatcher ?? createBookFeedMatcher(ctx.getSettings(), ctx.modelProvider))({
       targets: batch, releases: structuredClone(releases),
     }),

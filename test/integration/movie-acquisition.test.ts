@@ -1011,49 +1011,32 @@ test("movie replay uses the live transfer and publication over the initial searc
   try {
     s.fixture.addOffer("resumed", 1280);
     const acquisition = s.enqueue();
-    const checkpoints = new Map<string, unknown>();
-    let interrupted = false;
-    const context = {
-      ...s.context,
-      execution: {
-        key: "fixture-replay",
-        assertActive() {},
-        sleep: async () => {},
-        run: async <T>(
-          name: string,
-          action: () => T | Promise<T>,
-        ): Promise<T> => {
-          if (checkpoints.has(name)) return checkpoints.get(name) as T;
-          const result = await action();
-          checkpoints.set(name, structuredClone(result));
-          if (name.endsWith(":snatch") && !interrupted) {
-            interrupted = true;
-            throw new Error("process died after saved snatch");
-          }
-          return result;
-        },
-      },
+    const job = acquisition.job_id!;
+    const { client, library } = s.fixture.services;
+    const inspect = client.inspect;
+    client.inspect = async () => { throw new Error("Interrupted after binding"); };
+    const run = async () => {
+      const tick = operationDispatcher(s.context);
+      for (let i=0; i<10 && s.repo.getJobStatus(job)==="queued"; i++) {
+        s.repo.operations.signalTransfers();
+        expect(await tick()).toBe(true);
+      }
     };
-    await expect(
-      acquireMovie(
-        context,
-        s.repo.getJob(acquisition.job_id!)!,
-        s.fixture.services,
-      ),
-    ).rejects.toThrow("process died");
-    const { library } = s.fixture.services;
+    await expect(run()).rejects.toThrow("Interrupted after binding");
+    expect(s.repo.movies.downloads(s.request.targetId)).toHaveLength(1);
+    expect(s.repo.getJobStatus(job)).toBe("failed");
+    client.inspect = inspect;
+    s.repo.retryJob(job);
     const verify = library.verify;
     library.verify = async () => { throw new Error("Interrupted after staging"); };
-    await expect(acquireMovie(context,s.repo.getJob(acquisition.job_id!)!,s.fixture.services))
+    await expect(run())
       .rejects.toThrow("Interrupted after staging");
     const staged = s.repo.movies.publications()[0]!;
     expect(staged.version_id).toBe(s.repo.movies.importedVersion(acquisition.id)!);
     library.verify = verify;
-    await acquireMovie(
-      context,
-      s.repo.getJob(acquisition.job_id!)!,
-      s.fixture.services,
-    );
+    s.repo.retryJob(job);
+    await run();
+    expect(s.repo.getJobStatus(job)).toBe("succeeded");
     expect(s.fixture.stats.snatches).toBe(1);
     expect(
       s.repo.movies.target(s.request.targetId)!.active_version_id,
@@ -1097,52 +1080,29 @@ test("partial provider deferrals survive replay and do not consume acquisition a
           }
         : search(...args);
     };
-    const checkpoints = new Map<string, unknown>();
-    const sleeps: string[] = [];
-    let interrupted = false;
-    const context = {
-      ...s.context,
-      execution: {
-        key: "deferred-replay",
-        assertActive() {},
-        sleep: async (name: string) => {
-          sleeps.push(name);
-          if (!interrupted) {
-            interrupted = true;
-            throw new Error("process died during provider wait");
-          }
-        },
-        run: async <T>(
-          name: string,
-          action: () => T | Promise<T>,
-        ): Promise<T> => {
-          if (checkpoints.has(name)) return checkpoints.get(name) as T;
-          const result = await action();
-          checkpoints.set(name, structuredClone(result));
-          return result;
-        },
-      },
-    };
     const acquisition = s.enqueue();
-    const job = s.repo.getJob(acquisition.job_id!)!;
-    await expect(
-      acquireMovie(context, job, s.fixture.services),
-    ).rejects.toThrow("process died");
-    expect(s.fixture.stats.snatches).toBe(0);
-    expect(s.repo.movies.acquisition(acquisition.id)?.finished_at).toBeNull();
-    await acquireMovie(context, job, s.fixture.services);
+    const job = acquisition.job_id!;
+    const run = s.repo.getJobExecution(job)!.run_id;
+    for (let wave=1; wave<=5; wave++) {
+      expect(await operationDispatcher(s.context)()).toBe(true);
+      expect(calls).toBe(wave);
+      expect(s.repo.operations.get(run)).toMatchObject({stage:"wait-provider",status:"waiting",lease:null,failures:0});
+      expect(s.fixture.stats.snatches).toBe(0);
+      expect(s.repo.movies.acquisition(acquisition.id)?.finished_at).toBeNull();
+      expect(s.repo.operations.wake(run)).toBe(true);
+    }
+    for (let i=0; i<10 && s.repo.getJobStatus(job)==="queued"; i++) {
+      s.repo.operations.signalTransfers();
+      expect(await operationDispatcher(s.context)()).toBe(true);
+    }
+    expect(s.repo.getJobStatus(job)).toBe("succeeded");
     expect(calls).toBe(6);
     expect(s.fixture.stats.snatches).toBe(1);
     expect(
       s.repo.movies.target(s.request.targetId)?.active_version_id,
     ).not.toBeNull();
-    expect(checkpoints.has("movie:attempt:0:search:request:0")).toBe(true);
     expect(reviews).toBe(1);
-    expect(checkpoints.has("movie:attempt:0:indexer-wave:5:select")).toBe(true);
-    expect(
-      checkpoints.has("movie:attempt:0:indexer-wave:5:search:request:0"),
-    ).toBe(true);
-    expect(sleeps[0]).toBe("movie:attempt:0:wait-indexers");
+    expect(JSON.parse(s.repo.movies.acquisition(acquisition.id)!.decision_json!).attempt).toBe(0);
     expect(
       s.repo.movies
         .events(s.request.targetId)

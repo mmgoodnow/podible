@@ -58,13 +58,13 @@ async function publishUnrelated(s: Awaited<ReturnType<typeof setup>>) {
   const request = s.repo.movies.request(s.user.id,
     { ...fixtureMovie, tmdbId: fixtureMovie.tmdbId + 1, title: "Unrelated Healthy Film" }, defaultVideoQualityPolicy);
   s.fixture.clearOffers();
-  s.fixture.addOffer("unrelated-healthy", 1920);
+  const offer = s.fixture.addOffer("unrelated-healthy", 1920);
   const acquisition = s.repo.movies.startAcquisition(request.targetId, "initial", (id) =>
     s.repo.createJob({ type: "movie_acquire", payload: { acquisitionId: id } }).id).acquisition;
   await s.run(acquisition.job_id!);
   const versionId = s.repo.movies.target(request.targetId)!.active_version_id!;
   const file = path.join(s.root, "objects", s.repo.movies.version(versionId)!.files[0].relativePath);
-  return { request, versionId, file };
+  return { request, versionId, offer, file };
 }
 
 function ingestRepairOffer(s: Awaited<ReturnType<typeof setup>>, offer: ReleaseOffer) {
@@ -310,33 +310,24 @@ test("a nuke after promotion queues a follow-up instead of attaching repair to t
 test("cached selection of a newly nuked hash alias is skipped on replay instead of consuming the recovery", async () => {
   const s = await setup();
   try {
-    const stalled = s.fixture.addOffer("stalled-before-original", 1920, true);
     const old = await s.initial(1280);
-    const bad = s.repo.movies.downloads(s.request.targetId).find((entry) => entry.offer_key === stalled.key)!;
+    const other = await publishUnrelated(s);
+    const bad = s.repo.movies.downloads(other.request.targetId).find(row => row.offer_key === other.offer.key)!;
     s.fixture.clearOffers();
     const healthy = s.fixture.addOffer("healthy-upgrade", 1920);
-    s.fixture.services.search = async () => ({ offers: [{ ...stalled, key: "new-provider-alias" }, healthy], warnings: [] });
+    s.fixture.services.search = async () => ({ offers: [{ ...other.offer, key: "new-provider-alias" }, healthy], warnings: [] });
     const acquisition = s.repo.movies.startAcquisition(s.request.targetId, "upgrade", (id) =>
       s.repo.createJob({ type: "movie_acquire", payload: { acquisitionId: id } }).id).acquisition;
-    const checkpoints = new Map<string, unknown>();
-    let interrupted = false;
-    const context = { ...s.context, execution: {
-      key: "nuked-alias-replay", assertActive() {}, sleep: async () => {},
-      run: async <T>(name: string, action: () => T | Promise<T>): Promise<T> => {
-        if (checkpoints.has(name)) return checkpoints.get(name) as T;
-        const result = await action();
-        checkpoints.set(name, structuredClone(result));
-        if (name === "movie:attempt:0:select" && !interrupted) {
-          interrupted = true;
-          s.report(bad.id, "Stalled candidate now confirmed defective");
-          throw new Error("Process died after selection checkpoint");
-        }
-        return result;
-      },
-    } };
     const job = s.repo.getJob(acquisition.job_id!)!;
+    const context = { ...s.context, assertOperationActive() {
+      const decision = s.repo.movies.acquisition(acquisition.id)?.decision_json;
+      if (decision && JSON.parse(decision).selection)
+        throw new Error("Process died after selection checkpoint");
+    } };
     await expect(acquireMovie(context, job, s.fixture.services)).rejects.toThrow("Process died");
-    await acquireMovie(context, job, s.fixture.services);
+    expect(JSON.parse(s.repo.movies.acquisition(acquisition.id)!.decision_json!).selection.offerKey).toBe("new-provider-alias");
+    s.report(bad.id, "Stalled candidate now confirmed defective");
+    await s.run(job.id);
     const selected = s.repo.movies.version(s.repo.movies.target(s.request.targetId)!.active_version_id!)!;
     expect(await fs.readFile(path.join(s.root, "objects", selected.files[0].relativePath), "utf8")).toContain("healthy-upgrade");
     expect(s.fixture.stats.snatches).toBe(3);
@@ -352,30 +343,19 @@ test("a trusted report invalidates a cached no-upgrade decision in a shared in-f
     s.fixture.addOffer("equal-repair", 1920);
     const acquisition = s.repo.movies.startAcquisition(s.request.targetId, "upgrade", (id) =>
       s.repo.createJob({ type: "movie_acquire", payload: { acquisitionId: id } }).id).acquisition;
-    const checkpoints = new Map<string, unknown>();
-    let interrupted = false;
-    const context = { ...s.context, execution: {
-      key: "nuke-invalidates-rejection", assertActive() {}, sleep: async () => {},
-      run: async <T>(name: string, action: () => T | Promise<T>): Promise<T> => {
-        if (checkpoints.has(name)) return checkpoints.get(name) as T;
-        const result = await action();
-        checkpoints.set(name, structuredClone(result));
-        if (name === "movie:attempt:0:select" && !interrupted) {
-          interrupted = true;
-          expect(result).toMatchObject({offer:null});
-          const report = s.report(old.source.id);
-          expect(report.replacements[0]).toMatchObject({ acquisitionId: acquisition.id, shared: true });
-          throw new Error("Process died after cached no-upgrade decision");
-        }
-        return result;
-      },
-    } };
     const job = s.repo.getJob(acquisition.job_id!)!;
+    const context = { ...s.context, assertOperationActive() {
+      const decision = s.repo.movies.acquisition(acquisition.id)?.decision_json;
+      if (decision && JSON.parse(decision).selection?.offerKey === null)
+        throw new Error("Process died after no-upgrade decision");
+    } };
     await expect(acquireMovie(context, job, s.fixture.services)).rejects.toThrow("Process died");
-    await acquireMovie(context, job, s.fixture.services);
+    const report = s.report(old.source.id);
+    expect(report.replacements[0]).toMatchObject({ acquisitionId: acquisition.id, shared: true });
+    await s.run(job.id);
     const next = s.repo.movies.target(s.request.targetId)!.active_version_id!;
     expect(next).not.toBe(old.versionId);
-    expect(checkpoints.has(`movie:attempt:0:select:nuke:${old.versionId}`)).toBe(true);
+    expect(s.repo.movies.downloads(s.request.targetId).some(row => row.offer_key === "equal-repair")).toBe(true);
     expect(await fs.readFile(old.file, "utf8")).toContain("original");
     expect(s.fixture.stats.removals).toBe(0);
   } finally { await s.close(); }

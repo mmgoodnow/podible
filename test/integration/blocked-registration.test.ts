@@ -9,7 +9,6 @@ import { queueMovieAcquisition } from "../../src/movies/service";
 import { BooksRepo } from "../../src/repo";
 import { acquireTv } from "../fixtures/acquisition-plans";
 import { tvRegistration, type TvInspectionStore } from "../../src/tv/inspection";
-import type { WorkerContext } from "../../src/worker/context";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { createPackJob, packServices } from "../fixtures/parallel-pilot/pack";
 
@@ -42,8 +41,8 @@ test.each(["before", "during"])("movie replaces a release blocked %s reconciliat
   const { acquisition } = queueMovieAcquisition(repo, targetId, "initial");
   const { services, stats, addOffer, downloads } = createFixtureMovieServices(f.root);
   const bad = addOffer("damaged", 1280);
-  const run = (execution?: WorkerContext["execution"]) =>
-    acquireMovie({ ...ctx, movieServices: services, execution }, repo.getJob(acquisition.job_id!)!, services);
+  const run = () =>
+    acquireMovie({ ...ctx, movieServices: services }, repo.getJob(acquisition.job_id!)!, services);
   const { client } = services;
   const ensure = client.ensureAdded;
   client.ensureAdded = async input => {
@@ -54,12 +53,10 @@ test.each(["before", "during"])("movie replaces a release blocked %s reconciliat
   const block = () => f.block(acquisition.id, bad.key, bad.infoHash!);
   if (timing === "before") {
     block();
-    await expect(run({
-      key: "legacy", assertActive() {}, async sleep() { throw new Error("Unexpected wait"); },
-      async run(name, handler) {
-        return name.endsWith(":snatch") ? JSON.parse('{"blocked":true}') : handler();
-      },
-    })).rejects.toThrow("Cannot reconcile pending registration");
+    const inspect = client.inspect;
+    client.inspect = async () => { throw new Error("No authoritative reply"); };
+    await expect(run()).rejects.toThrow("No authoritative reply");
+    client.inspect = inspect;
     expect(repo.movies.torrent(client.id, bad.infoHash!)).toBeNull();
   } else {
     const inspect = client.inspect;

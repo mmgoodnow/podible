@@ -4,7 +4,7 @@ import { openVideoAttempt, startReview } from "../worker/video-attempt";
 import { createHash, randomUUID } from "node:crypto";
 import type { JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
-import { durableStep, type WorkerContext } from "../worker/context";
+import { type WorkerContext } from "../worker/context";
 import { videoQualityPolicySchema } from "@podible/video/quality";
 import { tvRoots, tvViewEntries } from "./publication";
 import { pendingProjection } from "../worker/media-completion";
@@ -127,7 +127,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
       intake.feedOffers.some(offer => !offer.inboxId || tvSeasonPackHint(offer.title) !== promotion.season) ||
       JSON.stringify(intake.batchEpisodeIds) !== JSON.stringify(promotion.episodeIds)))
     throw new Error("Invalid feed season promotion intent");
-  const roots = promotion ? await durableStep(ctx, "tv:promotion-roots", configuredRoots) : configuredRoots();
+  const roots = configuredRoots();
   const { configuration, scope } = registrationIdentity(ctx,services,requestId,target,promotion,!!inspections);
 
   const resumeInspection = inspections?.resume;
@@ -154,7 +154,6 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
     throw new Error("TV configuration or request changed while inspecting");
   const active = () => {
     ctx.assertOperationActive?.();
-    ctx.execution?.assertActive();
     // Promotion checks intent separately. Scope changes must not prevent view rollback on the original roots.
     if (promotion) return;
     if ((legacy ? configuration() : scope()) !== expected) throw new Error("TV configuration changed during acquisition");
@@ -180,7 +179,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   };
   const stopPromotion = (message: string) => {
     ctx.repo.transaction(() => {
-      ctx.execution?.assertActive();
+      ctx.assertOperationActive?.();
       repo.event(target.id, acquisition.id, `tv-acquisition:${acquisition.id}:promotion-retained`, "retained", message);
       repo.finishAcquisition(acquisition.id);
     });
@@ -208,7 +207,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
     return value;
   };
   active();
-  const snapshot = await durableStep(ctx, "tv:target-snapshot", async () => {
+  const targetSnapshot = async () => {
     // Preserve the reservation while the publisher recomputes which files
     // are still wanted. Do not discover alternatives for a staged version.
     if (verifying) return { episodeIds: verifying.items, priorKeys: [], priorHashes: [],
@@ -244,7 +243,8 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
       priorHashes: rejected.map(row => row.native_id), batchAdoption: true,
       lossRecoveryHashes: retry.map(d => d.native_id),
       reuseSources: reuse.sources.filter(item => !rejected.some(row => row.native_id === item.source.ref.nativeId)), consumedSources: reuse.consumed };
-  });
+  };
+  const snapshot = await targetSnapshot();
   if (resumed && JSON.stringify(snapshot.episodeIds) !== JSON.stringify(resumed.episodeIds))
     throw new Error("TV episode scope changed during inspection");
   if (resumed && !intake.batchEpisodeIds) {
@@ -267,7 +267,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
     const selection = promotionSelection();
     // A resumed transfer passed admission. Publication still checks the
     // live roster and selection before changing what is available.
-    if (!selection || (!resumed && !await durableStep(ctx, "tv:promotion-roster", () => verifyRoster(selection))) || !promotionScope()) {
+    if (!selection || (!resumed && !await verifyRoster(selection)) || !promotionScope()) {
       stopPromotion("Complete authoritative TV season scope could not be verified; existing episodes retained");
       return null;
     }

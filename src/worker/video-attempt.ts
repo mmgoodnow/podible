@@ -1,7 +1,7 @@
 import type { JobRow } from "../app-types";
 import { videoAcquisitionCommand, type VideoAttempt } from "../media/video-attempt";
 import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage";
-import { durableStep, type WorkerContext } from "./context";
+import { type WorkerContext } from "./context";
 import { recoverPublishedView } from "./media-completion";
 
 type Roots = { contentRoot:string; viewRoot:string };
@@ -28,10 +28,8 @@ export async function openVideoAttempt<A extends VideoAttempt<"movie" | "tv">, R
 
 export async function startReview(ctx:WorkerContext, job:JobRow, media:string, attempt:number,
   roots:Roots, active:()=>void, prior:{priorKeys:string[];priorHashes:string[]}, manualKey?:string) {
-  await durableStep(ctx, media + ":storage", () => {
-    active();
-    return prepareVideoStorage(ctx.repo,roots.contentRoot);
-  });
+  active();
+  await prepareVideoStorage(ctx.repo,roots.contentRoot);
   await assertVideoStorage(ctx.repo,roots.contentRoot);
   active();
   const history = ctx.repo.candidateHistory(job.id,media + ":" + attempt);

@@ -1,6 +1,6 @@
 import type { JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
-import { assertWorkerActive, durableStep, type WorkerContext } from "../worker/context";
+import { assertWorkerActive, type WorkerContext } from "../worker/context";
 import { diagnoseScreenIssueSchema } from "./contracts";
 import { diagnoseScreenIssue } from "./diagnosis";
 
@@ -10,15 +10,11 @@ export function queueScreenIssueDiagnosis(repo: BooksRepo, reportId: number): Jo
 }
 
 export async function processScreenIssueDiagnosisJob(ctx: WorkerContext, job: JobRow): Promise<"done"> {
-  await durableStep(ctx, "screen-issue-assessment", async () => {
-    const { reportId } = readPayload(job.payload_json);
-    const result = await diagnoseScreenIssue(ctx.repo, reportId);
-    assertWorkerActive(ctx);
-    if (result?.status === "unavailable") throw new Error("Screen issue diagnosis is not configured");
-    if (result?.status === "failed") throw new Error("Screen issue diagnosis failed");
-    // Missing reports are harmless, and completed assessments are reused on replay.
-    return true;
-  });
+  const { reportId } = readPayload(job.payload_json);
+  const result = await diagnoseScreenIssue(ctx.repo, reportId);
+  assertWorkerActive(ctx);
+  if (result?.status === "unavailable") throw new Error("Screen issue diagnosis is not configured");
+  if (result?.status === "failed") throw new Error("Screen issue diagnosis failed");
   return "done";
 }
 

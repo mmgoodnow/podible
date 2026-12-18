@@ -14,7 +14,6 @@ import { pauseIfUnneeded, recheckDownload, resumeDownload } from "../../src/medi
 import { TorrentNotFoundError, type TorrentSnapshot } from "../../src/media/torrent-client";
 import { BooksRepo } from "../../src/repo";
 import { attachDownload } from "../../src/worker/attach-download";
-import type { WorkerContext } from "../../src/worker/context";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 
 async function fixture() {
@@ -242,7 +241,7 @@ test.each(["blocked","no space"])("a pinned add settles after a definitive not-f
   expect(f.repo.movies.torrent(client.id, metadata.infoHash)).toBeNull();
 });
 
-test.each(["reuse", "capacity"] as const)("a settled %s refusal survives receipt replay only for the pinned source", async reason => {
+test.each(["reuse", "capacity"] as const)("a pinned %s refusal reconciles fresh client evidence on every retry", async reason => {
   await using f = await fixture();
   const { metadata, offerKey, acquisitionId } = f.input;
   const source = { key: offerKey, infoHash: metadata.infoHash };
@@ -252,16 +251,8 @@ test.each(["reuse", "capacity"] as const)("a settled %s refusal survives receipt
     async ensureAdded(): Promise<never> { adds++; throw new Error("Interrupted add"); },
     async inspect(): Promise<never> { checks++; throw new TorrentNotFoundError(); },
   };
-  const receipts = new Map<string, string>();
-  const execution: WorkerContext["execution"] = {
-    key: scope.runId, assertActive() {}, async sleep() { throw new Error("Unexpected wait"); },
-    async run(name, handler) {
-      if (!receipts.has(name)) receipts.set(name, JSON.stringify(await handler()));
-      return JSON.parse(receipts.get(name)!);
-    },
-  };
-  const attach = (retry: boolean) => attachDownload({ repo: f.repo, execution }, {
-    ...f.input, records: f.repo.movies, client, prefix: "fixture", attempt: 0,
+  const attach = (retry: boolean) => attachDownload({ repo: f.repo }, {
+    ...f.input, records: f.repo.movies, client, attempt: 0,
     pinned: retry ? { rootId: f.input.layout.rootId, relativePath: `acquisition-${acquisitionId}-0` } : undefined,
     metadata: retry && reason === "capacity" ? { ...metadata,
       files: metadata.files.map(file => ({ ...file, size: Number.MAX_SAFE_INTEGER })) } : metadata,
@@ -272,10 +263,10 @@ test.each(["reuse", "capacity"] as const)("a settled %s refusal survives receipt
   await expect(withExecutionEffects(scope, () => attach(false))).rejects.toThrow("Interrupted add");
   const rejected: RejectedRelease[] = [];
   const unexpected = async (): Promise<never> => { throw new Error("Unexpected transfer"); };
-  const retry = () => withExecutionEffects(scope, () => advance({stage:"register",ports:{
+  const retry = (pending = source) => withExecutionEffects(scope, () => advance({stage:"register",ports:{
     items: ["item"], assertActive() {}, attach, download: unexpected, inspect: unexpected, stageForPublication: unexpected,
     recovery: { substitution: "fixed", transaction: decide => decide(), record(rejection,action) { rejected.push(rejection); return action; } },
-  }, release:true,pending:source}));
+  }, release:true,pending}));
   expect(await retry()).toBe("done");
   expect(await retry()).toBe("done");
   expect(rejected).toHaveLength(2);
@@ -283,13 +274,10 @@ test.each(["reuse", "capacity"] as const)("a settled %s refusal survives receipt
     expect(rejection).toMatchObject({ reason, key: offerKey, hash: metadata.infoHash, reconciliation: "absent" });
     if (reason === "capacity") expect(rejection.detail).toContain("disk space");
   }
-  const saved = JSON.parse(receipts.get("fixture:snatch")!);
-  for (const change of [{ key: "other" }, { infoHash: "f".repeat(40) }, { reconciliation: undefined }]) {
-    receipts.set("fixture:snatch", JSON.stringify({ ...saved, ...change }));
-    await expect(retry()).rejects.toThrow();
-  }
+  for (const pending of [{ ...source, key: "other" }, { ...source, infoHash: "f".repeat(40) }])
+    await expect(retry(pending)).rejects.toThrow("Cannot reconcile pending registration");
   expect(rejected).toHaveLength(2);
-  expect([adds, checks]).toEqual([1, 1]);
+  expect([adds, checks]).toEqual([1, 4]);
   expect(f.repo.registrations.state({ clientId: client.id, infoHash: metadata.infoHash }).users).toHaveLength(0);
 });
 

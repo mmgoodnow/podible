@@ -12,7 +12,6 @@ import { IndexerSearchError } from "../media/indexer-errors";
 import { inferLanguageFromReleaseTitles, normalizeLanguageCode } from "@podible/policy/language";
 import type { IndexerSearchBatch, TorznabResult } from "./torznab";
 import type { AppSettings, JobRow, MediaType, ReleaseRow } from "../app-types";
-import type { WorkerContext } from "../worker/context";
 import { releaseOfferFromResult, type ReleaseOffer } from "../media/release-offer";
 import { inspectMetainfo } from "../media/metainfo";
 import { retainedRegistration } from "./book-releases";
@@ -97,10 +96,8 @@ type SnatchRuntimeOptions = {
   audioEditionRequestId?: number;
   onLog?: (message: string) => void;
   preferAgentImport?: boolean;
-  execution?: WorkerContext["execution"];
   assertActive?: () => void;
   operationKey?: string;
-  stepPrefix?: string;
   bookTorrentClient?: TorrentClient;
   /** Internal server search evidence only; never exposed on snatch RPC inputs. */
   selectedCopies?: { selected: TorznabResult; alternatives: TorznabResult[] };
@@ -557,7 +554,7 @@ export async function runSnatch(
     beforeAdd: registration && (binding => registration.pin(partIndex, offer, binding, torrentBytes)),
     currentMetainfo: () => repo.trackerAnnounces.currentMetainfo(request.provider, torrentBytes),
     bookTorrentClient: runtime.bookTorrentClient,
-    assertActive: runtime.assertActive ?? (() => runtime.execution?.assertActive()),
+    assertActive: runtime.assertActive ?? (() => {}),
   }, commit, request.mediaType);
 }
 
@@ -721,26 +718,12 @@ export async function dispatchSnatchGroup(
       repo.recoveries.coordinate("book:"+id,registration.previousJobId,registration.remainingChoices);
     return id;
   });
-  const prefix = runtime.stepPrefix ?? "snatch";
-  let manifestationId = needsExplicitManifestation
-    ? runtime.execution
-      ? await runtime.execution.run(`${prefix}:manifestation`, createManifestation)
-      : createManifestation()
-    : null;
+  let manifestationId = needsExplicitManifestation ? createManifestation() : null;
   let dispatch: {results:SnatchResult[]; assertAssigned():void};
-  if (runtime.bookRepair && manifestationId !== null) {
-    const repair = runtime.bookRepair, candidateId = manifestationId;
-    const stage = () => stageBookRepair(repo, { bookId: request.bookId, media: request.mediaType,
-      candidateId, parts: request.parts.length, ...repair });
-    if (runtime.execution) await runtime.execution.run(`${prefix}:stage-repair`, stage);
-    else stage();
-  }
-  if (runtime.bookUpgrade && manifestationId !== null) {
-    const upgrade = runtime.bookUpgrade, candidateId = manifestationId;
-    const stage = () => stageBookUpgrade(repo, { bookId: request.bookId, media: request.mediaType,
-      candidateId, parts: request.parts.length, ...upgrade });
-    if (runtime.execution) await runtime.execution.run(`${prefix}:stage-upgrade`, stage);
-    else stage();
+  if (manifestationId !== null) {
+    const candidate = {bookId:request.bookId,media:request.mediaType,candidateId:manifestationId,parts:request.parts.length};
+    if (runtime.bookRepair) stageBookRepair(repo,{...candidate,...runtime.bookRepair});
+    if (runtime.bookUpgrade) stageBookUpgrade(repo,{...candidate,...runtime.bookUpgrade});
   }
   try {
     const choices = repo.acquisitionParts;
@@ -754,7 +737,7 @@ export async function dispatchSnatchGroup(
       } : undefined,
       rejected: rejectedSnatch,
       submit(part, index, assertCurrent) {
-        const snatch = () => runSnatch(
+        return runSnatch(
           repo,
           settings,
           {
@@ -771,19 +754,12 @@ export async function dispatchSnatchGroup(
             selectedCopies: runtime.selectedCopiesByPart?.[index] ?? runtime.selectedCopies,
             feedReleaseId: runtime.feedReleaseIdsByPart?.[index] }
         );
-        return runtime.execution ? runtime.execution.run(`${prefix}:part:${index}`, snatch) : snatch();
       },
     });
   } finally {
-    if (runtime.audioEditionRequestId === undefined && !runtime.execution && manifestationId !== null && repo.assets.pruneEmptyManifestationIfUnreferenced(manifestationId)) {
+    if (runtime.audioEditionRequestId === undefined && manifestationId !== null && repo.assets.pruneEmptyManifestationIfUnreferenced(manifestationId)) {
       manifestationId = null;
     }
-  }
-  if (runtime.audioEditionRequestId === undefined && runtime.execution && manifestationId !== null) {
-    const id = manifestationId;
-    manifestationId = await runtime.execution.run(`${prefix}:cleanup`, () =>
-      repo.assets.pruneEmptyManifestationIfUnreferenced(id) ? null : id
-    );
   }
   return {group:{manifestationId,results:dispatch.results},assertAssigned:dispatch.assertAssigned};
 }

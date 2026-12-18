@@ -127,7 +127,7 @@ test("eviction policies cannot stage, remove or restore canonical media on their
     if (/\b(?:evictionFiles|stagingDirectory|retentionProof)\s*\(/.test(source)) callers.push(file);
   }
   expect(callers.sort()).toEqual([
-    "media/eviction-files.ts", "media/eviction.ts", "media/retention-staging.ts", "worker/maintenance-operation.ts",
+    "media/eviction-files.ts", "media/eviction.ts", "media/retention-staging.ts",
   ]);
 });
 

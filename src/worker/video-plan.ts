@@ -4,7 +4,7 @@ import { movieImport, tvImport } from "./video-import";
 import { moviePublication, tvPublication } from "./publish-versions";
 import { prepared, type Checkpoints, type Evidence, type MediaAdapter } from "@podible/engine/acquisition";
 import { restoreDownload } from "./attach-download";
-import { durableStep, type WorkerContext } from "./context";
+import { type WorkerContext } from "./context";
 import type { InspectionProgress } from "./transfer-wait";
 import type { JobRow } from "../app-types";
 import { fingerprint } from "../media/ranking";
@@ -14,7 +14,7 @@ import type { MovieInspection } from "../movies/acquisition-state";
 import { prepareTv, type TvRun } from "../tv/acquisition-input";
 import type { TvInspectionStore } from "../tv/inspection";
 import { configuredTvServices, type TvServices } from "../tv/runtime";
-import { completeTvSource, tvSourceFiles } from "../tv/source-reuse";
+import { completeTvSource } from "../tv/source-reuse";
 
 
 type Attachment = Awaited<ReturnType<typeof restoreDownload>>;
@@ -128,7 +128,7 @@ export async function tvInputs(ctx: WorkerContext, job: JobRow, services: TvServ
   const run = await prepareTv(ctx, job, services, inspections);
   if (!run) return null;
   if (run.snapshot.consumedSources) run.emit("sources-consumed", "retained", `Skipped ${run.snapshot.consumedSources} verified source(s): no unused playable members for missing requested episodes`);
-  const { acquisition, repo, settings, resumeInspection, pending, adding, active, episodes } = run;
+  const { acquisition, repo, resumeInspection, pending, adding, active, episodes } = run;
 
   const choices = tvSelection(run);
   const {discovery,select,exhausted} = choices;
@@ -170,10 +170,9 @@ export async function tvInputs(ctx: WorkerContext, job: JobRow, services: TvServ
         if (!completeTvSource(source,await services.client.inspect(source.ref)))
           throw new Error("TV source no longer belongs to this acquisition");
         active();
-        const prepared = await tvSourceFiles(source,services.client,settings.tv.managedRoot);
         const releaseEvidence = { key:source.offerKey, title:source.title, provider:source.provider };
         // A different retained pack can occupy the same position after a restart.
-        return { attempt,prefix,skipFileIndexes,reusable,prepared,releaseEvidence,inspection:resumeInspection };
+        return { attempt,prefix,skipFileIndexes,reusable,source,releaseEvidence,inspection:resumeInspection };
       },
     },
     clear() {

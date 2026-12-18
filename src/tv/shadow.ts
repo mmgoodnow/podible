@@ -2,7 +2,7 @@ import type { AppSettings, JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import { observedFiles } from "../media/observed-files";
-import { assertWorkerActive, durableStep, type WorkerContext } from "../worker/context";
+import { assertWorkerActive, type WorkerContext } from "../worker/context";
 import { factsFromVideoProbe, videoProbeSchema, probeVideo } from "@podible/video/probe";
 import { evaluateVideoQuality } from "@podible/video/quality";
 import { createTvDecider, validateTvImportPlan, type TvDecider } from "./agents";
@@ -90,7 +90,6 @@ export function queueTvShadowCase(repo: BooksRepo, caseId: number) {
 export async function syncTvShadow(ctx: Context, services = ctx.tvShadowServices ?? configuredTvShadowServices(ctx)) {
   const settings = ctx.getSettings();
   if (!settings.tv.sonarrUrl.trim() || !settings.tv.sonarrApiKey.trim()) throw new Error("Configure the server Sonarr connection for TV observation");
-  // Never checkpoint the whole lookback: every pass must see current filesystem evidence.
   const observations = await services.observe();
   // Sonarr observations repeat entire series catalogs. Reuse only exact snapshots within this pass.
   const catalogs = new Map<string, { snapshot: string; entry: TvEntry }>();
@@ -103,6 +102,7 @@ export async function syncTvShadow(ctx: Context, services = ctx.tvShadowServices
     const observation = redactTvShadow(parsed.data, settings);
     const inventory = await observedFiles(observation, settings.tv.pathMappings);
     const snapshot = JSON.stringify(observation.entry);
+    assertWorkerActive(ctx);
     ctx.repo.tvShadow.transaction(() => {
       const prior = catalogs.get(observation.entry.key);
       const entry = prior?.snapshot === snapshot ? prior.entry : ctx.repo.tv.upsertEntry(observation.entry);
@@ -143,7 +143,7 @@ export async function evaluateTvShadow(ctx: Context, job: JobRow, services = ctx
       assertWorkerActive(ctx);
       if (!await unchanged(input, settings)) { result.reason = changedReason; break; }
       try {
-        const raw = await durableStep(ctx, `tv-shadow:probe:${index}`, () => services.probe(file.path));
+        const raw = await services.probe(file.path);
         const probe = videoProbeSchema.parse(raw);
         const duration = Number(probe.format?.duration);
         if (!probe.streams.some((s) => s.codec_type === "video" && !s.disposition?.attached_pic) ||
@@ -161,10 +161,11 @@ export async function evaluateTvShadow(ctx: Context, job: JobRow, services = ctx
       const candidates = result.probes.map((probe) => ({ ...probe, sizeBytes: input.files[probe.index]!.sizeBytes }));
       let plan;
       try {
-        plan = validateTvImportPlan(await durableStep(ctx, "tv-shadow:inspect", () => services.inspect({
+        assertWorkerActive(ctx);
+        plan = validateTvImportPlan(await services.inspect({
           entry: input.entry, episodes, policy: input.policy,
           offer: { key: "tv-shadow-candidate", title: input.observation.releaseTitle, provider: "Read-only TV evidence" }, files: candidates,
-        })), candidates, episodes, input.entry);
+        }), candidates, episodes, input.entry);
       } catch {
         assertWorkerActive(ctx);
         throw new Error("TV audit inspection failed or returned an invalid episode mapping; no decision was recorded");
@@ -185,7 +186,6 @@ export async function evaluateTvShadow(ctx: Context, job: JobRow, services = ctx
         ? "needs-verification" : result.files.some((file) => file.quality.eligibility === "ineligible") ? "reject" : "import";
     } else if (result.reason !== changedReason) result.reason = "No candidate has complete playable audio/video and duration evidence";
   }
-  // A resumed checkpoint never authorizes a decision about changed source bytes.
   if (!await unchanged(input, settings)) { result.decision = "unobservable"; result.reason = changedReason; }
   assertWorkerActive(ctx);
   ctx.repo.tvShadow.finish(caseId!, job.id, tvShadowResultSchema.parse(redactTvShadow(result, settings)));

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { Claim, OperationStore } from "../db/operations";
 import { retentionDiskSchema } from "../media/retention-policy-types";
-import { durableStep, type WorkerContext } from "./context";
+import { type WorkerContext } from "./context";
 
 const proof = z.object({ sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 const receipts = z.object({
@@ -63,14 +63,8 @@ export function maintenanceReceipts(store: OperationStore, claim: Claim, active:
   };
 }
 
-export function ownsMaintenance(ctx: WorkerContext) {
-  return !!ctx.execution || !!(ctx.maintenance && ctx.assertOperationActive && ctx.activeLocks?.has("*"));
-}
-
-export function retentionDisk(ctx: WorkerContext, name: string, read: Read<Disk>) {
-  return ctx.maintenance ? ctx.maintenance.disk(name, read) : durableStep(ctx, name, read);
-}
-
-export function retentionProof(ctx: WorkerContext, name: string, read: Read<Proof>) {
-  return ctx.maintenance ? ctx.maintenance.proof(name, read) : durableStep(ctx, name, read);
+export function ownsMaintenance(ctx: WorkerContext): ctx is WorkerContext & Required<Pick<WorkerContext, "maintenance" | "assertOperationActive">> {
+  if (!ctx.maintenance || !ctx.assertOperationActive || !ctx.activeLocks?.has("*")) return false;
+  ctx.assertOperationActive();
+  return true;
 }

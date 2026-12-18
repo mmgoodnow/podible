@@ -73,65 +73,59 @@ async function listFiles(dir: string): Promise<FileInfo[]> {
 export async function scanLibraryRoot(repo: BooksRepo, libraryRoot: string, ctx?: WorkerContext): Promise<ScanResult> {
   // The execution-scoped repository fences every mutation inside its transaction.
   repo = ctx?.repo ?? repo;
-  const run = <T>(name: string, handler: () => T | Promise<T>): Promise<T> =>
-    ctx?.execution ? ctx.execution.run(name, handler) : Promise.resolve().then(handler);
-  const prefix = `scan:${path.resolve(libraryRoot)}`;
+  assertWorkerActive(ctx);
   let booksCreated = 0;
   let assetsCreated = 0;
 
-  const authorDirs = await run(`${prefix}:authors`, async () => (await safeReadDir(libraryRoot))
+  const authorDirs = (await safeReadDir(libraryRoot))
     .filter((entry) => entry.isDirectory() && !isHiddenOrBundleDir(entry.name))
-    .map((entry) => entry.name).sort());
+    .map((entry) => entry.name).sort();
   for (const author of authorDirs) {
     const authorPath = path.join(libraryRoot, author);
-    const bookDirs = await run(`${prefix}:${author}:directories`, async () => (await safeReadDir(authorPath))
+    const bookDirs = (await safeReadDir(authorPath))
       .filter((entry) => entry.isDirectory() && !isHiddenOrBundleDir(entry.name))
-      .map((entry) => entry.name).sort());
+      .map((entry) => entry.name).sort();
 
     for (const bookDir of bookDirs) {
       const title = bookDir;
       const bookPath = path.join(authorPath, title);
-      const sourcePrefix = `${prefix}:${JSON.stringify([author, title])}`;
-      const files = await run(`${sourcePrefix}:files`, () => listFiles(bookPath));
+      assertWorkerActive(ctx);
+      const files = await listFiles(bookPath);
       const hasAudio = files.some(file => supportsAudio(file.ext));
       const hasEbook = files.some(file => supportsEbook(file.ext));
       if (!hasAudio && !hasEbook) {
         continue;
       }
-      const discovered = await run(`${sourcePrefix}:book`, () => repo.transaction(() => {
+      const discovered = repo.transaction(() => {
         assertWorkerActive(ctx);
         const existing = repo.catalog.findBookByTitleAuthor(title, author);
         return { id: (existing ?? repo.catalog.createBook({ title, author })).id, created: !existing };
-      }));
+      });
       booksCreated += Number(discovered.created);
       const book = repo.catalog.getBookRow(discovered.id);
       if (!book) throw new Error(`Scanned book ${discovered.id} was removed during refresh`);
       const hydrated = repo.catalog.getBook(book.id);
       if (hydrated) {
-        await hydrateBookFromOpenLibrary(repo, hydrated, ctx ? { ctx, stepPrefix: `${sourcePrefix}:hydrate` } : undefined);
+        await hydrateBookFromOpenLibrary(repo, hydrated, ctx);
       }
 
       const hasCover = files.find((file) => [".jpg", ".jpeg", ".png"].includes(file.ext));
       if (hasCover) {
-        await run(`${sourcePrefix}:cover`, () => {
-          assertWorkerActive(ctx);
-          repo.catalog.updateBookMetadata(discovered.id, { coverPath: hasCover.path });
-        });
+        assertWorkerActive(ctx);
+        repo.catalog.updateBookMetadata(discovered.id, { coverPath: hasCover.path });
       }
 
-      // Probing can be slow; persist its result without holding the publication transaction.
-      const audioDurations = await run(`${sourcePrefix}:audio-probe`, () => {
-        const m4 = files.filter((file) => [".m4b", ".m4a", ".mp4"].includes(file.ext));
-        const selected = m4.length
-          ? [...m4].sort((a, b) => b.size - a.size).slice(0, 1)
-          : files.filter((file) => file.ext === ".mp3");
-        return Object.fromEntries(selected.filter((file) => !repo.assets.hasAssetFilePath(file.path)).map((file) => [
-          file.path, Math.round((getDurationSeconds(file.path, file.mtimeMs) ?? 0) * 1000),
-        ]));
-      });
-      assetsCreated += await run(`${sourcePrefix}:audio`, () => repo.transaction(() => {
+      // Probe outside the publication transaction.
+      assertWorkerActive(ctx);
+      const m4 = files.filter((file) => [".m4b", ".m4a", ".mp4"].includes(file.ext));
+      const selected = m4.length
+        ? [...m4].sort((a, b) => b.size - a.size).slice(0, 1)
+        : files.filter((file) => file.ext === ".mp3");
+      const audioDurations = Object.fromEntries(selected.filter((file) => !repo.assets.hasAssetFilePath(file.path)).map((file) => [
+        file.path, Math.round((getDurationSeconds(file.path, file.mtimeMs) ?? 0) * 1000),
+      ]));
+      assetsCreated += repo.transaction(() => {
         assertWorkerActive(ctx);
-        const m4 = files.filter((file) => [".m4b", ".m4a", ".mp4"].includes(file.ext));
         if (m4.length > 0) {
           const chosen = [...m4].sort((a, b) => b.size - a.size)[0];
           if (chosen && !repo.assets.hasAssetFilePath(chosen.path)) {
@@ -201,21 +195,19 @@ export async function scanLibraryRoot(repo: BooksRepo, libraryRoot: string, ctx?
           }
         }
         return 0;
-      }));
+      });
 
       const epub = files.find((file) => file.ext === ".epub");
       const pdf = files.find((file) => file.ext === ".pdf");
       const ebook = epub ?? pdf;
       if (epub && book.word_count == null) {
-        await run(`${sourcePrefix}:word-count`, async () => {
-          const wordCount = await computeEpubWordCount(epub.path).catch(() => null);
-          if (wordCount !== null) {
-            assertWorkerActive(ctx);
-            repo.catalog.updateBookMetadata(discovered.id, { wordCount });
-          }
-        });
+        const wordCount = await computeEpubWordCount(epub.path).catch(() => null);
+        if (wordCount !== null) {
+          assertWorkerActive(ctx);
+          repo.catalog.updateBookMetadata(discovered.id, { wordCount });
+        }
       }
-      assetsCreated += await run(`${sourcePrefix}:ebook`, () => repo.transaction(() => {
+      assetsCreated += repo.transaction(() => {
         assertWorkerActive(ctx);
         if (ebook && !repo.assets.hasAssetFilePath(ebook.path)) {
           const manifestation = repo.assets.addManifestation({
@@ -245,7 +237,7 @@ export async function scanLibraryRoot(repo: BooksRepo, libraryRoot: string, ctx?
           return 1;
         }
         return 0;
-      }));
+      });
       const storage = await reconcileBookStorage(repo, libraryRoot, () => assertWorkerActive(ctx), book.id);
       if (storage.failures.length) throw new Error(`Book storage adoption failed: ${JSON.stringify(storage.failures)}`);
     }

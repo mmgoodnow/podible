@@ -8,7 +8,7 @@ import { decideBookRelease } from "../../src/media/decisions";
 import type { TorznabResult } from "../../src/library/torznab";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
-import { processAcquireJob } from "../fixtures/acquisition-plans";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { selectWithIndexerRecovery } from "../../src/worker/indexer-search";
 
 const evidence = {
@@ -261,7 +261,6 @@ test("the worker reaches Decisions for a complete fresh ebook search even with a
   const { repo, book } = searchFixture(db);
   const job = repo.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id, media: ["ebook"] } });
   let decisionCalls = 0;
-  let selection: unknown;
   const mockFetch = async (request: string | URL | Request, init?: RequestInit) => {
     const url = new URL(request instanceof Request ? request.url : String(request));
     if (url.hostname === "api.openai.com" && url.pathname === "/v1/responses") return new Response(null, { status: 400 });
@@ -273,41 +272,43 @@ test("the worker reaches Decisions for a complete fresh ebook search even with a
     }
     if (url.hostname === "fixture.invalid" && url.pathname === "/api") return new Response(
       `<rss><channel><item><title>${offer.title}</title><enclosure url="${offer.url}" length="100" /></item></channel></rss>`);
+    if (url.href === offer.url) throw new Error("stop before snatch");
     throw new Error("Unexpected mock request");
   };
   const transport = spyOn(globalThis, "fetch").mockImplementation(Object.assign(mockFetch, { preconnect: fetch.preconnect }));
   try {
-    const stop = new Error("stop before snatch");
-    await expect(processAcquireJob({
+    const tick = operationDispatcher({
       repo, getSettings: () => ({ ...settings, torznab: [{ name: "fixture", baseUrl: "https://fixture.invalid", apiKey: "indexer-mock" }] }),
-      onLog: () => {}, execution: {
-        key: "mock-execution", assertActive() {}, async sleep() { throw new Error("Unexpected sleep"); },
-        async run(name, handler) {
-          const result = await handler();
-          if (name === "ebook:selection") { selection = result; throw stop; }
-          return result;
-        },
-      },
-    }, job)).rejects.toBe(stop);
-    expect(selection).toMatchObject({ reason: "Decisions matched the only eligible ebook offer" });
+      onLog() {},
+    });
+    await expect(tick()).rejects.toThrow("stop before snatch");
+    const op = repo.operations.get(repo.getJobExecution(job.id)!.run_id)!;
+    expect(op.failures).toBe(1);
+    expect(db.query("SELECT json_extract(plan_json, '$.context.review.reason') FROM lifecycle_rankings").values())
+      .toEqual([["Decisions matched the only eligible ebook offer"]]);
     expect(decisionCalls).toBe(1);
   } finally { transport.mockRestore(); }
 });
 
-test("checkpoint replay and partial search results cannot opt into Decisions", async () => {
+test("partial indexer results cannot opt into Decisions", async () => {
   using db = new Database(":memory:");
   const { repo, book } = searchFixture(db);
-  for (const checkpoint of [[offer], { kind: "indexer-search-deferred", results: [offer], failures: [{ status: 429 }] }]) {
+  const torznab = ["fixture", "limited"].map(name => ({ name, baseUrl: "https://" + name + ".invalid", apiKey: "mock" }));
+  const mockFetch = async (input: Parameters<typeof fetch>[0]) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.hostname === "limited.invalid") return new Response(null, { status: 429 });
+    if (url.hostname === "fixture.invalid") return new Response(
+      `<rss><channel><item><title>${offer.title}</title><enclosure url="${offer.url}" length="100" /></item></channel></rss>`);
+    throw new Error("Unexpected mock request");
+  };
+  const transport = spyOn(globalThis, "fetch").mockImplementation(Object.assign(mockFetch, { preconnect: fetch.preconnect }));
+  try {
     const result = await selectWithIndexerRecovery({
-      repo, getSettings: () => settings, onLog: () => {}, execution: {
-        key: "mock", assertActive() {}, async sleep() { throw new Error("Unexpected sleep"); },
-        async run<T>(name: string) { expect(name).toBe("ebook:search"); return checkpoint as T; },
-      },
-    }, { query: "Dune", media: "ebook", jobId: 1, bookId: book.id }, async (results, step, completeFreshBatch) => {
-      expect(step).toBe("ebook:selection");
+      repo, getSettings: () => defaultSettings({ torznab }), onLog() {},
+    }, { query: "Dune", media: "ebook", jobId: 1, bookId: book.id }, async (results, completeFreshBatch) => {
       expect(completeFreshBatch).toBe(false);
       return { selections: results };
     });
-    expect(result.selections).toEqual([offer]);
-  }
+    expect(result.selections.map(row => row.title)).toEqual([offer.title]);
+  } finally { transport.mockRestore(); }
 });

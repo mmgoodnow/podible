@@ -246,7 +246,7 @@ export class TorrentRetirement {
           phase: "planned", removalProof:proof, createdAt: new Date(now()).toISOString(), updatedAt: new Date(now()).toISOString(),
           daemonSessionDigest: snapshot.sessionDigest, daemonIdentityDigest: snapshot.identityDigest, daemonRecordId: row.id,
           proofDigest: retirementDigest([evidence, snapshot, fresh, packProof]), consumerRevision: retirementDigest(fresh.revision), configurationDigest: fresh.configurationDigest,
-          fenceId: claim.id, fenceGeneration: claim.generation, jobId: job.id, executionKey: ctx.execution?.key ?? ctx.maintenance!.key,
+          fenceId: claim.id, fenceGeneration: claim.generation, jobId: job.id, executionKey: ctx.maintenance.key,
           ...(testItem && { testSeedSeconds: row.secondsSeeding }),
           ...(packProof && { packProof }),
           reason: testItem ? "Withdrawn test request met its seed minimum; record only."

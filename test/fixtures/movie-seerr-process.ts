@@ -1,3 +1,4 @@
+import { processJob as dispatch } from "../../src/worker/dispatcher";
 import { appendFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
@@ -21,9 +22,17 @@ feed.source.latest = async () => {
 const movie = feed.source.movie;
 feed.source.movie = async (id) => {
   db.query("INSERT INTO fixture_seerr_calls VALUES('metadata')").run();
-  return movie(id);
+  const result = await movie(id);
+  await stopAfter('seerr:metadata:101');
+  return result;
 };
 let paused = false;
+async function stopAfter(effect:string) {
+  if (effect !== stopAt) return;
+  paused = true;
+  appendFileSync(root + "/events", effect + "\n");
+  await new Promise(() => {});
+}
 const runtime = await testWorker({
     repo,
     getSettings: () => repo.getSettings(),
@@ -32,11 +41,10 @@ const runtime = await testWorker({
     onLog() {},
   }, {
     leaseMs: 250,
-    onCheckpoint: async (jobId, name) => {
-      if (name !== stopAt) return;
-      paused = true;
-      appendFileSync(`${root}/events`, `${jobId}:${name}\n`);
-      await new Promise(() => {});
+    async processJob(ctx,job) {
+      const result = await dispatch(ctx,job);
+      if (job.type === "movie_dual_write_sync") await stopAfter("seerr:import:101");
+      return result;
     },
   });
 while (repo.listExecutionJobs().some((job) => job.status !== "cancelled")) {

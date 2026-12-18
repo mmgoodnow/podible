@@ -896,18 +896,15 @@ test("feed retry rematches the reduced scope after live eviction", async () => {
       const runtime = await testWorker(context, {
          processJob: async (ctx, current) => {
           if (current.id !== job.id) return "done";
-          const execution = ctx.execution!;
-          return discoverCrossSeeds({ ...ctx, execution: { ...execution,
-            run: <T>(name: string, action: () => T | Promise<T>) => execution.run(name, async () => {
-              const result = await action();
-              if (name.startsWith("reuse-feed:queue:") && !interrupted) {
-                interrupted = true;
-                const key = { namespace: "movie-target" as const, id: String(f.command.scope.targetId) };
-                f.repo.retention.evict(key, { expectedRevision: f.repo.retention.get(key)!.revision, reason: "Fixture eviction" });
-                throw new Error("Lost queue checkpoint after target eviction");
-              }
-              return result;
-            }) } }, current);
+          const result = await discoverCrossSeeds(ctx, current);
+          if (!interrupted) {
+            interrupted = true;
+            expect(f.repo.crossSeed.receipts().length).toBeGreaterThan(0);
+            const key = { namespace: "movie-target" as const, id: String(f.command.scope.targetId) };
+            f.repo.retention.evict(key, { expectedRevision: f.repo.retention.get(key)!.revision, reason: "Fixture eviction" });
+            throw new Error("Lost completion after target eviction");
+          }
+          return result;
         },
       });
       try {

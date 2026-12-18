@@ -25,7 +25,6 @@ import {
 } from "../../src/media/managed-transmission";
 import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
-import { processDownloadJob } from "../fixtures/acquisition-plans";
 import { testWorker } from "../fixtures/native-worker";
 import { processImportJob } from "../../src/worker/imports";
 import { bookContentRoot } from "../../src/library/book-storage";
@@ -761,11 +760,10 @@ test("book recovery rechecks client state rather than trusting a saved stall", a
       payload:{telemetry:{stagnantSince:new Date(Date.now()-11*60_000).toISOString(),lastBytesDone:0}}});
     const inspect = spyOn(f.client,"inspect");
     Object.assign(record.snapshot,{bytesDone:5,complete:false,state:"downloading"});
-    await expect(processDownloadJob({
-      repo:f.repo,bookTorrentClient:f.client,getSettings:() => f.settings,onLog() {},
-      execution:{key:"observation",assertActive() {},run:async (_name,fn) => fn(),
-        async sleep() { throw new Error("waiting after progress"); }},
-    },job)).rejects.toThrow("waiting after progress");
+    const tick = operationDispatcher({ repo: f.repo, bookTorrentClient: f.client, getSettings: () => f.settings,
+      downloadNetworkAvailable: async () => true, onLog() {} });
+    expect(await tick()).toBe(true);
+    expect(f.repo.operations.get(f.repo.getJobExecution(job.id)!.run_id)).toMatchObject({ status: "waiting", failures: 0 });
     expect(inspect).toHaveBeenCalled();
     expect(f.repo.listJobsByType("acquire")).toHaveLength(0);
     expect(f.client.controls).toHaveLength(0);

@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import type { WorkerContext } from "../worker/context";
 import type { JobRow } from "../app-types";
-import { assertWorkerActive, durableStep } from "../worker/context";
+import { assertWorkerActive } from "../worker/context";
 import { stewardshipConnection, type StewardshipConnection } from "./torrent-stewardship";
 import { verifyStewardshipDirectory, stewardshipBinding } from "./torrent-stewardship";
 import { captureReuseRoot } from "./reuse-layout";
@@ -162,8 +162,8 @@ export async function collectTransferMetrics(repo: BooksRepo, adapters: Transfer
   return { observedAt: at, scanned, unavailableReason };
 }
 export async function processTransferMetrics(ctx: WorkerContext, _job: JobRow): Promise<"done"> {
-  await durableStep(ctx, "metrics:collect", () => collectTransferMetrics(ctx.repo, {
+  await collectTransferMetrics(ctx.repo, {
     ...ctx.transferMetricsAdapters, assertActive: () => assertWorkerActive(ctx),
-  }));
+  });
   return "done";
 }

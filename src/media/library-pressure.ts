@@ -1,8 +1,7 @@
 import { relievePressure, type PressureGuard, type PressureSource } from "@podible/engine/retention";
 import { requesterCount } from "@podible/engine/demand";
-import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { assertWorkerActive, durableStep, type WorkerContext } from "../worker/context";
+import { assertWorkerActive, type WorkerContext } from "../worker/context";
 import { observeRecoveryMount } from "./recovery-filesystem";
 import { observeRetentionDisk } from "./retention-filesystem";
 import { movieRemoval, movieRetentionPage, retentionConfiguration, type RetentionAdapters } from "./retention-policy";
@@ -40,12 +39,10 @@ function seasons(ctx: WorkerContext): PressureSource {
           requests: requesterCount(repo.tv.episodeClaims(scope.targetId, audit.membership.episodeIds)),
           reclaimableBytes: audit.planReclaimableBytes, history: audit.watch.episodes,
           async commit(stillNeeded: PressureGuard) {
-            const operationId = await durableStep(ctx, "tv-pressure:operation", () => ctx.maintenance?.id("pressure") ?? randomUUID());
-            await durableStep(ctx, "tv-pressure:queue", async () => {
-              if (!await stillNeeded(device) || repo.tvRetention.eviction(operationId)) return null;
-              return service.evict({ ...scope, expectedRevision: audit.revision, operationId,
-                reason: "Free disk space by removing a watched season" }, stillNeeded);
-            });
+            const operationId = ctx.maintenance!.id("pressure");
+            if (!await stillNeeded(device) || repo.tvRetention.eviction(operationId)) return;
+            await service.evict({ ...scope, expectedRevision: audit.revision, operationId,
+              reason: "Free disk space by removing a watched season" }, stillNeeded);
           },
         });
       }

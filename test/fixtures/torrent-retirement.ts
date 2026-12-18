@@ -9,7 +9,7 @@ import { MINIMUM_SEED_SECONDS } from "../../src/media/torrent-stewardship-types"
 import { recordRetirementEvidence, retirementDigest } from "../../src/media/torrent-retirement-evidence";
 import { daemonRemovalProof, type RetirementDaemon, type RetirementDaemonSnapshot } from "../../src/media/torrent-retirement-transmission";
 import { TorrentRetirement } from "../../src/media/torrent-retirement";
-import type { WorkerContext } from "../../src/worker/context";
+import { claimMaintenance } from "./pressure";
 
 export const retirementFixtureSecret = "must-not-persist-private-tracker-passkey";
 export const retirementFixtureClient = "transmission:11111111-1111-4111-8111-111111111111";
@@ -43,7 +43,8 @@ export async function retirementFixture(options: { frozenSeedSeconds?: number; t
     recordRetirementEvidence(repo, { bindingKey: binding.key, bindingDigest: binding.bindingDigest,
       observedAt: new Date(now).toISOString(), ownershipVerified: true, complete: true, actualSeedSeconds: record.secondsSeeding, trackerStats: record.trackerStats });
   }
-  let active = true, loseAck = false, rejectBeforeEffect = false, readHook: (() => void) | undefined;
+  const controller = new AbortController();
+  let loseAck = false, rejectBeforeEffect = false, readHook: (() => void) | undefined;
   let reads = 0, removes = 0;
   const identities = { identityDigest: retirementDigest("private fixture identity"), sessionDigest: retirementDigest("private fixture session") };
   const daemon: RetirementDaemon = { clientId: retirementFixtureClient,
@@ -62,20 +63,18 @@ export async function retirementFixture(options: { frozenSeedSeconds?: number; t
   const adapters = { daemon, now: () => now, readIdentityDigest: () => identities.identityDigest };
   const service = new TorrentRetirement(repo, adapters);
   const job = repo.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
-  const ctx: WorkerContext = { repo, getSettings: () => repo.getSettings(), onLog() {}, activeLocks: new Set(["*"]), execution: {
-    key: randomUUID(), assertActive() { if (!active) throw new Error("Fixture execution cancelled"); },
-    async run(_name, action) { return action(); }, async sleep() {},
-  } };
+  let ctx: ReturnType<ReturnType<typeof claimMaintenance>> | undefined;
   const locator = { source: "books" as const, clientId: retirementFixtureClient, infoHash: retirementFixtureHash };
   const connection: StewardshipConnection = { clientId: retirementFixtureClient, async get(ids) {
     if (db.inTransaction) throw new Error("Collector read under SQLite writer");
     return { torrents: record && ids.includes(record.hashString) ? [structuredClone(record)] : [] };
   } };
-  return { root, db, repo, binding, retainedFile, daemon, connection, adapters, service, job, ctx, locator,
+  return { root, db, repo, binding, retainedFile, daemon, connection, adapters, service, job, locator,
+    get ctx() { return ctx ??= claimMaintenance(repo, job.id, controller.signal)(); },
     ref: { clientId: retirementFixtureClient, infoHash: retirementFixtureHash },
     readCount: () => reads, removeCount: () => removes, now: () => now, record: () => record,
     loseAck: () => { loseAck = true; }, rejectBeforeEffect: () => { rejectBeforeEffect = true; },
     setRecord: (value: typeof record) => { record = value; }, setNow: (value:number) => { now = value; }, identities,
-    setReadHook: (value: typeof readHook) => { readHook = value; }, setActive: (value: boolean) => { active = value; },
+    setReadHook: (value: typeof readHook) => { readHook = value; }, setActive: (value: boolean) => { if (!value) controller.abort(new Error("Fixture execution cancelled")); },
     close: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }

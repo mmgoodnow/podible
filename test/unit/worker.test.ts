@@ -463,7 +463,7 @@ describe("worker import recovery", () => {
 
       const failedRelease = repo.bookReleases.get(release.id);
       expect(failedRelease?.status).toBe("failed");
-      expect(String(failedRelease?.error || "")).toContain("no_alternative_single_importable_file:1");
+      expect(failedRelease?.error).toContain("no alternative file (1 supported)");
 
       const acquireJobs = repo.listJobsByType("acquire").filter((job) => job.book_id === book.id);
       expect(acquireJobs).toHaveLength(1);

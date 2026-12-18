@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { JobRow } from "../app-types";
 import type { WorkerContext } from "../worker/context";
-import { assertWorkerActive, durableStep } from "../worker/context";
+import { assertWorkerActive } from "../worker/context";
 import {
   SeerrClient,
   seerrInstance,
@@ -33,49 +33,40 @@ export async function syncSeerrRequests(
   const input = dualWritePayloadSchema.parse(
     JSON.parse(job.payload_json ?? "{}"),
   );
-  const snapshot = await durableStep(ctx, "seerr:configuration", () => ({
-    instance,
-    policy: ctx.getSettings().movies.qualityPolicy,
-  }));
+  const qualityPolicy = ctx.getSettings().movies.qualityPolicy;
   const active = () => {
     assertWorkerActive(ctx);
-    if (snapshot.instance !== seerrInstance(ctx.getSettings().movies.seerr.url))
+    if (instance !== seerrInstance(ctx.getSettings().movies.seerr.url))
       throw new Error("Seerr connection changed; start a new sync");
   };
   active();
-  const feed = await durableStep(ctx, "seerr:feed", async () => {
-    const existing = ctx.repo.movieSeerr.feed(instance);
-    if (existing) return existing;
+  let feed = ctx.repo.movieSeerr.feed(instance);
+  if (!feed) {
     const latest = await source.latest();
     active();
-    // Persist before the step receipt: a crash cannot move the activation boundary.
-    return ctx.repo.movieSeerr.start(
+    feed = ctx.repo.movieSeerr.start(
       instance,
       latest?.id ?? 0,
       latest
         ? new Date(latest.createdAt).toISOString()
         : new Date().toISOString(),
     );
-  });
+  }
   const importRequest = async (request: SeerrRequest) => {
     active();
     if (!approvedSeerrMovie(request)) return;
     if (ctx.repo.movieSeerr.origin(instance, request.id)) return;
-    const movie = await durableStep(ctx, `seerr:metadata:${request.id}`, () =>
-      source.movie(request.media.tmdbId),
-    );
+    const movie = await source.movie(request.media.tmdbId);
     if (movie.tmdbId !== request.media.tmdbId)
       throw new Error("Seerr returned a different movie identity");
-    await durableStep(ctx, `seerr:import:${request.id}`, () =>
-      ctx.repo.transaction(() => {
-        active();
-        if (ctx.repo.movieSeerr.origin(instance, request.id)) return;
-        const {user,policy} = seerrDemand(ctx.repo.identity,instance,request,snapshot.policy);
-        const native = ctx.repo.movies.request(user.id, movie, policy,{instance,externalRequestId:request.id});
-        ctx.repo.movieSeerr.attach(instance, request, native.requestId);
-        queueMovieAcquisition(ctx.repo, native.targetId, "initial");
-      }),
-    );
+    ctx.repo.transaction(() => {
+      active();
+      if (ctx.repo.movieSeerr.origin(instance, request.id)) return;
+      const {user,policy} = seerrDemand(ctx.repo.identity,instance,request,qualityPolicy);
+      const native = ctx.repo.movies.request(user.id, movie, policy,{instance,externalRequestId:request.id});
+      ctx.repo.movieSeerr.attach(instance, request, native.requestId);
+      queueMovieAcquisition(ctx.repo, native.targetId, "initial");
+    });
   };
   if (input.backfillRequestIds) {
     const requests: SeerrRequest[] = [];

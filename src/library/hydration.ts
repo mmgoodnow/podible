@@ -3,8 +3,8 @@ import { queueMissingCoverGeneration } from "./cover-generation";
 import { fetchOpenLibraryMetadata } from "./openlibrary";
 import type { BookRow, LibraryBook } from "../app-types";
 import type { BooksRepo } from "../repo";
-import { durableStep, type WorkerContext } from "../worker/context";
-import { createHash } from "node:crypto";
+import { assertWorkerActive, type WorkerContext } from "../worker/context";
+import { runEffectId } from "../runtime/execution-effects";
 
 export const CURRENT_OPENLIBRARY_METADATA_VERSION = 4;
 
@@ -18,21 +18,15 @@ export function openLibraryMetadataStatus(book: BookRow): OpenLibraryMetadataSta
 export async function hydrateBookFromOpenLibrary(
   repo: BooksRepo,
   book: LibraryBook,
-  options?: { ctx: WorkerContext; stepPrefix: string; requireMetadata?: boolean }
+  ctx?: WorkerContext
 ): Promise<boolean> {
-  const run = <T>(stage: string, handler: () => T | Promise<T>): Promise<T> =>
-    options ? durableStep(options.ctx, `${options.stepPrefix}:${stage}`, handler) : Promise.resolve().then(handler);
-  const metadata = await run("fetch", async () => {
-    const result = await fetchOpenLibraryMetadata({
-      title: book.title,
-      author: book.author,
-      openLibraryKey: book.identifiers.openlibrary ?? null,
-    }).catch(() => null);
-    if (!result && options?.ctx.execution && options.requireMetadata) {
-      throw new Error(`Open Library metadata unavailable for book ${book.id}`);
-    }
-    return result;
-  });
+  assertWorkerActive(ctx);
+  const metadata = await fetchOpenLibraryMetadata({
+    title: book.title,
+    author: book.author,
+    openLibraryKey: book.identifiers.openlibrary ?? null,
+  }).catch(() => null);
+  assertWorkerActive(ctx);
   if (!metadata) return false;
 
   const mergedIdentifiers = {
@@ -43,17 +37,16 @@ export async function hydrateBookFromOpenLibrary(
   const currentRow = repo.catalog.getBookRow(book.id);
   let coverPath = currentRow?.cover_path ?? null;
   if (!coverPath && metadata.coverUrl) {
-    const filename = options?.ctx.execution
-      ? `.cover-metadata-${createHash("sha256").update(`${options.ctx.execution.key}:${options.stepPrefix}`).digest("hex").slice(0, 24)}`
-      : "cover";
-    const downloaded = await run("cover", () => downloadCover(repo, book, metadata.coverUrl!, filename));
+    const identity = runEffectId(["metadata", book.id]);
+    const filename = identity ? `.cover-metadata-${identity}` : "cover";
+    const downloaded = await downloadCover(repo, book, metadata.coverUrl, filename);
     if (downloaded) {
       coverPath = downloaded;
     }
   }
 
-  await run("publish", () => repo.transaction(() => {
-    options?.ctx.execution?.assertActive();
+  repo.transaction(() => {
+    assertWorkerActive(ctx);
     const latest = repo.catalog.getBookRow(book.id);
     if (!latest) return;
     repo.catalog.updateBookMetadata(book.id, {
@@ -68,7 +61,7 @@ export async function hydrateBookFromOpenLibrary(
       openLibraryHydratedAt: new Date().toISOString(),
     });
     if (!latest.cover_path && !coverPath) queueMissingCoverGeneration(repo, book.id);
-  }));
+  });
 
   return true;
 }

@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import type { JobRow } from "../app-types";
 import { seerrDemand, seerrInstance } from "../media/seerr";
 import { ensurePresentIntent } from "../media/retention-service";
-import { assertWorkerActive, durableStep, workerLog, type WorkerContext } from "../worker/context";
+import { assertWorkerActive, workerLog, type WorkerContext } from "../worker/context";
 import { providerStep } from "../worker/provider-step";
 import { queueTvSeasons } from "./acquisition-input";
 import { enrichAnimeEntry, type AnimeCatalogProjection } from "./anime";
@@ -63,17 +63,16 @@ export async function hydrateMissingTvArtwork(ctx: WorkerContext, supplied?: TvS
   for (const entry of batch) {
     active();
     const refs = entry.refs.filter(ref => ref.provider === "sonarr" && ref.instance === catalog.instance && /^[1-9]\d*$/.test(ref.id));
-    const fetched = await durableStep(ctx, `tv-artwork:read:${entry.id}`, async () => {
+    let poster = null;
+    if (refs.length === 1 && (entry.tvdbId || entry.tmdbId)) {
+      try { poster = await catalog.poster({ sonarrSeriesId: Number(refs[0]!.id), tvdbId: entry.tvdbId, tmdbId: entry.tmdbId }); }
+      catch { active(); workerLog(ctx, `[tv-artwork] metadata unavailable for entry=${entry.id}; existing artwork retained`); }
+    }
+    ctx.repo.transaction(() => {
       active();
-      if (refs.length !== 1 || (!entry.tvdbId && !entry.tmdbId)) return { entry, poster: null };
-      try { return { entry, poster: await catalog.poster!({ sonarrSeriesId: Number(refs[0]!.id), tvdbId: entry.tvdbId, tmdbId: entry.tmdbId }) }; }
-      catch { active(); workerLog(ctx, `[tv-artwork] metadata unavailable for entry=${entry.id}; existing artwork retained`); return { entry, poster: null }; }
-    });
-    await durableStep(ctx, `tv-artwork:write:${entry.id}`, () => ctx.repo.transaction(() => {
-      active();
-      if (fetched.poster) ctx.repo.tv.updateArtwork(fetched.entry, fetched.poster);
+      if (poster) ctx.repo.tv.updateArtwork(entry, poster);
       ctx.repo.setJsonState(cursorKey, entry.id);
-    }));
+    });
   }
 }
 
@@ -99,8 +98,7 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
       assertWorkerActive(ctx);
       if (nativeConfiguration() !== expected) throw new Error("Native TV metadata configuration changed; start a new sync");
     };
-    const result = await durableStep(ctx, "tv-native:metadata-refresh", () =>
-      refreshNativeTvRequests(ctx.repo, nativeCatalog ?? configuredTvCatalog(settings), { assertActive }));
+    const result = await refreshNativeTvRequests(ctx.repo, nativeCatalog ?? configuredTvCatalog(settings), { assertActive });
     assertActive();
     for (const error of result.errors) workerLog(ctx, `[tv-native] request=${error.requestId} metadata unavailable: ${error.message}`);
   }
@@ -114,29 +112,23 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
   services ??= ctx.tvSyncServices ?? configuredTvSyncServices(ctx);
   const instance = seerrInstance(settings.movies.seerr.url);
   const configuration = createHash("sha256").update(JSON.stringify([settings.tv, settings.movies.seerr, settings.movies.qualityPolicy])).digest("hex");
-  const expectedConfiguration = await durableStep(ctx, "tv-seerr:configuration", () => configuration);
   const active = () => {
     assertWorkerActive(ctx);
     const now = ctx.getSettings();
-    if (createHash("sha256").update(JSON.stringify([now.tv, now.movies.seerr, now.movies.qualityPolicy])).digest("hex") !== expectedConfiguration)
+    if (createHash("sha256").update(JSON.stringify([now.tv, now.movies.seerr, now.movies.qualityPolicy])).digest("hex") !== configuration)
       throw new Error("TV request configuration changed; start a new sync");
   };
   const savedFeed = ctx.repo.getJsonState(tvSeerrFeedKey(instance));
-  const latest = savedFeed ? null : await providerStep(ctx, "tv-seerr:latest", () => services.source.latest());
-  const feed = await durableStep(ctx, "tv-seerr:activation", () => {
-    const existing = ctx.repo.getJsonState(tvSeerrFeedKey(instance));
-    if (existing) return feedSchema.parse(existing);
-    active();
-    const baseline = { baselineId: latest?.id ?? 0, cursor: new Date().toISOString() };
-    // Persist activation before checkpointing; restart must not move the baseline.
-    ctx.repo.setJsonState(tvSeerrFeedKey(instance), baseline);
-    return baseline;
-  });
-  const changed = input.backfillRequestIds ? null : await providerStep(ctx, "tv-seerr:changes", () => services.source.changes(feed.cursor));
+  const latest = savedFeed ? null : await providerStep(ctx, () => services.source.latest());
+  active();
+  const existing = savedFeed ?? ctx.repo.getJsonState(tvSeerrFeedKey(instance));
+  const feed = existing ? feedSchema.parse(existing) : { baselineId: latest?.id ?? 0, cursor: new Date().toISOString() };
+  if (!existing) ctx.repo.setJsonState(tvSeerrFeedKey(instance), feed);
+  const changed = input.backfillRequestIds ? null : await providerStep(ctx, () => services.source.changes(feed.cursor));
   const requests: SeerrTvRequest[] = [];
   if (input.backfillRequestIds) {
     for (const id of [...new Set(input.backfillRequestIds)]) {
-      const request = await providerStep(ctx, `tv-seerr:request:${id}`, () => services.source.request(id));
+      const request = await providerStep(ctx, () => services.source.request(id));
       if (request.id !== id || !approvedSeerrTv(request)) throw new Error(`Seerr request ${id} is not approved TV`);
       requests.push(request);
     }
@@ -150,7 +142,7 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
       .filter((origin) => legacyOriginSourceSchema.safeParse(origin.source).success).map((origin) => origin.externalRequestId))].sort((a, b) => a - b);
     for (const id of legacyIds) {
       if (seen.has(id)) continue;
-      const request = await providerStep(ctx, `tv-seerr:request:${id}`, () => services.source.request(id));
+      const request = await providerStep(ctx, () => services.source.request(id));
       if (request.id !== id) throw new Error(`Seerr request ${id} returned a different identity`);
       requests.push(request);
     }
@@ -161,23 +153,16 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
     const pending = tvSeerrMappingIssues(ctx.repo, instance).filter(issue => !seen.has(issue.requestId))
       .sort((a, b) => a.lastAttemptAt.localeCompare(b.lastAttemptAt) || a.requestId - b.requestId).slice(0, 8);
     for (const issue of pending) {
-      const outcome = await durableStep(ctx, `tv-seerr:mapping-read:${issue.requestId}`, async () => {
-        try { return { request: await services.source.request(issue.requestId) }; }
-        catch (error) {
-          if (!(error instanceof TvUpstreamError)) throw error;
-          return { request: null, status: error.status };
-        }
-      });
-      if (!outcome.request) {
-        await durableStep(ctx, `tv-seerr:mapping-read-unavailable:${issue.requestId}`, () => {
-          active();
-          ctx.repo.setJsonState(tvSeerrMappingKey(instance), tvSeerrMappingIssues(ctx.repo, instance).map(item =>
-            item.requestId === issue.requestId ? { ...item, lastAttemptAt: new Date().toISOString() } : item));
-          workerLog(ctx, `[tv-seerr] request=${issue.requestId} title=${JSON.stringify(issue.title)} metadata unavailable${outcome.status ? ` (HTTP ${outcome.status})` : ""}; approved season mapping remains pending`);
-        });
+      let request: SeerrTvRequest;
+      try { request = await services.source.request(issue.requestId); }
+      catch (error) {
+        if (!(error instanceof TvUpstreamError)) throw error;
+        active();
+        ctx.repo.setJsonState(tvSeerrMappingKey(instance), tvSeerrMappingIssues(ctx.repo, instance).map(item =>
+          item.requestId === issue.requestId ? { ...item, lastAttemptAt: new Date().toISOString() } : item));
+        workerLog(ctx, `[tv-seerr] request=${issue.requestId} metadata unavailable${error.status ? ` (HTTP ${error.status})` : ""}; approved season mapping remains pending`);
         continue;
       }
-      const request = outcome.request;
       if (request.id !== issue.requestId) throw new Error("Deferred Seerr request returned another identity");
       requests.push(request);
     }
@@ -185,14 +170,12 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
   for (const request of requests) {
     active();
     if (!approvedSeerrTv(request)) {
-      await durableStep(ctx, `tv-seerr:mapping-revoked:${request.id}`, () => {
-        active(); ctx.repo.setJsonState(tvSeerrMappingKey(instance), tvSeerrMappingIssues(ctx.repo, instance).filter(issue => issue.requestId !== request.id));
-      });
+      ctx.repo.setJsonState(tvSeerrMappingKey(instance), tvSeerrMappingIssues(ctx.repo, instance).filter(issue => issue.requestId !== request.id));
       continue;
     }
     const seasons = new Set(selectedSeerrTvSeasons(request));
     const defer = (reason: string, title: string, tvdbId: number | null, catalogSeasons: number[]) =>
-      durableStep(ctx, `tv-seerr:mapping-unresolved:${request.id}`, () => ctx.repo.transaction(() => {
+      ctx.repo.transaction(() => {
         active();
         const previous = tvSeerrMappingIssues(ctx.repo, instance), now = new Date().toISOString();
         const issue = tvSeerrMappingIssueSchema.parse({ requestId: request.id, title, tmdbId: request.media.tmdbId,
@@ -201,10 +184,10 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
           reason: `${reason} Approval retained; no partial request, ordinal remapping or download performed.` });
         ctx.repo.setJsonState(tvSeerrMappingKey(instance), [...previous.filter(item => item.requestId !== request.id), issue]);
         workerLog(ctx, `[tv-seerr] request=${request.id} pending episode mapping`);
-      }));
+      });
     // An approved work need not exist in Sonarr. Never turn an ambiguous
     // identity, authentication error or provider outage into an alternate match.
-    let catalog = await providerStep(ctx, `tv-seerr:catalog:${request.id}`, async () => {
+    let catalog = await providerStep(ctx, async () => {
       try { return await services.catalog.resolveSeerr(request); }
       catch (error) {
         if (!(error instanceof MissingSonarrSeries)) throw error;
@@ -221,7 +204,7 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
       }
     });
     if (!catalog) {
-      await defer("No verified series match in Sonarr or the TV catalog.", `TV request #${request.id}`, request.media.tvdbId ?? null, []);
+      defer("No verified series match in Sonarr or the TV catalog.", `TV request #${request.id}`, request.media.tvdbId ?? null, []);
       continue;
     }
     const catalogSeasons = [...new Set(catalog.episodes.flatMap(episode => episode.numbering
@@ -230,8 +213,7 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
     if (services.source.season) {
       try {
         const metadata: SeerrTvSeason[] = [];
-        for (const season of seasons) metadata.push(await providerStep(ctx, `tv-seerr:season:${request.id}:${season}`,
-          () => services.source.season!(request.media.tmdbId, season)));
+        for (const season of seasons) metadata.push(await providerStep(ctx, () => services.source.season!(request.media.tmdbId, season)));
         const previous = [...new Map([...(ctx.repo.tv.entryByKey(catalog.key)?.episodes ?? []), ...ctx.repo.tv.origins(instance, request.id)
           .flatMap(origin => ctx.repo.tv.entry(origin.entryId)?.episodes ?? [])].map(ep => [ep.key, ep])).values()];
         const mapped = await mapRequestedEpisodes({
@@ -240,22 +222,12 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
             const fingerprint = createHash("sha256").update(JSON.stringify([configuration, instance, request.id, input])).digest("hex");
             const saved = ctx.syncReceipts?.research(fingerprint);
             if (saved !== undefined) return episodeMappingDecisionSchema.array().parse(saved);
-            const outcome = await durableStep(ctx, `tv-seerr:episode-research:${request.id}:${fingerprint}`, async () => {
-              workerLog(ctx, `[tv-episode-mapping] request=${request.id} researching ${input.sources.length} episodes (${fingerprint.slice(0, 8)})`);
-              try {
-                const decisions = await (services.researchEpisodes ?? createEpisodeMappingResearch(settings))(input);
-                workerLog(ctx, `[tv-episode-mapping] request=${request.id} researched ${decisions.length} episodes; ${decisions.filter(d => d.targetKey === null).length} unresolved`);
-                return { decisions };
-              }
-              catch (error) {
-                if (!(error instanceof EpisodeMappingError)) throw error;
-                return { error: error.message };
-              }
-            });
-            if (!outcome.decisions) throw new EpisodeMappingError(outcome.error);
             active();
-            ctx.syncReceipts?.recordResearch(fingerprint, episodeMappingDecisionSchema.array().parse(outcome.decisions));
-            return outcome.decisions;
+            const decisions = await (services.researchEpisodes ?? createEpisodeMappingResearch(settings))(input);
+            workerLog(ctx, `[tv-episode-mapping] request=${request.id} researched ${decisions.length} episodes; ${decisions.filter(d => d.targetKey === null).length} unresolved`);
+            active();
+            ctx.syncReceipts?.recordResearch(fingerprint, episodeMappingDecisionSchema.array().parse(decisions));
+            return decisions;
           },
         });
         catalog = mapped.entry; selectedKeys = mapped.selectedKeys;
@@ -267,7 +239,7 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
       mappingProblem = "Explicit provider episode mapping is required; season metadata is unavailable.";
     }
     if (mappingProblem) {
-      await defer(mappingProblem, catalog.title, catalog.tvdbId, catalogSeasons);
+      defer(mappingProblem, catalog.title, catalog.tvdbId, catalogSeasons);
       continue;
     }
     const selected = catalog.episodes.filter((episode) => selectedKeys ? selectedKeys.includes(episode.key) : episode.numbering.some((number) =>
@@ -279,9 +251,8 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
     const previousKeys = origins.flatMap((origin) => ctx.repo.tv.requestedEpisodes(origin.requestId).map((episode) => episode.key));
     if (previousKeys.some((key) => !wantedKeys.has(key)))
       throw new Error("Previously selected TV episodes no longer map to the approved seasons; retaining the existing scope");
-    const projection = await durableStep(ctx, `tv-seerr:anime:${request.id}`, () => catalog.anime
-      ? services.enrich(catalog) : Promise.resolve({ entries: [catalog], warnings: [], unmappedEpisodeKeys: [] }));
-    await durableStep(ctx, `tv-seerr:import:${request.id}`, () => ctx.repo.transaction(() => {
+    const projection = catalog.anime ? await services.enrich(catalog) : { entries: [catalog], warnings: [] };
+    ctx.repo.transaction(() => {
       active();
       const {user,policy:defaultPolicy} = seerrDemand(ctx.repo.identity,instance,request,settings.movies.qualityPolicy);
       const covered = new Set<string>();
@@ -309,15 +280,13 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
           queueTvSeasons(ctx.repo, native.requestId);
       }
       if (covered.size !== wantedKeys.size) throw new Error("Anime projection lost requested episode identities");
-    }));
-    await durableStep(ctx, `tv-seerr:mapping-resolved:${request.id}`, () => {
       active(); ctx.repo.setJsonState(tvSeerrMappingKey(instance), tvSeerrMappingIssues(ctx.repo, instance).filter(issue => issue.requestId !== request.id));
     });
   }
-  if (changed) await durableStep(ctx, "tv-seerr:cursor", () => {
+  if (changed) {
     active(); const current = feedSchema.parse(ctx.repo.getJsonState(tvSeerrFeedKey(instance)));
     ctx.repo.setJsonState(tvSeerrFeedKey(instance), { baselineId: current.baselineId,
       cursor: current.cursor > changed.through ? current.cursor : changed.through });
-  });
+  }
   return "done";
 }

@@ -12,7 +12,6 @@ import type { TvRun } from "../tv/acquisition-input";
 import { publishTvVersion, TvDemandChanged, TvPromotionRejected, type TvPublicationGuard } from "../tv/publication";
 import { eligibleTvSeasonVersion, type TvSeasonSelection } from "../tv/season-promotion";
 import { completeTvSource, tvSourceFiles, tvSourceSchema, type TvSource } from "../tv/source-reuse";
-import { durableStep } from "./context";
 import { publishWhenVerified, videoPublicationInventory } from "./media-completion";
 
 type ReadRanking = (key: string, id: string) => { offer: ReleaseOffer; review: { matchingOffers?: ReleaseOffer[] } };
@@ -20,7 +19,7 @@ type Projection = {
   event: string;
   message: string;
   source?: { ref: TorrentRef; offerKey: string; downloadId?: number };
-  copies?: { prefix: string; key: string };
+  copies?: { key: string };
   wanted?(): number[] | undefined;
   guard?: TvPublicationGuard;
 };
@@ -34,7 +33,7 @@ type Destination<V> = {
   eventPrefix: string;
   failure: string;
   promotion?: { fingerprint: string; retain(message: string): void; rankingId(): string | undefined; readRanking: ReadRanking };
-  saved(staged?: number): { version: V; proof?: { source: TvSource; prefix: string; root: string } } | undefined;
+  saved(staged?: number): { version: V; proof?: { source: TvSource; root: string } } | undefined;
   project(version: V): Projection;
   apply(options: Omit<Parameters<typeof publishTvVersion>[0], "repo" | "roots" | "library">): Promise<boolean>;
 };
@@ -51,14 +50,14 @@ function publication<V extends { versionId: number }>(run: MovieRun | TvRun, des
     if (!saved) return;
     active();
     if (saved.proof) {
-      const { source, prefix, root } = saved.proof;
+      const { source, root } = saved.proof;
       // Old unsealed waits need transfer proof. Promotions prove the full pack at commit.
       if (!promotion && !ctx.publicationWait?.sealed) {
         const observation = await services.client.inspect(source.ref);
         if (!completeTvSource(source, observation)) throw new Error("Recorded TV source is no longer complete and owned");
         await tvSourceFiles(source, services.client, root);
       }
-      await durableStep(ctx, prefix + ":version", () => saved.version.versionId);
+      active();
     }
     return saved.version;
   }
@@ -86,10 +85,10 @@ function publication<V extends { versionId: number }>(run: MovieRun | TvRun, des
         }
         dispatchId = scheduleVideoCopies(ctx.repo, scope, acquisitionId, copies.key);
       };
-    } else if (copies) await durableStep(ctx, copies.prefix + ":cross-seed-copies", () => {
+    } else if (copies) {
       active();
       dispatchVideoCopies(ctx.repo, scope, acquisitionId, copies.key);
-    });
+    }
     run.emit(event, "publishing", message);
     const completeAt = source && savedCompletionTime(repo.torrent(source.ref.clientId, source.ref.nativeId)?.observation_json);
     let retained = false, withdrawn = false;
@@ -173,13 +172,12 @@ export function moviePublication(run: MovieRun) {
       if ("reused" in version) return { event: "existing:publish", message: "Adding the existing matching version to this target; no new download" };
       const { attempt, ref, offerKey } = version;
       return { event: attempt + ":publish", message: "Publishing to Plex; the previous version stays available until verification",
-        source: { ref, offerKey, downloadId: intent?.downloadId }, copies: { prefix: "movie:attempt:" + attempt, key: offerKey } };
+        source: { ref, offerKey, downloadId: intent?.downloadId }, copies: { key: offerKey } };
     },
   });
   async function reusableVersion(): Promise<Single | undefined> {
-    const versionId = await durableStep(ctx, "movie:existing-version", () =>
-      current || manual.manualOffer || manual.feedOffers ? null : bestReusableVersion(
-        repo.publishedVersionsForMovie(run.movie.id).map(({ id, facts }) => ({ id, quality: evaluateVideoQuality(run.policy, facts) }))));
+    const versionId = current || manual.manualOffer || manual.feedOffers ? null : bestReusableVersion(
+        repo.publishedVersionsForMovie(run.movie.id).map(({ id, facts }) => ({ id, quality: evaluateVideoQuality(run.policy, facts) })));
     if (versionId === null) return;
     run.active();
     repo.decision(acquisition.id, { reusedVersionId: versionId,
@@ -244,7 +242,7 @@ export function tvPublication(run: TvRun, readRanking: ReadRanking) {
       if (!parsed.success || !prefix || !/^tv:(?:attempt|reuse):\d+$/.test(prefix))
         throw new Error("Cannot prove the recorded TV publication source");
       return { version: { versionId: recordedVersion, ref: parsed.data.ref, prefix },
-        proof: { source: parsed.data, prefix, root: settings.tv.managedRoot } };
+        proof: { source: parsed.data, root: settings.tv.managedRoot } };
     },
     project({ versionId, prefix, ref }) {
       const { files, facts } = repo.version(versionId)!;
@@ -253,7 +251,7 @@ export function tvPublication(run: TvRun, readRanking: ReadRanking) {
       return {
         event: prefix.replace(/^tv:attempt:/, "") + ":publishing",
         message: "Publishing an isolated TV view and verifying each episode in Plex",
-        source: { ref, offerKey: source.offerKey }, copies: { prefix, key: metadata.selectedOfferKey ?? source.offerKey },
+        source: { ref, offerKey: source.offerKey }, copies: { key: metadata.selectedOfferKey ?? source.offerKey },
         guard: promotion ? seasonGuard(run, versionId, source) : undefined,
         wanted: promotion ? undefined : () => {
           const claims = repo.batchDemand(run.acquisition);

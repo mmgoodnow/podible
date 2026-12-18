@@ -3,11 +3,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import OpenAI from "openai";
+import { runEffectId } from "../runtime/execution-effects";
 import { createHash } from "node:crypto";
 
 import type { BookRow, JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
-import { assertWorkerActive, durableStep, type WorkerContext } from "../worker/context";
+import { assertWorkerActive, type WorkerContext } from "../worker/context";
 import { htmlToPlainText } from "../utils/strings";
 
 import { coverDirectoryForBook } from "./covers";
@@ -82,12 +83,11 @@ export async function generateCoverForBook(
   const book = repo.catalog.getBookRow(bookId);
   if (!book) throw new Error(`Book ${bookId} not found`);
   if (book.cover_path) return book.cover_path;
-  const run = <T>(stage: string, handler: () => T | Promise<T>): Promise<T> =>
-    options ? durableStep(options.ctx, stage, handler) : Promise.resolve().then(handler);
+  assertWorkerActive(options?.ctx);
 
   const coverDir = coverDirectoryForBook(repo, book);
   await mkdir(coverDir, { recursive: true });
-  const identity = createHash("sha256").update(options?.ctx.execution?.key ?? `book:${bookId}`).digest("hex").slice(0, 24);
+  const identity = createHash("sha256").update(runEffectId(["cover", bookId]) ?? `book:${bookId}`).digest("hex").slice(0, 24);
   const rawPath = path.join(coverDir, `.cover-${identity}.raw.jpg`);
   const markedPath = path.join(coverDir, `.cover-${identity}.marked.jpg`);
   const writeArtifact = async (target: string, bytes: Uint8Array) => {
@@ -105,41 +105,34 @@ export async function generateCoverForBook(
       throw error;
     }
   };
-  await run("cover-generate", async () => {
-    assertWorkerActive(options?.ctx);
-    if (!(await hasArtifact(rawPath))) {
-      const bytes = await (options?.deps?.generateImage ?? generateImage)(book, apiKey, repo);
-      await writeArtifact(rawPath, bytes);
-    }
-    return rawPath;
-  });
-  await run("cover-watermark", async () => {
-    if (!(await hasArtifact(markedPath))) {
-      const bytes = await (options?.deps?.watermark ?? watermarkGeneratedCover)(await readFile(rawPath));
-      await writeArtifact(markedPath, bytes);
-    }
-    return markedPath;
-  });
+  assertWorkerActive(options?.ctx);
+  if (!(await hasArtifact(rawPath))) {
+    const bytes = await (options?.deps?.generateImage ?? generateImage)(book, apiKey, repo);
+    await writeArtifact(rawPath, bytes);
+  }
+  assertWorkerActive(options?.ctx);
+  if (!(await hasArtifact(markedPath))) {
+    const bytes = await (options?.deps?.watermark ?? watermarkGeneratedCover)(await readFile(rawPath));
+    await writeArtifact(markedPath, bytes);
+  }
   const publicationDirectory = path.join(coverDir, ".generated-covers", identity);
   const coverPath = path.join(publicationDirectory, GENERATED_COVER_FILENAME);
-  return run("cover-publish", async () => {
+  assertWorkerActive(options?.ctx);
+  const current = repo.catalog.getBookRow(bookId);
+  if (!current) throw new Error(`Book ${bookId} no longer exists`);
+  if (current.cover_path) return current.cover_path;
+  const bytes = await readFile(markedPath);
+  // Publication never overwrites an image another execution has already selected.
+  assertWorkerActive(options?.ctx);
+  const latest = repo.catalog.getBookRow(bookId);
+  if (latest?.cover_path) return latest.cover_path;
+  await mkdir(publicationDirectory, { recursive: true });
+  await writeArtifact(coverPath, bytes);
+  repo.transaction(() => {
     assertWorkerActive(options?.ctx);
-    const current = repo.catalog.getBookRow(bookId);
-    if (!current) throw new Error(`Book ${bookId} no longer exists`);
-    if (current.cover_path) return current.cover_path;
-    const bytes = await readFile(markedPath);
-    // Publication never overwrites an image another execution has already selected.
-    assertWorkerActive(options?.ctx);
-    const latest = repo.catalog.getBookRow(bookId);
-    if (latest?.cover_path) return latest.cover_path;
-    await mkdir(publicationDirectory, { recursive: true });
-    await writeArtifact(coverPath, bytes);
-    repo.transaction(() => {
-      assertWorkerActive(options?.ctx);
-      if (!repo.catalog.getBookRow(bookId)?.cover_path) repo.catalog.updateBookMetadata(bookId, { coverPath });
-    });
-    return repo.catalog.getBookRow(bookId)?.cover_path ?? coverPath;
+    if (!repo.catalog.getBookRow(bookId)?.cover_path) repo.catalog.updateBookMetadata(bookId, { coverPath });
   });
+  return repo.catalog.getBookRow(bookId)?.cover_path ?? coverPath;
 }
 
 export async function watermarkGeneratedCover(bytes: Uint8Array): Promise<Buffer> {

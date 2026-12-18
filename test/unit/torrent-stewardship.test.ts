@@ -297,27 +297,20 @@ test("pagination and collection rotate past fifty rows, and malformed cursors se
   } finally { await s.close(); }
 });
 
-test("real Reflow restart replays a lost collection checkpoint through its durable receipt without resampling or controls", async () => {
+test("SQLite worker restart recovers a completed collection through its durable receipt without resampling or controls", async () => {
   const s = await setup();
   let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
   let loseCheckpoint = true;
   try {
     const job = s.repo.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
     const ctx = { repo: s.repo, getSettings: () => s.repo.getSettings(), onLog() {} };
-    const executionPath = path.join(s.root, "execution.sqlite");
-    const process: NonNullable<Parameters<typeof testWorker>[1]>["processJob"] = (owned, input) => {
-      const execution = owned.execution!;
-      return processStewardshipCollection({ ...owned, execution: { ...execution,
-        run<T>(name: string, action: () => T | Promise<T>) {
-          return execution.run(name, async () => {
-            const value = await action();
-            if (name === "stewardship:collect" && loseCheckpoint) {
-              loseCheckpoint = false; throw new Error("Lost stewardship collection checkpoint");
-            }
-            return value;
-          });
-        },
-      } }, input, { connection: s.engine, now: s.now });
+    const process: NonNullable<Parameters<typeof testWorker>[1]>["processJob"] = async (owned, input) => {
+      const result = await processStewardshipCollection(owned, input, { connection: s.engine, now: s.now, retirement: { daemon: null } });
+      if (loseCheckpoint) {
+        loseCheckpoint = false;
+        throw new Error("Lost stewardship completion");
+      }
+      return result;
     };
     const until = async (status: string) => {
       const deadline = Date.now() + 7000;

@@ -9,7 +9,7 @@ import { finalizeBookUpgrade, stageBookRepair } from "../library/quality-state";
 import { audioEditionPart, finalizeAudioEdition } from "../library/audio-editions";
 import { PENDING_EDITION_SCORE } from "../library/asset-selection";
 import type { JobRow, ReleaseRow } from "../app-types";
-import { assertWorkerActive, durableStep, workerLog, type WorkerContext } from "./context";
+import { assertWorkerActive, workerLog, type WorkerContext } from "./context";
 
 type ImportJobPayload = {
   basePath?: string | null;
@@ -69,26 +69,17 @@ async function inspectBookSource(ctx: WorkerContext, job: JobRow, payload: Impor
   if (payload.userReportedIssue && !payload.basePath && !ctx.repo.bookTorrents.get(release.info_hash))
     return new RejectedRelease("wrong-file",String(release.id),release.info_hash,"No attached transfer to review");
   const client = bookDownloadClient(ctx.repo, ctx.bookTorrentClient, release.id);
-  const importSource = await durableStep(ctx, "import:source", async () => {
-    const managed = ctx.repo.bookTorrents.get(release.info_hash);
-    const inspected = payload.userReportedIssue
-      ? {releaseId:release.id,nativeId:release.info_hash,clientId:managed?.client_id ?? null} : undefined;
-    const source =
-      !managed &&
-      (payload.basePath || (Array.isArray(payload.selectedPaths) && payload.selectedPaths.length > 0))
-        ? {
-            basePath: payload.basePath ?? null,
-            selectedPaths: Array.isArray(payload.selectedPaths) ? payload.selectedPaths : []
-          }
-        : await client.getImportSource(release.info_hash, () => assertWorkerActive(ctx));
-    if (!source.basePath) throw new Error("Import source is not ready");
-    return { ...source, inspected, freshDecisionReview: Boolean(managed && payload.preferAgentFirst && !payload.userReportedIssue &&
-      payload.audioEditionRequestId === undefined && payload.repairReviewJobId === undefined && !ctx.modelProvider && settings.agents.apiKey.trim()) };
-  });
-  const basePath = importSource.basePath;
-  if (!basePath) {
-    throw new Error("Import source is not ready");
-  }
+  const managed = ctx.repo.bookTorrents.get(release.info_hash);
+  const inspected = payload.userReportedIssue
+    ? {releaseId:release.id,nativeId:release.info_hash,clientId:managed?.client_id ?? null} : undefined;
+  const source = !managed && (payload.basePath || payload.selectedPaths?.length)
+    ? {basePath:payload.basePath,selectedPaths:payload.selectedPaths ?? []}
+    : await client.getImportSource(release.info_hash,() => assertWorkerActive(ctx));
+  const basePath = source.basePath;
+  if (!basePath) throw new Error("Import source is not ready");
+  const importSource = {...source,inspected,freshDecisionReview:Boolean(managed && payload.preferAgentFirst &&
+    !payload.userReportedIssue && payload.audioEditionRequestId === undefined &&
+    payload.repairReviewJobId === undefined && !ctx.modelProvider && settings.agents.apiKey.trim())};
   workerLog(
     ctx,
     `[import] job=${job.id} release=${release.id} start base_path=${JSON.stringify(basePath)} prefer_agent_first=${payload.preferAgentFirst === true} user_reported_issue=${payload.userReportedIssue === true}`
@@ -120,12 +111,11 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
   const review = async (mode: Review) => {
     const first = mode === "agent-first";
     const repair = mode === "review";
-    const prefix = "import:" + mode;
-    const files = await durableStep(ctx, prefix + ":inspect", () => inspectImportPath(basePath, settings.libraryRoot));
+    const files = await inspectImportPath(basePath,settings.libraryRoot);
     const count = importableFilesForMedia(files,release.media_type).length;
-    if (repair && count <= 1) return "no alternative file";
+    if (repair && count <= 1) return `no alternative file (${count} supported)`;
     const book = ctx.repo.catalog.getBookRow(release.book_id);
-    const decision = await durableStep(ctx, prefix + ":select", () => selectManualImportPaths(settings,{
+    const decision = await selectManualImportPaths(settings,{
       mediaType:release.media_type, forceAgent:true, priorFailure:!first,
       files:required ? files.filter(f => inventory.has(f.sourcePath)) : files,
       releaseTitle:first ? release.title : undefined,
@@ -137,7 +127,8 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
       if (!first || required || isExecutionInterruption(error)) throw error;
       workerLog(ctx,`[import] job=${job.id} optional review unavailable`);
       return null;
-    }));
+    });
+    assertWorkerActive(ctx);
     if (!decision || !decision.selectedPaths.length) {
       if (required) throw new Error("Book import review did not confirm a safe file; deterministic publish was not attempted");
       return decision ? decision.mode + ":" + decision.reason + "; agentError=" + (decision.error ?? "none") : "review unavailable";
@@ -145,7 +136,7 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
     if (required && decision.selectedPaths.some(path => !inventory.has(path)))
       throw new Error("Book import review selected a file outside the owned torrent");
     const note = importNote(repair ? "wrong_file_review" : first ? "agent_first" : "agent_recovery", decision);
-    const repaired = repair ? await durableStep(ctx, prefix + ":manifestation", () => ctx.repo.transaction(() => {
+    const repaired = repair ? ctx.repo.transaction(() => {
       if (!importSource?.inspected) throw new Error("Missing repair source identity");
       const { id } = ctx.repo.assets.ensureManifestation("book-repair:" + job.id, {
         bookId:release.book_id, kind:release.media_type, preferredScore:PENDING_EDITION_SCORE, selectionNote:note,
@@ -153,11 +144,11 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
       stageBookRepair(ctx.repo,{bookId:release.book_id,media:release.media_type,
         candidateId:id,parts:1,reviewJobId:job.id},importSource.inspected);
       return id;
-    })) : undefined;
-    await durableStep(ctx,prefix + ":publish", () => importReleaseFromPath(ctx.repo,release,basePath,settings.libraryRoot,{
+    }) : undefined;
+    await importReleaseFromPath(ctx.repo,release,basePath,settings.libraryRoot,{
       ...identity,selectedPaths:decision.selectedPaths,selection:"parts",importNote:note,
       ...(repaired === undefined ? {} : {manifestationId:repaired,sequenceInManifestation:0}),
-    }));
+    });
     return null;
   };
 
@@ -168,11 +159,10 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
     // fail closed rather than silently publishing a different file.
     if ((payload.preferAgentFirst || required) && await review("agent-first") === null) return "done";
     try {
-      await durableStep(ctx,"import:deterministic:publish", () =>
-        importReleaseFromPath(ctx.repo,release,basePath,settings.libraryRoot,{
+      await importReleaseFromPath(ctx.repo,release,basePath,settings.libraryRoot,{
           ...identity,selectedPaths:importSource.selectedPaths,selection:"inventory",
           importNote:importNote("deterministic",importSource),
-        }));
+        });
       return "done";
     } catch (error) {
       if (!(error instanceof ImportSelectionError)) throw error;
@@ -222,14 +212,14 @@ export function bookImportStages(ctx: WorkerContext, job: JobRow, release: Relea
     async publish({ manifestationId }: { manifestationId: number }) {
       if (payload.audioEditionRequestId !== undefined) {
         const requestId = payload.audioEditionRequestId;
-        await durableStep(ctx, "import:audio-edition:publish", () => finalizeAudioEdition(ctx.repo, requestId, manifestationId, assertWanted));
-      } else await durableStep(ctx, "import:quality:review", () => {
+        await finalizeAudioEdition(ctx.repo,requestId,manifestationId,assertWanted);
+      } else {
         // Recover committed files above, but defer a new review until a
         // reader returns. The activation transaction rechecks after review.
         assertWanted?.();
-        return finalizeBookUpgrade(ctx.repo, ctx.getSettings(), manifestationId, ctx.modelProvider,
+        await finalizeBookUpgrade(ctx.repo, ctx.getSettings(), manifestationId, ctx.modelProvider,
           () => assertWorkerActive(ctx), assertWanted);
-      });
+      }
       return "done" as const;
     },
   };

@@ -21,11 +21,11 @@ import { configDir, ensureConfigDirSync } from "../config";
 import type { AppSettings, AssetFileRow, AssetRow, BookRow, JobRow, ManifestationRow } from "../app-types";
 import { readFfprobeChapters } from "../media/probe-cache";
 import type { BooksRepo } from "../repo";
-import { durableStep, type WorkerContext } from "../worker/context";
+import type { WorkerContext } from "../worker/context";
 import { slugify } from "../utils/strings";
 export { selectPreferredDownloadableEbookAsset } from "./asset-selection";
 import { runAgenticChapterCurationDetailed } from "./chapter-curation";
-import { assertChapterActive, chapterArtifactStep, rethrowChapterExecutionError, type ChapterExecutionContext } from "./chapter-execution";
+import { assertChapterActive, rethrowChapterExecutionError, type ChapterExecutionContext } from "./chapter-execution";
 import type { ChapterCurationTiming } from "./chapter-curation";
 
 const CHAPTER_ANALYSIS_SOURCE = "whisper_transcript";
@@ -1302,7 +1302,7 @@ async function transcribeAssetWithDeps(
       `[chapter-analysis] job=${job.id} asset=${asset.id} chunks=${plans.length} extract_concurrency=${CHAPTER_ANALYSIS_EXTRACT_CONCURRENCY} transcribe_concurrency=${CHAPTER_ANALYSIS_TRANSCRIPTION_CONCURRENCY}`
     );
     const persistedChunks = await Promise.all(
-      plans.map((plan) => durableStep(ctx, `chapter:asset:${asset.id}:chunk:${plan.index}`, async () => {
+      plans.map(async (plan) => {
         assertChapterActive(ctx);
         const cached = await loadCachedTranscriptChunk(chunkCacheDir, plan);
         if (cached) {
@@ -1350,7 +1350,7 @@ async function transcribeAssetWithDeps(
           if (clipPath && path.dirname(path.resolve(clipPath)) === path.resolve(workDir))
             await rm(clipPath, { force: true }).catch(() => undefined);
         }
-      }))
+      })
     );
     const merged = await mergePersistedTranscriptChunks(persistedChunks);
     if (merged.words.length === 0) throw new Error("Whole-book transcription did not produce usable word timestamps");
@@ -1620,7 +1620,8 @@ async function tryAgenticCuration(
 
   let epubEntries: EpubChapterEntry[];
   try {
-    epubEntries = await chapterArtifactStep(ctx, "chapter:curation:epub", () => loadEntries(ebookFile.path));
+    assertChapterActive(ctx);
+    epubEntries = await loadEntries(ebookFile.path);
   } catch (error) {
     rethrowChapterExecutionError(ctx, error);
     return null;
@@ -1632,7 +1633,7 @@ async function tryAgenticCuration(
   const embeddedChapters = await buildEmbeddedChaptersForContainers(audioContainers);
 
   const totalDurationMs = manifestation.duration_ms ?? audioContainers.reduce((sum, c) => sum + (c.asset.duration_ms ?? 0), 0);
-  const runId = await durableStep(ctx, "chapter:curation-run-id", () => new Date().toISOString());
+  const runId = new Date().toISOString();
   const curationRunDir = path.join(configDir, "chapter-curation-runs", slugify(`${book.author}-${book.title}`) || `book-${book.id}`);
   const debugEventLogPath = path.join(curationRunDir, `agent-events-${runId}.jsonl`);
   const debugTraceDir = path.join(curationRunDir, `agent-traces-${runId}`);
@@ -1650,7 +1651,6 @@ async function tryAgenticCuration(
       embeddedChapters,
       debugEventLogPath,
       debugTraceDir,
-      execution: ctx.execution,
       decisions: ctx.decisions,
       assertOperationActive: ctx.assertOperationActive,
     });
@@ -1728,23 +1728,18 @@ export async function processChapterAnalysisJob(
   }
 
   // Compute the combined manifestation fingerprint.
-  const initial = await durableStep(ctx, "chapter:input", async () => {
-    const fingerprint = await computeManifestationFingerprint(audioContainers);
-    const row = ctx.repo.chapters.transcript(manifestationId);
-    const cached = row?.status === "succeeded" && row.fingerprint === fingerprint && row.transcript_path
-      ? await loadStoredManifestationTranscriptPayload(ctx.repo, manifestationId) : null;
-    return { fingerprint, cachedPath: cached ? row!.transcript_path : null };
-  });
-  const combinedFingerprint = initial.fingerprint;
-  if (ctx.chapterStage && (ctx.chapterStage.fingerprint !== combinedFingerprint ||
-      (ctx.chapterStage.transcript && ctx.chapterStage.transcript !== initial.cachedPath)))
-    throw new Error("Chapter inputs changed or the completed transcript is missing");
-  if (await computeManifestationFingerprint(audioContainers) !== combinedFingerprint) {
-    throw new Error("Chapter audio changed during durable execution; request a new analysis job");
-  }
   assertChapterActive(ctx);
-  const existingCachedPayload = initial.cachedPath
-    ? publicStoredTranscriptPayload(JSON.parse(await Bun.file(initial.cachedPath).text()) as StoredTranscriptPayload) : null;
+  const combinedFingerprint = await computeManifestationFingerprint(audioContainers);
+  const row = ctx.repo.chapters.transcript(manifestationId);
+  const existingCachedPayload = row?.status === "succeeded" && row.fingerprint === combinedFingerprint && row.transcript_path
+    ? await loadStoredManifestationTranscriptPayload(ctx.repo, manifestationId) : null;
+  let transcriptPath = existingCachedPayload ? row!.transcript_path : null;
+  if (ctx.chapterStage && (ctx.chapterStage.fingerprint !== combinedFingerprint ||
+      (ctx.chapterStage.transcript && ctx.chapterStage.transcript !== transcriptPath)))
+    throw new Error("Chapter inputs changed or the completed transcript is missing");
+  if (await computeManifestationFingerprint(audioContainers) !== combinedFingerprint)
+    throw new Error("Chapter audio changed during analysis; request a new analysis job");
+  assertChapterActive(ctx);
   const allCached = Boolean(existingCachedPayload);
 
   const settings = ctx.getSettings();
@@ -1770,12 +1765,11 @@ export async function processChapterAnalysisJob(
 
   // Load the epub once for glossary building.
   const ebookFile = ebookAsset?.asset.mime === "application/epub+zip" ? ebookAsset.files[0] : null;
-  const glossary = allCached ? [] : await durableStep(ctx, "chapter:glossary", () => loadGlossary(ctx, resolvedDeps, ebookFile?.path ?? null));
+  const glossary = allCached ? [] : await loadGlossary(ctx, resolvedDeps, ebookFile?.path ?? null);
 
   let totalChunkCount = 0;
   let totalWordCount = 0;
   let transcriptSource: "new" | "cached" = allCached ? "cached" : "new";
-  let transcriptPath = initial.cachedPath;
 
   try {
     assertChapterActive(ctx);
@@ -1785,8 +1779,7 @@ export async function processChapterAnalysisJob(
     } else {
       // Transcribe each container sequentially, collect per-asset payloads,
       // then combine and persist a single manifestation-level transcript.
-      await durableStep(ctx, "chapter:transcript-pending", () => {
-        if (ctx.repo.chapters.transcript(manifestationId)?.status === "succeeded") return;
+      if (ctx.repo.chapters.transcript(manifestationId)?.status !== "succeeded") {
         ctx.repo.chapters.saveTranscript({
           manifestationId,
           status: "pending",
@@ -1795,7 +1788,7 @@ export async function processChapterAnalysisJob(
           fingerprint: combinedFingerprint,
           error: null,
         });
-      });
+      }
 
       const perAssetPayloads: Array<{ payload: StoredTranscriptPayload; durationMs: number }> = [];
       for (const container of audioContainers) {
@@ -1822,24 +1815,21 @@ export async function processChapterAnalysisJob(
       // Combine per-asset payloads with time offsets into one manifestation transcript.
       const combinedPayload = combineStoredTranscriptPayloads(perAssetPayloads);
       const transcriptJson = JSON.stringify(combinedPayload);
-      const published = await durableStep(ctx, "chapter:publish-transcript", async () => {
-        assertChapterActive(ctx);
-        const newTranscriptPath = await persistTranscriptArtifact(manifestationId, combinedFingerprint, transcriptJson);
-        if (await computeManifestationFingerprint(audioContainers) !== combinedFingerprint)
-          throw new Error("Audio changed before transcript publication");
-        assertChapterActive(ctx);
-        ctx.repo.chapters.saveTranscript({
-          manifestationId,
-          status: "succeeded",
-          source: CHAPTER_ANALYSIS_SOURCE,
-          algorithmVersion: CHAPTER_ANALYSIS_ALGORITHM_VERSION,
-          fingerprint: combinedFingerprint,
-          transcriptPath: newTranscriptPath,
-          error: null,
-        });
-        return { path: newTranscriptPath };
+      assertChapterActive(ctx);
+      const newTranscriptPath = await persistTranscriptArtifact(manifestationId, combinedFingerprint, transcriptJson);
+      if (await computeManifestationFingerprint(audioContainers) !== combinedFingerprint)
+        throw new Error("Audio changed before transcript publication");
+      assertChapterActive(ctx);
+      ctx.repo.chapters.saveTranscript({
+        manifestationId,
+        status: "succeeded",
+        source: CHAPTER_ANALYSIS_SOURCE,
+        algorithmVersion: CHAPTER_ANALYSIS_ALGORITHM_VERSION,
+        fingerprint: combinedFingerprint,
+        transcriptPath: newTranscriptPath,
+        error: null,
       });
-      transcriptPath = published.path;
+      transcriptPath = newTranscriptPath;
     }
 
     if (ctx.chapterStage && !ctx.chapterStage.transcript) {
@@ -1861,26 +1851,24 @@ export async function processChapterAnalysisJob(
       transcriptPath
     );
 
-    await durableStep(ctx, "chapter:publish-analysis", () => {
-      assertChapterActive(ctx);
-      ctx.repo.chapters.saveAnalysis({
-        manifestationId,
-        status: "succeeded",
-        source: CHAPTER_ANALYSIS_SOURCE,
-        algorithmVersion: CHAPTER_ANALYSIS_ALGORITHM_VERSION,
-        fingerprint: combinedFingerprint,
-        chaptersJson: curationResult?.chaptersJson ?? null,
-        debugJson: JSON.stringify({
-          transcriptSource,
-          chunkCount: totalChunkCount,
-          transcriptWordCount: totalWordCount,
-          model: TIMESTAMP_TRANSCRIPTION_MODEL,
-          ...(curationResult?.debugInfo ?? {}),
-        }),
-        resolvedBoundaryCount: curationResult?.resolvedBoundaryCount ?? 0,
-        totalBoundaryCount: curationResult?.totalBoundaryCount ?? 0,
-        error: null,
-      });
+    assertChapterActive(ctx);
+    ctx.repo.chapters.saveAnalysis({
+      manifestationId,
+      status: "succeeded",
+      source: CHAPTER_ANALYSIS_SOURCE,
+      algorithmVersion: CHAPTER_ANALYSIS_ALGORITHM_VERSION,
+      fingerprint: combinedFingerprint,
+      chaptersJson: curationResult?.chaptersJson ?? null,
+      debugJson: JSON.stringify({
+        transcriptSource,
+        chunkCount: totalChunkCount,
+        transcriptWordCount: totalWordCount,
+        model: TIMESTAMP_TRANSCRIPTION_MODEL,
+        ...(curationResult?.debugInfo ?? {}),
+      }),
+      resolvedBoundaryCount: curationResult?.resolvedBoundaryCount ?? 0,
+      totalBoundaryCount: curationResult?.totalBoundaryCount ?? 0,
+      error: null,
     });
     assertChapterActive(ctx);
     const totalJobMs = Math.round((performance.now() - jobStartedAt) * 100) / 100;
