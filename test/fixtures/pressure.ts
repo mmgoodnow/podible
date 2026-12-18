@@ -102,14 +102,14 @@ export async function fixture() {
   };
 }
 
-export async function addEdition(f:Awaited<ReturnType<typeof fixture>>) {
+export async function addEdition(f:Awaited<ReturnType<typeof fixture>>, volume=f.root) {
   const {repo,settings} = f;
-  const root = settings.libraryRoot = path.join(f.root,"books");
+  const root = settings.libraryRoot = path.join(volume,"books");
   await fs.mkdir(root);
   repo.updateSettings(settings);
   const book = repo.catalog.createBook({title:"A volume",author:"An author",addedByUserId:f.user.id});
   const edition = repo.assets.addManifestation({bookId:book.id,kind:"ebook"});
-  const source = path.join(f.root,"import.epub");
+  const source = path.join(volume,"import.epub");
   await fs.writeFile(source,Buffer.alloc(5000,1));
   const file = await adoptBookContent(root,source);
   await fs.unlink(source);
