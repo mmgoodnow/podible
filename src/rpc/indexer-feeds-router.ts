@@ -7,6 +7,7 @@ import { INDEXER_FEED_INTERVAL_MS } from "../worker/indexer-feeds";
 import { feedGapDiagnosticsSchema, readFeedGapDiagnostics } from "../media/feed-gap";
 import { releaseFeedMedia } from "../media/release-inbox";
 import { releasePurposes } from "../media/release-feed-history";
+import {decisionSummary} from "../media/decision-summary";
 
 const media = z.enum(releaseFeedMedia);
 const positiveInteger = z.number().int().positive();
@@ -35,6 +36,7 @@ export const indexerFeedsRouter = defineRouter({
           title: z.string().nullable(),
           href: z.string().nullable(),
           purpose: z.enum(releasePurposes),
+          decision: decisionSummary.optional(),
           status: z.enum(["candidate", "picked", "cross-seeded", "not-seeded"]),
           seedOrdinal: z.object({ min: positiveInteger, max: positiveInteger }).nullable(),
         })),

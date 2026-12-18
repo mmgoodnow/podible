@@ -5,6 +5,7 @@ import type { AppRouter } from "../../src/trpc";
 import { useTRPC } from "./rpc";
 import { Link } from "./router";
 import "./activity.css";
+import { rejectionLabels } from "./decision-labels";
 import { activityItems, activityPhase, attentionItems, downloadProgress, problemAction, type ActivityDownload } from "./activity-model";
 import { Connections } from "./connections";
 import { RecordedDownloads, SharingHistory, SharingOverview, useSharingMetrics } from "./transfer-metrics";
@@ -67,20 +68,6 @@ function Recovery({ recovery, nextWakeAt }: Pick<Job, "recovery" | "nextWakeAt">
   return <span>{recoveryLabels[recovery]}{nextWakeAt ? `; next wake ${date(nextWakeAt)}` : recovery === "scheduled-wake" ? "; wake time not reported" : ""}</span>;
 }
 
-type Decision = NonNullable<Job["decisions"]>[number];
-const rejectionLabels: Record<NonNullable<Decision["reason"]>, string> = {
-  blocked: "Release blocked",
-  oversize: "Release exceeded the size limit",
-  capacity: "Not enough disk space",
-  coverage: "Release did not cover the full request",
-  unsupported: "Release did not meet the requirements",
-  reuse: "Could not reuse an existing download",
-  stalled: "Download stalled",
-  "invalid-files": "Files failed validation",
-  "missing-transfer": "Download no longer in the torrent client",
-  "wrong-file": "File did not match the request",
-  "not-improved": "No improvement over the current copy",
-};
 export function ReleaseHistory({ decisions }: Pick<Job, "decisions">) {
   if (!decisions?.length) return null;
   return <details>

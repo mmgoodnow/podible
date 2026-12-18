@@ -48,7 +48,7 @@ evidence AS ${scope === "jobs" ? "MATERIALIZED" : ""} (
   SELECT c.job_id,e.* FROM chain c JOIN evidence e ON e.source=c.source AND e.item_id=c.item
     AND e.sequence<=c.cutoff
 ),` : ""} decisions AS (
-  SELECT ${scope === "jobs" ? "jobId," : ""}
+  SELECT ${scope === "jobs" ? "jobId,reference ->> '$.releaseId' AS offer," : ""}
     max(sequence) AS seq,occurred_at AS at,count(DISTINCT item_id) AS items,
     CASE WHEN event='candidate-selected' THEN 'selected' ELSE reference ->> '$.action' END AS outcome,
     reference ->> '$.reason' AS reason
@@ -82,6 +82,26 @@ export function jobDecisions(db: Database, ids: number[]) {
     const list = result.get(row.jobId) ?? [];
     list.push(parsed.data);
     result.set(row.jobId,list);
+  }
+  return result;
+}
+
+// Never infer a rejection from the job's last error: it may describe a
+// different alternative. Project only the newest decision for this offer.
+export function feedDecisions(db: Database, ids: number[]) {
+  const result = new Map<number,Map<string,DecisionSummary>>();
+  if (!ids.length) return result;
+  const rows = db.query<{jobId:number;offer:string},[string]>(`
+    ${decisions("jobs")}, recent AS (
+      SELECT *,row_number() OVER (PARTITION BY jobId,offer ORDER BY seq DESC) AS position FROM decisions
+    )
+    SELECT jobId,offer,at,items,outcome,reason FROM recent WHERE position=1`).all(JSON.stringify([...new Set(ids)]));
+  for (const row of rows) {
+    const parsed=decisionSummary.safeParse(row);
+    if (!parsed.success) continue;
+    const offers=result.get(row.jobId) ?? new Map<string,DecisionSummary>();
+    offers.set(row.offer,parsed.data);
+    result.set(row.jobId,offers);
   }
   return result;
 }

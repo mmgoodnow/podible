@@ -1,4 +1,6 @@
 import { libraryFormats } from "./formats";
+import { feedDecisions } from "../db/lifecycle/decisions";
+import { releaseOfferFromResult } from "./release-offer";
 import { createHash } from "node:crypto";
 import type { Database } from "bun:sqlite";
 import { sql } from "kysely";
@@ -221,7 +223,30 @@ export class ReleaseInboxRepo {
     const pageRows = rows.slice(0, limit);
     if (!pageRows.length) return { items: [], nextCursor: null };
 
-    const actions = releaseActions(this.db, pageRows.map(row => row.id));
+    const ids = pageRows.map(row => row.id);
+    const actions = releaseActions(this.db, ids);
+    const reviews = this.db.query<{release:number;kind:string;item:number;job:number;payload:string},[string]>(`
+      SELECT c.release_id AS release,replace(c.target_kind,'book:','') AS kind,c.target_id AS item,
+        c.job_id AS job,i.payload_json AS payload
+      FROM json_each(?) p CROSS JOIN release_considerations c ON c.release_id=p.value
+      JOIN release_inbox i ON i.id=c.release_id
+      ORDER BY c.created_at DESC,c.job_id DESC`).all(JSON.stringify(ids));
+    const history=feedDecisions(this.db,reviews.map(row=>row.job));
+    const seen=new Set<string>();
+    for (const row of reviews) {
+      const scope=[row.release,row.kind,row.item].join(":");
+      if (seen.has(scope)) continue;
+      seen.add(scope);
+      const offers=history.get(row.job);
+      if (!offers) continue;
+      const result=inboxResultSchema.safeParse(JSON.parse(row.payload));
+      if (!result.success) continue;
+      const decision=offers.get("offer:"+releaseOfferFromResult(result.data).key);
+      if (!decision) continue;
+      const matches=actions.get(row.release)?.filter(a=>a.targetKind===row.kind &&
+        a.targetId===row.item && a.purpose!=="cross-seed");
+      if (matches?.length===1) matches[0]!.decision=decision;
+    }
     return {
       items: pageRows.map(row => ({
         id: row.id,

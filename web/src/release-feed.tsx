@@ -3,6 +3,8 @@ import { infiniteQueryOptions, useInfiniteQuery, useQueryClient } from "@tanstac
 import { Link } from "./router";
 import { rpc, useTRPC } from "./rpc";
 import "./release-feed.css";
+import type { DecisionSummary } from "../../src/media/decision-summary";
+import { rejectionLabels } from "./decision-labels";
 
 const mediaLabels = { movie: "Movie", tv: "TV", audio: "Audiobook", ebook: "Ebook" } as const;
 type Media = keyof typeof mediaLabels;
@@ -21,10 +23,16 @@ function picked(action: { status: string }) {
 }
 
 function describeAction(action: {
+  decision?: DecisionSummary;
   status: string; purpose: keyof typeof downloadLabels | "cross-seed"; seedOrdinal: { min: number; max: number } | null;
 }) {
   if (action.purpose !== "cross-seed") {
     const { candidate, picked: chosen, purpose } = downloadLabels[action.purpose];
+    if (action.decision?.reason) {
+      const retry = action.decision.outcome === "next";
+      return { label: picked(action) ? "Stopped" : "Skipped",
+        hint: rejectionLabels[action.decision.reason]+". "+(retry ? "Podible could try another release." : "No replacement allowed.") };
+    }
     return picked(action)
       ? { label: chosen, hint: `Podible chose this release to ${purpose}. It may not be ready yet.` }
       : { label: candidate, hint: `Podible considered this release to ${purpose}, but it has not been chosen.` };

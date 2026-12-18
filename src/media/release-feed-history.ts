@@ -2,10 +2,12 @@ import { sharedVideoHistory } from "../db/lifecycle/video-attempts";
 import { publicationSql } from "../db/lifecycle/publication-reads";
 import type { Database } from "bun:sqlite";
 import type { IndexerMedia } from "./indexer-gateway";
+import type { DecisionSummary } from "./decision-summary";
 
 export const releasePurposes = ["initial", "upgrade", "recovery", "cross-seed"] as const;
 export type ReleasePurpose = typeof releasePurposes[number];
 export type ReleaseAction = {
+  decision?: DecisionSummary;
   targetKind: IndexerMedia; targetId: number; title: string | null; href: string | null;
   purpose: ReleasePurpose; status: "candidate" | "picked" | "cross-seeded" | "not-seeded";
   seedOrdinal: { min: number; max: number } | null;

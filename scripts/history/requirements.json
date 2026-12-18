@@ -656,13 +656,17 @@
     "id": "O01",
     "title": "Preserve accepted work",
     "requirement": "Save the request and the work it needs together. If Podible crashes before replying, trying again must neither lose the request nor start a second download. Moving to the new system must preserve IDs, history and work in progress.",
-    "remaining": "Restart across each command boundary on fresh and converted copies and compare effects.",
+    "remaining": "",
     "checks": [
       "integration/tv-native.test.ts#native outbox failure atomically rolls back catalog identity, requests, retention and jobs",
       "integration/lifecycle-startup.test.ts#offline conversion resumes a lost book add without duplicating either search",
       "integration/lifecycle-startup.test.ts#ending a discovery and handing its item to a transfer are fenced by the same transaction"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/commands.test.ts#fresh and converted libraries roll back unscheduled requests and replay committed requests once",
+      "acceptance/uncertain.test.ts#a lost movie or season add waits for the original folder across restarts",
+      "acceptance/sharing.test.ts#reader restart before and after publishing keeps one playable file and version"
+    ]
   },
   {
     "id": "O02",
@@ -681,14 +685,17 @@
     "id": "O03",
     "title": "Explain decisions consistently",
     "requirement": "Activity, the release feed and diagnostics should tell the same story: which item a release was for and why Podible used it, skipped it or decided to wait. Count one season pack once in the metrics, not once per episode. Show how long jobs have waited and which are stuck. Keep credentials and other people’s private data out of these views.",
-    "remaining": "Compare the same pack decision in Activity, release feed, diagnostics and metrics with private data hidden.",
+    "remaining": "",
     "checks": [
       "integration/decision-history.test.ts#historical pack rows coalesce and malformed evidence never becomes a label",
       "unit/decision-metrics.test.ts#decision counts are grouped by outcome and reason for this scrape only",
       "integration/operation-metrics.test.ts#authenticated metrics see background stalls through late settlement without identity labels",
       "unit/activity-release-history.test.tsx#release choices stay collapsed and distinguish permission to retry from an actual selection"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/visibility.test.ts#a picked feed pack names the series and records one decision across Activity, diagnostics and metrics",
+      "acceptance/visibility.test.ts#the feed explains a rejected pack without blaming another listing reviewed by the same job"
+    ]
   },
   {
     "id": "O04",
