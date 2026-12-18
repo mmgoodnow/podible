@@ -26,12 +26,12 @@
     "id": "D03",
     "title": "Share overlapping episodes",
     "requirement": "If Alice wants episodes 1–5 and Bob wants 4–8, download 4 and 5 only once. If the first download covers only 1–5, keep looking for 6–8.",
-    "remaining": "Exercise overlapping requests through one dispatcher, including an episode added after selection.",
+    "remaining": "",
     "checks": [
       "integration/tv-acquisition.test.ts#overlapping TV requests share only covered items; the last interested viewer cancels each batch",
       "integration/tv-acquisition.test.ts#a late viewer does not join a narrowed search for other episodes"
     ],
-    "proof": []
+    "proof": ["acceptance/episodes.test.ts#overlap during the first add fills gaps once and keeps the shared double episode"]
   },
   {
     "id": "D04",
@@ -128,25 +128,25 @@
     "id": "F04",
     "title": "Honor episode selection",
     "requirement": "Honor exact seasons, episodes, specials, numbering and air dates. Upcoming episodes wait and become eligible without another request. No accidental whole-series request or widening of consent.",
-    "remaining": "Advance the clock through an air date and verify exactly the requested episodes are acquired.",
+    "remaining": "",
     "checks": [
       "integration/tv-native.test.ts#native requests select all known season episodes including future/undated, exclude other seasons, and deduplicate concurrent submissions",
       "integration/tv-native.test.ts#special selection verifies provider identity and queues only selected aired specials with regular season intent",
       "integration/tv-native.test.ts#native future-only season intent survives reopening, metadata expansion, and air-date changes without premature acquisition"
     ],
-    "proof": []
+    "proof": ["acceptance/episodes.test.ts#the first feed after an air date fills only the requested aired episode after restart"]
   },
   {
     "id": "F05",
     "title": "Use partial packs safely",
     "requirement": "A pack can contain several episodes, and one file can hold more than one episode. Mark only complete, requested episodes ready. Keep looking for any missing ones. Don’t split or delete a file that another episode still needs.",
-    "remaining": "Publish only complete requested episodes, fill gaps and protect a multi-episode file.",
+    "remaining": "",
     "checks": [
       "integration/tv-native.test.ts#a publishing batch only marks the episodes actually in its version",
       "unit/media-publication.test.ts#a publication cannot include another batch or silently drop part of an indivisible group",
       "integration/album-lifecycle.test.ts#a shared pack survives partial withdrawal and publishes only the remaining listener's track"
     ],
-    "proof": []
+    "proof": ["acceptance/episodes.test.ts#overlap during the first add fills gaps once and keeps the shared double episode"]
   },
   {
     "id": "F06",

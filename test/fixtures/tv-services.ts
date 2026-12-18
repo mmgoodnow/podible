@@ -215,7 +215,8 @@ export function fixtureServices(root: string) {
       select: async ({ episodes, offers, excludedOfferKeys = [], maximumReleaseBytes = Infinity }) => {
         selections.push({ ids: episodes.map((ep) => ep.id), keys: episodes.map((ep) => ep.key),
           absolute: episodes.map((ep) => ep.numbering.find((n) => n.scheme === "tvdb:aired")!.absolute) });
-        return { offer: offers.find((offer) => !excludedOfferKeys.includes(offer.key) && (offer.sizeBytes === null || offer.sizeBytes <= maximumReleaseBytes) && coverage.get(offer.key)?.some((key) => episodes.some((ep) => ep.key === key))) ?? null,
+        return { offer: offers.find((offer) => !excludedOfferKeys.includes(offer.key) && (offer.sizeBytes === null || offer.sizeBytes <= maximumReleaseBytes) &&
+          (coverage.get(offer.key) ?? packs.get(offer.infoHash ?? "")?.keys)?.some((key) => episodes.some((ep) => ep.key === key))) ?? null,
           reason: "Fixture selection by explicit stable episode-key membership" };
       },
       inspect: async ({ offer, episodes, files }) => {
