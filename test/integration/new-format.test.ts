@@ -21,6 +21,25 @@ test("retirement requires complete, unused bindings and non-regressing seed time
   expect(seedObligation(MINIMUM_SEED_SECONDS)).toBe("minimum-met");
 });
 
+test("one turn only removes from the most constrained eligible device and never spends predicted savings", async () => {
+  const removed:string[] = [];
+  const available = new Map([["a",30],["b",5],["c",1]]);
+  const sources = Array.from(available.keys(),(device):PressureSource=>({
+    pending:()=>false,
+    async observe(){return {device,state:"known",availableBytes:available.get(device)!};},
+    async audit(){return [{
+      key:device,eligible:device!=="c",requests:1,reclaimableBytes:1000,
+      history:[{playCount:1,lastViewedAt:"2021-01-01"}],
+      async commit(guard){if(await guard(device)) removed.push(device);},
+    }];},
+  }));
+  await relievePressure(sources,100,()=>true);
+  expect(removed).toEqual(["b"]);
+  available.set("b",120);
+  await relievePressure(sources,100,()=>true);
+  expect(removed).toEqual(["b","a"]);
+});
+
 test("a new removal capability competes on the same volume and must recheck it before commit", async () => {
   const tracks = [11, 12].map(id => ({ media: "music", id }));
   const claims: Claim[] = [{ source: "direct", requestId: 7, userId: 8, createdAt: "2020-01-01" }];

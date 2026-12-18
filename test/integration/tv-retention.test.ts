@@ -6,6 +6,8 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { processJob } from "../../src/worker/dispatcher";
+import { observeRetentionDisk } from "../../src/media/retention-filesystem";
 import { openDatabase } from "../../src/db";
 import { publishSharedVersion, requestSharedItem } from "../fixtures/shared-version";
 import { BooksRepo } from "../../src/repo";
@@ -128,6 +130,37 @@ async function fixture(options: { identicalMembers?: boolean; multi?: boolean; c
     async [Symbol.asyncDispose]() { await stop(); db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 const codes = (result: { blockers: { code: string }[] }) => result.blockers.map((blocker) => blocker.code);
+
+test("a lost TV cleanup enqueue reply cannot spend a second volume's budget on retry", async () => {
+  await using f = await fixture();
+  let reads = 0;
+  f.adapters.observeDisk = async root => {
+    reads++;
+    const disk = await observeRetentionDisk(root);
+    return {...disk, availableBytes:1};
+  };
+  const ctx = {repo:f.repo,getSettings:()=>f.repo.getSettings(),tvRetentionAdapters:f.adapters,onLog(){}};
+  const parent = f.repo.createJob({type:"retention_cleanup",maxAttempts:1});
+  const interrupted = operationDispatcher(ctx,{async processJob(scope,job) {
+    expect(job.id).toBe(parent.id);
+    await processJob(scope,job);
+    throw new Error("Lost cleanup acknowledgment");
+  }});
+  await expect(interrupted()).rejects.toThrow("Lost cleanup acknowledgment");
+  const [child] = f.repo.listJobsByType("tv_retention_cleanup");
+  expect(child).toBeDefined();
+  const tick = operationDispatcher(ctx);
+  expect(await tick()).toBe(true);
+  expect(f.repo.getJobStatus(child!.id)).toBe("succeeded");
+  const eviction = f.repo.tvRetention.eviction(JSON.parse(child!.payload_json!).evictionId);
+  expect(eviction?.result).toMatchObject({observedAvailableDeltaBytes:0,attributedFreedBytes:null});
+  f.repo.retryJob(parent.id);
+  reads = 0;
+  expect(await tick()).toBe(true);
+  expect(f.repo.getJobStatus(parent.id)).toBe("succeeded");
+  expect(reads).toBe(0);
+  expect(f.repo.listJobsByType("tv_retention_cleanup")).toHaveLength(1);
+});
 
 test("whole-season audit uses exact global episode history and real independent seed bytes without writing", async () => {
   await using f = await fixture(); const changes = f.db.query("SELECT total_changes() AS n").get();

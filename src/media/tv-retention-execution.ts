@@ -60,7 +60,7 @@ export async function runTvRetentionCleanup(ctx: WorkerContext, job: JobRow, ada
     deadline: performance.now() + Math.max(1, Math.min(120_000, adapters.timeoutMs ?? TV_RETENTION_DEFAULT_TIMEOUT_MS)), onBytesRead: adapters.onHashBytes });
   await executeFileEviction(ctx, eviction, {
     root, view: "tv", checkpoint: "tv-retention", directory: ".podible-tv-retention",
-    afterCheckpoint: adapters.afterCheckpoint, reclaimableAllocation: adapters.reclaimableAllocation,
+    afterCheckpoint: adapters.afterCheckpoint, reclaimableAllocation: adapters.reclaimableAllocation, observeDisk: adapters.observeDisk,
     digest: name => retentionDigest(name, budget()),
     checkProof(file, sha256) {
       if (!plan.seedProofs.some(proof => proof.fileId === file.id && proof.sha256 === sha256))
@@ -95,9 +95,7 @@ export async function runTvRetentionCleanup(ctx: WorkerContext, job: JobRow, ada
     },
     restoredIds: result => z.object({ verifiedPresentFileIds: z.array(z.string().uuid()) }).parse(result).verifiedPresentFileIds,
     supersede: ({ present }) => repository.supersede(plan.id, present),
-    finish: (absent, before, after) => repository.finish(plan.id, {
-      outcome: "evicted", verifiedAbsentFileIds: absent, diskBefore: before, diskAfter: after, attributedFreedBytes: null,
-    }),
+    finish: (absent, receipt) => repository.finish(plan.id, { ...receipt, verifiedAbsentFileIds: absent }),
     selectedEntries() {
       const settings = ctx.repo.readSettings()!;
       return tvViewEntries(ctx.repo.tv, tvRoots(root, settings.tv.plexViewPath),

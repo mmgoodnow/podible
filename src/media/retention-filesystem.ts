@@ -19,7 +19,7 @@ export async function observeRetentionDisk(root: string): Promise<RetentionDisk>
       availableBytes: Number(available), observedAt, reason: "Observed filesystem available blocks; not physical storage-pool savings." };
   } catch {
     return { state: "unknown", filesystem: null, device: null, totalBytes: null, availableBytes: null, observedAt,
-      reason: "Canonical movie filesystem is unavailable or its counters are unknown." };
+      reason: "Content filesystem is unavailable or its counters are unknown." };
   }
 }
 

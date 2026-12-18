@@ -1,6 +1,7 @@
 import { relievePressure, type PressureGuard, type PressureSource } from "@podible/engine/retention";
 import { requesterCount } from "@podible/engine/demand";
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import { assertWorkerActive, durableStep, type WorkerContext } from "../worker/context";
 import { observeRecoveryMount } from "./recovery-filesystem";
 import { observeRetentionDisk } from "./retention-filesystem";
@@ -22,7 +23,7 @@ function seasons(ctx: WorkerContext): PressureSource {
       const tv = repo.readSettings()?.tv;
       if (!tv?.managedRoot || !tv.plexViewPath || !tv.plexSectionId || !repo.tv.hasTargets() ||
           observeRecoveryMount(repo, tv.managedRoot, "tv").state !== "verified") return null;
-      return (adapters.observeDisk ?? observeRetentionDisk)(tv.managedRoot);
+      return (adapters.observeDisk ?? observeRetentionDisk)(path.join(tv.managedRoot,"objects"));
     },
     async audit(device) {
       const key = "tv-retention-pressure-cursor";
@@ -61,7 +62,7 @@ function films(ctx: WorkerContext, adapters: RetentionAdapters, remove: RemoveMo
       const movies = repo.readSettings()?.movies;
       if (!movies?.managedRoot || !movies.plexViewPath || !repo.movies.hasTargets()) return null;
       const { movies: { managedRoot } } = retentionConfiguration(repo);
-      return (adapters.observeDisk ?? observeRetentionDisk)(managedRoot);
+      return (adapters.observeDisk ?? observeRetentionDisk)(path.join(managedRoot,"objects"));
     },
     async audit(device) {
       const key = "retention-pressure-cursor";
@@ -81,6 +82,10 @@ function films(ctx: WorkerContext, adapters: RetentionAdapters, remove: RemoveMo
 // Storage admission does not grant removal rights. Books lack a consumption
 // and seed-safety audit, so they deliberately supply no pressure source.
 export async function runLibraryPressure(ctx: WorkerContext, movies: RetentionAdapters, removeMovie: RemoveMovie) {
+  // TV queues its own executor. If this turn already committed its plan,
+  // even a finished executor must prevent a second selection on restart.
+  const queued = ctx.maintenance?.savedId("pressure");
+  if (queued && ctx.repo.tvRetention.eviction(queued)) return;
   const settings = ctx.repo.readSettings();
   if (!settings) return;
   const snapshot = JSON.stringify(settings);

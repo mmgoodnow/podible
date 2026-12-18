@@ -657,6 +657,55 @@ test.each(["file-staged", "file-unlinked", "demand-superseded"])("pressure job r
   } finally { await runtime.stop(); }
 }, 20_000);
 
+test("pressure stops on an unknown or changed device and measures once across a lost final observation", async () => {
+  await using f = await fixture();
+  const movie = await f.add(1);
+  const other = await f.add(2,3);
+  const job = f.repo.createJob({type:"retention_cleanup",maxAttempts:1});
+  const observe = f.adapters.observeDisk!;
+  let staged = false, removed = 0, changed = false, final = false;
+  f.adapters.afterCheckpoint = async name => {
+    if (name==="file-staged") staged = true;
+    if (name==="file-unlinked") removed++;
+  };
+  f.adapters.observeDisk = async root => {
+    expect(root).toBe(f.contentRoot);
+    const disk = await observe(root);
+    if (removed) return final ? {...disk,availableBytes:4096} : {...disk,device:"wrong"};
+    if (!staged || final) return disk;
+    return changed ? {...disk,device:"wrong"} : {...disk,state:"unknown",availableBytes:null};
+  };
+  const tick = () => operationDispatcher({...f.context,retentionAdapters:f.adapters})();
+  const retry = async () => {
+    await f.reopen();
+    expect(f.repo.getJobStatus(job.id)).toBe("failed");
+    f.repo.retryJob(job.id);
+  };
+  await expect(tick()).rejects.toThrow("Cannot measure free space");
+  expect(staged).toBe(true);
+  expect(removed).toBe(0);
+  await retry();
+  changed = true;
+  await expect(tick()).rejects.toThrow("Cannot measure free space");
+  expect(removed).toBe(0);
+  await retry();
+  changed = false;
+  staged = false;
+  await expect(tick()).rejects.toThrow("Cannot measure free space");
+  expect(removed).toBe(1);
+  expect(f.repo.retention.evictions(job.id)[0]?.finishedAt).toBeNull();
+  await retry();
+  final = true;
+  expect(await tick()).toBe(true);
+  expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
+  expect(removed).toBe(1);
+  const plans = f.repo.retention.evictions(job.id);
+  expect(plans).toHaveLength(1);
+  expect(plans[0]!.result).toMatchObject({observedAvailableDeltaBytes:4096,attributedFreedBytes:null});
+  expect(await fs.readFile(other.canonical)).toEqual(await fs.readFile(other.seed));
+  expect((await fs.stat(movie.seed)).size).toBe(5000);
+});
+
 test.each(["canonical", "staged"])("movie eviction rejects a %s file reappearing during final disk observation", async kind => {
   await using f = await fixture();
   const movie = await f.add(1);

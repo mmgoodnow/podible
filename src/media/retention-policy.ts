@@ -68,7 +68,7 @@ export function movieRemoval(repo: Pick<BooksRepo, "movies">, device: string, ro
 export async function previewRetention(repo: BooksRepo, adapters: RetentionAdapters = {},
   input: { targetId?: number; afterTargetId?: number; limit?: number } = {}): Promise<RetentionPreview> {
   const configuration = retentionConfiguration(repo);
-  const disk = await (adapters.observeDisk ?? observeRetentionDisk)(configuration.movies.managedRoot);
+  const disk = await (adapters.observeDisk ?? observeRetentionDisk)(path.join(configuration.movies.managedRoot,"objects"));
   const pressure = underPressure(disk.state === "known" ? disk.availableBytes : null, configuration.policy.minimumFreeBytes);
   if (input.targetId === undefined && pressure !== true) return { mode: "pressure-preview", disk, pressure, candidates: [], nextAfterTargetId: null };
   return { mode: "pressure-preview", disk, pressure, ...await movieRetentionPage(repo, adapters, disk.device ?? "", input) };
@@ -95,7 +95,7 @@ export async function prepareMovieEviction(repo: BooksRepo, input: { targetId: n
   if (candidate.expectedRevision !== input.expectedRevision) throw new Error("Retention revision changed; refresh the preview");
   const root = path.join(configuration.movies.managedRoot, "objects");
   const marker = JSON.parse(await fs.readFile(path.join(root, ".podible-content.json"), "utf8"));
-  const disk = await (adapters.observeDisk ?? observeRetentionDisk)(configuration.movies.managedRoot);
+  const disk = await (adapters.observeDisk ?? observeRetentionDisk)(root);
   if (disk.state !== "known" || !disk.device) throw new Error("Movie filesystem is unknown");
   const files: RetentionEvictionPlan["files"] = [];
   for (const file of detail.files) {

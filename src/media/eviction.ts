@@ -11,6 +11,22 @@ import type { LibraryViewEntry } from "./library-view";
 import { observeRetentionDisk, retentionDigest } from "./retention-filesystem";
 import type { RetentionDisk, RetentionFilePlan as File } from "./retention-policy-types";
 
+function measurement(disk:RetentionDisk, device:string) {
+  if (disk.state!=="known" || disk.device!==device || disk.availableBytes===null ||
+      !Number.isSafeInteger(disk.availableBytes) || disk.availableBytes<0)
+    throw new Error("Cannot measure free space on the planned device");
+  return {...disk,availableBytes:disk.availableBytes};
+}
+
+function removalReceipt(before: ReturnType<typeof measurement>, after: ReturnType<typeof measurement>) {
+  return {
+    outcome:"evicted" as const, diskBefore:before, diskAfter:after,
+    observedAvailableDeltaBytes:after.availableBytes-before.availableBytes,
+    attributedFreedBytes:null,
+    reason:"Measured filesystem availability; concurrent volume activity prevents attributing the delta to this eviction alone.",
+  };
+}
+
 type Reservation = {
   plan: { id: string; contentId: string; device: string; files: File[] };
   finishedAt: string | null;
@@ -29,7 +45,7 @@ type Policy = Pick<Parameters<typeof evictionFiles>[0], "directory" | "reclaimab
   supersedingRevision(): number | null;
   retireView(fence: Fence, active: () => void): void | Promise<void>;
   revalidate(file: File, proofs: ReadonlyMap<string, string>): Promise<void>;
-  finish(absent: string[], before: RetentionDisk, after: RetentionDisk): void;
+  finish(absent: string[], receipt: ReturnType<typeof removalReceipt>): void;
   supersede(evidence: Restoration): void;
   restoredIds(result: unknown): string[];
   selectedEntries(): LibraryViewEntry[];
@@ -41,7 +57,7 @@ export async function executeFileEviction(ctx: WorkerContext, reservation: Reser
   const { root, view, directory, afterCheckpoint, digest = retentionDigest } = policy;
   const contentRoot = path.join(root, "objects");
   const key = policy.checkpoint + ":" + plan.id;
-  const observe = () => (policy.observeDisk ?? observeRetentionDisk)(root);
+  const observe = async () => measurement(await (policy.observeDisk ?? observeRetentionDisk)(contentRoot),plan.device);
 
   // Removal also checks the entire policy snapshot in the repository.
   // Restoration needs the same pinned storage, not unchanged unrelated settings.
@@ -105,10 +121,10 @@ export async function executeFileEviction(ctx: WorkerContext, reservation: Reser
 
   // Save all original proofs before the first rename. These checkpoint names
   // and the staging directory must survive upgrades with work in flight.
-  const before = await retentionDisk(ctx, key + ":disk-before", async () => {
+  const before = measurement(await retentionDisk(ctx, key + ":disk-before", async () => {
     if (revision() === null) policy.assertCurrent();
     return observe();
-  });
+  }),plan.device);
   for (const file of plan.files) await readProof(file);
   const outcome = await durableStep(ctx, key + ":execute", () => evict({
     files: plan.files, storage, assertCurrent: active, supersedingRevision: revision,
@@ -119,6 +135,7 @@ export async function executeFileEviction(ctx: WorkerContext, reservation: Reser
     async revalidate(file) {
       active();
       await policy.revalidate(file, proofs);
+      await observe();
       active();
     },
     async finish(absent) {
@@ -126,7 +143,7 @@ export async function executeFileEviction(ctx: WorkerContext, reservation: Reser
       const after = await observe();
       removeFence(() => {
         storage.assertAbsent(plan.files);
-        policy.finish(absent, before, after);
+        policy.finish(absent, removalReceipt(before,after));
       });
     },
     supersede(evidence, expected) {

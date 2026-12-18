@@ -522,6 +522,9 @@
     "remaining": "Interrupt cleanup on two volumes and measure actual freed bytes without double counting.",
     "checks": [
       "integration/retention-execution.test.ts#pressure ranks inspected low-watch/old-watch targets, preserves seeds and measures free space before stopping",
+      "integration/new-format.test.ts#one turn only removes from the most constrained eligible device and never spends predicted savings",
+      "integration/retention-execution.test.ts#pressure stops on an unknown or changed device and measures once across a lost final observation",
+      "integration/tv-retention.test.ts#a lost TV cleanup enqueue reply cannot spend a second volume's budget on retry",
       "integration/retention-execution.test.ts#a stale cleanup cannot outlive newer shared demand across restart",
       "integration/retention-execution.test.ts#movie eviction cannot publish staging after lease loss at staging-initialized",
       "integration/retention-execution.test.ts#supersession never overwrites a new canonical file or restores corrupted staging"

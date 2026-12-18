@@ -101,11 +101,14 @@ export type PressureSource = {
 export async function relievePressure(sources: readonly PressureSource[], reserve: number, current: () => boolean) {
   if (!Number.isSafeInteger(reserve) || reserve <= 0) return;
   const options: (AuditedRemoval & { device: string; source: PressureSource })[] = [];
+  const available = new Map<string, number>();
   async function pressuredDevice(source: PressureSource) {
     if (!current()) return null;
     const disk = await source.observe();
-    if (!current() || disk?.state !== "known" || !disk.device || !underPressure(disk.availableBytes, reserve)) return null;
+    if (!current() || disk?.state !== "known" || !disk.device || disk.availableBytes === null ||
+        !underPressure(disk.availableBytes, reserve)) return null;
     const { device } = disk;
+    available.set(device, disk.availableBytes);
     return sources.some(other => other.pending(device)) ? null : device;
   }
   for (const source of sources) {
@@ -113,11 +116,13 @@ export async function relievePressure(sources: readonly PressureSource[], reserv
     if (!device) continue;
     for (const plan of await source.audit(device)) options.push({ ...plan, device, source });
   }
-  for (const device of new Set(options.map(option => option.device))) {
+  // A maintenance turn owns one removal, even when several volumes are
+  // low. Re-audit after its effects instead of spending a stale estimate.
+  for (const [device] of [...available].sort((a,b) => a[1]-b[1] || a[0].localeCompare(b[0]))) {
     const winner = chooseRemoval(device, options);
     if (!winner) continue;
     const stillNeeded: PressureGuard = async actual =>
       actual === device && await pressuredDevice(winner.source) === device;
-    if (await stillNeeded(device)) await winner.commit(stillNeeded);
+    if (await stillNeeded(device)) return winner.commit(stillNeeded);
   }
 }

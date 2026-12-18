@@ -20,7 +20,7 @@ export type WorkerContext = {
   bookTorrentClient?: import("../media/torrent-client").TorrentClient;
   downloadNetworkAvailable?: () => Promise<boolean>;
   retentionAdapters?: import("../media/retention-policy").RetentionAdapters;
-  tvRetentionAdapters?: import("../media/tv-retention").TvRetentionAdapters & { observeDisk?: typeof import("../media/retention-filesystem").observeRetentionDisk };
+  tvRetentionAdapters?: import("../media/tv-retention").TvRetentionAdapters;
   stewardshipAdapters?: import("../media/torrent-stewardship").StewardshipAdapters;
   transferMetricsAdapters?: import("../media/transfer-metrics-collect").TransferMetricsAdapters;
   crossSeedAdapters?: import("../media/cross-seed").CrossSeedAdapters;

@@ -63,14 +63,8 @@ async function executeEviction(ctx: WorkerContext, input: RetentionEviction, ada
     supersede({ present, absent }) {
       repo.retention.supersedeEviction(plan.id, { verifiedPresentObjectIds: present, verifiedAbsentObjectIds: absent });
     },
-    finish(absent, before, after) {
-      repo.retention.finishEviction(plan.id, {
-        outcome: "evicted", verifiedAbsentObjectIds: absent, diskBefore: before, diskAfter: after,
-        observedAvailableDeltaBytes: before.availableBytes !== null && after.availableBytes !== null
-          ? after.availableBytes - before.availableBytes : null,
-        attributedFreedBytes: null,
-        reason: "Measured filesystem availability; concurrent volume activity prevents attributing the delta to this eviction alone.",
-      });
+    finish(absent, receipt) {
+      repo.retention.finishEviction(plan.id, { ...receipt, verifiedAbsentObjectIds: absent });
     },
   });
 }

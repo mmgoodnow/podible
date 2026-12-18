@@ -23,6 +23,7 @@ import { tvRetentionDemandHash } from "./tv-retention-query";
 
 export type TvRetentionMembership = { complete: boolean; fullyAired: boolean; workKey: string; source: string; episodeKeys: string[] };
 export type TvRetentionAdapters = {
+  observeDisk?: typeof import("./retention-filesystem").observeRetentionDisk;
   readInventory?: (scope: TvRetentionSeason) => TvRetentionInventory;
   membership?: (work: NonNullable<TvRetentionInventory["work"]>, scope: TvRetentionSeason) => Promise<TvRetentionMembership>;
   catalog?: Pick<TvCatalog, "resolve"> | null;
