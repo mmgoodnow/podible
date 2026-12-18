@@ -34,7 +34,7 @@ export function bindBookSources(db: Database, scope: {version:string} | {acquisi
     JOIN book_offers b ON 'book:' || b.id=+s.acquisition_id AND b.book_id=v.book_id AND b.media_type=v.kind
     JOIN lifecycle_acquisition_transfers d ON d.acquisition_id=s.acquisition_id
     JOIN torrent_keys k ON k.transfer_id=d.transfer_id
-    JOIN book_torrent_owners owner ON owner.torrent_id=k.id AND owner.book_id=b.book_id
+    JOIN lifecycle_transfer_custody owner ON owner.transfer_id=k.transfer_id AND owner.work_id='book:' || b.book_id
     JOIN lifecycle_transfers t ON t.id=d.transfer_id AND t.native_id=lower(b.info_hash)
     WHERE ${"version" in scope ? "s.version_id" : "s.acquisition_id"}=?`).all("version" in scope ? scope.version : scope.acquisition);
   for (const row of sources)

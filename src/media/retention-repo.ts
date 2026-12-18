@@ -3,7 +3,8 @@ import { latestRetentionRequest, requestReads } from "../db/lifecycle/request-re
 import { moviePublicationConflict, movieVersionsForTarget, retentionFiles, retentionMovieTarget, retentionRelations, sharedVersionFiles } from "../db/retention-relations";
 import { bookReferences } from "./file-inventory";
 import type { Database } from "bun:sqlite";
-import { EvictionJournal } from "../db/lifecycle/evictions";
+import { EvictionStore } from "@podible/lifecycle/evictions";
+import { BookRemovalInventory } from "../db/lifecycle/evictions";
 import { pendingPublications, selectMovie } from "../db/lifecycle/publications";
 import { retentionClaims } from "../db/lifecycle/retention-claims";
 import { assertRetentionIdle, pastRequestGrace } from "@podible/engine/retention";
@@ -135,24 +136,24 @@ export class RetentionRepo implements TransactionalRepository {
   }
 
   unfinishedOn(device: string) {
-    return new EvictionJournal(this.db).pending(device);
+    return this.removals.pending(device);
   }
 
-  get journal() { return new EvictionJournal(this.db); }
+  get journal() { return new BookRemovalInventory(this.db); }
+  get removals() { return new EvictionStore(this.db); }
 
   eviction(id: string): RetentionEviction | null {
-    return new EvictionJournal(this.db).read(id,retentionEvictionPlanSchema,
+    return this.removals.read(id,retentionEvictionPlanSchema,
       plan => ({namespace:"movie-target",id:String(plan.targetId)}));
   }
 
   evictions(jobId: number): RetentionEviction[] {
-    return (this.db.query("SELECT id FROM retention_evictions WHERE namespace='movie-target' AND job_id=? ORDER BY created_at,id").all(jobId) as { id: string }[])
+    return this.removals.forJob("movie-target",jobId)
       .map((row) => this.eviction(row.id)!);
   }
 
   retiredFileIds(targetId: number): string[] {
-    return [...new Set((this.db.query(`SELECT plan_json,result_json FROM retention_evictions
-      WHERE namespace='movie-target' AND resource_id=? AND finished_at IS NOT NULL`).all(String(targetId)) as { plan_json: string; result_json: string | null }[])
+    return [...new Set(this.removals.completed({namespace:"movie-target",id:String(targetId)})
       .flatMap((row) => {
         const plan = retentionEvictionPlanSchema.parse(JSON.parse(row.plan_json));
         const result = row.result_json === null ? null : JSON.parse(row.result_json);
@@ -213,7 +214,7 @@ export class RetentionRepo implements TransactionalRepository {
       selectMovie(this.db, plan.targetId, null, plan.expectedTargetRevision);
       const jobId = enqueue(plan.id);
       if (!Number.isSafeInteger(jobId) || jobId < 1) throw new Error("Invalid eviction job identity");
-      new EvictionJournal(this.db).reserve(key,plan,jobId);
+      this.removals.reserve(key,plan,jobId);
       return this.eviction(plan.id)!;
     });
   }
@@ -253,7 +254,7 @@ export class RetentionRepo implements TransactionalRepository {
       this.observe({ namespace: "movie-target", id: String(eviction.plan.targetId) }, {
         expectedRevision: eviction.plan.intentRevision, reason: "Canonical movie objects and owned presentation verified absent; seed store retained", actualPresence: "missing",
       });
-      new EvictionJournal(this.db).finish(id,result);
+      this.removals.finish(id,result);
       return this.eviction(id)!;
     });
   }
@@ -284,7 +285,7 @@ export class RetentionRepo implements TransactionalRepository {
         this.observe(key, { expectedRevision: current.revision, actualPresence: available ? "present" : "missing",
           reason: "Newer explicit request superseded eviction; canonical availability revalidated without changing desired presence" });
       }
-      new EvictionJournal(this.db).finish(id,{ outcome: "superseded", ...evidence, selectionRestored,
+      this.removals.finish(id,{ outcome: "superseded", ...evidence, selectionRestored,
         reason: "Preserved newer present intent; restored proven staging bytes where available, absent identities retained for recovery" });
       return this.eviction(id)!;
     });

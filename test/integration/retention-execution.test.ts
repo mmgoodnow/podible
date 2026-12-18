@@ -285,7 +285,7 @@ test("eviction intent, selection retirement and outbox roll back together on enq
   await expect(queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Operator cleanup" }, f.adapters)).rejects.toThrow("outbox unavailable");
   expect(f.repo.retention.get(movie.key)).toMatchObject({ desiredPresence: "present", revision: 1 });
   expect(f.repo.movies.target(movie.requested.targetId)!.active_version_id).toBe(movie.versionId);
-  expect(f.db.query("SELECT COUNT(*) AS n FROM retention_evictions").get()).toEqual({ n: 0 });
+  expect(f.db.query("SELECT COUNT(*) AS n FROM lifecycle_evictions").get()).toEqual({ n: 0 });
   expect((await fs.stat(movie.canonical)).size).toBe(5000);
 });
 

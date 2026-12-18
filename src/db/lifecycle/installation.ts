@@ -1,8 +1,18 @@
 import type { Database } from "bun:sqlite";
+import { InventoryStore, migrateDecisions } from "@podible/lifecycle/store";
+import { migrateEvictions } from "./evictions";
 import { installCatalogSuspensions } from "./catalog";
 import { installHandoffs } from "./job-links";
 
-export const revision = 38;
+export const revision = 39;
+
+export function upgradeInventory(db: Database) {
+  if (!db.inTransaction) throw new Error("Inventory upgrade requires a transaction");
+  migrateDecisions(db);
+  InventoryStore.migrateCustody(db);
+  migrateEvictions(db);
+  if (db.query("PRAGMA foreign_key_check").get()) throw new Error("Broken inventory reference");
+}
 
 export function markInstalled(db: Database) {
   if (!db.inTransaction) throw new Error("Lifecycle installation must be atomic");
@@ -18,15 +28,28 @@ export function requireCurrentInstallation(db: Database) {
   if (!tables.has("lifecycle_installation"))
     throw new Error("Missing lifecycle installation. Use the matching Podible build for this database.");
   const versions = db.query<{ revision: number }, []>("SELECT revision FROM lifecycle_installation LIMIT 2").all();
+  if (versions.length === 1 && versions[0]?.revision === 38 && !db.inTransaction) {
+    // The worker and HTTP server may both see 38. Re-read under the writer lock.
+    db.transaction(() => {
+      if (db.query("SELECT 1 FROM lifecycle_installation WHERE revision=38").get()) {
+        upgradeInventory(db);
+        db.run("UPDATE lifecycle_installation SET revision=? WHERE revision=38",[revision]);
+      }
+      requireCurrentInstallation(db);
+    }).immediate();
+    return;
+  }
   if (versions.length !== 1 || versions[0]?.revision !== revision)
     throw new Error("Unsupported lifecycle installation. Prepare a copy before upgrading.");
-  const required = ["lifecycle_imports","operation_cutover","lifecycle_requests","lifecycle_job_handoffs","book_import_outputs",
+  const required = ["lifecycle_transfer_custody","lifecycle_evictions","lifecycle_imports","operation_cutover","lifecycle_requests","lifecycle_job_handoffs","book_import_outputs",
     "lifecycle_choices","lifecycle_choice_parts","lifecycle_choice_recovery","lifecycle_writer_destinations","lifecycle_source_pairs"];
   const origins = ["lifecycle_version_transfers","lifecycle_version_releases","lifecycle_file_sources"];
-  if (tables.has("tv_retention_evictions") || !tables.has("retention_evictions") ||
+  if (tables.has("tv_retention_evictions") || tables.has("retention_evictions") || tables.has("book_torrent_owners") ||
+      !db.query("SELECT 1 FROM pragma_table_info('lifecycle_acquisitions') WHERE name='decision_json'").get() ||
+      !db.query("SELECT 1 FROM pragma_table_info('lifecycle_transfers') WHERE name='ownership_tag'").get() ||
       !db.query("SELECT 1 FROM sqlite_schema WHERE name='retention_tv_job' AND type='index'").get() ||
       !db.query(`SELECT 1 FROM pragma_foreign_key_list('tv_episode_absences')
-        WHERE "from"='eviction_id' AND "table"='retention_evictions'`).get() ||
+        WHERE "from"='eviction_id' AND "table"='lifecycle_evictions'`).get() ||
       !db.query("SELECT 1 FROM pragma_table_info('movie_request_keys') WHERE name='request_key'").get() ||
       required.some(table => !tables.has(table)) || origins.some(table =>
       !db.query("SELECT 1 FROM pragma_table_info(?) WHERE name='part' AND pk=?").get(table,table==="lifecycle_file_sources" ? 0 : 3)))

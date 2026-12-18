@@ -78,12 +78,23 @@ export const authorityColumn = "authority TEXT NOT NULL DEFAULT 'unknown' CHECK 
 export const coverageColumn = "reservation_manifest TEXT CHECK(reservation_manifest IS NULL OR json_type(reservation_manifest)='array')";
 export const authorizationIndex = "CREATE INDEX lifecycle_required_request ON lifecycle_acquisitions(required_request_id) WHERE required_request_id IS NOT NULL";
 
+// Removing a catalog entry must not erase the authority needed to finish
+// seeding its files. The work identifier therefore survives as a tombstone.
+export const transferCustodySchema = `
+  CREATE TABLE lifecycle_transfer_custody(
+    transfer_id TEXT PRIMARY KEY REFERENCES lifecycle_transfers(id),
+    work_id TEXT NOT NULL, created_at TEXT NOT NULL
+  ) STRICT;
+  CREATE INDEX lifecycle_custody_by_work ON lifecycle_transfer_custody(work_id);
+`;
+
 function installAttempts(db: Database) {
   db.exec(`
     CREATE TABLE lifecycle_acquisitions(
       id TEXT PRIMARY KEY, reason TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('open','finished','cancelled')),
       created_at TEXT NOT NULL, finished_at TEXT,
       phase TEXT, error TEXT, updated_at TEXT,
+      decision_json TEXT,
       ${authorizationColumn},
       ${authorityColumn},
       ${coverageColumn},
@@ -103,8 +114,10 @@ function installAttempts(db: Database) {
 function installInventory(db: Database) {
   db.exec(`
     CREATE TABLE lifecycle_transfers(
-      id TEXT PRIMARY KEY, client_id TEXT NOT NULL, native_id TEXT NOT NULL, consumer_manifest TEXT
+      id TEXT PRIMARY KEY, client_id TEXT NOT NULL, native_id TEXT NOT NULL, consumer_manifest TEXT,
+      backend TEXT, root_path TEXT, root_token TEXT, ownership_tag TEXT, stewardship_binding_json TEXT
     ) STRICT;
+    ${transferCustodySchema}
     CREATE UNIQUE INDEX lifecycle_transfer_identity ON lifecycle_transfers(client_id,native_id);
     CREATE TABLE lifecycle_acquisition_transfers(
       acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions,

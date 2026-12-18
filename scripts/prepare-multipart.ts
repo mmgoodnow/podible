@@ -4,7 +4,7 @@ import { copyFileSync, constants, existsSync, linkSync, mkdtempSync, rmSync } fr
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { installImports, destinationSchema, sourcePairSchema, installTransferFiles, installVersionOrigins } from "@podible/lifecycle/schema";
-import { revision, requireCurrentInstallation } from "../src/db/lifecycle/installation";
+import { revision, requireCurrentInstallation, upgradeInventory } from "../src/db/lifecycle/installation";
 import { PENDING_EDITION_SCORE } from "../src/library/asset-selection";
 import { assignDestination, splitDestination, type writerDestination } from "../src/db/lifecycle/writer-destinations";
 import { initializeApplication } from "../src/db";
@@ -114,7 +114,7 @@ export function importSourcePairs(db:Database) {
     JOIN lifecycle_acquisition_releases r ON r.acquisition_id=x.acquisition_id AND r.release_id=x.acquisition_id
     JOIN lifecycle_transfers t ON t.id=x.transfer_id AND t.native_id=lower(b.info_hash)
     JOIN torrent_keys k USING(transfer_id)
-    JOIN book_torrent_owners h ON h.torrent_id=k.id AND h.book_id=b.book_id
+    JOIN lifecycle_transfer_custody h ON h.transfer_id=k.transfer_id AND h.work_id='book:' || b.book_id
     UNION
     SELECT o.acquisition_id,o.transfer_id,r.release_id
     FROM lifecycle_version_transfers o JOIN lifecycle_version_releases r USING(version_id,acquisition_id,part)
@@ -169,8 +169,8 @@ export function mergeEvictions(db:Database) {
   if (!db.inTransaction) throw new Error("Cleanup conversion requires a transaction");
   if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tv_retention_evictions'").get()) return;
   const catalog = readFileSync(new URL("../src/db/catalog.sql",import.meta.url),"utf8");
-  const table = catalog.match(/CREATE TABLE tv_episode_absences [^;]+;/)?.[0];
-  const index = catalog.match(/CREATE UNIQUE INDEX retention_tv_job [^;]+;/)?.[0];
+  const table = catalog.match(/CREATE TABLE tv_episode_absences [^;]+;/)?.[0]?.replace("lifecycle_evictions","retention_evictions");
+  const index = catalog.match(/CREATE UNIQUE INDEX retention_tv_job [^;]+;/)?.[0]?.replace("lifecycle_evictions","retention_evictions");
   const absences = catalog.match(/CREATE INDEX tv_absences_by_eviction [^;]+;/)?.[0];
   if (!table || !index || !absences) throw new Error("Missing cleanup schema");
   const plans = db.query<{id:string;target_id:number;command_hash:string;plan_json:string;created_at:string},[]>(
@@ -204,6 +204,7 @@ export function upgradeInstallation(db: Database) {
     const prior = installedRevision(db);
     if (prior === revision) throw new Error("Already prepared");
     mergeEvictions(db);
+    upgradeInventory(db);
     separateMovieRequests(db);
     widenOrigins(db);
     if (prior < 34) {

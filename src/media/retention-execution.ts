@@ -81,7 +81,7 @@ export async function runRetentionCleanup(ctx: WorkerContext, job: JobRow, adapt
   const existing = ctx.repo.retention.evictions(job.id);
   for (const eviction of existing) await executeEviction(ctx, eviction, adapters);
   if (existing.length) return "done";
-  const edition = ctx.repo.retention.journal.itemPlan(job.id);
+  const edition = ctx.repo.retention.removals.forJob("item",job.id)[0]?.id;
   if (edition) {
     await executeBookRemoval(ctx,edition,adapters);
     return "done";

@@ -8,9 +8,10 @@ function videoSources(origins:string) {
   return `(
   SELECT o.*,k.id,k.location_json,
     substr(o.release_id,length('offer:')+1) AS offer_key,k.observation_json,
-    k.backend,k.root_path,k.root_token,k.ownership_tag,k.stewardship_binding_json
+    t.backend,t.root_path,t.root_token,t.ownership_tag,t.stewardship_binding_json
   FROM (${origins}) o
   JOIN torrent_keys k ON k.transfer_id=o.transfer_id
+  JOIN lifecycle_transfers t ON t.id=o.transfer_id
   WHERE o.release_id GLOB 'offer:?*'
 )`;
 }

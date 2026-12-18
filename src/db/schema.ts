@@ -87,12 +87,6 @@ export interface DB {
     "user_id": number;
   };
 
-  "book_torrent_owners": {
-    "torrent_id": Generated<number>;
-    "book_id": number;
-    "created_at": string;
-  };
-
   "books": {
     "id": Generated<number>;
     "title": string;
@@ -197,6 +191,7 @@ export interface DB {
     "phase": string | null;
     "error": string | null;
     "updated_at": string | null;
+    "decision_json": string | null;
     "required_request_id": string | null;
     "authority": Generated<string>;
     "reservation_manifest": string | null;
@@ -234,6 +229,17 @@ export interface DB {
     "event": string;
     "reference": string;
     "occurred_at": string;
+  };
+
+  "lifecycle_evictions": {
+    "id": string;
+    "namespace": string;
+    "resource_id": string;
+    "plan_json": string;
+    "job_id": number;
+    "created_at": string;
+    "finished_at": string | null;
+    "result_json": string | null;
   };
 
   "lifecycle_file_sources": {
@@ -344,11 +350,22 @@ export interface DB {
     "release_id": string;
   };
 
+  "lifecycle_transfer_custody": {
+    "transfer_id": string;
+    "work_id": string;
+    "created_at": string;
+  };
+
   "lifecycle_transfers": {
     "id": string;
     "client_id": string;
     "native_id": string;
     "consumer_manifest": string | null;
+    "backend": string | null;
+    "root_path": string | null;
+    "root_token": string | null;
+    "ownership_tag": string | null;
+    "stewardship_binding_json": string | null;
   };
 
   "lifecycle_tv_items": {
@@ -453,7 +470,6 @@ export interface DB {
   "movie_attempt_keys": {
     "id": Generated<number>;
     "target_id": number;
-    "decision_json": string | null;
   };
 
   "movie_events": {
@@ -605,17 +621,6 @@ export interface DB {
     "created_at": string;
   };
 
-  "retention_evictions": {
-    "id": string | null;
-    "namespace": string;
-    "resource_id": string;
-    "plan_json": string;
-    "job_id": number;
-    "created_at": string;
-    "finished_at": string | null;
-    "result_json": string | null;
-  };
-
   "retention_resources": {
     "namespace": string;
     "resource_id": string;
@@ -676,11 +681,6 @@ export interface DB {
     "location_json": string;
     "offer_key": string;
     "observation_json": string | null;
-    "backend": string | null;
-    "root_path": string | null;
-    "root_token": string | null;
-    "ownership_tag": string | null;
-    "stewardship_binding_json": string | null;
   };
 
   "transfer_metric_records": {
@@ -720,7 +720,6 @@ export interface DB {
   "tv_attempt_keys": {
     "id": Generated<number>;
     "target_id": number;
-    "decision_json": string | null;
     "request_id": number | null;
   };
 

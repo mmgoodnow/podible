@@ -61,7 +61,7 @@ function refreshProvider(db: Database, store: ReleaseStore, id: string) {
       SELECT acquisition_id FROM lifecycle_acquisition_releases WHERE release_id=?1
     ), movie_decisions(acquisition_id,body) AS (
       SELECT x.acquisition_id,m.decision_json FROM linked x
-      JOIN movie_attempt_keys m ON 'movie:' || m.id=+x.acquisition_id
+      JOIN lifecycle_acquisitions m ON m.id=x.acquisition_id AND m.id GLOB 'movie:*'
     ), tv_facts(acquisition_id,body) AS (
       SELECT x.acquisition_id,v.facts_json FROM linked x
       JOIN lifecycle_versions version ON version.acquisition_id=x.acquisition_id

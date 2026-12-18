@@ -123,14 +123,14 @@ export class TestRequests {
         : `SELECT 1 FROM ${reads.episodes} WHERE target_id=?`, itemId)) return null;
     }
     // Preserve unmapped edges as nulls so validation rejects even a partially missing inventory.
-    const owner = type === "book" ? "book_id" : "target_id";
+    const owner = type === "book" ? "work_id='book:' || ?" : "target_id=?";
     const links = type === "book"
-      ? "book_torrent_owners d LEFT JOIN torrent_keys k ON k.id=d.torrent_id"
+      ? "lifecycle_transfer_custody d LEFT JOIN torrent_keys k ON k.transfer_id=d.transfer_id"
       : `${type}_attempt_keys d JOIN lifecycle_acquisition_transfers x ON x.acquisition_id='${type}:' || d.id
           LEFT JOIN torrent_keys k ON k.transfer_id=x.transfer_id`;
     const inventory = `SELECT DISTINCT k.id,t.client_id clientId,t.native_id hash FROM ${links}
           LEFT JOIN lifecycle_transfers t ON t.id=k.transfer_id`;
-    const rows = this.db.query(`${inventory} WHERE d.${owner}=? ORDER BY 1 LIMIT 65`).all(itemId);
+    const rows = this.db.query(`${inventory} WHERE d.${owner} ORDER BY 1 LIMIT 65`).all(itemId);
     const offers = "book_offers";
     // No result is also a test outcome. Never infer "nothing downloaded" from
     // missing bindings if there is any evidence of an import or release.

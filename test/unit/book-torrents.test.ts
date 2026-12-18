@@ -187,10 +187,10 @@ test.each(["removed", "client", "root token", "root path", "unchanged", "legacy 
         expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
         return;
       }
-      if (change === "removed") f.db.exec("DELETE FROM book_torrent_owners");
+      if (change === "removed") f.db.exec("DELETE FROM lifecycle_transfer_custody WHERE work_id GLOB 'book:*'");
       if (change === "client") f.db.exec("UPDATE lifecycle_transfers SET client_id='transmission:replacement'");
-      if (change === "root token") f.db.run("UPDATE torrent_keys SET root_token=?", [randomUUID()]);
-      if (change === "root path") f.db.exec("UPDATE torrent_keys SET root_path=root_path || '/other'");
+      if (change === "root token") f.db.run("UPDATE lifecycle_transfers SET root_token=? WHERE id IN (SELECT transfer_id FROM torrent_keys)", [randomUUID()]);
+      if (change === "root path") f.db.exec("UPDATE lifecycle_transfers SET root_path=root_path || '/other' WHERE id IN (SELECT transfer_id FROM torrent_keys)");
       const inspect = spyOn(f.client, "inspect");
       await expect(step()).rejects.toThrow("Book inspection binding changed");
       expect(inspect).not.toHaveBeenCalled();
@@ -217,7 +217,7 @@ test("interrupted completion resumes the same verified import without polling th
     expect(f.repo.bookReleases.get(release.id)?.status).toBe("imported");
     const asset = f.repo.assets.listAssetsByBook(release.book_id)[0]!;
     inspect.mockClear();
-    f.db.exec("DELETE FROM book_torrent_owners");
+    f.db.exec("DELETE FROM lifecycle_transfer_custody WHERE work_id GLOB 'book:*'");
     f.client.records.clear();
     f.db.exec("DROP TRIGGER interrupt");
     f.db.exec("UPDATE operations SET due_ms=0 WHERE kind='download'");

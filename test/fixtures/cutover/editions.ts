@@ -65,7 +65,7 @@ export function hidePendingEditions(db:Database) {
       ELSE t.native_id=b.info_hash AND t.client_id<>'' AND (
         CASE WHEN json_valid(k.observation_json) THEN k.observation_json ->> '$.ref.clientId'=t.client_id
           AND k.observation_json ->> '$.ref.nativeId'=t.native_id END
-        OR CASE WHEN json_valid(marker.value_json) THEN marker.value_json ->> '$.rootToken'=k.root_token END
+        OR CASE WHEN json_valid(marker.value_json) THEN marker.value_json ->> '$.rootToken'=t.root_token END
       ) END`,[PENDING_EDITION_SCORE]);
 }
 

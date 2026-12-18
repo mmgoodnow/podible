@@ -53,7 +53,7 @@ function current(ctx:WorkerContext,plan:Plan,root:string) {
 
 export async function executeBookRemoval(ctx:WorkerContext,id:string,adapters:RetentionAdapters) {
   const {repo} = ctx, journal = repo.retention.journal;
-  const reservation = journal.read(id,schema,key);
+  const reservation = repo.retention.removals.read(id,schema,key);
   if (!reservation) throw new Error("Missing book removal");
   const {plan} = reservation, resource = key(plan);
   const {contentRoot,viewRoot} = mount(ctx);
@@ -61,7 +61,7 @@ export async function executeBookRemoval(ctx:WorkerContext,id:string,adapters:Re
   const assertCurrent = () => {
     const state = intent();
     if (state?.revision!==plan.revision || state.desiredPresence!=="evicted" || journal.selection(plan.item) ||
-        journal.read(id,schema,key)?.finishedAt!==null) throw new Error("Book selection changed");
+        repo.retention.removals.read(id,schema,key)?.finishedAt!==null) throw new Error("Book selection changed");
     current(ctx,plan,contentRoot);
   };
   await executeFileEviction(ctx,reservation,{
@@ -76,11 +76,11 @@ export async function executeBookRemoval(ctx:WorkerContext,id:string,adapters:Re
     async revalidate() { assertCurrent(); },
     finish(absent,receipt) {
       repo.retention.observe(resource,{expectedRevision:plan.revision,actualPresence:"missing",reason:"Released book files"});
-      journal.finish(id,{...receipt,absent});
+      repo.retention.removals.finish(id,{...receipt,absent});
     },
     supersede({present,absent}) {
       const restored = !absent.length && present.length===plan.files.length && !journal.selection(plan.item);
-      journal.finish(id,{outcome:"superseded",present,absent,restored});
+      repo.retention.removals.finish(id,{outcome:"superseded",present,absent,restored});
       if (restored) journal.select(plan.item,plan.version,plan.publisher);
       repo.retention.observe(resource,{expectedRevision:intent()!.revision,
         actualPresence:restored?"present":"unknown",reason:"New book request during cleanup"});
@@ -148,7 +148,7 @@ export function books(ctx:WorkerContext,job:number,adapters:RetentionAdapters):P
               current(ctx,plan,contentRoot);
               repo.retention.evict(resource,{expectedRevision:revision,reason:"Free disk space after book use"});
               journal.select(item,null);
-              journal.reserve(resource,plan,job);
+              repo.retention.removals.reserve(resource,plan,job);
             });
             await adapters.afterCheckpoint?.("intent-committed");
             await executeBookRemoval(ctx,plan.id,adapters);

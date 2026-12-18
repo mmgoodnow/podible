@@ -51,7 +51,7 @@ test.each(["legacy","revision 8","current"])("the read-only Plex timing report r
           INSERT INTO lifecycle_installation VALUES(${layout === "revision 8" ? 8 : revision});
           CREATE TABLE lifecycle_requests(id TEXT);
           CREATE TABLE lifecycle_versions(id TEXT, acquisition_id TEXT, created_at);
-          CREATE TABLE lifecycle_acquisitions(id TEXT, reason, created_at, finished_at);
+          CREATE TABLE lifecycle_acquisitions(id TEXT, reason, created_at, finished_at, decision_json TEXT);
           CREATE TABLE lifecycle_acquisition_transfers(acquisition_id TEXT, transfer_id TEXT);
           CREATE TABLE jobs(id, acquisition_id TEXT);
           CREATE TABLE torrent_keys AS SELECT id,'torrent:'||id AS transfer_id,observation_json FROM media_torrents;
@@ -67,8 +67,8 @@ test.each(["legacy","revision 8","current"])("the read-only Plex timing report r
               SELECT '${media}:'||id,'${media}:'||acquisition_id,'torrent:'||acquisition_id FROM ${media}_versions;
             CREATE TABLE ${media}_version_keys AS SELECT id,facts_json,'${media}:'||id AS version_id FROM ${media}_versions;
             DROP TABLE ${media}_versions;
-            CREATE TABLE ${media}_attempt_keys AS SELECT id,target_id,NULL AS request_id,NULL AS decision_json FROM ${media}_acquisitions;
-            INSERT INTO lifecycle_acquisitions SELECT '${media}:'||id,reason,created_at,NULL FROM ${media}_acquisitions;
+            CREATE TABLE ${media}_attempt_keys AS SELECT id,target_id,NULL AS request_id FROM ${media}_acquisitions;
+            INSERT INTO lifecycle_acquisitions SELECT '${media}:'||id,reason,created_at,NULL,NULL FROM ${media}_acquisitions;
             INSERT INTO jobs SELECT job_id,'${media}:'||id FROM ${media}_acquisitions WHERE job_id IS NOT NULL;
             INSERT INTO lifecycle_acquisition_transfers
               SELECT '${media}:'||acquisition_id,'torrent:'||torrent_id FROM ${media}_acquisition_downloads;`);

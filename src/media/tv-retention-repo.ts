@@ -13,7 +13,7 @@ import { RetentionRepo } from "./retention-repo";
 import { readTvRetentionInventory, tvRetentionDemandHash } from "./tv-retention-query";
 import { tvRetentionPlanSchema, tvSeasonKey, type TvRetentionPlan, type TvRetentionEviction } from "./tv-retention-types";
 
-import { EvictionJournal } from "../db/lifecycle/evictions";
+import { EvictionStore } from "@podible/lifecycle/evictions";
 
 export const tvEvictionKey = (plan: TvRetentionPlan) => plan.seasonOnly ? tvSeasonKey(plan.scope)
   : { namespace: "tv-target", id: String(plan.scope.targetId) };
@@ -55,7 +55,7 @@ export class TvRetentionRepo {
     }).immediate();
   }
   eviction(id: string): TvRetentionEviction | null {
-    return new EvictionJournal(this.db).read(id,tvRetentionPlanSchema,tvEvictionKey);
+    return new EvictionStore(this.db).read(id,tvRetentionPlanSchema,tvEvictionKey);
   }
 
   private ownsAbsences(plan: TvRetentionPlan) {
@@ -133,7 +133,7 @@ export class TvRetentionRepo {
       this.check(plan, false);
       if (plan.retiredRevision !== plan.expectedTargetRevision + 1 || plan.intentRevision !== plan.expectedIntentRevision + 1)
         throw new Error("Invalid TV eviction revision plan");
-      if (this.db.query(`SELECT 1 FROM retention_evictions WHERE namespace IN ('tv-season','tv-target')
+      if (this.db.query(`SELECT 1 FROM lifecycle_evictions WHERE namespace IN ('tv-season','tv-target')
           AND plan_json ->> '$.scope.targetId'=? AND finished_at IS NULL`).get(plan.scope.targetId))
         throw new Error("TV cleanup already pending for this show");
       new RetentionRepo(this.db, this.beforeWrite).evict(tvEvictionKey(plan),
@@ -144,7 +144,7 @@ export class TvRetentionRepo {
       }
       advanceTv(this.db, plan.scope.targetId, plan.expectedTargetRevision);
       const jobId = enqueue(plan.id);
-      new EvictionJournal(this.db).reserve(tvEvictionKey(plan),plan,jobId);
+      new EvictionStore(this.db).reserve(tvEvictionKey(plan),plan,jobId);
       if (plan.seasonOnly) for (const { id } of plan.episodes)
         this.db.query("INSERT INTO tv_episode_absences(target_id,episode_id,eviction_id) VALUES(?,?,?)").run(plan.scope.targetId, id, plan.id);
       return this.eviction(plan.id)!;
@@ -173,7 +173,7 @@ export class TvRetentionRepo {
       const eviction = this.assert(id), retention = new RetentionRepo(this.db, this.beforeWrite);
       retention.observe(tvEvictionKey(eviction.plan), { expectedRevision: eviction.plan.intentRevision,
         actualPresence: "missing", reason: "Selected season verified absent; owned seed store retained" });
-      new EvictionJournal(this.db).finish(id,result);
+      new EvictionStore(this.db).finish(id,result);
       return this.eviction(id)!;
     })();
   }
@@ -221,7 +221,7 @@ export class TvRetentionRepo {
         if (restorable.length) advanceTv(this.db, plan.scope.targetId, plan.retiredRevision);
         restoredEpisodeIds.push(...restorable.map((episode) => episode.episodeId));
       }
-      new EvictionJournal(this.db).finish(id,{outcome:"superseded",verifiedPresentFileIds:presentFileIds,restoredEpisodeIds});
+      new EvictionStore(this.db).finish(id,{outcome:"superseded",verifiedPresentFileIds:presentFileIds,restoredEpisodeIds});
       return this.eviction(id)!;
     })();
   }

@@ -415,12 +415,12 @@ export class TvRepo {
     return canInterruptDownload(this.db, "tv", torrentId, acquisitionId);
   }
   siblingPackEvidence(targetId: number, acquisitionId: number) {
-    const { keys } = torrentSql();
+    const { records } = torrentSql();
     return this.db.query<{ torrent_id: number; source_json: string; job_ids_json: string }, [number, number]>(`
       SELECT e.torrent_id,e.source_json,json_group_array(DISTINCT a.job_id) AS job_ids_json
       FROM ${sharedVideoHistory("tv")} a JOIN ${sharedVideoTransfers("tv")} d ON d.acquisition_id=a.id
       JOIN tv_acquisition_pack_evidence e ON e.torrent_id=d.torrent_id
-      JOIN ${keys} t ON t.id=d.torrent_id AND t.ownership_tag='Podible TV'
+      JOIN ${records} t ON t.id=d.torrent_id AND t.ownership_tag='Podible TV'
       WHERE a.target_id=? AND a.id<>? AND a.finished_at IS NULL AND a.job_id IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM job_commands c JOIN jobs j ON j.id=c.job_id AND j.execution_generation=c.generation
           WHERE c.job_id=a.job_id AND c.kind='cancel')

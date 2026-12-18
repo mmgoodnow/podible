@@ -52,7 +52,8 @@ test("a lost TV cleanup enqueue reply cannot spend a second volume's budget on r
   expect(f.repo.listJobsByType("tv_retention_cleanup")).toHaveLength(1);
 });
 
-test.each(["queued","finished"])("the shared removal journal preserves a %s season and its exact episode links", async phase => {
+for (const revision of [36,38]) {
+test.each(["queued","finished"])("the shared removal journal preserves a %s season and its exact episode links" + (revision === 36 ? "" : " from revision 38"), async phase => {
   await using f = await fixture();
   const queued = await f.queue();
   const tick = operationDispatcher({repo:f.repo,getSettings:()=>f.repo.getSettings(),tvRetentionAdapters:f.adapters,onLog(){}});
@@ -63,7 +64,18 @@ test.each(["queued","finished"])("the shared removal journal preserves a %s seas
   const original = links();
   expect(original).toHaveLength(3);
   // Recreate the previous installation around a real, immutable plan.
-  f.db.exec(`DROP INDEX retention_tv_job;
+  f.db.exec(`DROP TRIGGER eviction_bindings;
+    DROP TRIGGER eviction_job_delete;
+    DROP TRIGGER eviction_job_update;
+    DROP TRIGGER eviction_resource_delete;
+    DROP TRIGGER eviction_resource_update;
+    DROP TRIGGER lifecycle_eviction_plan_immutable;
+    DROP INDEX lifecycle_evictions_job;
+    DROP INDEX lifecycle_evictions_resource;
+    ALTER TABLE lifecycle_evictions RENAME TO retention_evictions;
+    UPDATE lifecycle_installation SET revision=${revision}`);
+  if (revision===36) {
+    f.db.exec(`DROP INDEX retention_tv_job;
     CREATE TABLE tv_retention_evictions AS
       SELECT id,plan_json ->> '$.scope.targetId' target_id,plan_json ->> '$.commandHash' command_hash,
         plan_json,job_id,created_at,finished_at,result_json FROM retention_evictions;
@@ -74,13 +86,17 @@ test.each(["queued","finished"])("the shared removal journal preserves a %s seas
       eviction_id TEXT REFERENCES tv_retention_evictions(id),PRIMARY KEY(target_id,episode_id));
     INSERT INTO tv_episode_absences SELECT * FROM old_links;
     DELETE FROM retention_evictions;
-    UPDATE lifecycle_installation SET revision=36;
     UPDATE tv_retention_evictions SET command_hash='wrong'`);
-  expect(()=>upgradeInstallation(f.db)).toThrow("Inconsistent TV cleanup identity");
-  expect(links()).toEqual(original);
-  expect(f.db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[36]]);
-  f.db.run("UPDATE tv_retention_evictions SET command_hash=?",[expected.plan.commandHash]);
+    expect(()=>upgradeInstallation(f.db)).toThrow("Inconsistent TV cleanup identity");
+    expect(links()).toEqual(original);
+    expect(f.db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[36]]);
+    f.db.run("UPDATE tv_retention_evictions SET command_hash=?",[expected.plan.commandHash]);
+  }
   upgradeInstallation(f.db);
+  expect(f.db.query("SELECT name FROM sqlite_schema WHERE name='retention_evictions'").get()).toBeNull();
+  expect(()=>f.db.run("DELETE FROM lifecycle_evictions WHERE id=?",[id])).toThrow("FOREIGN KEY");
+  expect(()=>f.db.run("UPDATE lifecycle_evictions SET plan_json='{}' WHERE id=?",[id])).toThrow("immutable");
+  expect(()=>f.db.run("UPDATE jobs SET id=-1 WHERE id=?",[expected.jobId])).toThrow("Reserved cleanup job");
   expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   expect(links()).toEqual(original);
   expect(f.repo.tvRetention.eviction(id)).toEqual(expected);
@@ -90,6 +106,7 @@ test.each(["queued","finished"])("the shared removal journal preserves a %s seas
   expect(f.repo.retention.unfinishedOn(expected.plan.device)).toBe(false);
   expect(await tick()).toBe(false);
 });
+}
 
 test("whole-season audit uses exact global episode history and real independent seed bytes without writing", async () => {
   await using f = await fixture(); const changes = f.db.query("SELECT total_changes() AS n").get();

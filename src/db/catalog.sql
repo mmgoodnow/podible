@@ -75,11 +75,6 @@ CREATE TABLE "book_request_keys" (
       UNIQUE(book_id,user_id)
     );
 
-CREATE TABLE book_torrent_owners(
-      torrent_id INTEGER PRIMARY KEY REFERENCES torrent_keys(id),
-      book_id INTEGER NOT NULL, created_at TEXT NOT NULL
-    );
-
 CREATE TABLE books (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   title TEXT NOT NULL,
@@ -207,10 +202,7 @@ CREATE TABLE media_content_losses (
 
 CREATE TABLE "movie_attempt_keys" (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      target_id INTEGER NOT NULL REFERENCES "movie_target_keys"(id),
-      decision_json TEXT
-
-    );
+      target_id INTEGER NOT NULL REFERENCES "movie_target_keys"(id));
 
 CREATE TABLE movie_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -359,18 +351,6 @@ CREATE TABLE retention_events (
     ON DELETE RESTRICT
 );
 
-CREATE TABLE retention_evictions (
-  id TEXT PRIMARY KEY,
-  namespace TEXT NOT NULL,
-  resource_id TEXT NOT NULL,
-  plan_json TEXT NOT NULL,
-  job_id INTEGER NOT NULL REFERENCES jobs(id),
-  created_at TEXT NOT NULL,
-  finished_at TEXT,
-  result_json TEXT,
-  FOREIGN KEY(namespace,resource_id) REFERENCES retention_resources(namespace,resource_id) ON DELETE RESTRICT
-);
-
 CREATE TABLE operation_cutover(version INTEGER PRIMARY KEY) STRICT;
 INSERT INTO operation_cutover VALUES (1);
 CREATE TABLE schema_migrations (id INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
@@ -423,9 +403,7 @@ CREATE TABLE torrent_cache (
 CREATE TABLE "torrent_keys" (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       transfer_id TEXT AS ('torrent:' || id) UNIQUE REFERENCES lifecycle_transfers(id) DEFERRABLE INITIALLY DEFERRED,
-      location_json TEXT NOT NULL, offer_key TEXT NOT NULL, observation_json TEXT,
-      backend TEXT, root_path TEXT, root_token TEXT, ownership_tag TEXT, stewardship_binding_json TEXT
-    );
+      location_json TEXT NOT NULL, offer_key TEXT NOT NULL, observation_json TEXT);
 
 CREATE TABLE transfer_metric_records (
   torrent_id INTEGER PRIMARY KEY, binding_digest TEXT NOT NULL,
@@ -460,8 +438,7 @@ CREATE TABLE tv_acquisition_rejections (
 CREATE TABLE "tv_attempt_keys" (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       target_id INTEGER NOT NULL REFERENCES "tv_target_keys"(id),
-      decision_json TEXT
-      , request_id INTEGER, UNIQUE(id,target_id),
+      request_id INTEGER, UNIQUE(id,target_id),
         FOREIGN KEY(request_id,target_id) REFERENCES tv_request_keys(id,target_id)
     );
 
@@ -499,7 +476,7 @@ CREATE TABLE tv_entry_relations (
 CREATE TABLE tv_episode_absences (
       target_id INTEGER NOT NULL REFERENCES "tv_target_keys"(id),
       episode_id INTEGER NOT NULL REFERENCES tv_episodes(id),
-      eviction_id TEXT NOT NULL REFERENCES retention_evictions(id),
+      eviction_id TEXT NOT NULL REFERENCES lifecycle_evictions(id),
       PRIMARY KEY(target_id,episode_id)
     ) WITHOUT ROWID;
 
@@ -605,8 +582,6 @@ CREATE UNIQUE INDEX book_format_hash ON book_offers(info_hash,media_type);
 
 CREATE UNIQUE INDEX book_offer_by_attempt ON book_offers('book:' || id);
 
-CREATE INDEX book_owner_by_book ON book_torrent_owners(book_id);
-
 CREATE UNIQUE INDEX book_release_owner ON lifecycle_acquisition_releases(release_id)
       WHERE release_id GLOB 'book:*';
 
@@ -708,10 +683,31 @@ CREATE INDEX release_feed_seed_operations ON app_state(coalesce(json_extract(val
 
 CREATE INDEX release_inbox_feed ON release_inbox(feed_id,id);
 
-CREATE INDEX retention_evictions_job ON retention_evictions(job_id,id);
-CREATE UNIQUE INDEX retention_tv_job ON retention_evictions(job_id) WHERE namespace IN ('tv-season','tv-target');
+-- Eviction bindings
+CREATE UNIQUE INDEX retention_tv_job ON lifecycle_evictions(job_id) WHERE namespace IN ('tv-season','tv-target');
 
-CREATE INDEX retention_evictions_resource ON retention_evictions(namespace,resource_id,finished_at);
+CREATE TRIGGER eviction_bindings BEFORE INSERT ON lifecycle_evictions
+WHEN NOT EXISTS (SELECT 1 FROM jobs WHERE id=NEW.job_id)
+  OR NOT EXISTS (SELECT 1 FROM retention_resources WHERE namespace=NEW.namespace AND resource_id=NEW.resource_id)
+BEGIN SELECT RAISE(ABORT,'Invalid cleanup references'); END;
+
+CREATE TRIGGER eviction_job_delete BEFORE DELETE ON jobs
+WHEN EXISTS (SELECT 1 FROM lifecycle_evictions WHERE job_id=OLD.id)
+BEGIN SELECT RAISE(ABORT,'Reserved cleanup job'); END;
+
+CREATE TRIGGER eviction_job_update BEFORE UPDATE OF id ON jobs
+WHEN NEW.id<>OLD.id AND EXISTS (SELECT 1 FROM lifecycle_evictions WHERE job_id=OLD.id)
+BEGIN SELECT RAISE(ABORT,'Reserved cleanup job'); END;
+
+CREATE TRIGGER eviction_resource_delete BEFORE DELETE ON retention_resources
+WHEN EXISTS (SELECT 1 FROM lifecycle_evictions WHERE namespace=OLD.namespace AND resource_id=OLD.resource_id)
+BEGIN SELECT RAISE(ABORT,'Reserved cleanup resource'); END;
+
+CREATE TRIGGER eviction_resource_update BEFORE UPDATE OF namespace,resource_id ON retention_resources
+WHEN (NEW.namespace<>OLD.namespace OR NEW.resource_id<>OLD.resource_id)
+  AND EXISTS (SELECT 1 FROM lifecycle_evictions WHERE namespace=OLD.namespace AND resource_id=OLD.resource_id)
+BEGIN SELECT RAISE(ABORT,'Reserved cleanup resource'); END;
+-- End eviction bindings
 
 CREATE INDEX screen_issues_by_movie ON screen_issues(user_id,movie_id,id DESC) WHERE movie_id IS NOT NULL;
 
@@ -738,9 +734,6 @@ CREATE UNIQUE INDEX tv_key_by_attempt ON tv_attempt_keys('tv:' || id);
 CREATE UNIQUE INDEX ux_sessions_token_hash ON sessions(token_hash);
 
 CREATE UNIQUE INDEX ux_users_provider_user ON users(provider, provider_user_id);
-
-CREATE TRIGGER retention_eviction_plan_immutable BEFORE UPDATE OF namespace,resource_id,plan_json,job_id,created_at ON retention_evictions
-BEGIN SELECT RAISE(ABORT,'Retention eviction plan is immutable'); END;
 
 CREATE TRIGGER tv_shadow_input_immutable BEFORE UPDATE OF input_hash,input_json,created_at ON tv_shadow_cases
 BEGIN SELECT RAISE(ABORT, 'TV shadow evidence is immutable'); END;

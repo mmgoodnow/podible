@@ -53,7 +53,7 @@ test("two devices recover one removal at a time with independent free space and 
   f.repo.updateSettings(f.settings);
   adapters.observeDisk=observeRetentionDisk;
   const tick=()=>operationDispatcher({...f.context,retentionAdapters:adapters})();
-  const removals=()=>f.db.query<{result_json:string|null},[]>("SELECT result_json FROM retention_evictions ORDER BY rowid").all();
+  const removals=()=>f.db.query<{result_json:string|null},[]>("SELECT result_json FROM lifecycle_evictions ORDER BY rowid").all();
   for (let i=0;i<2;i++) {
     const job=f.repo.createJob({type:"retention_cleanup",maxAttempts:1});
     adapters.afterCheckpoint=name=>{if(name==="file-unlinked")throw new Error("interrupted after unlink");};

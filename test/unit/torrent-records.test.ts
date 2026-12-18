@@ -46,7 +46,7 @@ test("book facade writes only the common identity and association, preserving pi
     expect(() => f.repo.bookTorrents.reserve({ ...f.reserve, rootPath: "/replacement" })).toThrow("root_path");
     expect(() => f.repo.bookTorrents.reserve({ ...f.reserve, rootToken: randomUUID() })).toThrow("root_token");
     expect(f.db.query("SELECT COUNT(*) AS n FROM torrent_keys").get()).toEqual({ n: 1 });
-    expect(f.db.query("SELECT COUNT(*) AS n FROM book_torrent_owners").get()).toEqual({ n: 1 });
+    expect(f.db.query("SELECT work_id FROM lifecycle_transfer_custody").values()).toEqual([["book:" + f.book.id]]);
     f.repo.catalog.deleteBook(f.book.id);
     expect(f.repo.bookTorrents.get(hash)).toEqual({ ...binding, releaseIds: [] });
     const next = f.repo.catalog.createBook({ title: "Reclaimed", author: "Fixture" });
@@ -108,7 +108,7 @@ test("retired tombstones and execution fencing protect every shared/domain bindi
     expect(() => fenced.bookTorrents.reserve({ ...f.reserve, infoHash: "b".repeat(40) })).toThrow("stale execution");
     expect(() => fenced.movies.bindDownload(acq.movie.id,{ clientId, nativeId: "b".repeat(40) },{ rootId: "movies", relativePath: hash },"offer")).toThrow("stale execution");
     expect(f.db.query("SELECT COUNT(*) AS n FROM torrent_keys").get()).toEqual({ n: 0 });
-    expect(f.db.query("SELECT COUNT(*) AS n FROM book_torrent_owners").get()).toEqual({ n: 0 });
+    expect(f.db.query("SELECT COUNT(*) AS n FROM lifecycle_transfer_custody").get()).toEqual({ n: 0 });
   } finally { f.db.close(); }
 });
 
@@ -119,7 +119,7 @@ test("common identity is client-scoped; ambiguous hash-only book associations fa
     const other = f.records.reserve({ clientId: "transmission:33333333-3333-4333-8333-333333333333", nativeId: hash },
       { rootId: "books", relativePath: hash },"",{ backend: "transmission", root_path: f.reserve.rootPath,
         root_token: rootToken, ownership_tag: "Podible Books" });
-    f.db.query("INSERT INTO book_torrent_owners(torrent_id,book_id,created_at) VALUES(?,?,?)")
+    f.db.query("INSERT INTO lifecycle_transfer_custody(transfer_id,work_id,created_at) VALUES('torrent:'||?,'book:'||?,?)")
       .run(other.id,f.book.id,new Date().toISOString());
     expect(() => f.repo.bookTorrents.get(hash)).toThrow("ambiguous client");
     expect(f.db.query("SELECT COUNT(*) AS n FROM torrent_keys").get()).toEqual({ n: 2 });

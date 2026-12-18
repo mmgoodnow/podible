@@ -85,7 +85,7 @@ test("the movie import pins the selected offer even when the registration starte
 
 test("late binding uses the exact converted claim, never a mutable movie receipt", () => {
   using db = movie();
-  db.run("UPDATE movie_attempt_keys SET decision_json=json_set(decision_json,'$.publication.downloadId',2)");
+  db.run("UPDATE lifecycle_acquisitions SET decision_json=json_set(decision_json,'$.publication.downloadId',2) WHERE id='movie:4'");
   expect(consumers(db).complete).toBe(false);
   expect(links(db)).toEqual([]);
   const bind = db.transaction((id: number) => bindTransfer(db,"movie",4,id));

@@ -3,6 +3,26 @@ import { decisionEvents, decisionOwner } from "./schema";
 
 import type { Authority, Reservation } from "@podible/engine/demand";
 export type { Authority };
+
+export function migrateDecisions(db: Database) {
+  db.transaction(() => {
+    const hasDecision = db.query("SELECT 1 FROM pragma_table_info(?) WHERE name='decision_json'");
+    if (!hasDecision.get("lifecycle_acquisitions"))
+      db.exec("ALTER TABLE lifecycle_acquisitions ADD COLUMN decision_json TEXT");
+    for (const kind of ["movie", "tv"]) {
+      const table = kind + "_attempt_keys";
+      if (!hasDecision.get(table)) continue;
+      // Preserve opaque receipts byte-for-byte, including unreadable legacy JSON.
+      db.run(`UPDATE lifecycle_acquisitions AS a SET decision_json=k.decision_json
+        FROM ${table} k WHERE a.id=? || k.id AND a.decision_json IS NULL AND k.decision_json IS NOT NULL`, [kind + ":"]);
+      if (db.query(`SELECT 1 FROM ${table} k LEFT JOIN lifecycle_acquisitions a ON a.id=? || k.id
+        WHERE k.decision_json IS NOT NULL AND a.decision_json IS NOT k.decision_json LIMIT 1`).get(kind + ":"))
+        throw new Error("Unmatched acquisition decision in " + table);
+      db.exec(`ALTER TABLE ${table} DROP COLUMN decision_json`);
+    }
+  }).immediate();
+}
+
 type Decision = {
   releaseId: string; transferId?: string; cursor?: string; rankingId?: string; reason?: string;
   hash?: string; action?: "next" | "stop"; position?: number; baseline?: string; jobId?: number;
@@ -57,6 +77,12 @@ export const attemptDemand = `
  * been identified; a request for a season does not prove a pack's contents. */
 export class AttemptStore {
   constructor(private readonly db: Database) {}
+
+  saveDecision(id: string, json: string) {
+    if (!this.db.inTransaction) throw new Error("Expected acquisition decision transaction");
+    if (!this.db.run("UPDATE lifecycle_acquisitions SET decision_json=? WHERE id=?", [json,id]).changes)
+      throw new Error("Missing acquisition for decision");
+  }
 
   removeForWork(work: string, ids: readonly string[]) {
     if (!this.db.inTransaction) throw new Error("Attempt removal requires a transaction");

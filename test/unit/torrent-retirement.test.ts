@@ -241,7 +241,7 @@ test("orphan checks reject attached books, admitted async producers, source-file
     finishTorrentUse(s.repo, ref, token);
     expect(s.service.preview().items[0]!.eligible).toBe(true);
     const book = s.repo.catalog.createBook({ title: "Current owner", author: "Fixture" });
-    s.db.query("UPDATE book_torrent_owners SET book_id=?").run(book.id);
+    s.db.query("UPDATE lifecycle_transfer_custody SET work_id='book:'||? WHERE work_id GLOB 'book:*'").run(book.id);
     expect(s.service.preview().items[0]!.eligible).toBe(false);
     expect(s.removeCount()).toBe(0);
   } finally { await s.close(); }
@@ -456,8 +456,7 @@ test("binding, daemon session, seed-time and all-tracker evidence changes cannot
     try {
       const operationId = randomUUID(); s.rejectBeforeEffect();
       await s.service.execute(s.ctx, s.job, { ...s.locator, operationId });
-      if (change === "binding") expect(s.db.run(`UPDATE torrent_keys SET root_token=? WHERE transfer_id=(
-        SELECT id FROM lifecycle_transfers WHERE client_id=? AND native_id=?)`,
+      if (change === "binding") expect(s.db.run(`UPDATE lifecycle_transfers SET root_token=? WHERE client_id=? AND native_id=?`,
         [randomUUID(), retirementFixtureClient, retirementFixtureHash]).changes).toBe(1);
       if (change === "session") s.identities.sessionDigest = retirementDigest("replacement daemon session");
       if (change === "seed") s.record()!.secondsSeeding = 1;

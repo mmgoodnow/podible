@@ -3,10 +3,6 @@ import { InventoryStore } from "@podible/lifecycle/store";
 import { bindRelease } from "./releases";
 import { bindBookSources } from "./file-proofs";
 
-export function bookOwners(db: Database) {
-  return "book_torrent_owners";
-}
-
 export function bindTransfer(db: Database, family: "movie" | "tv" | "book", attempt: number, torrent: number) {
   if (!db.inTransaction) throw new Error("Transfer binding requires a transaction");
 

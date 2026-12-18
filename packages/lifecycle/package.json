@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     "./coordination": "./coordination.ts",
+    "./evictions": "./evictions.ts",
     "./registration": "./registration.ts",
     "./retirement": "./retirement.ts",
     "./schema": "./schema.ts",

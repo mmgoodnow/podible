@@ -219,9 +219,9 @@ test("foreign ownership, other targets, changed client identities and escaped ro
     const setClient = (client: string) => f.db.query(`UPDATE lifecycle_transfers SET client_id=? WHERE id=?`)
       .run(client, "torrent:" + f.torrentId);
     expect(await f.inventory()).toHaveLength(3);
-    f.db.query(`UPDATE torrent_keys SET ownership_tag='Podible Movies' WHERE id=?`).run(f.torrentId);
+    f.db.query(`UPDATE lifecycle_transfers SET ownership_tag='Podible Movies' WHERE id='torrent:'||?`).run(f.torrentId);
     expect(await f.inventory()).toHaveLength(0);
-    f.db.query(`UPDATE torrent_keys SET ownership_tag='Podible TV' WHERE id=?`).run(f.torrentId);
+    f.db.query(`UPDATE lifecycle_transfers SET ownership_tag='Podible TV' WHERE id='torrent:'||?`).run(f.torrentId);
     setClient(`transmission:${randomUUID()}`);
     expect(await f.inventory()).toHaveLength(0);
     setClient(f.source.ref.clientId);

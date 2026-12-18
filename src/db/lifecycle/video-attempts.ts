@@ -31,7 +31,7 @@ function sharedAttempts(kind: Video, executionDb?: Database | "admission") {
       )))`;
   return {
     query: `SELECT k.id,k.target_id,${kind === "tv" ? "k.request_id," : ""}
-      a.reason,j.id AS job_id,k.decision_json,a.finished_at,a.created_at
+      a.reason,j.id AS job_id,a.decision_json,a.finished_at,a.created_at
       ${executionDb === "admission" ? `,j.type AS kind,
         CASE WHEN ${validMembership} AND a.authority!='unknown' AND a.reservation_manifest IS ${reservationManifest}
           THEN a.reservation_manifest END AS footprint`
@@ -163,15 +163,19 @@ export function startVideoAttempt(db: Database, input: Start, enqueue: (id: numb
 
 export function recordVideoDecision(db: Database, kind: Video, id: number, decisionJson: string, episodeIds?: number[]): void {
   const { table, store } = storage(db, kind);
-  const row = typedGet(db, dbSql.updateTable(table).set({ decision_json: decisionJson }).where("id", "=", id).returning("target_id"));
+  const row = typedGet(db, dbSql.selectFrom(table).select("target_id").where("id", "=", id));
+  if (!row) {
+    if (kind === "movie") return;
+    throw new Error("Unknown TV acquisition");
+  }
+  const attempt = kind + ":" + id;
+  store.saveDecision(attempt, decisionJson);
   if (kind === "movie") {
-    if (row) recordDecisionReleases(db, kind, id, decisionJson);
+    recordDecisionReleases(db, kind, id, decisionJson);
     return;
   }
-  if (!row) throw new Error("Unknown TV acquisition");
   // A request can span many batches. Only the persisted batch proves coverage.
   if (episodeIds?.length) {
-    const attempt = "tv:" + id;
     const approval = db.query("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND reason='upgrade'").get(attempt);
     store.reserve(attempt, [...new Set(episodeIds)].map(ep => `tv:${row.target_id}:${ep}`), approval ? "keep" : "share");
   }

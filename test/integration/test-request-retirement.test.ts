@@ -96,7 +96,7 @@ test("a second item's binding blocks retirement even after 30 seed days", async 
     const movie = repo.movies.request(book.userId, fixtureMovie, repo.getSettings().movies.qualityPolicy);
     const a = repo.movies.startAcquisition(movie.targetId, "initial", () =>
       repo.createJob({ type: "metadata_hydration" }).id).acquisition;
-    const transfer = f.db.query<{id:string},[]>("SELECT 'torrent:' || torrent_id AS id FROM book_torrent_owners").get()!;
+    const transfer = f.db.query<{id:string},[]>("SELECT transfer_id AS id FROM lifecycle_transfer_custody WHERE work_id GLOB 'book:*'").get()!;
     repo.transaction(() => new InventoryStore(f.db).attach("movie:"+a.id, transfer.id, new Date().toISOString()));
     await retireTestRequest(f.ctx, f.job, book, f.service, f.daemon);
     expect(repo.catalog.getBookRow(book.itemId)).not.toBeNull();

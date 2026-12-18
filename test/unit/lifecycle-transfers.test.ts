@@ -1,4 +1,5 @@
 import { migrateTransfers } from "../fixtures/cutover/files";
+import { InventoryStore } from "@podible/lifecycle/store";
 import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -35,13 +36,15 @@ test("transfer migration retains metadata, indexes, numeric references and delet
   rebuildInventory(db, () => {
     importTransfers(db);
     migrateTransfers(db);
+    db.exec("CREATE TABLE book_torrent_owners(torrent_id INTEGER PRIMARY KEY,book_id INTEGER,created_at TEXT)");
+    InventoryStore.migrateCustody(db);
   });
   const migrated = db.query(`SELECT * FROM ${torrentSql().records}`);
   expect(migrated.columnNames).toEqual(originalColumns);
   expect(migrated.all()).toEqual(before);
   expect(db.query("SELECT client_id,native_id FROM lifecycle_transfers WHERE id=?").get("torrent:" + id))
     .toEqual({ client_id: ref.clientId, native_id: ref.nativeId });
-  expect(db.query("SELECT name FROM pragma_table_info('torrent_keys') WHERE name IN ('client_id','native_id')").all()).toEqual([]);
+  expect(db.query("SELECT name FROM pragma_table_info('torrent_keys') WHERE name IN ('client_id','native_id','backend','root_path','root_token','ownership_tag','stewardship_binding_json')").all()).toEqual([]);
   expect(db.query("SELECT tbl_name FROM sqlite_schema WHERE name='torrent_by_offer'").get()).toEqual({ tbl_name: "torrent_keys" });
   expect(db.query("SELECT seq FROM sqlite_sequence WHERE name='torrent_keys'").get()).toEqual({ seq: 99 });
   for (const name of ["movie_acquisition_downloads", "tv_acquisition_downloads", "book_torrent_bindings",
@@ -91,7 +94,7 @@ test("converted reservations register atomically and only update matching metada
   expect(() => records.observe(oldId, snapshot)).toThrow("another identity");
   records.observe(next.id, snapshot);
   repo.setStewardshipBindingProof(other.clientId, other.nativeId, proof);
-  expect(db.query("SELECT observation_json,stewardship_binding_json FROM torrent_keys ORDER BY id").all()).toEqual([
+  expect(db.query("SELECT k.observation_json,t.stewardship_binding_json FROM torrent_keys k JOIN lifecycle_transfers t ON t.id=k.transfer_id ORDER BY k.id").all()).toEqual([
     { observation_json: null, stewardship_binding_json: null },
     { observation_json: JSON.stringify(snapshot), stewardship_binding_json: JSON.stringify(proof) },
   ]);

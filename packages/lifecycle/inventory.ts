@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { transferCustodySchema } from "./schema";
 import { reservationManifest } from "./attempts";
 import { RegistrationJournal } from "./registration";
 import { assertVersionMembership, fileManifest } from "./versions";
@@ -127,6 +128,56 @@ export function provenConsumers(db:Database, clientId:string, nativeId:string) {
 /** Identity, participation in an attempt and proof of file membership are
  * separate facts. Reserving a transfer alone proves neither of the others. */
 export class InventoryStore {
+  static saveProof(db: Database, clientId: string, nativeId: string, proof: string) {
+    db.query("UPDATE lifecycle_transfers SET stewardship_binding_json=? WHERE client_id=? AND native_id=?")
+      .run(proof,clientId,nativeId);
+  }
+
+  static migrateCustody(db: Database) {
+    if (!db.inTransaction) throw new Error("Custody migration requires a transaction");
+    if (!db.query("SELECT 1 FROM sqlite_schema WHERE name='book_torrent_owners'").get()) return;
+    const fields = ["backend","root_path","root_token","ownership_tag","stewardship_binding_json"];
+    if (!db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_transfer_custody'").get()) {
+      db.exec(transferCustodySchema);
+      for (const field of fields) db.exec("ALTER TABLE lifecycle_transfers ADD COLUMN " + field + " TEXT");
+    }
+    db.exec(`INSERT INTO lifecycle_transfer_custody(transfer_id,work_id,created_at)
+      SELECT 'torrent:'||torrent_id,'book:'||book_id,created_at FROM book_torrent_owners;
+      UPDATE lifecycle_transfers AS t SET (${fields.join(",")})=(${fields.map(field => "k."+field).join(",")})
+        FROM torrent_keys k WHERE k.transfer_id=t.id`);
+    if (db.query(`SELECT 1 FROM torrent_keys k LEFT JOIN lifecycle_transfers t ON k.transfer_id=t.id
+          WHERE t.id IS NULL OR ${fields.map(field => "k."+field+" IS NOT t."+field).join(" OR ")} LIMIT 1`).get())
+      throw new Error("Unmatched transfer authority");
+    db.exec("DROP TABLE book_torrent_owners");
+    for (const field of fields) db.exec("ALTER TABLE torrent_keys DROP COLUMN " + field);
+  }
+
+  claimCustody(transfer: string, work: string, previous?: string) {
+    if (previous !== undefined) {
+      if (!this.db.run("UPDATE lifecycle_transfer_custody SET work_id=? WHERE transfer_id=? AND work_id=?",
+        [work,transfer,previous]).changes) throw new Error("Transfer custody changed");
+      return;
+    }
+    this.db.run(`INSERT INTO lifecycle_transfer_custody(transfer_id,work_id,created_at)
+      VALUES(?,?,?) ON CONFLICT(transfer_id) DO NOTHING`, [transfer,work,new Date().toISOString()]);
+    if (!this.db.query("SELECT 1 FROM lifecycle_transfer_custody WHERE transfer_id=? AND work_id=?").get(transfer,work))
+      throw new Error("Transfer belongs to another work");
+  }
+
+  bindStorage(id: string, authority: {
+    backend: string | null; root_path: string | null; root_token: string | null; ownership_tag: string | null;
+  }) {
+    const { backend,root_path,root_token,ownership_tag } = authority;
+    const result = this.db.run(`UPDATE lifecycle_transfers SET backend=coalesce(backend,?2),root_path=coalesce(root_path,?3),
+      root_token=coalesce(root_token,?4),ownership_tag=coalesce(ownership_tag,?5)
+      WHERE id=?1 AND (backend IS NULL OR ?2 IS NULL OR backend=?2)
+        AND (root_path IS NULL OR ?3 IS NULL OR root_path=?3)
+        AND (root_token IS NULL OR ?4 IS NULL OR root_token=?4)
+        AND (ownership_tag IS NULL OR ?5 IS NULL OR ownership_tag=?5)`,
+      [id,backend,root_path,root_token,ownership_tag]);
+    if (result.changes !== 1) throw new Error("Transfer storage identity changed");
+  }
+
   // Install after the catalog tables, in the same transaction as the inventory.
   static installCleanup(db: Database) {
     db.exec(`

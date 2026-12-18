@@ -4,8 +4,11 @@ type Video = "movie" | "tv";
 
 // An owner outlives its catalog entry. A registration can have zero or more
 // consumers; a consumer is an acquisition, not another torrent.
+const bookCustody = `(SELECT CAST(substr(transfer_id,9) AS INTEGER) torrent_id,
+  CAST(substr(work_id,6) AS INTEGER) book_id,created_at FROM lifecycle_transfer_custody
+  WHERE work_id GLOB 'book:*' AND transfer_id GLOB 'torrent:*')`;
 export const bookEdges = `(SELECT b.torrent_id,b.book_id,o.id AS release_id,b.created_at
-  FROM book_torrent_owners b
+  FROM ${bookCustody} b
   LEFT JOIN lifecycle_acquisition_transfers x
     ON x.transfer_id='torrent:' || b.torrent_id AND x.acquisition_id GLOB 'book:*'
   LEFT JOIN book_offers o ON 'book:' || o.id=x.acquisition_id)`;
@@ -26,7 +29,7 @@ export function bookRegistrationSql() {
     ) AS consumers_complete, (SELECT json_group_array(o.id ORDER BY o.id)
     FROM lifecycle_acquisition_transfers x JOIN book_offers o ON 'book:' || o.id=x.acquisition_id
     WHERE x.transfer_id='torrent:' || b.torrent_id AND x.acquisition_id GLOB 'book:*') AS release_ids
-    FROM book_torrent_owners b)`;
+    FROM ${bookCustody} b)`;
 }
 
 // Translate the two numeric catalog keys at the edge. A binding says
@@ -42,7 +45,7 @@ function controlEvidence(db: Database, kind: Video) {
     JOIN lifecycle_acquisition_transfers x USING(transfer_id)
     LEFT JOIN lifecycle_acquisitions a ON a.id=x.acquisition_id
     LEFT JOIN ${kind}_attempt_keys k ON '${kind}:' || k.id=a.id WHERE t.id=?1
-  ) SELECT 1 WHERE ${intactConsumers} AND NOT EXISTS (SELECT 1 FROM book_torrent_owners WHERE torrent_id=?1)
+  ) SELECT 1 WHERE ${intactConsumers} AND NOT EXISTS (SELECT 1 FROM lifecycle_transfer_custody WHERE transfer_id='torrent:' || ?1)
     AND NOT EXISTS (SELECT 1 FROM torrent_keys t JOIN lifecycle_seed_files s USING(transfer_id) WHERE t.id=?1)`;
 }
 
@@ -63,7 +66,7 @@ export function sharedVideoTransfers(kind: Video) {
 // A standalone seed must never remove a primary registration. Include
 // acquisitions without a video key and book owners retained after deletion.
 export function hasOtherOwner(db: Database, torrent: number, operation: string) {
-  return !!db.query(`SELECT 1 FROM book_torrent_owners WHERE torrent_id=?1
+  return !!db.query(`SELECT 1 FROM lifecycle_transfer_custody WHERE transfer_id='torrent:' || ?1
     UNION ALL SELECT 1 WHERE NOT ${intactConsumers}
     UNION ALL SELECT 1 FROM lifecycle_origin_holds h JOIN lifecycle_transfers t ON t.id='torrent:' || ?1
       WHERE h.client_id IS NULL OR h.native_id IS NULL OR h.expected_transfer=t.id

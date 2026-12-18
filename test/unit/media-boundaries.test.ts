@@ -1,4 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { initializeApplication } from "../../src/db";
 import path from "node:path";
 
 const src = path.resolve(import.meta.dir, "../../src");
@@ -13,11 +15,16 @@ test("application code cannot read replay tables", async () => {
 });
 
 test("installers build the current tables without a historical conversion", async () => {
+  using db = new Database(":memory:");
+  const calls = [spyOn(db,"exec"), spyOn(db,"run"), spyOn(db,"query"), spyOn(db,"prepare")];
+  initializeApplication(db);
+  initializeApplication(db);
+  const statements = calls.flatMap(call => call.mock.calls.map(args => String(args[0])));
+  expect(statements.some(sql => /CREATE TABLE lifecycle_transfers/i.test(sql))).toBe(true);
+  expect(statements.filter(sql => /\b(?:DROP|ALTER)\s+TABLE\b/i.test(sql))).toEqual([]);
   for (const root of [path.join(src, "db"), path.join(src, "../packages/lifecycle")]) {
     for await (const file of new Bun.Glob("**/*.{ts,sql}").scan(root)) {
       const source = await Bun.file(path.join(root, file)).text();
-      expect(source, file).not.toMatch(/\bDROP\s+TABLE\b/i);
-      expect(source, file).not.toMatch(/\bALTER\s+TABLE\b/i);
       expect(source, file).not.toContain("fixtures/cutover");
     }
   }

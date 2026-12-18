@@ -379,7 +379,7 @@ export class BookCatalog {
   }
 
   deleteBook(bookId: number): boolean {
-    if (this.db.query(`SELECT 1 FROM retention_evictions WHERE namespace='item'
+    if (this.db.query(`SELECT 1 FROM lifecycle_evictions WHERE namespace='item'
       AND finished_at IS NULL AND plan_json ->> '$.book'=?`).get(bookId))
       throw new Error("Book cleanup is in progress");
     assertPositiveInt(bookId);

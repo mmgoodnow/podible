@@ -220,7 +220,7 @@ test("binding changes during daemon I/O cannot attribute observations to a rebou
   try {
     const service = new TorrentStewardship(s.repo, { now: s.now, connection: { clientId: privateId, async get(ids, fields) {
       const value = await s.engine.get(ids, fields);
-      s.db.query("UPDATE book_torrent_owners SET book_id=book_id+1").run();
+      s.db.query("UPDATE lifecycle_transfer_custody SET work_id='book:'||(substr(work_id,6)+1) WHERE work_id GLOB 'book:*'").run();
       return value;
     } } });
     expect(await service.collect({ operationId: randomUUID() })).toMatchObject({ observedCount: 0 });
@@ -364,7 +364,7 @@ test("real Reflow cancellation during daemon I/O fences all observation/receipt 
     }
     await Bun.sleep(30);
     expect(s.db.query("SELECT * FROM app_state WHERE key LIKE 'torrent-stewardship:%'").all()).toEqual([]);
-    expect(s.db.query("SELECT * FROM book_torrent_owners").all()).toHaveLength(1);
+    expect(s.db.query("SELECT * FROM lifecycle_transfer_custody WHERE work_id GLOB 'book:*'").all()).toHaveLength(1);
     expect(s.db.query("SELECT * FROM torrent_keys").all()).toHaveLength(3);
     expect(s.service.status().items[0]!.observation).toBeNull();
   } finally { release(); await runtime?.stop(); await s.close(); }
@@ -373,10 +373,10 @@ test("real Reflow cancellation during daemon I/O fences all observation/receipt 
 test("scheduler eligibility retains orphaned book seed bindings instead of depending on current books or request targets", async () => {
   const s = await setup();
   try {
-    s.db.query("DELETE FROM books").run(); s.db.query("DELETE FROM torrent_keys WHERE id NOT IN (SELECT torrent_id FROM book_torrent_owners)").run();
+    s.db.query("DELETE FROM books").run(); s.db.query("DELETE FROM torrent_keys WHERE transfer_id NOT IN (SELECT transfer_id FROM lifecycle_transfer_custody WHERE work_id GLOB 'book:*')").run();
     expect(s.repo.catalog.hasBooks()).toBe(false); expect(s.repo.movies.hasTargets()).toBe(false); expect(s.repo.tv.hasTargets()).toBe(false);
     expect(hasTorrentStewardshipBindings(s.repo)).toBe(true);
-    s.db.query("DELETE FROM book_torrent_owners").run();
+    s.db.query("DELETE FROM lifecycle_transfer_custody WHERE work_id GLOB 'book:*'").run();
     expect(hasTorrentStewardshipBindings(s.repo)).toBe(false);
   } finally { await s.close(); }
 });

@@ -14,6 +14,6 @@ export function drainBlocker(db: Database) {
     return "operations";
   const pendingPublications = "SELECT 1 FROM lifecycle_publication_intents UNION ALL SELECT 1 FROM lifecycle_publications WHERE status='staged'";
   if (db.query(`${pendingPublications}
-    UNION ALL SELECT 1 FROM retention_evictions WHERE finished_at IS NULL LIMIT 1`).get()) return "publication or cleanup";
+    UNION ALL SELECT 1 FROM lifecycle_evictions WHERE finished_at IS NULL LIMIT 1`).get()) return "publication or cleanup";
   return null;
 }

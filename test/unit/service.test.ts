@@ -722,7 +722,7 @@ describe("snatch transport", () => {
       for (const job of writers) expect(parts.requireDestination(job).infoHash).toBe(release.info_hash);
       if (prior != null) {
         if (prior === 31) db.exec("DROP TABLE lifecycle_writer_destinations");
-        db.exec("DROP TABLE lifecycle_source_pairs; DELETE FROM book_torrent_owners");
+        db.exec("DROP TABLE lifecycle_source_pairs; DELETE FROM lifecycle_transfer_custody WHERE work_id GLOB 'book:*'");
         db.run("UPDATE lifecycle_installation SET revision=?",[prior]);
         upgradeInstallation(db);
       } else {

@@ -1,23 +1,44 @@
+import { readFileSync } from "node:fs";
+import { EvictionStore, installEvictions, type EvictionRow } from "@podible/lifecycle/evictions";
 import type { Database } from "bun:sqlite";
 import { fileManifest, VersionStore } from "@podible/lifecycle/store";
 import { executionJoin, liveExecution } from "../execution-link";
 
-type Resource = { namespace:string; id:string };
-type Plan = { id:string; createdAt:string; device:string };
-type Row = {
-  namespace:string; resource_id:string; job_id:number; plan_json:string;
-  created_at:string; finished_at:string|null; result_json:string|null;
-};
+export function migrateEvictions(db:Database) {
+  if (!db.inTransaction) throw new Error("Cleanup conversion requires a transaction");
+  if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='retention_evictions'").get()) {
+    if (db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_evictions'").get()) return;
+    throw new Error("Missing cleanup journal");
+  }
+  installEvictions(db);
+  const catalog = readFileSync(new URL("../catalog.sql",import.meta.url),"utf8");
+  const bindings = catalog.match(/-- Eviction bindings([\s\S]+?)-- End eviction bindings/)?.[1];
+  const table = catalog.match(/CREATE TABLE tv_episode_absences [^;]+;/)?.[0];
+  const index = catalog.match(/CREATE INDEX tv_absences_by_eviction [^;]+;/)?.[0];
+  if (!bindings || !table || !index) throw new Error("Missing cleanup schema");
+  db.exec(`DROP INDEX IF EXISTS retention_tv_job; ${bindings}`);
+  const store = new EvictionStore(db);
+  for (const row of db.query<EvictionRow,[]>("SELECT * FROM retention_evictions ORDER BY rowid").iterate())
+    store.insert(row);
+
+  db.exec(`CREATE TEMP TABLE eviction_links AS SELECT target_id,episode_id,eviction_id FROM tv_episode_absences;
+    DROP TABLE tv_episode_absences;
+    ${table}
+    ${index}
+    INSERT INTO tv_episode_absences SELECT * FROM eviction_links;
+    DROP TABLE eviction_links;
+    DROP TABLE retention_evictions;`);
+  if (db.query("PRAGMA foreign_key_check(tv_episode_absences)").get())
+    throw new Error("Invalid cleanup references");
+}
 
 // Retaining version history must not make an evicted file readable again.
 // A superseding request can restore the edition only if every part survived.
-export const hiddenVersions = `SELECT plan_json ->> '$.version' FROM retention_evictions
+export const hiddenVersions = `SELECT plan_json ->> '$.version' FROM lifecycle_evictions
   WHERE namespace='item' AND plan_json ->> '$.version' IS NOT NULL
     AND (finished_at IS NULL OR result_json ->> '$.restored' IS NOT 1)`;
 
-// All removal plans reserve the same physical device regardless of which
-// catalog supplied the selection. The owning transaction also retires its view.
-export class EvictionJournal {
+export class BookRemovalInventory {
   constructor(private db:Database) {}
 
   editions(after=0) {
@@ -34,14 +55,9 @@ export class EvictionJournal {
   }
 
   bookBusy(book:number) {
-    return !!this.db.query(`SELECT 1 FROM book_torrent_owners WHERE book_id=?1
+    return !!this.db.query(`SELECT 1 FROM lifecycle_transfer_custody WHERE work_id='book:'||?1
       UNION ALL SELECT 1 FROM jobs j ${executionJoin}
       WHERE j.book_id=?1 AND (${liveExecution(this.db)}) IS NOT 0 LIMIT 1`).get(book);
-  }
-
-  itemPlan(job:number) {
-    return this.db.query<{id:string},[number]>(
-      "SELECT id FROM retention_evictions WHERE namespace='item' AND job_id=?").get(job)?.id;
   }
 
   // This path has no independent copy at the client. Any transfer or
@@ -78,36 +94,5 @@ export class EvictionJournal {
   select(item:string,version:string|null,publisher:string|null=null) {
     if (!this.db.inTransaction) throw new Error("Cleanup selection requires a transaction");
     new VersionStore(this.db).publish(item,version,publisher);
-  }
-
-  pending(device:string) {
-    return !!this.db.query(`SELECT 1 FROM retention_evictions
-      WHERE finished_at IS NULL AND (json_extract(plan_json,'$.device')=? OR
-        json_type(plan_json,'$.device') IS NOT 'text' OR json_extract(plan_json,'$.device')='')
-      LIMIT 1`).get(device);
-  }
-
-  read<P extends Plan>(id:string, schema:{parse(value:unknown):P}, resource:(plan:P)=>Resource) {
-    const row = this.db.query<Row,[string]>("SELECT * FROM retention_evictions WHERE id=?").get(id);
-    if (!row) return null;
-    const plan = schema.parse(JSON.parse(row.plan_json));
-    const key = resource(plan);
-    if (plan.id!==id || plan.createdAt!==row.created_at || row.namespace!==key.namespace || row.resource_id!==key.id)
-      throw new Error("Cleanup plan does not match its reservation");
-    return {id,plan,jobId:row.job_id,finishedAt:row.finished_at,
-      result:row.result_json===null ? null : JSON.parse(row.result_json) as unknown};
-  }
-
-  reserve(key:Resource, plan:Plan, jobId:number) {
-    if (!this.db.inTransaction || !Number.isSafeInteger(jobId) || jobId<1 || !plan.device)
-      throw new Error("Invalid cleanup reservation");
-    this.db.run(`INSERT INTO retention_evictions(id,namespace,resource_id,plan_json,job_id,created_at)
-      VALUES(?,?,?,?,?,?)`,[plan.id,key.namespace,key.id,JSON.stringify(plan),jobId,plan.createdAt]);
-  }
-
-  finish(id:string, result:unknown) {
-    if (!this.db.inTransaction || this.db.run(`UPDATE retention_evictions SET finished_at=?,result_json=?
-      WHERE id=? AND finished_at IS NULL`,[new Date().toISOString(),JSON.stringify(result),id]).changes!==1)
-      throw new Error("Missing or completed cleanup reservation");
   }
 }

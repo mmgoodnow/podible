@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { InventoryStore } from "@podible/lifecycle/store";
-import { completeTorrentOwnership, insertTorrentKey, saveTorrentObservation, torrentSql } from "../db/lifecycle/transfers";
+import { insertTorrentKey, saveTorrentObservation, torrentSql } from "../db/lifecycle/transfers";
 import { reserveRelease } from "../db/lifecycle/releases";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "./torrent-client";
 import { assertTorrentUseWritable } from "./torrent-use";
@@ -28,16 +28,18 @@ export class TorrentRecordsRepo {
       const expected: TorrentOwnership = { backend: ref.clientId.startsWith("transmission:") ? "transmission" : null,
         root_path: null, root_token: null, ownership_tag: null, ...ownership };
       const existing = this.get(ref.clientId, ref.nativeId);
+      const inventory = new InventoryStore(this.db);
       if (existing) {
         assertTorrentRecordAgreement(existing, canonical, expected);
-        completeTorrentOwnership(this.db, existing.id, expected);
+        inventory.bindStorage("torrent:" + existing.id, expected);
         return this.get(ref.clientId, ref.nativeId)!;
       }
       reserveRelease(this.db, offerKey);
-      const transferId = insertTorrentKey(this.db, canonical, offerKey, expected);
+      const transferId = insertTorrentKey(this.db, canonical, offerKey);
       if (this.db.query("SELECT 1 FROM lifecycle_transfers WHERE id=?").get(transferId))
         throw new Error("Transfer identity conflict");
-      new InventoryStore(this.db).register({ id: transferId, clientId: ref.clientId, nativeId: ref.nativeId });
+      inventory.register({ id: transferId, clientId: ref.clientId, nativeId: ref.nativeId });
+      inventory.bindStorage(transferId,expected);
       return this.get(ref.clientId, ref.nativeId)!;
     }).immediate();
   }

@@ -1,6 +1,6 @@
 import path from "node:path";
 import { isBookBundle } from "@podible/books/files";
-import { provenConsumers } from "@podible/lifecycle/store";
+import { InventoryStore, provenConsumers } from "@podible/lifecycle/store";
 import { promises as fs } from "node:fs";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
@@ -99,8 +99,7 @@ export class BookTorrentsRepo {
     const record = new TorrentRecordsRepo(this.db, this.beforeWrite).reserve({ clientId: input.clientId, nativeId: hash },
       { rootId: "books", relativePath: hash }, "", { backend: "transmission", root_path: input.rootPath,
         root_token: input.rootToken, ownership_tag: "Podible Books" });
-    this.db.query(`INSERT INTO book_torrent_owners(torrent_id,book_id,created_at) VALUES(?,?,?) ON CONFLICT(torrent_id) DO NOTHING`)
-      .run(record.id, input.bookId, new Date().toISOString());
+    new InventoryStore(this.db).claimCustody("torrent:" + record.id, "book:" + input.bookId);
     if (!existing && input.canonicalDownload) this.db.query(`INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)`)
       .run(`canonical-book-download:${input.clientId}:${hash}`, JSON.stringify({ rootToken: input.rootToken }), new Date().toISOString());
     return this.get(hash)!;
@@ -194,9 +193,9 @@ export class BookTorrentsRepo {
         )
       )
         throw new Error("Cannot reclaim a torrent for a missing book");
-      this.db.query(`UPDATE book_torrent_owners SET book_id=? WHERE torrent_id=(
-        SELECT id FROM ${torrentSql().records} WHERE client_id=? AND native_id=?)`)
-        .run(bookId, binding.client_id, binding.info_hash);
+      const transfer = new TorrentRecordsRepo(this.db).get(binding.client_id,binding.info_hash);
+      if (!transfer) throw new Error("Missing transfer during reclamation");
+      new InventoryStore(this.db).claimCustody("torrent:" + transfer.id, "book:" + bookId, "book:" + binding.book_id);
       return this.get(binding.info_hash)!;
     }).immediate();
   }

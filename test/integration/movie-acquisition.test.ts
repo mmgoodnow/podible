@@ -264,7 +264,7 @@ test(`lost acknowledgement of a reused movie repairs the missing target view wit
       .toEqual(["movie:" + s.request.targetId]);
     expect(repo.movies.publishedItems(reuse)).toEqual([{itemId:"movie:" + targetId,versionId:version!,episodeId:null}]);
     expect(repo.movies.publishedItems({...original,target_id:targetId})).toEqual([]);
-    db.run("UPDATE movie_attempt_keys SET decision_json='{}' WHERE id=?", [reuse.id]);
+    db.run("UPDATE lifecycle_acquisitions SET decision_json='{}' WHERE id=?", ["movie:" + reuse.id]);
     const reused = movieViewEntries(repo.movies, roots).find(entry => entry.relativePath !== source!.relativePath)!;
     const link = path.join(roots.viewRoot, reused.relativePath);
     expect(await fs.realpath(link)).toBe(source!.contentPath);
@@ -611,7 +611,7 @@ test("movie restart consumes an absent add rejected for capacity before searchin
     const disk = await fs.statfs(s.root, { bigint: true });
     const space = spyOn(fs, "statfs").mockResolvedValue({ ...disk, blocks:1n, bavail: 0n });
     try {
-      s.db.exec(`CREATE TEMP TRIGGER fail_clear BEFORE UPDATE OF decision_json ON movie_attempt_keys
+      s.db.exec(`CREATE TEMP TRIGGER fail_clear BEFORE UPDATE OF decision_json ON lifecycle_acquisitions
         WHEN OLD.decision_json -> '$.adding' IS NOT NULL AND NEW.decision_json -> '$.adding' IS NULL
         BEGIN SELECT RAISE(ABORT, 'Cannot clear movie pin'); END`);
       s.repo.retryJob(job);

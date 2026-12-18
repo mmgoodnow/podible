@@ -299,7 +299,7 @@ test.each(["lost acknowledgement", "changed cache", "resume", "withdrawn", "chan
         return observation;
       };
       if (scenario === "withdrawn") repo.movies.withdrawRequest(requestId);
-      if (scenario === "changed ownership") db.exec("UPDATE torrent_keys SET ownership_tag='Podible TV'");
+      if (scenario === "changed ownership") db.exec("UPDATE lifecycle_transfers SET ownership_tag='Podible TV' WHERE id IN (SELECT transfer_id FROM torrent_keys)");
       if (scenario === "changed cache") db.exec("UPDATE torrent_cache SET key='another provider'");
       if (scenario === "resume" || scenario === "stalled" || scenario === "lost acknowledgement") {
         await run(repo,jobId);

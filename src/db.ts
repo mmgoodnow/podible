@@ -3,6 +3,7 @@ import path from "node:path";
 import { Database } from "bun:sqlite";
 import { indexDecisions, installLifecycle } from "@podible/lifecycle/schema";
 import { InventoryStore } from "@podible/lifecycle/store";
+import { installEvictions } from "@podible/lifecycle/evictions";
 import { markInstalled, requireCurrentInstallation } from "./db/lifecycle/installation";
 import { indexReuseOffers } from "./db/reuse-offers";
 
@@ -39,6 +40,7 @@ export function initializeApplication(db: Database) {
     db.transaction(() => {
       if (!empty()) return;
       installLifecycle(db);
+      installEvictions(db);
       db.exec(schema);
       InventoryStore.installCleanup(db);
       markInstalled(db);

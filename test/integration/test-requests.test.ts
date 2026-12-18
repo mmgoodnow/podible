@@ -9,14 +9,14 @@ test("retirement looks up one book's transfers without materializing the whole r
     const query = f.db.query.bind(f.db);
     const plans: string[] = [];
     f.db.query = ((sql: string) => {
-      if (sql.includes("t.native_id hash") && sql.includes("book_torrent_owners")) {
+      if (sql.includes("t.native_id hash") && sql.includes("lifecycle_transfer_custody")) {
         const rows = query<{ detail: string }, [number]>("EXPLAIN QUERY PLAN " + sql).all(book.itemId);
         plans.push(...rows.map(row => row.detail));
       }
       return query(sql);
     }) as typeof f.db.query;
     expect(requests.inventory(book)).toHaveLength(1);
-    expect(plans.join("\n")).toContain("book_owner_by_book");
+    expect(plans.join("\n")).toContain("lifecycle_custody_by_work");
     expect(plans.join("\n")).not.toMatch(/SCAN |MATERIALIZE /);
   } finally { await f.close(); }
 });
@@ -30,7 +30,7 @@ test("a test book cannot retire a partial inventory when an owner lacks a transf
     expect(inventory).toHaveLength(1);
     f.db.exec("PRAGMA foreign_keys=OFF");
     const key = f.db.run("INSERT INTO torrent_keys(location_json,offer_key) VALUES('{}','missing')");
-    f.db.run("INSERT INTO book_torrent_owners(torrent_id,book_id,created_at) VALUES(?,?,?)",
+    f.db.run("INSERT INTO lifecycle_transfer_custody(transfer_id,work_id,created_at) VALUES('torrent:'||?,'book:'||?,?)",
       [key.lastInsertRowid, book.itemId, book.createdAt]);
     expect(requests.inventory(book)).toBeNull();
     expect(() => requests.withdraw(f.repo, book, inventory)).toThrow("Test ownership changed");

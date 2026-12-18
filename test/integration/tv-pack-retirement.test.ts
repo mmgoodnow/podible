@@ -92,7 +92,7 @@ test.each(["underage", "seed unknown", "candidate membership", "pack partial", "
     }
     if (fault === "admission occupied") admitTorrentUse(s.repo, { clientId: one.ref.clientId, infoHash: one.ref.nativeId }, randomUUID());
     if (fault === "other acquisition") s.repo.tv.bindDownload(s.pack.acquisitionId, one.ref, one.location, one.offerKey);
-    if (fault === "album asset") s.db.query("INSERT INTO book_torrent_owners(torrent_id,book_id,created_at) VALUES(?,?,?)")
+    if (fault === "album asset") s.db.query("INSERT INTO lifecycle_transfer_custody(transfer_id,work_id,created_at) VALUES('torrent:'||?,'book:'||?,?)")
       .run(one.torrentId, 123, new Date().toISOString());
     if (fault === "pending publication") s.repo.tv.stagePublication(s.targetId, one.versionId);
     if (fault === "pack writer") s.pack.record.fileStats[0]!.wanted = true;

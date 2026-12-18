@@ -5,6 +5,9 @@ import { migrateFiles, migrateTransfers, migrateBindings } from "./files";
 import { importTransferFiles } from "./origins";
 import type { Database } from "bun:sqlite";
 import { installLifecycle } from "@podible/lifecycle/schema";
+import { installEvictions } from "@podible/lifecycle/evictions";
+import { InventoryStore, migrateDecisions } from "@podible/lifecycle/store";
+import { migrateEvictions } from "../../../src/db/lifecycle/evictions";
 import { importAttempts, importTransfers, importReleases } from "./acquisitions";
 import { importVersions } from "./versions";
 import { versionHistory } from "../../../src/db/lifecycle/video-versions";
@@ -34,6 +37,7 @@ export function rebuildInventory(db: Database, convert: () => void) {
     db.exec("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=OFF");
     db.transaction(() => {
       installLifecycle(db);
+      installEvictions(db);
       convert();
       if (db.query("PRAGMA foreign_key_check").get()) throw new Error("Lifecycle conversion broke a reference");
     }).immediate();
@@ -101,11 +105,14 @@ export function convertApplication(db: Database) {
     separateMovieRequests(db);
     migrateBookAttempts(db);
     for (const kind of ["movie", "tv"] as const) migrateVideoAttemptKeys(db,kind);
+    migrateDecisions(db);
     const originalEditionShape = migrateBookVersions(db);
     preparePublications(db);
     migrateVideoVersions(db);
     migrateBindings(db);
+    InventoryStore.migrateCustody(db);
     mergeEvictions(db);
+    migrateEvictions(db);
     markInstalled(db);
     importSourcePairs(db);
     importBookOutputs(db);

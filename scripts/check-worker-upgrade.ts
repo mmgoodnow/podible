@@ -113,31 +113,43 @@ async function checkMixedLibrary() {
   {
     using original = new Database(backup,{readonly:true});
     using db = openDatabase(candidate);
+    // Project the backup into revision 39, including nulls on unrelated rows.
+    const projections = new Map([
+      ["movie_attempt_keys","SELECT id,target_id FROM movie_attempt_keys"],
+      ["tv_attempt_keys","SELECT id,target_id,request_id FROM tv_attempt_keys"],
+      ["lifecycle_acquisitions",`SELECT a.*,coalesce(m.decision_json,t.decision_json)
+        FROM lifecycle_acquisitions a
+        LEFT JOIN movie_attempt_keys m ON a.id='movie:'||m.id
+        LEFT JOIN tv_attempt_keys t ON a.id='tv:'||t.id`],
+      ["torrent_keys","SELECT id,transfer_id,location_json,offer_key,observation_json FROM torrent_keys"],
+      ["lifecycle_transfers",`SELECT t.*,k.backend,k.root_path,k.root_token,k.ownership_tag,k.stewardship_binding_json
+        FROM lifecycle_transfers t LEFT JOIN torrent_keys k ON t.id=k.transfer_id`],
+      ["book_torrent_owners","SELECT 'torrent:'||torrent_id,'book:'||book_id,created_at FROM book_torrent_owners"],
+    ]);
+    const destinations = new Map([
+      ["book_torrent_owners","SELECT * FROM lifecycle_transfer_custody"],
+      ["tv_retention_evictions",`SELECT id,plan_json ->> '$.scope.targetId',plan_json ->> '$.commandHash',
+        plan_json,job_id,created_at,finished_at,result_json FROM lifecycle_evictions
+        WHERE namespace IN ('tv-target','tv-season')`],
+      ["retention_evictions","SELECT * FROM lifecycle_evictions WHERE namespace NOT IN ('tv-target','tv-season')"],
+    ]);
     // Existing version sources acquire part zero. Every previously stored row,
     // including commands, ownership and publication history, must survive.
     for (const [table] of original.query<[string],[]>(`SELECT name FROM sqlite_schema WHERE type='table'
         AND name NOT GLOB 'sqlite_*' AND name<>'lifecycle_installation'`).values()) {
       const sql = 'SELECT * FROM "' + table.replaceAll('"','""') + '"';
-      const rows = (source:Database) => source.query(sql).values().map(row => JSON.stringify(row)).sort();
+      const rows = (source:Database,query:string) => source.query(query).values().map(row => JSON.stringify(row));
       const expanded = ["lifecycle_file_sources","lifecycle_version_transfers","lifecycle_version_releases"].includes(table);
-      const expected = rows(original).map(row => {
+      const expected = rows(original,projections.get(table) ?? sql).map(row => {
         if (table === "movie_request_keys") {
           const key = JSON.parse(row);
           return JSON.stringify([...key,key[0] === 1 ? "direct" : "imported:2"]);
         }
         return expanded ? JSON.stringify([...JSON.parse(row),0]) : row;
       });
-      if (table==="tv_retention_evictions") {
-        const actual = db.query(`SELECT id,plan_json ->> '$.scope.targetId',plan_json ->> '$.commandHash',
-          plan_json,job_id,created_at,finished_at,result_json FROM retention_evictions
-          WHERE namespace IN ('tv-target','tv-season')`).values();
-        assert.deepEqual(actual.map(row=>JSON.stringify(row)).sort(),expected.sort(),table);
-      } else if (table==="retention_evictions") {
-        const actual = db.query("SELECT * FROM retention_evictions WHERE namespace NOT IN ('tv-target','tv-season')").values();
-        assert.deepEqual(actual.map(row=>JSON.stringify(row)).sort(),expected.sort(),table);
-      } else assert.deepEqual(rows(db),expected.sort(),table);
+      assert.deepEqual(rows(db,destinations.get(table) ?? sql).sort(),expected.sort(),table);
     }
-    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[38]]);
+    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[39]]);
     assert.deepEqual(db.query("SELECT request_id FROM movie_request_origins ORDER BY external_request_id").values(),[[2],[2]]);
     assert.deepEqual(db.query(`SELECT p.acquisition_id,p.release_id,t.client_id,t.native_id
       FROM lifecycle_source_pairs p JOIN lifecycle_transfers t ON t.id=p.transfer_id ORDER BY p.acquisition_id`).values(),

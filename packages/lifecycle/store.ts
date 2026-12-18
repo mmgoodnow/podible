@@ -11,7 +11,7 @@ export { assertEligible, blockedOffer, hasDefects, evidenceSchema, sourceSchema,
 export { ReleaseStore };
 export { recordImports, confirmImport, importEvidence, type Incoming } from "./imports";
 export { choiceSlots, consumerManifest, provenConsumers, provenFiles, provenOrigins, unprovenSources, versionsWithOrigins } from "./inventory";
-export { attemptDemand, transferClaims, reservationManifest, type Authority } from "./attempts";
+export { migrateDecisions, attemptDemand, transferClaims, reservationManifest, type Authority } from "./attempts";
 export { IncompletePublication } from "./versions";
 export { DemandStore, AttemptStore, InventoryStore, VersionStore };
 export { assertVersionMembership, fileManifest, publicationFileUse, retainedVersionFiles } from "./versions";

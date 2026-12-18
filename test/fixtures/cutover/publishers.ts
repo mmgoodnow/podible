@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { publicationSql } from "../../../src/db/lifecycle/publication-reads";
 import { publisherExecution } from "../../../src/db/lifecycle/publications";
 import { versionHistory } from "../../../src/db/lifecycle/video-versions";
+import { videoHistory } from "../../../src/db/lifecycle/video-attempts";
 
 type Family = "movie" | "tv";
 
@@ -20,7 +21,7 @@ function oldPublisherEvidence(family: "movie" | "tv") {
 // A version can be reused by a different policy. Its original download
 // is not the job publishing it there. Only old intents lack this binding.
 function previousPublisher(db: Database, family: Family, target: number, version: number, converted: boolean, active = false) {
-  const table = family + (converted ? "_attempt_keys" : "_acquisitions");
+  const table = converted ? videoHistory(db,family).attempts : family + "_acquisitions";
   const rows = db.query<{id:number},[number,number]>(`
     SELECT a.id FROM ${table} a JOIN ${converted ? versionHistory(family) : `(SELECT id AS version_id,acquisition_id,created_at FROM ${family}_versions)`} v ON v.version_id=?1
     WHERE a.target_id=?2 AND ${oldPublisherEvidence(family)}`).all(version,target);

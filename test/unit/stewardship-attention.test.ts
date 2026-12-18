@@ -146,7 +146,7 @@ test("malformed UUID groups are excluded before pagination just as they are by t
   const f = fixture();
   try {
     const entry = f.book(1);
-    f.db.query("UPDATE torrent_keys SET root_token=? WHERE transfer_id IN (SELECT id FROM lifecycle_transfers WHERE native_id=?)").run("1111111--1111-4111-8111-111111111111", entry.hash);
+    f.db.query("UPDATE lifecycle_transfers SET root_token=? WHERE native_id=?").run("1111111--1111-4111-8111-111111111111", entry.hash);
     const status = f.service.status({ view: "attention" });
     expect(status.items).toEqual([]);
     expect(status.summary).toEqual({ scope: "current-private-bindings", total: 0, healthy: 0, attention: 0, excluded: 1 });
